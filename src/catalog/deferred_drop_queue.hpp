@@ -72,8 +72,7 @@ class DeferredDropQueue {
   // mutating in-memory `pending_drops_` until `OnCommitted()` is called after
   // WAL persistence succeeds.
   [[nodiscard]] Status StageDeferredDrop(
-      uint64_t drop_ts,
-      std::vector<std::pair<std::string, std::string>> ranges,
+      uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
       StorageWriteBatch* batch, DeferredDropEntry* staged_out,
       std::vector<uint64_t> columnar_replica_ids = {});
 

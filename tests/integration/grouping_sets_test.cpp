@@ -33,8 +33,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshGroupingDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33a_grouping_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33a_grouping_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -45,7 +45,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -173,11 +174,10 @@ TEST_F(GroupingSetsTest, RollupCubeNestedSetsDistinctAndGroupingBitmask) {
   EXPECT_EQ(rollup.rows[7][5].GetInt4(), 3);
 
   // 2. CUBE(region, cat) adds (cat) subtotal (bitmask 0b10 = 2) -> 8 + 2 = 10 rows
-  QueryResult cube = ExecOne(
-      sess,
-      "SELECT cat, SUM(amt), GROUPING(region, cat) AS g "
-      "FROM rev GROUP BY CUBE(region, cat) "
-      "HAVING GROUPING(region, cat) = 2 ORDER BY cat;");
+  QueryResult cube = ExecOne(sess,
+                             "SELECT cat, SUM(amt), GROUPING(region, cat) AS g "
+                             "FROM rev GROUP BY CUBE(region, cat) "
+                             "HAVING GROUPING(region, cat) = 2 ORDER BY cat;");
   ASSERT_EQ(cube.rows.size(), 2u);
   EXPECT_EQ(cube.rows[0][0].GetText(), "books");
   EXPECT_EQ(cube.rows[0][1].GetInt8(), 45);
@@ -187,25 +187,25 @@ TEST_F(GroupingSetsTest, RollupCubeNestedSetsDistinctAndGroupingBitmask) {
   EXPECT_EQ(cube.rows[1][2].GetInt4(), 2);
 
   // 3. Duplicate grouping sets preserved without DISTINCT, deduplicated with DISTINCT
-  QueryResult dup_all = ExecOne(
-      sess,
-      "SELECT cat, SUM(amt) FROM rev "
-      "GROUP BY GROUPING SETS ((cat), (cat)) ORDER BY cat;");
+  QueryResult dup_all =
+      ExecOne(sess,
+              "SELECT cat, SUM(amt) FROM rev "
+              "GROUP BY GROUPING SETS ((cat), (cat)) ORDER BY cat;");
   EXPECT_EQ(dup_all.rows.size(), 4u);
 
-  QueryResult dup_dist = ExecOne(
-      sess,
-      "SELECT cat, SUM(amt) FROM rev "
-      "GROUP BY DISTINCT GROUPING SETS ((cat), (cat)) ORDER BY cat;");
+  QueryResult dup_dist =
+      ExecOne(sess,
+              "SELECT cat, SUM(amt) FROM rev "
+              "GROUP BY DISTINCT GROUPING SETS ((cat), (cat)) ORDER BY cat;");
   EXPECT_EQ(dup_dist.rows.size(), 2u);
 
   // 4. Composite element in ROLLUP + Cartesian product (`GROUP BY region, ROLLUP(cat)`)
-  QueryResult cart = ExecOne(
-      sess,
-      "SELECT region, cat, SUM(amt), GROUPING(region, cat) "
-      "FROM rev WHERE region IS NOT NULL "
-      "GROUP BY region, ROLLUP(cat) "
-      "ORDER BY region, GROUPING(region, cat), cat NULLS LAST;");
+  QueryResult cart =
+      ExecOne(sess,
+              "SELECT region, cat, SUM(amt), GROUPING(region, cat) "
+              "FROM rev WHERE region IS NOT NULL "
+              "GROUP BY region, ROLLUP(cat) "
+              "ORDER BY region, GROUPING(region, cat), cat NULLS LAST;");
   ASSERT_EQ(cart.rows.size(), 5u);
   EXPECT_EQ(cart.rows[2][0].GetText(), "east");
   EXPECT_TRUE(cart.rows[2][1].IsNull());
@@ -213,9 +213,9 @@ TEST_F(GroupingSetsTest, RollupCubeNestedSetsDistinctAndGroupingBitmask) {
   EXPECT_EQ(cart.rows[2][3].GetInt4(), 1);
 
   // 5. Ordinary GROUP BY with GROUPING(region) returns 0
-  QueryResult plain = ExecOne(
-      sess,
-      "SELECT region, GROUPING(region) FROM rev WHERE region = 'east' GROUP BY region;");
+  QueryResult plain = ExecOne(sess,
+                              "SELECT region, GROUPING(region) FROM rev WHERE "
+                              "region = 'east' GROUP BY region;");
   ASSERT_EQ(plain.rows.size(), 1u);
   EXPECT_EQ(plain.rows[0][1].GetInt4(), 0);
 }
@@ -227,8 +227,7 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   // Empty table semantics:
   //   - ROLLUP(a) has 1 empty set () -> emits 1 row (NULL, 0, 1)
   QueryResult er = ExecOne(
-      sess,
-      "SELECT a, COUNT(*), GROUPING(a) FROM empty_g GROUP BY ROLLUP(a);");
+      sess, "SELECT a, COUNT(*), GROUPING(a) FROM empty_g GROUP BY ROLLUP(a);");
   ASSERT_EQ(er.rows.size(), 1u);
   EXPECT_TRUE(er.rows[0][0].IsNull());
   EXPECT_EQ(er.rows[0][1].GetInt8(), 0);
@@ -236,16 +235,14 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
 
   //   - GROUPING SETS ((), ()) has 2 empty sets -> emits 2 rows
   QueryResult e2 = ExecOne(
-      sess,
-      "SELECT COUNT(*) FROM empty_g GROUP BY GROUPING SETS ((), ());");
+      sess, "SELECT COUNT(*) FROM empty_g GROUP BY GROUPING SETS ((), ());");
   ASSERT_EQ(e2.rows.size(), 2u);
   EXPECT_EQ(e2.rows[0][0].GetInt8(), 0);
   EXPECT_EQ(e2.rows[1][0].GetInt8(), 0);
 
   //   - GROUPING SETS ((a)) has NO empty set -> emits 0 rows
   QueryResult e0 = ExecOne(
-      sess,
-      "SELECT a, COUNT(*) FROM empty_g GROUP BY GROUPING SETS ((a));");
+      sess, "SELECT a, COUNT(*) FROM empty_g GROUP BY GROUPING SETS ((a));");
   EXPECT_TRUE(e0.rows.empty());
 
   //   - GROUP BY () with no aggregates -> emits 1 row
@@ -272,11 +269,12 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   // Outer subquery WHERE over ROLLUP must NOT push `a IS NOT NULL`
   // or `a = 1` past LogicalAggregate and lose rolled-up rows!
   ExecOne(sess, "INSERT INTO empty_g VALUES (1, 10, 100), (2, 20, 200);");
-  QueryResult sub = ExecOne(
-      sess,
-      "SELECT a, s, g FROM ("
-      "  SELECT a, SUM(v) AS s, GROUPING(a) AS g FROM empty_g GROUP BY ROLLUP(a)"
-      ") sub WHERE a = 1 OR g = 1 ORDER BY g, a NULLS LAST;");
+  QueryResult sub =
+      ExecOne(sess,
+              "SELECT a, s, g FROM ("
+              "  SELECT a, SUM(v) AS s, GROUPING(a) AS g FROM empty_g GROUP BY "
+              "ROLLUP(a)"
+              ") sub WHERE a = 1 OR g = 1 ORDER BY g, a NULLS LAST;");
   ASSERT_EQ(sub.rows.size(), 2u);
   EXPECT_EQ(sub.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(sub.rows[0][1].GetInt8(), 100);
@@ -287,7 +285,8 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
 
   // Single-pass CUBE + FILTER + DISTINCT + tight work_mem spill
   ExecOne(sess,
-          "CREATE TABLE cube_big (id INT PRIMARY KEY, d1 TEXT, d2 TEXT, v INT, f BOOL);");
+          "CREATE TABLE cube_big (id INT PRIMARY KEY, d1 TEXT, d2 TEXT, v INT, "
+          "f BOOL);");
   ExecOne(sess,
           "INSERT INTO cube_big "
           "SELECT g, "
@@ -298,15 +297,15 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   ExecOne(sess, "SET work_mem = '64kB';");
 
   const std::string cube_sql =
-      "SELECT d1, d2, COUNT(*) FILTER (WHERE f), COUNT(DISTINCT v), GROUPING(d1, d2) "
+      "SELECT d1, d2, COUNT(*) FILTER (WHERE f), COUNT(DISTINCT v), "
+      "GROUPING(d1, d2) "
       "FROM cube_big GROUP BY CUBE(d1, d2)";
   const std::string cube_plan = ExplainText(sess, cube_sql, true);
   EXPECT_NE(cube_plan.find("Grouping Sets: 4"), std::string::npos) << cube_plan;
   EXPECT_NE(cube_plan.find("spill="), std::string::npos) << cube_plan;
 
-  QueryResult grand = ExecOne(
-      sess,
-      "SELECT c, dv FROM (" + cube_sql + ") s(d1, d2, c, dv, g) WHERE g = 3;");
+  QueryResult grand = ExecOne(sess, "SELECT c, dv FROM (" + cube_sql +
+                                        ") s(d1, d2, c, dv, g) WHERE g = 3;");
   ASSERT_EQ(grand.rows.size(), 1u);
   EXPECT_EQ(grand.rows[0][0].GetInt8(), 500);
   EXPECT_EQ(grand.rows[0][1].GetInt8(), 10);
@@ -319,7 +318,8 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   EXPECT_EQ(err1.status().sql_state(), SqlState::GROUPING_ERROR);
 
   //   - GROUPING() in WHERE -> 42803
-  auto err2 = sess.Execute("SELECT a FROM empty_g WHERE GROUPING(a) = 0 GROUP BY a;");
+  auto err2 =
+      sess.Execute("SELECT a FROM empty_g WHERE GROUPING(a) = 0 GROUP BY a;");
   ASSERT_FALSE(err2.ok());
   EXPECT_EQ(err2.status().sql_state(), SqlState::GROUPING_ERROR);
 

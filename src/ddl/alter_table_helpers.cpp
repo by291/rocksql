@@ -414,7 +414,8 @@ Status ValidateRowChecks(
     std::span<const LogicalType> user_types, std::span<const Value> row_vals,
     const ExecContext* exec_ctx) {
   for (size_t i = 0; i < checks.size(); ++i) {
-    auto eval_res = EvalSingleRowExpr(*checks[i], user_types, row_vals, exec_ctx);
+    auto eval_res =
+        EvalSingleRowExpr(*checks[i], user_types, row_vals, exec_ctx);
     if (!eval_res.ok()) {
       return eval_res.status();
     }
@@ -617,8 +618,7 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
   RSQL_LOG_EVERY_N_MS(AUDIT, WARN, 5000,
                       "alter_table_fk_verify_full_scan_fallback",
                       KV("child_table", child.table_name),
-                      KV("parent_table", parent.table_name),
-                      KV("fk", fk.name));
+                      KV("parent_table", parent.table_name), KV("fk", fk.name));
 
   std::vector<LogicalType> p_full_types;
   std::vector<uint32_t> p_full_indices;
@@ -835,7 +835,8 @@ Status AuditOrCascadeIncomingFks(
                     return fk_ids.contains(f.fk_id);
                   });
     if (Status st = catalog->StageTableMutationInTxn(
-            txn, std::make_shared<const TableCatalogEntry>(std::move(child_upd)),
+            txn,
+            std::make_shared<const TableCatalogEntry>(std::move(child_upd)),
             {});
         !st.ok()) {
       return st;

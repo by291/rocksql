@@ -61,9 +61,9 @@ std::vector<int32_t> QueryIntIds(Session* sess, const std::string& sql) {
 
 // Polls lock-free `pg_catalog.pg_locks` until `pid` is visibly queued as a
 // blocked lock waiter (`granted = false`), avoiding racy fixed-duration sleeps.
-bool WaitForBlockedLockWaiter(Session* obs, uint64_t pid,
-                              std::chrono::milliseconds timeout =
-                                  std::chrono::milliseconds(3000)) {
+bool WaitForBlockedLockWaiter(
+    Session* obs, uint64_t pid,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   const std::string sql =
       "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
@@ -162,10 +162,9 @@ TEST(TxnSavepointReadOnlyTest, SavepointRecoveryAndShadowing) {
   ASSERT_TRUE(sess->Execute("ROLLBACK WORK TO SAVEPOINT sp_err_kinds").ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
 
-  EXPECT_EQ(sess->Execute("INSERT INTO items VALUES (3, NULL)")
-                .status()
-                .sql_state(),
-            SqlState::NOT_NULL_VIOLATION);
+  EXPECT_EQ(
+      sess->Execute("INSERT INTO items VALUES (3, NULL)").status().sql_state(),
+      SqlState::NOT_NULL_VIOLATION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
   ASSERT_TRUE(sess->Execute("ROLLBACK TRANSACTION TO sp_err_kinds").ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
@@ -281,7 +280,8 @@ TEST(TxnSavepointReadOnlyTest, ReadCommittedSavepointGcWatermarkAndConflict) {
   auto s2 = db->CreateSession();
 
   ASSERT_TRUE(
-      s1->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val INT NOT NULL)").ok());
+      s1->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val INT NOT NULL)")
+          .ok());
   ASSERT_TRUE(s1->Execute("INSERT INTO kv VALUES (0, 100), (1, 100)").ok());
 
   // Part A: When no pre-savepoint write pins the GC watermark, rolling back a
@@ -392,7 +392,8 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
   auto writer = db->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)").ok());
+      sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (1, 10)").ok());
 
   // 1. BEGIN READ ONLY: SELECT & EXPLAIN INSERT succeed; DML & EXPLAIN ANALYZE
@@ -452,9 +453,8 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
                 .GetInt4(),
             15);
 
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO t VALUES (2, 20)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO t VALUES (2, 20)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
 
@@ -483,8 +483,8 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
 
   // 3. SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY:
-  auto set_sess = sess->Execute(
-      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+  auto set_sess =
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
   ASSERT_TRUE(set_sess.ok());
   EXPECT_EQ(set_sess.value()[0].command_tag, "SET");
 
@@ -520,21 +520,20 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
 
   // Bare BEGIN still inherits session READ ONLY default.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO t VALUES (3, 30)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO t VALUES (3, 30)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
 
   // 4. Transactional GUC rollback of SET SESSION CHARACTERISTICS:
-  ASSERT_TRUE(sess->Execute(
-                      "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+          .ok());
 
   // Inside BEGIN ... ROLLBACK, session default reverts to READ WRITE.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+          .ok());
   // Does not alter the already-active READ WRITE transaction.
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (3, 30)").ok());
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
@@ -544,26 +543,25 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
   // Inside SAVEPOINT ... ROLLBACK TO, session default also reverts cleanly.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
   ASSERT_TRUE(sess->Execute("SAVEPOINT sp_guc").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+          .ok());
   ASSERT_TRUE(sess->Execute("ROLLBACK TO sp_guc").ok());
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (5, 50)").ok());
 
   // Committed SET SESSION CHARACTERISTICS persists after COMMIT.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+          .ok());
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO t VALUES (6, 60)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO t VALUES (6, 60)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
 
-  ASSERT_TRUE(sess->Execute(
-                      "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+          .ok());
 }
 
 TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
@@ -578,7 +576,8 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
   auto other = db->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE c (id INT PRIMARY KEY, v INT NOT NULL)").ok());
+      sess->Execute("CREATE TABLE c (id INT PRIMARY KEY, v INT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO c VALUES (1, 10)").ok());
 
   // 1. COMMIT AND CHAIN / ROLLBACK AND CHAIN in IDLE -> 25P01.
@@ -609,9 +608,8 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
                 .rows[0][0]
                 .GetInt4(),
             20);
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
 
   // ROLLBACK AND CHAIN in 'E' recovers to 'T' with "ROLLBACK" and keeps READ ONLY.
@@ -619,9 +617,8 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
   ASSERT_TRUE(rc1.ok()) << rc1.status().message();
   EXPECT_EQ(rc1.value()[0].command_tag, "ROLLBACK");
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
 
   // COMMIT AND CHAIN in 'E' emits "ROLLBACK" and still chains into 'T' with READ ONLY.
@@ -629,9 +626,8 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
   ASSERT_TRUE(cc_err.ok()) << cc_err.status().message();
   EXPECT_EQ(cc_err.value()[0].command_tag, "ROLLBACK");
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
-  EXPECT_EQ(
-      sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
-      SqlState::READ_ONLY_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Execute("INSERT INTO c VALUES (2, 20)").status().sql_state(),
+            SqlState::READ_ONLY_SQL_TRANSACTION);
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'I');
 
@@ -712,7 +708,8 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   auto sess = db->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE p (id INT PRIMARY KEY, v INT NOT NULL)").ok());
+      sess->Execute("CREATE TABLE p (id INT PRIMARY KEY, v INT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO p VALUES (1, 10), (2, 20)").ok());
 
   ASSERT_TRUE(sess->Parse("sel", "SELECT v FROM p WHERE id = $1", {}).ok());

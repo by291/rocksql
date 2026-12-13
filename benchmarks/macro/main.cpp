@@ -82,10 +82,12 @@ void PrintSummaryTable(const std::vector<rocksql::MacroBenchResult>& results) {
     const double primary_val =
         (r.primary_metric == "median") ? r.median : r.mean;
     const auto p99_it = r.counters.find("p99_ms");
-    const double p99_val = (p99_it != r.counters.end()) ? p99_it->second : r.p99;
+    const double p99_val =
+        (p99_it != r.counters.end()) ? p99_it->second : r.p99;
     const auto err_it = r.counters.find("error_count");
-    const uint64_t err_cnt =
-        (err_it != r.counters.end()) ? static_cast<uint64_t>(err_it->second) : 0u;
+    const uint64_t err_cnt = (err_it != r.counters.end())
+                                 ? static_cast<uint64_t>(err_it->second)
+                                 : 0u;
 
     std::cout << std::left << std::setw(36) << r.id << std::right
               << std::setw(12) << primary_val << std::setw(8) << r.unit
@@ -146,14 +148,17 @@ int main(int argc, char* argv[]) {
   app.add_option("--data-dir", opts.data_dir,
                  "Persistent DB root directory (empty = scoped temp dir)");
 
-  app.add_flag("--reuse-data", opts.reuse_data,
-               "Reuse preloaded <data-dir>/<suite> if .bench_fingerprint matches");
+  app.add_flag(
+      "--reuse-data", opts.reuse_data,
+      "Reuse preloaded <data-dir>/<suite> if .bench_fingerprint matches");
 
-  app.add_flag("--explain,!--no-explain", opts.explain,
-               "Capture EXPLAIN (ANALYZE, BUFFERS) telemetry outside timed runs");
+  app.add_flag(
+      "--explain,!--no-explain", opts.explain,
+      "Capture EXPLAIN (ANALYZE, BUFFERS) telemetry outside timed runs");
 
-  app.add_option("--steady-seconds", opts.steady_seconds,
-                 "Loop matched benchmark continuously for S seconds (profiling)")
+  app.add_option(
+         "--steady-seconds", opts.steady_seconds,
+         "Loop matched benchmark continuously for S seconds (profiling)")
       ->check(CLI::Range(0.0, 86400.0))
       ->capture_default_str();
 
@@ -162,8 +167,7 @@ int main(int argc, char* argv[]) {
       ->check(CLI::IsMember({"full", "safe"}, CLI::ignore_case))
       ->capture_default_str();
 
-  app.add_flag("--safe", safe_flag,
-               "Shorthand for --resource-profile safe");
+  app.add_flag("--safe", safe_flag, "Shorthand for --resource-profile safe");
 
   app.add_option("--max-cores", opts.max_cores,
                  "Worker core clamp (0 = profile default)")
@@ -192,9 +196,8 @@ int main(int argc, char* argv[]) {
   opts.suite = ToLowerAscii(opts.suite);
   opts.storage = ToLowerAscii(opts.storage);
   opts.scale = ParseScaleOrThrow(scale_str);
-  opts.resource_profile =
-      safe_flag ? rocksql::ResourceProfile::SAFE
-                : ParseResourceProfileOrThrow(profile_str);
+  opts.resource_profile = safe_flag ? rocksql::ResourceProfile::SAFE
+                                    : ParseResourceProfileOrThrow(profile_str);
   if (opt_warmup->count() > 0) {
     opts.warmup = warmup_arg;
   }

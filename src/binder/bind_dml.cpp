@@ -97,7 +97,8 @@ bool IsBareStringLiteralQueryColumn(const ast::SelectStmt& q,
 
   if (!q.values_rows.empty()) {
     for (const auto& row : q.values_rows) {
-      if (col_idx >= row.size() || !IsBareStringLiteralOrNull(row[col_idx].get())) {
+      if (col_idx >= row.size() ||
+          !IsBareStringLiteralOrNull(row[col_idx].get())) {
         return false;
       }
     }
@@ -131,10 +132,10 @@ Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
       (src_type.IsComposite() || target_type.IsComposite())
           ? SqlState::DATATYPE_MISMATCH
           : SqlState::UNDEFINED_FUNCTION;
-  return Status::Error(err_state,
-                       "column \"" + target_col.name + "\" is of type " +
-                           target_type.Name() + " but expression is of type " +
-                           src_type.Name());
+  return Status::Error(err_state, "column \"" + target_col.name +
+                                      "\" is of type " + target_type.Name() +
+                                      " but expression is of type " +
+                                      src_type.Name());
 }
 
 // Binds a DML `RETURNING` target list (`*`, `alias.*`, arbitrary expressions,
@@ -245,10 +246,10 @@ Result<BoundOnConflict> BindOnConflictClause(
         }
       }
       if (!matched) {
-        return Status::Error(
-            SqlState::UNDEFINED_OBJECT,
-            "constraint \"" + oc.constraint_name + "\" for table \"" +
-                table.table_name + "\" does not exist");
+        return Status::Error(SqlState::UNDEFINED_OBJECT,
+                             "constraint \"" + oc.constraint_name +
+                                 "\" for table \"" + table.table_name +
+                                 "\" does not exist");
       }
     }
   } else {
@@ -258,16 +259,14 @@ Result<BoundOnConflict> BindOnConflictClause(
     for (const std::string& col_name : oc.arbiter_columns) {
       const std::optional<uint32_t> col_idx = table.FindColumnIndex(col_name);
       if (!col_idx.has_value() || *col_idx >= user_col_count) {
-        return Status::Error(
-            SqlState::UNDEFINED_COLUMN,
-            "column \"" + col_name + "\" of relation \"" + table.table_name +
-                "\" does not exist");
+        return Status::Error(SqlState::UNDEFINED_COLUMN,
+                             "column \"" + col_name + "\" of relation \"" +
+                                 table.table_name + "\" does not exist");
       }
       if (!arbiter_set.insert(*col_idx).second) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            "ON CONFLICT arbiter specifies column \"" + col_name +
-                "\" more than once");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "ON CONFLICT arbiter specifies column \"" +
+                                 col_name + "\" more than once");
       }
     }
 
@@ -359,10 +358,9 @@ Result<BoundOnConflict> BindOnConflictClause(
     const std::optional<uint32_t> col_idx =
         table.FindColumnIndex(assign.col_name);
     if (!col_idx.has_value() || *col_idx >= user_col_count) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column \"" + assign.col_name + "\" of relation \"" +
-              table.table_name + "\" does not exist");
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + assign.col_name + "\" of relation \"" +
+                               table.table_name + "\" does not exist");
     }
     if (!seen_cols.insert(*col_idx).second) {
       return Status::Error(
@@ -379,17 +377,17 @@ Result<BoundOnConflict> BindOnConflictClause(
       }
       coerced_rhs = std::move(def_res.value());
     } else if (target_col.identity == IdentityKind::ALWAYS) {
-      return Status::Errorf(
-          SqlState::GENERATED_ALWAYS,
-          "column \"{}\" can only be updated to DEFAULT", target_col.name);
+      return Status::Errorf(SqlState::GENERATED_ALWAYS,
+                            "column \"{}\" can only be updated to DEFAULT",
+                            target_col.name);
     } else {
       auto rhs_res = BindExpr(*assign.value, conflict_ctx, target_col.type);
       if (!rhs_res.ok()) {
         return rhs_res.status();
       }
 
-      auto coerced_res = CoerceForAssignment(
-          std::move(rhs_res.value()), *assign.value, target_col.type);
+      auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
+                                             *assign.value, target_col.type);
       if (!coerced_res.ok()) {
         return coerced_res.status();
       }
@@ -434,10 +432,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     for (const std::string& col_name : stmt.columns) {
       const std::optional<uint32_t> col_idx = table->FindColumnIndex(col_name);
       if (!col_idx.has_value() || *col_idx >= user_col_count) {
-        return Status::Error(
-            SqlState::UNDEFINED_COLUMN,
-            "column \"" + col_name + "\" of relation \"" + table->table_name +
-                "\" does not exist");
+        return Status::Error(SqlState::UNDEFINED_COLUMN,
+                             "column \"" + col_name + "\" of relation \"" +
+                                 table->table_name + "\" does not exist");
       }
       if (!seen_cols.insert(*col_idx).second) {
         return Status::Error(
@@ -494,9 +491,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
       target_col_types.push_back(table->columns[col_idx].type);
     }
 
-    auto src_res = BindSelectNode(*stmt.query, catalog, params, cte_scope_ptr,
-                                  /*parent_ctx=*/nullptr, target_col_types,
-                                  view_state);
+    auto src_res =
+        BindSelectNode(*stmt.query, catalog, params, cte_scope_ptr,
+                       /*parent_ctx=*/nullptr, target_col_types, view_state);
     if (!src_res.ok()) {
       return src_res.status();
     }
@@ -561,7 +558,8 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     // `LogicalPlanner::BuildInsertPlan` evaluates them per input row.
     for (uint32_t c = 0; c < user_col_count; ++c) {
       if (!targeted[c]) {
-        auto def_res = BindColumnDefaultExprInternal(table->columns[c], catalog);
+        auto def_res =
+            BindColumnDefaultExprInternal(table->columns[c], catalog);
         if (!def_res.ok()) {
           return def_res.status();
         }
@@ -639,8 +637,8 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
           return expr_res.status();
         }
 
-        auto coerced_res = CoerceForAssignment(
-            std::move(expr_res.value()), *ast_row[i], target_col.type);
+        auto coerced_res = CoerceForAssignment(std::move(expr_res.value()),
+                                               *ast_row[i], target_col.type);
         if (!coerced_res.ok()) {
           return coerced_res.status();
         }
@@ -651,7 +649,8 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
       // (or typed NULL if none), evaluated per row in `VALUES`.
       for (uint32_t c = 0; c < user_col_count; ++c) {
         if (aligned_row[c] == nullptr) {
-          auto def_res = BindColumnDefaultExprInternal(table->columns[c], catalog);
+          auto def_res =
+              BindColumnDefaultExprInternal(table->columns[c], catalog);
           if (!def_res.ok()) {
             return def_res.status();
           }
@@ -685,9 +684,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     // `INSERT ... ON CONFLICT DO UPDATE` can modify parent key columns and
     // trigger `ON UPDATE` referential cascades on referencing child tables.
     if (bound->on_conflict->action == ast::OnConflictAction::DO_UPDATE) {
-      auto fk_res = Binder::BindFkCascadeExprs(
-          *table, catalog, /*root_triggers_delete=*/false,
-          /*root_triggers_update=*/true);
+      auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
+                                               /*root_triggers_delete=*/false,
+                                               /*root_triggers_update=*/true);
       if (!fk_res.ok()) {
         return fk_res.status();
       }
@@ -704,9 +703,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     ret_ctx.catalog = catalog;
     ret_ctx.view_expand_state = view_state;
     Status ret_ctx_st = AddRelationBinding(
-        &ret_ctx, TableBinding{table->schema_name, table->table_name,
-                               stmt.alias, MakeBaseTableColumns(*table),
-                               bound->table_index});
+        &ret_ctx,
+        TableBinding{table->schema_name, table->table_name, stmt.alias,
+                     MakeBaseTableColumns(*table), bound->table_index});
     if (!ret_ctx_st.ok()) {
       return ret_ctx_st;
     }
@@ -720,7 +719,6 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
 
   return bound;
 }
-
 
 // Binds `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`:
 //   - Resolves target table (`42P01`) and establishes `BindContext` with alias
@@ -737,8 +735,8 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
                          "UPDATE must specify at least one assignment");
   }
 
-  auto table_res = ResolveDmlTargetTable(
-      catalog, stmt.target.schema_name, stmt.target.table_name, "update");
+  auto table_res = ResolveDmlTargetTable(catalog, stmt.target.schema_name,
+                                         stmt.target.table_name, "update");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -771,9 +769,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   ctx.catalog = catalog;
   ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
-      &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, MakeBaseTableColumns(*table),
-                         target_table_index});
+      &ctx,
+      TableBinding{table->schema_name, table->table_name, stmt.target.alias,
+                   MakeBaseTableColumns(*table), target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;
   }
@@ -799,8 +797,8 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
       }
     }
     for (const binder_detail::OutputColumnBinding& col : from_ctx.columns) {
-      ctx.columns.push_back(binder_detail::OutputColumnBinding{
-          col.name, col.expr->Clone()});
+      ctx.columns.push_back(
+          binder_detail::OutputColumnBinding{col.name, col.expr->Clone()});
     }
   }
 
@@ -813,10 +811,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     const std::optional<uint32_t> col_idx =
         table->FindColumnIndex(assign.col_name);
     if (!col_idx.has_value() || *col_idx >= user_col_count) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column \"" + assign.col_name + "\" of relation \"" +
-              table->table_name + "\" does not exist");
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + assign.col_name + "\" of relation \"" +
+                               table->table_name + "\" does not exist");
     }
     if (!seen_cols.insert(*col_idx).second) {
       return Status::Error(
@@ -833,17 +830,17 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
       }
       coerced_rhs = std::move(def_res.value());
     } else if (target_col.identity == IdentityKind::ALWAYS) {
-      return Status::Errorf(
-          SqlState::GENERATED_ALWAYS,
-          "column \"{}\" can only be updated to DEFAULT", target_col.name);
+      return Status::Errorf(SqlState::GENERATED_ALWAYS,
+                            "column \"{}\" can only be updated to DEFAULT",
+                            target_col.name);
     } else {
       auto rhs_res = BindExpr(*assign.value, ctx, target_col.type);
       if (!rhs_res.ok()) {
         return rhs_res.status();
       }
 
-      auto coerced_res = CoerceForAssignment(
-          std::move(rhs_res.value()), *assign.value, target_col.type);
+      auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
+                                             *assign.value, target_col.type);
       if (!coerced_res.ok()) {
         return coerced_res.status();
       }
@@ -861,9 +858,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   }
   bound->check_constraints = std::move(checks_res.value());
 
-  auto fk_res = Binder::BindFkCascadeExprs(
-      *table, catalog, /*root_triggers_delete=*/false,
-      /*root_triggers_update=*/true);
+  auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
+                                           /*root_triggers_delete=*/false,
+                                           /*root_triggers_update=*/true);
   if (!fk_res.ok()) {
     return fk_res.status();
   }
@@ -888,8 +885,8 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 Result<std::unique_ptr<BoundStatement>> BindDelete(
     const ast::DeleteStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
-  auto table_res = ResolveDmlTargetTable(
-      catalog, stmt.target.schema_name, stmt.target.table_name, "delete from");
+  auto table_res = ResolveDmlTargetTable(catalog, stmt.target.schema_name,
+                                         stmt.target.table_name, "delete from");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -921,9 +918,9 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
   ctx.catalog = catalog;
   ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
-      &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, MakeBaseTableColumns(*table),
-                         target_table_index});
+      &ctx,
+      TableBinding{table->schema_name, table->table_name, stmt.target.alias,
+                   MakeBaseTableColumns(*table), target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;
   }
@@ -948,8 +945,8 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
       }
     }
     for (const binder_detail::OutputColumnBinding& col : using_ctx.columns) {
-      ctx.columns.push_back(binder_detail::OutputColumnBinding{
-          col.name, col.expr->Clone()});
+      ctx.columns.push_back(
+          binder_detail::OutputColumnBinding{col.name, col.expr->Clone()});
     }
   }
 
@@ -968,9 +965,9 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
     bound->check_constraints = std::move(checks_res).value();
   }
 
-  auto fk_res = Binder::BindFkCascadeExprs(
-      *table, catalog, /*root_triggers_delete=*/true,
-      /*root_triggers_update=*/false);
+  auto fk_res =
+      Binder::BindFkCascadeExprs(*table, catalog, /*root_triggers_delete=*/true,
+                                 /*root_triggers_update=*/false);
   if (!fk_res.ok()) {
     return fk_res.status();
   }
@@ -985,13 +982,11 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
   return bound;
 }
 
-
 }  // namespace binder_detail
 
 Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
     const TableCatalogEntry& target_table, const CatalogView& catalog,
     bool root_triggers_delete, bool root_triggers_update) {
-
   auto expr_map = std::make_shared<FkCascadeExprMap>();
   ankerl::unordered_dense::set<uint32_t> bound_checks_for_table;
   ankerl::unordered_dense::set<uint32_t> visited_delete;
@@ -1048,8 +1043,8 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
           if (!ast_res.ok()) {
             return ast_res.status();
           }
-          auto bound_chk =
-              Binder::BindTableCheckExpr(*child_table, *ast_res.value(), catalog);
+          auto bound_chk = Binder::BindTableCheckExpr(
+              *child_table, *ast_res.value(), catalog);
           if (!bound_chk.ok()) {
             return bound_chk.status();
           }
@@ -1081,8 +1076,8 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
           if (!ast_res.ok()) {
             return ast_res.status();
           }
-          auto bound_def = Binder::BindColumnDefaultExpr(
-              *ast_res.value(), col.type, catalog);
+          auto bound_def = Binder::BindColumnDefaultExpr(*ast_res.value(),
+                                                         col.type, catalog);
           if (!bound_def.ok()) {
             return bound_def.status();
           }

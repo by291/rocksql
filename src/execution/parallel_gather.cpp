@@ -444,8 +444,7 @@ Result<bool> Pipeline::TryInitParallelGather() {
         }
         RSQL_LOG(EXEC, DEBUG, "aqe_gather_dop_adjusted",
                  KV("actual_rows", *actual_rows_opt),
-                 KV("threshold", threshold),
-                 KV("planned_workers", num_workers),
+                 KV("threshold", threshold), KV("planned_workers", num_workers),
                  KV("effective_workers", 1));
         return false;
       }
@@ -454,8 +453,7 @@ Result<bool> Pipeline::TryInitParallelGather() {
       if (scaled < static_cast<uint64_t>(num_workers)) {
         RSQL_LOG(EXEC, DEBUG, "aqe_gather_dop_adjusted",
                  KV("actual_rows", *actual_rows_opt),
-                 KV("threshold", threshold),
-                 KV("planned_workers", num_workers),
+                 KV("threshold", threshold), KV("planned_workers", num_workers),
                  KV("effective_workers", scaled));
         num_workers = static_cast<uint32_t>(scaled);
       }
@@ -486,11 +484,10 @@ Result<bool> Pipeline::TryInitParallelGather() {
   if (exec_ctx_->services.memory_pool != nullptr &&
       exec_ctx_->services.memory_pool->MaxQueryMemoryBytes() > 0u) {
     const RootMemoryPool* root = exec_ctx_->services.memory_pool;
-    const uint64_t tier_cap =
-        (g->tracker.MemClass() == MemoryClass::STANDARD &&
-         root->OlapCapBytes() > 0u)
-            ? root->OlapCapBytes()
-            : root->MaxQueryMemoryBytes();
+    const uint64_t tier_cap = (g->tracker.MemClass() == MemoryClass::STANDARD &&
+                               root->OlapCapBytes() > 0u)
+                                  ? root->OlapCapBytes()
+                                  : root->MaxQueryMemoryBytes();
     const uint64_t used = root->TotalTrackedBytes();
     const uint64_t avail = (tier_cap > used) ? (tier_cap - used) : 0u;
     budget_ceiling = avail / 2u;
@@ -526,12 +523,11 @@ Result<bool> Pipeline::TryInitParallelGather() {
                       static_cast<int64_t>(num_workers),
                       static_cast<int64_t>(est_ring_bytes),
                       static_cast<int64_t>(budget_ceiling));
-    RSQL_LOG_EVERY_N_MS(EXEC, WARN, 5000,
-                        "parallel_gather_memory_serial_fallback",
-                        KV("planned_workers", num_workers),
-                        KV("cur_workers", cur_workers), KV("cur_cap", cur_cap),
-                        KV("est_ring_bytes", est_ring_bytes),
-                        KV("budget_ceiling", budget_ceiling));
+    RSQL_LOG_EVERY_N_MS(
+        EXEC, WARN, 5000, "parallel_gather_memory_serial_fallback",
+        KV("planned_workers", num_workers), KV("cur_workers", cur_workers),
+        KV("cur_cap", cur_cap), KV("est_ring_bytes", est_ring_bytes),
+        KV("budget_ceiling", budget_ceiling));
     return false;
   }
   g->reserved_ring_bytes = est_ring_bytes;
@@ -540,8 +536,8 @@ Result<bool> Pipeline::TryInitParallelGather() {
       (!operators_.empty() && operators_[0] != nullptr)
           ? operators_[0]->RequiredSourcePartitionKeyCount()
           : 0;
-  const ParallelSourceRequest source_req{
-      cur_workers, required_partition_keys, /*for_streaming_gather=*/true};
+  const ParallelSourceRequest source_req{cur_workers, required_partition_keys,
+                                         /*for_streaming_gather=*/true};
 
   auto gs_res = source_->CreateGlobalSourceState(source_req);
   if (!gs_res.ok()) {
@@ -811,7 +807,8 @@ Result<std::optional<SourceResult>> Pipeline::PullNextChunkParallelGather(
       // Queue is empty and workers remain: wake any backpressure-paused workers.
       ParallelGatherState::DispatchPausedWorkers(g, &lk, exec_ctx_);
 
-      if (!g->ready_queue.empty() || g->remaining_workers == 0 || g->has_error) {
+      if (!g->ready_queue.empty() || g->remaining_workers == 0 ||
+          g->has_error) {
         continue;
       }
 

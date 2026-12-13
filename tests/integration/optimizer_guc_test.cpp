@@ -69,7 +69,8 @@ std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
   for (const auto& row : qr.rows) {
     std::string line;
     for (size_t i = 0; i < row.size(); ++i) {
-      if (i > 0) line += "|";
+      if (i > 0)
+        line += "|";
       line += row[i].IsNull() ? "NULL" : row[i].ToPgText();
     }
     lines.push_back(std::move(line));
@@ -187,10 +188,12 @@ TEST(OptimizerGucTest,
   ExecOk(*sess, "CREATE INDEX idx_t2_k ON t2(k)");
 
   ExecOk(*sess,
-         "INSERT INTO t1 SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 50 END, "
+         "INSERT INTO t1 SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 50 "
+         "END, "
          "'l_' || g::TEXT FROM generate_series(1, 120) AS g");
   ExecOk(*sess,
-         "INSERT INTO t2 SELECT g, CASE WHEN g % 15 = 0 THEN NULL ELSE g % 60 END, "
+         "INSERT INTO t2 SELECT g, CASE WHEN g % 15 = 0 THEN NULL ELSE g % 60 "
+         "END, "
          "'r_' || g::TEXT FROM generate_series(1, 300) AS g");
   ExecOk(*sess, "ANALYZE t1");
   ExecOk(*sess, "ANALYZE t2");
@@ -203,8 +206,10 @@ TEST(OptimizerGucTest,
       "SELECT t1.id, t2.id FROM t1 RIGHT JOIN t2 ON t1.k = t2.k",
       "SELECT t1.id, t2.id FROM t1 FULL JOIN t2 ON t1.k = t2.k",
       "SELECT t1.id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)",
-      "SELECT t1.id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)",
-      "SELECT t1.id FROM t1 WHERE t1.k NOT IN (SELECT t2.k FROM t2 WHERE t2.id <= 10)",
+      "SELECT t1.id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.k = "
+      "t1.k)",
+      "SELECT t1.id FROM t1 WHERE t1.k NOT IN (SELECT t2.k FROM t2 WHERE t2.id "
+      "<= 10)",
   };
 
   for (const std::string& sql : join_queries) {
@@ -348,9 +353,8 @@ TEST(ReviewFindingsRegressionSuite,
   //    equi-joins: switches from `SeqScan` to `MergeJoin(IndexScan, IndexScan)`
   //    with 100% result parity.
   for (const std::string& sql : {
-           std::string(
-               "SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k "
-               "WHERE a.id <= 30"),
+           std::string("SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k "
+                       "WHERE a.id <= 30"),
            std::string("SELECT a.pad, b.pad FROM a INNER JOIN b ON a.k = b.k"),
            std::string(
                "SELECT a.pad, b.pad FROM a INNER JOIN b ON a.id = b.id"),

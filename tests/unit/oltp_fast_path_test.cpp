@@ -39,12 +39,12 @@
 #include "execution/pipeline.hpp"
 #include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/cbo/cost_model_internal.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/physical/physical_optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -122,18 +122,16 @@ TEST(OltpFastPathTest, H5IndexScanStaticParallelGateAndDirectGet) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE t_pt ("
-                    "  id INT PRIMARY KEY,"
-                    "  u INT UNIQUE,"
-                    "  payload TEXT NOT NULL"
-                    ")")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO t_pt "
-                    "SELECT g, g * 10, 'row_' || g::text "
-                    "FROM generate_series(1, 300) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE t_pt ("
+                            "  id INT PRIMARY KEY,"
+                            "  u INT UNIQUE,"
+                            "  payload TEXT NOT NULL"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t_pt "
+                            "SELECT g, g * 10, 'row_' || g::text "
+                            "FROM generate_series(1, 300) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE t_pt").ok());
 
   auto tbl_res = db->catalog()->GetTable("public", "t_pt");
@@ -143,23 +141,22 @@ TEST(OltpFastPathTest, H5IndexScanStaticParallelGateAndDirectGet) {
   auto txn = db->txn_manager()->Begin();
   ASSERT_NE(txn, nullptr);
 
-  auto make_point_spec = [&](size_t count,
-                             std::optional<IndexCatalogEntry> idx =
-                                 std::nullopt,
-                             bool covering = false) {
-    PhysicalIndexScanSpec spec;
-    spec.index = std::move(idx);
-    spec.is_covering = covering;
-    spec.ranges.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      PhysicalIndexScanRange r;
-      r.is_point_lookup = true;
-      r.eq_prefix_exprs.push_back(std::make_unique<PhysicalConstantExpr>(
-          Value::MakeInt4(static_cast<int32_t>(i + 1))));
-      spec.ranges.push_back(std::move(r));
-    }
-    return spec;
-  };
+  auto make_point_spec =
+      [&](size_t count, std::optional<IndexCatalogEntry> idx = std::nullopt,
+          bool covering = false) {
+        PhysicalIndexScanSpec spec;
+        spec.index = std::move(idx);
+        spec.is_covering = covering;
+        spec.ranges.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+          PhysicalIndexScanRange r;
+          r.is_point_lookup = true;
+          r.eq_prefix_exprs.push_back(std::make_unique<PhysicalConstantExpr>(
+              Value::MakeInt4(static_cast<int32_t>(i + 1))));
+          spec.ranges.push_back(std::move(r));
+        }
+        return spec;
+      };
 
   // 1. 1-key and 255-key point lookups MUST statically return
   //    `SupportsParallel() == false`; 256-key point lookups and range scans
@@ -239,9 +236,9 @@ TEST(OltpFastPathTest, H5IndexScanStaticParallelGateAndDirectGet) {
     ASSERT_EQ(r_noncov.value()[0].rows.size(), 1u);
     EXPECT_EQ(r_noncov.value()[0].rows[0][0].GetText(), "row_42");
 
-    const std::string exp = ExplainText(
-        sess.get(), "SELECT payload FROM t_pt WHERE id = 42",
-        /*analyze=*/true, /*buffers=*/true);
+    const std::string exp =
+        ExplainText(sess.get(), "SELECT payload FROM t_pt WHERE id = 42",
+                    /*analyze=*/true, /*buffers=*/true);
     EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
   }
 }
@@ -337,10 +334,9 @@ TEST(OltpFastPathTest, H5PkRangeCostAndParallelParity) {
 
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE rng_t (id INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO rng_t "
-                    "SELECT g, g FROM generate_series(1, 10000) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO rng_t "
+                            "SELECT g, g FROM generate_series(1, 10000) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE rng_t").ok());
 
   const std::string exp = ExplainText(
@@ -374,18 +370,16 @@ TEST(OltpFastPathTest, H5RuntimeFilterProbeRowGate) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE rf_dim (k INT PRIMARY KEY, v INT)").ok());
 
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO rf_small_probe "
-                    "SELECT g, g % 20 FROM generate_series(1, 50) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO rf_small_probe "
+                            "SELECT g, g % 20 FROM generate_series(1, 50) AS g")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute("INSERT INTO rf_big_probe "
                     "SELECT g, g % 20 FROM generate_series(1, 1000) AS g")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO rf_dim "
-                    "SELECT g, g * 10 FROM generate_series(1, 20) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO rf_dim "
+                            "SELECT g, g * 10 FROM generate_series(1, 20) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE rf_small_probe").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE rf_big_probe").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE rf_dim").ok());
@@ -441,12 +435,11 @@ TEST(OltpFastPathTest, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE pk_cache_t ("
-                    "  id INT PRIMARY KEY,"
-                    "  val INT NOT NULL"
-                    ")")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE pk_cache_t ("
+                            "  id INT PRIMARY KEY,"
+                            "  val INT NOT NULL"
+                            ")")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute("INSERT INTO pk_cache_t "
                     "SELECT g, g * 10 FROM generate_series(1, 500) AS g")
@@ -480,7 +473,8 @@ TEST(OltpFastPathTest, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   EXPECT_TRUE(sel_st->has_cached_generic_plan);
 
   for (int i = 1; i <= 10; ++i) {
-    ASSERT_TRUE(sess->BindText("", "pk_upd", {std::to_string(i), std::to_string(i * 10 + 1)})
+    ASSERT_TRUE(sess->BindText("", "pk_upd",
+                               {std::to_string(i), std::to_string(i * 10 + 1)})
                     .ok());
     ASSERT_TRUE(sess->ExecutePortal("", 0).ok());
   }
@@ -563,7 +557,8 @@ TEST(OltpFastPathTest, H6OptimizerOltpFastPathAndSafetyGuards) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE fast_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE chk_t (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+      sess->Execute(
+              "CREATE TABLE chk_t (id INT PRIMARY KEY, v INT CHECK (v > 0))")
           .ok());
 
   auto run_opt = [&](std::string_view sql)
@@ -750,7 +745,8 @@ TEST(OltpFastPathTest, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE wire_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO wire_t VALUES (1, 10), (2, 20), (3, 30)").ok());
+      sess->Execute("INSERT INTO wire_t VALUES (1, 10), (2, 20), (3, 30)")
+          .ok());
 
   // 1. Single-statement Simple Query `SELECT` completes in 1 fused step
   //    (`is_streaming == true`, `first_batch.finished == true`,
@@ -863,18 +859,19 @@ TEST(OltpFastPathTest, H6AdaptiveSmallDataChunkAndExpressionState) {
   auto sess = db->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE adapt_t (id INT PRIMARY KEY, v INT, pad TEXT)")
+      sess->Execute(
+              "CREATE TABLE adapt_t (id INT PRIMARY KEY, v INT, pad TEXT)")
           .ok());
   for (int i = 1; i <= 50; ++i) {
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO adapt_t VALUES (" + std::to_string(i) +
-                      ", " + std::to_string(i * 10) + ", 'row_" +
-                      std::to_string(i) + "')")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO adapt_t VALUES (" +
+                              std::to_string(i) + ", " +
+                              std::to_string(i * 10) + ", 'row_" +
+                              std::to_string(i) + "')")
+                    .ok());
   }
 
-  auto build_phys = [&](const std::string& sql)
-      -> std::unique_ptr<PhysicalPlanNode> {
+  auto build_phys =
+      [&](const std::string& sql) -> std::unique_ptr<PhysicalPlanNode> {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok());
     EXPECT_FALSE(parsed.value().empty());
@@ -891,7 +888,8 @@ TEST(OltpFastPathTest, H6AdaptiveSmallDataChunkAndExpressionState) {
     return std::move(phys).value();
   };
 
-  auto find_seq = [](const PhysicalPlanNode* root) -> const PhysicalSeqScanNode* {
+  auto find_seq =
+      [](const PhysicalPlanNode* root) -> const PhysicalSeqScanNode* {
     const PhysicalSeqScanNode* found = nullptr;
     std::function<void(const PhysicalPlanNode*)> dfs =
         [&](const PhysicalPlanNode* n) {
@@ -992,8 +990,7 @@ TEST(OltpFastPathTest, H6AdaptiveSmallDataChunkAndExpressionState) {
   // 4. Filtered `LIMIT 5` does NOT stamp `max_batch_rows` onto `SeqScan`,
   //    keeping full 1024-row batches for selective scans.
   {
-    auto plan =
-        build_phys("SELECT id, v FROM adapt_t WHERE v > 200 LIMIT 5");
+    auto plan = build_phys("SELECT id, v FROM adapt_t WHERE v > 200 LIMIT 5");
     ASSERT_NE(plan, nullptr);
     const PhysicalSeqScanNode* seq = find_seq(plan.get());
     ASSERT_NE(seq, nullptr);
@@ -1016,8 +1013,8 @@ TEST(OltpFastPathTest, H6AdaptiveSmallDataChunkAndExpressionState) {
     auto eq = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, make_col(),
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(2)));
-    auto or_expr = std::make_unique<PhysicalBoolExpr>(
-        BoolOp::OR, std::move(gt), std::move(eq));
+    auto or_expr = std::make_unique<PhysicalBoolExpr>(BoolOp::OR, std::move(gt),
+                                                      std::move(eq));
 
     ExpressionExecutor exec;
     exec.AddExpression(*or_expr);
@@ -1084,7 +1081,8 @@ TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
         Value::Null(LogicalType{TypeId::INT4}),
     };
 
-    const std::string expected = RowCodec::EncodeLiveRow(/*schema_version=*/7, row);
+    const std::string expected =
+        RowCodec::EncodeLiveRow(/*schema_version=*/7, row);
 
     std::string built;
     RowCodec::LiveRowBuilder b;
@@ -1122,19 +1120,20 @@ TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
   auto sess = db->CreateSession();
 
   // Build a wide 60-column table (`id` + 59 payload columns).
-  std::string create_sql = "CREATE TABLE wide_t (id INT PRIMARY KEY, "
-                           "c1 INT NOT NULL, c2 INT, c3 TEXT";
+  std::string create_sql =
+      "CREATE TABLE wide_t (id INT PRIMARY KEY, "
+      "c1 INT NOT NULL, c2 INT, c3 TEXT";
   for (int i = 4; i <= 59; ++i) {
-    create_sql += ", c" + std::to_string(i) +
-                  ((i % 2 == 0) ? " INT" : " TEXT");
+    create_sql += ", c" + std::to_string(i) + ((i % 2 == 0) ? " INT" : " TEXT");
   }
   create_sql += ")";
   ASSERT_TRUE(sess->Execute(create_sql).ok());
 
   for (int id = 1; id <= 10; ++id) {
-    std::string ins = "INSERT INTO wide_t VALUES (" + std::to_string(id) + ", " +
-                      std::to_string(id * 10) + ", " + std::to_string(id * 100) +
-                      ", 'txt_" + std::to_string(id) + "'";
+    std::string ins = "INSERT INTO wide_t VALUES (" + std::to_string(id) +
+                      ", " + std::to_string(id * 10) + ", " +
+                      std::to_string(id * 100) + ", 'txt_" +
+                      std::to_string(id) + "'";
     for (int i = 4; i <= 59; ++i) {
       if (i % 2 == 0) {
         ins += ", " + std::to_string(id * 1000 + i);
@@ -1146,8 +1145,8 @@ TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
     ASSERT_TRUE(sess->Execute(ins).ok());
   }
 
-  auto build_phys = [&](const std::string& sql)
-      -> std::unique_ptr<PhysicalPlanNode> {
+  auto build_phys =
+      [&](const std::string& sql) -> std::unique_ptr<PhysicalPlanNode> {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok());
     auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
@@ -1212,8 +1211,8 @@ TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
     ASSERT_TRUE(upd.ok()) << upd.status().message();
     EXPECT_EQ(upd.value()[0].rows_affected, 1u);
 
-    auto chk = sess->Execute(
-        "SELECT c1, c2, c3, c58, c59 FROM wide_t WHERE id = 2");
+    auto chk =
+        sess->Execute("SELECT c1, c2, c3, c58, c59 FROM wide_t WHERE id = 2");
     ASSERT_TRUE(chk.ok());
     ASSERT_EQ(chk.value()[0].rows.size(), 1u);
     EXPECT_EQ(chk.value()[0].rows[0][0].GetInt4(), 25);
@@ -1263,10 +1262,9 @@ TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
   }
 
   // 5. Incoming FK enforcement still fires under pruned `DELETE`.
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE fk_child (cid INT PRIMARY KEY, "
-                    "pid INT REFERENCES wide_t(id))")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE fk_child (cid INT PRIMARY KEY, "
+                            "pid INT REFERENCES wide_t(id))")
+                  .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO fk_child VALUES (100, 4)").ok());
   {
     auto fk_err = sess->Execute("DELETE FROM wide_t WHERE id = 4");
@@ -1298,23 +1296,22 @@ TEST(OltpFastPathTest, H6SeqScanContiguousArenaLateMaterialization) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE wide_scan ("
-                    "  id INT PRIMARY KEY,"
-                    "  k INT NOT NULL,"
-                    "  payload TEXT NOT NULL,"
-                    "  extra TEXT"
-                    ")")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE probe_dim (k INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE wide_scan ("
+                            "  id INT PRIMARY KEY,"
+                            "  k INT NOT NULL,"
+                            "  payload TEXT NOT NULL,"
+                            "  extra TEXT"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE probe_dim (k INT PRIMARY KEY)").ok());
 
   // Populate 2,500 rows (> 2 full 1024-row batches) with wide payloads.
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO wide_scan "
-                    "SELECT g, g % 100, repeat('x', 80) || '_' || g::TEXT, "
-                    "       CASE WHEN g % 7 = 0 THEN NULL ELSE 'e_' || g::TEXT END "
-                    "FROM generate_series(1, 2500) g")
+      sess->Execute(
+              "INSERT INTO wide_scan "
+              "SELECT g, g % 100, repeat('x', 80) || '_' || g::TEXT, "
+              "       CASE WHEN g % 7 = 0 THEN NULL ELSE 'e_' || g::TEXT END "
+              "FROM generate_series(1, 2500) g")
           .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO probe_dim VALUES (0), (50)").ok());
 
@@ -1478,10 +1475,9 @@ TEST(OltpFastPathTest, PerTableSchemaEpochIsolation) {
 
     // 4. Child table adding an FK referencing `t_oltp` bumps `t_oltp`'s epoch
     //    so cached DELETE/UPDATE plans on `t_oltp` refresh FK cascade metadata.
-    ASSERT_TRUE(
-        sess->Execute("CREATE TABLE t_fk_child (cid INT PRIMARY KEY, "
-                      "pid INT REFERENCES t_oltp(id))")
-            .ok());
+    ASSERT_TRUE(sess->Execute("CREATE TABLE t_fk_child (cid INT PRIMARY KEY, "
+                              "pid INT REFERENCES t_oltp(id))")
+                    .ok());
     EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 5u);
     EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
 
@@ -1529,20 +1525,18 @@ TEST(OltpFastPathTest, ParsedExprCacheEliminatesRepeatLibpgQueryCalls) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE t_expr_cache ("
-                    "  id INT PRIMARY KEY,"
-                    "  qty INT NOT NULL DEFAULT (10 + 5),"
-                    "  tag TEXT NOT NULL DEFAULT ('tag_' || 'init'),"
-                    "  CHECK (qty > 0)"
-                    ")")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE t_expr_cache ("
+                            "  id INT PRIMARY KEY,"
+                            "  qty INT NOT NULL DEFAULT (10 + 5),"
+                            "  tag TEXT NOT NULL DEFAULT ('tag_' || 'init'),"
+                            "  CHECK (qty > 0)"
+                            ")")
+                  .ok());
 
   ParsedExprCache::Instance().ClearForTest();
 
   // First INSERT binds both DEFAULT expressions and the CHECK constraint.
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO t_expr_cache (id) VALUES (1)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t_expr_cache (id) VALUES (1)").ok());
   const ParsedExprCacheStats after_first =
       ParsedExprCache::Instance().GetStats();
   EXPECT_GE(after_first.misses, 3u);
@@ -1551,10 +1545,9 @@ TEST(OltpFastPathTest, ParsedExprCacheEliminatesRepeatLibpgQueryCalls) {
   // Subsequent INSERTs and UPDATEs must hit `ParsedExprCache` with ZERO new
   // `Parser::ParseExpr` misses.
   for (int i = 2; i <= 6; ++i) {
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO t_expr_cache (id) VALUES (" +
-                      std::to_string(i) + ")")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO t_expr_cache (id) VALUES (" +
+                              std::to_string(i) + ")")
+                    .ok());
   }
   for (int i = 1; i <= 5; ++i) {
     ASSERT_TRUE(
@@ -1569,8 +1562,7 @@ TEST(OltpFastPathTest, ParsedExprCacheEliminatesRepeatLibpgQueryCalls) {
   EXPECT_GT(after_repeat.hits, after_first.hits + 15u);
 
   // Verify CHECK enforcement still works via the cached AST.
-  auto chk_err =
-      sess->Execute("UPDATE t_expr_cache SET qty = -5 WHERE id = 1");
+  auto chk_err = sess->Execute("UPDATE t_expr_cache SET qty = -5 WHERE id = 1");
   ASSERT_FALSE(chk_err.ok());
   EXPECT_EQ(chk_err.status().sql_state(), SqlState::CHECK_VIOLATION);
 
@@ -1583,9 +1575,9 @@ TEST(OltpFastPathTest, ParsedExprCacheEliminatesRepeatLibpgQueryCalls) {
     workers.emplace_back([&, t]() {
       for (int i = 0; i < 64; ++i) {
         const std::string expr_sql =
-            (i % 2 == 0) ? "qty > 0"
-                         : ("(qty + " + std::to_string((t * 8) + (i % 8)) +
-                            ") > 0");
+            (i % 2 == 0)
+                ? "qty > 0"
+                : ("(qty + " + std::to_string((t * 8) + (i % 8)) + ") > 0");
         auto res = ParsedExprCache::Instance().GetOrParseExpr(expr_sql);
         if (!res.ok() || res.value() == nullptr) {
           ok.store(false, std::memory_order_relaxed);
@@ -1618,24 +1610,23 @@ TEST(OltpWriteFastPathTest,
   auto sess1 = db->CreateSession();
   auto sess2 = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess1->Execute("CREATE TABLE t_write ("
-                     "  id INT PRIMARY KEY,"
-                     "  v INT NOT NULL"
-                     ")")
-          .ok());
-  ASSERT_TRUE(
-      sess1->Execute("CREATE TABLE t_unrelated ("
-                     "  id INT PRIMARY KEY,"
-                     "  v INT NOT NULL"
-                     ")")
-          .ok());
-  ASSERT_TRUE(
-      sess1->Execute("INSERT INTO t_write "
-                     "SELECT g, g FROM generate_series(1, 10) AS g")
-          .ok());
-  ASSERT_TRUE(
-      sess1->Execute("INSERT INTO t_unrelated VALUES (1, 10)").ok());
+  ASSERT_TRUE(sess1
+                  ->Execute("CREATE TABLE t_write ("
+                            "  id INT PRIMARY KEY,"
+                            "  v INT NOT NULL"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(sess1
+                  ->Execute("CREATE TABLE t_unrelated ("
+                            "  id INT PRIMARY KEY,"
+                            "  v INT NOT NULL"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(sess1
+                  ->Execute("INSERT INTO t_write "
+                            "SELECT g, g FROM generate_series(1, 10) AS g")
+                  .ok());
+  ASSERT_TRUE(sess1->Execute("INSERT INTO t_unrelated VALUES (1, 10)").ok());
   ASSERT_TRUE(sess1->Execute("ANALYZE t_write").ok());
 
   auto tbl_res = db->catalog()->GetTable("public", "t_write");
@@ -1716,17 +1707,14 @@ TEST(OltpWriteFastPathTest,
   // 3. Contended `REPEATABLE READ`: concurrent committed update on row 3 MUST
   //    still fail with SQLSTATE `40001` (`SERIALIZATION_FAILURE`).
   {
-    ASSERT_TRUE(
-        sess1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    ASSERT_TRUE(sess1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
     auto snap_read = sess1->Execute("SELECT v FROM t_write WHERE id = 3");
     ASSERT_TRUE(snap_read.ok());
     EXPECT_EQ(snap_read.value()[0].rows[0][0].GetInt4(), 3);
 
-    ASSERT_TRUE(
-        sess2->Execute("UPDATE t_write SET v = 333 WHERE id = 3").ok());
+    ASSERT_TRUE(sess2->Execute("UPDATE t_write SET v = 333 WHERE id = 3").ok());
 
-    auto conflict =
-        sess1->Execute("UPDATE t_write SET v = 444 WHERE id = 3");
+    auto conflict = sess1->Execute("UPDATE t_write SET v = 444 WHERE id = 3");
     ASSERT_FALSE(conflict.ok());
     EXPECT_EQ(conflict.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
     ASSERT_TRUE(sess1->Execute("ROLLBACK").ok());
@@ -1738,10 +1726,8 @@ TEST(OltpWriteFastPathTest,
   //    skipped cleanly (`0` rows affected).
   {
     ASSERT_TRUE(sess1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
-    ASSERT_TRUE(
-        sess1->Execute("UPDATE t_write SET v = 400 WHERE id = 4").ok());
-    ASSERT_TRUE(
-        sess1->Execute("UPDATE t_write SET v = 600 WHERE id = 5").ok());
+    ASSERT_TRUE(sess1->Execute("UPDATE t_write SET v = 400 WHERE id = 4").ok());
+    ASSERT_TRUE(sess1->Execute("UPDATE t_write SET v = 600 WHERE id = 5").ok());
 
     std::promise<void> waiter_started;
     std::future<void> waiter_ready = waiter_started.get_future();
@@ -1872,14 +1858,12 @@ TEST(OltpFastPathTest, SeqScanMinParallelRowsAndLimitParamCostProration) {
       sess->Execute("CREATE TABLE t_small (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE t_large (id INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO t_small "
-                    "SELECT g, g FROM generate_series(1, 50) AS g")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO t_large "
-                    "SELECT g, g FROM generate_series(1, 5000) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t_small "
+                            "SELECT g, g FROM generate_series(1, 50) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t_large "
+                            "SELECT g, g FROM generate_series(1, 5000) AS g")
+                  .ok());
 
   auto t_small = db->catalog()->GetTable("public", "t_small").value();
   auto t_large = db->catalog()->GetTable("public", "t_large").value();

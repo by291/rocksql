@@ -41,7 +41,6 @@
 #include "columnar/pax_format.hpp"
 #include "columnar/pax_segment_reader.hpp"
 #include "columnar/pax_segment_writer.hpp"
-#include "storage/scan_predicate.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/expr_enums.hpp"
 #include "common/base/status.hpp"
@@ -53,6 +52,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "plan/physical_expr.hpp"
+#include "storage/scan_predicate.hpp"
 
 namespace rocksql {
 namespace {
@@ -216,10 +216,9 @@ void BM_PaxCodec_Encode(benchmark::State& state, PaxEncoding enc,
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(input.raw_bytes));
   state.counters["compression_ratio"] = benchmark::Counter(
-      (last_encoded_bytes > 0)
-          ? static_cast<double>(input.raw_bytes) /
-                static_cast<double>(last_encoded_bytes)
-          : 0.0);
+      (last_encoded_bytes > 0) ? static_cast<double>(input.raw_bytes) /
+                                     static_cast<double>(last_encoded_bytes)
+                               : 0.0);
 }
 
 // Measures `DecodePaxMiniBlockToVector` throughput (XXH3-64 verification,
@@ -263,11 +262,11 @@ void BM_PaxCodec_Decode(benchmark::State& state, PaxEncoding enc,
                           static_cast<int64_t>(kPaxMiniBlockBenchRows));
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(input.raw_bytes));
-  state.counters["compression_ratio"] = benchmark::Counter(
-      (!encoded.payload.empty())
-          ? static_cast<double>(input.raw_bytes) /
-                static_cast<double>(encoded.payload.size())
-          : 0.0);
+  state.counters["compression_ratio"] =
+      benchmark::Counter((!encoded.payload.empty())
+                             ? static_cast<double>(input.raw_bytes) /
+                                   static_cast<double>(encoded.payload.size())
+                             : 0.0);
 }
 
 // -----------------------------------------------------------------------------
@@ -347,7 +346,8 @@ class PaxSegmentFixture : public benchmark::Fixture {
     std::vector<std::string> col_suffixes(kSegmentWideTextCols);
     for (size_t c = 0; c < kSegmentWideTextCols; ++c) {
       col_prefixes[c] = "c" + std::to_string(c + 1) + "_";
-      col_suffixes[c] = "_" + std::string(40, static_cast<char>('a' + (c % 26)));
+      col_suffixes[c] =
+          "_" + std::string(40, static_cast<char>('a' + (c % 26)));
     }
     std::string cell_buf;
     cell_buf.reserve(64);
@@ -575,7 +575,8 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, ZoneMapPruned)(benchmark::State& state) {
     }
 
     if (matched_rows != kSegmentRowGroupRows) {
-      state.SkipWithError("Unexpected matched rows in PaxSegment/ZoneMapPruned");
+      state.SkipWithError(
+          "Unexpected matched rows in PaxSegment/ZoneMapPruned");
       return;
     }
     last_pax_bytes = pax_bytes;
@@ -594,7 +595,8 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, ZoneMapPruned)(benchmark::State& state) {
 // `tag`, skipping Stage-2 disk reads (`sel_count == 0`) on 15/20 Mini-Blocks
 // and compactly materializing wide `TEXT` columns (`p01`, `p02`) for only the
 // 40 surviving rows.
-BENCHMARK_DEFINE_F(PaxSegmentFixture, LateMaterialize)(benchmark::State& state) {
+BENCHMARK_DEFINE_F(PaxSegmentFixture,
+                   LateMaterialize)(benchmark::State& state) {
   if (reader_ == nullptr || reader_->RowGroupCount() != kSegmentRowGroupCount) {
     state.SkipWithError("PaxSegmentFixture setup failed");
     return;
@@ -846,10 +848,8 @@ const char* CompressionLabel(ColumnarCompression comp) noexcept {
 
 bool RegisterPaxCodecMatrix() {
   constexpr std::array<PaxEncoding, 5> kEncodings = {
-      PaxEncoding::RLE,
-      PaxEncoding::DICTIONARY,
-      PaxEncoding::FOR_BITPACK,
-      PaxEncoding::DELTA_BITPACK,
+      PaxEncoding::RLE,         PaxEncoding::DICTIONARY,
+      PaxEncoding::FOR_BITPACK, PaxEncoding::DELTA_BITPACK,
       PaxEncoding::PLAIN,
   };
   constexpr std::array<ColumnarCompression, 3> kCompressions = {
@@ -860,8 +860,8 @@ bool RegisterPaxCodecMatrix() {
 
   for (PaxEncoding enc : kEncodings) {
     for (ColumnarCompression comp : kCompressions) {
-      const std::string suffix = std::string("/") + EncodingLabel(enc) + "/" +
-                                 CompressionLabel(comp);
+      const std::string suffix =
+          std::string("/") + EncodingLabel(enc) + "/" + CompressionLabel(comp);
       benchmark::RegisterBenchmark("PaxCodec/Encode" + suffix,
                                    BM_PaxCodec_Encode, enc, comp);
       benchmark::RegisterBenchmark("PaxCodec/Decode" + suffix,
@@ -873,8 +873,7 @@ bool RegisterPaxCodecMatrix() {
 
 const bool kPaxCodecMatrixRegistered = RegisterPaxCodecMatrix();
 
-BENCHMARK_REGISTER_F(PaxSegmentFixture, FullScan)
-    ->Name("PaxSegment/FullScan");
+BENCHMARK_REGISTER_F(PaxSegmentFixture, FullScan)->Name("PaxSegment/FullScan");
 BENCHMARK_REGISTER_F(PaxSegmentFixture, ZoneMapPruned)
     ->Name("PaxSegment/ZoneMapPruned");
 BENCHMARK_REGISTER_F(PaxSegmentFixture, LateMaterialize)

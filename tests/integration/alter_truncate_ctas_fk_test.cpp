@@ -123,21 +123,22 @@ TEST(AlterTruncateCtasFkTest, CreateTableForeignKeysAndDropCascadeRestrict) {
   // Invalid FK specs: non-unique parent column -> 42830, incompatible type ->
   // 42804, duplicate constraint name -> 42710, omitted ref cols on keyless
   // parent -> 42830.
-  EXPECT_EQ(env.ExecStatus(
-                   "CREATE TABLE bad1 (id INT PRIMARY KEY, n TEXT REFERENCES "
-                   "parents(note))")
-                .sql_state(),
-            SqlState::INVALID_FOREIGN_KEY);
-  EXPECT_EQ(env.ExecStatus(
-                   "CREATE TABLE bad2 (id INT PRIMARY KEY, p TEXT REFERENCES "
-                   "parents(id))")
-                .sql_state(),
-            SqlState::DATATYPE_MISMATCH);
-  EXPECT_EQ(env.ExecStatus(
-                   "CREATE TABLE bad3 (id INT PRIMARY KEY, a INT, "
-                   "CONSTRAINT bad3_pkey FOREIGN KEY (a) REFERENCES parents(id))")
-                .sql_state(),
-            SqlState::DUPLICATE_OBJECT);
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE bad1 (id INT PRIMARY KEY, n TEXT REFERENCES "
+                     "parents(note))")
+          .sql_state(),
+      SqlState::INVALID_FOREIGN_KEY);
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE bad2 (id INT PRIMARY KEY, p TEXT REFERENCES "
+                     "parents(id))")
+          .sql_state(),
+      SqlState::DATATYPE_MISMATCH);
+  EXPECT_EQ(
+      env.ExecStatus(
+             "CREATE TABLE bad3 (id INT PRIMARY KEY, a INT, "
+             "CONSTRAINT bad3_pkey FOREIGN KEY (a) REFERENCES parents(id))")
+          .sql_state(),
+      SqlState::DUPLICATE_OBJECT);
 
   env.MustExec("CREATE TABLE keyless_p (id INT)");
   EXPECT_EQ(env.ExecStatus(
@@ -175,11 +176,17 @@ TEST(AlterTruncateCtasFkTest, CreateTableForeignKeysAndDropCascadeRestrict) {
   env.MustExec("BEGIN");
   env.MustExec("DROP INDEX idx_parents_alt CASCADE");
   env.MustExec("ROLLBACK");
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "children").value()->foreign_keys.size(),
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "children")
+                .value()
+                ->foreign_keys.size(),
             4u);
 
   env.MustExec("DROP INDEX idx_parents_alt CASCADE");
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "children").value()->foreign_keys.size(),
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "children")
+                .value()
+                ->foreign_keys.size(),
             3u);
 
   // 4. DROP TABLE RESTRICT vs CASCADE + multi-table DROP TABLE.
@@ -192,7 +199,10 @@ TEST(AlterTruncateCtasFkTest, CreateTableForeignKeysAndDropCascadeRestrict) {
   EXPECT_FALSE(env.ExecStatus("SELECT * FROM parents").ok());
   env.MustExec("ROLLBACK");
   EXPECT_TRUE(env.ExecStatus("SELECT * FROM parents").ok());
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "children").value()->foreign_keys.size(),
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "children")
+                .value()
+                ->foreign_keys.size(),
             3u);
 
   // Committed DROP TABLE parents CASCADE strips parent FKs from `children`
@@ -204,7 +214,8 @@ TEST(AlterTruncateCtasFkTest, CreateTableForeignKeysAndDropCascadeRestrict) {
 
   // Multi-table DROP TABLE parent, child together succeeds even without CASCADE.
   env.MustExec("CREATE TABLE p2 (id INT PRIMARY KEY)");
-  env.MustExec("CREATE TABLE c2 (id INT PRIMARY KEY, pid INT REFERENCES p2(id))");
+  env.MustExec(
+      "CREATE TABLE c2 (id INT PRIMARY KEY, pid INT REFERENCES p2(id))");
   env.MustExec("DROP TABLE p2, c2");
   EXPECT_FALSE(env.db->catalog()->GetTable("public", "p2").ok());
   EXPECT_FALSE(env.db->catalog()->GetTable("public", "c2").ok());
@@ -218,8 +229,7 @@ TEST(AlterTruncateCtasFkTest, CreateTableForeignKeysAndDropCascadeRestrict) {
 TEST(AlterTruncateCtasFkTest, TruncateIdentityCascadeRollbackAndMvcc) {
   P22bTestDb env("truncate_suite");
 
-  env.MustExec(
-      "CREATE TABLE p (id SERIAL PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE p (id SERIAL PRIMARY KEY, v INT)");
   env.MustExec("CREATE INDEX idx_p_v ON p (v)");
   env.MustExec(
       "CREATE TABLE c (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
@@ -238,8 +248,9 @@ TEST(AlterTruncateCtasFkTest, TruncateIdentityCascadeRollbackAndMvcc) {
   // 2. Transactional TRUNCATE ... RESTART IDENTITY CASCADE + ROLLBACK restores
   //    both rows and sequence state!
   env.MustExec("BEGIN");
-  EXPECT_EQ(env.MustExec("TRUNCATE TABLE p RESTART IDENTITY CASCADE").command_tag,
-            "TRUNCATE TABLE");
+  EXPECT_EQ(
+      env.MustExec("TRUNCATE TABLE p RESTART IDENTITY CASCADE").command_tag,
+      "TRUNCATE TABLE");
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM p").rows[0][0].GetInt8(), 0);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM c").rows[0][0].GetInt8(), 0);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM gc").rows[0][0].GetInt8(), 0);
@@ -268,17 +279,16 @@ TEST(AlterTruncateCtasFkTest, TruncateIdentityCascadeRollbackAndMvcc) {
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM gc").rows[0][0].GetInt8(), 0);
 
   // Older snapshot still sees all 3 pre-truncate rows!
-  EXPECT_EQ(
-      P22bTestDb::MustExecOn(reader.get(), "SELECT COUNT(*) FROM p")
-          .rows[0][0]
-          .GetInt8(),
-      3);
+  EXPECT_EQ(P22bTestDb::MustExecOn(reader.get(), "SELECT COUNT(*) FROM p")
+                .rows[0][0]
+                .GetInt8(),
+            3);
   P22bTestDb::MustExecOn(reader.get(), "COMMIT");
 
   // Sequence restarted -> new inserts start back at 1!
   env.MustExec("INSERT INTO p (v) VALUES (99)");
-  EXPECT_EQ(env.MustExec("SELECT id, v FROM p WHERE v = 99").rows[0][0].GetInt4(),
-            1);
+  EXPECT_EQ(
+      env.MustExec("SELECT id, v FROM p WHERE v = 99").rows[0][0].GetInt4(), 1);
 
   // 4. REPEATABLE READ TRUNCATE observing post-snapshot committed write -> 40001.
   auto rr_trunc = env.db->CreateSession();
@@ -296,26 +306,36 @@ TEST(AlterTruncateCtasFkTest, TruncateIdentityCascadeRollbackAndMvcc) {
 TEST(AlterTruncateCtasFkTest, CreateTableAsSelectInferenceAndRollback) {
   P22bTestDb env("ctas_suite");
 
-  env.MustExec("CREATE TABLE src (id INT PRIMARY KEY, name TEXT, score DOUBLE PRECISION)");
-  env.MustExec("INSERT INTO src VALUES (1, 'a', 10.5), (2, 'b', 20.0), (3, 'c', NULL)");
+  env.MustExec(
+      "CREATE TABLE src (id INT PRIMARY KEY, name TEXT, score DOUBLE "
+      "PRECISION)");
+  env.MustExec(
+      "INSERT INTO src VALUES (1, 'a', 10.5), (2, 'b', 20.0), (3, 'c', NULL)");
 
   // 1. Basic CTAS with inferred column names, NULL -> TEXT coercion, and
   //    `SELECT <n>` command tag.
   auto res1 = env.MustExec(
-      "CREATE TABLE snap1 AS SELECT id, name, NULL AS tag FROM src WHERE id <= 2 ORDER BY id");
+      "CREATE TABLE snap1 AS SELECT id, name, NULL AS tag FROM src WHERE id <= "
+      "2 ORDER BY id");
   EXPECT_EQ(res1.command_tag, "SELECT 2");
   auto q1 = env.MustExec("SELECT id, name, tag FROM snap1 ORDER BY id");
   ASSERT_EQ(q1.rows.size(), 2u);
   EXPECT_EQ(q1.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(q1.rows[0][1].GetText(), "a");
   EXPECT_TRUE(q1.rows[0][2].IsNull());
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "snap1").value()->columns[2].type.id,
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "snap1")
+                .value()
+                ->columns[2]
+                .type.id,
             TypeId::TEXT);
 
   // 2. Explicit column alias list (partial leading override allowed, excess rejected).
-  auto res2 = env.MustExec("CREATE TABLE snap2 (k) AS SELECT id, name FROM src");
+  auto res2 =
+      env.MustExec("CREATE TABLE snap2 (k) AS SELECT id, name FROM src");
   EXPECT_EQ(res2.command_tag, "SELECT 3");
-  EXPECT_EQ(env.MustExec("SELECT k, name FROM snap2 ORDER BY k").rows.size(), 3u);
+  EXPECT_EQ(env.MustExec("SELECT k, name FROM snap2 ORDER BY k").rows.size(),
+            3u);
   EXPECT_EQ(env.ExecStatus("CREATE TABLE bad_alias (a, b, c) AS SELECT 1, 2")
                 .sql_state(),
             SqlState::SYNTAX_ERROR);
@@ -324,9 +344,11 @@ TEST(AlterTruncateCtasFkTest, CreateTableAsSelectInferenceAndRollback) {
             SqlState::DUPLICATE_COLUMN);
 
   // 3. WITH NO DATA creates empty table with inferred schema and tag `SELECT 0`.
-  auto res3 = env.MustExec("CREATE TABLE snap_empty AS SELECT id, score FROM src WITH NO DATA");
+  auto res3 = env.MustExec(
+      "CREATE TABLE snap_empty AS SELECT id, score FROM src WITH NO DATA");
   EXPECT_EQ(res3.command_tag, "SELECT 0");
-  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM snap_empty").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(
+      env.MustExec("SELECT COUNT(*) FROM snap_empty").rows[0][0].GetInt8(), 0);
 
   // 4. IF NOT EXISTS skips BOTH table creation and query execution (no 1/0 error).
   auto res4 = env.MustExec("CREATE TABLE IF NOT EXISTS snap1 AS SELECT 1 / 0");
@@ -334,19 +356,22 @@ TEST(AlterTruncateCtasFkTest, CreateTableAsSelectInferenceAndRollback) {
 
   // 5. Mid-query runtime error rolls back table creation cleanly (standalone &
   //    inside BEGIN ... SAVEPOINT).
-  EXPECT_EQ(env.ExecStatus("CREATE TABLE failed_ctas AS SELECT 1 / 0").sql_state(),
-            SqlState::DIVISION_BY_ZERO);
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE failed_ctas AS SELECT 1 / 0").sql_state(),
+      SqlState::DIVISION_BY_ZERO);
   EXPECT_FALSE(env.db->catalog()->GetTable("public", "failed_ctas").ok());
 
   env.MustExec("BEGIN");
   env.MustExec("SAVEPOINT sp_ctas");
-  EXPECT_EQ(env.ExecStatus("CREATE TABLE failed_ctas2 AS SELECT 1 / 0").sql_state(),
-            SqlState::DIVISION_BY_ZERO);
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE failed_ctas2 AS SELECT 1 / 0").sql_state(),
+      SqlState::DIVISION_BY_ZERO);
   env.MustExec("ROLLBACK TO SAVEPOINT sp_ctas");
   EXPECT_FALSE(env.db->catalog()->GetTable("public", "failed_ctas2").ok());
   env.MustExec("CREATE TABLE ok_ctas AS SELECT id FROM src");
   env.MustExec("COMMIT");
-  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM ok_ctas").rows[0][0].GetInt8(), 3);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM ok_ctas").rows[0][0].GetInt8(),
+            3);
 }
 
 TEST(AlterTruncateCtasFkTest,
@@ -372,21 +397,22 @@ TEST(AlterTruncateCtasFkTest,
 
   // RENAME COLUMN rewrites CHECK constraint (`price > 0` -> `cost > 0`).
   env.MustExec("ALTER TABLE products RENAME COLUMN price TO cost");
-  EXPECT_EQ(env.ExecStatus("INSERT INTO products VALUES (3, -5, 'bad')")
-                .sql_state(),
-            SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO products VALUES (3, -5, 'bad')").sql_state(),
+      SqlState::CHECK_VIOLATION);
   env.MustExec("INSERT INTO products VALUES (3, 40, 'c')");
 
   // SET NOT NULL rejects when NULL exists (`label` has NULL on row 2), then
   // succeeds after backfilling.
-  EXPECT_EQ(env.ExecStatus("ALTER TABLE products ALTER COLUMN label SET NOT NULL")
-                .sql_state(),
-            SqlState::NOT_NULL_VIOLATION);
+  EXPECT_EQ(
+      env.ExecStatus("ALTER TABLE products ALTER COLUMN label SET NOT NULL")
+          .sql_state(),
+      SqlState::NOT_NULL_VIOLATION);
   env.MustExec("UPDATE products SET label = 'b' WHERE id = 2");
   env.MustExec("ALTER TABLE products ALTER COLUMN label SET NOT NULL");
-  EXPECT_EQ(env.ExecStatus("INSERT INTO products VALUES (4, 50, NULL)")
-                .sql_state(),
-            SqlState::NOT_NULL_VIOLATION);
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO products VALUES (4, 50, NULL)").sql_state(),
+      SqlState::NOT_NULL_VIOLATION);
 
   // DROP NOT NULL fails on PK column (`42P16`) and succeeds on regular column.
   EXPECT_EQ(env.ExecStatus("ALTER TABLE products ALTER COLUMN id DROP NOT NULL")
@@ -397,13 +423,15 @@ TEST(AlterTruncateCtasFkTest,
   // SET DEFAULT / DROP DEFAULT.
   env.MustExec("ALTER TABLE products ALTER COLUMN cost SET DEFAULT 99");
   env.MustExec("INSERT INTO products (id) VALUES (4)");
-  EXPECT_EQ(
-      env.MustExec("SELECT cost FROM products WHERE id = 4").rows[0][0].GetInt4(),
-      99);
+  EXPECT_EQ(env.MustExec("SELECT cost FROM products WHERE id = 4")
+                .rows[0][0]
+                .GetInt4(),
+            99);
   env.MustExec("ALTER TABLE products ALTER COLUMN cost DROP DEFAULT");
   env.MustExec("INSERT INTO products (id) VALUES (5)");
-  EXPECT_TRUE(
-      env.MustExec("SELECT cost FROM products WHERE id = 5").rows[0][0].IsNull());
+  EXPECT_TRUE(env.MustExec("SELECT cost FROM products WHERE id = 5")
+                  .rows[0][0]
+                  .IsNull());
 
   // 2. ADD COLUMN (with DEFAULT, SERIAL, CHECK, UNIQUE, IF NOT EXISTS) +
   //    DROP COLUMN (RESTRICT vs CASCADE, last column rejection).
@@ -422,8 +450,9 @@ TEST(AlterTruncateCtasFkTest,
 
   // DROP COLUMN RESTRICT fails when referenced by CHECK/UNIQUE, CASCADE drops
   // dependent constraint + index + owned sequence cleanly!
-  EXPECT_EQ(env.ExecStatus("ALTER TABLE products DROP COLUMN seq_no").sql_state(),
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(
+      env.ExecStatus("ALTER TABLE products DROP COLUMN seq_no").sql_state(),
+      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
   env.MustExec("ALTER TABLE products DROP COLUMN seq_no CASCADE");
   EXPECT_FALSE(
       env.db->catalog()->GetSequence("public", "products_seq_no_seq").ok());
@@ -433,21 +462,20 @@ TEST(AlterTruncateCtasFkTest,
   env.MustExec("CREATE INDEX idx_prod_cost ON products (cost)");
   // Row 5 has `cost IS NULL`; `COALESCE(cost, 0) * 10` produces 0 which
   // violates the renamed `CHECK (cost > 0)` constraint (`23514`).
-  EXPECT_EQ(
-      env.ExecStatus(
-             "ALTER TABLE products ALTER COLUMN cost TYPE BIGINT "
-             "USING COALESCE(cost, 0) * 10")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE products ALTER COLUMN cost TYPE BIGINT "
+                           "USING COALESCE(cost, 0) * 10")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
   env.MustExec(
-      "ALTER TABLE products ALTER COLUMN cost TYPE BIGINT USING COALESCE(cost, 1) * 10");
-  auto cost_res =
-      env.MustExec("SELECT cost FROM products WHERE id = 1");
+      "ALTER TABLE products ALTER COLUMN cost TYPE BIGINT USING COALESCE(cost, "
+      "1) * 10");
+  auto cost_res = env.MustExec("SELECT cost FROM products WHERE id = 1");
   EXPECT_EQ(cost_res.rows[0][0].GetInt8(), 200);
   // Index query works after rebuild with fresh index_id.
-  EXPECT_EQ(
-      env.MustExec("SELECT id FROM products WHERE cost = 300").rows[0][0].GetInt4(),
-      2);
+  EXPECT_EQ(env.MustExec("SELECT id FROM products WHERE cost = 300")
+                .rows[0][0]
+                .GetInt4(),
+            2);
 
   // PK column type change (INT4 -> BIGINT).
   env.MustExec("ALTER TABLE products ALTER COLUMN id TYPE BIGINT");
@@ -465,7 +493,8 @@ TEST(AlterTruncateCtasFkTest,
   ASSERT_EQ(kl_rows.rows.size(), 2u);
   EXPECT_EQ(kl_rows.rows[0][0].GetInt4(), 10);
   EXPECT_EQ(kl_rows.rows[0][1].GetInt4(), 1);
-  EXPECT_TRUE(env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
+  EXPECT_TRUE(
+      env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
 
   // Reject dropping the last remaining user column (`42P16`).
   env.MustExec("ALTER TABLE kl DROP COLUMN c");
@@ -477,8 +506,10 @@ TEST(AlterTruncateCtasFkTest,
   // and re-ADD PRIMARY KEY migrates back cleanly!
   env.MustExec("CREATE INDEX idx_kl_a ON kl (a)");
   env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_pk PRIMARY KEY (a)");
-  EXPECT_FALSE(env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
-  EXPECT_EQ(env.MustExec("SELECT a FROM kl WHERE a = 20").rows[0][0].GetInt4(), 20);
+  EXPECT_FALSE(
+      env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
+  EXPECT_EQ(env.MustExec("SELECT a FROM kl WHERE a = 20").rows[0][0].GetInt4(),
+            20);
 
   env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_pk");
   auto kl_after_drop = env.db->catalog()->GetTable("public", "kl").value();
@@ -490,9 +521,10 @@ TEST(AlterTruncateCtasFkTest,
 
   // 5. ADD CONSTRAINT CHECK / UNIQUE / FOREIGN KEY + DROP CONSTRAINT.
   env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_chk CHECK (a >= 10)");
-  EXPECT_EQ(env.ExecStatus("ALTER TABLE kl ADD CONSTRAINT kl_bad CHECK (a > 15)")
-                .sql_state(),
-            SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(
+      env.ExecStatus("ALTER TABLE kl ADD CONSTRAINT kl_bad CHECK (a > 15)")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
   env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_uq UNIQUE (a)");
   env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_uq");
   env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_chk");
@@ -500,21 +532,23 @@ TEST(AlterTruncateCtasFkTest,
   env.MustExec("CREATE TABLE p_fk (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_fk VALUES (10), (20)");
   env.MustExec(
-      "ALTER TABLE kl ADD CONSTRAINT kl_fk FOREIGN KEY (a) REFERENCES p_fk(id)");
+      "ALTER TABLE kl ADD CONSTRAINT kl_fk FOREIGN KEY (a) REFERENCES "
+      "p_fk(id)");
   env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_fk");
 
   // 6. Multi-action ALTER TABLE mid-statement rollback inside BEGIN + SAVEPOINT.
   env.MustExec("BEGIN");
   env.MustExec("SAVEPOINT sp_alt");
-  EXPECT_EQ(
-      env.ExecStatus(
-             "ALTER TABLE kl ADD COLUMN bad_col INT DEFAULT 5, "
-             "ADD CONSTRAINT bad_chk CHECK (bad_col > 10)")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE kl ADD COLUMN bad_col INT DEFAULT 5, "
+                           "ADD CONSTRAINT bad_chk CHECK (bad_col > 10)")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
   env.MustExec("ROLLBACK TO SAVEPOINT sp_alt");
-  EXPECT_FALSE(
-      env.db->catalog()->GetTable("public", "kl").value()->FindColumnIndex("bad_col").has_value());
+  EXPECT_FALSE(env.db->catalog()
+                   ->GetTable("public", "kl")
+                   .value()
+                   ->FindColumnIndex("bad_col")
+                   .has_value());
   env.MustExec("COMMIT");
 
   // 7. Concurrent older REPEATABLE READ snapshot pinned BEFORE row-rewriting
@@ -527,15 +561,15 @@ TEST(AlterTruncateCtasFkTest,
   P22bTestDb::MustExecOn(old_rr.get(), "SELECT COUNT(*) FROM anchor");
 
   env.MustExec("ALTER TABLE kl ADD COLUMN extra TEXT DEFAULT 'ok'");
-  auto old_kl = P22bTestDb::MustExecOn(old_rr.get(), "SELECT * FROM kl ORDER BY a");
+  auto old_kl =
+      P22bTestDb::MustExecOn(old_rr.get(), "SELECT * FROM kl ORDER BY a");
   ASSERT_EQ(old_kl.columns.size(), 1u);
   ASSERT_EQ(old_kl.rows.size(), 2u);
   EXPECT_EQ(old_kl.rows[0][0].GetInt4(), 10);
   EXPECT_EQ(old_kl.rows[1][0].GetInt4(), 20);
-  EXPECT_EQ(
-      P22bTestDb::ExecStatusOn(old_rr.get(), "INSERT INTO kl VALUES (30)")
-          .sql_state(),
-      SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(P22bTestDb::ExecStatusOn(old_rr.get(), "INSERT INTO kl VALUES (30)")
+                .sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
   P22bTestDb::MustExecOn(old_rr.get(), "ROLLBACK");
   old_rr.reset();
 
@@ -589,53 +623,59 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyChildValidationCrossTypeAndOnConflict) {
   //    - TIMESTAMP midnight -> DATE passes; non-midnight fails `23503`.
   env.MustExec("CREATE TABLE p_int4 (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_int4 VALUES (2)");
-  env.MustExec("CREATE TABLE c_big (id INT PRIMARY KEY, pid BIGINT REFERENCES p_int4(id))");
+  env.MustExec(
+      "CREATE TABLE c_big (id INT PRIMARY KEY, pid BIGINT REFERENCES "
+      "p_int4(id))");
   env.MustExec("INSERT INTO c_big VALUES (1, 2)");
   EXPECT_EQ(
       env.ExecStatus("INSERT INTO c_big VALUES (2, 5000000000)").sql_state(),
       SqlState::FOREIGN_KEY_VIOLATION);
 
-  env.MustExec("CREATE TABLE c_flt (id INT PRIMARY KEY, pid DOUBLE PRECISION REFERENCES p_int4(id))");
+  env.MustExec(
+      "CREATE TABLE c_flt (id INT PRIMARY KEY, pid DOUBLE PRECISION REFERENCES "
+      "p_int4(id))");
   env.MustExec("INSERT INTO c_flt VALUES (1, 2.0)");
   EXPECT_EQ(env.ExecStatus("INSERT INTO c_flt VALUES (2, 1.5)").sql_state(),
             SqlState::FOREIGN_KEY_VIOLATION);
 
   env.MustExec("CREATE TABLE p_dt (d DATE PRIMARY KEY)");
   env.MustExec("INSERT INTO p_dt VALUES ('2026-11-30')");
-  env.MustExec("CREATE TABLE c_ts (id INT PRIMARY KEY, ts TIMESTAMP REFERENCES p_dt(d))");
+  env.MustExec(
+      "CREATE TABLE c_ts (id INT PRIMARY KEY, ts TIMESTAMP REFERENCES "
+      "p_dt(d))");
   env.MustExec("INSERT INTO c_ts VALUES (1, '2026-11-30 00:00:00')");
-  EXPECT_EQ(
-      env.ExecStatus("INSERT INTO c_ts VALUES (2, '2026-11-30 12:34:56')")
-          .sql_state(),
-      SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("INSERT INTO c_ts VALUES (2, '2026-11-30 12:34:56')")
+                .sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
 
   // ON UPDATE CASCADE overflow (`INT8 -> INT4` out of range -> `22003`).
   env.MustExec("CREATE TABLE p_big (id BIGINT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_big VALUES (1)");
   env.MustExec(
-      "CREATE TABLE c_i4 (id INT PRIMARY KEY, pid INT REFERENCES p_big(id) ON UPDATE CASCADE)");
+      "CREATE TABLE c_i4 (id INT PRIMARY KEY, pid INT REFERENCES p_big(id) ON "
+      "UPDATE CASCADE)");
   env.MustExec("INSERT INTO c_i4 VALUES (1, 1)");
-  EXPECT_EQ(
-      env.ExecStatus("UPDATE p_big SET id = 5000000000 WHERE id = 1")
-          .sql_state(),
-      SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(env.ExecStatus("UPDATE p_big SET id = 5000000000 WHERE id = 1")
+                .sql_state(),
+            SqlState::NUMERIC_OUT_OF_RANGE);
 
   // 3. `INSERT ... ON CONFLICT DO UPDATE` enforces both child FK and parent cascade.
   env.MustExec("CREATE TABLE pu (id INT PRIMARY KEY, code INT UNIQUE)");
   env.MustExec("INSERT INTO pu VALUES (1, 10), (2, 20)");
   env.MustExec(
-      "CREATE TABLE cu (id INT PRIMARY KEY, pcode INT REFERENCES pu(code) ON UPDATE CASCADE)");
+      "CREATE TABLE cu (id INT PRIMARY KEY, pcode INT REFERENCES pu(code) ON "
+      "UPDATE CASCADE)");
   env.MustExec("INSERT INTO cu VALUES (1, 10)");
 
   // Child upsert setting invalid parent key fails `23503`.
-  EXPECT_EQ(
-      env.ExecStatus(
-             "INSERT INTO cu VALUES (1, 999) ON CONFLICT (id) DO UPDATE SET pcode = EXCLUDED.pcode")
-          .sql_state(),
-      SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("INSERT INTO cu VALUES (1, 999) ON CONFLICT (id) DO "
+                           "UPDATE SET pcode = EXCLUDED.pcode")
+                .sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
   // Parent upsert changing referenced `code` cascades to `cu`.
   env.MustExec(
-      "INSERT INTO pu VALUES (1, 110) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code");
+      "INSERT INTO pu VALUES (1, 110) ON CONFLICT (id) DO UPDATE SET code = "
+      "EXCLUDED.code");
   EXPECT_EQ(
       env.MustExec("SELECT pcode FROM cu WHERE id = 1").rows[0][0].GetInt4(),
       110);
@@ -669,7 +709,8 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM mid").rows[0][0].GetInt8(), 1);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM leaf").rows[0][0].GetInt8(), 1);
 
-  auto upd_res = env.MustExec("UPDATE gp SET id = 22 WHERE id = 2 RETURNING id");
+  auto upd_res =
+      env.MustExec("UPDATE gp SET id = 22 WHERE id = 2 RETURNING id");
   EXPECT_EQ(upd_res.rows_affected, 1u);
   EXPECT_EQ(
       env.MustExec("SELECT pid FROM mid WHERE id = 20").rows[0][0].GetInt4(),
@@ -679,13 +720,16 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   env.MustExec("CREATE TABLE p_sn (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_sn VALUES (1), (2)");
   env.MustExec(
-      "CREATE TABLE c_sn (id INT PRIMARY KEY, pid INT REFERENCES p_sn(id) ON DELETE SET NULL)");
+      "CREATE TABLE c_sn (id INT PRIMARY KEY, pid INT REFERENCES p_sn(id) ON "
+      "DELETE SET NULL)");
   env.MustExec("INSERT INTO c_sn VALUES (1, 1)");
   env.MustExec("DELETE FROM p_sn WHERE id = 1");
-  EXPECT_TRUE(env.MustExec("SELECT pid FROM c_sn WHERE id = 1").rows[0][0].IsNull());
+  EXPECT_TRUE(
+      env.MustExec("SELECT pid FROM c_sn WHERE id = 1").rows[0][0].IsNull());
 
   env.MustExec(
-      "CREATE TABLE c_sn_nn (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p_sn(id) ON DELETE SET NULL)");
+      "CREATE TABLE c_sn_nn (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES "
+      "p_sn(id) ON DELETE SET NULL)");
   env.MustExec("INSERT INTO c_sn_nn VALUES (1, 2)");
   EXPECT_EQ(env.ExecStatus("DELETE FROM p_sn WHERE id = 2").sql_state(),
             SqlState::NOT_NULL_VIOLATION);
@@ -694,18 +738,21 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   env.MustExec("CREATE TABLE p_sd (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_sd VALUES (0), (1), (2)");
   env.MustExec(
-      "CREATE TABLE c_sd (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p_sd(id) ON DELETE SET DEFAULT)");
+      "CREATE TABLE c_sd (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES "
+      "p_sd(id) ON DELETE SET DEFAULT)");
   env.MustExec("INSERT INTO c_sd VALUES (1, 1)");
   env.MustExec("DELETE FROM p_sd WHERE id = 1");
-  EXPECT_EQ(env.MustExec("SELECT pid FROM c_sd WHERE id = 1").rows[0][0].GetInt4(),
-            0);
+  EXPECT_EQ(
+      env.MustExec("SELECT pid FROM c_sd WHERE id = 1").rows[0][0].GetInt4(),
+      0);
   // Deleting the default parent `0` itself would set `pid = 0` which no longer exists -> `23503`!
   EXPECT_EQ(env.ExecStatus("DELETE FROM p_sd WHERE id = 0").sql_state(),
             SqlState::FOREIGN_KEY_VIOLATION);
 
   // 4. Self-referencing multi-row INSERT (`(2, 1), (1, NULL)`).
   env.MustExec(
-      "CREATE TABLE emp (id INT PRIMARY KEY, mgr_id INT REFERENCES emp(id) ON DELETE CASCADE)");
+      "CREATE TABLE emp (id INT PRIMARY KEY, mgr_id INT REFERENCES emp(id) ON "
+      "DELETE CASCADE)");
   env.MustExec("INSERT INTO emp VALUES (2, 1), (1, NULL), (3, 2)");
   env.MustExec("DELETE FROM emp WHERE id = 1");
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM emp").rows[0][0].GetInt8(), 0);
@@ -717,16 +764,20 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   env.MustExec("CREATE TABLE p_na (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_na VALUES (1), (2)");
   env.MustExec(
-      "CREATE TABLE c_na (id INT PRIMARY KEY, pid INT REFERENCES p_na(id) ON UPDATE NO ACTION)");
+      "CREATE TABLE c_na (id INT PRIMARY KEY, pid INT REFERENCES p_na(id) ON "
+      "UPDATE NO ACTION)");
   env.MustExec("INSERT INTO c_na VALUES (10, 2)");
-  env.MustExec("UPDATE p_na SET id = id + 1");  // 1->2, 2->3: key 2 still exists!
-  EXPECT_EQ(env.MustExec("SELECT pid FROM c_na WHERE id = 10").rows[0][0].GetInt4(),
-            2);
+  env.MustExec(
+      "UPDATE p_na SET id = id + 1");  // 1->2, 2->3: key 2 still exists!
+  EXPECT_EQ(
+      env.MustExec("SELECT pid FROM c_na WHERE id = 10").rows[0][0].GetInt4(),
+      2);
 
   env.MustExec("CREATE TABLE p_re (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_re VALUES (1), (2)");
   env.MustExec(
-      "CREATE TABLE c_re (id INT PRIMARY KEY, pid INT REFERENCES p_re(id) ON UPDATE RESTRICT)");
+      "CREATE TABLE c_re (id INT PRIMARY KEY, pid INT REFERENCES p_re(id) ON "
+      "UPDATE RESTRICT)");
   env.MustExec("INSERT INTO c_re VALUES (10, 2)");
   EXPECT_EQ(env.ExecStatus("UPDATE p_re SET id = id + 1").sql_state(),
             SqlState::FOREIGN_KEY_VIOLATION);
@@ -734,7 +785,8 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   env.MustExec("CREATE TABLE p_ca (id INT PRIMARY KEY)");
   env.MustExec("INSERT INTO p_ca VALUES (1), (2)");
   env.MustExec(
-      "CREATE TABLE c_ca (id INT PRIMARY KEY, pid INT UNIQUE REFERENCES p_ca(id) ON UPDATE CASCADE)");
+      "CREATE TABLE c_ca (id INT PRIMARY KEY, pid INT UNIQUE REFERENCES "
+      "p_ca(id) ON UPDATE CASCADE)");
   env.MustExec("INSERT INTO c_ca VALUES (10, 1), (20, 2)");
   env.MustExec("UPDATE p_ca SET id = id + 1");
   auto ca_rows = env.MustExec("SELECT id, pid FROM c_ca ORDER BY id");
@@ -745,9 +797,11 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
   // 6. Cyclic `A <-> B` `ON DELETE CASCADE` terminates cleanly.
   env.MustExec("CREATE TABLE cyc_a (id INT PRIMARY KEY, b_id INT)");
   env.MustExec(
-      "CREATE TABLE cyc_b (id INT PRIMARY KEY, a_id INT REFERENCES cyc_a(id) ON DELETE CASCADE)");
+      "CREATE TABLE cyc_b (id INT PRIMARY KEY, a_id INT REFERENCES cyc_a(id) "
+      "ON DELETE CASCADE)");
   env.MustExec(
-      "ALTER TABLE cyc_a ADD CONSTRAINT fk_ab FOREIGN KEY (b_id) REFERENCES cyc_b(id) ON DELETE CASCADE");
+      "ALTER TABLE cyc_a ADD CONSTRAINT fk_ab FOREIGN KEY (b_id) REFERENCES "
+      "cyc_b(id) ON DELETE CASCADE");
   env.MustExec("INSERT INTO cyc_a VALUES (1, NULL)");
   env.MustExec("INSERT INTO cyc_b VALUES (10, 1)");
   env.MustExec("UPDATE cyc_a SET b_id = 10 WHERE id = 1");
@@ -757,7 +811,8 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
 
   // 7. Deep cascade > 64 hops raises `54001 PROGRAM_LIMIT_EXCEEDED`.
   env.MustExec(
-      "CREATE TABLE chain_t (id INT PRIMARY KEY, parent_id INT REFERENCES chain_t(id) ON DELETE CASCADE)");
+      "CREATE TABLE chain_t (id INT PRIMARY KEY, parent_id INT REFERENCES "
+      "chain_t(id) ON DELETE CASCADE)");
   env.MustExec("INSERT INTO chain_t VALUES (0, NULL)");
   for (int i = 1; i <= 70; ++i) {
     env.MustExec("INSERT INTO chain_t VALUES (" + std::to_string(i) + ", " +
@@ -796,8 +851,9 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyConcurrentWriteSkewZeroOrphans) {
   P22bTestDb::MustExecOn(t1.get(), "ROLLBACK");
 
   // Parent `1` is still alive -> zero orphans.
-  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM p WHERE id = 1").rows[0][0].GetInt8(),
-            1);
+  EXPECT_EQ(
+      env.MustExec("SELECT COUNT(*) FROM p WHERE id = 1").rows[0][0].GetInt8(),
+      1);
 
   // Case B (Interleaved concurrent threads under READ COMMITTED):
   // T_del deletes parent `2` inside a txn (holding EXCLUSIVE row lock on `p(2)`),
@@ -898,9 +954,10 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
   env.MustExec("BEGIN");
   env.MustExec("CREATE TABLE ns_t1 (id INT PRIMARY KEY)");
   env.MustExec("CREATE TABLE ns_t2 (x INT)");
-  EXPECT_EQ(env.ExecStatus("ALTER TABLE ns_t2 ADD CONSTRAINT ns_t1_pkey UNIQUE (x)")
-                .sql_state(),
-            SqlState::DUPLICATE_TABLE);
+  EXPECT_EQ(
+      env.ExecStatus("ALTER TABLE ns_t2 ADD CONSTRAINT ns_t1_pkey UNIQUE (x)")
+          .sql_state(),
+      SqlState::DUPLICATE_TABLE);
   env.MustExec("ROLLBACK");
 
   // Keyless `ADD COLUMN... PRIMARY KEY` gets `<tbl>_pkey` (not
@@ -908,13 +965,20 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
   env.MustExec("CREATE TABLE kl_pk1 (a INT)");
   env.MustExec("INSERT INTO kl_pk1 VALUES (10)");
   env.MustExec("ALTER TABLE kl_pk1 ADD COLUMN id INT DEFAULT 1 PRIMARY KEY");
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "kl_pk1").value()->EffectivePkName(),
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "kl_pk1")
+                .value()
+                ->EffectivePkName(),
             "kl_pk1_pkey");
 
   env.MustExec("CREATE TABLE kl_pk2 (a INT)");
   env.MustExec(
-      "ALTER TABLE kl_pk2 ADD COLUMN id INT CONSTRAINT kl_pk2_pkey PRIMARY KEY");
-  EXPECT_EQ(env.db->catalog()->GetTable("public", "kl_pk2").value()->EffectivePkName(),
+      "ALTER TABLE kl_pk2 ADD COLUMN id INT CONSTRAINT kl_pk2_pkey PRIMARY "
+      "KEY");
+  EXPECT_EQ(env.db->catalog()
+                ->GetTable("public", "kl_pk2")
+                .value()
+                ->EffectivePkName(),
             "kl_pk2_pkey");
 
   // `RENAME TABLE` rewrites qualified `old_tbl.col` in CHECK.
@@ -944,22 +1008,25 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
   env.MustExec("INSERT INTO w_child VALUES (10, 1, 1)");
   EXPECT_EQ(env.ExecStatus("DELETE FROM w_parent WHERE id = 1").sql_state(),
             SqlState::FOREIGN_KEY_VIOLATION);
-  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM w_child").rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM w_child").rows[0][0].GetInt8(),
+            1);
 
   // Extended Query (`Parse` / `Bind` / `ExecutePortal`) works for
   // `ALTER TABLE` and `CREATE TABLE AS`.
   ASSERT_TRUE(
-      env.session->Parse("st_alt", "ALTER TABLE w_parent ADD COLUMN tag TEXT", {})
+      env.session
+          ->Parse("st_alt", "ALTER TABLE w_parent ADD COLUMN tag TEXT", {})
           .ok());
   ASSERT_TRUE(env.session->BindText("p_alt", "st_alt", {}).ok());
   auto alt_exec = env.session->ExecutePortal("p_alt", 0);
   ASSERT_TRUE(alt_exec.ok()) << alt_exec.status().message();
   EXPECT_EQ(alt_exec.value().command_tag, "ALTER TABLE");
 
-  ASSERT_TRUE(
-      env.session
-          ->Parse("st_ctas", "CREATE TABLE ext_ctas AS SELECT id FROM w_parent", {})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Parse("st_ctas",
+                          "CREATE TABLE ext_ctas AS SELECT id FROM w_parent",
+                          {})
+                  .ok());
   ASSERT_TRUE(env.session->BindText("p_ctas", "st_ctas", {}).ok());
   auto ctas_exec = env.session->ExecutePortal("p_ctas", 0);
   ASSERT_TRUE(ctas_exec.ok()) << ctas_exec.status().message();
@@ -1019,7 +1086,8 @@ TEST(AlterTruncateCtasFkTest,
   // and composite (`INT[]`) defaults.
   env.MustExec("ALTER TABLE t ADD COLUMN c_null INT");
   env.MustExec("ALTER TABLE t ADD COLUMN c_const INT NOT NULL DEFAULT 42");
-  env.MustExec("ALTER TABLE t ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP");
+  env.MustExec(
+      "ALTER TABLE t ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP");
   env.MustExec("ALTER TABLE t ADD COLUMN c_arr INT[] DEFAULT ARRAY[7, 8]");
 
   // Also test O(1) `ADD COLUMN ... NOT NULL` rejection when default is NULL.
@@ -1034,8 +1102,8 @@ TEST(AlterTruncateCtasFkTest,
         KeyCodec::EncodeTableLogicalKey(tid, std::array{Value::MakeInt4(i)});
     std::string raw_now;
     uint64_t cts_now = 0;
-    auto get_res =
-        env.db->engine()->GetAtTimestamp(pk_key, ts_after_add, &raw_now, &cts_now);
+    auto get_res = env.db->engine()->GetAtTimestamp(pk_key, ts_after_add,
+                                                    &raw_now, &cts_now);
     ASSERT_TRUE(get_res.ok() && get_res.value());
     EXPECT_EQ(cts_now, orig_commit_ts[i - 1]);
     EXPECT_EQ(raw_now, orig_raw_vals[i - 1]);
@@ -1043,7 +1111,8 @@ TEST(AlterTruncateCtasFkTest,
 
   // Verify `STABLE` default (`CURRENT_TIMESTAMP`) was evaluated ONCE and is
   // identical across all 20 historical rows.
-  auto ts_rows = env.MustExec("SELECT c_ts, c_const, c_null FROM t ORDER BY id");
+  auto ts_rows =
+      env.MustExec("SELECT c_ts, c_const, c_null FROM t ORDER BY id");
   ASSERT_EQ(ts_rows.rows.size(), 20u);
   const Value first_ts = ts_rows.rows[0][0];
   EXPECT_FALSE(first_ts.IsNull());
@@ -1081,8 +1150,8 @@ TEST(AlterTruncateCtasFkTest,
   env.MustExec("ALTER TABLE t ALTER COLUMN c_const DROP DEFAULT");
   env.MustExec("INSERT INTO t (id, keep_col, drop_me) VALUES (22, 220, 2200)");
 
-  auto check_imm =
-      env.MustExec("SELECT id, c_const FROM t WHERE id IN (1, 20, 21, 22) ORDER BY id");
+  auto check_imm = env.MustExec(
+      "SELECT id, c_const FROM t WHERE id IN (1, 20, 21, 22) ORDER BY id");
   ASSERT_EQ(check_imm.rows.size(), 4u);
   EXPECT_EQ(check_imm.rows[0][1].GetInt4(), 42);
   EXPECT_EQ(check_imm.rows[1][1].GetInt4(), 42);
@@ -1146,8 +1215,7 @@ TEST(AlterTruncateCtasFkTest,
   // on `t` during `ALTER TABLE t`) to verify true MVCC catalog snapshots serve
   // pre-DDL reads cleanly while fencing post-DDL DML writes with `40001`.
   auto stale_sess = env.db->CreateSession();
-  env.MustExecOn(stale_sess.get(),
-                 "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  env.MustExecOn(stale_sess.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
   EXPECT_EQ(env.MustExecOn(stale_sess.get(), "SELECT COUNT(*) FROM parent_p")
                 .rows[0][0]
                 .GetInt8(),
@@ -1155,18 +1223,19 @@ TEST(AlterTruncateCtasFkTest,
 
   // Chain multi-version O(1) evolution with interleaved writes so cf_data holds
   // live rows encoded at v1 (rows 2,3), v3 (row 4), and v4 (row 1).
-  env.MustExec("ALTER TABLE t ADD COLUMN c INT DEFAULT 100");        // v2
-  env.MustExec("ALTER TABLE t ADD COLUMN d TEXT DEFAULT 'init'");    // v3
+  env.MustExec("ALTER TABLE t ADD COLUMN c INT DEFAULT 100");      // v2
+  env.MustExec("ALTER TABLE t ADD COLUMN d TEXT DEFAULT 'init'");  // v3
   env.MustExec("INSERT INTO t VALUES (4, 40, 'four', 400, 'v3row')");
-  env.MustExec("ALTER TABLE t DROP COLUMN b CASCADE");               // v4
-  env.MustExec("UPDATE t SET c = 111 WHERE id = 1");                 // row 1 -> v4
-  env.MustExec("ALTER TABLE t DROP COLUMN c");                       // v5
+  env.MustExec("ALTER TABLE t DROP COLUMN b CASCADE");  // v4
+  env.MustExec("UPDATE t SET c = 111 WHERE id = 1");    // row 1 -> v4
+  env.MustExec("ALTER TABLE t DROP COLUMN c");          // v5
   // Re-add column `c` with DIFFERENT type (`TEXT`) -> must get fresh `col_id`
   // and NEVER alias the dropped `INT` column `c`!
   env.MustExec("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'reborn'");  // v6
   // O(1) inline `REFERENCES` FK validation against `parent_p(pid)`.
   env.MustExec(
-      "ALTER TABLE t ADD COLUMN pid INT DEFAULT 7 REFERENCES parent_p(pid)");  // v7
+      "ALTER TABLE t ADD COLUMN pid INT DEFAULT 7 REFERENCES "
+      "parent_p(pid)");  // v7
 
   // Older `REPEATABLE READ` snapshot sees the exact pre-DDL 3-column schema
   // `(id, a, b)` and 3 pre-DDL rows; post-DDL DML raises `40001`.
@@ -1312,8 +1381,8 @@ TEST(AlterTruncateCtasFkTest,
   env.MustExec("BEGIN");
   for (int i = 1; i <= 120; ++i) {
     env.MustExec("INSERT INTO t VALUES (" + std::to_string(i) + ", 'r" +
-                 std::to_string(i) + "_" + pad + "', " + std::to_string(i % 17) +
-                 ")");
+                 std::to_string(i) + "_" + pad + "', " +
+                 std::to_string(i % 17) + ")");
   }
   env.MustExec("COMMIT");
 
@@ -1325,8 +1394,8 @@ TEST(AlterTruncateCtasFkTest,
   EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
 
-  auto swap_check =
-      env.MustExec("SELECT id, payload FROM t WHERE id IN (1, 120) ORDER BY id");
+  auto swap_check = env.MustExec(
+      "SELECT id, payload FROM t WHERE id IN (1, 120) ORDER BY id");
   ASSERT_EQ(swap_check.rows.size(), 2u);
   EXPECT_EQ(swap_check.rows[0][0].GetInt4(), 1);
   EXPECT_TRUE(swap_check.rows[0][1].GetText().rfind("r120_", 0) == 0);
@@ -1375,15 +1444,16 @@ TEST(AlterTruncateCtasFkTest,
     auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
                                             AccessMode::READ_WRITE, false, 0);
     ASSERT_NE(txn, nullptr);
-    ASSERT_TRUE(env.db->catalog()
-                    ->StageTableMutationInTxn(
-                        txn.get(),
-                        std::make_shared<const TableCatalogEntry>(
-                            std::move(bumped)),
-                        {})
-                    .ok());
+    ASSERT_TRUE(
+        env.db->catalog()
+            ->StageTableMutationInTxn(
+                txn.get(),
+                std::make_shared<const TableCatalogEntry>(std::move(bumped)),
+                {})
+            .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
-    ASSERT_TRUE(env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
+    ASSERT_TRUE(
+        env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
   }
 
   env.MustExec("ALTER TABLE wrap_t ADD COLUMN extra INT DEFAULT 77");
@@ -1394,8 +1464,7 @@ TEST(AlterTruncateCtasFkTest,
   for (const ColumnDef& col : wrapped.value()->columns) {
     EXPECT_FALSE(col.missing_default_value.has_value());
   }
-  auto wrap_rows =
-      env.MustExec("SELECT id, v, extra FROM wrap_t ORDER BY id");
+  auto wrap_rows = env.MustExec("SELECT id, v, extra FROM wrap_t ORDER BY id");
   ASSERT_EQ(wrap_rows.rows.size(), 2u);
   EXPECT_EQ(wrap_rows.rows[0][2].GetInt4(), 77);
   EXPECT_EQ(wrap_rows.rows[1][2].GetInt4(), 77);
@@ -1440,10 +1509,9 @@ TEST(AlterTruncateCtasFkTest,
     return res.ok() ? Status::Ok() : res.status();
   };
 
-  EXPECT_EQ(
-      run_cancelled_ddl("ALTER TABLE cancel_t ALTER COLUMN v TYPE BIGINT")
-          .sql_state(),
-      SqlState::QUERY_CANCELED);
+  EXPECT_EQ(run_cancelled_ddl("ALTER TABLE cancel_t ALTER COLUMN v TYPE BIGINT")
+                .sql_state(),
+            SqlState::QUERY_CANCELED);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cancel_t").rows[0][0].GetInt8(),
             600);
 
@@ -1488,7 +1556,8 @@ TEST(AlterTruncateCtasFkTest,
       "  CONSTRAINT chk_c_nonneg CHECK (b_id >= 0)"
       ")");
 
-  env.MustExec("INSERT INTO fk_a VALUES (0, 'fallback'), (1, 'one'), (2, 'two')");
+  env.MustExec(
+      "INSERT INTO fk_a VALUES (0, 'fallback'), (1, 'one'), (2, 'two')");
   env.MustExec("INSERT INTO fk_b VALUES (0, 0), (10, 1), (20, 2)");
   env.MustExec("INSERT INTO fk_c VALUES (100, 10), (200, 20)");
 
@@ -1502,8 +1571,7 @@ TEST(AlterTruncateCtasFkTest,
   // 2. `INSERT ... ON CONFLICT DO UPDATE` updating parent key triggers
   //    `ON UPDATE CASCADE` on `fk_b` -> `ON UPDATE SET DEFAULT` + `CHECK` on
   //    `fk_c`.
-  env.MustExec(
-      "CREATE TABLE fk_up_p (id INT PRIMARY KEY, k INT UNIQUE)");
+  env.MustExec("CREATE TABLE fk_up_p (id INT PRIMARY KEY, k INT UNIQUE)");
   env.MustExec(
       "CREATE TABLE fk_up_c ("
       "  id INT PRIMARY KEY, "
@@ -1522,9 +1590,8 @@ TEST(AlterTruncateCtasFkTest,
   // 3. Prepared `DELETE` plan cached before child `ALTER TABLE` must re-bind
   //    pre-bound `FkCascadeExprMap` after child `SET DEFAULT` / `ADD CHECK`
   //    bumps `ddl_epoch` (and enforce the newly added child `CHECK` -> `23514`).
-  ASSERT_TRUE(env.session
-                  ->Parse("del_a", "DELETE FROM fk_a WHERE id = $1", {})
-                  .ok());
+  ASSERT_TRUE(
+      env.session->Parse("del_a", "DELETE FROM fk_a WHERE id = $1", {}).ok());
   env.MustExec("INSERT INTO fk_a VALUES (3, 'three'), (4, 'four')");
   env.MustExec("INSERT INTO fk_b VALUES (30, 3), (40, 4)");
   env.MustExec("INSERT INTO fk_c VALUES (300, 30), (400, 40)");
@@ -1560,7 +1627,8 @@ TEST(AlterTruncateCtasFkTest,
             0);
 }
 
-TEST(AlterTruncateCtasFkTest, O1TruncateZeroDataTombstonesAndVacuumReclamation) {
+TEST(AlterTruncateCtasFkTest,
+     O1TruncateZeroDataTombstonesAndVacuumReclamation) {
   P22bTestDb env("o1_truncate_vacuum");
 
   env.MustExec(
@@ -1607,7 +1675,8 @@ TEST(AlterTruncateCtasFkTest, O1TruncateZeroDataTombstonesAndVacuumReclamation) 
     EXPECT_EQ(txn->ddl_journal().truncated_table_ids(),
               (std::vector<uint32_t>{tid}));
 
-    ASSERT_TRUE(env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
+    ASSERT_TRUE(
+        env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
   }
 
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM big_trunc").rows[0][0].GetInt8(),
@@ -1670,8 +1739,7 @@ TEST(AlterTruncateCtasFkTest, TruncateSavepointRollbackAndDoubleTruncateInTxn) {
   EXPECT_EQ(
       env.MustExec("SELECT tag FROM sp_t WHERE v = 30").rows[0][0].GetText(),
       "pre_sp");
-  EXPECT_TRUE(
-      env.MustExec("SELECT tag FROM sp_t WHERE id = 100").rows.empty());
+  EXPECT_TRUE(env.MustExec("SELECT tag FROM sp_t WHERE id = 100").rows.empty());
 
   // 2. Double TRUNCATE inside one transaction discards intermediate generation
   //    writes cleanly and commits only the final generation's rows.
@@ -1689,7 +1757,8 @@ TEST(AlterTruncateCtasFkTest, TruncateSavepointRollbackAndDoubleTruncateInTxn) {
   EXPECT_EQ(final_rows.rows[0][2].GetText(), "final_gen");
 }
 
-TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTruncate) {
+TEST(AlterTruncateCtasFkTest,
+     SerializableWriteSkewAndRepeatableReadDmlAcrossTruncate) {
   P22bTestDb env("truncate_ssi_skew");
 
   env.MustExec("CREATE TABLE other_t (id INT PRIMARY KEY)");
@@ -1778,10 +1847,10 @@ TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTru
 
     env.MustExec("TRUNCATE TABLE ssi_t");
 
-    EXPECT_EQ(
-        P22bTestDb::ExecStatusOn(rr.get(), "UPDATE ssi_t SET v = 50 WHERE id = 1")
-            .sql_state(),
-        SqlState::SERIALIZATION_FAILURE);
+    EXPECT_EQ(P22bTestDb::ExecStatusOn(rr.get(),
+                                       "UPDATE ssi_t SET v = 50 WHERE id = 1")
+                  .sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
     P22bTestDb::MustExecOn(rr.get(), "ROLLBACK");
   }
 
@@ -1803,10 +1872,10 @@ TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTru
 
     env.MustExec("TRUNCATE TABLE ssi_t");
 
-    EXPECT_EQ(
-        P22bTestDb::ExecStatusOn(s_plain.get(), "INSERT INTO ssi_t VALUES (9, 90)")
-            .sql_state(),
-        SqlState::SERIALIZATION_FAILURE);
+    EXPECT_EQ(P22bTestDb::ExecStatusOn(s_plain.get(),
+                                       "INSERT INTO ssi_t VALUES (9, 90)")
+                  .sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
     P22bTestDb::MustExecOn(s_plain.get(), "ROLLBACK");
 
     EXPECT_EQ(P22bTestDb::ExecStatusOn(
@@ -1856,12 +1925,11 @@ TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTru
 
     env.MustExec("TRUNCATE TABLE parent_solo");
 
-    P22bTestDb::MustExecOn(
-        rr.get(),
-        "CREATE TABLE child_in_rr ("
-        "  id INT PRIMARY KEY, "
-        "  p_id INT REFERENCES parent_solo(id)"
-        ")");
+    P22bTestDb::MustExecOn(rr.get(),
+                           "CREATE TABLE child_in_rr ("
+                           "  id INT PRIMARY KEY, "
+                           "  p_id INT REFERENCES parent_solo(id)"
+                           ")");
     Status fk_st = P22bTestDb::ExecStatusOn(
         rr.get(), "INSERT INTO child_in_rr VALUES (1, 1)");
     EXPECT_EQ(fk_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
@@ -1869,13 +1937,14 @@ TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTru
   }
 }
 
-TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTruncateEvent) {
+TEST(AlterTruncateCtasFkTest,
+     PointPlanCacheInvalidationMvccAndChangeStreamTruncateEvent) {
   P22bTestDb env("truncate_point_plan_cdc");
 
   env.MustExec("CREATE TABLE other_t (id INT PRIMARY KEY)");
+  env.MustExec("CREATE TABLE pt_t (id INT PRIMARY KEY, u INT UNIQUE, v TEXT)");
   env.MustExec(
-      "CREATE TABLE pt_t (id INT PRIMARY KEY, u INT UNIQUE, v TEXT)");
-  env.MustExec("INSERT INTO pt_t VALUES (1, 100, 'before1'), (2, 200, 'before2')");
+      "INSERT INTO pt_t VALUES (1, 100, 'before1'), (2, 200, 'before2')");
 
   const uint32_t tid =
       env.db->catalog()->GetTable("public", "pt_t").value()->table_id;
@@ -1896,8 +1965,9 @@ TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTrunc
 
   EXPECT_EQ(run_prepared(env.session.get(), "pk_pt", "1").rows[0][0].GetText(),
             "before1");
-  EXPECT_EQ(run_prepared(env.session.get(), "uq_pt", "200").rows[0][0].GetText(),
-            "before2");
+  EXPECT_EQ(
+      run_prepared(env.session.get(), "uq_pt", "200").rows[0][0].GetText(),
+      "before2");
 
   // Pin an older REPEATABLE READ session BEFORE `TRUNCATE`.
   auto rr = env.db->CreateSession();
@@ -1917,8 +1987,9 @@ TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTrunc
   EXPECT_EQ(run_prepared(env.session.get(), "pk_pt", "1").rows[0][0].GetText(),
             "after1");
   EXPECT_TRUE(run_prepared(env.session.get(), "pk_pt", "2").rows.empty());
-  EXPECT_EQ(run_prepared(env.session.get(), "uq_pt", "100").rows[0][0].GetText(),
-            "after1");
+  EXPECT_EQ(
+      run_prepared(env.session.get(), "uq_pt", "100").rows[0][0].GetText(),
+      "after1");
   EXPECT_TRUE(run_prepared(env.session.get(), "uq_pt", "200").rows.empty());
 
   // Older REPEATABLE READ snapshot executing `PointPlan`s routes through
@@ -1986,7 +2057,8 @@ TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTrunc
   EXPECT_EQ(batches[0].events[0].op, ChangeOp::PUT);
 }
 
-TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossReopen) {
+TEST(AlterTruncateCtasFkTest,
+     FullLifecycleOnPostTruncateSwappedStorageIdAcrossReopen) {
   P22bTestDb env("post_truncate_lifecycle");
 
   env.MustExec(
@@ -2036,8 +2108,8 @@ TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossR
   auto p_reopen = env.db->catalog()->GetTable("public", "parent_t").value();
   EXPECT_NE(p_reopen->effective_storage_id(), p_reopen->table_id);
 
-  auto p_rows = env.MustExec(
-      "SELECT id, code, name, extra FROM parent_t ORDER BY id");
+  auto p_rows =
+      env.MustExec("SELECT id, code, name, extra FROM parent_t ORDER BY id");
   ASSERT_EQ(p_rows.rows.size(), 2u);
   EXPECT_EQ(p_rows.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(p_rows.rows[0][1].GetInt4(), 10);
@@ -2049,16 +2121,14 @@ TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossR
   EXPECT_EQ(p_rows.rows[1][3].GetInt4(), 7);
 
   // Verify secondary index scan on post-truncate table.
-  EXPECT_EQ(
-      env.MustExec("SELECT id FROM parent_t WHERE name = 'b_upsert'")
-          .rows[0][0]
-          .GetInt4(),
-      22);
-  EXPECT_EQ(
-      env.MustExec("SELECT p_id FROM child_t WHERE val = 6")
-          .rows[0][0]
-          .GetInt4(),
-      22);
+  EXPECT_EQ(env.MustExec("SELECT id FROM parent_t WHERE name = 'b_upsert'")
+                .rows[0][0]
+                .GetInt4(),
+            22);
+  EXPECT_EQ(env.MustExec("SELECT p_id FROM child_t WHERE val = 6")
+                .rows[0][0]
+                .GetInt4(),
+            22);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM child_t").rows[0][0].GetInt8(),
             2);
 
@@ -2110,10 +2180,10 @@ TEST(AlterTruncateCtasFkIntegrationTest,
 
     FkEnforcer enforcer(txn.get(), env.db->catalog(), &ctx);
     for (int32_t id = 1; id <= 300; ++id) {
-      ASSERT_TRUE(
-          enforcer
-              .RecordParentDelete(p_tbl, {Value::MakeInt4(id), Value::MakeInt4(id)})
-              .ok());
+      ASSERT_TRUE(enforcer
+                      .RecordParentDelete(
+                          p_tbl, {Value::MakeInt4(id), Value::MakeInt4(id)})
+                      .ok());
     }
 
     activity.RequestCancel();

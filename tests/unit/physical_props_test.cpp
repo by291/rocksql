@@ -75,22 +75,18 @@ TEST(PhysicalPropsUnitTest, OrderSatisfiesTruthTable) {
   EXPECT_TRUE(OrderSatisfies(provided, OrderSpec{}));
 
   // 2. Exact prefix match & NOT NULL ignores NULLS FIRST vs NULLS LAST.
-  EXPECT_TRUE(OrderSatisfies(
-      provided,
-      OrderSpec{{OrderKey{b_a, false, false}}}));
-  EXPECT_TRUE(OrderSatisfies(
-      provided,
-      OrderSpec{{OrderKey{b_a, false, true}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(provided, OrderSpec{{OrderKey{b_a, false, false}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(provided, OrderSpec{{OrderKey{b_a, false, true}}}));
 
   // 3. Direction mismatch must be rejected.
-  EXPECT_FALSE(OrderSatisfies(
-      provided,
-      OrderSpec{{OrderKey{b_a, true, true}}}));
+  EXPECT_FALSE(
+      OrderSatisfies(provided, OrderSpec{{OrderKey{b_a, true, true}}}));
 
   // 4. Nullable column (`b_b`) must strictly match NULLS FIRST vs NULLS LAST.
-  EXPECT_TRUE(OrderSatisfies(
-      provided,
-      OrderSpec{{OrderKey{b_a, false, false}, OrderKey{b_b, true, true}}}));
+  EXPECT_TRUE(OrderSatisfies(provided, OrderSpec{{OrderKey{b_a, false, false},
+                                                  OrderKey{b_b, true, true}}}));
   EXPECT_FALSE(OrderSatisfies(
       provided,
       OrderSpec{{OrderKey{b_a, false, false}, OrderKey{b_b, true, false}}}));
@@ -102,10 +98,9 @@ TEST(PhysicalPropsUnitTest, OrderSatisfiesTruthTable) {
                  OrderKey{b_c, false, true}, OrderKey{b_b, true, true}}}));
 
   // 6. Equivalence class match (`b_d == b_a`) plus duplicate trailing key.
-  EXPECT_TRUE(OrderSatisfies(
-      provided,
-      OrderSpec{{OrderKey{b_d, false, true}, OrderKey{b_a, true, false},
-                 OrderKey{b_b, true, true}}}));
+  EXPECT_TRUE(OrderSatisfies(provided, OrderSpec{{OrderKey{b_d, false, true},
+                                                  OrderKey{b_a, true, false},
+                                                  OrderKey{b_b, true, true}}}));
 
   // 7. Constant leading column in `provided` is skipped cleanly.
   PhysicalProperties const_leading;
@@ -114,8 +109,8 @@ TEST(PhysicalPropsUnitTest, OrderSatisfiesTruthTable) {
       OrderKey{b_b, false, false},
   };
   const_leading.constant_bindings.insert(b_c);
-  EXPECT_TRUE(OrderSatisfies(
-      const_leading, OrderSpec{{OrderKey{b_b, false, false}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(const_leading, OrderSpec{{OrderKey{b_b, false, false}}}));
 }
 
 TEST(PhysicalPropsUnitTest,
@@ -233,16 +228,15 @@ TEST(PhysicalPropsUnitTest,
   EXPECT_EQ(multi_nn_props.order.keys[1].binding, (ColumnBinding{10, 3}));
 }
 
-TEST(PhysicalPropsUnitTest,
-     PropagatesThroughFilterProjectionSubqueryAndInlj) {
+TEST(PhysicalPropsUnitTest, PropagatesThroughFilterProjectionSubqueryAndInlj) {
   auto tbl = MakeTestTable();
   const std::vector<ColumnSchema> base_schema = {
       {"id", LogicalType{TypeId::INT4}},
       {"a", LogicalType{TypeId::INT4}},
       {"b", LogicalType{TypeId::INT4}},
   };
-  auto get = std::make_unique<LogicalGet>(
-      tbl, std::vector<uint32_t>{0, 1, 2}, base_schema, /*table_index=*/1);
+  auto get = std::make_unique<LogicalGet>(tbl, std::vector<uint32_t>{0, 1, 2},
+                                          base_schema, /*table_index=*/1);
 
   PhysicalProperties base_props = DeriveSeqScanProperties(*get);
 
@@ -290,10 +284,10 @@ TEST(PhysicalPropsUnitTest,
   const PhysicalProperties proj_props =
       PropagateProjectionProperties(filt_props, *proj);
   // Ordering on either `x` (2,0) or `y` (2,1) is satisfied via EC equivalence!
-  EXPECT_TRUE(OrderSatisfies(
-      proj_props, OrderSpec{{OrderKey{{2, 0}, false, true}}}));
-  EXPECT_TRUE(OrderSatisfies(
-      proj_props, OrderSpec{{OrderKey{{2, 1}, false, true}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(proj_props, OrderSpec{{OrderKey{{2, 0}, false, true}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(proj_props, OrderSpec{{OrderKey{{2, 1}, false, true}}}));
   EXPECT_TRUE(IsBindingConstantInProps(proj_props, ColumnBinding{2, 2}));
   EXPECT_TRUE(IsBindingNonNullInProps(proj_props, ColumnBinding{2, 3}));
 
@@ -301,8 +295,8 @@ TEST(PhysicalPropsUnitTest,
   LogicalSubquery sub("dt", proj_schema, std::move(proj), /*table_index=*/3);
   const PhysicalProperties sub_props =
       PropagateSubqueryProperties(proj_props, sub);
-  EXPECT_TRUE(OrderSatisfies(
-      sub_props, OrderSpec{{OrderKey{{3, 1}, false, true}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(sub_props, OrderSpec{{OrderKey{{3, 1}, false, true}}}));
   EXPECT_TRUE(IsBindingConstantInProps(sub_props, ColumnBinding{3, 2}));
   EXPECT_TRUE(IsBindingNonNullInProps(sub_props, ColumnBinding{3, 3}));
 
@@ -316,8 +310,8 @@ TEST(PhysicalPropsUnitTest,
   // LEFT INLJ preserves outer ordering and never leaks inner non-nullness.
   const PhysicalProperties inlj_props =
       PropagateInljProperties(sub_props, JoinType::LEFT);
-  EXPECT_TRUE(OrderSatisfies(
-      inlj_props, OrderSpec{{OrderKey{{3, 0}, false, false}}}));
+  EXPECT_TRUE(
+      OrderSatisfies(inlj_props, OrderSpec{{OrderKey{{3, 0}, false, false}}}));
   EXPECT_FALSE(IsBindingNonNullInProps(inlj_props, ColumnBinding{99, 0}));
 }
 

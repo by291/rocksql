@@ -103,7 +103,8 @@ TEST(TxnMvccTest, SnapshotVisibilityAndTimestampRecovery) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(TxnMvccTest, StatementRollbackPreservesEarlierWritesAndHidesInFlightWrites) {
+TEST(TxnMvccTest,
+     StatementRollbackPreservesEarlierWritesAndHidesInFlightWrites) {
   auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_stmt_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
@@ -147,20 +148,24 @@ TEST(TxnMvccTest, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
-  std::string k1 = MakeRowKey(1, 1);  // stays in RocksDB untouched
-  std::string k2 = MakeRowKey(1, 2);  // updated in txn_write_set_
-  std::string k3 = MakeRowKey(1, 3);  // deleted in txn_write_set_
-  std::string k4 = MakeRowKey(1, 4);  // inserted in txn_write_set_
-  std::string k5 = MakeRowKey(1, 5);  // stays in RocksDB untouched
-  std::string k6 = MakeRowKey(1, 6);  // inserted then deleted in same txn
+  std::string k1 = MakeRowKey(1, 1);     // stays in RocksDB untouched
+  std::string k2 = MakeRowKey(1, 2);     // updated in txn_write_set_
+  std::string k3 = MakeRowKey(1, 3);     // deleted in txn_write_set_
+  std::string k4 = MakeRowKey(1, 4);     // inserted in txn_write_set_
+  std::string k5 = MakeRowKey(1, 5);     // stays in RocksDB untouched
+  std::string k6 = MakeRowKey(1, 6);     // inserted then deleted in same txn
   std::string t2_k1 = MakeRowKey(2, 1);  // different table
 
   {
     auto setup = mgr.Begin();
-    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k5, MakeRowValue(50), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k5, MakeRowValue(50), WriteIntent::INSERT).ok());
     ASSERT_TRUE(
         setup->BufferPut(t2_k1, MakeRowValue(999), WriteIntent::INSERT).ok());
     ASSERT_TRUE(setup->CommitStatement().ok());
@@ -217,7 +222,8 @@ TEST(TxnMvccTest, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
 }
 
 TEST(TxnMvccTest, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_tombstone_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_tombstone_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
@@ -275,7 +281,8 @@ TEST(TxnMvccTest, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
 }
 
 TEST(TxnMvccTest, DeleteThenReinsertAndConflictDetection) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_conflict_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_conflict_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
@@ -347,7 +354,8 @@ TEST(TxnMvccTest, DeleteThenReinsertAndConflictDetection) {
 }
 
 TEST(TxnMvccTest, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_multiver_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_multiver_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
@@ -403,7 +411,8 @@ TEST(TxnMvccTest, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
     std::vector<std::pair<std::string, std::string>> rows;
     auto it = snap_ts2->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
     while (it->Valid()) {
-      rows.emplace_back(std::string(it->LogicalKey()), std::string(it->Value()));
+      rows.emplace_back(std::string(it->LogicalKey()),
+                        std::string(it->Value()));
       it->Next();
     }
     ASSERT_TRUE(it->status().ok());
@@ -444,7 +453,8 @@ TEST(TxnMvccTest, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
     EXPECT_EQ(rc->Get(k1).value().value(), MakeRowValue(12));
     // Buffer an update to k1 using ts=3 snapshot, then advance statement
     ASSERT_TRUE(
-        rc->BufferPut(k1, MakeRowValue(15), WriteIntent::UPDATE_OR_DELETE).ok());
+        rc->BufferPut(k1, MakeRowValue(15), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
     ASSERT_TRUE(rc->CommitStatement().ok());
     mgr.BeginStatement(rc.get());
     // Now rc sees k4=44 committed at ts=4, while keeping own write k1=15
@@ -536,21 +546,19 @@ TEST(TxnMvccTest, ReadOnlyTxnFastPathAndWriteGuard) {
     EXPECT_GT(ts_after_concurrent, ts_after_seed);
 
     // Changing only AccessMode (iso = nullopt) must NOT refresh read_ts_.
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
-                                          AccessMode::READ_ONLY)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                  AccessMode::READ_ONLY)
+                    .ok());
     EXPECT_TRUE(txn->is_read_only());
     EXPECT_EQ(txn->isolation_level(), IsolationLevel::REPEATABLE_READ);
     EXPECT_EQ(txn->read_ts(), ts_after_seed);
     EXPECT_EQ(txn->Get(k1).value().value(), v1);
 
     // Providing iso refreshes read_ts_ and registry watermark under registry_->mu.
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(txn.get(),
-                                          IsolationLevel::READ_COMMITTED,
-                                          AccessMode::READ_WRITE)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(
+                       txn.get(), IsolationLevel::READ_COMMITTED,
+                       AccessMode::READ_WRITE)
+                    .ok());
     EXPECT_FALSE(txn->is_read_only());
     EXPECT_EQ(txn->isolation_level(), IsolationLevel::READ_COMMITTED);
     EXPECT_EQ(txn->read_ts(), ts_after_concurrent);
@@ -572,10 +580,9 @@ TEST(TxnMvccTest, ReadOnlyTxnFastPathAndWriteGuard) {
     // MarkQueryExecuted().
     ASSERT_TRUE(txn->ReleaseSavepoint("sp1").ok());
     EXPECT_EQ(txn->savepoint_depth(), 0u);
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
-                                          AccessMode::READ_ONLY)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                  AccessMode::READ_ONLY)
+                    .ok());
     EXPECT_TRUE(txn->is_read_only());
 
     // MarkQueryExecuted() locks characteristics with SQLSTATE 25001.
@@ -603,10 +610,9 @@ TEST(TxnMvccTest, ReadOnlyTxnFastPathAndWriteGuard) {
     ASSERT_TRUE(txn->CommitStatement().ok());
     EXPECT_EQ(txn->write_count(), 1u);
 
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
-                                          AccessMode::READ_ONLY)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                  AccessMode::READ_ONLY)
+                    .ok());
     const uint64_t ts_before_bad_commit = mgr.CurrentTimestamp();
     Status st = mgr.Commit(txn.get());
     EXPECT_FALSE(st.ok());
@@ -658,8 +664,7 @@ TEST(TxnMvccTest, SavepointCommitAndReadCommittedGcWatermark) {
     EXPECT_EQ(t1->savepoint_depth(), 1u);
     EXPECT_EQ(t1->FindSavepointIndex("s1"), 0u);
 
-    ASSERT_TRUE(
-        t1->BufferPut(k1, v1_t1, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t1->BufferPut(k1, v1_t1, WriteIntent::UPDATE_OR_DELETE).ok());
     ASSERT_TRUE(t1->CommitStatement().ok());
     EXPECT_EQ(t1->write_count(), 1u);
 
@@ -669,8 +674,7 @@ TEST(TxnMvccTest, SavepointCommitAndReadCommittedGcWatermark) {
     // Concurrent t2 commits k1 advancing global_ts_.
     {
       auto t2 = mgr.Begin();
-      ASSERT_TRUE(
-          t2->BufferPut(k1, v1_t2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(t2->BufferPut(k1, v1_t2, WriteIntent::UPDATE_OR_DELETE).ok());
       ASSERT_TRUE(t2->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(t2.get()).ok());
     }
@@ -792,9 +796,12 @@ TEST(TxnMvccTest, SerializableWriteSkewRangePhantomDisjointAndPruning) {
   {
     auto setup = mgr.Begin();
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
-    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
     ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
@@ -809,10 +816,12 @@ TEST(TxnMvccTest, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     EXPECT_EQ(t1->Get(k1).value().value(), MakeRowValue(10));
     EXPECT_EQ(t2->Get(k2).value().value(), MakeRowValue(20));
     ASSERT_TRUE(
-        t1->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE).ok());
+        t1->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
     ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(
-        t2->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE).ok());
+        t2->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
     ASSERT_TRUE(t2->CommitStatement().ok());
 
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
@@ -935,8 +944,8 @@ TEST(TxnMvccTest, SerializableWriteSkewRangePhantomDisjointAndPruning) {
 }
 
 TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_set_chars_ssi_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_set_chars_ssi_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
@@ -967,17 +976,16 @@ TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
     // Advance global_ts_ to 2.
     {
       auto w = mgr.Begin();
-      ASSERT_TRUE(
-          w->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(w->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE).ok());
       ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
     EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
 
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(txn.get(), IsolationLevel::SERIALIZABLE,
-                                          AccessMode::READ_ONLY, true)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(),
+                                                  IsolationLevel::SERIALIZABLE,
+                                                  AccessMode::READ_ONLY, true)
+                    .ok());
     EXPECT_EQ(txn->read_ts(), 2u);
     EXPECT_EQ(mgr.OldestActiveReadTs(), 2u);
     EXPECT_TRUE(txn->is_deferrable());
@@ -993,17 +1001,15 @@ TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
 
     {
       auto w = mgr.Begin();
-      ASSERT_TRUE(
-          w->BufferPut(k1, v3, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(w->BufferPut(k1, v3, WriteIntent::UPDATE_OR_DELETE).ok());
       ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
     EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
 
-    ASSERT_TRUE(
-        mgr.SetTransactionCharacteristics(
-               txn2.get(), IsolationLevel::READ_COMMITTED, std::nullopt)
-            .ok());
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(
+                       txn2.get(), IsolationLevel::READ_COMMITTED, std::nullopt)
+                    .ok());
     EXPECT_EQ(txn2->read_ts(), 3u);
     EXPECT_EQ(txn2->isolation_level(), IsolationLevel::READ_COMMITTED);
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 1u);
@@ -1040,8 +1046,8 @@ TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
     EXPECT_EQ(txn->read_ts(), 3u);
 
     // Upgrading READ_ONLY -> READ_WRITE refreshes read_ts_ to 4.
-    ASSERT_TRUE(mgr.SetTransactionCharacteristics(
-                       txn.get(), std::nullopt, AccessMode::READ_WRITE)
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                  AccessMode::READ_WRITE)
                     .ok());
     EXPECT_FALSE(txn->is_read_only());
     EXPECT_EQ(txn->read_ts(), 4u);
@@ -1071,16 +1077,18 @@ TEST(TxnMvccTest, AcquireSafeSnapshotWaitExemptAndCancel) {
   const std::string k2 = MakeRowKey(1, 2);
   {
     auto setup = mgr.Begin();
-    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
-    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
     ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
 
   // Non-deferrable / non-serializable transactions fast-path without exempting.
   {
-    auto rr = mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
-                        true);
+    auto rr =
+        mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY, true);
     ASSERT_TRUE(mgr.AcquireSafeSnapshot(rr.get()).ok());
     EXPECT_FALSE(rr->safe_snapshot_exempt());
     mgr.Abort(rr.get());
@@ -1129,7 +1137,8 @@ TEST(TxnMvccTest, AcquireSafeSnapshotWaitExemptAndCancel) {
     EXPECT_FALSE(acquired.load(std::memory_order_acquire));
 
     ASSERT_TRUE(
-        rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE).ok());
+        rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
     ASSERT_TRUE(rw->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(rw.get()).ok());
 
@@ -1256,8 +1265,9 @@ TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   // t1 acquires one EXCLUSIVE row lock + one point SIReadLock + one full-table
   // relation SIReadLock.
   SessionActivity t1_activity(701);
-  ASSERT_TRUE(t1->AcquireRowLock(k_t1_r1, /*table_id=*/1, RowLockMode::EXCLUSIVE,
-                                 LockWaitPolicy::BLOCK, &t1_activity)
+  ASSERT_TRUE(t1->AcquireRowLock(k_t1_r1, /*table_id=*/1,
+                                 RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK,
+                                 &t1_activity)
                   .ok());
   ASSERT_TRUE(t1->CommitStatement().ok());
   EXPECT_FALSE(t1->Get(k_t1_r2).value().has_value());
@@ -1355,8 +1365,8 @@ bool WaitUntilQueueSize(const TxnManager& mgr, size_t expected_size) {
 }  // namespace
 
 TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_coalesce_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_coalesce_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
@@ -1387,9 +1397,9 @@ TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
   std::vector<std::unique_ptr<Transaction>> followers;
   for (int i = 1; i <= 4; ++i) {
     auto t = mgr.Begin();
-    ASSERT_TRUE(
-        t->BufferPut(MakeRowKey(1, i), MakeRowValue(1000 + i), WriteIntent::INSERT)
-            .ok());
+    ASSERT_TRUE(t->BufferPut(MakeRowKey(1, i), MakeRowValue(1000 + i),
+                             WriteIntent::INSERT)
+                    .ok());
     ASSERT_TRUE(t->CommitStatement().ok());
     followers.push_back(std::move(t));
   }
@@ -1406,9 +1416,8 @@ TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
   std::vector<Status> follower_statuses(4, Status::Ok());
   std::vector<std::thread> follower_threads;
   for (int i = 0; i < 4; ++i) {
-    follower_threads.emplace_back([&, i]() {
-      follower_statuses[i] = mgr.Commit(followers[i].get());
-    });
+    follower_threads.emplace_back(
+        [&, i]() { follower_statuses[i] = mgr.Commit(followers[i].get()); });
   }
 
   ASSERT_TRUE(WaitUntilQueueSize(mgr, 4));
@@ -1451,8 +1460,8 @@ TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
 }
 
 TEST(TxnMvccTest, GroupCommitIsolatesSameBatchConflicts23505And40001) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_conflicts_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_conflicts_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -1562,8 +1571,8 @@ TEST(TxnMvccTest, GroupCommitIsolatesSameBatchConflicts23505And40001) {
 }
 
 TEST(TxnMvccTest, GroupCommitSameBatchDeleteThenInsertSucceeds) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_del_ins_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_del_ins_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -1743,8 +1752,8 @@ TEST(TxnMvccTest, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
 }
 
 TEST(TxnMvccTest, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_wb_fail_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_wb_fail_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -1869,11 +1878,12 @@ TEST(TxnMvccTest, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn) {
+TEST(TxnMvccTest,
+     GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn) {
   // 1. max_batch_size = 2 splits 5 queued transactions into batches of 2, 2, 1.
   {
-    auto tmp = std::filesystem::temp_directory_path() /
-               "rocksql_txn_gc_max_size_test";
+    auto tmp =
+        std::filesystem::temp_directory_path() / "rocksql_txn_gc_max_size_test";
     std::filesystem::remove_all(tmp);
     auto eng = RocksEngine::Open(tmp.string()).value();
     GroupCommitConfig cfg;
@@ -1901,7 +1911,8 @@ TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTx
 
     auto t_hold = mgr.Begin();
     ASSERT_TRUE(
-        t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
+        t_hold
+            ->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
             .ok());
     ASSERT_TRUE(t_hold->CommitStatement().ok());
 
@@ -1964,9 +1975,10 @@ TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTx
     size_t normal_bytes = 0;
     {
       TxnWriteBuffer probe_buf;
-      ASSERT_TRUE(probe_buf.BufferPut(MakeRowKey(1, 1), MakeRowValue(1),
-                                      WriteIntent::INSERT)
-                      .ok());
+      ASSERT_TRUE(
+          probe_buf
+              .BufferPut(MakeRowKey(1, 1), MakeRowValue(1), WriteIntent::INSERT)
+              .ok());
       ASSERT_TRUE(
           probe_buf.CommitStatement(0, IsolationLevel::REPEATABLE_READ).ok());
       normal_bytes = probe_buf.EstimatedWriteBytes();
@@ -1998,7 +2010,8 @@ TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTx
 
     auto t_hold = mgr.Begin();
     ASSERT_TRUE(
-        t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
+        t_hold
+            ->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
             .ok());
     ASSERT_TRUE(t_hold->CommitStatement().ok());
 
@@ -2042,13 +2055,12 @@ TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTx
                                    [&]() { return hold_entered; }));
     }
 
-    std::vector<Transaction*> ordered = {n1.get(), n2.get(), n3.get(),
+    std::vector<Transaction*> ordered = {n1.get(),        n2.get(), n3.get(),
                                          oversized.get(), n4.get(), n5.get()};
     std::vector<Status> statuses(ordered.size(), Status::Ok());
     std::vector<std::thread> threads;
     for (size_t i = 0; i < ordered.size(); ++i) {
-      threads.emplace_back(
-          [&, i]() { statuses[i] = mgr.Commit(ordered[i]); });
+      threads.emplace_back([&, i]() { statuses[i] = mgr.Commit(ordered[i]); });
       ASSERT_TRUE(WaitUntilQueueSize(mgr, i + 1));
     }
 
@@ -2074,8 +2086,8 @@ TEST(TxnMvccTest, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTx
 }
 
 TEST(TxnMvccTest, GroupCommitDelayUsAccumulatesConcurrentWriters) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_delay_us_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_delay_us_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
 
@@ -2128,8 +2140,8 @@ TEST(TxnMvccTest, GroupCommitDelayUsAccumulatesConcurrentWriters) {
 }
 
 TEST(TxnMvccTest, GroupCommitBarrierInterleavesTransactionalDdlCleanly) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_barrier_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_gc_barrier_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -2373,17 +2385,17 @@ TEST(TxnMvccTest, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
   EXPECT_GT(count_spill_files(), 0u);
 
   auto t_small1 = mgr.Begin();
-  ASSERT_TRUE(
-      t_small1->BufferPut(MakeRowKey(1, 1001), MakeRowValue(1001),
-                          WriteIntent::INSERT)
-          .ok());
+  ASSERT_TRUE(t_small1
+                  ->BufferPut(MakeRowKey(1, 1001), MakeRowValue(1001),
+                              WriteIntent::INSERT)
+                  .ok());
   ASSERT_TRUE(t_small1->CommitStatement().ok());
 
   auto t_small2 = mgr.Begin();
-  ASSERT_TRUE(
-      t_small2->BufferPut(MakeRowKey(1, 1002), MakeRowValue(1002),
-                          WriteIntent::INSERT)
-          .ok());
+  ASSERT_TRUE(t_small2
+                  ->BufferPut(MakeRowKey(1, 1002), MakeRowValue(1002),
+                              WriteIntent::INSERT)
+                  .ok());
   ASSERT_TRUE(t_small2->CommitStatement().ok());
 
   Status st_hold = Status::Ok();
@@ -2469,7 +2481,8 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   {
     auto seed = mgr.Begin();
     ASSERT_TRUE(
-        seed->BufferPut(k_batch_del, MakeRowValue(20), WriteIntent::INSERT).ok());
+        seed->BufferPut(k_batch_del, MakeRowValue(20), WriteIntent::INSERT)
+            .ok());
     ASSERT_TRUE(seed->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(seed.get()).ok());
   }
@@ -2485,7 +2498,8 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   {
     auto t_ins = mgr.Begin();
     ASSERT_TRUE(
-        t_ins->BufferPut(k_ins_del, MakeRowValue(100), WriteIntent::INSERT).ok());
+        t_ins->BufferPut(k_ins_del, MakeRowValue(100), WriteIntent::INSERT)
+            .ok());
     ASSERT_TRUE(t_ins->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t_ins.get()).ok());
   }
@@ -2502,10 +2516,10 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   EXPECT_TRUE(latest.value().is_tombstone);
   EXPECT_GT(latest.value().commit_ts, t_snap->read_ts());
 
-  ASSERT_TRUE(
-      t_snap->BufferPut(k_ins_del, MakeRowValue(999),
-                        WriteIntent::UPDATE_OR_DELETE)
-          .ok());
+  ASSERT_TRUE(t_snap
+                  ->BufferPut(k_ins_del, MakeRowValue(999),
+                              WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
   ASSERT_TRUE(t_snap->CommitStatement().ok());
   Status st_snap = mgr.Commit(t_snap.get());
   EXPECT_FALSE(st_snap.ok());
@@ -2517,7 +2531,8 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   //    T_del commits first, and T_upd MUST fail with 40001 via `in_batch_writes`!
   auto t_hold = mgr.Begin();
   ASSERT_TRUE(
-      t_hold->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
+      t_hold
+          ->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
           .ok());
   ASSERT_TRUE(t_hold->CommitStatement().ok());
 
@@ -2526,10 +2541,10 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   ASSERT_TRUE(t_del2->CommitStatement().ok());
 
   auto t_upd2 = mgr.Begin();
-  ASSERT_TRUE(
-      t_upd2->BufferPut(k_batch_del, MakeRowValue(202),
-                        WriteIntent::UPDATE_OR_DELETE)
-          .ok());
+  ASSERT_TRUE(t_upd2
+                  ->BufferPut(k_batch_del, MakeRowValue(202),
+                              WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
   ASSERT_TRUE(t_upd2->CommitStatement().ok());
 
   std::mutex hook_mu;
@@ -2632,10 +2647,9 @@ TEST(TxnMvccTest, RocksEngineBatchHasPutInTimestampRangeParityAcrossCfs) {
   auto verify_parity = [&](const std::vector<uint64_t>& start_ts,
                            uint64_t end_ts) {
     std::vector<bool> batch_out;
-    ASSERT_TRUE(
-        eng->BatchHasPutInTimestampRange(sorted_keys, start_ts, end_ts,
-                                         &batch_out)
-            .ok());
+    ASSERT_TRUE(eng->BatchHasPutInTimestampRange(sorted_keys, start_ts, end_ts,
+                                                 &batch_out)
+                    .ok());
     ASSERT_EQ(batch_out.size(), sorted_keys.size());
     for (size_t i = 0; i < sorted_keys.size(); ++i) {
       auto single_res =
@@ -2919,10 +2933,10 @@ TEST(TxnMvccTest, Stage1ConflictCheckSeesInFlightStage2MemTableWrites) {
 
   // 2. Concurrent UPDATE on `k_upd` MUST see Batch A's ts=3 MemTable write and
   //    fail immediately with 40001.
-  ASSERT_TRUE(t_upd_conflict
-                  ->BufferPut(k_upd, MakeRowValue(88),
-                              WriteIntent::UPDATE_OR_DELETE)
-                  .ok());
+  ASSERT_TRUE(
+      t_upd_conflict
+          ->BufferPut(k_upd, MakeRowValue(88), WriteIntent::UPDATE_OR_DELETE)
+          .ok());
   ASSERT_TRUE(t_upd_conflict->CommitStatement().ok());
   Status st_upd = mgr.Commit(t_upd_conflict.get());
   EXPECT_EQ(st_upd.sql_state(), SqlState::SERIALIZATION_FAILURE);
@@ -3012,8 +3026,8 @@ TEST(TxnMvccTest, Stage1ConflictCheckSeesInFlightStage2MemTableWrites) {
 
 TEST(TxnMvccTest,
      Stage2SyncWalFailurePoisonsFailStopFreezesVisibleTsAndWakesBarrier) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_stage2_poison_test";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_stage2_poison_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
@@ -3160,7 +3174,8 @@ TEST(TxnMvccTest,
   EXPECT_FALSE(t_after->Get(MakeRowKey(1, 2)).value().has_value());
   EXPECT_FALSE(t_after->Get(MakeRowKey(1, 3)).value().has_value());
   ASSERT_TRUE(
-      t_after->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
+      t_after
+          ->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
           .ok());
   ASSERT_TRUE(t_after->CommitStatement().ok());
   Status st_after = mgr.Commit(t_after.get());
@@ -3349,8 +3364,9 @@ TEST(TxnMvccTest, ChangeStreamSubscribeVsInFlightCommitTriggersResync) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(TxnMvccTest,
-     ChunkedPreWriteHidesUncommittedChunksFromReadersAndSignalsOversizedChangeStream) {
+TEST(
+    TxnMvccTest,
+    ChunkedPreWriteHidesUncommittedChunksFromReadersAndSignalsOversizedChangeStream) {
   auto tmp = std::filesystem::temp_directory_path() /
              "rocksql_txn_chunked_reader_oversized_test";
   std::filesystem::remove_all(tmp);
@@ -3495,8 +3511,7 @@ TEST(TxnMvccTest,
   // T1 writes 300 rows (> 256 `max_write_locks_per_table`) into table 2.
   const std::string val(128, 's');
   for (int i = 2; i <= 301; ++i) {
-    ASSERT_TRUE(
-        t1->BufferPut(MakeRowKey(2, i), val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->BufferPut(MakeRowKey(2, i), val, WriteIntent::INSERT).ok());
   }
   ASSERT_TRUE(t1->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t1.get()).ok());
@@ -3528,9 +3543,9 @@ TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
   {
     auto seed = mgr.Begin();
     for (int i = 1; i <= kRows; ++i) {
-      ASSERT_TRUE(
-          seed->BufferPut(MakeRowKey(1, i), MakeRowValue(i), WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(seed->BufferPut(MakeRowKey(1, i), MakeRowValue(i),
+                                  WriteIntent::INSERT)
+                      .ok());
     }
     ASSERT_TRUE(seed->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(seed.get()).ok());
@@ -3607,7 +3622,8 @@ TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(TxnMvccTest, HasCommittedDataWritesAndCommittedDataIteratorSpillAndHalloween) {
+TEST(TxnMvccTest,
+     HasCommittedDataWritesAndCommittedDataIteratorSpillAndHalloween) {
   const auto tmp = std::filesystem::temp_directory_path() /
                    "rocksql_txn_committed_data_iter_test";
   std::filesystem::remove_all(tmp);
@@ -3664,10 +3680,9 @@ TEST(TxnMvccTest, HasCommittedDataWritesAndCommittedDataIteratorSpillAndHallowee
 
   const std::string updated_v10 = MakeRowValue(1010);
   ASSERT_TRUE(txn->BufferDelete(MakeRowKey(1, 5)).ok());
-  ASSERT_TRUE(
-      txn->BufferPut(MakeRowKey(1, 10), updated_v10,
-                     WriteIntent::UPDATE_OR_DELETE)
-          .ok());
+  ASSERT_TRUE(txn->BufferPut(MakeRowKey(1, 10), updated_v10,
+                             WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
   ASSERT_TRUE(txn->CommitStatement().ok());
 
   // In-flight statement 3 (must stay hidden from `NewCommittedDataIterator`).
@@ -3776,10 +3791,10 @@ TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
 
   {
     auto ddl_txn = mgr.Begin();
-    ASSERT_TRUE(
-        ddl_txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(kRewrittenTid),
-                              "rewritten_meta")
-            .ok());
+    ASSERT_TRUE(ddl_txn
+                    ->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(kRewrittenTid),
+                                   "rewritten_meta")
+                    .ok());
     for (int i = 1; i <= 20; ++i) {
       ASSERT_TRUE(ddl_txn
                       ->BufferPut(MakeRowKey(kRewrittenTid, i), MakeRowValue(i),
@@ -3799,15 +3814,17 @@ TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
   // OR a spurious `RESYNC_REQUIRED`.
   {
     std::vector<ChangeBatch> batches;
-    EXPECT_EQ(mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
-              ChangePollStatus::TIMEOUT);
+    EXPECT_EQ(
+        mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
+        ChangePollStatus::TIMEOUT);
     EXPECT_TRUE(batches.empty());
   }
   ASSERT_TRUE(sub_mid.has_value());
   {
     std::vector<ChangeBatch> batches;
-    EXPECT_EQ(mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
-              ChangePollStatus::TIMEOUT);
+    EXPECT_EQ(
+        mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
+        ChangePollStatus::TIMEOUT);
     EXPECT_TRUE(batches.empty());
   }
 
@@ -3815,29 +3832,29 @@ TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
   // cleanly to both subscribers.
   {
     auto dml = mgr.Begin();
-    ASSERT_TRUE(
-        dml->BufferPut(MakeRowKey(kNormalTid, 1), MakeRowValue(101),
-                       WriteIntent::INSERT)
-            .ok());
-    ASSERT_TRUE(
-        dml->BufferPut(MakeRowKey(kRewrittenTid, 99), MakeRowValue(99),
-                       WriteIntent::INSERT)
-            .ok());
+    ASSERT_TRUE(dml->BufferPut(MakeRowKey(kNormalTid, 1), MakeRowValue(101),
+                               WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(dml->BufferPut(MakeRowKey(kRewrittenTid, 99), MakeRowValue(99),
+                               WriteIntent::INSERT)
+                    .ok());
     ASSERT_TRUE(dml->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(dml.get()).ok());
   }
 
   {
     std::vector<ChangeBatch> batches;
-    ASSERT_EQ(mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
-              ChangePollStatus::OK);
+    ASSERT_EQ(
+        mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
+        ChangePollStatus::OK);
     ASSERT_EQ(batches.size(), 1u);
     EXPECT_EQ(batches[0].events.size(), 2u);
   }
   {
     std::vector<ChangeBatch> batches;
-    ASSERT_EQ(mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
-              ChangePollStatus::OK);
+    ASSERT_EQ(
+        mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
+        ChangePollStatus::OK);
     ASSERT_EQ(batches.size(), 1u);
     ASSERT_EQ(batches[0].events.size(), 1u);
     EXPECT_EQ(batches[0].events[0].table_id, kRewrittenTid);

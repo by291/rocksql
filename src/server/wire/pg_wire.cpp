@@ -19,11 +19,11 @@
 #include "server/wire/pg_wire_async.hpp"
 
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
-#include <sys/socket.h>
 
 #include <algorithm>
 #include <array>
@@ -277,11 +277,14 @@ Result<FrontendMessage> DecodeParseMessage(std::string_view payload) {
   PayloadReader r(payload, "Parse");
   ParseMsg msg;
 
-  if (Status st = r.ReadCString(&msg.stmt_name); !st.ok()) return st;
-  if (Status st = r.ReadCString(&msg.query); !st.ok()) return st;
+  if (Status st = r.ReadCString(&msg.stmt_name); !st.ok())
+    return st;
+  if (Status st = r.ReadCString(&msg.query); !st.ok())
+    return st;
 
   int16_t num_param_oids = 0;
-  if (Status st = r.ReadInt16(&num_param_oids); !st.ok()) return st;
+  if (Status st = r.ReadInt16(&num_param_oids); !st.ok())
+    return st;
   if (num_param_oids < 0) {
     return Status::Error(
         SqlState::PROTOCOL_VIOLATION,
@@ -291,11 +294,13 @@ Result<FrontendMessage> DecodeParseMessage(std::string_view payload) {
   msg.param_oids.reserve(static_cast<size_t>(num_param_oids));
   for (int16_t i = 0; i < num_param_oids; ++i) {
     uint32_t oid = 0;
-    if (Status st = r.ReadUInt32(&oid); !st.ok()) return st;
+    if (Status st = r.ReadUInt32(&oid); !st.ok())
+      return st;
     msg.param_oids.push_back(oid);
   }
 
-  if (Status st = r.EnsureFullyConsumed(); !st.ok()) return st;
+  if (Status st = r.EnsureFullyConsumed(); !st.ok())
+    return st;
   return FrontendMessage{std::move(msg)};
 }
 
@@ -308,12 +313,15 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   PayloadReader r(payload, "Bind");
   BindMsg msg;
 
-  if (Status st = r.ReadCString(&msg.portal_name); !st.ok()) return st;
-  if (Status st = r.ReadCString(&msg.stmt_name); !st.ok()) return st;
+  if (Status st = r.ReadCString(&msg.portal_name); !st.ok())
+    return st;
+  if (Status st = r.ReadCString(&msg.stmt_name); !st.ok())
+    return st;
 
   // 1. Parameter format codes.
   int16_t num_param_fmts = 0;
-  if (Status st = r.ReadInt16(&num_param_fmts); !st.ok()) return st;
+  if (Status st = r.ReadInt16(&num_param_fmts); !st.ok())
+    return st;
   if (num_param_fmts < 0) {
     return Status::Error(
         SqlState::PROTOCOL_VIOLATION,
@@ -322,13 +330,15 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   msg.param_formats.reserve(static_cast<size_t>(num_param_fmts));
   for (int16_t i = 0; i < num_param_fmts; ++i) {
     int16_t fmt = 0;
-    if (Status st = r.ReadInt16(&fmt); !st.ok()) return st;
+    if (Status st = r.ReadInt16(&fmt); !st.ok())
+      return st;
     msg.param_formats.push_back(fmt);
   }
 
   // 2. Parameter values (`-1` encodes SQL NULL).
   int16_t num_params = 0;
-  if (Status st = r.ReadInt16(&num_params); !st.ok()) return st;
+  if (Status st = r.ReadInt16(&num_params); !st.ok())
+    return st;
   if (num_params < 0) {
     return Status::Error(SqlState::PROTOCOL_VIOLATION,
                          "invalid negative parameter count in Bind message");
@@ -336,7 +346,8 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   msg.param_values.reserve(static_cast<size_t>(num_params));
   for (int16_t i = 0; i < num_params; ++i) {
     int32_t val_len = 0;
-    if (Status st = r.ReadInt32(&val_len); !st.ok()) return st;
+    if (Status st = r.ReadInt32(&val_len); !st.ok())
+      return st;
     if (val_len == -1) {
       msg.param_values.emplace_back(std::nullopt);
     } else if (val_len < -1) {
@@ -355,7 +366,8 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
 
   // 3. Result format codes.
   int16_t num_res_fmts = 0;
-  if (Status st = r.ReadInt16(&num_res_fmts); !st.ok()) return st;
+  if (Status st = r.ReadInt16(&num_res_fmts); !st.ok())
+    return st;
   if (num_res_fmts < 0) {
     return Status::Error(
         SqlState::PROTOCOL_VIOLATION,
@@ -364,11 +376,13 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   msg.result_formats.reserve(static_cast<size_t>(num_res_fmts));
   for (int16_t i = 0; i < num_res_fmts; ++i) {
     int16_t fmt = 0;
-    if (Status st = r.ReadInt16(&fmt); !st.ok()) return st;
+    if (Status st = r.ReadInt16(&fmt); !st.ok())
+      return st;
     msg.result_formats.push_back(fmt);
   }
 
-  if (Status st = r.EnsureFullyConsumed(); !st.ok()) return st;
+  if (Status st = r.EnsureFullyConsumed(); !st.ok())
+    return st;
   return FrontendMessage{std::move(msg)};
 }
 
@@ -380,14 +394,17 @@ Result<FrontendMessage> DecodeTargetNameMessage(std::string_view msg_name,
   PayloadReader r(payload, msg_name);
   MsgT msg;
 
-  if (Status st = r.ReadByte(&msg.target); !st.ok()) return st;
+  if (Status st = r.ReadByte(&msg.target); !st.ok())
+    return st;
   if (msg.target != 'S' && msg.target != 'P') {
     return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
                           "invalid PostgreSQL {} target byte", msg_name);
   }
 
-  if (Status st = r.ReadCString(&msg.name); !st.ok()) return st;
-  if (Status st = r.EnsureFullyConsumed(); !st.ok()) return st;
+  if (Status st = r.ReadCString(&msg.name); !st.ok())
+    return st;
+  if (Status st = r.EnsureFullyConsumed(); !st.ok())
+    return st;
   return FrontendMessage{std::move(msg)};
 }
 
@@ -397,17 +414,20 @@ Result<FrontendMessage> DecodeExecuteMessage(std::string_view payload) {
   PayloadReader r(payload, "Execute");
   ExecuteMsg msg;
 
-  if (Status st = r.ReadCString(&msg.portal_name); !st.ok()) return st;
+  if (Status st = r.ReadCString(&msg.portal_name); !st.ok())
+    return st;
 
   int32_t max_rows = 0;
-  if (Status st = r.ReadInt32(&max_rows); !st.ok()) return st;
+  if (Status st = r.ReadInt32(&max_rows); !st.ok())
+    return st;
   if (max_rows < 0) {
     return Status::Error(SqlState::PROTOCOL_VIOLATION,
                          "invalid negative max_rows in Execute message");
   }
   msg.max_rows = static_cast<uint32_t>(max_rows);
 
-  if (Status st = r.EnsureFullyConsumed(); !st.ok()) return st;
+  if (Status st = r.EnsureFullyConsumed(); !st.ok())
+    return st;
   return FrontendMessage{std::move(msg)};
 }
 

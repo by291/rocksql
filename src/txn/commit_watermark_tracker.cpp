@@ -34,8 +34,8 @@ Result<uint64_t> CommitWatermarkTracker::AllocateBatch(uint64_t count) {
   if (count > remaining) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
-        "MVCC timestamp allocation overflow (alloc_ts={}, count={})",
-        alloc_ts_, count);
+        "MVCC timestamp allocation overflow (alloc_ts={}, count={})", alloc_ts_,
+        count);
   }
 
   const uint64_t first_ts = alloc_ts_ + 1;
@@ -95,8 +95,7 @@ uint64_t CommitWatermarkTracker::CompleteContiguous(uint64_t first_ts,
     advanced = true;
   }
 
-  assert(cur_visible <= alloc_ts_ &&
-         "visible_ts_ advanced past alloc_ts_");
+  assert(cur_visible <= alloc_ts_ && "visible_ts_ advanced past alloc_ts_");
   if (advanced) {
     visible_ts_.store(cur_visible, std::memory_order_seq_cst);
   }
@@ -137,8 +136,7 @@ void CommitWatermarkTracker::RollbackOrSettle(uint64_t first_ts,
 }
 
 bool CommitWatermarkTracker::TryAdvanceIdleTs(uint64_t expected_ts) noexcept {
-  if (expected_ts == 0 ||
-      expected_ts == std::numeric_limits<uint64_t>::max()) {
+  if (expected_ts == 0 || expected_ts == std::numeric_limits<uint64_t>::max()) {
     return false;
   }
 
@@ -191,8 +189,7 @@ uint64_t CommitWatermarkTracker::CompleteLocked(uint64_t first_ts,
     advanced = true;
   }
 
-  assert(cur_visible <= alloc_ts_ &&
-         "visible_ts_ advanced past alloc_ts_");
+  assert(cur_visible <= alloc_ts_ && "visible_ts_ advanced past alloc_ts_");
   if (advanced) {
     // `seq_cst` store pairs with `VisibleTs()` (`seq_cst`) and
     // `ActiveTxnRegistry`'s Dekker pre-pin / `full_history_ts_low` publisher so

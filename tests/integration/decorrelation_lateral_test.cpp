@@ -44,8 +44,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshTestDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33c_decorr_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33c_decorr_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -56,7 +56,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -163,41 +164,40 @@ TEST_F(DecorrelationLateralTest, AnyAllAndNotIn3vlMarkJoin) {
         *s, "SELECT id FROM lhs WHERE x NOT IN (SELECT y FROM rhs_null)");
     EXPECT_TRUE(r_null.rows.empty());
 
-    QueryResult r_empty = ExecOk(
-        *s,
-        "SELECT id FROM lhs WHERE x NOT IN (SELECT y FROM rhs_empty) "
-        "ORDER BY id");
+    QueryResult r_empty =
+        ExecOk(*s,
+               "SELECT id FROM lhs WHERE x NOT IN (SELECT y FROM rhs_empty) "
+               "ORDER BY id");
     ASSERT_EQ(r_empty.rows.size(), 5u);
   }
 
   // 1c. All 6 operators for ANY & ALL in SELECT list (preserving exact 3VL:
   //     TRUE / FALSE / NULL!).
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT id, "
-        "  x = ANY (SELECT y FROM rhs_null) AS eq_any, "
-        "  x <> ANY (SELECT y FROM rhs_null) AS neq_any, "
-        "  x < ANY (SELECT y FROM rhs_null) AS lt_any, "
-        "  x <= ANY (SELECT y FROM rhs_null) AS lte_any, "
-        "  x > ANY (SELECT y FROM rhs_null) AS gt_any, "
-        "  x >= ANY (SELECT y FROM rhs_null) AS gte_any "
-        "FROM lhs ORDER BY id");
+    QueryResult r = ExecOk(*s,
+                           "SELECT id, "
+                           "  x = ANY (SELECT y FROM rhs_null) AS eq_any, "
+                           "  x <> ANY (SELECT y FROM rhs_null) AS neq_any, "
+                           "  x < ANY (SELECT y FROM rhs_null) AS lt_any, "
+                           "  x <= ANY (SELECT y FROM rhs_null) AS lte_any, "
+                           "  x > ANY (SELECT y FROM rhs_null) AS gt_any, "
+                           "  x >= ANY (SELECT y FROM rhs_null) AS gte_any "
+                           "FROM lhs ORDER BY id");
     ASSERT_EQ(r.rows.size(), 5u);
     // Row 1 (x=10) vs {15, NULL, 30}:
-    EXPECT_TRUE(r.rows[0][1].IsNull());       // 10 = ANY -> NULL
-    EXPECT_TRUE(r.rows[0][2].GetBool());      // 10 <> ANY -> TRUE (10<>15)
-    EXPECT_TRUE(r.rows[0][3].GetBool());      // 10 < ANY -> TRUE
-    EXPECT_TRUE(r.rows[0][4].GetBool());      // 10 <= ANY -> TRUE
-    EXPECT_TRUE(r.rows[0][5].IsNull());       // 10 > ANY -> NULL
-    EXPECT_TRUE(r.rows[0][6].IsNull());       // 10 >= ANY -> NULL
+    EXPECT_TRUE(r.rows[0][1].IsNull());   // 10 = ANY -> NULL
+    EXPECT_TRUE(r.rows[0][2].GetBool());  // 10 <> ANY -> TRUE (10<>15)
+    EXPECT_TRUE(r.rows[0][3].GetBool());  // 10 < ANY -> TRUE
+    EXPECT_TRUE(r.rows[0][4].GetBool());  // 10 <= ANY -> TRUE
+    EXPECT_TRUE(r.rows[0][5].IsNull());   // 10 > ANY -> NULL
+    EXPECT_TRUE(r.rows[0][6].IsNull());   // 10 >= ANY -> NULL
     // Row 3 (x=30) vs {15, NULL, 30}:
-    EXPECT_TRUE(r.rows[2][1].GetBool());      // 30 = ANY -> TRUE
-    EXPECT_TRUE(r.rows[2][2].GetBool());      // 30 <> ANY -> TRUE (30<>15)
-    EXPECT_TRUE(r.rows[2][3].IsNull());       // 30 < ANY -> NULL
-    EXPECT_TRUE(r.rows[2][4].GetBool());      // 30 <= ANY -> TRUE (30<=30)
-    EXPECT_TRUE(r.rows[2][5].GetBool());      // 30 > ANY -> TRUE (30>15)
-    EXPECT_TRUE(r.rows[2][6].GetBool());      // 30 >= ANY -> TRUE
+    EXPECT_TRUE(r.rows[2][1].GetBool());  // 30 = ANY -> TRUE
+    EXPECT_TRUE(r.rows[2][2].GetBool());  // 30 <> ANY -> TRUE (30<>15)
+    EXPECT_TRUE(r.rows[2][3].IsNull());   // 30 < ANY -> NULL
+    EXPECT_TRUE(r.rows[2][4].GetBool());  // 30 <= ANY -> TRUE (30<=30)
+    EXPECT_TRUE(r.rows[2][5].GetBool());  // 30 > ANY -> TRUE (30>15)
+    EXPECT_TRUE(r.rows[2][6].GetBool());  // 30 >= ANY -> TRUE
     // Row 5 (x=NULL) vs non-empty: ALL 6 are NULL.
     for (size_t c = 1; c <= 6; ++c) {
       EXPECT_TRUE(r.rows[4][c].IsNull()) << "col=" << c;
@@ -205,16 +205,15 @@ TEST_F(DecorrelationLateralTest, AnyAllAndNotIn3vlMarkJoin) {
   }
 
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT id, "
-        "  x = ALL (SELECT y FROM rhs_clean) AS eq_all, "
-        "  x <> ALL (SELECT y FROM rhs_clean) AS neq_all, "
-        "  x < ALL (SELECT y FROM rhs_clean) AS lt_all, "
-        "  x <= ALL (SELECT y FROM rhs_clean) AS lte_all, "
-        "  x > ALL (SELECT y FROM rhs_clean) AS gt_all, "
-        "  x >= ALL (SELECT y FROM rhs_clean) AS gte_all "
-        "FROM lhs ORDER BY id");
+    QueryResult r = ExecOk(*s,
+                           "SELECT id, "
+                           "  x = ALL (SELECT y FROM rhs_clean) AS eq_all, "
+                           "  x <> ALL (SELECT y FROM rhs_clean) AS neq_all, "
+                           "  x < ALL (SELECT y FROM rhs_clean) AS lt_all, "
+                           "  x <= ALL (SELECT y FROM rhs_clean) AS lte_all, "
+                           "  x > ALL (SELECT y FROM rhs_clean) AS gt_all, "
+                           "  x >= ALL (SELECT y FROM rhs_clean) AS gte_all "
+                           "FROM lhs ORDER BY id");
     ASSERT_EQ(r.rows.size(), 5u);
     // Row 1 (x=10) vs {15, 25, 30}:
     EXPECT_FALSE(r.rows[0][1].GetBool());
@@ -238,12 +237,11 @@ TEST_F(DecorrelationLateralTest, AnyAllAndNotIn3vlMarkJoin) {
 
   // 1d. Empty RHS: `ANY` -> FALSE, `ALL` -> TRUE (even when `x IS NULL`!).
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT id, "
-        "  x > ANY (SELECT y FROM rhs_empty) AS gt_any, "
-        "  x > ALL (SELECT y FROM rhs_empty) AS gt_all "
-        "FROM lhs WHERE id = 5");
+    QueryResult r = ExecOk(*s,
+                           "SELECT id, "
+                           "  x > ANY (SELECT y FROM rhs_empty) AS gt_any, "
+                           "  x > ALL (SELECT y FROM rhs_empty) AS gt_all "
+                           "FROM lhs WHERE id = 5");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_FALSE(r.rows[0][1].GetBool());
     EXPECT_TRUE(r.rows[0][2].GetBool());
@@ -338,11 +336,11 @@ TEST_F(DecorrelationLateralTest, DisjunctiveCaseSelectListAndFaultSafety) {
   // 2c. Fault-safety: `CASE WHEN a.x > 0 THEN (SELECT 10 / a.x) ELSE 0 END`
   //     MUST NOT raise division-by-zero (`22012`) when `a.x = 0`!
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT a.id, "
-        "  CASE WHEN a.x > 0 THEN (SELECT 10 / a.x) ELSE 0 END "
-        "FROM a ORDER BY a.id");
+    QueryResult r =
+        ExecOk(*s,
+               "SELECT a.id, "
+               "  CASE WHEN a.x > 0 THEN (SELECT 10 / a.x) ELSE 0 END "
+               "FROM a ORDER BY a.id");
     ASSERT_EQ(r.rows.size(), 4u);
     EXPECT_EQ(r.rows[0][1].GetInt4(), 1);
     EXPECT_EQ(r.rows[1][1].GetInt4(), 0);
@@ -353,10 +351,10 @@ TEST_F(DecorrelationLateralTest, DisjunctiveCaseSelectListAndFaultSafety) {
   // 2d. Fault-safety: `WHERE a.x > 0 AND (SELECT 10 / a.x) > 1` MUST NOT fault
   //     on rows with `a.x = 0`.
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT a.id FROM a WHERE a.x > 0 AND (SELECT 10 / a.x) > 1 "
-        "ORDER BY a.id");
+    QueryResult r =
+        ExecOk(*s,
+               "SELECT a.id FROM a WHERE a.x > 0 AND (SELECT 10 / a.x) > 1 "
+               "ORDER BY a.id");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 3);
   }
@@ -401,11 +399,11 @@ TEST_F(DecorrelationLateralTest, DisjunctiveCaseSelectListAndFaultSafety) {
 // 3. Scalar SINGLE, Full Count-Bug Gauntlet, Non-Equi & 2-Level Nested Agg
 // -----------------------------------------------------------------------------
 
-TEST_F(DecorrelationLateralTest,
-       ScalarSingleCountBugAndMultiLevelCorrelation) {
+TEST_F(DecorrelationLateralTest, ScalarSingleCountBugAndMultiLevelCorrelation) {
   auto s = MakeSession();
 
-  ExecOk(*s, "CREATE TABLE a (id INT PRIMARY KEY, k INT, tag TEXT, thresh INT)");
+  ExecOk(*s,
+         "CREATE TABLE a (id INT PRIMARY KEY, k INT, tag TEXT, thresh INT)");
   ExecOk(*s, "CREATE TABLE b (id INT PRIMARY KEY, a_id INT, k INT, v INT)");
   ExecOk(*s, "CREATE TABLE c (b_id INT, tag TEXT, z INT)");
   ExecOk(*s, "CREATE TABLE empty_a (id INT PRIMARY KEY, k INT)");
@@ -433,8 +431,7 @@ TEST_F(DecorrelationLateralTest,
   //     NOT raise `21000`; unique match returns value; 0 matches returns NULL.
   {
     Status st = ExecErr(
-        *s,
-        "SELECT a.id, (SELECT b.v FROM b WHERE b.a_id = a.id) FROM a");
+        *s, "SELECT a.id, (SELECT b.v FROM b WHERE b.a_id = a.id) FROM a");
     EXPECT_EQ(st.sql_state(), SqlState::CARDINALITY_VIOLATION);
 
     QueryResult empty_r = ExecOk(
@@ -465,8 +462,10 @@ TEST_F(DecorrelationLateralTest,
         "  (SELECT SUM(COALESCE(b.v, 1)) FROM b WHERE b.k = a.k) AS sum_coal, "
         "  (SELECT BOOL_AND(b.v IS NULL) FROM b WHERE b.k = a.k) AS band_null, "
         "  (SELECT COUNT(DISTINCT b.v) FROM b WHERE b.k = a.k) AS cnt_dist, "
-        "  (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) = 0) AS hav0, "
-        "  (SELECT COUNT(*) FROM b WHERE b.k IS NOT DISTINCT FROM a.k) AS ndf_cnt "
+        "  (SELECT COUNT(*) FROM b WHERE b.k = a.k HAVING COUNT(*) = 0) AS "
+        "hav0, "
+        "  (SELECT COUNT(*) FROM b WHERE b.k IS NOT DISTINCT FROM a.k) AS "
+        "ndf_cnt "
         "FROM a ORDER BY a.id";
     const std::string plan = ExplainText(*s, sql);
     EXPECT_EQ(plan.find("SubPlan"), std::string::npos) << plan;
@@ -486,10 +485,10 @@ TEST_F(DecorrelationLateralTest,
     // id=3 (k=30, 0 matching rows — classic Count Bug!):
     EXPECT_EQ(r.rows[2][1].GetInt8(), 0);
     EXPECT_EQ(r.rows[2][2].GetInt8(), 1);
-    EXPECT_TRUE(r.rows[2][3].IsNull());   // NOT 1!
-    EXPECT_TRUE(r.rows[2][4].IsNull());   // NOT true!
+    EXPECT_TRUE(r.rows[2][3].IsNull());  // NOT 1!
+    EXPECT_TRUE(r.rows[2][4].IsNull());  // NOT true!
     EXPECT_EQ(r.rows[2][5].GetInt8(), 0);
-    EXPECT_EQ(r.rows[2][6].GetInt8(), 0); // HAVING COUNT(*) = 0 matches!
+    EXPECT_EQ(r.rows[2][6].GetInt8(), 0);  // HAVING COUNT(*) = 0 matches!
     EXPECT_EQ(r.rows[2][7].GetInt8(), 0);
 
     // id=4 (k=NULL): `b.k = a.k` matches 0 rows, `IS NOT DISTINCT FROM` matches 1!
@@ -545,15 +544,14 @@ TEST_F(DecorrelationLateralTest,
 
   // 3e. Correlated `UNION` / `EXCEPT` / `WINDOW` inside subqueries.
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT a.id, "
-        "  (SELECT COUNT(*) FROM ("
-        "     SELECT b.v FROM b WHERE b.a_id = a.id "
-        "     UNION "
-        "     SELECT a.thresh"
-        "   ) u) AS u_cnt "
-        "FROM a WHERE a.id <= 3 ORDER BY a.id");
+    QueryResult r = ExecOk(*s,
+                           "SELECT a.id, "
+                           "  (SELECT COUNT(*) FROM ("
+                           "     SELECT b.v FROM b WHERE b.a_id = a.id "
+                           "     UNION "
+                           "     SELECT a.thresh"
+                           "   ) u) AS u_cnt "
+                           "FROM a WHERE a.id <= 3 ORDER BY a.id");
     ASSERT_EQ(r.rows.size(), 3u);
     // id=1: {10, NULL} U {5} = 3; id=2: {20} U {15} = 2; id=3: {} U {25} = 1.
     EXPECT_EQ(r.rows[0][1].GetInt8(), 3);
@@ -566,8 +564,7 @@ TEST_F(DecorrelationLateralTest,
 // 4. LATERAL Derived Tables, Top-N, Table Functions, Scoping & DML
 // -----------------------------------------------------------------------------
 
-TEST_F(DecorrelationLateralTest,
-       LateralDerivedTablesTopNTableFuncsAndScoping) {
+TEST_F(DecorrelationLateralTest, LateralDerivedTablesTopNTableFuncsAndScoping) {
   auto s = MakeSession();
 
   ExecOk(*s, "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT, n INT)");
@@ -622,14 +619,14 @@ TEST_F(DecorrelationLateralTest,
   // 4b. `LEFT JOIN LATERAL` with constant/COALESCE projection preserves NULL
   //     padding on unmatched outer rows (I2 invariant!).
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT d.id, s.tag "
-        "FROM dept d "
-        "LEFT JOIN LATERAL ("
-        "  SELECT COALESCE(e.name, 'x') AS tag FROM emp e WHERE e.dept_id = d.id"
-        ") s ON TRUE "
-        "WHERE d.id IN (2, 3) ORDER BY d.id");
+    QueryResult r = ExecOk(*s,
+                           "SELECT d.id, s.tag "
+                           "FROM dept d "
+                           "LEFT JOIN LATERAL ("
+                           "  SELECT COALESCE(e.name, 'x') AS tag FROM emp e "
+                           "WHERE e.dept_id = d.id"
+                           ") s ON TRUE "
+                           "WHERE d.id IN (2, 3) ORDER BY d.id");
     ASSERT_EQ(r.rows.size(), 2u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 2);
     EXPECT_TRUE(r.rows[0][1].IsNull());
@@ -646,12 +643,12 @@ TEST_F(DecorrelationLateralTest,
         "LATERAL (SELECT e.name FROM emp e WHERE e.dept_id = d.id LIMIT 0) s");
     EXPECT_TRUE(r_in.rows.empty());
 
-    QueryResult r_left = ExecOk(
-        *s,
-        "SELECT d.id, s.name FROM dept d "
-        "LEFT JOIN LATERAL ("
-        "  SELECT e.name FROM emp e WHERE e.dept_id = d.id LIMIT 0"
-        ") s ON TRUE ORDER BY d.id");
+    QueryResult r_left =
+        ExecOk(*s,
+               "SELECT d.id, s.name FROM dept d "
+               "LEFT JOIN LATERAL ("
+               "  SELECT e.name FROM emp e WHERE e.dept_id = d.id LIMIT 0"
+               ") s ON TRUE ORDER BY d.id");
     ASSERT_EQ(r_left.rows.size(), 4u);
     for (const auto& row : r_left.rows) {
       EXPECT_TRUE(row[1].IsNull());
@@ -661,18 +658,17 @@ TEST_F(DecorrelationLateralTest,
   // 4d. Dynamic `LIMIT $1 OFFSET $2` inside `LATERAL` falls back cleanly to
   //     `DependentJoin` with exact prepared-parameter execution.
   {
-    ASSERT_TRUE(
-        s->Parse("lat_dyn",
-                 "SELECT d.id, s.name FROM dept d "
-                 "LEFT JOIN LATERAL ("
-                 "  SELECT e.name FROM emp e WHERE e.dept_id = d.id "
-                 "  ORDER BY e.score DESC LIMIT $1 OFFSET $2"
-                 ") s ON TRUE ORDER BY d.id",
-                 {})
-            .ok());
-    ASSERT_TRUE(
-        s->BindText("lat_dyn_p", "lat_dyn", {std::string("1"), std::string("1")})
-            .ok());
+    ASSERT_TRUE(s->Parse("lat_dyn",
+                         "SELECT d.id, s.name FROM dept d "
+                         "LEFT JOIN LATERAL ("
+                         "  SELECT e.name FROM emp e WHERE e.dept_id = d.id "
+                         "  ORDER BY e.score DESC LIMIT $1 OFFSET $2"
+                         ") s ON TRUE ORDER BY d.id",
+                         {})
+                    .ok());
+    ASSERT_TRUE(s->BindText("lat_dyn_p", "lat_dyn",
+                            {std::string("1"), std::string("1")})
+                    .ok());
     auto res = s->ExecutePortal("lat_dyn_p", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 4u);
@@ -700,11 +696,11 @@ TEST_F(DecorrelationLateralTest,
     EXPECT_EQ(r.rows[3][0].GetInt4(), 3);
     EXPECT_EQ(r.rows[4][1].GetInt4(), 2);
 
-    QueryResult r_left = ExecOk(
-        *s,
-        "SELECT d.id, g.x FROM dept d "
-        "LEFT JOIN LATERAL generate_series(1, d.n) g(x) ON TRUE "
-        "ORDER BY d.id, g.x NULLS LAST");
+    QueryResult r_left =
+        ExecOk(*s,
+               "SELECT d.id, g.x FROM dept d "
+               "LEFT JOIN LATERAL generate_series(1, d.n) g(x) ON TRUE "
+               "ORDER BY d.id, g.x NULLS LAST");
     ASSERT_EQ(r_left.rows.size(), 7u);
     EXPECT_EQ(r_left.rows[3][0].GetInt4(), 2);
     EXPECT_TRUE(r_left.rows[3][1].IsNull());
@@ -714,14 +710,14 @@ TEST_F(DecorrelationLateralTest,
 
   // 4f. Parenthesized multi-level `LATERAL`: `a JOIN (b JOIN LATERAL c)`.
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT d.id, e.id, s.total "
-        "FROM dept d "
-        "JOIN ("
-        "  emp e JOIN LATERAL (SELECT d.n + e.score AS total) s ON TRUE"
-        ") ON d.id = e.dept_id "
-        "ORDER BY e.id");
+    QueryResult r =
+        ExecOk(*s,
+               "SELECT d.id, e.id, s.total "
+               "FROM dept d "
+               "JOIN ("
+               "  emp e JOIN LATERAL (SELECT d.n + e.score AS total) s ON TRUE"
+               ") ON d.id = e.dept_id "
+               "ORDER BY e.id");
     ASSERT_EQ(r.rows.size(), 4u);
     EXPECT_EQ(r.rows[0][2].GetInt4(), 98);  // 3 + 95
     EXPECT_EQ(r.rows[1][2].GetInt4(), 83);  // 3 + 80
@@ -731,16 +727,16 @@ TEST_F(DecorrelationLateralTest,
 
   // 4g. `LATERAL` referencing outer materialized CTE + local materialized CTE.
   {
-    QueryResult r = ExecOk(
-        *s,
-        "WITH outer_c AS MATERIALIZED (SELECT id, n FROM dept WHERE n IS NOT NULL) "
-        "SELECT o.id, s.cnt FROM outer_c o, "
-        "LATERAL ("
-        "  WITH local_c AS MATERIALIZED ("
-        "    SELECT score FROM emp WHERE dept_id = o.id"
-        "  ) "
-        "  SELECT COUNT(*) AS cnt FROM local_c"
-        ") s ORDER BY o.id");
+    QueryResult r = ExecOk(*s,
+                           "WITH outer_c AS MATERIALIZED (SELECT id, n FROM "
+                           "dept WHERE n IS NOT NULL) "
+                           "SELECT o.id, s.cnt FROM outer_c o, "
+                           "LATERAL ("
+                           "  WITH local_c AS MATERIALIZED ("
+                           "    SELECT score FROM emp WHERE dept_id = o.id"
+                           "  ) "
+                           "  SELECT COUNT(*) AS cnt FROM local_c"
+                           ") s ORDER BY o.id");
     ASSERT_EQ(r.rows.size(), 3u);
     EXPECT_EQ(r.rows[0][1].GetInt8(), 3);
     EXPECT_EQ(r.rows[1][1].GetInt8(), 0);
@@ -779,13 +775,13 @@ TEST_F(DecorrelationLateralTest,
   // 4i. left-filter pushdown: `WHERE d.id = 1` pushes into `__decorr_outer`
   //     so `IndexScan on dept using PRIMARY` runs before materializing outer.
   {
-    const std::string plan = ExplainText(
-        *s,
-        "SELECT d.id, s.cnt FROM dept d "
-        "JOIN LATERAL ("
-        "  SELECT COUNT(*) AS cnt FROM emp e WHERE e.dept_id = d.id"
-        ") s ON TRUE "
-        "WHERE d.id = 1");
+    const std::string plan =
+        ExplainText(*s,
+                    "SELECT d.id, s.cnt FROM dept d "
+                    "JOIN LATERAL ("
+                    "  SELECT COUNT(*) AS cnt FROM emp e WHERE e.dept_id = d.id"
+                    ") s ON TRUE "
+                    "WHERE d.id = 1");
     EXPECT_NE(plan.find("IndexScan on dept using PRIMARY"), std::string::npos)
         << plan;
   }
@@ -793,18 +789,19 @@ TEST_F(DecorrelationLateralTest,
   // 4j. Single-table keyless DML (`UPDATE`/`DELETE`) with decorrelated
   //     `NOT IN` and correlated scalar aggregate preserves hidden `_rowid`.
   {
-    QueryResult upd = ExecOk(
-        *s,
-        "UPDATE keyless_t SET v = v + 100 "
-        "WHERE keyless_t.k NOT IN (SELECT dept_id FROM emp) "
-        "   OR keyless_t.v < (SELECT MAX(score) FROM emp WHERE dept_id = keyless_t.k)");
+    QueryResult upd =
+        ExecOk(*s,
+               "UPDATE keyless_t SET v = v + 100 "
+               "WHERE keyless_t.k NOT IN (SELECT dept_id FROM emp) "
+               "   OR keyless_t.v < (SELECT MAX(score) FROM emp WHERE dept_id "
+               "= keyless_t.k)");
     // k=1 (10 < 95) -> 110; k=2 (NOT IN {1,3}) -> 120; k=3 (30 < 70) -> 130
     EXPECT_EQ(upd.rows_affected, 3u);
 
-    QueryResult del = ExecOk(
-        *s,
-        "DELETE FROM keyless_t "
-        "WHERE keyless_t.k NOT IN (SELECT dept_id FROM emp)");
+    QueryResult del =
+        ExecOk(*s,
+               "DELETE FROM keyless_t "
+               "WHERE keyless_t.k NOT IN (SELECT dept_id FROM emp)");
     EXPECT_EQ(del.rows_affected, 1u);
 
     QueryResult chk = ExecOk(*s, "SELECT k, v FROM keyless_t ORDER BY k");
@@ -863,10 +860,10 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
 
   // 5b. Spilled correlated `> ANY` (`HashJoin [MARK]` with `mark_test_expr`).
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT COUNT(*) FROM big_a a "
-        "WHERE a.id > ANY (SELECT b.v FROM big_b b WHERE b.k = a.k)");
+    QueryResult r =
+        ExecOk(*s,
+               "SELECT COUNT(*) FROM big_a a "
+               "WHERE a.id > ANY (SELECT b.v FROM big_b b WHERE b.k = a.k)");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_GT(r.rows[0][0].GetInt8(), 0);
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
@@ -875,13 +872,13 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
   // 5c. Spilled `HashJoin [SINGLE]`: unique subset succeeds, duplicate subset
   //     raises `21000` AND cleans up all `.spill` files!
   {
-    QueryResult ok_r = ExecOk(
-        *s,
-        "SELECT COUNT(*), SUM(sv) FROM ("
-        "  SELECT a.id, "
-        "         (SELECT b.v FROM big_b b WHERE b.id = a.id) AS sv "
-        "  FROM big_a a"
-        ") q");
+    QueryResult ok_r =
+        ExecOk(*s,
+               "SELECT COUNT(*), SUM(sv) FROM ("
+               "  SELECT a.id, "
+               "         (SELECT b.v FROM big_b b WHERE b.id = a.id) AS sv "
+               "  FROM big_a a"
+               ") q");
     ASSERT_EQ(ok_r.rows.size(), 1u);
     EXPECT_EQ(ok_r.rows[0][0].GetInt8(), 1500);
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
@@ -912,9 +909,9 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
   {
     auto cancel_sess = MakeSession();
     ExecOk(*cancel_sess, "SET statement_timeout = '30ms'");
-    Status st = ExecErr(
-        *cancel_sess,
-        "SELECT COUNT(*) FROM big_a a, generate_series(1, 50000) g(x)");
+    Status st =
+        ExecErr(*cancel_sess,
+                "SELECT COUNT(*) FROM big_a a, generate_series(1, 50000) g(x)");
     EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
   }
@@ -928,7 +925,8 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   auto s = MakeSession();
 
   ExecOk(*s, "CREATE TABLE ra (id INT PRIMARY KEY, x INT, flag BOOLEAN)");
-  ExecOk(*s, "CREATE TABLE rb (id INT PRIMARY KEY, k INT, v INT, flag BOOLEAN)");
+  ExecOk(*s,
+         "CREATE TABLE rb (id INT PRIMARY KEY, k INT, v INT, flag BOOLEAN)");
   ExecOk(*s, "CREATE TABLE rc (id INT PRIMARY KEY, z INT, flag BOOLEAN)");
   ExecOk(*s, "CREATE TABLE rd (id INT PRIMARY KEY, z INT)");
   ExecOk(*s, "CREATE TABLE rempty (id INT PRIMARY KEY, x INT)");
@@ -978,34 +976,34 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   // in-place, preserving `VALUES`, `SELECT DISTINCT ... ORDER BY`, and
   // `UNION ... ORDER BY` with cross-type numeric widening.
   {
-    QueryResult r_vals = ExecOk(
-        *s,
-        "SELECT 1.5 IN (VALUES (1), (2)), "
-        "       1::INT8 IN (VALUES (1::INT4)), "
-        "       1::INT8 > ANY (VALUES (0::INT4), (2::INT4)), "
-        "       5::INT8 > ALL (VALUES (1::INT4), (2::INT4))");
+    QueryResult r_vals =
+        ExecOk(*s,
+               "SELECT 1.5 IN (VALUES (1), (2)), "
+               "       1::INT8 IN (VALUES (1::INT4)), "
+               "       1::INT8 > ANY (VALUES (0::INT4), (2::INT4)), "
+               "       5::INT8 > ALL (VALUES (1::INT4), (2::INT4))");
     ASSERT_EQ(r_vals.rows.size(), 1u);
     EXPECT_FALSE(r_vals.rows[0][0].GetBool());
     EXPECT_TRUE(r_vals.rows[0][1].GetBool());
     EXPECT_TRUE(r_vals.rows[0][2].GetBool());
     EXPECT_TRUE(r_vals.rows[0][3].GetBool());
 
-    QueryResult r_dist = ExecOk(
-        *s,
-        "SELECT 1::INT8 IN (SELECT DISTINCT id FROM rt4 ORDER BY id), "
-        "       1::INT8 IN (SELECT 1 UNION SELECT 2 ORDER BY 1)");
+    QueryResult r_dist =
+        ExecOk(*s,
+               "SELECT 1::INT8 IN (SELECT DISTINCT id FROM rt4 ORDER BY id), "
+               "       1::INT8 IN (SELECT 1 UNION SELECT 2 ORDER BY 1)");
     ASSERT_EQ(r_dist.rows.size(), 1u);
     EXPECT_TRUE(r_dist.rows[0][0].GetBool());
     EXPECT_TRUE(r_dist.rows[0][1].GetBool());
 
     // Decorrelated cross-type `INT8 IN (SELECT DISTINCT INT4 ORDER BY INT4)`
     // and `INT8 IN (VALUES (INT4))`.
-    QueryResult r_dec = ExecOk(
-        *s,
-        "SELECT t.id FROM rt8 t "
-        "WHERE t.id IN (SELECT DISTINCT id FROM rt4 ORDER BY id) "
-        "  AND t.id IN (VALUES (1), (2)) "
-        "ORDER BY t.id");
+    QueryResult r_dec =
+        ExecOk(*s,
+               "SELECT t.id FROM rt8 t "
+               "WHERE t.id IN (SELECT DISTINCT id FROM rt4 ORDER BY id) "
+               "  AND t.id IN (VALUES (1), (2)) "
+               "ORDER BY t.id");
     ASSERT_EQ(r_dec.rows.size(), 2u);
     EXPECT_EQ(r_dec.rows[0][0].GetInt8(), 1);
     EXPECT_EQ(r_dec.rows[1][0].GetInt8(), 2);
@@ -1014,10 +1012,10 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   // Finding 3: `TryFastPathUnnest` MUST NOT inline/push faulting `10 / b.v`
   // past correlated `WHERE b.k > a.id` guards in `SEMI`, `MARK`, or `SINGLE`.
   {
-    QueryResult r_semi = ExecOk(
-        *s,
-        "SELECT a.id FROM ra a "
-        "WHERE a.id = 5 AND a.x IN (SELECT 10 / b.v FROM rb b WHERE b.k > a.id)");
+    QueryResult r_semi = ExecOk(*s,
+                                "SELECT a.id FROM ra a "
+                                "WHERE a.id = 5 AND a.x IN (SELECT 10 / b.v "
+                                "FROM rb b WHERE b.k > a.id)");
     EXPECT_TRUE(r_semi.rows.empty());
 
     QueryResult r_mark = ExecOk(
@@ -1027,10 +1025,10 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
     ASSERT_EQ(r_mark.rows.size(), 1u);
     EXPECT_FALSE(r_mark.rows[0][1].GetBool());
 
-    QueryResult r_single = ExecOk(
-        *s,
-        "SELECT a.id, (SELECT 10 / b.v FROM rb b WHERE b.k > a.id) "
-        "FROM ra a WHERE a.id = 5");
+    QueryResult r_single =
+        ExecOk(*s,
+               "SELECT a.id, (SELECT 10 / b.v FROM rb b WHERE b.k > a.id) "
+               "FROM ra a WHERE a.id = 5");
     ASSERT_EQ(r_single.rows.size(), 1u);
     EXPECT_TRUE(r_single.rows[0][1].IsNull());
   }
@@ -1039,10 +1037,10 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   // NOT evaluate faulting inner `SELECT`/`WHERE` expressions eagerly when
   // `WHERE` filters out all outer rows or the outer table is empty.
   {
-    QueryResult r_proj = ExecOk(
-        *s,
-        "SELECT (SELECT 10 / b.v FROM rb b WHERE b.k = a.id) "
-        "FROM ra a WHERE a.id < 0");
+    QueryResult r_proj =
+        ExecOk(*s,
+               "SELECT (SELECT 10 / b.v FROM rb b WHERE b.k = a.id) "
+               "FROM ra a WHERE a.id < 0");
     EXPECT_TRUE(r_proj.rows.empty());
 
     QueryResult r_proj_where = ExecOk(
@@ -1051,10 +1049,10 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
         "FROM ra a WHERE a.id < 0");
     EXPECT_TRUE(r_proj_where.rows.empty());
 
-    QueryResult r_empty = ExecOk(
-        *s,
-        "SELECT e.id FROM rempty e "
-        "WHERE e.x = (SELECT b.id FROM rb b WHERE b.k = e.id AND 10 / b.v > 1)");
+    QueryResult r_empty = ExecOk(*s,
+                                 "SELECT e.id FROM rempty e "
+                                 "WHERE e.x = (SELECT b.id FROM rb b WHERE b.k "
+                                 "= e.id AND 10 / b.v > 1)");
     EXPECT_TRUE(r_empty.rows.empty());
   }
 
@@ -1062,18 +1060,18 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   // inside nested `BoundSubqueryExpr::test_expr` when `TryFastPathUnnest`
   // lifts correlated `LATERAL` filter predicates above `LogicalSubquery`.
   {
-    QueryResult r = ExecOk(
-        *s,
-        "SELECT a.id, s.id FROM ra a "
-        "LEFT JOIN LATERAL ("
-        "  SELECT b.id FROM rb b "
-        "  WHERE a.flag = b.flag "
-        "     OR (CASE WHEN b.flag THEN EXISTS ("
-        "           SELECT 1 FROM rc c "
-        "           WHERE c.flag OR (b.v IN (SELECT 10 / d.z FROM rd d))"
-        "         ) ELSE FALSE END)"
-        ") s ON TRUE "
-        "ORDER BY a.id, s.id");
+    QueryResult r =
+        ExecOk(*s,
+               "SELECT a.id, s.id FROM ra a "
+               "LEFT JOIN LATERAL ("
+               "  SELECT b.id FROM rb b "
+               "  WHERE a.flag = b.flag "
+               "     OR (CASE WHEN b.flag THEN EXISTS ("
+               "           SELECT 1 FROM rc c "
+               "           WHERE c.flag OR (b.v IN (SELECT 10 / d.z FROM rd d))"
+               "         ) ELSE FALSE END)"
+               ") s ON TRUE "
+               "ORDER BY a.id, s.id");
     // a(1, flag=true) matches b(11, flag=true);
     // a(5, flag=false) matches b(10, flag=false) via a.flag=b.flag AND b(11) via CASE!
     ASSERT_EQ(r.rows.size(), 3u);
@@ -1138,21 +1136,21 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
     EXPECT_EQ(r_semi.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(r_semi.rows[1][0].GetInt4(), 3);
 
-    QueryResult r_mark = ExecOk(
-        *s,
-        "SELECT o.id, "
-        "  o.id = ANY (SELECT CASE WHEN g.x = 2 THEN NULL ELSE g.x END "
-        "              FROM generate_series(1, o.lim) g(x)) "
-        "FROM lat_outer o ORDER BY o.id");
+    QueryResult r_mark =
+        ExecOk(*s,
+               "SELECT o.id, "
+               "  o.id = ANY (SELECT CASE WHEN g.x = 2 THEN NULL ELSE g.x END "
+               "              FROM generate_series(1, o.lim) g(x)) "
+               "FROM lat_outer o ORDER BY o.id");
     ASSERT_EQ(r_mark.rows.size(), 3u);
     EXPECT_TRUE(r_mark.rows[0][1].GetBool());   // id=1 hits 1 -> TRUE
     EXPECT_FALSE(r_mark.rows[1][1].GetBool());  // id=2 empty -> FALSE
     EXPECT_TRUE(r_mark.rows[2][1].GetBool());   // id=3 hits 3 -> TRUE
 
-    Status single_err = ExecErr(
-        *s,
-        "SELECT o.id, (SELECT g.x FROM generate_series(1, o.lim) g(x)) "
-        "FROM lat_outer o");
+    Status single_err =
+        ExecErr(*s,
+                "SELECT o.id, (SELECT g.x FROM generate_series(1, o.lim) g(x)) "
+                "FROM lat_outer o");
     EXPECT_EQ(single_err.sql_state(), SqlState::CARDINALITY_VIOLATION);
     EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
   }

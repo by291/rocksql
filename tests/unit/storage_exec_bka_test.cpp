@@ -99,20 +99,19 @@ TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
         const int32_t id = batch * 40 + i;
         const std::string lk = KeyCodec::EncodeTableLogicalKey(
             kTableId, std::vector<Value>{Value::MakeInt4(id)});
-        ASSERT_TRUE(
-            txn->BufferPut(lk, MakeLiveRow(id, "v_" + std::to_string(id)),
-                           WriteIntent::INSERT)
-                .ok());
+        ASSERT_TRUE(txn->BufferPut(lk,
+                                   MakeLiveRow(id, "v_" + std::to_string(id)),
+                                   WriteIntent::INSERT)
+                        .ok());
       }
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(txn_mgr.Commit(txn.get()).ok());
 
       // Flush memtable to SST after each batch to produce multiple SST files.
-      ASSERT_TRUE(
-          RocksEngineTestAccess::Db(engine.get())
-              ->Flush(rocksdb::FlushOptions(),
-                      RocksEngineTestAccess::CfData(engine.get()))
-              .ok());
+      ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                      ->Flush(rocksdb::FlushOptions(),
+                              RocksEngineTestAccess::CfData(engine.get()))
+                      .ok());
     }
   }
 
@@ -134,7 +133,8 @@ TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
         kTableId, std::vector<Value>{Value::MakeInt4(55)});
     std::string hit_val;
     uint64_t ts = 0;
-    auto hit_res = engine->GetAtTimestamp(hit_lk, rtxn->read_ts(), &hit_val, &ts);
+    auto hit_res =
+        engine->GetAtTimestamp(hit_lk, rtxn->read_ts(), &hit_val, &ts);
     ASSERT_TRUE(hit_res.ok()) << hit_res.status().message();
     ASSERT_TRUE(hit_res.value());
     EXPECT_LE(ts, rtxn->read_ts());
@@ -204,10 +204,10 @@ TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
   {
     auto t1 = txn_mgr.Begin();
     for (int32_t i = 1; i <= 10; ++i) {
-      ASSERT_TRUE(
-          t1->BufferPut(make_key(i), MakeLiveRow(i, "ts1_" + std::to_string(i)),
-                        WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(t1->BufferPut(make_key(i),
+                                MakeLiveRow(i, "ts1_" + std::to_string(i)),
+                                WriteIntent::INSERT)
+                      .ok());
     }
     ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(t1.get()).ok());
@@ -219,10 +219,9 @@ TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
 
   {
     auto t2 = txn_mgr.Begin();
-    ASSERT_TRUE(
-        t2->BufferPut(make_key(2), MakeLiveRow(2, "ts2_updated"),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(t2->BufferPut(make_key(2), MakeLiveRow(2, "ts2_updated"),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
     ASSERT_TRUE(t2->BufferDelete(make_key(3)).ok());
     ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(t2.get()).ok());
@@ -262,27 +261,25 @@ TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
   //    `write_buffer_` past 256 bytes) matches `Get()` bit-for-bit.
   {
     auto t3 = txn_mgr.Begin();
-    ASSERT_TRUE(
-        t3->BufferPut(make_key(4), MakeLiveRow(4, "ryow_overwritten_" +
-                                                      std::string(300, 'x')),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(t3->BufferPut(make_key(4),
+                              MakeLiveRow(4, "ryow_overwritten_" +
+                                                 std::string(300, 'x')),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
     ASSERT_TRUE(t3->BufferDelete(make_key(5)).ok());
     ASSERT_TRUE(t3->CommitStatement().ok());
 
     t3->Savepoint("sp1");
-    ASSERT_TRUE(
-        t3->BufferPut(make_key(6), MakeLiveRow(6, "sp_rolled_back"),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(t3->BufferPut(make_key(6), MakeLiveRow(6, "sp_rolled_back"),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
     ASSERT_TRUE(t3->CommitStatement().ok());
     ASSERT_TRUE(t3->RollbackToSavepoint("sp1").ok());
 
     // Uncommitted statement write on key 7 MUST remain invisible to MultiGet.
-    ASSERT_TRUE(
-        t3->BufferPut(make_key(7), MakeLiveRow(7, "uncommitted_stmt"),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(t3->BufferPut(make_key(7), MakeLiveRow(7, "uncommitted_stmt"),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
 
     const std::string k4 = make_key(4);
     const std::string k5 = make_key(5);
@@ -325,16 +322,14 @@ TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
     ASSERT_TRUE(ta->MultiGet(read_a).ok());
     ASSERT_TRUE(tb->MultiGet(read_b).ok());
 
-    ASSERT_TRUE(
-        ta->BufferPut(k2, MakeLiveRow(2, "skew_a"),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(ta->BufferPut(k2, MakeLiveRow(2, "skew_a"),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
     ASSERT_TRUE(ta->CommitStatement().ok());
 
-    ASSERT_TRUE(
-        tb->BufferPut(k1, MakeLiveRow(1, "skew_b"),
-                      WriteIntent::UPDATE_OR_DELETE)
-            .ok());
+    ASSERT_TRUE(tb->BufferPut(k1, MakeLiveRow(1, "skew_b"),
+                              WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
     ASSERT_TRUE(tb->CommitStatement().ok());
 
     ASSERT_TRUE(txn_mgr.Commit(ta.get()).ok());
@@ -392,9 +387,9 @@ Status PutIndexedRow(Transaction* txn, const TableCatalogEntry& tbl, int32_t id,
   bool has_null = false;
   const std::vector<Value> code_vals{Value::MakeInt4(code)};
   const std::vector<bool> asc{false};
-  const std::string code_key = KeyCodec::EncodeUniqueIndexKey(
-      tbl.table_id, tbl.indexes[0].index_id, code_vals, asc, pk_vals,
-      &has_null);
+  const std::string code_key =
+      KeyCodec::EncodeUniqueIndexKey(tbl.table_id, tbl.indexes[0].index_id,
+                                     code_vals, asc, pk_vals, &has_null);
   const std::string code_val =
       KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/!has_null, pk_vals);
   if (Status st = txn->BufferPut(code_key, code_val, intent); !st.ok()) {
@@ -439,7 +434,8 @@ std::vector<std::vector<Value>> DrainSource(PhysicalSource* src) {
 
 }  // namespace
 
-TEST(StorageExecBkaTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
+TEST(StorageExecBkaTest,
+     BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
   ScopedTestTempDir tmp("batched_index_multi_index");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -609,7 +605,8 @@ TEST(StorageExecBkaTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors
   txn_mgr.Abort(txn.get());
 }
 
-TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
+TEST(StorageExecBkaTest,
+     BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
   ScopedTestTempDir tmp("bka_inlj_unit");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -688,10 +685,10 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
 
     std::vector<Vector> key_vecs;
     key_vecs.push_back(std::move(key_vec));
-    ASSERT_TRUE(pk_scan
-                    .BatchPointLookup(key_vecs, 5, &inner_chunk, &mapping,
-                                      &total_hits)
-                    .ok());
+    ASSERT_TRUE(
+        pk_scan
+            .BatchPointLookup(key_vecs, 5, &inner_chunk, &mapping, &total_hits)
+            .ok());
 
     EXPECT_EQ(total_hits, 3u);
     EXPECT_EQ(inner_chunk.size(), 2u);
@@ -721,16 +718,18 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
       outer_rows = {
           {1, 20, 0}, {2, std::nullopt, 0}, {3, 20, 1}, {4, 990, 0},
           {5, 30, 0}, {6, 40, 0},           {7, 50, 0},
-      };
+  };
   for (size_t i = 0; i < outer_rows.size(); ++i) {
-    outer_chunk.data(0).SetValue(i, Value::MakeInt4(std::get<0>(outer_rows[i])));
+    outer_chunk.data(0).SetValue(i,
+                                 Value::MakeInt4(std::get<0>(outer_rows[i])));
     if (std::get<1>(outer_rows[i]).has_value()) {
       outer_chunk.data(1).SetValue(
           i, Value::MakeInt4(*std::get<1>(outer_rows[i])));
     } else {
       outer_chunk.data(1).SetNull(i);
     }
-    outer_chunk.data(2).SetValue(i, Value::MakeInt4(std::get<2>(outer_rows[i])));
+    outer_chunk.data(2).SetValue(i,
+                                 Value::MakeInt4(std::get<2>(outer_rows[i])));
   }
   outer_chunk.SetCardinality(outer_rows.size());
 
@@ -767,11 +766,11 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
       out_types.insert(out_types.end(), outer_types.begin(), outer_types.end());
     }
 
-    IndexNestedLoopProbeOp op(
-        jtype, outer_first, outer_types, inner_types, out_types, tbl,
-        make_unique_code_spec(covering), std::move(inner_proj),
-        std::move(inner_filter), std::move(residual), txn.get(), nullptr, tel,
-        inner_node);
+    IndexNestedLoopProbeOp op(jtype, outer_first, outer_types, inner_types,
+                              out_types, tbl, make_unique_code_spec(covering),
+                              std::move(inner_proj), std::move(inner_filter),
+                              std::move(residual), txn.get(), nullptr, tel,
+                              inner_node);
 
     std::vector<std::vector<Value>> results;
     DataChunk out;
@@ -853,9 +852,9 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
                              /*out_cap=*/3, nullptr, nullptr);
     ASSERT_EQ(left_rows.size(), 7u);
     EXPECT_EQ(left_rows[0][3].GetInt4(), 2);
-    EXPECT_TRUE(left_rows[1][3].IsNull());  // outer NULL key
+    EXPECT_TRUE(left_rows[1][3].IsNull());    // outer NULL key
     EXPECT_EQ(left_rows[2][3].GetInt4(), 2);  // duplicate outer key
-    EXPECT_TRUE(left_rows[3][3].IsNull());  // outer miss key 990
+    EXPECT_TRUE(left_rows[3][3].IsNull());    // outer miss key 990
     EXPECT_EQ(left_rows[4][3].GetInt4(), 3);
     EXPECT_EQ(left_rows[5][3].GetInt4(), 4);
     EXPECT_EQ(left_rows[6][3].GetInt4(), 5);
@@ -895,7 +894,8 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
 // Task 3: `DecodeLiveRowColumnsToChunk`, PK-Prefix RF Narrowing & Late Mat
 // =============================================================================
 
-TEST(StorageExecBkaTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
+TEST(StorageExecBkaTest,
+     DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
   const LogicalType int4_arr_type =
       LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_type = LogicalType::Struct(
@@ -981,56 +981,51 @@ TEST(StorageExecBkaTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTarg
       {0, 0}, {1, 1}, {4, 4}, {9, 9}, {13, 13},
   };
   const std::vector<ProjectedColumnTarget> late_targets = {
-      {2, 2},   {3, 3},   {5, 5},   {6, 6},  {7, 7},
-      {8, 8},   {10, 10}, {11, 11}, {12, 12}, {14, 14},
+      {2, 2}, {3, 3},   {5, 5},   {6, 6},   {7, 7},
+      {8, 8}, {10, 10}, {11, 11}, {12, 12}, {14, 14},
   };
 
   DataChunk split_chunk;
   split_chunk.Initialize(full_schema, 2);
-  ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, early_targets,
-                                  &split_chunk, 0)
-          .ok());
-  ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, early_targets,
-                                  &split_chunk, 1)
-          .ok());
-  ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, late_targets,
-                                  &split_chunk, 0)
-          .ok());
-  ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, late_targets,
-                                  &split_chunk, 1)
-          .ok());
+  ASSERT_TRUE(DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, early_targets,
+                                          &split_chunk, 0)
+                  .ok());
+  ASSERT_TRUE(DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, early_targets,
+                                          &split_chunk, 1)
+                  .ok());
+  ASSERT_TRUE(DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, late_targets,
+                                          &split_chunk, 0)
+                  .ok());
+  ASSERT_TRUE(DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, late_targets,
+                                          &split_chunk, 1)
+                  .ok());
   split_chunk.SetCardinality(2);
 
   for (size_t r = 0; r < 2; ++r) {
     for (size_t c = 0; c < full_schema.size(); ++c) {
-      EXPECT_EQ(split_chunk.data(c).GetValue(r),
-                full_chunk.data(c).GetValue(r))
+      EXPECT_EQ(split_chunk.data(c).GetValue(r), full_chunk.data(c).GetValue(r))
           << "mismatch at row=" << r << ", col=" << c;
     }
   }
 
   // Empty targets still validates row header & rejects empty/truncated payloads.
   const std::vector<ProjectedColumnTarget> empty_targets;
-  EXPECT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, empty_targets,
-                                  &split_chunk, 0)
-          .ok());
-  Status empty_st = DecodeLiveRowColumnsToChunk(
-      "", tbl, full_schema, empty_targets, &split_chunk, 0);
+  EXPECT_TRUE(DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, empty_targets,
+                                          &split_chunk, 0)
+                  .ok());
+  Status empty_st = DecodeLiveRowColumnsToChunk("", tbl, full_schema,
+                                                empty_targets, &split_chunk, 0);
   EXPECT_FALSE(empty_st.ok());
   EXPECT_EQ(empty_st.sql_state(), SqlState::INTERNAL_ERROR);
 
-  Status trunc_st = DecodeLiveRowColumnsToChunk(
-      "ab", tbl, full_schema, empty_targets, &split_chunk, 0);
+  Status trunc_st = DecodeLiveRowColumnsToChunk("ab", tbl, full_schema,
+                                                empty_targets, &split_chunk, 0);
   EXPECT_FALSE(trunc_st.ok());
   EXPECT_EQ(trunc_st.sql_state(), SqlState::INTERNAL_ERROR);
 }
 
-TEST(StorageExecBkaTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
+TEST(StorageExecBkaTest,
+     SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
   ScopedTestTempDir tmp("seq_scan_pk_rf_narrowing");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1070,15 +1065,15 @@ TEST(StorageExecBkaTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircu
     }
     ASSERT_TRUE(wtxn->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
-    ASSERT_TRUE(
-        RocksEngineTestAccess::Db(engine.get())
-            ->Flush(rocksdb::FlushOptions(),
-                    RocksEngineTestAccess::CfData(engine.get()))
-            .ok());
+    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                    ->Flush(rocksdb::FlushOptions(),
+                            RocksEngineTestAccess::CfData(engine.get()))
+                    .ok());
   }
 
   auto make_int4_rf = [](uint32_t id, int32_t lo, int32_t hi) {
-    auto st = std::make_shared<RuntimeFilterState>(id, LogicalType{TypeId::INT4});
+    auto st =
+        std::make_shared<RuntimeFilterState>(id, LogicalType{TypeId::INT4});
     st->total_build_rows = static_cast<uint64_t>(hi - lo + 1);
     for (int32_t v = lo; v <= hi; ++v) {
       st->RecordNonNullValue(Value::MakeInt4(v));
@@ -1161,7 +1156,8 @@ TEST(StorageExecBkaTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircu
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
-TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
+TEST(StorageExecBkaTest,
+     SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   ScopedTestTempDir tmp("seq_scan_two_stage_late_mat");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1208,7 +1204,8 @@ TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) 
   // aligned with Stage-2 late columns (`id`, `big_text`, `big_bytea`).
   {
     auto reg = std::make_shared<RuntimeFilterRegistry>();
-    auto rf = std::make_shared<RuntimeFilterState>(1, LogicalType{TypeId::INT4});
+    auto rf =
+        std::make_shared<RuntimeFilterState>(1, LogicalType{TypeId::INT4});
     rf->total_build_rows = 1;
     rf->RecordNonNullValue(Value::MakeInt4(2));
     rf->published = true;
@@ -1231,9 +1228,8 @@ TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) 
       const int32_t expected_id = static_cast<int32_t>(i * 4 + 2);
       EXPECT_EQ(rows[i][0].GetInt4(), expected_id);
       EXPECT_EQ(rows[i][1].GetInt4(), 2);
-      EXPECT_EQ(rows[i][2].GetText(),
-                "wide_" + std::to_string(expected_id) + "_" +
-                    std::string(64, 'a'));
+      EXPECT_EQ(rows[i][2].GetText(), "wide_" + std::to_string(expected_id) +
+                                          "_" + std::string(64, 'a'));
       EXPECT_EQ(rows[i][3].GetBytea(), "bin_" + std::to_string(expected_id));
     }
     EXPECT_EQ(tel.records[0].rf_filtered_rows, 15u);
@@ -1260,8 +1256,7 @@ TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) 
     ASSERT_EQ(rows.size(), 5u);
     EXPECT_EQ(rows[0][0].GetInt4(), 1);
     EXPECT_EQ(rows[4][0].GetInt4(), 17);
-    EXPECT_EQ(rows[4][2].GetText(),
-              "wide_17_" + std::string(64, 'a'));
+    EXPECT_EQ(rows[4][2].GetText(), "wide_17_" + std::string(64, 'a'));
 
     ASSERT_EQ(tel.records.size(), 2u);
     EXPECT_EQ(tel.records[0].actual_rows, 20u);  // scan_node (pre-filter)
@@ -1293,7 +1288,8 @@ TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) 
   // `{0, 1}`. `pushed_filter` MUST STILL be evaluated!
   {
     auto reg = std::make_shared<RuntimeFilterRegistry>();
-    auto rf = std::make_shared<RuntimeFilterState>(7, LogicalType{TypeId::INT4});
+    auto rf =
+        std::make_shared<RuntimeFilterState>(7, LogicalType{TypeId::INT4});
     rf->total_build_rows = 10;
     for (int32_t id = 1; id <= 10; ++id) {
       rf->RecordNonNullValue(Value::MakeInt4(id));
@@ -1345,7 +1341,8 @@ TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
     auto wtxn = txn_mgr.Begin();
     for (int32_t id = 1; id <= 64; ++id) {
       const std::vector<Value> pk{Value::MakeInt4(id)};
-      const std::vector<Value> row{Value::MakeInt4(id), Value::MakeInt4(id * 2)};
+      const std::vector<Value> row{Value::MakeInt4(id),
+                                   Value::MakeInt4(id * 2)};
       ASSERT_TRUE(
           wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
                           RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
@@ -1423,8 +1420,8 @@ TEST(StorageExecBkaTest,
       const std::vector<Value> pk{Value::MakeInt4(id)};
       const std::vector<Value> row{
           Value::MakeInt4(id),
-          Value::MakeInt4(id % 4),    // grp in {0, 1, 2, 3}
-          Value::MakeInt4(id * 10),   // tag
+          Value::MakeInt4(id % 4),   // grp in {0, 1, 2, 3}
+          Value::MakeInt4(id * 10),  // tag
       };
       ASSERT_TRUE(
           wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
@@ -1578,9 +1575,9 @@ TEST(StorageExecBkaTest,
   //    (staying on BKA-INLJ vs switching to HashJoin SeqScan) propagate
   //    `inner_rf_probes` identically across INNER, LEFT, SEMI, and ANTI!
   const std::vector<LogicalType> outer_types{LogicalType{TypeId::INT4}};
-  const std::vector<LogicalType> inner_types{
-      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT4}};
+  const std::vector<LogicalType> inner_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4}};
   const std::vector<RuntimeFilterProbeSpec> single_rf{
       RuntimeFilterProbeSpec{10, 1, 1}};  // grp == 1 -> ids {1, 5, 9, 13, 17}
 
@@ -1704,7 +1701,8 @@ TEST(StorageExecBkaTest,
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
-TEST(StorageExecBkaTest, NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) {
+TEST(StorageExecBkaTest,
+     NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) {
   ScopedTestTempDir tmp("non_bka_inlj_rf");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1749,12 +1747,11 @@ TEST(StorageExecBkaTest, NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) 
               .ok());
       const std::vector<Value> idx_vals{Value::MakeInt4(grp)};
       const std::vector<bool> idx_desc{false};
-      ASSERT_TRUE(
-          wtxn->BufferPut(KeyCodec::EncodeNonUniqueIndexKey(
-                              tbl->table_id, grp_idx.index_id, idx_vals,
-                              idx_desc, pk),
-                          std::string{}, WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(wtxn->BufferPut(KeyCodec::EncodeNonUniqueIndexKey(
+                                      tbl->table_id, grp_idx.index_id, idx_vals,
+                                      idx_desc, pk),
+                                  std::string{}, WriteIntent::INSERT)
+                      .ok());
     }
     ASSERT_TRUE(wtxn->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
@@ -1870,11 +1867,11 @@ TEST(StorageExecBkaTest, NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) 
   // 2. AlwaysFalse RF: short-circuits non-BKA `ResetForResolvedRanges()` ->
   //    `GetData()` with 0 matched rows.
   {
-    IndexNestedLoopProbeOp op(
-        JoinType::INNER, /*output_outer_first=*/true, outer_types, inner_types,
-        out_types, tbl, make_non_unique_spec(), {0, 1, 2}, nullptr, nullptr,
-        rtxn.get(), &ctx, nullptr, nullptr, std::nullopt,
-        {RuntimeFilterProbeSpec{21, 2, 2}});
+    IndexNestedLoopProbeOp op(JoinType::INNER, /*output_outer_first=*/true,
+                              outer_types, inner_types, out_types, tbl,
+                              make_non_unique_spec(), {0, 1, 2}, nullptr,
+                              nullptr, rtxn.get(), &ctx, nullptr, nullptr,
+                              std::nullopt, {RuntimeFilterProbeSpec{21, 2, 2}});
 
     DataChunk out;
     out.Initialize(out_types, kStandardVectorSize);

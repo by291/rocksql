@@ -243,8 +243,7 @@ Result<FunctionBindResult> ResolveStructFieldByName(
   }
 
   return Status::Error(SqlState::UNDEFINED_COLUMN,
-                       "column \"" + field_name +
-                           "\" not found in data type " +
+                       "column \"" + field_name + "\" not found in data type " +
                            input.args[0].type.Name());
 }
 

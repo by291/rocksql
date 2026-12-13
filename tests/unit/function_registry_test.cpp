@@ -93,10 +93,9 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
 
   // Catalog-dependent pg_catalog helpers must NOT be folded in stateless RBO.
   for (std::string_view name :
-       {"pg_get_indexdef", "pg_relation_is_publishable",
-        "pg_get_constraintdef", "pg_get_serial_sequence",
-        "pg_get_viewdef", "current_schema", "current_schemas",
-        "pg_table_is_visible", "format_type"}) {
+       {"pg_get_indexdef", "pg_relation_is_publishable", "pg_get_constraintdef",
+        "pg_get_serial_sequence", "pg_get_viewdef", "current_schema",
+        "current_schemas", "pg_table_is_visible", "format_type"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::CATALOG_DEPENDENT) << name;
@@ -107,8 +106,7 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   for (std::string_view name :
        {"abs", "lower", "upper", "length", "array_upper", "array_to_string",
         "__array_subscript", "__array_op_any", "__array_op_all",
-        "current_database", "version", "pg_get_userbyid",
-        "pg_get_expr",
+        "current_database", "version", "pg_get_userbyid", "pg_get_expr",
         "pg_partition_ancestors", "pg_get_statisticsobjdef_columns"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
@@ -196,7 +194,8 @@ TEST(FunctionRegistryTest, BoundExprEqualsAndNullSafety) {
 
   // Zero-arg constant function preserves VectorType::CONSTANT and handles empty
   // chunks safely.
-  PhysicalScalarFuncExpr version_call(version_fn, LogicalType{TypeId::TEXT}, {});
+  PhysicalScalarFuncExpr version_call(version_fn, LogicalType{TypeId::TEXT},
+                                      {});
   Vector out_const(LogicalType{TypeId::TEXT}, 1);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(version_call, single_row, &out_const,
                                            nullptr)
@@ -429,7 +428,8 @@ TEST(FunctionRegistryTest, ImmutableSingleShotBootstrapAndConcurrentLookup) {
   EXPECT_NE(builtins.LookupScalar("abs")->eval, nullptr);
 }
 
-TEST(FunctionRegistryTest, ConstantFoldingDegradesGracefullyWithoutConstEvalFn) {
+TEST(FunctionRegistryTest,
+     ConstantFoldingDegradesGracefullyWithoutConstEvalFn) {
   const ConstEvalFn saved = DefaultConstEvalFn();
   ASSERT_NE(saved, nullptr);
 

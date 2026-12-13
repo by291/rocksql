@@ -92,8 +92,9 @@ bool FilterPredicateHasInOrNeq(const BoundExpr* expr) noexcept {
 }
 
 // Single-pass zero-allocation walker populating `PlanFeatures`.
-void CollectPlanFeaturesRecursive(const LogicalPlanNode* node,
-                                  optimizer_detail::PlanFeatures* feat) noexcept {
+void CollectPlanFeaturesRecursive(
+    const LogicalPlanNode* node,
+    optimizer_detail::PlanFeatures* feat) noexcept {
   if (node == nullptr) {
     return;
   }
@@ -102,7 +103,8 @@ void CollectPlanFeaturesRecursive(const LogicalPlanNode* node,
   // first subquery expression is discovered.
   if (!feat->has_subquery_expr) {
     ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
-      if (!feat->has_subquery_expr && optimizer_detail::ExprHasSubquery(&expr)) {
+      if (!feat->has_subquery_expr &&
+          optimizer_detail::ExprHasSubquery(&expr)) {
         feat->has_subquery_expr = true;
       }
     });
@@ -388,9 +390,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   // Stage 2: Bounded dirty-flag fixed-point rewrite loop.
   // Every pass tracks exact tree mutation via `bool* changed`, eliminating the
   // need for whole-tree structural hashing or fragile OLTP whitelists.
-  const uint32_t max_iters =
-      std::clamp(ctx.config.max_rewrite_iterations, 1u,
-                 kMaxRewriteIterationsLimit);
+  const uint32_t max_iters = std::clamp(ctx.config.max_rewrite_iterations, 1u,
+                                        kMaxRewriteIterationsLimit);
   uint32_t iterations_run = 0;
   bool converged = false;
 
@@ -417,10 +418,9 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::OPT_NON_CONVERGE,
                       static_cast<int64_t>(iterations_run),
                       static_cast<int64_t>(max_iters));
-    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000,
-                        "optimizer_rewrite_non_converged",
-                        KV("iterations", iterations_run),
-                        KV("max_iters", max_iters));
+    RSQL_LOG_EVERY_N_MS(
+        OPTIMIZER, WARN, 5000, "optimizer_rewrite_non_converged",
+        KV("iterations", iterations_run), KV("max_iters", max_iters));
   }
 
   if (ctx.stats != nullptr) {

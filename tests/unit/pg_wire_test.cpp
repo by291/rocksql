@@ -33,8 +33,10 @@ struct SocketPairGuard {
   }
 
   ~SocketPairGuard() {
-    if (fds[0] >= 0) ::close(fds[0]);
-    if (fds[1] >= 0) ::close(fds[1]);
+    if (fds[0] >= 0)
+      ::close(fds[0]);
+    if (fds[1] >= 0)
+      ::close(fds[1]);
   }
 
   void CloseClient() {
@@ -123,7 +125,8 @@ void SendFrontendPacket(int fd, char type, std::string_view body) {
   }
 }
 
-void SendStartupPacket(int fd, uint32_t proto, std::string_view raw_kv_payload) {
+void SendStartupPacket(int fd, uint32_t proto,
+                       std::string_view raw_kv_payload) {
   uint32_t total = htonl(static_cast<uint32_t>(8 + raw_kv_payload.size()));
   uint32_t net_proto = htonl(proto);
   WriteRaw(fd, &total, 4);
@@ -334,9 +337,8 @@ TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
     WriteRaw(sp.fds[0], &type, 1);
     WriteRaw(sp.fds[0], &huge, 4);
 
-    auto res = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadMessage(s);
-    });
+    auto res = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadMessage(s); });
     EXPECT_FALSE(res.ok());
   }
 
@@ -359,9 +361,8 @@ TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
       }
     });
 
-    auto res = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadMessage(s);
-    });
+    auto res = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadMessage(s); });
     writer.join();
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(res.value()));
@@ -382,8 +383,9 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
       ColumnSchema{"txt", LogicalType{TypeId::TEXT}},
   };
   select_res.rows = {
-      {Value::MakeBool(true), Value::MakeInt4(42), Value::MakeInt8(9000000000LL),
-       Value::MakeFloat8(1.5), Value::MakeText("alice")},
+      {Value::MakeBool(true), Value::MakeInt4(42),
+       Value::MakeInt8(9000000000LL), Value::MakeFloat8(1.5),
+       Value::MakeText("alice")},
       {Value::Null(TypeId::BOOLEAN), Value::Null(TypeId::INT4),
        Value::Null(TypeId::INT8), Value::Null(TypeId::FLOAT8),
        Value::Null(TypeId::TEXT)},
@@ -417,7 +419,7 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
     pos += 2;
     EXPECT_EQ(ReadBeI32(rd.body.data() + pos), -1);  // type_mod
     pos += 4;
-    EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);   // format_code (text)
+    EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);  // format_code (text)
     pos += 2;
   }
   EXPECT_EQ(pos, rd.body.size());
@@ -428,7 +430,8 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
   pos = 0;
   EXPECT_EQ(ReadBeI16(r0.body.data()), 5);
   pos += 2;
-  const std::vector<std::string> expected_vals = {"t", "42", "9000000000", "1.5", "alice"};
+  const std::vector<std::string> expected_vals = {"t", "42", "9000000000",
+                                                  "1.5", "alice"};
   for (const auto& ev : expected_vals) {
     int32_t vlen = ReadBeI32(r0.body.data() + pos);
     pos += 4;
@@ -526,9 +529,8 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], frame, sizeof(frame));
 
-    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadStartupOrCancel(s);
-    });
+    auto outcome = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadStartupOrCancel(s); });
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
     ASSERT_TRUE(std::holds_alternative<CancelRequestPacket>(outcome.value()));
     const auto& cancel = std::get<CancelRequestPacket>(outcome.value());
@@ -546,26 +548,22 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], bad_len_frame, sizeof(bad_len_frame));
 
-    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadStartupOrCancel(s);
-    });
+    auto outcome = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadStartupOrCancel(s); });
     EXPECT_FALSE(outcome.ok());
     EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
   {
     SocketPairGuard sp;
     uint32_t oversized_frame[5] = {
-        htonl(20u),
-        htonl(PgWire::kCancelRequestCode),
-        htonl(4242u),
-        htonl(0x11223344u),
+        htonl(20u),         htonl(PgWire::kCancelRequestCode),
+        htonl(4242u),       htonl(0x11223344u),
         htonl(0x55667788u),
     };
     WriteRaw(sp.fds[0], oversized_frame, sizeof(oversized_frame));
 
-    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadStartupOrCancel(s);
-    });
+    auto outcome = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadStartupOrCancel(s); });
     EXPECT_FALSE(outcome.ok());
     EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
@@ -577,9 +575,8 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     SendStartupPacket(sp.fds[0], PgWire::kProtocolV3,
                       std::string_view(kv, sizeof(kv)));
 
-    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadStartupOrCancel(s);
-    });
+    auto outcome = wire_test::RunOnFd(
+        sp.fds[1], [](auto& s) { return wire_async::ReadStartupOrCancel(s); });
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
     ASSERT_TRUE(std::holds_alternative<StartupPacket>(outcome.value()));
     const auto& startup = std::get<StartupPacket>(outcome.value());

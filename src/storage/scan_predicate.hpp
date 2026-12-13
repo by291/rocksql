@@ -62,13 +62,13 @@ enum class ScanPredOp : uint8_t {
 //   - SQL `NULL` values are NEVER encoded into `encoded_lo`, `encoded_hi`, or
 //     `encoded_in`.
 struct PushedColumnPredicate {
-  uint32_t col_idx = 0;           // Logical index in `TableCatalogEntry::columns`
-  uint32_t col_id = 0;            // Immutable `ColumnDef::col_id`
+  uint32_t col_idx = 0;  // Logical index in `TableCatalogEntry::columns`
+  uint32_t col_id = 0;   // Immutable `ColumnDef::col_id`
   ScanPredOp op = ScanPredOp::EQ;
 
-  Value literal;                  // Used by EQ/NE/LT/LE/GT/GE and BETWEEN lo
-  Value literal_hi;               // Used by BETWEEN hi
-  std::vector<Value> in_values;   // Used by IN_LIST
+  Value literal;                 // Used by EQ/NE/LT/LE/GT/GE and BETWEEN lo
+  Value literal_hi;              // Used by BETWEEN hi
+  std::vector<Value> in_values;  // Used by IN_LIST
 
   // Pre-encoded MemComparable ascending keys (`KeyCodec::EncodeValueAsc`).
   std::string encoded_lo;

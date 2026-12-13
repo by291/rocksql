@@ -109,49 +109,47 @@ TEST(MemoryGovernanceIntegrationTest,
   {
     auto seed = db->CreateSession();
     // Heavy OLAP table (`6,000` rows > `min_parallel_rows = 4096`) -> STANDARD.
-    ASSERT_TRUE(seed->Execute(
-                        "CREATE TABLE olap_big ("
-                        "  id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)")
-                    .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO olap_big "
-                        "SELECT g, g % 1200, repeat('O', 420) || g::TEXT "
-                        "FROM generate_series(1, 6000) AS g")
+    ASSERT_TRUE(
+        seed->Execute(
+                "CREATE TABLE olap_big ("
+                "  id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(seed->Execute("INSERT INTO olap_big "
+                              "SELECT g, g % 1200, repeat('O', 420) || g::TEXT "
+                              "FROM generate_series(1, 6000) AS g")
                     .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE olap_big").ok());
 
     // Light OLTP table (`300` rows < `4096`) -> OLTP_SHIELDED. Add two
     // secondary indexes (`grp`, `tag`) to exercise shielded `MultiIndexScan`.
-    ASSERT_TRUE(seed->Execute(
-                        "CREATE TABLE oltp_small ("
-                        "  id INT PRIMARY KEY, grp INT NOT NULL, "
-                        "  tag INT NOT NULL, pad TEXT NOT NULL)")
+    ASSERT_TRUE(seed->Execute("CREATE TABLE oltp_small ("
+                              "  id INT PRIMARY KEY, grp INT NOT NULL, "
+                              "  tag INT NOT NULL, pad TEXT NOT NULL)")
                     .ok());
     ASSERT_TRUE(
         seed->Execute("CREATE INDEX idx_oltp_grp ON oltp_small (grp)").ok());
     ASSERT_TRUE(
         seed->Execute("CREATE INDEX idx_oltp_tag ON oltp_small (tag)").ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO oltp_small "
-                        "SELECT g, g % 25, g % 30, repeat('L', 350) || g::TEXT "
-                        "FROM generate_series(1, 300) AS g")
-                    .ok());
+    ASSERT_TRUE(
+        seed->Execute("INSERT INTO oltp_small "
+                      "SELECT g, g % 25, g % 30, repeat('L', 350) || g::TEXT "
+                      "FROM generate_series(1, 300) AS g")
+            .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE oltp_small").ok());
 
     // Multi-table DML target/source for spillable `DmlTargetPkSet`.
     ASSERT_TRUE(
         seed->Execute("CREATE TABLE dml_t (id TEXT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(seed->Execute("CREATE TABLE dml_s (k TEXT, d INT)").ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO dml_t "
-                        "SELECT repeat('D', 64) || g::TEXT, 0 "
-                        "FROM generate_series(1, 600) AS g")
+    ASSERT_TRUE(seed->Execute("INSERT INTO dml_t "
+                              "SELECT repeat('D', 64) || g::TEXT, 0 "
+                              "FROM generate_series(1, 600) AS g")
                     .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO dml_s "
-                        "SELECT repeat('D', 64) || ((g - 1) % 600 + 1)::TEXT, 1 "
-                        "FROM generate_series(1, 1200) AS g")
-                    .ok());
+    ASSERT_TRUE(
+        seed->Execute("INSERT INTO dml_s "
+                      "SELECT repeat('D', 64) || ((g - 1) % 600 + 1)::TEXT, 1 "
+                      "FROM generate_series(1, 1200) AS g")
+            .ok());
   }
 
   std::atomic<bool> stop_olap{false};
@@ -167,11 +165,10 @@ TEST(MemoryGovernanceIntegrationTest,
       auto sess = db->CreateSession();
       while (!stop_olap.load(std::memory_order_acquire)) {
         const char* sql =
-            (t % 2 == 0)
-                ? "EXPLAIN ANALYZE SELECT grp, COUNT(*), MAX(pad) "
-                  "FROM olap_big GROUP BY grp"
-                : "EXPLAIN ANALYZE SELECT id, pad FROM olap_big "
-                  "ORDER BY pad DESC";
+            (t % 2 == 0) ? "EXPLAIN ANALYZE SELECT grp, COUNT(*), MAX(pad) "
+                           "FROM olap_big GROUP BY grp"
+                         : "EXPLAIN ANALYZE SELECT id, pad FROM olap_big "
+                           "ORDER BY pad DESC";
         auto res = sess->Execute(sql);
         if (!res.ok()) {
           ++olap_errors;
@@ -188,10 +185,8 @@ TEST(MemoryGovernanceIntegrationTest,
     while (!stop_olap.load(std::memory_order_acquire)) {
       const uint32_t cur = db->memory_pool()->ActiveSpillableGroups();
       uint32_t prev = max_observed_slots.load(std::memory_order_relaxed);
-      while (cur > prev &&
-             !max_observed_slots.compare_exchange_weak(
-                 prev, cur, std::memory_order_relaxed)) {
-      }
+      while (cur > prev && !max_observed_slots.compare_exchange_weak(
+                               prev, cur, std::memory_order_relaxed)) {}
       std::this_thread::yield();
     }
   });
@@ -311,10 +306,9 @@ TEST(MemoryGovernanceIntegrationTest,
   // Open an explicit write transaction and verify `GetMemorySnapshot()` shows
   // live `txn_write_bytes > 0` while `QueryCurrentBytes() == 0`, then returns to 0.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO ub_t "
-                      "SELECT g, repeat('U', 256) || g::TEXT "
-                      "FROM generate_series(1, 200) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO ub_t "
+                            "SELECT g, repeat('U', 256) || g::TEXT "
+                            "FROM generate_series(1, 200) AS g")
                   .ok());
   const DatabaseMemorySnapshot mid_snap = db->GetMemorySnapshot();
   EXPECT_GT(mid_snap.txn_write_bytes, 0u);
@@ -344,9 +338,8 @@ TEST(MemoryGovernanceIntegrationTest,
     std::thread writer([&]() {
       auto s = db->CreateSession();
       for (int i = 0; i < 5; ++i) {
-        auto r = s->Execute(
-            "INSERT INTO ub_t VALUES (" + std::to_string(10000 + i) +
-            ", repeat('W', 256))");
+        auto r = s->Execute("INSERT INTO ub_t VALUES (" +
+                            std::to_string(10000 + i) + ", repeat('W', 256))");
         if (!r.ok()) {
           ++worker_errors;
           break;
@@ -379,10 +372,10 @@ TEST(MemoryGovernanceIntegrationTest,
     ASSERT_TRUE(
         oom_sess->Execute("CREATE TABLE oom_t (id INT PRIMARY KEY, body TEXT)")
             .ok());
-    ASSERT_TRUE(oom_sess->Execute(
-                            "INSERT INTO oom_t "
-                            "SELECT g, repeat('X', 2000) || g::TEXT "
-                            "FROM generate_series(1, 250) AS g")
+    ASSERT_TRUE(oom_sess
+                    ->Execute("INSERT INTO oom_t "
+                              "SELECT g, repeat('X', 2000) || g::TEXT "
+                              "FROM generate_series(1, 250) AS g")
                     .ok());
 
     ASSERT_TRUE(oom_sess->Execute("BEGIN").ok());
@@ -410,8 +403,9 @@ class ScopedBlindSpotDir {
  public:
   explicit ScopedBlindSpotDir(std::string_view tag) {
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_blindspot_" + std::string(tag) + "_" + std::to_string(ts));
+    path_ =
+        std::filesystem::temp_directory_path() /
+        ("rocksql_blindspot_" + std::string(tag) + "_" + std::to_string(ts));
     std::error_code ec;
     std::filesystem::remove_all(path_, ec);
     std::filesystem::create_directories(path_, ec);
@@ -483,23 +477,21 @@ TEST(MemoryBlindSpots, NestedLoopJoinRightFullSpillsAndBuildEnforcesCap) {
     auto db = std::move(db_res).value();
     auto sess = db->CreateSession();
 
-    ASSERT_TRUE(sess->Execute(
-                        "CREATE TABLE nlj_l (id INT PRIMARY KEY, v INT NOT NULL, "
-                        "pad TEXT NOT NULL)")
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE nlj_l (id INT PRIMARY KEY, v INT NOT NULL, "
+                      "pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE nlj_r (id INT PRIMARY KEY, v INT NOT NULL, "
+                      "pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO nlj_l "
+                              "SELECT g, g, repeat('L', 350) "
+                              "FROM generate_series(1, 200) AS g")
                     .ok());
-    ASSERT_TRUE(sess->Execute(
-                        "CREATE TABLE nlj_r (id INT PRIMARY KEY, v INT NOT NULL, "
-                        "pad TEXT NOT NULL)")
-                    .ok());
-    ASSERT_TRUE(sess->Execute(
-                        "INSERT INTO nlj_l "
-                        "SELECT g, g, repeat('L', 350) "
-                        "FROM generate_series(1, 200) AS g")
-                    .ok());
-    ASSERT_TRUE(sess->Execute(
-                        "INSERT INTO nlj_r "
-                        "SELECT g, 1, repeat('R', 350) "
-                        "FROM generate_series(1, 20) AS g")
+    ASSERT_TRUE(sess->Execute("INSERT INTO nlj_r "
+                              "SELECT g, 1, repeat('R', 350) "
+                              "FROM generate_series(1, 20) AS g")
                     .ok());
 
     db->memory_pool()->ResetQueryPeakBytes();
@@ -517,11 +509,10 @@ TEST(MemoryBlindSpots, NestedLoopJoinRightFullSpillsAndBuildEnforcesCap) {
     EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
     // Also drain all rows through a streaming portal and check exact row count.
-    ASSERT_TRUE(sess->Parse(
-                        "st_nlj_full",
-                        "SELECT l.id, r.id, l.pad, r.pad "
-                        "FROM nlj_l l FULL JOIN nlj_r r ON l.v + r.v >= 0",
-                        {})
+    ASSERT_TRUE(sess->Parse("st_nlj_full",
+                            "SELECT l.id, r.id, l.pad, r.pad "
+                            "FROM nlj_l l FULL JOIN nlj_r r ON l.v + r.v >= 0",
+                            {})
                     .ok());
     ASSERT_TRUE(sess->BindText("p_nlj_full", "st_nlj_full", {}).ok());
     size_t total_rows = 0;
@@ -551,14 +542,12 @@ TEST(MemoryBlindSpots, NestedLoopJoinRightFullSpillsAndBuildEnforcesCap) {
       auto seed_db = Database::Open(seed_cfg);
       ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
       auto s = seed_db.value()->CreateSession();
-      ASSERT_TRUE(s->Execute(
-                       "CREATE TABLE nlj_big (id INT PRIMARY KEY, "
-                       "v INT NOT NULL, pad TEXT NOT NULL)")
+      ASSERT_TRUE(s->Execute("CREATE TABLE nlj_big (id INT PRIMARY KEY, "
+                             "v INT NOT NULL, pad TEXT NOT NULL)")
                       .ok());
-      ASSERT_TRUE(s->Execute(
-                       "INSERT INTO nlj_big "
-                       "SELECT g, g, repeat('B', 1500) "
-                       "FROM generate_series(1, 400) AS g")
+      ASSERT_TRUE(s->Execute("INSERT INTO nlj_big "
+                             "SELECT g, g, repeat('B', 1500) "
+                             "FROM generate_series(1, 400) AS g")
                       .ok());
     }
 
@@ -593,20 +582,18 @@ TEST(MemoryBlindSpots, FkEnforcerCascadeEnforcesNonSpillableCap) {
     ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
     auto s = seed_db.value()->CreateSession();
     ASSERT_TRUE(s->Execute("CREATE TABLE fk_p (id INT PRIMARY KEY)").ok());
-    ASSERT_TRUE(
-        s->Execute(
-             "CREATE TABLE fk_c ("
-             "  id INT PRIMARY KEY,"
-             "  pid INT REFERENCES fk_p(id) ON DELETE CASCADE ON UPDATE CASCADE,"
-             "  pad TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE fk_c ("
+                           "  id INT PRIMARY KEY,"
+                           "  pid INT REFERENCES fk_p(id) ON DELETE CASCADE ON "
+                           "UPDATE CASCADE,"
+                           "  pad TEXT NOT NULL)")
+                    .ok());
     ASSERT_TRUE(
         s->Execute("INSERT INTO fk_p SELECT g FROM generate_series(1, 10) AS g")
             .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO fk_c "
-                     "SELECT g, ((g - 1) % 10) + 1, repeat('F', 1500) "
-                     "FROM generate_series(1, 300) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO fk_c "
+                           "SELECT g, ((g - 1) % 10) + 1, repeat('F', 1500) "
+                           "FROM generate_series(1, 300) AS g")
                     .ok());
   }
 
@@ -656,21 +643,20 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
 
   {
     auto seed = db->CreateSession();
-    ASSERT_TRUE(seed->Execute(
-                        "CREATE TABLE pg_wide ("
-                        "  id INT PRIMARY KEY, grp INT NOT NULL, "
-                        "  v1 BIGINT NOT NULL, v2 BIGINT NOT NULL, "
-                        "  v3 BIGINT NOT NULL, v4 BIGINT NOT NULL, "
-                        "  v5 BIGINT NOT NULL, v6 BIGINT NOT NULL, "
-                        "  v7 BIGINT NOT NULL, v8 BIGINT NOT NULL, "
-                        "  pad TEXT NOT NULL)")
+    ASSERT_TRUE(seed->Execute("CREATE TABLE pg_wide ("
+                              "  id INT PRIMARY KEY, grp INT NOT NULL, "
+                              "  v1 BIGINT NOT NULL, v2 BIGINT NOT NULL, "
+                              "  v3 BIGINT NOT NULL, v4 BIGINT NOT NULL, "
+                              "  v5 BIGINT NOT NULL, v6 BIGINT NOT NULL, "
+                              "  v7 BIGINT NOT NULL, v8 BIGINT NOT NULL, "
+                              "  pad TEXT NOT NULL)")
                     .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO pg_wide "
-                        "SELECT g, g % 10, g, g * 2, g * 3, g * 4, "
-                        "       g * 5, g * 6, g * 7, g * 8, repeat('P', 120) "
-                        "FROM generate_series(1, 4096) AS g")
-                    .ok());
+    ASSERT_TRUE(
+        seed->Execute("INSERT INTO pg_wide "
+                      "SELECT g, g % 10, g, g * 2, g * 3, g * 4, "
+                      "       g * 5, g * 6, g * 7, g * 8, repeat('P', 120) "
+                      "FROM generate_series(1, 4096) AS g")
+            .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE pg_wide").ok());
   }
 
@@ -685,15 +671,16 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
 
     RootPoolReserveGuard olap_fill;
     if (fill_olap_95) {
-      const uint64_t fill_bytes = (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
-      db->memory_pool()->ForceReserve(fill_bytes, MemoryPoolKind::OLAP_SPILLABLE);
+      const uint64_t fill_bytes =
+          (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
+      db->memory_pool()->ForceReserve(fill_bytes,
+                                      MemoryPoolKind::OLAP_SPILLABLE);
       olap_fill.pool = db->memory_pool();
       olap_fill.bytes = fill_bytes;
     }
 
-    auto txn =
-        db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
-                                 AccessMode::READ_ONLY);
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
     ASSERT_NE(txn, nullptr);
 
     ExecContext ctx;
@@ -717,15 +704,15 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
                   &ctx);
 
     DataChunk chunk;
-    chunk.Initialize(pipe.IsUsingParallelGather() ? std::vector<LogicalType>{}
-                                                : ExtractSchemaTypes(
-                                                      [&]() {
-                                                        std::vector<ColumnSchema> s;
-                                                        for (const auto& c : tbl->columns) {
-                                                          s.push_back({c.name, c.type});
-                                                        }
-                                                        return s;
-                                                      }()),
+    chunk.Initialize(pipe.IsUsingParallelGather()
+                         ? std::vector<LogicalType>{}
+                         : ExtractSchemaTypes([&]() {
+                             std::vector<ColumnSchema> s;
+                             for (const auto& c : tbl->columns) {
+                               s.push_back({c.name, c.type});
+                             }
+                             return s;
+                           }()),
                      kStandardVectorSize);
 
     auto first_res = pipe.PullNextChunk(&chunk);
@@ -767,17 +754,17 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
 
   // Also verify SQL streaming Portal completes without `53200` under 95% fill.
   {
-    const uint64_t fill_bytes = (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
+    const uint64_t fill_bytes =
+        (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
     db->memory_pool()->ForceReserve(fill_bytes, MemoryPoolKind::OLAP_SPILLABLE);
     RootPoolReserveGuard olap_fill{db->memory_pool(), fill_bytes,
                                    MemoryPoolKind::OLAP_SPILLABLE};
 
     auto sess = db->CreateSession();
-    ASSERT_TRUE(sess->Parse(
-                        "st_pg_fb",
-                        "SELECT id, v1, v2, v3, v4, v5, v6, v7, v8, pad "
-                        "FROM pg_wide",
-                        {})
+    ASSERT_TRUE(sess->Parse("st_pg_fb",
+                            "SELECT id, v1, v2, v3, v4, v5, v6, v7, v8, pad "
+                            "FROM pg_wide",
+                            {})
                     .ok());
     ASSERT_TRUE(sess->BindText("p_pg_fb", "st_pg_fb", {}).ok());
     size_t portal_rows = 0;
@@ -856,8 +843,8 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
       auto scan = std::make_unique<PhysicalSeqScan>(
           tbl, std::vector<uint32_t>{0u, 1u, 2u, 3u, 4u, 10u}, txn.get(),
           std::vector<RuntimeFilterProbeSpec>{}, &build_ctx);
-      auto sink = std::make_unique<HashAggSink>(
-          agg_state, std::move(gb), std::move(aggs), &build_ctx);
+      auto sink = std::make_unique<HashAggSink>(agg_state, std::move(gb),
+                                                std::move(aggs), &build_ctx);
       Pipeline b_pipe(std::move(scan), {}, std::move(sink), nullptr, {},
                       nullptr, nullptr, &build_ctx);
       ASSERT_TRUE(b_pipe.Execute().ok());
@@ -883,8 +870,8 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
     gather_ctx.config.max_parallel_workers = 4;
 
     Pipeline g_pipe(
-        std::make_unique<HashAggSource>(agg_state, agg_state->output_types),
-        {}, nullptr, nullptr, {}, nullptr, nullptr, &gather_ctx);
+        std::make_unique<HashAggSource>(agg_state, agg_state->output_types), {},
+        nullptr, nullptr, {}, nullptr, nullptr, &gather_ctx);
     DataChunk chunk;
     chunk.Initialize(agg_state->output_types, kStandardVectorSize);
 
@@ -1017,19 +1004,16 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
       auto seed_db = Database::Open(seed_cfg);
       ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
       auto s = seed_db.value()->CreateSession();
-      ASSERT_TRUE(s->Execute(
-                       "CREATE TABLE wide_scan ("
-                       "  id INT PRIMARY KEY, tag INT NOT NULL, "
-                       "  pad TEXT NOT NULL)")
+      ASSERT_TRUE(s->Execute("CREATE TABLE wide_scan ("
+                             "  id INT PRIMARY KEY, tag INT NOT NULL, "
+                             "  pad TEXT NOT NULL)")
                       .ok());
-      ASSERT_TRUE(s->Execute(
-                       "INSERT INTO wide_scan "
-                       "SELECT g, g % 10, repeat('W', 4000) "
-                       "FROM generate_series(1, 600) AS g")
+      ASSERT_TRUE(s->Execute("INSERT INTO wide_scan "
+                             "SELECT g, g % 10, repeat('W', 4000) "
+                             "FROM generate_series(1, 600) AS g")
                       .ok());
-      ASSERT_TRUE(s->Execute(
-                       "INSERT INTO wide_scan VALUES "
-                       "(10000, 1, repeat('Z', 524288))")
+      ASSERT_TRUE(s->Execute("INSERT INTO wide_scan VALUES "
+                             "(10000, 1, repeat('Z', 524288))")
                       .ok());
     }
 
@@ -1047,8 +1031,7 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
       auto db = std::move(db_res).value();
       auto sess = db->CreateSession();
 
-      auto oom = sess->Execute(
-          "SELECT id, pad FROM wide_scan WHERE tag = 1");
+      auto oom = sess->Execute("SELECT id, pad FROM wide_scan WHERE tag = 1");
       ASSERT_FALSE(oom.ok());
       EXPECT_EQ(oom.status().sql_state(), SqlState::OUT_OF_MEMORY)
           << oom.status().message();
@@ -1069,8 +1052,7 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
       auto sess = db->CreateSession();
 
       db->memory_pool()->ResetQueryPeakBytes();
-      auto ok = sess->Execute(
-          "SELECT id, pad FROM wide_scan WHERE tag = 1");
+      auto ok = sess->Execute("SELECT id, pad FROM wide_scan WHERE tag = 1");
       ASSERT_TRUE(ok.ok()) << ok.status().message();
       EXPECT_EQ(ok.value().back().rows.size(), 61u);
       EXPECT_GE(db->memory_pool()->QueryPeakBytes(), 500 * kKiB);
@@ -1093,13 +1075,13 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
     {
       auto s = db->CreateSession();
       ASSERT_TRUE(
-          s->Execute("CREATE TABLE idx_keys (id TEXT PRIMARY KEY, v INT NOT NULL)")
+          s->Execute(
+               "CREATE TABLE idx_keys (id TEXT PRIMARY KEY, v INT NOT NULL)")
               .ok());
       ASSERT_TRUE(s->Execute("CREATE INDEX idx_keys_v ON idx_keys (v)").ok());
-      ASSERT_TRUE(s->Execute(
-                       "INSERT INTO idx_keys "
-                       "SELECT repeat('K', 140) || g::TEXT, g "
-                       "FROM generate_series(1, 2000) AS g")
+      ASSERT_TRUE(s->Execute("INSERT INTO idx_keys "
+                             "SELECT repeat('K', 140) || g::TEXT, g "
+                             "FROM generate_series(1, 2000) AS g")
                       .ok());
     }
 
@@ -1183,7 +1165,8 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
       Status st;
       uint64_t rows = 0;
       uint64_t peak = 0;
-      run_idx_scan(/*key_count=*/2000, /*pool_cap=*/4 * kMiB, &st, &rows, &peak);
+      run_idx_scan(/*key_count=*/2000, /*pool_cap=*/4 * kMiB, &st, &rows,
+                   &peak);
       ASSERT_TRUE(st.ok()) << st.message();
       EXPECT_EQ(rows, 2000u);
       EXPECT_GT(peak, 200 * kKiB);
@@ -1280,14 +1263,12 @@ TEST(MemoryBlindSpots, StatsAnalyzerWideVarlenDistinctKeysBounded) {
     auto seed_db = Database::Open(seed_cfg);
     ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
     auto s = seed_db.value()->CreateSession();
-    ASSERT_TRUE(s->Execute(
-                     "CREATE TABLE wide_stats (id INT PRIMARY KEY, "
-                     "body TEXT NOT NULL)")
+    ASSERT_TRUE(s->Execute("CREATE TABLE wide_stats (id INT PRIMARY KEY, "
+                           "body TEXT NOT NULL)")
                     .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO wide_stats "
-                     "SELECT g, g::TEXT || '_' || repeat('S', 10200) "
-                     "FROM generate_series(1, 5000) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO wide_stats "
+                           "SELECT g, g::TEXT || '_' || repeat('S', 10200) "
+                           "FROM generate_series(1, 5000) AS g")
                     .ok());
   }
 
@@ -1330,21 +1311,19 @@ TEST(MemoryBlindSpots, MultiIndexScanWithoutFallbackSpillsOrFailsCleanly) {
     auto seed_db = Database::Open(seed_cfg);
     ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
     auto s = seed_db.value()->CreateSession();
-    ASSERT_TRUE(s->Execute(
-                     "CREATE TABLE mis_t ("
-                     "  id TEXT PRIMARY KEY, grp INT NOT NULL, tag INT NOT NULL)")
-                    .ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE mis_t ("
+                   "  id TEXT PRIMARY KEY, grp INT NOT NULL, tag INT NOT NULL)")
+            .ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_mis_grp ON mis_t (grp)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_mis_tag ON mis_t (tag)").ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO mis_t "
-                     "SELECT repeat('M', 200) || g::TEXT, 1, 1 "
-                     "FROM generate_series(1, 2000) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO mis_t "
+                           "SELECT repeat('M', 200) || g::TEXT, 1, 1 "
+                           "FROM generate_series(1, 2000) AS g")
                     .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO mis_t "
-                     "SELECT repeat('Z', 200) || g::TEXT, 1, 2 "
-                     "FROM generate_series(1, 1000) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO mis_t "
+                           "SELECT repeat('Z', 200) || g::TEXT, 1, 2 "
+                           "FROM generate_series(1, 1000) AS g")
                     .ok());
   }
 
@@ -1476,23 +1455,21 @@ TEST(MemoryBlindSpots, HashJoinSingleKeySkewBoundedByCap) {
     auto seed_db = Database::Open(seed_cfg);
     ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
     auto s = seed_db.value()->CreateSession();
-    ASSERT_TRUE(s->Execute(
-                     "CREATE TABLE hj_skew_b ("
-                     "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE hj_skew_b ("
+                   "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE hj_skew_p ("
+                   "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO hj_skew_b "
+                           "SELECT g, 42, repeat('B', 64) "
+                           "FROM generate_series(1, 50000) AS g")
                     .ok());
-    ASSERT_TRUE(s->Execute(
-                     "CREATE TABLE hj_skew_p ("
-                     "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
-                    .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO hj_skew_b "
-                     "SELECT g, 42, repeat('B', 64) "
-                     "FROM generate_series(1, 50000) AS g")
-                    .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO hj_skew_p "
-                     "SELECT g, 42, repeat('P', 32) "
-                     "FROM generate_series(1, 20) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO hj_skew_p "
+                           "SELECT g, 42, repeat('P', 32) "
+                           "FROM generate_series(1, 20) AS g")
                     .ok());
   }
 

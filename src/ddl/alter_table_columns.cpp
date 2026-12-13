@@ -51,8 +51,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                        AlterTableExecStats* stats) {
   const ast::ColumnSpec& spec = act.column_spec;
   if (spec.name.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "column name cannot be empty");
+    return Status::Error(SqlState::SYNTAX_ERROR, "column name cannot be empty");
   }
   if (spec.name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
@@ -122,9 +121,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     CreateSequenceRequest sreq;
     sreq.schema_name = cur.schema_name;
     sreq.data_type = col_type;
-    sreq.seq_name = PickAutoName(
-        {}, cur.table_name + "_" + spec.name + "_seq",
-        /*check_relation_ns=*/true, cat_view, cur.schema_name);
+    sreq.seq_name =
+        PickAutoName({}, cur.table_name + "_" + spec.name + "_seq",
+                     /*check_relation_ns=*/true, cat_view, cur.schema_name);
 
     if (spec.identity != IdentityKind::NONE &&
         spec.identity_options.has_value()) {
@@ -230,9 +229,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                               "relation \"{}\" already exists", pk_name);
       }
     } else {
-      pk_name = PickAutoName(used_names, cur.table_name + "_pkey",
-                             /*check_relation_ns=*/true, cat_view,
-                             cur.schema_name);
+      pk_name =
+          PickAutoName(used_names, cur.table_name + "_pkey",
+                       /*check_relation_ns=*/true, cat_view, cur.schema_name);
     }
     used_names.insert(pk_name);
     updated.pk_constraint_name = std::move(pk_name);
@@ -253,16 +252,15 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                               "relation \"{}\" already exists", uname);
       }
     } else {
-      uname = PickAutoName(used_names, cur.table_name + "_" + spec.name + "_key",
-                           /*check_relation_ns=*/true, cat_view,
-                           cur.schema_name);
+      uname =
+          PickAutoName(used_names, cur.table_name + "_" + spec.name + "_key",
+                       /*check_relation_ns=*/true, cat_view, cur.schema_name);
     }
     used_names.insert(uname);
-    updated.indexes.emplace_back(/*iid=*/0, updated.table_id,
-                                 updated.schema_name, std::move(uname),
-                                 /*unique=*/true,
-                                 std::vector<IndexColumnDef>{{insert_pos, false}},
-                                 /*created_ts=*/0, /*constraint=*/true);
+    updated.indexes.emplace_back(
+        /*iid=*/0, updated.table_id, updated.schema_name, std::move(uname),
+        /*unique=*/true, std::vector<IndexColumnDef>{{insert_pos, false}},
+        /*created_ts=*/0, /*constraint=*/true);
   }
 
   // Bind and attach inline `CHECK` constraints on the new column.
@@ -278,10 +276,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                               cname, cur.table_name);
       }
     } else {
-      cname = PickAutoName(used_names,
-                           cur.table_name + "_" + spec.name + "_check",
-                           /*check_relation_ns=*/false, cat_view,
-                           cur.schema_name);
+      cname =
+          PickAutoName(used_names, cur.table_name + "_" + spec.name + "_check",
+                       /*check_relation_ns=*/false, cat_view, cur.schema_name);
     }
     used_names.insert(cname);
 
@@ -429,14 +426,12 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
           std::vector<Value> probe_row;
           probe_row.reserve(upd_user_types.size());
           for (size_t c = 0; c < upd_user_types.size(); ++c) {
-            probe_row.push_back((c == insert_pos)
-                                    ? fill_val
-                                    : Value::Null(upd_user_types[c]));
+            probe_row.push_back(
+                (c == insert_pos) ? fill_val : Value::Null(upd_user_types[c]));
           }
           for (size_t ci : single_col_checks) {
-            auto eval_res = EvalSingleRowExpr(*new_checks_phys[ci],
-                                              upd_user_types, probe_row,
-                                              exec_ctx);
+            auto eval_res = EvalSingleRowExpr(
+                *new_checks_phys[ci], upd_user_types, probe_row, exec_ctx);
             if (!eval_res.ok()) {
               return eval_res.status();
             }
@@ -531,8 +526,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
             }
           }
 
-          auto dec =
-              DecodeTableRow(cur, iter->Value(), old_full_types, old_full_indices);
+          auto dec = DecodeTableRow(cur, iter->Value(), old_full_types,
+                                    old_full_indices);
           if (!dec.ok()) {
             return dec.status();
           }
@@ -631,8 +626,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   const bool keep_hidden_rowid = updated.has_hidden_rowid;
   const size_t updated_col_cnt = updated.columns.size();
 
-  auto transform = [&](std::span<const Value> old_row)
-      -> Result<std::vector<Value>> {
+  auto transform =
+      [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
     Value fill_val = Value::Null(col_type);
     if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
       auto nv_res = catalog->NextVal(created_seq->seq_id, txn);
@@ -682,10 +677,10 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         return eval_res.status();
       }
       if (!eval_res.value().IsNull() && !eval_res.value().GetBool()) {
-        return Status::Errorf(
-            SqlState::CHECK_VIOLATION,
-            "check constraint \"{}\" of relation \"{}\" is violated by some row",
-            new_check_names[ci], cur.table_name);
+        return Status::Errorf(SqlState::CHECK_VIOLATION,
+                              "check constraint \"{}\" of relation \"{}\" is "
+                              "violated by some row",
+                              new_check_names[ci], cur.table_name);
       }
     }
 
@@ -820,8 +815,9 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
       for (uint32_t p : cur.pk_col_indices) {
         pk_cids.insert(cur.columns[p].col_id);
       }
-      still_covered = std::all_of(fk.ref_col_ids.begin(), fk.ref_col_ids.end(),
-                                  [&](uint32_t c) { return pk_cids.contains(c); });
+      still_covered =
+          std::all_of(fk.ref_col_ids.begin(), fk.ref_col_ids.end(),
+                      [&](uint32_t c) { return pk_cids.contains(c); });
     }
     if (!still_covered) {
       for (const IndexCatalogEntry& idx : cur.indexes) {
@@ -914,7 +910,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     if (!expr_res.ok()) {
       return expr_res.status();
     }
-    if (!ExprReferencesColumn(*expr_res.value(), cur.table_name, act.col_name)) {
+    if (!ExprReferencesColumn(*expr_res.value(), cur.table_name,
+                              act.col_name)) {
       surviving_checks.push_back(chk);
     }
   }
@@ -1021,8 +1018,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     AppendHiddenRowIdMetadata(&updated);
     const uint32_t tid = updated.table_id;
 
-    auto transform = [&](std::span<const Value> old_row)
-        -> Result<std::vector<Value>> {
+    auto transform =
+        [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
       auto rid_res = catalog->AllocateRowId(tid, txn);
       if (!rid_res.ok()) {
         return rid_res.status();
@@ -1053,8 +1050,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     }
   }
 
-  auto transform = [&](std::span<const Value> old_row)
-      -> Result<std::vector<Value>> {
+  auto transform =
+      [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
     std::vector<Value> row;
     row.reserve(old_row.size() - 1);
     for (size_t c = 0; c < old_row.size(); ++c) {
@@ -1109,8 +1106,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   }
   const LogicalType new_type = std::move(resolved_new_type_res).value();
 
-  if (old_col.identity != IdentityKind::NONE &&
-      new_type.id != TypeId::INT4 && new_type.id != TypeId::INT8) {
+  if (old_col.identity != IdentityKind::NONE && new_type.id != TypeId::INT4 &&
+      new_type.id != TypeId::INT8) {
     return Status::Errorf(
         SqlState::DATATYPE_MISMATCH,
         "identity column \"{}\" must have integer or bigint type",
@@ -1131,9 +1128,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       LogicalType parent_type;
       if (fk.ref_table_id == cur.table_id) {
         const auto pidx = cur.FindColumnIndexById(fk.ref_col_ids[i]);
-        parent_type = (fk.ref_col_ids[i] == col_id)
-                          ? new_type
-                          : cur.columns[*pidx].type;
+        parent_type =
+            (fk.ref_col_ids[i] == col_id) ? new_type : cur.columns[*pidx].type;
       } else {
         auto p_res = cat_view.GetTableById(fk.ref_table_id);
         if (!p_res.ok()) {
@@ -1152,8 +1148,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     }
   }
 
-  std::vector<
-      std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
+  std::vector<std::pair<std::shared_ptr<const TableCatalogEntry>,
+                        ForeignKeyConstraintDef>>
       incoming_fks_touching_col;
   for (const auto& [child_tbl, fk] :
        cat_view.ListReferencingForeignKeys(cur.table_id)) {
@@ -1188,7 +1184,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   updated.columns[col_idx].type = new_type;
 
   if (updated.columns[col_idx].default_expr_sql.has_value()) {
-    auto def_ast = Parser::ParseExpr(*updated.columns[col_idx].default_expr_sql);
+    auto def_ast =
+        Parser::ParseExpr(*updated.columns[col_idx].default_expr_sql);
     if (!def_ast.ok()) {
       return def_ast.status();
     }
@@ -1277,8 +1274,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return phys_conv_res.status();
   }
 
-  auto transform = [&](std::span<const Value> old_row)
-      -> Result<std::vector<Value>> {
+  auto transform =
+      [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
     auto new_val_res = EvalSingleRowExpr(
         *phys_conv_res.value(), old_user_types,
         std::span<const Value>(old_row.data(), old_user_types.size()),
@@ -1299,7 +1296,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 
     if (Status st = ValidateRowChecks(
             check_meta, bound_checks_res.value(), new_user_types,
-            std::span<const Value>(row.data(), new_user_types.size()), exec_ctx);
+            std::span<const Value>(row.data(), new_user_types.size()),
+            exec_ctx);
         !st.ok()) {
       return st;
     }

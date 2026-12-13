@@ -43,14 +43,14 @@ std::unique_ptr<Database> OpenFreshDb(const char* name) {
 
 void ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return {};
   }
@@ -85,7 +85,8 @@ std::vector<std::vector<std::string>> RowsToStrings(const QueryResult& qr) {
   return out;
 }
 
-TEST(OlapRewritesIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze) {
+TEST(OlapRewritesIntegrationTest,
+     CombinedFourPillarOlapSynergyAndExplainAnalyze) {
   auto db = OpenFreshDb("rocksql_p45a_int_synergy");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -132,7 +133,8 @@ TEST(OlapRewritesIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze
       "SELECT region_name, store_tier, total_amt, rk FROM ("
       "  SELECT r.name AS region_name, s.tier AS store_tier, "
       "         SUM(t.amt) AS total_amt, "
-      "         RANK() OVER (PARTITION BY r.name ORDER BY SUM(t.amt) DESC) AS rk "
+      "         RANK() OVER (PARTITION BY r.name ORDER BY SUM(t.amt) DESC) AS "
+      "rk "
       "  FROM txns t "
       "  JOIN stores s ON t.store_id = s.id "
       "  JOIN regions r ON s.region_id = r.id "
@@ -158,11 +160,13 @@ TEST(OlapRewritesIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze
   // 2. Cost-Based CTE inlining unlocking Multi-Index `BitmapOr` per branch!
   const std::string cte_mi_sql =
       "WITH s_view AS (SELECT id, region_id, tier, city FROM stores) "
-      "SELECT a.id, b.id FROM s_view a JOIN s_view b ON a.region_id = b.region_id "
+      "SELECT a.id, b.id FROM s_view a JOIN s_view b ON a.region_id = "
+      "b.region_id "
       "WHERE (a.tier = 5 OR a.city = 7) AND (b.tier = 12 OR b.city = 19) "
       "ORDER BY a.id, b.id";
 
-  const std::string exp_cte_mi = ExplainText(sess, cte_mi_sql, /*analyze=*/true);
+  const std::string exp_cte_mi =
+      ExplainText(sess, cte_mi_sql, /*analyze=*/true);
   EXPECT_EQ(exp_cte_mi.find("CTEScan"), std::string::npos) << exp_cte_mi;
   EXPECT_NE(exp_cte_mi.find("MultiIndexScan [BitmapOr]"), std::string::npos)
       << exp_cte_mi;
@@ -200,8 +204,8 @@ TEST(OlapRewritesIntegrationTest,
 
   // 1. Toggle `enable_multi_index_scan` invalidates cached Generic Plan.
   ASSERT_TRUE(
-      s1.Parse("q_or", "SELECT id FROM items WHERE a = $1 OR b = $2 ORDER BY id",
-               {})
+      s1.Parse("q_or",
+               "SELECT id FROM items WHERE a = $1 OR b = $2 ORDER BY id", {})
           .ok());
   for (int i = 0; i < 6; ++i) {
     ASSERT_TRUE(
@@ -231,9 +235,10 @@ TEST(OlapRewritesIntegrationTest,
   ExecOk(s1, "CREATE INDEX idx_items_b ON items(b)");
 
   ASSERT_TRUE(
-      s2.Parse("q_mvcc",
-               "EXPLAIN SELECT id FROM items WHERE a = $1 OR b = $2 ORDER BY id",
-               {})
+      s2.Parse(
+            "q_mvcc",
+            "EXPLAIN SELECT id FROM items WHERE a = $1 OR b = $2 ORDER BY id",
+            {})
           .ok());
   ASSERT_TRUE(
       s2.BindText("", "q_mvcc", {std::string("10"), std::string("20")}).ok());
@@ -264,9 +269,10 @@ TEST(OlapRewritesIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
          ")");
   ExecOk(s1, "CREATE INDEX idx_kv_a ON kv(a)");
   ExecOk(s1, "CREATE INDEX idx_kv_b ON kv(b)");
-  ExecOk(s1,
-         "INSERT INTO kv "
-         "SELECT g, g % 40, (g / 40) % 40, g FROM generate_series(1, 1600) AS g");
+  ExecOk(
+      s1,
+      "INSERT INTO kv "
+      "SELECT g, g % 40, (g / 40) % 40, g FROM generate_series(1, 1600) AS g");
   ExecOk(s1, "ANALYZE kv");
 
   // 1. RYOW visibility inside open transaction for `MultiIndexScan [BitmapOr]`.
@@ -345,10 +351,11 @@ TEST(OlapRewritesIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
 
     // Older snapshot s2 reads pre-DDL schema and rows via its historical
     // catalog snapshot (matching `g % 40 == 5` -> 20 rows with `b == 15`).
-    auto res_empty = ExecQuery(s2, "SELECT id FROM alt_mi WHERE a = 5 AND b = 7");
+    auto res_empty =
+        ExecQuery(s2, "SELECT id FROM alt_mi WHERE a = 5 AND b = 7");
     EXPECT_EQ(res_empty.rows.size(), 0u);
-    auto res_hit =
-        ExecQuery(s2, "SELECT id FROM alt_mi WHERE a = 5 AND b = 15 ORDER BY id");
+    auto res_hit = ExecQuery(
+        s2, "SELECT id FROM alt_mi WHERE a = 5 AND b = 15 ORDER BY id");
     EXPECT_EQ(res_hit.rows.size(), 20u);
     EXPECT_EQ(res_hit.rows.front()[0].GetInt4(), 5);
 

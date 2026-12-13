@@ -46,14 +46,12 @@ constexpr int32_t kMaxUtcOffsetSec = 15 * 3600 + 59 * 60 + 59;
 // -----------------------------------------------------------------------------
 
 std::string_view TrimWs(std::string_view sv) noexcept {
-  while (!sv.empty() &&
-         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
-          sv.front() == '\r')) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\n' || sv.front() == '\r')) {
     sv.remove_prefix(1);
   }
-  while (!sv.empty() &&
-         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' ||
-          sv.back() == '\r')) {
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\n' || sv.back() == '\r')) {
     sv.remove_suffix(1);
   }
   return sv;
@@ -63,9 +61,8 @@ std::string ToUpperAscii(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
   for (char ch : sv) {
-    out.push_back((ch >= 'a' && ch <= 'z')
-                      ? static_cast<char>(ch - 'a' + 'A')
-                      : ch);
+    out.push_back((ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A')
+                                           : ch);
   }
   return out;
 }
@@ -114,8 +111,7 @@ constexpr int64_t CivilYearFromUnixDays(int64_t z) noexcept {
   z += 719468;
   const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
   const unsigned doe = static_cast<unsigned>(z - era * 146097);
-  const unsigned yoe =
-      (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
   int64_t y = static_cast<int64_t>(yoe) + era * 400;
   const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
   const unsigned mp = (5 * doy + 2) / 153;
@@ -135,8 +131,7 @@ constexpr int WeekdayFromUnixDays(int64_t z) noexcept {
 }
 
 constexpr int DaysInMonth(int64_t year, int month) noexcept {
-  constexpr int kDays[12] = {31, 28, 31, 30, 31, 30,
-                             31, 31, 30, 31, 30, 31};
+  constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
   if (month == 2 && IsLeapYear(year)) {
     return 29;
   }
@@ -232,9 +227,8 @@ bool ParsePosixAbbr(std::string_view sv, size_t* pos, std::string* out) {
   }
 
   const size_t start = *pos;
-  while (*pos < sv.size() &&
-         ((sv[*pos] >= 'A' && sv[*pos] <= 'Z') ||
-          (sv[*pos] >= 'a' && sv[*pos] <= 'z'))) {
+  while (*pos < sv.size() && ((sv[*pos] >= 'A' && sv[*pos] <= 'Z') ||
+                              (sv[*pos] >= 'a' && sv[*pos] <= 'z'))) {
     ++(*pos);
   }
   if (*pos - start < 3) {
@@ -521,8 +515,8 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
   const uint32_t typecnt = ReadBe32(hdr + 36);
   const uint32_t charcnt = ReadBe32(hdr + 40);
 
-  if (typecnt == 0 || timecnt > 100'000 || typecnt > 1024 ||
-      charcnt > 65536 || leapcnt > 10'000) {
+  if (typecnt == 0 || timecnt > 100'000 || typecnt > 1024 || charcnt > 65536 ||
+      leapcnt > 10'000) {
     return false;
   }
 
@@ -530,12 +524,11 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
   const size_t leap_entry_size = is_64bit ? 12u : 8u;
 
   size_t pos = offset + 44;
-  const size_t need = static_cast<size_t>(timecnt) * (time_size + 1u) +
-                      static_cast<size_t>(typecnt) * 6u +
-                      static_cast<size_t>(charcnt) +
-                      static_cast<size_t>(leapcnt) * leap_entry_size +
-                      static_cast<size_t>(isstdcnt) +
-                      static_cast<size_t>(isutcnt);
+  const size_t need =
+      static_cast<size_t>(timecnt) * (time_size + 1u) +
+      static_cast<size_t>(typecnt) * 6u + static_cast<size_t>(charcnt) +
+      static_cast<size_t>(leapcnt) * leap_entry_size +
+      static_cast<size_t>(isstdcnt) + static_cast<size_t>(isutcnt);
   if (pos + need > buf.size()) {
     return false;
   }
@@ -566,9 +559,9 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
       return false;
     }
     const int64_t t =
-        is_64bit ? ReadBeI64(buf.data() + times_off + i * 8u)
-                 : static_cast<int64_t>(
-                       ReadBeI32(buf.data() + times_off + i * 4u));
+        is_64bit
+            ? ReadBeI64(buf.data() + times_off + i * 8u)
+            : static_cast<int64_t>(ReadBeI32(buf.data() + times_off + i * 4u));
     trans->push_back(TimeZoneSpec::Transition{t, idx});
   }
 
@@ -585,7 +578,8 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
 
     std::string abbr;
     if (desig < charcnt) {
-      const char* s = reinterpret_cast<const char*>(buf.data() + abbr_off + desig);
+      const char* s =
+          reinterpret_cast<const char*>(buf.data() + abbr_off + desig);
       const size_t max_len = charcnt - desig;
       const void* nul = std::memchr(s, '\0', max_len);
       const size_t len =
@@ -666,7 +660,8 @@ std::shared_ptr<const TimeZoneSpec> TryLoadSystemTzif(
 
     // Parse trailing `\n<POSIX-TZ-string>\n` footer if present.
     if (v2_end + 2 <= bytes.size() && bytes[v2_end] == '\n') {
-      const char* fstart = reinterpret_cast<const char*>(bytes.data() + v2_end + 1);
+      const char* fstart =
+          reinterpret_cast<const char*>(bytes.data() + v2_end + 1);
       const size_t rem = bytes.size() - (v2_end + 1);
       const void* nl = std::memchr(fstart, '\n', rem);
       const size_t flen =
@@ -1098,8 +1093,8 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
     if (looks_numeric && seen_digit) {
       double hours = 0.0;
       std::string_view num_sv = (spec.front() == '+') ? spec.substr(1) : spec;
-      auto [ptr, ec] = std::from_chars(num_sv.data(),
-                                       num_sv.data() + num_sv.size(), hours);
+      auto [ptr, ec] =
+          std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), hours);
       if (ec == std::errc{} && ptr == num_sv.data() + num_sv.size() &&
           std::isfinite(hours) && std::abs(hours) <= 24.0) {
         const int64_t secs = std::llround(hours * 3600.0);
@@ -1134,8 +1129,7 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
   if (!resolved) {
     int32_t offset_sec = 0;
     if (LookupStandardAbbr(upper, &offset_sec)) {
-      resolved =
-          TimeZoneSpec::MakeFixed(std::string(spec), offset_sec, upper);
+      resolved = TimeZoneSpec::MakeFixed(std::string(spec), offset_sec, upper);
     }
   }
 
@@ -1148,9 +1142,8 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
         posix.valid &&
         std::abs(static_cast<int64_t>(posix.std_offset_sec)) <=
             kMaxUtcOffsetSec &&
-        (!posix.has_dst ||
-         std::abs(static_cast<int64_t>(posix.dst_offset_sec)) <=
-             kMaxUtcOffsetSec);
+        (!posix.has_dst || std::abs(static_cast<int64_t>(
+                               posix.dst_offset_sec)) <= kMaxUtcOffsetSec);
     if (offsets_in_range) {
       if (!posix.has_dst) {
         resolved = TimeZoneSpec::MakeFixed(

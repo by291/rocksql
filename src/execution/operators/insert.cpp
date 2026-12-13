@@ -60,7 +60,9 @@ DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
       telemetry(tel),
       plan_node(node) {}
 
-DmlReturningState::~DmlReturningState() noexcept { Cleanup(); }
+DmlReturningState::~DmlReturningState() noexcept {
+  Cleanup();
+}
 
 bool DmlReturningState::CanSpill() const noexcept {
   return CanSpillContext(exec_ctx);
@@ -206,10 +208,9 @@ Status DmlReturningState::AppendRow(std::span<const Value> user_row) {
   if (spilled) {
     constexpr uint64_t kMaxSpillStagingBytes = 1024ull * 1024ull;
     const size_t cur_n = spill_staging_chunk.size();
-    const bool over_byte_cap =
-        (cur_n > 0 && (cur_n & 15u) == 0u &&
-         EstimateChunkMemoryBytes(spill_staging_chunk) >=
-             kMaxSpillStagingBytes);
+    const bool over_byte_cap = (cur_n > 0 && (cur_n & 15u) == 0u &&
+                                EstimateChunkMemoryBytes(spill_staging_chunk) >=
+                                    kMaxSpillStagingBytes);
     if (cur_n >= kStandardVectorSize || over_byte_cap) {
       if (Status st = FlushStagingChunkToSpill(); !st.ok()) {
         return st;
@@ -321,7 +322,9 @@ DmlReturningSource::DmlReturningSource(std::shared_ptr<DmlReturningState> state)
       output_types_(state_ != nullptr ? state_->output_types
                                       : std::vector<LogicalType>{}) {}
 
-DmlReturningSource::~DmlReturningSource() noexcept { Close(); }
+DmlReturningSource::~DmlReturningSource() noexcept {
+  Close();
+}
 
 void DmlReturningSource::Close() noexcept {
   spill_reader_.reset();
@@ -468,11 +471,10 @@ PhysicalInsert::PhysicalInsert(
   if (table_ != nullptr && txn_ != nullptr && catalog_ != nullptr) {
     if (on_conflict_.has_value() &&
         on_conflict_->action == OnConflictAction::DO_UPDATE) {
-      has_incoming_fks_ =
-          !catalog_
-               ->ListReferencingForeignKeys(table_->table_id,
-                                            CatalogReadContext{txn_})
-               .empty();
+      has_incoming_fks_ = !catalog_
+                               ->ListReferencingForeignKeys(
+                                   table_->table_id, CatalogReadContext{txn_})
+                               .empty();
     }
     if (!table_->foreign_keys.empty() || has_incoming_fks_) {
       fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
@@ -597,8 +599,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // and no conflict can occur on this unique index.
     bool has_null = false;
     std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        write_sid, idx->index_id, idx_vals, idx_desc,
-        std::span<const Value>{}, &has_null);
+        write_sid, idx->index_id, idx_vals, idx_desc, std::span<const Value>{},
+        &has_null);
     if (!has_null) {
       const bool is_arbiter =
           (on_conflict_->arbiter_kind == OnConflictArbiterKind::ANY_UNIQUE) ||
@@ -813,8 +815,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             continue;
           }
 
-          auto dec_row = DecodeTableRow(
-              *table_, *live_row_bytes, full_schema_types_, all_col_indices_);
+          auto dec_row = DecodeTableRow(*table_, *live_row_bytes,
+                                        full_schema_types_, all_col_indices_);
           if (!dec_row.ok()) {
             return dec_row.status();
           }
@@ -860,8 +862,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           return dec_idx.status();
         }
 
-        conflict_pk_key = KeyCodec::EncodeTableLogicalKey(
-            write_sid, dec_idx.value().pk_vals);
+        conflict_pk_key =
+            KeyCodec::EncodeTableLogicalKey(write_sid, dec_idx.value().pk_vals);
 
         auto pk_lock = txn_->AcquireRowLock(
             conflict_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
@@ -957,9 +959,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       // Evaluate optional `DO UPDATE ... WHERE` filter.
       if (on_conflict_->where_expr != nullptr) {
         Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
-        if (Status st = ExpressionExecutor::Evaluate(
-                *on_conflict_->where_expr, conflict_chunk_, &pred_vec,
-                exec_ctx_);
+        if (Status st = ExpressionExecutor::Evaluate(*on_conflict_->where_expr,
+                                                     conflict_chunk_, &pred_vec,
+                                                     exec_ctx_);
             !st.ok()) {
           return st;
         }
@@ -992,10 +994,10 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       for (size_t c = 0; c < table_->columns.size(); ++c) {
         const ColumnDef& col_def = table_->columns[c];
         if (!col_def.nullable && updated_full_row[c].IsNull()) {
-          return Status::Error(
-              SqlState::NOT_NULL_VIOLATION,
-              "null value in column \"" + col_def.name + "\" of relation \"" +
-                  table_->table_name + "\" violates not-null constraint");
+          return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                               "null value in column \"" + col_def.name +
+                                   "\" of relation \"" + table_->table_name +
+                                   "\" violates not-null constraint");
         }
       }
 
@@ -1133,9 +1135,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         stmt_vacated_keys_.insert(conflict_pk_key);
         stmt_vacated_keys_.erase(new_pk_key);
       } else {
-        if (Status st = txn_->BufferPut(conflict_pk_key,
-                                        std::move(encoded_updated),
-                                        WriteIntent::UPDATE_OR_DELETE);
+        if (Status st =
+                txn_->BufferPut(conflict_pk_key, std::move(encoded_updated),
+                                WriteIntent::UPDATE_OR_DELETE);
             !st.ok()) {
           return st;
         }
@@ -1202,9 +1204,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       }
 
       if (returning_state_ != nullptr) {
-        if (Status st = returning_state_->AppendRow(
-                std::span<const Value>(updated_full_row.data(),
-                                       user_col_count));
+        if (Status st = returning_state_->AppendRow(std::span<const Value>(
+                updated_full_row.data(), user_col_count));
             !st.ok()) {
           return st;
         }
@@ -1286,10 +1287,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       return pk_exists.status();
     }
     if (pk_exists.value()) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              table_->table_name + "_pkey\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               table_->table_name + "_pkey\"");
     }
 
     // Build and check all secondary/unique index entries (after `_rowid` is
@@ -1391,15 +1391,14 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
   if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
       table_->effective_storage_id_for_read_ts(txn_->read_ts()) !=
           table_->effective_storage_id()) {
-    return Status::Error(
-        SqlState::SERIALIZATION_FAILURE,
-        "could not serialize access due to concurrent update");
+    return Status::Error(SqlState::SERIALIZATION_FAILURE,
+                         "could not serialize access due to concurrent update");
   }
 
   const size_t total_cols = table_->columns.size();
-  const size_t user_col_count =
-      (table_->has_hidden_rowid && total_cols > 0) ? (total_cols - 1)
-                                                   : total_cols;
+  const size_t user_col_count = (table_->has_hidden_rowid && total_cols > 0)
+                                    ? (total_cols - 1)
+                                    : total_cols;
 
   if (chunk.column_count() != user_col_count) {
     return Status::Error(
@@ -1428,10 +1427,10 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       Value val = chunk.data(c).GetValue(r);
 
       if (!col_def.nullable && val.IsNull()) {
-        return Status::Error(
-            SqlState::NOT_NULL_VIOLATION,
-            "null value in column \"" + col_def.name + "\" of relation \"" +
-                table_->table_name + "\" violates not-null constraint");
+        return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                             "null value in column \"" + col_def.name +
+                                 "\" of relation \"" + table_->table_name +
+                                 "\" violates not-null constraint");
       }
 
       if (val.IsNull() && val.Type().id == TypeId::SQL_NULL) {
@@ -1494,10 +1493,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       return pending_pk.status();
     }
     if (pending_pk.value()) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              table_->table_name + "_pkey\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               table_->table_name + "_pkey\"");
     }
 
     auto existing = txn_->Get(pk_key);
@@ -1505,10 +1503,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       return existing.status();
     }
     if (existing.value().has_value()) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              table_->table_name + "_pkey\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               table_->table_name + "_pkey\"");
     }
 
     // 4. Encode and validate every secondary and unique index entry for this
@@ -1533,9 +1530,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
 
       if (idx.is_unique) {
         bool has_null = false;
-        std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
-            &has_null);
+        std::string idx_key =
+            KeyCodec::EncodeUniqueIndexKey(write_sid, idx.index_id, idx_values,
+                                           idx_is_desc, pk_values, &has_null);
 
         if (!has_null) {
           auto pending_idx = txn_->HasPendingStatementWrite(idx_key);
@@ -1586,9 +1583,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       return st;
     }
     for (StagedIndexPut& idx_put : staged_index_puts) {
-      if (Status st = txn_->BufferPut(std::move(idx_put.key),
-                                      std::move(idx_put.value),
-                                      WriteIntent::INSERT);
+      if (Status st =
+              txn_->BufferPut(std::move(idx_put.key), std::move(idx_put.value),
+                              WriteIntent::INSERT);
           !st.ok()) {
         return st;
       }

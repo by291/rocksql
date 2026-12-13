@@ -210,10 +210,9 @@ bool OrderSatisfies(const PhysicalProperties& provided,
 
     // `NULLS FIRST` vs `NULLS LAST` only matters when NULL values can actually
     // appear in this column; provably non-NULL columns ignore NULL placement.
-    const bool nulls_match =
-        (prov.nulls_first == req.nulls_first) ||
-        IsBindingNonNullInProps(provided, req.binding) ||
-        IsBindingNonNullInProps(provided, prov.binding);
+    const bool nulls_match = (prov.nulls_first == req.nulls_first) ||
+                             IsBindingNonNullInProps(provided, req.binding) ||
+                             IsBindingNonNullInProps(provided, prov.binding);
     if (!nulls_match) {
       return false;
     }
@@ -400,10 +399,9 @@ bool WindowOrderSatisfied(
       return false;
     }
 
-    const bool nulls_match =
-        (prov.nulls_first == req.nulls_first) ||
-        IsBindingNonNullInProps(provided, req.binding) ||
-        IsBindingNonNullInProps(provided, prov.binding);
+    const bool nulls_match = (prov.nulls_first == req.nulls_first) ||
+                             IsBindingNonNullInProps(provided, req.binding) ||
+                             IsBindingNonNullInProps(provided, prov.binding);
     if (!nulls_match) {
       return false;
     }
@@ -505,8 +503,8 @@ std::optional<OrderSpec> OrderSpecFromOrderByItems(
 
   for (const BoundOrderByItem& item : items) {
     if (const auto* ref = AsDirectValidColRef(item.expr.get())) {
-      spec.keys.push_back(OrderKey{ref->binding, item.is_desc,
-                                   item.nulls_first});
+      spec.keys.push_back(
+          OrderKey{ref->binding, item.is_desc, item.nulls_first});
       continue;
     }
 
@@ -644,8 +642,8 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get,
   ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
 
-  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
-                                          table.pk_col_indices.end());
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(
+      table.pk_col_indices.begin(), table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
     const uint32_t col_idx = get.projected_col_indices[i];
@@ -657,9 +655,8 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get,
     col_to_binding.emplace(col_idx, binding);
 
     const bool is_pk = pk_col_set.contains(col_idx);
-    const bool is_not_null =
-        is_pk ||
-        (col_idx < table.columns.size() && !table.columns[col_idx].nullable);
+    const bool is_not_null = is_pk || (col_idx < table.columns.size() &&
+                                       !table.columns[col_idx].nullable);
     if (is_not_null) {
       props.non_null_bindings.insert(binding);
     }
@@ -692,8 +689,8 @@ PhysicalProperties DeriveMultiIndexScanProperties(
 
   ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
-  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
-                                                    table.pk_col_indices.end());
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(
+      table.pk_col_indices.begin(), table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
     const uint32_t col_idx = projected_col_indices[i];
@@ -704,9 +701,8 @@ PhysicalProperties DeriveMultiIndexScanProperties(
     col_to_binding.emplace(col_idx, binding);
 
     const bool is_pk = pk_col_set.contains(col_idx);
-    const bool is_not_null =
-        is_pk ||
-        (col_idx < table.columns.size() && !table.columns[col_idx].nullable);
+    const bool is_not_null = is_pk || (col_idx < table.columns.size() &&
+                                       !table.columns[col_idx].nullable);
     if (is_not_null) {
       props.non_null_bindings.insert(binding);
     }
@@ -739,8 +735,8 @@ PhysicalProperties DeriveIndexScanProperties(
   ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
 
-  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
-                                          table.pk_col_indices.end());
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(
+      table.pk_col_indices.begin(), table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
     const uint32_t col_idx = projected_col_indices[i];
@@ -752,9 +748,8 @@ PhysicalProperties DeriveIndexScanProperties(
     col_to_binding.emplace(col_idx, binding);
 
     const bool is_pk = pk_col_set.contains(col_idx);
-    const bool is_not_null =
-        is_pk ||
-        (col_idx < table.columns.size() && !table.columns[col_idx].nullable);
+    const bool is_not_null = is_pk || (col_idx < table.columns.size() &&
+                                       !table.columns[col_idx].nullable);
     if (is_not_null) {
       props.non_null_bindings.insert(binding);
     }
@@ -1016,7 +1011,8 @@ PhysicalProperties PropagateProjectionProperties(
     ColumnBinding out_binding;
     LogicalType type{TypeId::INVALID};
   };
-  ankerl::unordered_dense::map<ColumnBinding, std::vector<OutputMapping>> child_to_outs;
+  ankerl::unordered_dense::map<ColumnBinding, std::vector<OutputMapping>>
+      child_to_outs;
 
   for (size_t i = 0; i < n; ++i) {
     const ColumnBinding out_b = proj.bindings[i];
@@ -1089,8 +1085,7 @@ PhysicalProperties PropagateProjectionProperties(
     }
 
     if (mapped_out.has_value()) {
-      out.order.keys.push_back(
-          OrderKey{*mapped_out, k.is_desc, k.nulls_first});
+      out.order.keys.push_back(OrderKey{*mapped_out, k.is_desc, k.nulls_first});
       continue;
     }
 
@@ -1210,8 +1205,8 @@ PhysicalProperties PropagateMergeJoinProperties(
     return out;
   }
 
-  const size_t n_keys = std::min({left_keys.size(), right_keys.size(),
-                                  key_order_specs.size()});
+  const size_t n_keys =
+      std::min({left_keys.size(), right_keys.size(), key_order_specs.size()});
 
   if (join_type == JoinType::INNER) {
     out.constant_bindings = left_props.constant_bindings;
@@ -1234,15 +1229,16 @@ PhysicalProperties PropagateMergeJoinProperties(
       const auto* r_direct = AsDirectValidColRef(right_keys[i].get());
       if (l_direct != nullptr && r_direct != nullptr &&
           l_direct->return_type == r_direct->return_type) {
-        out.eq_classes.AddColumnEquality(l_direct->binding,
-                                         l_direct->return_type, "",
-                                         r_direct->binding,
-                                         r_direct->return_type, "");
+        out.eq_classes.AddColumnEquality(
+            l_direct->binding, l_direct->return_type, "", r_direct->binding,
+            r_direct->return_type, "");
       }
-      if (const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get())) {
+      if (const auto* l_ord =
+              AsOrderPreservingValidColRef(left_keys[i].get())) {
         out.non_null_bindings.insert(l_ord->binding);
       }
-      if (const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get())) {
+      if (const auto* r_ord =
+              AsOrderPreservingValidColRef(right_keys[i].get())) {
         out.non_null_bindings.insert(r_ord->binding);
       }
     }
@@ -1409,12 +1405,10 @@ bool GroupByOrderSatisfied(
       perm.push_back(remaining[found_idx].gb_index);
     }
     if (out_matched_keys != nullptr) {
-      matched_keys.push_back(
-          OrderKey{remaining[found_idx].binding, prov.is_desc,
-                   prov.nulls_first});
+      matched_keys.push_back(OrderKey{remaining[found_idx].binding,
+                                      prov.is_desc, prov.nulls_first});
     }
-    remaining.erase(remaining.begin() +
-                    static_cast<std::ptrdiff_t>(found_idx));
+    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(found_idx));
     ++prov_idx;
   }
 
@@ -1675,8 +1669,7 @@ bool DistinctOrderSatisfied(
     }
 
     matched.push_back(remaining[found_idx]);
-    remaining.erase(remaining.begin() +
-                    static_cast<std::ptrdiff_t>(found_idx));
+    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(found_idx));
     ++prov_idx;
   }
 

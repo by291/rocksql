@@ -45,8 +45,8 @@ LogicalType LogicalType::Array(LogicalType elem_type) {
 
 LogicalType LogicalType::Struct(std::vector<StructField> fields,
                                 std::string type_name, uint32_t type_oid) {
-  auto info = std::make_shared<StructTypeInfo>(
-      std::move(fields), std::move(type_name), type_oid);
+  auto info = std::make_shared<StructTypeInfo>(std::move(fields),
+                                               std::move(type_name), type_oid);
   return LogicalType{TypeId::STRUCT, 0, 0, std::move(info)};
 }
 
@@ -83,7 +83,8 @@ uint8_t LogicalType::NestingDepth() const noexcept {
       extra_info->kind == ExtraTypeInfoKind::ARRAY) {
     const uint8_t child =
         static_cast<const ArrayTypeInfo&>(*extra_info).elem_type.NestingDepth();
-    return static_cast<uint8_t>(std::min<int>(255, static_cast<int>(child) + 1));
+    return static_cast<uint8_t>(
+        std::min<int>(255, static_cast<int>(child) + 1));
   }
   if (id == TypeId::STRUCT && extra_info != nullptr &&
       extra_info->kind == ExtraTypeInfoKind::STRUCT) {

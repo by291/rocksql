@@ -59,8 +59,7 @@ class ScopedColumnarCacheBytes {
   uint64_t cur_off = offset;
 
   while (remaining > 0) {
-    const ssize_t n =
-        ::pread(fd, out, remaining, static_cast<off_t>(cur_off));
+    const ssize_t n = ::pread(fd, out, remaining, static_cast<off_t>(cur_off));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -127,7 +126,7 @@ Result<std::unique_ptr<PaxSegmentReader>> PaxSegmentReader::Open(
                           std::strerror(errno));
   }
 
-  struct stat st_buf {};
+  struct stat st_buf{};
   if (::fstat(fd, &st_buf) != 0) {
     const int err = errno;
     ::close(fd);
@@ -333,7 +332,9 @@ PaxSegmentReader::PaxSegmentReader(std::string file_path, int fd,
   }
 }
 
-PaxSegmentReader::~PaxSegmentReader() noexcept { Close(); }
+PaxSegmentReader::~PaxSegmentReader() noexcept {
+  Close();
+}
 
 void PaxSegmentReader::Close() noexcept {
   if (fd_ >= 0) {
@@ -410,8 +411,9 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
                          "closed");
   }
   if (out_vec == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PaxSegmentReader::DecodeMiniBlockColumn: null vector");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentReader::DecodeMiniBlockColumn: null vector");
   }
   if (out_vec->type() != col_type) {
     return Status::Errorf(
@@ -510,7 +512,8 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
   ScopedColumnarCacheBytes io_guard(memory_pool_, mb.compressed_size);
 
   if (mb.compressed_size > 0) {
-    if (Status st = PreadExact(mb.offset, stored_buf.data(), mb.compressed_size);
+    if (Status st =
+            PreadExact(mb.offset, stored_buf.data(), mb.compressed_size);
         !st.ok()) {
       return st;
     }
@@ -561,7 +564,8 @@ Status PaxSegmentReader::DecodeMiniBlockCommitTs(
   ScopedColumnarCacheBytes io_guard(memory_pool_, mb.compressed_size);
 
   if (mb.compressed_size > 0) {
-    if (Status st = PreadExact(mb.offset, stored_buf.data(), mb.compressed_size);
+    if (Status st =
+            PreadExact(mb.offset, stored_buf.data(), mb.compressed_size);
         !st.ok()) {
       return st;
     }
@@ -577,10 +581,9 @@ Status PaxSegmentReader::DecodeMiniBlockPkBytes(
     uint32_t rg_idx, uint32_t mb_idx, Vector* out_bytea_vec,
     const SelectionVector* optional_sel, uint32_t sel_count,
     uint64_t* bytes_read_out, PaxDecodeScratch* scratch) const {
-  return DecodeMiniBlockColumn(rg_idx, mb_idx, kSystemPkColId,
-                               LogicalType{TypeId::BYTEA}, out_bytea_vec,
-                               optional_sel, sel_count, std::nullopt,
-                               bytes_read_out, scratch);
+  return DecodeMiniBlockColumn(
+      rg_idx, mb_idx, kSystemPkColId, LogicalType{TypeId::BYTEA}, out_bytea_vec,
+      optional_sel, sel_count, std::nullopt, bytes_read_out, scratch);
 }
 
 }  // namespace rocksql

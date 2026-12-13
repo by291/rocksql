@@ -73,8 +73,9 @@ constexpr double kMinCostImprovementRatio = 0.95;
 // top-down recursion through `LogicalCteAnchor` and `LogicalRecursiveUnion`.
 class ScopedCteEntry {
  public:
-  ScopedCteEntry(ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
-                 uint64_t cte_id, CteProducerProperties props)
+  ScopedCteEntry(
+      ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
+      uint64_t cte_id, CteProducerProperties props)
       : map_(map), cte_id_(cte_id) {
     auto it = map_->find(cte_id_);
     if (it != map_->end()) {
@@ -128,8 +129,9 @@ bool ExprReferencesBinding(const BoundExpr* expr, ColumnBinding b) noexcept {
   });
 }
 
-bool AllBindingsInSet(const BoundExpr* expr,
-                      const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
+bool AllBindingsInSet(
+    const BoundExpr* expr,
+    const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
   if (expr == nullptr) {
     return true;
   }
@@ -460,7 +462,7 @@ BuiltCandidate BuildCandidateTree(
   // 2. Build PartialAgg aggregates & record slot offsets for FinalAgg.
   std::vector<std::unique_ptr<BoundAggExpr>> partial_aggs;
   struct PartialSlotMapping {
-    size_t primary_slot = 0;    // PartialAgg column index (sum/cnt/min/max/bool)
+    size_t primary_slot = 0;  // PartialAgg column index (sum/cnt/min/max/bool)
     size_t secondary_slot = 0;  // PartialAgg column index for AVG count
   };
   std::vector<PartialSlotMapping> slot_maps;
@@ -480,8 +482,8 @@ BuiltCandidate BuildCandidateTree(
       std::vector<std::unique_ptr<BoundExpr>> sum_args;
       LogicalType sum_ret_type = float8_type;
       if (dp.kind == DecompKind::AVG_INT_TO_NUMERIC_SUM_COUNT) {
-        sum_args.push_back(std::make_unique<BoundCastExpr>(
-            src.args[0]->Clone(), numeric38_0));
+        sum_args.push_back(
+            std::make_unique<BoundCastExpr>(src.args[0]->Clone(), numeric38_0));
         sum_ret_type = numeric38_0;
       } else {
         sum_args.push_back(src.args[0]->Clone());
@@ -534,21 +536,22 @@ BuiltCandidate BuildCandidateTree(
 
   // 3. Build rewritten Join(PartialAgg(F), D) with remapped join condition.
   std::unique_ptr<BoundExpr> new_cond =
-      orig_join.condition
-          ? optimizer_detail::SubstituteColumnBindings(
-                orig_join.condition->Clone(), f_to_partial)
-          : nullptr;
+      orig_join.condition ? optimizer_detail::SubstituteColumnBindings(
+                                orig_join.condition->Clone(), f_to_partial)
+                          : nullptr;
 
   std::unique_ptr<LogicalPlanNode> left_in =
-      (f_side == 0) ? std::unique_ptr<LogicalPlanNode>(std::move(partial_agg_node))
-                    : std::move(d_child);
+      (f_side == 0)
+          ? std::unique_ptr<LogicalPlanNode>(std::move(partial_agg_node))
+          : std::move(d_child);
   std::unique_ptr<LogicalPlanNode> right_in =
-      (f_side == 0) ? std::move(d_child)
-                    : std::unique_ptr<LogicalPlanNode>(std::move(partial_agg_node));
+      (f_side == 0)
+          ? std::move(d_child)
+          : std::unique_ptr<LogicalPlanNode>(std::move(partial_agg_node));
 
-  auto cand_join_node = std::make_unique<LogicalJoin>(
-      orig_join.join_type, std::move(new_cond), std::move(left_in),
-      std::move(right_in));
+  auto cand_join_node =
+      std::make_unique<LogicalJoin>(orig_join.join_type, std::move(new_cond),
+                                    std::move(left_in), std::move(right_in));
   LogicalJoin* cand_join_ptr = cand_join_node.get();
 
   // 4. Build FinalAgg group_by keys (remapped from F to PartialAgg).
@@ -587,8 +590,8 @@ BuiltCandidate BuildCandidateTree(
     auto make_final_agg = [](const AggregateFunction* fn, LogicalType ret_t,
                              ColumnBinding ref_b, const ColumnSchema& ref_cs) {
       std::vector<std::unique_ptr<BoundExpr>> args;
-      args.push_back(
-          std::make_unique<BoundColumnRefExpr>(ref_b, ref_cs.type, ref_cs.name));
+      args.push_back(std::make_unique<BoundColumnRefExpr>(ref_b, ref_cs.type,
+                                                          ref_cs.name));
       return std::make_unique<BoundAggExpr>(fn, ret_t, std::move(args));
     };
 
@@ -621,8 +624,8 @@ BuiltCandidate BuildCandidateTree(
     } else {
       const AggregateFunction* final_fn =
           (dp.kind == DecompKind::COUNT_TO_SUM) ? sum_fn : work_aggs[i]->func;
-      final_aggs.push_back(
-          make_final_agg(final_fn, dp.orig_ret_type, p_primary_b, p_primary_cs));
+      final_aggs.push_back(make_final_agg(final_fn, dp.orig_ret_type,
+                                          p_primary_b, p_primary_cs));
       if (needs_wrapper_projection) {
         const size_t f_col = final_schema.size();
         final_schema.push_back(orig_agg.schema[orig_agg.group_by.size() + i]);
@@ -673,9 +676,8 @@ BuiltCandidate BuildCandidateTree(
         // CASE WHEN cnt IS NULL OR cnt = 0::INT8 THEN NULL::FLOAT8
         //      ELSE CAST(sum AS FLOAT8) / CAST(cnt AS FLOAT8) END
         auto cond_is_null = std::make_unique<BoundNullTestExpr>(
-            NullTestOp::IS_NULL,
-            std::make_unique<BoundColumnRefExpr>(cnt_b, cnt_cs.type,
-                                                 cnt_cs.name));
+            NullTestOp::IS_NULL, std::make_unique<BoundColumnRefExpr>(
+                                     cnt_b, cnt_cs.type, cnt_cs.name));
         auto cond_eq_zero = std::make_unique<BoundBinaryExpr>(
             BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
             std::make_unique<BoundColumnRefExpr>(cnt_b, cnt_cs.type,
@@ -684,13 +686,14 @@ BuiltCandidate BuildCandidateTree(
         auto when_cond = std::make_unique<BoundBoolExpr>(
             BoolOp::OR, std::move(cond_is_null), std::move(cond_eq_zero));
 
-        auto null_float = std::make_unique<BoundConstantExpr>(
-            Value::Null(float8_type));
+        auto null_float =
+            std::make_unique<BoundConstantExpr>(Value::Null(float8_type));
 
         std::unique_ptr<BoundExpr> numer = std::make_unique<BoundColumnRefExpr>(
             sum_b, sum_cs.type, sum_cs.name);
         if (sum_cs.type.id != TypeId::FLOAT8) {
-          numer = std::make_unique<BoundCastExpr>(std::move(numer), float8_type);
+          numer =
+              std::make_unique<BoundCastExpr>(std::move(numer), float8_type);
         }
         auto denom = std::make_unique<BoundCastExpr>(
             std::make_unique<BoundColumnRefExpr>(cnt_b, cnt_cs.type,
@@ -722,7 +725,8 @@ BuiltCandidate BuildCandidateTree(
         orig_agg.table_index, orig_agg.bindings);
   }
 
-  return BuiltCandidate{std::move(root), cand_join_ptr, partial_agg_ptr, f_side};
+  return BuiltCandidate{std::move(root), cand_join_ptr, partial_agg_ptr,
+                        f_side};
 }
 
 // Restores `F` and `D` from a discarded `BuiltCandidate` back into `orig_join`.
@@ -757,8 +761,8 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
     if (proj->children.size() == 1 && proj->children[0] != nullptr &&
         proj->children[0]->kind == LogicalPlanKind::JOIN) {
       auto* j = static_cast<LogicalJoin*>(proj->children[0].get());
-      ankerl::unordered_dense::set<ColumnBinding> join_bindings(j->bindings.begin(),
-                                                      j->bindings.end());
+      ankerl::unordered_dense::set<ColumnBinding> join_bindings(
+          j->bindings.begin(), j->bindings.end());
       bool all_direct_col_refs =
           (proj->expressions.size() == proj->bindings.size());
       for (const auto& e : proj->expressions) {
@@ -844,7 +848,8 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
   LogicalPropertyDeriver base_deriver(
       eval_ctx.catalog, eval_ctx.snapshot_read_ts, eval_ctx.cte_props,
       SelectivityConfigFrom(eval_ctx));
-  const double orig_cost = CostModel::EstimateLogicalPlan(*agg_node, eval_ctx).cost;
+  const double orig_cost =
+      CostModel::EstimateLogicalPlan(*agg_node, eval_ctx).cost;
 
   // Collect bindings referenced by `join->condition` and `work_group_by`.
   ankerl::unordered_dense::set<ColumnBinding> required_by_join_or_gb;
@@ -873,8 +878,8 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
       continue;
     }
 
-    ankerl::unordered_dense::set<ColumnBinding> f_bindings(f_ref.bindings.begin(),
-                                                 f_ref.bindings.end());
+    ankerl::unordered_dense::set<ColumnBinding> f_bindings(
+        f_ref.bindings.begin(), f_ref.bindings.end());
     ankerl::unordered_dense::map<ColumnBinding, size_t> f_binding_to_idx;
     f_binding_to_idx.reserve(f_ref.bindings.size());
     for (size_t i = 0; i < f_ref.bindings.size(); ++i) {
@@ -896,8 +901,8 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
 
     // Skip immediately if `partial_group_by` already contains a strict unique
     // key of `F` (zero grouping reduction possible).
-    ankerl::unordered_dense::set<ColumnBinding> pgb_set(partial_gb_bindings.begin(),
-                                              partial_gb_bindings.end());
+    ankerl::unordered_dense::set<ColumnBinding> pgb_set(
+        partial_gb_bindings.begin(), partial_gb_bindings.end());
     if (f_props.HasUniqueKeySubsetOf(pgb_set, /*require_strict=*/true)) {
       continue;
     }
@@ -922,8 +927,8 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
           break;
         }
         ankerl::unordered_dense::set<ColumnBinding> single_non_exact{b};
-        if (!optimizer_detail::IsCongruentForSqlEquality(
-                join->condition.get(), single_non_exact)) {
+        if (!optimizer_detail::IsCongruentForSqlEquality(join->condition.get(),
+                                                         single_non_exact)) {
           fd_types_ok = false;
           break;
         }
@@ -1010,12 +1015,11 @@ std::unique_ptr<LogicalPlanNode> ApplyEagerAggRecursive(
   if (node->kind == LogicalPlanKind::CTE_ANCHOR) {
     auto& anchor = static_cast<LogicalCteAnchor&>(*node);
     if (anchor.children.size() == 2) {
-      anchor.children[0] =
-          ApplyEagerAggRecursive(std::move(anchor.children[0]), ctx, local_ctes);
+      anchor.children[0] = ApplyEagerAggRecursive(std::move(anchor.children[0]),
+                                                  ctx, local_ctes);
       if (anchor.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                       local_ctes,
-                                       SelectivityConfigFrom(ctx));
+                                       local_ctes, SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*anchor.children[0]),
                                    anchor.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->cte_producers, anchor.cte_id,
@@ -1037,8 +1041,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEagerAggRecursive(
           ApplyEagerAggRecursive(std::move(ru.children[0]), ctx, local_ctes);
       if (ru.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                       local_ctes,
-                                       SelectivityConfigFrom(ctx));
+                                       local_ctes, SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*ru.children[0]),
                                    ru.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->work_table_producers, ru.cte_id,

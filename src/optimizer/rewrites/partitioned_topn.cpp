@@ -145,8 +145,8 @@ std::optional<RankBoundMatch> MatchRankUpperBound(
                static_cast<const BoundColumnRefExpr&>(*e).binding);
   };
 
-  auto check_dir = [](BinaryOp op, int64_t c) noexcept
-      -> std::optional<RankBoundMatch> {
+  auto check_dir = [](BinaryOp op,
+                      int64_t c) noexcept -> std::optional<RankBoundMatch> {
     if (op == BinaryOp::LTE) {
       return RankBoundMatch{c, /*is_equality=*/false};
     }
@@ -233,7 +233,8 @@ std::optional<LocatedWindow> LocateEligibleWindow(
       }
       // Reject volatile, subquery, or outer-ref partition/order expressions.
       for (const auto& p : win.partition_by) {
-        if (p == nullptr || optimizer_detail::ExprHasVolatileOrSubquery(p.get()) ||
+        if (p == nullptr ||
+            optimizer_detail::ExprHasVolatileOrSubquery(p.get()) ||
             ExprHasOuterRef(p.get())) {
           return std::nullopt;
         }

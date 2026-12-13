@@ -51,7 +51,8 @@ namespace {
 // Task 1: `UnifiedVectorFormat`, `ToUnifiedFormat()` & `ReleaseSharedRef()`
 // =============================================================================
 
-TEST(ExprStateEngineTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
+TEST(ExprStateEngineTest,
+     UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
   // 1. `FLAT` vector (all-valid and with NULLs).
   {
     Vector flat(LogicalType{TypeId::INT4}, 8);
@@ -221,7 +222,8 @@ TEST(ExprStateEngineTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseShared
 // Task 2: `CompiledLikePattern` & Google `RE2`-Backed `CompiledPosixRegex`
 // =============================================================================
 
-TEST(ExprStateEngineTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull) {
+TEST(ExprStateEngineTest,
+     CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull) {
   using Kind = text_utils::CompiledLikePattern::Kind;
 
   // Verify classification of all 6 dispatch kinds.
@@ -259,19 +261,53 @@ TEST(ExprStateEngineTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBina
   // escapes, trailing `\`, UTF-8 multi-byte code points, malformed UTF-8, and
   // embedded `\0` bytes.
   const std::vector<std::string> patterns = {
-      "",         "%",        "%%%",        "hello",     "Hello",
-      "hello%",   "%world",   "%lo wo%",    "a_c",       "a\\%b",
-      "a\\_b",    "a\\\\b",   "abc\\",      "%\\",       "\\%",
-      "caf\xC3\xA9%",         "%\xC3\xA9",  "%\xC3\xA9%","\xC3\\\xA9%",
-      "a%b%c",    "%a_b%",    std::string("a\0b%", 4),   std::string("%\0z", 3),
+      "",
+      "%",
+      "%%%",
+      "hello",
+      "Hello",
+      "hello%",
+      "%world",
+      "%lo wo%",
+      "a_c",
+      "a\\%b",
+      "a\\_b",
+      "a\\\\b",
+      "abc\\",
+      "%\\",
+      "\\%",
+      "caf\xC3\xA9%",
+      "%\xC3\xA9",
+      "%\xC3\xA9%",
+      "\xC3\\\xA9%",
+      "a%b%c",
+      "%a_b%",
+      std::string("a\0b%", 4),
+      std::string("%\0z", 3),
   };
 
   const std::vector<std::string> texts = {
-      "",         "hello",    "HELLO",      "hello world", "HELLO WORLD",
-      "world",    "abc",      "a%b",        "a_b",       "a\\b",
-      "abc\\",    "\\",       "%",          "caf\xC3\xA9!",
-      "CAF\xC3\xA9!",         "caf\xC3\xA9", "a\xC3\xA9" "c",
-      "aXXbYYc",  std::string("a\0b123", 6), std::string("xx\0z", 4),
+      "",
+      "hello",
+      "HELLO",
+      "hello world",
+      "HELLO WORLD",
+      "world",
+      "abc",
+      "a%b",
+      "a_b",
+      "a\\b",
+      "abc\\",
+      "\\",
+      "%",
+      "caf\xC3\xA9!",
+      "CAF\xC3\xA9!",
+      "caf\xC3\xA9",
+      "a\xC3\xA9"
+      "c",
+      "aXXbYYc",
+      std::string("a\0b123", 6),
+      std::string("xx\0z", 4),
   };
 
   for (bool icase : {false, true}) {
@@ -287,7 +323,8 @@ TEST(ExprStateEngineTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBina
   }
 }
 
-TEST(ExprStateEngineTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
+TEST(ExprStateEngineTest,
+     CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
   // 1. Single-line anchors (`^`/`$`), dot matching `\n`, and case folding.
   {
     auto rx_anchor = text_utils::CompiledPosixRegex::Compile("^b", false);
@@ -372,7 +409,8 @@ TEST(ExprStateEngineTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS
     auto rx_unmatched_on_empty =
         text_utils::CompiledPosixRegex::Compile("(a)|", false);
     ASSERT_TRUE(rx_unmatched_on_empty.ok());
-    EXPECT_FALSE(rx_unmatched_on_empty.value().ExtractSubstring("").has_value());
+    EXPECT_FALSE(
+        rx_unmatched_on_empty.value().ExtractSubstring("").has_value());
     EXPECT_EQ(rx_empty_pat.value().Replace(std::string_view{}, "X", true), "X");
 
     // Valid empty match returns empty `string_view` (NOT `std::nullopt`).
@@ -427,7 +465,8 @@ TEST(ExprStateEngineTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS
 // Task 3: Stateful `ExpressionExecutor` & `ExpressionState` Tree
 // =============================================================================
 
-TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPinning) {
+TEST(ExprStateEngineTest,
+     StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPinning) {
   // Input schema: (id INT4, flag BOOLEAN, name TEXT)
   const std::vector<LogicalType> schema = {
       LogicalType{TypeId::INT4},
@@ -435,10 +474,9 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
       LogicalType{TypeId::TEXT},
   };
 
-  auto make_chunk = [&](const std::vector<std::tuple<std::optional<int32_t>,
-                                                     std::optional<bool>,
-                                                     std::optional<std::string>>>&
-                            rows) {
+  auto make_chunk = [&](const std::vector<
+                        std::tuple<std::optional<int32_t>, std::optional<bool>,
+                                   std::optional<std::string>>>& rows) {
     DataChunk chunk;
     chunk.Initialize(schema, kStandardVectorSize);
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -478,7 +516,8 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
         std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::DIV, LogicalType{TypeId::INT4},
             std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)),
-            std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4})),
+            std::make_unique<PhysicalColumnRefExpr>(0u,
+                                                    LogicalType{TypeId::INT4})),
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(5))));
     PhysicalBoolExpr and_pred(BoolOp::AND, std::move(and_args));
 
@@ -487,7 +526,8 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
     whens.push_back(PhysicalCaseWhen{
         std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+            std::make_unique<PhysicalColumnRefExpr>(0u,
+                                                    LogicalType{TypeId::INT4}),
             std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))),
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(-1)),
     });
@@ -496,7 +536,7 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)),
         std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
     PhysicalCaseExpr case_expr(LogicalType{TypeId::INT4}, std::move(whens),
-                            std::move(else_expr));
+                               std::move(else_expr));
 
     // Direct `COLUMN_REF` boolean predicate `WHERE flag` (tests `select_pred_vec`
     // `ReleaseSharedRef()`).
@@ -643,7 +683,7 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
     EXPECT_EQ(oob.sql_state(), SqlState::INTERNAL_ERROR);
 
     PhysicalUnaryExpr broken_unary(UnaryOp::MINUS, LogicalType{TypeId::INT4},
-                                nullptr);
+                                   nullptr);
     ExpressionExecutor broken_exec(broken_unary);
     Status bad_st = broken_exec.EvaluateExpression(chunk, &out);
     EXPECT_FALSE(bad_st.ok());
@@ -651,7 +691,8 @@ TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyA
   }
 }
 
-TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) {
+TEST(ExprStateEngineTest,
+     ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) {
   const std::vector<LogicalType> schema = {
       LogicalType{TypeId::INT4},
       LogicalType{TypeId::TEXT},
@@ -662,11 +703,13 @@ TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) 
   auto make_pred = [&]() -> std::unique_ptr<PhysicalExpr> {
     auto p1 = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LIKE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+                                                "s"),
         std::make_unique<PhysicalConstantExpr>(Value::MakeText("user_%")));
     auto p2 = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::REGEX_IMATCH, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+                                                "s"),
         std::make_unique<PhysicalConstantExpr>(
             Value::MakeText("^[a-z]+_[0-9]+$")));
     std::vector<std::unique_ptr<PhysicalExpr>> args;
@@ -677,11 +720,12 @@ TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) 
 
   auto make_proj_exprs = [&]() -> std::vector<std::unique_ptr<PhysicalExpr>> {
     std::vector<std::unique_ptr<PhysicalExpr>> exprs;
-    exprs.push_back(
-        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+    exprs.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "k"));
     exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+                                                "s"),
         std::make_unique<PhysicalConstantExpr>(Value::MakeText("_[02468]$"))));
     return exprs;
   };
@@ -805,9 +849,10 @@ TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) 
 
     auto sort_state = std::make_shared<SortState>(nullptr, nullptr, nullptr);
     std::vector<PhysicalOrderByItem> sort_ob;
-    sort_ob.push_back(PhysicalOrderByItem{
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
-        /*is_desc=*/false, /*nulls_first=*/false});
+    sort_ob.push_back(
+        PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                1, LogicalType{TypeId::TEXT}, "s"),
+                            /*is_desc=*/false, /*nulls_first=*/false});
     SortSink sort_sink(sort_state, std::move(sort_ob), schema, nullptr);
 
     ASSERT_TRUE(sort_sink.Consume(src).ok());
@@ -817,9 +862,10 @@ TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) 
     auto topn_state =
         std::make_shared<TopNState>(10, 0, nullptr, nullptr, nullptr);
     std::vector<PhysicalOrderByItem> topn_ob;
-    topn_ob.push_back(PhysicalOrderByItem{
-        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"),
-        /*is_desc=*/true, /*nulls_first=*/false});
+    topn_ob.push_back(
+        PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                0, LogicalType{TypeId::INT4}, "k"),
+                            /*is_desc=*/true, /*nulls_first=*/false});
     TopNSink topn_sink(topn_state, std::move(topn_ob), schema, nullptr);
 
     ASSERT_TRUE(topn_sink.Consume(src).ok());
@@ -895,8 +941,8 @@ Status EvalVolatileV(LogicalType /*return_type*/,
     if (arg_vecs[0].IsNull(i)) {
       out->SetNull(i);
     } else {
-      out->SetInt8(i, arg_vecs[0].GetInt8(i) +
-                          static_cast<int64_t>(call_id * 100));
+      out->SetInt8(
+          i, arg_vecs[0].GetInt8(i) + static_cast<int64_t>(call_id * 100));
     }
   }
   return Status::Ok();
@@ -939,7 +985,8 @@ const ScalarFunction kTestVolatileV{
 };
 
 std::unique_ptr<PhysicalExpr> MakeColI8(size_t idx) {
-  return std::make_unique<PhysicalColumnRefExpr>(idx, LogicalType{TypeId::INT8});
+  return std::make_unique<PhysicalColumnRefExpr>(idx,
+                                                 LogicalType{TypeId::INT8});
 }
 
 std::unique_ptr<PhysicalExpr> MakeConstI8(int64_t v) {
@@ -1040,12 +1087,10 @@ TEST(ExpressionExecutorTest, MultiOutputCseQ01NumericAndInstrumentedCallCount) {
   // 2. Instrumented pure `ScalarFunction` shared across two outputs:
   //    `f(x) + 1` and `f(x) * 2` must invoke `f` ONCE per chunk, not twice!
   g_pure_f_calls.store(0, std::memory_order_relaxed);
-  auto f_plus_1 =
-      MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
-                MakeConstI8(1));
-  auto f_times_2 =
-      MakeBinI8(BinaryOp::MUL, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
-                MakeConstI8(2));
+  auto f_plus_1 = MakeBinI8(
+      BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)), MakeConstI8(1));
+  auto f_times_2 = MakeBinI8(
+      BinaryOp::MUL, MakeUnaryFunc(&kTestPureF, MakeColI8(0)), MakeConstI8(2));
 
   ExpressionExecutor f_exec;
   f_exec.AddExpression(*f_plus_1);
@@ -1139,8 +1184,7 @@ TEST(ExpressionExecutorTest, NestedCseAndIntraExpressionCse) {
     return MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
                      MakeUnaryFunc(&kTestPureF, MakeColI8(0)));
   };
-  auto intra =
-      MakeBinI8(BinaryOp::MUL, make_f_plus_f(), make_f_plus_f());
+  auto intra = MakeBinI8(BinaryOp::MUL, make_f_plus_f(), make_f_plus_f());
   ExpressionExecutor intra_exec(*intra);
   Vector intra_out(LogicalType{TypeId::INT8}, 4);
   ASSERT_TRUE(intra_exec.EvaluateExpression(chunk, &intra_out).ok());
@@ -1264,12 +1308,12 @@ TEST(ExpressionExecutorTest, VolatileNeverDeduplicatedAndHardBarriersSafe) {
   //    within a single expression.
   {
     g_volatile_calls.store(0, std::memory_order_relaxed);
-    auto v0 = MakeBinI8(BinaryOp::ADD,
-                        MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
-                        MakeConstI8(1));
-    auto v1 = MakeBinI8(BinaryOp::ADD,
-                        MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
-                        MakeConstI8(2));
+    auto v0 =
+        MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
+                  MakeConstI8(1));
+    auto v1 =
+        MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
+                  MakeConstI8(2));
     ExpressionExecutor exec;
     exec.AddExpression(*v0);
     exec.AddExpression(*v1);
@@ -1292,13 +1336,12 @@ TEST(ExpressionExecutorTest, VolatileNeverDeduplicatedAndHardBarriersSafe) {
     auto make_safe_case = [&]() -> std::unique_ptr<PhysicalExpr> {
       std::vector<PhysicalCaseWhen> whens;
       whens.push_back(PhysicalCaseWhen{
-          std::make_unique<PhysicalBinaryExpr>(
-              BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(0),
-              MakeConstI8(0)),
+          std::make_unique<PhysicalBinaryExpr>(BinaryOp::NEQ,
+                                               LogicalType{TypeId::BOOLEAN},
+                                               MakeColI8(0), MakeConstI8(0)),
           MakeBinI8(BinaryOp::DIV, MakeConstI8(10), MakeColI8(0))});
-      return std::make_unique<PhysicalCaseExpr>(LogicalType{TypeId::INT8},
-                                                std::move(whens),
-                                                MakeConstI8(0));
+      return std::make_unique<PhysicalCaseExpr>(
+          LogicalType{TypeId::INT8}, std::move(whens), MakeConstI8(0));
     };
     auto c0 = make_safe_case();
     auto c1 = make_safe_case();
@@ -1509,9 +1552,9 @@ TEST(ExpressionExecutorTest, HashAggAndStreamAggShareUnfilteredArgsWithFilter) {
   //   0: `SUM(f(x))`                                (unfiltered, shares `f(x)`)
   //   1: `SUM(f(x) + 1)`                            (unfiltered, shares `f(x)`)
   //   2: `SUM(100 / d) FILTER (WHERE d <> 0)`       (filtered, MUST NOT fault!)
-  const std::vector<LogicalType> in_types = {
-      LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
-      LogicalType{TypeId::INT8}};
+  const std::vector<LogicalType> in_types = {LogicalType{TypeId::INT8},
+                                             LogicalType{TypeId::INT8},
+                                             LogicalType{TypeId::INT8}};
   const std::vector<LogicalType> out_types = {
       LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
       LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}};
@@ -1538,7 +1581,8 @@ TEST(ExpressionExecutorTest, HashAggAndStreamAggShareUnfilteredArgsWithFilter) {
       PhysicalAggSpec s;
       s.func = sum_fn;
       s.return_type = LogicalType{TypeId::INT8};
-      s.args.push_back(MakeBinI8(BinaryOp::DIV, MakeConstI8(100), MakeColI8(2)));
+      s.args.push_back(
+          MakeBinI8(BinaryOp::DIV, MakeConstI8(100), MakeColI8(2)));
       s.filter_expr = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(2),
           MakeConstI8(0));
@@ -1547,7 +1591,8 @@ TEST(ExpressionExecutorTest, HashAggAndStreamAggShareUnfilteredArgsWithFilter) {
     return aggs;
   };
 
-  auto make_chunk = [&](int64_t grp, const std::vector<std::pair<int64_t, int64_t>>& rows) {
+  auto make_chunk = [&](int64_t grp,
+                        const std::vector<std::pair<int64_t, int64_t>>& rows) {
     DataChunk c;
     c.Initialize(in_types, rows.size());
     for (size_t i = 0; i < rows.size(); ++i) {

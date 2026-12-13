@@ -58,7 +58,9 @@ constexpr uint64_t kNonNullMixTag = RowLayout::kNonNullMixTag;
   return HashFinalize64(h, seed);
 }
 
-inline void MixU64(uint64_t* h, uint64_t v) noexcept { HashCombine64(h, v); }
+inline void MixU64(uint64_t* h, uint64_t v) noexcept {
+  HashCombine64(h, v);
+}
 
 inline void MixNull(uint64_t* h, size_t col_idx) noexcept {
   MixU64(h, kNullMixTag ^ (static_cast<uint64_t>(col_idx) * kHashInitConstant));
@@ -94,7 +96,6 @@ inline void MixNonNullFixed(
     uint64_t* h, typename TypeTraits<T>::VectorStorageType val) noexcept {
   RowLayout::MixNonNullFixedValue<T>(h, val);
 }
-
 
 // Recursively hashes a non-null `ARRAY` or `STRUCT` value using PostgreSQL
 // canonical `IS NOT DISTINCT FROM` semantics so `HashVectorTuple` and
@@ -134,11 +135,13 @@ void MixVectorCell(uint64_t* h, const LogicalType& type, const Vector& vec,
   VisitType(type.id, [&]<TypeId T>(TypeTag<T>) {
     using Traits = TypeTraits<T>;
     if constexpr (Traits::kIsFixedWidth) {
-      MixNonNullFixed<T>(h, tuple_data_detail::ReadVectorFixed<T>(vec, row_idx));
+      MixNonNullFixed<T>(h,
+                         tuple_data_detail::ReadVectorFixed<T>(vec, row_idx));
     } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
       MixBytes(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx));
     } else if constexpr (T == TypeId::JSONB) {
-      MixJsonb(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx), jsonb_scratch);
+      MixJsonb(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx),
+               jsonb_scratch);
     } else if constexpr (Traits::kIsComposite) {
       MixCompositeValue(h, vec.GetValue(row_idx), jsonb_scratch);
     }
@@ -160,8 +163,8 @@ void MixCompactCell(uint64_t* h, const RowLayout& layout, const uint8_t* row,
     } else if constexpr (T == TypeId::JSONB) {
       MixJsonb(h, CompactStringSlot::ReadView(cell), jsonb_scratch);
     } else if constexpr (Traits::kIsComposite) {
-      const Value decoded =
-          tuple_data_detail::DecodeCompactComposite(type, CompactStringSlot::ReadView(cell));
+      const Value decoded = tuple_data_detail::DecodeCompactComposite(
+          type, CompactStringSlot::ReadView(cell));
       MixCompositeValue(h, decoded, jsonb_scratch);
     }
   });
@@ -172,9 +175,10 @@ void MixCompactCell(uint64_t* h, const RowLayout& layout, const uint8_t* row,
 // executes ONE sequential pass over `data[0..count-1]` and `out_hashes[0..count-1]`
 // with zero `sel[r]` indirection (cutting memory passes over `out_hashes` from
 // 3 to 1 while staying bit-for-bit identical to `HashSingleFixedValue<T>`).
-[[nodiscard]] bool TryHashSingleFixedFlatBatch(
-    TypeId tid, const UnifiedVectorFormat& fmt, size_t count, uint64_t seed,
-    uint64_t* out_hashes) noexcept {
+[[nodiscard]] bool TryHashSingleFixedFlatBatch(TypeId tid,
+                                               const UnifiedVectorFormat& fmt,
+                                               size_t count, uint64_t seed,
+                                               uint64_t* out_hashes) noexcept {
   if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID ||
       fmt.type.id == TypeId::SQL_NULL || fmt.type.id == TypeId::INVALID ||
       fmt.validity == nullptr || fmt.data == nullptr ||
@@ -303,7 +307,8 @@ void WriteCompactCellToVector(const RowLayout& layout, const uint8_t* row,
 
   if (VisitFixedType(col_type.id, [&]<TypeId T>(TypeTag<T>) {
         using StorageT = typename TypeTraits<T>::VectorStorageType;
-        tuple_data_detail::WriteVectorFixed<T>(dst_vec, dst_row, tuple_data_detail::ReadPod<StorageT>(cell));
+        tuple_data_detail::WriteVectorFixed<T>(
+            dst_vec, dst_row, tuple_data_detail::ReadPod<StorageT>(cell));
       })) {
     return;
   }
@@ -318,8 +323,8 @@ void WriteCompactCellToVector(const RowLayout& layout, const uint8_t* row,
   }
 
   if (col_type.IsComposite()) {
-    const Value decoded =
-        tuple_data_detail::DecodeCompactComposite(col_type, CompactStringSlot::ReadView(cell));
+    const Value decoded = tuple_data_detail::DecodeCompactComposite(
+        col_type, CompactStringSlot::ReadView(cell));
     dst_vec->SetValue(dst_row, decoded);
     return;
   }
@@ -356,8 +361,7 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
         if (composite_bufs.empty()) {
           composite_bufs.resize(types_.size());
         }
-        EncodeCompositeCell(vecs[c].GetValue(row_idx),
-                                      &composite_bufs[c]);
+        EncodeCompositeCell(vecs[c].GetValue(row_idx), &composite_bufs[c]);
         sz = composite_bufs[c].size();
       } else {
         const std::string_view sv =
@@ -402,9 +406,10 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
     }
 
     if (types_[c].UsesCompactSlot()) {
-      const std::string_view sv = types_[c].IsComposite()
-                                      ? std::string_view(composite_bufs[c])
-                                      : tuple_data_detail::ReadVectorVarLen(vec, row_idx);
+      const std::string_view sv =
+          types_[c].IsComposite()
+              ? std::string_view(composite_bufs[c])
+              : tuple_data_detail::ReadVectorVarLen(vec, row_idx);
       if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
         CompactStringSlot::WriteInline(cell, sv);
       } else {
@@ -501,7 +506,8 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
   assert(out_hashes != nullptr);
 
   UnifiedVectorFormat local_fmt;
-  UnifiedVectorFormat* fmt = (fmt_scratch != nullptr) ? fmt_scratch : &local_fmt;
+  UnifiedVectorFormat* fmt =
+      (fmt_scratch != nullptr) ? fmt_scratch : &local_fmt;
 
   // Single-column fast path: unpack column 0 before initializing `out_hashes`
   // so `FLAT && all_valid` fixed-width keys complete in ONE pass.
@@ -580,9 +586,8 @@ void RowLayout::HashVectorTupleBatchUnified(
 
   assert(out_hashes != nullptr);
 
-  if (vecs.size() == 1 &&
-      TryHashSingleFixedFlatBatch(types_[0].id, fmts[0], count, seed,
-                                  out_hashes)) {
+  if (vecs.size() == 1 && TryHashSingleFixedFlatBatch(
+                              types_[0].id, fmts[0], count, seed, out_hashes)) {
     return;
   }
 
@@ -647,7 +652,6 @@ uint64_t RowLayout::HashCompactRowCols(const uint8_t* row,
   return HashFinalize(h, seed);
 }
 
-
 // =============================================================================
 // Chunk Materialization & Binary Spill Serialization
 // =============================================================================
@@ -669,7 +673,8 @@ void RowLayout::WriteCompactRowToChunkAt(const uint8_t* row,
 
   for (size_t i = 0; i < col_count; ++i) {
     tuple_data_detail::WriteCompactCellToVector(*this, row, src_col_offset + i,
-                             &dst->data(dst_col_offset + i), dst_row);
+                                                &dst->data(dst_col_offset + i),
+                                                dst_row);
   }
 }
 
@@ -757,9 +762,8 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
         sv = tuple_data_detail::ReadVectorVarLen(vec, row_idx);
       }
       if (sv.size() > std::numeric_limits<uint32_t>::max()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "spill column value exceeds uint32 length limit");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "spill column value exceeds uint32 length limit");
       }
       tuple_data_detail::AppendU32Le(static_cast<uint32_t>(sv.size()), out);
       if (!sv.empty()) {
@@ -956,7 +960,9 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
       const uint8_t* ptr = base + pos;
       VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
         using StorageT = typename TypeTraits<T>::VectorStorageType;
-        tuple_data_detail::WriteVectorFixed<T>(&dst->data(out_c), dst_row, tuple_data_detail::ReadPod<StorageT>(ptr));
+        tuple_data_detail::WriteVectorFixed<T>(
+            &dst->data(out_c), dst_row,
+            tuple_data_detail::ReadPod<StorageT>(ptr));
       });
     }
 

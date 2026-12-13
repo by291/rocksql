@@ -5,10 +5,10 @@
 
 #include <gtest/gtest.h>
 
+#include <ankerl/unordered_dense.h>
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <ankerl/unordered_dense.h>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -18,10 +18,10 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
-#include "optimizer/rewrites/outer_join_simplify.hpp"
-#include "optimizer/planner.hpp"
-#include "parser/parser.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/planner.hpp"
+#include "optimizer/rewrites/outer_join_simplify.hpp"
+#include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -87,25 +87,23 @@ TEST(EcOuterJoinUnitTest, NullRejectionExact3vlTruthTable) {
   auto engine = RocksEngine::Open(dir.string()).value();
   auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(
-          catalog.get(), engine.get(),
-          CreateTableRequest(
-              "public", "a",
-              {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
-               ColumnDef{1, "x", LogicalType{TypeId::INT4}, true}},
-              {"id"}))
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(
-          catalog.get(), engine.get(),
-          CreateTableRequest(
-              "public", "b",
-              {ColumnDef{0, "aid", LogicalType{TypeId::INT4}, false},
-               ColumnDef{1, "x", LogicalType{TypeId::INT4}, true},
-               ColumnDef{2, "s", LogicalType{TypeId::TEXT}, true}},
-              {"aid"}))
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  catalog.get(), engine.get(),
+                  CreateTableRequest(
+                      "public", "a",
+                      {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+                       ColumnDef{1, "x", LogicalType{TypeId::INT4}, true}},
+                      {"id"}))
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  catalog.get(), engine.get(),
+                  CreateTableRequest(
+                      "public", "b",
+                      {ColumnDef{0, "aid", LogicalType{TypeId::INT4}, false},
+                       ColumnDef{1, "x", LogicalType{TypeId::INT4}, true},
+                       ColumnDef{2, "s", LogicalType{TypeId::TEXT}, true}},
+                      {"aid"}))
+                  .ok());
 
   // --- Positive null-rejecting predicates (MUST return `RejectsNulls == true`) ---
   const std::vector<std::string> must_reject = {

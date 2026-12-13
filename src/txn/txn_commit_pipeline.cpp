@@ -173,7 +173,6 @@ void TxnManager::NotifyFollowerLocked(CommitRequest* req, Status status,
   req->cv.notify_one();
 }
 
-
 // =============================================================================
 // Write Staging, Conflict Validation & 3-Stage DML Group Commit
 // =============================================================================
@@ -201,9 +200,8 @@ Status TxnManager::StageAndValidateTxnWrites(
                                   : 0u;
 
   const ScanReadOptions validation_read_opts =
-      (txn.write_count() >= kBulkTxnCacheBypassWrites)
-          ? kOlapScanReadOptions
-          : kOltpScanReadOptions;
+      (txn.write_count() >= kBulkTxnCacheBypassWrites) ? kOlapScanReadOptions
+                                                       : kOltpScanReadOptions;
 
   struct ChunkEntry {
     std::string logical_key;
@@ -232,7 +230,8 @@ Status TxnManager::StageAndValidateTxnWrites(
 
   auto decode_table_row_tid =
       [&](std::string_view lk) noexcept -> std::optional<uint32_t> {
-    if (lk.size() < 6 || static_cast<uint8_t>(lk[0]) != KeyCodec::kTablePrefix ||
+    if (lk.size() < 6 ||
+        static_cast<uint8_t>(lk[0]) != KeyCodec::kTablePrefix ||
         lk[5] != '\0') {
       return std::nullopt;
     }
@@ -870,11 +869,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     (void)merged_batch.PopSavePoint();
     if (track_in_batch) {
       for (auto& [lk, is_del] : staged.pending_in_batch_updates) {
-        in_batch_writes.insert_or_assign(
-            std::move(lk), InBatchKeyState{
-                               .commit_ts = candidate_ts,
-                               .is_tombstone = is_del,
-                           });
+        in_batch_writes.insert_or_assign(std::move(lk),
+                                         InBatchKeyState{
+                                             .commit_ts = candidate_ts,
+                                             .is_tombstone = is_del,
+                                         });
       }
     }
 
@@ -1116,8 +1115,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                     : 0u;
             if (since_last_sync_us < budget_us) {
               stage2_grace_us = budget_us - since_last_sync_us;
-              grace_deadline =
-                  now + std::chrono::microseconds(stage2_grace_us);
+              grace_deadline = now + std::chrono::microseconds(stage2_grace_us);
             }
           }
         }
@@ -1139,8 +1137,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
             // Snapshot `written_to_wal_ts_` right before `SyncWAL()` so every
             // overlapping Stage 1 batch whose `WriteBatch(sync=false)` already
             // returned is durably covered by this single fsync.
-            target_sync_ts =
-                written_to_wal_ts_.load(std::memory_order_acquire);
+            target_sync_ts = written_to_wal_ts_.load(std::memory_order_acquire);
             const auto sync_start = std::chrono::steady_clock::now();
             sync_status = engine_->SyncWAL();
             const auto sync_end = std::chrono::steady_clock::now();
@@ -1345,9 +1342,9 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                         static_cast<int64_t>(first_ts),
                         static_cast<int64_t>(max_ts),
                         static_cast<int64_t>(accepted_count));
-      RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned",
-               KV("source", "group_commit"), KV("first_ts", first_ts),
-               KV("max_ts", max_ts), KV("accepted_count", accepted_count),
+      RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned", KV("source", "group_commit"),
+               KV("first_ts", first_ts), KV("max_ts", max_ts),
+               KV("accepted_count", accepted_count),
                KV("sqlstate", publish_error.sql_state()),
                KV("msg", publish_error.message()));
     }

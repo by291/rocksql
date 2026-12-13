@@ -93,8 +93,7 @@ struct BoundCreateTable : BoundStatement {
   CreateTableRequest request;
 
   explicit BoundCreateTable(CreateTableRequest req)
-      : BoundStatement(BoundStmtKind::CREATE_TABLE),
-        request(std::move(req)) {}
+      : BoundStatement(BoundStmtKind::CREATE_TABLE), request(std::move(req)) {}
 };
 
 // Bound `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
@@ -163,8 +162,7 @@ struct BoundCreateView : BoundStatement {
   CreateViewRequest request;
 
   explicit BoundCreateView(CreateViewRequest req)
-      : BoundStatement(BoundStmtKind::CREATE_VIEW),
-        request(std::move(req)) {}
+      : BoundStatement(BoundStmtKind::CREATE_VIEW), request(std::move(req)) {}
 };
 
 // Bound `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`.
@@ -377,8 +375,8 @@ struct BoundSubqueryTableRef : BoundTableRef {
   bool is_lateral = false;
   std::vector<ColumnBinding> lateral_outer_bindings;
 
-  BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub,
-                        std::string sub_alias, std::vector<std::string> cols,
+  BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub, std::string sub_alias,
+                        std::vector<std::string> cols,
                         uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                         bool lateral = false,
                         std::vector<ColumnBinding> lateral_bindings = {});
@@ -744,8 +742,7 @@ struct BoundCreateIndex : BoundStatement {
   CreateIndexRequest request;
 
   explicit BoundCreateIndex(CreateIndexRequest req)
-      : BoundStatement(BoundStmtKind::CREATE_INDEX),
-        request(std::move(req)) {}
+      : BoundStatement(BoundStmtKind::CREATE_INDEX), request(std::move(req)) {}
 };
 
 // Bound `DROP INDEX`: carries normalized `(schema_name, index_name, if_exists)`.

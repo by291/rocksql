@@ -59,8 +59,9 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
   }
 
   if (!catalog) {
-    return Status::Error(SqlState::UNDEFINED_TABLE,
-                         "relation \"" + std::string(raw) + "\" does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "relation \"" + std::string(raw) + "\" does not exist");
   }
 
   std::string schema;
@@ -139,8 +140,8 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
   return copy;
 }
 
-Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
-    const ast::TypeCastExpr& tc, const BindContext& ctx) {
+Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(const ast::TypeCastExpr& tc,
+                                                    const BindContext& ctx) {
   if ((tc.is_regclass || tc.is_regtype) &&
       tc.arg->kind == ast::ExprKind::LITERAL) {
     const auto& lit = static_cast<const ast::LiteralExpr&>(*tc.arg);
@@ -202,10 +203,10 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
     return bound_arg.status();
   }
   if (!IsExplicitCastSupported(bound_arg.value()->return_type, target_type)) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot cast type " + bound_arg.value()->return_type.Name() + " to " +
-            target_type.Name());
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot cast type " +
+                             bound_arg.value()->return_type.Name() + " to " +
+                             target_type.Name());
   }
   if (bound_arg.value()->return_type == target_type) {
     return std::move(bound_arg.value());
@@ -241,9 +242,9 @@ Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
       if (!val_res.ok()) {
         return val_res.status();
       }
-      auto cmp_res = BindComparisonPair(
-          BinaryOp::EQ, "=", simple_arg->Clone(), std::move(val_res.value()),
-          cs.arg.get(), w.cond.get(), ctx.params);
+      auto cmp_res = BindComparisonPair(BinaryOp::EQ, "=", simple_arg->Clone(),
+                                        std::move(val_res.value()),
+                                        cs.arg.get(), w.cond.get(), ctx.params);
       if (!cmp_res.ok()) {
         return cmp_res.status();
       }
@@ -309,9 +310,9 @@ Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
                                          std::move(bound_else));
 }
 
-Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(
-    const ast::CoalesceExpr& co, const BindContext& ctx,
-    LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(const ast::CoalesceExpr& co,
+                                                    const BindContext& ctx,
+                                                    LogicalType expected_type) {
   if (co.args.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "COALESCE requires at least one argument");
@@ -358,10 +359,9 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
     sub_cte_scope_ptr = &sub_cte_scope;
   }
 
-  auto sub_res = BindSelectNode(*sub_ast.subquery, ctx.catalog, ctx.params,
-                                sub_cte_scope_ptr, &ctx,
-                                /*fallback_col_types=*/{},
-                                ctx.view_expand_state);
+  auto sub_res = BindSelectNode(
+      *sub_ast.subquery, ctx.catalog, ctx.params, sub_cte_scope_ptr, &ctx,
+      /*fallback_col_types=*/{}, ctx.view_expand_state);
   if (!sub_res.ok()) {
     return sub_res.status();
   }
@@ -749,7 +749,8 @@ Result<std::unique_ptr<BoundExpr>> ResolveStructFieldChain(
                             base->return_type.Name());
     }
     auto step = MakeStructFieldExpr(std::move(base), *idx, fields[*idx].type);
-    if (!step.ok()) return step.status();
+    if (!step.ok())
+      return step.status();
     base = std::move(step.value());
   }
   return base;
@@ -818,10 +819,9 @@ Result<std::unique_ptr<BoundExpr>> ResolveTableQualifiedColumn(
         continue;
       }
       if (matched_idx.has_value()) {
-        return Status::Error(
-            SqlState::AMBIGUOUS_COLUMN,
-            "column reference \"" + std::string(column_name) +
-                "\" is ambiguous");
+        return Status::Error(SqlState::AMBIGUOUS_COLUMN,
+                             "column reference \"" + std::string(column_name) +
+                                 "\" is ambiguous");
       }
       matched_idx = i;
     }
@@ -850,8 +850,10 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
     const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
   std::vector<std::string> parts = col_ref.parts;
   if (parts.empty()) {
-    if (!col_ref.schema_name.empty()) parts.push_back(col_ref.schema_name);
-    if (!col_ref.table_name.empty()) parts.push_back(col_ref.table_name);
+    if (!col_ref.schema_name.empty())
+      parts.push_back(col_ref.schema_name);
+    if (!col_ref.table_name.empty())
+      parts.push_back(col_ref.table_name);
     parts.push_back(col_ref.column_name);
   }
 
@@ -942,12 +944,11 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
   return stc;
 }
 
-Result<bool> TryExpandStarTarget(
-    const ast::TargetEntry& target, const BindContext& ctx,
-    bool allow_no_tables, std::vector<BoundSelectItem>* out_items,
-    std::vector<bool>* out_explicit_aliases) {
-  auto expand_struct_expr =
-      [&](std::unique_ptr<BoundExpr> base) -> Status {
+Result<bool> TryExpandStarTarget(const ast::TargetEntry& target,
+                                 const BindContext& ctx, bool allow_no_tables,
+                                 std::vector<BoundSelectItem>* out_items,
+                                 std::vector<bool>* out_explicit_aliases) {
+  auto expand_struct_expr = [&](std::unique_ptr<BoundExpr> base) -> Status {
     if (base->return_type.id != TypeId::STRUCT) {
       return Status::Errorf(
           SqlState::DATATYPE_MISMATCH,
@@ -960,7 +961,8 @@ Result<bool> TryExpandStarTarget(
       auto field_expr = MakeStructFieldExpr(
           (i + 1 == fields.size()) ? std::move(base) : base->Clone(), i,
           fields[i].type);
-      if (!field_expr.ok()) return field_expr.status();
+      if (!field_expr.ok())
+        return field_expr.status();
       out_items->push_back(BoundSelectItem{
           fields[i].name,
           std::move(field_expr.value()),
@@ -980,7 +982,8 @@ Result<bool> TryExpandStarTarget(
                              "Binder: malformed __struct_star target");
       }
       auto base_res = BindExpr(*fc.args[0], ctx);
-      if (!base_res.ok()) return base_res.status();
+      if (!base_res.ok())
+        return base_res.status();
       if (Status st = expand_struct_expr(std::move(base_res.value()));
           !st.ok()) {
         return st;
@@ -997,8 +1000,10 @@ Result<bool> TryExpandStarTarget(
   const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
   std::vector<std::string> parts = star.parts;
   if (parts.empty()) {
-    if (!star.schema_name.empty()) parts.push_back(star.schema_name);
-    if (!star.table_name.empty()) parts.push_back(star.table_name);
+    if (!star.schema_name.empty())
+      parts.push_back(star.schema_name);
+    if (!star.table_name.empty())
+      parts.push_back(star.table_name);
   }
 
   if (parts.empty()) {
@@ -1100,10 +1105,10 @@ Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
   const LogicalType common =
       CommonSuperType(lhs->return_type, rhs->return_type);
   if (common.id == TypeId::INVALID) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + lhs->return_type.Name() + " " +
-            std::string(op_symbol) + " " + rhs->return_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + lhs->return_type.Name() +
+                             " " + std::string(op_symbol) + " " +
+                             rhs->return_type.Name());
   }
 
   if (common.id != TypeId::SQL_NULL) {
@@ -1139,10 +1144,10 @@ Result<LogicalType> ResolveCommonBranchType(
     } else {
       const LogicalType merged = CommonSuperType(common, t);
       if (merged.id == TypeId::INVALID) {
-        return Status::Error(
-            SqlState::UNDEFINED_FUNCTION,
-            std::string(construct_name) + " types " + common.Name() + " and " +
-                t.Name() + " cannot be matched");
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             std::string(construct_name) + " types " +
+                                 common.Name() + " and " + t.Name() +
+                                 " cannot be matched");
       }
       common = merged;
     }
@@ -1198,9 +1203,9 @@ Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
       (src_type.IsComposite() || target_type.IsComposite())
           ? SqlState::DATATYPE_MISMATCH
           : SqlState::UNDEFINED_FUNCTION;
-  return Status::Error(err_state,
-                       "column is of type " + target_type.Name() +
-                           " but expression is of type " + src_type.Name());
+  return Status::Error(err_state, "column is of type " + target_type.Name() +
+                                      " but expression is of type " +
+                                      src_type.Name());
 }
 
 Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(
@@ -1218,10 +1223,10 @@ Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(
   std::unique_ptr<BoundExpr> pred = std::move(pred_res.value());
   const TypeId tid = pred->return_type.id;
   if (tid != TypeId::BOOLEAN && tid != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "argument of " + std::string(clause_name) +
-            " must be type BOOLEAN, not type " + pred->return_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "argument of " + std::string(clause_name) +
+                             " must be type BOOLEAN, not type " +
+                             pred->return_type.Name());
   }
   if (tid == TypeId::SQL_NULL) {
     pred = EnsureCast(std::move(pred), LogicalType{TypeId::BOOLEAN});
@@ -1251,8 +1256,7 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
                              expected_type);
 
     case ast::ExprKind::BINARY_OP:
-      return BindBinaryOpExpr(static_cast<const ast::BinaryOpExpr&>(expr),
-                              ctx);
+      return BindBinaryOpExpr(static_cast<const ast::BinaryOpExpr&>(expr), ctx);
 
     case ast::ExprKind::BOOL_OP:
       return BindBoolOpExpr(static_cast<const ast::BoolOpExpr&>(expr), ctx);
@@ -1271,8 +1275,7 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
     }
 
     case ast::ExprKind::TYPE_CAST:
-      return BindTypeCastExpr(static_cast<const ast::TypeCastExpr&>(expr),
-                              ctx);
+      return BindTypeCastExpr(static_cast<const ast::TypeCastExpr&>(expr), ctx);
 
     case ast::ExprKind::STAR:
       return Status::Error(
@@ -1331,8 +1334,7 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
     }
 
     case ast::ExprKind::SUBQUERY:
-      return BindSubqueryExpr(static_cast<const ast::SubqueryExpr&>(expr),
-                              ctx);
+      return BindSubqueryExpr(static_cast<const ast::SubqueryExpr&>(expr), ctx);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

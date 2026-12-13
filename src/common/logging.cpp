@@ -54,7 +54,8 @@ namespace {
 
 // Unified single-line logfmt prefix carrying millisecond timestamp, colorized
 // severity level, OS thread id, and structured payload.
-constexpr const char* kTextLogPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [t:%t] %v";
+constexpr const char* kTextLogPattern =
+    "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [t:%t] %v";
 
 // Sentinel value in `g_comp_overrides` meaning "inherit `g_global_level`".
 constexpr uint8_t kInheritGlobalLevel = 0xFFu;
@@ -238,7 +239,8 @@ void SanitizeSingleLineUtf8(fmt::memory_buffer& out, std::string_view input,
   if (out.size() > 0 &&
       (static_cast<unsigned char>(out[out.size() - 1]) & 0x80u) != 0u) {
     size_t lead = out.size() - 1;
-    while (lead > 0 && (static_cast<unsigned char>(out[lead]) & 0xC0u) == 0x80u) {
+    while (lead > 0 &&
+           (static_cast<unsigned char>(out[lead]) & 0xC0u) == 0x80u) {
       --lead;
     }
 
@@ -271,9 +273,9 @@ void SanitizeSingleLineUtf8(fmt::memory_buffer& out, std::string_view input,
 void RefreshEffectiveLevelsLocked() noexcept {
   const uint8_t global_u8 = static_cast<uint8_t>(g_global_level);
   for (size_t i = 0; i < kLogCompCount; ++i) {
-    const uint8_t eff =
-        (g_comp_overrides[i] == kInheritGlobalLevel) ? global_u8
-                                                     : g_comp_overrides[i];
+    const uint8_t eff = (g_comp_overrides[i] == kInheritGlobalLevel)
+                            ? global_u8
+                            : g_comp_overrides[i];
     detail::g_effective_comp_levels[i].store(eff, std::memory_order_relaxed);
   }
 }
@@ -316,7 +318,8 @@ std::shared_ptr<LoggingRuntime> BuildDefaultSyncRuntime() {
 
 // Flushes and destroys a retired `LoggingRuntime` strictly outside
 // `g_runtime_mu` so async worker threads drain and join cleanly.
-void TeardownRuntimeOutsideLock(std::shared_ptr<LoggingRuntime> old_rt) noexcept {
+void TeardownRuntimeOutsideLock(
+    std::shared_ptr<LoggingRuntime> old_rt) noexcept {
   if (!old_rt) {
     return;
   }
@@ -327,8 +330,7 @@ void TeardownRuntimeOutsideLock(std::shared_ptr<LoggingRuntime> old_rt) noexcept
     if (old_rt->emergency_logger) {
       old_rt->emergency_logger->flush();
     }
-  } catch (...) {
-  }
+  } catch (...) {}
   // Drop loggers before the thread_pool so the thread_pool destructor joins
   // deterministically once no logger retains a weak/shared reference to it.
   // Accumulate overrun drops before releasing `thread_pool` so `GetLogStats()`
@@ -512,11 +514,10 @@ Result<spdlog::level::level_enum> ParseLogLevel(std::string_view level_str) {
     return spdlog::level::off;
   }
 
-  return Status::Errorf(
-      SqlState::INVALID_TEXT_REPRESENTATION,
-      "invalid log level '{}'; expected "
-      "trace|debug|info|warn|error|critical|off",
-      level_str);
+  return Status::Errorf(SqlState::INVALID_TEXT_REPRESENTATION,
+                        "invalid log level '{}'; expected "
+                        "trace|debug|info|warn|error|critical|off",
+                        level_str);
 }
 
 Result<LogComp> ParseLogComp(std::string_view comp_str) {
@@ -753,7 +754,9 @@ LogLevel GetEffectiveLogLevel(LogComp comp) noexcept {
 // Correlation Context (`LogContext` / `ScopedLogContext`)
 // -----------------------------------------------------------------------------
 
-LogContext CurrentLogContext() noexcept { return g_tls_log_context; }
+LogContext CurrentLogContext() noexcept {
+  return g_tls_log_context;
+}
 
 uint64_t NextQueryId() noexcept {
   return g_next_query_id.fetch_add(1, std::memory_order_relaxed);
@@ -764,7 +767,9 @@ ScopedLogContext::ScopedLogContext(const LogContext& ctx) noexcept
   g_tls_log_context = ctx;
 }
 
-ScopedLogContext::~ScopedLogContext() noexcept { g_tls_log_context = prev_; }
+ScopedLogContext::~ScopedLogContext() noexcept {
+  g_tls_log_context = prev_;
+}
 
 void ScopedLogContext::SetTxnId(uint64_t txn_id) noexcept {
   g_tls_log_context.txn_id = txn_id;
@@ -810,9 +815,8 @@ std::string QuoteLogValue(std::string_view input, size_t max_len) {
 
 bool LogRateLimiter::TryAcquire(uint64_t interval_ms,
                                 uint64_t* out_suppressed) noexcept {
-  const int64_t raw_ns = std::chrono::steady_clock::now()
-                             .time_since_epoch()
-                             .count();
+  const int64_t raw_ns =
+      std::chrono::steady_clock::now().time_since_epoch().count();
   const int64_t now_ns = (raw_ns <= 0) ? 1 : raw_ns;
   return TryAcquireAt(now_ns, interval_ms, out_suppressed);
 }
@@ -975,15 +979,13 @@ void FlushLogging() noexcept {
     if (rt->emergency_logger) {
       rt->emergency_logger->flush();
     }
-  } catch (...) {
-  }
+  } catch (...) {}
 }
 
 void ShutdownLogging() noexcept {
   try {
     spdlog::flush_every(std::chrono::seconds(0));
-  } catch (...) {
-  }
+  } catch (...) {}
 
   std::shared_ptr<LoggingRuntime> old_rt;
   {
@@ -995,8 +997,7 @@ void ShutdownLogging() noexcept {
   // `shared_ptr` to `old_rt->normal_logger` before we join the async pool.
   try {
     spdlog::set_default_logger(CreateNullFallbackLogger());
-  } catch (...) {
-  }
+  } catch (...) {}
 
   TeardownRuntimeOutsideLock(std::move(old_rt));
 }
@@ -1129,14 +1130,13 @@ void DumpFlightRecorderOnCritical() noexcept {
           KV("ts_ns", r.ts_ns), KV("ev_tid", r.tid),
           KV("ev_comp", LogCompName(r.comp)),
           KV("ev", FlightEventName(r.event)), KV("ev_conn", r.conn_id),
-          KV("ev_txn", r.txn_id), KV("ev_qid", r.query_id),
-          KV("arg0", r.arg0), KV("arg1", r.arg1), KV("arg2", r.arg2));
+          KV("ev_txn", r.txn_id), KV("ev_qid", r.query_id), KV("arg0", r.arg0),
+          KV("arg1", r.arg1), KV("arg2", r.arg2));
     }
     detail::EmitStructuredLog(LogComp::OPS, LogLevel::ERROR,
                               "flight_recorder_dump_end",
                               KV("events", records.size()));
-  } catch (...) {
-  }
+  } catch (...) {}
 }
 
 void DispatchFormattedLog(LogComp comp, LogLevel level,
@@ -1222,8 +1222,7 @@ void DispatchFormattedLog(LogComp comp, LogLevel level,
     if (level == LogLevel::CRITICAL) {
       DumpFlightRecorderOnCritical();
     }
-  } catch (...) {
-  }
+  } catch (...) {}
 }
 
 }  // namespace detail

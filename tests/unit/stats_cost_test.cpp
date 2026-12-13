@@ -25,8 +25,8 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/cbo/cost_model.hpp"
-#include "plan/explain.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "plan/explain.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -42,8 +42,8 @@ std::filesystem::path FreshUnitDir(const char* name) {
 std::unique_ptr<BoundExpr> MakeColRef(uint32_t col_idx, LogicalType type,
                                       std::string name,
                                       uint64_t table_index = 1) {
-  auto ref = std::make_unique<BoundColumnRefExpr>(col_idx, type,
-                                                  std::move(name));
+  auto ref =
+      std::make_unique<BoundColumnRefExpr>(col_idx, type, std::move(name));
   ref->binding = ColumnBinding{table_index, col_idx};
   return ref;
 }
@@ -115,67 +115,110 @@ TEST(StatsCostUnitTest,
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
     CreateTableRequest req("public", "all_types_stats", cols, {"c_i4"});
-    auto tbl = test_helpers::TestCreateTable(catalog.get(), engine.get(), req)
-                   .value();
+    auto tbl =
+        test_helpers::TestCreateTable(catalog.get(), engine.get(), req).value();
     tid = tbl->table_id;
 
     expected.table_id = tid;
     expected.row_count = 1000;
     expected.column_stats = {
-        ColumnStats{0, 0.0, 2, Value::MakeBool(false), Value::MakeBool(true),
-                    {{Value::MakeBool(true), 0.7}, {Value::MakeBool(false), 0.3}},
-                    {}},
-        ColumnStats{1, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000),
-                    {{Value::MakeInt4(42), 0.2}},
-                    {Value::MakeInt4(1), Value::MakeInt4(500),
-                     Value::MakeInt4(1000)}},
-        ColumnStats{2, 0.05, 500, Value::MakeInt8(-10000000000LL),
+        ColumnStats{
+            0,
+            0.0,
+            2,
+            Value::MakeBool(false),
+            Value::MakeBool(true),
+            {{Value::MakeBool(true), 0.7}, {Value::MakeBool(false), 0.3}},
+            {}},
+        ColumnStats{
+            1,
+            0.0,
+            1000,
+            Value::MakeInt4(1),
+            Value::MakeInt4(1000),
+            {{Value::MakeInt4(42), 0.2}},
+            {Value::MakeInt4(1), Value::MakeInt4(500), Value::MakeInt4(1000)}},
+        ColumnStats{2,
+                    0.05,
+                    500,
+                    Value::MakeInt8(-10000000000LL),
                     Value::MakeInt8(10000000000LL),
                     {{Value::MakeInt8(0), 0.15}},
                     {Value::MakeInt8(-10000000000LL), Value::MakeInt8(100),
                      Value::MakeInt8(10000000000LL)}},
-        ColumnStats{3, 0.0, 200, Value::MakeFloat8(-12.5),
+        ColumnStats{3,
+                    0.0,
+                    200,
+                    Value::MakeFloat8(-12.5),
                     Value::MakeFloat8(99.25),
                     {{Value::MakeFloat8(1.5), 0.25}},
                     {Value::MakeFloat8(-12.5), Value::MakeFloat8(10.0),
                      Value::MakeFloat8(99.25)}},
-        ColumnStats{4, 0.0, 300, Value::MakeNumeric(-12345, 10, 2),
+        ColumnStats{4,
+                    0.0,
+                    300,
+                    Value::MakeNumeric(-12345, 10, 2),
                     Value::MakeNumeric(99999, 10, 2),
                     {{Value::MakeNumeric(5000, 10, 2), 0.1}},
                     {Value::MakeNumeric(-12345, 10, 2),
                      Value::MakeNumeric(25000, 10, 2),
                      Value::MakeNumeric(99999, 10, 2)}},
-        ColumnStats{5, 0.0, 150, Value::MakeText(raw_bad_utf8),
+        ColumnStats{5,
+                    0.0,
+                    150,
+                    Value::MakeText(raw_bad_utf8),
                     Value::MakeText(raw_bad_utf8_hi),
                     {{Value::MakeText(raw_bad_utf8), 0.4}},
                     {Value::MakeText(raw_bad_utf8), Value::MakeText("middle"),
                      Value::MakeText(raw_bad_utf8_hi)}},
-        ColumnStats{6, 0.0, 100, Value::MakeBytea(std::string("\x00\x01", 2)),
+        ColumnStats{6,
+                    0.0,
+                    100,
+                    Value::MakeBytea(std::string("\x00\x01", 2)),
                     Value::MakeBytea(std::string("\xfe\xff", 2)),
                     {{Value::MakeBytea(std::string("\x01\x02", 2)), 0.3}},
                     {Value::MakeBytea(std::string("\x00\x01", 2)),
                      Value::MakeBytea(std::string("\x80", 1)),
                      Value::MakeBytea(std::string("\xfe\xff", 2))}},
-        ColumnStats{7, 0.0, 300, ext_date_lo, ext_date_hi,
+        ColumnStats{7,
+                    0.0,
+                    300,
+                    ext_date_lo,
+                    ext_date_hi,
                     {{ext_date_lo, 0.2}},
                     {ext_date_lo, ext_date_mid, ext_date_hi}},
-        ColumnStats{8, 0.0, 400, ext_ts_lo, ext_ts_hi,
+        ColumnStats{8,
+                    0.0,
+                    400,
+                    ext_ts_lo,
+                    ext_ts_hi,
                     {{Value::MakeTimestamp(0), 0.1}},
                     {ext_ts_lo, Value::MakeTimestamp(4000000), ext_ts_hi}},
-        ColumnStats{9, 0.0, 400, Value::MakeTimestampTz(-2000000), ext_tstz_hi,
+        ColumnStats{9,
+                    0.0,
+                    400,
+                    Value::MakeTimestampTz(-2000000),
+                    ext_tstz_hi,
                     {{ext_tstz_hi, 0.1}},
                     {Value::MakeTimestampTz(-2000000),
                      Value::MakeTimestampTz(3000000), ext_tstz_hi}},
-        ColumnStats{10, 0.0, 50, Value::MakeInterval(PgInterval{0, 1, 0}),
+        ColumnStats{10,
+                    0.0,
+                    50,
+                    Value::MakeInterval(PgInterval{0, 1, 0}),
                     Value::MakeInterval(PgInterval{1, 0, 0}),
                     {{Value::MakeInterval(PgInterval{0, 2, 0}), 0.2}},
                     {Value::MakeInterval(PgInterval{0, 1, 0}),
                      Value::MakeInterval(PgInterval{0, 10, 0}),
                      Value::MakeInterval(PgInterval{1, 0, 0})}},
-        ColumnStats{11, 0.0, 500, Value::MakeUuid(u1), Value::MakeUuid(u3),
-                    {{Value::MakeUuid(u2), 0.1}},
-                    {Value::MakeUuid(u1), Value::MakeUuid(u2),
-                     Value::MakeUuid(u3)}},
+        ColumnStats{
+            11,
+            0.0,
+            500,
+            Value::MakeUuid(u1),
+            Value::MakeUuid(u3),
+            {{Value::MakeUuid(u2), 0.1}},
+            {Value::MakeUuid(u1), Value::MakeUuid(u2), Value::MakeUuid(u3)}},
         ColumnStats{
             12,
             0.0,
@@ -222,8 +265,8 @@ TEST(StatsCostUnitTest,
     TableStats minimal_stats;
     minimal_stats.table_id = tid;
     minimal_stats.row_count = 50;
-    minimal_stats.column_stats = {ColumnStats{1, 0.0, 50, Value::MakeInt4(1),
-                                              Value::MakeInt4(50)}};
+    minimal_stats.column_stats = {
+        ColumnStats{1, 0.0, 50, Value::MakeInt4(1), Value::MakeInt4(50)}};
     put_meta(catalog_detail::SerializeTableStatsProto(minimal_stats).value());
 
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false);
@@ -240,9 +283,8 @@ TEST(StatsCostUnitTest,
     TableStats bad_hist;
     bad_hist.table_id = tid;
     bad_hist.row_count = 50;
-    bad_hist.column_stats = {
-        ColumnStats{1, 0.0, 50, std::nullopt, std::nullopt, {},
-                    {Value::MakeInt4(10)}}};
+    bad_hist.column_stats = {ColumnStats{
+        1, 0.0, 50, std::nullopt, std::nullopt, {}, {Value::MakeInt4(10)}}};
     put_meta(catalog_detail::SerializeTableStatsProto(bad_hist).value());
     auto skipped_hist = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(skipped_hist.ok()) << skipped_hist.status().message();
@@ -252,7 +294,11 @@ TEST(StatsCostUnitTest,
     bad_mcv.table_id = tid;
     bad_mcv.row_count = 50;
     bad_mcv.column_stats = {
-        ColumnStats{1, 0.0, 50, std::nullopt, std::nullopt,
+        ColumnStats{1,
+                    0.0,
+                    50,
+                    std::nullopt,
+                    std::nullopt,
                     {{Value::MakeInt4(5), 0.4}, {Value::MakeInt4(5), 0.2}},
                     {}}};
     put_meta(catalog_detail::SerializeTableStatsProto(bad_mcv).value());
@@ -265,16 +311,24 @@ TEST(StatsCostUnitTest,
     TableStats bad_all_null;
     bad_all_null.table_id = tid;
     bad_all_null.row_count = 10;
-    bad_all_null.column_stats = {
-        ColumnStats{1, 1.0, 0, std::nullopt, std::nullopt,
-                    {{Value::MakeInt4(5), 1e-7}}, {}}};
+    bad_all_null.column_stats = {ColumnStats{1,
+                                             1.0,
+                                             0,
+                                             std::nullopt,
+                                             std::nullopt,
+                                             {{Value::MakeInt4(5), 1e-7}},
+                                             {}}};
     EXPECT_FALSE(skipped_mcv.value()->UpdateTableStats(bad_all_null).ok());
 
     TableStats unsorted_mcv;
     unsorted_mcv.table_id = tid;
     unsorted_mcv.row_count = 100;
     unsorted_mcv.column_stats = {
-        ColumnStats{1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10),
+        ColumnStats{1,
+                    0.0,
+                    10,
+                    Value::MakeInt4(1),
+                    Value::MakeInt4(10),
                     {{Value::MakeInt4(1), 0.1}, {Value::MakeInt4(2), 0.5}},
                     {}}};
     ASSERT_TRUE(skipped_mcv.value()->UpdateTableStats(unsorted_mcv).ok());
@@ -351,24 +405,21 @@ TEST(StatsCostUnitTest,
       std::nullopt};
 
   // --- (a) MCV equality & non-MCV residual / out-of-domain floor ---
-  auto eq_hot =
-      MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
-                      Value::MakeInt4(1));
-  auto eq_cold =
-      MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
-                      Value::MakeInt4(25));
-  auto eq_oob =
-      MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
-                      Value::MakeInt4(9999));
+  auto eq_hot = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
+                                Value::MakeInt4(1));
+  auto eq_cold = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
+                                 Value::MakeInt4(25));
+  auto eq_oob = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
+                                Value::MakeInt4(9999));
 
   EXPECT_NEAR(CostModel::EstimateSelectivity(eq_hot.get(), srcs), 0.80, 1e-9);
   EXPECT_NEAR(CostModel::EstimateSelectivity(eq_cold.get(), srcs), 0.001, 1e-9);
   EXPECT_LE(CostModel::EstimateSelectivity(eq_oob.get(), srcs), 0.0005 + 1e-9);
 
   // --- (b) Cross-type coercion (`INT4` compared against `INT8` & `FLOAT8`) ---
-  auto i4_eq_big_i8 = MakeColConstCmp(0, LogicalType{TypeId::INT4},
-                                      BinaryOp::EQ,
-                                      Value::MakeInt8(5000000000LL));
+  auto i4_eq_big_i8 =
+      MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::EQ,
+                      Value::MakeInt8(5000000000LL));
   EXPECT_DOUBLE_EQ(CostModel::EstimateSelectivity(i4_eq_big_i8.get(), srcs),
                    0.0);
 
@@ -398,8 +449,8 @@ TEST(StatsCostUnitTest,
         std::make_shared<const ColumnStats>(i8_cs), std::nullopt}};
     auto i8_eq_max_num = MakeColConstCmp(
         0, LogicalType{TypeId::INT8}, BinaryOp::EQ,
-        Value::MakeNumeric(static_cast<Int128>(std::numeric_limits<int64_t>::max()),
-                           20, 0));
+        Value::MakeNumeric(
+            static_cast<Int128>(std::numeric_limits<int64_t>::max()), 20, 0));
     EXPECT_NEAR(CostModel::EstimateSelectivity(i8_eq_max_num.get(), i8_srcs),
                 0.40, 1e-9);
 
@@ -417,8 +468,8 @@ TEST(StatsCostUnitTest,
     auto num_lt_huge = MakeColConstCmp(
         0, LogicalType::Numeric(5, 2), BinaryOp::LT,
         Value::MakeNumeric(100000000LL, 12, 2));  // 1000000.00 > NUMERIC(5,2)
-    EXPECT_DOUBLE_EQ(CostModel::EstimateSelectivity(num_lt_huge.get(), num_srcs),
-                     1.0);
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateSelectivity(num_lt_huge.get(), num_srcs), 1.0);
     auto num_lt_frac = MakeColConstCmp(
         0, LogicalType::Numeric(5, 2), BinaryOp::LT,
         Value::MakeNumeric(50005, 10, 3));  // 50.005 -> <= 50.00 -> ~0.50
@@ -568,20 +619,19 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     std::vector<std::unique_ptr<BoundExpr>> conjs;
     if (low.has_value()) {
       conjs.push_back(std::make_unique<BoundBinaryExpr>(
-          low_inc ? BinaryOp::GTE : BinaryOp::GT,
-          LogicalType{TypeId::BOOLEAN}, MakeColRef(0, type, "c", 1),
+          low_inc ? BinaryOp::GTE : BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+          MakeColRef(0, type, "c", 1),
           std::make_unique<BoundConstantExpr>(*low)));
     }
     if (high.has_value()) {
       conjs.push_back(std::make_unique<BoundBinaryExpr>(
-          high_inc ? BinaryOp::LTE : BinaryOp::LT,
-          LogicalType{TypeId::BOOLEAN}, MakeColRef(0, type, "c", 1),
+          high_inc ? BinaryOp::LTE : BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+          MakeColRef(0, type, "c", 1),
           std::make_unique<BoundConstantExpr>(*high)));
     }
-    auto pred = (conjs.size() == 1)
-                    ? std::move(conjs[0])
-                    : std::make_unique<BoundBoolExpr>(BoolOp::AND,
-                                                      std::move(conjs));
+    auto pred = (conjs.size() == 1) ? std::move(conjs[0])
+                                    : std::make_unique<BoundBoolExpr>(
+                                          BoolOp::AND, std::move(conjs));
     return CostModel::EstimateSelectivity(pred.get(), srcs);
   };
 
@@ -595,15 +645,15 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     cs.min_val = Value::MakeText("aaa");
     cs.max_val = Value::MakeText("zzz");
 
-    const double sel_low = range_sel(cs, LogicalType{TypeId::TEXT},
-                                     std::nullopt, false,
-                                     Value::MakeText("ccc"), true);
-    const double sel_mid = range_sel(cs, LogicalType{TypeId::TEXT},
-                                     std::nullopt, false,
-                                     Value::MakeText("nnn"), true);
-    const double sel_out = range_sel(cs, LogicalType{TypeId::TEXT},
-                                     Value::MakeText("zzzz"), true,
-                                     std::nullopt, false);
+    const double sel_low =
+        range_sel(cs, LogicalType{TypeId::TEXT}, std::nullopt, false,
+                  Value::MakeText("ccc"), true);
+    const double sel_mid =
+        range_sel(cs, LogicalType{TypeId::TEXT}, std::nullopt, false,
+                  Value::MakeText("nnn"), true);
+    const double sel_out =
+        range_sel(cs, LogicalType{TypeId::TEXT}, Value::MakeText("zzzz"), true,
+                  std::nullopt, false);
     EXPECT_GT(sel_low, 0.0);
     EXPECT_LT(sel_low, sel_mid);
     EXPECT_LT(sel_mid, 1.0);
@@ -619,11 +669,10 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     b_cs.ndv = 50;
     b_cs.min_val = Value::MakeBytea(std::string("\x01\x00", 2));
     b_cs.max_val = Value::MakeBytea(std::string("\x05\x00", 2));
-    const double b_sel = range_sel(b_cs, LogicalType{TypeId::BYTEA},
-                                   Value::MakeBytea(std::string("\x02\x00", 2)),
-                                   true,
-                                   Value::MakeBytea(std::string("\x04\x00", 2)),
-                                   true);
+    const double b_sel =
+        range_sel(b_cs, LogicalType{TypeId::BYTEA},
+                  Value::MakeBytea(std::string("\x02\x00", 2)), true,
+                  Value::MakeBytea(std::string("\x04\x00", 2)), true);
     EXPECT_NEAR(b_sel, 0.5, 0.05);
 
     PgUuid u_lo{}, u_mid{}, u_hi{};
@@ -634,19 +683,19 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     u_cs.ndv = 100;
     u_cs.min_val = Value::MakeUuid(u_lo);
     u_cs.max_val = Value::MakeUuid(u_hi);
-    const double u_sel = range_sel(u_cs, LogicalType{TypeId::UUID},
-                                   std::nullopt, false, Value::MakeUuid(u_mid),
-                                   true);
+    const double u_sel =
+        range_sel(u_cs, LogicalType{TypeId::UUID}, std::nullopt, false,
+                  Value::MakeUuid(u_mid), true);
     EXPECT_NEAR(u_sel, 0.5, 0.05);
 
     ColumnStats j_cs;
     j_cs.ndv = 20;
     j_cs.min_val = Value::ParseFromText(TypeId::JSONB, "{\"a\": 1}").value();
     j_cs.max_val = Value::ParseFromText(TypeId::JSONB, "{\"z\": 9}").value();
-    const double j_out = range_sel(
-        j_cs, LogicalType{TypeId::JSONB},
-        Value::ParseFromText(TypeId::JSONB, "{\"zz\": 99}").value(), true,
-        std::nullopt, false);
+    const double j_out =
+        range_sel(j_cs, LogicalType{TypeId::JSONB},
+                  Value::ParseFromText(TypeId::JSONB, "{\"zz\": 99}").value(),
+                  true, std::nullopt, false);
     EXPECT_GT(j_out, 0.0);
     EXPECT_LE(j_out, 0.001 + 1e-12);
 
@@ -654,9 +703,10 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     i8_cs.ndv = 1000;
     i8_cs.min_val = Value::MakeInt8(0);
     i8_cs.max_val = Value::MakeInt8(1000);
-    EXPECT_NEAR(range_sel(i8_cs, LogicalType{TypeId::INT8}, Value::MakeInt8(250),
-                          true, Value::MakeInt8(750), true),
-                0.5, 0.02);
+    EXPECT_NEAR(
+        range_sel(i8_cs, LogicalType{TypeId::INT8}, Value::MakeInt8(250), true,
+                  Value::MakeInt8(750), true),
+        0.5, 0.02);
 
     ColumnStats d_cs;
     d_cs.ndv = 100;
@@ -677,9 +727,9 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     EXPECT_NEAR(range_sel(single_cs, LogicalType{TypeId::INT4},
                           Value::MakeInt4(42), true, std::nullopt, false),
                 0.8, 1e-6);
-    const double single_oob = range_sel(
-        single_cs, LogicalType{TypeId::INT4}, Value::MakeInt4(42), false,
-        std::nullopt, false);
+    const double single_oob =
+        range_sel(single_cs, LogicalType{TypeId::INT4}, Value::MakeInt4(42),
+                  false, std::nullopt, false);
     EXPECT_GT(single_oob, 0.0);
     EXPECT_LE(single_oob, 0.001 + 1e-12);
 
@@ -792,9 +842,8 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
       };
     }
     for (uint32_t i = 0; i < 10; ++i) {
-      tbl->columns.push_back(
-          ColumnDef{i, "c" + std::to_string(i), LogicalType{TypeId::INT4},
-                    false});
+      tbl->columns.push_back(ColumnDef{i, "c" + std::to_string(i),
+                                       LogicalType{TypeId::INT4}, false});
     }
     tbl->pk_col_indices = {0};
     return tbl;
@@ -804,14 +853,13 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   auto col_tbl = make_ten_col_table(/*with_ready_replica=*/true);
 
   // Empty projection floors at 4.0B; 1 INT4 col = 4.0B; 10 INT4 cols = 40.0B.
-  EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, {}, nullptr), 4.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, {0}, nullptr), 4.0);
+  EXPECT_DOUBLE_EQ(EstimateProjectedColumnsWidthBytes(*col_tbl, {}, nullptr),
+                   4.0);
+  EXPECT_DOUBLE_EQ(EstimateProjectedColumnsWidthBytes(*col_tbl, {0}, nullptr),
+                   4.0);
   const std::vector<uint32_t> all_cols = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, all_cols, nullptr),
-      40.0);
+      EstimateProjectedColumnsWidthBytes(*col_tbl, all_cols, nullptr), 40.0);
 
   const StorageAccessPath row_1col = CostModel::BuildSeqScanAccessPath(
       *row_tbl, {0}, 100000.0, nullptr, /*supports_parallel=*/true,
@@ -858,8 +906,9 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   EXPECT_NE(col_row_explain.find("SeqScan on fact (cols=[c0])"),
             std::string::npos)
       << col_row_explain;
-  EXPECT_NE(col_explain.find("ColumnarScan on fact [columnar_replica] (cols=[c0])"),
-            std::string::npos)
+  EXPECT_NE(
+      col_explain.find("ColumnarScan on fact [columnar_replica] (cols=[c0])"),
+      std::string::npos)
       << col_explain;
 
   RuntimeFilterProbeSpec rf;
@@ -872,10 +921,10 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   const std::string row_rf_explain = FormatExplainTree(row_scan);
   const std::string col_rf_explain = FormatExplainTree(col_scan);
   EXPECT_EQ(row_rf_explain.find("[columnar_replica]"), std::string::npos);
-  EXPECT_NE(col_rf_explain.find(
-                "ColumnarScan on fact [columnar_replica] (cols=[c0], "
-                "rf=[rf#1(c0)])"),
-            std::string::npos)
+  EXPECT_NE(
+      col_rf_explain.find("ColumnarScan on fact [columnar_replica] (cols=[c0], "
+                          "rf=[rf#1(c0)])"),
+      std::string::npos)
       << col_rf_explain;
 }
 
@@ -913,7 +962,8 @@ TEST(StatsCostUnitTest, PreEncodedCachesParityAndOutOfBoundsLiveSelectivity) {
   auto raw_ptr = std::make_shared<const TableStats>(raw_ts);
 
   auto eval_pred = [&](const ColumnStatSource& src, const BoundExpr* pred) {
-    return CostModel::EstimateSelectivity(pred, std::vector<ColumnStatSource>{src});
+    return CostModel::EstimateSelectivity(pred,
+                                          std::vector<ColumnStatSource>{src});
   };
 
   ColumnStatSource raw_src;
@@ -1021,8 +1071,8 @@ TEST(StatsCostUnitTest, PreEncodedCachesParityAndOutOfBoundsLiveSelectivity) {
     ColumnStatSource mcv_src;
     mcv_src.col_type = LogicalType{TypeId::INT4};
     mcv_src.table_stats = mcv_ts;
-    mcv_src.col_stats = std::shared_ptr<const ColumnStats>(
-        mcv_ts, &mcv_ts->column_stats[0]);
+    mcv_src.col_stats =
+        std::shared_ptr<const ColumnStats>(mcv_ts, &mcv_ts->column_stats[0]);
     mcv_src.live_row_delta = 100;  // base=100, eff=200, delta_frac=0.5
 
     auto gt3 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
@@ -1070,8 +1120,10 @@ TEST(StatsCostUnitTest,
   PhysicalSeqScanNode col_zm_node(tbl, proj, sch, StorageFormat::COLUMNAR_PAX);
   col_zm_node.estimated_zonemap_skip_ratio = 0.75;
 
-  const double c_row = CostModel::EstimatePhysicalNode(row_node, col_on_ctx).cost;
-  const double c_col = CostModel::EstimatePhysicalNode(col_node, col_on_ctx).cost;
+  const double c_row =
+      CostModel::EstimatePhysicalNode(row_node, col_on_ctx).cost;
+  const double c_col =
+      CostModel::EstimatePhysicalNode(col_node, col_on_ctx).cost;
   const double c_col_zm =
       CostModel::EstimatePhysicalNode(col_zm_node, col_on_ctx).cost;
   EXPECT_LT(c_col, c_row);

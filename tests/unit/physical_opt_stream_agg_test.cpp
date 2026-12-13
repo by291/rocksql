@@ -38,12 +38,12 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -79,7 +79,8 @@ std::unique_ptr<PhysicalColumnRefExpr> MakeColRef(uint32_t col_idx,
 PhysicalAggSpec MakeAggSpec(
     const AggregateFunction* func, LogicalType return_type,
     std::vector<std::unique_ptr<PhysicalExpr>> args, bool is_star = false,
-    bool is_distinct = false, std::unique_ptr<PhysicalExpr> filter_expr = nullptr) {
+    bool is_distinct = false,
+    std::unique_ptr<PhysicalExpr> filter_expr = nullptr) {
   PhysicalAggSpec spec;
   spec.func = func;
   spec.return_type = std::move(return_type);
@@ -183,27 +184,23 @@ TEST(PhysicalOptStreamAggTest,
                                  LogicalType::Array(kInt4), std::move(args)));
     }
 
-    std::vector<LogicalType> out_types = {kFloat8, kText, kInt8,
-                                          kInt8,   kInt8, kText,
-                                          LogicalType::Array(kInt4)};
+    std::vector<LogicalType> out_types = {
+        kFloat8, kText, kInt8, kInt8, kInt8, kText, LogicalType::Array(kInt4)};
 
     PhysicalStreamAgg op(std::move(gb), std::move(aggs), out_types);
 
     // Batch 1: group (-0.0, "z") spans into Batch 2 as (+0.0, "z").
     DataChunk b1;
     b1.Initialize(in_types, 4);
-    AppendRow(&b1,
-              {Value::MakeFloat8(-0.0), Value::MakeText("z"),
-               Value::MakeInt4(10), Value::MakeBool(true),
-               Value::MakeText("a")});
-    AppendRow(&b1,
-              {Value::MakeFloat8(+0.0), Value::MakeText("z"),
-               Value::MakeInt4(10), Value::MakeBool(false),
-               Value::MakeText("a")});
-    AppendRow(&b1,
-              {Value::MakeFloat8(0.0), Value::MakeText("z"),
-               Value::MakeInt4(20), Value::MakeBool(true),
-               Value::MakeText("b")});
+    AppendRow(&b1, {Value::MakeFloat8(-0.0), Value::MakeText("z"),
+                    Value::MakeInt4(10), Value::MakeBool(true),
+                    Value::MakeText("a")});
+    AppendRow(&b1, {Value::MakeFloat8(+0.0), Value::MakeText("z"),
+                    Value::MakeInt4(10), Value::MakeBool(false),
+                    Value::MakeText("a")});
+    AppendRow(
+        &b1, {Value::MakeFloat8(0.0), Value::MakeText("z"), Value::MakeInt4(20),
+              Value::MakeBool(true), Value::MakeText("b")});
 
     DataChunk out1;
     auto r1 = op.Execute(b1, &out1);
@@ -215,10 +212,9 @@ TEST(PhysicalOptStreamAggTest,
     const double qnan = std::numeric_limits<double>::quiet_NaN();
     DataChunk b2;
     b2.Initialize(in_types, 4);
-    AppendRow(&b2,
-              {Value::MakeFloat8(-0.0), Value::MakeText("z"),
-               Value::MakeInt4(30), Value::MakeBool(true),
-               Value::MakeText("b")});
+    AppendRow(&b2, {Value::MakeFloat8(-0.0), Value::MakeText("z"),
+                    Value::MakeInt4(30), Value::MakeBool(true),
+                    Value::MakeText("b")});
     AppendRow(&b2,
               {Value::MakeFloat8(qnan), Value::Null(kText), Value::MakeInt4(5),
                Value::MakeBool(false), Value::MakeText("x")});
@@ -471,10 +467,10 @@ TEST(PhysicalOptStreamAggTest,
                     Value::MakeText("c")});
     AppendRow(&b2, {Value::MakeInt4(3), Value::MakeFloat8(qnan),
                     Value::MakeText("c")});
-    AppendRow(&b2, {Value::Null(kInt4), Value::Null(kFloat8),
-                    Value::Null(kText)});
-    AppendRow(&b2, {Value::Null(kInt4), Value::Null(kFloat8),
-                    Value::Null(kText)});
+    AppendRow(&b2,
+              {Value::Null(kInt4), Value::Null(kFloat8), Value::Null(kText)});
+    AppendRow(&b2,
+              {Value::Null(kInt4), Value::Null(kFloat8), Value::Null(kText)});
 
     DataChunk out;
     auto r = op.Execute(b2, &out);
@@ -487,10 +483,10 @@ TEST(PhysicalOptStreamAggTest,
   {
     DataChunk b3;
     b3.Initialize(types, 2);
-    AppendRow(&b3, {Value::Null(kInt4), Value::Null(kFloat8),
-                    Value::Null(kText)});
-    AppendRow(&b3, {Value::Null(kInt4), Value::Null(kFloat8),
-                    Value::Null(kText)});
+    AppendRow(&b3,
+              {Value::Null(kInt4), Value::Null(kFloat8), Value::Null(kText)});
+    AppendRow(&b3,
+              {Value::Null(kInt4), Value::Null(kFloat8), Value::Null(kText)});
 
     DataChunk out;
     auto r = op.Execute(b3, &out);
@@ -733,7 +729,8 @@ TEST(PhysicalOptStreamAggTest,
   //    cheaper than `StreamAgg(Sort)` / `SortedDistinct(Sort)` when fitting in
   //    `work_mem`.
   {
-    ExecOk(*sess, "CREATE TABLE unindexed_t (id INT PRIMARY KEY, grp INT, v INT)");
+    ExecOk(*sess,
+           "CREATE TABLE unindexed_t (id INT PRIMARY KEY, grp INT, v INT)");
     ExecOk(*sess,
            "INSERT INTO unindexed_t "
            "SELECT g, g % 25, g FROM generate_series(1, 2000) g");
@@ -770,8 +767,7 @@ TEST(PhysicalOptStreamAggTest,
   //     (c) Leading constant `GROUP BY` output in `ORDER BY` (`ORDER BY 1,
   //         acct DESC`) still aligns `acct DESC` with `backward` `IndexScan`!
   {
-    ExecOk(*sess,
-           "CREATE TABLE filter_div (id INT PRIMARY KEY, k INT, v INT)");
+    ExecOk(*sess, "CREATE TABLE filter_div (id INT PRIMARY KEY, k INT, v INT)");
     ExecOk(*sess, "CREATE INDEX idx_fd_kv ON filter_div (k, v)");
     ExecOk(*sess,
            "INSERT INTO filter_div "
@@ -1011,8 +1007,7 @@ TEST(PhysicalOptStreamAggTest,
   // 6. Composite prefix `WHERE grp = 7` lowers through `PhysicalOptimizer`
   //    and picks `idx_grp_score` with `Limit(1)` and `actual rows=1`!
   {
-    const std::string max_sql =
-        "SELECT MAX(score) FROM metrics WHERE grp = 7";
+    const std::string max_sql = "SELECT MAX(score) FROM metrics WHERE grp = 7";
     const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
     EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
     EXPECT_NE(max_ea.find("idx_grp_score"), std::string::npos) << max_ea;
@@ -1136,8 +1131,9 @@ void WalkPhysicalTree(const PhysicalPlanNode* node, const Fn& fn) {
   }
 }
 
-std::unique_ptr<LogicalPlanNode> CompileLogicalPlan(
-    Database& db, const std::string& sql, bool run_optimizer) {
+std::unique_ptr<LogicalPlanNode> CompileLogicalPlan(Database& db,
+                                                    const std::string& sql,
+                                                    bool run_optimizer) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << sql << ": " << parsed.status().message();
   if (!parsed.ok() || parsed.value().empty()) {
@@ -1427,7 +1423,8 @@ TEST(PhysicalOptUnifiedTest, FiveWayJoinCompetitionAndNativeRfCosting) {
         "FROM small_u u JOIN big_o o ON o.user_id = u.id "
         "WHERE u.tag = 1 "
         "ORDER BY u.id";
-    auto opt = CompileLogicalPlan(*db, ordered_inlj_sql, /*run_optimizer=*/true);
+    auto opt =
+        CompileLogicalPlan(*db, ordered_inlj_sql, /*run_optimizer=*/true);
     ASSERT_NE(opt, nullptr);
     auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     ASSERT_TRUE(phys.ok()) << phys.status().message();
@@ -1476,8 +1473,7 @@ TEST(PhysicalOptUnifiedTest, FiveWayJoinCompetitionAndNativeRfCosting) {
     const std::string rf_sql =
         "SELECT o.id, u.id FROM big_o o JOIN tiny_u u ON o.id = u.id "
         "ORDER BY o.id";
-    auto raw_logical =
-        CompileLogicalPlan(*db, rf_sql, /*run_optimizer=*/false);
+    auto raw_logical = CompileLogicalPlan(*db, rf_sql, /*run_optimizer=*/false);
     ASSERT_NE(raw_logical, nullptr);
 
     OptimizerContext rf_on_ctx;

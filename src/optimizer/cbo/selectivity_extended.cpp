@@ -147,8 +147,7 @@ double EstimateEqualitySelectivityT(typename Traits::Key key,
 template <typename Traits>
 double EstimateSingleComparisonSelectivityT(
     const typename Traits::Expr::Binary& bin,
-    const typename Traits::Map& col_sources,
-    SelectivityConfig sel_cfg = {}) {
+    const typename Traits::Map& col_sources, SelectivityConfig sel_cfg = {}) {
   using ET = typename Traits::Expr;
   if (bin.op == BinaryOp::IS_DISTINCT_FROM ||
       bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
@@ -192,9 +191,9 @@ double EstimateSingleComparisonSelectivityT(
   }
 
   const ColumnStatSource* src = Traits::Find(cmp.key, col_sources);
-  const ColumnStats* cs =
-      (src != nullptr && src->col_stats != nullptr) ? src->col_stats.get()
-                                                    : nullptr;
+  const ColumnStats* cs = (src != nullptr && src->col_stats != nullptr)
+                              ? src->col_stats.get()
+                              : nullptr;
 
   switch (cmp.op) {
     case BinaryOp::EQ:
@@ -204,10 +203,9 @@ double EstimateSingleComparisonSelectivityT(
     case BinaryOp::NEQ: {
       const double non_null =
           (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-      return std::clamp(
-          non_null - EstimateEqualitySelectivityT<Traits>(cmp.key, cmp.constant,
-                                                          col_sources),
-          0.0, 1.0);
+      return std::clamp(non_null - EstimateEqualitySelectivityT<Traits>(
+                                       cmp.key, cmp.constant, col_sources),
+                        0.0, 1.0);
     }
 
     case BinaryOp::LT:
@@ -390,7 +388,8 @@ double CombineExponentialBackoff(const std::vector<double>& raw_factors) {
   std::sort(active.begin(), active.end());
   double result = 1.0;
   for (size_t i = 0; i < active.size(); ++i) {
-    const double exp = std::ldexp(1.0, -static_cast<int>(std::min<size_t>(i, 16)));
+    const double exp =
+        std::ldexp(1.0, -static_cast<int>(std::min<size_t>(i, 16)));
     result *= std::pow(active[i], exp);
   }
   return std::clamp(result, 0.0, 1.0);
@@ -477,7 +476,7 @@ double EstimateSingleScanMultiColGroup(
           continue;
         }
         ankerl::unordered_dense::set<uint32_t> ext_cids(ext.col_ids.begin(),
-                                              ext.col_ids.end());
+                                                        ext.col_ids.end());
 
         std::vector<size_t> matched_items;
         std::vector<size_t> matched_priors;
@@ -518,13 +517,13 @@ double EstimateSingleScanMultiColGroup(
           continue;
         }
 
-        const bool better =
-            (best_ext == nullptr) || (covered_cols.size() > best_col_cover) ||
-            (covered_cols.size() == best_col_cover &&
-             matched_items.size() > best_item_cover) ||
-            (covered_cols.size() == best_col_cover &&
-             matched_items.size() == best_item_cover &&
-             ext.stat_id < best_ext->stat_id);
+        const bool better = (best_ext == nullptr) ||
+                            (covered_cols.size() > best_col_cover) ||
+                            (covered_cols.size() == best_col_cover &&
+                             matched_items.size() > best_item_cover) ||
+                            (covered_cols.size() == best_col_cover &&
+                             matched_items.size() == best_item_cover &&
+                             ext.stat_id < best_ext->stat_id);
         if (better) {
           best_ext = &ext;
           best_col_cover = covered_cols.size();
@@ -641,12 +640,15 @@ double EstimateSingleScanMultiColGroup(
       // remains the root determinant on 1:1 bijections.
       std::sort(candidates.begin(), candidates.end(),
                 [](const DepCandidate& a, const DepCandidate& b) {
-                  if (a.degree != b.degree) return a.degree > b.degree;
-                  if (a.dep_sel != b.dep_sel) return a.dep_sel > b.dep_sel;
+                  if (a.degree != b.degree)
+                    return a.degree > b.degree;
+                  if (a.dep_sel != b.dep_sel)
+                    return a.dep_sel > b.dep_sel;
                   if (a.det.size() != b.det.size()) {
                     return a.det.size() < b.det.size();
                   }
-                  if (a.det != b.det) return a.det < b.det;
+                  if (a.det != b.det)
+                    return a.det < b.det;
                   return a.dep < b.dep;
                 });
 
@@ -686,9 +688,8 @@ double EstimateSingleScanMultiColGroup(
           continue;
         }
 
-        const double cond_sel =
-            std::clamp(cand.degree + (1.0 - cand.degree) * cand.dep_sel, 0.0,
-                       1.0);
+        const double cond_sel = std::clamp(
+            cand.degree + (1.0 - cand.degree) * cand.dep_sel, 0.0, 1.0);
         total_sel *= cond_sel;
         reduced_deps.insert(cand.dep);
         dep_edges[cand.dep] = cand.det;
@@ -776,7 +777,7 @@ double EstimateSingleScanMultiColGroup(
               continue;
             }
             ankerl::unordered_dense::set<uint32_t> ext_cids(ext.col_ids.begin(),
-                                                  ext.col_ids.end());
+                                                            ext.col_ids.end());
             std::vector<size_t> covered;
             for (size_t p = 0; p < n_priors; ++p) {
               if (!prior_consumed[p] && ext_cids.contains(priors[p].col_id)) {
@@ -859,8 +860,7 @@ double EstimateSingleScanMultiColGroup(
                         unpaid_factors.end());
         const double p_bo = CombineExponentialBackoff(prior_factors);
         const double j_bo = CombineExponentialBackoff(combined);
-        total_sel *=
-            (p_bo > 0.0) ? std::clamp(j_bo / p_bo, 0.0, 1.0) : 0.0;
+        total_sel *= (p_bo > 0.0) ? std::clamp(j_bo / p_bo, 0.0, 1.0) : 0.0;
       }
     }
   }
@@ -1081,8 +1081,7 @@ bool TryExtractSingleScanExprColsT(const typename Traits::Expr::Expr* expr,
 template <typename Traits>
 double EstimateAndConjunctsSelectivityT(
     const std::vector<const typename Traits::Expr::Expr*>& conjuncts,
-    const typename Traits::Map& col_sources,
-    SelectivityConfig sel_cfg = {});
+    const typename Traits::Map& col_sources, SelectivityConfig sel_cfg = {});
 
 template <typename Traits>
 double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
@@ -1123,10 +1122,9 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
         if (b.args.empty()) {
           return CostModel::kDefaultOtherSelectivity;
         }
-        return std::clamp(
-            1.0 - EstimateSelectivityT<Traits>(b.args[0].get(), col_sources,
-                                               sel_cfg),
-            0.0, 1.0);
+        return std::clamp(1.0 - EstimateSelectivityT<Traits>(
+                                    b.args[0].get(), col_sources, sel_cfg),
+                          0.0, 1.0);
       }
       if (b.op == BoolOp::AND) {
         std::vector<const typename ET::Expr*> conjuncts;
@@ -1144,8 +1142,8 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
 
     case ET::Kind::NULL_TEST: {
       const auto& nt = static_cast<const typename ET::NullTest&>(*predicate);
-      if (const auto* ref = UnwrapCastColumnRefT<typename ET::Expr>(
-              nt.arg.get())) {
+      if (const auto* ref =
+              UnwrapCastColumnRefT<typename ET::Expr>(nt.arg.get())) {
         typename Traits::Key key{};
         if (Traits::ExtractKey(*ref, &key)) {
           if (const ColumnStatSource* src = Traits::Find(key, col_sources);
@@ -1234,8 +1232,8 @@ double EstimateAndConjunctsSelectivityT(
 
   auto get_or_create_group = [&](uint64_t scan_id, uint32_t tid,
                                  const TableStats* ts) -> ScanGroup& {
-    auto [it, ins] = scan_groups.emplace(
-        scan_id, ScanGroup{scan_id, tid, ts, {}, {}});
+    auto [it, ins] =
+        scan_groups.emplace(scan_id, ScanGroup{scan_id, tid, ts, {}, {}});
     if (!ins && it->second.tbl_stats == nullptr && ts != nullptr) {
       it->second.tbl_stats = ts;
     }
@@ -1257,13 +1255,12 @@ double EstimateAndConjunctsSelectivityT(
     const double r_sel = EstimateColumnRangeSelectivity(
         *src->col_stats, InferStatColumnType(*src), grp.interval.low_val(),
         grp.interval.low_inc(), grp.interval.high_val(),
-        grp.interval.high_inc(), InferTableRows(*src),
-        BuildLiveRangeCtx(*src));
+        grp.interval.high_inc(), InferTableRows(*src), BuildLiveRangeCtx(*src));
 
     if (src->scan_instance_id != 0 && src->table_id != 0) {
       const TableStats* ts = src->table_stats.get();
-      ScanGroup& sg = get_or_create_group(src->scan_instance_id, src->table_id,
-                                          ts);
+      ScanGroup& sg =
+          get_or_create_group(src->scan_instance_id, src->table_id, ts);
       TableClauseItem item;
       item.col_ids = {src->col_id};
       item.single_sel = r_sel;
@@ -1285,9 +1282,8 @@ double EstimateAndConjunctsSelectivityT(
     uint32_t tid = 0;
     std::vector<uint32_t> cids;
     McvClause mcv_cl;
-    const bool has_mcv = TryExtractMcvClauseT<Traits>(c, col_sources, sel_cfg,
-                                                      &scan_id, &tid, &cids,
-                                                      &mcv_cl);
+    const bool has_mcv = TryExtractMcvClauseT<Traits>(
+        c, col_sources, sel_cfg, &scan_id, &tid, &cids, &mcv_cl);
 
     if (!has_mcv && !TryExtractSingleScanExprColsT<Traits>(
                         c, col_sources, &scan_id, &tid, &cids)) {
@@ -1354,8 +1350,8 @@ double EstimateAndConjunctsSelectivityT(
             *src.col_stats, InferStatColumnType(src), *src.pinned_constant,
             InferTableRows(src));
       }
-      priors.push_back(PinnedPriorItem{
-          src.col_id, p_sel, McvClause{{std::move(*atom)}}});
+      priors.push_back(
+          PinnedPriorItem{src.col_id, p_sel, McvClause{{std::move(*atom)}}});
     });
 
     grouped_sel *= EstimateSingleScanMultiColGroup(sg.tbl_stats, sg.items,
@@ -1436,8 +1432,9 @@ double EstimateSingleRangeSelectivityT(
     const uint32_t col_idx = key_cols[i];
     const bool valid_col = (col_idx < table.columns.size());
     const ColumnStats* cs =
-        valid_col ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
-                  : nullptr;
+        valid_col
+            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
+            : nullptr;
 
     double eq_sel = CostModel::kDefaultEqSelectivity;
     TableClauseItem item;
@@ -1531,7 +1528,8 @@ double EstimateSingleRangeSelectivityT(
             }
             if (!AccumulateRangeBound(synthetic_src, op, v, &acc)) {
               dynamic_or_uncoercible = true;
-            } else if (auto atom = BuildMcvAtomForColConst(synthetic_src, op, v);
+            } else if (auto atom =
+                           BuildMcvAtomForColConst(synthetic_src, op, v);
                        atom.has_value()) {
               rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
             }
@@ -1552,7 +1550,8 @@ double EstimateSingleRangeSelectivityT(
             }
             if (!AccumulateRangeBound(synthetic_src, op, v, &acc)) {
               dynamic_or_uncoercible = true;
-            } else if (auto atom = BuildMcvAtomForColConst(synthetic_src, op, v);
+            } else if (auto atom =
+                           BuildMcvAtomForColConst(synthetic_src, op, v);
                        atom.has_value()) {
               rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
             }
@@ -1577,9 +1576,9 @@ double EstimateSingleRangeSelectivityT(
           }
           if (live_stats != nullptr) {
             live_ctx.live_row_delta = live_stats->live_row_delta;
-            const bool is_leading_pk =
-                !table.has_hidden_rowid && !table.pk_col_indices.empty() &&
-                table.pk_col_indices[0] == col_idx;
+            const bool is_leading_pk = !table.has_hidden_rowid &&
+                                       !table.pk_col_indices.empty() &&
+                                       table.pk_col_indices[0] == col_idx;
             if (is_leading_pk) {
               if (live_stats->live_min_pk_key.has_value()) {
                 live_ctx.live_min_pk_key = &(*live_stats->live_min_pk_key);
@@ -1611,10 +1610,9 @@ double EstimateSingleRangeSelectivityT(
       nn_item.col_ids = {table.columns[col_idx].col_id};
     }
     nn_item.single_sel =
-        (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0)
-                        : ((valid_col && !table.columns[col_idx].nullable)
-                               ? 1.0
-                               : 0.95);
+        (cs != nullptr)
+            ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0)
+            : ((valid_col && !table.columns[col_idx].nullable) ? 1.0 : 0.95);
     items.push_back(std::move(nn_item));
   }
 

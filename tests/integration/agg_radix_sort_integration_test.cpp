@@ -163,15 +163,15 @@ TEST(AggRadixSortIntegrationTest,
 
   // 1. Ungrouped global HashAgg across all 7 batch aggregates + FILTER.
   {
-    const QueryResult qr = ExecQuery(
-        sess,
-        "SELECT COUNT(*), COUNT(val_i8), SUM(val_i8), "
-        "       SUM(val_i8) FILTER (WHERE flag), "
-        "       MIN(val_i8), MAX(val_i8), "
-        "       MIN(tag), MAX(tag), "
-        "       BOOL_AND(flag), BOOL_OR(flag), "
-        "       COUNT(DISTINCT dept) "
-        "FROM sales");
+    const QueryResult qr =
+        ExecQuery(sess,
+                  "SELECT COUNT(*), COUNT(val_i8), SUM(val_i8), "
+                  "       SUM(val_i8) FILTER (WHERE flag), "
+                  "       MIN(val_i8), MAX(val_i8), "
+                  "       MIN(tag), MAX(tag), "
+                  "       BOOL_AND(flag), BOOL_OR(flag), "
+                  "       COUNT(DISTINCT dept) "
+                  "FROM sales");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 3600);
     EXPECT_GT(qr.rows[0][1].GetInt8(), 3000);
@@ -218,12 +218,12 @@ TEST(AggRadixSortIntegrationTest,
   // 3. Mixed batch aggregates + fallback (`string_agg`, `array_agg`,
   //    `any_value`), 0-aggregate `GROUP BY`, and `ROLLUP` / `GROUPING SETS`.
   {
-    const QueryResult qr = ExecQuery(
-        sess,
-        "SELECT dept, COUNT(*), SUM(val_i8), "
-        "       LENGTH(STRING_AGG(tag, ',')), "
-        "       ANY_VALUE(grp_ord) IS NOT NULL "
-        "FROM sales GROUP BY dept ORDER BY dept NULLS LAST");
+    const QueryResult qr =
+        ExecQuery(sess,
+                  "SELECT dept, COUNT(*), SUM(val_i8), "
+                  "       LENGTH(STRING_AGG(tag, ',')), "
+                  "       ANY_VALUE(grp_ord) IS NOT NULL "
+                  "FROM sales GROUP BY dept ORDER BY dept NULLS LAST");
     EXPECT_EQ(qr.rows.size(), 26u);  // 0..24 + NULL
 
     const QueryResult zero_agg = ExecQuery(
@@ -231,14 +231,14 @@ TEST(AggRadixSortIntegrationTest,
     ASSERT_EQ(zero_agg.rows.size(), 26u);
     EXPECT_TRUE(zero_agg.rows[0][0].IsNull());
 
-    const QueryResult rollup = ExecQuery(
-        sess,
-        "SELECT grp_ord, dept, GROUPING(grp_ord, dept) AS gmask, "
-        "       COUNT(*), SUM(val_i8) "
-        "FROM sales "
-        "WHERE grp_ord < 3 "
-        "GROUP BY ROLLUP(grp_ord, dept) "
-        "ORDER BY gmask, grp_ord NULLS LAST, dept NULLS LAST");
+    const QueryResult rollup =
+        ExecQuery(sess,
+                  "SELECT grp_ord, dept, GROUPING(grp_ord, dept) AS gmask, "
+                  "       COUNT(*), SUM(val_i8) "
+                  "FROM sales "
+                  "WHERE grp_ord < 3 "
+                  "GROUP BY ROLLUP(grp_ord, dept) "
+                  "ORDER BY gmask, grp_ord NULLS LAST, dept NULLS LAST");
     // Grand total row (`gmask = 3`) must equal 900 rows (`grp_ord in {0,1,2}`).
     ASSERT_FALSE(rollup.rows.empty());
     EXPECT_EQ(rollup.rows.back()[2].GetInt4(), 3);
@@ -249,8 +249,7 @@ TEST(AggRadixSortIntegrationTest,
   //    and leaves the session healthy for subsequent queries.
   {
     ExecOk(sess, "CREATE TABLE ovf_t (k INT, v BIGINT)");
-    ExecOk(sess,
-           "INSERT INTO ovf_t VALUES (1, 9223372036854775807), (1, 10)");
+    ExecOk(sess, "INSERT INTO ovf_t VALUES (1, 9223372036854775807), (1, 10)");
     auto ovf_res = sess.Execute("SELECT SUM(v) FROM ovf_t");
     ASSERT_FALSE(ovf_res.ok());
     EXPECT_EQ(ovf_res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
@@ -267,7 +266,8 @@ TEST(AggRadixSortIntegrationTest,
 // Test 2: Multi-Batch Radix ORDER BY Across All Types, Skew, Spill & TopN
 // =============================================================================
 
-TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherParity) {
+TEST(AggRadixSortIntegrationTest,
+     RadixOrderByAllTypesSkewSpillTopNAndGatherParity) {
   ScopedDbDir dir("rocksql_p53b_radix_sort");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
@@ -289,32 +289,33 @@ TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherPari
   // 3600 rows with heavy key skew, long >16B shared text prefixes, `FLOAT8`
   // `NaN`/`±Inf`/`-0.0`, `INTERVAL '1 mon'` vs `'30 days'`, and `JSONB '1'` vs
   // `'1.0'`.
-  ExecOk(sess,
-         "INSERT INTO sort_all "
-         "SELECT g, "
-         "  CASE WHEN g % 19 = 0 THEN NULL ELSE (g % 11) - 5 END, "
-         "  CASE WHEN g % 23 = 0 THEN NULL ELSE ((g * 7) % 13) - 6 END, "
-         "  CASE WHEN g % 31 = 0 THEN NULL "
-         "       WHEN g % 29 = 0 THEN 'NaN'::DOUBLE PRECISION "
-         "       WHEN g % 27 = 0 THEN 'Infinity'::DOUBLE PRECISION "
-         "       WHEN g % 25 = 0 THEN '-Infinity'::DOUBLE PRECISION "
-         "       WHEN g % 21 = 0 THEN -0.0::DOUBLE PRECISION "
-         "       ELSE ((g % 17) - 8)::DOUBLE PRECISION END, "
-         "  CASE WHEN g % 17 = 0 THEN NULL "
-         "       ELSE (((g % 19) - 9)::NUMERIC(20, 4) * 1000.25) END, "
-         "  CASE WHEN g % 13 = 0 THEN NULL "
-         "       WHEN g % 5 = 0 THEN 'shared_long_prefix_16B_' || (g % 7)::TEXT "
-         "       WHEN g % 5 = 1 THEN 'a' "
-         "       WHEN g % 5 = 2 THEN 'ab' "
-         "       ELSE '' END, "
-         "  CASE WHEN g % 15 = 0 THEN NULL "
-         "       WHEN g % 2 = 0 THEN INTERVAL '1 month' "
-         "       ELSE INTERVAL '30 days' END, "
-         "  CASE WHEN g % 11 = 0 THEN NULL "
-         "       WHEN g % 2 = 0 THEN '1'::JSONB "
-         "       ELSE '1.0'::JSONB END, "
-         "  repeat('Z', 64) || '_' || g::TEXT "
-         "FROM generate_series(1, 3600) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO sort_all "
+      "SELECT g, "
+      "  CASE WHEN g % 19 = 0 THEN NULL ELSE (g % 11) - 5 END, "
+      "  CASE WHEN g % 23 = 0 THEN NULL ELSE ((g * 7) % 13) - 6 END, "
+      "  CASE WHEN g % 31 = 0 THEN NULL "
+      "       WHEN g % 29 = 0 THEN 'NaN'::DOUBLE PRECISION "
+      "       WHEN g % 27 = 0 THEN 'Infinity'::DOUBLE PRECISION "
+      "       WHEN g % 25 = 0 THEN '-Infinity'::DOUBLE PRECISION "
+      "       WHEN g % 21 = 0 THEN -0.0::DOUBLE PRECISION "
+      "       ELSE ((g % 17) - 8)::DOUBLE PRECISION END, "
+      "  CASE WHEN g % 17 = 0 THEN NULL "
+      "       ELSE (((g % 19) - 9)::NUMERIC(20, 4) * 1000.25) END, "
+      "  CASE WHEN g % 13 = 0 THEN NULL "
+      "       WHEN g % 5 = 0 THEN 'shared_long_prefix_16B_' || (g % 7)::TEXT "
+      "       WHEN g % 5 = 1 THEN 'a' "
+      "       WHEN g % 5 = 2 THEN 'ab' "
+      "       ELSE '' END, "
+      "  CASE WHEN g % 15 = 0 THEN NULL "
+      "       WHEN g % 2 = 0 THEN INTERVAL '1 month' "
+      "       ELSE INTERVAL '30 days' END, "
+      "  CASE WHEN g % 11 = 0 THEN NULL "
+      "       WHEN g % 2 = 0 THEN '1'::JSONB "
+      "       ELSE '1.0'::JSONB END, "
+      "  repeat('Z', 64) || '_' || g::TEXT "
+      "FROM generate_series(1, 3600) AS g");
   ExecOk(sess, "ANALYZE sort_all");
 
   // Compare in-memory Radix Sort (`work_mem = 64MB`) vs external K-way merge
@@ -358,8 +359,7 @@ TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherPari
   // FIRST`) on the second query explicitly.
   ExecOk(sess, "SET work_mem = '64MB'");
   const QueryResult f8_res = ExecQuery(
-      sess,
-      "SELECT k_f8 FROM sort_all ORDER BY k_f8 DESC NULLS FIRST, id ASC");
+      sess, "SELECT k_f8 FROM sort_all ORDER BY k_f8 DESC NULLS FIRST, id ASC");
   ASSERT_EQ(f8_res.rows.size(), 3600u);
   EXPECT_TRUE(f8_res.rows.front()[0].IsNull());
   // First non-NULL in `DESC NULLS FIRST` must be `NaN`.
@@ -381,7 +381,8 @@ TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherPari
 //         Mixed `dynamic_bytes`), and Streaming Portal Early Close Zero-Leak
 // =============================================================================
 
-TEST(AggRadixSortIntegrationTest, SpillParallelParityAndStreamingPortalZeroLeak) {
+TEST(AggRadixSortIntegrationTest,
+     SpillParallelParityAndStreamingPortalZeroLeak) {
   ScopedDbDir dir("rocksql_p53b_spill_parallel");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);

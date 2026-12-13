@@ -74,8 +74,7 @@ FlightRingStorage* EnsureRingStorage() noexcept {
     std::call_once(g_ring_init_once, []() {
       g_ring_storage = new (std::nothrow) FlightRingStorage();
     });
-  } catch (...) {
-  }
+  } catch (...) {}
   return g_ring_storage;
 }
 
@@ -214,10 +213,9 @@ void RecordFlightEvent(LogComp comp, FlightEvent event, int64_t arg0,
   const uint64_t conn_tid =
       (static_cast<uint64_t>(ctx.conn_id) << 32) | static_cast<uint64_t>(tid);
   const uint64_t txn48 = ctx.txn_id & 0x0000FFFFFFFFFFFFULL;
-  const uint64_t txn_comp_ev =
-      (txn48 << 16) |
-      ((static_cast<uint64_t>(comp) & 0xFFULL) << 8) |
-      (static_cast<uint64_t>(event) & 0xFFULL);
+  const uint64_t txn_comp_ev = (txn48 << 16) |
+                               ((static_cast<uint64_t>(comp) & 0xFFULL) << 8) |
+                               (static_cast<uint64_t>(event) & 0xFFULL);
 
   // Publish odd "write-in-progress" marker, write all 7 atomic payload words
   // relaxed, then publish even committed sequence with release semantics.
@@ -278,7 +276,8 @@ std::vector<FlightRecord> SnapshotFlightRecorder(size_t max_events) {
           continue;
         }
 
-        const uint8_t raw_comp = static_cast<uint8_t>((txn_comp_ev >> 8) & 0xFF);
+        const uint8_t raw_comp =
+            static_cast<uint8_t>((txn_comp_ev >> 8) & 0xFF);
         FlightRecord rec;
         rec.seq = s1 >> 1;
         rec.ts_ns = ts_ns;
@@ -286,9 +285,8 @@ std::vector<FlightRecord> SnapshotFlightRecorder(size_t max_events) {
         rec.conn_id = static_cast<uint32_t>(conn_tid >> 32);
         rec.txn_id = txn_comp_ev >> 16;
         rec.query_id = query_id;
-        rec.comp = (raw_comp < kLogCompCount)
-                       ? static_cast<LogComp>(raw_comp)
-                       : LogComp::OPS;
+        rec.comp = (raw_comp < kLogCompCount) ? static_cast<LogComp>(raw_comp)
+                                              : LogComp::OPS;
         rec.event = static_cast<FlightEvent>(txn_comp_ev & 0xFF);
         rec.shard_id = static_cast<uint8_t>(s);
         rec.arg0 = static_cast<int64_t>(arg0);

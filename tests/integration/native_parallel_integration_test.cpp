@@ -174,13 +174,14 @@ TEST(NativeParallelIntegrationTest,
   // 1a. OLTP Protection Guardrail G1: single PK point lookup and small `IN`
   //     list MUST remain strictly sequential (zero `workers=` telemetry).
   {
-    const std::string ex_pt =
-        ExplainText(sess, "EXPLAIN ANALYZE SELECT id, val FROM idx_t WHERE id = 42");
+    const std::string ex_pt = ExplainText(
+        sess, "EXPLAIN ANALYZE SELECT id, val FROM idx_t WHERE id = 42");
     EXPECT_EQ(ex_pt.find("workers="), std::string::npos) << ex_pt;
 
-    const std::string ex_small_in = ExplainText(
-        sess,
-        "EXPLAIN ANALYZE SELECT id, val FROM idx_t WHERE id IN (1, 10, 100, 1000)");
+    const std::string ex_small_in =
+        ExplainText(sess,
+                    "EXPLAIN ANALYZE SELECT id, val FROM idx_t WHERE id IN (1, "
+                    "10, 100, 1000)");
     EXPECT_EQ(ex_small_in.find("workers="), std::string::npos) << ex_small_in;
   }
 
@@ -246,8 +247,8 @@ TEST(NativeParallelIntegrationTest,
         "SELECT DISTINCT grp FROM idx_t WHERE grp BETWEEN 500 AND 2500 "
         "ORDER BY grp",
         /*ordered=*/true);
-    ExpectParallelEqualsSequential(
-        sess, "SELECT MIN(grp), MAX(grp) FROM idx_t", /*ordered=*/true);
+    ExpectParallelEqualsSequential(sess, "SELECT MIN(grp), MAX(grp) FROM idx_t",
+                                   /*ordered=*/true);
     ExecOk(sess, "SET enable_seqscan = on");
   }
 
@@ -460,9 +461,10 @@ TEST(NativeParallelIntegrationTest,
   {
     ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
     ASSERT_TRUE(
-        sess.Parse("p54a_hj_stmt",
-                   "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k",
-                   {})
+        sess.Parse(
+                "p54a_hj_stmt",
+                "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k",
+                {})
             .ok());
     ASSERT_TRUE(sess.BindText("p54a_hj_portal", "p54a_hj_stmt", {}).ok());
     auto fetch_res = sess.ExecutePortal("p54a_hj_portal", /*max_rows=*/50);

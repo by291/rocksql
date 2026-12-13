@@ -77,8 +77,8 @@ std::optional<int32_t> TryGetConstInt4(const BoundArgInfo& arg) noexcept {
 
 constexpr void SplitSigned128(Int128 v, bool* neg, UInt128* mag) noexcept {
   *neg = (v < 0);
-  *mag = *neg ? (UInt128{0} - static_cast<UInt128>(v))
-              : static_cast<UInt128>(v);
+  *mag =
+      *neg ? (UInt128{0} - static_cast<UInt128>(v)) : static_cast<UInt128>(v);
 }
 
 constexpr Int128 JoinSigned128(bool neg, UInt128 mag) noexcept {
@@ -316,10 +316,10 @@ Result<FunctionBindResult> ResolveRoundingFunc(const ScalarFunction& /*self*/,
     LogicalType num_in_type = vt;
     BoundArgAction v_act = BoundArgAction::Keep();
     if (num_in_type.id != TypeId::NUMERIC) {
-      const uint8_t s = (num_in_type.id == TypeId::INT4 ||
-                         num_in_type.id == TypeId::INT8)
-                            ? 0
-                            : LogicalType::kDefaultNumericScale;
+      const uint8_t s =
+          (num_in_type.id == TypeId::INT4 || num_in_type.id == TypeId::INT8)
+              ? 0
+              : LogicalType::kDefaultNumericScale;
       num_in_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, s);
       v_act = BoundArgAction::Cast(num_in_type);
     } else {
@@ -469,7 +469,8 @@ Result<FunctionBindResult> ResolveSign(const ScalarFunction& /*self*/,
 
 Status EvalSignRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
-                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
+                   Vector* dst, size_t out_idx,
+                   const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -585,7 +586,8 @@ Status EvalModRow(LogicalType /*return_type*/,
     return Status::Ok();
   }
 
-  return Status::Error(SqlState::INTERNAL_ERROR, "mod: unexpected operand type");
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "mod: unexpected operand type");
 }
 
 // -----------------------------------------------------------------------------
@@ -622,7 +624,8 @@ Result<FunctionBindResult> ResolveFloatMathFunc(
 
 Status EvalPowerRow(LogicalType /*return_type*/,
                     const std::vector<Vector>& arg_vecs, size_t in_idx,
-                    Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
+                    Vector* dst, size_t out_idx,
+                    const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -654,7 +657,8 @@ Status EvalPowerRow(LogicalType /*return_type*/,
 
 Status EvalSqrtRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
-                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
+                   Vector* dst, size_t out_idx,
+                   const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -878,7 +882,8 @@ void RegisterMathBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintRoundingArgs,
       .resolve = &ResolveRoundingFunc<true>,
-      .eval = &RunScalarRowLoop<&EvalRoundingRow<DecimalRoundMode::ROUND_HALF_AWAY>>,
+      .eval = &RunScalarRowLoop<
+          &EvalRoundingRow<DecimalRoundMode::ROUND_HALF_AWAY>>,
       .is_strict = true,
   });
 

@@ -61,16 +61,16 @@ namespace {
   for (const IndexColumnDef& kc : key_columns) {
     if (kc.col_idx >= table.columns.size() ||
         catalog_detail::IsHiddenRowIdColumn(table, kc.col_idx)) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column index " + std::to_string(kc.col_idx) + " in index \"" +
-              std::string(index_name) + "\" does not exist");
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column index " + std::to_string(kc.col_idx) +
+                               " in index \"" + std::string(index_name) +
+                               "\" does not exist");
     }
     if (!seen_cols.insert(kc.col_idx).second) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "column \"" + table.columns[kc.col_idx].name +
-              "\" appears twice in index \"" + std::string(index_name) + "\"");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "column \"" + table.columns[kc.col_idx].name +
+                               "\" appears twice in index \"" +
+                               std::string(index_name) + "\"");
     }
   }
   return Status::Ok();
@@ -122,16 +122,16 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return st;
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(req.schema_name);
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
   auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const auto tbl_it = snap->table_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, req.table_name});
   if (tbl_it == snap->table_id_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "relation \"" + std::string(norm_schema) + "." + req.table_name +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "relation \"" + std::string(norm_schema) + "." +
+                             req.table_name + "\" does not exist");
   }
   const std::shared_ptr<const TableCatalogEntry> old_table_ptr =
       snap->tables_by_id.at(tbl_it->second);
@@ -152,15 +152,13 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
         }
       }
     }
-    return Status::Error(
-        SqlState::DUPLICATE_OBJECT,
-        "relation \"" + req.index_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_OBJECT,
+                         "relation \"" + req.index_name + "\" already exists");
   }
 
   if (snap->RelationNameExists(norm_schema, req.index_name)) {
-    return Status::Error(
-        SqlState::DUPLICATE_TABLE,
-        "relation \"" + req.index_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_TABLE,
+                         "relation \"" + req.index_name + "\" already exists");
   }
 
   if (Status st = ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
@@ -262,8 +260,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   const size_t dedup_budget_bytes =
       (cfg_spill_bytes == 0)
           ? kMaxUniqueDedupBufferBytes
-          : static_cast<size_t>(
-                std::min<uint64_t>(cfg_spill_bytes, kMaxUniqueDedupBufferBytes));
+          : static_cast<size_t>(std::min<uint64_t>(cfg_spill_bytes,
+                                                   kMaxUniqueDedupBufferBytes));
 
   std::string spill_dir = txn->spill_config().spill_dir;
   if (spill_dir.empty() && !engine_->data_dir().empty()) {
@@ -303,8 +301,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       return st;
     }
     if (!unique_spill_configured) {
-      const std::string prefix = "uidx_" + std::to_string(txn->txn_id()) +
-                                 "_" + std::to_string(assigned_index_id);
+      const std::string prefix = "uidx_" + std::to_string(txn->txn_id()) + "_" +
+                                 std::to_string(assigned_index_id);
       unique_spill.Configure(spill_dir, prefix, txn->spill_engine());
       unique_spill_configured = true;
     }
@@ -411,9 +409,9 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
             break;
           }
         }
-        if (Status st = txn->BufferPut(std::move(entry.key),
-                                       std::move(entry.val),
-                                       WriteIntent::INSERT);
+        if (Status st =
+                txn->BufferPut(std::move(entry.key), std::move(entry.val),
+                               WriteIntent::INSERT);
             !st.ok()) {
           backfill_st = std::move(st);
           break;
@@ -445,9 +443,9 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
           prev_key.assign(cur_key.data(), cur_key.size());
           has_prev = true;
 
-          if (Status st = txn->BufferPut(std::string(cur_key),
-                                         std::string(cur_val),
-                                         WriteIntent::INSERT);
+          if (Status st =
+                  txn->BufferPut(std::string(cur_key), std::string(cur_val),
+                                 WriteIntent::INSERT);
               !st.ok()) {
             backfill_st = std::move(st);
             break;
@@ -480,9 +478,9 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return st;
   }
 
-  txn->ddl_journal().RecordTableEpochMutation(
-      old_table_ptr->table_id, /*schema_mutated=*/true,
-      /*replica_mutated=*/false);
+  txn->ddl_journal().RecordTableEpochMutation(old_table_ptr->table_id,
+                                              /*schema_mutated=*/true,
+                                              /*replica_mutated=*/false);
 
   return new_index;
 }
@@ -504,10 +502,9 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
     if (if_exists) {
       return Status::Ok();
     }
-    return Status::Error(
-        SqlState::UNDEFINED_OBJECT,
-        "index \"" + std::string(norm_schema) + "." + std::string(index_name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "index \"" + std::string(norm_schema) + "." +
+                             std::string(index_name) + "\" does not exist");
   }
 
   const uint32_t tid = idx_it->second.table_id;
@@ -593,8 +590,8 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
     return st;
   }
 
-  txn->ddl_journal().RecordTableEpochMutation(
-      tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
+  txn->ddl_journal().RecordTableEpochMutation(tid, /*schema_mutated=*/true,
+                                              /*replica_mutated=*/false);
 
   const uint32_t owner_sid = owner->effective_storage_id();
   txn->ddl_journal().RecordDroppedIndexDataPrefix(owner_sid, iid);
@@ -635,13 +632,13 @@ Result<uint32_t> CatalogStore::CreateExtendedStatInTxn(
         "extended statistics require between 2 and 8 distinct columns");
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(req.schema_name);
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
   if (norm_schema == kPgCatalogSchema ||
       catalog_detail::IsReservedSchemaName(norm_schema)) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create statistics in system schema \"" +
-            std::string(norm_schema) + "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot create statistics in system schema \"" +
+                             std::string(norm_schema) + "\"");
   }
 
   auto snap = VisibleSnapshot(txn);
@@ -676,13 +673,13 @@ Result<uint32_t> CatalogStore::CreateExtendedStatInTxn(
   std::vector<uint32_t> sorted_cids = req.col_ids;
   catalog_detail::DeduplicateAndSort(sorted_cids);
   if (sorted_cids.size() != req.col_ids.size()) {
-    return Status::Error(
-        SqlState::DUPLICATE_COLUMN,
-        "duplicate column name in statistics definition");
+    return Status::Error(SqlState::DUPLICATE_COLUMN,
+                         "duplicate column name in statistics definition");
   }
   for (uint32_t cid : sorted_cids) {
     const auto idx = cur_tbl->FindColumnIndexById(cid);
-    if (!idx.has_value() || catalog_detail::IsHiddenRowIdColumn(*cur_tbl, *idx)) {
+    if (!idx.has_value() ||
+        catalog_detail::IsHiddenRowIdColumn(*cur_tbl, *idx)) {
       return Status::Error(SqlState::UNDEFINED_COLUMN,
                            "column referenced by statistics does not exist");
     }
@@ -708,8 +705,9 @@ Result<uint32_t> CatalogStore::CreateExtendedStatInTxn(
   if (!tbl_pb.ok()) {
     return tbl_pb.status();
   }
-  if (Status st = txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(updated.table_id),
-                                    std::move(tbl_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(updated.table_id),
+                            std::move(tbl_pb).value());
       !st.ok()) {
     return st;
   }
@@ -729,7 +727,8 @@ Status CatalogStore::DropExtendedStatInTxn(std::string_view schema_name,
         "CatalogStore::DropExtendedStatInTxn null Transaction");
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema_name);
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(schema_name);
   auto snap = VisibleSnapshot(txn);
 
   const auto ex_it = snap->ext_stat_loc_by_name.find(
@@ -764,8 +763,8 @@ Status CatalogStore::DropExtendedStatInTxn(std::string_view schema_name,
       !st.ok()) {
     return st;
   }
-  txn->ddl_journal().RecordTableEpochMutation(
-      tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
+  txn->ddl_journal().RecordTableEpochMutation(tid, /*schema_mutated=*/true,
+                                              /*replica_mutated=*/false);
   return Status::Ok();
 }
 
@@ -781,8 +780,7 @@ Result<SequenceCatalogEntry> CatalogStore::CreateSequenceInTxn(
   }
 
   SequenceCatalogEntry new_entry;
-  if (Status st =
-          SequenceManager::BuildValidatedSequenceEntry(req, &new_entry);
+  if (Status st = SequenceManager::BuildValidatedSequenceEntry(req, &new_entry);
       !st.ok()) {
     return st;
   }
@@ -813,9 +811,8 @@ Result<SequenceCatalogEntry> CatalogStore::CreateSequenceInTxn(
 
   if (!req.owned_by_table.empty()) {
     const std::string_view own_schema =
-        !req.owned_by_schema.empty()
-            ? std::string_view(req.owned_by_schema)
-            : std::string_view(new_entry.schema_name);
+        !req.owned_by_schema.empty() ? std::string_view(req.owned_by_schema)
+                                     : std::string_view(new_entry.schema_name);
     if (own_schema != new_entry.schema_name) {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
@@ -832,11 +829,12 @@ Result<SequenceCatalogEntry> CatalogStore::CreateSequenceInTxn(
     const auto cidx = !req.owned_by_col.empty()
                           ? own_tbl->FindColumnIndex(req.owned_by_col)
                           : std::nullopt;
-    if (!cidx.has_value() || catalog_detail::IsHiddenRowIdColumn(*own_tbl, *cidx)) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column \"" + req.owned_by_col + "\" of relation \"" +
-              own_tbl->table_name + "\" does not exist");
+    if (!cidx.has_value() ||
+        catalog_detail::IsHiddenRowIdColumn(*own_tbl, *cidx)) {
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + req.owned_by_col +
+                               "\" of relation \"" + own_tbl->table_name +
+                               "\" does not exist");
     }
     new_entry.owned_by_table_id = own_tbl->table_id;
     new_entry.owned_by_col_id = own_tbl->columns[*cidx].col_id;
@@ -853,9 +851,9 @@ Result<SequenceCatalogEntry> CatalogStore::CreateSequenceInTxn(
     return seq_pb.status();
   }
 
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaSequenceKey(new_entry.seq_id),
-          std::move(seq_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaSequenceKey(new_entry.seq_id),
+                            std::move(seq_pb).value());
       !st.ok()) {
     return st;
   }
@@ -872,7 +870,8 @@ Status CatalogStore::AlterSequenceInTxn(const AlterSequenceRequest& req,
                          "CatalogStore::AlterSequenceInTxn null Transaction");
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(req.schema_name);
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
   auto snap = VisibleSnapshot(txn);
   auto committed = CommittedSnapshot();
 
@@ -889,9 +888,8 @@ Status CatalogStore::AlterSequenceInTxn(const AlterSequenceRequest& req,
     if (req.if_exists) {
       return Status::Ok();
     }
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "sequence \"" + req.seq_name + "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "sequence \"" + req.seq_name + "\" does not exist");
   }
 
   const SequenceCatalogEntry& base = snap->sequences_by_id.at(seq_it->second);
@@ -909,9 +907,8 @@ Status CatalogStore::AlterSequenceInTxn(const AlterSequenceRequest& req,
 
   if (req.has_owned_by) {
     if (IsIdentitySequence(*snap, base)) {
-      return Status::Error(
-          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-          "cannot change ownership of identity sequence");
+      return Status::Error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                           "cannot change ownership of identity sequence");
     }
     if (req.owned_by_none) {
       validated.owned_by_table_id = 0;
@@ -937,11 +934,12 @@ Status CatalogStore::AlterSequenceInTxn(const AlterSequenceRequest& req,
       const auto cidx = !req.owned_by_col.empty()
                             ? own_tbl->FindColumnIndex(req.owned_by_col)
                             : std::nullopt;
-      if (!cidx.has_value() || catalog_detail::IsHiddenRowIdColumn(*own_tbl, *cidx)) {
-        return Status::Error(
-            SqlState::UNDEFINED_COLUMN,
-            "column \"" + req.owned_by_col + "\" of relation \"" +
-                own_tbl->table_name + "\" does not exist");
+      if (!cidx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(*own_tbl, *cidx)) {
+        return Status::Error(SqlState::UNDEFINED_COLUMN,
+                             "column \"" + req.owned_by_col +
+                                 "\" of relation \"" + own_tbl->table_name +
+                                 "\" does not exist");
       }
       validated.owned_by_table_id = own_tbl->table_id;
       validated.owned_by_col_id = own_tbl->columns[*cidx].col_id;
@@ -953,9 +951,9 @@ Status CatalogStore::AlterSequenceInTxn(const AlterSequenceRequest& req,
     return seq_pb.status();
   }
 
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaSequenceKey(validated.seq_id),
-          std::move(seq_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaSequenceKey(validated.seq_id),
+                            std::move(seq_pb).value());
       !st.ok()) {
     return st;
   }
@@ -993,16 +991,16 @@ Status CatalogStore::DropSequenceInTxn(std::string_view schema,
   const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
   auto snap = VisibleSnapshot(txn);
 
-  const auto seq_it = snap->seq_id_by_name.find(
-      CatalogSchemaObjectView{norm_schema, seq_name});
+  const auto seq_it =
+      snap->seq_id_by_name.find(CatalogSchemaObjectView{norm_schema, seq_name});
   if (seq_it == snap->seq_id_by_name.end()) {
     if (snap->table_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, seq_name}) ||
         snap->view_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, seq_name})) {
-      return Status::Error(SqlState::WRONG_OBJECT_TYPE,
-                           "\"" + std::string(seq_name) +
-                               "\" is not a sequence");
+      return Status::Error(
+          SqlState::WRONG_OBJECT_TYPE,
+          "\"" + std::string(seq_name) + "\" is not a sequence");
     }
     if (if_exists) {
       return Status::Ok();

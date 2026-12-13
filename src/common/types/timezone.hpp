@@ -67,10 +67,10 @@ class TimeZoneSpec {
     struct ChangeRule {
       enum class Kind { NONE, MONTH_WEEK_DAY, JULIAN_NO_LEAP, JULIAN_ZERO };
       Kind kind = Kind::NONE;
-      int month = 0;       // 1..12 (MONTH_WEEK_DAY)
-      int week = 0;        // 1..5, where 5 = last weekday of month
-      int dow = 0;         // 0=Sun..6=Sat
-      int julian_day = 0;  // 1..365 or 0..365
+      int month = 0;            // 1..12 (MONTH_WEEK_DAY)
+      int week = 0;             // 1..5, where 5 = last weekday of month
+      int dow = 0;              // 0=Sun..6=Sat
+      int julian_day = 0;       // 1..365 or 0..365
       int32_t time_sec = 7200;  // Default 02:00:00 local time
     };
 

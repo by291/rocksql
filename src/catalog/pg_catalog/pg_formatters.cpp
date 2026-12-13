@@ -135,18 +135,24 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
     is_array = true;
   }
 
-  auto finish = [&](int64_t base_oid, int64_t arr_oid) -> std::optional<int64_t> {
+  auto finish = [&](int64_t base_oid,
+                    int64_t arr_oid) -> std::optional<int64_t> {
     if (is_array) {
       return (arr_oid != 0) ? std::optional<int64_t>{arr_oid} : std::nullopt;
     }
     return base_oid;
   };
 
-  if (lower == "bool" || lower == "boolean") return finish(16, 1000);
-  if (lower == "bytea") return finish(17, 1001);
-  if (lower == "char" || lower == "\"char\"") return finish(18, 0);
-  if (lower == "name") return finish(19, 0);
-  if (lower == "int8" || lower == "bigint") return finish(20, 1016);
+  if (lower == "bool" || lower == "boolean")
+    return finish(16, 1000);
+  if (lower == "bytea")
+    return finish(17, 1001);
+  if (lower == "char" || lower == "\"char\"")
+    return finish(18, 0);
+  if (lower == "name")
+    return finish(19, 0);
+  if (lower == "int8" || lower == "bigint")
+    return finish(20, 1016);
   if (lower == "int4" || lower == "int" || lower == "integer" ||
       lower == "int2" || lower == "smallint") {
     return finish(23, 1007);
@@ -162,18 +168,24 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
       lower == "float4" || lower == "real") {
     return finish(701, 1022);
   }
-  if (lower == "date") return finish(1082, 1182);
+  if (lower == "date")
+    return finish(1082, 1182);
   if (lower == "timestamp" || lower == "timestamp without time zone") {
     return finish(1114, 1115);
   }
   if (lower == "timestamptz" || lower == "timestamp with time zone") {
     return finish(1184, 1185);
   }
-  if (lower == "interval") return finish(1186, 1187);
-  if (lower == "numeric" || lower == "decimal") return finish(1700, 1231);
-  if (lower == "uuid") return finish(2950, 2951);
-  if (lower == "jsonb") return finish(3802, 3807);
-  if (lower == "record") return finish(2249, 2287);
+  if (lower == "interval")
+    return finish(1186, 1187);
+  if (lower == "numeric" || lower == "decimal")
+    return finish(1700, 1231);
+  if (lower == "uuid")
+    return finish(2950, 2951);
+  if (lower == "jsonb")
+    return finish(3802, 3807);
+  if (lower == "record")
+    return finish(2249, 2287);
 
   if (catalog) {
     std::string_view sch;
@@ -263,10 +275,9 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
       std::vector<std::string> pk_cols;
       pk_cols.reserve(tbl->pk_col_indices.size());
       for (uint32_t col_idx : tbl->pk_col_indices) {
-        pk_cols.push_back(
-            (col_idx < tbl->columns.size())
-                ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
-                : std::string("?"));
+        pk_cols.push_back((col_idx < tbl->columns.size())
+                              ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
+                              : std::string("?"));
       }
       return fmt::format("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})",
                          QuotePgIdentIfNeeded(tbl->EffectivePkName()), schema,
@@ -324,10 +335,9 @@ std::optional<std::string> FormatPgConstraintDef(const CatalogView& catalog,
       std::vector<std::string> pk_cols;
       pk_cols.reserve(tbl->pk_col_indices.size());
       for (uint32_t col_idx : tbl->pk_col_indices) {
-        pk_cols.push_back(
-            (col_idx < tbl->columns.size())
-                ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
-                : std::string("?"));
+        pk_cols.push_back((col_idx < tbl->columns.size())
+                              ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
+                              : std::string("?"));
       }
       return fmt::format("PRIMARY KEY ({})", fmt::join(pk_cols, ", "));
     }
@@ -379,9 +389,9 @@ std::optional<std::string> FormatPgConstraintDef(const CatalogView& catalog,
       auto parent_res = catalog.GetTableById(fk.ref_table_id);
       if (parent_res.ok() && parent_res.value() != nullptr) {
         const TableCatalogEntry& parent = *parent_res.value();
-        parent_qual = fmt::format("{}.{}",
-                                  QuotePgIdentIfNeeded(parent.schema_name),
-                                  QuotePgIdentIfNeeded(parent.table_name));
+        parent_qual =
+            fmt::format("{}.{}", QuotePgIdentIfNeeded(parent.schema_name),
+                        QuotePgIdentIfNeeded(parent.table_name));
         parent_cols.reserve(fk.ref_col_ids.size());
         for (uint32_t rcid : fk.ref_col_ids) {
           const auto pidx = parent.FindColumnIndexById(rcid);

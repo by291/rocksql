@@ -249,7 +249,8 @@ TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
   // and 64 KiB read-ahead refills.
   std::map<std::string, std::string> run_data;
   for (int i = 0; i < 600; ++i) {
-    run_data.emplace(MakeKey(i), std::string(400, static_cast<char>('a' + (i % 26))));
+    run_data.emplace(MakeKey(i),
+                     std::string(400, static_cast<char>('a' + (i % 26))));
   }
   ASSERT_TRUE(AppendMapRun(&store, run_data).ok());
 
@@ -364,14 +365,13 @@ TEST(SpillStoreTest, AutoCompactionBoundsRunCountAndDropsMatchingEntries) {
 
   // If ALL entries match drop_fn, compaction leaves 0 runs and unlinks file.
   const std::string mid_path = store.file_path();
-  ASSERT_TRUE(
-      store
-          .CompactRuns(
-              [](std::string_view, std::string_view newer) {
-                return std::string(newer);
-              },
-              [](std::string_view) { return true; })
-          .ok());
+  ASSERT_TRUE(store
+                  .CompactRuns(
+                      [](std::string_view, std::string_view newer) {
+                        return std::string(newer);
+                      },
+                      [](std::string_view) { return true; })
+                  .ok());
   EXPECT_FALSE(store.HasRuns());
   EXPECT_EQ(store.RunCount(), 0u);
   EXPECT_EQ(store.TotalDiskBytes(), 0u);
@@ -604,19 +604,16 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   //    must return INTERNAL_ERROR cleanly.
   {
     SortedSpillFile empty_store(tmp.path().string(), "lazy_empty");
-    ASSERT_TRUE(
-        empty_store
-            .AppendSortedRun([](std::string_view*, std::string_view*) {
-              return false;
-            })
-            .ok());
+    ASSERT_TRUE(empty_store
+                    .AppendSortedRun([](std::string_view*, std::string_view*) {
+                      return false;
+                    })
+                    .ok());
     EXPECT_FALSE(empty_store.HasRuns());
     EXPECT_TRUE(empty_store.file_path().empty());
 
     const fs::path blocker = tmp.path() / "not_a_dir";
-    {
-      std::ofstream(blocker) << "block";
-    }
+    { std::ofstream(blocker) << "block"; }
     SortedSpillFile bad_store(blocker.string(), "blocked");
     const Status bad_st = AppendMapRun(&bad_store, {{"k", "v"}});
     EXPECT_FALSE(bad_st.ok());
@@ -678,11 +675,8 @@ TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
   };
 
   const std::map<std::string, std::string> mem_entries{
-      {"k05", "mem_05"},
-      {"k20", "mem_20"},
-      {"k35", "mem_35"},
-      {"k45", "mem_45"},
-      {"k60", "mem_60"},
+      {"k05", "mem_05"}, {"k20", "mem_20"}, {"k35", "mem_35"},
+      {"k45", "mem_45"}, {"k60", "mem_60"},
   };
 
   struct SeenEntry {
@@ -963,8 +957,7 @@ TEST(SpillStoreTest, SpillStreamCompressionDisabledMode) {
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest,
-     SpillStreamOversizedCompressedAndIncompressibleRecords) {
+TEST(SpillStoreTest, SpillStreamOversizedCompressedAndIncompressibleRecords) {
   ScopedTempDir tmp("seq_lz4_oversized");
   SpillStream seq(tmp.path().string(), "lz4_big",
                   /*enable_compression=*/true);
@@ -1066,37 +1059,39 @@ TEST(SpillStoreTest, SpillStreamCorruptFrameRejectedBeforeAllocation) {
 
   // Helper that writes a valid compressed file, patches bytes at `offset`,
   // and verifies `NewReader()` cleanly latches `INTERNAL_ERROR`.
-  auto expect_corrupt_error = [&](const std::function<void(std::string*)>& mut) {
-    SpillStream seq(tmp.path().string(), "corrupt",
-                    /*enable_compression=*/true);
-    for (int i = 0; i < 200; ++i) {
-      ASSERT_TRUE(seq.AppendRecord(std::string(128, 'A')).ok());
-    }
-    ASSERT_TRUE(seq.Flush().ok());
+  auto expect_corrupt_error =
+      [&](const std::function<void(std::string*)>& mut) {
+        SpillStream seq(tmp.path().string(), "corrupt",
+                        /*enable_compression=*/true);
+        for (int i = 0; i < 200; ++i) {
+          ASSERT_TRUE(seq.AppendRecord(std::string(128, 'A')).ok());
+        }
+        ASSERT_TRUE(seq.Flush().ok());
 
-    const std::string path = seq.file_path();
-    std::string raw_file;
-    {
-      std::ifstream in(path, std::ios::binary);
-      raw_file.assign(std::istreambuf_iterator<char>(in),
-                      std::istreambuf_iterator<char>());
-    }
-    ASSERT_GT(raw_file.size(), SpillStream::kFrameHeaderBytes + 4u);
+        const std::string path = seq.file_path();
+        std::string raw_file;
+        {
+          std::ifstream in(path, std::ios::binary);
+          raw_file.assign(std::istreambuf_iterator<char>(in),
+                          std::istreambuf_iterator<char>());
+        }
+        ASSERT_GT(raw_file.size(), SpillStream::kFrameHeaderBytes + 4u);
 
-    mut(&raw_file);
-    {
-      std::ofstream out(path, std::ios::binary | std::ios::trunc);
-      out.write(raw_file.data(), static_cast<std::streamsize>(raw_file.size()));
-    }
+        mut(&raw_file);
+        {
+          std::ofstream out(path, std::ios::binary | std::ios::trunc);
+          out.write(raw_file.data(),
+                    static_cast<std::streamsize>(raw_file.size()));
+        }
 
-    auto reader = seq.NewReader();
-    while (reader.Valid()) {
-      reader.Next();
-    }
-    EXPECT_FALSE(reader.Valid());
-    EXPECT_FALSE(reader.status().ok());
-    EXPECT_EQ(reader.status().sql_state(), SqlState::INTERNAL_ERROR);
-  };
+        auto reader = seq.NewReader();
+        while (reader.Valid()) {
+          reader.Next();
+        }
+        EXPECT_FALSE(reader.Valid());
+        EXPECT_FALSE(reader.status().ok());
+        EXPECT_EQ(reader.status().sql_state(), SqlState::INTERNAL_ERROR);
+      };
 
   // (a) Invalid frame flag byte (`0x7F`).
   expect_corrupt_error([](std::string* bytes) { (*bytes)[0] = 0x7F; });
@@ -1130,11 +1125,10 @@ TEST(SpillStoreTest, SpillStreamRejectsPayloadAboveMaxFrameMinus4) {
   // Verify the frame raw-byte cap and construct a non-owning `string_view`
   // whose length exceeds `kMaxFrameRawBytes - 4` without allocating 256 MiB
   // (`AppendRecord` must reject on length before dereferencing data).
-  static_assert(SpillStream::kMaxFrameRawBytes ==
-                256ULL * 1024ULL * 1024ULL);
+  static_assert(SpillStream::kMaxFrameRawBytes == 256ULL * 1024ULL * 1024ULL);
   const char dummy = 'x';
-  const std::string_view oversized_view(
-      &dummy, SpillStream::kMaxFrameRawBytes - 3u);
+  const std::string_view oversized_view(&dummy,
+                                        SpillStream::kMaxFrameRawBytes - 3u);
 
   const Status st = seq.AppendRecord(oversized_view);
   EXPECT_FALSE(st.ok());

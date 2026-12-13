@@ -26,54 +26,54 @@ namespace rocksql {
 // Standard PostgreSQL 5-character SQLSTATE condition codes used across RockSQL.
 // Reference: PostgreSQL Appendix A ("PostgreSQL Error Codes").
 enum class SqlState {
-  OK,                           // 00000: successful_completion
-  SYNTAX_ERROR,                 // 42601: syntax_error
-  UNDEFINED_TABLE,              // 42P01: undefined_table
-  DUPLICATE_PREPARED_STATEMENT, // 42P05: duplicate_prepared_statement
-  DUPLICATE_SCHEMA,             // 42P06: duplicate_schema
-  DUPLICATE_TABLE,              // 42P07: duplicate_table
-  INVALID_COLUMN_REFERENCE,     // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
-  INVALID_TABLE_DEFINITION,     // 42P16: invalid_table_definition
-  WINDOWING_ERROR,              // 42P20: windowing_error
-  DUPLICATE_COLUMN,             // 42701: duplicate_column
-  AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
-  UNDEFINED_COLUMN,             // 42703: undefined_column
-  UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
-  DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
-  DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
-  AMBIGUOUS_FUNCTION,           // 42725: ambiguous_function / ambiguous operator
-  GROUPING_ERROR,               // 42803: grouping_error
-  DATATYPE_MISMATCH,            // 42804: datatype_mismatch
-  WRONG_OBJECT_TYPE,            // 42809: wrong_object_type (e.g. DROP TABLE on view)
-  INVALID_FOREIGN_KEY,          // 42830: invalid_foreign_key
-  UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
-  GENERATED_ALWAYS,             // 428C9: generated_always (IDENTITY ALWAYS write)
-  RESERVED_NAME,                // 42939: reserved_name (e.g. pg_* schema prefix)
-  INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
-  INVALID_RECURSION,            // 42P19: invalid_recursion (WITH RECURSIVE violation)
-  INVALID_SCHEMA_NAME,          // 3F000: invalid_schema_name (missing schema / empty search_path)
-  CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
-  NOT_NULL_VIOLATION,           // 23502: not_null_violation
-  FOREIGN_KEY_VIOLATION,        // 23503: foreign_key_violation
-  UNIQUE_VIOLATION,             // 23505: unique_violation
-  CHECK_VIOLATION,              // 23514: check_violation
-  NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
-  NULL_VALUE_NOT_ALLOWED,       // 22004: null_value_not_allowed
-  INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
-  DATETIME_FIELD_OVERFLOW,      // 22008: datetime_field_overflow
+  OK,                            // 00000: successful_completion
+  SYNTAX_ERROR,                  // 42601: syntax_error
+  UNDEFINED_TABLE,               // 42P01: undefined_table
+  DUPLICATE_PREPARED_STATEMENT,  // 42P05: duplicate_prepared_statement
+  DUPLICATE_SCHEMA,              // 42P06: duplicate_schema
+  DUPLICATE_TABLE,               // 42P07: duplicate_table
+  INVALID_COLUMN_REFERENCE,  // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
+  INVALID_TABLE_DEFINITION,  // 42P16: invalid_table_definition
+  WINDOWING_ERROR,           // 42P20: windowing_error
+  DUPLICATE_COLUMN,          // 42701: duplicate_column
+  AMBIGUOUS_COLUMN,          // 42702: ambiguous_column
+  UNDEFINED_COLUMN,          // 42703: undefined_column
+  UNDEFINED_OBJECT,          // 42704: undefined_object (e.g. missing index)
+  DUPLICATE_OBJECT,          // 42710: duplicate_object (e.g. existing index)
+  DUPLICATE_ALIAS,           // 42712: duplicate_alias (dup table/alias in FROM)
+  AMBIGUOUS_FUNCTION,        // 42725: ambiguous_function / ambiguous operator
+  GROUPING_ERROR,            // 42803: grouping_error
+  DATATYPE_MISMATCH,         // 42804: datatype_mismatch
+  WRONG_OBJECT_TYPE,       // 42809: wrong_object_type (e.g. DROP TABLE on view)
+  INVALID_FOREIGN_KEY,     // 42830: invalid_foreign_key
+  UNDEFINED_FUNCTION,      // 42883: undefined_function (or operator mismatch)
+  GENERATED_ALWAYS,        // 428C9: generated_always (IDENTITY ALWAYS write)
+  RESERVED_NAME,           // 42939: reserved_name (e.g. pg_* schema prefix)
+  INDETERMINATE_DATATYPE,  // 42P18: indeterminate_datatype (unbound/unresolved $n)
+  INVALID_RECURSION,  // 42P19: invalid_recursion (WITH RECURSIVE violation)
+  INVALID_SCHEMA_NAME,  // 3F000: invalid_schema_name (missing schema / empty search_path)
+  CARDINALITY_VIOLATION,  // 21000: cardinality_violation (scalar subquery > 1 row)
+  NOT_NULL_VIOLATION,     // 23502: not_null_violation
+  FOREIGN_KEY_VIOLATION,              // 23503: foreign_key_violation
+  UNIQUE_VIOLATION,                   // 23505: unique_violation
+  CHECK_VIOLATION,                    // 23514: check_violation
+  NUMERIC_OUT_OF_RANGE,               // 22003: numeric_value_out_of_range
+  NULL_VALUE_NOT_ALLOWED,             // 22004: null_value_not_allowed
+  INVALID_DATETIME_FORMAT,            // 22007: invalid_datetime_format
+  DATETIME_FIELD_OVERFLOW,            // 22008: datetime_field_overflow
   SEQUENCE_GENERATOR_LIMIT_EXCEEDED,  // 2200H: sequence_generator_limit_exceeded
-  SUBSTRING_ERROR,              // 22011: substring_error (negative length)
-  DIVISION_BY_ZERO,             // 22012: division_by_zero
+  SUBSTRING_ERROR,   // 22011: substring_error (negative length)
+  DIVISION_BY_ZERO,  // 22012: division_by_zero
   INVALID_PRECEDING_OR_FOLLOWING_SIZE,  // 22013: invalid_preceding_or_following_size
   INVALID_ARGUMENT_FOR_NTH_VALUE,       // 22014: invalid_argument_for_nth_value
-  INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
-  INVALID_ARGUMENT_FOR_LOGARITHM,     // 2201E: invalid_argument_for_logarithm
-  INVALID_ARGUMENT_FOR_POWER_FUNCTION,// 2201F: invalid_argument_for_power_function
-  INVALID_ARGUMENT_FOR_NTILE,         // 2201G: invalid_argument_for_ntile
-  INVALID_PARAMETER_VALUE,      // 22023: invalid_parameter_value
-  ARRAY_SUBSCRIPT_ERROR,        // 2202E: array_subscript_error / byte offset error
+  INVALID_REGULAR_EXPRESSION,           // 2201B: invalid_regular_expression
+  INVALID_ARGUMENT_FOR_LOGARITHM,       // 2201E: invalid_argument_for_logarithm
+  INVALID_ARGUMENT_FOR_POWER_FUNCTION,  // 2201F: invalid_argument_for_power_function
+  INVALID_ARGUMENT_FOR_NTILE,           // 2201G: invalid_argument_for_ntile
+  INVALID_PARAMETER_VALUE,              // 22023: invalid_parameter_value
+  ARRAY_SUBSCRIPT_ERROR,  // 2202E: array_subscript_error / byte offset error
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
-  UNTRANSLATABLE_CHARACTER,     // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
+  UNTRANSLATABLE_CHARACTER,  // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
   DEPENDENT_OBJECTS_STILL_EXIST,        // 2BP01: dependent_objects_still_exist
   ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
   READ_ONLY_SQL_TRANSACTION,            // 25006: read_only_sql_transaction
@@ -82,23 +82,23 @@ enum class SqlState {
   IDLE_IN_TRANSACTION_SESSION_TIMEOUT,  // 25P03: idle_in_transaction_session_timeout
   INVALID_SQL_STATEMENT_NAME,           // 26000: invalid_sql_statement_name
   INVALID_CURSOR_NAME,                  // 34000: invalid_cursor_name
-  INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
-  SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
-  DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
-  DISK_FULL,                            // 53100: disk_full
-  OUT_OF_MEMORY,                        // 53200: out_of_memory
-  TOO_MANY_CONNECTIONS,                 // 53300: too_many_connections
-  CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
-  PROGRAM_LIMIT_EXCEEDED,               // 54000: program_limit_exceeded
-  STATEMENT_TOO_COMPLEX,                // 54001: statement_too_complex (FK cascade depth)
-  OBJECT_NOT_IN_PREREQUISITE_STATE,     // 55000: object_not_in_prerequisite_state
-  CANT_CHANGE_RUNTIME_PARAM,            // 55P02: cant_change_runtime_param
-  LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
-  QUERY_CANCELED,                       // 57014: query_canceled
-  ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
-  PROTOCOL_VIOLATION,                   // 08P01: protocol_violation
-  FEATURE_NOT_SUPPORTED,                // 0A000: feature_not_supported
-  INTERNAL_ERROR                        // XX000: internal_error
+  INVALID_SAVEPOINT_SPECIFICATION,  // 3B001: invalid_savepoint_specification
+  SERIALIZATION_FAILURE,  // 40001: serialization_failure (MVCC write-write conflict)
+  DEADLOCK_DETECTED,             // 40P01: deadlock_detected
+  DISK_FULL,                     // 53100: disk_full
+  OUT_OF_MEMORY,                 // 53200: out_of_memory
+  TOO_MANY_CONNECTIONS,          // 53300: too_many_connections
+  CONFIGURATION_LIMIT_EXCEEDED,  // 53400: configuration_limit_exceeded
+  PROGRAM_LIMIT_EXCEEDED,        // 54000: program_limit_exceeded
+  STATEMENT_TOO_COMPLEX,  // 54001: statement_too_complex (FK cascade depth)
+  OBJECT_NOT_IN_PREREQUISITE_STATE,  // 55000: object_not_in_prerequisite_state
+  CANT_CHANGE_RUNTIME_PARAM,         // 55P02: cant_change_runtime_param
+  LOCK_NOT_AVAILABLE,     // 55P03: lock_not_available (NOWAIT / lock_timeout)
+  QUERY_CANCELED,         // 57014: query_canceled
+  ADMIN_SHUTDOWN,         // 57P01: admin_shutdown
+  PROTOCOL_VIOLATION,     // 08P01: protocol_violation
+  FEATURE_NOT_SUPPORTED,  // 0A000: feature_not_supported
+  INTERNAL_ERROR          // XX000: internal_error
 };
 
 // Maps a strongly-typed SqlState enum to its exact 5-character PostgreSQL code.
@@ -306,10 +306,12 @@ class Status {
 template <typename T>
 class Result {
  public:
-  Result(const T& val) requires std::is_copy_constructible_v<T>
+  Result(const T& val)
+    requires std::is_copy_constructible_v<T>
       : storage_(std::in_place_type<T>, val) {}
 
-  Result(T&& val) requires std::is_move_constructible_v<T>
+  Result(T&& val)
+    requires std::is_move_constructible_v<T>
       : storage_(std::in_place_type<T>, std::move(val)) {}
 
   // Converting constructor for derived-to-base pointers (e.g. unique_ptr<Derived>
@@ -321,7 +323,8 @@ class Result {
              std::is_convertible_v<U&&, T>)
   Result(U&& val) : storage_(std::in_place_type<T>, std::forward<U>(val)) {}
 
-  Result(Status status) : storage_(std::in_place_type<Status>, std::move(status)) {
+  Result(Status status)
+      : storage_(std::in_place_type<Status>, std::move(status)) {
     assert(!std::get<Status>(storage_).ok() &&
            "Result<T> constructed from Status::Ok() has no value");
   }

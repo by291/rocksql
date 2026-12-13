@@ -16,8 +16,8 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -95,7 +95,8 @@ class ScopedUnitTempDir {
   std::filesystem::path path_;
 };
 
-TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
+TEST(MemoryGovernanceTest,
+     H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
   // 1. Verify cache-line alignment of `RootMemoryPool` and `SpillableStageGroup`.
   static_assert(alignof(RootMemoryPool) >= 64,
                 "RootMemoryPool must be 64-byte cache-line aligned");
@@ -227,7 +228,8 @@ TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup)
   }
 }
 
-TEST(MemoryGovernanceTest, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) {
+TEST(MemoryGovernanceTest,
+     H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) {
   // 4 MiB global cap with 1 MiB reserved OLTP shield -> OLAP cap is 3 MiB,
   // per-operator OLTP protected floor is 512 KiB.
   RootMemoryPool mgr(/*max_query_memory_bytes=*/4 * kMiB,
@@ -443,10 +445,9 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE big_sub (id INT PRIMARY KEY, pad TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO big_sub "
-                      "SELECT g, repeat('S', 2000) || g::TEXT "
-                      "FROM generate_series(1, 250) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO big_sub "
+                            "SELECT g, repeat('S', 2000) || g::TEXT "
+                            "FROM generate_series(1, 250) AS g")
                   .ok());
 
   // Uncorrelated `ARRAY(SELECT ...)` subquery (~500 KiB > 256 KiB cap) must
@@ -466,10 +467,10 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
 
   // Suspended non-streaming multi-line OLTP `EXPLAIN` portal tracks resident
   // bytes in `OltpShieldedBytes()` while suspended and drops to 0 upon EOF.
-  ASSERT_TRUE(
-      sess->Parse("st_exp",
-                  "EXPLAIN SELECT id, pad FROM big_sub ORDER BY pad", {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("st_exp",
+                          "EXPLAIN SELECT id, pad FROM big_sub ORDER BY pad",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_exp", "st_exp", {}).ok());
   auto p1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
   ASSERT_TRUE(p1.ok()) << p1.status().message();
@@ -487,8 +488,7 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   // transaction must abort the transaction (`25P02` on next command), release
   // all buffers on `ROLLBACK`, and leave the session healthy.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(
-      sess->Parse("st_big", "SELECT id, pad FROM big_sub", {}).ok());
+  ASSERT_TRUE(sess->Parse("st_big", "SELECT id, pad FROM big_sub", {}).ok());
   ASSERT_TRUE(sess->BindText("p_big", "st_big", {}).ok());
   auto p_big1 = sess->ExecutePortal("p_big", /*max_rows=*/1);
   ASSERT_TRUE(p_big1.ok()) << p_big1.status().message();
@@ -530,7 +530,8 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
       // Insert 4,000 keys (~400 KiB > 64 KiB work_mem), forcing multiple spills
       // and automatic `CompactRuns`.
       for (int i = 0; i < 4000; ++i) {
-        const std::string key = "pk_" + std::string(64, 'k') + std::to_string(i);
+        const std::string key =
+            "pk_" + std::string(64, 'k') + std::to_string(i);
         auto first = pk_set.MarkAndCheckFirstSeen(key);
         ASSERT_TRUE(first.ok()) << first.status().message();
         EXPECT_TRUE(first.value());
@@ -540,7 +541,8 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
       // Re-probing both spilled early keys and in-memory tail keys must return
       // `false` (already seen).
       for (int i = 0; i < 4000; i += 17) {
-        const std::string key = "pk_" + std::string(64, 'k') + std::to_string(i);
+        const std::string key =
+            "pk_" + std::string(64, 'k') + std::to_string(i);
         auto dup = pk_set.MarkAndCheckFirstSeen(key);
         ASSERT_TRUE(dup.ok()) << dup.status().message();
         EXPECT_FALSE(dup.value());
@@ -566,20 +568,18 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
 
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE tgt (id TEXT PRIMARY KEY, val INT)").ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE src (k TEXT, delta INT)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO tgt "
-                      "SELECT repeat('P', 64) || g::TEXT, 10 "
-                      "FROM generate_series(1, 1200) AS g")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE src (k TEXT, delta INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO tgt "
+                            "SELECT repeat('P', 64) || g::TEXT, 10 "
+                            "FROM generate_series(1, 1200) AS g")
                   .ok());
   // 2 matching rows per target key in `src` (2,400 joined rows).
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO src "
-                      "SELECT repeat('P', 64) || ((g - 1) % 1200 + 1)::TEXT, "
-                      "CASE WHEN g <= 1200 THEN 1 ELSE 100 END "
-                      "FROM generate_series(1, 2400) AS g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO src "
+                    "SELECT repeat('P', 64) || ((g - 1) % 1200 + 1)::TEXT, "
+                    "CASE WHEN g <= 1200 THEN 1 ELSE 100 END "
+                    "FROM generate_series(1, 2400) AS g")
+          .ok());
 
   auto upd = sess->Execute(
       "UPDATE tgt SET val = tgt.val + src.delta "
@@ -589,8 +589,7 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
-  auto del = sess->Execute(
-      "DELETE FROM tgt USING src WHERE tgt.id = src.k");
+  auto del = sess->Execute("DELETE FROM tgt USING src WHERE tgt.id = src.k");
   ASSERT_TRUE(del.ok()) << del.status().message();
   EXPECT_EQ(del.value().back().rows_affected, 1200u);
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
@@ -618,8 +617,7 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
     TxnWriteBuffer buf1(/*txn_id=*/101, cfg, &root_pool, &spill_engine);
     for (int i = 0; i < 60; ++i) {
       ASSERT_TRUE(buf1.BufferPut("k_" + std::to_string(i),
-                                 std::string(200, 'V'),
-                                 WriteIntent::INSERT)
+                                 std::string(200, 'V'), WriteIntent::INSERT)
                       .ok());
     }
     EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
@@ -735,12 +733,13 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   auto sess = db->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE tx_mem (id INT PRIMARY KEY, body TEXT)").ok());
+      sess->Execute("CREATE TABLE tx_mem (id INT PRIMARY KEY, body TEXT)")
+          .ok());
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO tx_mem "
-                      "SELECT g, repeat('T', 200) FROM generate_series(1, 50) g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO tx_mem "
+                    "SELECT g, repeat('T', 200) FROM generate_series(1, 50) g")
+          .ok());
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_GT(db->memory_pool()->TxnWriteBytes(), 0u);
   EXPECT_EQ(db->memory_pool()->TotalTrackedBytes(),
@@ -758,7 +757,8 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
   //    lower-bound validation for `--total-memory-budget`.
   {
     DbConfig parsed;
-    const char* bad_argv[] = {"rocksql-server", "--total-memory-budget=1048576"};
+    const char* bad_argv[] = {"rocksql-server",
+                              "--total-memory-budget=1048576"};
     auto bad_res = ParseServerConfig(2, bad_argv, &parsed);
     EXPECT_EQ(bad_res.status, CliParseStatus::ERROR);
 
@@ -835,7 +835,8 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     EXPECT_EQ(set_sv.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
     // Exercise live elastic BlockCache shrink and expansion on `Database`.
-    db->memory_pool()->SetElasticCacheThrottleForTest(std::chrono::nanoseconds(0));
+    db->memory_pool()->SetElasticCacheThrottleForTest(
+        std::chrono::nanoseconds(0));
     OperatorMemoryPool probe(db->memory_pool(), 0, /*is_spillable=*/false,
                              MemoryClass::STANDARD);
     ASSERT_TRUE(probe.TryReserveNonSpillable(35ULL * kMiB));
@@ -940,12 +941,14 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
         sess->Execute("CREATE TABLE nlj_a (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(
         sess->Execute("CREATE TABLE nlj_b (id INT PRIMARY KEY, v INT)").ok());
-    ASSERT_TRUE(sess->Execute(
-                        "INSERT INTO nlj_a SELECT g, g FROM generate_series(1, 20) g")
-                    .ok());
-    ASSERT_TRUE(sess->Execute(
-                        "INSERT INTO nlj_b SELECT g, g FROM generate_series(1, 20) g")
-                    .ok());
+    ASSERT_TRUE(
+        sess->Execute(
+                "INSERT INTO nlj_a SELECT g, g FROM generate_series(1, 20) g")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute(
+                "INSERT INTO nlj_b SELECT g, g FROM generate_series(1, 20) g")
+            .ok());
 
     // Open a suspended non-equi `NestedLoopJoin` portal (`ActiveSpillableGroups`
     // must remain 0 because `NestedLoopJoinState` uses `work_mem_bytes = 0`).
@@ -1169,12 +1172,13 @@ TEST(MemoryBlindSpotsUnit,
 
       auto state = std::make_shared<SortState>(&ctx);
       std::vector<PhysicalOrderByItem> order_by;
-      order_by.push_back(PhysicalOrderByItem{
-          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
-          /*is_desc=*/false,
-          /*nulls_first=*/false});
-      auto sink =
-          std::make_unique<SortSink>(state, std::move(order_by), kv_types, &ctx);
+      order_by.push_back(
+          PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                  0u, LogicalType{TypeId::INT4}),
+                              /*is_desc=*/false,
+                              /*nulls_first=*/false});
+      auto sink = std::make_unique<SortSink>(state, std::move(order_by),
+                                             kv_types, &ctx);
 
       for (int32_t base = 2000; base >= 0; base -= 500) {
         DataChunk in = make_kv_chunk(base, 500, 'S');
@@ -1184,7 +1188,8 @@ TEST(MemoryBlindSpotsUnit,
       ASSERT_FALSE(state->runs.empty());
       EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
                 SpillStream::kIoBufferBytes);
-      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GE(root.NonSpillableBytes(),
+                state->spill_scratch_pool.UsedBytes());
       EXPECT_GT(root.QueryCurrentBytes(), 0u);
 
       auto source = std::make_unique<SortSource>(state, kv_types);
@@ -1256,7 +1261,8 @@ TEST(MemoryBlindSpotsUnit,
       ASSERT_TRUE(state->spilled);
       EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
                 SpillStream::kIoBufferBytes);
-      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GE(root.NonSpillableBytes(),
+                state->spill_scratch_pool.UsedBytes());
       EXPECT_GT(root.QueryCurrentBytes(), 0u);
 
       ASSERT_TRUE(b_sink->Finalize().ok());
@@ -1340,8 +1346,8 @@ TEST(MemoryBlindSpotsUnit,
       cnt_spec.is_star = true;
       aggs.push_back(std::move(cnt_spec));
 
-      auto sink = std::make_unique<HashAggSink>(
-          state, std::move(group_by), std::move(aggs), &ctx);
+      auto sink = std::make_unique<HashAggSink>(state, std::move(group_by),
+                                                std::move(aggs), &ctx);
       for (int32_t base = 0; base < 2048; base += 512) {
         DataChunk in = make_kv_chunk(base, 512, 'A');
         ASSERT_TRUE(sink->Consume(in).ok());
@@ -1351,7 +1357,8 @@ TEST(MemoryBlindSpotsUnit,
       ASSERT_TRUE(state->spilled);
       EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
                 SpillStream::kIoBufferBytes);
-      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GE(root.NonSpillableBytes(),
+                state->spill_scratch_pool.UsedBytes());
       EXPECT_GT(root.QueryCurrentBytes(), 0u);
 
       // `Finalize()` flushes and drops idle partition `write_buf_`s to 0.
@@ -1360,8 +1367,7 @@ TEST(MemoryBlindSpotsUnit,
       EXPECT_GE(state->spill_scratch_pool.PeakBytes(),
                 SpillStream::kIoBufferBytes);
 
-      auto source =
-          std::make_unique<HashAggSource>(state, state->output_types);
+      auto source = std::make_unique<HashAggSource>(state, state->output_types);
       DataChunk out;
       out.Initialize(state->output_types, kStandardVectorSize);
       uint64_t group_rows = 0;
@@ -1442,13 +1448,11 @@ TEST(MemoryBlindSpotsUnit, FkEnforcerEnforcesNonSpillableCapAndZeroLeak) {
   {
     auto s = db->CreateSession();
     ASSERT_TRUE(s->Execute("CREATE TABLE fk_u_p (id INT PRIMARY KEY)").ok());
-    ASSERT_TRUE(
-        s->Execute(
-             "CREATE TABLE fk_u_c ("
-             "  id INT PRIMARY KEY,"
-             "  pid INT REFERENCES fk_u_p(id) ON DELETE CASCADE,"
-             "  pad TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE fk_u_c ("
+                           "  id INT PRIMARY KEY,"
+                           "  pid INT REFERENCES fk_u_p(id) ON DELETE CASCADE,"
+                           "  pad TEXT NOT NULL)")
+                    .ok());
   }
 
   auto parent_tbl = db->catalog()->GetTable("public", "fk_u_p").value();
@@ -1471,8 +1475,8 @@ TEST(MemoryBlindSpotsUnit, FkEnforcerEnforcesNonSpillableCapAndZeroLeak) {
     Status last_st = Status::Ok();
     for (int i = 1; i <= 16; ++i) {
       last_st = enforcer.RecordChildRow(
-          child_tbl, {Value::MakeInt4(i), Value::MakeInt4(1),
-                      Value::MakeText(wide_pad)});
+          child_tbl,
+          {Value::MakeInt4(i), Value::MakeInt4(1), Value::MakeText(wide_pad)});
       if (!last_st.ok()) {
         break;
       }
@@ -1483,8 +1487,8 @@ TEST(MemoryBlindSpotsUnit, FkEnforcerEnforcesNonSpillableCapAndZeroLeak) {
     EXPECT_EQ(tight_pool.NonSpillableBytes(), tight_pool.QueryCurrentBytes());
 
     // Parent delete events also enforce the NON_SPILLABLE cap cleanly.
-    Status del_st = enforcer.RecordParentDelete(
-        parent_tbl, {Value::MakeInt4(1)});
+    Status del_st =
+        enforcer.RecordParentDelete(parent_tbl, {Value::MakeInt4(1)});
     if (del_st.ok()) {
       del_st = enforcer.RecordParentDelete(
           child_tbl, {Value::MakeInt4(99), Value::MakeInt4(1),
@@ -1519,12 +1523,10 @@ TEST(MemoryBlindSpotsUnit,
         s->Execute("CREATE TABLE ndv_hash_t (id INT PRIMARY KEY, body TEXT NOT "
                    "NULL)")
             .ok());
-    ASSERT_TRUE(
-        s->Execute(
-             "INSERT INTO ndv_hash_t "
-             "SELECT g, g::TEXT || '_' || repeat('N', 120) "
-             "FROM generate_series(1, 66000) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO ndv_hash_t "
+                           "SELECT g, g::TEXT || '_' || repeat('N', 120) "
+                           "FROM generate_series(1, 66000) AS g")
+                    .ok());
   }
 
   auto tbl_res = db->catalog()->GetTable("public", "ndv_hash_t");
@@ -1595,18 +1597,14 @@ TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
     // 400 rows x 200B pad (~88 KiB > 32 KiB work_mem), all sharing `k = 42`
     // so the spilled partition hits `build_ht.Size() == 1` and splits across
     // bounded BNL build slices.
-    ASSERT_TRUE(
-        s->Execute(
-             "INSERT INTO skew_b "
-             "SELECT g, 42, repeat('B', 200) "
-             "FROM generate_series(1, 400) AS g")
-            .ok());
-    ASSERT_TRUE(
-        s->Execute(
-             "INSERT INTO skew_p "
-             "SELECT g, 42, repeat('P', 32) "
-             "FROM generate_series(391, 400) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO skew_b "
+                           "SELECT g, 42, repeat('B', 200) "
+                           "FROM generate_series(1, 400) AS g")
+                    .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO skew_p "
+                           "SELECT g, 42, repeat('P', 32) "
+                           "FROM generate_series(391, 400) AS g")
+                    .ok());
   }
 
   DbConfig cfg;
@@ -1712,8 +1710,8 @@ TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
       auto b_scan = std::make_unique<PhysicalSeqScan>(
           b_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
           std::vector<RuntimeFilterProbeSpec>{}, &ctx);
-      auto b_sink = std::make_unique<HashJoinBuildSink>(
-          state, std::move(b_keys), &ctx);
+      auto b_sink =
+          std::make_unique<HashJoinBuildSink>(state, std::move(b_keys), &ctx);
       Pipeline b_pipe(std::move(b_scan), {}, std::move(b_sink), nullptr, {},
                       nullptr, nullptr, &ctx);
       ASSERT_TRUE(b_pipe.Execute().ok());
@@ -1864,9 +1862,8 @@ TEST(MemoryBlindSpotsUnit, StatsAnalyzerReservoirFallbackAndEmptyOom) {
   {
     auto s = db->CreateSession();
     ASSERT_TRUE(s->Execute("CREATE TABLE st_int (id INT PRIMARY KEY)").ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO st_int "
-                     "SELECT g FROM generate_series(1, 200) AS g")
+    ASSERT_TRUE(s->Execute("INSERT INTO st_int "
+                           "SELECT g FROM generate_series(1, 200) AS g")
                     .ok());
   }
 
@@ -1875,7 +1872,8 @@ TEST(MemoryBlindSpotsUnit, StatsAnalyzerReservoirFallbackAndEmptyOom) {
   auto tbl = tbl_res.value();
 
   const uint64_t olap_cap = db->memory_pool()->OlapCapBytes();
-  const uint64_t sso_pair = static_cast<uint64_t>(std::string().capacity()) * 2u;
+  const uint64_t sso_pair =
+      static_cast<uint64_t>(std::string().capacity()) * 2u;
 
   // 1. Empty fixed-width sample (`val_heap == 0`) must fail cleanly with
   //    `53200 OUT_OF_MEMORY` rather than silently skipping when even a 1-slot

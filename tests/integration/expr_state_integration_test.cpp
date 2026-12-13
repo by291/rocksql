@@ -168,17 +168,16 @@ TEST(ExprStateIntegrationTest,
   // 2. HashJoin with residual LIKE/RE2 predicate (`INNER`, `LEFT`, `SEMI`,
   //    `ANTI`, `MARK`).
   {
-    auto inner_r = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM items i JOIN dims d "
-        "  ON i.grp = d.did AND i.name ILIKE d.label || '_%'");
+    auto inner_r =
+        ExecQuery(sess,
+                  "SELECT COUNT(*) FROM items i JOIN dims d "
+                  "  ON i.grp = d.did AND i.name ILIKE d.label || '_%'");
     ASSERT_EQ(inner_r.rows.size(), 1u);
     EXPECT_GT(inner_r.rows[0][0].GetInt8(), 0);
 
-    auto left_r = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM dims d LEFT JOIN items i "
-        "  ON d.did = i.grp AND i.name ~ '^Alpha_[0-9]+'");
+    auto left_r = ExecQuery(sess,
+                            "SELECT COUNT(*) FROM dims d LEFT JOIN items i "
+                            "  ON d.did = i.grp AND i.name ~ '^Alpha_[0-9]+'");
     ASSERT_EQ(left_r.rows.size(), 1u);
     EXPECT_GT(left_r.rows[0][0].GetInt8(), 0);
 
@@ -204,10 +203,9 @@ TEST(ExprStateIntegrationTest,
     ExecOk(sess, "SET enable_hashjoin = off");
     ExecOk(sess, "SET enable_mergejoin = off");
     ExecOk(sess, "SET enable_inlj = off");
-    auto r = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM dims d JOIN items i "
-        "  ON i.id <= 120 AND i.name ILIKE d.label || '_%'");
+    auto r = ExecQuery(sess,
+                       "SELECT COUNT(*) FROM dims d JOIN items i "
+                       "  ON i.id <= 120 AND i.name ILIKE d.label || '_%'");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_GT(r.rows[0][0].GetInt8(), 0);
     ExecOk(sess, "RESET enable_hashjoin");
@@ -220,11 +218,11 @@ TEST(ExprStateIntegrationTest,
   {
     ExecOk(sess, "SET enable_hashjoin = off");
     ExecOk(sess, "SET enable_mergejoin = off");
-    auto r = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM dims d JOIN items i "
-        "  ON i.grp = d.did "
-        "WHERE i.name LIKE 'Alpha_%' AND i.name ~ '_[02468]_αβ$'");
+    auto r =
+        ExecQuery(sess,
+                  "SELECT COUNT(*) FROM dims d JOIN items i "
+                  "  ON i.grp = d.did "
+                  "WHERE i.name LIKE 'Alpha_%' AND i.name ~ '_[02468]_αβ$'");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_GT(r.rows[0][0].GetInt8(), 0);
     ExecOk(sess, "RESET enable_hashjoin");
@@ -253,14 +251,13 @@ TEST(ExprStateIntegrationTest,
 
   // 6. DependentJoin (`LATERAL` subquery with regex filter).
   {
-    auto r = ExecQuery(
-        sess,
-        "SELECT d.did, lat.cnt "
-        "FROM dims d, LATERAL ("
-        "  SELECT COUNT(*) AS cnt FROM items i "
-        "  WHERE i.grp = d.did AND i.name ~* '^gamma_' LIMIT 1"
-        ") AS lat "
-        "ORDER BY d.did");
+    auto r = ExecQuery(sess,
+                       "SELECT d.did, lat.cnt "
+                       "FROM dims d, LATERAL ("
+                       "  SELECT COUNT(*) AS cnt FROM items i "
+                       "  WHERE i.grp = d.did AND i.name ~* '^gamma_' LIMIT 1"
+                       ") AS lat "
+                       "ORDER BY d.did");
     ASSERT_EQ(r.rows.size(), 7u);
   }
 
@@ -291,12 +288,12 @@ TEST(ExprStateIntegrationTest,
         "ORDER BY regexp_replace(name, '[0-9]+', '0', 'g'), id LIMIT 15");
     ASSERT_EQ(topn_r.rows.size(), 15u);
 
-    auto ptopn_r = ExecQuery(
-        sess,
-        "SELECT grp, id, rn FROM ("
-        "  SELECT grp, id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn "
-        "  FROM items WHERE name ~ '^[ABab]'"
-        ") t WHERE rn <= 2 ORDER BY grp, rn");
+    auto ptopn_r = ExecQuery(sess,
+                             "SELECT grp, id, rn FROM ("
+                             "  SELECT grp, id, ROW_NUMBER() OVER (PARTITION "
+                             "BY grp ORDER BY id) AS rn "
+                             "  FROM items WHERE name ~ '^[ABab]'"
+                             ") t WHERE rn <= 2 ORDER BY grp, rn");
     // `grp = g % 12` and `name ~ '^[ABab]'` matches `g % 3 in {0, 1}` (8 of 12
     // groups), yielding exactly `8 * 2 = 16` rows.
     EXPECT_EQ(ptopn_r.rows.size(), 16u);
@@ -304,7 +301,8 @@ TEST(ExprStateIntegrationTest,
     const std::string win_sql =
         "SELECT id, grp, "
         "       SUM(val) OVER (PARTITION BY grp ORDER BY id "
-        "                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+        "                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+        "ROW), "
         "       FIRST_VALUE(name) OVER (PARTITION BY grp ORDER BY id) "
         "FROM items WHERE id <= 400 ORDER BY id";
     auto win_mem = ExecQuery(sess, win_sql);
@@ -376,10 +374,9 @@ TEST(ExprStateIntegrationTest,
   // 1. Prepared statement `$1` pattern re-binding across `LIKE`, `ILIKE`, `~`,
   //    and `!~*` verifies 1-slot pattern caches invalidate cleanly on `$1` change.
   {
-    ASSERT_TRUE(
-        sess.Parse("p_like",
-                   "SELECT COUNT(*) FROM docs WHERE body ILIKE $1", {})
-            .ok());
+    ASSERT_TRUE(sess.Parse("p_like",
+                           "SELECT COUNT(*) FROM docs WHERE body ILIKE $1", {})
+                    .ok());
 
     auto run_like_param = [&](const std::string& pat) -> int64_t {
       EXPECT_TRUE(sess.BindText("port_like", "p_like", {pat}).ok());

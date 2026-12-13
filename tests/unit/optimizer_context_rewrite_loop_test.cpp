@@ -15,13 +15,13 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
-#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -37,12 +37,12 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 void ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
 }
 
-std::unique_ptr<LogicalPlanNode> OptimizeSql(
-    Database& db, std::string_view sql, const OptimizerContext& ctx) {
+std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db, std::string_view sql,
+                                             const OptimizerContext& ctx) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
   auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
@@ -142,7 +142,8 @@ TEST(OptimizerContextRewriteLoopTest,
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ExecOk(*sess, "CREATE TABLE items (id INT PRIMARY KEY, grp INT, payload TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE items (id INT PRIMARY KEY, grp INT, payload TEXT)");
   ExecOk(*sess, "CREATE INDEX idx_items_grp ON items(grp)");
   // 200 rows: grp in 1..20 (~10 rows per grp -> 5% selectivity).
   // Non-covering secondary index scan costs ~10 * 4.0 + 2.0 = 42 vs SeqScan 200.
@@ -202,8 +203,8 @@ TEST(OptimizerContextRewriteLoopTest,
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_seqscan = false;
-    const std::string plan =
-        ExplainSqlWithCtx(*db, "SELECT id, payload FROM items ORDER BY id", ctx);
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT id, payload FROM items ORDER BY id", ctx);
     EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("SeqScan"), std::string::npos) << plan;
   }
@@ -214,8 +215,8 @@ TEST(OptimizerContextRewriteLoopTest,
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_indexscan = false;
-    const std::string plan =
-        ExplainSqlWithCtx(*db, "SELECT id, payload FROM items WHERE id = 1", ctx);
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT id, payload FROM items WHERE id = 1", ctx);
     EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("IndexScan"), std::string::npos) << plan;
   }
@@ -624,9 +625,8 @@ TEST(OptimizerContextRewriteLoopTest, LogicalPlanVisitorAndSharedHelpers) {
       std::move(filt));
 
   std::vector<LogicalPlanKind> preorder;
-  VisitLogicalPlan(*lim, [&](const LogicalPlanNode& n) {
-    preorder.push_back(n.kind);
-  });
+  VisitLogicalPlan(
+      *lim, [&](const LogicalPlanNode& n) { preorder.push_back(n.kind); });
   ASSERT_EQ(preorder.size(), 3u);
   EXPECT_EQ(preorder[0], LogicalPlanKind::LIMIT);
   EXPECT_EQ(preorder[1], LogicalPlanKind::FILTER);
@@ -678,7 +678,8 @@ TEST(OptimizerContextRewriteLoopTest,
 
   std::string in_list;
   for (int i = 1; i <= 80; ++i) {
-    if (i > 1) in_list += ", ";
+    if (i > 1)
+      in_list += ", ";
     in_list += std::to_string(i);
   }
 
@@ -708,7 +709,8 @@ TEST(OptimizerContextRewriteLoopTest,
   //    rewritten to a `SEMI` join; `PhysicalOptimizer` absorbs it into a
   //    multi-range PK `IndexScan`.
   {
-    const std::string sql = "SELECT id, pad FROM t_in WHERE id IN (" + in_list + ")";
+    const std::string sql =
+        "SELECT id, pad FROM t_in WHERE id IN (" + in_list + ")";
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
@@ -722,7 +724,8 @@ TEST(OptimizerContextRewriteLoopTest,
     const std::string sql =
         "SELECT t_in.id, t_dim.label "
         "FROM t_in JOIN t_dim ON t_in.id = t_dim.k "
-        "WHERE t_in.u IN (" + in_list + ")";
+        "WHERE t_in.u IN (" +
+        in_list + ")";
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
@@ -736,7 +739,8 @@ TEST(OptimizerContextRewriteLoopTest,
   //    MUST preserve the composite multi-range `IndexScan` (NOT move `a = 1`
   //    away before checking `CanIndexAbsorbInList` and wrongly emit a `SEMI`
   //    join!).
-  ExecOk(*sess, "CREATE TABLE t_comp (a INT, b INT, pad TEXT, PRIMARY KEY (a, b))");
+  ExecOk(*sess,
+         "CREATE TABLE t_comp (a INT, b INT, pad TEXT, PRIMARY KEY (a, b))");
   ExecOk(*sess,
          "INSERT INTO t_comp SELECT (g % 5) + 1, g, 'c_' || g::TEXT "
          "FROM generate_series(1, 500) AS g");
@@ -757,7 +761,8 @@ TEST(OptimizerContextRewriteLoopTest,
   {
     std::string huge_in;
     for (int i = 1; i <= 1100; ++i) {
-      if (i > 1) huge_in += ", ";
+      if (i > 1)
+        huge_in += ", ";
       huge_in += std::to_string(i);
     }
     const std::string sql = "SELECT id FROM t_in WHERE id IN (" + huge_in + ")";
@@ -770,9 +775,8 @@ TEST(OptimizerContextRewriteLoopTest,
   //    PK-ordered `t_in` MUST NOT wrap `LogicalGet` in a `SEMI` join (which
   //    would destroy PK order and force an explicit `Sort`).
   {
-    const std::string sql =
-        "SELECT id, pad FROM t_in WHERE u IN (" + in_list +
-        ") ORDER BY id LIMIT 10";
+    const std::string sql = "SELECT id, pad FROM t_in WHERE u IN (" + in_list +
+                            ") ORDER BY id LIMIT 10";
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
@@ -796,7 +800,8 @@ TEST(OptimizerContextRewriteLoopTest,
     ASSERT_TRUE(logical.ok()) << logical.status().message();
 
     bool changed = false;
-    auto pushed = PushDownPredicatesInPlan(std::move(logical).value(), &changed);
+    auto pushed =
+        PushDownPredicatesInPlan(std::move(logical).value(), &changed);
     ASSERT_NE(pushed, nullptr);
     EXPECT_TRUE(changed);
   }
@@ -820,10 +825,9 @@ TEST(OptimizerContextRewriteLoopTest,
       outer, per_probe, /*inner_no_extra_lookup=*/true,
       /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
       width_180, width_180, /*is_bka_point_lookup=*/true);
-  EXPECT_DOUBLE_EQ(
-      bka_cost,
-      outer.cost + outer.rows * (10.0 + per_probe * 1.2 * wf_180) +
-          out_rows * 0.2);
+  EXPECT_DOUBLE_EQ(bka_cost,
+                   outer.cost + outer.rows * (10.0 + per_probe * 1.2 * wf_180) +
+                       out_rows * 0.2);
 
   // Default 9-arg call stays bit-identical to `is_bka_point_lookup = true`.
   EXPECT_DOUBLE_EQ(
@@ -843,8 +847,7 @@ TEST(OptimizerContextRewriteLoopTest,
       /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
       width_180, width_180, /*is_bka_point_lookup=*/false);
   const double expected_range_per_probe =
-      def.inlj_range_probe_setup_cost +
-      1.0 * def.random_page_cost * wf_180 +
+      def.inlj_range_probe_setup_cost + 1.0 * def.random_page_cost * wf_180 +
       (per_probe - 1.0) * def.index_covering_row_cost * wf_180;
   EXPECT_DOUBLE_EQ(
       range_cost,
@@ -861,9 +864,8 @@ TEST(OptimizerContextRewriteLoopTest,
   EXPECT_DOUBLE_EQ(
       non_covering_cost,
       outer.cost +
-          outer.rows *
-              (def.inlj_range_probe_setup_cost +
-               per_probe * def.random_page_cost * wf_180) +
+          outer.rows * (def.inlj_range_probe_setup_cost +
+                        per_probe * def.random_page_cost * wf_180) +
           out_rows * 0.2);
 
   // Verify `CostModel::IsInljBkaPointLookup` on composite PK and unique
@@ -887,8 +889,8 @@ TEST(OptimizerContextRewriteLoopTest,
   tbl.indexes.push_back(uniq_idx);
 
   auto make_col = [](uint32_t col_idx) {
-    return std::make_unique<BoundColumnRefExpr>(
-        ColumnBinding{1, col_idx}, LogicalType{TypeId::INT4}, "k");
+    return std::make_unique<BoundColumnRefExpr>(ColumnBinding{1, col_idx},
+                                                LogicalType{TypeId::INT4}, "k");
   };
 
   // Full composite PK (2 eq keys, is_point_lookup = true) -> BKA point lookup.

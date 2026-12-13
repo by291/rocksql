@@ -144,7 +144,8 @@ std::unique_ptr<ExpressionState> InitExpressionState(const PhysicalExpr& expr) {
   return seed;
 }
 
-[[nodiscard]] inline uint64_t HashLogicalTypeTag(const LogicalType& t) noexcept {
+[[nodiscard]] inline uint64_t HashLogicalTypeTag(
+    const LogicalType& t) noexcept {
   uint64_t h = static_cast<uint64_t>(t.id);
   h = HashCombine64(h, static_cast<uint64_t>(t.precision));
   h = HashCombine64(h, static_cast<uint64_t>(t.scale));
@@ -249,8 +250,8 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       const size_t sz = 1 + child.subtree_size;
       const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
                              expr->return_type.id != TypeId::INVALID);
-      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
-                                      eligible};
+      (*nodes)[enter] =
+          CseNodeRecord{expr, owner_slot, sz, h, enter, exit, eligible};
       return CseWalkResult{true, sz, h};
     }
 
@@ -277,8 +278,8 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       const size_t sz = 1 + lhs.subtree_size + rhs.subtree_size;
       const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
                              expr->return_type.id != TypeId::INVALID);
-      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
-                                      eligible};
+      (*nodes)[enter] =
+          CseNodeRecord{expr, owner_slot, sz, h, enter, exit, eligible};
       return CseWalkResult{true, sz, h};
     }
 
@@ -301,8 +302,8 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       const size_t sz = 1 + child.subtree_size;
       const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
                              expr->return_type.id != TypeId::INVALID);
-      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
-                                      eligible};
+      (*nodes)[enter] =
+          CseNodeRecord{expr, owner_slot, sz, h, enter, exit, eligible};
       return CseWalkResult{true, sz, h};
     }
 
@@ -324,8 +325,8 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       const size_t sz = 1 + child.subtree_size;
       const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
                              expr->return_type.id != TypeId::INVALID);
-      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
-                                      eligible};
+      (*nodes)[enter] =
+          CseNodeRecord{expr, owner_slot, sz, h, enter, exit, eligible};
       return CseWalkResult{true, sz, h};
     }
 
@@ -361,8 +362,8 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       }
       const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
                              expr->return_type.id != TypeId::INVALID);
-      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
-                                      eligible};
+      (*nodes)[enter] =
+          CseNodeRecord{expr, owner_slot, sz, h, enter, exit, eligible};
       return CseWalkResult{true, sz, h};
     }
   }
@@ -589,7 +590,8 @@ Result<size_t> SelectTextRegexBinary(BinaryOp op, const Vector& left_vec,
     if (Status st = ensure_regex(right_vec.GetText(0)); !st.ok()) {
       return st;
     }
-    const bool matched = state->compiled_regex.PartialMatch(left_vec.GetText(0));
+    const bool matched =
+        state->compiled_regex.PartialMatch(left_vec.GetText(0));
     if (negated ? !matched : matched) {
       FillAllSelectionRows(count, sel);
       return count;
@@ -667,8 +669,9 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
         return count;
       }
       if (bool_expr.args.size() != state->children.size()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "PhysicalBoolExpr(AND) state child count mismatch");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalBoolExpr(AND) state child count mismatch");
       }
       if (bool_expr.args[0] == nullptr || state->children[0] == nullptr) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -724,10 +727,9 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
           state->working_chunk.Reference(chunk);
           state->working_chunk.Slice(*sel, sel->size());
-          auto rk = SelectNode(*bool_expr.args[arg_idx],
-                               state->children[arg_idx].get(),
-                               state->working_chunk, &state->match_sel, ctx,
-                               nullptr);
+          auto rk = SelectNode(
+              *bool_expr.args[arg_idx], state->children[arg_idx].get(),
+              state->working_chunk, &state->match_sel, ctx, nullptr);
           // Release shallow slices immediately so upstream buffers are never
           // pinned across iterations or on error.
           state->working_chunk.Clear();
@@ -765,8 +767,8 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
     expr_detail::ChildVecReleaseGuard release_guard{&state->child_vecs};
     Vector& arg_vec = state->child_vecs[0];
-    Status st = expr_detail::EvaluateNode(*nt.arg, state->children[0].get(), chunk, &arg_vec,
-                             ctx, cse);
+    Status st = expr_detail::EvaluateNode(*nt.arg, state->children[0].get(),
+                                          chunk, &arg_vec, ctx, cse);
     if (!st.ok()) {
       return st;
     }
@@ -800,7 +802,8 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
     sel->indices.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-      const bool is_valid = state->left_fmt.IsValid(state->left_fmt.get_index(i));
+      const bool is_valid =
+          state->left_fmt.IsValid(state->left_fmt.get_index(i));
       if (want_null ? !is_valid : is_valid) {
         sel->indices.push_back(static_cast<uint32_t>(i));
       }
@@ -823,15 +826,15 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
       expr_detail::ChildVecReleaseGuard release_guard{&state->child_vecs};
       Vector& left_vec = state->child_vecs[0];
-      Status st = expr_detail::EvaluateNode(*bin.left, state->children[0].get(), chunk,
-                               &left_vec, ctx, cse);
+      Status st = expr_detail::EvaluateNode(*bin.left, state->children[0].get(),
+                                            chunk, &left_vec, ctx, cse);
       if (!st.ok()) {
         return st;
       }
 
       Vector& right_vec = state->child_vecs[1];
-      st = expr_detail::EvaluateNode(*bin.right, state->children[1].get(), chunk, &right_vec,
-                        ctx, cse);
+      st = expr_detail::EvaluateNode(*bin.right, state->children[1].get(),
+                                     chunk, &right_vec, ctx, cse);
       if (!st.ok()) {
         return st;
       }
@@ -869,10 +872,9 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
           }
           Vector& tmp =
               expr_detail::GetConstScratch(state, LogicalType{TypeId::BOOLEAN});
-          const TimeZoneSpec* tz =
-              (ctx != nullptr) ? ctx->TimeZone() : nullptr;
-          st = expr_detail::EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0,
-                                    tz);
+          const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+          st = expr_detail::EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0,
+                                                 &tmp, 0, tz);
           if (!st.ok()) {
             return st;
           }
@@ -920,7 +922,8 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
   } pred_guard{&*state->select_pred_vec};
 
   Vector& pred_vec = *state->select_pred_vec;
-  Status st = expr_detail::EvaluateNode(predicate, state, chunk, &pred_vec, ctx, cse);
+  Status st =
+      expr_detail::EvaluateNode(predicate, state, chunk, &pred_vec, ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -1030,9 +1033,8 @@ Result<Value> ExpressionExecutorConstEval(const PhysicalExpr& expr,
 
 void EnsureConstEvalRegistered() {
   static std::once_flag kConstEvalOnce;
-  std::call_once(kConstEvalOnce, []() {
-    SetDefaultConstEvalFn(&ExpressionExecutorConstEval);
-  });
+  std::call_once(kConstEvalOnce,
+                 []() { SetDefaultConstEvalFn(&ExpressionExecutorConstEval); });
 }
 
 }  // namespace execution
@@ -1136,9 +1138,9 @@ void ExpressionExecutor::RebuildCse() {
       cse_plan_->batch_chunk = nullptr;
     }
     for (size_t i = 0; i < expressions_.size(); ++i) {
-      states_[i] =
-          (expressions_[i] != nullptr) ? InitExpressionState(*expressions_[i])
-                                       : nullptr;
+      states_[i] = (expressions_[i] != nullptr)
+                       ? InitExpressionState(*expressions_[i])
+                       : nullptr;
     }
     has_pruned_state_ = false;
   }
@@ -1348,11 +1350,11 @@ Status ExpressionExecutor::EvaluateExpression(size_t expr_idx,
     local_scope = BeginBatch();
   }
 
-  CsePlan* cse =
-      (cse_plan_ != nullptr && !cse_plan_->slots.empty()) ? cse_plan_.get()
-                                                          : nullptr;
-  return expr_detail::EvaluateNode(*expressions_[expr_idx], states_[expr_idx].get(), chunk,
-                      out, ctx_, cse);
+  CsePlan* cse = (cse_plan_ != nullptr && !cse_plan_->slots.empty())
+                     ? cse_plan_.get()
+                     : nullptr;
+  return expr_detail::EvaluateNode(
+      *expressions_[expr_idx], states_[expr_idx].get(), chunk, out, ctx_, cse);
 }
 
 Status ExpressionExecutor::EvaluateExpression(const DataChunk& chunk,
@@ -1378,9 +1380,9 @@ Result<size_t> ExpressionExecutor::Select(const DataChunk& chunk,
     local_scope = BeginBatch();
   }
 
-  CsePlan* cse =
-      (cse_plan_ != nullptr && !cse_plan_->slots.empty()) ? cse_plan_.get()
-                                                          : nullptr;
+  CsePlan* cse = (cse_plan_ != nullptr && !cse_plan_->slots.empty())
+                     ? cse_plan_.get()
+                     : nullptr;
   return SelectNode(*expressions_[0], states_[0].get(), chunk, sel, ctx_, cse);
 }
 

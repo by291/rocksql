@@ -276,13 +276,13 @@ TEST(TableMdlDeferredDropTest,
   EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM t1 WHERE id = 1"), 100);
 
   {
-    QueryResult locks = MustExecOne(
-        obs.get(),
-        "SELECT l.locktype, c.relname, l.mode, l.granted "
-        "FROM pg_catalog.pg_locks l "
-        "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
-        "WHERE l.pid = " +
-            std::to_string(s1->conn_id()));
+    QueryResult locks =
+        MustExecOne(obs.get(),
+                    "SELECT l.locktype, c.relname, l.mode, l.granted "
+                    "FROM pg_catalog.pg_locks l "
+                    "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
+                    "WHERE l.pid = " +
+                        std::to_string(s1->conn_id()));
     ASSERT_EQ(locks.rows.size(), 1u);
     EXPECT_EQ(locks.rows[0][0].GetText(), "relation");
     EXPECT_EQ(locks.rows[0][1].GetText(), "t1");
@@ -345,7 +345,8 @@ TEST(TableMdlDeferredDropTest,
       if (!exec("BEGIN")) {
         return;
       }
-      if (!exec("CREATE TABLE t2_txn (id INT PRIMARY KEY, tag TEXT NOT NULL)")) {
+      if (!exec(
+              "CREATE TABLE t2_txn (id INT PRIMARY KEY, tag TEXT NOT NULL)")) {
         (void)s2->Execute("ROLLBACK");
         return;
       }
@@ -382,8 +383,9 @@ TEST(TableMdlDeferredDropTest,
   EXPECT_EQ(QueryTextScalar(obs.get(), "SELECT tag FROM t2_txn WHERE id = 1"),
             "ok");
   EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT SUM(v) FROM t3"), 60);
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 
   ASSERT_TRUE(db->RunVacuum().ok());
   EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
@@ -448,13 +450,12 @@ TEST(TableMdlDeferredDropTest,
     //   - `s2` sees `tx_b` only (`tx_a` absent from `pg_class` & `'tx_a'::regclass`).
     //   - `obs` (committed viewer) sees neither (`42P01` via `::regclass`, `0`
     //     in `pg_class`), and zero `cf_meta` table entries have reached RocksDB.
-    EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT id FROM tx_a WHERE k = 100"), 1);
-    EXPECT_EQ(
-        QueryTextScalar(
-            s1.get(),
-            "SELECT relname FROM pg_catalog.pg_class "
-            "WHERE relname IN ('tx_a', 'tx_b')"),
-        "tx_a");
+    EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT id FROM tx_a WHERE k = 100"),
+              1);
+    EXPECT_EQ(QueryTextScalar(s1.get(),
+                              "SELECT relname FROM pg_catalog.pg_class "
+                              "WHERE relname IN ('tx_a', 'tx_b')"),
+              "tx_a");
     ASSERT_TRUE(s1->Execute("SAVEPOINT sp_probe_a").ok());
     EXPECT_EQ(s1->Execute("SELECT 'tx_b'::regclass").status().sql_state(),
               SqlState::UNDEFINED_TABLE);
@@ -466,13 +467,12 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s1->Execute("ROLLBACK TO sp_mdl_a").ok());
     ASSERT_TRUE(s1->Execute("RELEASE sp_probe_a").ok());
 
-    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT id FROM tx_b WHERE k = 200"), 1);
-    EXPECT_EQ(
-        QueryTextScalar(
-            s2.get(),
-            "SELECT relname FROM pg_catalog.pg_class "
-            "WHERE relname IN ('tx_a', 'tx_b')"),
-        "tx_b");
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT id FROM tx_b WHERE k = 200"),
+              1);
+    EXPECT_EQ(QueryTextScalar(s2.get(),
+                              "SELECT relname FROM pg_catalog.pg_class "
+                              "WHERE relname IN ('tx_a', 'tx_b')"),
+              "tx_b");
     ASSERT_TRUE(s2->Execute("SAVEPOINT sp_probe_b").ok());
     EXPECT_EQ(s2->Execute("SELECT 'tx_a'::regclass").status().sql_state(),
               SqlState::UNDEFINED_TABLE);
@@ -488,11 +488,10 @@ TEST(TableMdlDeferredDropTest,
               SqlState::UNDEFINED_TABLE);
     EXPECT_EQ(obs->Execute("SELECT 'tx_b'::regclass").status().sql_state(),
               SqlState::UNDEFINED_TABLE);
-    EXPECT_EQ(
-        QueryInt8Scalar(obs.get(),
-                        "SELECT COUNT(*) FROM pg_catalog.pg_class "
-                        "WHERE relname IN ('tx_a', 'tx_b')"),
-        0);
+    EXPECT_EQ(QueryInt8Scalar(obs.get(),
+                              "SELECT COUNT(*) FROM pg_catalog.pg_class "
+                              "WHERE relname IN ('tx_a', 'tx_b')"),
+              0);
     std::string raw_meta_val;
     EXPECT_FALSE(db->engine()
                      ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(tx_a_tid),
@@ -533,12 +532,14 @@ TEST(TableMdlDeferredDropTest,
               1);
 
     // Crucial monotonic high-water-mark check after out-of-order commit:
-    EXPECT_EQ(std::stoull(
-                  db->engine()->GetSys(Catalog::kNextTableIdKey).value().value()),
-              tid_hwm_after_s2);
-    EXPECT_EQ(std::stoull(
-                  db->engine()->GetSys(Catalog::kNextIndexIdKey).value().value()),
-              iid_hwm_after_s2);
+    EXPECT_EQ(
+        std::stoull(
+            db->engine()->GetSys(Catalog::kNextTableIdKey).value().value()),
+        tid_hwm_after_s2);
+    EXPECT_EQ(
+        std::stoull(
+            db->engine()->GetSys(Catalog::kNextIndexIdKey).value().value()),
+        iid_hwm_after_s2);
   }
 
   // Reopen Database from disk and confirm both tables, both unique indexes,
@@ -562,7 +563,8 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(
         s->Execute("CREATE TABLE tx_c (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_tx_c_v ON tx_c(v)").ok());
-    const uint32_t tx_c_tid = db->catalog()->GetTable("public", "tx_c").value()->table_id;
+    const uint32_t tx_c_tid =
+        db->catalog()->GetTable("public", "tx_c").value()->table_id;
     const uint32_t idx_c_iid =
         db->catalog()->GetIndex("public", "idx_tx_c_v").value().index_id;
     EXPECT_GT(tx_c_tid, tx_b_tid);
@@ -614,14 +616,14 @@ TEST(TableMdlDeferredDropTest,
         lm->HasWaiterOnKey(LockManager::EncodeTableMdlKey("public", "t1")));
 
     // Inspect exact `pg_locks` JOIN `pg_class` rows while blocked.
-    QueryResult rows = MustExecOne(
-        obs.get(),
-        "SELECT l.pid, l.locktype, c.relname, l.mode, l.granted, "
-        "       l.waitstart IS NOT NULL "
-        "FROM pg_catalog.pg_locks l "
-        "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
-        "WHERE l.locktype = 'relation' AND c.relname = 't1' "
-        "ORDER BY l.granted DESC");
+    QueryResult rows =
+        MustExecOne(obs.get(),
+                    "SELECT l.pid, l.locktype, c.relname, l.mode, l.granted, "
+                    "       l.waitstart IS NOT NULL "
+                    "FROM pg_catalog.pg_locks l "
+                    "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
+                    "WHERE l.locktype = 'relation' AND c.relname = 't1' "
+                    "ORDER BY l.granted DESC");
     ASSERT_EQ(rows.rows.size(), 2u);
     EXPECT_EQ(rows.rows[0][0].GetInt4(), static_cast<int32_t>(s1->conn_id()));
     EXPECT_EQ(rows.rows[0][1].GetText(), "relation");
@@ -807,9 +809,10 @@ TEST(TableMdlDeferredDropTest,
   //    holder, then run a 4-thread concurrent index-churn burst on the same
   //    table (`t_idx`) verifying zero deadlocks and intact catalog state.
   {
-    ASSERT_TRUE(s1->Execute("CREATE TABLE t_idx "
-                            "(id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)")
-                    .ok());
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE t_idx "
+                    "(id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)")
+            .ok());
     ASSERT_TRUE(
         s1->Execute("INSERT INTO t_idx VALUES (1, 10, 100), (2, 20, 200)")
             .ok());
@@ -926,9 +929,10 @@ TEST(TableMdlDeferredDropTest,
   ASSERT_TRUE(
       s2->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v INT NOT NULL)").ok());
   ASSERT_TRUE(s2->Execute("INSERT INTO t1 VALUES (1, 100)").ok());
-  ASSERT_TRUE(s2->Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v INT NOT NULL, "
-                          "note TEXT NOT NULL)")
-                  .ok());
+  ASSERT_TRUE(
+      s2->Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v INT NOT NULL, "
+                  "note TEXT NOT NULL)")
+          .ok());
   ASSERT_TRUE(
       s2->Execute(
             "INSERT INTO t2 VALUES (1, 10, 'r1'), (2, 20, 'r2'), (3, 30, 'r3')")
@@ -1056,7 +1060,8 @@ TEST(TableMdlDeferredDropTest,
         s1->Execute("INSERT INTO t2 VALUES (1, 10), (2, 20), (3, 30)").ok());
 
     t2_tid = db->catalog()->GetTable("public", "t2").value()->table_id;
-    idx_t2_v_iid = db->catalog()->GetIndex("public", "idx_t2_v").value().index_id;
+    idx_t2_v_iid =
+        db->catalog()->GetIndex("public", "idx_t2_v").value().index_id;
     t2_table_prefix = KeyCodec::EncodeTablePrefix(t2_tid);
     t2_index_prefix = KeyCodec::EncodeIndexPrefix(t2_tid, idx_t2_v_iid);
     ASSERT_EQ(CountDataKeysInPrefix(db->engine(), t2_table_prefix), 3);

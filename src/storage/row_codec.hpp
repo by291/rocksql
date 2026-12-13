@@ -134,8 +134,7 @@ class RowCodec {
   // Decodes only the columns listed in `projected_col_indices` (in the order
   // requested) from a live row payload matching `schema`.
   [[nodiscard]] static Result<std::vector<Value>> DecodeRow(
-      std::string_view raw_val,
-      std::span<const LogicalType> schema,
+      std::string_view raw_val, std::span<const LogicalType> schema,
       std::span<const uint32_t> projected_col_indices);
 
   // Zero-allocation visitor decoding projected columns from a live row payload
@@ -149,10 +148,8 @@ class RowCodec {
   // decoupled from `execution/` (`DataChunk` / `Vector`).
   template <typename CellFn>
   [[nodiscard]] static Status ForEachProjectedCell(
-      std::string_view raw_val,
-      std::span<const LogicalType> schema,
-      std::span<const uint32_t> projected_col_indices,
-      CellFn&& on_cell) {
+      std::string_view raw_val, std::span<const LogicalType> schema,
+      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell) {
     if (raw_val.size() < kHeaderFixedBytes) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "RowCodec::DecodeRow: truncated row header");
@@ -187,8 +184,7 @@ class RowCodec {
       const uint8_t bitmap_byte =
           static_cast<uint8_t>(raw_val[kHeaderFixedBytes + (col_idx / 8u)]);
       if ((bitmap_byte & (1u << (col_idx % 8u))) != 0) {
-        if (Status st =
-                on_cell(out_c, schema[col_idx], /*is_null=*/true, {});
+        if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/true, {});
             !st.ok()) {
           return st;
         }
@@ -196,11 +192,10 @@ class RowCodec {
       }
 
       const uint32_t start_off =
-          (col_idx == 0)
-              ? 0u
-              : binary_codec::DecodeU32Le(raw_val.data() + offsets_pos +
-                                          static_cast<size_t>(col_idx - 1u) *
-                                              4u);
+          (col_idx == 0) ? 0u
+                         : binary_codec::DecodeU32Le(
+                               raw_val.data() + offsets_pos +
+                               static_cast<size_t>(col_idx - 1u) * 4u);
       const uint32_t end_off = binary_codec::DecodeU32Le(
           raw_val.data() + offsets_pos + static_cast<size_t>(col_idx) * 4u);
       if (start_off > end_off || end_off > payload_size) {
@@ -210,8 +205,7 @@ class RowCodec {
 
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
-      if (Status st =
-              on_cell(out_c, schema[col_idx], /*is_null=*/false, cell);
+      if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/false, cell);
           !st.ok()) {
         return st;
       }
@@ -235,12 +229,10 @@ class RowCodec {
   //     for columns physically present in the historical row.
   template <typename VersionLookupFn, typename CellFn, typename DefaultFn>
   [[nodiscard]] static Status ForEachProjectedCellWithEvolution(
-      std::string_view raw_val,
-      uint16_t current_schema_version,
+      std::string_view raw_val, uint16_t current_schema_version,
       std::span<const LogicalType> current_schema,
       VersionLookupFn&& version_lookup_fn,
-      std::span<const uint32_t> projected_col_indices,
-      CellFn&& on_cell,
+      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell,
       DefaultFn&& on_default_value) {
     if (raw_val.size() < kHeaderFixedBytes) {
       return Status::Error(
@@ -343,8 +335,7 @@ class RowCodec {
       const uint8_t bitmap_byte =
           static_cast<uint8_t>(raw_val[kHeaderFixedBytes + (phys_idx / 8u)]);
       if ((bitmap_byte & (1u << (phys_idx % 8u))) != 0) {
-        if (Status st =
-                on_cell(out_c, binding.type, /*is_null=*/true, {});
+        if (Status st = on_cell(out_c, binding.type, /*is_null=*/true, {});
             !st.ok()) {
           return st;
         }
@@ -352,11 +343,10 @@ class RowCodec {
       }
 
       const uint32_t start_off =
-          (phys_idx == 0)
-              ? 0u
-              : binary_codec::DecodeU32Le(raw_val.data() + offsets_pos +
-                                          static_cast<size_t>(phys_idx - 1u) *
-                                              4u);
+          (phys_idx == 0) ? 0u
+                          : binary_codec::DecodeU32Le(
+                                raw_val.data() + offsets_pos +
+                                static_cast<size_t>(phys_idx - 1u) * 4u);
       const uint32_t end_off = binary_codec::DecodeU32Le(
           raw_val.data() + offsets_pos + static_cast<size_t>(phys_idx) * 4u);
       if (start_off > end_off || end_off > payload_size) {
@@ -367,8 +357,7 @@ class RowCodec {
 
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
-      if (Status st =
-              on_cell(out_c, binding.type, /*is_null=*/false, cell);
+      if (Status st = on_cell(out_c, binding.type, /*is_null=*/false, cell);
           !st.ok()) {
         return st;
       }
@@ -382,8 +371,7 @@ class RowCodec {
   // exact order of `projected_col_indices`.
   template <typename VersionLookupFn>
   [[nodiscard]] static Result<std::vector<Value>> DecodeRowWithEvolution(
-      std::string_view raw_val,
-      uint16_t current_schema_version,
+      std::string_view raw_val, uint16_t current_schema_version,
       std::span<const LogicalType> current_schema,
       VersionLookupFn&& version_lookup_fn,
       std::span<const uint32_t> projected_col_indices) {

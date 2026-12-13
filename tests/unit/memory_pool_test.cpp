@@ -177,7 +177,8 @@ TEST(MemoryPoolTest, ConcurrentReparentToOlapZeroDrift) {
 
   // Deterministic tier migration check before concurrent stress.
   {
-    auto qp = std::make_shared<QueryMemoryPool>(&root, MemoryClass::OLTP_SHIELDED);
+    auto qp =
+        std::make_shared<QueryMemoryPool>(&root, MemoryClass::OLTP_SHIELDED);
     OperatorMemoryPool spill_op(qp, 4 * kMiB, /*is_spillable=*/true);
     OperatorMemoryPool non_spill_op(qp, 0, /*is_spillable=*/false);
 
@@ -200,7 +201,8 @@ TEST(MemoryPoolTest, ConcurrentReparentToOlapZeroDrift) {
   // Concurrent stress: 4 worker threads rapidly reserve/release both spillable
   // and non-spillable pools while main thread calls `ReparentToOlap()`.
   {
-    auto qp = std::make_shared<QueryMemoryPool>(&root, MemoryClass::OLTP_SHIELDED);
+    auto qp =
+        std::make_shared<QueryMemoryPool>(&root, MemoryClass::OLTP_SHIELDED);
     std::atomic<bool> start{false};
     std::vector<std::thread> workers;
     workers.reserve(4);
@@ -213,7 +215,8 @@ TEST(MemoryPoolTest, ConcurrentReparentToOlapZeroDrift) {
           std::this_thread::yield();
         }
         for (int i = 0; i < 400; ++i) {
-          const uint64_t sz = static_cast<uint64_t>(((t + i) % 8) + 1) * 4 * kKiB;
+          const uint64_t sz =
+              static_cast<uint64_t>(((t + i) % 8) + 1) * 4 * kKiB;
           if (spill_pool.TryReserve(sz)) {
             if ((i % 3) == 0) {
               spill_pool.Release(sz / 2);

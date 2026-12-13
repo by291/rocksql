@@ -126,8 +126,7 @@ struct BoundConstantExpr : BoundExpr {
   Value value;
 
   explicit BoundConstantExpr(Value val)
-      : BoundExpr(BoundExprKind::CONSTANT, val.Type()),
-        value(std::move(val)) {}
+      : BoundExpr(BoundExprKind::CONSTANT, val.Type()), value(std::move(val)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundConstantExpr>(value);
@@ -261,8 +260,8 @@ struct BoundUnaryExpr : BoundExpr {
         arg(std::move(operand)) {}
 
   BoundUnaryExpr(UnaryOp unary_op, std::unique_ptr<BoundExpr> operand)
-      : BoundExpr(BoundExprKind::UNARY,
-                  operand ? operand->return_type : LogicalType{TypeId::INVALID}),
+      : BoundExpr(BoundExprKind::UNARY, operand ? operand->return_type
+                                                : LogicalType{TypeId::INVALID}),
         op(unary_op),
         arg(std::move(operand)) {}
 
@@ -301,7 +300,8 @@ struct BoundBoolExpr : BoundExpr {
   BoolOp op;
   std::vector<std::unique_ptr<BoundExpr>> args;
 
-  BoundBoolExpr(BoolOp bool_op, std::vector<std::unique_ptr<BoundExpr>> operands)
+  BoundBoolExpr(BoolOp bool_op,
+                std::vector<std::unique_ptr<BoundExpr>> operands)
       : BoundExpr(BoundExprKind::BOOL, LogicalType{TypeId::BOOLEAN}),
         op(bool_op),
         args(std::move(operands)) {}
@@ -352,8 +352,7 @@ struct BoundCastExpr : BoundExpr {
   std::unique_ptr<BoundExpr> arg;
 
   BoundCastExpr(std::unique_ptr<BoundExpr> operand, LogicalType target_type)
-      : BoundExpr(BoundExprKind::CAST, target_type),
-        arg(std::move(operand)) {}
+      : BoundExpr(BoundExprKind::CAST, target_type), arg(std::move(operand)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundCastExpr>(arg ? arg->Clone() : nullptr,
@@ -565,8 +564,8 @@ struct BoundWindowExpr : BoundExpr {
 
   BoundWindowExpr(WindowFuncKind wk, const AggregateFunction* afn,
                   LogicalType ret_type,
-                  std::vector<std::unique_ptr<BoundExpr>> operands,
-                  bool star, std::unique_ptr<BoundExpr> filter,
+                  std::vector<std::unique_ptr<BoundExpr>> operands, bool star,
+                  std::unique_ptr<BoundExpr> filter,
                   std::vector<std::unique_ptr<BoundExpr>> part_by,
                   std::vector<BoundOrderByItem> ord_by, BoundWindowFrame frm)
       : BoundExpr(BoundExprKind::WINDOW, ret_type),

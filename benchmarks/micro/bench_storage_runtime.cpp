@@ -125,8 +125,8 @@ WideRowDataset MakeWideRowDataset(size_t col_count) {
         ds.text_is_null[flat_idx] = 1;
         row.push_back(Value::Null(TypeId::TEXT));
       } else {
-        std::string payload = "c" + std::to_string(wc + 4) + "_row" +
-                              std::to_string(r) + "_";
+        std::string payload =
+            "c" + std::to_string(wc + 4) + "_row" + std::to_string(r) + "_";
         payload.append(48u - std::min<size_t>(payload.size(), 40u),
                        static_cast<char>('a' + (wc % 26)));
         ds.text_pool[flat_idx] = std::move(payload);
@@ -558,11 +558,10 @@ void BM_SwissTable_ProbeHit(benchmark::State& state) {
     for (size_t k = 0; k < kProbeBatchSize; ++k) {
       const size_t p = (offset + k) & mask;
       const uint64_t expected_key = wl.probe_hit_keys[p];
-      const uint64_t* found =
-          ht.Find(wl.probe_hit_hashes[p],
-                  [expected_key](uint64_t payload) noexcept {
-                    return payload == expected_key;
-                  });
+      const uint64_t* found = ht.Find(
+          wl.probe_hit_hashes[p], [expected_key](uint64_t payload) noexcept {
+            return payload == expected_key;
+          });
       if (found != nullptr) {
         hits += *found;
       }
@@ -600,11 +599,10 @@ void BM_SwissTable_ProbeMiss(benchmark::State& state) {
     for (size_t k = 0; k < kProbeBatchSize; ++k) {
       const size_t p = (offset + k) & mask;
       const uint64_t expected_key = wl.probe_miss_keys[p];
-      const uint64_t* found =
-          ht.Find(wl.probe_miss_hashes[p],
-                  [expected_key](uint64_t payload) noexcept {
-                    return payload == expected_key;
-                  });
+      const uint64_t* found = ht.Find(
+          wl.probe_miss_hashes[p], [expected_key](uint64_t payload) noexcept {
+            return payload == expected_key;
+          });
       if (found != nullptr) {
         hits += *found + 1u;
       }
@@ -634,10 +632,7 @@ BENCHMARK(BM_RowCodec_LiveRowBuilder)
     ->Arg(5)
     ->Arg(50);
 
-BENCHMARK(BM_RowCodec_DecodeFull)
-    ->Name("RowCodec/DecodeFull")
-    ->Arg(5)
-    ->Arg(50);
+BENCHMARK(BM_RowCodec_DecodeFull)->Name("RowCodec/DecodeFull")->Arg(5)->Arg(50);
 
 BENCHMARK(BM_RowCodec_DecodeProjectedNarrow)
     ->Name("RowCodec/DecodeProjectedNarrow")
@@ -647,8 +642,7 @@ BENCHMARK(BM_RowCodec_ForEachProjectedNarrow)
     ->Name("RowCodec/ForEachProjectedNarrow")
     ->Arg(50);
 
-BENCHMARK(BM_KeyCodec_EncodeDecodePkInt8)
-    ->Name("KeyCodec/EncodeDecodePkInt8");
+BENCHMARK(BM_KeyCodec_EncodeDecodePkInt8)->Name("KeyCodec/EncodeDecodePkInt8");
 
 BENCHMARK(BM_KeyCodec_EncodeDecodeComposite)
     ->Name("KeyCodec/EncodeDecodeComposite");

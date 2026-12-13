@@ -392,9 +392,9 @@ Status EvalSubstrRow(LogicalType /*return_type*/,
 
   size_t s0 = 0;
   size_t e0 = 0;
-  Status st = ComputePgSliceBounds(
-      cp_count, start1, has_len, len,
-      /*reject_negative_len=*/IsSubstringSql, &s0, &e0);
+  Status st =
+      ComputePgSliceBounds(cp_count, start1, has_len, len,
+                           /*reject_negative_len=*/IsSubstringSql, &s0, &e0);
   if (!st.ok()) {
     return st;
   }
@@ -712,9 +712,8 @@ Status EvalSplitPartRow(LogicalType /*return_type*/,
   }
 
   const int64_t count = static_cast<int64_t>(parts.size());
-  const int64_t idx =
-      (field > 0) ? (static_cast<int64_t>(field) - 1)
-                  : (count + static_cast<int64_t>(field));
+  const int64_t idx = (field > 0) ? (static_cast<int64_t>(field) - 1)
+                                  : (count + static_cast<int64_t>(field));
 
   if (idx < 0 || idx >= count) {
     dst->SetText(out_idx, "");

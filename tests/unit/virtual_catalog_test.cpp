@@ -85,7 +85,8 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
     // verify full-projection rows match `columns.size()` and every column type.
     std::vector<uint32_t> full_proj(table->columns.size());
     std::iota(full_proj.begin(), full_proj.end(), 0u);
-    auto rows = MaterializeVirtualTableRows(table.get(), CatalogView{}, full_proj);
+    auto rows =
+        MaterializeVirtualTableRows(table.get(), CatalogView{}, full_proj);
     for (const auto& row : rows) {
       ASSERT_EQ(row.size(), table->columns.size()) << table->name;
       for (size_t c = 0; c < row.size(); ++c) {
@@ -105,16 +106,14 @@ TEST(VirtualCatalogTest, TryRegisterTableValidatesAtomically) {
   EXPECT_FALSE(reg.TryRegisterTable(VirtualTable{"", kSampleCols}).ok());
 
   // Empty column span.
-  EXPECT_FALSE(
-      reg.TryRegisterTable(VirtualTable{"empty_cols", {}}).ok());
+  EXPECT_FALSE(reg.TryRegisterTable(VirtualTable{"empty_cols", {}}).ok());
 
   // Empty column name.
   EXPECT_FALSE(
       reg.TryRegisterTable(VirtualTable{"empty_col_name", kEmptyNameCol}).ok());
 
   // Duplicate column names inside one table.
-  EXPECT_FALSE(
-      reg.TryRegisterTable(VirtualTable{"dup_cols", kDupCols}).ok());
+  EXPECT_FALSE(reg.TryRegisterTable(VirtualTable{"dup_cols", kDupCols}).ok());
 
   EXPECT_TRUE(reg.AllTables().empty());
 
@@ -136,41 +135,39 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_namespace"),
                                CatalogView{}),
       2.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"), CatalogView{}),
-      2.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
+                                            CatalogView{}),
+                   2.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),
       1.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_type"), CatalogView{}),
-      31.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_roles"), CatalogView{}),
-      1.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_attrdef"),
-                               CatalogView{}),
-      16.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_type"), CatalogView{}),
+                   31.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_roles"), CatalogView{}),
+                   1.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_attrdef"), CatalogView{}),
+                   16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_constraint"),
                                CatalogView{}),
       16.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_inherits"),
-                               CatalogView{}),
-      0.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_class"), CatalogView{}),
-      16.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_inherits"), CatalogView{}),
+                   0.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_class"), CatalogView{}),
+                   16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_stat_activity"),
                                CatalogView{}),
       1.0);
-  EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_locks"), CatalogView{}),
-      1.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
+                       LookupVirtualCatalogTable("pg_locks"), CatalogView{}),
+                   1.0);
 
   // Unknown lookup & nullptr table safety.
   EXPECT_EQ(LookupVirtualCatalogTable("pg_nonexistent"), nullptr);
@@ -376,7 +373,8 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
   // `s1` holds `AccessShareLock` on `items`; DDL on `items` hits `55P03`,
   // while unrelated `CREATE TABLE` succeeds immediately.
   ASSERT_TRUE(s2->Execute("SET lock_timeout = '30ms'").ok());
-  ASSERT_TRUE(s2->Execute("CREATE TABLE unrelated_a (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      s2->Execute("CREATE TABLE unrelated_a (id INT PRIMARY KEY)").ok());
   auto ddl_timeout = s2->Execute("DROP TABLE items");
   EXPECT_FALSE(ddl_timeout.ok());
   EXPECT_EQ(ddl_timeout.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);

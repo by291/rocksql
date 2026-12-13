@@ -53,8 +53,8 @@ struct PlanFeatures {
   bool has_window = false;          // Any WINDOW node.
   bool has_aggregate = false;       // Any AGGREGATE node.
   bool has_distinct = false;        // Any DISTINCT node.
-  bool has_cte = false;             // Any CTE_ANCHOR / RECURSIVE_UNION / CTE_SCAN.
-  bool has_in_or_neq = false;       // Any OR or NEQ inside a FILTER predicate.
+  bool has_cte = false;        // Any CTE_ANCHOR / RECURSIVE_UNION / CTE_SCAN.
+  bool has_in_or_neq = false;  // Any OR or NEQ inside a FILTER predicate.
 };
 
 // Scans `root` once with zero heap allocations to populate `PlanFeatures`.
@@ -68,8 +68,8 @@ struct PlanFeatures {
 // the tree. Shared by `Optimizer::Optimize` and `cte_cost_optimizer.cpp`.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
-    bool* changed, bool force_fold = false,
-    PlanFeatures* io_feat = nullptr, bool* io_feat_dirty = nullptr);
+    bool* changed, bool force_fold = false, PlanFeatures* io_feat = nullptr,
+    bool* io_feat_dirty = nullptr);
 
 // -----------------------------------------------------------------------------
 // Shared Predicate, Comparison & Catalog Statistics Helpers
@@ -103,8 +103,8 @@ struct PlanFeatures {
 
 // Returns true iff `table_col_idx` refers to a keyless table's synthetic hidden
 // `_rowid` trailing column.
-[[nodiscard]] inline bool IsHiddenRowIdColumn(
-    const TableCatalogEntry& table, uint32_t table_col_idx) noexcept {
+[[nodiscard]] inline bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
+                                              uint32_t table_col_idx) noexcept {
   return table.has_hidden_rowid && !table.columns.empty() &&
          table_col_idx + 1 == table.columns.size();
 }
@@ -129,8 +129,8 @@ struct PlanFeatures {
 // operand of SQL equality-congruent operators (`=`, `<>`, `<`, `<=`, `>`, `>=`,
 // `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, and boolean `AND`/`OR`/`NOT`).
 [[nodiscard]] bool IsCongruentForSqlEquality(
-    const BoundExpr* expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& non_exact_bindings) noexcept;
+    const BoundExpr* expr, const ankerl::unordered_dense::set<ColumnBinding>&
+                               non_exact_bindings) noexcept;
 
 // Position-independent `ColumnBinding` substitution replacing every local
 // `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
@@ -138,7 +138,8 @@ struct PlanFeatures {
 // the mapped expression.
 [[nodiscard]] std::unique_ptr<BoundExpr> SubstituteColumnBindings(
     std::unique_ptr<BoundExpr> expr,
-    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping);
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>&
+        mapping);
 
 // -----------------------------------------------------------------------------
 // Secondary Index Covering Helpers

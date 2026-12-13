@@ -22,12 +22,12 @@
 #include <string>
 #include <vector>
 
+#include "../unit/catalog_test_helpers.hpp"
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
-#include "../unit/catalog_test_helpers.hpp"
 #include "execution/pipeline.hpp"
-#include "parser/parser.hpp"
 #include "optimizer/planner.hpp"
+#include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
@@ -83,15 +83,19 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
 
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
-    if (!stmts.ok()) return stmts.status();
+    if (!stmts.ok())
+      return stmts.status();
     auto bound = Binder::Bind(*stmts.value()[0], cat->View());
-    if (!bound.ok()) return bound.status();
+    if (!bound.ok())
+      return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
     auto phys = Planner::CreatePhysicalPlan(*log);
-    if (!phys.ok()) return phys.status();
+    if (!phys.ok())
+      return phys.status();
     auto txn = mgr.Begin();
-    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
     if (!exec.ok()) {
       mgr.Abort(txn.get());
       return exec.status();
@@ -114,8 +118,8 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
-    auto log =
-        Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
+    auto log = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
     auto exec =
@@ -127,15 +131,15 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
   };
 
   // multiple NULLs in UNIQUE index succeed; duplicate non-NULL fails with 23505
-  ASSERT_TRUE(
-      run_dml("INSERT INTO items VALUES (1, 10, NULL), (2, 30, NULL), (3, 20, 'c1')")
-          .ok());
+  ASSERT_TRUE(run_dml("INSERT INTO items VALUES (1, 10, NULL), (2, 30, NULL), "
+                      "(3, 20, 'c1')")
+                  .ok());
   auto dup_code = run_dml("INSERT INTO items VALUES (4, 40, 'c1')");
   EXPECT_EQ(dup_code.sql_state(), SqlState::UNIQUE_VIOLATION);
 
   // DESC index range scan returns rows in descending order
-  auto r_desc =
-      run_select("SELECT id, score FROM items WHERE score >= 15 AND score <= 30");
+  auto r_desc = run_select(
+      "SELECT id, score FROM items WHERE score >= 15 AND score <= 30");
   ASSERT_EQ(r_desc.size(), 2u);
   EXPECT_EQ(r_desc[0][1].GetInt4(), 30);
   EXPECT_EQ(r_desc[1][1].GetInt4(), 20);
@@ -173,39 +177,45 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
   // composite unique (u1, u2) + payload column `note`.
   CreateTableRequest treq;
   treq.table_name = "events";
-  treq.columns = {{0, "tenant", {TypeId::INT4}, false},
-                  {1, "seq", {TypeId::INT4}, false},
-                  {2, "grp", {TypeId::INT4}, true},
-                  {3, "score", {TypeId::INT4}, true},
-                  {4, "u1", {TypeId::INT4}, true},
-                  {5, "u2", {TypeId::TEXT}, true},
-                  {6, "note", {TypeId::TEXT}, true}};
+  treq.columns = {
+      {0, "tenant", {TypeId::INT4}, false}, {1, "seq", {TypeId::INT4}, false},
+      {2, "grp", {TypeId::INT4}, true},     {3, "score", {TypeId::INT4}, true},
+      {4, "u1", {TypeId::INT4}, true},      {5, "u2", {TypeId::TEXT}, true},
+      {6, "note", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"tenant", "seq"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_grp_score_desc", "events", false, false,
-           {{2, false}, {3, true}}})
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_u1_u2", "events", true, false,
-           {{4, false}, {5, false}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
+                                            {"public",
+                                             "idx_grp_score_desc",
+                                             "events",
+                                             false,
+                                             false,
+                                             {{2, false}, {3, true}}})
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
+                                            {"public",
+                                             "idx_u1_u2",
+                                             "events",
+                                             true,
+                                             false,
+                                             {{4, false}, {5, false}}})
+                  .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
-    if (!stmts.ok()) return stmts.status();
+    if (!stmts.ok())
+      return stmts.status();
     auto bound = Binder::Bind(*stmts.value()[0], cat->View());
-    if (!bound.ok()) return bound.status();
+    if (!bound.ok())
+      return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
     auto phys = Planner::CreatePhysicalPlan(*log);
-    if (!phys.ok()) return phys.status();
+    if (!phys.ok())
+      return phys.status();
     auto txn = mgr.Begin();
-    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
     if (!exec.ok()) {
       mgr.Abort(txn.get());
       return exec.status();
@@ -228,8 +238,8 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
-    auto log =
-        Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
+    auto log = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
     auto exec =
@@ -249,19 +259,18 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
   EXPECT_TRUE(run_select("SELECT tenant FROM events").empty());
 
   // Composite unique with partial NULLs allows duplicates; non-NULL pair collides.
-  ASSERT_TRUE(run_dml(
-      "INSERT INTO events VALUES "
-      "(1, 1, 10, NULL, 7, NULL, 'n1'), "
-      "(1, 2, 10, 10, 7, 'b', 'n2'), "
-      "(1, 3, 10, 20, 8, NULL, 'n3'), "
-      "(1, 4, 10, 30, 8, 'a', 'n4'), "
-      "(1, 5, 20, 50, NULL, 'z', 'n5'), "
-      "(2, 1, NULL, 99, 9, 'q', 'n6')")
-      .ok());
+  ASSERT_TRUE(run_dml("INSERT INTO events VALUES "
+                      "(1, 1, 10, NULL, 7, NULL, 'n1'), "
+                      "(1, 2, 10, 10, 7, 'b', 'n2'), "
+                      "(1, 3, 10, 20, 8, NULL, 'n3'), "
+                      "(1, 4, 10, 30, 8, 'a', 'n4'), "
+                      "(1, 5, 20, 50, NULL, 'z', 'n5'), "
+                      "(2, 1, NULL, 99, 9, 'q', 'n6')")
+                  .ok());
 
   // 1. DESC one-sided upper bound (`score <= 25`): must exclude NULL in DESC (0xFE)!
-  auto r_desc_upper =
-      run_select("SELECT seq, score FROM events WHERE grp = 10 AND score <= 25");
+  auto r_desc_upper = run_select(
+      "SELECT seq, score FROM events WHERE grp = 10 AND score <= 25");
   ASSERT_EQ(r_desc_upper.size(), 2u);
   EXPECT_EQ(r_desc_upper[0][0].GetInt4(), 3);
   EXPECT_EQ(r_desc_upper[0][1].GetInt4(), 20);
@@ -284,25 +293,28 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
   EXPECT_EQ(r_desc_strict[0][0].GetInt4(), 3);
 
   EXPECT_TRUE(
-      run_select("SELECT seq FROM events WHERE grp = 10 AND score > 20 AND score < 20")
+      run_select(
+          "SELECT seq FROM events WHERE grp = 10 AND score > 20 AND score < 20")
           .empty());
-  EXPECT_TRUE(
-      run_select("SELECT seq FROM events WHERE grp = 10 AND score >= 30 AND score <= 10")
-          .empty());
+  EXPECT_TRUE(run_select("SELECT seq FROM events WHERE grp = 10 AND score >= "
+                         "30 AND score <= 10")
+                  .empty());
 
   // 4. ASC one-sided lower bound on leading column (`grp >= 15`) must exclude NULL `grp`.
-  auto r_asc_lower = run_select("SELECT tenant, seq FROM events WHERE grp >= 15");
+  auto r_asc_lower =
+      run_select("SELECT tenant, seq FROM events WHERE grp >= 15");
   ASSERT_EQ(r_asc_lower.size(), 1u);
   EXPECT_EQ(r_asc_lower[0][0].GetInt4(), 1);
   EXPECT_EQ(r_asc_lower[0][1].GetInt4(), 5);
 
   // 5. Composite PK point lookup and range scan.
-  auto r_pk_pt = run_select("SELECT note FROM events WHERE tenant = 1 AND seq = 3");
+  auto r_pk_pt =
+      run_select("SELECT note FROM events WHERE tenant = 1 AND seq = 3");
   ASSERT_EQ(r_pk_pt.size(), 1u);
   EXPECT_EQ(r_pk_pt[0][0].GetText(), "n3");
 
-  auto r_pk_rng =
-      run_select("SELECT seq FROM events WHERE tenant = 1 AND seq > 1 AND seq < 4");
+  auto r_pk_rng = run_select(
+      "SELECT seq FROM events WHERE tenant = 1 AND seq > 1 AND seq < 4");
   ASSERT_EQ(r_pk_rng.size(), 2u);
   EXPECT_EQ(r_pk_rng[0][0].GetInt4(), 2);
   EXPECT_EQ(r_pk_rng[1][0].GetInt4(), 3);
@@ -350,23 +362,26 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   lreq.columns = {{0, "tag", {TypeId::TEXT}, true},
                   {1, "msg", {TypeId::TEXT}, true}};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, lreq).ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_tag", "logs", false, false, {{0, false}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  {"public", "idx_tag", "logs", false, false, {{0, false}}})
+                  .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
-    if (!stmts.ok()) return stmts.status();
+    if (!stmts.ok())
+      return stmts.status();
     auto bound = Binder::Bind(*stmts.value()[0], cat->View());
-    if (!bound.ok()) return bound.status();
+    if (!bound.ok())
+      return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
     auto phys = Planner::CreatePhysicalPlan(*log);
-    if (!phys.ok()) return phys.status();
+    if (!phys.ok())
+      return phys.status();
     auto txn = mgr.Begin();
-    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
     if (!exec.ok()) {
       mgr.Abort(txn.get());
       return exec.status();
@@ -389,8 +404,8 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
-    auto log =
-        Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
+    auto log = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
     auto exec =
@@ -402,7 +417,8 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   };
 
   ASSERT_TRUE(
-      run_dml("INSERT INTO users VALUES (1, 10, 'alice'), (2, 11, 'bob')").ok());
+      run_dml("INSERT INTO users VALUES (1, 10, 'alice'), (2, 11, 'bob')")
+          .ok());
 
   // 1. NOT NULL violation in UPDATE -> 23502, table unchanged.
   EXPECT_EQ(run_dml("UPDATE users SET name = NULL WHERE id = 1").sql_state(),
@@ -435,7 +451,8 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   // 6. Changing PK while unique column stays unchanged MUST refresh embedded PK
   //    in `idx_rank_uniq`'s value so non-covering lookup via `rank = 11` finds id=101!
   ASSERT_TRUE(run_dml("UPDATE users SET id = id + 100").ok());
-  auto after_pk_shift = run_select("SELECT id, name FROM users WHERE rank = 11");
+  auto after_pk_shift =
+      run_select("SELECT id, name FROM users WHERE rank = 11");
   ASSERT_EQ(after_pk_shift.size(), 1u);
   EXPECT_EQ(after_pk_shift[0][0].GetInt4(), 101);
   EXPECT_EQ(after_pk_shift[0][1].GetText(), "alice");
@@ -466,16 +483,17 @@ TEST(DmlIndexTest, MultiBatchIndexScanAndSessionEndToEnd) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE nums (k INT PRIMARY KEY, grp INT NOT NULL, val TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE nums (k INT PRIMARY KEY, grp INT NOT "
+                            "NULL, val TEXT)")
+                  .ok());
 
   // Insert 2,500 rows (> 2 * kStandardVectorSize = 2048).
   for (int base = 0; base < 2500; base += 100) {
     std::string sql = "INSERT INTO nums VALUES ";
     for (int i = 0; i < 100; ++i) {
       int k = base + i;
-      if (i > 0) sql += ",";
+      if (i > 0)
+        sql += ",";
       sql += "(" + std::to_string(k) + "," + std::to_string(k % 10) + ",'v" +
              std::to_string(k) + "')";
     }
@@ -483,7 +501,8 @@ TEST(DmlIndexTest, MultiBatchIndexScanAndSessionEndToEnd) {
   }
 
   // Multi-batch PK IndexScan spanning > 1024 rows.
-  auto rng = sess->Execute("SELECT k, val FROM nums WHERE k >= 500 AND k < 2000");
+  auto rng =
+      sess->Execute("SELECT k, val FROM nums WHERE k >= 500 AND k < 2000");
   ASSERT_TRUE(rng.ok()) << rng.status().message();
   ASSERT_EQ(rng.value()[0].rows.size(), 1500u);
   EXPECT_EQ(rng.value()[0].rows.front()[0].GetInt4(), 500);
@@ -492,7 +511,8 @@ TEST(DmlIndexTest, MultiBatchIndexScanAndSessionEndToEnd) {
   EXPECT_EQ(rng.value()[0].rows.back()[1].GetText(), "v1999");
 
   // Multi-batch UPDATE & DELETE through Session.
-  auto upd = sess->Execute("UPDATE nums SET grp = grp + 100 WHERE k >= 100 AND k < 1300");
+  auto upd = sess->Execute(
+      "UPDATE nums SET grp = grp + 100 WHERE k >= 100 AND k < 1300");
   ASSERT_TRUE(upd.ok()) << upd.status().message();
   EXPECT_EQ(upd.value()[0].command_tag, "UPDATE 1200");
   EXPECT_EQ(upd.value()[0].rows_affected, 1200u);
@@ -526,25 +546,32 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
                   {2, "payload", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
   auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_tag_desc_uniq", "cov_items", true, false,
-           {{1, true}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
+                                            {"public",
+                                             "idx_tag_desc_uniq",
+                                             "cov_items",
+                                             true,
+                                             false,
+                                             {{1, true}}})
+                  .ok());
 
-  auto exec_in_txn = [&](Transaction* txn, const char* sql)
-      -> Result<std::vector<std::vector<Value>>> {
+  auto exec_in_txn =
+      [&](Transaction* txn,
+          const char* sql) -> Result<std::vector<std::vector<Value>>> {
     auto stmts = Parser::Parse(sql);
-    if (!stmts.ok()) return stmts.status();
+    if (!stmts.ok())
+      return stmts.status();
     auto bound = Binder::Bind(*stmts.value()[0], cat->View());
-    if (!bound.ok()) return bound.status();
+    if (!bound.ok())
+      return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
     auto phys = Planner::CreatePhysicalPlan(*log);
-    if (!phys.ok()) return phys.status();
+    if (!phys.ok())
+      return phys.status();
     auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn, cat.get());
-    if (!exec.ok()) return exec.status();
+    if (!exec.ok())
+      return exec.status();
     if (Status st = exec.value()->Execute(); !st.ok()) {
       return st;
     }
@@ -644,14 +671,14 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
   {
     auto t1 = mgr.Begin();
     auto t2 = mgr.Begin();
-    ASSERT_TRUE(
-        exec_in_txn(t1.get(), "UPDATE cov_items SET payload = 't1' WHERE id = 1")
-            .ok());
+    ASSERT_TRUE(exec_in_txn(t1.get(),
+                            "UPDATE cov_items SET payload = 't1' WHERE id = 1")
+                    .ok());
     ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
-    auto upd2 =
-        exec_in_txn(t2.get(), "UPDATE cov_items SET payload = 't2' WHERE id = 1");
+    auto upd2 = exec_in_txn(t2.get(),
+                            "UPDATE cov_items SET payload = 't2' WHERE id = 1");
     EXPECT_FALSE(upd2.ok());
     EXPECT_EQ(upd2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
     mgr.Abort(t2.get());

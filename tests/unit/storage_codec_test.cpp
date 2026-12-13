@@ -64,8 +64,8 @@ TEST(StorageCodecTest, IntAndFloatMemComparableOrder) {
   }
 
   // INT8 ordering across full signed range + roundtrip + NULLS LAST.
-  std::vector<int64_t> int8s = {
-      INT64_MIN, -1000000000000LL, -1, 0, 1, 1000000000000LL, INT64_MAX};
+  std::vector<int64_t> int8s = {INT64_MIN, -1000000000000LL, -1,       0,
+                                1,         1000000000000LL,  INT64_MAX};
   for (size_t i = 0; i + 1 < int8s.size(); ++i) {
     std::string a, b;
     KeyCodec::EncodeValueAsc(Value::MakeInt8(int8s[i]), &a);
@@ -95,18 +95,17 @@ TEST(StorageCodecTest, IntAndFloatMemComparableOrder) {
   }
 
   // -Inf < -1.0 < -0.0 == +0.0 < +1.0 < +Inf < NaN < NULL
-  std::vector<double> floats = {
-      -std::numeric_limits<double>::infinity(),
-      -1e100,
-      -1.5,
-      -std::numeric_limits<double>::denorm_min(),
-      -0.0,
-      0.0,
-      std::numeric_limits<double>::denorm_min(),
-      1.5,
-      1e100,
-      std::numeric_limits<double>::infinity(),
-      std::numeric_limits<double>::quiet_NaN()};
+  std::vector<double> floats = {-std::numeric_limits<double>::infinity(),
+                                -1e100,
+                                -1.5,
+                                -std::numeric_limits<double>::denorm_min(),
+                                -0.0,
+                                0.0,
+                                std::numeric_limits<double>::denorm_min(),
+                                1.5,
+                                1e100,
+                                std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN()};
   std::vector<std::string> enc;
   for (double d : floats) {
     std::string s;
@@ -127,7 +126,8 @@ TEST(StorageCodecTest, IntAndFloatMemComparableOrder) {
   // Negative NaN canonicalizes to the same NaN key and also sorts after +Inf.
   std::string neg_nan_enc, null_f_enc;
   KeyCodec::EncodeValueAsc(
-      Value::MakeFloat8(-std::numeric_limits<double>::quiet_NaN()), &neg_nan_enc);
+      Value::MakeFloat8(-std::numeric_limits<double>::quiet_NaN()),
+      &neg_nan_enc);
   KeyCodec::EncodeValueAsc(Value::Null(TypeId::FLOAT8), &null_f_enc);
   EXPECT_EQ(neg_nan_enc, enc[10]);
   EXPECT_LT(enc[10], null_f_enc);
@@ -155,8 +155,9 @@ TEST(StorageCodecTest, TextEmbeddedNullsAndPrefixCompositeKeys) {
   // Verify exact order isomorphism over all pairs of special-byte strings
   // (including embedded '\0' and 8-byte chunk boundaries). Note that in ASCII/UTF-8
   // binary collation, "aaaaaaaa" < "aaaaaaaa\0" < "ab" because 'a' < 'b' at byte 1.
-  std::vector<std::string> raw_strs = {
-      ""s, "\0"s, "\0a"s, "a"s, "a\0"s, "a\0b"s, "ab"s, "aaaaaaaa"s, "aaaaaaaa\0"s};
+  std::vector<std::string> raw_strs = {""s,   "\0"s,       "\0a"s,
+                                       "a"s,  "a\0"s,      "a\0b"s,
+                                       "ab"s, "aaaaaaaa"s, "aaaaaaaa\0"s};
   std::vector<std::string> raw_enc(raw_strs.size());
   for (size_t i = 0; i < raw_strs.size(); ++i) {
     KeyCodec::EncodeValueAsc(Value::MakeText(raw_strs[i]), &raw_enc[i]);
@@ -174,20 +175,19 @@ TEST(StorageCodecTest, TextEmbeddedNullsAndPrefixCompositeKeys) {
   }
 
   // Sorted sequence including multi-chunk boundaries (0, 8, 9, 16, 17 bytes).
-  std::vector<std::string> sorted_strs = {
-      ""s,
-      "\0"s,
-      "\0a"s,
-      "a"s,
-      "a\0"s,
-      "a\0b"s,
-      "aaaaaaaa"s,
-      "aaaaaaaa\0"s,
-      "aaaaaaaaaaaaaaaa"s,
-      "aaaaaaaaaaaaaaaa\0"s,
-      "aaaaaaaaaaaaaaab"s,
-      "ab"s,
-      "b"s};
+  std::vector<std::string> sorted_strs = {""s,
+                                          "\0"s,
+                                          "\0a"s,
+                                          "a"s,
+                                          "a\0"s,
+                                          "a\0b"s,
+                                          "aaaaaaaa"s,
+                                          "aaaaaaaa\0"s,
+                                          "aaaaaaaaaaaaaaaa"s,
+                                          "aaaaaaaaaaaaaaaa\0"s,
+                                          "aaaaaaaaaaaaaaab"s,
+                                          "ab"s,
+                                          "b"s};
   for (size_t i = 0; i + 1 < sorted_strs.size(); ++i) {
     std::string a, b;
     KeyCodec::EncodeValueAsc(Value::MakeText(sorted_strs[i]), &a);
@@ -236,7 +236,8 @@ TEST(StorageCodecTest, PrefixUpperBoundAndMvccTimestampSuffix) {
   EXPECT_EQ(tbl1_upper.size(), tbl1.size());
   EXPECT_EQ(tbl1_upper, KeyCodec::PrefixUpperBound(tbl1));
   EXPECT_LT(tbl1, tbl1_upper);
-  EXPECT_LT(KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(INT32_MAX)}),
+  EXPECT_LT(KeyCodec::EncodeTableLogicalKey(
+                1, std::vector<Value>{Value::MakeInt4(INT32_MAX)}),
             tbl1_upper);
   EXPECT_LE(tbl1_upper, KeyCodec::EncodeTablePrefix(2));
 
@@ -244,7 +245,8 @@ TEST(StorageCodecTest, PrefixUpperBoundAndMvccTimestampSuffix) {
   EXPECT_EQ(KeyCodec::PrefixUpperBound("\x01\xFF"), "\x02");
   EXPECT_EQ(KeyCodec::PrefixUpperBound(std::string("\x01\xFE\xFF\xFF", 4)),
             std::string("\x01\xFF", 2));
-  EXPECT_LT(std::string("\x01\xFF\xFF\xFF", 4), KeyCodec::PrefixUpperBound("\x01\xFF"));
+  EXPECT_LT(std::string("\x01\xFF\xFF\xFF", 4),
+            KeyCodec::PrefixUpperBound("\x01\xFF"));
   EXPECT_LE(KeyCodec::PrefixUpperBound("\x01\xFF"), std::string("\x02", 1));
 
   // Unbounded prefixes (all 0xFF or empty) return empty string sentinel.
@@ -270,11 +272,13 @@ TEST(StorageCodecTest, DecodeValueAscRejectsCorruptInput) {
   EXPECT_FALSE(KeyCodec::DecodeValueAsc(TypeId::BOOLEAN, &bad_cur).ok());
 
   // Corrupt TEXT marker (< 0xF7) and non-zero padding byte.
-  std::string bad_marker = std::string("\x00", 1) + std::string(8, '\0') + "\x10";
+  std::string bad_marker =
+      std::string("\x00", 1) + std::string(8, '\0') + "\x10";
   bad_cur = bad_marker;
   EXPECT_FALSE(KeyCodec::DecodeValueAsc(TypeId::TEXT, &bad_cur).ok());
 
-  std::string bad_padding = std::string("\x00", 1) + "a" + std::string(6, '\0') + "x\xF8";
+  std::string bad_padding =
+      std::string("\x00", 1) + "a" + std::string(6, '\0') + "x\xF8";
   bad_cur = bad_padding;
   EXPECT_FALSE(KeyCodec::DecodeValueAsc(TypeId::TEXT, &bad_cur).ok());
 }
@@ -282,20 +286,19 @@ TEST(StorageCodecTest, DecodeValueAscRejectsCorruptInput) {
 TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   using namespace std::string_literals;
 
-  std::vector<LogicalType> schema = {
-      {TypeId::INT4}, {TypeId::TEXT}, {TypeId::BOOLEAN}, {TypeId::INT8}, {TypeId::FLOAT8}, {TypeId::TEXT}};
+  std::vector<LogicalType> schema = {{TypeId::INT4},    {TypeId::TEXT},
+                                     {TypeId::BOOLEAN}, {TypeId::INT8},
+                                     {TypeId::FLOAT8},  {TypeId::TEXT}};
   std::vector<Value> row = {
-      Value::MakeInt4(9),
-      Value::Null(TypeId::TEXT),
-      Value::MakeBool(true),
-      Value::MakeInt8(INT64_MIN + 7),
-      Value::MakeFloat8(-3.25),
-      Value::MakeText("hello\0world"s)};
+      Value::MakeInt4(9),       Value::Null(TypeId::TEXT),
+      Value::MakeBool(true),    Value::MakeInt8(INT64_MIN + 7),
+      Value::MakeFloat8(-3.25), Value::MakeText("hello\0world"s)};
   std::string encoded = RowCodec::EncodeLiveRow(1, row);
   EXPECT_EQ(RowCodec::kHeaderFixedBytes, 4u);
 
   // Selective, out-of-order projection.
-  auto proj = RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{2, 1, 5, 3, 4, 0});
+  auto proj = RowCodec::DecodeRow(encoded, schema,
+                                  std::vector<uint32_t>{2, 1, 5, 3, 4, 0});
   ASSERT_TRUE(proj.ok()) << proj.status().message();
   ASSERT_EQ(proj.value().size(), 6u);
   EXPECT_EQ(proj.value()[0].GetBool(), true);
@@ -307,7 +310,8 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   EXPECT_EQ(proj.value()[5].GetInt4(), 9);
 
   // Empty projection returns empty vector cleanly.
-  auto empty_proj = RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{});
+  auto empty_proj =
+      RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{});
   ASSERT_TRUE(empty_proj.ok());
   EXPECT_TRUE(empty_proj.value().empty());
 
@@ -316,14 +320,14 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   wide_schema[8] = LogicalType{TypeId::TEXT};
   wide_schema[9] = LogicalType{TypeId::BOOLEAN};
   std::vector<Value> wide_row = {
-      Value::Null(TypeId::INT4),     Value::MakeInt4(1),
-      Value::MakeInt4(2),            Value::MakeInt4(3),
-      Value::MakeInt4(4),            Value::MakeInt4(5),
-      Value::MakeInt4(6),            Value::Null(TypeId::INT4),
-      Value::MakeText("col8"),       Value::Null(TypeId::BOOLEAN)};
+      Value::Null(TypeId::INT4), Value::MakeInt4(1),
+      Value::MakeInt4(2),        Value::MakeInt4(3),
+      Value::MakeInt4(4),        Value::MakeInt4(5),
+      Value::MakeInt4(6),        Value::Null(TypeId::INT4),
+      Value::MakeText("col8"),   Value::Null(TypeId::BOOLEAN)};
   std::string wide_enc = RowCodec::EncodeLiveRow(0x0205, wide_row);
-  auto wide_proj = RowCodec::DecodeRow(
-      wide_enc, wide_schema, std::vector<uint32_t>{9, 8, 7, 0, 8});
+  auto wide_proj = RowCodec::DecodeRow(wide_enc, wide_schema,
+                                       std::vector<uint32_t>{9, 8, 7, 0, 8});
   ASSERT_TRUE(wide_proj.ok()) << wide_proj.status().message();
   ASSERT_EQ(wide_proj.value().size(), 5u);
   EXPECT_TRUE(wide_proj.value()[0].IsNull());
@@ -335,13 +339,17 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
 
   // Error handling on empty / out-of-bounds projection / truncated buffer.
   EXPECT_FALSE(RowCodec::DecodeRow("", schema, std::vector<uint32_t>{0}).ok());
-  EXPECT_FALSE(RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{99}).ok());
-  EXPECT_FALSE(RowCodec::DecodeRow(encoded.substr(0, 3), schema, std::vector<uint32_t>{0}).ok());
+  EXPECT_FALSE(
+      RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{99}).ok());
+  EXPECT_FALSE(RowCodec::DecodeRow(encoded.substr(0, 3), schema,
+                                   std::vector<uint32_t>{0})
+                   .ok());
 
   // RocksEngine persistence across close and reopen, plus UDT StorageIterator scan.
   auto tmp = std::filesystem::temp_directory_path() / "rocksql_storage_test";
   std::filesystem::remove_all(tmp);
-  std::string lk1 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(9)});
+  std::string lk1 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(9)});
   {
     auto eng = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng.ok()) << eng.status().message();
@@ -380,7 +388,8 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
 
     std::string prefix = KeyCodec::EncodeTablePrefix(1);
     std::string upper = KeyCodec::PrefixUpperBound(prefix);
-    auto it = eng.value()->NewStorageIterator(prefix, /*read_ts=*/1, prefix, upper);
+    auto it =
+        eng.value()->NewStorageIterator(prefix, /*read_ts=*/1, prefix, upper);
     it->Seek(prefix);
     ASSERT_TRUE(it->Valid());
     EXPECT_LT(it->Key(), upper);
@@ -395,8 +404,8 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
 }
 
 TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_tiered_compression_test";
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_tiered_compression_test";
   std::filesystem::remove_all(tmp);
 
   auto eng_res = RocksEngine::Open(tmp.string());
@@ -479,10 +488,11 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   {
     StorageWriteBatch batch = eng->NewWriteBatch();
     for (int32_t i = 0; i < 64; ++i) {
-      std::string lk =
-          KeyCodec::EncodeTableLogicalKey(7, std::vector<Value>{Value::MakeInt4(i)});
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          7, std::vector<Value>{Value::MakeInt4(i)});
       std::string val = RowCodec::EncodeLiveRow(
-          1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(payload_text)});
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeText(payload_text)});
       batch.PutUdt(lk, /*ts=*/1, val);
       expected_entries.emplace_back(std::move(lk), std::move(val));
     }
@@ -525,9 +535,12 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
                                          &commit_ts, &found)
                     .ok());
     ASSERT_EQ(vals.size(), 3u);
-    EXPECT_TRUE(found[0] && vals[0] == expected_entries[0].second && commit_ts[0] == 1u);
-    EXPECT_TRUE(found[1] && vals[1] == expected_entries[10].second && commit_ts[1] == 1u);
-    EXPECT_TRUE(found[2] && vals[2].has_value() && vals[2]->empty() && commit_ts[2] == 1u);
+    EXPECT_TRUE(found[0] && vals[0] == expected_entries[0].second &&
+                commit_ts[0] == 1u);
+    EXPECT_TRUE(found[1] && vals[1] == expected_entries[10].second &&
+                commit_ts[1] == 1u);
+    EXPECT_TRUE(found[2] && vals[2].has_value() && vals[2]->empty() &&
+                commit_ts[2] == 1u);
   }
 
   eng.reset();
@@ -603,8 +616,10 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   size_t lookup_calls = 0;
   auto lookup_fn = [&](uint16_t ver) -> const RowVersionLayout* {
     ++lookup_calls;
-    if (ver == 1) return &layout_v1;
-    if (ver == 2) return &layout_v2;
+    if (ver == 1)
+      return &layout_v1;
+    if (ver == 2)
+      return &layout_v2;
     return nullptr;
   };
 
@@ -654,26 +669,24 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
 
   // 4. Error handling: unknown schema version, mismatched physical_col_count,
   //    out-of-range logical projection, and truncated buffer.
-  const std::string row_unknown_ver =
-      RowCodec::EncodeLiveRow(/*schema_version=*/99,
-                              std::vector<Value>{Value::MakeInt4(1)});
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_unknown_ver, 3, v3_schema, lookup_fn,
-                   std::vector<uint32_t>{0})
+  const std::string row_unknown_ver = RowCodec::EncodeLiveRow(
+      /*schema_version=*/99, std::vector<Value>{Value::MakeInt4(1)});
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_unknown_ver, 3, v3_schema,
+                                                lookup_fn,
+                                                std::vector<uint32_t>{0})
                    .ok());
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1, 3, v3_schema, lookup_fn, std::vector<uint32_t>{99})
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_v1, 3, v3_schema, lookup_fn,
+                                                std::vector<uint32_t>{99})
                    .ok());
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1.substr(0, 4), 3, v3_schema, lookup_fn,
-                   std::vector<uint32_t>{0})
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_v1.substr(0, 4), 3,
+                                                v3_schema, lookup_fn,
+                                                std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_count = layout_v1;
   bad_count.physical_col_count = 9;
   EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1, 3, v3_schema,
-                   [&](uint16_t) { return &bad_count; },
+                   row_v1, 3, v3_schema, [&](uint16_t) { return &bad_count; },
                    std::vector<uint32_t>{0})
                    .ok());
 
@@ -712,16 +725,14 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   RowVersionLayout bad_ver = layout_v1;
   bad_ver.schema_version = 2;
   EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1, 3, v3_schema,
-                   [&](uint16_t) { return &bad_ver; },
+                   row_v1, 3, v3_schema, [&](uint16_t) { return &bad_ver; },
                    std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_type = layout_v1;
   bad_type.logical_to_physical[0].type = LogicalType{TypeId::TEXT};
   EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1, 3, v3_schema,
-                   [&](uint16_t) { return &bad_type; },
+                   row_v1, 3, v3_schema, [&](uint16_t) { return &bad_type; },
                    std::vector<uint32_t>{0})
                    .ok());
 
@@ -736,8 +747,7 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   RowVersionLayout bad_slot = layout_v1;
   bad_slot.logical_to_physical[0].physical_slot = 99u;
   EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
-                   row_v1, 3, v3_schema,
-                   [&](uint16_t) { return &bad_slot; },
+                   row_v1, 3, v3_schema, [&](uint16_t) { return &bad_slot; },
                    std::vector<uint32_t>{0})
                    .ok());
 
@@ -753,19 +763,27 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
 TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
   const LogicalType num_type = LogicalType::Numeric(18, 4);
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
-  const LogicalType struct_type = LogicalType::Struct(
-      {StructField{"x", LogicalType{TypeId::INT4}},
-       StructField{"y", LogicalType{TypeId::TEXT}}});
+  const LogicalType struct_type =
+      LogicalType::Struct({StructField{"x", LogicalType{TypeId::INT4}},
+                           StructField{"y", LogicalType{TypeId::TEXT}}});
 
   const std::vector<LogicalType> types = {
-      LogicalType{TypeId::BOOLEAN},     LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT8},        LogicalType{TypeId::FLOAT8},
-      num_type,                         LogicalType{TypeId::DATE},
-      LogicalType{TypeId::TIMESTAMP},   LogicalType{TypeId::TIMESTAMPTZ},
-      LogicalType{TypeId::INTERVAL},    LogicalType{TypeId::UUID},
-      LogicalType{TypeId::TEXT},        LogicalType{TypeId::BYTEA},
-      LogicalType{TypeId::JSONB},       arr_type,
-      struct_type,                      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::FLOAT8},
+      num_type,
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+      arr_type,
+      struct_type,
+      LogicalType{TypeId::INT4},
   };
 
   PgUuid sample_uuid;
@@ -795,7 +813,8 @@ TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
       Value::MakeJsonb(sample_jsonb),
       Value::MakeArray(arr_type, {Value::MakeInt4(1), Value::Null(TypeId::INT4),
                                   Value::MakeInt4(9)}),
-      Value::MakeStruct(struct_type, {Value::MakeInt4(7), Value::MakeText("z")}),
+      Value::MakeStruct(struct_type,
+                        {Value::MakeInt4(7), Value::MakeText("z")}),
       Value::Null(TypeId::INT4),
   };
 
@@ -835,7 +854,8 @@ TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
     for (size_t i = 0; i < types.size(); ++i) {
       bool was_null = false;
       ASSERT_TRUE(
-          KeyCodec::SkipKeyCell(types[i], is_desc, &skip_cursor, &was_null).ok());
+          KeyCodec::SkipKeyCell(types[i], is_desc, &skip_cursor, &was_null)
+              .ok());
       EXPECT_EQ(was_null, vals[i].IsNull());
     }
     EXPECT_TRUE(skip_cursor.empty());
@@ -988,15 +1008,17 @@ TEST(RocksEngineHtapTuningTest,
       std::string dk = KeyCodec::EncodeTableLogicalKey(
           kTableIds[t], std::vector<Value>{Value::MakeInt4(i)});
       std::string dv = RowCodec::EncodeLiveRow(
-          1, std::vector<Value>{Value::MakeInt4(i),
-                                Value::MakeInt4(static_cast<int32_t>(t * 100 + i))});
+          1, std::vector<Value>{
+                 Value::MakeInt4(i),
+                 Value::MakeInt4(static_cast<int32_t>(t * 100 + i))});
       ASSERT_TRUE(txn->BufferPut(dk, dv, WriteIntent::INSERT).ok());
       table_rows[t].push_back({dk, dv});
       all_data_rows.push_back({std::move(dk), std::move(dv)});
 
       std::string ik = KeyCodec::EncodeNonUniqueIndexKey(
-          kTableIds[t], kIndexIds[t], std::vector<Value>{Value::MakeInt4(i * 10)},
-          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(i)});
+          kTableIds[t], kIndexIds[t],
+          std::vector<Value>{Value::MakeInt4(i * 10)}, std::vector<bool>{false},
+          std::vector<Value>{Value::MakeInt4(i)});
       std::string iv = KeyCodec::EncodeIndexValue(false, {});
       ASSERT_TRUE(txn->BufferPut(ik, iv, WriteIntent::INSERT).ok());
       index_rows[t].push_back({std::move(ik), std::move(iv)});
@@ -1023,9 +1045,9 @@ TEST(RocksEngineHtapTuningTest,
   auto collect_storage_fwd =
       [&](std::string_view hint, std::string_view start_key,
           std::string_view end_key) -> std::vector<KvPair> {
-    auto it = eng->NewStorageIterator(hint, read_ts, start_key, end_key,
-                                      kOltpScanReadOptions,
-                                      ScanDirection::FORWARD);
+    auto it =
+        eng->NewStorageIterator(hint, read_ts, start_key, end_key,
+                                kOltpScanReadOptions, ScanDirection::FORWARD);
     EXPECT_NE(it, nullptr);
     if (start_key.empty()) {
       it->SeekToFirst();
@@ -1044,9 +1066,9 @@ TEST(RocksEngineHtapTuningTest,
   auto collect_storage_bwd =
       [&](std::string_view hint, std::string_view start_key,
           std::string_view end_key) -> std::vector<KvPair> {
-    auto it = eng->NewStorageIterator(hint, read_ts, start_key, end_key,
-                                      kOltpScanReadOptions,
-                                      ScanDirection::BACKWARD);
+    auto it =
+        eng->NewStorageIterator(hint, read_ts, start_key, end_key,
+                                kOltpScanReadOptions, ScanDirection::BACKWARD);
     EXPECT_NE(it, nullptr);
     it->SeekToLast();
     std::vector<KvPair> out;
@@ -1069,7 +1091,8 @@ TEST(RocksEngineHtapTuningTest,
 
   // 1 & 2. Forward & backward full-table scans on all 3 tables (both direct
   // `NewStorageIterator` and `TxnIterator` via `Transaction::ScanRange`).
-  auto reader = mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+  auto reader =
+      mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
   for (size_t t = 0; t < 3; ++t) {
     const std::string pfx = KeyCodec::EncodeTablePrefix(kTableIds[t]);
     const std::string upper = KeyCodec::PrefixUpperBound(pfx);
@@ -1165,7 +1188,8 @@ TEST(RocksEngineHtapTuningTest,
     EXPECT_TRUE(mg_found[2] && mg_vals[2] == table_rows[2][7].val);
     EXPECT_TRUE(mg_found[3] && mg_vals[3] == index_rows[1][5].val);
 
-    auto has_put = eng->HasPutInTimestampRange(table_rows[0][0].key, 1, read_ts);
+    auto has_put =
+        eng->HasPutInTimestampRange(table_rows[0][0].key, 1, read_ts);
     ASSERT_TRUE(has_put.ok());
     EXPECT_TRUE(has_put.value());
     auto no_put = eng->HasPutInTimestampRange(missing_key, 1, read_ts);
@@ -1202,8 +1226,8 @@ TEST(RocksEngineHtapTuningTest,
 
 TEST(RocksEngineHtapTuningTest,
      ElasticBlockCacheResizeAndStorageStatsReporting) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_rocks_htap_stats_test";
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_rocks_htap_stats_test";
   std::filesystem::remove_all(tmp);
 
   constexpr uint64_t kCache16MiB = 16ULL * 1024ULL * 1024ULL;
@@ -1294,8 +1318,7 @@ TEST(RocksEngineHtapTuningTest,
     ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
     rocksdb::FlushOptions fo;
     fo.wait = true;
-    ASSERT_TRUE(
-        db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+    ASSERT_TRUE(db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
   }
 
   for (int pass = 0; pass < 2; ++pass) {
@@ -1511,8 +1534,7 @@ TEST(StorageCodecTest,
     ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
     rocksdb::FlushOptions fo;
     fo.wait = true;
-    ASSERT_TRUE(
-        db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+    ASSERT_TRUE(db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
   }
 
   // Write Table 3 (1,000 rows x 256B) strictly into an unflushed MemTable.
@@ -1628,8 +1650,9 @@ TEST(StorageCodecTest,
       std::string lk = KeyCodec::EncodeTableLogicalKey(
           11, std::vector<Value>{Value::MakeInt4(pk)});
       std::string val = RowCodec::EncodeLiveRow(
-          1, std::vector<Value>{Value::MakeInt4(pk),
-                                Value::MakeText(make_payload(50000 + pk, 512))});
+          1,
+          std::vector<Value>{Value::MakeInt4(pk),
+                             Value::MakeText(make_payload(50000 + pk, 512))});
       wb.PutUdt(lk, /*ts=*/20, val);
     }
     ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
@@ -1643,8 +1666,9 @@ TEST(StorageCodecTest,
       std::string lk = KeyCodec::EncodeTableLogicalKey(
           12, std::vector<Value>{Value::MakeInt4(pk)});
       std::string val = RowCodec::EncodeLiveRow(
-          1, std::vector<Value>{Value::MakeInt4(pk),
-                                Value::MakeText(make_payload(90000 + pk, 512))});
+          1,
+          std::vector<Value>{Value::MakeInt4(pk),
+                             Value::MakeText(make_payload(90000 + pk, 512))});
       wb.PutUdt(lk, /*ts=*/21, val);
     }
     ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
@@ -1721,7 +1745,8 @@ TEST(StorageCodecTest,
   std::filesystem::remove_all(tmp);
 }
 
-TEST(RocksEngineTest, ForEachRawDataDeltaInRangeNewestPutAndTombstoneFiltering) {
+TEST(RocksEngineTest,
+     ForEachRawDataDeltaInRangeNewestPutAndTombstoneFiltering) {
   const auto tmp = std::filesystem::temp_directory_path() /
                    "rocksql_for_each_raw_data_delta_test";
   std::filesystem::remove_all(tmp);

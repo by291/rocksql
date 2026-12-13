@@ -203,8 +203,7 @@ class ResultBatchSink {
 
   // Consumes rows `[start_row, start_row + row_count)` of `chunk`.
   virtual void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
-                                 size_t row_count,
-                                 const TimeZoneSpec* tz) = 0;
+                                 size_t row_count, const TimeZoneSpec* tz) = 0;
 
   // Consumes a single materialized row directly without allocating a
   // `DataChunk` or `StringHeap` (used by the zero-pipeline `PointExecutor`
@@ -407,8 +406,8 @@ class Session {
   [[nodiscard]] std::shared_ptr<SessionActivity> activity() const noexcept {
     return activity_;
   }
-  [[nodiscard]] const std::shared_ptr<const TimeZoneSpec>&
-  effective_timezone() const noexcept {
+  [[nodiscard]] const std::shared_ptr<const TimeZoneSpec>& effective_timezone()
+      const noexcept {
     return config_.effective().timezone_spec;
   }
   [[nodiscard]] const std::string& effective_timezone_name() const noexcept {

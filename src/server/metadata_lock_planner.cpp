@@ -201,7 +201,8 @@ std::string ResolveRelationLookupSchema(const CatalogView& cat,
 void AppendTableOwnedResourcesMdl(const CatalogView& cat,
                                   const TableCatalogEntry& table,
                                   std::vector<MdlLockTarget>* targets) {
-  for (const SequenceCatalogEntry& seq : cat.ListOwnedSequences(table.table_id)) {
+  for (const SequenceCatalogEntry& seq :
+       cat.ListOwnedSequences(table.table_id)) {
     targets->push_back(MdlLockTarget{
         LockResourceKind::OBJECT,
         seq.schema_name,
@@ -527,8 +528,8 @@ Status MetadataLockPlanner::AcquireDropTableMdl(
           if (ref.schema_name == "pg_catalog" || ref.table_name.empty()) {
             continue;
           }
-          const std::string resolved_schema = ResolveRelationLookupSchema(
-              cat, ref.schema_name, ref.table_name);
+          const std::string resolved_schema =
+              ResolveRelationLookupSchema(cat, ref.schema_name, ref.table_name);
           targets.push_back(MdlLockTarget{
               LockResourceKind::RELATION,
               resolved_schema,
@@ -630,7 +631,8 @@ Status MetadataLockPlanner::AcquireSequenceMdl(
         });
         if (auto seq_res = cat.GetSequence(norm_schema, seq_name);
             seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
-          if (auto tbl_res = cat.GetTableById(seq_res.value().owned_by_table_id);
+          if (auto tbl_res =
+                  cat.GetTableById(seq_res.value().owned_by_table_id);
               tbl_res.ok()) {
             targets.push_back(MdlLockTarget{
                 LockResourceKind::RELATION,
@@ -642,8 +644,8 @@ Status MetadataLockPlanner::AcquireSequenceMdl(
           }
         }
         if (!new_owner_table.empty() && new_owner_schema != "pg_catalog") {
-          std::string own_sch = new_owner_schema.empty() ? norm_schema
-                                                         : new_owner_schema;
+          std::string own_sch =
+              new_owner_schema.empty() ? norm_schema : new_owner_schema;
           targets.push_back(MdlLockTarget{
               LockResourceKind::RELATION,
               own_sch,
@@ -681,7 +683,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             bool refs = false;
             std::function<void(const LogicalType&)> scan =
                 [&](const LogicalType& t) {
-                  if (refs) return;
+                  if (refs)
+                    return;
                   if (t.id == TypeId::ARRAY) {
                     scan(t.ArrayElemType());
                   } else if (t.id == TypeId::STRUCT) {
@@ -717,7 +720,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
 
         std::vector<uint32_t> dep_vids;
         for (const auto& v : cat.ListViews()) {
-          if (v == nullptr) continue;
+          if (v == nullptr)
+            continue;
           bool refs = false;
           for (uint32_t tid : v->dep_type_ids) {
             if (target_type_ids.contains(tid)) {
@@ -728,7 +732,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           if (!refs) {
             std::function<void(const LogicalType&)> scan_col =
                 [&](const LogicalType& t) {
-                  if (refs) return;
+                  if (refs)
+                    return;
                   if (t.id == TypeId::ARRAY) {
                     scan_col(t.ArrayElemType());
                   } else if (t.id == TypeId::STRUCT) {
@@ -831,7 +836,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 });
               }
               for (const auto& ct : cat.ListCompositeTypesInSchema(sch)) {
-                if (ct == nullptr) continue;
+                if (ct == nullptr)
+                  continue;
                 targets.push_back(MdlLockTarget{
                     LockResourceKind::OBJECT,
                     ct->schema_name,
@@ -845,7 +851,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               // `sch` plus those statistics objects in canonical order.
               for (const auto& ext_tbl :
                    cat.ListTablesWithExtendedStatsInSchema(sch)) {
-                if (ext_tbl == nullptr) continue;
+                if (ext_tbl == nullptr)
+                  continue;
                 targets.push_back(MdlLockTarget{
                     LockResourceKind::RELATION,
                     ext_tbl->schema_name,
@@ -883,7 +890,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           owner_id,
           [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
-            if (!s.old_name.empty() && s.old_name != Catalog::kPgCatalogSchema) {
+            if (!s.old_name.empty() &&
+                s.old_name != Catalog::kPgCatalogSchema) {
               targets.push_back(MdlLockTarget{
                   LockResourceKind::OBJECT,
                   s.old_name,
@@ -924,8 +932,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                     MdlObjectDomain::SEQUENCE,
                 });
               }
-              for (const auto& ct : cat.ListCompositeTypesInSchema(s.old_name)) {
-                if (ct == nullptr) continue;
+              for (const auto& ct :
+                   cat.ListCompositeTypesInSchema(s.old_name)) {
+                if (ct == nullptr)
+                  continue;
                 targets.push_back(MdlLockTarget{
                     LockResourceKind::OBJECT,
                     ct->schema_name,
@@ -937,7 +947,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               }
               for (const auto& ext_tbl :
                    cat.ListTablesWithExtendedStatsInSchema(s.old_name)) {
-                if (ext_tbl == nullptr) continue;
+                if (ext_tbl == nullptr)
+                  continue;
                 targets.push_back(MdlLockTarget{
                     LockResourceKind::RELATION,
                     ext_tbl->schema_name,
@@ -972,7 +983,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               expand_dependent_types_and_views(cat, std::move(root_type_ids),
                                                RowLockMode::SHARE, &targets);
             }
-            if (!s.new_name.empty() && s.new_name != Catalog::kPgCatalogSchema) {
+            if (!s.new_name.empty() &&
+                s.new_name != Catalog::kPgCatalogSchema) {
               targets.push_back(MdlLockTarget{
                   LockResourceKind::OBJECT,
                   s.new_name,
@@ -1101,9 +1113,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
     }
 
     if (stmt.kind == ast::StmtKind::DROP_INDEX) {
-      return AcquireDropIndexMdl(
-          owner_id, static_cast<const ast::DropIndexStmt&>(stmt), ctx,
-          out_verified_ddl_epoch);
+      return AcquireDropIndexMdl(owner_id,
+                                 static_cast<const ast::DropIndexStmt&>(stmt),
+                                 ctx, out_verified_ddl_epoch);
     }
 
     if (stmt.kind == ast::StmtKind::CREATE_STATISTICS) {
@@ -1222,9 +1234,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           out_verified_ddl_epoch);
     }
     if (stmt.kind == ast::StmtKind::DROP_TABLE) {
-      return AcquireDropTableMdl(
-          owner_id, static_cast<const ast::DropTableStmt&>(stmt), ctx,
-          out_verified_ddl_epoch);
+      return AcquireDropTableMdl(owner_id,
+                                 static_cast<const ast::DropTableStmt&>(stmt),
+                                 ctx, out_verified_ddl_epoch);
     }
     if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE ||
         stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
@@ -1368,11 +1380,11 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 }
               }
               if (needs_view_check) {
-                ExpandDependentViewsClosure(
-                    cat, {tbl.table_id}, {},
-                    has_view_cascade ? RowLockMode::EXCLUSIVE
-                                     : RowLockMode::SHARE,
-                    &targets);
+                ExpandDependentViewsClosure(cat, {tbl.table_id}, {},
+                                            has_view_cascade
+                                                ? RowLockMode::EXCLUSIVE
+                                                : RowLockMode::SHARE,
+                                            &targets);
               }
               if (needs_parent_check) {
                 for (const ForeignKeyConstraintDef& fk : tbl.foreign_keys) {
@@ -1466,10 +1478,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                         p_res.ok()) {
                       targets.push_back(MdlLockTarget{
                           LockResourceKind::RELATION,
-                          p_res.value()->schema_name,
-                          p_res.value()->table_name,
-                          RowLockMode::ACCESS_SHARE,
-                          MdlObjectDomain::TABLE});
+                          p_res.value()->schema_name, p_res.value()->table_name,
+                          RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE});
                       queue.push_back(fk.ref_table_id);
                     }
                   }
@@ -1561,8 +1571,9 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
   if (bound.kind == BoundStmtKind::INSERT) {
     const auto& ins = static_cast<const BoundInsert&>(bound);
     target_table = ins.table.get();
-    is_update_like = ins.on_conflict.has_value() &&
-                     ins.on_conflict->action == ast::OnConflictAction::DO_UPDATE;
+    is_update_like =
+        ins.on_conflict.has_value() &&
+        ins.on_conflict->action == ast::OnConflictAction::DO_UPDATE;
   } else if (bound.kind == BoundStmtKind::UPDATE) {
     target_table = static_cast<const BoundUpdate&>(bound).table.get();
     is_update_like = true;
@@ -1649,7 +1660,8 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
     std::vector<std::pair<uint32_t, bool>> queue;
     std::unordered_set<uint64_t> visited;
     auto push_state = [&](uint32_t tid, bool by_del) {
-      const uint64_t key = (static_cast<uint64_t>(tid) << 1) | (by_del ? 1u : 0u);
+      const uint64_t key =
+          (static_cast<uint64_t>(tid) << 1) | (by_del ? 1u : 0u);
       if (visited.insert(key).second) {
         queue.emplace_back(tid, by_del);
       }

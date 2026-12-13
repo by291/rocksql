@@ -52,8 +52,7 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
 
   if (existing->is_delete && incoming.intent == WriteIntent::INSERT) {
     incoming.intent = WriteIntent::UPDATE_OR_DELETE;
-  } else if (!existing->is_delete &&
-             existing->intent == WriteIntent::INSERT &&
+  } else if (!existing->is_delete && existing->intent == WriteIntent::INSERT &&
              incoming.intent == WriteIntent::UPDATE_OR_DELETE) {
     incoming.intent = WriteIntent::INSERT;
   }
@@ -318,10 +317,7 @@ TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
 TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
                                    CommittedMap::const_reverse_iterator rcur,
                                    CommittedMap::const_reverse_iterator rend)
-    : owner_(owner),
-      dir_(ScanDirection::BACKWARD),
-      rcur_(rcur),
-      rend_(rend) {
+    : owner_(owner), dir_(ScanDirection::BACKWARD), rcur_(rcur), rend_(rend) {
   if (owner_ != nullptr) {
     owner_->active_iterators_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -465,8 +461,7 @@ void TxnWriteBuffer::Iterator::AdvanceMerge() {
     // Advance past the winning entry and drain strictly older generations of
     // `merge_->cur_key`.
     merge_->cursor.Next();
-    while (merge_->cursor.Valid() &&
-           merge_->cursor.Key() == merge_->cur_key) {
+    while (merge_->cursor.Valid() && merge_->cursor.Key() == merge_->cur_key) {
       merge_->cursor.Next();
     }
     if (!merge_->cursor.status().ok()) {
@@ -561,7 +556,9 @@ TxnWriteBuffer::TxnWriteBuffer(uint64_t txn_id, TxnBufferConfig config,
   // 4 `fmt::format` allocations on every read-only and non-spilling OLTP txn.
 }
 
-TxnWriteBuffer::~TxnWriteBuffer() noexcept { Clear(); }
+TxnWriteBuffer::~TxnWriteBuffer() noexcept {
+  Clear();
+}
 
 TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
     : txn_id_(other.txn_id_),
@@ -574,16 +571,16 @@ TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
       stmt_spill_(std::move(other.stmt_spill_)),
       stmt_payload_bytes_(std::exchange(other.stmt_payload_bytes_, 0)),
       stmt_conflict_ts_overrides_(std::move(other.stmt_conflict_ts_overrides_)),
-      stmt_override_mem_bytes_(std::exchange(other.stmt_override_mem_bytes_, 0)),
+      stmt_override_mem_bytes_(
+          std::exchange(other.stmt_override_mem_bytes_, 0)),
       stmt_override_spill_(std::move(other.stmt_override_spill_)),
       committed_mem_(std::move(other.committed_mem_)),
       committed_mem_bytes_(std::exchange(other.committed_mem_bytes_, 0)),
       committed_spill_(std::move(other.committed_spill_)),
       live_committed_count_(std::exchange(other.live_committed_count_, 0)),
       committed_bytes_(std::exchange(other.committed_bytes_, 0)),
-      min_write_conflict_ts_(
-          std::exchange(other.min_write_conflict_ts_,
-                        std::numeric_limits<uint64_t>::max())),
+      min_write_conflict_ts_(std::exchange(
+          other.min_write_conflict_ts_, std::numeric_limits<uint64_t>::max())),
       undo_mem_(std::move(other.undo_mem_)),
       undo_mem_bytes_(std::exchange(other.undo_mem_bytes_, 0)),
       undo_total_bytes_(std::exchange(other.undo_total_bytes_, 0)),
@@ -647,16 +644,15 @@ void TxnWriteBuffer::EnsureSpillStoresConfigured() noexcept {
   if (spill_stores_configured_) {
     return;
   }
-  stmt_spill_.Configure(config_.spill_dir,
-                        fmt::format("txn_{}_stmt", txn_id_), spill_engine_);
-  stmt_override_spill_.Configure(config_.spill_dir,
-                                 fmt::format("txn_{}_stmt_ts", txn_id_),
-                                 spill_engine_);
+  stmt_spill_.Configure(config_.spill_dir, fmt::format("txn_{}_stmt", txn_id_),
+                        spill_engine_);
+  stmt_override_spill_.Configure(
+      config_.spill_dir, fmt::format("txn_{}_stmt_ts", txn_id_), spill_engine_);
   committed_spill_.Configure(config_.spill_dir,
                              fmt::format("txn_{}_committed", txn_id_),
                              spill_engine_);
-  undo_spill_.Configure(config_.spill_dir,
-                        fmt::format("txn_{}_undo", txn_id_), spill_engine_);
+  undo_spill_.Configure(config_.spill_dir, fmt::format("txn_{}_undo", txn_id_),
+                        spill_engine_);
   spill_stores_configured_ = true;
 }
 
@@ -669,10 +665,10 @@ Status TxnWriteBuffer::CheckMaxWriteCap(size_t base_stmt_bytes,
       static_cast<uint64_t>(committed_bytes_) + base_stmt_bytes;
   if (base_total > config_.max_write_bytes ||
       new_entry_bytes > config_.max_write_bytes - base_total) {
-    return Status::Errorf(
-        SqlState::CONFIGURATION_LIMIT_EXCEEDED,
-        "transaction write buffer exceeded txn_max_write_bytes limit ({} bytes)",
-        config_.max_write_bytes);
+    return Status::Errorf(SqlState::CONFIGURATION_LIMIT_EXCEEDED,
+                          "transaction write buffer exceeded "
+                          "txn_max_write_bytes limit ({} bytes)",
+                          config_.max_write_bytes);
   }
   return Status::Ok();
 }
@@ -711,9 +707,8 @@ void TxnWriteBuffer::SyncGlobalMemoryAccounting() noexcept {
         static_cast<uint64_t>(cur - tracked_resident_bytes_),
         MemoryPoolKind::TXN_WRITE);
   } else if (tracked_resident_bytes_ > cur) {
-    root_pool_->Release(
-        static_cast<uint64_t>(tracked_resident_bytes_ - cur),
-        MemoryPoolKind::TXN_WRITE);
+    root_pool_->Release(static_cast<uint64_t>(tracked_resident_bytes_ - cur),
+                        MemoryPoolKind::TXN_WRITE);
   }
   tracked_resident_bytes_ = cur;
 }
@@ -728,9 +723,8 @@ Status TxnWriteBuffer::MaybeSpillStatement() {
   // statement tiers so live `TxnIterator`s reading `committed_mem_` /
   // `committed_spill_` are never invalidated.
   while ((stmt_mem_bytes_ + stmt_override_mem_bytes_) >= threshold) {
-    if (!stmt_mem_.empty() &&
-        (stmt_mem_bytes_ >= stmt_override_mem_bytes_ ||
-         stmt_conflict_ts_overrides_.empty())) {
+    if (!stmt_mem_.empty() && (stmt_mem_bytes_ >= stmt_override_mem_bytes_ ||
+                               stmt_conflict_ts_overrides_.empty())) {
       if (Status st = FlushStmt(); !st.ok()) {
         return st;
       }
@@ -798,9 +792,9 @@ Status TxnWriteBuffer::FlushStmt() {
 
   if (stmt_spill_.RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
     Status compact_err = Status::Ok();
-    const Status compact_st = stmt_spill_.CompactRuns(
-        [&](std::string_view existing_val,
-            std::string_view newer_val) -> std::string {
+    const Status compact_st =
+        stmt_spill_.CompactRuns([&](std::string_view existing_val,
+                                    std::string_view newer_val) -> std::string {
           WriteEntry existing;
           WriteEntry newer;
           if (Status s1 =
@@ -1140,11 +1134,10 @@ Status TxnWriteBuffer::ApplyMetaPut(std::string logical_key,
       WriteIntent::UPDATE_OR_DELETE,
       std::move(encoded_value),
   };
-  return PromoteStatementEntry(logical_key, std::move(incoming),
-                               /*override_ts=*/std::nullopt,
-                               min_write_conflict_ts_,
-                               IsolationLevel::REPEATABLE_READ,
-                               min_write_conflict_ts_);
+  return PromoteStatementEntry(
+      logical_key, std::move(incoming),
+      /*override_ts=*/std::nullopt, min_write_conflict_ts_,
+      IsolationLevel::REPEATABLE_READ, min_write_conflict_ts_);
 }
 
 Status TxnWriteBuffer::ApplyMetaDelete(std::string logical_key) {
@@ -1158,11 +1151,10 @@ Status TxnWriteBuffer::ApplyMetaDelete(std::string logical_key) {
       WriteIntent::UPDATE_OR_DELETE,
       std::string{},
   };
-  return PromoteStatementEntry(logical_key, std::move(tombstone),
-                               /*override_ts=*/std::nullopt,
-                               min_write_conflict_ts_,
-                               IsolationLevel::REPEATABLE_READ,
-                               min_write_conflict_ts_);
+  return PromoteStatementEntry(
+      logical_key, std::move(tombstone),
+      /*override_ts=*/std::nullopt, min_write_conflict_ts_,
+      IsolationLevel::REPEATABLE_READ, min_write_conflict_ts_);
 }
 
 Status TxnWriteBuffer::ForEachMetaWriteIncludingStatement(
@@ -1215,8 +1207,8 @@ Status TxnWriteBuffer::PromoteStatementEntry(
     const std::string& key, WriteEntry entry,
     std::optional<uint64_t> override_ts, uint64_t stmt_read_ts,
     IsolationLevel iso, uint64_t pre_stmt_min_ts) {
-  const uint64_t eff_ts =
-      override_ts.has_value() ? std::max(stmt_read_ts, *override_ts)
+  const uint64_t eff_ts = override_ts.has_value()
+                              ? std::max(stmt_read_ts, *override_ts)
                               : stmt_read_ts;
 
   auto prior_res = FindCommittedInternal(key);
@@ -1226,9 +1218,9 @@ Status TxnWriteBuffer::PromoteStatementEntry(
   std::optional<InternalCommittedEntry> prior = std::move(prior_res).value();
   const bool had_live = prior.has_value();
   const size_t prior_est_bytes =
-      had_live ? TxnWriteBufferCodec::EntryEstimatedBytes(key,
-                                                          prior->write_entry)
-               : 0;
+      had_live
+          ? TxnWriteBufferCodec::EntryEstimatedBytes(key, prior->write_entry)
+          : 0;
 
   WriteEntry merged_we = MergeStatementEntry(
       had_live ? &prior->write_entry : nullptr, std::move(entry));
@@ -1254,10 +1246,9 @@ Status TxnWriteBuffer::PromoteStatementEntry(
     const size_t rec_ser = TxnWriteBufferCodec::SerializedUndoRecordSize(rec);
     if (config_.max_write_bytes > 0) {
       constexpr uint64_t kMaxHalfU64 = std::numeric_limits<uint64_t>::max() / 2;
-      const uint64_t undo_cap =
-          (config_.max_write_bytes > kMaxHalfU64)
-              ? std::numeric_limits<uint64_t>::max()
-              : (2ULL * config_.max_write_bytes);
+      const uint64_t undo_cap = (config_.max_write_bytes > kMaxHalfU64)
+                                    ? std::numeric_limits<uint64_t>::max()
+                                    : (2ULL * config_.max_write_bytes);
       if (undo_total_bytes_ > undo_cap ||
           rec_ser > undo_cap - undo_total_bytes_) {
         return Status::Errorf(
@@ -1280,8 +1271,8 @@ Status TxnWriteBuffer::PromoteStatementEntry(
 
   auto mem_it = committed_mem_.find(key);
   if (mem_it != committed_mem_.end()) {
-    const size_t old_mem_bytes =
-        TxnWriteBufferCodec::CommittedMemEntryBytes(mem_it->first, mem_it->second);
+    const size_t old_mem_bytes = TxnWriteBufferCodec::CommittedMemEntryBytes(
+        mem_it->first, mem_it->second);
     assert(committed_mem_bytes_ >= old_mem_bytes &&
            "committed_mem_bytes_ underflow on overwrite");
     committed_mem_bytes_ =
@@ -1395,9 +1386,9 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
         return abort_partial_commit(ov_st);
       }
 
-      if (Status st = PromoteStatementEntry(cur_key, std::move(acc_entry),
-                                            ov_ts, stmt_read_ts, iso,
-                                            pre_stmt_min_ts);
+      if (Status st =
+              PromoteStatementEntry(cur_key, std::move(acc_entry), ov_ts,
+                                    stmt_read_ts, iso, pre_stmt_min_ts);
           !st.ok()) {
         return abort_partial_commit(st);
       }
@@ -1763,8 +1754,7 @@ void TxnWriteBuffer::IncludingStatementIterator::Advance() {
   const bool has_mem =
       stmt_cur_ != stmt_end_ &&
       (end_key_.empty() || std::string_view(stmt_cur_->first) < end_key_);
-  const bool has_spill =
-      stmt_spill_cur_ != nullptr && stmt_spill_cur_->Valid();
+  const bool has_spill = stmt_spill_cur_ != nullptr && stmt_spill_cur_->Valid();
   const bool has_comm = committed_it_.Valid();
 
   if (!has_mem && !has_spill && !has_comm) {
@@ -1900,15 +1890,15 @@ Result<bool> TxnWriteBuffer::HasCommitted(std::string_view logical_key) const {
 TxnWriteBuffer::Iterator TxnWriteBuffer::NewCommittedIterator(
     std::string_view start_key, std::string_view end_key,
     ScanDirection dir) const {
-  if (live_committed_count_ == 0 || (!end_key.empty() && start_key >= end_key)) {
+  if (live_committed_count_ == 0 ||
+      (!end_key.empty() && start_key >= end_key)) {
     return Iterator(this);
   }
 
   if (!committed_spill_.HasRuns()) {
     if (dir == ScanDirection::BACKWARD) {
-      const auto end_it = end_key.empty()
-                              ? committed_mem_.end()
-                              : committed_mem_.lower_bound(end_key);
+      const auto end_it = end_key.empty() ? committed_mem_.end()
+                                          : committed_mem_.lower_bound(end_key);
       const auto begin_it = start_key.empty()
                                 ? committed_mem_.begin()
                                 : committed_mem_.lower_bound(start_key);

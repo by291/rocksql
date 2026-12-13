@@ -79,8 +79,8 @@ Result<BoundArgAction> CheckSeqRefArg(std::string_view func_name,
                         arg.type.Name());
 }
 
-Result<FunctionBindResult> ResolveUnarySeqFunc(
-    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+Result<FunctionBindResult> ResolveUnarySeqFunc(const ScalarFunction& /*self*/,
+                                               const FunctionBindInput& input) {
   if (input.args.size() != 1) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function {} expects 1 argument, got {}",
@@ -268,9 +268,8 @@ Status EvalNextValRow(LogicalType /*return_type*/,
                          "nextval() requires FunctionContext::catalog");
   }
   if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute nextval() in a read-only transaction");
+    return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                         "cannot execute nextval() in a read-only transaction");
   }
 
   auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());
@@ -341,9 +340,8 @@ Status EvalSetValRow(LogicalType /*return_type*/,
                          "setval() requires FunctionContext::catalog");
   }
   if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute setval() in a read-only transaction");
+    return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                         "cannot execute setval() in a read-only transaction");
   }
 
   auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());

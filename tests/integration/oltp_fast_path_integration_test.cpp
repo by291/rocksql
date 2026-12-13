@@ -98,18 +98,16 @@ TEST(OltpFastPathIntegrationTest,
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE acct ("
-                    "  id INT PRIMARY KEY,"
-                    "  bal INT NOT NULL,"
-                    "  note TEXT"
-                    ")")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO acct "
-                    "SELECT g, 1000 + g, 'acct_' || g::TEXT "
-                    "FROM generate_series(1, 500) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE acct ("
+                            "  id INT PRIMARY KEY,"
+                            "  bal INT NOT NULL,"
+                            "  note TEXT"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO acct "
+                            "SELECT g, 1000 + g, 'acct_' || g::TEXT "
+                            "FROM generate_series(1, 500) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE acct").ok());
 
   auto tbl_res = db->catalog()->GetTable("public", "acct");
@@ -126,8 +124,7 @@ TEST(OltpFastPathIntegrationTest,
   ASSERT_TRUE(
       sess->Parse("pk_upd", "UPDATE acct SET bal = bal + $2 WHERE id = $1", {})
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
   ASSERT_TRUE(
       sess->Parse("range_sel", "SELECT COUNT(*) FROM acct WHERE bal > $1", {})
           .ok());
@@ -155,8 +152,7 @@ TEST(OltpFastPathIntegrationTest,
   // `0.1 * 500 = 70`, while keeping row count constant -> 0% row delta < 20%
   // material change threshold).
   for (int i = 1; i <= 80; ++i) {
-    ASSERT_TRUE(
-        sess->BindText("", "pk_upd", {std::to_string(i), "5"}).ok());
+    ASSERT_TRUE(sess->BindText("", "pk_upd", {std::to_string(i), "5"}).ok());
     auto u = sess->ExecutePortal("", 0);
     ASSERT_TRUE(u.ok()) << u.status().message();
     EXPECT_EQ(u.value().command_tag, "UPDATE 1");
@@ -181,8 +177,7 @@ TEST(OltpFastPathIntegrationTest,
   EXPECT_EQ(st2->cache_invalidations, 0u);
   EXPECT_EQ(st2->generic_plan_executions, 2u);
 
-  ASSERT_TRUE(
-      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
   ASSERT_TRUE(sess->BindText("", "range_sel", {"1200"}).ok());
   auto rng2 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(rng2.ok()) << rng2.status().message();
@@ -193,11 +188,10 @@ TEST(OltpFastPathIntegrationTest,
   // Now grow the table by +40% (+200 rows >= 20% threshold) and run
   // AUTO-ANALYZE: `stats_version` MUST bump so stats-sensitive plans recompile
   // while stats-immune PK `PointPlan` entries remain cached (`0` invalidations).
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO acct "
-                    "SELECT 500 + g, 1000, 'new_' || g::TEXT "
-                    "FROM generate_series(1, 200) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO acct "
+                            "SELECT 500 + g, 1000, 'new_' || g::TEXT "
+                            "FROM generate_series(1, 200) AS g")
+                  .ok());
   auto aa2 = db->RunAutoAnalyzeOnce();
   ASSERT_TRUE(aa2.ok()) << aa2.status().message();
   EXPECT_GT(db->catalog()->GetTableStatsVersion(tbl->table_id),
@@ -214,8 +208,7 @@ TEST(OltpFastPathIntegrationTest,
   EXPECT_EQ(st3->cache_invalidations, 0u);
   EXPECT_EQ(st3->point_plan_executions, 3u);
 
-  ASSERT_TRUE(
-      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
   ASSERT_TRUE(sess->BindText("", "range_sel", {"1200"}).ok());
   auto rng3 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(rng3.ok()) << rng3.status().message();
@@ -248,8 +241,7 @@ TEST(OltpFastPathIntegrationTest,
     ddl += ")";
     ASSERT_TRUE(setup->Execute(ddl).ok());
     ASSERT_TRUE(
-        setup->Execute("CREATE INDEX idx_wide_epq_tag ON wide_epq (tag)")
-            .ok());
+        setup->Execute("CREATE INDEX idx_wide_epq_tag ON wide_epq (tag)").ok());
 
     for (int id = 1; id <= 20; ++id) {
       std::string ins = "INSERT INTO wide_epq VALUES (" + std::to_string(id) +
@@ -278,8 +270,8 @@ TEST(OltpFastPathIntegrationTest,
     auto sb = db->CreateSession();
 
     ASSERT_TRUE(sa->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
-    auto ua = sa->Execute(
-        "UPDATE wide_epq SET ver = 1, tag = 'moved' WHERE id = 1");
+    auto ua =
+        sa->Execute("UPDATE wide_epq SET ver = 1, tag = 'moved' WHERE id = 1");
     ASSERT_TRUE(ua.ok()) << ua.status().message();
     EXPECT_EQ(ua.value()[0].rows_affected, 1u);
 
@@ -294,8 +286,7 @@ TEST(OltpFastPathIntegrationTest,
         b_done.store(true, std::memory_order_release);
         return;
       }
-      auto res = sb->Execute(
-          "DELETE FROM wide_epq WHERE id = 1 AND ver = 0");
+      auto res = sb->Execute("DELETE FROM wide_epq WHERE id = 1 AND ver = 0");
       if (!res.ok()) {
         b_err = res.status().message();
         (void)sb->Execute("ROLLBACK");
@@ -317,8 +308,9 @@ TEST(OltpFastPathIntegrationTest,
     EXPECT_EQ(b_deleted, 0u);
 
     // Row 1 still exists with `ver = 1` and index entry `'moved'`.
-    auto chk = sa->Execute("SELECT id, ver, c38, c39 FROM wide_epq "
-                           "WHERE tag = 'moved'");
+    auto chk = sa->Execute(
+        "SELECT id, ver, c38, c39 FROM wide_epq "
+        "WHERE tag = 'moved'");
     ASSERT_TRUE(chk.ok());
     ASSERT_EQ(chk.value()[0].rows.size(), 1u);
     EXPECT_EQ(chk.value()[0].rows[0][0].GetInt4(), 1);
@@ -348,9 +340,10 @@ TEST(OltpFastPathIntegrationTest,
             errors.push_back(b.status().message());
             return;
           }
-          auto r = s->Execute("UPDATE wide_epq SET ver = ver + 1 "
-                              "WHERE id = " +
-                              std::to_string(id));
+          auto r = s->Execute(
+              "UPDATE wide_epq SET ver = ver + 1 "
+              "WHERE id = " +
+              std::to_string(id));
           if (!r.ok()) {
             (void)s->Execute("ROLLBACK");
             std::lock_guard<std::mutex> lk(err_mu);
@@ -378,8 +371,8 @@ TEST(OltpFastPathIntegrationTest,
               static_cast<int64_t>(kWorkers * kIters));
 
     // Verify untouched wide column values remained bit-for-bit intact.
-    auto intact = verify->Execute(
-        "SELECT id, c38, c39 FROM wide_epq WHERE id = 10");
+    auto intact =
+        verify->Execute("SELECT id, c38, c39 FROM wide_epq WHERE id = 10");
     ASSERT_TRUE(intact.ok());
     ASSERT_EQ(intact.value()[0].rows.size(), 1u);
     EXPECT_EQ(intact.value()[0].rows[0][1].GetInt4(), 1038);
@@ -403,21 +396,21 @@ TEST(OltpFastPathIntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE fact_arena ("
-                    "  id INT PRIMARY KEY,"
-                    "  bucket INT NOT NULL,"
-                    "  wide_a TEXT NOT NULL,"
-                    "  wide_b TEXT"
-                    ")")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE fact_arena ("
+                            "  id INT PRIMARY KEY,"
+                            "  bucket INT NOT NULL,"
+                            "  wide_a TEXT NOT NULL,"
+                            "  wide_b TEXT"
+                            ")")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE dim_arena (bucket INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO fact_arena "
-                    "SELECT g, g % 50, repeat('A', 96) || '_' || g::TEXT, "
-                    "       CASE WHEN g % 3 = 0 THEN NULL ELSE 'B_' || g::TEXT END "
-                    "FROM generate_series(1, 3000) AS g")
+      sess->Execute(
+              "INSERT INTO fact_arena "
+              "SELECT g, g % 50, repeat('A', 96) || '_' || g::TEXT, "
+              "       CASE WHEN g % 3 = 0 THEN NULL ELSE 'B_' || g::TEXT END "
+              "FROM generate_series(1, 3000) AS g")
           .ok());
   ASSERT_TRUE(
       sess->Execute("INSERT INTO dim_arena VALUES (7), (19), (42)").ok());
@@ -637,9 +630,13 @@ std::string EncodeExecutePacket(std::string_view portal_name,
   return EncodeFrontendPacket('E', body);
 }
 
-std::string EncodeSyncPacket() { return EncodeFrontendPacket('S', ""); }
+std::string EncodeSyncPacket() {
+  return EncodeFrontendPacket('S', "");
+}
 
-std::string EncodeTerminatePacket() { return EncodeFrontendPacket('X', ""); }
+std::string EncodeTerminatePacket() {
+  return EncodeFrontendPacket('X', "");
+}
 
 bool ReadBackendPacket(int fd, WireBackendPacket* out) {
   char type = '\0';
@@ -856,24 +853,24 @@ TEST(OltpFastPathIntegrationTest,
   constexpr int kSeedRows = 200;
   {
     auto setup = db->CreateSession();
-    ASSERT_TRUE(
-        setup->Execute("CREATE TABLE public.oltp_ledger ("
-                       "  id INT PRIMARY KEY,"
-                       "  acct_code TEXT NOT NULL,"
-                       "  bal INT NOT NULL CHECK (bal >= 0),"
-                       "  note TEXT NOT NULL"
-                       ")")
-            .ok());
-    ASSERT_TRUE(
-        setup->Execute("CREATE UNIQUE INDEX idx_oltp_ledger_code "
-                       "ON public.oltp_ledger (acct_code)")
-            .ok());
-    ASSERT_TRUE(
-        setup->Execute("INSERT INTO public.oltp_ledger "
-                       "SELECT g, 'acct_' || g::TEXT, 1000 + g, "
-                       "       'seed_' || g::TEXT "
-                       "FROM generate_series(1, 200) AS g")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE public.oltp_ledger ("
+                              "  id INT PRIMARY KEY,"
+                              "  acct_code TEXT NOT NULL,"
+                              "  bal INT NOT NULL CHECK (bal >= 0),"
+                              "  note TEXT NOT NULL"
+                              ")")
+                    .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE UNIQUE INDEX idx_oltp_ledger_code "
+                              "ON public.oltp_ledger (acct_code)")
+                    .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO public.oltp_ledger "
+                              "SELECT g, 'acct_' || g::TEXT, 1000 + g, "
+                              "       'seed_' || g::TEXT "
+                              "FROM generate_series(1, 200) AS g")
+                    .ok());
     ASSERT_TRUE(setup->Execute("ANALYZE public.oltp_ledger").ok());
   }
 
@@ -969,8 +966,7 @@ TEST(OltpFastPathIntegrationTest,
     std::string parse_bundle;
     parse_bundle += EncodeParsePacket("w_pk_sel", kSqlPkSel, {23u});
     parse_bundle += EncodeParsePacket("w_uq_sel", kSqlUqSel, {25u});
-    parse_bundle +=
-        EncodeParsePacket("w_ins", kSqlIns, {23u, 25u, 23u, 25u});
+    parse_bundle += EncodeParsePacket("w_ins", kSqlIns, {23u, 25u, 23u, 25u});
     parse_bundle += EncodeParsePacket("w_upd", kSqlUpd, {23u, 23u, 25u});
     parse_bundle += EncodeParsePacket("w_del", kSqlDel, {23u});
     parse_bundle += EncodeSyncPacket();
@@ -1137,7 +1133,8 @@ TEST(OltpFastPathIntegrationTest,
 
     // 1. Prepared PK `SELECT`
     {
-      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_pk_sel", {seed_id_s});
+      FusedReply rep =
+          RunFusedExtendedQuery(sp.fds[0], "w_pk_sel", {seed_id_s});
       ASSERT_TRUE(rep.ok) << "w_pk_sel r=" << r << " err=" << rep.error;
       ASSERT_EQ(rep.command_tag, "SELECT 1");
       ASSERT_EQ(rep.rows.size(), 1u);
@@ -1149,7 +1146,8 @@ TEST(OltpFastPathIntegrationTest,
 
     // 2. Prepared unique secondary index `SELECT`
     {
-      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_uq_sel", {seed_code});
+      FusedReply rep =
+          RunFusedExtendedQuery(sp.fds[0], "w_uq_sel", {seed_code});
       ASSERT_TRUE(rep.ok) << "w_uq_sel r=" << r << " err=" << rep.error;
       ASSERT_EQ(rep.command_tag, "SELECT 1");
       ASSERT_EQ(rep.rows.size(), 1u);
@@ -1169,8 +1167,8 @@ TEST(OltpFastPathIntegrationTest,
 
     // 4. Prepared PK `UPDATE`
     {
-      FusedReply rep = RunFusedExtendedQuery(
-          sp.fds[0], "w_upd", {write_id_s, "42", "wire_upd"});
+      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_upd",
+                                             {write_id_s, "42", "wire_upd"});
       ASSERT_TRUE(rep.ok) << "w_upd r=" << r << " err=" << rep.error;
       ASSERT_EQ(rep.command_tag, "UPDATE 1");
       wire_latencies_us.push_back(rep.elapsed_us);
@@ -1178,8 +1176,7 @@ TEST(OltpFastPathIntegrationTest,
 
     // 5. Prepared PK `DELETE`
     {
-      FusedReply rep =
-          RunFusedExtendedQuery(sp.fds[0], "w_del", {write_id_s});
+      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_del", {write_id_s});
       ASSERT_TRUE(rep.ok) << "w_del r=" << r << " err=" << rep.error;
       ASSERT_EQ(rep.command_tag, "DELETE 1");
       wire_latencies_us.push_back(rep.elapsed_us);
@@ -1246,7 +1243,8 @@ TEST(OltpFastPathIntegrationTest,
   // Assert concurrent staging DDL and `AUTO-ANALYZE` actually executed and
   // bumped global `Catalog::ddl_epoch()`.
   const uint64_t final_ddl_epoch = db->catalog()->ddl_epoch();
-  const uint64_t ddl_cycles = staging_ddl_cycles.load(std::memory_order_relaxed);
+  const uint64_t ddl_cycles =
+      staging_ddl_cycles.load(std::memory_order_relaxed);
   const uint64_t aa_ticks = auto_analyze_ticks.load(std::memory_order_relaxed);
   EXPECT_GE(ddl_cycles, 3u);
   EXPECT_GE(aa_ticks, 2u);
@@ -1271,14 +1269,12 @@ TEST(OltpFastPathIntegrationTest,
   //   - `cache_invalidations == 0` across all 5 statements despite staging DDL
   //     and `AUTO-ANALYZE` ticks;
   //   - `custom_plan_executions == 0` (immediate 0-warmup adoption).
-  const uint64_t expected_embed_execs =
-      static_cast<uint64_t>(kEmbedRounds + 2);
+  const uint64_t expected_embed_execs = static_cast<uint64_t>(kEmbedRounds + 2);
   uint64_t total_point_plan_execs = 0;
   uint64_t total_mdl_cache_hits = 0;
   uint64_t total_cache_invalidations = 0;
 
-  for (const char* name :
-       {"e_pk_sel", "e_uq_sel", "e_ins", "e_upd", "e_del"}) {
+  for (const char* name : {"e_pk_sel", "e_uq_sel", "e_ins", "e_upd", "e_del"}) {
     auto st = embed_sess->GetPreparedStatementStats(name);
     ASSERT_TRUE(st.has_value()) << name;
     EXPECT_EQ(st->cache_invalidations, 0u) << name;
@@ -1331,8 +1327,7 @@ TEST(OltpFastPathIntegrationTest,
             << " idle_query_bytes=" << db->memory_pool()->QueryCurrentBytes()
             << std::endl;
 
-  ::testing::Test::RecordProperty("wire_ops",
-                                  static_cast<int>(total_wire_ops));
+  ::testing::Test::RecordProperty("wire_ops", static_cast<int>(total_wire_ops));
   ::testing::Test::RecordProperty("wire_ops_per_sec",
                                   FormatFixed(ops_per_sec, 1));
   ::testing::Test::RecordProperty("wire_p50_us", FormatFixed(lat.p50_us, 1));

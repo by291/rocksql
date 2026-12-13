@@ -346,9 +346,9 @@ Result<FunctionBindResult> ResolveSumAgg(const AggregateFunction& /*self*/,
   } else if (arg_type.id == TypeId::INTERVAL) {
     ret_type = LogicalType{TypeId::INTERVAL};
   } else {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function sum(" + arg_type.Name() +
-                             ") does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function sum(" + arg_type.Name() + ") does not exist");
   }
 
   return FunctionBindResult{.return_type = ret_type};
@@ -624,16 +624,17 @@ Status UpdateSumBatch(const AggregateExecSpec& spec,
         auto* st = reinterpret_cast<SumState*>(single_state + state_offset);
         bool has_val = st->has_value;
         double acc = st->float_sum;
-        Status st_loop = ForEachValidBatchRow(
-            count, row_indices, fmt, [&](size_t /*i*/, uint32_t phys) -> Status {
-              const double v = data[phys];
-              if (!has_val) {
-                acc = v;
-                has_val = true;
-                return Status::Ok();
-              }
-              return CheckedAddFloat8(acc, v, &acc);
-            });
+        Status st_loop =
+            ForEachValidBatchRow(count, row_indices, fmt,
+                                 [&](size_t /*i*/, uint32_t phys) -> Status {
+                                   const double v = data[phys];
+                                   if (!has_val) {
+                                     acc = v;
+                                     has_val = true;
+                                     return Status::Ok();
+                                   }
+                                   return CheckedAddFloat8(acc, v, &acc);
+                                 });
         if (!st_loop.ok()) {
           return st_loop;
         }
@@ -764,8 +765,8 @@ Status CombineSumBatch(const AggregateExecSpec& spec,
 
   auto combine_loop = [&]<typename MergeFn>(MergeFn merge_fn) -> Status {
     for (size_t i = 0; i < count; ++i) {
-      const auto* src = reinterpret_cast<const SumState*>(
-          src_group_states[i] + state_offset);
+      const auto* src =
+          reinterpret_cast<const SumState*>(src_group_states[i] + state_offset);
       if (!src->has_value) {
         continue;
       }
@@ -856,9 +857,9 @@ Result<FunctionBindResult> ResolveAvgAgg(const AggregateFunction& /*self*/,
   } else if (arg_type.id == TypeId::INTERVAL) {
     ret_type = LogicalType{TypeId::INTERVAL};
   } else {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function avg(" + arg_type.Name() +
-                             ") does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function avg(" + arg_type.Name() + ") does not exist");
   }
 
   return FunctionBindResult{.return_type = ret_type};
@@ -866,7 +867,8 @@ Result<FunctionBindResult> ResolveAvgAgg(const AggregateFunction& /*self*/,
 
 struct AvgState {
   int64_t count = 0;
-  bool has_value = false;  // Used strictly by FLOAT8 (`NUMERIC` keys off `count`).
+  bool has_value =
+      false;  // Used strictly by FLOAT8 (`NUMERIC` keys off `count`).
   Int128 int128_sum = 0;
   double float_sum = 0.0;
   Int128 num_sum_hi = 0;
@@ -1173,12 +1175,12 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
     if (group_states == nullptr) {
       Int128 local_sum = 0;
       size_t local_cnt = 0;
-      (void)ForEachValidBatchRow(
-          count, row_indices, fmt, [&](size_t /*i*/, uint32_t phys) {
-            local_sum += static_cast<Int128>(data[phys]);
-            ++local_cnt;
-            return Status::Ok();
-          });
+      (void)ForEachValidBatchRow(count, row_indices, fmt,
+                                 [&](size_t /*i*/, uint32_t phys) {
+                                   local_sum += static_cast<Int128>(data[phys]);
+                                   ++local_cnt;
+                                   return Status::Ok();
+                                 });
       auto* st = reinterpret_cast<AvgState*>(single_state + state_offset);
       if (Status err = CheckedAddCount64(&st->count, local_cnt); !err.ok()) {
         return err;
@@ -1215,7 +1217,8 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
         double acc = st->float_sum;
         int64_t cnt = st->count;
         Status st_loop = ForEachValidBatchRow(
-            count, row_indices, fmt, [&](size_t /*i*/, uint32_t phys) -> Status {
+            count, row_indices, fmt,
+            [&](size_t /*i*/, uint32_t phys) -> Status {
               if (__builtin_add_overflow(cnt, int64_t{1}, &cnt)) {
                 return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                                      "bigint out of range");
@@ -1363,8 +1366,8 @@ Status CombineAvgBatch(const AggregateExecSpec& spec,
 
   auto combine_loop = [&]<typename MergeFn>(MergeFn merge_fn) -> Status {
     for (size_t i = 0; i < count; ++i) {
-      const auto* src = reinterpret_cast<const AvgState*>(
-          src_group_states[i] + state_offset);
+      const auto* src =
+          reinterpret_cast<const AvgState*>(src_group_states[i] + state_offset);
       if (src->count == 0) {
         continue;
       }

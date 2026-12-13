@@ -88,7 +88,8 @@ bool AreColumnsCoveredBySecondaryIndex(
   return true;
 }
 
-bool ComputeIsCovering(const TableCatalogEntry& table, const IndexScanSpec& spec,
+bool ComputeIsCovering(const TableCatalogEntry& table,
+                       const IndexScanSpec& spec,
                        const std::vector<uint32_t>& projected_col_indices) {
   if (!spec.index.has_value()) {
     return false;
@@ -225,8 +226,7 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
 
     const auto& col_ref = static_cast<const BoundColumnRefExpr&>(*bin.left);
     const auto& pat_const = static_cast<const BoundConstantExpr&>(*bin.right);
-    if (pat_const.value.IsNull() ||
-        col_ref.return_type.id != TypeId::TEXT ||
+    if (pat_const.value.IsNull() || col_ref.return_type.id != TypeId::TEXT ||
         pat_const.value.Type().id != TypeId::TEXT) {
       return std::nullopt;
     }
@@ -263,7 +263,8 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
     pred.is_prefix_like = true;
     pred.bound_expr = std::make_unique<BoundConstantExpr>(
         Value::MakeText(analysis.literal_prefix));
-    const std::string upper = KeyCodec::PrefixUpperBound(analysis.literal_prefix);
+    const std::string upper =
+        KeyCodec::PrefixUpperBound(analysis.literal_prefix);
     if (!upper.empty()) {
       pred.like_upper_expr =
           std::make_unique<BoundConstantExpr>(Value::MakeText(upper));
@@ -440,8 +441,8 @@ bool AreIndexScanRangesIdentical(const IndexScanRange& a,
 // be dropped from the residual filter; returns `false` when `*low` and `expr`
 // cannot be ordered at plan time (e.g. `k >= $1 AND k >= $2`), preserving the
 // extra conjunct in the residual `LogicalFilter` for soundness.
-bool TightenLowerBound(std::optional<IndexKeyBound>* low,
-                       const BoundExpr& expr, bool inclusive) {
+bool TightenLowerBound(std::optional<IndexKeyBound>* low, const BoundExpr& expr,
+                       bool inclusive) {
   if (!low->has_value()) {
     *low = IndexKeyBound{expr.Clone(), inclusive};
     return true;
@@ -547,14 +548,14 @@ SingleRangeExtraction ExtractSingleRangeForKeyCols(
     // Once the equality prefix ends, consume range / prefix-LIKE bounds on
     // this column and stop matching deeper index key columns.
     for (size_t i = 0; i < extracted.size(); ++i) {
-      if (!extracted[i].has_value() ||
-          extracted[i]->table_col_idx != key_col) {
+      if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col) {
         continue;
       }
 
       if (extracted[i]->is_prefix_like) {
-        const bool lo_ok = TightenLowerBound(
-            &out.range.range_low, *extracted[i]->bound_expr, /*inclusive=*/true);
+        const bool lo_ok =
+            TightenLowerBound(&out.range.range_low, *extracted[i]->bound_expr,
+                              /*inclusive=*/true);
         bool hi_ok = true;
         if (extracted[i]->like_upper_expr.has_value()) {
           hi_ok = TightenUpperBound(&out.range.range_high,
@@ -621,15 +622,14 @@ void FinalizeCandidateEval(
     IndexCandidateEval* eval, const TableCatalogEntry& table,
     const std::optional<IndexCatalogEntry>& index,
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
-    const LogicalGet& get,
-    const std::set<uint32_t>& parent_needed_table_cols,
+    const LogicalGet& get, const std::set<uint32_t>& parent_needed_table_cols,
     const std::shared_ptr<const TableStats>& tbl_stats,
     const CatalogView& catalog, const CostParameters& cost_params,
     SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
   const bool all_points = eval->spec.AllPointLookups();
   eval->is_pk_point = eval->is_pk && all_points;
-  eval->is_unique_point = !eval->is_pk && index.has_value() &&
-                          index->is_unique && all_points;
+  eval->is_unique_point =
+      !eval->is_pk && index.has_value() && index->is_unique && all_points;
 
   eval->consumed_count = 0;
   for (bool c : eval->consumed) {
@@ -654,21 +654,20 @@ void FinalizeCandidateEval(
       }
     }
     std::vector<uint32_t> needed_vec(needed_cols.begin(), needed_cols.end());
-    eval->no_extra_lookup =
-        optimizer_detail::AreColumnsCoveredBySecondaryIndex(table, *index,
-                                                            needed_vec);
+    eval->no_extra_lookup = optimizer_detail::AreColumnsCoveredBySecondaryIndex(
+        table, *index, needed_vec);
   }
 
   const double est_table_rows =
       (tbl_stats != nullptr)
           ? std::max(1.0, CostModel::EstimateSeqScanRows(table, catalog))
           : CostModel::kDefaultTableRows;
-  const double sel = CostModel::EstimateIndexSpecSelectivity(
-      table, eval->spec, catalog, sel_cfg);
+  const double sel = CostModel::EstimateIndexSpecSelectivity(table, eval->spec,
+                                                             catalog, sel_cfg);
   double est_rows = est_table_rows * sel;
   if (all_points) {
-    est_rows = std::min(est_rows,
-                        static_cast<double>(eval->spec.ranges.size()));
+    est_rows =
+        std::min(est_rows, static_cast<double>(eval->spec.ranges.size()));
   }
   eval->est_scan_rows = est_rows;
   const StorageAccessPath path = CostModel::BuildIndexScanAccessPath(
@@ -686,8 +685,7 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const std::vector<uint32_t>& key_cols,
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
     const std::vector<std::optional<ExtractedPredicate>>& extracted,
-    const LogicalGet& get,
-    const std::set<uint32_t>& parent_needed_table_cols,
+    const LogicalGet& get, const std::set<uint32_t>& parent_needed_table_cols,
     const std::shared_ptr<const TableStats>& tbl_stats,
     const CatalogView& catalog, const CostParameters& cost_params,
     SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
@@ -734,8 +732,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const std::vector<std::optional<ExtractedPredicate>>& top_extracted,
     const std::vector<size_t>& or_conjunct_indices,
     const std::vector<std::vector<const BoundExpr*>>& branch_combos,
-    const LogicalGet& get,
-    const std::set<uint32_t>& parent_needed_table_cols,
+    const LogicalGet& get, const std::set<uint32_t>& parent_needed_table_cols,
     const std::shared_ptr<const TableStats>& tbl_stats,
     const CatalogView& catalog, const CostParameters& cost_params,
     SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
@@ -743,8 +740,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     return std::nullopt;
   }
 
-  ankerl::unordered_dense::set<size_t> active_or_set(or_conjunct_indices.begin(),
-                                           or_conjunct_indices.end());
+  ankerl::unordered_dense::set<size_t> active_or_set(
+      or_conjunct_indices.begin(), or_conjunct_indices.end());
 
   // Collect base (non-expanded) conjunct indices for merging into every branch.
   std::vector<size_t> base_indices;
@@ -795,8 +792,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
                               ? top_extracted[bi]->bound_expr->Clone()
                               : nullptr;
         if (top_extracted[bi]->like_upper_expr.has_value()) {
-          copy.like_upper_expr =
-              (*top_extracted[bi]->like_upper_expr)->Clone();
+          copy.like_upper_expr = (*top_extracted[bi]->like_upper_expr)->Clone();
         }
         copy.exact_consumable = top_extracted[bi]->exact_consumable;
         merged_preds.push_back(std::move(copy));
@@ -891,13 +887,17 @@ bool IsBetterM2RboCandidate(const IndexCandidateEval& a,
   // Single-row PK point lookup always beats multi-range/non-unique scans.
   const bool a_single_pk = a.is_pk_point && a.spec.ranges.size() == 1;
   const bool b_single_pk = b.is_pk_point && b.spec.ranges.size() == 1;
-  if (a_single_pk != b_single_pk) return a_single_pk;
-  if (a.is_pk_point != b.is_pk_point) return a.is_pk_point;
-  if (a.is_unique_point != b.is_unique_point) return a.is_unique_point;
+  if (a_single_pk != b_single_pk)
+    return a_single_pk;
+  if (a.is_pk_point != b.is_pk_point)
+    return a.is_pk_point;
+  if (a.is_unique_point != b.is_unique_point)
+    return a.is_unique_point;
   if (a.matched_prefix != b.matched_prefix) {
     return a.matched_prefix > b.matched_prefix;
   }
-  if (a.no_extra_lookup != b.no_extra_lookup) return a.no_extra_lookup;
+  if (a.no_extra_lookup != b.no_extra_lookup)
+    return a.no_extra_lookup;
   if (a.min_eq_prefix != b.min_eq_prefix) {
     return a.min_eq_prefix > b.min_eq_prefix;
   }
@@ -907,7 +907,8 @@ bool IsBetterM2RboCandidate(const IndexCandidateEval& a,
   if (a.spec.ranges.size() != b.spec.ranges.size()) {
     return a.spec.ranges.size() < b.spec.ranges.size();
   }
-  if (a.is_pk != b.is_pk) return a.is_pk;
+  if (a.is_pk != b.is_pk)
+    return a.is_pk;
   return a.tie_index_id < b.tie_index_id;
 }
 
@@ -1064,9 +1065,8 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
       }
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, idx_opt, key_cols, conjuncts, extracted,
-          {info.conjunct_idx}, combos, get, parent_needed_table_cols,
-          tbl_stats, catalog, cost_params, sel_cfg,
-          ctx.config.max_parallel_workers));
+          {info.conjunct_idx}, combos, get, parent_needed_table_cols, tbl_stats,
+          catalog, cost_params, sel_cfg, ctx.config.max_parallel_workers));
     }
 
     // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
@@ -1277,10 +1277,10 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
           all_exact = false;
           break;
         }
-        const uint64_t ikey = best_d->spec.index.has_value()
-                                  ? static_cast<uint64_t>(
-                                        best_d->spec.index->index_id)
-                                  : 0ULL;
+        const uint64_t ikey =
+            best_d->spec.index.has_value()
+                ? static_cast<uint64_t>(best_d->spec.index->index_id)
+                : 0ULL;
         chosen.push_back(
             DisjBranch{ikey, std::move(best_d->spec), best_d->est_scan_rows});
       }
@@ -1502,9 +1502,9 @@ FilterIndexEvalResult EvaluateFilterIndexCandidates(
     }
   }
 
-  CoreFilterIndexEval core = EvaluateFilterIndexCore(
-      get, filter_predicate, parent_needed_table_cols,
-      ctx.config.toggles.enable_multi_index_scan, ctx);
+  CoreFilterIndexEval core =
+      EvaluateFilterIndexCore(get, filter_predicate, parent_needed_table_cols,
+                              ctx.config.toggles.enable_multi_index_scan, ctx);
   out.has_stats = core.has_stats;
 
   // Clone unconsumed conjuncts into each candidate's residual predicate so

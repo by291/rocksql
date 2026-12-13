@@ -39,8 +39,7 @@ namespace {
 class ViewSchemaSearchPathTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -69,8 +68,8 @@ class ViewSchemaSearchPathTest : public ::testing::Test {
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
     auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                          << "\n  error: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -221,12 +220,11 @@ TEST_F(ViewSchemaSearchPathTest, ViewLifecycleExpansionAndCboOptimization) {
 
   // Create view under `search_path = s1` with explicit column aliases.
   ExecOk(*sess, "SET search_path = s1");
-  EXPECT_EQ(
-      ExecOk(*sess,
-             "CREATE VIEW adult_users (uid, uname, uage) AS "
-             "SELECT id, name, age FROM users WHERE age >= 25")
-          .command_tag,
-      "CREATE VIEW");
+  EXPECT_EQ(ExecOk(*sess,
+                   "CREATE VIEW adult_users (uid, uname, uage) AS "
+                   "SELECT id, name, age FROM users WHERE age >= 25")
+                .command_tag,
+            "CREATE VIEW");
 
   // Validation errors on CREATE VIEW: excess column aliases, duplicate column
   // names, and positional parameters.
@@ -248,7 +246,8 @@ TEST_F(ViewSchemaSearchPathTest, ViewLifecycleExpansionAndCboOptimization) {
   // Switch `search_path = s2` (where `s2.users` shadows `s1.users`): querying
   // `s1.adult_users` MUST still bind `users` against `s1.users`!
   ExecOk(*sess, "SET search_path = s2");
-  auto q_iso = ExecOk(*sess, "SELECT uid, uname FROM s1.adult_users ORDER BY uid");
+  auto q_iso =
+      ExecOk(*sess, "SELECT uid, uname FROM s1.adult_users ORDER BY uid");
   ASSERT_EQ(q_iso.rows.size(), 2u);
   EXPECT_EQ(q_iso.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(q_iso.rows[0][1].GetText(), "Alice");
@@ -257,10 +256,10 @@ TEST_F(ViewSchemaSearchPathTest, ViewLifecycleExpansionAndCboOptimization) {
 
   // Outer CTE with the same name as a base table (`users`) MUST NOT leak into
   // the view body (`cte_scope = nullptr`).
-  auto q_cte_iso = ExecOk(
-      *sess,
-      "WITH users AS (SELECT 777 AS id, 'Fake' AS name, 99 AS age) "
-      "SELECT uid, uname FROM s1.adult_users ORDER BY uid");
+  auto q_cte_iso =
+      ExecOk(*sess,
+             "WITH users AS (SELECT 777 AS id, 'Fake' AS name, 99 AS age) "
+             "SELECT uid, uname FROM s1.adult_users ORDER BY uid");
   ASSERT_EQ(q_cte_iso.rows.size(), 2u);
   EXPECT_EQ(q_cte_iso.rows[0][1].GetText(), "Alice");
 
@@ -280,7 +279,8 @@ TEST_F(ViewSchemaSearchPathTest, ViewLifecycleExpansionAndCboOptimization) {
          "SELECT g, 'user_' || g::TEXT, 40 + (g % 50), 'BOS' "
          "FROM generate_series(10, 200) AS g");
   ExecOk(*sess, "ANALYZE s1.users");
-  auto exp_pk = ExecOk(*sess, "EXPLAIN SELECT uname FROM s1.adult_users WHERE uid = 1");
+  auto exp_pk =
+      ExecOk(*sess, "EXPLAIN SELECT uname FROM s1.adult_users WHERE uid = 1");
   std::string pk_plan;
   for (const auto& row : exp_pk.rows) {
     pk_plan += row[0].GetText() + "\n";
@@ -315,11 +315,10 @@ TEST_F(ViewSchemaSearchPathTest, ViewLifecycleExpansionAndCboOptimization) {
              "SELECT id, name, age, city FROM users WHERE age >= 25")
           .command_tag,
       "CREATE VIEW");
-  EXPECT_EQ(
-      ExecOk(*sess, "SELECT ucity FROM adult_users WHERE uid = 1")
-          .rows[0][0]
-          .GetText(),
-      "NYC");
+  EXPECT_EQ(ExecOk(*sess, "SELECT ucity FROM adult_users WHERE uid = 1")
+                .rows[0][0]
+                .GetText(),
+            "NYC");
 
   ExpectError(*sess,
               "CREATE OR REPLACE VIEW adult_users (uid, uname) AS "
@@ -374,7 +373,8 @@ TEST_F(ViewSchemaSearchPathTest, ViewDependenciesDropAlterAndPersistence) {
   ExecOk(*sess, "INSERT INTO t VALUES (1, 100, 'drop_me')");
   ExecOk(*sess, "CREATE VIEW v1 AS SELECT id, used_col FROM t");
   ExecOk(*sess, "CREATE VIEW v2 AS SELECT id, used_col * 2 AS doubled FROM v1");
-  ExecOk(*sess, "CREATE VIEW v3 AS SELECT id, doubled + 1 AS final_val FROM v2");
+  ExecOk(*sess,
+         "CREATE VIEW v3 AS SELECT id, doubled + 1 AS final_val FROM v2");
 
   // `ALTER TABLE`: unused column can be renamed, altered, and dropped cleanly!
   ExecOk(*sess, "ALTER TABLE t RENAME COLUMN unused_col TO unused_renamed");
@@ -400,8 +400,9 @@ TEST_F(ViewSchemaSearchPathTest, ViewDependenciesDropAlterAndPersistence) {
   // Leaf view `v3` CAN be renamed cleanly (no view depends on it).
   EXPECT_EQ(ExecOk(*sess, "ALTER VIEW v3 RENAME TO v3_renamed").command_tag,
             "ALTER VIEW");
-  EXPECT_EQ(ExecOk(*sess, "SELECT final_val FROM v3_renamed").rows[0][0].GetInt4(),
-            201);
+  EXPECT_EQ(
+      ExecOk(*sess, "SELECT final_val FROM v3_renamed").rows[0][0].GetInt4(),
+      201);
   EXPECT_EQ(ExecOk(*sess, "ALTER VIEW IF EXISTS no_such_view RENAME TO x")
                 .command_tag,
             "ALTER VIEW");
@@ -419,8 +420,9 @@ TEST_F(ViewSchemaSearchPathTest, ViewDependenciesDropAlterAndPersistence) {
   ExecOk(*sess, "ROLLBACK TO SAVEPOINT sp_chk");
   ExpectError(*sess, "SELECT * FROM v3_renamed", SqlState::UNDEFINED_TABLE);
   ExecOk(*sess, "ROLLBACK TO SAVEPOINT sp_drop_col");
-  EXPECT_EQ(ExecOk(*sess, "SELECT final_val FROM v3_renamed").rows[0][0].GetInt4(),
-            201);
+  EXPECT_EQ(
+      ExecOk(*sess, "SELECT final_val FROM v3_renamed").rows[0][0].GetInt4(),
+      201);
   ExecOk(*sess, "COMMIT");
 
   // Reopen RocksDB and verify views, dependencies, and query execution survive!
@@ -603,8 +605,8 @@ TEST_F(ViewSchemaSearchPathTest, EdgeCasesAndRegressions) {
          "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 "
          "  ORDER BY n LIMIT (SELECT MAX(id) FROM rcte_dep_tbl)"
          ") SELECT n FROM r");
-  EXPECT_EQ(ExecOk(*sess, "SELECT COUNT(*) FROM rcte_dep_v").rows[0][0].GetInt8(),
-            2);
+  EXPECT_EQ(
+      ExecOk(*sess, "SELECT COUNT(*) FROM rcte_dep_v").rows[0][0].GetInt8(), 2);
   ExpectError(*sess, "DROP TABLE rcte_dep_tbl",
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
   ExecOk(*sess, "DROP VIEW rcte_dep_v");
@@ -677,18 +679,17 @@ TEST_F(ViewSchemaSearchPathTest, ConcurrentZeroTlsContextIsolation) {
                 r_agg.rows[0][1].GetText() == "east",
             "east parallel scan returned unexpected result");
 
-      auto r_vis = ExecOk(
-          *s,
-          "SELECT pg_table_is_visible('s_east.items'::regclass), "
-          "pg_table_is_visible('s_west.items'::regclass)");
+      auto r_vis =
+          ExecOk(*s,
+                 "SELECT pg_table_is_visible('s_east.items'::regclass), "
+                 "pg_table_is_visible('s_west.items'::regclass)");
       check(r_vis.rows.size() == 1u && r_vis.rows[0][0].GetBool() &&
                 !r_vis.rows[0][1].GetBool(),
             "east pg_table_is_visible mismatch");
 
-      auto r_cat = ExecOk(
-          *s,
-          "SELECT COUNT(*) FROM pg_catalog.pg_class "
-          "WHERE relname = 'ryow_tmp'");
+      auto r_cat = ExecOk(*s,
+                          "SELECT COUNT(*) FROM pg_catalog.pg_class "
+                          "WHERE relname = 'ryow_tmp'");
       check(r_cat.rows.size() == 1u && r_cat.rows[0][0].GetInt8() == 0,
             "east session observed uncommitted ryow_tmp");
     }
@@ -742,10 +743,10 @@ TEST_F(ViewSchemaSearchPathTest, ConcurrentZeroTlsContextIsolation) {
             "UTC session observed wrong timezone");
 
       auto bad_create = s->Execute("CREATE TABLE orphan_empty_sp (id INT)");
-      check(!bad_create.ok() &&
-                bad_create.status().sql_state() ==
-                    SqlState::INVALID_SCHEMA_NAME,
-            "empty search_path unexpectedly permitted unqualified CREATE TABLE");
+      check(
+          !bad_create.ok() &&
+              bad_create.status().sql_state() == SqlState::INVALID_SCHEMA_NAME,
+          "empty search_path unexpectedly permitted unqualified CREATE TABLE");
 
       auto r_view = ExecOk(*s, "SELECT cnt, lbl FROM public.v_east");
       check(r_view.rows.size() == 1u && r_view.rows[0][0].GetInt8() == 200 &&
@@ -768,20 +769,17 @@ TEST_F(ViewSchemaSearchPathTest, ConcurrentZeroTlsContextIsolation) {
       check(r_val.rows.size() == 1u && r_val.rows[0][0].GetInt4() == 99,
             "ryow session failed to read uncommitted table");
 
-      auto r_cat = ExecOk(
-          *s,
-          "SELECT relname FROM pg_catalog.pg_class "
-          "WHERE relname = 'ryow_tmp'");
-      check(r_cat.rows.size() == 1u &&
-                r_cat.rows[0][0].GetText() == "ryow_tmp",
+      auto r_cat = ExecOk(*s,
+                          "SELECT relname FROM pg_catalog.pg_class "
+                          "WHERE relname = 'ryow_tmp'");
+      check(r_cat.rows.size() == 1u && r_cat.rows[0][0].GetText() == "ryow_tmp",
             "ryow session did not see uncommitted table in pg_class");
 
       ExecOk(*s, "ROLLBACK");
 
-      auto r_gone = ExecOk(
-          *s,
-          "SELECT COUNT(*) FROM pg_catalog.pg_class "
-          "WHERE relname = 'ryow_tmp'");
+      auto r_gone = ExecOk(*s,
+                           "SELECT COUNT(*) FROM pg_catalog.pg_class "
+                           "WHERE relname = 'ryow_tmp'");
       check(r_gone.rows.size() == 1u && r_gone.rows[0][0].GetInt8() == 0,
             "ryow_tmp leaked after ROLLBACK");
     }

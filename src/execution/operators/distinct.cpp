@@ -86,7 +86,9 @@ DistinctState::DistinctState(const ExecContext* ctx,
       spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       ht(&tracker) {}
 
-DistinctState::~DistinctState() noexcept { Cleanup(); }
+DistinctState::~DistinctState() noexcept {
+  Cleanup();
+}
 
 void DistinctState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
@@ -639,11 +641,11 @@ Status LoadSingleDistinctPartition(
           part.depth < DistinctState::kMaxPartitionDepth &&
           state->tracker.ShouldSpill(growth_bytes)) {
         PartitionedSpillWriter children;
-        children.Init(
-            DistinctState::kNumPartitions, state->spill_dir,
-            fmt::format("distinct_d{}", part.depth + 1),
-            SpillCompressionForExec(state->exec_ctx),
-            SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
+        children.Init(DistinctState::kNumPartitions, state->spill_dir,
+                      fmt::format("distinct_d{}", part.depth + 1),
+                      SpillCompressionForExec(state->exec_ctx),
+                      SpillEngineForExec(state->exec_ctx),
+                      &state->spill_scratch_pool);
 
         // 1. Spill all already-buffered unique rows from `state->tuples`.
         for (uint64_t row_id = 0; row_id < state->tuples->RowCount();
@@ -660,8 +662,7 @@ Status LoadSingleDistinctPartition(
           if (Status st = layout.SerializeRow(row_ptr, &spill_buf); !st.ok()) {
             return st;
           }
-          if (Status st =
-                  children.AppendRecord(PartitionOfHash(rh), spill_buf);
+          if (Status st = children.AppendRecord(PartitionOfHash(rh), spill_buf);
               !st.ok()) {
             return st;
           }
@@ -713,8 +714,8 @@ Status LoadSingleDistinctPartition(
         for (size_t c = 0; c < children.NumPartitions(); ++c) {
           SpillPartitionHandle ch = children.TakePartition(c);
           if (!ch.Empty()) {
-            out_children->push_back(DistinctState::PendingPartition{
-                std::move(ch), part.depth + 1});
+            out_children->push_back(
+                DistinctState::PendingPartition{std::move(ch), part.depth + 1});
           }
         }
         children.Reset();
@@ -768,8 +769,8 @@ Status DistinctSource::LoadNextPartition() {
     state_->pending_partitions.pop_back();
     cursor_ = 0;
 
-    if (Status st = LoadSingleDistinctPartition(
-            state_.get(), std::move(part), &state_->pending_partitions);
+    if (Status st = LoadSingleDistinctPartition(state_.get(), std::move(part),
+                                                &state_->pending_partitions);
         !st.ok()) {
       return st;
     }
@@ -1057,8 +1058,8 @@ DistinctSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     return gs;
   }
 
-  const uint32_t eff_w = static_cast<uint32_t>(
-      std::min<size_t>(req.max_workers, part_count));
+  const uint32_t eff_w =
+      static_cast<uint32_t>(std::min<size_t>(req.max_workers, part_count));
   gs->effective_workers_cap = eff_w;
 
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
@@ -1082,8 +1083,8 @@ DistinctSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 std::unique_ptr<PhysicalSource> DistinctSource::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
     uint32_t /*worker_id*/) const {
-  auto typed = std::static_pointer_cast<DistinctGlobalState>(
-      std::move(global_state));
+  auto typed =
+      std::static_pointer_cast<DistinctGlobalState>(std::move(global_state));
   return std::make_unique<DistinctWorkerSource>(std::move(typed));
 }
 

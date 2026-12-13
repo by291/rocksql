@@ -40,8 +40,7 @@ namespace {
 class StreamingPortalTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -66,8 +65,8 @@ class StreamingPortalTest : public ::testing::Test {
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
     auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                          << "\n  error: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -87,13 +86,11 @@ TEST_F(StreamingPortalTest, LazyMaxRowsBoundariesAndExhaustedReuse) {
 
   // (a) Lazy evaluation proof: row 5000 triggers `1 / 0`, yet fetching only
   //     5 rows and closing the portal succeeds without ever evaluating row 5000.
-  ASSERT_TRUE(
-      sess->Parse(
-              "s_lazy",
-              "SELECT g, CASE WHEN g = 5000 THEN 1 / 0 ELSE g END "
-              "FROM generate_series(1, 10000) AS g",
-              {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("s_lazy",
+                          "SELECT g, CASE WHEN g = 5000 THEN 1 / 0 ELSE g END "
+                          "FROM generate_series(1, 10000) AS g",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_lazy", "s_lazy", {}).ok());
 
   auto slice = sess->ExecutePortal("p_lazy", /*max_rows=*/5);
@@ -148,20 +145,18 @@ TEST_F(StreamingPortalTest, LazyMaxRowsBoundariesAndExhaustedReuse) {
 // 2. DML RETURNING Pagination, Interleaved IN_TXN Updates & Savepoint Recovery
 // =============================================================================
 
-TEST_F(StreamingPortalTest,
-       DmlReturningInterleavedInTxnAndSavepointRecovery) {
+TEST_F(StreamingPortalTest, DmlReturningInterleavedInTxnAndSavepointRecovery) {
   auto sess = MakeSession();
 
   ExecOk(*sess, "CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)");
 
   // (a) `INSERT ... RETURNING` streamed in 600-row slices.
-  ASSERT_TRUE(
-      sess->Parse("s_ins",
-                  "INSERT INTO items "
-                  "SELECT g, g * 10 FROM generate_series(1, 2500) AS g "
-                  "RETURNING id",
-                  {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("s_ins",
+                          "INSERT INTO items "
+                          "SELECT g, g * 10 FROM generate_series(1, 2500) AS g "
+                          "RETURNING id",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_ins", "s_ins", {}).ok());
 
   size_t total_ret = 0;
@@ -286,9 +281,8 @@ TEST_F(StreamingPortalTest,
   // (c) `SimpleQueryStream` multi-batch wire encoding across 10,000 rows +
   //     mid-stream `1/0` error unwinding.
   ASSERT_TRUE(
-      sess->BeginSimpleQueryStream(
-              "SELECT g, 'payload_' || g::text "
-              "FROM generate_series(1, 10000) AS g")
+      sess->BeginSimpleQueryStream("SELECT g, 'payload_' || g::text "
+                                   "FROM generate_series(1, 10000) AS g")
           .ok());
 
   auto start_res = sess->StartNextSimpleStatement();
@@ -323,9 +317,9 @@ TEST_F(StreamingPortalTest,
 
   uint64_t fetched = 0;
   wire_detail::PgWireBatchSink big_sink;
-  auto first_wire = sess->ExecutePortalBatch("p_big", /*max_rows=*/0,
-                                             /*is_first_batch=*/true, &fetched,
-                                             big_sink);
+  auto first_wire =
+      sess->ExecutePortalBatch("p_big", /*max_rows=*/0,
+                               /*is_first_batch=*/true, &fetched, big_sink);
   ASSERT_TRUE(first_wire.ok());
   EXPECT_FALSE(first_wire.value().finished);
   EXPECT_GT(fetched, 0u);
@@ -347,11 +341,10 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
   // (a) Direct mid-stream `22012` error during `ExecutePortal` must latch the
   //     error so re-executing the same portal never returns `Ok` with an empty
   //     `CommandComplete("")`.
-  ASSERT_TRUE(sess->Parse(
-                      "s_err",
-                      "SELECT g, 1 / (g - 5000) "
-                      "FROM generate_series(1, 10000) AS g",
-                      {})
+  ASSERT_TRUE(sess->Parse("s_err",
+                          "SELECT g, 1 / (g - 5000) "
+                          "FROM generate_series(1, 10000) AS g",
+                          {})
                   .ok());
   ASSERT_TRUE(sess->BindText("p_err", "s_err", {}).ok());
 
@@ -365,9 +358,9 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
 
   uint64_t fetched = 0;
   wire_detail::PgWireBatchSink err_sink;
-  auto r3 = sess->ExecutePortalBatch("p_err", /*max_rows=*/0,
-                                     /*is_first_batch=*/true, &fetched,
-                                     err_sink);
+  auto r3 =
+      sess->ExecutePortalBatch("p_err", /*max_rows=*/0,
+                               /*is_first_batch=*/true, &fetched, err_sink);
   ASSERT_FALSE(r3.ok());
   EXPECT_EQ(r3.status().sql_state(), SqlState::DIVISION_BY_ZERO);
   ASSERT_TRUE(sess->ClosePortal("p_err").ok());
@@ -393,7 +386,9 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
   //     must cleanly return `57P01` without dereferencing freed `simple_stream_`.
   auto sess_term_simple = MakeSession();
   const std::string pid_simple =
-      ExecOk(*sess_term_simple, "SELECT pg_backend_pid()").rows[0][0].ToPgText();
+      ExecOk(*sess_term_simple, "SELECT pg_backend_pid()")
+          .rows[0][0]
+          .ToPgText();
   ASSERT_TRUE(
       sess_term_simple
           ->BeginSimpleQueryStream(
@@ -429,18 +424,18 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
   ASSERT_TRUE(sess_term_ext->BindText("p_term", "s_term", {}).ok());
   uint64_t term_fetched = 0;
   wire_detail::PgWireBatchSink term_ext_sink1;
-  auto b1 = sess_term_ext->ExecutePortalBatch(
-      "p_term", /*max_rows=*/2, /*is_first_batch=*/true, &term_fetched,
-      term_ext_sink1);
+  auto b1 = sess_term_ext->ExecutePortalBatch("p_term", /*max_rows=*/2,
+                                              /*is_first_batch=*/true,
+                                              &term_fetched, term_ext_sink1);
   ASSERT_TRUE(b1.ok());
   EXPECT_TRUE(b1.value().suspended);
 
   ExecOk(*sess, "SELECT pg_terminate_backend(" + pid_ext + ")");
   uint64_t term_fetched2 = 0;
   wire_detail::PgWireBatchSink term_ext_sink2;
-  auto b2 = sess_term_ext->ExecutePortalBatch(
-      "p_term", /*max_rows=*/0, /*is_first_batch=*/true, &term_fetched2,
-      term_ext_sink2);
+  auto b2 = sess_term_ext->ExecutePortalBatch("p_term", /*max_rows=*/0,
+                                              /*is_first_batch=*/true,
+                                              &term_fetched2, term_ext_sink2);
   ASSERT_FALSE(b2.ok());
   EXPECT_EQ(b2.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
   sess_term_ext.reset();
@@ -456,9 +451,8 @@ TEST_F(StreamingPortalTest,
   // 1. Verify `PgWireBatchSink` yields strictly on both target-byte cap (across
   //    chunk boundaries) and row cap, emitting all rows with exact terminal
   //    `CommandComplete`.
-  ASSERT_TRUE(sess->BeginSimpleQueryStream(
-                      "SELECT g, repeat('x', 32) "
-                      "FROM generate_series(1, 5000) AS g")
+  ASSERT_TRUE(sess->BeginSimpleQueryStream("SELECT g, repeat('x', 32) "
+                                           "FROM generate_series(1, 5000) AS g")
                   .ok());
   auto st = sess->StartNextSimpleStatement();
   ASSERT_TRUE(st.ok());
@@ -487,9 +481,9 @@ TEST_F(StreamingPortalTest,
 
   // Verify row-cap slicing inside a single chunk (`max_rows = 50` with huge
   // byte cap).
-  ASSERT_TRUE(sess->BeginSimpleQueryStream(
-                      "SELECT g FROM generate_series(1, 130) AS g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->BeginSimpleQueryStream("SELECT g FROM generate_series(1, 130) AS g")
+          .ok());
   auto st_row = sess->StartNextSimpleStatement();
   ASSERT_TRUE(st_row.ok());
   size_t row_bounded_batches = 0;

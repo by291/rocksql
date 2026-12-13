@@ -250,7 +250,8 @@ TEST(DmlIndexParserBinderTest, TransactionControlParsingAndRejections) {
     auto p = Parser::Parse(
         "BEGIN READ ONLY;"
         "BEGIN READ WRITE;"
-        "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY, NOT DEFERRABLE;"
+        "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY, NOT "
+        "DEFERRABLE;"
         "BEGIN READ ONLY, READ WRITE;");
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 4u);
@@ -384,8 +385,7 @@ TEST(DmlIndexParserBinderTest, TransactionControlParsingAndRejections) {
     auto b2 = Binder::Bind(*p.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     ASSERT_EQ(b2.value()->kind, BoundStmtKind::SET_SESSION_CHARACTERISTICS);
-    auto* bsc =
-        static_cast<BoundSetSessionCharacteristics*>(b2.value().get());
+    auto* bsc = static_cast<BoundSetSessionCharacteristics*>(b2.value().get());
     EXPECT_EQ(bsc->isolation_level, IsolationLevel::READ_COMMITTED);
     EXPECT_EQ(bsc->access_mode, AccessMode::READ_ONLY);
   }
@@ -393,7 +393,8 @@ TEST(DmlIndexParserBinderTest, TransactionControlParsingAndRejections) {
   // 5. Unsupported PG transaction / 2PC variants -> 0A000.
   const char* unsupported_sqls[] = {
       "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
-      "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+      "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ "
+      "UNCOMMITTED",
       "SET LOCAL TRANSACTION READ ONLY",
       "SET TRANSACTION SNAPSHOT '000003A1-1'",
       "PREPARE TRANSACTION 'tx1'",
@@ -431,8 +432,8 @@ TEST(DmlIndexParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
                         bool is_default, bool is_reset, bool is_reset_all,
                         std::string_view value_text) {
     ASSERT_EQ(ok_stmts.value()[idx]->kind, ast::StmtKind::SET_GUC) << idx;
-    const auto* g = static_cast<const ast::SetGucStmt*>(
-        ok_stmts.value()[idx].get());
+    const auto* g =
+        static_cast<const ast::SetGucStmt*>(ok_stmts.value()[idx].get());
     EXPECT_EQ(g->name, name) << idx;
     EXPECT_EQ(g->is_local, is_local) << idx;
     EXPECT_EQ(g->is_default, is_default) << idx;
@@ -456,14 +457,14 @@ TEST(DmlIndexParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
   expect_set(11, "search_path", false, false, false, false, "public");
 
   ASSERT_EQ(ok_stmts.value()[12]->kind, ast::StmtKind::SHOW_GUC);
-  EXPECT_EQ(static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[12].get())
-                ->name,
-            "statement_timeout");
+  EXPECT_EQ(
+      static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[12].get())->name,
+      "statement_timeout");
 
   ASSERT_EQ(ok_stmts.value()[13]->kind, ast::StmtKind::SHOW_GUC);
-  EXPECT_EQ(static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[13].get())
-                ->name,
-            "transaction_isolation");
+  EXPECT_EQ(
+      static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[13].get())->name,
+      "transaction_isolation");
 
   for (const char* unsup_sql : {
            "SHOW ALL",
@@ -477,7 +478,8 @@ TEST(DmlIndexParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
   }
 }
 
-TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
+TEST(DmlIndexParserBinderTest,
+     IndexUpdateDeleteValidationAndBetweenInDesugaring) {
   TempCatalogEnv env("rocksql_m2_idx_dml_test");
 
   // Table without explicit PK has hidden `_rowid` that cannot be referenced,
@@ -563,9 +565,9 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   // UPDATE alias scoping, string literal coercion, NULL assignment, and errors
   {
     auto p = Parser::Parse(
-        "UPDATE items AS i SET a = '12', b = NULL, flag = 't' "
-        "WHERE i.a BETWEEN 1 AND 10")
-        .value();
+                 "UPDATE items AS i SET a = '12', b = NULL, flag = 't' "
+                 "WHERE i.a BETWEEN 1 AND 10")
+                 .value();
     auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* u = static_cast<BoundUpdate*>(b.value().get());
@@ -586,8 +588,8 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
               SqlState::UNDEFINED_COLUMN);
   }
   {
-    auto p = Parser::Parse("UPDATE items AS i SET a = 1 WHERE items.a = 1")
-                 .value();
+    auto p =
+        Parser::Parse("UPDATE items AS i SET a = 1 WHERE items.a = 1").value();
     EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_TABLE);
   }
@@ -610,10 +612,10 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   // Verify BETWEEN / NOT BETWEEN / IN / NOT IN desugared AST shapes and binding
   {
     auto p = Parser::Parse(
-        "SELECT a BETWEEN 1 AND 5, a NOT BETWEEN 1 AND 5, "
-        "       a IN (7), a IN (1, 2, 3), a NOT IN (4, NULL) "
-        "FROM items WHERE a NOT IN (10, 20)")
-        .value();
+                 "SELECT a BETWEEN 1 AND 5, a NOT BETWEEN 1 AND 5, "
+                 "       a IN (7), a IN (1, 2, 3), a NOT IN (4, NULL) "
+                 "FROM items WHERE a NOT IN (10, 20)")
+                 .value();
     auto* sel = static_cast<ast::SelectStmt*>(p[0].get());
     ASSERT_EQ(sel->targets.size(), 5u);
 
@@ -667,7 +669,8 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   }
 }
 
-TEST(DmlIndexParserBinderTest, ParsesForUpdateShareClausesAndRejectsNestedContexts) {
+TEST(DmlIndexParserBinderTest,
+     ParsesForUpdateShareClausesAndRejectsNestedContexts) {
   auto ok_stmts = Parser::Parse(
       "SELECT id FROM t FOR UPDATE;"
       "SELECT id FROM t FOR NO KEY UPDATE NOWAIT;"
@@ -762,12 +765,14 @@ TEST(DmlIndexParserBinderTest, ParsesForUpdateShareClausesAndRejectsNestedContex
   }
 
   // Schema-qualified OF relation rejects with 42601.
-  auto qual_of = Parser::Parse("SELECT id FROM public.t FOR UPDATE OF public.t");
+  auto qual_of =
+      Parser::Parse("SELECT id FROM public.t FOR UPDATE OF public.t");
   EXPECT_FALSE(qual_of.ok());
   EXPECT_EQ(qual_of.status().sql_state(), SqlState::SYNTAX_ERROR);
 }
 
-TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
+TEST(DmlIndexParserBinderTest,
+     BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
   TempCatalogEnv env("rocksql_m2_bind_lock_rows_test");
 
   CreateTableRequest r1;
@@ -846,9 +851,9 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
         "SELECT t1.id FROM t1 LEFT JOIN (SELECT id FROM t2) s ON t1.id = s.id "
         "FOR UPDATE OF t1");
     ASSERT_TRUE(b_sub.ok()) << b_sub.status().message();
-    ASSERT_EQ(static_cast<const BoundSelect*>(b_sub.value().get())
-                  ->row_locks.size(),
-              1u);
+    ASSERT_EQ(
+        static_cast<const BoundSelect*>(b_sub.value().get())->row_locks.size(),
+        1u);
   }
 
   // 3. Rejections with 0A000 (nullable outer-join side, GROUP BY, HAVING,
@@ -859,7 +864,8 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
       "SELECT * FROM t1 RIGHT JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
       "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
       "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR SHARE OF t2",
-      "SELECT * FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) JOIN t3 ON t1.id = t3.id FOR UPDATE OF t2",
+      "SELECT * FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) JOIN t3 ON t1.id = "
+      "t3.id FOR UPDATE OF t2",
       "SELECT id FROM t1 GROUP BY id FOR UPDATE",
       "SELECT id FROM t1 GROUP BY id HAVING id > 0 FOR UPDATE",
       "SELECT COUNT(*) FROM t1 FOR UPDATE",
@@ -900,7 +906,8 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
     cfg.sync_wal = false;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
-    ASSERT_TRUE(sess->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT)").ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT)").ok());
 
     ASSERT_TRUE(sess->Execute("BEGIN READ ONLY").ok());
     auto ro_sel = sess->Execute("SELECT id FROM acct FOR UPDATE");
@@ -931,7 +938,8 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
   }
 }
 
-TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGucs) {
+TEST(DmlIndexParserBinderTest,
+     SerializableDeferrableParsingBindingAndSessionGucs) {
   TempCatalogEnv env("rocksql_m2_ser_def_pb_test");
 
   // 1. Parse and bind SERIALIZABLE and [NOT] DEFERRABLE (including
@@ -996,8 +1004,7 @@ TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGuc
 
     auto b7 = Binder::Bind(*p.value()[7], env.catalog->View());
     ASSERT_TRUE(b7.ok()) << b7.status().message();
-    auto* bssc =
-        static_cast<BoundSetSessionCharacteristics*>(b7.value().get());
+    auto* bssc = static_cast<BoundSetSessionCharacteristics*>(b7.value().get());
     EXPECT_EQ(bssc->isolation_level, IsolationLevel::SERIALIZABLE);
     EXPECT_EQ(bssc->access_mode, AccessMode::READ_ONLY);
     EXPECT_EQ(bssc->deferrable, true);
@@ -1035,10 +1042,10 @@ TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGuc
     // Initial deferrable GUCs are "off" and read-only to SET/RESET.
     EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "off");
     EXPECT_EQ(show_guc(sess.get(), "default_transaction_deferrable"), "off");
-    for (const char* ro_sql : {"SET transaction_deferrable = 'on'",
-                               "RESET transaction_deferrable",
-                               "SET default_transaction_deferrable = 'on'",
-                               "RESET default_transaction_deferrable"}) {
+    for (const char* ro_sql :
+         {"SET transaction_deferrable = 'on'", "RESET transaction_deferrable",
+          "SET default_transaction_deferrable = 'on'",
+          "RESET default_transaction_deferrable"}) {
       auto ro_res = sess->Execute(ro_sql);
       EXPECT_FALSE(ro_res.ok()) << ro_sql;
       EXPECT_EQ(ro_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
@@ -1063,10 +1070,9 @@ TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGuc
 
     // Plain EXPLAIN does not consume a snapshot or block SET TRANSACTION.
     ASSERT_TRUE(sess->Execute("EXPLAIN SELECT * FROM items").ok());
-    ASSERT_TRUE(
-        sess->Execute(
-                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, NOT DEFERRABLE")
-            .ok());
+    ASSERT_TRUE(sess->Execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE "
+                              "READ, NOT DEFERRABLE")
+                    .ok());
     EXPECT_EQ(show_guc(sess.get(), "transaction_isolation"), "repeatable read");
     EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "off");
     ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
@@ -1074,8 +1080,7 @@ TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGuc
     // Keep an active RW SERIALIZABLE transaction open while verifying that
     // lock-free admin queries, plain EXPLAIN, and BEGIN do NOT block under
     // session-default SERIALIZABLE READ ONLY DEFERRABLE.
-    ASSERT_TRUE(
-        sess_rw->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
+    ASSERT_TRUE(sess_rw->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
     ASSERT_TRUE(sess_rw->Execute("SELECT * FROM items WHERE id = 1").ok());
 
     ASSERT_TRUE(

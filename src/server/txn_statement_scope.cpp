@@ -56,8 +56,7 @@ TxnStatementScope& TxnStatementScope::operator=(
 }
 
 Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
-    Session* session, const ast::Statement& stmt,
-    const TxnScopeOptions& opts) {
+    Session* session, const ast::Statement& stmt, const TxnScopeOptions& opts) {
   if (session == nullptr || session->db_ == nullptr ||
       session->db_->txn_manager() == nullptr) {
     return Status::Error(
@@ -75,8 +74,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // waiting for lock grants.
   auto acquire_stmt_mdl = [&](uint64_t owner_id, Transaction* viewer_txn,
                               const MdlExecContext& mdl_ctx,
-                              uint64_t* out_verified_ddl_epoch = nullptr)
-      -> Status {
+                              uint64_t* out_verified_ddl_epoch =
+                                  nullptr) -> Status {
     const CatalogView& cat_view = mdl_ctx.catalog_view;
     const bool mdl_cache_eligible =
         opts.plan_cache != nullptr && !opts.is_ddl &&
@@ -168,8 +167,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // Case 1: IDLE Autocommit Statement (Query, DML, or Autocommit DDL)
   // ---------------------------------------------------------------------------
   if (session->txn_state_ == Session::TxnState::IDLE) {
-    const TxnCharacteristics& def_chars =
-        session->config_.default_txn_chars();
+    const TxnCharacteristics& def_chars = session->config_.default_txn_chars();
     if (opts.check_read_only) {
       if (Status ro_st =
               Session::CheckReadOnlyReject(stmt, def_chars.access_mode);
@@ -266,9 +264,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
       const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
       ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-      owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                 def_chars.access_mode, def_chars.deferrable,
-                                 session->conn_id_, owner_id);
+      owned_txn =
+          txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
+                         def_chars.deferrable, session->conn_id_, owner_id);
       if (!owned_txn) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -293,9 +291,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
           return mdl_st;
         }
 
-        owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                   def_chars.access_mode, def_chars.deferrable,
-                                   session->conn_id_, owner_id);
+        owned_txn =
+            txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
+                           def_chars.deferrable, session->conn_id_, owner_id);
         if (!owned_txn) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -435,9 +433,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
     if (!acquired) {
       active_txn->RollbackStatement();
-      return session->FailInTxn(Status::Error(
-          SqlState::SERIALIZATION_FAILURE,
-          "could not serialize access due to concurrent DDL"));
+      return session->FailInTxn(
+          Status::Error(SqlState::SERIALIZATION_FAILURE,
+                        "could not serialize access due to concurrent DDL"));
     }
   } else {
     // `REPEATABLE READ` / `SERIALIZABLE`: `active_txn->read_ts_` is pinned for
@@ -516,7 +514,8 @@ Status TxnStatementScope::Commit() {
   if (is_idle && local_owned && txn_mgr != nullptr) {
     SessionActivity* const activity =
         (sess != nullptr) ? sess->activity_.get() : nullptr;
-    if (Status commit_st = txn_mgr->Commit(local_owned.get(), catalog, activity);
+    if (Status commit_st =
+            txn_mgr->Commit(local_owned.get(), catalog, activity);
         !commit_st.ok()) {
       txn_mgr->Abort(local_owned.get());
       local_owned.reset();
@@ -573,8 +572,7 @@ Status TxnStatementScope::Fail(Status err) noexcept {
     return err;
   }
 
-  const bool is_admin_shutdown =
-      (err.sql_state() == SqlState::ADMIN_SHUTDOWN);
+  const bool is_admin_shutdown = (err.sql_state() == SqlState::ADMIN_SHUTDOWN);
   Session* const sess = session_;
 
   // Roll back and disarm `*this` strictly BEFORE `AbortForTermination()` can

@@ -48,10 +48,11 @@ using planner_detail::SlotMap;
 // `row_width` and `parallel_eligible`), adding downstream `Sort` / `TopN` cost
 // if `!satisfies_order` or prorating via `EstimateBoundedLimitCost` if
 // `enclosing_limit_rows` is active.
-double ComputeEffectiveCandidateCost(
-    const CostEstimate& est, double row_width, bool parallel_eligible,
-    bool satisfies_order, std::optional<double> enclosing_limit_rows,
-    const LowerContext& lctx) {
+double ComputeEffectiveCandidateCost(const CostEstimate& est, double row_width,
+                                     bool parallel_eligible,
+                                     bool satisfies_order,
+                                     std::optional<double> enclosing_limit_rows,
+                                     const LowerContext& lctx) {
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   if (satisfies_order) {
     if (enclosing_limit_rows.has_value()) {
@@ -180,7 +181,8 @@ bool HasUnsafeAggParallelExpr(const LogicalAggregate& agg) {
 // Returns `false` if any column ref cannot be mapped cleanly to `table`.
 bool RemapExprToBaseTableCols(
     BoundExpr* expr,
-    const ankerl::unordered_dense::map<ColumnBinding, uint32_t>& leaf_binding_to_col,
+    const ankerl::unordered_dense::map<ColumnBinding, uint32_t>&
+        leaf_binding_to_col,
     uint64_t base_table_index, const TableCatalogEntry& table,
     ankerl::unordered_dense::set<uint32_t>* out_cols) {
   if (expr == nullptr) {
@@ -209,9 +211,9 @@ bool RemapExprToBaseTableCols(
 
 // Collects all base-table column indices referenced by `expr` (already in
 // `{base_table_index, table_col_idx}` binding space).
-void CollectBaseTableColsFromExpr(const BoundExpr* expr,
-                                  uint64_t base_table_index,
-                                  ankerl::unordered_dense::set<uint32_t>* out_cols) {
+void CollectBaseTableColsFromExpr(
+    const BoundExpr* expr, uint64_t base_table_index,
+    ankerl::unordered_dense::set<uint32_t>* out_cols) {
   if (expr == nullptr || out_cols == nullptr) {
     return;
   }
@@ -311,9 +313,8 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       // Reject if ANY projected expression could raise an error or have side
       // effects so `LIMIT 1` never suppresses errors on later rows.
       for (const auto& e : proj.expressions) {
-        if (e != nullptr &&
-            (ExprHasVolatileOrSubquery(e.get()) ||
-             ExprMayFaultAllowingParam(e.get()))) {
+        if (e != nullptr && (ExprHasVolatileOrSubquery(e.get()) ||
+                             ExprMayFaultAllowingParam(e.get()))) {
           return std::optional<LoweredPlan>{std::nullopt};
         }
       }
@@ -419,8 +420,8 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   std::vector<ColumnSchema> synth_schema;
   synth_schema.reserve(synth_cols.size());
   for (uint32_t col_idx : synth_cols) {
-    synth_schema.push_back(
-        ColumnSchema{table->columns[col_idx].name, table->columns[col_idx].type});
+    synth_schema.push_back(ColumnSchema{table->columns[col_idx].name,
+                                        table->columns[col_idx].type});
   }
   LogicalGet synth_get(table, synth_cols, synth_schema, base_table_index);
   std::unique_ptr<BoundExpr> combined_pred =
@@ -510,9 +511,9 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       }
 
       const bool col_is_desc = key_cols[eq_len].is_desc;
-      cand->spec.scan_direction =
-          (is_max ^ col_is_desc) ? ScanDirection::BACKWARD
-                                 : ScanDirection::FORWARD;
+      cand->spec.scan_direction = (is_max ^ col_is_desc)
+                                      ? ScanDirection::BACKWARD
+                                      : ScanDirection::FORWARD;
 
       if (cand->spec.index.has_value() && !rng.is_point_lookup) {
         rng.exclude_range_col_nulls = true;
@@ -531,7 +532,8 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       CollectBaseTableColsFromExpr(cand->residual_predicate.get(),
                                    base_table_index, &final_col_set);
     }
-    std::vector<uint32_t> final_cols(final_col_set.begin(), final_col_set.end());
+    std::vector<uint32_t> final_cols(final_col_set.begin(),
+                                     final_col_set.end());
     std::sort(final_cols.begin(), final_cols.end());
 
     std::vector<ColumnSchema> final_schema;
@@ -646,9 +648,8 @@ Result<LoweredPlan> OptimizeAggregateNode(
     child_zero_cols = !refs_child;
   }
 
-  auto baseline_res =
-      LowerSingleChild(agg, "LogicalAggregate", OrderSpec{}, std::nullopt, lctx,
-                       child_zero_cols);
+  auto baseline_res = LowerSingleChild(agg, "LogicalAggregate", OrderSpec{},
+                                       std::nullopt, lctx, child_zero_cols);
   if (!baseline_res.ok()) {
     return baseline_res.status();
   }
@@ -724,9 +725,8 @@ Result<LoweredPlan> OptimizeAggregateNode(
       (hash_agg->estimated_row_width_bytes > 0.0)
           ? hash_agg->estimated_row_width_bytes
           : CostModel::EstimateSchemaRowWidthBytes(
-                hash_agg->schema,
-                CostModel::ResolvePhysicalColumnSources(*hash_agg,
-                                                        lctx.opt_ctx));
+                hash_agg->schema, CostModel::ResolvePhysicalColumnSources(
+                                      *hash_agg, lctx.opt_ctx));
 
   double best_cost =
       ComputeEffectiveOrderedCost(*hash_agg, required_order.Empty(),
@@ -755,12 +755,11 @@ Result<LoweredPlan> OptimizeAggregateNode(
         base_ch_est, hash_agg->estimated_rows, cost_params);
     const bool satisfies_req =
         required_order.Empty() || OrderSatisfies(base_sa_props, required_order);
-    const double sa_cost =
-        ComputeEffectiveCandidateCost(sa_est, out_width,
-                                      /*parallel_eligible=*/false,
-                                      satisfies_req, enclosing_limit_rows,
-                                      lctx) +
-        base_seq_penalty;
+    const double sa_cost = ComputeEffectiveCandidateCost(
+                               sa_est, out_width,
+                               /*parallel_eligible=*/false, satisfies_req,
+                               enclosing_limit_rows, lctx) +
+                           base_seq_penalty;
     if (sa_cost < best_cost) {
       best_cost = sa_cost;
       winner = AggWinner::STREAM_ON_BASELINE;
@@ -799,8 +798,8 @@ Result<LoweredPlan> OptimizeAggregateNode(
 
     if (!probe_cached_failed &&
         CanProbeOrderedChild(agg.children[0].get(), lctx)) {
-      auto probed_res = LowerLogicalNode(*agg.children[0], child_req,
-                                         est_child_fetch, lctx);
+      auto probed_res =
+          LowerLogicalNode(*agg.children[0], child_req, est_child_fetch, lctx);
       if (!probed_res.ok()) {
         return probed_res.status();
       }
@@ -852,17 +851,16 @@ Result<LoweredPlan> OptimizeAggregateNode(
           (base_ch.estimated_row_width_bytes > 0.0)
               ? base_ch.estimated_row_width_bytes
               : CostModel::EstimateSchemaRowWidthBytes(
-                    base_ch.schema,
-                    CostModel::ResolvePhysicalColumnSources(base_ch,
-                                                            lctx.opt_ctx));
+                    base_ch.schema, CostModel::ResolvePhysicalColumnSources(
+                                        base_ch, lctx.opt_ctx));
       const bool ch_par =
           !HasUnsafeAggParallelExpr(agg) &&
           CostModel::PhysicalSubtreeHasParallelSource(base_ch, &lctx.opt_ctx);
       const CostEstimate no_spill_est = CostModel::EstimateHashAggCost(
           base_ch_est, hash_agg->estimated_rows, /*set_count=*/1,
           AggListHasDistinctExpr(agg.aggregates), out_width, ch_width,
-          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers, ch_par,
-          cost_params);
+          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers,
+          ch_par, cost_params);
       hash_agg_spilled = (hash_agg->estimated_cost > no_spill_est.cost + 1e-6);
     }
 
@@ -900,9 +898,8 @@ Result<LoweredPlan> OptimizeAggregateNode(
               (base_ch.estimated_row_width_bytes > 0.0)
                   ? base_ch.estimated_row_width_bytes
                   : CostModel::EstimateSchemaRowWidthBytes(
-                        base_ch.schema,
-                        CostModel::ResolvePhysicalColumnSources(base_ch,
-                                                                lctx.opt_ctx));
+                        base_ch.schema, CostModel::ResolvePhysicalColumnSources(
+                                            base_ch, lctx.opt_ctx));
           const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
               base_ch, &lctx.opt_ctx);
           const CostEstimate sort_est = CostModel::EstimateSortCost(
@@ -911,12 +908,11 @@ Result<LoweredPlan> OptimizeAggregateNode(
               lctx.opt_ctx.config.max_parallel_workers, ch_par);
           const CostEstimate sa_est = CostModel::EstimateStreamAggCost(
               sort_est, hash_agg->estimated_rows, cost_params);
-          const double sa_cost =
-              ComputeEffectiveCandidateCost(sa_est, out_width,
-                                            /*parallel_eligible=*/false,
-                                            satisfies_req, enclosing_limit_rows,
-                                            lctx) +
-              base_seq_penalty;
+          const double sa_cost = ComputeEffectiveCandidateCost(
+                                     sa_est, out_width,
+                                     /*parallel_eligible=*/false, satisfies_req,
+                                     enclosing_limit_rows, lctx) +
+                                 base_seq_penalty;
           if (sa_cost < best_cost) {
             best_cost = sa_cost;
             winner = AggWinner::STREAM_ON_SORT_BASELINE;
@@ -972,9 +968,8 @@ Result<LoweredPlan> OptimizeAggregateNode(
 Result<LoweredPlan> OptimizeDistinctNode(
     const LogicalDistinct& dist, const OrderSpec& required_order,
     std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
-  auto baseline_res =
-      LowerSingleChild(dist, "LogicalDistinct", OrderSpec{}, std::nullopt,
-                       lctx);
+  auto baseline_res = LowerSingleChild(dist, "LogicalDistinct", OrderSpec{},
+                                       std::nullopt, lctx);
   if (!baseline_res.ok()) {
     return baseline_res.status();
   }
@@ -1002,9 +997,8 @@ Result<LoweredPlan> OptimizeDistinctNode(
       (hash_dist->estimated_row_width_bytes > 0.0)
           ? hash_dist->estimated_row_width_bytes
           : CostModel::EstimateSchemaRowWidthBytes(
-                hash_dist->schema,
-                CostModel::ResolvePhysicalColumnSources(*hash_dist,
-                                                        lctx.opt_ctx));
+                hash_dist->schema, CostModel::ResolvePhysicalColumnSources(
+                                       *hash_dist, lctx.opt_ctx));
 
   double best_cost =
       ComputeEffectiveOrderedCost(*hash_dist, required_order.Empty(),
@@ -1032,12 +1026,11 @@ Result<LoweredPlan> OptimizeDistinctNode(
         base_ch_est, hash_dist->estimated_rows, cost_params);
     const bool satisfies_req =
         required_order.Empty() || OrderSatisfies(sd_props, required_order);
-    const double sd_cost =
-        ComputeEffectiveCandidateCost(sd_est, row_width,
-                                      /*parallel_eligible=*/false,
-                                      satisfies_req, enclosing_limit_rows,
-                                      lctx) +
-        base_seq_penalty;
+    const double sd_cost = ComputeEffectiveCandidateCost(
+                               sd_est, row_width,
+                               /*parallel_eligible=*/false, satisfies_req,
+                               enclosing_limit_rows, lctx) +
+                           base_seq_penalty;
     if (sd_cost < best_cost) {
       best_cost = sd_cost;
       winner = DistinctWinner::SORTED_ON_BASELINE;
@@ -1071,8 +1064,8 @@ Result<LoweredPlan> OptimizeDistinctNode(
 
     if (!probe_cached_failed &&
         CanProbeOrderedChild(dist.children[0].get(), lctx)) {
-      auto probed_res = LowerLogicalNode(*dist.children[0], child_req,
-                                         est_child_fetch, lctx);
+      auto probed_res =
+          LowerLogicalNode(*dist.children[0], child_req, est_child_fetch, lctx);
       if (!probed_res.ok()) {
         return probed_res.status();
       }
@@ -1111,19 +1104,19 @@ Result<LoweredPlan> OptimizeDistinctNode(
   if (!child_req.Empty() && !base_already_satisfies_both) {
     bool hash_dist_spilled = false;
     if (lctx.opt_ctx.config.work_mem_bytes > 0) {
-      const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
-          base_ch, &lctx.opt_ctx);
+      const bool ch_par =
+          CostModel::PhysicalSubtreeHasParallelSource(base_ch, &lctx.opt_ctx);
       const CostEstimate no_spill_est = CostModel::EstimateDistinctCost(
           base_ch_est, hash_dist->estimated_rows, row_width,
-          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers, ch_par,
-          cost_params);
+          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers,
+          ch_par, cost_params);
       hash_dist_spilled =
           (hash_dist->estimated_cost > no_spill_est.cost + 1e-6);
     }
 
     if (hash_dist_spilled || !required_order.Empty()) {
-      auto slots_res = BuildSlotMap(dist.children[0]->bindings,
-                                    "LogicalDistinct");
+      auto slots_res =
+          BuildSlotMap(dist.children[0]->bindings, "LogicalDistinct");
       if (!slots_res.ok()) {
         return slots_res.status();
       }
@@ -1162,12 +1155,11 @@ Result<LoweredPlan> OptimizeDistinctNode(
               lctx.opt_ctx.config.max_parallel_workers, ch_par);
           const CostEstimate sd_est = CostModel::EstimateSortedDistinctCost(
               sort_est, hash_dist->estimated_rows, cost_params);
-          const double sd_cost =
-              ComputeEffectiveCandidateCost(sd_est, row_width,
-                                            /*parallel_eligible=*/false,
-                                            satisfies_req, enclosing_limit_rows,
-                                            lctx) +
-              base_seq_penalty;
+          const double sd_cost = ComputeEffectiveCandidateCost(
+                                     sd_est, row_width,
+                                     /*parallel_eligible=*/false, satisfies_req,
+                                     enclosing_limit_rows, lctx) +
+                                 base_seq_penalty;
           if (sd_cost < best_cost) {
             best_cost = sd_cost;
             winner = DistinctWinner::SORTED_ON_SORT_BASELINE;
@@ -1195,8 +1187,8 @@ Result<LoweredPlan> OptimizeDistinctNode(
       return LoweredPlan{std::move(probed_sd_node), std::move(winner_props)};
 
     case DistinctWinner::SORTED_ON_SORT_BASELINE: {
-      auto slots_res = BuildSlotMap(dist.children[0]->bindings,
-                                    "LogicalDistinct");
+      auto slots_res =
+          BuildSlotMap(dist.children[0]->bindings, "LogicalDistinct");
       if (!slots_res.ok()) {
         return slots_res.status();
       }

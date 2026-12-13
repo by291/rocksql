@@ -27,12 +27,12 @@
 
 #include "binder/binder.hpp"
 #include "common/memory_pool.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -51,14 +51,14 @@ std::unique_ptr<Database> OpenFreshDb(const char* name) {
 
 void ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return {};
   }
@@ -295,8 +295,7 @@ TEST(EagerAggPartitionedTopNTest,
   // Dimension `dim` has DUPLICATE keys `k` (1:M multiplicity on D side!).
   ExecOk(sess,
          "CREATE TABLE dim (id INT PRIMARY KEY, k INT NOT NULL, grp TEXT)");
-  ExecOk(sess,
-         "CREATE TABLE fact (id INT PRIMARY KEY, k INT NOT NULL, v INT)");
+  ExecOk(sess, "CREATE TABLE fact (id INT PRIMARY KEY, k INT NOT NULL, v INT)");
 
   ExecOk(sess,
          "INSERT INTO dim VALUES "
@@ -326,15 +325,15 @@ TEST(EagerAggPartitionedTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
-  ExecOk(sess,
-         "CREATE TABLE dim (id INT PRIMARY KEY, grp TEXT NOT NULL)");
+  ExecOk(sess, "CREATE TABLE dim (id INT PRIMARY KEY, grp TEXT NOT NULL)");
   ExecOk(sess,
          "CREATE TABLE fact (id INT PRIMARY KEY, dim_id INT NOT NULL, v INT)");
 
   // dim has id=1,2,3,99 (99 has NO matching fact rows).
   // fact has dim_id=1,2,3,4 (4 has NO matching dim rows).
-  ExecOk(sess,
-         "INSERT INTO dim VALUES (1, 'A'), (2, 'A'), (3, 'B'), (99, 'UNMATCHED')");
+  ExecOk(
+      sess,
+      "INSERT INTO dim VALUES (1, 'A'), (2, 'A'), (3, 'B'), (99, 'UNMATCHED')");
   ExecOk(sess,
          "INSERT INTO fact "
          "SELECT g, ((g - 1) % 4) + 1, (g % 25) "
@@ -383,8 +382,7 @@ TEST(EagerAggPartitionedTopNTest,
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
-  ExecOk(sess,
-         "CREATE TABLE d (id INT PRIMARY KEY, grp TEXT NOT NULL)");
+  ExecOk(sess, "CREATE TABLE d (id INT PRIMARY KEY, grp TEXT NOT NULL)");
   ExecOk(sess,
          "CREATE TABLE f ("
          "  id INT PRIMARY KEY, "
@@ -518,19 +516,21 @@ TEST(EagerAggPartitionedTopNTest,
   //   - dept 'C': val = 5, 5, 5, 10 (keeps all three 5s at rank 1 for RANK <= 2
   //     and keeps 5,5,5,10 for DENSE_RANK <= 2!)
   //   - dept NULL: val = 100, 50, 50, 10 (NULL partition grouping!)
-  ExecOk(sess,
-         "INSERT INTO scores VALUES "
-         "(1, 'A', 10), (2, 'A', 20), (3, 'A', 10), (4, 'A', 30), "
-         "(5, 'B', 10), (6, 'B', 20), (7, 'B', 20), (8, 'B', 20), (9, 'B', 30), "
-         "(10, 'C', 5), (11, 'C', 5), (12, 'C', 5), (13, 'C', 10), "
-         "(14, NULL, 100), (15, NULL, 50), (16, NULL, 50), (17, NULL, 10)");
+  ExecOk(
+      sess,
+      "INSERT INTO scores VALUES "
+      "(1, 'A', 10), (2, 'A', 20), (3, 'A', 10), (4, 'A', 30), "
+      "(5, 'B', 10), (6, 'B', 20), (7, 'B', 20), (8, 'B', 20), (9, 'B', 30), "
+      "(10, 'C', 5), (11, 'C', 5), (12, 'C', 5), (13, 'C', 10), "
+      "(14, NULL, 100), (15, NULL, 50), (16, NULL, 50), (17, NULL, 10)");
 
   // 1. ROW_NUMBER() <= 2
   {
     const std::string sql =
         "SELECT dept, id, val, rn FROM ("
         "  SELECT dept, id, val, "
-        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id "
+        "ASC) AS rn "
         "  FROM scores"
         ") s WHERE rn <= 2 ORDER BY dept NULLS LAST, rn, id";
     const std::string exp = ExplainPlan(sess, sql);
@@ -565,7 +565,8 @@ TEST(EagerAggPartitionedTopNTest,
     const std::string sql =
         "SELECT dept, id, val, drk FROM ("
         "  SELECT dept, id, val, "
-        "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY val ASC) AS drk "
+        "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY val ASC) AS "
+        "drk "
         "  FROM scores"
         ") s WHERE drk <= 2 ORDER BY dept NULLS LAST, drk, id";
     const std::string exp = ExplainPlan(sess, sql);
@@ -579,7 +580,8 @@ TEST(EagerAggPartitionedTopNTest,
     const std::string sql =
         "SELECT dept, id, val, rn FROM ("
         "  SELECT dept, id, val, "
-        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id "
+        "ASC) AS rn "
         "  FROM scores"
         ") s WHERE rn = 2 ORDER BY dept NULLS LAST, id";
     const std::string exp = ExplainPlan(sess, sql);
@@ -594,7 +596,8 @@ TEST(EagerAggPartitionedTopNTest,
     const std::string sql_eq1 =
         "SELECT dept, val, rn FROM ("
         "  SELECT dept, val, "
-        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id "
+        "ASC) AS rn "
         "  FROM scores"
         ") s WHERE rn = 1 ORDER BY dept NULLS LAST";
     const std::string exp = ExplainPlan(sess, sql_eq1);
@@ -612,7 +615,8 @@ TEST(EagerAggPartitionedTopNTest,
   Session sess(db.get());
 
   ExecOk(sess,
-         "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL)");
+         "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, v INT NOT "
+         "NULL)");
   ExecOk(sess,
          "INSERT INTO items VALUES "
          "(1, 1, 50), (2, 1, 20), (3, 1, 40), "
@@ -684,17 +688,19 @@ TEST(EagerAggPartitionedTopNTest,
          ")");
   // 1200 rows across 300 partitions with ~200B text payload (~280 KB total),
   // exceeding `work_mem = '64kB'` cleanly and exercising `SortRun 0` spill!
-  ExecOk(sess,
-         "INSERT INTO wide_scores "
-         "SELECT g, g % 300, (g * 37) % 13, repeat('x', 200) || CAST(g AS TEXT) "
-         "FROM generate_series(1, 1200) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO wide_scores "
+      "SELECT g, g % 300, (g * 37) % 13, repeat('x', 200) || CAST(g AS TEXT) "
+      "FROM generate_series(1, 1200) AS g");
 
   ExecOk(sess, "SET work_mem = '64kB'");
 
   const std::vector<std::string> queries = {
       "SELECT dept, id, score, rn FROM ("
       "  SELECT dept, id, score, payload, "
-      "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn "
+      "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id "
+      "ASC) AS rn "
       "  FROM wide_scores"
       ") s WHERE rn <= 2 ORDER BY dept, rn, id",
       "SELECT dept, id, score, rk FROM ("
@@ -704,7 +710,8 @@ TEST(EagerAggPartitionedTopNTest,
       ") s WHERE rk <= 2 ORDER BY dept, rk, id",
       "SELECT dept, id, score, drk FROM ("
       "  SELECT dept, id, score, payload, "
-      "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS drk "
+      "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS "
+      "drk "
       "  FROM wide_scores"
       ") s WHERE drk <= 2 ORDER BY dept, drk, id",
   };
@@ -771,7 +778,8 @@ TEST(EagerAggPartitionedTopNTest,
       "SELECT l.id, MIN(r.v IS NULL) FROM l_tbl l LEFT JOIN r_tbl r "
       "ON l.id = r.id GROUP BY l.id ORDER BY l.id",
       "SELECT l.id, SUM(1) FILTER (WHERE r.v IS NULL) "
-      "FROM l_tbl l LEFT JOIN r_tbl r ON l.id = r.id GROUP BY l.id ORDER BY l.id",
+      "FROM l_tbl l LEFT JOIN r_tbl r ON l.id = r.id GROUP BY l.id ORDER BY "
+      "l.id",
   };
   for (const std::string& sql : unsafe_left_sqls) {
     OptimizerStats st;

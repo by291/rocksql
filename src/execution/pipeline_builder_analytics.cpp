@@ -171,9 +171,8 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
     case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::DISTINCT: {
       if (node.children.size() != 1 || node.children[0] == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PipelineBuilder: breaker node expected 1 child");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "PipelineBuilder: breaker node expected 1 child");
       }
 
       // For `TOP_N`, evaluate dynamic `LIMIT` / `OFFSET` expressions upfront
@@ -211,22 +210,26 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
         auto state =
             std::make_shared<HashAggState>(ctx.exec_ctx, ctx.telemetry, &node);
         state->output_types = out_types;
-        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
-        out = EmitBreaker(
-            ctx, std::move(child),
-            std::make_unique<HashAggSink>(
-                state, ClonePhysicalExprs(agg.group_by),
-                ClonePhysicalAggs(agg.aggregates), ctx.exec_ctx, agg.grouping_sets,
-                agg.grouping_func_args, SanitizeEstimatedRows(node.estimated_rows)),
-            std::make_unique<HashAggSource>(std::move(state),
-                                            std::move(out_types)),
-            &node, extra_serial);
+        RowCountCallback rcb = [s = state]() {
+          return s->ActualOutputRows();
+        };
+        out = EmitBreaker(ctx, std::move(child),
+                          std::make_unique<HashAggSink>(
+                              state, ClonePhysicalExprs(agg.group_by),
+                              ClonePhysicalAggs(agg.aggregates), ctx.exec_ctx,
+                              agg.grouping_sets, agg.grouping_func_args,
+                              SanitizeEstimatedRows(node.estimated_rows)),
+                          std::make_unique<HashAggSource>(std::move(state),
+                                                          std::move(out_types)),
+                          &node, extra_serial);
         out.row_count_fn = std::move(rcb);
       } else if (node.kind == PhysicalPlanKind::SORT) {
         const auto& sort = static_cast<const PhysicalSortNode&>(node);
         auto state =
             std::make_shared<SortState>(ctx.exec_ctx, ctx.telemetry, &node);
-        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        RowCountCallback rcb = [s = state]() {
+          return s->ActualOutputRows();
+        };
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<SortSink>(state, CloneOrderBy(sort.order_by),
@@ -237,10 +240,12 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
         out.row_count_fn = std::move(rcb);
       } else if (node.kind == PhysicalPlanKind::TOP_N) {
         const auto& topn = static_cast<const PhysicalTopNNode&>(node);
-        auto state = std::make_shared<TopNState>(
-            topn_limit_val, topn_offset_val, ctx.exec_ctx, ctx.telemetry,
-            &node);
-        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        auto state =
+            std::make_shared<TopNState>(topn_limit_val, topn_offset_val,
+                                        ctx.exec_ctx, ctx.telemetry, &node);
+        RowCountCallback rcb = [s = state]() {
+          return s->ActualOutputRows();
+        };
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<TopNSink>(state, CloneOrderBy(topn.order_by),
@@ -250,8 +255,7 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
             &node, extra_serial);
         out.row_count_fn = std::move(rcb);
       } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
-        const auto& ptn =
-            static_cast<const PhysicalPartitionedTopNNode&>(node);
+        const auto& ptn = static_cast<const PhysicalPartitionedTopNNode&>(node);
         std::vector<LogicalType> child_types =
             ExtractSchemaTypes(ptn.children[0]->schema);
         if (ptn.input_presorted) {
@@ -271,21 +275,24 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
 
         auto state = std::make_shared<PartitionedTopNState>(
             ptn.func_kind, ptn.limit_k, ctx.exec_ctx, ctx.telemetry, &node);
-        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
-        out = EmitBreaker(
-            ctx, std::move(child),
-            std::make_unique<PartitionedTopNSink>(
-                state, ClonePhysicalExprs(ptn.partition_by),
-                CloneOrderBy(ptn.order_by), std::move(child_types),
-                ctx.exec_ctx),
-            std::make_unique<PartitionedTopNSource>(std::move(state),
-                                                    std::move(out_types)),
-            &node, extra_serial);
+        RowCountCallback rcb = [s = state]() {
+          return s->ActualOutputRows();
+        };
+        out = EmitBreaker(ctx, std::move(child),
+                          std::make_unique<PartitionedTopNSink>(
+                              state, ClonePhysicalExprs(ptn.partition_by),
+                              CloneOrderBy(ptn.order_by),
+                              std::move(child_types), ctx.exec_ctx),
+                          std::make_unique<PartitionedTopNSource>(
+                              std::move(state), std::move(out_types)),
+                          &node, extra_serial);
         out.row_count_fn = std::move(rcb);
       } else {
         auto state =
             std::make_shared<DistinctState>(ctx.exec_ctx, ctx.telemetry, &node);
-        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        RowCountCallback rcb = [s = state]() {
+          return s->ActualOutputRows();
+        };
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<DistinctSink>(state, out_types, ctx.exec_ctx),

@@ -68,10 +68,11 @@ void StampTablePendingCommitTs(TableCatalogEntry* table,
 
 namespace catalog_detail {
 
-Status ApplyDecodedMetaEntry(
-    CatalogSnapshot* target, char kind, uint32_t obj_id, bool is_delete,
-    std::string_view raw_bytes, uint64_t stamp_commit_ts,
-    std::string* restamped_bytes_out) {
+Status ApplyDecodedMetaEntry(CatalogSnapshot* target, char kind,
+                             uint32_t obj_id, bool is_delete,
+                             std::string_view raw_bytes,
+                             uint64_t stamp_commit_ts,
+                             std::string* restamped_bytes_out) {
   switch (kind) {
     case KeyCodec::kMetaTableKind: {
       if (is_delete) {
@@ -154,16 +155,16 @@ Status ApplyDecodedMetaEntry(
     }
 
     default:
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "CatalogStore: unrecognized cf_meta key kind byte");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "CatalogStore: unrecognized cf_meta key kind byte");
   }
 }
 
-Status DecodeMetaWriteToDelta(
-    char kind, uint32_t obj_id, bool is_delete, std::string_view raw_bytes,
-    CatalogSnapshot::ObjectDelta* out_delta, uint64_t stamp_commit_ts,
-    std::string* restamped_bytes_out) {
+Status DecodeMetaWriteToDelta(char kind, uint32_t obj_id, bool is_delete,
+                              std::string_view raw_bytes,
+                              CatalogSnapshot::ObjectDelta* out_delta,
+                              uint64_t stamp_commit_ts,
+                              std::string* restamped_bytes_out) {
   CatalogSnapshot::ObjectDelta delta;
   delta.kind = kind;
   delta.obj_id = obj_id;
@@ -211,7 +212,8 @@ Status DecodeMetaWriteToDelta(
       if (!dec.ok()) {
         return dec.status();
       }
-      delta.view = std::make_shared<const ViewCatalogEntry>(std::move(dec).value());
+      delta.view =
+          std::make_shared<const ViewCatalogEntry>(std::move(dec).value());
       *out_delta = std::move(delta);
       return Status::Ok();
     }
@@ -239,9 +241,8 @@ Status DecodeMetaWriteToDelta(
     }
 
     default:
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "CatalogStore: unrecognized cf_meta key kind byte");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "CatalogStore: unrecognized cf_meta key kind byte");
   }
 }
 
@@ -265,9 +266,8 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
   // 1. Schemas.
   for (const auto& [sid, sch] : schemas_by_id) {
     if (!schema_id_by_name.emplace(sch.schema_name, sid).second) {
-      return Status::Error(
-          SqlState::DUPLICATE_SCHEMA,
-          "schema \"" + sch.schema_name + "\" already exists");
+      return Status::Error(SqlState::DUPLICATE_SCHEMA,
+                           "schema \"" + sch.schema_name + "\" already exists");
     }
   }
 
@@ -277,7 +277,8 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
   auto claim_rel_name = [&](const std::string& sch, const std::string& name,
                             SqlState dup_state) -> Status {
     if (!relation_ns.emplace(CatalogSchemaObjectKey{sch, name}, 1u).second) {
-      return Status::Error(dup_state, "relation \"" + name + "\" already exists");
+      return Status::Error(dup_state,
+                           "relation \"" + name + "\" already exists");
     }
     return Status::Ok();
   };
@@ -287,9 +288,8 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
     if (!tbl) {
       continue;
     }
-    if (Status st =
-            claim_rel_name(tbl->schema_name, tbl->table_name,
-                           SqlState::DUPLICATE_TABLE);
+    if (Status st = claim_rel_name(tbl->schema_name, tbl->table_name,
+                                   SqlState::DUPLICATE_TABLE);
         !st.ok()) {
       return st;
     }
@@ -388,8 +388,8 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
   return Status::Ok();
 }
 
-bool CatalogSnapshot::RelationNameExists(
-    std::string_view norm_schema, std::string_view name) const noexcept {
+bool CatalogSnapshot::RelationNameExists(std::string_view norm_schema,
+                                         std::string_view name) const noexcept {
   const CatalogSchemaObjectView key{norm_schema, name};
   return table_id_by_name.contains(key) || view_id_by_name.contains(key) ||
          seq_id_by_name.contains(key) || type_id_by_name.contains(key) ||
@@ -452,24 +452,24 @@ void CatalogSnapshot::RemoveObjectFromDerivedIndexes(char kind,
     case KeyCodec::kMetaViewKind: {
       if (const auto it = views_by_id.find(obj_id);
           it != views_by_id.end() && it->second != nullptr) {
-        view_id_by_name.erase(CatalogSchemaObjectView{
-            it->second->schema_name, it->second->view_name});
+        view_id_by_name.erase(CatalogSchemaObjectView{it->second->schema_name,
+                                                      it->second->view_name});
       }
       break;
     }
     case KeyCodec::kMetaTypeKind: {
       if (const auto it = types_by_id.find(obj_id);
           it != types_by_id.end() && it->second != nullptr) {
-        type_id_by_name.erase(CatalogSchemaObjectView{
-            it->second->schema_name, it->second->type_name});
+        type_id_by_name.erase(CatalogSchemaObjectView{it->second->schema_name,
+                                                      it->second->type_name});
       }
       break;
     }
     case KeyCodec::kMetaSequenceKind: {
       if (const auto it = sequences_by_id.find(obj_id);
           it != sequences_by_id.end()) {
-        seq_id_by_name.erase(CatalogSchemaObjectView{
-            it->second.schema_name, it->second.seq_name});
+        seq_id_by_name.erase(CatalogSchemaObjectView{it->second.schema_name,
+                                                     it->second.seq_name});
       }
       break;
     }
@@ -535,8 +535,9 @@ Status CatalogSnapshot::InsertObjectIntoDerivedIndexes(
 
       for (const ExtendedStatDef& ext : tbl.extended_stats) {
         if (!ext_stat_loc_by_name
-                 .emplace(CatalogSchemaObjectKey{ext.schema_name, ext.stat_name},
-                          ExtStatLocation{delta.obj_id, ext.stat_id})
+                 .emplace(
+                     CatalogSchemaObjectKey{ext.schema_name, ext.stat_name},
+                     ExtStatLocation{delta.obj_id, ext.stat_id})
                  .second) {
           return Status::Error(
               SqlState::DUPLICATE_OBJECT,

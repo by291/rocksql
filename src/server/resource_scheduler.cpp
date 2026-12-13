@@ -45,7 +45,9 @@ ResourceScheduler::ResourceScheduler(const DbConfig& config,
       scheduler_(std::make_unique<CooperativeScheduler>(
           BuildSchedulerConfig(policy_))) {}
 
-ResourceScheduler::~ResourceScheduler() { Stop(); }
+ResourceScheduler::~ResourceScheduler() {
+  Stop();
+}
 
 void ResourceScheduler::StartMaintenance(
     std::function<void()> gc_tick_fn,
@@ -126,8 +128,9 @@ void ResourceScheduler::RunAutoAnalyzeNow() {
       fair_key, /*bypass_queue_cap=*/true);
 
   if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-    const bool stopping = auto_analyze_stop_.load(std::memory_order_acquire) ||
-                          submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    const bool stopping =
+        auto_analyze_stop_.load(std::memory_order_acquire) ||
+        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
     lock.unlock();
     if (!stopping) {
       RSQL_LOG_EVERY_N_MS(

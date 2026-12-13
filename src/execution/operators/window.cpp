@@ -91,7 +91,8 @@ constexpr uint32_t kRowCancelCheckStride = 256;
 }
 
 // Builds an `AggregateExecSpec` for window expression `w`.
-[[nodiscard]] AggregateExecSpec BuildWindowAggSpec(const PhysicalWindowSpec& w) {
+[[nodiscard]] AggregateExecSpec BuildWindowAggSpec(
+    const PhysicalWindowSpec& w) {
   AggregateExecSpec spec;
   spec.func = w.agg_func;
   spec.is_star = w.is_star;
@@ -137,7 +138,6 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       child_layout_(child_types_),
       part_layout_(ExtractExprTypes(partition_by_)),
       order_layout_(ExtractOrderTypes(order_by_)) {
-
   // Detect whether any window requires sliding-frame segment-tree evaluation so
   // in-memory sliding partitions cut crisp 256-row pages for fast O(log P)
   // interior aggregation.
@@ -211,7 +211,9 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       engine_resolver);
 }
 
-PhysicalWindowOperator::~PhysicalWindowOperator() noexcept { Close(); }
+PhysicalWindowOperator::~PhysicalWindowOperator() noexcept {
+  Close();
+}
 
 SpillEngine* PhysicalWindowOperator::ResolveSpillEngine() {
   if (SpillEngine* ctx_engine = SpillEngineForExec(exec_ctx_);
@@ -233,9 +235,8 @@ void PhysicalWindowOperator::ComputePartitionPageLimits(
   *out_target_bytes =
       (eff_wm > 0) ? std::max<uint64_t>(kMinWindowPageTargetBytes, eff_wm / 8u)
                    : kDefaultUnlimitedPageTargetBytes;
-  *out_max_rows = has_sliding_agg_
-                      ? kSlidingMaxPageRows
-                      : static_cast<uint32_t>(kStandardVectorSize);
+  *out_max_rows = has_sliding_agg_ ? kSlidingMaxPageRows
+                                   : static_cast<uint32_t>(kStandardVectorSize);
 }
 
 void PhysicalWindowOperator::ReportTelemetry() noexcept {
@@ -488,9 +489,8 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
           cur_group_start_page = static_cast<uint32_t>(p);
         } else if (!order_layout_.EqualCompactRowRangeToVectors(
                        prev_ord_key.Data(), 0, order_vecs_, r)) {
-          const uint32_t prev_end_page =
-              (r == 0) ? static_cast<uint32_t>(p - 1)
-                       : static_cast<uint32_t>(p);
+          const uint32_t prev_end_page = (r == 0) ? static_cast<uint32_t>(p - 1)
+                                                  : static_cast<uint32_t>(p);
           if (cur_group_start_page != prev_end_page) {
             crossing_peers.emplace(
                 cur_group_id, CrossingPeerSpan{cur_group_start_row, g_row});
@@ -638,9 +638,8 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
       }
       if (!build_res.value()) {
         const uint64_t freed = page_seg_trees_[wi]->tracked_bytes();
-        shared_summary_used = (shared_summary_used >= freed)
-                                  ? (shared_summary_used - freed)
-                                  : 0;
+        shared_summary_used =
+            (shared_summary_used >= freed) ? (shared_summary_used - freed) : 0;
         page_seg_trees_[wi].reset();
         RSQL_LOG_EVERY_N_MS(
             EXEC, WARN, 5000, "window_segment_tree_budget_fallback",
@@ -773,8 +772,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
           "PhysicalWindowOperator encountered null order_by expr");
     }
     for (size_t oi = 0; oi < order_by_.size(); ++oi) {
-      if (Status st = order_exec_.EvaluateExpression(oi, cur_chunk,
-                                                     &order_vecs_[oi]);
+      if (Status st =
+              order_exec_.EvaluateExpression(oi, cur_chunk, &order_vecs_[oi]);
           !st.ok()) {
         return st;
       }
@@ -867,8 +866,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
     if (target_page == cur_page_idx) {
       return &order_vecs_[0];
     }
-    auto p_res = emit_store_->LoadPage(target_page,
-                                       WindowPartitionStore::PinSlot::AUX);
+    auto p_res =
+        emit_store_->LoadPage(target_page, WindowPartitionStore::PinSlot::AUX);
     if (!p_res.ok()) {
       return p_res.status();
     }
@@ -910,8 +909,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
     }
 
     const uint32_t target_page = static_cast<uint32_t>(lo);
-    auto p_res = emit_store_->LoadPage(target_page,
-                                       WindowPartitionStore::PinSlot::AUX);
+    auto p_res =
+        emit_store_->LoadPage(target_page, WindowPartitionStore::PinSlot::AUX);
     if (!p_res.ok()) {
       return p_res.status();
     }
@@ -1088,8 +1087,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
                 static_cast<size_t>(u_target - cur_meta.start_row));
           } else {
             const uint32_t tp = emit_store_->PageIndexForRow(u_target);
-            auto p_res = emit_store_->LoadPage(
-                tp, WindowPartitionStore::PinSlot::AUX);
+            auto p_res =
+                emit_store_->LoadPage(tp, WindowPartitionStore::PinSlot::AUX);
             if (!p_res.ok()) {
               return p_res.status();
             }
@@ -1142,14 +1141,16 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
           std::optional<Vector>* s;
           std::optional<Vector>* e;
           ~OffVecGuard() noexcept {
-            if (s->has_value()) (*s)->ReleaseSharedRef();
-            if (e->has_value()) (*e)->ReleaseSharedRef();
+            if (s->has_value())
+              (*s)->ReleaseSharedRef();
+            if (e->has_value())
+              (*e)->ReleaseSharedRef();
           }
         } off_guard{&start_off_vec, &end_off_vec};
 
         if (start_off_vec.has_value()) {
-          if (Status st = off_exec.EvaluateExpression(
-                  start_off_idx, cur_chunk, &(*start_off_vec));
+          if (Status st = off_exec.EvaluateExpression(start_off_idx, cur_chunk,
+                                                      &(*start_off_vec));
               !st.ok()) {
             return st;
           }
@@ -1194,9 +1195,9 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
             return b_res.status();
           }
           const auto [lo, hi] = b_res.value();
-          const FrameIntervals ivs = ApplyFrameExclude(
-              lo, hi, cur_meta.start_row + r, cur_peer_lo[r], cur_peer_hi[r],
-              w.frame.exclude);
+          const FrameIntervals ivs =
+              ApplyFrameExclude(lo, hi, cur_meta.start_row + r, cur_peer_lo[r],
+                                cur_peer_hi[r], w.frame.exclude);
 
           std::optional<uint64_t> target_row;
           if (w.win_kind == WindowFuncKind::NTH_VALUE) {
@@ -1238,8 +1239,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
                 static_cast<size_t>(u_target - cur_meta.start_row));
           } else {
             const uint32_t tp = emit_store_->PageIndexForRow(u_target);
-            auto p_res = emit_store_->LoadPage(
-                tp, WindowPartitionStore::PinSlot::AUX);
+            auto p_res =
+                emit_store_->LoadPage(tp, WindowPartitionStore::PinSlot::AUX);
             if (!p_res.ok()) {
               return p_res.status();
             }
@@ -1273,8 +1274,9 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
         }
 
         if (w.agg_func == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "PhysicalWindowOperator: missing AggregateFunction");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalWindowOperator: missing AggregateFunction");
         }
 
         AggregateExecSpec spec = BuildWindowAggSpec(w);
@@ -1364,8 +1366,7 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
                   (cur_filter_ptr->IsNull(k) || !cur_filter_ptr->GetBool(k))) {
                 continue;
               }
-              if (Status st =
-                      spec.func->update(spec, cur_arg_ptrs, k, acc_ptr);
+              if (Status st = spec.func->update(spec, cur_arg_ptrs, k, acc_ptr);
                   !st.ok()) {
                 return st;
               }
@@ -1373,8 +1374,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
             return Status::Ok();
           }
 
-          auto p_res = emit_store_->LoadPage(
-              p_idx, WindowPartitionStore::PinSlot::AUX);
+          auto p_res =
+              emit_store_->LoadPage(p_idx, WindowPartitionStore::PinSlot::AUX);
           if (!p_res.ok()) {
             return p_res.status();
           }
@@ -1446,8 +1447,8 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
               const WindowPageMeta& tm = emit_store_->page(tp);
               const uint64_t seg_end =
                   std::min(target_hi, tm.start_row + tm.row_count);
-              if (Status st = fold_page_slice(tp, cursor, seg_end,
-                                              prefix_state.Ptr());
+              if (Status st =
+                      fold_page_slice(tp, cursor, seg_end, prefix_state.Ptr());
                   !st.ok()) {
                 return st;
               }
@@ -1493,14 +1494,16 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
           std::optional<Vector>* s;
           std::optional<Vector>* e;
           ~OffVecGuard() noexcept {
-            if (s->has_value()) (*s)->ReleaseSharedRef();
-            if (e->has_value()) (*e)->ReleaseSharedRef();
+            if (s->has_value())
+              (*s)->ReleaseSharedRef();
+            if (e->has_value())
+              (*e)->ReleaseSharedRef();
           }
         } off_guard{&start_off_vec, &end_off_vec};
 
         if (start_off_vec.has_value()) {
-          if (Status st = off_exec.EvaluateExpression(
-                  start_off_idx, cur_chunk, &(*start_off_vec));
+          if (Status st = off_exec.EvaluateExpression(start_off_idx, cur_chunk,
+                                                      &(*start_off_vec));
               !st.ok()) {
             return st;
           }
@@ -1530,9 +1533,9 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
             return b_res.status();
           }
           const auto [lo, hi] = b_res.value();
-          const FrameIntervals ivs = ApplyFrameExclude(
-              lo, hi, cur_meta.start_row + r, cur_peer_lo[r], cur_peer_hi[r],
-              w.frame.exclude);
+          const FrameIntervals ivs =
+              ApplyFrameExclude(lo, hi, cur_meta.start_row + r, cur_peer_lo[r],
+                                cur_peer_hi[r], w.frame.exclude);
 
           ScopedAggState acc(spec);
           for (size_t k = 0; k < ivs.count; ++k) {
@@ -1547,9 +1550,9 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
             const WindowPageMeta& ma = emit_store_->page(p_a);
             const WindowPageMeta& mb = emit_store_->page(p_b);
 
-            const size_t full_lo =
-                (a == ma.start_row) ? static_cast<size_t>(p_a)
-                                    : static_cast<size_t>(p_a) + 1;
+            const size_t full_lo = (a == ma.start_row)
+                                       ? static_cast<size_t>(p_a)
+                                       : static_cast<size_t>(p_a) + 1;
             const size_t full_hi = (b == mb.start_row + mb.row_count)
                                        ? static_cast<size_t>(p_b) + 1
                                        : static_cast<size_t>(p_b);
@@ -1586,8 +1589,7 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
               for (uint32_t p = p_a; p <= p_b; ++p) {
                 const WindowPageMeta& mp = emit_store_->page(p);
                 const uint64_t seg_a = std::max(a, mp.start_row);
-                const uint64_t seg_b =
-                    std::min(b, mp.start_row + mp.row_count);
+                const uint64_t seg_b = std::min(b, mp.start_row + mp.row_count);
                 if (Status st = fold_page_slice(p, seg_a, seg_b, acc.Ptr());
                     !st.ok()) {
                   return st;
@@ -1779,8 +1781,8 @@ std::unique_ptr<PhysicalOperator> PhysicalWindowOperator::CloneForWorker()
   std::vector<PhysicalOrderByItem> cloned_ob;
   cloned_ob.reserve(order_by_.size());
   for (const PhysicalOrderByItem& ob : order_by_) {
-    cloned_ob.push_back(PhysicalOrderByItem{ob.expr ? ob.expr->Clone() : nullptr,
-                                            ob.is_desc, ob.nulls_first});
+    cloned_ob.push_back(PhysicalOrderByItem{
+        ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
   }
 
   std::vector<PhysicalWindowSpec> cloned_wins;

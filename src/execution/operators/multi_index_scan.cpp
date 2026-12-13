@@ -198,7 +198,9 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
   }
 }
 
-PhysicalMultiIndexScan::~PhysicalMultiIndexScan() { Close(); }
+PhysicalMultiIndexScan::~PhysicalMultiIndexScan() {
+  Close();
+}
 
 void PhysicalMultiIndexScan::ReleasePkMemory() noexcept {
   spill_state_.reset();
@@ -295,8 +297,8 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
   }
 
   // Activate Runtime Filters and check for `IsAlwaysFalse()` short-circuit.
-  if (scan_detail::ResolveActiveRuntimeFilters(
-          rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_)) {
+  if (scan_detail::ResolveActiveRuntimeFilters(rf_probes_, output_types_.size(),
+                                               exec_ctx_, &active_rfs_)) {
     initialized_ = true;
     return Status::Ok();
   }
@@ -349,13 +351,10 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
     }
   };
 
-  auto spill_vec_to_file = [&](std::vector<std::string>& vec,
-                               uint64_t& vec_tracked,
-                               SortedSpillFile* file,
-                               uint8_t* configured,
-                               const std::string& prefix,
-                               SpillEngine* engine,
-                               const std::string& dir) -> Status {
+  auto spill_vec_to_file =
+      [&](std::vector<std::string>& vec, uint64_t& vec_tracked,
+          SortedSpillFile* file, uint8_t* configured, const std::string& prefix,
+          SpillEngine* engine, const std::string& dir) -> Status {
     if (vec.empty()) {
       return Status::Ok();
     }
@@ -502,9 +501,9 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
             (exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted())
                 ? kOlapScanReadOptions
                 : read_opts_;
-        auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
-                                    ScanDirection::FORWARD, branch_opts,
-                                    activity);
+        auto iter =
+            txn_->ScanRange(rng.start_key, rng.end_key, ScanDirection::FORWARD,
+                            branch_opts, activity);
         if (!iter) {
           release_temp();
           return Status::Error(
@@ -576,8 +575,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
       // spilled runs (its `ScanRange` already recorded any required SSI SIRead
       // lock!), short-circuit to 0 rows now.
       const bool has_spilled_branch =
-          (spill_state_ != nullptr &&
-           b < spill_state_->branch_files.size() &&
+          (spill_state_ != nullptr && b < spill_state_->branch_files.size() &&
            spill_state_->branch_files[b].HasRuns());
       if (combine_op_ == MultiIndexCombineOp::BITMAP_AND &&
           branch_pks[b].empty() && !has_spilled_branch) {
@@ -611,9 +609,9 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
         if (engine == nullptr) {
           release_temp();
           spill_state_.reset();
-          return Status::Error(
-              SqlState::OUT_OF_MEMORY,
-              "PhysicalMultiIndexScan exceeded memory limit without SpillEngine");
+          return Status::Error(SqlState::OUT_OF_MEMORY,
+                               "PhysicalMultiIndexScan exceeded memory limit "
+                               "without SpillEngine");
         }
         if (Status st = spill_vec_to_file(
                 branch_pks[j], branch_tracked[j], &spill_state_->or_file,
@@ -855,9 +853,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
     if (fallback_predicate_ == nullptr ||
         fallback_exec_.expression_count() != 1) {
       Close();
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalMultiIndexScan fallback missing predicate");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "PhysicalMultiIndexScan fallback missing predicate");
     }
 
     auto sel_res = fallback_exec_.Select(fallback_scratch_, &fallback_sel_);
@@ -975,9 +972,9 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
               "PhysicalMultiIndexScan: index entry references missing table "
               "row");
         }
-        if (Status st = DecodeLiveRowToChunk(
-                *rows[i], *table_, full_schema_types_, projected_col_indices_,
-                chunk, i);
+        if (Status st =
+                DecodeLiveRowToChunk(*rows[i], *table_, full_schema_types_,
+                                     projected_col_indices_, chunk, i);
             !st.ok()) {
           return st;
         }
@@ -994,9 +991,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
   };
 
   const size_t batch_cap =
-      (chunk->capacity() > 0)
-          ? std::min(kStandardVectorSize, chunk->capacity())
-          : kStandardVectorSize;
+      (chunk->capacity() > 0) ? std::min(kStandardVectorSize, chunk->capacity())
+                              : kStandardVectorSize;
   std::vector<std::string> batch_pks;
   batch_pks.reserve(batch_cap);
 
@@ -1025,8 +1021,7 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
           break;
         }
         const std::string_view key = cur->Key();
-        if (!spill_state_->has_prev_or_pk ||
-            key != spill_state_->prev_or_pk) {
+        if (!spill_state_->has_prev_or_pk || key != spill_state_->prev_or_pk) {
           spill_state_->prev_or_pk.assign(key.data(), key.size());
           spill_state_->has_prev_or_pk = true;
           batch_pks.push_back(spill_state_->prev_or_pk);
@@ -1135,9 +1130,9 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
 
 Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
   if (chunk == nullptr || table_ == nullptr || txn_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalMultiIndexScan::GetData called with null chunk, table, or txn");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalMultiIndexScan::GetData called with null "
+                         "chunk, table, or txn");
   }
 
   if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
@@ -1202,8 +1197,7 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         pk_views.emplace_back(merged_pk_keys_[batch_start + i]);
       }
 
-      Result<std::vector<std::optional<std::string>>> rows_res =
-          Status::Ok();
+      Result<std::vector<std::optional<std::string>>> rows_res = Status::Ok();
       {
         ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
         if (telemetry_ != nullptr) {
@@ -1233,9 +1227,9 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
               "row");
         }
 
-        if (Status st = DecodeLiveRowToChunk(
-                *rows[i], *table_, full_schema_types_, projected_col_indices_,
-                chunk, i);
+        if (Status st =
+                DecodeLiveRowToChunk(*rows[i], *table_, full_schema_types_,
+                                     projected_col_indices_, chunk, i);
             !st.ok()) {
           Close();
           return st;

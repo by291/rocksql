@@ -156,9 +156,10 @@ class SequenceManager {
   // staged in the active transaction, otherwise advancing committed
   // `AtomicSeqSlot` via lock-free packed-CAS atomic leases with chunked
   // `cf_sys["seq_val:<sid>"]` rollover).
-  [[nodiscard]] Result<int64_t> NextVal(
-      uint32_t seq_id, const SequenceCatalogEntry& visible_def,
-      bool exists_committed, Transaction* viewer_txn);
+  [[nodiscard]] Result<int64_t> NextVal(uint32_t seq_id,
+                                        const SequenceCatalogEntry& visible_def,
+                                        bool exists_committed,
+                                        Transaction* viewer_txn);
 
   // Sets `seq_id`'s runtime value to `(val, is_called)`.
   [[nodiscard]] Status SetVal(uint32_t seq_id,
@@ -233,7 +234,8 @@ class SequenceManager {
     int64_t next_id = 1;
     int64_t persisted_hwm = 0;
 
-    AtomicRowIdSlot(int64_t next, int64_t hwm, bool is_exhausted = false) noexcept
+    AtomicRowIdSlot(int64_t next, int64_t hwm,
+                    bool is_exhausted = false) noexcept
         : exhausted(is_exhausted), next_id(next), persisted_hwm(hwm) {}
   };
 

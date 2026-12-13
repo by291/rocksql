@@ -210,9 +210,8 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
           if (expr.kind == PhysicalExprKind::SUBQUERY) {
             const auto& sub = static_cast<const PhysicalSubqueryExpr&>(expr);
             if (sub.compiled_plan != nullptr) {
-              max_ts = std::max(
-                  max_ts,
-                  CollectPlanMaxIndexCreatedCommitTs(*sub.compiled_plan));
+              max_ts = std::max(max_ts, CollectPlanMaxIndexCreatedCommitTs(
+                                            *sub.compiled_plan));
             }
           }
         });
@@ -246,7 +245,8 @@ std::vector<std::pair<uint32_t, uint64_t>> CollectTableStatsVersions(
 // secondary/unique indexes, `CHECK` constraints, `FOREIGN KEY` constraints,
 // and `SET NOT NULL` columns across `tables`.
 uint64_t CollectTablesMaxMetaCommitTs(
-    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables) noexcept {
+    const std::vector<std::shared_ptr<const TableCatalogEntry>>&
+        tables) noexcept {
   uint64_t max_ts = 0;
   for (const auto& tbl : tables) {
     if (tbl == nullptr) {
@@ -812,7 +812,8 @@ uint64_t EstimateCachedGenericPlanBytes(const CachedGenericPlan& gp) noexcept {
   bytes += gp.output_schema.size() * 64u;
   bytes += gp.post_bind_seq_mdl_targets.size() * 64u;
   bytes += EstimateDepsBytes(gp.deps);
-  bytes += gp.table_stats_versions.size() * sizeof(std::pair<uint32_t, uint64_t>);
+  bytes +=
+      gp.table_stats_versions.size() * sizeof(std::pair<uint32_t, uint64_t>);
   return bytes;
 }
 
@@ -1119,11 +1120,12 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     if (plan_cache != nullptr &&
-        config.effective().plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
+        config.effective().plan_cache_mode ==
+            PlanCacheMode::FORCE_CUSTOM_PLAN &&
         exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
         !exec_ctx->config.params->empty()) {
-      if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
-                                                           *exec_ctx->config.params);
+      if (Status sub_st = SubstituteParamsInBoundStatement(
+              bound.get(), *exec_ctx->config.params);
           !sub_st.ok()) {
         return sub_st;
       }
@@ -1160,9 +1162,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     if (!physical_res.ok()) {
       return physical_res.status();
     }
-    return make_physical(
-        std::shared_ptr<const PhysicalPlanNode>(std::move(physical_res).value()),
-        bound->kind);
+    return make_physical(std::shared_ptr<const PhysicalPlanNode>(
+                             std::move(physical_res).value()),
+                         bound->kind);
   };
 
   auto can_persist_to_cache = [&]() noexcept -> bool {
@@ -1192,7 +1194,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       [catalog, &observed_stats_versions](
           const std::vector<std::pair<uint32_t, uint64_t>>& recorded) {
         for (const auto& [table_id, ver] : recorded) {
-          auto [it, inserted] = observed_stats_versions.try_emplace(table_id, 0);
+          auto [it, inserted] =
+              observed_stats_versions.try_emplace(table_id, 0);
           if (inserted) {
             it->second = catalog->GetTableStatsVersion(table_id);
           }
@@ -1210,12 +1213,12 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     bool fingerprint_valid = true;
     if (plan_cache->generic_plan.has_value()) {
       CachedGenericPlan& gp = *plan_cache->generic_plan;
-      fingerprint_valid =
-          gp.search_path == cur_search_path && gp.timezone == cur_timezone &&
-          gp.param_types == cur_param_types &&
-          gp.optimizer_config == cur_opt_config &&
-          stats_versions_match(gp.table_stats_versions) &&
-          ValidateDependencies(cat_view, &gp.deps);
+      fingerprint_valid = gp.search_path == cur_search_path &&
+                          gp.timezone == cur_timezone &&
+                          gp.param_types == cur_param_types &&
+                          gp.optimizer_config == cur_opt_config &&
+                          stats_versions_match(gp.table_stats_versions) &&
+                          ValidateDependencies(cat_view, &gp.deps);
     }
     if (fingerprint_valid && plan_cache->warmup_tracked) {
       fingerprint_valid =
@@ -1228,12 +1231,12 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
     if (fingerprint_valid && !plan_cache->psp_variants.empty()) {
       CachedGenericPlan& vp = plan_cache->psp_variants.front().plan;
-      fingerprint_valid =
-          vp.search_path == cur_search_path && vp.timezone == cur_timezone &&
-          vp.param_types == cur_param_types &&
-          vp.optimizer_config == cur_opt_config &&
-          stats_versions_match(vp.table_stats_versions) &&
-          ValidateDependencies(cat_view, &vp.deps);
+      fingerprint_valid = vp.search_path == cur_search_path &&
+                          vp.timezone == cur_timezone &&
+                          vp.param_types == cur_param_types &&
+                          vp.optimizer_config == cur_opt_config &&
+                          stats_versions_match(vp.table_stats_versions) &&
+                          ValidateDependencies(cat_view, &vp.deps);
       if (fingerprint_valid) {
         // Keep all peer variants' `validated_ddl_epoch` synchronized so every
         // variant stays on the 1-atomic-load fast path after unrelated DDL.
@@ -1359,8 +1362,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   // Attempts `PointPlanner` (`TryBuildPointSelectPlan` /
   // `TryBuildPointDmlPhysicalPlan`) on an already-bound statement. Returns
   // `std::nullopt` (with `Status::Ok`) when `bound` is not eligible.
-  auto try_build_point_generic =
-      [&](const BoundStatement& bound)
+  auto try_build_point_generic = [&](const BoundStatement& bound)
       -> Result<std::optional<BuiltGenericPlan>> {
     const OptimizerContext opt_ctx =
         BuildOptimizerContext(cat_view, config, txn->read_ts());
@@ -1379,8 +1381,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     } else if (bound.kind == BoundStmtKind::INSERT ||
                bound.kind == BoundStmtKind::UPDATE ||
                bound.kind == BoundStmtKind::DELETE) {
-      auto dml_res =
-          PointPlanner::TryBuildPointDmlPhysicalPlan(bound, opt_ctx);
+      auto dml_res = PointPlanner::TryBuildPointDmlPhysicalPlan(bound, opt_ctx);
       if (!dml_res.ok()) {
         return dml_res.status();
       }
@@ -1424,7 +1425,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       entry.output_schema = point_plan->output_schema;
       entry.estimated_cost =
           static_cast<double>(point_plan->estimated_cost_micros);
-      entry.point_plan = std::shared_ptr<const PointPlan>(std::move(point_plan));
+      entry.point_plan =
+          std::shared_ptr<const PointPlan>(std::move(point_plan));
       entry.max_meta_created_commit_ts =
           std::max(pt_idx_ts, CollectTablesMaxMetaCommitTs(bound_tables));
     } else {
@@ -1465,14 +1467,15 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     // `ANALYZE`.
     const auto bound_tables = CollectBoundStatementTables(*bound);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
-    PlanDependencySet deps = BuildPlanDependencySet(stmt, bound.get(), cat_view);
+    PlanDependencySet deps =
+        BuildPlanDependencySet(stmt, bound.get(), cat_view);
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
     if (exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
         !exec_ctx->config.params->empty()) {
-      if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
-                                                           *exec_ctx->config.params);
+      if (Status sub_st = SubstituteParamsInBoundStatement(
+              bound.get(), *exec_ctx->config.params);
           !sub_st.ok()) {
         return sub_st;
       }
@@ -1579,8 +1582,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     CachedGenericPlan entry;
-    entry.physical_plan =
-        std::shared_ptr<const PhysicalPlanNode>(std::move(physical_res).value());
+    entry.physical_plan = std::shared_ptr<const PhysicalPlanNode>(
+        std::move(physical_res).value());
     entry.bound_kind = bound->kind;
     entry.output_schema = entry.physical_plan->schema;
     entry.post_bind_seq_mdl_targets = std::move(seq_targets);
@@ -1595,9 +1598,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     entry.param_types = cur_param_types;
     entry.table_stats_versions = std::move(stats_versions);
     entry.optimizer_config = cur_opt_config;
-    entry.max_meta_created_commit_ts = std::max(
-        CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan),
-        CollectTablesMaxMetaCommitTs(bound_tables));
+    entry.max_meta_created_commit_ts =
+        std::max(CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan),
+                 CollectTablesMaxMetaCommitTs(bound_tables));
 
     return BuiltGenericPlan{std::move(entry), any_hidden};
   };
@@ -1623,9 +1626,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return make_point(
           std::shared_ptr<const PointPlan>(std::move(custom.point_plan)));
     }
-    return make_physical(
-        std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
-        custom.bound_kind);
+    return make_physical(std::shared_ptr<const PhysicalPlanNode>(
+                             std::move(custom.physical_plan)),
+                         custom.bound_kind);
   }
 
   // 2. `force_generic_plan` OR `auto` with 0 parameters:
@@ -1649,8 +1652,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     // non-historical and saw every committed index & constraint on referenced
     // tables, preventing an older `REPEATABLE READ` snapshot (or one racing
     // concurrent DDL) from poisoning future transactions.
-    if (can_persist_to_cache() &&
-        !local_generic.any_index_hidden_by_snapshot &&
+    if (can_persist_to_cache() && !local_generic.any_index_hidden_by_snapshot &&
         !plan_cache->generic_plan.has_value()) {
       plan_cache->generic_plan = local_generic.entry;
     }
@@ -1771,15 +1773,14 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     if (active_profile != nullptr && active_profile->is_sensitive) {
-      const uint32_t bucket_key =
-          ClassifyPspBucket(*active_profile, *exec_ctx->config.params,
-                            cat_view);
+      const uint32_t bucket_key = ClassifyPspBucket(
+          *active_profile, *exec_ctx->config.params, cat_view);
       auto& variants = plan_cache->psp_variants;
-      auto hit_it = std::find_if(
-          variants.begin(), variants.end(),
-          [bucket_key](const PlanCacheState::PspVariantEntry& e) {
-            return e.bucket_key == bucket_key;
-          });
+      auto hit_it =
+          std::find_if(variants.begin(), variants.end(),
+                       [bucket_key](const PlanCacheState::PspVariantEntry& e) {
+                         return e.bucket_key == bucket_key;
+                       });
       if (hit_it != variants.end() &&
           txn->read_ts() >= hit_it->plan.max_meta_created_commit_ts) {
         if (!hit_it->plan.post_bind_seq_mdl_targets.empty()) {
@@ -1831,10 +1832,11 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       ++plan_cache->total_generic_executions;
 
       if (evicted_bucket.has_value()) {
-        RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::PSP_VARIANT_EVICT,
-                          static_cast<int64_t>(bucket_key),
-                          static_cast<int64_t>(*evicted_bucket),
-                          static_cast<int64_t>(PlanCacheState::kMaxPspVariants));
+        RecordFlightEvent(
+            LogComp::OPTIMIZER, FlightEvent::PSP_VARIANT_EVICT,
+            static_cast<int64_t>(bucket_key),
+            static_cast<int64_t>(*evicted_bucket),
+            static_cast<int64_t>(PlanCacheState::kMaxPspVariants));
         RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "psp_variant_evicted",
                             KV("new_bucket", bucket_key),
                             KV("evicted_bucket", *evicted_bucket),
@@ -1842,8 +1844,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
                             KV("psp_hits", plan_cache->total_psp_hits),
                             KV("psp_misses", plan_cache->total_psp_misses));
       }
-      RSQL_LOG(OPTIMIZER, DEBUG, "psp_cache_miss",
-               KV("bucket_key", bucket_key),
+      RSQL_LOG(OPTIMIZER, DEBUG, "psp_cache_miss", KV("bucket_key", bucket_key),
                KV("psp_misses", plan_cache->total_psp_misses));
 
       return make_physical(built.entry.physical_plan, built.entry.bound_kind);
@@ -1854,8 +1855,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   //    - Runs 6+: evaluate Generic Plan cost vs `avg_custom_cost`; adopt the
   //      Generic Plan iff `generic_cost <= avg_custom_cost + 1e-9`.
   if (plan_cache->custom_plan_count < PlanCacheState::kCustomPlanWarmupCount) {
-    auto custom_res =
-        build_custom_plan(std::move(first_bound), /*allow_point_planner=*/false);
+    auto custom_res = build_custom_plan(std::move(first_bound),
+                                        /*allow_point_planner=*/false);
     if (!custom_res.ok()) {
       return custom_res.status();
     }
@@ -1885,9 +1886,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
     ++plan_cache->total_custom_executions;
 
-    return make_physical(
-        std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
-        custom.bound_kind);
+    return make_physical(std::shared_ptr<const PhysicalPlanNode>(
+                             std::move(custom.physical_plan)),
+                         custom.bound_kind);
   }
 
   // Obtain candidate Generic Plan (reuse cached entry when snapshot-safe;
@@ -1897,8 +1898,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   bool candidate_from_cache = false;
 
   if (plan_cache->generic_plan.has_value() &&
-      txn->read_ts() >=
-          plan_cache->generic_plan->max_meta_created_commit_ts) {
+      txn->read_ts() >= plan_cache->generic_plan->max_meta_created_commit_ts) {
     candidate = &(*plan_cache->generic_plan);
     candidate_from_cache = true;
   } else {
@@ -1963,8 +1963,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   }
   ++plan_cache->total_custom_executions;
 
-  RSQL_LOG(OPTIMIZER, DEBUG, "plan_cache_mode_decision",
-           KV("chosen", "custom"),
+  RSQL_LOG(OPTIMIZER, DEBUG, "plan_cache_mode_decision", KV("chosen", "custom"),
            KV("avg_custom_cost", LogFixed2{avg_custom_cost}),
            KV("generic_cost", LogFixed2{candidate->estimated_cost}),
            KV("same_shape", same_plan_shape),

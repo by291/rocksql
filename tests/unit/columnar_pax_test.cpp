@@ -25,7 +25,6 @@
 #include "columnar/pax_format.hpp"
 #include "columnar/pax_segment_reader.hpp"
 #include "columnar/pax_segment_writer.hpp"
-#include "storage/scan_predicate.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/memory_pool.hpp"
@@ -34,6 +33,7 @@
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/scan_predicate.hpp"
 
 namespace rocksql {
 namespace {
@@ -94,10 +94,10 @@ std::shared_ptr<TableCatalogEntry> MakeAllTypesKeylessTable() {
   tbl->has_hidden_rowid = true;
 
   const LogicalType arr_i4 = LogicalType::Array(LogicalType{TypeId::INT4});
-  const LogicalType struct_t = LogicalType::Struct(
-      {StructField{"a", LogicalType{TypeId::INT4}},
-       StructField{"b", LogicalType{TypeId::TEXT}}},
-      "pair_t", 0);
+  const LogicalType struct_t =
+      LogicalType::Struct({StructField{"a", LogicalType{TypeId::INT4}},
+                           StructField{"b", LogicalType{TypeId::TEXT}}},
+                          "pair_t", 0);
 
   tbl->columns = {
       ColumnDef{0, "c_bool", LogicalType{TypeId::BOOLEAN}, true},
@@ -163,13 +163,13 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
 
     row.push_back(is_null_row ? Value::Null(TypeId::BOOLEAN)
                               : Value::MakeBool((i % 2) == 0));
-    row.push_back((i % 5 == 0) ? Value::Null(TypeId::INT4)
-                               : Value::MakeInt4(static_cast<int32_t>(i) - 100));
-    row.push_back(
-        is_null_row
-            ? Value::Null(TypeId::INT8)
-            : Value::MakeInt8(static_cast<int64_t>(i) * 1'000'000'000LL -
-                              50'000'000'000LL));
+    row.push_back((i % 5 == 0)
+                      ? Value::Null(TypeId::INT4)
+                      : Value::MakeInt4(static_cast<int32_t>(i) - 100));
+    row.push_back(is_null_row ? Value::Null(TypeId::INT8)
+                              : Value::MakeInt8(static_cast<int64_t>(i) *
+                                                    1'000'000'000LL -
+                                                50'000'000'000LL));
 
     // Special IEEE-754 FLOAT8 bit patterns.
     if (i == 1) {
@@ -177,21 +177,24 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
     } else if (i == 2) {
       row.push_back(Value::MakeFloat8(+0.0));
     } else if (i == 3) {
-      row.push_back(Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
+      row.push_back(
+          Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
     } else if (i == 4) {
-      row.push_back(Value::MakeFloat8(-std::numeric_limits<double>::infinity()));
+      row.push_back(
+          Value::MakeFloat8(-std::numeric_limits<double>::infinity()));
     } else if (i == 5) {
-      row.push_back(Value::MakeFloat8(+std::numeric_limits<double>::infinity()));
+      row.push_back(
+          Value::MakeFloat8(+std::numeric_limits<double>::infinity()));
     } else if (i % 11 == 0) {
       row.push_back(Value::Null(TypeId::FLOAT8));
     } else {
       row.push_back(Value::MakeFloat8(static_cast<double>(i) * 0.25 - 12.5));
     }
 
-    row.push_back(
-        is_null_row
-            ? Value::Null(LogicalType::Numeric(18, 4))
-            : Value::MakeNumeric(static_cast<Int128>(i) * 12345 - 500000, 18, 4));
+    row.push_back(is_null_row
+                      ? Value::Null(LogicalType::Numeric(18, 4))
+                      : Value::MakeNumeric(
+                            static_cast<Int128>(i) * 12345 - 500000, 18, 4));
 
     row.push_back((i % 9 == 0)
                       ? Value::Null(TypeId::TEXT)
@@ -204,14 +207,12 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
 
     row.push_back(is_null_row ? Value::Null(TypeId::DATE)
                               : Value::MakeDate(static_cast<int32_t>(i) - 50));
-    row.push_back(
-        is_null_row
-            ? Value::Null(TypeId::TIMESTAMP)
-            : Value::MakeTimestamp(static_cast<int64_t>(i) * 1'000'000LL));
-    row.push_back(
-        is_null_row
-            ? Value::Null(TypeId::TIMESTAMPTZ)
-            : Value::MakeTimestampTz(static_cast<int64_t>(i) * 2'000'000LL));
+    row.push_back(is_null_row ? Value::Null(TypeId::TIMESTAMP)
+                              : Value::MakeTimestamp(static_cast<int64_t>(i) *
+                                                     1'000'000LL));
+    row.push_back(is_null_row ? Value::Null(TypeId::TIMESTAMPTZ)
+                              : Value::MakeTimestampTz(static_cast<int64_t>(i) *
+                                                       2'000'000LL));
 
     PgInterval iv{static_cast<int32_t>(i % 12), static_cast<int32_t>(i % 28),
                   static_cast<int64_t>(i) * 1000LL};
@@ -225,11 +226,10 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
     row.push_back(is_null_row ? Value::Null(TypeId::UUID)
                               : Value::MakeUuid(uuid));
 
-    row.push_back(is_null_row
-                      ? Value::Null(TypeId::JSONB)
-                      : MakeJsonbValue("{\"k\":" + std::to_string(i) +
-                                       ",\"tag\":\"v" + std::to_string(i % 5) +
-                                       "\"}"));
+    row.push_back(is_null_row ? Value::Null(TypeId::JSONB)
+                              : MakeJsonbValue("{\"k\":" + std::to_string(i) +
+                                               ",\"tag\":\"v" +
+                                               std::to_string(i % 5) + "\"}"));
 
     if (is_null_row) {
       row.push_back(Value::Null(arr_i4));
@@ -237,18 +237,19 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
       row.push_back(Value::MakeArray(arr_i4, {}));
     } else {
       row.push_back(Value::MakeArray(
-          arr_i4, {Value::MakeInt4(static_cast<int32_t>(i)),
-                   Value::Null(TypeId::INT4),
-                   Value::MakeInt4(static_cast<int32_t>(i * 2))}));
+          arr_i4,
+          {Value::MakeInt4(static_cast<int32_t>(i)), Value::Null(TypeId::INT4),
+           Value::MakeInt4(static_cast<int32_t>(i * 2))}));
     }
 
     if (is_null_row) {
       row.push_back(Value::Null(struct_t));
     } else {
       row.push_back(Value::MakeStruct(
-          struct_t, {Value::MakeInt4(static_cast<int32_t>(i)),
-                     (i % 3 == 0) ? Value::Null(TypeId::TEXT)
-                                  : Value::MakeText("s_" + std::to_string(i))}));
+          struct_t,
+          {Value::MakeInt4(static_cast<int32_t>(i)),
+           (i % 3 == 0) ? Value::Null(TypeId::TEXT)
+                        : Value::MakeText("s_" + std::to_string(i))}));
     }
 
     // Hidden `_rowid` (`NOT NULL`).
@@ -334,11 +335,10 @@ TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
         decoded_cols.reserve(table->columns.size());
         for (const ColumnDef& col : table->columns) {
           Vector vec(col.type, decoded_ts.size());
-          ASSERT_TRUE(
-              reader
-                  ->DecodeMiniBlockColumn(rg_idx, mb_idx, col.col_id, col.type,
-                                          &vec)
-                  .ok());
+          ASSERT_TRUE(reader
+                          ->DecodeMiniBlockColumn(rg_idx, mb_idx, col.col_id,
+                                                  col.type, &vec)
+                          .ok());
           decoded_cols.push_back(std::move(vec));
         }
 
@@ -435,7 +435,8 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
 
       // col 2: strictly increasing timestamps with small deltas (256 distinct
       // -> DELTA_BITPACK).
-      Value v_delta = Value::MakeInt8(1'000'000'000LL + static_cast<int64_t>(i) * 7LL);
+      Value v_delta =
+          Value::MakeInt8(1'000'000'000LL + static_cast<int64_t>(i) * 7LL);
 
       // col 3: unsorted narrow-range integers (all 256 distinct, non-monotonic,
       // range 255 -> 8-bit FOR_BITPACK).
@@ -454,7 +455,7 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
       // preserve sign bit!).
       Value v_f8_dict = Value::MakeFloat8((i % 2 == 0) ? -0.0 : +0.0);
 
-      std::vector<Value> r = {v_rle, v_dict, v_delta, v_for,
+      std::vector<Value> r = {v_rle,   v_dict,   v_delta,  v_for,
                               v_plain, v_f8_rle, v_f8_dict};
       ASSERT_TRUE(writer.AppendRow(pk, 100ULL + i, r).ok());
       rows.push_back(std::move(r));
@@ -467,7 +468,8 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
   ASSERT_TRUE(reader_res.ok());
   auto reader = std::move(reader_res).value();
 
-  EXPECT_EQ(reader->FindColumn(0, 0)->mini_blocks[0].encoding, PaxEncoding::RLE);
+  EXPECT_EQ(reader->FindColumn(0, 0)->mini_blocks[0].encoding,
+            PaxEncoding::RLE);
   EXPECT_EQ(reader->FindColumn(0, 1)->mini_blocks[0].encoding,
             PaxEncoding::DICTIONARY);
   EXPECT_EQ(reader->FindColumn(0, 2)->mini_blocks[0].encoding,
@@ -476,7 +478,8 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
             PaxEncoding::FOR_BITPACK);
   EXPECT_EQ(reader->FindColumn(0, 4)->mini_blocks[0].encoding,
             PaxEncoding::PLAIN);
-  EXPECT_EQ(reader->FindColumn(0, 5)->mini_blocks[0].encoding, PaxEncoding::RLE);
+  EXPECT_EQ(reader->FindColumn(0, 5)->mini_blocks[0].encoding,
+            PaxEncoding::RLE);
   EXPECT_EQ(reader->FindColumn(0, 6)->mini_blocks[0].encoding,
             PaxEncoding::DICTIONARY);
 
@@ -484,7 +487,8 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
   Vector f8_rle(LogicalType{TypeId::FLOAT8}, kRows);
   Vector f8_dict(LogicalType{TypeId::FLOAT8}, kRows);
   ASSERT_TRUE(
-      reader->DecodeMiniBlockColumn(0, 0, 5, LogicalType{TypeId::FLOAT8}, &f8_rle)
+      reader
+          ->DecodeMiniBlockColumn(0, 0, 5, LogicalType{TypeId::FLOAT8}, &f8_rle)
           .ok());
   ASSERT_TRUE(reader
                   ->DecodeMiniBlockColumn(0, 0, 6, LogicalType{TypeId::FLOAT8},
@@ -516,8 +520,8 @@ TEST(ColumnarPaxTest, MatrixAll5EncodingsByAll3Compressions) {
   tbl->pk_col_indices = {0};
 
   const PaxEncoding encodings[] = {
-      PaxEncoding::PLAIN,       PaxEncoding::RLE,
-      PaxEncoding::DICTIONARY,  PaxEncoding::FOR_BITPACK,
+      PaxEncoding::PLAIN,         PaxEncoding::RLE,
+      PaxEncoding::DICTIONARY,    PaxEncoding::FOR_BITPACK,
       PaxEncoding::DELTA_BITPACK,
   };
   const ColumnarCompression compressions[] = {
@@ -556,11 +560,11 @@ TEST(ColumnarPaxTest, MatrixAll5EncodingsByAll3Compressions) {
           Value v_i = (i % 10 == 0)
                           ? Value::Null(TypeId::INT4)
                           : Value::MakeInt4(static_cast<int32_t>(i / 2));
-          Value v_t =
-              (i % 8 == 0)
-                  ? Value::Null(TypeId::TEXT)
-                  : Value::MakeText("payload_repeated_" + std::to_string(i / 4) +
-                                    "________________________");
+          Value v_t = (i % 8 == 0)
+                          ? Value::Null(TypeId::TEXT)
+                          : Value::MakeText("payload_repeated_" +
+                                            std::to_string(i / 4) +
+                                            "________________________");
           std::vector<Value> row = {v_k, v_i, v_t};
           ASSERT_TRUE(writer.AppendRow(pk, 10ULL + i, row).ok());
           expected.push_back(std::move(row));
@@ -718,24 +722,28 @@ TEST(ColumnarPaxTest, ZoneMapPruningAllOpsNullsWideValuesAndRuntimeFilters) {
   // LT / LE / GT / GE
   {
     auto p_lt = MakePred(0, 0, i4, ScanPredOp::LT, Value::MakeInt4(20));
-    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_lt, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_lt, 1}),
+              ZoneMapPruneResult::KEEP);
     EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_lt, 1}),
               ZoneMapPruneResult::PRUNED_BY_PREDICATE);
 
     auto p_le = MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(19));
-    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_le, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_le, 1}),
+              ZoneMapPruneResult::KEEP);
     EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_le, 1}),
               ZoneMapPruneResult::PRUNED_BY_PREDICATE);
 
     auto p_gt = MakePred(0, 0, i4, ScanPredOp::GT, Value::MakeInt4(19));
     EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_gt, 1}),
               ZoneMapPruneResult::PRUNED_BY_PREDICATE);
-    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_gt, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_gt, 1}),
+              ZoneMapPruneResult::KEEP);
 
     auto p_ge = MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20));
     EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_ge, 1}),
               ZoneMapPruneResult::PRUNED_BY_PREDICATE);
-    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_ge, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_ge, 1}),
+              ZoneMapPruneResult::KEEP);
   }
 
   // BETWEEN (normal & inverted)
@@ -760,13 +768,13 @@ TEST(ColumnarPaxTest, ZoneMapPruningAllOpsNullsWideValuesAndRuntimeFilters) {
 
   // IN_LIST
   {
-    auto p_in =
-        MakePred(0, 0, i4, ScanPredOp::IN_LIST, Value::Null(), Value::Null(),
-                 {Value::MakeInt4(5), Value::Null(TypeId::INT4),
-                  Value::MakeInt4(25)});
+    auto p_in = MakePred(
+        0, 0, i4, ScanPredOp::IN_LIST, Value::Null(), Value::Null(),
+        {Value::MakeInt4(5), Value::Null(TypeId::INT4), Value::MakeInt4(25)});
     EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_in, 1}),
               ZoneMapPruneResult::PRUNED_BY_PREDICATE);
-    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_in, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_in, 1}),
+              ZoneMapPruneResult::KEEP);
   }
 
   // IS_NULL & IS_NOT_NULL
@@ -984,8 +992,16 @@ TEST(ColumnarPaxTest, SchemaEvolutionAddAndDropColumnReadsAndZoneMap) {
   v2_tbl->columns = {
       ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
       ColumnDef{2, "kept_col", LogicalType{TypeId::INT8}, true},
-      ColumnDef{3, "added_with_default", LogicalType{TypeId::INT4}, false,
-                std::nullopt, IdentityKind::NONE, 0, 0, {}, Value::MakeInt4(42)},
+      ColumnDef{3,
+                "added_with_default",
+                LogicalType{TypeId::INT4},
+                false,
+                std::nullopt,
+                IdentityKind::NONE,
+                0,
+                0,
+                {},
+                Value::MakeInt4(42)},
       ColumnDef{4, "added_null", LogicalType{TypeId::TEXT}, true},
   };
 
@@ -993,10 +1009,10 @@ TEST(ColumnarPaxTest, SchemaEvolutionAddAndDropColumnReadsAndZoneMap) {
   uint64_t added_bytes_read = 0;
 
   Vector kept_vec(LogicalType{TypeId::INT8}, 32);
-  ASSERT_TRUE(reader
-                  ->DecodeMiniBlockColumn(0, 0, 2, LogicalType{TypeId::INT8},
-                                          &kept_vec)
-                  .ok());
+  ASSERT_TRUE(
+      reader
+          ->DecodeMiniBlockColumn(0, 0, 2, LogicalType{TypeId::INT8}, &kept_vec)
+          .ok());
   for (uint32_t i = 0; i < 32; ++i) {
     EXPECT_EQ(kept_vec.GetInt8(i), static_cast<int64_t>(i) * 100LL);
   }
@@ -1103,8 +1119,8 @@ TEST(ColumnarPaxTest, CorruptMiniBlockFooterAndTruncatedFileReturnCleanError) {
     std::string bad_mb = orig_bytes;
     bad_mb[msg_mb.offset] ^= 0x55;
     const std::string bad_mb_path = tmp.File("bad_mb.pax");
-    std::ofstream(bad_mb_path, std::ios::binary).write(bad_mb.data(),
-                                                       bad_mb.size());
+    std::ofstream(bad_mb_path, std::ios::binary)
+        .write(bad_mb.data(), bad_mb.size());
 
     auto reader_res = PaxSegmentReader::Open(bad_mb_path, &pool);
     ASSERT_TRUE(reader_res.ok());
@@ -1126,7 +1142,8 @@ TEST(ColumnarPaxTest, CorruptMiniBlockFooterAndTruncatedFileReturnCleanError) {
 
     auto reader_res = PaxSegmentReader::Open(bad_footer_path, &pool);
     EXPECT_FALSE(reader_res.ok());
-    EXPECT_NE(reader_res.status().message().find("checksum"), std::string::npos);
+    EXPECT_NE(reader_res.status().message().find("checksum"),
+              std::string::npos);
   }
   EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
 
@@ -1147,7 +1164,8 @@ TEST(ColumnarPaxTest, CorruptMiniBlockFooterAndTruncatedFileReturnCleanError) {
   {
     const std::string trunc_path = tmp.File("truncated.pax");
     std::ofstream(trunc_path, std::ios::binary)
-        .write(orig_bytes.data(), static_cast<std::streamsize>(orig_bytes.size() / 2));
+        .write(orig_bytes.data(),
+               static_cast<std::streamsize>(orig_bytes.size() / 2));
 
     auto reader_res = PaxSegmentReader::Open(trunc_path, &pool);
     EXPECT_FALSE(reader_res.ok());
@@ -1207,27 +1225,27 @@ TEST(ColumnarPaxTest, EvalPushedPredicateOnVectorAllOpsAndSpecialTypes) {
             (std::vector<uint32_t>{1, 4}));
   EXPECT_EQ(run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::IS_NOT_NULL)),
             (std::vector<uint32_t>{0, 2, 3, 5}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(20))),
-      (std::vector<uint32_t>{2}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::NE, Value::MakeInt4(20))),
-      (std::vector<uint32_t>{0, 3, 5}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::LT, Value::MakeInt4(30))),
-      (std::vector<uint32_t>{0, 2}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(30))),
-      (std::vector<uint32_t>{0, 2, 3}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::GT, Value::MakeInt4(20))),
-      (std::vector<uint32_t>{3, 5}));
-  EXPECT_EQ(
-      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20))),
-      (std::vector<uint32_t>{2, 3, 5}));
   EXPECT_EQ(run_eval(v_int, 6,
-                     MakePred(0, 0, i4, ScanPredOp::BETWEEN, Value::MakeInt4(15),
-                              Value::MakeInt4(35))),
+                     MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(20))),
+            (std::vector<uint32_t>{2}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::NE, Value::MakeInt4(20))),
+            (std::vector<uint32_t>{0, 3, 5}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::LT, Value::MakeInt4(30))),
+            (std::vector<uint32_t>{0, 2}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(30))),
+            (std::vector<uint32_t>{0, 2, 3}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::GT, Value::MakeInt4(20))),
+            (std::vector<uint32_t>{3, 5}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20))),
+            (std::vector<uint32_t>{2, 3, 5}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::BETWEEN,
+                              Value::MakeInt4(15), Value::MakeInt4(35))),
             (std::vector<uint32_t>{2, 3}));
   EXPECT_EQ(run_eval(v_int, 6,
                      MakePred(0, 0, i4, ScanPredOp::IN_LIST, Value::Null(),
@@ -1265,11 +1283,12 @@ TEST(ColumnarPaxTest, EvalPushedPredicateOnVectorAllOpsAndSpecialTypes) {
       run_eval(v_f8, 4,
                MakePred(0, 0, f8, ScanPredOp::EQ, Value::MakeFloat8(+0.0))),
       (std::vector<uint32_t>{0, 1}));
-  EXPECT_EQ(run_eval(v_f8, 4,
-                     MakePred(0, 0, f8, ScanPredOp::GT,
-                              Value::MakeFloat8(
-                                  std::numeric_limits<double>::infinity()))),
-            (std::vector<uint32_t>{3}));
+  EXPECT_EQ(
+      run_eval(
+          v_f8, 4,
+          MakePred(0, 0, f8, ScanPredOp::GT,
+                   Value::MakeFloat8(std::numeric_limits<double>::infinity()))),
+      (std::vector<uint32_t>{3}));
   EXPECT_EQ(run_eval(v_f8, 4,
                      MakePred(0, 0, f8, ScanPredOp::EQ,
                               Value::MakeFloat8(
@@ -1290,23 +1309,20 @@ TEST(ColumnarPaxTest, EvalPushedPredicateOnVectorAllOpsAndSpecialTypes) {
   // 7d. CONSTANT and DICTIONARY Vector layouts in `EvalPushedPredicateOnVector`.
   {
     Vector v_const(Value::MakeInt4(77));
-    EXPECT_EQ(
-        run_eval(v_const, 5,
-                 MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(77))),
-        (std::vector<uint32_t>{0, 1, 2, 3, 4}));
-    EXPECT_EQ(
-        run_eval(v_const, 5,
-                 MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(99))),
-        (std::vector<uint32_t>{}));
+    EXPECT_EQ(run_eval(v_const, 5,
+                       MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(77))),
+              (std::vector<uint32_t>{0, 1, 2, 3, 4}));
+    EXPECT_EQ(run_eval(v_const, 5,
+                       MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(99))),
+              (std::vector<uint32_t>{}));
 
     Vector v_dict(i4, 6);
     v_dict.ReferenceAndSlice(v_int, SelectionVector{{5, 1, 2, 0}}, 4);
     ASSERT_EQ(v_dict.vector_type(), VectorType::DICTIONARY);
     // Logical rows of `v_dict`: [40, NULL, 20, 10].
-    EXPECT_EQ(
-        run_eval(v_dict, 4,
-                 MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20))),
-        (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(run_eval(v_dict, 4,
+                       MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20))),
+              (std::vector<uint32_t>{0, 2}));
     EXPECT_EQ(run_eval(v_dict, 4, MakePred(0, 0, i4, ScanPredOp::IS_NULL)),
               (std::vector<uint32_t>{1}));
   }
@@ -1318,7 +1334,8 @@ TEST(ColumnarPaxTest, EvalPushedPredicateOnVectorAllOpsAndSpecialTypes) {
 //    Multi-Threaded Concurrent `PaxSegmentReader`
 // =============================================================================
 
-TEST(ColumnarPaxTest, EdgeCasesEmptySingleRowExtremesNonFlatAndConcurrentReads) {
+TEST(ColumnarPaxTest,
+     EdgeCasesEmptySingleRowExtremesNonFlatAndConcurrentReads) {
   TempDirGuard tmp("pax_edge_cases");
   RootMemoryPool pool;
 
@@ -1502,10 +1519,9 @@ TEST(ColumnarPaxTest, EdgeCasesEmptySingleRowExtremesNonFlatAndConcurrentReads) 
       Vector added_vec(LogicalType{TypeId::INT4}, 3);
       uint64_t bytes_read = 0;
       ASSERT_TRUE(reader
-                      ->DecodeMiniBlockColumn(0, 0, 99,
-                                              LogicalType{TypeId::INT4},
-                                              &added_vec, &sel, 3,
-                                              Value::MakeInt4(777), &bytes_read)
+                      ->DecodeMiniBlockColumn(
+                          0, 0, 99, LogicalType{TypeId::INT4}, &added_vec, &sel,
+                          3, Value::MakeInt4(777), &bytes_read)
                       .ok());
       EXPECT_EQ(bytes_read, 0u);
       EXPECT_EQ(added_vec.GetInt4(0), 777);
@@ -1513,31 +1529,27 @@ TEST(ColumnarPaxTest, EdgeCasesEmptySingleRowExtremesNonFlatAndConcurrentReads) 
       EXPECT_EQ(added_vec.GetInt4(2), 777);
 
       // OOB `sel_count > sel.size()` and `sel[k] >= mb_row_count` must fail!
-      EXPECT_FALSE(reader
-                       ->DecodeMiniBlockColumn(0, 0, 99,
-                                               LogicalType{TypeId::INT4},
-                                               &added_vec, &sel, 4,
-                                               Value::MakeInt4(777))
-                       .ok());
+      EXPECT_FALSE(
+          reader
+              ->DecodeMiniBlockColumn(0, 0, 99, LogicalType{TypeId::INT4},
+                                      &added_vec, &sel, 4, Value::MakeInt4(777))
+              .ok());
       SelectionVector bad_idx{{0, 32}};
       EXPECT_FALSE(reader
-                       ->DecodeMiniBlockColumn(0, 0, 99,
-                                               LogicalType{TypeId::INT4},
-                                               &added_vec, &bad_idx, 2,
-                                               Value::MakeInt4(777))
+                       ->DecodeMiniBlockColumn(
+                           0, 0, 99, LogicalType{TypeId::INT4}, &added_vec,
+                           &bad_idx, 2, Value::MakeInt4(777))
                        .ok());
 
       // Type mismatch between requested `col_type` and stored column or vector.
       Vector wrong_vec(LogicalType{TypeId::TEXT}, 32);
       EXPECT_FALSE(reader
-                       ->DecodeMiniBlockColumn(0, 0, 0,
-                                               LogicalType{TypeId::INT8},
-                                               &wrong_vec)
+                       ->DecodeMiniBlockColumn(
+                           0, 0, 0, LogicalType{TypeId::INT8}, &wrong_vec)
                        .ok());
       EXPECT_FALSE(reader
-                       ->DecodeMiniBlockColumn(0, 0, 0,
-                                               LogicalType{TypeId::TEXT},
-                                               &wrong_vec)
+                       ->DecodeMiniBlockColumn(
+                           0, 0, 0, LogicalType{TypeId::TEXT}, &wrong_vec)
                        .ok());
     }
 
@@ -1635,8 +1647,7 @@ TEST(ColumnarPaxTest, CorruptInnerEncodingPayloadsRejectedCleanly) {
   {
     std::string bad_rle_runs;
     binary_codec::AppendU32Le(&bad_rle_runs, 10);  // > 4 rows!
-    const MiniBlockMeta mb =
-        make_meta(PaxEncoding::RLE, 4, 0, bad_rle_runs);
+    const MiniBlockMeta mb = make_meta(PaxEncoding::RLE, 4, 0, bad_rle_runs);
     Vector out(LogicalType{TypeId::INT4}, 4);
     EXPECT_FALSE(DecodePaxMiniBlockToVector(mb, LogicalType{TypeId::INT4},
                                             bad_rle_runs, &out)
@@ -1646,8 +1657,7 @@ TEST(ColumnarPaxTest, CorruptInnerEncodingPayloadsRejectedCleanly) {
     binary_codec::AppendU32Le(&bad_rle_sum, 1);  // 1 run
     binary_codec::AppendU32Le(&bad_rle_sum, 3);  // sum 3 != 4 rows!
     binary_codec::AppendU32Le(&bad_rle_sum, 42);
-    const MiniBlockMeta mb2 =
-        make_meta(PaxEncoding::RLE, 4, 0, bad_rle_sum);
+    const MiniBlockMeta mb2 = make_meta(PaxEncoding::RLE, 4, 0, bad_rle_sum);
     EXPECT_FALSE(DecodePaxMiniBlockToVector(mb2, LogicalType{TypeId::INT4},
                                             bad_rle_sum, &out)
                      .ok());
@@ -1656,13 +1666,12 @@ TEST(ColumnarPaxTest, CorruptInnerEncodingPayloadsRejectedCleanly) {
   // 9c. `DICTIONARY` with code >= dict_size.
   {
     std::string bad_dict;
-    binary_codec::AppendU32Le(&bad_dict, 2);   // dict_size = 2
-    binary_codec::AppendU32Le(&bad_dict, 10);  // dict[0] = 10
-    binary_codec::AppendU32Le(&bad_dict, 20);  // dict[1] = 20
-    bad_dict.push_back(static_cast<char>(2));  // 2-bit codes
+    binary_codec::AppendU32Le(&bad_dict, 2);      // dict_size = 2
+    binary_codec::AppendU32Le(&bad_dict, 10);     // dict[0] = 10
+    binary_codec::AppendU32Le(&bad_dict, 20);     // dict[1] = 20
+    bad_dict.push_back(static_cast<char>(2));     // 2-bit codes
     bad_dict.push_back(static_cast<char>(0xFF));  // codes = {3, 3, 3, 3} >= 2!
-    const MiniBlockMeta mb =
-        make_meta(PaxEncoding::DICTIONARY, 4, 0, bad_dict);
+    const MiniBlockMeta mb = make_meta(PaxEncoding::DICTIONARY, 4, 0, bad_dict);
     Vector out(LogicalType{TypeId::INT4}, 4);
     EXPECT_FALSE(DecodePaxMiniBlockToVector(mb, LogicalType{TypeId::INT4},
                                             bad_dict, &out)
@@ -1723,26 +1732,25 @@ std::unique_ptr<char[]> MakeExactHeapBuffer(std::string_view bytes) {
 }
 
 TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
-  const uint32_t boundary_counts[] = {0,  1,  2,  3,  7,  8,  9,   15,  16,
-                                      17, 31, 32, 33, 63, 64, 65,  127, 4096};
+  const uint32_t boundary_counts[] = {0,  1,  2,  3,  7,  8,  9,  15,  16,
+                                      17, 31, 32, 33, 63, 64, 65, 127, 4096};
 
   // Test every bit width 0..64 across boundary counts under both FOR_BITPACK
   // and DELTA_BITPACK with exact-sized uncompressed buffers (zero trailing pad).
   for (uint8_t bw = 0; bw <= 64u; ++bw) {
     const uint64_t bw_max =
-        (bw == 0)
-            ? 0ULL
-            : ((bw == 64u) ? std::numeric_limits<uint64_t>::max()
-                           : ((uint64_t{1} << bw) - 1ULL));
+        (bw == 0) ? 0ULL
+                  : ((bw == 64u) ? std::numeric_limits<uint64_t>::max()
+                                 : ((uint64_t{1} << bw) - 1ULL));
 
     for (uint32_t count : boundary_counts) {
       // 10a. FOR_BITPACK with non-zero signed base (`INT8`), exercising both
       //      full decode, identity subset selection, and non-empty selection.
       {
         std::vector<int64_t> vals(count);
-        const int64_t base_i64 =
-            (bw == 64u) ? std::numeric_limits<int64_t>::min()
-                        : static_cast<int64_t>(-1'000'000LL);
+        const int64_t base_i64 = (bw == 64u)
+                                     ? std::numeric_limits<int64_t>::min()
+                                     : static_cast<int64_t>(-1'000'000LL);
         for (uint32_t i = 0; i < count; ++i) {
           uint64_t offset = 0;
           if (bw > 0) {
@@ -1757,7 +1765,8 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
               offset = pattern & bw_max;
             }
           }
-          vals[i] = static_cast<int64_t>(static_cast<uint64_t>(base_i64) + offset);
+          vals[i] =
+              static_cast<int64_t>(static_cast<uint64_t>(base_i64) + offset);
         }
 
         PaxRawColumnSlice slice;
@@ -1777,9 +1786,9 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
         const std::string_view exact_sv(exact_buf.get(), enc.payload.size());
 
         Vector out(LogicalType{TypeId::INT8}, std::max<uint32_t>(count, 1u));
-        ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv,
-                                               &out)
-                        .ok())
+        ASSERT_TRUE(
+            DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv, &out)
+                .ok())
             << "bw=" << int(bw) << " count=" << count;
         for (uint32_t i = 0; i < count; ++i) {
           ASSERT_FALSE(out.IsNull(i));
@@ -1804,9 +1813,9 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
       // 10b. DELTA_BITPACK covering bit widths 0..64 (for bw == 63/64 and large
       //      count, wrap-free monotonic increments use bw == 64 only on count == 2
       //      so signed `int64_t` monotonicity holds across all rows).
-      const bool delta_feasible =
-          (count < 2u) || (bw <= 51u) || (count == 2u && bw <= 64u) ||
-          (count <= 65u && bw <= 57u);
+      const bool delta_feasible = (count < 2u) || (bw <= 51u) ||
+                                  (count == 2u && bw <= 64u) ||
+                                  (count <= 65u && bw <= 57u);
       if (delta_feasible) {
         std::vector<int64_t> vals(count);
         int64_t cur =
@@ -1821,8 +1830,8 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
             if (i == 1) {
               delta = bw_max;  // Guarantees exact `delta_bw == bw`!
             } else {
-              delta = ((static_cast<uint64_t>(i) * 17ULL) ^ bw) &
-                      (bw_max >> 1u);
+              delta =
+                  ((static_cast<uint64_t>(i) * 17ULL) ^ bw) & (bw_max >> 1u);
             }
           }
           cur = static_cast<int64_t>(static_cast<uint64_t>(cur) + delta);
@@ -1855,9 +1864,9 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
           const std::string_view exact_sv(exact_buf.get(), enc.payload.size());
 
           Vector out(LogicalType{TypeId::INT8}, std::max<uint32_t>(count, 1u));
-          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv,
-                                                 &out)
-                          .ok())
+          ASSERT_TRUE(
+              DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv, &out)
+                  .ok())
               << "DELTA bw=" << int(bw) << " count=" << count;
           for (uint32_t i = 0; i < count; ++i) {
             ASSERT_EQ(out.GetInt8(i), vals[i])
@@ -1875,8 +1884,7 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
     constexpr uint32_t kRows = 129;
     std::vector<int32_t> i32s(kRows);
     std::vector<uint8_t> valid(kRows, 1u);
-    const uint32_t mask =
-        (bw == 0) ? 0u : ((uint32_t{1} << bw) - 1u);
+    const uint32_t mask = (bw == 0) ? 0u : ((uint32_t{1} << bw) - 1u);
     for (uint32_t i = 0; i < kRows; ++i) {
       if (i % 9u == 0u) {
         valid[i] = 0u;
@@ -1928,20 +1936,15 @@ TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
 
 TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
   const LogicalType fixed_types[] = {
-      LogicalType{TypeId::BOOLEAN},
-      LogicalType{TypeId::INT4},
-      LogicalType{TypeId::DATE},
-      LogicalType{TypeId::INT8},
-      LogicalType{TypeId::TIMESTAMP},
-      LogicalType{TypeId::TIMESTAMPTZ},
-      LogicalType{TypeId::FLOAT8},
-      LogicalType::Numeric(18, 4),
-      LogicalType{TypeId::INTERVAL},
-      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::BOOLEAN},   LogicalType{TypeId::INT4},
+      LogicalType{TypeId::DATE},      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::TIMESTAMP}, LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::FLOAT8},    LogicalType::Numeric(18, 4),
+      LogicalType{TypeId::INTERVAL},  LogicalType{TypeId::UUID},
   };
   const PaxEncoding encodings[] = {
-      PaxEncoding::PLAIN,       PaxEncoding::RLE,
-      PaxEncoding::DICTIONARY,  PaxEncoding::FOR_BITPACK,
+      PaxEncoding::PLAIN,         PaxEncoding::RLE,
+      PaxEncoding::DICTIONARY,    PaxEncoding::FOR_BITPACK,
       PaxEncoding::DELTA_BITPACK,
   };
 
@@ -1971,10 +1974,11 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
           const uint32_t key =
               (enc_kind == PaxEncoding::RLE)
                   ? (i / 16u)
-                  : ((enc_kind == PaxEncoding::DICTIONARY) ? (i % 5u)
-                     : ((enc_kind == PaxEncoding::FOR_BITPACK)
-                            ? ((i * 37u + 11u) % 64u)
-                            : i));
+                  : ((enc_kind == PaxEncoding::DICTIONARY)
+                         ? (i % 5u)
+                         : ((enc_kind == PaxEncoding::FOR_BITPACK)
+                                ? ((i * 37u + 11u) % 64u)
+                                : i));
 
           bools[i] = (key % 2u == 0u) ? 1u : 0u;
           i32s[i] = static_cast<int32_t>(key) * 13 - 200;
@@ -1984,11 +1988,11 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
           } else if (i == 2 && enc_kind != PaxEncoding::RLE) {
             u64s[i] = std::bit_cast<uint64_t>(+0.0);
           } else if (i == 3 && enc_kind != PaxEncoding::RLE) {
-            u64s[i] =
-                std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN());
+            u64s[i] = std::bit_cast<uint64_t>(
+                std::numeric_limits<double>::quiet_NaN());
           } else {
-            u64s[i] = std::bit_cast<uint64_t>(static_cast<double>(key) * 1.25 -
-                                              10.5);
+            u64s[i] =
+                std::bit_cast<uint64_t>(static_cast<double>(key) * 1.25 - 10.5);
           }
           i128s[i] = static_cast<Int128>(key) * 987654321LL - 123456789LL;
           intervals[i] = PgInterval{
@@ -1997,7 +2001,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
               static_cast<int64_t>(key) * 5000LL - 10000LL,
           };
           for (size_t b = 0; b < 16; ++b) {
-            uuids[i].bytes[b] = static_cast<uint8_t>((key * 7u + b * 19u) & 0xFFu);
+            uuids[i].bytes[b] =
+                static_cast<uint8_t>((key * 7u + b * 19u) & 0xFFu);
           }
         }
 
@@ -2013,8 +2018,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
         slice.intervals = intervals.data();
         slice.uuids = uuids.data();
 
-        auto enc_res = EncodePaxMiniBlock(slice, ColumnarCompression::ZSTD, 3,
-                                          enc_kind);
+        auto enc_res =
+            EncodePaxMiniBlock(slice, ColumnarCompression::ZSTD, 3, enc_kind);
         ASSERT_TRUE(enc_res.ok())
             << "type=" << col_type.Name() << " enc=" << int(enc_kind);
         const EncodedMiniBlock& enc = enc_res.value();
@@ -2070,9 +2075,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
         for (PaxDecodeScratch* sc :
              {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
           Vector out(col_type, kRows);
-          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, col_type,
-                                                 enc.payload, &out, nullptr, 0,
-                                                 sc)
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                          enc.meta, col_type, enc.payload, &out, nullptr, 0, sc)
                           .ok());
           for (uint32_t r = 0; r < kRows; ++r) {
             verify_row(out, r, r);
@@ -2138,9 +2142,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
 
 TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
   const PaxEncoding encodings[] = {
-      PaxEncoding::DELTA_BITPACK, PaxEncoding::FOR_BITPACK,
-      PaxEncoding::RLE,           PaxEncoding::PLAIN,
-      PaxEncoding::DICTIONARY,
+      PaxEncoding::DELTA_BITPACK, PaxEncoding::FOR_BITPACK, PaxEncoding::RLE,
+      PaxEncoding::PLAIN,         PaxEncoding::DICTIONARY,
   };
   const ColumnarCompression compressions[] = {
       ColumnarCompression::NONE,
@@ -2159,8 +2162,8 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
               expected[i] = 1'000'000'000ULL + static_cast<uint64_t>(i) * 3ULL;
               break;
             case PaxEncoding::FOR_BITPACK:
-              expected[i] =
-                  (uint64_t{1} << 60u) + ((static_cast<uint64_t>(i) * 73u) % 256u);
+              expected[i] = (uint64_t{1} << 60u) +
+                            ((static_cast<uint64_t>(i) * 73u) % 256u);
               break;
             case PaxEncoding::RLE:
               expected[i] = (uint64_t{1} << 63u) + (i / 64u) * 100ULL;
@@ -2187,9 +2190,9 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
         for (PaxDecodeScratch* sc :
              {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
           std::vector<uint64_t> decoded(999, 123ULL);
-          ASSERT_TRUE(DecodePaxMiniBlockCommitTs(enc.meta, enc.payload,
-                                                 &decoded, sc)
-                          .ok())
+          ASSERT_TRUE(
+              DecodePaxMiniBlockCommitTs(enc.meta, enc.payload, &decoded, sc)
+                  .ok())
               << "count=" << count << " enc=" << int(enc_kind);
           EXPECT_EQ(decoded, expected)
               << "count=" << count << " enc=" << int(enc_kind);
@@ -2272,10 +2275,10 @@ TEST(ColumnarPaxTest, PaxDecodeScratchReaderParityAndBufferReuse) {
       uint64_t bytes_no_sc = 0;
       uint64_t bytes_sc = 0;
       ASSERT_TRUE(
-          reader->DecodeMiniBlockCommitTs(rg, mb, &ts_no_sc, &bytes_no_sc).ok());
+          reader->DecodeMiniBlockCommitTs(rg, mb, &ts_no_sc, &bytes_no_sc)
+              .ok());
       ASSERT_TRUE(
-          reader
-              ->DecodeMiniBlockCommitTs(rg, mb, &ts_sc, &bytes_sc, &scratch)
+          reader->DecodeMiniBlockCommitTs(rg, mb, &ts_sc, &bytes_sc, &scratch)
               .ok());
       EXPECT_EQ(ts_no_sc, ts_sc);
       EXPECT_EQ(bytes_no_sc, bytes_sc);
@@ -2283,8 +2286,7 @@ TEST(ColumnarPaxTest, PaxDecodeScratchReaderParityAndBufferReuse) {
       const uint32_t mb_rows = static_cast<uint32_t>(ts_no_sc.size());
       Vector pk_no_sc(LogicalType{TypeId::BYTEA}, mb_rows);
       Vector pk_sc(LogicalType{TypeId::BYTEA}, mb_rows);
-      ASSERT_TRUE(
-          reader->DecodeMiniBlockPkBytes(rg, mb, &pk_no_sc).ok());
+      ASSERT_TRUE(reader->DecodeMiniBlockPkBytes(rg, mb, &pk_no_sc).ok());
       ASSERT_TRUE(reader
                       ->DecodeMiniBlockPkBytes(rg, mb, &pk_sc, nullptr, 0,
                                                nullptr, &scratch)
@@ -2313,16 +2315,16 @@ TEST(ColumnarPaxTest, PaxDecodeScratchReaderParityAndBufferReuse) {
         Vector sel_no_sc(col.type, sel.size());
         Vector sel_sc(col.type, sel.size());
         ASSERT_TRUE(reader
-                        ->DecodeMiniBlockColumn(rg, mb, col.col_id, col.type,
-                                                &sel_no_sc, &sel,
-                                                static_cast<uint32_t>(sel.size()))
-                        .ok());
-        ASSERT_TRUE(reader
                         ->DecodeMiniBlockColumn(
-                            rg, mb, col.col_id, col.type, &sel_sc, &sel,
-                            static_cast<uint32_t>(sel.size()), std::nullopt,
-                            nullptr, &scratch)
+                            rg, mb, col.col_id, col.type, &sel_no_sc, &sel,
+                            static_cast<uint32_t>(sel.size()))
                         .ok());
+        ASSERT_TRUE(
+            reader
+                ->DecodeMiniBlockColumn(rg, mb, col.col_id, col.type, &sel_sc,
+                                        &sel, static_cast<uint32_t>(sel.size()),
+                                        std::nullopt, nullptr, &scratch)
+                .ok());
         for (uint32_t k = 0; k < sel.size(); ++k) {
           EXPECT_EQ(sel_no_sc.GetValue(k), sel_sc.GetValue(k));
         }
@@ -2407,9 +2409,9 @@ TEST(ColumnarPaxTest, ZstdDCtxReuseAndErrorRecovery) {
   bad_meta.checksum_xxh3 = HashBytes64(bad_payload);
 
   Vector bad_out(LogicalType{TypeId::INT8}, kRows);
-  Status bad_st = DecodePaxMiniBlockToVector(
-      bad_meta, LogicalType{TypeId::INT8}, bad_payload, &bad_out, nullptr, 0,
-      &scratch);
+  Status bad_st =
+      DecodePaxMiniBlockToVector(bad_meta, LogicalType{TypeId::INT8},
+                                 bad_payload, &bad_out, nullptr, 0, &scratch);
   EXPECT_FALSE(bad_st.ok());
   EXPECT_EQ(scratch.zstd_dctx.get(), dctx1);
 
@@ -2431,9 +2433,10 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
   constexpr uint32_t kRows = 4096;
   const std::string embedded_nul("a\0b", 3);
 
-  auto encode_varlen =
-      [](const LogicalType& type, const std::vector<std::optional<std::string>>& rows,
-         PaxEncoding forced_enc, ColumnarCompression comp) -> EncodedMiniBlock {
+  auto encode_varlen = [](const LogicalType& type,
+                          const std::vector<std::optional<std::string>>& rows,
+                          PaxEncoding forced_enc,
+                          ColumnarCompression comp) -> EncodedMiniBlock {
     std::string flat;
     std::vector<uint64_t> offsets;
     std::vector<uint8_t> valid(rows.size(), 1);
@@ -2465,8 +2468,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
   auto check_decoded = [&](const LogicalType& type, const Vector& vec,
                            const std::vector<std::optional<std::string>>& rows,
                            const SelectionVector* sel) {
-    const uint32_t count =
-        sel ? static_cast<uint32_t>(sel->size()) : static_cast<uint32_t>(rows.size());
+    const uint32_t count = sel ? static_cast<uint32_t>(sel->size())
+                               : static_cast<uint32_t>(rows.size());
     for (uint32_t k = 0; k < count; ++k) {
       const uint32_t src_idx = sel ? sel->get_index(k) : k;
       const auto& expected = rows[src_idx];
@@ -2504,15 +2507,16 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     rows[kRows - 1u] = embedded_nul;
 
     const LogicalType type{TypeId::TEXT};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::ZSTD);
+    const EncodedMiniBlock enc = encode_varlen(
+        type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::ZSTD);
 
     Vector full_vec(type, kRows);
     ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
                                            &full_vec, nullptr, 0, &scratch)
                     .ok());
     check_decoded(type, full_vec, rows, nullptr);
-    EXPECT_LE(full_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+    EXPECT_LE(full_vec.StringHeapAllocatedBytes(),
+              StringHeap::kDefaultBlockSize);
 
     SelectionVector sel{{0, 1, 2, 17, 1024, 2048, kRows - 1u}};
     Vector sparse_vec(type, sel.size());
@@ -2521,7 +2525,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
                     static_cast<uint32_t>(sel.size()), &scratch)
                     .ok());
     check_decoded(type, sparse_vec, rows, &sel);
-    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(),
+              StringHeap::kDefaultBlockSize);
   }
 
   // 2. DICTIONARY BYTEA with NULLs, "", embedded '\0', and repeated 15B entries.
@@ -2530,8 +2535,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     dict[0] = "";
     dict[1] = embedded_nul;
     for (size_t d = 2; d < 16; ++d) {
-      dict[d] = std::string("bin\0payload_", 12) +
-                static_cast<char>('A' + d) + std::string(2, '\x7f');
+      dict[d] = std::string("bin\0payload_", 12) + static_cast<char>('A' + d) +
+                std::string(2, '\x7f');
     }
 
     std::vector<std::optional<std::string>> rows(kRows);
@@ -2548,15 +2553,16 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     rows[kRows - 1u] = embedded_nul;
 
     const LogicalType type{TypeId::BYTEA};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::LZ4);
+    const EncodedMiniBlock enc = encode_varlen(
+        type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::LZ4);
 
     Vector full_vec(type, kRows);
     ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
                                            &full_vec, nullptr, 0, &scratch)
                     .ok());
     check_decoded(type, full_vec, rows, nullptr);
-    EXPECT_LE(full_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+    EXPECT_LE(full_vec.StringHeapAllocatedBytes(),
+              StringHeap::kDefaultBlockSize);
 
     // 7 indices: NULL (0), empty (1), embedded-NUL (2), NULL (3), regular (4),
     // regular (100), last/embedded-NUL (4095).
@@ -2567,7 +2573,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
                     static_cast<uint32_t>(sel.size()), &scratch)
                     .ok());
     check_decoded(type, sparse_vec, rows, &sel);
-    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(),
+              StringHeap::kDefaultBlockSize);
   }
 
   // 3. DICTIONARY TEXT sparse decode where `out_n < dict_size` (32 entries, 7 selected).
@@ -2580,7 +2587,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     }
     std::vector<std::optional<std::string>> rows(kRows);
     for (uint32_t i = 0; i < kRows; ++i) {
-      rows[i] = (i % 11u == 0u) ? std::nullopt : std::optional<std::string>(dict[i % 32u]);
+      rows[i] = (i % 11u == 0u) ? std::nullopt
+                                : std::optional<std::string>(dict[i % 32u]);
     }
     rows[0] = std::nullopt;
     rows[1] = "";
@@ -2588,8 +2596,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     rows[kRows - 1u] = dict[5];
 
     const LogicalType type{TypeId::TEXT};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::NONE);
+    const EncodedMiniBlock enc = encode_varlen(
+        type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::NONE);
 
     SelectionVector sel{{0, 1, 2, 2, 5, 33, kRows - 1u}};
     Vector sparse_vec(type, sel.size());
@@ -2609,8 +2617,9 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
       } else if (i % 5u == 1u) {
         rows[i] = embedded_nul;
       } else {
-        rows[i] = "plain_row_" + std::to_string(i) + "_tail_" +
-                  std::string((i % 13u) + 1u, static_cast<char>('a' + (i % 26u)));
+        rows[i] =
+            "plain_row_" + std::to_string(i) + "_tail_" +
+            std::string((i % 13u) + 1u, static_cast<char>('a' + (i % 26u)));
       }
     }
     rows[0] = "";
@@ -2618,8 +2627,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     rows[kRows - 1u] = embedded_nul;
 
     const LogicalType type{TypeId::TEXT};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::ZSTD);
+    const EncodedMiniBlock enc = encode_varlen(type, rows, PaxEncoding::PLAIN,
+                                               ColumnarCompression::ZSTD);
 
     Vector full_vec(type, kRows);
     ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
@@ -2656,8 +2665,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
     rows[kRows - 1u] = std::string("end\0", 4);
 
     const LogicalType type{TypeId::BYTEA};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::NONE);
+    const EncodedMiniBlock enc = encode_varlen(type, rows, PaxEncoding::PLAIN,
+                                               ColumnarCompression::NONE);
 
     Vector full_vec(type, kRows);
     ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
@@ -2679,8 +2688,8 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
   {
     std::vector<std::optional<std::string>> rows(kRows, std::string(""));
     const LogicalType type{TypeId::TEXT};
-    const EncodedMiniBlock enc =
-        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::NONE);
+    const EncodedMiniBlock enc = encode_varlen(type, rows, PaxEncoding::PLAIN,
+                                               ColumnarCompression::NONE);
 
     Vector full_vec(type, kRows);
     ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,

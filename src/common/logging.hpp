@@ -58,15 +58,17 @@ namespace rocksql {
 
 // Logical engine components supporting independent verbosity overrides.
 enum class LogComp : uint8_t {
-  OPS = 0,         // "ops"        — server/DB lifecycle, config, recovery, heartbeat
-  AUDIT = 1,       // "audit"      — DDL, connections, pg_cancel/terminate_backend
-  SQL = 2,         // "sql"        — slow queries, query_complete/error, wire traces
-  STORAGE = 3,     // "storage"    — RocksDB bridge, WAL, SpillEngine
-  TXN = 4,         // "txn"        — group commit, locks, SSI, MVCC GC, ChangeStream
-  COLUMNAR = 5,    // "columnar"   — PAX backfill, sync, resync, flush, compaction
-  GOVERNANCE = 6,  // "governance" — RootMemoryPool, elastic cache, scheduler, stats
-  EXEC = 7,        // "exec"       — AQE, parallel gather/DAG, operator spill/skew
-  OPTIMIZER = 8,   // "optimizer"  — DPhyp fallback, rewrite convergence, PSP, cost
+  OPS = 0,    // "ops"        — server/DB lifecycle, config, recovery, heartbeat
+  AUDIT = 1,  // "audit"      — DDL, connections, pg_cancel/terminate_backend
+  SQL = 2,    // "sql"        — slow queries, query_complete/error, wire traces
+  STORAGE = 3,  // "storage"    — RocksDB bridge, WAL, SpillEngine
+  TXN = 4,  // "txn"        — group commit, locks, SSI, MVCC GC, ChangeStream
+  COLUMNAR = 5,  // "columnar"   — PAX backfill, sync, resync, flush, compaction
+  GOVERNANCE =
+      6,     // "governance" — RootMemoryPool, elastic cache, scheduler, stats
+  EXEC = 7,  // "exec"       — AQE, parallel gather/DAG, operator spill/skew
+  OPTIMIZER =
+      8,  // "optimizer"  — DPhyp fallback, rewrite convergence, PSP, cost
   kCount = 9,
 };
 
@@ -678,8 +680,8 @@ inline void AppendFieldValue(fmt::memory_buffer& out, const T& value,
     AppendQuotedString(out, std::string_view(value));
   } else if constexpr (std::is_same_v<DecayT, const char*> ||
                        std::is_same_v<DecayT, char*>) {
-    AppendQuotedString(out, value != nullptr ? std::string_view(value)
-                                             : std::string_view{});
+    AppendQuotedString(
+        out, value != nullptr ? std::string_view(value) : std::string_view{});
   } else if constexpr (IsStdOptional<DecayT>::value) {
     if (value.has_value()) {
       AppendFieldValue(out, *value, format);
@@ -768,9 +770,9 @@ inline void EmitStructuredLogRateLimited(
   do {                                                                         \
     if (::rocksql::ShouldLog(::rocksql::LogComp::comp,                         \
                              ::rocksql::LogLevel::level)) {                    \
-      ::rocksql::detail::EmitStructuredLog(                                    \
-          ::rocksql::LogComp::comp, ::rocksql::LogLevel::level, (event)        \
-          __VA_OPT__(, ) __VA_ARGS__);                                         \
+      ::rocksql::detail::EmitStructuredLog(::rocksql::LogComp::comp,           \
+                                           ::rocksql::LogLevel::level,         \
+                                           (event)__VA_OPT__(, ) __VA_ARGS__); \
     }                                                                          \
   } while (false)
 
@@ -780,26 +782,26 @@ inline void EmitStructuredLogRateLimited(
   do {                                                                         \
     const ::rocksql::LogLevel rsql_dyn_lvl_ = (level_expr);                    \
     if (::rocksql::ShouldLog(::rocksql::LogComp::comp, rsql_dyn_lvl_)) {       \
-      ::rocksql::detail::EmitStructuredLog(                                    \
-          ::rocksql::LogComp::comp, rsql_dyn_lvl_, (event)                     \
-          __VA_OPT__(, ) __VA_ARGS__);                                         \
+      ::rocksql::detail::EmitStructuredLog(::rocksql::LogComp::comp,           \
+                                           rsql_dyn_lvl_,                      \
+                                           (event)__VA_OPT__(, ) __VA_ARGS__); \
     }                                                                          \
   } while (false)
 
 // Rate-limited structured log macro (lock-free per-callsite steady_clock
 // limiter). Appends `suppressed=N` automatically whenever `N > 0`.
-#define RSQL_LOG_EVERY_N_MS(comp, level, interval_ms, event, ...)              \
-  do {                                                                         \
-    if (::rocksql::ShouldLog(::rocksql::LogComp::comp,                         \
-                             ::rocksql::LogLevel::level)) {                    \
-      static ::rocksql::LogRateLimiter rsql_log_rl_;                           \
-      uint64_t rsql_log_suppressed_ = 0;                                       \
-      if (rsql_log_rl_.TryAcquire((interval_ms), &rsql_log_suppressed_)) {     \
-        ::rocksql::detail::EmitStructuredLogRateLimited(                       \
-            ::rocksql::LogComp::comp, ::rocksql::LogLevel::level, (event),     \
-            rsql_log_suppressed_ __VA_OPT__(, ) __VA_ARGS__);                  \
-      }                                                                        \
-    }                                                                          \
+#define RSQL_LOG_EVERY_N_MS(comp, level, interval_ms, event, ...)          \
+  do {                                                                     \
+    if (::rocksql::ShouldLog(::rocksql::LogComp::comp,                     \
+                             ::rocksql::LogLevel::level)) {                \
+      static ::rocksql::LogRateLimiter rsql_log_rl_;                       \
+      uint64_t rsql_log_suppressed_ = 0;                                   \
+      if (rsql_log_rl_.TryAcquire((interval_ms), &rsql_log_suppressed_)) { \
+        ::rocksql::detail::EmitStructuredLogRateLimited(                   \
+            ::rocksql::LogComp::comp, ::rocksql::LogLevel::level, (event), \
+            rsql_log_suppressed_ __VA_OPT__(, ) __VA_ARGS__);              \
+      }                                                                    \
+    }                                                                      \
   } while (false)
 
 // Fire-once structured log macro per process lifetime.
@@ -810,8 +812,8 @@ inline void EmitStructuredLogRateLimited(
       static ::std::atomic<bool> rsql_log_once_fired_{false};                  \
       if (!rsql_log_once_fired_.exchange(true, ::std::memory_order_acq_rel)) { \
         ::rocksql::detail::EmitStructuredLog(                                  \
-            ::rocksql::LogComp::comp, ::rocksql::LogLevel::level, (event)      \
-            __VA_OPT__(, ) __VA_ARGS__);                                       \
+            ::rocksql::LogComp::comp, ::rocksql::LogLevel::level,              \
+            (event)__VA_OPT__(, ) __VA_ARGS__);                                \
       }                                                                        \
     }                                                                          \
   } while (false)

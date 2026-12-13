@@ -149,9 +149,7 @@ class Value {
 
   [[nodiscard]] LogicalType Type() const noexcept { return type_; }
 
-  [[nodiscard]] bool GetBool() const {
-    return Expect<bool>(TypeId::BOOLEAN);
-  }
+  [[nodiscard]] bool GetBool() const { return Expect<bool>(TypeId::BOOLEAN); }
 
   [[nodiscard]] int32_t GetInt4() const {
     return Expect<int32_t>(TypeId::INT4);
@@ -189,9 +187,7 @@ class Value {
     return Expect<PgInterval>(TypeId::INTERVAL);
   }
 
-  [[nodiscard]] PgUuid GetUuid() const {
-    return Expect<PgUuid>(TypeId::UUID);
-  }
+  [[nodiscard]] PgUuid GetUuid() const { return Expect<PgUuid>(TypeId::UUID); }
 
   [[nodiscard]] const std::string& GetBytea() const {
     return Expect<std::string>(TypeId::BYTEA);

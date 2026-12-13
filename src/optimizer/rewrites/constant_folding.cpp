@@ -45,8 +45,9 @@ namespace rocksql {
 // Shared BoundExpr Utilities
 // =============================================================================
 
-void CollectReferencedBindings(const BoundExpr* expr,
-                               ankerl::unordered_dense::set<ColumnBinding>* out_bindings) {
+void CollectReferencedBindings(
+    const BoundExpr* expr,
+    ankerl::unordered_dense::set<ColumnBinding>* out_bindings) {
   if (expr == nullptr || out_bindings == nullptr) {
     return;
   }
@@ -235,19 +236,22 @@ std::unique_ptr<BoundExpr> TryFoldIntBinary(BinaryOp op, IntT l, IntT r) {
   switch (op) {
     case BinaryOp::ADD: {
       IntT out = 0;
-      if (__builtin_add_overflow(l, r, &out)) return nullptr;
+      if (__builtin_add_overflow(l, r, &out))
+        return nullptr;
       return std::make_unique<BoundConstantExpr>(make_int(out));
     }
 
     case BinaryOp::SUB: {
       IntT out = 0;
-      if (__builtin_sub_overflow(l, r, &out)) return nullptr;
+      if (__builtin_sub_overflow(l, r, &out))
+        return nullptr;
       return std::make_unique<BoundConstantExpr>(make_int(out));
     }
 
     case BinaryOp::MUL: {
       IntT out = 0;
-      if (__builtin_mul_overflow(l, r, &out)) return nullptr;
+      if (__builtin_mul_overflow(l, r, &out))
+        return nullptr;
       return std::make_unique<BoundConstantExpr>(make_int(out));
     }
 
@@ -258,7 +262,8 @@ std::unique_ptr<BoundExpr> TryFoldIntBinary(BinaryOp op, IntT l, IntT r) {
       return std::make_unique<BoundConstantExpr>(make_int(l / r));
 
     case BinaryOp::MOD:
-      if (r == 0) return nullptr;
+      if (r == 0)
+        return nullptr;
       if (l == std::numeric_limits<IntT>::min() && r == -1) {
         return std::make_unique<BoundConstantExpr>(make_int(0));
       }
@@ -344,7 +349,8 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
         }
 
         case BinaryOp::DIV: {
-          if (r == 0.0) return nullptr;
+          if (r == 0.0)
+            return nullptr;
           const double res = l / r;
           if (std::isfinite(l) && std::isfinite(r) && !std::isfinite(res)) {
             return nullptr;
@@ -618,10 +624,10 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
       residual_disjuncts.push_back(CombineAndConjuncts(std::move(rem_conjs)));
     }
 
-    auto residual_or = SimplifyBoolExpr(
-        std::make_unique<BoundBoolExpr>(BoolOp::OR,
-                                        std::move(residual_disjuncts)),
-        changed);
+    auto residual_or =
+        SimplifyBoolExpr(std::make_unique<BoundBoolExpr>(
+                             BoolOp::OR, std::move(residual_disjuncts)),
+                         changed);
     out_and_args.push_back(std::move(residual_or));
   }
 
@@ -655,8 +661,7 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
     }
     if (b->args[0]->kind == BoundExprKind::CONSTANT) {
       mark_changed();
-      const Value& v =
-          static_cast<const BoundConstantExpr&>(*b->args[0]).value;
+      const Value& v = static_cast<const BoundConstantExpr&>(*b->args[0]).value;
       if (v.IsNull()) {
         return std::make_unique<BoundConstantExpr>(
             Value::Null(TypeId::BOOLEAN));
@@ -701,7 +706,8 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
     std::vector<std::unique_ptr<BoundExpr>> kept;
 
     for (auto& arg : flat) {
-      if (arg == nullptr) continue;
+      if (arg == nullptr)
+        continue;
       if (arg->kind == BoundExprKind::CONSTANT) {
         const Value& v = static_cast<const BoundConstantExpr&>(*arg).value;
         if (v.IsNull()) {
@@ -758,7 +764,8 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
   std::vector<std::unique_ptr<BoundExpr>> kept;
 
   for (auto& arg : flat) {
-    if (arg == nullptr) continue;
+    if (arg == nullptr)
+      continue;
     if (arg->kind == BoundExprKind::CONSTANT) {
       const Value& v = static_cast<const BoundConstantExpr&>(*arg).value;
       if (v.IsNull()) {
@@ -787,8 +794,7 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
     if (true_count > 1) {
       mark_changed();
     }
-    kept.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+    kept.push_back(std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
   }
   if (dropped_false) {
     mark_changed();
@@ -837,7 +843,8 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
       return expr;
 
     case BoundExprKind::UNARY: {
-      if (auto folded = TryFoldUnary(static_cast<const BoundUnaryExpr&>(*expr))) {
+      if (auto folded =
+              TryFoldUnary(static_cast<const BoundUnaryExpr&>(*expr))) {
         mark_changed();
         return folded;
       }
@@ -864,8 +871,7 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
       if (nt.arg != nullptr && nt.arg->kind == BoundExprKind::CONSTANT) {
         const bool is_null =
             static_cast<const BoundConstantExpr&>(*nt.arg).value.IsNull();
-        const bool res =
-            (nt.op == NullTestOp::IS_NULL) ? is_null : !is_null;
+        const bool res = (nt.op == NullTestOp::IS_NULL) ? is_null : !is_null;
         mark_changed();
         return std::make_unique<BoundConstantExpr>(Value::MakeBool(res));
       }
@@ -875,17 +881,15 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
     case BoundExprKind::CAST: {
       const auto& c = static_cast<const BoundCastExpr&>(*expr);
       if (c.arg != nullptr && c.arg->kind == BoundExprKind::CONSTANT) {
-        const Value& src =
-            static_cast<const BoundConstantExpr&>(*c.arg).value;
+        const Value& src = static_cast<const BoundConstantExpr&>(*c.arg).value;
         // Do NOT constant-fold casts involving `TIMESTAMPTZ` anywhere in the
         // source or target type (including `TIMESTAMPTZ[]` or composite fields)
         // because parsing/formatting/zone conversion depends on `TimeZone`.
         const bool src_has_tz = src.Type().TypeContains(TypeId::TIMESTAMPTZ);
         const bool dst_has_tz = c.return_type.TypeContains(TypeId::TIMESTAMPTZ);
         const bool tz_sensitive =
-            !src.IsNull() &&
-            ((src_has_tz && c.return_type != src.Type()) ||
-             (dst_has_tz && src.Type() != c.return_type));
+            !src.IsNull() && ((src_has_tz && c.return_type != src.Type()) ||
+                              (dst_has_tz && src.Type() != c.return_type));
         if (tz_sensitive) {
           return expr;
         }
@@ -910,7 +914,8 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
         const Value& cond_val =
             static_cast<const BoundConstantExpr&>(*w.cond).value;
         if (!cond_val.IsNull() && cond_val.GetBool()) {
-          if (w.result != nullptr && w.result->kind == BoundExprKind::CONSTANT) {
+          if (w.result != nullptr &&
+              w.result->kind == BoundExprKind::CONSTANT) {
             mark_changed();
             return std::move(w.result);
           }

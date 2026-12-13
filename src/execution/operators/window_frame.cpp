@@ -193,7 +193,9 @@ WindowPartitionStore::WindowPartitionStore(
       spill_dir_(spill_dir),
       spill_engine_resolver_(std::move(spill_engine_resolver)) {}
 
-WindowPartitionStore::~WindowPartitionStore() noexcept { Reset(); }
+WindowPartitionStore::~WindowPartitionStore() noexcept {
+  Reset();
+}
 
 void WindowPartitionStore::BeginPartition(uint64_t target_page_bytes,
                                           uint32_t max_page_rows) {
@@ -475,8 +477,8 @@ Status WindowPartitionStore::AppendRow(const DataChunk& input, size_t row_idx) {
 
   // Spilled ingestion path: serialize directly into the active page buffer
   // without round-tripping through an intermediate `DataChunk`.
-  if (Status st =
-          child_layout_->SerializeChunkRow(input, row_idx, &row_serialize_scratch_);
+  if (Status st = child_layout_->SerializeChunkRow(input, row_idx,
+                                                   &row_serialize_scratch_);
       !st.ok()) {
     return st;
   }
@@ -577,8 +579,9 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
   // 1. In-memory resident fast path: zero copy, zero lock, zero serialization.
   if (!meta.block) {
     if (!meta.resident_chunk.has_value()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "WindowPartitionStore::LoadPage: empty page backing");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "WindowPartitionStore::LoadPage: empty page backing");
     }
     return &(*meta.resident_chunk);
   }
@@ -593,7 +596,8 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
   // 3. Cross-slot hit (zero I/O):
   //    - `AUX` reuses `PRIMARY` directly without disturbing `AUX`.
   //    - `PRIMARY` steals `AUX` after notifying `aux_switch_hook_`.
-  if (slot == PinSlot::AUX && slots_[0].valid && slots_[0].page_idx == page_idx) {
+  if (slot == PinSlot::AUX && slots_[0].valid &&
+      slots_[0].page_idx == page_idx) {
     return &slots_[0].chunk;
   }
   if (slot == PinSlot::PRIMARY && slots_[1].valid &&
@@ -615,9 +619,8 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
 
   SpillEngine* spill_engine = spill_engine_resolver_();
   if (spill_engine == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "WindowPartitionStore::LoadPage: missing SpillEngine");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "WindowPartitionStore::LoadPage: missing SpillEngine");
   }
 
   auto pin_res = spill_engine->PinBlock(meta.block.id());
@@ -657,12 +660,12 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
           page_idx);
     }
 
-    const std::string_view sv(
-        reinterpret_cast<const char*>(raw.data() + pos), row_len);
+    const std::string_view sv(reinterpret_cast<const char*>(raw.data() + pos),
+                              row_len);
     pos += row_len;
 
-    if (Status st = child_layout_->DeserializeRowToChunk(
-            sv, 0, col_count, &ds.chunk, loaded);
+    if (Status st = child_layout_->DeserializeRowToChunk(sv, 0, col_count,
+                                                         &ds.chunk, loaded);
         !st.ok()) {
       ds.chunk.Clear();
       return st;
@@ -1068,8 +1071,7 @@ Status ValidateRangeOffsetValue(const Value& off) {
 
 Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
                                       uint32_t local_r, bool is_start,
-                                      bool is_following,
-                                      const Value& off_val) {
+                                      bool is_following, const Value& off_val) {
   // Always validate offset BEFORE the NULL-order-key early return so PG
   // SQLSTATE `22013` triggers consistently even on NULL order keys.
   if (Status st = ValidateRangeOffsetValue(off_val); !st.ok()) {
@@ -1106,8 +1108,7 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
 
   // Two-level O(log P) page-fence binary search followed by at most ONE single
   // page-internal binary search.
-  auto search_pages_with =
-      [&](auto&& cmp_val_to_target) -> Result<uint64_t> {
+  auto search_pages_with = [&](auto&& cmp_val_to_target) -> Result<uint64_t> {
     auto should_advance = [&](int c) noexcept -> bool {
       return is_desc ? (is_start ? (c > 0) : (c >= 0))
                      : (is_start ? (c < 0) : (c <= 0));
@@ -1184,8 +1185,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
       if (std::isnan(v)) {
         return 1;
       }
-      if (v < target) return -1;
-      if (v > target) return 1;
+      if (v < target)
+        return -1;
+      if (v > target)
+        return 1;
       return 0;
     });
   }
@@ -1193,9 +1196,9 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
   // 2. Exact Integer / NUMERIC (`INT4`, `INT8`, `NUMERIC`).
   if (ord_type.id == TypeId::INT4 || ord_type.id == TypeId::INT8 ||
       ord_type.id == TypeId::NUMERIC) {
-    const uint8_t target_scale = std::max<uint8_t>(
-        ord_type.id == TypeId::NUMERIC ? ord_type.scale : 0,
-        off_type.id == TypeId::NUMERIC ? off_type.scale : 0);
+    const uint8_t target_scale =
+        std::max<uint8_t>(ord_type.id == TypeId::NUMERIC ? ord_type.scale : 0,
+                          off_type.id == TypeId::NUMERIC ? off_type.scale : 0);
 
     Int128 cur_s = 0;
     Int128 off_s = 0;
@@ -1211,12 +1214,14 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
         Int128 js = 0;
         if (!NumericToScaledInt128(jv, target_scale, &js)) {
           const long double jd = static_cast<long double>(NumericToDouble(jv));
-          const long double td =
-              static_cast<long double>(target_s) / Pow10LongDouble(target_scale);
+          const long double td = static_cast<long double>(target_s) /
+                                 Pow10LongDouble(target_scale);
           return (jd < td) ? -1 : ((jd > td) ? 1 : 0);
         }
-        if (js < target_s) return -1;
-        if (js > target_s) return 1;
+        if (js < target_s)
+          return -1;
+        if (js > target_s)
+          return 1;
         return 0;
       });
     }
@@ -1231,8 +1236,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
     }
     return search_pages_with([&](const Value& jv) -> int {
       const long double jd = static_cast<long double>(NumericToDouble(jv));
-      if (jd < target_ld) return -1;
-      if (jd > target_ld) return 1;
+      if (jd < target_ld)
+        return -1;
+      if (jd > target_ld)
+        return 1;
       return 0;
     });
   }
@@ -1249,8 +1256,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
                      : (static_cast<Int128>(cur_days) - off_days);
       return search_pages_with([&](const Value& jv) -> int {
         const Int128 jd = static_cast<Int128>(jv.GetDate());
-        if (jd < target_days) return -1;
-        if (jd > target_days) return 1;
+        if (jd < target_days)
+          return -1;
+        if (jd > target_days)
+          return 1;
         return 0;
       });
     }
@@ -1271,8 +1280,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
     const int64_t target_ts = shifted.value();
     return search_pages_with([&](const Value& jv) -> int {
       const int64_t j_ts = static_cast<int64_t>(jv.GetDate()) * kUsecsPerDay;
-      if (j_ts < target_ts) return -1;
-      if (j_ts > target_ts) return 1;
+      if (j_ts < target_ts)
+        return -1;
+      if (j_ts > target_ts)
+        return 1;
       return 0;
     });
   }
@@ -1293,10 +1304,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
                                : cur_v.GetTimestampTz();
     const TimeZoneSpec* tz =
         (ctx.exec_ctx != nullptr) ? ctx.exec_ctx->TimeZone() : nullptr;
-    auto shifted = (ord_type.id == TypeId::TIMESTAMP)
-                       ? datetime_utils::AddIntervalToTimestamp(cur_us, iv)
-                       : datetime_utils::AddIntervalToTimestampTz(cur_us, iv,
-                                                                  tz);
+    auto shifted =
+        (ord_type.id == TypeId::TIMESTAMP)
+            ? datetime_utils::AddIntervalToTimestamp(cur_us, iv)
+            : datetime_utils::AddIntervalToTimestampTz(cur_us, iv, tz);
     if (!shifted.ok()) {
       return clamp_inf(add_offset);
     }
@@ -1305,8 +1316,10 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
       const int64_t j_us = (ord_type.id == TypeId::TIMESTAMP)
                                ? jv.GetTimestamp()
                                : jv.GetTimestampTz();
-      if (j_us < target_us) return -1;
-      if (j_us > target_us) return 1;
+      if (j_us < target_us)
+        return -1;
+      if (j_us > target_us)
+        return 1;
       return 0;
     });
   }
@@ -1367,13 +1380,15 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         break;
       case WindowFrameBoundKind::OFFSET_PRECEDING: {
         auto off_res = read_int_offset(start_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         lo = (off_res.value() > g_row) ? 0 : (g_row - off_res.value());
         break;
       }
       case WindowFrameBoundKind::OFFSET_FOLLOWING: {
         auto off_res = read_int_offset(start_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         lo = (off_res.value() >= n - g_row) ? n : (g_row + off_res.value());
         break;
       }
@@ -1391,13 +1406,15 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         break;
       case WindowFrameBoundKind::OFFSET_PRECEDING: {
         auto off_res = read_int_offset(end_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         hi = (off_res.value() > g_row) ? 0 : (g_row - off_res.value() + 1);
         break;
       }
       case WindowFrameBoundKind::OFFSET_FOLLOWING: {
         auto off_res = read_int_offset(end_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         hi = (off_res.value() >= n - 1 - g_row) ? n
                                                 : (g_row + off_res.value() + 1);
         break;
@@ -1419,21 +1436,25 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         break;
       case WindowFrameBoundKind::OFFSET_PRECEDING: {
         auto off_res = read_int_offset(start_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         const uint64_t tg = (off_res.value() > g) ? 0 : (g - off_res.value());
         auto sp_res = ctx.find_peer_group(tg);
-        if (!sp_res.ok()) return sp_res.status();
+        if (!sp_res.ok())
+          return sp_res.status();
         lo = sp_res.value().lo;
         break;
       }
       case WindowFrameBoundKind::OFFSET_FOLLOWING: {
         auto off_res = read_int_offset(start_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         if (off_res.value() >= num_groups - g) {
           lo = n;
         } else {
           auto sp_res = ctx.find_peer_group(g + off_res.value());
-          if (!sp_res.ok()) return sp_res.status();
+          if (!sp_res.ok())
+            return sp_res.status();
           lo = sp_res.value().lo;
         }
         break;
@@ -1452,24 +1473,28 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         break;
       case WindowFrameBoundKind::OFFSET_PRECEDING: {
         auto off_res = read_int_offset(end_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         if (off_res.value() > g) {
           hi = 0;
         } else {
           auto sp_res = ctx.find_peer_group(g - off_res.value());
-          if (!sp_res.ok()) return sp_res.status();
+          if (!sp_res.ok())
+            return sp_res.status();
           hi = sp_res.value().hi;
         }
         break;
       }
       case WindowFrameBoundKind::OFFSET_FOLLOWING: {
         auto off_res = read_int_offset(end_off_vec);
-        if (!off_res.ok()) return off_res.status();
+        if (!off_res.ok())
+          return off_res.status();
         if (off_res.value() >= num_groups - 1 - g) {
           hi = n;
         } else {
           auto sp_res = ctx.find_peer_group(g + off_res.value());
-          if (!sp_res.ok()) return sp_res.status();
+          if (!sp_res.ok())
+            return sp_res.status();
           hi = sp_res.value().hi;
         }
         break;
@@ -1495,7 +1520,8 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         auto b_res = FindRangeOffsetBound(
             ctx, local_r, /*is_start=*/true,
             frame.start.kind == WindowFrameBoundKind::OFFSET_FOLLOWING, off_v);
-        if (!b_res.ok()) return b_res.status();
+        if (!b_res.ok())
+          return b_res.status();
         lo = b_res.value();
         break;
       }
@@ -1519,7 +1545,8 @@ Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
         auto b_res = FindRangeOffsetBound(
             ctx, local_r, /*is_start=*/false,
             frame.end.kind == WindowFrameBoundKind::OFFSET_FOLLOWING, off_v);
-        if (!b_res.ok()) return b_res.status();
+        if (!b_res.ok())
+          return b_res.status();
         hi = b_res.value();
         break;
       }

@@ -193,7 +193,8 @@ TEST(SessionActivityTest, SleepUntilInterruptibleWakesImmediatelyOnCancel) {
 // SessionRegistry Dispatch, Non-Nested Callback Safety & Snapshot Ordering
 // -----------------------------------------------------------------------------
 
-TEST(SessionActivityTest, RegistrySecretValidationSortedSnapshotAndSafeCallbacks) {
+TEST(SessionActivityTest,
+     RegistrySecretValidationSortedSnapshotAndSafeCallbacks) {
   SessionRegistry registry;
   EXPECT_EQ(registry.AllocateEmbeddedPid(), 1'000'000u);
   EXPECT_EQ(registry.AllocateEmbeddedPid(), 1'000'001u);
@@ -329,7 +330,6 @@ TEST(SessionActivityTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
   std::filesystem::remove_all(tmp);
 }
 
-
 // -----------------------------------------------------------------------------
 // Pipeline & Nested-Loop Join Cooperative Cancellation Tests
 // -----------------------------------------------------------------------------
@@ -346,8 +346,8 @@ std::unique_ptr<PhysicalTableFuncNode> MakeGenerateSeriesNode(int64_t stop) {
   args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(stop)));
   std::vector<ColumnSchema> schema{
       ColumnSchema{"v", LogicalType{TypeId::INT8}}};
-  return std::make_unique<PhysicalTableFuncNode>(
-      fn, std::move(args), nullptr, std::move(schema));
+  return std::make_unique<PhysicalTableFuncNode>(fn, std::move(args), nullptr,
+                                                 std::move(schema));
 }
 
 }  // namespace
@@ -495,9 +495,8 @@ struct BlockingHookCounter {
   // Waits until `enters > 0` (instant on instrumented waits) or falls back
   // after `max_wait` so an uninstrumented wait site fails an assertion
   // promptly instead of hanging the test runner.
-  void WaitForEnterOrTimeout(
-      std::chrono::milliseconds max_wait = std::chrono::milliseconds(500))
-      const {
+  void WaitForEnterOrTimeout(std::chrono::milliseconds max_wait =
+                                 std::chrono::milliseconds(500)) const {
     const auto deadline = std::chrono::steady_clock::now() + max_wait;
     while (enters.load(std::memory_order_acquire) == 0 &&
            std::chrono::steady_clock::now() < deadline) {
@@ -526,7 +525,8 @@ class ScopedThreadJoin {
 
 }  // namespace
 
-TEST(SessionActivityTest, BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) {
+TEST(SessionActivityTest,
+     BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) {
   // 1. No-op when executed on a thread with no installed hooks.
   {
     ScopedBlockingWait outer;
@@ -585,9 +585,7 @@ TEST(SessionActivityTest, BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) 
     }
 
     // Prior `outer_hooks` restored.
-    {
-      ScopedBlockingWait w;
-    }
+    { ScopedBlockingWait w; }
     EXPECT_EQ(outer_counter.enters.load(), 2);
     EXPECT_EQ(outer_counter.exits.load(), 2);
 
@@ -599,17 +597,13 @@ TEST(SessionActivityTest, BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) 
       EXPECT_EQ(outer_counter.exits.load(), 2);
     }
 
-    {
-      ScopedBlockingWait w;
-    }
+    { ScopedBlockingWait w; }
     EXPECT_EQ(outer_counter.enters.load(), 3);
     EXPECT_EQ(outer_counter.exits.load(), 3);
   }
 
   // Exiting `outer_hooks` restores default null hooks -> back to no-op.
-  {
-    ScopedBlockingWait w;
-  }
+  { ScopedBlockingWait w; }
   EXPECT_EQ(outer_counter.enters.load(), 3);
   EXPECT_EQ(outer_counter.exits.load(), 3);
   EXPECT_EQ(inner_counter.enters.load(), 1);
@@ -637,9 +631,9 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
     ASSERT_TRUE(
         lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
             .ok());
-    ASSERT_TRUE(
-        lm.Acquire(1, 101, 10, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
-            .ok());
+    ASSERT_TRUE(lm.Acquire(1, 101, 10, k1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK)
+                    .ok());
     lm.ReleaseAll(1);
 
     // NOWAIT and SKIP_LOCKED on a held row never enter blocking waits.
@@ -712,8 +706,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
     });
     ScopedThreadJoin join_unlocker(&unlocker);
     ASSERT_TRUE(
-        ssi_wait
-            .AcquireSafeSnapshot(20, &act, []() { return uint64_t{1}; })
+        ssi_wait.AcquireSafeSnapshot(20, &act, []() { return uint64_t{1}; })
             .ok());
     unlocker.join();
     act.EndStatementExecution();

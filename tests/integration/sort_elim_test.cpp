@@ -114,14 +114,13 @@ class SortElimTest : public ::testing::Test {
 TEST_F(SortElimTest, PkBackwardCoveringUniqueNullsAndSubquerySortElim) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE items ("
-                      "id INT PRIMARY KEY, "
-                      "grp INT NOT NULL, "
-                      "score INT, "
-                      "u INT UNIQUE, "
-                      "rare INT NOT NULL, "
-                      "tag TEXT NOT NULL)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE items ("
+                            "id INT PRIMARY KEY, "
+                            "grp INT NOT NULL, "
+                            "score INT, "
+                            "u INT UNIQUE, "
+                            "rare INT NOT NULL, "
+                            "tag TEXT NOT NULL)")
                   .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_score ON items(score)").ok());
   ASSERT_TRUE(
@@ -132,16 +131,14 @@ TEST_F(SortElimTest, PkBackwardCoveringUniqueNullsAndSubquerySortElim) {
   for (int i = 1; i <= 120; ++i) {
     const std::string score_str =
         (i % 25 == 0) ? "NULL" : std::to_string((i * 17) % 100);
-    const std::string u_str =
-        (i % 30 == 0) ? "NULL" : std::to_string(i * 10);
+    const std::string u_str = (i % 30 == 0) ? "NULL" : std::to_string(i * 10);
     const int grp = (i % 4) + 1;
     const int rare = (i == 77) ? 1 : 0;
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO items VALUES (" + std::to_string(i) + ", " +
-                      std::to_string(grp) + ", " + score_str + ", " + u_str +
-                      ", " + std::to_string(rare) + ", 't" + std::to_string(i) +
-                      "')")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO items VALUES (" + std::to_string(i) +
+                              ", " + std::to_string(grp) + ", " + score_str +
+                              ", " + u_str + ", " + std::to_string(rare) +
+                              ", 't" + std::to_string(i) + "')")
+                    .ok());
   }
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE items").ok());
@@ -199,22 +196,24 @@ TEST_F(SortElimTest, PkBackwardCoveringUniqueNullsAndSubquerySortElim) {
   //    Sort/TopN completely!
   {
     const std::string plan_keep = ExplainText(
-        *sess, "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");
+        *sess,
+        "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");
     EXPECT_TRUE(plan_keep.find("Sort") != std::string::npos ||
                 plan_keep.find("TopN") != std::string::npos)
         << plan_keep;
 
     const auto rows = QueryRows(
-        *sess, "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");
+        *sess,
+        "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");
     ASSERT_EQ(rows.size(), 5u);
     EXPECT_EQ(rows[0][0], "NULL");
     EXPECT_EQ(rows[3][0], "NULL");
     EXPECT_NE(rows[4][0], "NULL");
 
-    const std::string plan_elim = ExplainText(
-        *sess,
-        "SELECT score FROM items WHERE score IS NOT NULL "
-        "ORDER BY score ASC NULLS FIRST LIMIT 5");
+    const std::string plan_elim =
+        ExplainText(*sess,
+                    "SELECT score FROM items WHERE score IS NOT NULL "
+                    "ORDER BY score ASC NULLS FIRST LIMIT 5");
     EXPECT_EQ(plan_elim.find("Sort"), std::string::npos) << plan_elim;
     EXPECT_NE(plan_elim.find("idx_score"), std::string::npos) << plan_elim;
   }
@@ -306,12 +305,11 @@ TEST_F(SortElimTest, PkBackwardCoveringUniqueNullsAndSubquerySortElim) {
 TEST_F(SortElimTest, MultiColumnNullableUniqueKeepsSortAndExactOrder) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE pairs ("
-                      "id INT PRIMARY KEY, "
-                      "a INT, "
-                      "b INT, "
-                      "UNIQUE (a, b))")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE pairs ("
+                            "id INT PRIMARY KEY, "
+                            "a INT, "
+                            "b INT, "
+                            "UNIQUE (a, b))")
                   .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO pairs VALUES "
                             "(1, 10, NULL), "
@@ -378,10 +376,8 @@ TEST_F(SortElimTest, BackwardOrderedScanMvccRyowAndSerializableSsi) {
 
   // Both transactions perform backward ordered scans (Sort eliminated ->
   // Backward IndexScan registering SIRead locks) and update disjoint rows.
-  ASSERT_TRUE(
-      s1->Execute("SELECT id FROM acct ORDER BY id DESC LIMIT 2").ok());
-  ASSERT_TRUE(
-      s2->Execute("SELECT id FROM acct ORDER BY id DESC LIMIT 2").ok());
+  ASSERT_TRUE(s1->Execute("SELECT id FROM acct ORDER BY id DESC LIMIT 2").ok());
+  ASSERT_TRUE(s2->Execute("SELECT id FROM acct ORDER BY id DESC LIMIT 2").ok());
 
   ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = bal - 50 WHERE id = 3").ok());
   ASSERT_TRUE(s2->Execute("UPDATE acct SET bal = bal - 50 WHERE id = 4").ok());
@@ -395,19 +391,17 @@ TEST_F(SortElimTest, BackwardOrderedScanMvccRyowAndSerializableSsi) {
   s2.reset();
 }
 
-TEST_F(SortElimTest,
-       UniqueNullPartitionSkipNestedLimitAndEcPrefixSkip) {
+TEST_F(SortElimTest, UniqueNullPartitionSkipNestedLimitAndEcPrefixSkip) {
   auto sess = std::make_unique<Session>(db_.get());
 
   // 1. P1 #3: Nullable single-column `UNIQUE(u)` with `WHERE u IS NOT NULL`
   //    and `ORDER BY u DESC LIMIT 3` MUST scan `0x01` non-NULL partition FIRST
   //    (`unique_nulls_first = false`) rather than reading all 200 NULL rows!
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE sparse_u ("
-                    "id INT PRIMARY KEY, "
-                    "u INT UNIQUE, "
-                    "pad TEXT NOT NULL)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE sparse_u ("
+                            "id INT PRIMARY KEY, "
+                            "u INT UNIQUE, "
+                            "pad TEXT NOT NULL)")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute("INSERT INTO sparse_u "
                     "SELECT g, CASE WHEN g <= 100 THEN NULL ELSE g END, "
@@ -443,13 +437,12 @@ TEST_F(SortElimTest,
 
   // 2. P2 #4: `WHERE a = b ORDER BY a ASC, c ASC` on `PK(a, b, c)` skips
   //    EC-equivalent provided key `b` and eliminates `Sort`!
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE tri ("
-                    "a INT NOT NULL, "
-                    "b INT NOT NULL, "
-                    "c INT NOT NULL, "
-                    "PRIMARY KEY (a, b, c))")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE tri ("
+                            "a INT NOT NULL, "
+                            "b INT NOT NULL, "
+                            "c INT NOT NULL, "
+                            "PRIMARY KEY (a, b, c))")
+                  .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO tri VALUES "
                             "(1, 1, 30), (1, 1, 10), (1, 2, 5), "
                             "(2, 2, 20), (2, 2, 40)")
@@ -472,18 +465,16 @@ TEST_F(SortElimTest,
 
   // 3. P1 #2: Outer `LIMIT 5` wrapping inner `OFFSET 150 LIMIT 50` must
   //    preserve `OFFSET 150` in `child_limit_rows` (`155` rows, not `5`!).
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE big_off ("
-                    "id INT PRIMARY KEY, "
-                    "v INT NOT NULL, "
-                    "pad TEXT NOT NULL)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE big_off ("
+                            "id INT PRIMARY KEY, "
+                            "v INT NOT NULL, "
+                            "pad TEXT NOT NULL)")
+                  .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_bo_v ON big_off(v)").ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO big_off "
-                    "SELECT g, (g * 31) % 200, 'x_' || g::text "
-                    "FROM generate_series(1, 200) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO big_off "
+                            "SELECT g, (g * 31) % 200, 'x_' || g::text "
+                            "FROM generate_series(1, 200) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE big_off").ok());
 
   {

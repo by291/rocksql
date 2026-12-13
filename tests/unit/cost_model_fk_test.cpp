@@ -37,13 +37,13 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
-#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
@@ -135,8 +135,7 @@ TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
     // Tuple width vs narrow secondary index width:
     // Full table row width > 2100B, while secondary index `(big_id)` + PK `(id)`
     // is narrow (`<= 64B`)!
-    const double tbl_w =
-        CostModel::EstimateTableRowWidthBytes(*tbl, st);
+    const double tbl_w = CostModel::EstimateTableRowWidthBytes(*tbl, st);
     EXPECT_GT(tbl_w, 2100.0);
 
     IndexScanSpec idx_spec;
@@ -296,7 +295,8 @@ TEST(CostModelFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
     QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
     std::regex re(op + R"([^\n]*rows=([0-9]+(?:\.[0-9]+)?))");
     for (const auto& r : qr.rows) {
-      if (r.empty() || r[0].IsNull()) continue;
+      if (r.empty() || r[0].IsNull())
+        continue;
       std::smatch m;
       const std::string line = r[0].GetText();
       if (std::regex_search(line, m, re)) {
@@ -395,7 +395,8 @@ TEST(CostModelFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
 
     const std::string q_ndf =
         "SELECT c_null.id, p.tag FROM c_null JOIN p "
-        "ON c_null.a IS NOT DISTINCT FROM p.a AND c_null.b IS NOT DISTINCT FROM p.b";
+        "ON c_null.a IS NOT DISTINCT FROM p.a AND c_null.b IS NOT DISTINCT "
+        "FROM p.b";
     auto lp_n = build_logical(q_ndf);
     LogicalPropertyDeriver dn(db->catalog()->View());
     // Must NOT jump to 8,000 via FK-PK (independent ~500).
@@ -567,7 +568,8 @@ TEST(CostModelFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
   // wins cleanly!
   ExecOk(*sess, "SET enable_inlj = off");
   const std::string mj_plan = explain_text(
-      "SELECT a.id, a.payload, b.payload FROM sj_a a JOIN sj_b b ON a.id = b.id");
+      "SELECT a.id, a.payload, b.payload FROM sj_a a JOIN sj_b b ON a.id = "
+      "b.id");
   EXPECT_NE(mj_plan.find("MergeJoin"), std::string::npos) << mj_plan;
   ExecOk(*sess, "RESET ALL");
 
@@ -663,7 +665,8 @@ TEST(CostModelFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
     QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
     std::regex re(R"(cost=[0-9]+(?:\.[0-9]+)?\.\.([0-9]+(?:\.[0-9]+)?))");
     for (const auto& r : qr.rows) {
-      if (r.empty() || r[0].IsNull()) continue;
+      if (r.empty() || r[0].IsNull())
+        continue;
       std::smatch m;
       const std::string line = r[0].GetText();
       if (std::regex_search(line, m, re)) {
@@ -796,8 +799,8 @@ TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
     derive_and_plan("SELECT g FROM generate_series(1, 5, 0) AS g", &p_zero,
                     nullptr);
     EXPECT_FALSE(p_zero.known_empty);
-    EXPECT_FALSE(sess->Execute("SELECT g FROM generate_series(1, 5, 0) AS g")
-                     .ok());
+    EXPECT_FALSE(
+        sess->Execute("SELECT g FROM generate_series(1, 5, 0) AS g").ok());
   }
 
   // 3. `unnest` constant array, NULL array, and fault-bearing `__make_array`.
@@ -818,11 +821,10 @@ TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
 
     // Non-folded `__make_array` with a division-by-zero element must still
     // execute and raise `22012`.
-    EXPECT_EQ(
-        sess->Execute("SELECT x FROM unnest(ARRAY[1, 1 / 0]) AS x")
-            .status()
-            .sql_state(),
-        SqlState::DIVISION_BY_ZERO);
+    EXPECT_EQ(sess->Execute("SELECT x FROM unnest(ARRAY[1, 1 / 0]) AS x")
+                  .status()
+                  .sql_state(),
+              SqlState::DIVISION_BY_ZERO);
   }
 
   // 4. `SET_OP` (`INTERSECT` / `INTERSECT ALL` / `EXCEPT` / `EXCEPT ALL`)
@@ -841,9 +843,8 @@ TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
     // (old naive `min(4000, 400) * 0.5 = 200` overestimated by 10x!).
     LogicalProperties lp_int;
     std::unique_ptr<PhysicalPlanNode> phys_int;
-    derive_and_plan(
-        "SELECT k FROM set_big INTERSECT SELECT k FROM set_small", &lp_int,
-        &phys_int);
+    derive_and_plan("SELECT k FROM set_big INTERSECT SELECT k FROM set_small",
+                    &lp_int, &phys_int);
     EXPECT_LE(lp_int.estimated_rows, 20.0);
     EXPECT_GE(lp_int.estimated_rows, 1.0);
     EXPECT_NEAR(phys_int->estimated_rows, lp_int.estimated_rows, 1e-3);
@@ -852,9 +853,8 @@ TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
     // so ~980 distinct keys survive (old naive `4000 * 0.5 = 2000` exceeded NDV!).
     LogicalProperties lp_exc;
     std::unique_ptr<PhysicalPlanNode> phys_exc;
-    derive_and_plan(
-        "SELECT k FROM set_big EXCEPT SELECT k FROM set_small", &lp_exc,
-        &phys_exc);
+    derive_and_plan("SELECT k FROM set_big EXCEPT SELECT k FROM set_small",
+                    &lp_exc, &phys_exc);
     EXPECT_GT(lp_exc.estimated_rows, 900.0);
     EXPECT_LE(lp_exc.estimated_rows, 1000.0);
     EXPECT_NEAR(phys_exc->estimated_rows, lp_exc.estimated_rows, 1e-3);
@@ -967,8 +967,8 @@ TEST(CostModelFkTest, ReviewHardeningRegressions) {
   {
     OptimizerContext octx;
     octx.catalog = db->catalog()->View();
-    auto lp_lim = plan_logical(
-        "SELECT payload FROM rh_a ORDER BY k LIMIT 10", octx);
+    auto lp_lim =
+        plan_logical("SELECT payload FROM rh_a ORDER BY k LIMIT 10", octx);
     auto lp_sort = plan_logical("SELECT payload FROM rh_a ORDER BY k", octx);
     const CostEstimate est_lim = CostModel::EstimateLogicalPlan(*lp_lim, octx);
     const CostEstimate est_sort =
@@ -1042,8 +1042,8 @@ TEST(CostModelFkTest, ReviewHardeningRegressions) {
   {
     OptimizerContext octx;
     octx.catalog = db->catalog()->View();
-    auto raw_lp = plan_logical(
-        "SELECT g FROM generate_series(1, NULL) AS g", octx, /*optimize=*/false);
+    auto raw_lp = plan_logical("SELECT g FROM generate_series(1, NULL) AS g",
+                               octx, /*optimize=*/false);
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties props = deriver.Derive(*raw_lp);
     EXPECT_TRUE(props.known_empty);

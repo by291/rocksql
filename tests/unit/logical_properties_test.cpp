@@ -17,15 +17,15 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
-#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -41,8 +41,8 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 void ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
 }
 
 std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
@@ -153,9 +153,9 @@ TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
     }
     ASSERT_GT(idx_ts, 0u);
 
-    LogicalGet get_t(tbl, {0, 3},
-                     {{"id", LogicalType{TypeId::INT4}},
-                      {"v", LogicalType{TypeId::INT4}}});
+    LogicalGet get_t(
+        tbl, {0, 3},
+        {{"id", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::INT4}}});
     const ColumnBinding b_v = get_t.bindings[1];
 
     // Snapshot BEFORE `idx_t_v_uniq` committed must NOT see `{v}` as unique.
@@ -172,9 +172,9 @@ TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
   // 3. Keyless table without projected `_rowid` leaks zero unique keys.
   {
     auto tbl = db->catalog()->GetTable("public", "keyless").value();
-    LogicalGet get_k(tbl, {0, 1},
-                     {{"a", LogicalType{TypeId::INT4}},
-                      {"b", LogicalType{TypeId::INT4}}});
+    LogicalGet get_k(
+        tbl, {0, 1},
+        {{"a", LogicalType{TypeId::INT4}}, {"b", LogicalType{TypeId::INT4}}});
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(get_k);
     EXPECT_TRUE(p.unique_keys.empty());
@@ -184,9 +184,9 @@ TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
   //    MUST NOT falsely set `known_empty` or `max_one_row`.
   {
     auto tbl = db->catalog()->GetTable("public", "empty_t").value();
-    LogicalGet get_e(tbl, {0, 1},
-                     {{"id", LogicalType{TypeId::INT4}},
-                      {"v", LogicalType{TypeId::INT4}}});
+    LogicalGet get_e(
+        tbl, {0, 1},
+        {{"id", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::INT4}}});
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(get_e);
     EXPECT_DOUBLE_EQ(p.estimated_rows, 0.0);
@@ -240,20 +240,22 @@ TEST(LogicalPropertiesTest, FilterProjectionFdExactTypesAndClosure) {
   EXPECT_FALSE(IsExactFdType(LogicalType{TypeId::INTERVAL}));
   EXPECT_FALSE(IsExactFdType(LogicalType{TypeId::JSONB}));
   EXPECT_FALSE(IsExactFdType(LogicalType::Array(LogicalType{TypeId::FLOAT8})));
-  EXPECT_FALSE(IsExactFdType(LogicalType::Array(LogicalType{TypeId::INTERVAL})));
-  EXPECT_FALSE(IsExactFdType(LogicalType::Struct(
-      {StructField{"x", LogicalType{TypeId::INT4}},
-       StructField{"j", LogicalType{TypeId::JSONB}}})));
+  EXPECT_FALSE(
+      IsExactFdType(LogicalType::Array(LogicalType{TypeId::INTERVAL})));
+  EXPECT_FALSE(IsExactFdType(
+      LogicalType::Struct({StructField{"x", LogicalType{TypeId::INT4}},
+                           StructField{"j", LogicalType{TypeId::JSONB}}})));
 
   // 2. `WHERE u IS NOT NULL` promotes `UNIQUE(u)` from `nulls_distinct` to
   //    strict; `WHERE u = 5` strips `u` from key and proves `max_one_row`!
   {
-    auto plan_nn = BuildLogicalSql(*db, "SELECT u, a FROM t WHERE u IS NOT NULL");
+    auto plan_nn =
+        BuildLogicalSql(*db, "SELECT u, a FROM t WHERE u IS NOT NULL");
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p_nn = deriver.Derive(*plan_nn);
     EXPECT_TRUE(p_nn.IsNonNull(plan_nn->bindings[0]));
-    EXPECT_TRUE(
-        p_nn.HasUniqueKeySubsetOf({plan_nn->bindings[0]}, /*require_strict=*/true));
+    EXPECT_TRUE(p_nn.HasUniqueKeySubsetOf({plan_nn->bindings[0]},
+                                          /*require_strict=*/true));
 
     auto plan_eq = BuildLogicalSql(*db, "SELECT u, a FROM t WHERE u = 5");
     const LogicalProperties& p_eq = deriver.Derive(*plan_eq);
@@ -296,7 +298,8 @@ TEST(LogicalPropertiesTest, FilterProjectionFdExactTypesAndClosure) {
   }
 }
 
-TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) {
+TEST(LogicalPropertiesTest,
+     AllJoinTypesCompositeNullsDistinctAndInljIsolation) {
   auto dir = FreshTestDir("rocksql_lp_joins");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -316,8 +319,8 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
   // 1. C1: `L LEFT JOIN R ON R.v > 0` with nullable `R.u UNIQUE`:
   //    composite key `{L.id, R.u}` MUST keep `nulls_distinct == true`!
   {
-    auto plan = BuildLogicalSql(
-        *db, "SELECT l.id, r.u FROM l LEFT JOIN r ON r.v > 0");
+    auto plan =
+        BuildLogicalSql(*db, "SELECT l.id, r.u FROM l LEFT JOIN r ON r.v > 0");
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(*plan);
     const ColumnBinding b_lid = plan->bindings[0];
@@ -325,8 +328,10 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
 
     EXPECT_TRUE(p.IsNonNull(b_lid));
     EXPECT_FALSE(p.IsNonNull(b_ru));
-    EXPECT_FALSE(p.HasUniqueKeySubsetOf({b_lid, b_ru}, /*require_strict=*/true));
-    EXPECT_TRUE(p.HasUniqueKeySubsetOf({b_lid, b_ru}, /*require_strict=*/false));
+    EXPECT_FALSE(
+        p.HasUniqueKeySubsetOf({b_lid, b_ru}, /*require_strict=*/true));
+    EXPECT_TRUE(
+        p.HasUniqueKeySubsetOf({b_lid, b_ru}, /*require_strict=*/false));
   }
 
   // 2. `L LEFT JOIN R ON l.k = r.u`: SQL `=` rejects NULLs on `r.u`, so
@@ -344,7 +349,8 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
   //    can match multiple NULL rows of `UNIQUE(u)` -> `{l.id}` is NOT unique!
   {
     auto plan = BuildLogicalSql(
-        *db, "SELECT l.id, r.v FROM l LEFT JOIN r ON l.k IS NOT DISTINCT FROM r.u");
+        *db,
+        "SELECT l.id, r.v FROM l LEFT JOIN r ON l.k IS NOT DISTINCT FROM r.u");
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(*plan);
     EXPECT_FALSE(p.HasUniqueKeySubsetOf({plan->bindings[0]}, true));
@@ -353,10 +359,9 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
   // 4. I1: `(VALUES (1)) FULL JOIN (VALUES (2)) ON FALSE` can emit 2 rows, so
   //    `max_one_row` MUST be `false`!
   {
-    auto plan = BuildLogicalSql(
-        *db,
-        "SELECT a.x, b.y FROM (VALUES (1)) AS a(x) "
-        "FULL JOIN (VALUES (2)) AS b(y) ON FALSE");
+    auto plan = BuildLogicalSql(*db,
+                                "SELECT a.x, b.y FROM (VALUES (1)) AS a(x) "
+                                "FULL JOIN (VALUES (2)) AS b(y) ON FALSE");
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(*plan);
     EXPECT_FALSE(p.max_one_row);
@@ -398,8 +403,8 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
         std::make_unique<BoundColumnRefExpr>(outer_k, LogicalType{TypeId::INT4},
                                              "k"),
-        std::make_unique<BoundColumnRefExpr>(
-            inner_id, LogicalType{TypeId::INT4}, "id"));
+        std::make_unique<BoundColumnRefExpr>(inner_id,
+                                             LogicalType{TypeId::INT4}, "id"));
     auto inner_res = std::make_unique<BoundBinaryExpr>(
         BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
         std::make_unique<BoundColumnRefExpr>(inner_v, LogicalType{TypeId::INT4},
@@ -429,8 +434,7 @@ TEST(LogicalPropertiesTest, AggregateRollupWindowNtileDistinctUnionSetOpLimit) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ExecOk(*sess,
-         "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT)");
+  ExecOk(*sess, "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT)");
   ExecOk(*sess,
          "INSERT INTO t SELECT g, g % 5, g FROM generate_series(1, 100) AS g");
   ExecOk(*sess, "ANALYZE t");
@@ -461,12 +465,12 @@ TEST(LogicalPropertiesTest, AggregateRollupWindowNtileDistinctUnionSetOpLimit) {
   // 2. C3: `WINDOW`: `ROW_NUMBER()` is non-NULL & strict unique key;
   //    `NTILE(b)` (nullable arg) is nullable, while `NTILE(4)` is non-NULL!
   {
-    auto win_plan = BuildLogicalSql(
-        *db,
-        "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn, "
-        "       NTILE(b) OVER (ORDER BY id) AS nt_null, "
-        "       NTILE(4) OVER (ORDER BY id) AS nt_const "
-        "FROM t");
+    auto win_plan =
+        BuildLogicalSql(*db,
+                        "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn, "
+                        "       NTILE(b) OVER (ORDER BY id) AS nt_null, "
+                        "       NTILE(4) OVER (ORDER BY id) AS nt_const "
+                        "FROM t");
     LogicalPropertyDeriver d(db->catalog()->View());
     const LogicalProperties& p = d.Derive(*win_plan);
     EXPECT_TRUE(p.IsNonNull(win_plan->bindings[0]));
@@ -503,14 +507,14 @@ TEST(LogicalPropertiesTest, AggregateRollupWindowNtileDistinctUnionSetOpLimit) {
     LogicalPropertyDeriver d2(db->catalog()->View());
     const LogicalProperties& pi = d2.Derive(*inter);
     EXPECT_TRUE(pi.IsNonNull(inter->bindings[0]));  // `a` is NOT NULL!
-    EXPECT_TRUE(pi.max_one_row);                    // right side is max_one_row!
+    EXPECT_TRUE(pi.max_one_row);  // right side is max_one_row!
 
     auto lim0 = BuildLogicalSql(*db, "SELECT id FROM t LIMIT 0");
     LogicalPropertyDeriver d3(db->catalog()->View());
     EXPECT_TRUE(d3.Derive(*lim0).known_empty);
 
-    auto lim_skip = BuildLogicalSql(
-        *db, "SELECT id FROM t WHERE id = 1 LIMIT 5 OFFSET 1");
+    auto lim_skip =
+        BuildLogicalSql(*db, "SELECT id FROM t WHERE id = 1 LIMIT 5 OFFSET 1");
     LogicalPropertyDeriver d4(db->catalog()->View());
     EXPECT_TRUE(d4.Derive(*lim_skip).known_empty);
 
@@ -548,11 +552,11 @@ TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
   {
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
-    auto opt = OptimizeSql(
-        *db,
-        "WITH c AS MATERIALIZED (SELECT id, k FROM big) "
-        "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id",
-        ctx);
+    auto opt =
+        OptimizeSql(*db,
+                    "WITH c AS MATERIALIZED (SELECT id, k FROM big) "
+                    "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id",
+                    ctx);
 
     LogicalPropertyDeriver deriver(db->catalog()->View());
     (void)deriver.Derive(*opt);
@@ -570,8 +574,7 @@ TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
     EXPECT_GT(deriver.cache_hits(), 0u);
     EXPECT_DOUBLE_EQ(scan_props.estimated_rows, 2000.0);
     EXPECT_TRUE(scan_props.IsNonNull(cte_scan->bindings[0]));
-    EXPECT_TRUE(
-        scan_props.HasUniqueKeySubsetOf({cte_scan->bindings[0]}, true));
+    EXPECT_TRUE(scan_props.HasUniqueKeySubsetOf({cte_scan->bindings[0]}, true));
     EXPECT_TRUE(scan_props.column_stats.contains(cte_scan->bindings[0]));
 
     // Passing pre-warmed `deriver` into `CostModel::EstimateLogicalPlan` incurs
@@ -587,14 +590,14 @@ TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
   {
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
-    auto opt = OptimizeSql(
-        *db,
-        "WITH RECURSIVE r(n) AS ("
-        "  SELECT id FROM big WHERE id <= 5 "
-        "  UNION ALL "
-        "  SELECT n + 1 FROM r WHERE n < 10"
-        ") SELECT r1.n, r2.n FROM r r1 JOIN r r2 ON r1.n = r2.n",
-        ctx);
+    auto opt =
+        OptimizeSql(*db,
+                    "WITH RECURSIVE r(n) AS ("
+                    "  SELECT id FROM big WHERE id <= 5 "
+                    "  UNION ALL "
+                    "  SELECT n + 1 FROM r WHERE n < 10"
+                    ") SELECT r1.n, r2.n FROM r r1 JOIN r r2 ON r1.n = r2.n",
+                    ctx);
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& root_p = deriver.Derive(*opt);
     EXPECT_FALSE(root_p.known_empty);
@@ -621,7 +624,8 @@ TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
         ctx);
     auto phys = Planner::CreatePhysicalPlan(*opt, ctx);
     ASSERT_TRUE(phys.ok()) << phys.status().message();
-    const auto srcs = CostModel::ResolvePhysicalColumnSources(*phys.value(), ctx);
+    const auto srcs =
+        CostModel::ResolvePhysicalColumnSources(*phys.value(), ctx);
     ASSERT_EQ(srcs.size(), 2u);
     ASSERT_TRUE(srcs[1].pinned_constant.has_value());
     EXPECT_EQ(srcs[1].pinned_constant->GetInt4(), 3);
@@ -669,11 +673,11 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
 
   // 3. UNION ALL of two `'NaN'::float8` branches preserves `pinned_constant`.
   {
-    auto plan = FoldConstantsAndSimplifyPlan(BuildLogicalSql(
-        *db,
-        "SELECT 'NaN'::DOUBLE PRECISION "
-        "UNION ALL "
-        "SELECT 'NaN'::DOUBLE PRECISION"));
+    auto plan = FoldConstantsAndSimplifyPlan(
+        BuildLogicalSql(*db,
+                        "SELECT 'NaN'::DOUBLE PRECISION "
+                        "UNION ALL "
+                        "SELECT 'NaN'::DOUBLE PRECISION"));
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(*plan);
     const ColumnBinding b0 = plan->bindings[0];
@@ -684,11 +688,11 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
 
   // 4. UNION ALL of `'1 day'` and `'24 hours'` preserves `pinned_constant`.
   {
-    auto plan = FoldConstantsAndSimplifyPlan(BuildLogicalSql(
-        *db,
-        "SELECT INTERVAL '1 day' "
-        "UNION ALL "
-        "SELECT INTERVAL '24 hours'"));
+    auto plan = FoldConstantsAndSimplifyPlan(
+        BuildLogicalSql(*db,
+                        "SELECT INTERVAL '1 day' "
+                        "UNION ALL "
+                        "SELECT INTERVAL '24 hours'"));
     LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties& p = deriver.Derive(*plan);
     const ColumnBinding b0 = plan->bindings[0];
@@ -697,7 +701,8 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
   }
 }
 
-TEST(ReviewFindingsRegressionSuite, LimitKnownEmptyAlignmentLogicalAndPhysical) {
+TEST(ReviewFindingsRegressionSuite,
+     LimitKnownEmptyAlignmentLogicalAndPhysical) {
   auto dir = FreshTestDir("rocksql_lp_rev_limit_empty");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -724,7 +729,8 @@ TEST(ReviewFindingsRegressionSuite, LimitKnownEmptyAlignmentLogicalAndPhysical) 
     EXPECT_TRUE(lp.known_empty);
     EXPECT_DOUBLE_EQ(lp.estimated_rows, 0.0);
 
-    const CostEstimate logical_est = CostModel::EstimateLogicalPlan(*logical, ctx);
+    const CostEstimate logical_est =
+        CostModel::EstimateLogicalPlan(*logical, ctx);
     EXPECT_DOUBLE_EQ(logical_est.rows, 0.0);
 
     auto phys = Planner::CreatePhysicalPlan(*logical, ctx);
@@ -767,9 +773,9 @@ TEST(ReviewFindingsRegressionSuite,
     rng.is_point_lookup = true;
     spec.ranges.push_back(std::move(rng));
 
-    PhysicalIndexScanNode phys(tbl, std::move(spec), {0, 1},
-                               {{"id", LogicalType{TypeId::INT4}},
-                                {"v", LogicalType{TypeId::INT4}}});
+    PhysicalIndexScanNode phys(
+        tbl, std::move(spec), {0, 1},
+        {{"id", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::INT4}}});
     const CostEstimate est = CostModel::EstimatePhysicalNode(phys, ctx);
     EXPECT_DOUBLE_EQ(est.rows, 0.0);
   }
@@ -783,9 +789,9 @@ TEST(ReviewFindingsRegressionSuite,
         /*inclusive=*/true};
     spec.ranges.push_back(std::move(rng));
 
-    PhysicalIndexScanNode phys(tbl, std::move(spec), {0, 1},
-                               {{"id", LogicalType{TypeId::INT4}},
-                                {"v", LogicalType{TypeId::INT4}}});
+    PhysicalIndexScanNode phys(
+        tbl, std::move(spec), {0, 1},
+        {{"id", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::INT4}}});
     const CostEstimate est = CostModel::EstimatePhysicalNode(phys, ctx);
     EXPECT_DOUBLE_EQ(est.rows, 0.0);
   }
@@ -832,7 +838,8 @@ TEST(ReviewFindingsRegressionSuite,
   // 2. SEMI / ANTI / MARK / SINGLE joins produced by decorrelation.
   {
     auto semi_opt = OptimizeSql(
-        *db, "SELECT l.id FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.id = l.id)",
+        *db,
+        "SELECT l.id FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.id = l.id)",
         ctx);
     LogicalPropertyDeriver d1(db->catalog()->View());
     const LogicalProperties& p_semi = d1.Derive(*semi_opt);
@@ -851,8 +858,8 @@ TEST(ReviewFindingsRegressionSuite,
           std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
       auto cond = std::make_unique<BoundBinaryExpr>(
           BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(
-              left->bindings[0], LogicalType{TypeId::INT4}, "id"),
+          std::make_unique<BoundColumnRefExpr>(left->bindings[0],
+                                               LogicalType{TypeId::INT4}, "id"),
           std::make_unique<BoundColumnRefExpr>(
               right->bindings[0], LogicalType{TypeId::INT4}, "id"));
       LogicalJoin semi_empty(JoinType::SEMI, std::move(cond), std::move(left),
@@ -869,8 +876,8 @@ TEST(ReviewFindingsRegressionSuite,
           std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
       auto cond = std::make_unique<BoundBinaryExpr>(
           BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(
-              left->bindings[0], LogicalType{TypeId::INT4}, "id"),
+          std::make_unique<BoundColumnRefExpr>(left->bindings[0],
+                                               LogicalType{TypeId::INT4}, "id"),
           std::make_unique<BoundColumnRefExpr>(
               right->bindings[0], LogicalType{TypeId::INT4}, "id"));
       LogicalJoin anti_empty(JoinType::ANTI, std::move(cond), std::move(left),
@@ -883,8 +890,7 @@ TEST(ReviewFindingsRegressionSuite,
 
     // Scalar subquery -> SINGLE join preserves left uniqueness & non-NULL.
     auto single_opt = OptimizeSql(
-        *db,
-        "SELECT l.id, (SELECT r.v FROM r WHERE r.id = l.id) AS rv FROM l",
+        *db, "SELECT l.id, (SELECT r.v FROM r WHERE r.id = l.id) AS rv FROM l",
         ctx);
     LogicalPropertyDeriver d4(db->catalog()->View());
     const LogicalProperties& p_single = d4.Derive(*single_opt);
@@ -912,19 +918,20 @@ TEST(ReviewFindingsRegressionSuite,
       }
       auto cond = std::make_unique<BoundBinaryExpr>(
           BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(
-              left->bindings[0], LogicalType{TypeId::INT4}, "id"),
+          std::make_unique<BoundColumnRefExpr>(left->bindings[0],
+                                               LogicalType{TypeId::INT4}, "id"),
           std::make_unique<BoundColumnRefExpr>(
               right->bindings[0], LogicalType{TypeId::INT4}, "id"));
       const ColumnBinding mark_b{9999, 0};
-      return std::make_unique<LogicalJoin>(
-          JoinType::MARK, std::move(cond), std::move(left), std::move(right),
-          mark_b, "__mark", /*m_test=*/nullptr,
-          /*m_null_aware=*/is_three_valued);
+      return std::make_unique<LogicalJoin>(JoinType::MARK, std::move(cond),
+                                           std::move(left), std::move(right),
+                                           mark_b, "__mark", /*m_test=*/nullptr,
+                                           /*m_null_aware=*/is_three_valued);
     };
 
     LogicalPropertyDeriver d(db->catalog()->View());
-    auto j2vl = make_mark_join(/*is_three_valued=*/false, /*right_empty=*/false);
+    auto j2vl =
+        make_mark_join(/*is_three_valued=*/false, /*right_empty=*/false);
     const LogicalProperties& p2 = d.Derive(*j2vl);
     EXPECT_TRUE(p2.IsNonNull(j2vl->bindings.back()));  // 2VL mark is non-NULL
 
@@ -953,8 +960,8 @@ TEST(ReviewFindingsRegressionSuite,
           std::vector<ColumnSchema>{{"id", LogicalType{TypeId::INT4}}});
       auto cond = std::make_unique<BoundBinaryExpr>(
           BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(
-              outer->bindings[1], LogicalType{TypeId::INT4}, "a"),
+          std::make_unique<BoundColumnRefExpr>(outer->bindings[1],
+                                               LogicalType{TypeId::INT4}, "a"),
           std::make_unique<BoundColumnRefExpr>(
               inner->bindings[0], LogicalType{TypeId::INT4}, "id"));
 
@@ -974,18 +981,17 @@ TEST(ReviewFindingsRegressionSuite,
         *db, "SELECT a, a + random() AS rval FROM l WHERE b = random()::INT");
     LogicalPropertyDeriver d(db->catalog()->View());
     const LogicalProperties& p = d.Derive(*plan);
-    EXPECT_FALSE(p.Determines({plan->bindings[0]}, plan->bindings[1],
-                              plan->bindings));
+    EXPECT_FALSE(
+        p.Determines({plan->bindings[0]}, plan->bindings[1], plan->bindings));
   }
 
   // 6. Nested CTEs (`b` reading materialized `a`) propagate real 50 rows & PK.
   {
-    auto opt = OptimizeSql(
-        *db,
-        "WITH a AS MATERIALIZED (SELECT id, a FROM l), "
-        "     b AS MATERIALIZED (SELECT id, a FROM a) "
-        "SELECT id, a FROM b",
-        ctx);
+    auto opt = OptimizeSql(*db,
+                           "WITH a AS MATERIALIZED (SELECT id, a FROM l), "
+                           "     b AS MATERIALIZED (SELECT id, a FROM a) "
+                           "SELECT id, a FROM b",
+                           ctx);
     LogicalPropertyDeriver d(db->catalog()->View());
     const LogicalProperties& p = d.Derive(*opt);
     EXPECT_DOUBLE_EQ(p.estimated_rows, 50.0);
@@ -1007,8 +1013,8 @@ TEST(ReviewFindingsRegressionSuite,
         *db, "SELECT a, b, c, d FROM l WHERE a = b AND b = c AND c = d");
     LogicalPropertyDeriver d2(db->catalog()->View());
     const LogicalProperties& pc = d2.Derive(*chain_plan);
-    EXPECT_TRUE(pc.Determines({chain_plan->bindings[0]}, chain_plan->bindings[3],
-                              chain_plan->bindings));
+    EXPECT_TRUE(pc.Determines({chain_plan->bindings[0]},
+                              chain_plan->bindings[3], chain_plan->bindings));
   }
 
   // 8. Multi-range `INDEX_SCAN` common-prefix non-NULLs:
@@ -1049,10 +1055,9 @@ TEST(ReviewFindingsRegressionSuite,
         std::make_unique<BoundColumnRefExpr>(bx, LogicalType{TypeId::INT4},
                                              "x"),
         std::make_unique<BoundConstantExpr>(Value::MakeInt4(2)));
-    LogicalFilter filter_m(
-        std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(b1),
-                                        std::move(b2)),
-        std::move(get_m));
+    LogicalFilter filter_m(std::make_unique<BoundBoolExpr>(
+                               BoolOp::OR, std::move(b1), std::move(b2)),
+                           std::move(get_m));
     LogicalPropertyDeriver d(db->catalog()->View());
     const LogicalProperties& p = d.Derive(filter_m);
     EXPECT_TRUE(p.IsNonNull(filter_m.bindings[0]));   // common prefix `x`
@@ -1062,8 +1067,8 @@ TEST(ReviewFindingsRegressionSuite,
   // 9. `DISTINCT` over `LIMIT 1` (`max_one_row`) and PhysicalPlanner I5 parity
   //    on `SELECT DISTINCT id FROM l` (50.0 rows, not 35.0).
   {
-    auto dist_lim1 =
-        BuildLogicalSql(*db, "SELECT DISTINCT b FROM (SELECT b FROM l LIMIT 1) s");
+    auto dist_lim1 = BuildLogicalSql(
+        *db, "SELECT DISTINCT b FROM (SELECT b FROM l LIMIT 1) s");
     LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_DOUBLE_EQ(d.Derive(*dist_lim1).estimated_rows, 1.0);
 
@@ -1085,7 +1090,8 @@ TEST(LogicalPropertiesTest,
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ExecOk(*sess, "CREATE TABLE lp_t (id INT PRIMARY KEY, a INT NOT NULL, v INT)");
+  ExecOk(*sess,
+         "CREATE TABLE lp_t (id INT PRIMARY KEY, a INT NOT NULL, v INT)");
   ExecOk(*sess,
          "INSERT INTO lp_t SELECT g, g % 25, g FROM generate_series(1, 200) g");
   ExecOk(*sess, "ANALYZE lp_t");
@@ -1103,7 +1109,7 @@ TEST(LogicalPropertiesTest,
     OptimizerContext hash_ctx = ctx;
     hash_ctx.config.toggles.enable_indexscan = false;
     hash_ctx.config.work_mem_bytes = 4096ULL;  // Tight enough that 200 vs 140
-                                               // produces distinct spill/hash cost.
+    // produces distinct spill/hash cost.
     auto phys_res = Planner::CreatePhysicalPlan(*raw_dist, hash_ctx);
     ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
     const PhysicalPlanNode* root = phys_res.value().get();
@@ -1151,8 +1157,7 @@ TEST(LogicalPropertiesTest,
   //    `CTE_SCAN` inherits exact producer cardinality (not 100.0 fallback).
   {
     auto cte_lp = BuildLogicalSql(
-        *db,
-        "WITH c AS MATERIALIZED (SELECT id FROM lp_t) SELECT id FROM c");
+        *db, "WITH c AS MATERIALIZED (SELECT id FROM lp_t) SELECT id FROM c");
     LogicalPropertyDeriver unwarmed_deriver(db->catalog()->View());
     OptimizerContext cte_ctx = ctx;
     cte_ctx.logical_props = &unwarmed_deriver;

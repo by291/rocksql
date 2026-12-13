@@ -83,8 +83,7 @@ constexpr size_t kMaxEstimatedPreSizeEntries = 65536u;
   uint64_t budget = (tracker.WorkMemBytes() > 0u)
                         ? (tracker.EffectiveWorkMemBytes() / 4u)
                         : kDefaultMaxPreSizeHtBytes;
-  if (tracker.Root() != nullptr &&
-      tracker.Root()->MaxQueryMemoryBytes() > 0u) {
+  if (tracker.Root() != nullptr && tracker.Root()->MaxQueryMemoryBytes() > 0u) {
     budget = std::min(budget, tracker.Root()->MaxQueryMemoryBytes() / 4u);
   }
   return budget;
@@ -171,7 +170,9 @@ HashJoinState::HashJoinState(const ExecContext* ctx,
       spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       build_ht(&tracker) {}
 
-HashJoinState::~HashJoinState() noexcept { Cleanup(); }
+HashJoinState::~HashJoinState() noexcept {
+  Cleanup();
+}
 
 void HashJoinState::InitLayouts(std::vector<LogicalType> key_col_types) {
   if (layouts_initialized) {
@@ -450,13 +451,15 @@ HashJoinBuildSink::HashJoinBuildSink(
 
 Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
-  const ExecContext* ctx = (exec_ctx_ != nullptr) ? exec_ctx_ : state_->exec_ctx;
+  const ExecContext* ctx =
+      (exec_ctx_ != nullptr) ? exec_ctx_ : state_->exec_ctx;
   EnsureBuildSpillWriters(state_.get(), ctx);
 
-  RecordFlightEvent(LogComp::EXEC, FlightEvent::OP_SPILL_START,
-                    static_cast<int64_t>(state_->total_build_rows),
-                    static_cast<int64_t>(state_->tracker.UsedBytes()),
-                    static_cast<int64_t>(state_->tracker.EffectiveWorkMemBytes()));
+  RecordFlightEvent(
+      LogComp::EXEC, FlightEvent::OP_SPILL_START,
+      static_cast<int64_t>(state_->total_build_rows),
+      static_cast<int64_t>(state_->tracker.UsedBytes()),
+      static_cast<int64_t>(state_->tracker.EffectiveWorkMemBytes()));
   RSQL_LOG(EXEC, DEBUG, "hash_join_spill_started",
            KV("build_rows", state_->total_build_rows),
            KV("used_bytes", state_->tracker.UsedBytes()),
@@ -474,7 +477,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
   // batches.
   const bool track_spilled_rf =
       (exec_ctx_ != nullptr && exec_ctx_->config.enable_runtime_filter &&
-       exec_ctx_->state.runtime_filters != nullptr && !state_->rf_builds.empty());
+       exec_ctx_->state.runtime_filters != nullptr &&
+       !state_->rf_builds.empty());
   if (track_spilled_rf && state_->spilled_rf_states.empty()) {
     state_->spilled_rf_states.reserve(state_->rf_builds.size());
     for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
@@ -513,9 +517,9 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
     if (!state_->spilled_rf_states.empty()) {
       std::string comp_key_scratch;
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
-        FeedCompactRowToIncrementalRf(
-            state_->spilled_rf_states[idx].get(), state_->rf_builds[idx],
-            build_layout, ptr, jsonb_scratch, &comp_key_scratch);
+        FeedCompactRowToIncrementalRf(state_->spilled_rf_states[idx].get(),
+                                      state_->rf_builds[idx], build_layout, ptr,
+                                      jsonb_scratch, &comp_key_scratch);
       }
     }
 
@@ -593,9 +597,9 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     }
     std::string comp_key_scratch;
     for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
-      FeedVectorRowToIncrementalRf(
-          state_->spilled_rf_states[idx].get(), state_->rf_builds[idx],
-          key_vecs_, row, &build_jsonb_scratch_, &comp_key_scratch);
+      FeedVectorRowToIncrementalRf(state_->spilled_rf_states[idx].get(),
+                                   state_->rf_builds[idx], key_vecs_, row,
+                                   &build_jsonb_scratch_, &comp_key_scratch);
     }
   };
 
@@ -608,8 +612,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   // false premature spill on small actual build sides).
   if (!state_->spilled && state_->build_ht.Capacity() == 0 &&
       build_estimated_rows_ > 0u) {
-    const size_t expected = static_cast<size_t>(std::min<uint64_t>(
-        build_estimated_rows_, kMaxEstimatedPreSizeEntries));
+    const size_t expected = static_cast<size_t>(
+        std::min<uint64_t>(build_estimated_rows_, kMaxEstimatedPreSizeEntries));
     const uint64_t max_ht_bytes = ComputeBoundedHtBudgetBytes(state_->tracker);
     const uint64_t planned_bytes =
         PlannedReserveBoundedBytes(expected, max_ht_bytes);
@@ -849,8 +853,8 @@ Status HashJoinBuildSink::Finalize() {
     }
 
     if (state_->null_key_build_writer.NumPartitions() > 0) {
-      if (Status st = state_->null_key_build_writer.FlushAllAndRecord(
-              &state_->tracker);
+      if (Status st =
+              state_->null_key_build_writer.FlushAllAndRecord(&state_->tracker);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -868,7 +872,8 @@ Status HashJoinBuildSink::Finalize() {
   }
 
   if (exec_ctx_ != nullptr && exec_ctx_->config.enable_runtime_filter &&
-      exec_ctx_->state.runtime_filters != nullptr && !state_->rf_builds.empty()) {
+      exec_ctx_->state.runtime_filters != nullptr &&
+      !state_->rf_builds.empty()) {
     if (state_->spilled) {
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
         std::shared_ptr<RuntimeFilterState> rf;
@@ -997,8 +1002,7 @@ Status HashJoinState::CombineBuildStates(
     any_spilled = any_spilled || local->spilled;
     if (telemetry != nullptr && plan_node != nullptr &&
         local->tracker.PeakBytes() > 0) {
-      telemetry->RecordMemoryStats(plan_node, local->tracker.PeakBytes(), 0,
-                                   0);
+      telemetry->RecordMemoryStats(plan_node, local->tracker.PeakBytes(), 0, 0);
     }
   }
 
@@ -1026,8 +1030,7 @@ Status HashJoinState::CombineBuildStates(
       spilled_rf_states.reserve(rf_builds.size());
       const uint64_t rf_wm = tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : rf_builds) {
-        auto rf =
-            MakeRuntimeFilterState(spec, key_types, exec_ctx, rf_wm);
+        auto rf = MakeRuntimeFilterState(spec, key_types, exec_ctx, rf_wm);
         rf->BeginIncrementalSpilled(rf_wm);
         spilled_rf_states.push_back(std::move(rf));
       }
@@ -1054,13 +1057,13 @@ Status HashJoinState::CombineBuildStates(
         if (!spilled_rf_states.empty()) {
           std::string comp_key_scratch;
           for (size_t idx = 0; idx < rf_builds.size(); ++idx) {
-            FeedCompactRowToIncrementalRf(
-                spilled_rf_states[idx].get(), rf_builds[idx], build_layout, ptr,
-                &jsonb_scratch, &comp_key_scratch);
+            FeedCompactRowToIncrementalRf(spilled_rf_states[idx].get(),
+                                          rf_builds[idx], build_layout, ptr,
+                                          &jsonb_scratch, &comp_key_scratch);
           }
         }
-        const uint64_t h = build_layout.HashCompactRowRange(
-            ptr, 0, k, seed0, &jsonb_scratch);
+        const uint64_t h =
+            build_layout.HashCompactRowRange(ptr, 0, k, seed0, &jsonb_scratch);
         if (Status st =
                 build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
             !st.ok()) {
@@ -1151,13 +1154,13 @@ Status HashJoinState::CombineBuildStates(
         if (!spilled_rf_states.empty()) {
           std::string comp_key_scratch;
           for (size_t idx = 0; idx < rf_builds.size(); ++idx) {
-            FeedCompactRowToIncrementalRf(
-                spilled_rf_states[idx].get(), rf_builds[idx], build_layout, ptr,
-                &jsonb_scratch, &comp_key_scratch);
+            FeedCompactRowToIncrementalRf(spilled_rf_states[idx].get(),
+                                          rf_builds[idx], build_layout, ptr,
+                                          &jsonb_scratch, &comp_key_scratch);
           }
         }
-        const uint64_t h = build_layout.HashCompactRowRange(
-            ptr, 0, k, seed0, &jsonb_scratch);
+        const uint64_t h =
+            build_layout.HashCompactRowRange(ptr, 0, k, seed0, &jsonb_scratch);
         if (Status st =
                 build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
             !st.ok()) {
@@ -1240,8 +1243,8 @@ Status HashJoinState::CombineBuildStates(
             }
             const uint64_t h = build_layout.HashCompactRowRange(
                 src_ptr, 0, k, seed0, &jsonb_scratch);
-            if (Status st =
-                    build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
+            if (Status st = build_partitions.AppendRecord(PartitionOfHash(h),
+                                                          spill_buf);
                 !st.ok()) {
               cleanup_all();
               return st;
@@ -1341,7 +1344,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   constexpr uint64_t kMinParallelFinalizeRows = 4096;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
       exec_ctx_->services.scheduler == nullptr ||
-      CooperativeScheduler::InParallelWorker() || !state_->layouts_initialized) {
+      CooperativeScheduler::InParallelWorker() ||
+      !state_->layouts_initialized) {
     return false;
   }
 
@@ -1350,9 +1354,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   bool any_spilled = state_->spilled;
   uint64_t combined_resident_rows =
       (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount() : 0;
-  uint64_t combined_resident_bytes =
-      (state_->build_tuples != nullptr) ? state_->build_tuples->ResidentBytes()
-                                        : 0;
+  uint64_t combined_resident_bytes = (state_->build_tuples != nullptr)
+                                         ? state_->build_tuples->ResidentBytes()
+                                         : 0;
 
   for (HashJoinBuildSink* b : worker_sinks) {
     if (b->state_ == nullptr) {
@@ -1435,9 +1439,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   const uint64_t est_ht_bytes = combined_resident_rows * 40ULL;
   const uint64_t wm = state_->tracker.StageWorkMemBytes();
   const bool must_spill =
-      any_spilled ||
-      (!state_->spill_dir.empty() && wm > 0 &&
-       (combined_resident_bytes + est_ht_bytes > wm));
+      any_spilled || (!state_->spill_dir.empty() && wm > 0 &&
+                      (combined_resident_bytes + est_ht_bytes > wm));
 
   // ---------------------------------------------------------------------------
   // Path A: Spilled Parallel Radix Build & Zero-Copy Partition Merge
@@ -1447,8 +1450,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     // resident `build_tuples` into its single-fd `build_partitions` +
     // `null_key_build_writer` + `spilled_rf_states`, and EVERY input state
     // flushes its staged partition blocks + releases write buffers in parallel.
-    const uint32_t spill_w = static_cast<uint32_t>(
-        std::min<size_t>(pool_workers, inputs.size()));
+    const uint32_t spill_w =
+        static_cast<uint32_t>(std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
     Status p1_st = exec_ctx_->services.scheduler->RunParallel(
@@ -1624,13 +1627,13 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
 
   // Phase 1: Parallel per-input hashing and 16-way row-index classification.
   const size_t num_inputs = inputs.size();
-  std::vector<std::array<std::vector<BuildRowRef>,
-                         HashJoinState::kNumPartitions>>
+  std::vector<
+      std::array<std::vector<BuildRowRef>, HashJoinState::kNumPartitions>>
       part_refs(num_inputs);
   std::vector<std::vector<uint64_t>> null_key_refs(num_inputs);
 
-  const uint32_t hash_w = static_cast<uint32_t>(
-      std::min<size_t>(pool_workers, num_inputs));
+  const uint32_t hash_w =
+      static_cast<uint32_t>(std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
   Status hash_st = exec_ctx_->services.scheduler->RunParallel(
@@ -1658,8 +1661,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
               }
             }
             const uint8_t* ptr = src->build_tuples->RowPtr(r);
-            if (CompactBuildRowHasDisqualifiedNullKey(
-                    build_layout, ptr, k, state_->null_safe_keys)) {
+            if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
+                                                      state_->null_safe_keys)) {
               if (state_->PreservesUnmatchedBuild()) {
                 nulls.push_back(r);
               }
@@ -1748,8 +1751,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
           if (want_rf) {
             local_rfs.reserve(state_->rf_builds.size());
             for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-              auto rf =
-                  MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, wm);
+              auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                               exec_ctx_, wm);
               rf->BeginIncrementalSpilled(wm);
               local_rfs.push_back(std::move(rf));
             }

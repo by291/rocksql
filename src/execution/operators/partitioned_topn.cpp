@@ -58,10 +58,10 @@ constexpr size_t kCancelCheckStride = 1024;
 }
 
 // Compares order keys `[P .. P + O - 1]` of two compact rows.
-[[nodiscard]] int CompareOrderCols(
-    const RowLayout& layout, size_t part_key_count,
-    std::span<const SortOrderSpec> order_specs, const uint8_t* lhs,
-    const uint8_t* rhs) {
+[[nodiscard]] int CompareOrderCols(const RowLayout& layout,
+                                   size_t part_key_count,
+                                   std::span<const SortOrderSpec> order_specs,
+                                   const uint8_t* lhs, const uint8_t* rhs) {
   for (size_t i = 0; i < order_specs.size(); ++i) {
     const int cmp = layout.CompareColumn(lhs, rhs, part_key_count + i,
                                          order_specs[i].is_desc,
@@ -116,8 +116,9 @@ struct FallbackRun0Less {
   const RowLayout* layout = nullptr;
   std::span<const SortOrderSpec> combined_specs;
 
-  [[nodiscard]] bool operator()(const PartitionedTopNState::RowEntry* lhs,
-                                const PartitionedTopNState::RowEntry* rhs) const {
+  [[nodiscard]] bool operator()(
+      const PartitionedTopNState::RowEntry* lhs,
+      const PartitionedTopNState::RowEntry* rhs) const {
     const int cmp =
         layout->CompareRows(lhs->row.Data(), rhs->row.Data(), combined_specs);
     if (cmp != 0) {
@@ -159,11 +160,13 @@ bool PartitionedTopNState::PeerKeyLess::operator()(const uint8_t* lhs,
   return CompareOrderCols(*layout, part_key_count, *order_specs, lhs, rhs) < 0;
 }
 
-PartitionedTopNState::PartitionedTopNState(
-    PartitionedTopNFunc fk, int64_t k, const ExecContext* ctx,
-    detail::PipelineTelemetryTable* tel, const PhysicalPlanNode* node)
+PartitionedTopNState::PartitionedTopNState(PartitionedTopNFunc fk, int64_t k,
+                                           const ExecContext* ctx,
+                                           detail::PipelineTelemetryTable* tel,
+                                           const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(
-          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ctx,
+          (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
@@ -172,7 +175,9 @@ PartitionedTopNState::PartitionedTopNState(
       func_kind(fk),
       limit_k(std::max<int64_t>(1, k)) {}
 
-PartitionedTopNState::~PartitionedTopNState() noexcept { Cleanup(); }
+PartitionedTopNState::~PartitionedTopNState() noexcept {
+  Cleanup();
+}
 
 void PartitionedTopNState::ReleaseInMemoryState() noexcept {
   uint64_t total_tracked = 0;
@@ -323,7 +328,8 @@ PartitionedTopNSink::PartitionedTopNSink(
   for (const auto& ob : order_by_) {
     layout_types.push_back(ob.expr ? ob.expr->return_type
                                    : LogicalType{TypeId::SQL_NULL});
-    const SortOrderSpec sp{.is_desc = ob.is_desc, .nulls_first = ob.nulls_first};
+    const SortOrderSpec sp{.is_desc = ob.is_desc,
+                           .nulls_first = ob.nulls_first};
     state_->order_specs.push_back(sp);
     state_->combined_specs.push_back(sp);
   }
@@ -440,8 +446,8 @@ Result<SinkResult> PartitionedTopNSink::TransitionToSpillFallback(
 
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
   //    ordered by `(part_keys ASC NULLS FIRST, order_keys...)`.
-  state_->fallback_sort = std::make_shared<SortState>(
-      exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  state_->fallback_sort =
+      std::make_shared<SortState>(exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
   fallback_sink_ = std::make_unique<SortSink>(
       state_->fallback_sort, BuildFallbackSortItems(), child_types_, exec_ctx_);
 
@@ -487,16 +493,15 @@ PartitionedTopNState::PartitionBucket* PartitionedTopNSink::FindOrCreateBucket(
   } else {
     for (const auto& b : bucket_list) {
       const uint8_t* rep = BucketRepRow(*b);
-      if (rep != nullptr &&
-          state_->layout.EqualCompactRowRangeToVectors(rep, 0, part_vecs,
-                                                       row_idx)) {
+      if (rep != nullptr && state_->layout.EqualCompactRowRangeToVectors(
+                                rep, 0, part_vecs, row_idx)) {
         return b.get();
       }
     }
   }
 
-  PartitionedTopNState::PeerKeyLess comp{
-      &state_->layout, state_->num_part_keys, &state_->order_specs};
+  PartitionedTopNState::PeerKeyLess comp{&state_->layout, state_->num_part_keys,
+                                         &state_->order_specs};
   auto bucket = std::make_unique<PartitionedTopNState::PartitionBucket>(comp);
   constexpr uint64_t kBucketOverhead =
       static_cast<uint64_t>(sizeof(PartitionedTopNState::PartitionBucket)) +
@@ -512,9 +517,8 @@ PartitionedTopNState::PartitionBucket* PartitionedTopNSink::FindOrCreateBucket(
 
 Result<SinkResult> PartitionedTopNSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PartitionedTopNSink::Consume called with null state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PartitionedTopNSink::Consume called with null state");
   }
 
   if (state_->mode == PartitionedTopNState::Mode::FALLBACK_SORT) {
@@ -627,9 +631,8 @@ Result<SinkResult> PartitionedTopNSink::Consume(const DataChunk& chunk) {
       } else {
         for (const auto& b : it->second) {
           const uint8_t* rep = BucketRepRow(*b);
-          if (rep != nullptr &&
-              state_->layout.EqualCompactRowRangeToVectors(rep, 0, part_vecs,
-                                                           r)) {
+          if (rep != nullptr && state_->layout.EqualCompactRowRangeToVectors(
+                                    rep, 0, part_vecs, r)) {
             bucket = b.get();
             break;
           }
@@ -926,8 +929,8 @@ Status PartitionedTopNSource::ProcessFallbackRow(const uint8_t* cur_row,
         !st.ok()) {
       return st;
     }
-    if (Status st = layout.DeserializeRowToBuffer(prev_serialize_scratch_,
-                                                  &prev_row_);
+    if (Status st =
+            layout.DeserializeRowToBuffer(prev_serialize_scratch_, &prev_row_);
         !st.ok()) {
       return st;
     }
@@ -958,9 +961,8 @@ Status PartitionedTopNSource::ProcessFallbackRow(const uint8_t* cur_row,
         return Status::Ok();
       }
     } else {
-      const bool same_order =
-          (O == 0) ||
-          layout.EqualCompactRowRanges(prev_row_.Data(), cur_row, P, O);
+      const bool same_order = (O == 0) || layout.EqualCompactRowRanges(
+                                              prev_row_.Data(), cur_row, P, O);
       if (!same_order) {
         if (state_->func_kind == PartitionedTopNFunc::RANK) {
           current_rank_ = row_in_part_;
@@ -992,8 +994,9 @@ Result<SourceResult> PartitionedTopNSource::GetData(DataChunk* chunk) {
         "PartitionedTopNSource::GetData called with unfinalized state");
   }
   if (chunk == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PartitionedTopNSource::GetData called with null chunk");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedTopNSource::GetData called with null chunk");
   }
 
   chunk->Reset();
@@ -1092,9 +1095,8 @@ Result<SourceResult> PartitionedTopNSource::GetData(DataChunk* chunk) {
       return err;
     }
     if (cur.reader.Valid()) {
-      if (Status st =
-              ss.layout.DeserializeRowToBuffer(cur.reader.Payload(),
-                                               &cur.current);
+      if (Status st = ss.layout.DeserializeRowToBuffer(cur.reader.Payload(),
+                                                       &cur.current);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -1286,9 +1288,8 @@ Result<OperatorResult> StreamingPartitionedTopNOp::Execute(
     // SQL window partition equality treats NULL == NULL (`IS NOT DISTINCT
     // FROM`), matching `RowLayout::EqualCompactRowRangeToVectors`.
     const bool new_part =
-        !has_prev_ ||
-        (P > 0 && !part_layout_.EqualCompactRowRangeToVectors(
-                      prev_part_key_.Data(), 0, part_span, r));
+        !has_prev_ || (P > 0 && !part_layout_.EqualCompactRowRangeToVectors(
+                                    prev_part_key_.Data(), 0, part_span, r));
 
     if (new_part) {
       has_prev_ = true;

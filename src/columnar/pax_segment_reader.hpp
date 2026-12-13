@@ -29,12 +29,12 @@
 
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
-#include "storage/scan_predicate.hpp"
 #include "common/base/status.hpp"
 #include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/vector.hpp"
+#include "storage/scan_predicate.hpp"
 
 namespace rocksql {
 

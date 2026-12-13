@@ -50,10 +50,10 @@ Result<IntT> ParseIntegerText(std::string_view raw,
                               std::string_view type_name) {
   std::string_view s = TrimAsciiWhitespace(raw);
   if (s.empty()) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type " + std::string(type_name) + ": \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type " +
+                             std::string(type_name) + ": \"" +
+                             std::string(raw) + "\"");
   }
 
   // Track sign offset separately because std::from_chars handles '-' natively
@@ -68,18 +68,18 @@ Result<IntT> ParseIntegerText(std::string_view raw,
   }
 
   if (digits.empty()) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type " + std::string(type_name) + ": \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type " +
+                             std::string(type_name) + ": \"" +
+                             std::string(raw) + "\"");
   }
 
   for (char ch : digits) {
     if (!IsAsciiDigit(ch)) {
-      return Status::Error(
-          SqlState::INVALID_TEXT_REPRESENTATION,
-          "invalid input syntax for type " + std::string(type_name) + ": \"" +
-              std::string(raw) + "\"");
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "invalid input syntax for type " +
+                               std::string(type_name) + ": \"" +
+                               std::string(raw) + "\"");
     }
   }
 
@@ -89,16 +89,16 @@ Result<IntT> ParseIntegerText(std::string_view raw,
   auto [ptr, ec] = std::from_chars(begin, end, value);
 
   if (ec == std::errc::result_out_of_range) {
-    return Status::Error(
-        SqlState::NUMERIC_OUT_OF_RANGE,
-        "value \"" + std::string(s) + "\" is out of range for type " +
-            std::string(type_name));
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "value \"" + std::string(s) +
+                             "\" is out of range for type " +
+                             std::string(type_name));
   }
   if (ec != std::errc{} || ptr != end) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type " + std::string(type_name) + ": \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type " +
+                             std::string(type_name) + ": \"" +
+                             std::string(raw) + "\"");
   }
 
   return value;
@@ -107,10 +107,9 @@ Result<IntT> ParseIntegerText(std::string_view raw,
 Result<double> ParseFloat8Text(std::string_view raw) {
   std::string_view s = TrimAsciiWhitespace(raw);
   if (s.empty()) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type double precision: \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type double precision: \"" +
+                             std::string(raw) + "\"");
   }
 
   // PostgreSQL recognizes NaN and Infinity/-Infinity case-insensitively.
@@ -150,10 +149,9 @@ Result<double> ParseFloat8Text(std::string_view raw) {
   // Check full token consumption before range errors so inputs with trailing
   // non-numeric characters report 22P02 rather than 22003.
   if (ptr != end) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type double precision: \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type double precision: \"" +
+                             std::string(raw) + "\"");
   }
   if (ec == std::errc::result_out_of_range) {
     return Status::Error(
@@ -161,10 +159,9 @@ Result<double> ParseFloat8Text(std::string_view raw) {
         "\"" + std::string(s) + "\" is out of range for type double precision");
   }
   if (ec != std::errc{}) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type double precision: \"" +
-            std::string(raw) + "\"");
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type double precision: \"" +
+                             std::string(raw) + "\"");
   }
 
   return value;
@@ -244,24 +241,24 @@ Result<Value> ParseUuidText(std::string_view raw) {
       saw_hyphen = true;
       // Validate standard hyphen positions (8, 13, 18, 23) when present.
       if (s.size() != 36 || (i != 8 && i != 13 && i != 18 && i != 23)) {
-        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                             "invalid input syntax for type uuid: \"" +
-                                 std::string(raw) + "\"");
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type uuid: \"" + std::string(raw) + "\"");
       }
       continue;
     }
     if (HexNibble(s[i]) < 0) {
-      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                           "invalid input syntax for type uuid: \"" +
-                               std::string(raw) + "\"");
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "invalid input syntax for type uuid: \"" + std::string(raw) + "\"");
     }
     hex.push_back(s[i]);
   }
 
   if (hex.size() != 32 || (saw_hyphen && s.size() != 36)) {
-    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                         "invalid input syntax for type uuid: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        "invalid input syntax for type uuid: \"" + std::string(raw) + "\"");
   }
 
   PgUuid uuid;
@@ -296,8 +293,9 @@ Result<Value> ParseByteaText(std::string_view raw) {
       const char ch = raw[i];
       if (IsAsciiWhitespace(ch)) {
         if (hi != -1) {
-          return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                               "invalid hexadecimal data: odd number of digits");
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "invalid hexadecimal data: odd number of digits");
         }
         continue;
       }
@@ -343,9 +341,9 @@ Result<Value> ParseByteaText(std::string_view raw) {
     if (i + 3 < raw.size() && raw[i + 1] >= '0' && raw[i + 1] <= '3' &&
         raw[i + 2] >= '0' && raw[i + 2] <= '7' && raw[i + 3] >= '0' &&
         raw[i + 3] <= '7') {
-      const uint8_t b = static_cast<uint8_t>(
-          ((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) |
-          (raw[i + 3] - '0'));
+      const uint8_t b =
+          static_cast<uint8_t>(((raw[i + 1] - '0') << 6) |
+                               ((raw[i + 2] - '0') << 3) | (raw[i + 3] - '0'));
       out.push_back(static_cast<char>(b));
       i += 3;
       continue;
@@ -558,9 +556,9 @@ Result<bool> ParseBoolRaw(std::string_view text) {
     return false;
   }
 
-  return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                       "invalid input syntax for type boolean: \"" +
-                           std::string(text) + "\"");
+  return Status::Error(
+      SqlState::INVALID_TEXT_REPRESENTATION,
+      "invalid input syntax for type boolean: \"" + std::string(text) + "\"");
 }
 
 Result<int32_t> ParseInt4Raw(std::string_view text) {
@@ -695,8 +693,8 @@ std::string_view FormatFloat8ToBuf(double d, char (&buf)[64]) noexcept {
 
   const int n = std::snprintf(buf, sizeof(buf), "%.17g", d);
   if (n > 0) {
-    return std::string_view(
-        buf, std::min(static_cast<size_t>(n), sizeof(buf) - 1));
+    return std::string_view(buf,
+                            std::min(static_cast<size_t>(n), sizeof(buf) - 1));
   }
   return "0";
 }

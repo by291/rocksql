@@ -70,8 +70,7 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
 // in `physical_scan_candidates.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerGetLeaf(
     const LogicalGet& get, const LogicalFilter* enclosing_filter,
-    const OrderSpec& required_order,
-    std::optional<double> enclosing_limit_rows,
+    const OrderSpec& required_order, std::optional<double> enclosing_limit_rows,
     const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
 
 [[nodiscard]] Result<LoweredPlan> LowerSortNode(

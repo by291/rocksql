@@ -41,7 +41,6 @@
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
-#include "server/wire/wire_codec.hpp"
 #include "wire_test_utils.hpp"
 
 using namespace rocksql;
@@ -58,8 +57,10 @@ struct SocketPairGuard {
   }
 
   ~SocketPairGuard() {
-    if (fds[0] >= 0) ::close(fds[0]);
-    if (fds[1] >= 0) ::close(fds[1]);
+    if (fds[0] >= 0)
+      ::close(fds[0]);
+    if (fds[1] >= 0)
+      ::close(fds[1]);
   }
 
   void CloseClient() {
@@ -380,9 +381,9 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
                 return wire_async::SendCloseComplete(s);
               }).ok());
 
-  const std::vector<LogicalType> param_types = {
-      LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
-      LogicalType::Numeric(10, 2)};
+  const std::vector<LogicalType> param_types = {LogicalType{TypeId::INT4},
+                                                LogicalType{TypeId::TEXT},
+                                                LogicalType::Numeric(10, 2)};
   ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
                 return wire_async::SendParameterDescription(s, param_types);
               }).ok());
@@ -452,10 +453,10 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, "
-                      "price NUMERIC(10, 2), active BOOLEAN);")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT, "
+                    "price NUMERIC(10, 2), active BOOLEAN);")
+          .ok());
 
   // 1. Named & duplicate prepared statements (`42P05`), empty query, multi-stmt (`42601`).
   EXPECT_EQ(sess->Parse("", "SELECT 1; SELECT 2;", {}).sql_state(),
@@ -469,9 +470,8 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   ASSERT_TRUE(empty_exec.ok());
   EXPECT_TRUE(empty_exec.value().empty_query);
 
-  ASSERT_TRUE(sess->Parse("ins",
-                          "INSERT INTO items VALUES ($1, $2, $3, $4)", {})
-                  .ok());
+  ASSERT_TRUE(
+      sess->Parse("ins", "INSERT INTO items VALUES ($1, $2, $3, $4)", {}).ok());
   EXPECT_EQ(sess->Parse("ins", "SELECT 1", {}).sql_state(),
             SqlState::DUPLICATE_PREPARED_STATEMENT);
 
@@ -511,40 +511,35 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   EXPECT_EQ(
       wire_bind("p_bad", "ins", {1}, {"1", "a", "1.00", "t"}, {}).sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(wire_bind("p_bad", "ins", {0}, {"1", "a", "1.00", "t"}, {1})
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      wire_bind("p_bad", "ins", {0}, {"1", "a", "1.00", "t"}, {1}).sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(
       wire_bind("p_bad", "ins", {2}, {"1", "a", "1.00", "t"}, {}).sql_state(),
       SqlState::PROTOCOL_VIOLATION);
-  EXPECT_EQ(
-      wire_bind("p_bad", "ins", {}, {"1", "a"}, {}).sql_state(),
-      SqlState::PROTOCOL_VIOLATION);
-  EXPECT_EQ(
-      wire_bind("p_bad", "ins", {}, {"1", "a", "1.00", "t"}, {0, 0})
-          .sql_state(),
-      SqlState::PROTOCOL_VIOLATION);
+  EXPECT_EQ(wire_bind("p_bad", "ins", {}, {"1", "a"}, {}).sql_state(),
+            SqlState::PROTOCOL_VIOLATION);
+  EXPECT_EQ(wire_bind("p_bad", "ins", {}, {"1", "a", "1.00", "t"}, {0, 0})
+                .sql_state(),
+            SqlState::PROTOCOL_VIOLATION);
   EXPECT_EQ(
       sess->BindText("p_bad", "ins", {"nope", "a", "1.00", "t"}).sql_state(),
       SqlState::INVALID_TEXT_REPRESENTATION);
-  EXPECT_EQ(
-      sess->BindText("p_bad", "ins", {"9999999999999", "a", "1.00", "t"})
-          .sql_state(),
-      SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(sess->BindText("p_bad", "ins", {"9999999999999", "a", "1.00", "t"})
+                .sql_state(),
+            SqlState::NUMERIC_OUT_OF_RANGE);
   // Direct typed `BindValues` rejects mismatched parameter types cleanly
   // (including parameterized `NUMERIC(18, 6)` vs `NUMERIC(10, 2)` precision/scale).
-  EXPECT_EQ(sess->BindValues(
-                    "p_bad", "ins",
-                    {Value::MakeText("wrong"), Value::MakeText("a"),
-                     Value::Null(LogicalType::Numeric(10, 2)),
-                     Value::MakeBool(true)})
+  EXPECT_EQ(sess->BindValues("p_bad", "ins",
+                             {Value::MakeText("wrong"), Value::MakeText("a"),
+                              Value::Null(LogicalType::Numeric(10, 2)),
+                              Value::MakeBool(true)})
                 .sql_state(),
             SqlState::DATATYPE_MISMATCH);
-  EXPECT_EQ(sess->BindValues(
-                    "p_bad", "ins",
-                    {Value::MakeInt4(1), Value::MakeText("a"),
-                     Value::MakeNumeric(Int128{100}, 18, 6),
-                     Value::MakeBool(true)})
+  EXPECT_EQ(sess->BindValues("p_bad", "ins",
+                             {Value::MakeInt4(1), Value::MakeText("a"),
+                              Value::MakeNumeric(Int128{100}, 18, 6),
+                              Value::MakeBool(true)})
                 .sql_state(),
             SqlState::DATATYPE_MISMATCH);
 
@@ -553,9 +548,10 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
     std::optional<std::string> name_param =
         (i == 3) ? std::nullopt
                  : std::optional<std::string>("item_" + std::to_string(i));
-    ASSERT_TRUE(sess->BindText("", "ins", {std::to_string(i), name_param,
-                            std::to_string(i * 10) + ".50",
-                            (i % 2 == 0) ? "t" : "f"})
+    ASSERT_TRUE(sess->BindText("", "ins",
+                               {std::to_string(i), name_param,
+                                std::to_string(i * 10) + ".50",
+                                (i % 2 == 0) ? "t" : "f"})
                     .ok());
     // max_rows = 1 on DML executes once and never re-executes on repeat calls.
     auto r1 = sess->ExecutePortal("", 1);
@@ -633,8 +629,8 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT);")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT);").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (1, 10), (2, 20);").ok());
 
   // 1. Prepare and bind before DROP TABLE -> Execute must fail cleanly with 42P01.
@@ -648,8 +644,8 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   ASSERT_TRUE(sess->ClosePortal("p_t").ok());
 
   // Recreate table t -> same prepared statement s_t re-binds and succeeds!
-  ASSERT_TRUE(sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT);")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT);").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (1, 100), (2, 200);").ok());
   ASSERT_TRUE(sess->BindText("p_t2", "s_t", {"2"}).ok());
   auto after_recreate = sess->ExecutePortal("p_t2", 0);
@@ -740,7 +736,8 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   EXPECT_EQ(check_t[0].rows[0][0], Value::MakeInt8(2));
 }
 
-TEST(ExtendedWireTest, PgServerExtendedQueryPipelineAndErrorSyncOverSocketPair) {
+TEST(ExtendedWireTest,
+     PgServerExtendedQueryPipelineAndErrorSyncOverSocketPair) {
   ScopedTempDir tmp("rocksql_m4_ext_server_loop_test");
   DbConfig cfg;
   cfg.data_dir = tmp.path.string();

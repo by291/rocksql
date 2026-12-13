@@ -58,10 +58,10 @@ using planner_detail::SlotMap;
 //     streaming `LIMIT` early-stop prorates run cost.
 //   - When `satisfies_order == false`, the parent must pay `TopN` (under
 //     `LIMIT`) or full `Sort` above the candidate.
-double ComputeEffectiveOrderedCost(
-    const PhysicalPlanNode& node, bool satisfies_order,
-    std::optional<double> enclosing_limit_rows,
-    const LowerContext& lctx) {
+double ComputeEffectiveOrderedCost(const PhysicalPlanNode& node,
+                                   bool satisfies_order,
+                                   std::optional<double> enclosing_limit_rows,
+                                   const LowerContext& lctx) {
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const CostEstimate est{node.estimated_rows, node.estimated_cost,
                          node.estimated_startup_cost};
@@ -184,10 +184,11 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
 // Recursive Logical -> Physical Lowering Dispatch
 // -----------------------------------------------------------------------------
 
-Result<LoweredPlan> LowerLogicalNode(
-    const LogicalPlanNode& logical, const OrderSpec& required_order,
-    std::optional<double> enclosing_limit_rows, const LowerContext& lctx,
-    bool zero_output_cols) {
+Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
+                                     const OrderSpec& required_order,
+                                     std::optional<double> enclosing_limit_rows,
+                                     const LowerContext& lctx,
+                                     bool zero_output_cols) {
   std::unique_ptr<PhysicalPlanNode> phys;
   PhysicalProperties out_props;
 
@@ -301,10 +302,10 @@ Result<LoweredPlan> LowerLogicalNode(
       if (lctx.opt_ctx.physical_cte_stats != nullptr) {
         scoped_phys_ctes = *lctx.opt_ctx.physical_cte_stats;
       }
-      scoped_phys_ctes.cte_producers[anc.cte_id] = PhysicalCteStats{
-          prod_res.value().node->estimated_rows,
-          CostModel::ResolvePhysicalColumnSources(*prod_res.value().node,
-                                                  lctx.opt_ctx)};
+      scoped_phys_ctes.cte_producers[anc.cte_id] =
+          PhysicalCteStats{prod_res.value().node->estimated_rows,
+                           CostModel::ResolvePhysicalColumnSources(
+                               *prod_res.value().node, lctx.opt_ctx)};
 
       CteLogicalPropertiesMap scoped_logical_ctes;
       if (lctx.opt_ctx.cte_props != nullptr) {
@@ -320,9 +321,9 @@ Result<LoweredPlan> LowerLogicalNode(
       cons_lctx.opt_ctx.physical_cte_stats = &scoped_phys_ctes;
       cons_lctx.opt_ctx.cte_props = &scoped_logical_ctes;
 
-      auto cons_res = LowerLogicalNode(*anc.children[1], required_order,
-                                       enclosing_limit_rows, cons_lctx,
-                                       zero_output_cols);
+      auto cons_res =
+          LowerLogicalNode(*anc.children[1], required_order,
+                           enclosing_limit_rows, cons_lctx, zero_output_cols);
       if (!cons_res.ok()) {
         return cons_res.status();
       }
@@ -469,9 +470,9 @@ Result<LoweredPlan> LowerLogicalNode(
         child_zero_cols = !refs_child;
       }
 
-      auto child = LowerSingleChild(proj, "LogicalProjection", child_req,
-                                    enclosing_limit_rows, lctx,
-                                    child_zero_cols);
+      auto child =
+          LowerSingleChild(proj, "LogicalProjection", child_req,
+                           enclosing_limit_rows, lctx, child_zero_cols);
       if (!child.ok()) {
         return child.status();
       }
@@ -499,9 +500,9 @@ Result<LoweredPlan> LowerLogicalNode(
       const auto& sub = static_cast<const LogicalSubquery&>(logical);
       const OrderSpec child_req =
           MapRequiredOrderThroughSubquery(sub, required_order);
-      auto child = LowerSingleChild(sub, "LogicalSubquery", child_req,
-                                    enclosing_limit_rows, lctx,
-                                    zero_output_cols);
+      auto child =
+          LowerSingleChild(sub, "LogicalSubquery", child_req,
+                           enclosing_limit_rows, lctx, zero_output_cols);
       if (!child.ok()) {
         return child.status();
       }
@@ -510,8 +511,8 @@ Result<LoweredPlan> LowerLogicalNode(
       // schema column names to match derived-table / CTE aliases and remapping
       // `PhysicalProperties` positionally into `sub.bindings`.
       LoweredPlan lowered = std::move(child).value();
-      for (size_t i = 0; i < lowered.node->schema.size() && i < sub.schema.size();
-           ++i) {
+      for (size_t i = 0;
+           i < lowered.node->schema.size() && i < sub.schema.size(); ++i) {
         lowered.node->schema[i].name = sub.schema[i].name;
       }
       lowered.props = PropagateSubqueryProperties(lowered.props, sub);
@@ -546,8 +547,8 @@ Result<LoweredPlan> LowerLogicalNode(
         const bool asof_is_desc = !preceding;
         const bool asof_nulls_first = !preceding;
 
-        auto as_direct_col = [](const BoundExpr* e) noexcept
-            -> const BoundColumnRefExpr* {
+        auto as_direct_col =
+            [](const BoundExpr* e) noexcept -> const BoundColumnRefExpr* {
           if (e == nullptr) {
             return nullptr;
           }
@@ -616,13 +617,13 @@ Result<LoweredPlan> LowerLogicalNode(
           right_req.keys.clear();
         }
 
-        auto left_res = LowerLogicalNode(*dj.children[0], left_req,
-                                         std::nullopt, lctx);
+        auto left_res =
+            LowerLogicalNode(*dj.children[0], left_req, std::nullopt, lctx);
         if (!left_res.ok()) {
           return left_res.status();
         }
-        auto right_res = LowerLogicalNode(*pat.base_rhs, right_req,
-                                          std::nullopt, lctx);
+        auto right_res =
+            LowerLogicalNode(*pat.base_rhs, right_req, std::nullopt, lctx);
         if (!right_res.ok()) {
           return right_res.status();
         }
@@ -651,8 +652,8 @@ Result<LoweredPlan> LowerLogicalNode(
         if (!phys_right_equi_res.ok()) {
           return phys_right_equi_res.status();
         }
-        auto phys_left_asof_res = LowerBoundExprToPhysical(
-            pat.left_asof_key.get(), left_slots, lctx);
+        auto phys_left_asof_res =
+            LowerBoundExprToPhysical(pat.left_asof_key.get(), left_slots, lctx);
         if (!phys_left_asof_res.ok()) {
           return phys_left_asof_res.status();
         }
@@ -727,9 +728,9 @@ Result<LoweredPlan> LowerLogicalNode(
           r_items.push_back(PhysicalOrderByItem{
               phys_right_asof->Clone(), asof_is_desc, asof_nulls_first});
           for (const PhysicalOrderByItem& tb : phys_tie_breakers) {
-            r_items.push_back(PhysicalOrderByItem{
-                tb.expr ? tb.expr->Clone() : nullptr, tb.is_desc,
-                tb.nulls_first});
+            r_items.push_back(
+                PhysicalOrderByItem{tb.expr ? tb.expr->Clone() : nullptr,
+                                    tb.is_desc, tb.nulls_first});
           }
           auto r_sort = std::make_unique<PhysicalSortNode>(
               std::move(r_items), std::move(right_low.node));
@@ -848,8 +849,8 @@ Result<LoweredPlan> LowerLogicalNode(
       if (!dep_cond_res.ok()) {
         return dep_cond_res.status();
       }
-      auto dep_mark_test_res = LowerBoundExprToPhysical(
-          dj.mark_test_expr.get(), combined_slots, lctx);
+      auto dep_mark_test_res = LowerBoundExprToPhysical(dj.mark_test_expr.get(),
+                                                        combined_slots, lctx);
       if (!dep_mark_test_res.ok()) {
         return dep_mark_test_res.status();
       }
@@ -872,14 +873,13 @@ Result<LoweredPlan> LowerLogicalNode(
       const OrderSpec child_req = BuildWindowRequiredOrder(
           win.table_index, win.partition_by, win.order_by, required_order);
 
-      auto child = LowerSingleChild(win, "LogicalWindow", child_req,
-                                    std::nullopt, lctx);
+      auto child =
+          LowerSingleChild(win, "LogicalWindow", child_req, std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
 
-      auto slots_res =
-          BuildSlotMap(win.children[0]->bindings, "LogicalWindow");
+      auto slots_res = BuildSlotMap(win.children[0]->bindings, "LogicalWindow");
       if (!slots_res.ok()) {
         return slots_res.status();
       }
@@ -961,14 +961,12 @@ Result<LoweredPlan> LowerLogicalNode(
         return phys_part_res.status();
       }
 
-      auto phys_order_res =
-          LowerOrderByItems(win.order_by, child_slots, lctx);
+      auto phys_order_res = LowerOrderByItems(win.order_by, child_slots, lctx);
       if (!phys_order_res.ok()) {
         return phys_order_res.status();
       }
 
-      auto phys_wins_res =
-          LowerWindowSpecList(win.windows, child_slots, lctx);
+      auto phys_wins_res = LowerWindowSpecList(win.windows, child_slots, lctx);
       if (!phys_wins_res.ok()) {
         return phys_wins_res.status();
       }
@@ -988,8 +986,8 @@ Result<LoweredPlan> LowerLogicalNode(
             "child");
       }
 
-      auto slots_res = BuildSlotMap(ptn.children[0]->bindings,
-                                    "LogicalPartitionedTopN");
+      auto slots_res =
+          BuildSlotMap(ptn.children[0]->bindings, "LogicalPartitionedTopN");
       if (!slots_res.ok()) {
         return slots_res.status();
       }
@@ -1026,7 +1024,8 @@ Result<LoweredPlan> LowerLogicalNode(
           ptn.func_kind, ptn.limit_k, std::move(hash_part_res).value(),
           std::move(hash_order_res).value(), ptn.schema,
           std::move(hash_child.value().node), /*input_presorted_in=*/false);
-      AnnotateNodeCost(hash_phys.get(), lctx, LookupLogicalProps(logical, lctx));
+      AnnotateNodeCost(hash_phys.get(), lctx,
+                       LookupLogicalProps(logical, lctx));
 
       if (ptn.partition_by.empty()) {
         return LoweredPlan{std::move(hash_phys), std::move(hash_props)};
@@ -1051,8 +1050,8 @@ Result<LoweredPlan> LowerLogicalNode(
           --(*lctx.merge_explore_budget);
         }
 
-        auto ord_child_res = LowerSingleChild(ptn, "LogicalPartitionedTopN",
-                                              presorted_req, std::nullopt, lctx);
+        auto ord_child_res = LowerSingleChild(
+            ptn, "LogicalPartitionedTopN", presorted_req, std::nullopt, lctx);
         if (!ord_child_res.ok()) {
           return ord_child_res.status();
         }
@@ -1136,8 +1135,8 @@ Result<LoweredPlan> LowerLogicalNode(
         AnnotateNodeCost(ord_phys.get(), lctx,
                          LookupLogicalProps(logical, lctx));
 
-        const bool hash_sat =
-            required_order.Empty() || OrderSatisfies(hash_props, required_order);
+        const bool hash_sat = required_order.Empty() ||
+                              OrderSatisfies(hash_props, required_order);
         const bool ord_sat =
             required_order.Empty() || OrderSatisfies(ord_props, required_order);
 
@@ -1223,10 +1222,13 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
 
   int merge_explore_budget = 16;
   planner_detail::FailedOrderProbeCache failed_order_probes;
-  planner_detail::LowerContext lctx{lower_opt_ctx, &merge_explore_budget,
-                                    &failed_order_probes, {}, compile_subquery};
-  auto lowered_res =
-      physical_opt_detail::LowerLogicalNode(logical, OrderSpec{}, std::nullopt, lctx);
+  planner_detail::LowerContext lctx{lower_opt_ctx,
+                                    &merge_explore_budget,
+                                    &failed_order_probes,
+                                    {},
+                                    compile_subquery};
+  auto lowered_res = physical_opt_detail::LowerLogicalNode(logical, OrderSpec{},
+                                                           std::nullopt, lctx);
   if (!lowered_res.ok()) {
     return lowered_res.status();
   }
@@ -1251,7 +1253,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
       }
       return total;
     };
-    ctx.stats->multi_index_scans_selected += count_multi(count_multi, root.get());
+    ctx.stats->multi_index_scans_selected +=
+        count_multi(count_multi, root.get());
   }
 
   return root;

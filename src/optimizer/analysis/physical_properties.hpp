@@ -129,8 +129,7 @@ struct PhysicalProperties {
 [[nodiscard]] OrderSpec BuildWindowRequiredOrder(
     uint64_t window_table_index,
     const std::vector<std::unique_ptr<BoundExpr>>& partition_by,
-    const std::vector<BoundOrderByItem>& order_by,
-    const OrderSpec& parent_req);
+    const std::vector<BoundOrderByItem>& order_by, const OrderSpec& parent_req);
 
 // -----------------------------------------------------------------------------
 // Top-Down Required Order Conversion & Mapping

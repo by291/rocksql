@@ -151,7 +151,9 @@ std::atomic<uint64_t> g_del_tmp_seq{0};
 SegmentDeleteMap::SegmentDeleteMap(RootMemoryPool* memory_pool) noexcept
     : memory_pool_(memory_pool) {}
 
-SegmentDeleteMap::~SegmentDeleteMap() noexcept { ReleaseTrackedMemory(); }
+SegmentDeleteMap::~SegmentDeleteMap() noexcept {
+  ReleaseTrackedMemory();
+}
 
 Result<std::unique_ptr<SegmentDeleteMap>> SegmentDeleteMap::Load(
     const std::string& file_path, RootMemoryPool* memory_pool) {
@@ -205,8 +207,7 @@ Result<std::unique_ptr<SegmentDeleteMap>> SegmentDeleteMap::Load(
   }
 
   const size_t payload_len = buf.size() - kDeleteMapTrailerBytes;
-  const uint64_t stored_checksum =
-      binary_codec::DecodeU64Le(raw + payload_len);
+  const uint64_t stored_checksum = binary_codec::DecodeU64Le(raw + payload_len);
   const uint64_t computed_checksum = HashRawBytes64(buf.data(), payload_len);
   if (stored_checksum != computed_checksum) {
     return Status::Errorf(
@@ -282,15 +283,16 @@ Status SegmentDeleteMap::SaveAtomic(const std::string& file_path) const {
   }
 
   const uint64_t seq = g_del_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string tmp_path = file_path + ".tmp." +
-                               std::to_string(static_cast<uint64_t>(::getpid())) +
-                               "." + std::to_string(seq);
+  const std::string tmp_path =
+      file_path + ".tmp." + std::to_string(static_cast<uint64_t>(::getpid())) +
+      "." + std::to_string(seq);
 
   const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SegmentDeleteMap: failed to open staging file {}: {}",
-                          tmp_path, std::strerror(errno));
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SegmentDeleteMap: failed to open staging file {}: {}", tmp_path,
+        std::strerror(errno));
   }
 
   Status st = WriteAllFd(fd, out.data(), out.size(), tmp_path);
@@ -414,8 +416,7 @@ Result<size_t> SegmentDeleteMap::MarkPkDeleted(const PaxSegmentReader& reader,
     if (!pk_uf.IsValid(phys)) {
       continue;
     }
-    const std::string_view decoded_pk =
-        pk_uf.GetData<std::string_view>()[phys];
+    const std::string_view decoded_pk = pk_uf.GetData<std::string_view>()[phys];
     if (decoded_pk != pk_bytes) {
       continue;
     }
@@ -636,18 +637,18 @@ bool SegmentDeleteMap::LocateRowInReader(const PaxSegmentReader& reader,
   }
 
   // Binary search RowGroups by monotonic `base_row_id`.
-  auto it = std::upper_bound(
-      rgs.begin(), rgs.end(), static_cast<uint64_t>(global_row_id),
-      [](uint64_t target, const RowGroupMeta& rg) {
-        return target < rg.base_row_id;
-      });
+  auto it = std::upper_bound(rgs.begin(), rgs.end(),
+                             static_cast<uint64_t>(global_row_id),
+                             [](uint64_t target, const RowGroupMeta& rg) {
+                               return target < rg.base_row_id;
+                             });
   if (it == rgs.begin()) {
     return false;
   }
   --it;
 
-  const uint64_t offset_in_rg = static_cast<uint64_t>(global_row_id) -
-                                it->base_row_id;
+  const uint64_t offset_in_rg =
+      static_cast<uint64_t>(global_row_id) - it->base_row_id;
   if (offset_in_rg >= it->row_count || it->mini_block_rows == 0) {
     return false;
   }
@@ -659,11 +660,11 @@ bool SegmentDeleteMap::LocateRowInReader(const PaxSegmentReader& reader,
 }
 
 uint64_t SegmentDeleteMap::EstimateTrackedBytesLocked() const noexcept {
-  uint64_t bytes =
-      static_cast<uint64_t>(row_id_to_delete_ts_.size()) *
-      (sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint64_t));
-  bytes += static_cast<uint64_t>(pk_hash_to_row_ids_.size()) *
-           (sizeof(uint64_t) + sizeof(std::vector<uint32_t>) + sizeof(uint64_t));
+  uint64_t bytes = static_cast<uint64_t>(row_id_to_delete_ts_.size()) *
+                   (sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint64_t));
+  bytes +=
+      static_cast<uint64_t>(pk_hash_to_row_ids_.size()) *
+      (sizeof(uint64_t) + sizeof(std::vector<uint32_t>) + sizeof(uint64_t));
   bytes += pk_index_vector_entries_ * sizeof(uint32_t);
   return bytes;
 }

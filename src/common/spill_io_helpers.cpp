@@ -159,9 +159,8 @@ Status EncodePreframedBlock(uint8_t* raw_with_9b_prefix, size_t raw_len,
         }
       }
     } else if (codec == SpillCompressionCodec::ZSTD) {
-      const size_t comp_bytes = ZSTD_compress(comp_dst, max_useful_comp,
-                                              raw_payload, raw_len,
-                                              kZstdSpillLevel);
+      const size_t comp_bytes = ZSTD_compress(
+          comp_dst, max_useful_comp, raw_payload, raw_len, kZstdSpillLevel);
       if (!ZSTD_isError(comp_bytes) && comp_bytes > 0 && comp_bytes < raw_len) {
         flag = SpillStream::kFrameFlagZstd;
         stored_len = comp_bytes;
@@ -368,8 +367,8 @@ Status PwriteAll(int fd, const void* data, size_t len, uint64_t offset) {
       if (errno == EINTR) {
         continue;
       }
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "spill pwrite failed: {}", std::strerror(errno));
+      return Status::Errorf(SqlState::INTERNAL_ERROR, "spill pwrite failed: {}",
+                            std::strerror(errno));
     }
     if (written == 0) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -396,8 +395,8 @@ Status PreadAll(int fd, void* data, size_t len, uint64_t offset) {
       if (errno == EINTR) {
         continue;
       }
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "spill pread failed: {}", std::strerror(errno));
+      return Status::Errorf(SqlState::INTERNAL_ERROR, "spill pread failed: {}",
+                            std::strerror(errno));
     }
     if (nread == 0) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -486,8 +485,8 @@ Status PreadBufReadExact(PreadBuffer* pb, void* dst, size_t n,
   }
   const size_t to_fetch = static_cast<size_t>(
       std::min<uint64_t>(io_buf_bytes, pb->end_offset - pb->next_file_offset));
-  if (Status st = PreadAll(pb->fd, pb->buf.data(), to_fetch,
-                           pb->next_file_offset);
+  if (Status st =
+          PreadAll(pb->fd, pb->buf.data(), to_fetch, pb->next_file_offset);
       !st.ok()) {
     return st;
   }

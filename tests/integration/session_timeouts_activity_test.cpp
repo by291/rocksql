@@ -134,9 +134,8 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
             "SET");
   EXPECT_EQ(ShowOne(sess.get(), "statement_timeout"), "2500ms");
 
-  EXPECT_EQ(
-      MustExecOne(sess.get(), "SET statement_timeout = '3s'").command_tag,
-      "SET");
+  EXPECT_EQ(MustExecOne(sess.get(), "SET statement_timeout = '3s'").command_tag,
+            "SET");
   EXPECT_EQ(ShowOne(sess.get(), "statement_timeout"), "3s");
 
   // 3. `SET`/`RESET`/`SHOW` are allowed inside `READ ONLY` transactions, and
@@ -225,17 +224,17 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   EXPECT_EQ(ShowOne(sess.get(), "statement_timeout"), "2500ms");
 
   ASSERT_TRUE(sess->Execute("SET application_name = 'temp_name'").ok());
-  EXPECT_EQ(
-      MustExecOne(sess.get(), "RESET application_name").command_tag, "RESET");
+  EXPECT_EQ(MustExecOne(sess.get(), "RESET application_name").command_tag,
+            "RESET");
   EXPECT_EQ(ShowOne(sess.get(), "application_name"), "init_app");
 
   // 6. Read-only (`0A000`), unknown (`42704`), invalid duration (`22023`), and
   //    `FAILED_TXN` (`25P02`) rejections.
-  for (const char* ro_sql : {"SET server_version = '17.0'",
-                             "RESET transaction_isolation",
-                             "SET transaction_read_only = 'on'",
-                             "RESET default_transaction_isolation",
-                             "SET default_transaction_read_only = 'on'"}) {
+  for (const char* ro_sql :
+       {"SET server_version = '17.0'", "RESET transaction_isolation",
+        "SET transaction_read_only = 'on'",
+        "RESET default_transaction_isolation",
+        "SET default_transaction_read_only = 'on'"}) {
     auto res = sess->Execute(ro_sql);
     EXPECT_FALSE(res.ok()) << ro_sql;
     EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
@@ -328,10 +327,10 @@ TEST(SessionTimeoutsActivityTest,
 
   // 1. `pg_sleep` edge cases: NULL -> NULL, <= 0 / NaN -> "", +inf -> 22023.
   {
-    QueryResult edge = MustExecOne(
-        sess.get(),
-        "SELECT pg_sleep(NULL), pg_sleep(0), pg_sleep(-2.5), "
-        "       pg_sleep('NaN'::float8), pg_sleep(0.005)");
+    QueryResult edge =
+        MustExecOne(sess.get(),
+                    "SELECT pg_sleep(NULL), pg_sleep(0), pg_sleep(-2.5), "
+                    "       pg_sleep('NaN'::float8), pg_sleep(0.005)");
     ASSERT_EQ(edge.rows.size(), 1u);
     EXPECT_TRUE(edge.rows[0][0].IsNull());
     EXPECT_EQ(edge.rows[0][1].GetText(), "");
@@ -510,18 +509,15 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
   const uint32_t pid1 = s1->conn_id();
   const uint32_t pid2 = s2->conn_id();
   ASSERT_NE(pid1, pid2);
-  ASSERT_TRUE(
-      s1->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s1->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
 
   // 1. `pg_backend_pid()` and self-inspection in `pg_stat_activity`.
-  EXPECT_EQ(MustExecOne(s1.get(), "SELECT pg_backend_pid()")
-                .rows[0][0]
-                .GetInt4(),
-            static_cast<int32_t>(pid1));
-  EXPECT_EQ(MustExecOne(s2.get(), "SELECT pg_backend_pid()")
-                .rows[0][0]
-                .GetInt4(),
-            static_cast<int32_t>(pid2));
+  EXPECT_EQ(
+      MustExecOne(s1.get(), "SELECT pg_backend_pid()").rows[0][0].GetInt4(),
+      static_cast<int32_t>(pid1));
+  EXPECT_EQ(
+      MustExecOne(s2.get(), "SELECT pg_backend_pid()").rows[0][0].GetInt4(),
+      static_cast<int32_t>(pid2));
 
   {
     QueryResult self = MustExecOne(
@@ -539,32 +535,36 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     EXPECT_EQ(self.rows[0][4].GetText(), "app1");
     EXPECT_EQ(self.rows[0][5].GetText(), "127.0.0.1");
     EXPECT_FALSE(self.rows[0][6].IsNull());
-    EXPECT_FALSE(self.rows[0][7].IsNull());  // Active autocommit exposes xact_start
+    EXPECT_FALSE(
+        self.rows[0][7].IsNull());  // Active autocommit exposes xact_start
     EXPECT_FALSE(self.rows[0][8].IsNull());
     EXPECT_FALSE(self.rows[0][9].IsNull());
     EXPECT_EQ(self.rows[0][10].GetText(), "active");
-    ASSERT_FALSE(self.rows[0][11].IsNull());  // Active autocommit exposes backend_xid
+    ASSERT_FALSE(
+        self.rows[0][11].IsNull());  // Active autocommit exposes backend_xid
     EXPECT_GT(self.rows[0][11].GetInt8(), 0);
     EXPECT_NE(self.rows[0][12].GetText().find("pg_stat_activity"),
               std::string::npos);
-    ASSERT_FALSE(self.rows[0][13].IsNull());  // Active autocommit exposes backend_xmin
+    ASSERT_FALSE(
+        self.rows[0][13].IsNull());  // Active autocommit exposes backend_xmin
     EXPECT_GT(self.rows[0][13].GetInt8(), 0);
   }
 
   // 2. Peer visibility of `s1` across `idle in transaction`, `aborted`, and `idle`.
   ASSERT_TRUE(s1->Execute("BEGIN; INSERT INTO t VALUES (1, 10);").ok());
   {
-    QueryResult peer_view = MustExecOne(
-        s2.get(),
-        "SELECT state, xact_start, backend_xid, query, client_addr "
-        "FROM pg_stat_activity WHERE pid = " +
-            std::to_string(pid1));
+    QueryResult peer_view =
+        MustExecOne(s2.get(),
+                    "SELECT state, xact_start, backend_xid, query, client_addr "
+                    "FROM pg_stat_activity WHERE pid = " +
+                        std::to_string(pid1));
     ASSERT_EQ(peer_view.rows.size(), 1u);
     EXPECT_EQ(peer_view.rows[0][0].GetText(), "idle in transaction");
     EXPECT_FALSE(peer_view.rows[0][1].IsNull());
     EXPECT_FALSE(peer_view.rows[0][2].IsNull());
     EXPECT_GT(peer_view.rows[0][2].GetInt8(), 0);
-    EXPECT_EQ(peer_view.rows[0][3].GetText(), "BEGIN; INSERT INTO t VALUES (1, 10);");
+    EXPECT_EQ(peer_view.rows[0][3].GetText(),
+              "BEGIN; INSERT INTO t VALUES (1, 10);");
     EXPECT_EQ(peer_view.rows[0][4].GetText(), "127.0.0.1");
   }
 
@@ -583,20 +583,20 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
   // `"idle in transaction (aborted)"`.
   EXPECT_EQ(s1->Execute("SELECT 1 / 0").status().sql_state(),
             SqlState::DIVISION_BY_ZERO);
-  EXPECT_EQ(MustExecOne(s2.get(),
-                        "SELECT state FROM pg_stat_activity WHERE pid = " +
-                            std::to_string(pid1))
-                .rows[0][0]
-                .GetText(),
-            "idle in transaction (aborted)");
+  EXPECT_EQ(
+      MustExecOne(s2.get(), "SELECT state FROM pg_stat_activity WHERE pid = " +
+                                std::to_string(pid1))
+          .rows[0][0]
+          .GetText(),
+      "idle in transaction (aborted)");
 
   ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
   {
-    QueryResult idle_view = MustExecOne(
-        s2.get(),
-        "SELECT state, xact_start, backend_xid, backend_xmin "
-        "FROM pg_stat_activity WHERE pid = " +
-            std::to_string(pid1));
+    QueryResult idle_view =
+        MustExecOne(s2.get(),
+                    "SELECT state, xact_start, backend_xid, backend_xmin "
+                    "FROM pg_stat_activity WHERE pid = " +
+                        std::to_string(pid1));
     ASSERT_EQ(idle_view.rows.size(), 1u);
     EXPECT_EQ(idle_view.rows[0][0].GetText(), "idle");
     EXPECT_TRUE(idle_view.rows[0][1].IsNull());
@@ -633,9 +633,8 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     });
 
     ASSERT_TRUE(WaitForSessionState(s2.get(), pid1, "active"));
-    EXPECT_TRUE(MustExecOne(s2.get(),
-                            "SELECT pg_cancel_backend(" + std::to_string(pid1) +
-                                ")")
+    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT pg_cancel_backend(" +
+                                          std::to_string(pid1) + ")")
                     .rows[0][0]
                     .GetBool());
     worker.join();
@@ -662,9 +661,8 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
 
     auto s3 = db->CreateSession();
     ASSERT_TRUE(WaitForSessionState(s3.get(), pid1, "active"));
-    EXPECT_TRUE(MustExecOne(s3.get(),
-                            "SELECT pg_cancel_backend(" + std::to_string(pid1) +
-                                ")")
+    EXPECT_TRUE(MustExecOne(s3.get(), "SELECT pg_cancel_backend(" +
+                                          std::to_string(pid1) + ")")
                     .rows[0][0]
                     .GetBool());
     ddl_worker.join();
@@ -684,9 +682,8 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     });
 
     ASSERT_TRUE(WaitForSessionState(s2.get(), pid1, "active"));
-    EXPECT_TRUE(MustExecOne(s2.get(),
-                            "SELECT pg_terminate_backend(" +
-                                std::to_string(pid1) + ")")
+    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT pg_terminate_backend(" +
+                                          std::to_string(pid1) + ")")
                     .rows[0][0]
                     .GetBool());
     worker.join();
@@ -711,26 +708,23 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     const uint32_t pid_idle = s_idle->conn_id();
     ASSERT_TRUE(s_idle->Execute("BEGIN; SELECT * FROM t;").ok());
 
-    EXPECT_TRUE(MustExecOne(s2.get(),
-                            "SELECT pg_terminate_backend(" +
-                                std::to_string(pid_idle) + ")")
+    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT pg_terminate_backend(" +
+                                          std::to_string(pid_idle) + ")")
                     .rows[0][0]
                     .GetBool());
     EXPECT_EQ(s_idle->Execute("SELECT 1").status().sql_state(),
               SqlState::ADMIN_SHUTDOWN);
     EXPECT_EQ(s_idle->TransactionStatusChar(), 'I');
-    ASSERT_TRUE(
-        s2->Execute("CREATE INDEX idx_after_idle_term ON t (v)").ok());
+    ASSERT_TRUE(s2->Execute("CREATE INDEX idx_after_idle_term ON t (v)").ok());
     ASSERT_TRUE(s2->Execute("DROP INDEX idx_after_idle_term").ok());
 
     s_idle.reset();
-    EXPECT_EQ(
-        MustExecOne(s2.get(),
-                    "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = " +
-                        std::to_string(pid_idle))
-            .rows[0][0]
-            .GetInt8(),
-        0);
+    EXPECT_EQ(MustExecOne(s2.get(),
+                          "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = " +
+                              std::to_string(pid_idle))
+                  .rows[0][0]
+                  .GetInt8(),
+              0);
   }
 }
 

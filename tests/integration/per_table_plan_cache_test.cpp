@@ -36,8 +36,7 @@ namespace {
 class PerTablePlanCacheTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -71,8 +70,8 @@ class PerTablePlanCacheTest : public ::testing::Test {
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
     auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                          << "\n  error: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -84,8 +83,8 @@ class PerTablePlanCacheTest : public ::testing::Test {
       const std::vector<std::optional<std::string>>& params = {},
       uint32_t max_rows = 0, const std::string& portal_name = "") {
     Status bind_st = sess.BindText(portal_name, stmt_name, params);
-    EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
-                              << bind_st.message();
+    EXPECT_TRUE(bind_st.ok())
+        << "Bind failed for " << stmt_name << ": " << bind_st.message();
     if (!bind_st.ok()) {
       return PortalExecuteResult{};
     }
@@ -129,19 +128,19 @@ TEST_F(PerTablePlanCacheTest, UnrelatedTableDdlNeverInvalidatesOltpPlanOrMdl) {
          ")");
   ExecOk(*sess, "INSERT INTO public.t_oltp VALUES (1, 100, 'init')");
 
+  ASSERT_TRUE(sess->Parse("oltp_sel",
+                          "SELECT v, label FROM public.t_oltp WHERE id = $1",
+                          {})
+                  .ok());
   ASSERT_TRUE(
-      sess->Parse("oltp_sel", "SELECT v, label FROM public.t_oltp WHERE id = $1",
-                  {})
+      sess->Parse(
+              "oltp_ins",
+              "INSERT INTO public.t_oltp (id, v, label) VALUES ($1, $2, $3)",
+              {})
           .ok());
-  ASSERT_TRUE(
-      sess->Parse("oltp_ins",
-                  "INSERT INTO public.t_oltp (id, v, label) VALUES ($1, $2, $3)",
-                  {})
-          .ok());
-  ASSERT_TRUE(
-      sess->Parse("oltp_upd",
-                  "UPDATE public.t_oltp SET v = $2 WHERE id = $1", {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("oltp_upd",
+                          "UPDATE public.t_oltp SET v = $2 WHERE id = $1", {})
+                  .ok());
   ASSERT_TRUE(
       sess->Parse("oltp_del", "DELETE FROM public.t_oltp WHERE id = $1", {})
           .ok());
@@ -170,7 +169,8 @@ TEST_F(PerTablePlanCacheTest, UnrelatedTableDdlNeverInvalidatesOltpPlanOrMdl) {
   ExecOk(*sess,
          "CREATE TABLE public.staging_olap (k INT PRIMARY KEY, payload TEXT)");
   ExecOk(*sess, "ALTER TABLE public.staging_olap ADD COLUMN extra INT");
-  ExecOk(*sess, "CREATE INDEX idx_staging_extra ON public.staging_olap (extra)");
+  ExecOk(*sess,
+         "CREATE INDEX idx_staging_extra ON public.staging_olap (extra)");
   ExecOk(*sess, "DROP TABLE public.staging_olap");
 
   // Re-execute all 4 OLTP statements: zero invalidations, cached generic plans
@@ -285,7 +285,8 @@ TEST_F(PerTablePlanCacheTest,
   auto st_shadow = sess->GetPreparedStatementStats("q_shadow");
   ASSERT_TRUE(st_shadow.has_value());
   EXPECT_EQ(st_shadow->cache_invalidations, 1u);
-  EXPECT_EQ(st_shadow->mdl_cache_hits, 1u);  // Miss on MDL -> re-locked s1.items
+  EXPECT_EQ(st_shadow->mdl_cache_hits,
+            1u);  // Miss on MDL -> re-locked s1.items
 }
 
 // =============================================================================
@@ -350,13 +351,13 @@ TEST_F(PerTablePlanCacheTest, ParameterizedLimitAdoptsGenericPlan) {
   auto sess = MakeSession();
 
   ExecOk(*sess, "CREATE TABLE t_big (id INT PRIMARY KEY, v INT NOT NULL)");
-  ExecOk(*sess,
-         "INSERT INTO t_big SELECT g, g * 5 FROM generate_series(1, 1000) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t_big SELECT g, g * 5 FROM generate_series(1, 1000) AS g");
   ExecOk(*sess, "ANALYZE t_big");
 
   ASSERT_TRUE(
-      sess->Parse("q_lim",
-                  "SELECT id, v FROM t_big ORDER BY id LIMIT $1", {})
+      sess->Parse("q_lim", "SELECT id, v FROM t_big ORDER BY id LIMIT $1", {})
           .ok());
 
   for (int run = 1; run <= 8; ++run) {
@@ -513,7 +514,8 @@ TEST_F(PerTablePlanCacheTest, ForceCustomPlanAndExplainCompatibility) {
       sess->Parse("q_cust", "SELECT v FROM t_exp WHERE id = $1", {}).ok());
 
   for (int i = 1; i <= 3; ++i) {
-    auto res = RunPrepared(*sess, "q_cust", {std::to_string(i)}, /*max_rows=*/1);
+    auto res =
+        RunPrepared(*sess, "q_cust", {std::to_string(i)}, /*max_rows=*/1);
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), i * 100);
     EXPECT_FALSE(res.suspended);
@@ -537,8 +539,8 @@ TEST_F(PerTablePlanCacheTest, ForceCustomPlanAndExplainCompatibility) {
   // `EXPLAIN` & `EXPLAIN ANALYZE` on PK point `SELECT` still emit standard
   // `IndexScan` text (unchanged by `PointPlan` fast path).
   ExecOk(*sess, "RESET plan_cache_mode");
-  const std::string exp_text =
-      JoinExplainRows(ExecOk(*sess, "EXPLAIN SELECT v FROM t_exp WHERE id = 2"));
+  const std::string exp_text = JoinExplainRows(
+      ExecOk(*sess, "EXPLAIN SELECT v FROM t_exp WHERE id = 2"));
   EXPECT_NE(exp_text.find("IndexScan"), std::string::npos) << exp_text;
   EXPECT_NE(exp_text.find("t_exp"), std::string::npos) << exp_text;
 
@@ -624,8 +626,7 @@ TEST_F(PerTablePlanCacheTest,
   // (a) `'my_pair_t'::regtype` must invalidate on `DROP TYPE` / `CREATE TYPE`
   //     and never return a stale type OID.
   ExecOk(*sess, "CREATE TYPE my_pair_t AS (a INT, b TEXT)");
-  ASSERT_TRUE(
-      sess->Parse("q_regtype", "SELECT 'my_pair_t'::regtype", {}).ok());
+  ASSERT_TRUE(sess->Parse("q_regtype", "SELECT 'my_pair_t'::regtype", {}).ok());
 
   auto rt1 = RunPrepared(*sess, "q_regtype");
   ASSERT_EQ(rt1.rows.size(), 1u);
@@ -658,10 +659,10 @@ TEST_F(PerTablePlanCacheTest,
          "  v INT NOT NULL"
          ")");
 
-  ASSERT_TRUE(
-      sess->Parse("ins_seq",
-                  "INSERT INTO t_seq_def (v) VALUES ($1) RETURNING id", {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("ins_seq",
+                          "INSERT INTO t_seq_def (v) VALUES ($1) RETURNING id",
+                          {})
+                  .ok());
 
   auto ins1 = RunPrepared(*sess, "ins_seq", {"10"});
   ASSERT_EQ(ins1.rows.size(), 1u);
@@ -784,8 +785,8 @@ TEST_F(PerTablePlanCacheTest,
       auto res = ddl_sess->Execute(sql);
       if (!res.ok()) {
         ddl_errors.fetch_add(1, std::memory_order_relaxed);
-        record_error("DDL failed (" + std::string(sql) + "): " +
-                     res.status().message());
+        record_error("DDL failed (" + std::string(sql) +
+                     "): " + res.status().message());
         return false;
       }
       return true;
@@ -810,12 +811,13 @@ TEST_F(PerTablePlanCacheTest,
 
     // Leave `s1.items` present in a deterministic settled state so post-join
     // verification catches any reader holding a stale `public.items` cache.
-    (void)run_ddl("BEGIN; "
-                  "CREATE TABLE s1.items ("
-                  "  id INT PRIMARY KEY, src TEXT NOT NULL"
-                  "); "
-                  "INSERT INTO s1.items VALUES (1, 'from_s1'); "
-                  "COMMIT;");
+    (void)run_ddl(
+        "BEGIN; "
+        "CREATE TABLE s1.items ("
+        "  id INT PRIMARY KEY, src TEXT NOT NULL"
+        "); "
+        "INSERT INTO s1.items VALUES (1, 'from_s1'); "
+        "COMMIT;");
     stop.store(true, std::memory_order_release);
   });
 

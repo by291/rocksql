@@ -99,7 +99,9 @@ ColumnarManager::ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr,
   }
 }
 
-ColumnarManager::~ColumnarManager() noexcept { Stop(); }
+ColumnarManager::~ColumnarManager() noexcept {
+  Stop();
+}
 
 std::string ColumnarManager::ColumnarRootDir() const {
   if (storage_ == nullptr || storage_->data_dir().empty()) {
@@ -301,11 +303,10 @@ Status ColumnarManager::RecoverOnOpen() {
 
       // If incremental replay encountered any error, fall through to a clean
       // full snapshot rebuild rather than leaving a partial replica.
-      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
-               KV("table_id", table->table_id),
-               KV("replica_id", spec.replica_id),
-               KV("reason", tail_st.message()),
-               KV("falling_back_to_rebuild", true));
+      RSQL_LOG(
+          COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
+          KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
+          KV("reason", tail_st.message()), KV("falling_back_to_rebuild", true));
       logged_rebuild_cause = true;
       // Re-subscribe cleanly since `sub` was moved into `replica`.
       replica->StopAndDetach();
@@ -321,8 +322,8 @@ Status ColumnarManager::RecoverOnOpen() {
       const ColumnarManifest& m = loaded_res.value().manifest;
       RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
                KV("table_id", table->table_id),
-               KV("replica_id", spec.replica_id), KV("reason", "gc_history_gap"),
-               KV("applied_ts", m.applied_ts),
+               KV("replica_id", spec.replica_id),
+               KV("reason", "gc_history_gap"), KV("applied_ts", m.applied_ts),
                KV("full_history_ts_low", full_history_ts_low),
                KV("recovered_ts", recovered_ts));
     }
@@ -352,8 +353,7 @@ Status ColumnarManager::RecoverOnOpen() {
         next_seg_id, /*generation=*/1, std::move(sub), memory_pool_);
     RegisterReplica(std::move(replica));
     RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_full_rebuild",
-             KV("table_id", table->table_id),
-             KV("replica_id", spec.replica_id),
+             KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
              KV("recovered_ts", rebuild_ts));
   }
 
@@ -421,16 +421,17 @@ Status ColumnarManager::OnReplicaCommitted(
   auto replica = std::make_shared<ColumnarReplica>(
       spec.replica_id, table->table_id, sid, table->schema_name,
       table->table_name, replica_dir, spec, std::move(segs_res).value(),
-      std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts, next_seg_id,
+      std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts,
+      next_seg_id,
       /*generation=*/1, std::move(sub), memory_pool_);
 
   RegisterReplica(std::move(replica));
   WakeSync();
 
   RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
-           KV("table_id", table->table_id),
-           KV("replica_id", spec.replica_id), KV("prebuilt", false),
-           KV("visible_ts", build_ts), KV("segments", seg_count));
+           KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
+           KV("prebuilt", false), KV("visible_ts", build_ts),
+           KV("segments", seg_count));
   return Status::Ok();
 }
 
@@ -485,10 +486,9 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
       total_file_bytes += seg->file_size_bytes;
     }
   }
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - start_tp)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start_tp)
+                                .count();
 
   RSQL_LOG(COLUMNAR, INFO, "columnar_backfill_complete",
            KV("table_id", table_with_spec->table_id),
@@ -619,9 +619,9 @@ Status ColumnarManager::ActivatePrebuiltReplica(
   replica->AttachChangeSubscription(std::move(pre_backfill_sub));
 
   const auto activated_snap = replica->PinSnapshot();
-  const uint64_t activated_vis =
-      activated_snap != nullptr ? activated_snap->visible_ts
-                                : replica->visible_ts();
+  const uint64_t activated_vis = activated_snap != nullptr
+                                     ? activated_snap->visible_ts
+                                     : replica->visible_ts();
   const size_t activated_segs =
       activated_snap != nullptr ? activated_snap->segments.size() : 0;
 
@@ -629,9 +629,9 @@ Status ColumnarManager::ActivatePrebuiltReplica(
   WakeSync();
 
   RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
-           KV("table_id", table->table_id),
-           KV("replica_id", spec.replica_id), KV("prebuilt", true),
-           KV("visible_ts", activated_vis), KV("segments", activated_segs));
+           KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
+           KV("prebuilt", true), KV("visible_ts", activated_vis),
+           KV("segments", activated_segs));
   return Status::Ok();
 }
 
@@ -714,8 +714,8 @@ void ColumnarManager::WakeSync() noexcept {
       return;
     }
     const auto st = scheduler_->TrySubmit(
-        WorkloadTier::L1_INTERACTIVE,
-        [this]() { RunCooperativeSyncPass(); }, sync_fair_key_,
+        WorkloadTier::L1_INTERACTIVE, [this]() { RunCooperativeSyncPass(); },
+        sync_fair_key_,
         /*bypass_queue_cap=*/true);
     if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
       sync_scheduled_.store(false, std::memory_order_seq_cst);
@@ -773,11 +773,10 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
   if (timeout_ms == 0) {
     // Attempt one fast non-blocking sync inline when zero timeout requested.
     if (Status st = SyncOneReplica(rep); !st.ok()) {
-      RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
-                          KV("table_id", table_id),
-                          KV("replica_id", rep->replica_id()),
-                          KV("sqlstate", st.sql_state()),
-                          KV("msg", st.message()));
+      RSQL_LOG_EVERY_N_MS(
+          COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
+          KV("table_id", table_id), KV("replica_id", rep->replica_id()),
+          KV("sqlstate", st.sql_state()), KV("msg", st.message()));
       return false;
     }
     return rep->IsReadyForScan() && rep->visible_ts() >= target_ts;
@@ -818,7 +817,8 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
       // Wait in bounded 5ms slices so if a concurrent commit crossed
       // `watermark_->Complete()` just before `ChangeStream::Publish()`, a
       // follow-up `WakeSync()` picks it up promptly.
-      const uint64_t slice_ms = std::max<uint64_t>(1, std::min<uint64_t>(rem_ms, 5));
+      const uint64_t slice_ms =
+          std::max<uint64_t>(1, std::min<uint64_t>(rem_ms, 5));
       auto wait_res =
           rep->WaitForVisibleTs(target_ts, slice_ms, activity, cancel_flag);
       if (!wait_res.ok()) {
@@ -829,11 +829,10 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
       }
     } else {
       if (Status st = SyncOneReplica(rep); !st.ok()) {
-        RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
-                            KV("table_id", table_id),
-                            KV("replica_id", rep->replica_id()),
-                            KV("sqlstate", st.sql_state()),
-                            KV("msg", st.message()));
+        RSQL_LOG_EVERY_N_MS(
+            COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
+            KV("table_id", table_id), KV("replica_id", rep->replica_id()),
+            KV("sqlstate", st.sql_state()), KV("msg", st.message()));
         return false;
       }
       if (rep->IsReadyForScan() && rep->visible_ts() >= target_ts) {
@@ -873,10 +872,9 @@ Status ColumnarManager::FlushAllReplicas() {
       continue;
     }
     if (Status st = rep->FlushDelta(table); !st.ok()) {
-      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
-                 "columnar_flush_delta_failed", st,
-                 KV("table_id", rep->table_id()),
-                 KV("replica_id", rep->replica_id()));
+      LogIfError(
+          LogComp::COLUMNAR, LogLevel::WARN, "columnar_flush_delta_failed", st,
+          KV("table_id", rep->table_id()), KV("replica_id", rep->replica_id()));
       if (first_err.ok()) {
         first_err = st;
       }
@@ -990,10 +988,10 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
       return r.ok() ? r.value() : nullptr;
     };
 
-    if (Status st = rep->Compact(
-            table, fetch_latest, safe_gc_ts, config_.compaction_min_segments,
-            config_.compaction_delete_ratio_threshold, /*force=*/false,
-            scheduler_, &stopped_);
+    if (Status st = rep->Compact(table, fetch_latest, safe_gc_ts,
+                                 config_.compaction_min_segments,
+                                 config_.compaction_delete_ratio_threshold,
+                                 /*force=*/false, scheduler_, &stopped_);
         !st.ok() && first_err.ok()) {
       first_err = st;
     }
@@ -1023,8 +1021,8 @@ Status ColumnarManager::CompactReplica(
   }
 
   Catalog* raw_catalog = catalog_;
-  auto fetch_latest =
-      [raw_catalog, table_id]() -> std::shared_ptr<const TableCatalogEntry> {
+  auto fetch_latest = [raw_catalog,
+                       table_id]() -> std::shared_ptr<const TableCatalogEntry> {
     if (raw_catalog == nullptr) {
       return nullptr;
     }
@@ -1177,7 +1175,8 @@ void ColumnarManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
   }
 }
 
-void ColumnarManager::RegisterReplica(std::shared_ptr<ColumnarReplica> replica) {
+void ColumnarManager::RegisterReplica(
+    std::shared_ptr<ColumnarReplica> replica) {
   if (replica == nullptr) {
     return;
   }

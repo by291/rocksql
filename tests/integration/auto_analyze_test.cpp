@@ -49,7 +49,8 @@ TEST(AutoAnalyzeIntegrationTest,
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
-  cfg.auto_analyze_interval_ms = 0;  // Drive synchronously via RunAutoAnalyzeOnce
+  cfg.auto_analyze_interval_ms =
+      0;  // Drive synchronously via RunAutoAnalyzeOnce
   cfg.auto_analyze_threshold = 50;
   cfg.auto_analyze_scale_factor = 0.2;
 
@@ -138,8 +139,9 @@ TEST(AutoAnalyzeIntegrationTest,
     EXPECT_EQ(db->catalog()->GetTableStats(items_tid), nullptr);
 
     // 6. DROP TABLE cleans up mutation tracker state.
-    ExecOk(*sess,
-           "INSERT INTO temp_drop SELECT g, g FROM generate_series(1, 60) AS g");
+    ExecOk(
+        *sess,
+        "INSERT INTO temp_drop SELECT g, g FROM generate_series(1, 60) AS g");
     EXPECT_EQ(db->catalog()->GetTablePendingModifications(drop_tid), 60u);
     ExecOk(*sess, "DROP TABLE temp_drop");
     EXPECT_EQ(db->catalog()->GetTablePendingModifications(drop_tid), 0u);
@@ -210,10 +212,9 @@ TEST(AutoAnalyzeIntegrationTest,
   // SHARE MDL and still analyzes `free_t` immediately!
   const auto t0 = std::chrono::steady_clock::now();
   auto res = db->RunAutoAnalyzeOnce().value();
-  const auto elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
 
   EXPECT_LT(elapsed_ms, 2000);
   EXPECT_EQ(res.tables_skipped_locked, 1u);
@@ -279,10 +280,11 @@ TEST(AutoAnalyzeIntegrationTest,
 
     // Insert 120 skewed rows (100 'hot', 20 distinct 'cold_i') and wait for
     // the background AUTO-ANALYZE thread to persist TableStats.
-    ExecOk(*sess,
-           "INSERT INTO events "
-           "SELECT g, CASE WHEN g <= 100 THEN 'hot' ELSE 'cold_' || g::text END "
-           "FROM generate_series(1, 120) AS g");
+    ExecOk(
+        *sess,
+        "INSERT INTO events "
+        "SELECT g, CASE WHEN g <= 100 THEN 'hot' ELSE 'cold_' || g::text END "
+        "FROM generate_series(1, 120) AS g");
 
     bool analyzed = false;
     for (int attempt = 0; attempt < 100; ++attempt) {
@@ -296,9 +298,9 @@ TEST(AutoAnalyzeIntegrationTest,
     ASSERT_TRUE(analyzed) << "Background AUTO-ANALYZE did not run within 2.5s";
 
     // `pg_class.reltuples` reflects the auto-analyzed row count.
-    auto reltuples = ExecOk(
-        *sess,
-        "SELECT reltuples::int FROM pg_catalog.pg_class WHERE relname = 'events'");
+    auto reltuples = ExecOk(*sess,
+                            "SELECT reltuples::int FROM pg_catalog.pg_class "
+                            "WHERE relname = 'events'");
     ASSERT_EQ(reltuples.rows.size(), 1u);
     EXPECT_EQ(reltuples.rows[0][0].GetInt4(), 120);
 

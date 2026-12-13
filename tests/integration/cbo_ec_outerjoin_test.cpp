@@ -20,8 +20,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshCboDir(const std::string& suffix) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p3_2a_cbo_" + suffix);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p3_2a_cbo_" + suffix);
   std::filesystem::remove_all(dir);
   return dir;
 }
@@ -88,8 +88,8 @@ TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
 
     // Hot MCV (90% of table) MUST choose `SeqScan`; rare value (0.1%) MUST
     // choose `IndexScan on orders using idx_orders_status`!
-    const std::string hot_plan =
-        ExplainText(*sess, "SELECT id, amount FROM orders WHERE status = 'hot'");
+    const std::string hot_plan = ExplainText(
+        *sess, "SELECT id, amount FROM orders WHERE status = 'hot'");
     EXPECT_NE(hot_plan.find("SeqScan"), std::string::npos) << hot_plan;
     EXPECT_EQ(hot_plan.find("idx_orders_status"), std::string::npos)
         << hot_plan;
@@ -102,16 +102,16 @@ TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
 
     // Skewed TEXT range on `code`: narrow range (`k-10001..k-10005`) ->
     // `IndexScan`, broad range (`k-10001..k-10950`) -> `SeqScan`.
-    const std::string narrow_txt = ExplainText(
-        *sess,
-        "SELECT id, amount FROM orders "
-        "WHERE code >= 'k-10001' AND code <= 'k-10005'");
+    const std::string narrow_txt =
+        ExplainText(*sess,
+                    "SELECT id, amount FROM orders "
+                    "WHERE code >= 'k-10001' AND code <= 'k-10005'");
     EXPECT_NE(narrow_txt.find("IndexScan"), std::string::npos) << narrow_txt;
 
-    const std::string wide_txt = ExplainText(
-        *sess,
-        "SELECT id, amount FROM orders "
-        "WHERE code >= 'k-10001' AND code <= 'k-10950'");
+    const std::string wide_txt =
+        ExplainText(*sess,
+                    "SELECT id, amount FROM orders "
+                    "WHERE code >= 'k-10001' AND code <= 'k-10950'");
     EXPECT_NE(wide_txt.find("SeqScan"), std::string::npos) << wide_txt;
 
     // Verify exact result sets too.
@@ -129,8 +129,8 @@ TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
 
-    const std::string hot_after =
-        ExplainText(*sess, "SELECT id, amount FROM orders WHERE status = 'hot'");
+    const std::string hot_after = ExplainText(
+        *sess, "SELECT id, amount FROM orders WHERE status = 'hot'");
     EXPECT_NE(hot_after.find("SeqScan"), std::string::npos) << hot_after;
 
     const std::string cold_after = ExplainText(
@@ -160,7 +160,8 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
   auto sess = db->CreateSession();
 
   ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, av INT)");
-  ExecOk(*sess, "CREATE TABLE b (id INT PRIMARY KEY, aid INT, bv INT, bs TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE b (id INT PRIMARY KEY, aid INT, bv INT, bs TEXT)");
   ExecOk(*sess, "CREATE TABLE c (id INT PRIMARY KEY, bid INT, cv INT)");
 
   ExecOk(*sess, "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)");
@@ -265,7 +266,8 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
            "CREATE VIEW v_ab AS "
            "SELECT a.id AS aid_out, b.bv AS bv_out "
            "FROM a LEFT JOIN b ON a.id = b.aid");
-    const std::string sql = "SELECT aid_out, bv_out FROM v_ab WHERE bv_out = 200";
+    const std::string sql =
+        "SELECT aid_out, bv_out FROM v_ab WHERE bv_out = 200";
     const std::string plan = ExplainText(*sess, sql);
     EXPECT_EQ(plan.find("[LEFT]"), std::string::npos) << plan;
     EXPECT_NE(plan.find("[INNER]"), std::string::npos) << plan;
@@ -278,12 +280,18 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
   // (f) Negative 3VL cases MUST preserve NULL-padded unmatched row `a.id = 3`!
   const std::vector<std::string> preserve_a3_queries = {
       "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv IS NULL",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv IS DISTINCT FROM 100",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE COALESCE(b.bv, 0) = 0",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv = 100 OR a.id = 3",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE NOT (5 BETWEEN b.bv AND 3)",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv = ALL(ARRAY[]::INT[])",
-      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE CONCAT(b.bs, 'z') = 'z'",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv IS DISTINCT "
+      "FROM 100",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE COALESCE(b.bv, 0) "
+      "= 0",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv = 100 OR a.id "
+      "= 3",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE NOT (5 BETWEEN "
+      "b.bv AND 3)",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE b.bv = "
+      "ALL(ARRAY[]::INT[])",
+      "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE CONCAT(b.bs, 'z') "
+      "= 'z'",
   };
   for (const std::string& q : preserve_a3_queries) {
     auto qr = ExecOk(*sess, q);
@@ -293,9 +301,10 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
         found_a3 = true;
       }
     }
-    EXPECT_TRUE(found_a3) << "Unmatched outer row a.id=3 was wrongly dropped by: "
-                          << q << "\nPlan:\n"
-                          << ExplainText(*sess, q);
+    EXPECT_TRUE(found_a3)
+        << "Unmatched outer row a.id=3 was wrongly dropped by: " << q
+        << "\nPlan:\n"
+        << ExplainText(*sess, q);
   }
 
   sess.reset();
@@ -321,20 +330,26 @@ TEST(CboEcOuterJoinTest,
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ExecOk(*sess, "CREATE TABLE t_a (id INT PRIMARY KEY, k INT NOT NULL, av INT)");
-  ExecOk(*sess, "CREATE TABLE t_b (id INT PRIMARY KEY, k INT NOT NULL, bv INT)");
-  ExecOk(*sess, "CREATE TABLE t_c (id INT PRIMARY KEY, k INT NOT NULL, cv INT)");
+  ExecOk(*sess,
+         "CREATE TABLE t_a (id INT PRIMARY KEY, k INT NOT NULL, av INT)");
+  ExecOk(*sess,
+         "CREATE TABLE t_b (id INT PRIMARY KEY, k INT NOT NULL, bv INT)");
+  ExecOk(*sess,
+         "CREATE TABLE t_c (id INT PRIMARY KEY, k INT NOT NULL, cv INT)");
   ExecOk(*sess, "CREATE INDEX idx_ta_k ON t_a (k)");
   ExecOk(*sess, "CREATE INDEX idx_tb_k ON t_b (k)");
   ExecOk(*sess, "CREATE INDEX idx_tc_k ON t_c (k)");
 
   // `t_a` (200 rows), `t_b` (200 rows), `t_c` (200 rows).
-  ExecOk(*sess,
-         "INSERT INTO t_a SELECT g, g, g * 10 FROM generate_series(1, 200) AS g");
-  ExecOk(*sess,
-         "INSERT INTO t_b SELECT g, g, g * 20 FROM generate_series(1, 200) AS g");
-  ExecOk(*sess,
-         "INSERT INTO t_c SELECT g, g, g * 30 FROM generate_series(1, 200) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t_a SELECT g, g, g * 10 FROM generate_series(1, 200) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t_b SELECT g, g, g * 20 FROM generate_series(1, 200) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t_c SELECT g, g, g * 30 FROM generate_series(1, 200) AS g");
   ExecOk(*sess, "ANALYZE t_a");
   ExecOk(*sess, "ANALYZE t_b");
   ExecOk(*sess, "ANALYZE t_c");
@@ -419,13 +434,14 @@ TEST(CboEcOuterJoinTest,
   {
     ExecOk(*sess, "CREATE TABLE cyc_a (id INT PRIMARY KEY, x INT, y INT)");
     ExecOk(*sess, "CREATE TABLE cyc_b (id INT PRIMARY KEY, x INT)");
-    ExecOk(*sess, "INSERT INTO cyc_a VALUES (1, 10, 10), (2, 10, 99), (3, 20, 20)");
+    ExecOk(*sess,
+           "INSERT INTO cyc_a VALUES (1, 10, 10), (2, 10, 99), (3, 20, 20)");
     ExecOk(*sess, "INSERT INTO cyc_b VALUES (1, 10), (2, 20)");
 
-    auto qr = ExecOk(
-        *sess,
-        "SELECT cyc_a.id FROM cyc_a JOIN cyc_b "
-        "ON cyc_a.x = cyc_b.x AND cyc_a.y = cyc_b.x ORDER BY cyc_a.id");
+    auto qr =
+        ExecOk(*sess,
+               "SELECT cyc_a.id FROM cyc_a JOIN cyc_b "
+               "ON cyc_a.x = cyc_b.x AND cyc_a.y = cyc_b.x ORDER BY cyc_a.id");
     ASSERT_EQ(qr.rows.size(), 2u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(qr.rows[1][0].GetInt4(), 3);
@@ -448,12 +464,11 @@ TEST(CboEcOuterJoinTest,
 
     // Contradiction strictly inside `LEFT JOIN ... ON` MUST NOT drop preserved
     // left rows: every row from `t_a WHERE t_a.id <= 3` returns with NULL `bv`.
-    auto qr_on_contra = ExecOk(
-        *sess,
-        "SELECT t_a.id, t_b.bv "
-        "FROM t_a LEFT JOIN t_b "
-        "ON t_a.k = t_b.k AND t_a.k = 1 AND t_b.k = 2 "
-        "WHERE t_a.id <= 3 ORDER BY t_a.id");
+    auto qr_on_contra = ExecOk(*sess,
+                               "SELECT t_a.id, t_b.bv "
+                               "FROM t_a LEFT JOIN t_b "
+                               "ON t_a.k = t_b.k AND t_a.k = 1 AND t_b.k = 2 "
+                               "WHERE t_a.id <= 3 ORDER BY t_a.id");
     ASSERT_EQ(qr_on_contra.rows.size(), 3u);
     EXPECT_TRUE(qr_on_contra.rows[0][1].IsNull());
     EXPECT_TRUE(qr_on_contra.rows[1][1].IsNull());
@@ -473,10 +488,9 @@ TEST(CboEcOuterJoinTest,
     auto qr_empty = ExecOk(*sess, sql_contra);
     EXPECT_TRUE(qr_empty.rows.empty());
 
-    auto qr_cnt = ExecOk(
-        *sess,
-        "SELECT COUNT(*) FROM t_a JOIN t_b ON t_a.k = t_b.k "
-        "WHERE t_a.k = 1 AND t_b.k = 2");
+    auto qr_cnt = ExecOk(*sess,
+                         "SELECT COUNT(*) FROM t_a JOIN t_b ON t_a.k = t_b.k "
+                         "WHERE t_a.k = 1 AND t_b.k = 2");
     ASSERT_EQ(qr_cnt.rows.size(), 1u);
     EXPECT_EQ(qr_cnt.rows[0][0].GetInt8(), 0);
   }

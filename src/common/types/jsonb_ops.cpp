@@ -93,7 +93,8 @@ bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
     case BinaryTag::kNumber: {
       detail::BinaryNumberView la;
       detail::BinaryNumberView lb;
-      if (!detail::ReadBinaryNumberView(lhs, &la) || !detail::ReadBinaryNumberView(rhs, &lb)) {
+      if (!detail::ReadBinaryNumberView(lhs, &la) ||
+          !detail::ReadBinaryNumberView(rhs, &lb)) {
         return false;
       }
       return detail::CompareBinaryNumberViews(la, lb) == 0;
@@ -102,7 +103,8 @@ bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
     case BinaryTag::kArray: {
       detail::BinaryArrayView lav;
       detail::BinaryArrayView rav;
-      if (!detail::ReadBinaryArrayView(lhs, &lav) || !detail::ReadBinaryArrayView(rhs, &rav)) {
+      if (!detail::ReadBinaryArrayView(lhs, &lav) ||
+          !detail::ReadBinaryArrayView(rhs, &rav)) {
         return false;
       }
       for (uint32_t ri = 0; ri < rav.count; ++ri) {
@@ -202,9 +204,8 @@ JsonbNode DeletePathRecursive(const JsonbNode& cur,
     for (int64_t i = 0; i < n; ++i) {
       if (i == idx) {
         if (!is_leaf) {
-          elems.push_back(
-              DeletePathRecursive(cur.array_elems[static_cast<size_t>(i)], path,
-                                  depth + 1));
+          elems.push_back(DeletePathRecursive(
+              cur.array_elems[static_cast<size_t>(i)], path, depth + 1));
         }
       } else {
         elems.push_back(cur.array_elems[static_cast<size_t>(i)]);
@@ -236,9 +237,8 @@ JsonbNode SetPathRecursive(const JsonbNode& cur,
         if (is_leaf) {
           entries.emplace_back(k, new_val);
         } else {
-          entries.emplace_back(
-              k, SetPathRecursive(v, path, depth + 1, new_val,
-                                  create_if_missing));
+          entries.emplace_back(k, SetPathRecursive(v, path, depth + 1, new_val,
+                                                   create_if_missing));
         }
       } else {
         entries.emplace_back(k, v);
@@ -266,9 +266,9 @@ JsonbNode SetPathRecursive(const JsonbNode& cur,
       if (is_leaf) {
         elems[static_cast<size_t>(target_idx)] = new_val;
       } else {
-        elems[static_cast<size_t>(target_idx)] = SetPathRecursive(
-            elems[static_cast<size_t>(target_idx)], path, depth + 1, new_val,
-            create_if_missing);
+        elems[static_cast<size_t>(target_idx)] =
+            SetPathRecursive(elems[static_cast<size_t>(target_idx)], path,
+                             depth + 1, new_val, create_if_missing);
       }
       return JsonbNode::MakeArray(std::move(elems));
     }
@@ -459,7 +459,8 @@ bool BinaryExists(std::string_view bin, std::string_view key) noexcept {
     for (uint32_t i = 0; i < av.count; ++i) {
       std::string_view elem;
       std::string_view s;
-      if (av.TryElem(i, &elem) && detail::ReadBinaryStringView(elem, &s) && s == key) {
+      if (av.TryElem(i, &elem) && detail::ReadBinaryStringView(elem, &s) &&
+          s == key) {
         return true;
       }
     }
@@ -501,7 +502,8 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
     case BinaryTag::kString: {
       std::string_view sa;
       std::string_view sb;
-      if (!detail::ReadBinaryStringView(a, &sa) || !detail::ReadBinaryStringView(b, &sb)) {
+      if (!detail::ReadBinaryStringView(a, &sa) ||
+          !detail::ReadBinaryStringView(b, &sb)) {
         return (a < b) ? -1 : ((a > b) ? 1 : 0);
       }
       return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
@@ -510,7 +512,8 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
     case BinaryTag::kNumber: {
       detail::BinaryNumberView na;
       detail::BinaryNumberView nb;
-      if (!detail::ReadBinaryNumberView(a, &na) || !detail::ReadBinaryNumberView(b, &nb)) {
+      if (!detail::ReadBinaryNumberView(a, &na) ||
+          !detail::ReadBinaryNumberView(b, &nb)) {
         return (a < b) ? -1 : ((a > b) ? 1 : 0);
       }
       return detail::CompareBinaryNumberViews(na, nb);
@@ -519,7 +522,8 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
     case BinaryTag::kArray: {
       detail::BinaryArrayView aa;
       detail::BinaryArrayView ab;
-      if (!detail::ReadBinaryArrayView(a, &aa) || !detail::ReadBinaryArrayView(b, &ab)) {
+      if (!detail::ReadBinaryArrayView(a, &aa) ||
+          !detail::ReadBinaryArrayView(b, &ab)) {
         return (a < b) ? -1 : ((a > b) ? 1 : 0);
       }
       if (aa.count != ab.count) {
@@ -542,7 +546,8 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
     case BinaryTag::kObject: {
       detail::BinaryObjectView oa;
       detail::BinaryObjectView ob;
-      if (!detail::ReadBinaryObjectView(a, &oa) || !detail::ReadBinaryObjectView(b, &ob)) {
+      if (!detail::ReadBinaryObjectView(a, &oa) ||
+          !detail::ReadBinaryObjectView(b, &ob)) {
         return (a < b) ? -1 : ((a > b) ? 1 : 0);
       }
       if (oa.count != ob.count) {
@@ -818,10 +823,9 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val, const TimeZoneSpec* tz) {
       std::vector<std::pair<std::string, JsonbNode>> members;
       members.reserve(fields.size());
       for (size_t i = 0; i < fields.size(); ++i) {
-        std::string key =
-            (i < defs.size() && !defs[i].name.empty())
-                ? defs[i].name
-                : ("f" + std::to_string(i + 1));
+        std::string key = (i < defs.size() && !defs[i].name.empty())
+                              ? defs[i].name
+                              : ("f" + std::to_string(i + 1));
         auto child = ValueToJsonbNode(fields[i], tz);
         if (!child.ok()) {
           return child.status();

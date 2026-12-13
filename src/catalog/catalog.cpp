@@ -386,10 +386,9 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTable(
   const auto it =
       snap->table_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (it == snap->table_id_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "table \"" + std::string(norm_schema) + "." + std::string(name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "table \"" + std::string(norm_schema) + "." +
+                             std::string(name) + "\" does not exist");
   }
   return snap->tables_by_id.at(it->second);
 }
@@ -417,10 +416,9 @@ std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables(
       out.push_back(tbl);
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) {
-              return a->table_id < b->table_id;
-            });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->table_id < b->table_id;
+  });
   return out;
 }
 
@@ -432,10 +430,9 @@ Result<IndexCatalogEntry> Catalog::GetIndex(std::string_view schema,
   const auto it = snap->index_loc_by_name.find(
       CatalogSchemaObjectView{norm_schema, index_name});
   if (it == snap->index_loc_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_OBJECT,
-        "index \"" + std::string(norm_schema) + "." + std::string(index_name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "index \"" + std::string(norm_schema) + "." +
+                             std::string(index_name) + "\" does not exist");
   }
   const auto& tbl = snap->tables_by_id.at(it->second.table_id);
   for (const IndexCatalogEntry& idx : tbl->indexes) {
@@ -443,10 +440,9 @@ Result<IndexCatalogEntry> Catalog::GetIndex(std::string_view schema,
       return idx;
     }
   }
-  return Status::Error(
-      SqlState::UNDEFINED_OBJECT,
-      "index \"" + std::string(norm_schema) + "." + std::string(index_name) +
-          "\" does not exist");
+  return Status::Error(SqlState::UNDEFINED_OBJECT,
+                       "index \"" + std::string(norm_schema) + "." +
+                           std::string(index_name) + "\" does not exist");
 }
 
 Result<SequenceCatalogEntry> Catalog::GetSequence(
@@ -454,13 +450,12 @@ Result<SequenceCatalogEntry> Catalog::GetSequence(
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
   auto snap = SnapshotForContext(ctx);
-  const auto it = snap->seq_id_by_name.find(
-      CatalogSchemaObjectView{norm_schema, seq_name});
+  const auto it =
+      snap->seq_id_by_name.find(CatalogSchemaObjectView{norm_schema, seq_name});
   if (it == snap->seq_id_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "sequence \"" + std::string(norm_schema) + "." + std::string(seq_name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "sequence \"" + std::string(norm_schema) + "." +
+                             std::string(seq_name) + "\" does not exist");
   }
   return snap->sequences_by_id.at(it->second);
 }
@@ -525,10 +520,10 @@ Result<ResolvedExtendedStat> Catalog::GetExtendedStat(
   const auto it = snap->ext_stat_loc_by_name.find(
       CatalogSchemaObjectView{norm_schema, stat_name});
   if (it == snap->ext_stat_loc_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_OBJECT,
-        "statistics object \"" + std::string(norm_schema) + "." +
-            std::string(stat_name) + "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "statistics object \"" + std::string(norm_schema) +
+                             "." + std::string(stat_name) +
+                             "\" does not exist");
   }
   const auto& tbl = snap->tables_by_id.at(it->second.table_id);
   for (const ExtendedStatDef& def : tbl->extended_stats) {
@@ -614,10 +609,9 @@ Catalog::ListTablesWithExtendedStatsInSchema(std::string_view schema_name,
       }
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) {
-              return a->table_id < b->table_id;
-            });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->table_id < b->table_id;
+  });
   return out;
 }
 
@@ -682,10 +676,9 @@ Result<std::string> Catalog::ResolveCreationSchema(
   if (!explicit_schema.empty()) {
     if (explicit_schema == kPgCatalogSchema ||
         IsReservedSchemaName(explicit_schema)) {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot create object in system schema \"" +
-              std::string(explicit_schema) + "\"");
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot create object in system schema \"" +
+                               std::string(explicit_schema) + "\"");
     }
     if (!snap->schema_id_by_name.contains(explicit_schema)) {
       return Status::Error(
@@ -951,10 +944,9 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::GetView(
   const auto it =
       snap->view_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (it == snap->view_id_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "view \"" + std::string(norm_schema) + "." + std::string(name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "view \"" + std::string(norm_schema) + "." +
+                             std::string(name) + "\" does not exist");
   }
   return snap->views_by_id.at(it->second);
 }
@@ -982,10 +974,9 @@ std::vector<std::shared_ptr<const ViewCatalogEntry>> Catalog::ListViews(
       out.push_back(v);
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) {
-              return a->view_id < b->view_id;
-            });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->view_id < b->view_id;
+  });
   return out;
 }
 
@@ -1137,10 +1128,9 @@ Catalog::ListViewsDependingOnSchema(std::string_view schema,
       out.push_back(v);
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) {
-              return a->view_id < b->view_id;
-            });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->view_id < b->view_id;
+  });
   return out;
 }
 
@@ -1163,8 +1153,8 @@ Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::ResolveCompositeType(
     if (sch == kPgCatalogSchema) {
       continue;
     }
-    if (const auto it = snap->type_id_by_name.find(
-            CatalogSchemaObjectView{sch, type_name});
+    if (const auto it =
+            snap->type_id_by_name.find(CatalogSchemaObjectView{sch, type_name});
         it != snap->type_id_by_name.end()) {
       return snap->types_by_id.at(it->second);
     }
@@ -1183,10 +1173,9 @@ Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::GetCompositeType(
   const auto it = snap->type_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, type_name});
   if (it == snap->type_id_by_name.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_OBJECT,
-        "type \"" + std::string(norm_schema) + "." + std::string(type_name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "type \"" + std::string(norm_schema) + "." +
+                             std::string(type_name) + "\" does not exist");
   }
   return snap->types_by_id.at(it->second);
 }
@@ -1214,10 +1203,9 @@ Catalog::ListCompositeTypes(CatalogReadContext ctx) const {
       out.push_back(ct);
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) {
-              return a->type_id < b->type_id;
-            });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->type_id < b->type_id;
+  });
   return out;
 }
 
@@ -1301,14 +1289,12 @@ bool Catalog::IsTableStatsVisibleForTxn(uint32_t table_id,
       }
       const auto vis_ep_it = visible->table_epochs.find(table_id);
       const auto latest_ep_it = latest->table_epochs.find(table_id);
-      const uint64_t vis_epoch =
-          (vis_ep_it != visible->table_epochs.end())
-              ? vis_ep_it->second.schema_epoch
-              : 0u;
-      const uint64_t latest_epoch =
-          (latest_ep_it != latest->table_epochs.end())
-              ? latest_ep_it->second.schema_epoch
-              : 0u;
+      const uint64_t vis_epoch = (vis_ep_it != visible->table_epochs.end())
+                                     ? vis_ep_it->second.schema_epoch
+                                     : 0u;
+      const uint64_t latest_epoch = (latest_ep_it != latest->table_epochs.end())
+                                        ? latest_ep_it->second.schema_epoch
+                                        : 0u;
       if (vis_epoch != latest_epoch) {
         return false;
       }
@@ -1415,8 +1401,7 @@ Result<int64_t> Catalog::NextVal(uint32_t seq_id, Transaction* txn) {
   // Hot OLTP fast path: when the transaction has no uncommitted DDL overlay,
   // bypass `CatalogStore::snapshot_mu_` completely and allocate directly from
   // `SequenceManager`'s 64-shard lock-free packed-CAS atomic lease.
-  if (txn == nullptr ||
-      (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
+  if (txn == nullptr || (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
     return seq_mgr_->NextValFastById(seq_id);
   }
 
@@ -1450,8 +1435,7 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id, Transaction* txn) {
   // allocate directly from the eagerly registered `AtomicRowIdSlot` in
   // `SequenceManager` (symmetric with `NextValFastById`, preventing any
   // post-`DROP TABLE` slot resurrection).
-  if (txn == nullptr ||
-      (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
+  if (txn == nullptr || (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
     return seq_mgr_->AllocateRowIdFastById(table_id);
   }
 

@@ -140,10 +140,8 @@ class BufferingDrainOp final : public PhysicalOperator {
 
 TEST(CompactAggJoinUnitTest, RowLayoutVectorHelpersAndOffsetTargetedTransfers) {
   const std::vector<LogicalType> types = {
-      LogicalType{TypeId::INT4},
-      LogicalType{TypeId::FLOAT8},
-      LogicalType{TypeId::INTERVAL},
-      LogicalType{TypeId::JSONB},
+      LogicalType{TypeId::INT4},     LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::INTERVAL}, LogicalType{TypeId::JSONB},
       LogicalType{TypeId::TEXT},
   };
   RowLayout layout(types);
@@ -186,8 +184,10 @@ TEST(CompactAggJoinUnitTest, RowLayoutVectorHelpersAndOffsetTargetedTransfers) {
   EXPECT_EQ(h_vec0, h_vec1);
   EXPECT_EQ(h_vec0, h_cmp0);
 
-  EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(col.RowPtr(id0), 0, vecs, 1));
-  EXPECT_TRUE(layout.EqualCompactRowRanges(col.RowPtr(id0), col.RowPtr(id1), 1, 3));
+  EXPECT_TRUE(
+      layout.EqualCompactRowRangeToVectors(col.RowPtr(id0), 0, vecs, 1));
+  EXPECT_TRUE(
+      layout.EqualCompactRowRanges(col.RowPtr(id0), col.RowPtr(id1), 1, 3));
 
   // Verify `SerializeVectorTuple` -> `DeserializeRowToChunkAt` and
   // `WriteCompactRowToChunkAt` targeting non-zero destination column offset 2.
@@ -226,7 +226,8 @@ TEST(CompactAggJoinUnitTest, PipelineExecuteAndPullNextChunkDrainStateMachine) {
     bool d2_closed = false;
 
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
-    ops.push_back(std::make_unique<BufferingDrainOp>(2, 2, &d1_calls, &d1_closed));
+    ops.push_back(
+        std::make_unique<BufferingDrainOp>(2, 2, &d1_calls, &d1_closed));
     ops.push_back(std::make_unique<PhysicalLimit>(
         std::optional<int64_t>{5}, std::optional<int64_t>{0},
         std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
@@ -316,13 +317,13 @@ TEST(CompactAggJoinUnitTest,
   // 1. All 13 scalar types + `SQL_NULL` + NULL cells + `NaN` + embedded `\0`
   //    in `BYTEA` + `CONSTANT` and `DICTIONARY` vectors.
   const std::vector<LogicalType> all_types = {
-      LogicalType{TypeId::BOOLEAN},     LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT8},        LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::BOOLEAN},        LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},           LogicalType{TypeId::FLOAT8},
       LogicalType{TypeId::NUMERIC, 18, 2}, LogicalType{TypeId::DATE},
-      LogicalType{TypeId::TIMESTAMP},   LogicalType{TypeId::TIMESTAMPTZ},
-      LogicalType{TypeId::INTERVAL},    LogicalType{TypeId::UUID},
-      LogicalType{TypeId::TEXT},        LogicalType{TypeId::BYTEA},
-      LogicalType{TypeId::JSONB},       LogicalType{TypeId::SQL_NULL},
+      LogicalType{TypeId::TIMESTAMP},      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},       LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},           LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},          LogicalType{TypeId::SQL_NULL},
   };
   RowLayout layout(all_types);
   TupleDataCollection col(layout);
@@ -347,18 +348,18 @@ TEST(CompactAggJoinUnitTest,
     vecs[5].SetDate(r, 19723);
     vecs[6].SetTimestamp(r, 1700000000123456LL);
     vecs[7].SetTimestampTz(r, 1700000000654321LL);
-    vecs[8].SetInterval(r, (r == 0) ? PgInterval{1, 0, 0} : PgInterval{0, 30, 0});
+    vecs[8].SetInterval(r,
+                        (r == 0) ? PgInterval{1, 0, 0} : PgInterval{0, 30, 0});
     vecs[9].SetUuid(r, uuid_val);
     vecs[10].SetText(r, "short");
     vecs[11].SetBytea(r, bytea_with_nul);
     vecs[12].SetJsonb(
-        r, (r == 0)
-               ? Value::ParseFromText(TypeId::JSONB, "{\"a\":1}")
-                     .value()
-                     .GetJsonb()
-               : Value::ParseFromText(TypeId::JSONB, "{\"a\":1.0}")
-                     .value()
-                     .GetJsonb());
+        r, (r == 0) ? Value::ParseFromText(TypeId::JSONB, "{\"a\":1}")
+                          .value()
+                          .GetJsonb()
+                    : Value::ParseFromText(TypeId::JSONB, "{\"a\":1.0}")
+                          .value()
+                          .GetJsonb());
     vecs[13].SetNull(r);
   }
 
@@ -436,10 +437,9 @@ TEST(CompactAggJoinUnitTest,
   EXPECT_EQ(dst.data(9).GetUuid(0), uuid_val);
   EXPECT_EQ(dst.data(10).GetText(0), "short");
   EXPECT_EQ(dst.data(11).GetBytea(0), bytea_with_nul);
-  EXPECT_EQ(dst.data(12).GetJsonb(0),
-            Value::ParseFromText(TypeId::JSONB, "{\"a\":1}")
-                .value()
-                .GetJsonb());
+  EXPECT_EQ(
+      dst.data(12).GetJsonb(0),
+      Value::ParseFromText(TypeId::JSONB, "{\"a\":1}").value().GetJsonb());
   EXPECT_TRUE(dst.data(13).IsNull(0));
   for (size_t c = 0; c < all_types.size(); ++c) {
     EXPECT_TRUE(dst.data(c).IsNull(1));
@@ -469,13 +469,14 @@ TEST(CompactAggJoinUnitTest,
   EXPECT_TRUE(empty_layout.EqualCompactRowRangeToVectors(empty_col.RowPtr(eid),
                                                          0, empty_vecs, 0));
   std::string empty_ser;
-  ASSERT_TRUE(empty_layout.SerializeVectorTuple(empty_vecs, 0, &empty_ser).ok());
+  ASSERT_TRUE(
+      empty_layout.SerializeVectorTuple(empty_vecs, 0, &empty_ser).ok());
   EXPECT_TRUE(empty_ser.empty());
   DataChunk empty_dst;
   empty_dst.Initialize(empty_types, 1);
-  ASSERT_TRUE(empty_layout.DeserializeRowToChunkAt(empty_ser, 0, 0, &empty_dst,
-                                                   0, 0)
-                  .ok());
+  ASSERT_TRUE(
+      empty_layout.DeserializeRowToChunkAt(empty_ser, 0, 0, &empty_dst, 0, 0)
+          .ok());
 }
 
 TEST(CompactAggJoinUnitTest,
@@ -697,14 +698,22 @@ TEST(CompactAggJoinUnitTest, RowLayoutAll17TypesCrossPathHashParity) {
   // Covers all 16 valid/usable types + `SQL_NULL` (17 TypeIds total including
   // `INVALID` tested separately via detached vector below).
   const std::vector<LogicalType> types = {
-      LogicalType{TypeId::BOOLEAN},        LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT8},           LogicalType{TypeId::FLOAT8},
-      LogicalType{TypeId::NUMERIC, 18, 2}, LogicalType{TypeId::DATE},
-      LogicalType{TypeId::TIMESTAMP},      LogicalType{TypeId::TIMESTAMPTZ},
-      LogicalType{TypeId::INTERVAL},       LogicalType{TypeId::UUID},
-      LogicalType{TypeId::TEXT},           LogicalType{TypeId::BYTEA},
-      LogicalType{TypeId::JSONB},          arr_type,
-      struct_type,                         LogicalType{TypeId::SQL_NULL},
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::NUMERIC, 18, 2},
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+      arr_type,
+      struct_type,
+      LogicalType{TypeId::SQL_NULL},
   };
 
   constexpr size_t kRows = 4;
@@ -873,41 +882,44 @@ TEST(CompactAggJoinUnitTest, RowLayoutAll17TypesCrossPathHashParity) {
     // across `HashVectorTuple`, fused `FLAT && all_valid` batch, unified batch,
     // and `HashCompactRowRange`, including `-0.0 == +0.0`, `qnan1 == qnan2`,
     // and `1 mon == 30 days`.
-    auto verify_single_fixed = [&]<TypeId T>(LogicalType lt,
-                                             typename TypeTraits<T>::VectorStorageType v0,
-                                             typename TypeTraits<T>::VectorStorageType v1) {
-      const std::vector<LogicalType> single_types = {lt};
-      RowLayout single_layout(single_types);
-      DataChunk sc;
-      sc.Initialize(single_types, 2);
-      sc.SetCardinality(2);
-      using StorageT = typename TypeTraits<T>::VectorStorageType;
-      sc.data(0).GetData<StorageT>()[0] = v0;
-      sc.data(0).GetData<StorageT>()[1] = v1;
+    auto verify_single_fixed =
+        [&]<TypeId T>(LogicalType lt,
+                      typename TypeTraits<T>::VectorStorageType v0,
+                      typename TypeTraits<T>::VectorStorageType v1) {
+          const std::vector<LogicalType> single_types = {lt};
+          RowLayout single_layout(single_types);
+          DataChunk sc;
+          sc.Initialize(single_types, 2);
+          sc.SetCardinality(2);
+          using StorageT = typename TypeTraits<T>::VectorStorageType;
+          sc.data(0).GetData<StorageT>()[0] = v0;
+          sc.data(0).GetData<StorageT>()[1] = v1;
 
-      TupleDataCollection stdc(single_layout);
-      stdc.AppendChunk(sc);
+          TupleDataCollection stdc(single_layout);
+          stdc.AppendChunk(sc);
 
-      UnifiedVectorFormat sfmt;
-      sc.data(0).ToUnifiedFormat(2, &sfmt);
-      uint64_t bh[2] = {};
-      uint64_t uh[2] = {};
-      single_layout.HashVectorTupleBatch(sc.columns(), 2, seed, bh);
-      single_layout.HashVectorTupleBatchUnified(
-          sc.columns(), std::span<const UnifiedVectorFormat>(&sfmt, 1), 2, seed,
-          uh);
+          UnifiedVectorFormat sfmt;
+          sc.data(0).ToUnifiedFormat(2, &sfmt);
+          uint64_t bh[2] = {};
+          uint64_t uh[2] = {};
+          single_layout.HashVectorTupleBatch(sc.columns(), 2, seed, bh);
+          single_layout.HashVectorTupleBatchUnified(
+              sc.columns(), std::span<const UnifiedVectorFormat>(&sfmt, 1), 2,
+              seed, uh);
 
-      const uint64_t hs0 = RowLayout::HashSingleFixedValue<T>(v0, seed);
-      const uint64_t hs1 = RowLayout::HashSingleFixedValue<T>(v1, seed);
-      EXPECT_EQ(hs0, single_layout.HashVectorTuple(sc.columns(), 0, seed));
-      EXPECT_EQ(hs0, single_layout.HashCompactRowRange(stdc.RowPtr(0), 0, 1, seed));
-      EXPECT_EQ(hs0, bh[0]);
-      EXPECT_EQ(hs0, uh[0]);
-      EXPECT_EQ(hs1, single_layout.HashVectorTuple(sc.columns(), 1, seed));
-      EXPECT_EQ(hs1, single_layout.HashCompactRowRange(stdc.RowPtr(1), 0, 1, seed));
-      EXPECT_EQ(hs1, bh[1]);
-      EXPECT_EQ(hs1, uh[1]);
-    };
+          const uint64_t hs0 = RowLayout::HashSingleFixedValue<T>(v0, seed);
+          const uint64_t hs1 = RowLayout::HashSingleFixedValue<T>(v1, seed);
+          EXPECT_EQ(hs0, single_layout.HashVectorTuple(sc.columns(), 0, seed));
+          EXPECT_EQ(hs0, single_layout.HashCompactRowRange(stdc.RowPtr(0), 0, 1,
+                                                           seed));
+          EXPECT_EQ(hs0, bh[0]);
+          EXPECT_EQ(hs0, uh[0]);
+          EXPECT_EQ(hs1, single_layout.HashVectorTuple(sc.columns(), 1, seed));
+          EXPECT_EQ(hs1, single_layout.HashCompactRowRange(stdc.RowPtr(1), 0, 1,
+                                                           seed));
+          EXPECT_EQ(hs1, bh[1]);
+          EXPECT_EQ(hs1, uh[1]);
+        };
 
     verify_single_fixed.template operator()<TypeId::BOOLEAN>(
         LogicalType{TypeId::BOOLEAN}, uint8_t{0}, uint8_t{1});
@@ -1058,8 +1070,7 @@ TEST(CompactAggJoinUnitTest, TupleDataCollectionPowerOf2RowPtrWideRowsAndMove) {
   };
   TupleDataCollection tdc(types, &pool);
   EXPECT_TRUE(std::has_single_bit(tdc.rows_per_block()));
-  EXPECT_EQ(tdc.block_bytes(),
-            tdc.rows_per_block() * tdc.layout().row_width());
+  EXPECT_EQ(tdc.block_bytes(), tdc.rows_per_block() * tdc.layout().row_width());
 
   const size_t rpb = tdc.rows_per_block();
   const size_t total_rows = rpb * 2 + 19;
@@ -1109,7 +1120,8 @@ TEST(CompactAggJoinUnitTest, TupleDataCollectionPowerOf2RowPtrWideRowsAndMove) {
   EXPECT_EQ(pool.UsedBytes(), 0u);
 
   // 3. Wide rows (`row_width > 64 KiB` => `rows_per_block == 1`).
-  std::vector<LogicalType> wide_types(4500, LogicalType{TypeId::NUMERIC, 18, 2});
+  std::vector<LogicalType> wide_types(4500,
+                                      LogicalType{TypeId::NUMERIC, 18, 2});
   TupleDataCollection wide_tdc(wide_types, &pool);
   EXPECT_EQ(wide_tdc.rows_per_block(), 1u);
   EXPECT_EQ(wide_tdc.block_bytes(), wide_tdc.layout().row_width());
@@ -1139,17 +1151,22 @@ TEST(CompactAggJoinUnitTest, TupleDataCollectionPowerOf2RowPtrWideRowsAndMove) {
   EXPECT_EQ(pool.UsedBytes(), 0u);
 }
 
-TEST(CompactAggJoinUnitTest, UnifiedEqualityAndAppendAcrossLayoutsAndComposites) {
+TEST(CompactAggJoinUnitTest,
+     UnifiedEqualityAndAppendAcrossLayoutsAndComposites) {
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_type = LogicalType::Struct({
       StructField{"id", LogicalType{TypeId::INT4}},
       StructField{"tag", LogicalType{TypeId::TEXT}},
   });
   const std::vector<LogicalType> types = {
-      LogicalType{TypeId::INT4},     LogicalType{TypeId::TEXT},
-      LogicalType{TypeId::BYTEA},    LogicalType{TypeId::JSONB},
-      arr_type,                      struct_type,
-      LogicalType{TypeId::SQL_NULL}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+      arr_type,
+      struct_type,
+      LogicalType{TypeId::SQL_NULL},
+      LogicalType{TypeId::INT8},
   };
 
   RowLayout layout(types);
@@ -1206,7 +1223,8 @@ TEST(CompactAggJoinUnitTest, UnifiedEqualityAndAppendAcrossLayoutsAndComposites)
     vecs[6].SetNull(r);
   }
 
-  vecs.emplace_back(Value::Null(LogicalType{TypeId::INT8}));  // col 7: CONST NULL
+  vecs.emplace_back(
+      Value::Null(LogicalType{TypeId::INT8}));  // col 7: CONST NULL
 
   std::vector<UnifiedVectorFormat> fmts(types.size());
   for (size_t c = 0; c < types.size(); ++c) {
@@ -1217,7 +1235,8 @@ TEST(CompactAggJoinUnitTest, UnifiedEqualityAndAppendAcrossLayoutsAndComposites)
     const uint64_t vid = tdc_vec.AppendRowFromVectors(vecs, r);
     const uint64_t uid = tdc_uni.AppendRowFromUnified(vecs, fmts, r);
     EXPECT_EQ(vid, uid);
-    EXPECT_TRUE(layout.EqualCompactRows(tdc_vec.RowPtr(vid), tdc_uni.RowPtr(uid)))
+    EXPECT_TRUE(
+        layout.EqualCompactRows(tdc_vec.RowPtr(vid), tdc_uni.RowPtr(uid)))
         << "row=" << r;
 
     for (size_t probe_r = 0; probe_r < 3; ++probe_r) {
@@ -1231,13 +1250,12 @@ TEST(CompactAggJoinUnitTest, UnifiedEqualityAndAppendAcrossLayoutsAndComposites)
   }
 }
 
-TEST(CompactAggJoinUnitTest, ColumnMajorAppendChunkAndTryAppendChunkOomRollback) {
+TEST(CompactAggJoinUnitTest,
+     ColumnMajorAppendChunkAndTryAppendChunkOomRollback) {
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
   const std::vector<LogicalType> types = {
-      LogicalType{TypeId::INT4},
-      LogicalType{TypeId::TEXT},
-      LogicalType{TypeId::BOOLEAN},
-      arr_type,
+      LogicalType{TypeId::INT4},     LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BOOLEAN},  arr_type,
       LogicalType{TypeId::SQL_NULL},
   };
 
@@ -1264,13 +1282,13 @@ TEST(CompactAggJoinUnitTest, ColumnMajorAppendChunkAndTryAppendChunkOomRollback)
         chunk.data(3).SetNull(r);
       } else {
         chunk.data(0).SetInt4(r, static_cast<int32_t>(r * 3 - 50));
-        chunk.data(1).SetText(
-            r, (r % 2 == 0) ? ("s" + std::to_string(r))
-                            : ("long_out_of_line_payload_" + std::to_string(r)));
+        chunk.data(1).SetText(r, (r % 2 == 0) ? ("s" + std::to_string(r))
+                                              : ("long_out_of_line_payload_" +
+                                                 std::to_string(r)));
         chunk.data(2).SetBool(r, (r % 3) == 1);
-        chunk.data(3).SetArray(
-            r, {Value::MakeInt4(static_cast<int32_t>(r)),
-                Value::MakeInt4(static_cast<int32_t>(r + 1))});
+        chunk.data(3).SetArray(r,
+                               {Value::MakeInt4(static_cast<int32_t>(r)),
+                                Value::MakeInt4(static_cast<int32_t>(r + 1))});
       }
       chunk.data(4).SetNull(r);
     }
@@ -1480,7 +1498,8 @@ TEST(CompactAggJoinUnitTest, HashJoinSingleFdParallelAndOuterNullKeySpill) {
       // NULL-key build partition, with zero live scratch memory post-Finalize.
       EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
       EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
-      EXPECT_EQ(state->build_part_handles.size(), HashJoinState::kNumPartitions);
+      EXPECT_EQ(state->build_part_handles.size(),
+                HashJoinState::kNumPartitions);
       EXPECT_EQ(state->null_key_build_handle.RecordCount(), 256u);
 
       auto probe_op = std::make_unique<HashJoinProbeOp>(
@@ -1680,8 +1699,7 @@ TEST(CompactAggJoinUnitTest, HashJoinSingleFdParallelAndOuterNullKeySpill) {
             out.Initialize(out_types, kStandardVectorSize);
             const int32_t base = static_cast<int32_t>(wid) * 1536 + 1;
             for (int32_t off = 0; off < 1536; off += 256) {
-              DataChunk p_in =
-                  make_chunk(base + off, 256, /*null_mod=*/0, 'P');
+              DataChunk p_in = make_chunk(base + off, 256, /*null_mod=*/0, 'P');
               while (true) {
                 auto r = probe_workers[wid]->Execute(p_in, &out);
                 if (!r.ok()) {

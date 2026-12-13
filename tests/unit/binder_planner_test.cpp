@@ -18,8 +18,8 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog_test_helpers.hpp"
-#include "parser/parser.hpp"
 #include "optimizer/planner.hpp"
+#include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;
@@ -164,7 +164,8 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
           .ok());
 
   auto stmts =
-      Parser::Parse("SELECT *, l.*, l.b AS msg FROM public.logs AS l WHERE l.a > 0")
+      Parser::Parse(
+          "SELECT *, l.*, l.b AS msg FROM public.logs AS l WHERE l.a > 0")
           .value();
   auto bound = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
@@ -201,16 +202,19 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
   // SELECT * without FROM -> 42601; column ref without FROM -> 42703;
   // missing FROM table -> 42P01.
   auto star_no_from = Parser::Parse("SELECT *").value();
-  EXPECT_EQ(Binder::Bind(*star_no_from[0], env.catalog->View()).status().sql_state(),
-            SqlState::SYNTAX_ERROR);
+  EXPECT_EQ(
+      Binder::Bind(*star_no_from[0], env.catalog->View()).status().sql_state(),
+      SqlState::SYNTAX_ERROR);
 
   auto col_no_from = Parser::Parse("SELECT x").value();
-  EXPECT_EQ(Binder::Bind(*col_no_from[0], env.catalog->View()).status().sql_state(),
-            SqlState::UNDEFINED_COLUMN);
+  EXPECT_EQ(
+      Binder::Bind(*col_no_from[0], env.catalog->View()).status().sql_state(),
+      SqlState::UNDEFINED_COLUMN);
 
   auto missing_tbl = Parser::Parse("SELECT 1 FROM ghost").value();
-  EXPECT_EQ(Binder::Bind(*missing_tbl[0], env.catalog->View()).status().sql_state(),
-            SqlState::UNDEFINED_TABLE);
+  EXPECT_EQ(
+      Binder::Bind(*missing_tbl[0], env.catalog->View()).status().sql_state(),
+      SqlState::UNDEFINED_TABLE);
 }
 
 TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
@@ -229,38 +233,37 @@ TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
           .ok());
 
   // Valid promotions, NULL comparisons, string-literal unknown coercion, casts.
-  auto ok_stmts = Parser::Parse(
-      "SELECT i4 + i8, i8 * f8, i4 = '42', 't' = b, NULL = NULL, "
-      "       i4 IS NULL, f8::INT4, s::INT8 "
-      "FROM t WHERE NULL AND (i4 = 1 OR NOT b)")
-      .value();
+  auto ok_stmts =
+      Parser::Parse(
+          "SELECT i4 + i8, i8 * f8, i4 = '42', 't' = b, NULL = NULL, "
+          "       i4 IS NULL, f8::INT4, s::INT8 "
+          "FROM t WHERE NULL AND (i4 = 1 OR NOT b)")
+          .value();
   auto ok_bound = Binder::Bind(*ok_stmts[0], env.catalog->View());
   ASSERT_TRUE(ok_bound.ok()) << ok_bound.status().message();
   auto* sel = static_cast<const BoundSelect*>(ok_bound.value().get());
   ASSERT_EQ(sel->select_list.size(), 8u);
   EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
   EXPECT_EQ(sel->select_list[1].expr->return_type, LogicalType{TypeId::FLOAT8});
-  EXPECT_EQ(sel->select_list[2].expr->return_type, LogicalType{TypeId::BOOLEAN});
-  EXPECT_EQ(sel->select_list[3].expr->return_type, LogicalType{TypeId::BOOLEAN});
-  EXPECT_EQ(sel->select_list[4].expr->return_type, LogicalType{TypeId::BOOLEAN});
-  EXPECT_EQ(sel->select_list[5].expr->return_type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[2].expr->return_type,
+            LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[3].expr->return_type,
+            LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[4].expr->return_type,
+            LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[5].expr->return_type,
+            LogicalType{TypeId::BOOLEAN});
   EXPECT_EQ(sel->select_list[6].expr->return_type, LogicalType{TypeId::INT4});
   EXPECT_EQ(sel->select_list[7].expr->return_type, LogicalType{TypeId::INT8});
 
   // Type / operator mismatches -> 42883 (UNDEFINED_FUNCTION).
   const char* type_err_queries[] = {
-      "SELECT i4 + s FROM t",
-      "SELECT 1 + 'abc'",
-      "SELECT b + 1 FROM t",
-      "SELECT -s FROM t",
-      "SELECT +b FROM t",
-      "SELECT f8 % 2 FROM t",
-      "SELECT i4 = s FROM t",
-      "SELECT i4 < b FROM t",
-      "SELECT i4 FROM t WHERE i4",
-      "SELECT i4 FROM t WHERE s",
-      "SELECT i4 FROM t WHERE 1",
-      "SELECT i4 FROM t WHERE i4 AND b",
+      "SELECT i4 + s FROM t",      "SELECT 1 + 'abc'",
+      "SELECT b + 1 FROM t",       "SELECT -s FROM t",
+      "SELECT +b FROM t",          "SELECT f8 % 2 FROM t",
+      "SELECT i4 = s FROM t",      "SELECT i4 < b FROM t",
+      "SELECT i4 FROM t WHERE i4", "SELECT i4 FROM t WHERE s",
+      "SELECT i4 FROM t WHERE 1",  "SELECT i4 FROM t WHERE i4 AND b",
       "SELECT NOT i4 FROM t",
   };
   for (const char* sql : type_err_queries) {
@@ -294,7 +297,8 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
   // Coercion converts '7'::INT8 or INT4->TEXT if needed; omitted 'price' gets
   // typed NULL(FLOAT8).
   auto stmts =
-      Parser::Parse("INSERT INTO items (note, id) VALUES ('alpha', 1 + 2), (42, 4)")
+      Parser::Parse(
+          "INSERT INTO items (note, id) VALUES ('alpha', 1 + 2), (42, 4)")
           .value();
   auto bound = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
@@ -309,8 +313,8 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
   ASSERT_EQ(physical.value()->children.size(), 1u);
   ASSERT_EQ(physical.value()->children[0]->kind, PhysicalPlanKind::VALUES);
 
-  auto* vals =
-      static_cast<const PhysicalValuesNode*>(physical.value()->children[0].get());
+  auto* vals = static_cast<const PhysicalValuesNode*>(
+      physical.value()->children[0].get());
   ASSERT_EQ(vals->schema.size(), 3u);
   ASSERT_EQ(vals->rows.size(), 2u);
 
@@ -320,9 +324,8 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
       static_cast<const PhysicalConstantExpr*>(vals->rows[0][0].get())->value,
       Value::MakeInt4(3));
   ASSERT_EQ(vals->rows[0][1]->kind, PhysicalExprKind::CONSTANT);
-  EXPECT_TRUE(
-      static_cast<const PhysicalConstantExpr*>(vals->rows[0][1].get())
-          ->value.IsNull());
+  EXPECT_TRUE(static_cast<const PhysicalConstantExpr*>(vals->rows[0][1].get())
+                  ->value.IsNull());
   EXPECT_EQ(vals->rows[0][1]->return_type, LogicalType{TypeId::FLOAT8});
   ASSERT_EQ(vals->rows[0][2]->kind, PhysicalExprKind::CONSTANT);
   EXPECT_EQ(
@@ -337,13 +340,15 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
 
   // Error cases for INSERT.
   auto bad_count = Parser::Parse("INSERT INTO items VALUES (1, 2.0)").value();
-  EXPECT_EQ(Binder::Bind(*bad_count[0], env.catalog->View()).status().sql_state(),
-            SqlState::SYNTAX_ERROR);
+  EXPECT_EQ(
+      Binder::Bind(*bad_count[0], env.catalog->View()).status().sql_state(),
+      SqlState::SYNTAX_ERROR);
 
   auto bad_count2 =
       Parser::Parse("INSERT INTO items (id) VALUES (1, 2)").value();
-  EXPECT_EQ(Binder::Bind(*bad_count2[0], env.catalog->View()).status().sql_state(),
-            SqlState::SYNTAX_ERROR);
+  EXPECT_EQ(
+      Binder::Bind(*bad_count2[0], env.catalog->View()).status().sql_state(),
+      SqlState::SYNTAX_ERROR);
 
   auto dup_col =
       Parser::Parse("INSERT INTO items (id, id) VALUES (1, 2)").value();
@@ -356,8 +361,9 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
 
   auto col_in_vals =
       Parser::Parse("INSERT INTO items VALUES (id, 1.0, 'a')").value();
-  EXPECT_EQ(Binder::Bind(*col_in_vals[0], env.catalog->View()).status().sql_state(),
-            SqlState::UNDEFINED_COLUMN);
+  EXPECT_EQ(
+      Binder::Bind(*col_in_vals[0], env.catalog->View()).status().sql_state(),
+      SqlState::UNDEFINED_COLUMN);
 
   auto bad_tbl = Parser::Parse("INSERT INTO ghost VALUES (1)").value();
   EXPECT_EQ(Binder::Bind(*bad_tbl[0], env.catalog->View()).status().sql_state(),
@@ -391,10 +397,10 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 1u);
     ASSERT_EQ(proj->expressions[0]->kind, PhysicalExprKind::COLUMN_REF);
-    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
-                  proj->expressions[0].get())
-                  ->col_idx,
-              1u);
+    EXPECT_EQ(
+        static_cast<const PhysicalColumnRefExpr*>(proj->expressions[0].get())
+            ->col_idx,
+        1u);
 
     ASSERT_EQ(proj->children.size(), 1u);
     ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
@@ -448,19 +454,18 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions[0]->kind, PhysicalExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(
-                  proj->expressions[0].get())
-                  ->value,
-              Value::MakeInt4(30));
+    EXPECT_EQ(
+        static_cast<const PhysicalConstantExpr*>(proj->expressions[0].get())
+            ->value,
+        Value::MakeInt4(30));
 
     ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* filter =
         static_cast<const PhysicalFilterNode*>(proj->children[0].get());
     ASSERT_EQ(filter->predicate->kind, PhysicalExprKind::CONSTANT);
-    EXPECT_EQ(
-        static_cast<const PhysicalConstantExpr*>(filter->predicate.get())
-            ->value,
-        Value::MakeBool(true));
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(filter->predicate.get())
+                  ->value,
+              Value::MakeBool(true));
 
     ASSERT_EQ(filter->children[0]->kind, PhysicalPlanKind::VALUES);
     auto* vals =
@@ -474,11 +479,13 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
   //    Also verify safe edge cases: 1 / NULL -> NULL, -(-2147483648) -> INT8(2147483648),
   //    while -((-2147483648)::INT4) and -((-9223372036854775808)::INT8) stay UNFOLDED (22003).
   {
-    auto stmts = Parser::Parse(
-        "SELECT 2147483647 + 1, 1 / 0, 1.0 / 0.0, -((-2147483648)::INT4), "
-        "       -((-9223372036854775808)::INT8), 'not_an_int'::INT4, 999999999999::INT4, "
-        "       1 / NULL, -(-2147483648)")
-        .value();
+    auto stmts =
+        Parser::Parse(
+            "SELECT 2147483647 + 1, 1 / 0, 1.0 / 0.0, -((-2147483648)::INT4), "
+            "       -((-9223372036854775808)::INT8), 'not_an_int'::INT4, "
+            "999999999999::INT4, "
+            "       1 / NULL, -(-2147483648)")
+            .value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
@@ -515,16 +522,17 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
 
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 2u);
-    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
-                  proj->expressions[0].get())
-                  ->col_idx,
-              0u);
-    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
-                  proj->expressions[1].get())
-                  ->col_idx,
-              0u);
+    EXPECT_EQ(
+        static_cast<const PhysicalColumnRefExpr*>(proj->expressions[0].get())
+            ->col_idx,
+        0u);
+    EXPECT_EQ(
+        static_cast<const PhysicalColumnRefExpr*>(proj->expressions[1].get())
+            ->col_idx,
+        0u);
 
-    auto* scan = static_cast<const PhysicalSeqScanNode*>(proj->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalSeqScanNode*>(proj->children[0].get());
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{2u}));
   }
 }
@@ -533,9 +541,10 @@ TEST(BinderPlannerTest, CreateAndDropTableBinding) {
   TempCatalogEnv env("rocksql_bp_ddl_test");
 
   auto stmts = Parser::Parse(
-      "CREATE TABLE IF NOT EXISTS users (id INT, name TEXT, PRIMARY KEY (id));"
-      "DROP TABLE IF EXISTS users;")
-      .value();
+                   "CREATE TABLE IF NOT EXISTS users (id INT, name TEXT, "
+                   "PRIMARY KEY (id));"
+                   "DROP TABLE IF EXISTS users;")
+                   .value();
 
   auto b_create = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(b_create.ok()) << b_create.status().message();

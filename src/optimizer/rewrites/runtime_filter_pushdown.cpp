@@ -533,9 +533,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
                                        inside_inlj_inner);
       }
 
-      const bool allow_cross =
-          (mj.join_type == JoinType::INNER) ||
-          (trace_left && mj.join_type == JoinType::SEMI);
+      const bool allow_cross = (mj.join_type == JoinType::INNER) ||
+                               (trace_left && mj.join_type == JoinType::SEMI);
       if (allow_cross) {
         const size_t n_keys =
             std::min(mj.left_keys.size(), mj.right_keys.size());
@@ -755,7 +754,8 @@ template <typename NodeT>
   // so they are gated by total scaled probe cardinality instead.
   if (!target.is_inlj_inner &&
       scan_node->kind == PhysicalPlanKind::INDEX_SCAN) {
-    const auto& idx_scan = static_cast<const PhysicalIndexScanNode&>(*scan_node);
+    const auto& idx_scan =
+        static_cast<const PhysicalIndexScanNode&>(*scan_node);
     if (idx_scan.spec.AllPointLookups() &&
         idx_scan.spec.ranges.size() < kMinParallelIndexPointKeys) {
       return true;
@@ -797,7 +797,8 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
       };
       // Deterministic scan order for composite RF emission.
       std::vector<PhysicalPlanNode*> scan_order;
-      ankerl::unordered_dense::map<PhysicalPlanNode*, std::vector<ScanCompositeEntry>>
+      ankerl::unordered_dense::map<PhysicalPlanNode*,
+                                   std::vector<ScanCompositeEntry>>
           scan_keys;
 
       const size_t n_keys =
@@ -825,9 +826,9 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         const uint32_t probe_col =
             static_cast<const PhysicalColumnRefExpr&>(*p_key).col_idx;
         std::vector<RfTargetScan> traced_targets;
-        TraceProbeColumnToScans<PhysicalPlanNode>(
-            hj.children[1].get(), probe_col, b_key->return_type,
-            &traced_targets);
+        TraceProbeColumnToScans<PhysicalPlanNode>(hj.children[1].get(),
+                                                  probe_col, b_key->return_type,
+                                                  &traced_targets);
 
         std::vector<RfTargetScan> targets;
         targets.reserve(traced_targets.size());
@@ -846,10 +847,9 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         const uint32_t fid = (*next_filter_id)++;
         hj.rf_builds.push_back(RuntimeFilterBuildSpec{fid, k});
         for (const RfTargetScan& target : targets) {
-          AttachProbeSpecToScan(
-              target.scan_node,
-              RuntimeFilterProbeSpec{fid, target.probe_col_idx,
-                                     target.table_col_idx});
+          AttachProbeSpecToScan(target.scan_node, RuntimeFilterProbeSpec{
+                                                      fid, target.probe_col_idx,
+                                                      target.table_col_idx});
 
           auto [it, inserted] = scan_keys.try_emplace(target.scan_node);
           if (inserted) {
@@ -892,8 +892,8 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
           t_cols.push_back(e.table_col_idx);
         }
         const uint32_t comp_fid = (*next_filter_id)++;
-        hj.rf_builds.push_back(RuntimeFilterBuildSpec{
-            comp_fid, b_indices[0], std::move(b_indices)});
+        hj.rf_builds.push_back(RuntimeFilterBuildSpec{comp_fid, b_indices[0],
+                                                      std::move(b_indices)});
         AttachProbeSpecToScan(
             scan_node,
             RuntimeFilterProbeSpec{comp_fid, p_cols[0], t_cols[0],
@@ -936,8 +936,7 @@ double EstimatePhysicalHashJoinRfSavings(
   // orientations), build-outer `LEFT`, and `RIGHT_ANTI` (`ANTI &&
   // output_build_first`) publish Runtime Filters onto their Probe side.
   const bool eligible_join =
-      (phys_join_type == JoinType::INNER ||
-       phys_join_type == JoinType::SEMI ||
+      (phys_join_type == JoinType::INNER || phys_join_type == JoinType::SEMI ||
        phys_join_type == JoinType::LEFT ||
        (phys_join_type == JoinType::ANTI && output_build_first));
   if (!eligible_join) {
@@ -1020,9 +1019,9 @@ double EstimatePhysicalHashJoinRfSavings(
       if (seen_scans.insert(t.scan_node).second) {
         const double scan_cost =
             t.is_inlj_inner
-                ? std::min(std::max(0.0, probe_node.estimated_cost),
-                           std::max(0.0, t.scan_node->estimated_cost *
-                                             t.loop_scale))
+                ? std::min(
+                      std::max(0.0, probe_node.estimated_cost),
+                      std::max(0.0, t.scan_node->estimated_cost * t.loop_scale))
                 : std::max(0.0, t.scan_node->estimated_cost);
         target_scan_cost += scan_cost;
       }

@@ -63,8 +63,9 @@ constexpr double kCteInlineCostThreshold = 0.95;
 // top-down recursion through nested `LogicalCteAnchor`s.
 class ScopedCteEntry {
  public:
-  ScopedCteEntry(ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
-                 uint64_t cte_id, CteProducerProperties props)
+  ScopedCteEntry(
+      ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
+      uint64_t cte_id, CteProducerProperties props)
       : map_(map), cte_id_(cte_id) {
     auto it = map_->find(cte_id_);
     if (it != map_->end()) {
@@ -116,9 +117,9 @@ class LogicalPlanCloner {
         RegisterBaseTableRemap(g.table_index, new_tbl, g.table.get());
 
         auto checks = CloneAndRemapChecks(g.check_constraints);
-        auto out = std::make_unique<LogicalGet>(
-            g.table, g.projected_col_indices, g.schema, new_tbl,
-            std::move(checks));
+        auto out =
+            std::make_unique<LogicalGet>(g.table, g.projected_col_indices,
+                                         g.schema, new_tbl, std::move(checks));
         RecordBindingPairs(g.bindings, out->bindings, out->schema);
         return out;
       }
@@ -172,7 +173,8 @@ class LogicalPlanCloner {
         const auto& cs = static_cast<const LogicalCteScan&>(node);
         if (inline_cte_id_ != 0 && cs.cte_id == inline_cte_id_ &&
             inline_producer_ != nullptr) {
-          auto prod_clone = CloneLogicalPlanWithFreshBindings(*inline_producer_);
+          auto prod_clone =
+              CloneLogicalPlanWithFreshBindings(*inline_producer_);
           if (prod_clone == nullptr ||
               prod_clone->bindings.size() != cs.bindings.size()) {
             return nullptr;
@@ -189,14 +191,15 @@ class LogicalPlanCloner {
 
         const uint64_t new_tbl = AllocateTableIndex();
         uint64_t mapped_cte_id = cs.cte_id;
-        if (auto it = cte_id_remap_.find(cs.cte_id); it != cte_id_remap_.end()) {
+        if (auto it = cte_id_remap_.find(cs.cte_id);
+            it != cte_id_remap_.end()) {
           mapped_cte_id = it->second;
         }
         std::vector<ColumnBinding> new_bindings =
             RemapExplicitBindings(cs.bindings, new_tbl);
-        auto out = std::make_unique<LogicalCteScan>(
-            mapped_cte_id, cs.cte_name, cs.alias, cs.schema, new_tbl,
-            new_bindings);
+        auto out = std::make_unique<LogicalCteScan>(mapped_cte_id, cs.cte_name,
+                                                    cs.alias, cs.schema,
+                                                    new_tbl, new_bindings);
         RecordBindingPairs(cs.bindings, out->bindings, out->schema);
         return out;
       }
@@ -562,7 +565,8 @@ class LogicalPlanCloner {
     if (table == nullptr) {
       return;
     }
-    for (uint32_t c = 0; c < static_cast<uint32_t>(table->columns.size()); ++c) {
+    for (uint32_t c = 0; c < static_cast<uint32_t>(table->columns.size());
+         ++c) {
       RecordSingleBinding(ColumnBinding{old_tbl, c}, ColumnBinding{new_tbl, c},
                           table->columns[c].type, table->columns[c].name);
     }
@@ -583,7 +587,8 @@ class LogicalPlanCloner {
     if (e == nullptr || expr_remap_.empty()) {
       return e;
     }
-    return optimizer_detail::SubstituteColumnBindings(std::move(e), expr_remap_);
+    return optimizer_detail::SubstituteColumnBindings(std::move(e),
+                                                      expr_remap_);
   }
 
   [[nodiscard]] std::unique_ptr<BoundExpr> CloneAndRemapExpr(
@@ -627,8 +632,7 @@ bool IsDeterministicUniqueSort(const LogicalSort& sort,
   ankerl::unordered_dense::set<ColumnBinding> sort_key_bindings;
   sort_key_bindings.reserve(sort.order_by.size());
   for (const BoundOrderByItem& item : sort.order_by) {
-    if (item.expr != nullptr &&
-        item.expr->kind == BoundExprKind::COLUMN_REF) {
+    if (item.expr != nullptr && item.expr->kind == BoundExprKind::COLUMN_REF) {
       sort_key_bindings.insert(
           static_cast<const BoundColumnRefExpr&>(*item.expr).binding);
     }
@@ -790,8 +794,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
           OptimizeCteRecursive(std::move(ru.children[0]), ctx, local_ctes);
       if (ru.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                       local_ctes,
-                                       SelectivityConfigFrom(ctx));
+                                       local_ctes, SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*ru.children[0]),
                                    ru.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->work_table_producers, ru.cte_id,
@@ -828,8 +831,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
 
   // 2. Derive producer properties and optimize consumer with producer in scope.
   LogicalPropertyDeriver prod_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                      local_ctes,
-                                      SelectivityConfigFrom(ctx));
+                                      local_ctes, SelectivityConfigFrom(ctx));
   const LogicalProperties prod_props = prod_deriver.Derive(*anchor.children[0]);
   {
     CteProducerProperties entry{prod_props, anchor.children[0]->bindings};
@@ -856,8 +858,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
 
   if (!CanSafelyInlineProducer(anchor.children[0].get(),
                                /*allow_nondeterministic_limit=*/
-                               ref_info.direct_refs <= 1,
-                               &prod_deriver)) {
+                               ref_info.direct_refs <= 1, &prod_deriver)) {
     return node;
   }
 
@@ -899,7 +900,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
   if (inlined_trial == nullptr) {
     return node;
   }
-  inlined_trial = NormalizeInlinedSubtree(std::move(inlined_trial), preview_ctx);
+  inlined_trial =
+      NormalizeInlinedSubtree(std::move(inlined_trial), preview_ctx);
   if (inlined_trial == nullptr) {
     return node;
   }

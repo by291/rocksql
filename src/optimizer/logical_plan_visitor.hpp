@@ -97,7 +97,8 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
         visit(gb);
       }
       for (auto& a : agg.aggregates) {
-        if (a == nullptr) continue;
+        if (a == nullptr)
+          continue;
         for (auto& arg : a->args) {
           visit(arg);
         }
@@ -115,7 +116,8 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
         visit(ob.expr);
       }
       for (auto& w : win.windows) {
-        if (w == nullptr) continue;
+        if (w == nullptr)
+          continue;
         for (auto& arg : w->args) {
           visit(arg);
         }
@@ -265,7 +267,8 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
         visit(gb);
       }
       for (const auto& a : agg.aggregates) {
-        if (a == nullptr) continue;
+        if (a == nullptr)
+          continue;
         for (const auto& arg : a->args) {
           visit(arg);
         }
@@ -283,7 +286,8 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
         visit(ob.expr);
       }
       for (const auto& w : win.windows) {
-        if (w == nullptr) continue;
+        if (w == nullptr)
+          continue;
         for (const auto& arg : w->args) {
           visit(arg);
         }

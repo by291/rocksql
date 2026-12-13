@@ -36,13 +36,13 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/status.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
-#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
@@ -73,8 +73,7 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 // Task 1: Catalog Metadata, Overlay, Savepoints, Persistence & pg_catalog Views
 // =============================================================================
 
-TEST(ExtendedStatsTest,
-     CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
+TEST(ExtendedStatsTest, CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
   const std::filesystem::path dir = MakeFreshDir("catalog_overlay_persist");
   uint32_t table_id = 0;
   uint32_t stat1_id = 0;
@@ -174,11 +173,13 @@ TEST(ExtendedStatsTest,
     d1.dependencies.push_back(
         DependencyEntry{{tbl->columns[1].col_id}, tbl->columns[2].col_id, 1.0});
     d1.mcv.push_back(MultiColMcvEntry{
-        {Value::MakeText("Shanghai"), Value::MakeText("Shanghai")}, 0.40, 0.16});
-    d1.mcv.push_back(MultiColMcvEntry{
-        {Value::Null(LogicalType{TypeId::TEXT}),
-         Value::Null(LogicalType{TypeId::TEXT})},
-        0.10, 0.01});
+        {Value::MakeText("Shanghai"), Value::MakeText("Shanghai")},
+        0.40,
+        0.16});
+    d1.mcv.push_back(MultiColMcvEntry{{Value::Null(LogicalType{TypeId::TEXT}),
+                                       Value::Null(LogicalType{TypeId::TEXT})},
+                                      0.10,
+                                      0.01});
     stats.extended_stats.push_back(std::move(d1));
 
     ExtendedStatData d2;
@@ -241,7 +242,8 @@ TEST(ExtendedStatsTest,
       EXPECT_FALSE(view.GetExtendedStat("public", "st_prov_country").ok());
 
       // RYOW `ClearTableStatsInTxn` hides stale TableStats immediately.
-      ASSERT_TRUE(db->catalog()->ClearTableStatsInTxn(table_id, txn.get()).ok());
+      ASSERT_TRUE(
+          db->catalog()->ClearTableStatsInTxn(table_id, txn.get()).ok());
       EXPECT_EQ(view.GetTableStats(table_id), nullptr);
 
       // Roll back to sp1: both the dropped stat and TableStats return intact!
@@ -394,8 +396,9 @@ TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
 
   expect_err("CREATE STATISTICS bad_1col ON a FROM s1.t",
              SqlState::INVALID_TABLE_DEFINITION);
-  expect_err("CREATE STATISTICS bad_9col ON a, b, c, d, e, f, g, h, i FROM s1.t",
-             SqlState::PROGRAM_LIMIT_EXCEEDED);
+  expect_err(
+      "CREATE STATISTICS bad_9col ON a, b, c, d, e, f, g, h, i FROM s1.t",
+      SqlState::PROGRAM_LIMIT_EXCEEDED);
   expect_err("CREATE STATISTICS bad_dupcol ON a, a FROM s1.t",
              SqlState::DUPLICATE_COLUMN);
   expect_err("CREATE STATISTICS bad_expr ON (a + 1), b FROM s1.t",
@@ -450,10 +453,9 @@ TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
     ExecOk(*sess, "BEGIN");
     ExecOk(*sess, "ALTER TABLE s1.t ALTER COLUMN c TYPE BIGINT");
     {
-      auto r_ryow = ExecOk(
-          *sess,
-          "SELECT n_distinct FROM pg_catalog.pg_stats_ext "
-          "WHERE statistics_name = 'st_ac'");
+      auto r_ryow = ExecOk(*sess,
+                           "SELECT n_distinct FROM pg_catalog.pg_stats_ext "
+                           "WHERE statistics_name = 'st_ac'");
       ASSERT_EQ(r_ryow.rows.size(), 1u);
       EXPECT_TRUE(r_ryow.rows[0][0].IsNull());
     }
@@ -507,7 +509,8 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
   {
     std::string sql = "INSERT INTO geo VALUES ";
     for (int i = 0; i < 500; ++i) {
-      if (i > 0) sql += ",";
+      if (i > 0)
+        sql += ",";
       // Skewed `(city, prov)` with exact FD `city -> prov`:
       //   40% ('Shanghai', 'Shanghai'), 30% ('Beijing', 'Beijing'),
       //   10% (NULL, NULL), 20% spread over 10 cities ('c0'..'c9' -> 'p0'..'p4').
@@ -558,10 +561,13 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
   }
 
   ExecOk(*sess, "CREATE STATISTICS st_geo ON city, prov FROM geo");
-  ExecOk(*sess, "CREATE STATISTICS st_partial (dependencies) ON p_city, p_prov FROM geo");
+  ExecOk(
+      *sess,
+      "CREATE STATISTICS st_partial (dependencies) ON p_city, p_prov FROM geo");
   ExecOk(*sess, "CREATE STATISTICS st_indep ON ind_a, ind_b FROM geo");
   ExecOk(*sess, "CREATE STATISTICS st_uniq (dependencies) ON u1, u2 FROM geo");
-  ExecOk(*sess, "CREATE STATISTICS st_nd_only (ndistinct) ON ind_a, ind_b FROM geo");
+  ExecOk(*sess,
+         "CREATE STATISTICS st_nd_only (ndistinct) ON ind_a, ind_b FROM geo");
   ExecOk(*sess, "CREATE STATISTICS st_big ON big_txt, ind_a FROM geo");
 
   ExecOk(*sess, "ANALYZE geo");
@@ -573,7 +579,8 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
 
   auto find_ext = [&](std::string_view name) -> const ExtendedStatData* {
     auto r = db->catalog()->GetExtendedStat("public", name);
-    if (!r.ok()) return nullptr;
+    if (!r.ok())
+      return nullptr;
     for (const ExtendedStatData& d : ts.extended_stats) {
       if (d.stat_id == r.value().def.stat_id) {
         return &d;
@@ -681,8 +688,9 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
            "INSERT INTO big_nd "
            "SELECT g, g % 200, (g % 200) / 4 "
            "FROM generate_series(1, 35000) AS g");
-    ExecOk(*sess, "CREATE STATISTICS st_big_nd (ndistinct, dependencies) "
-                  "ON a, b FROM big_nd");
+    ExecOk(*sess,
+           "CREATE STATISTICS st_big_nd (ndistinct, dependencies) "
+           "ON a, b FROM big_nd");
     ExecOk(*sess, "ANALYZE big_nd");
 
     auto big_tbl = db->catalog()->GetTable("public", "big_nd").value();
@@ -762,7 +770,8 @@ TEST(ExtendedStatsTest,
   {
     std::string sql = "INSERT INTO sel_t VALUES ";
     for (int i = 0; i < 500; ++i) {
-      if (i > 0) sql += ",";
+      if (i > 0)
+        sql += ",";
       std::string city_s, prov_s;
       if (i < 200) {
         city_s = "'Shanghai'";
@@ -780,9 +789,9 @@ TEST(ExtendedStatsTest,
       }
       const int score = (i < 200) ? 80 : 20;
       const int d1 = i % 20;
-      const int d2 = d1 / 2;   // 10 values, d1 -> d2 (degree 1.0)
-      const int d3 = d2 / 2;   // 5 values, d2 -> d3 (degree 1.0)
-      const int u1 = i % 10;   // s = 0.1
+      const int d2 = d1 / 2;        // 10 values, d1 -> d2 (degree 1.0)
+      const int d3 = d2 / 2;        // 5 values, d2 -> d3 (degree 1.0)
+      const int u1 = i % 10;        // s = 0.1
       const int u2 = (i / 10) % 5;  // s = 0.2
       const int u3 = (i / 50) % 2;  // s = 0.5
       sql += "(" + std::to_string(i) + "," + city_s + "," + prov_s + "," +
@@ -794,8 +803,10 @@ TEST(ExtendedStatsTest,
     ExecOk(*sess, sql);
   }
 
-  ExecOk(*sess, "CREATE STATISTICS st_mcv (mcv) ON city, prov, score FROM sel_t");
-  ExecOk(*sess, "CREATE STATISTICS st_dep (dependencies) ON d1, d2, d3 FROM sel_t");
+  ExecOk(*sess,
+         "CREATE STATISTICS st_mcv (mcv) ON city, prov, score FROM sel_t");
+  ExecOk(*sess,
+         "CREATE STATISTICS st_dep (dependencies) ON d1, d2, d3 FROM sel_t");
   ExecOk(*sess, "ANALYZE sel_t");
 
   auto tbl = db->catalog()->GetTable("public", "sel_t").value();
@@ -814,9 +825,9 @@ TEST(ExtendedStatsTest,
     auto lhs = std::make_unique<BoundColumnRefExpr>(
         ColumnBinding{1, col_idx}, col_idx, col_t, tbl->columns[col_idx].name);
     auto rhs = std::make_unique<BoundConstantExpr>(std::move(val));
-    return std::make_unique<BoundBinaryExpr>(
-        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, std::move(lhs),
-        std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(BinaryOp::EQ,
+                                             LogicalType{TypeId::BOOLEAN},
+                                             std::move(lhs), std::move(rhs));
   };
 
   auto make_cmp = [&](uint32_t col_idx, BinaryOp op, Value val) {
@@ -824,8 +835,8 @@ TEST(ExtendedStatsTest,
     auto lhs = std::make_unique<BoundColumnRefExpr>(
         ColumnBinding{1, col_idx}, col_idx, col_t, tbl->columns[col_idx].name);
     auto rhs = std::make_unique<BoundConstantExpr>(std::move(val));
-    return std::make_unique<BoundBinaryExpr>(
-        op, LogicalType{TypeId::BOOLEAN}, std::move(lhs), std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(op, LogicalType{TypeId::BOOLEAN},
+                                             std::move(lhs), std::move(rhs));
   };
 
   auto make_is_null = [&](uint32_t col_idx) {
@@ -904,8 +915,7 @@ TEST(ExtendedStatsTest,
     auto e_u2 = make_eq(8, Value::MakeInt4(1));
     auto e_u3 = make_eq(9, Value::MakeInt4(1));
 
-    const double expected_bo =
-        0.1 * std::pow(0.2, 0.5) * std::pow(0.5, 0.25);
+    const double expected_bo = 0.1 * std::pow(0.2, 0.5) * std::pow(0.5, 0.25);
     const double sel_bo =
         optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
             {e_u1.get(), e_u2.get(), e_u3.get()}, srcs, cfg_no_ext);
@@ -960,9 +970,8 @@ TEST(ExtendedStatsTest,
         std::make_unique<BoundConstantExpr>(Value::MakeText("Shanghai")));
     const_rng.eq_prefix_exprs.push_back(
         std::make_unique<BoundConstantExpr>(Value::MakeText("Shanghai")));
-    const double idx_mcv_sel =
-        optimizer_detail::EstimateSingleRangeSelectivity(
-            *tbl, {1, 2}, const_rng, tbl_stats, 500.0, cfg_all);
+    const double idx_mcv_sel = optimizer_detail::EstimateSingleRangeSelectivity(
+        *tbl, {1, 2}, const_rng, tbl_stats, 500.0, cfg_all);
     EXPECT_NEAR(idx_mcv_sel, 0.40, 0.02);
 
     // Dynamic `INLJ` probe (`d1 = outer.x AND d2 = outer.y`): uses `d1 -> d2`.
@@ -971,9 +980,8 @@ TEST(ExtendedStatsTest,
         ColumnBinding{99, 0}, 0, LogicalType{TypeId::INT4}, "x"));
     dyn_rng.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
         ColumnBinding{99, 1}, 1, LogicalType{TypeId::INT4}, "y"));
-    const double idx_dyn_sel =
-        optimizer_detail::EstimateSingleRangeSelectivity(
-            *tbl, {4, 5}, dyn_rng, tbl_stats, 500.0, cfg_all);
+    const double idx_dyn_sel = optimizer_detail::EstimateSingleRangeSelectivity(
+        *tbl, {4, 5}, dyn_rng, tbl_stats, 500.0, cfg_all);
     EXPECT_NEAR(idx_dyn_sel, 0.05, 0.005);
   }
 
@@ -1011,8 +1019,7 @@ TEST(ExtendedStatsTest,
   }
 }
 
-TEST(ExtendedStatsTest,
-     MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
+TEST(ExtendedStatsTest, MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
   auto dir = MakeFreshDir("task5_groupby_distinct");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -1047,8 +1054,9 @@ TEST(ExtendedStatsTest,
          "INSERT INTO unan SELECT g % 10, g % 5 "
          "FROM generate_series(1, 100) AS g");
 
-  ExecOk(*sess,
-         "CREATE STATISTICS geo_cp_stat (ndistinct) ON city, province FROM geo");
+  ExecOk(
+      *sess,
+      "CREATE STATISTICS geo_cp_stat (ndistinct) ON city, province FROM geo");
   ExecOk(*sess, "ANALYZE geo");
 
   auto build_logical = [&](const std::string& sql) {
@@ -1075,8 +1083,8 @@ TEST(ExtendedStatsTest,
         return std::stod(m[1].str());
       }
     }
-    ADD_FAILURE() << "Operator '" << op_name << "' not found in EXPLAIN for: "
-                  << sql;
+    ADD_FAILURE() << "Operator '" << op_name
+                  << "' not found in EXPLAIN for: " << sql;
     return -1.0;
   };
 
@@ -1261,8 +1269,8 @@ TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
     ExecOk(*sess, "ANALYZE split_t");
 
     auto tbl = db->catalog()->GetTable("public", "split_t").value();
-    auto srcs = optimizer_detail::BuildScanColumnSources(
-        *tbl, {0, 1, 2, 3}, db->catalog()->View());
+    auto srcs = optimizer_detail::BuildScanColumnSources(*tbl, {0, 1, 2, 3},
+                                                         db->catalog()->View());
     for (auto& s : srcs) {
       s.scan_instance_id = 1;
     }
@@ -1303,10 +1311,10 @@ TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
   //             extended stats consistently across LogicalJoin & HashJoin.
   // ---------------------------------------------------------------------------
   {
+    ExecOk(*sess, "CREATE TABLE j_left (id INT PRIMARY KEY, k INT NOT NULL)");
     ExecOk(*sess,
-           "CREATE TABLE j_left (id INT PRIMARY KEY, k INT NOT NULL)");
-    ExecOk(*sess,
-           "INSERT INTO j_left SELECT g, g % 10 FROM generate_series(1, 100) AS g");
+           "INSERT INTO j_left SELECT g, g % 10 FROM generate_series(1, 100) "
+           "AS g");
     ExecOk(*sess,
            "CREATE TABLE j_right ("
            "  id INT PRIMARY KEY,"

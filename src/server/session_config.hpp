@@ -76,14 +76,11 @@ struct SessionGucs {
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
            lock_timeout_ms == o.lock_timeout_ms &&
            log_min_duration_statement_ms == o.log_min_duration_statement_ms &&
-           optimizer == o.optimizer &&
-           application_name == o.application_name &&
+           optimizer == o.optimizer && application_name == o.application_name &&
            search_path == o.search_path &&
-           plan_cache_mode == o.plan_cache_mode &&
-           enable_aqe == o.enable_aqe &&
+           plan_cache_mode == o.plan_cache_mode && enable_aqe == o.enable_aqe &&
            enable_psp_cache == o.enable_psp_cache &&
-           spill_compression == o.spill_compression &&
-           timezone == o.timezone;
+           spill_compression == o.spill_compression && timezone == o.timezone;
   }
 };
 

@@ -43,7 +43,8 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 }  // namespace
 
-TEST(ExpressionsTest, NumericExactArithmeticCaseCoalesceLikeDistinctAndBuiltins) {
+TEST(ExpressionsTest,
+     NumericExactArithmeticCaseCoalesceLikeDistinctAndBuiltins) {
   auto tmp = FreshTestDir("rocksql_m3_expr_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -55,12 +56,11 @@ TEST(ExpressionsTest, NumericExactArithmeticCaseCoalesceLikeDistinctAndBuiltins)
       s->Execute("CREATE TABLE prod (id INT PRIMARY KEY, price NUMERIC(10,2), "
                  "name TEXT, d DATE)")
           .ok());
-  ASSERT_TRUE(
-      s->Execute("INSERT INTO prod VALUES "
-                 "(1, '0.10', 'Apple Pie', '2026-01-15'), "
-                 "(2, '0.20', NULL, '2026-02-28'), "
-                 "(3, '10.50', 'apricot_jam', '2026-03-01')")
-          .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO prod VALUES "
+                         "(1, '0.10', 'Apple Pie', '2026-01-15'), "
+                         "(2, '0.20', NULL, '2026-02-28'), "
+                         "(3, '10.50', 'apricot_jam', '2026-03-01')")
+                  .ok());
 
   // Exact NUMERIC(10,2) addition: 0.10 + 0.20 = 0.30 (no binary float drift)
   auto r1_res =
@@ -264,8 +264,8 @@ TEST(ExpressionsTest, NumericArithmeticPrecisionOverflowAndDateOps) {
   EXPECT_EQ(mod0.status().sql_state(), SqlState::DIVISION_BY_ZERO);
 
   // Precision overflow on + and * -> 22003
-  auto add_ov = s->Execute(
-      "SELECT '99.99'::NUMERIC(4,2) + '0.01'::NUMERIC(4,2)");
+  auto add_ov =
+      s->Execute("SELECT '99.99'::NUMERIC(4,2) + '0.01'::NUMERIC(4,2)");
   EXPECT_FALSE(add_ov.ok());
   EXPECT_EQ(add_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
@@ -323,15 +323,15 @@ TEST(ExpressionsTest, CaseShortCircuitCoalesceNullifLikeDistinctAndBuiltins) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE rows_t (id INT PRIMARY KEY, x INT, s TEXT, f FLOAT8)")
+      s->Execute(
+           "CREATE TABLE rows_t (id INT PRIMARY KEY, x INT, s TEXT, f FLOAT8)")
           .ok());
-  ASSERT_TRUE(
-      s->Execute("INSERT INTO rows_t VALUES "
-                 "(1, 0, '100% real_deal\\ok', -0.0), "
-                 "(2, 5, 'Café 🚀', 'NaN'), "
-                 "(3, NULL, NULL, 'NaN'), "
-                 "(4, 2, 'aaaaaaaaaaaaaaaaaaaaaaaaab', 0.0)")
-          .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO rows_t VALUES "
+                         "(1, 0, '100% real_deal\\ok', -0.0), "
+                         "(2, 5, 'Café 🚀', 'NaN'), "
+                         "(3, NULL, NULL, 'NaN'), "
+                         "(4, 2, 'aaaaaaaaaaaaaaaaaaaaaaaaab', 0.0)")
+                  .ok());
 
   // CASE WHEN short-circuiting: x = 0 and x IS NULL MUST NOT divide by 0!
   auto r_sc = s->Execute(
@@ -412,7 +412,8 @@ TEST(ExpressionsTest, CaseShortCircuitCoalesceNullifLikeDistinctAndBuiltins) {
   auto r_fn = s->Execute(
       "SELECT LENGTH(s), CHAR_LENGTH('café'), CHARACTER_LENGTH('🚀'), "
       "  UPPER('aBc'), LOWER('XyZ'), "
-      "  ABS(-42), ABS(-9000000000), ABS(-3.5::FLOAT8), ABS(-1.25::NUMERIC(6,2)), "
+      "  ABS(-42), ABS(-9000000000), ABS(-3.5::FLOAT8), "
+      "ABS(-1.25::NUMERIC(6,2)), "
       "  COALESCE(NULL, NULL), NULLIF(NULL, 5), 'hi' || NULL "
       "FROM rows_t WHERE id = 2");
   ASSERT_TRUE(r_fn.ok()) << r_fn.status().message();
@@ -504,16 +505,16 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
   // 1. Constant folding of expressions, leaving overflow unfolded for runtime.
   {
     auto parsed = Parser::Parse(
-        "SELECT 0.10::NUMERIC(10,2) + 0.20::NUMERIC(10,2), "
-        "  CASE WHEN 1 = 1 THEN 42 ELSE 1 / 0 END, "
-        "  NULLIF(5, 5), "
-        "  COALESCE(NULL, 'ok'), "
-        "  'abc' LIKE 'a%', "
-        "  NULL IS NOT DISTINCT FROM NULL, "
-        "  ABS(-7), "
-        "  99.99::NUMERIC(4,2) + 0.01::NUMERIC(4,2), "
-        "  ABS((-2147483648)::INT4)")
-        .value();
+                      "SELECT 0.10::NUMERIC(10,2) + 0.20::NUMERIC(10,2), "
+                      "  CASE WHEN 1 = 1 THEN 42 ELSE 1 / 0 END, "
+                      "  NULLIF(5, 5), "
+                      "  COALESCE(NULL, 'ok'), "
+                      "  'abc' LIKE 'a%', "
+                      "  NULL IS NOT DISTINCT FROM NULL, "
+                      "  ABS(-7), "
+                      "  99.99::NUMERIC(4,2) + 0.01::NUMERIC(4,2), "
+                      "  ABS((-2147483648)::INT4)")
+                      .value();
     auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
@@ -552,9 +553,10 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
   // 2. Column pruning & col_idx remapping inside CASE, COALESCE, SCALAR_FUNC, LIKE.
   {
     auto parsed = Parser::Parse(
-        "SELECT CASE WHEN val > 0 THEN LOWER(COALESCE(tag, 'x')) ELSE 'y' END "
-        "FROM items WHERE tag ILIKE 'k%'")
-        .value();
+                      "SELECT CASE WHEN val > 0 THEN LOWER(COALESCE(tag, 'x')) "
+                      "ELSE 'y' END "
+                      "FROM items WHERE tag ILIKE 'k%'")
+                      .value();
     auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));

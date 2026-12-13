@@ -127,14 +127,12 @@ struct SqlWorkloadCase {
 };
 
 std::string TrimCopy(std::string_view sv) {
-  while (!sv.empty() &&
-         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
-          sv.front() == '\n')) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
     sv.remove_prefix(1);
   }
-  while (!sv.empty() &&
-         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
-          sv.back() == '\n')) {
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\r' || sv.back() == '\n')) {
     sv.remove_suffix(1);
   }
   return std::string(sv);
@@ -254,9 +252,10 @@ void ExecSqlOrThrow(Session* sess, std::string_view sql,
                     std::string_view context) {
   auto res = sess->Execute(sql);
   if (!res.ok()) {
-    throw std::runtime_error(std::string(context) + ": [" +
-                             std::string(SqlStateCode(res.status().sql_state())) +
-                             "] " + std::string(res.status().message()));
+    throw std::runtime_error(
+        std::string(context) + ": [" +
+        std::string(SqlStateCode(res.status().sql_state())) + "] " +
+        std::string(res.status().message()));
   }
 }
 
@@ -276,15 +275,14 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "        columnar_row_group_rows = 1024)",
       "OLAP CREATE TABLE region");
 
-  ExecSqlOrThrow(
-      sess.get(),
-      "INSERT INTO region VALUES "
-      "(0, 'AFRICA', 'region_africa'), "
-      "(1, 'AMERICA', 'region_america'), "
-      "(2, 'ASIA', 'region_asia'), "
-      "(3, 'EUROPE', 'region_europe'), "
-      "(4, 'MIDDLE EAST', 'region_middle_east')",
-      "OLAP INSERT region");
+  ExecSqlOrThrow(sess.get(),
+                 "INSERT INTO region VALUES "
+                 "(0, 'AFRICA', 'region_africa'), "
+                 "(1, 'AMERICA', 'region_america'), "
+                 "(2, 'ASIA', 'region_asia'), "
+                 "(3, 'EUROPE', 'region_europe'), "
+                 "(4, 'MIDDLE EAST', 'region_middle_east')",
+                 "OLAP INSERT region");
 
   ExecSqlOrThrow(
       sess.get(),
@@ -297,15 +295,14 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "        columnar_row_group_rows = 1024)",
       "OLAP CREATE TABLE nation");
 
-  ExecSqlOrThrow(
-      sess.get(),
-      "INSERT INTO nation "
-      "SELECT CAST(g AS INT), "
-      "       'NATION_' || CAST(g AS TEXT), "
-      "       CAST(g % 5 AS INT), "
-      "       'nation_comment_' || CAST(g AS TEXT) "
-      "FROM generate_series(0, 24) AS g",
-      "OLAP INSERT nation");
+  ExecSqlOrThrow(sess.get(),
+                 "INSERT INTO nation "
+                 "SELECT CAST(g AS INT), "
+                 "       'NATION_' || CAST(g AS TEXT), "
+                 "       CAST(g % 5 AS INT), "
+                 "       'nation_comment_' || CAST(g AS TEXT) "
+                 "FROM generate_series(0, 24) AS g",
+                 "OLAP INSERT nation");
 
   ExecSqlOrThrow(
       sess.get(),
@@ -591,15 +588,14 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
   // ---------------------------------------------------------------------------
   // 3. Spill Table (`spill_data`)
   // ---------------------------------------------------------------------------
-  ExecSqlOrThrow(
-      sess.get(),
-      "CREATE TABLE spill_data ("
-      "  id  BIGINT PRIMARY KEY,"
-      "  k1  INT NOT NULL,"
-      "  k2  TEXT NOT NULL,"
-      "  val BIGINT NOT NULL"
-      ")",
-      "OLAP CREATE TABLE spill_data");
+  ExecSqlOrThrow(sess.get(),
+                 "CREATE TABLE spill_data ("
+                 "  id  BIGINT PRIMARY KEY,"
+                 "  k1  INT NOT NULL,"
+                 "  k2  TEXT NOT NULL,"
+                 "  val BIGINT NOT NULL"
+                 ")",
+                 "OLAP CREATE TABLE spill_data");
 
   for (uint64_t start = 1; start <= spec.spill_rows; start += kTpchBatch) {
     if (IsStopRequested()) {
@@ -742,9 +738,10 @@ bool ExecuteTimedQueryBatch(Database* db, Session* sess,
     }
     auto res = sess->Execute(sql);
     if (!res.ok()) {
-      throw std::runtime_error("OLAP warmup query failed: [" +
-                               std::string(SqlStateCode(res.status().sql_state())) +
-                               "] " + std::string(res.status().message()));
+      throw std::runtime_error(
+          "OLAP warmup query failed: [" +
+          std::string(SqlStateCode(res.status().sql_state())) + "] " +
+          std::string(res.status().message()));
     }
   }
 
@@ -762,9 +759,10 @@ bool ExecuteTimedQueryBatch(Database* db, Session* sess,
     auto res = sess->Execute(sql);
     const auto t1 = std::chrono::steady_clock::now();
     if (!res.ok()) {
-      throw std::runtime_error("OLAP query execution failed: [" +
-                               std::string(SqlStateCode(res.status().sql_state())) +
-                               "] " + std::string(res.status().message()));
+      throw std::runtime_error(
+          "OLAP query execution failed: [" +
+          std::string(SqlStateCode(res.status().sql_state())) + "] " +
+          std::string(res.status().message()));
     }
     const SpillStatsSnapshot spill_after = db->SnapshotSpillStats();
 
@@ -772,18 +770,16 @@ bool ExecuteTimedQueryBatch(Database* db, Session* sess,
         std::chrono::duration<double, std::milli>(t1 - t0).count();
     samples_ms->push_back(elapsed_ms);
 
-    const uint64_t d_disk =
-        (spill_after.total_spilled_bytes_disk >=
-         spill_before.total_spilled_bytes_disk)
-            ? (spill_after.total_spilled_bytes_disk -
-               spill_before.total_spilled_bytes_disk)
-            : 0u;
-    const uint64_t d_raw =
-        (spill_after.total_spilled_bytes_raw >=
-         spill_before.total_spilled_bytes_raw)
-            ? (spill_after.total_spilled_bytes_raw -
-               spill_before.total_spilled_bytes_raw)
-            : 0u;
+    const uint64_t d_disk = (spill_after.total_spilled_bytes_disk >=
+                             spill_before.total_spilled_bytes_disk)
+                                ? (spill_after.total_spilled_bytes_disk -
+                                   spill_before.total_spilled_bytes_disk)
+                                : 0u;
+    const uint64_t d_raw = (spill_after.total_spilled_bytes_raw >=
+                            spill_before.total_spilled_bytes_raw)
+                               ? (spill_after.total_spilled_bytes_raw -
+                                  spill_before.total_spilled_bytes_raw)
+                               : 0u;
     spill_disk_deltas.push_back(d_disk);
     spill_raw_deltas.push_back(d_raw);
 
@@ -847,12 +843,10 @@ void RunDualStorageQuery(Database* db, Session* sess, const MacroOptions& opts,
   const std::string row_id = "olap/" + q.stem + "/row";
   const std::string col_id = "olap/" + q.stem + "/columnar";
 
-  const bool run_row =
-      (opts.storage == "row" || opts.storage == "both") &&
-      MatchesFilter(row_id, opts.filter);
-  const bool run_col =
-      (opts.storage == "columnar" || opts.storage == "both") &&
-      MatchesFilter(col_id, opts.filter);
+  const bool run_row = (opts.storage == "row" || opts.storage == "both") &&
+                       MatchesFilter(row_id, opts.filter);
+  const bool run_col = (opts.storage == "columnar" || opts.storage == "both") &&
+                       MatchesFilter(col_id, opts.filter);
 
   if (!run_row && !run_col) {
     return;
@@ -1020,7 +1014,8 @@ bool AnyCaseMatchesFilter(const std::vector<SqlWorkloadCase>& cases,
 
 }  // namespace
 
-void RunOlapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
+void RunOlapSuite(const MacroOptions& opts,
+                  std::vector<MacroBenchResult>* out) {
   if (out == nullptr || IsStopRequested()) {
     return;
   }

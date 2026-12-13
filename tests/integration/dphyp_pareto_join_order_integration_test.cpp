@@ -92,7 +92,8 @@ std::vector<std::string> RowsToStrings(const QueryResult& qr) {
   return out;
 }
 
-TEST(DphypParetoJoinOrderIntegrationTest, MixedOuterSemiAntiSqlEquivalenceGauntlet) {
+TEST(DphypParetoJoinOrderIntegrationTest,
+     MixedOuterSemiAntiSqlEquivalenceGauntlet) {
   const auto dir = MakeFreshDir("outer_gauntlet");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -249,8 +250,7 @@ TEST(DphypParetoJoinOrderIntegrationTest,
   }
 
   // 2. Runtime Filter toggle crossover + live `rf_filtered=` telemetry.
-  ExecOk(*sess,
-         "CREATE TABLE fact (id INT PRIMARY KEY, d1 INT, payload TEXT)");
+  ExecOk(*sess, "CREATE TABLE fact (id INT PRIMARY KEY, d1 INT, payload TEXT)");
   ExecOk(*sess, "CREATE INDEX idx_fact_d1 ON fact (d1)");
   ExecOk(*sess, "CREATE TABLE dim (k INT PRIMARY KEY, tag INT)");
   ExecOk(*sess,
@@ -288,7 +288,8 @@ TEST(DphypParetoJoinOrderIntegrationTest,
   for (int i = 0; i < 22; ++i) {
     const std::string t = "c" + std::to_string(i);
     ExecOk(*sess, "CREATE TABLE " + t + " (k INT PRIMARY KEY, v INT)");
-    ExecOk(*sess, "INSERT INTO " + t + " VALUES (1, " + std::to_string(i) + ")");
+    ExecOk(*sess,
+           "INSERT INTO " + t + " VALUES (1, " + std::to_string(i) + ")");
     ExecOk(*sess, "ANALYZE " + t);
   }
   {
@@ -309,7 +310,8 @@ TEST(DphypParetoJoinOrderIntegrationTest,
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(DphypParetoJoinOrderIntegrationTest, PreparedGenericPlanCacheDphypAndParetoStability) {
+TEST(DphypParetoJoinOrderIntegrationTest,
+     PreparedGenericPlanCacheDphypAndParetoStability) {
   const auto dir = MakeFreshDir("plan_cache");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -322,10 +324,10 @@ TEST(DphypParetoJoinOrderIntegrationTest, PreparedGenericPlanCacheDphypAndPareto
   ExecOk(*sess, "CREATE TABLE pa (k INT PRIMARY KEY, v INT)");
   ExecOk(*sess, "CREATE TABLE pb (k INT PRIMARY KEY, v INT)");
   ExecOk(*sess, "CREATE TABLE pc (k INT PRIMARY KEY, tag INT)");
-  ExecOk(*sess,
-         "INSERT INTO pa SELECT g, g FROM generate_series(1, 200) AS g");
-  ExecOk(*sess,
-         "INSERT INTO pb SELECT g * 2, g * 20 FROM generate_series(1, 100) AS g");
+  ExecOk(*sess, "INSERT INTO pa SELECT g, g FROM generate_series(1, 200) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO pb SELECT g * 2, g * 20 FROM generate_series(1, 100) AS g");
   ExecOk(*sess,
          "INSERT INTO pc SELECT g, g % 10 FROM generate_series(1, 200) AS g");
   ExecOk(*sess, "ANALYZE pa");
@@ -345,8 +347,8 @@ TEST(DphypParetoJoinOrderIntegrationTest, PreparedGenericPlanCacheDphypAndPareto
   for (int iter = 0; iter < 8; ++iter) {
     const int32_t tag_val = (iter == 7) ? 99 : (iter % 2);
     const std::string portal = "p_" + std::to_string(iter);
-    ASSERT_TRUE(sess->BindText(portal, "p44b_outer", {std::to_string(tag_val)})
-                    .ok());
+    ASSERT_TRUE(
+        sess->BindText(portal, "p44b_outer", {std::to_string(tag_val)}).ok());
     auto exec_res = sess->ExecutePortal(portal, 0);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
     const auto& rows = exec_res.value().rows;

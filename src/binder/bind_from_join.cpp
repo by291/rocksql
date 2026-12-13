@@ -83,9 +83,8 @@ BuildSubqueryOutputColumns(const BoundSelect& sub,
     return Status::Error(
         SqlState::SYNTAX_ERROR,
         kind + " \"" + std::string(rel_label) + "\" has " +
-            std::to_string(sub.select_list.size()) +
-            " columns available but " + std::to_string(col_aliases.size()) +
-            " columns specified");
+            std::to_string(sub.select_list.size()) + " columns available but " +
+            std::to_string(col_aliases.size()) + " columns specified");
   }
 
   std::vector<BoundRelationColumn> rel_cols;
@@ -130,8 +129,7 @@ static Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
   const uint64_t table_index = AllocateTableIndex();
 
   Status st = AddRelationBinding(
-      out_ctx,
-      TableBinding{"", "", alias, std::move(rel_cols), table_index});
+      out_ctx, TableBinding{"", "", alias, std::move(rel_cols), table_index});
   if (!st.ok()) {
     return st;
   }
@@ -154,8 +152,8 @@ static Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
 Result<std::unique_ptr<BoundTableRef>> BindCteReference(
     const CteBindingEntry& entry, const std::string& raw_table_name,
     const std::string& raw_alias, const CatalogView& catalog,
-    ParamBindState* params, const BindContext* parent_ctx,
-    BindContext* out_ctx, ViewExpandState* view_state) {
+    ParamBindState* params, const BindContext* parent_ctx, BindContext* out_ctx,
+    ViewExpandState* view_state) {
   std::string eff_alias = !raw_alias.empty() ? raw_alias : raw_table_name;
 
   if (entry.is_work_table) {
@@ -249,12 +247,11 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     ViewExpandState* view_state) {
   const uint64_t table_index = AllocateTableIndex();
 
-  auto bind_virtual =
-      [&](const VirtualTable* vtable) -> Result<std::unique_ptr<BoundTableRef>> {
+  auto bind_virtual = [&](const VirtualTable* vtable)
+      -> Result<std::unique_ptr<BoundTableRef>> {
     Status st = AddRelationBinding(
-        out_ctx,
-        TableBinding{"pg_catalog", std::string(vtable->name), tr.alias,
-                     MakeVirtualTableColumns(vtable), table_index});
+        out_ctx, TableBinding{"pg_catalog", std::string(vtable->name), tr.alias,
+                              MakeVirtualTableColumns(vtable), table_index});
     if (!st.ok()) {
       return st;
     }
@@ -301,8 +298,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
 
     std::vector<BoundCheckConstraint> bound_checks;
     if (!table->check_constraints.empty()) {
-      auto checks_res =
-          BindTableCheckConstraints(*table, table_index, catalog);
+      auto checks_res = BindTableCheckConstraints(*table, table_index, catalog);
       if (!checks_res.ok()) {
         return checks_res.status();
       }
@@ -322,7 +318,8 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     // Ensure a local `ViewExpandState` exists even when `BindSelect` was
     // invoked directly in a unit test without going through `Binder::Bind`.
     ViewExpandState fallback_state;
-    ViewExpandState* vs = (view_state != nullptr) ? view_state : &fallback_state;
+    ViewExpandState* vs =
+        (view_state != nullptr) ? view_state : &fallback_state;
 
     if (vs->active_view_ids.contains(view->view_id)) {
       return Status::Error(
@@ -331,11 +328,11 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
               view->view_name + "\"");
     }
     if (vs->depth >= ViewExpandState::kMaxDepth) {
-      return Status::Error(
-          SqlState::STATEMENT_TOO_COMPLEX,
-          "view expansion depth limit (" +
-              std::to_string(ViewExpandState::kMaxDepth) +
-              ") exceeded for view \"" + view->view_name + "\"");
+      return Status::Error(SqlState::STATEMENT_TOO_COMPLEX,
+                           "view expansion depth limit (" +
+                               std::to_string(ViewExpandState::kMaxDepth) +
+                               ") exceeded for view \"" + view->view_name +
+                               "\"");
     }
 
     if (vs->collect_deps && vs->depth == 0) {
@@ -348,10 +345,9 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     // query parameters (`$n`).
     auto parsed_res = Parser::Parse(view->query_sql);
     if (!parsed_res.ok()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "failed to parse stored view \"" + view->view_name +
-              "\": " + parsed_res.status().message());
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "failed to parse stored view \"" + view->view_name +
+                               "\": " + parsed_res.status().message());
     }
     if (parsed_res.value().size() != 1 ||
         parsed_res.value()[0]->kind != ast::StmtKind::SELECT) {
@@ -392,7 +388,8 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     for (size_t i = 0; i < view->columns.size(); ++i) {
       // Align untyped `SQL_NULL` projections with the persisted view column
       // type (e.g., `CREATE VIEW v AS SELECT NULL AS x` persisted as `TEXT`).
-      if (bound_sub->select_list[i].expr->return_type != view->columns[i].type) {
+      if (bound_sub->select_list[i].expr->return_type !=
+          view->columns[i].type) {
         bound_sub->select_list[i].expr = EnsureCast(
             std::move(bound_sub->select_list[i].expr), view->columns[i].type);
       }
@@ -415,8 +412,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       *out_base_tbl = nullptr;
     }
 
-    const std::string sub_alias =
-        tr.alias.empty() ? view->view_name : tr.alias;
+    const std::string sub_alias = tr.alias.empty() ? view->view_name : tr.alias;
     return std::make_unique<BoundSubqueryTableRef>(
         std::move(bound_sub), sub_alias, std::move(col_names), table_index);
   }
@@ -430,9 +426,8 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
   return Status::Error(
       SqlState::UNDEFINED_TABLE,
       "relation \"" +
-          (tr.schema_name.empty()
-               ? tr.table_name
-               : (tr.schema_name + "." + tr.table_name)) +
+          (tr.schema_name.empty() ? tr.table_name
+                                  : (tr.schema_name + "." + tr.table_name)) +
           "\" does not exist");
 }
 
@@ -531,9 +526,10 @@ void AppendLateralScopeBindings(const BindContext& src, BindContext* dst) {
 }
 
 Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
-    const ast::TableFuncExpr& tf, const CatalogView& catalog, ParamBindState* params,
-    const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
+    const ast::TableFuncExpr& tf, const CatalogView& catalog,
+    ParamBindState* params, const CteScope* cte_scope,
+    const BindContext* parent_ctx, BindContext* out_ctx,
+    const BindContext* lateral_ctx = nullptr,
     const BindContext* forbidden_lateral_ctx = nullptr,
     ViewExpandState* view_state = nullptr) {
   const TableFunction* fn =
@@ -558,7 +554,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   // Binds `tf.args` and resolves `TableFunction` via its AST-free `resolve`
   // callback.
   auto invoke_table_bind =
-      [fn, &tf](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
+      [fn,
+       &tf](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
     std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 
@@ -605,15 +602,14 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   // function-specific binder so custom TVFs cannot accidentally accept invalid
   // arities.
   if (tf.args.size() < fn->min_args || tf.args.size() > fn->max_args) {
-    std::string expected =
-        (fn->min_args == fn->max_args)
-            ? std::to_string(fn->min_args)
-            : (std::to_string(fn->min_args) + " to " +
-               std::to_string(fn->max_args));
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + std::string(fn->name) + " expects " + expected +
-            " argument(s), got " + std::to_string(tf.args.size()));
+    std::string expected = (fn->min_args == fn->max_args)
+                               ? std::to_string(fn->min_args)
+                               : (std::to_string(fn->min_args) + " to " +
+                                  std::to_string(fn->max_args));
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + std::string(fn->name) + " expects " +
+                             expected + " argument(s), got " +
+                             std::to_string(tf.args.size()));
   }
 
   // Table functions in `FROM` are implicitly `LATERAL` per PostgreSQL whenever
@@ -659,10 +655,9 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   }
   BoundTableFuncOutcome bound = std::move(bind_res.value());
   if (bound.columns.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "TableFunction '" + std::string(fn->name) +
-            "' returned an empty output column schema");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TableFunction '" + std::string(fn->name) +
+                             "' returned an empty output column schema");
   }
 
   // Check whether any bound argument actually referenced a depth-1 sibling
@@ -715,11 +710,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
 
   const uint64_t table_index = AllocateTableIndex();
   TableBinding binding{
-      "pg_catalog",
-      std::string(fn->name),
-      eff_alias,
-      std::move(rel_cols),
-      table_index,
+      "pg_catalog",        std::string(fn->name), eff_alias,
+      std::move(rel_cols), table_index,
   };
   if (Status st = AddRelationBinding(out_ctx, std::move(binding)); !st.ok()) {
     return st;
@@ -751,10 +743,9 @@ Result<std::unique_ptr<BoundExpr>> BindJoinUsingClause(
 
   for (const std::string& col_name : using_cols) {
     if (!using_set.insert(col_name).second) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "column name \"" + col_name +
-              "\" appears more than once in USING clause");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "column name \"" + col_name +
+                               "\" appears more than once in USING clause");
     }
 
     const ast::ColumnRefExpr ref(col_name);
@@ -788,9 +779,9 @@ Result<std::unique_ptr<BoundExpr>> BindJoinUsingClause(
       }
     }
 
-    auto eq_res = BindComparisonPair(BinaryOp::EQ, "=", std::move(l_expr),
-                                     std::move(r_expr), nullptr, nullptr,
-                                     nullptr);
+    auto eq_res =
+        BindComparisonPair(BinaryOp::EQ, "=", std::move(l_expr),
+                           std::move(r_expr), nullptr, nullptr, nullptr);
     if (!eq_res.ok()) {
       return eq_res.status();
     }
@@ -859,9 +850,9 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   left_ctx.cte_scope = left_cte_ptr;
   left_ctx.catalog = catalog;
   left_ctx.view_expand_state = view_state;
-  auto left_res = BindTableExpr(*join.left, catalog, params, left_cte_ptr,
-                                parent_ctx, &left_ctx, lateral_ctx,
-                                forbidden_lateral_ctx, view_state);
+  auto left_res =
+      BindTableExpr(*join.left, catalog, params, left_cte_ptr, parent_ctx,
+                    &left_ctx, lateral_ctx, forbidden_lateral_ctx, view_state);
   if (!left_res.ok()) {
     return left_res.status();
   }
@@ -912,9 +903,9 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   right_ctx.cte_scope = right_cte_ptr;
   right_ctx.catalog = catalog;
   right_ctx.view_expand_state = view_state;
-  auto right_res = BindTableExpr(*join.right, catalog, params, right_cte_ptr,
-                                 parent_ctx, &right_ctx, rhs_lat_ptr,
-                                 rhs_forb_ptr, view_state);
+  auto right_res =
+      BindTableExpr(*join.right, catalog, params, right_cte_ptr, parent_ctx,
+                    &right_ctx, rhs_lat_ptr, rhs_forb_ptr, view_state);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -988,10 +979,11 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
 }  // namespace
 
 Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
-    const ast::TableExpr& node, const CatalogView& catalog, ParamBindState* params,
-    const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx, const BindContext* lateral_ctx,
-    const BindContext* forbidden_lateral_ctx, ViewExpandState* view_state) {
+    const ast::TableExpr& node, const CatalogView& catalog,
+    ParamBindState* params, const CteScope* cte_scope,
+    const BindContext* parent_ctx, BindContext* out_ctx,
+    const BindContext* lateral_ctx, const BindContext* forbidden_lateral_ctx,
+    ViewExpandState* view_state) {
   out_ctx->params = params;
   out_ctx->parent = parent_ctx;
   out_ctx->cte_scope = cte_scope;
@@ -1039,7 +1031,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     const bool use_lateral_scope =
         (sub_ast.is_lateral && lateral_ctx != nullptr &&
          !lateral_ctx->tables.empty());
-    const BindContext* sub_parent = use_lateral_scope ? lateral_ctx : parent_ctx;
+    const BindContext* sub_parent =
+        use_lateral_scope ? lateral_ctx : parent_ctx;
 
     auto sub_res = BindSubqueryRelation(
         *sub_ast.query, sub_ast.col_aliases, sub_ast.alias, sub_ast.alias,

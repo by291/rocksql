@@ -143,9 +143,8 @@ std::vector<std::vector<Value>> ScanAllViaColumnar(
   TableScanRequest req;
   req.table = table;
   req.txn = txn.get();
-  const size_t user_cols = table->has_hidden_rowid
-                               ? (table->columns.size() - 1)
-                               : table->columns.size();
+  const size_t user_cols = table->has_hidden_rowid ? (table->columns.size() - 1)
+                                                   : table->columns.size();
   req.projected_col_indices.reserve(user_cols);
   for (size_t i = 0; i < user_cols; ++i) {
     req.projected_col_indices.push_back(static_cast<uint32_t>(i));
@@ -255,15 +254,17 @@ TEST(ColumnarDdlTest,
   // 1b. Multi-statement `BEGIN; CREATE TABLE ... WITH (columnar_replica = on);
   //     INSERT ...; COMMIT;` captures 100% of same-txn inserts strictly on
   //     commit (and creates zero replica before commit).
-  const size_t replicas_before_tx = db->columnar_manager()->ActiveReplicaCount();
+  const size_t replicas_before_tx =
+      db->columnar_manager()->ActiveReplicaCount();
   const size_t dirs_before_tx = CountReplicaDirs(*db);
 
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(),
            "CREATE TABLE t_txn (id INT PRIMARY KEY, v TEXT) "
            "WITH (columnar_replica = on)");
-  MustExec(sess.get(),
-           "INSERT INTO t_txn VALUES (10, 'alpha'), (20, 'beta'), (30, 'gamma')");
+  MustExec(
+      sess.get(),
+      "INSERT INTO t_txn VALUES (10, 'alpha'), (20, 'beta'), (30, 'gamma')");
   EXPECT_EQ(db->columnar_manager()->ActiveReplicaCount(), replicas_before_tx);
   EXPECT_EQ(CountReplicaDirs(*db), dirs_before_tx);
   MustExec(sess.get(), "COMMIT");
@@ -276,16 +277,16 @@ TEST(ColumnarDdlTest,
 
   auto rows_txn = ScanAllViaColumnar(db.get(), "t_txn");
   ASSERT_EQ(rows_txn.size(), 3u);
-  std::sort(rows_txn.begin(), rows_txn.end(),
-            [](const auto& a, const auto& b) {
-              return a[0].GetInt4() < b[0].GetInt4();
-            });
+  std::sort(rows_txn.begin(), rows_txn.end(), [](const auto& a, const auto& b) {
+    return a[0].GetInt4() < b[0].GetInt4();
+  });
   EXPECT_EQ(rows_txn[0][0].GetInt4(), 10);
   EXPECT_EQ(rows_txn[1][0].GetInt4(), 20);
   EXPECT_EQ(rows_txn[2][0].GetInt4(), 30);
 
   // 1c. `ROLLBACK` leaves zero live replicas and zero orphan directories.
-  const size_t replicas_before_rb = db->columnar_manager()->ActiveReplicaCount();
+  const size_t replicas_before_rb =
+      db->columnar_manager()->ActiveReplicaCount();
   const size_t dirs_before_rb = CountReplicaDirs(*db);
 
   MustExec(sess.get(), "BEGIN");
@@ -351,7 +352,8 @@ TEST(ColumnarDdlTest,
   {
     std::string sql = "INSERT INTO orders VALUES ";
     for (int i = 1; i <= 1500; ++i) {
-      if (i > 1) sql += ",";
+      if (i > 1)
+        sql += ",";
       sql += "(" + std::to_string(i) + "," + std::to_string(i * 10) +
              ",'seed_" + std::to_string(i % 16) + "')";
     }
@@ -372,8 +374,7 @@ TEST(ColumnarDdlTest,
   MustExec(span_rr_sess.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
   MustExec(span_rr_sess.get(),
            "INSERT INTO orders VALUES (900001, 777, 'spanning_rr')");
-  MustExec(span_rr_sess.get(),
-           "UPDATE orders SET amount = 99999 WHERE id = 1");
+  MustExec(span_rr_sess.get(), "UPDATE orders SET amount = 99999 WHERE id = 1");
 
   // Concurrently hammer `orders` with `REPEATABLE READ` `INSERT`/`UPDATE`
   // transactions while `ALTER TABLE orders SET (columnar_replica = on, ...)`
@@ -396,12 +397,12 @@ TEST(ColumnarDdlTest,
         ++other_errors;
         continue;
       }
-      auto ins = w_sess->Execute(
-          "INSERT INTO orders VALUES (" + std::to_string(new_id) + "," +
-          std::to_string(seq) + ",'concurrent')");
-      auto upd = w_sess->Execute(
-          "UPDATE orders SET amount = amount + 1 WHERE id = " +
-          std::to_string(upd_id));
+      auto ins = w_sess->Execute("INSERT INTO orders VALUES (" +
+                                 std::to_string(new_id) + "," +
+                                 std::to_string(seq) + ",'concurrent')");
+      auto upd =
+          w_sess->Execute("UPDATE orders SET amount = amount + 1 WHERE id = " +
+                          std::to_string(upd_id));
       if (!ins.ok() || !upd.ok()) {
         const Status err = !ins.ok() ? ins.status() : upd.status();
         if (err.sql_state() == SqlState::SERIALIZATION_FAILURE) {
@@ -456,13 +457,12 @@ TEST(ColumnarDdlTest,
 
   // Assert exact 100% row-by-row parity between `ColumnarScanSession` and SQL
   // RowStore `SELECT` (zero missed concurrent inserts or updates!).
-  QueryResult sql_rows =
-      MustExec(ddl_sess.get(), "SELECT id, amount, tag FROM orders ORDER BY id");
+  QueryResult sql_rows = MustExec(
+      ddl_sess.get(), "SELECT id, amount, tag FROM orders ORDER BY id");
   auto col_rows = ScanAllViaColumnar(db.get(), "orders");
-  std::sort(col_rows.begin(), col_rows.end(),
-            [](const auto& a, const auto& b) {
-              return a[0].GetInt4() < b[0].GetInt4();
-            });
+  std::sort(col_rows.begin(), col_rows.end(), [](const auto& a, const auto& b) {
+    return a[0].GetInt4() < b[0].GetInt4();
+  });
 
   ASSERT_EQ(col_rows.size(), sql_rows.rows.size());
   for (size_t i = 0; i < sql_rows.rows.size(); ++i) {
@@ -599,11 +599,10 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Duplicate/conflicting keys (`22023`).
-  ExpectSqlError(
-      sess.get(),
-      "CREATE TABLE bad2 (id INT) "
-      "WITH (columnar_replica = on, columnar_replica = off)",
-      SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(),
+                 "CREATE TABLE bad2 (id INT) "
+                 "WITH (columnar_replica = on, columnar_replica = off)",
+                 SqlState::INVALID_PARAMETER_VALUE);
 
   // Invalid boolean values (`22023`).
   ExpectSqlError(sess.get(),
@@ -617,23 +616,20 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Invalid compression codec & wrong type (`22023`).
-  ExpectSqlError(
-      sess.get(),
-      "CREATE TABLE bad6 (id INT) "
-      "WITH (columnar_replica = on, columnar_compression = 'gzip')",
-      SqlState::INVALID_PARAMETER_VALUE);
-  ExpectSqlError(
-      sess.get(),
-      "CREATE TABLE bad7 (id INT) "
-      "WITH (columnar_replica = on, columnar_compression = 123)",
-      SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(),
+                 "CREATE TABLE bad6 (id INT) "
+                 "WITH (columnar_replica = on, columnar_compression = 'gzip')",
+                 SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(),
+                 "CREATE TABLE bad7 (id INT) "
+                 "WITH (columnar_replica = on, columnar_compression = 123)",
+                 SqlState::INVALID_PARAMETER_VALUE);
 
   // Out-of-range and wrong-type `columnar_row_group_rows` (`22023`).
-  ExpectSqlError(
-      sess.get(),
-      "CREATE TABLE bad8 (id INT) "
-      "WITH (columnar_replica = on, columnar_row_group_rows = 512)",
-      SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(),
+                 "CREATE TABLE bad8 (id INT) "
+                 "WITH (columnar_replica = on, columnar_row_group_rows = 512)",
+                 SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(
       sess.get(),
       "CREATE TABLE bad9 (id INT) "
@@ -651,9 +647,10 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
       SqlState::INVALID_PARAMETER_VALUE);
 
   // Configuring compression without enabling replica (`22023`).
-  ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad12 (id INT) WITH (columnar_compression = 'lz4')",
-                 SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(
+      sess.get(),
+      "CREATE TABLE bad12 (id INT) WITH (columnar_compression = 'lz4')",
+      SqlState::INVALID_PARAMETER_VALUE);
 
   // All valid boolean forms (`on`, `off`, `true`, `false`, `1`, `0`).
   MustExec(sess.get(),
@@ -672,16 +669,26 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
            "CREATE TABLE b_zero (id INT PRIMARY KEY) "
            "WITH (columnar_replica = 0)");
 
-  EXPECT_TRUE(
-      db->catalog()->GetTable("public", "b_true").value()->HasReadyColumnarReplica());
-  EXPECT_TRUE(
-      db->catalog()->GetTable("public", "b_one").value()->HasReadyColumnarReplica());
-  EXPECT_FALSE(
-      db->catalog()->GetTable("public", "b_off").value()->HasReadyColumnarReplica());
-  EXPECT_FALSE(
-      db->catalog()->GetTable("public", "b_false").value()->HasReadyColumnarReplica());
-  EXPECT_FALSE(
-      db->catalog()->GetTable("public", "b_zero").value()->HasReadyColumnarReplica());
+  EXPECT_TRUE(db->catalog()
+                  ->GetTable("public", "b_true")
+                  .value()
+                  ->HasReadyColumnarReplica());
+  EXPECT_TRUE(db->catalog()
+                  ->GetTable("public", "b_one")
+                  .value()
+                  ->HasReadyColumnarReplica());
+  EXPECT_FALSE(db->catalog()
+                   ->GetTable("public", "b_off")
+                   .value()
+                   ->HasReadyColumnarReplica());
+  EXPECT_FALSE(db->catalog()
+                   ->GetTable("public", "b_false")
+                   .value()
+                   ->HasReadyColumnarReplica());
+  EXPECT_FALSE(db->catalog()
+                   ->GetTable("public", "b_zero")
+                   .value()
+                   ->HasReadyColumnarReplica());
 
   // `ALTER TABLE SET` / `RESET` validation errors (`22023`).
   ExpectSqlError(sess.get(), "ALTER TABLE b_off SET (bogus = 1)",
@@ -694,11 +701,10 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   ExpectSqlError(sess.get(),
                  "ALTER TABLE b_off SET (columnar_compression = 'lz4')",
                  SqlState::INVALID_PARAMETER_VALUE);
-  ExpectSqlError(
-      sess.get(),
-      "ALTER TABLE b_true SET (columnar_replica = off, "
-      "columnar_compression = 'lz4')",
-      SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(),
+                 "ALTER TABLE b_true SET (columnar_replica = off, "
+                 "columnar_compression = 'lz4')",
+                 SqlState::INVALID_PARAMETER_VALUE);
 
   // `ALTER TABLE SET/RESET (columnar_replica ...)` inside explicit `BEGIN`
   // MUST fail with `25001 ACTIVE_SQL_TRANSACTION`.
@@ -799,7 +805,8 @@ TEST(ColumnarDdlTest,
     EXPECT_TRUE(r.value()->HasReadyColumnarReplica());
     return r.value()->columnar_replica->replica_id;
   };
-  const uint32_t tid = db->catalog()->GetTable("public", "evo").value()->table_id;
+  const uint32_t tid =
+      db->catalog()->GetTable("public", "evo").value()->table_id;
 
   const uint64_t rid_init = get_rid();
 
@@ -1045,9 +1052,8 @@ TEST(ColumnarDdlTest,
 
   std::vector<ChangeBatch> batches;
   uint64_t resync_ts = 0;
-  const ChangePollStatus poll_st =
-      db->change_stream()->Poll(&probe_sub, /*timeout_ms=*/0, &batches,
-                                &resync_ts);
+  const ChangePollStatus poll_st = db->change_stream()->Poll(
+      &probe_sub, /*timeout_ms=*/0, &batches, &resync_ts);
   EXPECT_EQ(poll_st, ChangePollStatus::TIMEOUT);
   EXPECT_TRUE(batches.empty());
 
@@ -1158,7 +1164,8 @@ TEST(ColumnarDdlTest,
   {
     check_col_vs_row_parity("SELECT COUNT(*) FROM ap_wide WHERE grp = 2");
     const std::string ex = explain_text(
-        "EXPLAIN (ANALYZE, BUFFERS) SELECT COUNT(*) FROM ap_wide WHERE grp = 2");
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT COUNT(*) FROM ap_wide WHERE grp = "
+        "2");
     EXPECT_NE(ex.find("ColumnarScan on ap_wide [columnar_replica]"),
               std::string::npos)
         << ex;

@@ -88,8 +88,10 @@ std::string EncodeCanonicalAsc(const Value& v) {
 int CompareCanonicalAsc(const Value& a, const Value& b) {
   const std::string ea = EncodeCanonicalAsc(a);
   const std::string eb = EncodeCanonicalAsc(b);
-  if (ea < eb) return -1;
-  if (ea > eb) return 1;
+  if (ea < eb)
+    return -1;
+  if (ea > eb)
+    return 1;
   return 0;
 }
 
@@ -97,7 +99,8 @@ namespace {
 
 // Resolves `col <op> val` when `val` lies strictly below the column's domain
 // minimum (`is_above == false`) or strictly above the maximum (`is_above`).
-CoercedStatComparison ResolveOutOfDomainOp(BinaryOp op, bool is_above) noexcept {
+CoercedStatComparison ResolveOutOfDomainOp(BinaryOp op,
+                                           bool is_above) noexcept {
   switch (op) {
     case BinaryOp::EQ:
       return {CoercedStatComparison::Kind::ALWAYS_FALSE, Value{}, op};
@@ -334,19 +337,17 @@ CoercedStatComparison CoerceConstantToColumnTypeForStats(const Value& constant,
         if (floor_s < min_val) {
           return ResolveOutOfDomainOp(op, /*is_above=*/false);
         }
-        return {
-            CoercedStatComparison::Kind::EXACT,
-            Value::MakeNumeric(floor_s, col_type.precision, col_type.scale),
-            BinaryOp::LTE};
+        return {CoercedStatComparison::Kind::EXACT,
+                Value::MakeNumeric(floor_s, col_type.precision, col_type.scale),
+                BinaryOp::LTE};
       case BinaryOp::GT:
       case BinaryOp::GTE:
         if (ceil_s > max_abs) {
           return ResolveOutOfDomainOp(op, /*is_above=*/true);
         }
-        return {
-            CoercedStatComparison::Kind::EXACT,
-            Value::MakeNumeric(ceil_s, col_type.precision, col_type.scale),
-            BinaryOp::GTE};
+        return {CoercedStatComparison::Kind::EXACT,
+                Value::MakeNumeric(ceil_s, col_type.precision, col_type.scale),
+                BinaryOp::GTE};
       default:
         return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
     }
@@ -427,10 +428,14 @@ LogicalType InferStatColumnType(const ColumnStatSource& src) noexcept {
   }
   if (src.col_stats != nullptr) {
     const ColumnStats& cs = *src.col_stats;
-    if (cs.min_val.has_value()) return cs.min_val->Type();
-    if (cs.max_val.has_value()) return cs.max_val->Type();
-    if (!cs.mcv.empty()) return cs.mcv.front().value.Type();
-    if (!cs.histogram_bounds.empty()) return cs.histogram_bounds.front().Type();
+    if (cs.min_val.has_value())
+      return cs.min_val->Type();
+    if (cs.max_val.has_value())
+      return cs.max_val->Type();
+    if (!cs.mcv.empty())
+      return cs.mcv.front().value.Type();
+    if (!cs.histogram_bounds.empty())
+      return cs.histogram_bounds.front().Type();
   }
   return LogicalType{TypeId::INVALID};
 }
@@ -494,9 +499,8 @@ double InterpolateInsideBucket(const Value& lo, const Value& hi,
   auto read_be64 = [](std::string_view s, size_t offset) noexcept -> uint64_t {
     uint64_t acc = 0;
     for (size_t i = 0; i < 8; ++i) {
-      const uint8_t b = (offset + i < s.size())
-                            ? static_cast<uint8_t>(s[offset + i])
-                            : 0;
+      const uint8_t b =
+          (offset + i < s.size()) ? static_cast<uint8_t>(s[offset + i]) : 0;
       acc = (acc << 8) | static_cast<uint64_t>(b);
     }
     return acc;
@@ -538,18 +542,18 @@ double HistCdf(std::span<const Value> bounds,
   size_t lo_idx = 0;
   size_t hi_idx = bounds.size();
   if (has_encoded) {
-    const auto lo_it = std::lower_bound(
-        encoded_bounds.begin(), encoded_bounds.end(), enc_v,
-        [](const std::string& b, std::string_view target) {
-          return std::string_view(b) < target;
-        });
+    const auto lo_it =
+        std::lower_bound(encoded_bounds.begin(), encoded_bounds.end(), enc_v,
+                         [](const std::string& b, std::string_view target) {
+                           return std::string_view(b) < target;
+                         });
     lo_idx = static_cast<size_t>(lo_it - encoded_bounds.begin());
 
-    const auto hi_it = std::upper_bound(
-        lo_it, encoded_bounds.end(), enc_v,
-        [](std::string_view target, const std::string& b) {
-          return target < std::string_view(b);
-        });
+    const auto hi_it =
+        std::upper_bound(lo_it, encoded_bounds.end(), enc_v,
+                         [](std::string_view target, const std::string& b) {
+                           return target < std::string_view(b);
+                         });
     hi_idx = static_cast<size_t>(hi_it - encoded_bounds.begin());
   } else {
     {
@@ -652,9 +656,9 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
   for (size_t i = 0; i < cs.mcv.size(); ++i) {
     const McvEntry& entry = cs.mcv[i];
     sum_mcv += entry.freq;
-    const bool matched =
-        has_encoded_mcv ? (cs.encoded_mcv_keys[i] == target_enc)
-                        : (EncodeCanonicalAsc(entry.value) == target_enc);
+    const bool matched = has_encoded_mcv
+                             ? (cs.encoded_mcv_keys[i] == target_enc)
+                             : (EncodeCanonicalAsc(entry.value) == target_enc);
     if (matched) {
       return std::clamp(entry.freq, 0.0, 1.0);
     }
@@ -680,14 +684,12 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
   // Out-of-domain constant falls outside `[min_val, max_val]`: scale down to a
   // tiny floor so index lookups win cleanly while keeping non-zero safety.
   if (cs.min_val.has_value() && cs.max_val.has_value()) {
-    const bool below_min =
-        cs.encoded_min_key.has_value()
-            ? (target_enc < *cs.encoded_min_key)
-            : (target_enc < EncodeCanonicalAsc(*cs.min_val));
-    const bool above_max =
-        cs.encoded_max_key.has_value()
-            ? (target_enc > *cs.encoded_max_key)
-            : (target_enc > EncodeCanonicalAsc(*cs.max_val));
+    const bool below_min = cs.encoded_min_key.has_value()
+                               ? (target_enc < *cs.encoded_min_key)
+                               : (target_enc < EncodeCanonicalAsc(*cs.min_val));
+    const bool above_max = cs.encoded_max_key.has_value()
+                               ? (target_enc > *cs.encoded_max_key)
+                               : (target_enc > EncodeCanonicalAsc(*cs.max_val));
     if (below_min || above_max) {
       const double denom = std::max(1.0, table_rows);
       sel = std::min(sel, 0.5 / denom);
@@ -732,8 +734,7 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
 
   // Check contradictory or degenerate single-point intervals `[x, x]`.
   if (enc_lo.has_value() && enc_hi.has_value()) {
-    if (*enc_lo > *enc_hi ||
-        (*enc_lo == *enc_hi && (!low_inc || !high_inc))) {
+    if (*enc_lo > *enc_hi || (*enc_lo == *enc_hi && (!low_inc || !high_inc))) {
       return 0.0;
     }
     if (*enc_lo == *enc_hi && low_inc && high_inc) {
@@ -820,11 +821,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
   // Applies out-of-bounds tail selectivity past `[enc_first, enc_last]` given
   // the in-domain fraction `hist_frac`, domain endpoint values `(first_val,
   // last_val)`, and their canonical encodings `(enc_first, enc_last)`.
-  auto apply_oob_tail_adjustment = [&](double hist_frac,
-                                       const Value& first_val,
-                                       const Value& last_val,
-                                       std::string_view enc_first,
-                                       std::string_view enc_last) -> double {
+  auto apply_oob_tail_adjustment =
+      [&](double hist_frac, const Value& first_val, const Value& last_val,
+          std::string_view enc_first, std::string_view enc_last) -> double {
     if (!enc_lo.has_value() && !enc_hi.has_value()) {
       return hist_frac;
     }
@@ -863,8 +862,7 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
 
         double lo_pos = 0.0;
         if (enc_lo.has_value() && *enc_lo > enc_last) {
-          if (*enc_lo > enc_live_max ||
-              (!low_inc && *enc_lo == enc_live_max)) {
+          if (*enc_lo > enc_live_max || (!low_inc && *enc_lo == enc_live_max)) {
             lo_pos = 1.0;
           } else if (*enc_lo == enc_live_max) {
             lo_pos = 1.0 - tail_point_step;
@@ -876,8 +874,7 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
 
         double hi_pos = 1.0;
         if (enc_hi.has_value()) {
-          if (*enc_hi > enc_live_max ||
-              (high_inc && *enc_hi == enc_live_max)) {
+          if (*enc_hi > enc_live_max || (high_inc && *enc_hi == enc_live_max)) {
             hi_pos = 1.0;
           } else if (*enc_hi == enc_live_max) {
             hi_pos = 1.0 - tail_point_step;
@@ -899,9 +896,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         // with `enc_live_max <= enc_last`, we know zero post-`ANALYZE` rows
         // exceeded `enc_last`, so `oob_above` remains 0.0.
         const double scale = !enc_hi.has_value() ? 0.5 : 0.25;
-        oob_above = strictly_above ? std::max(delta_frac * scale,
-                                              oob_static_floor)
-                                   : (delta_frac * scale);
+        oob_above = strictly_above
+                        ? std::max(delta_frac * scale, oob_static_floor)
+                        : (delta_frac * scale);
       } else if (strictly_above && mcv_match == 0.0) {
         oob_above = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
       }
@@ -918,8 +915,7 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
 
         double lo_pos = 0.0;
         if (enc_lo.has_value()) {
-          if (*enc_lo < enc_live_min ||
-              (low_inc && *enc_lo == enc_live_min)) {
+          if (*enc_lo < enc_live_min || (low_inc && *enc_lo == enc_live_min)) {
             lo_pos = 0.0;
           } else if (*enc_lo == enc_live_min) {
             lo_pos = tail_point_step;
@@ -954,9 +950,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         // with `enc_live_min >= enc_first`, we know zero post-`ANALYZE` rows
         // fell below `enc_first`, so `oob_below` remains 0.0.
         const double scale = !enc_lo.has_value() ? 0.5 : 0.25;
-        oob_below = strictly_below ? std::max(delta_frac * scale,
-                                              oob_static_floor)
-                                   : (delta_frac * scale);
+        oob_below = strictly_below
+                        ? std::max(delta_frac * scale, oob_static_floor)
+                        : (delta_frac * scale);
       } else if (strictly_below && mcv_match == 0.0) {
         oob_below = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
       }
@@ -982,10 +978,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
   auto estimate_hist_range_fraction =
       [&](std::span<const Value> bounds,
           std::span<const std::string> encoded_bounds) {
-        const double cdf_lo =
-            low.has_value()
-                ? HistCdf(bounds, encoded_bounds, *low, *enc_lo, !low_inc)
-                : 0.0;
+        const double cdf_lo = low.has_value() ? HistCdf(bounds, encoded_bounds,
+                                                        *low, *enc_lo, !low_inc)
+                                              : 0.0;
         const double cdf_hi =
             high.has_value()
                 ? HistCdf(bounds, encoded_bounds, *high, *enc_hi, high_inc)
@@ -1025,19 +1020,18 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
       };
 
   auto default_range_fallback = [&]() noexcept {
-    const double def_frac =
-        (low.has_value() && high.has_value())
-            ? (CostModel::kDefaultRangeSelectivity *
-               CostModel::kDefaultRangeSelectivity)
-            : CostModel::kDefaultRangeSelectivity;
+    const double def_frac = (low.has_value() && high.has_value())
+                                ? (CostModel::kDefaultRangeSelectivity *
+                                   CostModel::kDefaultRangeSelectivity)
+                                : CostModel::kDefaultRangeSelectivity;
     return rem_mass * def_frac;
   };
 
   if (rem_mass > 1e-12) {
     if (cs.histogram_bounds.size() >= 2) {
-      hist_sel = rem_mass * estimate_hist_range_fraction(
-                                cs.histogram_bounds,
-                                cs.encoded_histogram_bounds);
+      hist_sel =
+          rem_mass * estimate_hist_range_fraction(cs.histogram_bounds,
+                                                  cs.encoded_histogram_bounds);
     } else if (cs.min_val.has_value() && cs.max_val.has_value() &&
                !cs.min_val->IsNull() && !cs.max_val->IsNull() &&
                cs.min_val->Type() == col_type &&
@@ -1062,9 +1056,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         const bool hi_ok = !enc_hi.has_value() || enc_min < *enc_hi ||
                            (high_inc && enc_min == *enc_hi);
         const double base_frac = (lo_ok && hi_ok) ? 1.0 : 0.0;
-        hist_sel = rem_mass * apply_oob_tail_adjustment(
-                                  base_frac, *cs.min_val, *cs.max_val, enc_min,
-                                  enc_max);
+        hist_sel =
+            rem_mass * apply_oob_tail_adjustment(base_frac, *cs.min_val,
+                                                 *cs.max_val, enc_min, enc_max);
       } else {
         const std::array<Value, 2> synth_bounds{*cs.min_val, *cs.max_val};
         const std::array<std::string, 2> synth_enc{enc_min, enc_max};
@@ -1130,7 +1124,6 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
   return std::clamp(mcv_match + hist_sel, 0.0, non_null);
 }
 
-
 // Merges a coerced range bound `(op, val)` into `acc`. Returns `false` if the
 // bound could not be coerced and should be estimated independently instead.
 bool AccumulateRangeBound(const ColumnStatSource& src, BinaryOp op,
@@ -1161,14 +1154,12 @@ bool AccumulateRangeBound(const ColumnStatSource& src, BinaryOp op,
   return true;
 }
 
-
 namespace {
 
 template <typename ExprT>
 bool HasLocalColumnRefT(const ExprT* expr) noexcept {
   using ET = ExprTraits<ExprT>;
-  return expr != nullptr &&
-         ET::Any(*expr, [](const ExprT& node) {
+  return expr != nullptr && ET::Any(*expr, [](const ExprT& node) {
            return node.kind == ET::Kind::COLUMN_REF;
          });
 }
@@ -1214,11 +1205,12 @@ std::optional<double> TryEstimateTextPrefixRangeSelectivityT(
 
   const double non_null =
       (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const double ndv =
-      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
-                      : (1.0 / CostModel::kDefaultEqSelectivity);
+  const double ndv = (cs != nullptr)
+                         ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
+                         : (1.0 / CostModel::kDefaultEqSelectivity);
   const size_t prefix_len = std::min<size_t>(prefix.size(), 6);
-  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
+  const double heuristic =
+      0.25 * std::pow(0.5, static_cast<double>(prefix_len));
   const double floor_sel = 1.0 / ndv;
   return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
 }
@@ -1406,9 +1398,9 @@ double EstimatePrefixLikeSelectivity(std::string_view pattern,
                                      const ColumnStats* cs) noexcept {
   const double non_null =
       (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const double ndv =
-      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
-                      : (1.0 / CostModel::kDefaultEqSelectivity);
+  const double ndv = (cs != nullptr)
+                         ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
+                         : (1.0 / CostModel::kDefaultEqSelectivity);
 
   const text_utils::LikePrefixAnalysis analysis =
       text_utils::AnalyzeLikePrefix(pattern);
@@ -1420,7 +1412,8 @@ double EstimatePrefixLikeSelectivity(std::string_view pattern,
   }
 
   const size_t prefix_len = std::min<size_t>(analysis.literal_prefix.size(), 6);
-  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
+  const double heuristic =
+      0.25 * std::pow(0.5, static_cast<double>(prefix_len));
   const double floor_sel = 1.0 / ndv;
   return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
 }
@@ -1451,7 +1444,6 @@ std::optional<Value> ResolveConstantOrSampleParam(
   return ResolveConstantOrSampleParamT<PhysicalExpr>(expr, sample_params);
 }
 
-
 }  // namespace rocksql::optimizer_detail
 
 namespace rocksql {
@@ -1464,10 +1456,9 @@ double CostModel::EstimateColumnParamSelectivity(
   }
   const double rows = std::max(1.0, table_rows);
   if (op == BinaryOp::EQ) {
-    return std::clamp(
-        optimizer_detail::EstimateColumnEqualitySelectivity(cs, col_type, val,
-                                                            rows),
-        0.0, 1.0);
+    return std::clamp(optimizer_detail::EstimateColumnEqualitySelectivity(
+                          cs, col_type, val, rows),
+                      0.0, 1.0);
   }
   if (op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
       op == BinaryOp::GTE) {
@@ -1488,11 +1479,10 @@ double CostModel::EstimateColumnParamSelectivity(
     }
     const LiveColumnRangeContext ctx =
         (live_ctx != nullptr) ? *live_ctx : LiveColumnRangeContext{};
-    return std::clamp(
-        optimizer_detail::EstimateColumnRangeSelectivity(
-            cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-            acc.high_inc(), rows, ctx),
-        0.0, 1.0);
+    return std::clamp(optimizer_detail::EstimateColumnRangeSelectivity(
+                          cs, col_type, acc.low_val(), acc.low_inc(),
+                          acc.high_val(), acc.high_inc(), rows, ctx),
+                      0.0, 1.0);
   }
   return CostModel::kDefaultOtherSelectivity;
 }
@@ -1522,11 +1512,10 @@ double CostModel::EstimateColumnRangeSelectivity(
   }
   const LiveColumnRangeContext ctx =
       (live_ctx != nullptr) ? *live_ctx : LiveColumnRangeContext{};
-  return std::clamp(
-      optimizer_detail::EstimateColumnRangeSelectivity(
-          cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-          acc.high_inc(), rows, ctx),
-      0.0, 1.0);
+  return std::clamp(optimizer_detail::EstimateColumnRangeSelectivity(
+                        cs, col_type, acc.low_val(), acc.low_inc(),
+                        acc.high_val(), acc.high_inc(), rows, ctx),
+                    0.0, 1.0);
 }
 
 }  // namespace rocksql

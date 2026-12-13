@@ -100,8 +100,7 @@ std::string TxnWriteBufferCodec::EncodeStmtEntry(const WriteEntry& entry) {
   std::string out;
   out.reserve(2 + entry.value.size());
   out.push_back(static_cast<char>(entry.is_delete ? 1 : 0));
-  out.push_back(
-      static_cast<char>(entry.intent == WriteIntent::INSERT ? 0 : 1));
+  out.push_back(static_cast<char>(entry.intent == WriteIntent::INSERT ? 0 : 1));
   out.append(entry.value);
   return out;
 }
@@ -119,8 +118,8 @@ Status TxnWriteBufferCodec::DecodeStmtEntry(std::string_view payload,
                          "corrupted statement spill record: invalid flags");
   }
   out->is_delete = (del_flag == 1);
-  out->intent = (intent_flag == 0) ? WriteIntent::INSERT
-                                   : WriteIntent::UPDATE_OR_DELETE;
+  out->intent =
+      (intent_flag == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
   out->value.assign(payload.data() + 2, payload.size() - 2);
   return Status::Ok();
 }
@@ -146,9 +145,8 @@ Status TxnWriteBufferCodec::DecodeCommittedHeader(
     WriteIntent* out_intent, std::optional<uint64_t>* out_conflict_ts,
     size_t* out_header_len) {
   if (payload.size() < 3) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "corrupted committed spill record: truncated header");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupted committed spill record: truncated header");
   }
   const uint8_t kind_raw = static_cast<uint8_t>(payload[0]);
   const uint8_t intent_raw = static_cast<uint8_t>(payload[1]);
@@ -172,8 +170,8 @@ Status TxnWriteBufferCodec::DecodeCommittedHeader(
 
   *out_kind = static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
   if (out_intent != nullptr) {
-    *out_intent = (intent_raw == 0) ? WriteIntent::INSERT
-                                    : WriteIntent::UPDATE_OR_DELETE;
+    *out_intent =
+        (intent_raw == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
   }
   if (out_conflict_ts != nullptr) {
     *out_conflict_ts = ts;
@@ -223,8 +221,7 @@ Status TxnWriteBufferCodec::EncodeUndoRecord(
 
   if (rec.prev_entry.has_value()) {
     const TxnWriteBuffer::InternalCommittedEntry& prev = *rec.prev_entry;
-    if (prev.write_entry.value.size() >
-        std::numeric_limits<uint32_t>::max()) {
+    if (prev.write_entry.value.size() > std::numeric_limits<uint32_t>::max()) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "undo record value exceeds uint32 length limit");
     }
@@ -292,8 +289,8 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
   prev.kind = static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
   prev.write_entry.is_delete =
       (prev.kind == TxnWriteBuffer::CommittedEntryKind::DELETE);
-  prev.write_entry.intent = (intent_raw == 0) ? WriteIntent::INSERT
-                                              : WriteIntent::UPDATE_OR_DELETE;
+  prev.write_entry.intent =
+      (intent_raw == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
   if (has_ts_raw == 1) {
     if (*pos + sizeof(uint64_t) > chunk.size()) {
       return Status::Error(
@@ -305,8 +302,9 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
   }
 
   if (*pos + sizeof(uint32_t) > chunk.size()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "corrupted undo spill chunk: truncated prev value_len");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "corrupted undo spill chunk: truncated prev value_len");
   }
   const uint32_t val_len = DecodeU32Le(chunk.data() + *pos);
   *pos += sizeof(uint32_t);

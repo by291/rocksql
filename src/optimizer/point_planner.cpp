@@ -153,8 +153,9 @@ struct MatchedColEq {
     return std::nullopt;
   }
 
-  auto try_side = [&](const BoundExpr& col_side,
-                      const BoundExpr& val_side) -> std::optional<MatchedColEq> {
+  auto try_side =
+      [&](const BoundExpr& col_side,
+          const BoundExpr& val_side) -> std::optional<MatchedColEq> {
     if (col_side.kind != BoundExprKind::COLUMN_REF) {
       return std::nullopt;
     }
@@ -166,7 +167,8 @@ struct MatchedColEq {
     }
 
     const uint32_t col_idx = col_ref.binding.column_index;
-    if (col_idx >= table.columns.size() || IsHiddenRowIdColumn(table, col_idx)) {
+    if (col_idx >= table.columns.size() ||
+        IsHiddenRowIdColumn(table, col_idx)) {
       return std::nullopt;
     }
 
@@ -200,9 +202,10 @@ struct UniquePointMatch {
 // Collects every distinct base-table column index referenced under `table_index`
 // within `expr` into `out_cols`. Returns false if any unexpected binding
 // (`table_index` mismatch or out-of-range column index) is encountered.
-[[nodiscard]] bool CollectReferencedTableCols(
-    const BoundExpr* expr, uint64_t table_index, size_t max_cols,
-    std::vector<uint32_t>* out_cols) {
+[[nodiscard]] bool CollectReferencedTableCols(const BoundExpr* expr,
+                                              uint64_t table_index,
+                                              size_t max_cols,
+                                              std::vector<uint32_t>* out_cols) {
   if (expr == nullptr) {
     return true;
   }
@@ -271,9 +274,9 @@ struct UniquePointMatch {
     return std::nullopt;
   }
 
-  auto build_match =
-      [&](std::optional<IndexCatalogEntry> idx_opt,
-          std::span<const uint32_t> key_cols) -> std::optional<UniquePointMatch> {
+  auto build_match = [&](std::optional<IndexCatalogEntry> idx_opt,
+                         std::span<const uint32_t> key_cols)
+      -> std::optional<UniquePointMatch> {
     if (key_cols.empty()) {
       return std::nullopt;
     }
@@ -364,7 +367,8 @@ struct UniquePointMatch {
   return best_unique;
 }
 
-[[nodiscard]] uint32_t UserColumnCount(const TableCatalogEntry& table) noexcept {
+[[nodiscard]] uint32_t UserColumnCount(
+    const TableCatalogEntry& table) noexcept {
   const size_t total = table.columns.size();
   return static_cast<uint32_t>(
       (table.has_hidden_rowid && total > 0) ? (total - 1) : total);
@@ -386,10 +390,11 @@ struct UniquePointMatch {
 
 // Wraps a DML `PhysicalPlanNode` in a `PhysicalProjectionNode` when a
 // `RETURNING` list is present (lowering against target user columns `0..U-1`).
-[[nodiscard]] Result<std::unique_ptr<PhysicalPlanNode>> WrapPhysicalDmlReturning(
-    std::unique_ptr<PhysicalPlanNode> dml_node, const TableCatalogEntry& table,
-    uint64_t table_index, const std::vector<BoundSelectItem>& returning_list,
-    const LowerContext& lctx) {
+[[nodiscard]] Result<std::unique_ptr<PhysicalPlanNode>>
+WrapPhysicalDmlReturning(std::unique_ptr<PhysicalPlanNode> dml_node,
+                         const TableCatalogEntry& table, uint64_t table_index,
+                         const std::vector<BoundSelectItem>& returning_list,
+                         const LowerContext& lctx) {
   if (returning_list.empty()) {
     return dml_node;
   }
@@ -564,11 +569,10 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
   }
   spec.ranges.push_back(std::move(rng));
 
-  const double scan_cost =
-      match.unique_index.has_value()
-          ? (lctx.opt_ctx.config.cost.point_get_cost +
-             lctx.opt_ctx.config.cost.random_page_cost)
-          : lctx.opt_ctx.config.cost.point_get_cost;
+  const double scan_cost = match.unique_index.has_value()
+                               ? (lctx.opt_ctx.config.cost.point_get_cost +
+                                  lctx.opt_ctx.config.cost.random_page_cost)
+                               : lctx.opt_ctx.config.cost.point_get_cost;
 
   std::unique_ptr<PhysicalPlanNode> cur =
       std::make_unique<PhysicalIndexScanNode>(
@@ -625,9 +629,9 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
     }
   }
 
-  auto match_opt = MatchUniquePointKey(*upd.table, upd.table_index,
-                                       upd.where_expr.get(),
-                                       opt_ctx.snapshot_read_ts);
+  auto match_opt =
+      MatchUniquePointKey(*upd.table, upd.table_index, upd.where_expr.get(),
+                          opt_ctx.snapshot_read_ts);
   if (!match_opt.has_value()) {
     return std::unique_ptr<PhysicalPlanNode>{nullptr};
   }
@@ -642,7 +646,8 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
     full_slots.emplace(ColumnBinding{upd.table_index, c}, c);
   }
 
-  auto scan_res = BuildPointDmlScanChild(upd.table, *match_opt, full_slots, lctx);
+  auto scan_res =
+      BuildPointDmlScanChild(upd.table, *match_opt, full_slots, lctx);
   if (!scan_res.ok()) {
     return scan_res.status();
   }
@@ -721,9 +726,9 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
     }
   }
 
-  auto match_opt = MatchUniquePointKey(*del.table, del.table_index,
-                                       del.where_expr.get(),
-                                       opt_ctx.snapshot_read_ts);
+  auto match_opt =
+      MatchUniquePointKey(*del.table, del.table_index, del.where_expr.get(),
+                          opt_ctx.snapshot_read_ts);
   if (!match_opt.has_value()) {
     return std::unique_ptr<PhysicalPlanNode>{nullptr};
   }
@@ -741,7 +746,8 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
     target_col_slots.push_back(c);
   }
 
-  auto scan_res = BuildPointDmlScanChild(del.table, *match_opt, full_slots, lctx);
+  auto scan_res =
+      BuildPointDmlScanChild(del.table, *match_opt, full_slots, lctx);
   if (!scan_res.ok()) {
     return scan_res.status();
   }
@@ -821,9 +827,9 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
       return std::unique_ptr<PointPlan>{nullptr};
     }
     const uint32_t props = ComputeExprProperties(ob.expr.get());
-    if ((props & (kExprPropSubquery | kExprPropOuterRef | kExprPropAggregate |
-                  kExprPropWindow | kExprPropVolatile | kExprPropMayFaultCore)) !=
-        0u) {
+    if ((props &
+         (kExprPropSubquery | kExprPropOuterRef | kExprPropAggregate |
+          kExprPropWindow | kExprPropVolatile | kExprPropMayFaultCore)) != 0u) {
       return std::unique_ptr<PointPlan>{nullptr};
     }
   }
@@ -972,7 +978,8 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   plan->select_exprs.reserve(sel.select_list.size());
   plan->output_schema.reserve(sel.select_list.size());
   for (const BoundSelectItem& item : sel.select_list) {
-    auto lowered = LowerBoundExprToPhysical(item.expr.get(), needed_slots, lctx);
+    auto lowered =
+        LowerBoundExprToPhysical(item.expr.get(), needed_slots, lctx);
     if (!lowered.ok()) {
       return lowered.status();
     }
@@ -990,7 +997,8 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
     plan->limit_expr = std::move(lowered).value();
   }
   if (sel.offset != nullptr) {
-    auto lowered = LowerBoundExprToPhysical(sel.offset.get(), empty_slots, lctx);
+    auto lowered =
+        LowerBoundExprToPhysical(sel.offset.get(), empty_slots, lctx);
     if (!lowered.ok()) {
       return lowered.status();
     }

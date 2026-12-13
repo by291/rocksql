@@ -36,8 +36,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshReverseDir(const std::string& suffix) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p3_2b_rev_" + suffix);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p3_2b_rev_" + suffix);
   std::filesystem::remove_all(dir);
   return dir;
 }
@@ -77,24 +77,23 @@ TEST(ReverseScanUnitTest,
     for (int i = 0; i < 400; ++i) {
       char kbuf[32];
       std::snprintf(kbuf, sizeof(kbuf), "k_%04d", i);
-      std::string val = (i == 200)
-                            ? std::string(80 * 1024, 'X')
-                            : ("r0_val_" + std::string(350, 'a') +
-                               std::to_string(i));
+      std::string val =
+          (i == 200) ? std::string(80 * 1024, 'X')
+                     : ("r0_val_" + std::string(350, 'a') + std::to_string(i));
       run0.emplace_back(kbuf, std::move(val));
     }
     size_t idx = 0;
     ASSERT_TRUE(store
-                    .AppendSortedRun([&](std::string_view* k,
-                                         std::string_view* v) -> bool {
-                      if (idx >= run0.size()) {
-                        return false;
-                      }
-                      *k = run0[idx].first;
-                      *v = run0[idx].second;
-                      ++idx;
-                      return true;
-                    })
+                    .AppendSortedRun(
+                        [&](std::string_view* k, std::string_view* v) -> bool {
+                          if (idx >= run0.size()) {
+                            return false;
+                          }
+                          *k = run0[idx].first;
+                          *v = run0[idx].second;
+                          ++idx;
+                          return true;
+                        })
                     .ok());
   }
 
@@ -110,25 +109,23 @@ TEST(ReverseScanUnitTest,
     std::sort(run1.begin(), run1.end());
     size_t idx = 0;
     ASSERT_TRUE(store
-                    .AppendSortedRun([&](std::string_view* k,
-                                         std::string_view* v) -> bool {
-                      if (idx >= run1.size()) {
-                        return false;
-                      }
-                      *k = run1[idx].first;
-                      *v = run1[idx].second;
-                      ++idx;
-                      return true;
-                    })
+                    .AppendSortedRun(
+                        [&](std::string_view* k, std::string_view* v) -> bool {
+                          if (idx >= run1.size()) {
+                            return false;
+                          }
+                          *k = run1[idx].first;
+                          *v = run1[idx].second;
+                          ++idx;
+                          return true;
+                        })
                     .ok());
   }
 
   // In-memory sorted map overriding a subset of keys and adding new endpoints.
   std::map<std::string, std::string> mem_map = {
-      {"k_0000", "mem_first"},
-      {"k_0199", "mem_199"},
-      {"k_0200", "mem_200_override"},
-      {"k_0399", "mem_last"},
+      {"k_0000", "mem_first"},        {"k_0199", "mem_199"},
+      {"k_0200", "mem_200_override"}, {"k_0399", "mem_last"},
       {"k_0450", "mem_tail"},
   };
 
@@ -204,8 +201,8 @@ TEST(ReverseScanUnitTest,
   for (const auto& [lo, hi] : ranges) {
     const KvList fwd = run_merge(lo, hi, ScanDirection::FORWARD);
     const KvList bwd = run_merge(lo, hi, ScanDirection::BACKWARD);
-    EXPECT_EQ(bwd, Reversed(fwd)) << "Range mismatch for [" << lo << ", " << hi
-                                  << ")";
+    EXPECT_EQ(bwd, Reversed(fwd))
+        << "Range mismatch for [" << lo << ", " << hi << ")";
   }
 
   store.Reset();
@@ -270,8 +267,8 @@ TEST(ReverseScanUnitTest,
     ASSERT_TRUE(t3->BufferPut("row_05", "v3_future_invisible",
                               WriteIntent::UPDATE_OR_DELETE)
                     .ok());
-    ASSERT_TRUE(t3->BufferPut("row_99", "v3_new_invisible", WriteIntent::INSERT)
-                    .ok());
+    ASSERT_TRUE(
+        t3->BufferPut("row_99", "v3_new_invisible", WriteIntent::INSERT).ok());
     ASSERT_TRUE(t3->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(t3.get()).ok());
   }
@@ -306,19 +303,16 @@ TEST(ReverseScanUnitTest,
 
   // Verify exact forward vs backward mirror across full & sliced ranges.
   const std::vector<std::pair<std::string, std::string>> scan_ranges = {
-      {"row_00", "row_99"},
-      {"row_03", "row_15"},
-      {"row_00", "row_04"},
-      {"row_10", ""},
-      {"", "row_06"},
+      {"row_00", "row_99"}, {"row_03", "row_15"}, {"row_00", "row_04"},
+      {"row_10", ""},       {"", "row_06"},
   };
   for (const auto& [lo, hi] : scan_ranges) {
     auto fwd_it = reader_txn->ScanRange(lo, hi, ScanDirection::FORWARD);
     auto bwd_it = reader_txn->ScanRange(lo, hi, ScanDirection::BACKWARD);
     const KvList fwd = DrainTxnIter(fwd_it.get());
     const KvList bwd = DrainTxnIter(bwd_it.get());
-    EXPECT_EQ(bwd, Reversed(fwd)) << "TxnIterator mismatch on [" << lo << ", "
-                                  << hi << ")";
+    EXPECT_EQ(bwd, Reversed(fwd))
+        << "TxnIterator mismatch on [" << lo << ", " << hi << ")";
   }
   txn_mgr.Abort(reader_txn.get());
 
@@ -336,11 +330,11 @@ TEST(ReverseScanUnitTest,
     (void)DrainTxnIter(it2.get());
   }
 
-  ASSERT_TRUE(s1->BufferPut("row_02", "s1_write", WriteIntent::UPDATE_OR_DELETE)
-                  .ok());
+  ASSERT_TRUE(
+      s1->BufferPut("row_02", "s1_write", WriteIntent::UPDATE_OR_DELETE).ok());
   ASSERT_TRUE(s1->CommitStatement().ok());
-  ASSERT_TRUE(s2->BufferPut("row_04", "s2_write", WriteIntent::UPDATE_OR_DELETE)
-                  .ok());
+  ASSERT_TRUE(
+      s2->BufferPut("row_04", "s2_write", WriteIntent::UPDATE_OR_DELETE).ok());
   ASSERT_TRUE(s2->CommitStatement().ok());
 
   ASSERT_TRUE(txn_mgr.Commit(s1.get()).ok());
@@ -416,17 +410,17 @@ TEST(ReverseScanUnitTest,
     full_spec.index = idx_v;
     full_spec.ranges.push_back(IndexScanRange{});
     EXPECT_TRUE(full_spec.IsFullIndexScan());
-    EXPECT_DOUBLE_EQ(
-        CostModel::EstimateIndexSpecSelectivity(*tbl, full_spec, db->catalog()->View()),
-        1.0);
+    EXPECT_DOUBLE_EQ(CostModel::EstimateIndexSpecSelectivity(
+                         *tbl, full_spec, db->catalog()->View()),
+                     1.0);
   }
 
   // Helper running `PhysicalIndexScan` directly against a read-only snapshot.
   auto scan_col_values =
       [&](std::optional<IndexCatalogEntry> idx, uint32_t col_idx,
           ScanDirection dir,
-          std::optional<bool> unique_nulls_first = std::nullopt)
-      -> std::vector<std::optional<int32_t>> {
+          std::optional<bool> unique_nulls_first =
+              std::nullopt) -> std::vector<std::optional<int32_t>> {
     auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                         AccessMode::READ_ONLY);
     PhysicalIndexScanSpec spec;

@@ -144,10 +144,9 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   // (`cap == row_count` when `< 512` rows) so small queries avoid pre-allocating
   // a 1024-slot columnar chunk, while scaling to `kStandardVectorSize` (`1024`)
   // once a second chunk arrives or the batch is substantial (`>= 512` rows).
-  const size_t new_cap =
-      (chunks_.empty() && row_count < 512u)
-          ? row_count
-          : std::max<size_t>(kStandardVectorSize, row_count);
+  const size_t new_cap = (chunks_.empty() && row_count < 512u)
+                             ? row_count
+                             : std::max<size_t>(kStandardVectorSize, row_count);
 
   DataChunk owned;
   owned.Initialize(column_types_, new_cap);
@@ -155,9 +154,8 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
 
   const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
   if (!tracker_.TryReserveNonSpillable(chunk_bytes)) {
-    return Status::Error(
-        SqlState::OUT_OF_MEMORY,
-        "query result buffer exceeded max_query_memory_bytes");
+    return Status::Error(SqlState::OUT_OF_MEMORY,
+                         "query result buffer exceeded max_query_memory_bytes");
   }
   last_chunk_tracked_bytes_ = chunk_bytes;
 
@@ -166,7 +164,9 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   return SinkResult::NEED_MORE_INPUT;
 }
 
-Status QueryResultSink::Finalize() { return Status::Ok(); }
+Status QueryResultSink::Finalize() {
+  return Status::Ok();
+}
 
 std::vector<DataChunk> QueryResultSink::TakeChunks(
     OperatorMemoryPool* dst_pool) noexcept {
@@ -336,7 +336,9 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
   return *this;
 }
 
-Pipeline::~Pipeline() noexcept { CloseStream(); }
+Pipeline::~Pipeline() noexcept {
+  CloseStream();
+}
 
 void Pipeline::CloseStream() noexcept {
   // Always drain and tear down any Yield-on-Full parallel Gather workers first
@@ -990,7 +992,8 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
 // Stage-Boundary AQE-1 Guard & Sequential / Streaming Entrypoints
 // =============================================================================
 
-std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept {
+std::optional<size_t>
+Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept {
   if (empty_build_guards_.empty() ||
       (exec_ctx_ != nullptr && !exec_ctx_->config.enable_aqe)) {
     return std::nullopt;
@@ -1007,10 +1010,9 @@ std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept 
             guard.plan_node,
             static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP));
       }
-      const size_t drain_start =
-          (guard.guarded_op_idx == kGuardWholePipeline)
-              ? kGuardWholePipeline
-              : (guard.guarded_op_idx + 1);
+      const size_t drain_start = (guard.guarded_op_idx == kGuardWholePipeline)
+                                     ? kGuardWholePipeline
+                                     : (guard.guarded_op_idx + 1);
       if (!max_drain_start.has_value() || drain_start > *max_drain_start) {
         max_drain_start = drain_start;
       }
@@ -1231,9 +1233,8 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
   if (!stream_.initialized) {
     if (source_ == nullptr) {
       CloseStream();
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Pipeline::PullNextChunk called with null source");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Pipeline::PullNextChunk called with null source");
     }
 
     // Stage-boundary AQE-1 short-circuit for streaming portals (checked once

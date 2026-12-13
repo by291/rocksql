@@ -32,7 +32,8 @@ struct ColumnRefTemplate {
   std::string name;
 };
 
-using OuterBindingMap = ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>;
+using OuterBindingMap =
+    ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>;
 
 // Negates a SQL comparison operator for De Morgan's law on `ALL`:
 //   `x op ALL (S)`  <=>  `NOT (x neg_op ANY (S))`
@@ -131,16 +132,23 @@ void RewriteOuterRefsInExpr(std::unique_ptr<BoundExpr>& expr,
 // streaming `PhysicalAsOfJoinNode`).
 struct AsOfLateralPattern {
   JoinType join_type = JoinType::LEFT;
-  BinaryOp asof_op = BinaryOp::LTE;  // Always `right_asof_key <op> left_asof_key`
-  std::vector<std::unique_ptr<BoundExpr>> left_equi_keys;   // Rewritten to left bindings
-  std::vector<std::unique_ptr<BoundExpr>> right_equi_keys;  // Over `base_rhs` bindings
-  std::unique_ptr<BoundExpr> left_asof_key;                 // Rewritten to left bindings
-  std::unique_ptr<BoundExpr> right_asof_key;                // Over `base_rhs` bindings
-  std::vector<BoundOrderByItem> right_tie_breakers;         // Secondary ORDER BY items over `base_rhs`
-  std::vector<std::unique_ptr<BoundExpr>> pure_rhs_filters; // Uncorrelated RHS filter conjuncts
-  const LogicalPlanNode* base_rhs = nullptr;                // Uncorrelated RHS plan below filters
+  BinaryOp asof_op =
+      BinaryOp::LTE;  // Always `right_asof_key <op> left_asof_key`
+  std::vector<std::unique_ptr<BoundExpr>>
+      left_equi_keys;  // Rewritten to left bindings
+  std::vector<std::unique_ptr<BoundExpr>>
+      right_equi_keys;                        // Over `base_rhs` bindings
+  std::unique_ptr<BoundExpr> left_asof_key;   // Rewritten to left bindings
+  std::unique_ptr<BoundExpr> right_asof_key;  // Over `base_rhs` bindings
+  std::vector<BoundOrderByItem>
+      right_tie_breakers;  // Secondary ORDER BY items over `base_rhs`
+  std::vector<std::unique_ptr<BoundExpr>>
+      pure_rhs_filters;  // Uncorrelated RHS filter conjuncts
+  const LogicalPlanNode* base_rhs =
+      nullptr;  // Uncorrelated RHS plan below filters
   bool needs_projection = false;
-  std::vector<std::unique_ptr<BoundExpr>> final_rhs_exprs;  // Output RHS exprs over `base_rhs`
+  std::vector<std::unique_ptr<BoundExpr>>
+      final_rhs_exprs;  // Output RHS exprs over `base_rhs`
 };
 
 // Recognizes canonical PostgreSQL As-Of `LATERAL ... LIMIT 1` joins:
@@ -156,7 +164,8 @@ void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth);
 
 void RewriteLocalColumnRefs(
     std::unique_ptr<BoundExpr>& expr,
-    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>& local_map);
+    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>&
+        local_map);
 
 [[nodiscard]] std::optional<int64_t> ExtractConstantNonNegativeLimit(
     const BoundExpr* expr) noexcept;

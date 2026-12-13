@@ -114,7 +114,8 @@ void ExpectRowsEqual(std::string_view label,
 // Task 1: PhysicalRangeJoin — SINGLE_INEQ, INTERVAL, Equi+Band, NaN, Spill, DOP
 // -----------------------------------------------------------------------------
 
-TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
+TEST(RangeAsOfJoinRfTest,
+     RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
   TempDbDir dir("rocksql_p55b_range_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -126,71 +127,68 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
   // Seed events (points) and windows (intervals) including NULLs, spanning
   // intervals [0, 1000000], empty intervals (lo > hi and lo == hi), and wide
   // text pads to trigger `work_mem = '64KB'` block-spill.
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE rj_events ("
-                      "  id INT PRIMARY KEY, "
-                      "  sym INT, "
-                      "  ts INT, "
-                      "  f DOUBLE PRECISION, "
-                      "  tag INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE rj_events ("
+                            "  id INT PRIMARY KEY, "
+                            "  sym INT, "
+                            "  ts INT, "
+                            "  f DOUBLE PRECISION, "
+                            "  tag INT, "
+                            "  pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE rj_wins ("
-                      "  wid INT PRIMARY KEY, "
-                      "  sym INT, "
-                      "  lo INT, "
-                      "  hi INT, "
-                      "  flo DOUBLE PRECISION, "
-                      "  fhi DOUBLE PRECISION, "
-                      "  tag INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE rj_wins ("
+                            "  wid INT PRIMARY KEY, "
+                            "  sym INT, "
+                            "  lo INT, "
+                            "  hi INT, "
+                            "  flo DOUBLE PRECISION, "
+                            "  fhi DOUBLE PRECISION, "
+                            "  tag INT, "
+                            "  pad TEXT)")
                   .ok());
 
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO rj_events "
-              "SELECT g, "
-              "  CASE WHEN g % 31 = 0 THEN NULL ELSE (g % 4) + 1 END, "
-              "  CASE WHEN g % 29 = 0 THEN NULL ELSE (g * 3) % 500 END, "
-              "  CASE "
-              "    WHEN g % 23 = 0 THEN NULL "
-              "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
-              "    ELSE ((g * 3) % 500)::DOUBLE PRECISION "
-              "  END, "
-              "  g % 7, "
-              "  repeat('E', 180) || g::TEXT "
-              "FROM generate_series(1, 320) AS g")
+      sess->Execute("INSERT INTO rj_events "
+                    "SELECT g, "
+                    "  CASE WHEN g % 31 = 0 THEN NULL ELSE (g % 4) + 1 END, "
+                    "  CASE WHEN g % 29 = 0 THEN NULL ELSE (g * 3) % 500 END, "
+                    "  CASE "
+                    "    WHEN g % 23 = 0 THEN NULL "
+                    "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
+                    "    ELSE ((g * 3) % 500)::DOUBLE PRECISION "
+                    "  END, "
+                    "  g % 7, "
+                    "  repeat('E', 180) || g::TEXT "
+                    "FROM generate_series(1, 320) AS g")
           .ok());
 
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO rj_wins "
-              "SELECT g, "
-              "  CASE WHEN g % 27 = 0 THEN NULL ELSE (g % 4) + 1 END, "
-              "  CASE "
-              "    WHEN g = 1 THEN 0 "
-              "    WHEN g = 2 THEN 100 "
-              "    WHEN g = 3 THEN 200 "
-              "    WHEN g % 25 = 0 THEN NULL "
-              "    ELSE (g * 5) % 480 "
-              "  END, "
-              "  CASE "
-              "    WHEN g = 1 THEN 1000000 "
-              "    WHEN g = 2 THEN 50 "
-              "    WHEN g = 3 THEN 200 "
-              "    WHEN g % 26 = 0 THEN NULL "
-              "    ELSE ((g * 5) % 480) + 15 "
-              "  END, "
-              "  CASE WHEN g % 25 = 0 THEN NULL ELSE ((g * 5) % 480)::DOUBLE PRECISION END, "
-              "  CASE "
-              "    WHEN g = 1 THEN 'NaN'::DOUBLE PRECISION "
-              "    WHEN g % 26 = 0 THEN NULL "
-              "    ELSE (((g * 5) % 480) + 15)::DOUBLE PRECISION "
-              "  END, "
-              "  g % 7, "
-              "  repeat('W', 180) || g::TEXT "
-              "FROM generate_series(1, 220) AS g")
+      sess->Execute("INSERT INTO rj_wins "
+                    "SELECT g, "
+                    "  CASE WHEN g % 27 = 0 THEN NULL ELSE (g % 4) + 1 END, "
+                    "  CASE "
+                    "    WHEN g = 1 THEN 0 "
+                    "    WHEN g = 2 THEN 100 "
+                    "    WHEN g = 3 THEN 200 "
+                    "    WHEN g % 25 = 0 THEN NULL "
+                    "    ELSE (g * 5) % 480 "
+                    "  END, "
+                    "  CASE "
+                    "    WHEN g = 1 THEN 1000000 "
+                    "    WHEN g = 2 THEN 50 "
+                    "    WHEN g = 3 THEN 200 "
+                    "    WHEN g % 26 = 0 THEN NULL "
+                    "    ELSE ((g * 5) % 480) + 15 "
+                    "  END, "
+                    "  CASE WHEN g % 25 = 0 THEN NULL ELSE ((g * 5) % "
+                    "480)::DOUBLE PRECISION END, "
+                    "  CASE "
+                    "    WHEN g = 1 THEN 'NaN'::DOUBLE PRECISION "
+                    "    WHEN g % 26 = 0 THEN NULL "
+                    "    ELSE (((g * 5) % 480) + 15)::DOUBLE PRECISION "
+                    "  END, "
+                    "  g % 7, "
+                    "  repeat('W', 180) || g::TEXT "
+                    "FROM generate_series(1, 220) AS g")
           .ok());
 
   ASSERT_TRUE(sess->Execute("ANALYZE rj_events").ok());
@@ -247,28 +245,29 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
       "JOIN rj_wins w ON e.ts >= w.lo AND e.ts <= w.hi AND e.tag <> w.tag "
       "ORDER BY e.id, w.wid",
       "SELECT e.id, w.wid FROM rj_events e "
-      "JOIN rj_wins w ON ((e.ts >= w.lo AND e.ts <= w.hi) OR (e.id = -1 AND w.wid = -1)) "
+      "JOIN rj_wins w ON ((e.ts >= w.lo AND e.ts <= w.hi) OR (e.id = -1 AND "
+      "w.wid = -1)) "
       "  AND e.tag <> w.tag "
       "ORDER BY e.id, w.wid");
 
   // 2. Half-open INTERVAL `[lo, hi)` with LEFT / RIGHT / FULL outer joins.
-  check_range_join(
-      "interval_half_open_left",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "LEFT JOIN rj_wins w ON e.ts >= w.lo AND e.ts < w.hi "
-      "ORDER BY e.id, w.wid",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "LEFT JOIN rj_wins w ON (e.ts >= w.lo AND e.ts < w.hi) OR (e.id = -1 AND w.wid = -1) "
-      "ORDER BY e.id, w.wid");
+  check_range_join("interval_half_open_left",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "LEFT JOIN rj_wins w ON e.ts >= w.lo AND e.ts < w.hi "
+                   "ORDER BY e.id, w.wid",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "LEFT JOIN rj_wins w ON (e.ts >= w.lo AND e.ts < w.hi) OR "
+                   "(e.id = -1 AND w.wid = -1) "
+                   "ORDER BY e.id, w.wid");
 
-  check_range_join(
-      "interval_half_open_full",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "FULL JOIN rj_wins w ON e.ts > w.lo AND e.ts < w.hi "
-      "ORDER BY e.id, w.wid",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "FULL JOIN rj_wins w ON (e.ts > w.lo AND e.ts < w.hi) OR (e.id = -1 AND w.wid = -1) "
-      "ORDER BY e.id, w.wid");
+  check_range_join("interval_half_open_full",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "FULL JOIN rj_wins w ON e.ts > w.lo AND e.ts < w.hi "
+                   "ORDER BY e.id, w.wid",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "FULL JOIN rj_wins w ON (e.ts > w.lo AND e.ts < w.hi) OR "
+                   "(e.id = -1 AND w.wid = -1) "
+                   "ORDER BY e.id, w.wid");
 
   // 3. Pure SINGLE_INEQ (`<`, `>=`) + SEMI (`EXISTS`) + ANTI (`NOT EXISTS`).
   check_range_join(
@@ -284,31 +283,35 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
   check_range_join(
       "interval_semi_exists",
       "SELECT e.id FROM rj_events e "
-      "WHERE EXISTS (SELECT 1 FROM rj_wins w WHERE e.ts >= w.lo AND e.ts < w.hi AND w.wid > 1) "
+      "WHERE EXISTS (SELECT 1 FROM rj_wins w WHERE e.ts >= w.lo AND e.ts < "
+      "w.hi AND w.wid > 1) "
       "ORDER BY e.id",
       "SELECT e.id FROM rj_events e "
-      "WHERE EXISTS (SELECT 1 FROM rj_wins w WHERE ((e.ts >= w.lo AND e.ts < w.hi) OR (e.id = -1 AND w.wid = -1)) AND w.wid > 1) "
+      "WHERE EXISTS (SELECT 1 FROM rj_wins w WHERE ((e.ts >= w.lo AND e.ts < "
+      "w.hi) OR (e.id = -1 AND w.wid = -1)) AND w.wid > 1) "
       "ORDER BY e.id");
 
   check_range_join(
       "interval_anti_not_exists",
       "SELECT e.id FROM rj_events e "
-      "WHERE NOT EXISTS (SELECT 1 FROM rj_wins w WHERE e.ts >= w.lo AND e.ts < w.hi AND w.wid > 1) "
+      "WHERE NOT EXISTS (SELECT 1 FROM rj_wins w WHERE e.ts >= w.lo AND e.ts < "
+      "w.hi AND w.wid > 1) "
       "ORDER BY e.id",
       "SELECT e.id FROM rj_events e "
-      "WHERE NOT EXISTS (SELECT 1 FROM rj_wins w WHERE ((e.ts >= w.lo AND e.ts < w.hi) OR (e.id = -1 AND w.wid = -1)) AND w.wid > 1) "
+      "WHERE NOT EXISTS (SELECT 1 FROM rj_wins w WHERE ((e.ts >= w.lo AND e.ts "
+      "< w.hi) OR (e.id = -1 AND w.wid = -1)) AND w.wid > 1) "
       "ORDER BY e.id");
 
   // 4. FLOAT8 NaN total-order parity (Critical #1: `'NaN' >= 5.0` &
   //    `'NaN' BETWEEN flo AND 'NaN'` MUST match RockSQL/PG total order!).
-  check_range_join(
-      "float8_nan_total_order_interval",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "LEFT JOIN rj_wins w ON e.f >= w.flo AND e.f <= w.fhi "
-      "ORDER BY e.id, w.wid",
-      "SELECT e.id, w.wid FROM rj_events e "
-      "LEFT JOIN rj_wins w ON (e.f >= w.flo AND e.f <= w.fhi) OR (e.id = -1 AND w.wid = -1) "
-      "ORDER BY e.id, w.wid");
+  check_range_join("float8_nan_total_order_interval",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "LEFT JOIN rj_wins w ON e.f >= w.flo AND e.f <= w.fhi "
+                   "ORDER BY e.id, w.wid",
+                   "SELECT e.id, w.wid FROM rj_events e "
+                   "LEFT JOIN rj_wins w ON (e.f >= w.flo AND e.f <= w.fhi) OR "
+                   "(e.id = -1 AND w.wid = -1) "
+                   "ORDER BY e.id, w.wid");
 
   // 5. Equi + Band join (low-NDV `sym` = 4 groups): RangeJoin wins on cost
   //    over HashJoin bucket collisions and matches exact output.
@@ -318,7 +321,8 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
       "JOIN rj_wins w ON e.sym = w.sym AND e.ts >= w.lo AND e.ts <= w.hi "
       "ORDER BY e.id, w.wid",
       "SELECT e.id, w.wid FROM rj_events e "
-      "JOIN rj_wins w ON (e.sym = w.sym AND e.ts >= w.lo AND e.ts <= w.hi) OR (e.id = -1 AND w.wid = -1) "
+      "JOIN rj_wins w ON (e.sym = w.sym AND e.ts >= w.lo AND e.ts <= w.hi) OR "
+      "(e.id = -1 AND w.wid = -1) "
       "ORDER BY e.id, w.wid");
 
   // 6. Explicit multi-block spill verification (project `pad` so build/probe
@@ -332,10 +336,12 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
       "ORDER BY e.id, w.wid";
   const std::string spill_ref =
       "SELECT e.id, w.wid, length(e.pad), length(w.pad) FROM rj_events e "
-      "FULL JOIN rj_wins w ON (e.ts >= w.lo AND e.ts < w.hi) OR (e.id = -1 AND w.wid = -1) "
+      "FULL JOIN rj_wins w ON (e.ts >= w.lo AND e.ts < w.hi) OR (e.id = -1 AND "
+      "w.wid = -1) "
       "ORDER BY e.id, w.wid";
   const std::string spill_explain = ExplainText(sess.get(), spill_sql, true);
-  EXPECT_NE(spill_explain.find("RangeJoin"), std::string::npos) << spill_explain;
+  EXPECT_NE(spill_explain.find("RangeJoin"), std::string::npos)
+      << spill_explain;
   EXPECT_NE(spill_explain.find("spill="), std::string::npos) << spill_explain;
   EXPECT_NE(spill_explain.find("runs="), std::string::npos) << spill_explain;
   ExpectRowsEqual("interval_full_true_spill", ExecRows(sess.get(), spill_ref),
@@ -349,7 +355,8 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
 // Tie-Breakers, NaN Total Order, Sort Elimination & Spill Parity
 // -----------------------------------------------------------------------------
 
-TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
+TEST(RangeAsOfJoinRfTest,
+     AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
   TempDbDir dir("rocksql_p55b_asof_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -358,76 +365,71 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE asof_trades ("
-                      "  tid INT PRIMARY KEY, "
-                      "  sym INT, "
-                      "  ts INT, "
-                      "  fts DOUBLE PRECISION, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE asof_trades ("
+                            "  tid INT PRIMARY KEY, "
+                            "  sym INT, "
+                            "  ts INT, "
+                            "  fts DOUBLE PRECISION, "
+                            "  pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE asof_quotes ("
-                      "  qid INT PRIMARY KEY, "
-                      "  sym INT, "
-                      "  ts INT, "
-                      "  fts DOUBLE PRECISION, "
-                      "  price INT, "
-                      "  status INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE asof_quotes ("
+                            "  qid INT PRIMARY KEY, "
+                            "  sym INT, "
+                            "  ts INT, "
+                            "  fts DOUBLE PRECISION, "
+                            "  price INT, "
+                            "  status INT, "
+                            "  pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE asof_pk_left ("
-                      "  ts INT PRIMARY KEY, "
-                      "  v INT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE asof_pk_left ("
+                            "  ts INT PRIMARY KEY, "
+                            "  v INT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE asof_pk_right ("
-                      "  ts INT PRIMARY KEY, "
-                      "  p INT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE asof_pk_right ("
+                            "  ts INT PRIMARY KEY, "
+                            "  p INT)")
                   .ok());
 
   // Seed trades & quotes with duplicate `ts` timestamps (testing tie-breaker
   // winner semantics), NULLs, FLOAT8 NaN, and wide pads for 64KB external sort
   // spill parity.
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO asof_trades "
-              "SELECT g, "
-              "  CASE WHEN g % 29 = 0 THEN NULL ELSE (g % 5) + 1 END, "
-              "  CASE WHEN g % 23 = 0 THEN NULL ELSE (g * 7) % 120 END, "
-              "  CASE "
-              "    WHEN g % 23 = 0 THEN NULL "
-              "    WHEN g % 31 = 0 THEN 'NaN'::DOUBLE PRECISION "
-              "    ELSE ((g * 7) % 120)::DOUBLE PRECISION "
-              "  END, "
-              "  repeat('T', 500) || g::TEXT "
-              "FROM generate_series(1, 200) AS g")
+      sess->Execute("INSERT INTO asof_trades "
+                    "SELECT g, "
+                    "  CASE WHEN g % 29 = 0 THEN NULL ELSE (g % 5) + 1 END, "
+                    "  CASE WHEN g % 23 = 0 THEN NULL ELSE (g * 7) % 120 END, "
+                    "  CASE "
+                    "    WHEN g % 23 = 0 THEN NULL "
+                    "    WHEN g % 31 = 0 THEN 'NaN'::DOUBLE PRECISION "
+                    "    ELSE ((g * 7) % 120)::DOUBLE PRECISION "
+                    "  END, "
+                    "  repeat('T', 500) || g::TEXT "
+                    "FROM generate_series(1, 200) AS g")
           .ok());
 
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO asof_quotes "
-              "SELECT g, "
-              "  CASE WHEN g % 27 = 0 THEN NULL ELSE (g % 5) + 1 END, "
-              "  CASE WHEN g % 25 = 0 THEN NULL ELSE ((g * 5) % 120) / 2 * 2 END, "
-              "  CASE "
-              "    WHEN g % 25 = 0 THEN NULL "
-              "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
-              "    ELSE (((g * 5) % 120) / 2 * 2)::DOUBLE PRECISION "
-              "  END, "
-              "  (g * 13) % 1000, "
-              "  g % 3, "
-              "  repeat('Q', 500) || g::TEXT "
-              "FROM generate_series(1, 240) AS g")
+      sess->Execute("INSERT INTO asof_quotes "
+                    "SELECT g, "
+                    "  CASE WHEN g % 27 = 0 THEN NULL ELSE (g % 5) + 1 END, "
+                    "  CASE WHEN g % 25 = 0 THEN NULL ELSE ((g * 5) % 120) / 2 "
+                    "* 2 END, "
+                    "  CASE "
+                    "    WHEN g % 25 = 0 THEN NULL "
+                    "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
+                    "    ELSE (((g * 5) % 120) / 2 * 2)::DOUBLE PRECISION "
+                    "  END, "
+                    "  (g * 13) % 1000, "
+                    "  g % 3, "
+                    "  repeat('Q', 500) || g::TEXT "
+                    "FROM generate_series(1, 240) AS g")
           .ok());
 
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO asof_pk_left SELECT g * 3, g FROM generate_series(1, 40) AS g")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO asof_pk_right SELECT g * 2, g * 10 FROM generate_series(1, 60) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO asof_pk_left SELECT g * 3, g FROM "
+                            "generate_series(1, 40) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO asof_pk_right SELECT g * 2, g * 10 "
+                            "FROM generate_series(1, 60) AS g")
+                  .ok());
 
   // Helper verifying `AsOfJoin` is selected in `EXPLAIN` and matches a
   // scalar-subquery / non-AsOf reference row-for-row across both `64MB` and
@@ -459,22 +461,22 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
 
   // 1. LEFT JOIN LATERAL with `<=`, equi key `sym`, pure RHS filter `status > 0`,
   //    StripProjection (SELECT omits `ts`), and secondary tie-breaker `qid DESC`.
-  check_asof(
-      "asof_lte_left_equi_tiebreaker",
-      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
-      "LEFT JOIN LATERAL ("
-      "  SELECT q.qid, q.price FROM asof_quotes q "
-      "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 "
-      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
-      ") q ON true "
-      "ORDER BY t.tid",
-      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
-      "LEFT JOIN LATERAL ("
-      "  SELECT q.qid, q.price FROM asof_quotes q "
-      "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 AND (q.qid > -1 OR t.tid > -1) "
-      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
-      ") q ON true "
-      "ORDER BY t.tid");
+  check_asof("asof_lte_left_equi_tiebreaker",
+             "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+             "LEFT JOIN LATERAL ("
+             "  SELECT q.qid, q.price FROM asof_quotes q "
+             "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 "
+             "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+             ") q ON true "
+             "ORDER BY t.tid",
+             "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+             "LEFT JOIN LATERAL ("
+             "  SELECT q.qid, q.price FROM asof_quotes q "
+             "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 AND "
+             "(q.qid > -1 OR t.tid > -1) "
+             "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+             ") q ON true "
+             "ORDER BY t.tid");
 
   // 2. INNER JOIN LATERAL with strict `<`, equi key `sym`, tie-breaker `qid ASC`.
   check_asof(
@@ -513,22 +515,21 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
       "ORDER BY t.tid");
 
   // 4. INNER JOIN LATERAL with strict `>` and zero equi keys + FLOAT8 NaN parity.
-  check_asof(
-      "asof_gt_inner_no_equi_nan",
-      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
-      "JOIN LATERAL ("
-      "  SELECT q.qid, q.price FROM asof_quotes q "
-      "  WHERE q.fts > t.fts "
-      "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
-      ") q ON true "
-      "ORDER BY t.tid",
-      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
-      "JOIN LATERAL ("
-      "  SELECT q.qid, q.price FROM asof_quotes q "
-      "  WHERE q.fts > t.fts AND (q.qid > -1 OR t.tid > -1) "
-      "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
-      ") q ON true "
-      "ORDER BY t.tid");
+  check_asof("asof_gt_inner_no_equi_nan",
+             "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+             "JOIN LATERAL ("
+             "  SELECT q.qid, q.price FROM asof_quotes q "
+             "  WHERE q.fts > t.fts "
+             "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
+             ") q ON true "
+             "ORDER BY t.tid",
+             "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+             "JOIN LATERAL ("
+             "  SELECT q.qid, q.price FROM asof_quotes q "
+             "  WHERE q.fts > t.fts AND (q.qid > -1 OR t.tid > -1) "
+             "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
+             ") q ON true "
+             "ORDER BY t.tid");
 
   // 5. Sort Elimination on pre-ordered PRIMARY KEY scans (both `<=` forward PK
   //    scan and `>=` backward PK scan must eliminate explicit `Sort`!).
@@ -592,7 +593,8 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
 // Overflow Bloom Synthesis, Multi-Column Composite RF & IndexScan Point Push
 // -----------------------------------------------------------------------------
 
-TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
+TEST(RangeAsOfJoinRfTest,
+     RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
   RootMemoryPool mem_mgr;
 
   // 1. Dense integer bitset (`distinct <= 128`, `span <= 4096`): 0% FP!
@@ -603,7 +605,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     Vector kv(LogicalType{TypeId::INT4}, 1);
     for (int32_t k : {10, 20, 30, 100, 200, 4000}) {
       kv.SetInt4(0, k);
-      const uint64_t h = single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
+      const uint64_t h =
+          single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
       rf.AddIncrementalKey(Value::MakeInt4(k), h);
       ++rf.total_build_rows;
     }
@@ -630,7 +633,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     Vector kv(LogicalType{TypeId::INT4}, 1);
     for (int32_t k : {5, 100000, 500000}) {
       kv.SetInt4(0, k);
-      const uint64_t h = single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
+      const uint64_t h =
+          single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
       rf.AddIncrementalKey(Value::MakeInt4(k), h);
       ++rf.total_build_rows;
     }
@@ -666,8 +670,10 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     ta.AppendChunk(ca);
     tb.AppendChunk(cb);
 
-    a.BuildFromInMemoryBuild(lay, ta, 0, 80, 80, {false}, 1, kDefaultWorkMemBytes);
-    b.BuildFromInMemoryBuild(lay, tb, 0, 80, 80, {false}, 1, kDefaultWorkMemBytes);
+    a.BuildFromInMemoryBuild(lay, ta, 0, 80, 80, {false}, 1,
+                             kDefaultWorkMemBytes);
+    b.BuildFromInMemoryBuild(lay, tb, 0, 80, 80, {false}, 1,
+                             kDefaultWorkMemBytes);
     EXPECT_TRUE(a.exact_in_list_enabled);
     EXPECT_TRUE(b.exact_in_list_enabled);
 
@@ -700,9 +706,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     tc.AppendChunk(build_chunk);
 
     const std::vector<size_t> comp_bcols{0u, 1u};
-    crf.BuildCompositeFromInMemoryBuild(lay, tc, comp_bcols, 2, 2,
-                                        {false, false}, 2,
-                                        kDefaultWorkMemBytes);
+    crf.BuildCompositeFromInMemoryBuild(
+        lay, tc, comp_bcols, 2, 2, {false, false}, 2, kDefaultWorkMemBytes);
     EXPECT_TRUE(crf.is_composite);
     EXPECT_TRUE(crf.exact_in_list_enabled);
 
@@ -739,15 +744,16 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute("CREATE TABLE rf_dim (k INT PRIMARY KEY, tag INT)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE rf_fact_pk (k INT PRIMARY KEY, v INT, nu INT)")
-                  .ok());
-  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_rf_nu ON rf_fact_pk (nu)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_dim (k INT PRIMARY KEY, tag INT)").ok());
   ASSERT_TRUE(
       sess->Execute(
-              "INSERT INTO rf_dim VALUES (10,1),(100,1),(500,1),(1500,1),(3500,1)")
+              "CREATE TABLE rf_fact_pk (k INT PRIMARY KEY, v INT, nu INT)")
           .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_rf_nu ON rf_fact_pk (nu)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO rf_dim VALUES "
+                            "(10,1),(100,1),(500,1),(1500,1),(3500,1)")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute(
               "INSERT INTO rf_fact_pk "
@@ -793,7 +799,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
 // Breakers + Automatic SQL Composite RF & Materialized-Build DAG Ordering Guard
 // -----------------------------------------------------------------------------
 
-TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
+TEST(RangeAsOfJoinRfTest,
+     TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
   TempDbDir dir("rocksql_p55b_transitive_rf");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -802,35 +809,47 @@ TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompo
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_dim (k INT PRIMARY KEY, tag INT)").ok());
-  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_a (id INT PRIMARY KEY, k INT, v INT)").ok());
-  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_b (id INT PRIMARY KEY, k INT, w INT)").ok());
-  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_comp_dim (k1 INT, k2 INT, tag INT)").ok());
-  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_comp_fact (id INT PRIMARY KEY, k1 INT, k2 INT, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE trf_dim (k INT PRIMARY KEY, tag INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE trf_a (id INT PRIMARY KEY, k INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE trf_b (id INT PRIMARY KEY, k INT, w INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE trf_comp_dim (k1 INT, k2 INT, tag INT)")
+          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_comp_fact (id INT PRIMARY KEY, "
+                            "k1 INT, k2 INT, v INT)")
+                  .ok());
 
-  ASSERT_TRUE(sess->Execute("INSERT INTO trf_dim VALUES (5, 1), (10, 1), (15, 1)").ok());
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO trf_a SELECT g, (g % 200) + 1, g * 2 FROM generate_series(1, 2000) AS g")
+      sess->Execute("INSERT INTO trf_dim VALUES (5, 1), (10, 1), (15, 1)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO trf_b SELECT g, (g % 200) + 1, g * 3 FROM generate_series(1, 1500) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO trf_a SELECT g, (g % 200) + 1, g * 2 "
+                            "FROM generate_series(1, 2000) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO trf_b SELECT g, (g % 200) + 1, g * 3 "
+                            "FROM generate_series(1, 1500) AS g")
+                  .ok());
 
   // Composite RF adversarial dataset: `trf_comp_dim` has ONLY `(1, 10)` and
   // `(2, 20)`, while `trf_comp_fact` has 2000 cross-pair rows `(1, 20)` /
   // `(2, 10)` plus 2 matching rows! Single-column RFs pass all 2002 rows, while
   // the composite RF `rf#N(k1, k2)` prunes ALL 2000 cross-pair rows inside SeqScan!
-  ASSERT_TRUE(sess->Execute("INSERT INTO trf_comp_dim VALUES (1, 10, 1), (2, 20, 2)").ok());
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO trf_comp_fact "
-              "SELECT g, CASE WHEN g % 2 = 0 THEN 1 ELSE 2 END, "
-              "          CASE WHEN g % 2 = 0 THEN 20 ELSE 10 END, g "
-              "FROM generate_series(1, 2000) AS g")
+      sess->Execute("INSERT INTO trf_comp_dim VALUES (1, 10, 1), (2, 20, 2)")
           .ok());
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO trf_comp_fact VALUES (2001, 1, 10, 99), (2002, 2, 20, 88)")
+      sess->Execute("INSERT INTO trf_comp_fact "
+                    "SELECT g, CASE WHEN g % 2 = 0 THEN 1 ELSE 2 END, "
+                    "          CASE WHEN g % 2 = 0 THEN 20 ELSE 10 END, g "
+                    "FROM generate_series(1, 2000) AS g")
           .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO trf_comp_fact VALUES (2001, 1, 10, "
+                            "99), (2002, 2, 20, 88)")
+                  .ok());
 
   ASSERT_TRUE(sess->Execute("ANALYZE trf_dim").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE trf_a").ok());
@@ -863,7 +882,8 @@ TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompo
   {
     const std::string sql =
         "SELECT w.id, w.k, w.rn FROM "
-        "  (SELECT id, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM trf_a) w "
+        "  (SELECT id, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn "
+        "FROM trf_a) w "
         "JOIN trf_dim d ON w.k = d.k "
         "WHERE w.rn = 1 ORDER BY w.k";
     const std::string exp = ExplainText(sess.get(), sql, true);
@@ -941,7 +961,8 @@ TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompo
 // Task 5: Fine-Grained EXPLAIN (ANALYZE, BUFFERS) Execution Profiling
 // ============================================================================
 
-TEST(RangeAsOfJoinRfTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
+TEST(RangeAsOfJoinRfTest,
+     ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
   TempDbDir dir("rocksql_p55b_explain_buffers");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -956,17 +977,17 @@ TEST(RangeAsOfJoinRfTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRat
     auto bad_res = sess->Execute("EXPLAIN (BUFFERS) SELECT 1");
     EXPECT_FALSE(bad_res.ok());
 
-    auto dup_res = sess->Execute("EXPLAIN (ANALYZE, BUFFERS, BUFFERS) SELECT 1");
+    auto dup_res =
+        sess->Execute("EXPLAIN (ANALYZE, BUFFERS, BUFFERS) SELECT 1");
     EXPECT_FALSE(dup_res.ok());
 
     auto false_res = sess->Execute("EXPLAIN (BUFFERS false) SELECT 1");
     EXPECT_TRUE(false_res.ok()) << false_res.status().message();
   }
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE prof_t ("
-                    "id INT PRIMARY KEY, k INT, payload TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE prof_t ("
+                            "id INT PRIMARY KEY, k INT, payload TEXT)")
+                  .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_prof_k ON prof_t (k)").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE prof_probe (pid INT PRIMARY KEY, k INT)")
@@ -1103,8 +1124,8 @@ TEST(RangeAsOfJoinRfTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRat
     ASSERT_NE(lr_pos, std::string::npos);
     const size_t lr_end = waiter_plan.find('\n', lr_pos);
     const std::string lr_line = waiter_plan.substr(
-        lr_pos, lr_end == std::string::npos ? std::string::npos
-                                            : lr_end - lr_pos);
+        lr_pos,
+        lr_end == std::string::npos ? std::string::npos : lr_end - lr_pos);
     EXPECT_EQ(lr_line.find("lock=0.00ms"), std::string::npos) << lr_line;
   }
 
@@ -1129,34 +1150,30 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
   // 1. Critical #1: Spilled Equi+Band `PhysicalRangeJoin` with BOOLEAN, JSONB,
   //    and ARRAY equi-join keys must match in-memory results identically.
   {
+    ASSERT_TRUE(sess->Execute("CREATE TABLE rj_types_a ("
+                              "id INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
+                              "arr INT[], ts INT, pad TEXT)")
+                    .ok());
+    ASSERT_TRUE(sess->Execute("CREATE TABLE rj_types_b ("
+                              "wid INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
+                              "arr INT[], lo INT, hi INT, pad TEXT)")
+                    .ok());
     ASSERT_TRUE(
-        sess->Execute("CREATE TABLE rj_types_a ("
-                      "id INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
-                      "arr INT[], ts INT, pad TEXT)")
+        sess->Execute("INSERT INTO rj_types_a "
+                      "SELECT g, (g % 2 = 0), "
+                      "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
+                      "       ARRAY[g % 3, (g % 3) + 1], "
+                      "       (g * 5) % 200, repeat('A', 220) || g::TEXT "
+                      "FROM generate_series(1, 260) AS g")
             .ok());
     ASSERT_TRUE(
-        sess->Execute("CREATE TABLE rj_types_b ("
-                      "wid INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
-                      "arr INT[], lo INT, hi INT, pad TEXT)")
-            .ok());
-    ASSERT_TRUE(
-        sess->Execute(
-                "INSERT INTO rj_types_a "
-                "SELECT g, (g % 2 = 0), "
-                "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
-                "       ARRAY[g % 3, (g % 3) + 1], "
-                "       (g * 5) % 200, repeat('A', 220) || g::TEXT "
-                "FROM generate_series(1, 260) AS g")
-            .ok());
-    ASSERT_TRUE(
-        sess->Execute(
-                "INSERT INTO rj_types_b "
-                "SELECT g, (g % 2 = 0), "
-                "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
-                "       ARRAY[g % 3, (g % 3) + 1], "
-                "       (g * 3) % 180, ((g * 3) % 180) + 12, "
-                "       repeat('B', 220) || g::TEXT "
-                "FROM generate_series(1, 220) AS g")
+        sess->Execute("INSERT INTO rj_types_b "
+                      "SELECT g, (g % 2 = 0), "
+                      "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
+                      "       ARRAY[g % 3, (g % 3) + 1], "
+                      "       (g * 3) % 180, ((g * 3) % 180) + 12, "
+                      "       repeat('B', 220) || g::TEXT "
+                      "FROM generate_series(1, 220) AS g")
             .ok());
     ASSERT_TRUE(sess->Execute("ANALYZE rj_types_a").ok());
     ASSERT_TRUE(sess->Execute("ANALYZE rj_types_b").ok());
@@ -1196,14 +1213,15 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
   //    unmatched left rows.
   {
     ASSERT_TRUE(
-        sess->Execute("CREATE TABLE asof_c2_l (id INT PRIMARY KEY, k INT, ts INT)")
+        sess->Execute(
+                "CREATE TABLE asof_c2_l (id INT PRIMARY KEY, k INT, ts INT)")
             .ok());
-    ASSERT_TRUE(
-        sess->Execute("CREATE TABLE asof_c2_r (id INT PRIMARY KEY, k INT, ts INT, px INT)")
-            .ok());
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO asof_c2_l VALUES (1, 1, 10), (2, 1, 50), (3, 99, 100)")
-            .ok());
+    ASSERT_TRUE(sess->Execute("CREATE TABLE asof_c2_r (id INT PRIMARY KEY, k "
+                              "INT, ts INT, px INT)")
+                    .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO asof_c2_l VALUES (1, 1, 10), (2, 1, "
+                              "50), (3, 99, 100)")
+                    .ok());
     ASSERT_TRUE(
         sess->Execute("INSERT INTO asof_c2_r VALUES (1, 1, 20, 5)").ok());
 
@@ -1242,32 +1260,33 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
     ASSERT_TRUE(
         sess->Execute("CREATE TABLE asof_i1_empty (k INT, ts INT)").ok());
     ASSERT_TRUE(
-        sess->Execute("CREATE TABLE asof_i1_outer (g INT PRIMARY KEY, min_px INT)")
+        sess->Execute(
+                "CREATE TABLE asof_i1_outer (g INT PRIMARY KEY, min_px INT)")
             .ok());
     ASSERT_TRUE(
         sess->Execute("INSERT INTO asof_i1_outer VALUES (1, 4), (2, 10)").ok());
 
     // 3a. Empty left with division-by-zero pure RHS filter.
-    const auto empty_rows = ExecRows(
-        sess.get(),
-        "SELECT l.k, r.px FROM asof_i1_empty l LEFT JOIN LATERAL ("
-        "  SELECT q.px FROM asof_c2_r q "
-        "  WHERE q.k = l.k AND q.ts <= l.ts AND (1 / 0 = 1) "
-        "  ORDER BY q.ts DESC LIMIT 1"
-        ") r ON true");
+    const auto empty_rows =
+        ExecRows(sess.get(),
+                 "SELECT l.k, r.px FROM asof_i1_empty l LEFT JOIN LATERAL ("
+                 "  SELECT q.px FROM asof_c2_r q "
+                 "  WHERE q.k = l.k AND q.ts <= l.ts AND (1 / 0 = 1) "
+                 "  ORDER BY q.ts DESC LIMIT 1"
+                 ") r ON true");
     EXPECT_TRUE(empty_rows.empty());
 
     // 3b. Depth-2 correlated reference (`o.min_px`) inside `base_rhs` of an
     //     As-Of `LATERAL` subquery.
-    const auto nested_rows = ExecRows(
-        sess.get(),
-        "SELECT o.g, ("
-        "  SELECT COUNT(*) FROM asof_c2_l l JOIN LATERAL ("
-        "    SELECT q.px FROM asof_c2_r q "
-        "    WHERE q.k = l.k AND q.ts <= l.ts AND q.px >= o.min_px "
-        "    ORDER BY q.ts DESC LIMIT 1"
-        "  ) r ON true"
-        ") AS cnt FROM asof_i1_outer o ORDER BY o.g");
+    const auto nested_rows =
+        ExecRows(sess.get(),
+                 "SELECT o.g, ("
+                 "  SELECT COUNT(*) FROM asof_c2_l l JOIN LATERAL ("
+                 "    SELECT q.px FROM asof_c2_r q "
+                 "    WHERE q.k = l.k AND q.ts <= l.ts AND q.px >= o.min_px "
+                 "    ORDER BY q.ts DESC LIMIT 1"
+                 "  ) r ON true"
+                 ") AS cnt FROM asof_i1_outer o ORDER BY o.g");
     ASSERT_EQ(nested_rows.size(), 2u);
     EXPECT_EQ(nested_rows[0][1].GetInt8(), 1);
     EXPECT_EQ(nested_rows[1][1].GetInt8(), 0);
@@ -1295,11 +1314,10 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
     ASSERT_TRUE(
         sess->Execute("CREATE TABLE prof_big (id INT PRIMARY KEY, body TEXT)")
             .ok());
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO prof_big "
-                      "SELECT g, repeat('X', 300) || g::TEXT "
-                      "FROM generate_series(1, 1000) AS g")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO prof_big "
+                              "SELECT g, repeat('X', 300) || g::TEXT "
+                              "FROM generate_series(1, 1000) AS g")
+                    .ok());
     ASSERT_TRUE(sess->Execute("ANALYZE prof_big").ok());
 
     const std::string exp = ExplainText(
@@ -1312,9 +1330,9 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
     const size_t idx_pos = exp.find("IndexScan on prof_big");
     ASSERT_NE(idx_pos, std::string::npos) << exp;
     const size_t idx_end = exp.find('\n', idx_pos);
-    const std::string idx_line = exp.substr(
-        idx_pos, idx_end == std::string::npos ? std::string::npos
-                                              : idx_end - idx_pos);
+    const std::string idx_line =
+        exp.substr(idx_pos, idx_end == std::string::npos ? std::string::npos
+                                                         : idx_end - idx_pos);
     EXPECT_NE(idx_line.find("(storage:"), std::string::npos) << idx_line;
     EXPECT_EQ(idx_line.find("kB"), std::string::npos)
         << "Outer point IndexScan should not include InitPlan scan KB: "
@@ -1398,9 +1416,8 @@ TEST(RangeAsOfJoinRfTest, ZeroAllocCompositeRuntimeFilterAndInljEndToEnd) {
     SelectionVector out_sel;
     std::string scratch;
     const std::vector<uint32_t> pcols{4u, 1u, 3u};
-    const size_t hits = bloom_rf.FilterChunkComposite(pchunk, pcols, &in_sel,
-                                                      in_sel.size(), &out_sel,
-                                                      &scratch);
+    const size_t hits = bloom_rf.FilterChunkComposite(
+        pchunk, pcols, &in_sel, in_sel.size(), &out_sel, &scratch);
     ASSERT_GE(hits, 2u);
     EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 0u) !=
                 out_sel.indices.end());
@@ -1445,8 +1462,9 @@ TEST(RangeAsOfJoinRfTest, ZeroAllocCompositeRuntimeFilterAndInljEndToEnd) {
     DataChunk wide_probe;
     wide_probe.Initialize(wide_types, 3);
     for (size_t c = 0; c < kWideCols; ++c) {
-      wide_probe.data(c).SetInt4(0, static_cast<int32_t>(c + 1));    // hit
-      wide_probe.data(c).SetInt4(1, static_cast<int32_t>(c + 1));    // miss at c=17
+      wide_probe.data(c).SetInt4(0, static_cast<int32_t>(c + 1));  // hit
+      wide_probe.data(c).SetInt4(1,
+                                 static_cast<int32_t>(c + 1));  // miss at c=17
       wide_probe.data(c).SetInt4(2, static_cast<int32_t>(c + 101));  // hit
     }
     wide_probe.data(kWideCols - 1).SetInt4(1, 999);
@@ -1564,14 +1582,15 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterInPlaceAndLargeChunkSelection) {
 
     SelectionVector in_place;
     in_place.indices = {1u, 3u, 5u, 7u};
-    EXPECT_EQ(unpub_single.FilterChunk(chunk, 0, &in_place, 4, &in_place,
-                                       nullptr),
-              4u);
+    EXPECT_EQ(
+        unpub_single.FilterChunk(chunk, 0, &in_place, 4, &in_place, nullptr),
+        4u);
     EXPECT_EQ(in_place.indices, (std::vector<uint32_t>{1u, 3u, 5u, 7u}));
 
     RuntimeFilterState unpub_comp(
-        101, std::vector<LogicalType>{LogicalType{TypeId::INT4},
-                                      LogicalType{TypeId::INT4}},
+        101,
+        std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                 LogicalType{TypeId::INT4}},
         &mem_mgr);
     DataChunk cchunk;
     const std::array<LogicalType, 2> pair_int4{LogicalType{TypeId::INT4},
@@ -1645,9 +1664,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterInPlaceAndLargeChunkSelection) {
     // In-place FLAT filter (`in_sel == out_sel`): keeps even rows in
     // `[1500..2046]` (`274` rows).
     SelectionVector flat_sel = sel;
-    const size_t flat_n =
-        rf.FilterChunk(pchunk, 0, &flat_sel, flat_sel.size(), &flat_sel,
-                       nullptr);
+    const size_t flat_n = rf.FilterChunk(pchunk, 0, &flat_sel, flat_sel.size(),
+                                         &flat_sel, nullptr);
     ASSERT_EQ(flat_n, 274u);
     ASSERT_EQ(flat_sel.size(), 274u);
     for (size_t i = 0; i < flat_n; ++i) {
@@ -1828,8 +1846,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExpandedDenseBitsetEdgeCases) {
       c.Initialize(types, 200);
       for (size_t i = 0; i < 200; ++i) {
         // Populate endpoints and interior even offsets with > 128 rows.
-        const int64_t v = (i % 2 == 0) ? (kMax - 10 + static_cast<int64_t>(i % 11))
-                                       : kMax;
+        const int64_t v =
+            (i % 2 == 0) ? (kMax - 10 + static_cast<int64_t>(i % 11)) : kMax;
         c.data(0).SetInt8(i, v);
       }
       c.SetCardinality(200);
@@ -1869,8 +1887,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExpandedDenseBitsetEdgeCases) {
       DataChunk c;
       c.Initialize(types, 200);
       for (size_t i = 0; i < 200; ++i) {
-        const int64_t v =
-            (i == 0) ? kMin : (kMin + 10);
+        const int64_t v = (i == 0) ? kMin : (kMin + 10);
         c.data(0).SetInt8(i, v);
       }
       c.SetCardinality(200);
@@ -2050,8 +2067,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterPrefetchedMinMaxBloomParity) {
       } else {
         pchunk.data(0).SetInt8(r, -100 - static_cast<int64_t>(r));
       }
-      pchunk.data(1).SetInt8(r, pchunk.data(0).IsNull(r) ? 0
-                                                        : pchunk.data(0).GetInt8(r));
+      pchunk.data(1).SetInt8(
+          r, pchunk.data(0).IsNull(r) ? 0 : pchunk.data(0).GetInt8(r));
       if (r % 5 == 1) {
         pchunk.data(1).SetNull(r);
       }
@@ -2074,9 +2091,8 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterPrefetchedMinMaxBloomParity) {
     }
 
     // Re-filter the surviving selection in-place: must remain identical.
-    const size_t inplace_n = rf.FilterChunk(pchunk, 0, &flat_out,
-                                            flat_out.size(), &flat_out,
-                                            nullptr);
+    const size_t inplace_n = rf.FilterChunk(
+        pchunk, 0, &flat_out, flat_out.size(), &flat_out, nullptr);
     EXPECT_EQ(inplace_n, 300u);
 
     // DICTIONARY column must select `r` where `(1499 - r) % 5 == 0`.
@@ -2117,11 +2133,12 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterPrefetchedMinMaxBloomParity) {
 
     DataChunk pchunk;
     pchunk.Initialize(types, 5);
-    pchunk.data(0).SetFloat8(0, -0.0);                                // hit (+0.0)
-    pchunk.data(0).SetFloat8(1, 15.0);                                // hit (10*1.5)
-    pchunk.data(0).SetFloat8(2, std::numeric_limits<double>::quiet_NaN());  // miss
-    pchunk.data(0).SetFloat8(3, -1.0);                                // < min
-    pchunk.data(0).SetNull(4);                                        // NULL
+    pchunk.data(0).SetFloat8(0, -0.0);  // hit (+0.0)
+    pchunk.data(0).SetFloat8(1, 15.0);  // hit (10*1.5)
+    pchunk.data(0).SetFloat8(2,
+                             std::numeric_limits<double>::quiet_NaN());  // miss
+    pchunk.data(0).SetFloat8(3, -1.0);  // < min
+    pchunk.data(0).SetNull(4);          // NULL
     pchunk.SetCardinality(5);
 
     SelectionVector out;
@@ -2152,11 +2169,11 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterPrefetchedMinMaxBloomParity) {
 
     DataChunk pchunk;
     pchunk.Initialize(types, 5);
-    pchunk.data(0).SetNumeric(0, Int128{0});       // hit
-    pchunk.data(0).SetNumeric(1, Int128{19900});   // hit
-    pchunk.data(0).SetNumeric(2, Int128{-1});      // < min
-    pchunk.data(0).SetNumeric(3, Int128{20000});   // > max
-    pchunk.data(0).SetNull(4);                     // NULL
+    pchunk.data(0).SetNumeric(0, Int128{0});      // hit
+    pchunk.data(0).SetNumeric(1, Int128{19900});  // hit
+    pchunk.data(0).SetNumeric(2, Int128{-1});     // < min
+    pchunk.data(0).SetNumeric(3, Int128{20000});  // > max
+    pchunk.data(0).SetNull(4);                    // NULL
     pchunk.SetCardinality(5);
 
     SelectionVector out;

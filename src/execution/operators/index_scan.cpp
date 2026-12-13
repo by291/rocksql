@@ -63,16 +63,15 @@ PhysicalIndexScan::PhysicalIndexScan(
       plan_node_(plan_node),
       max_batch_rows_(max_batch_rows),
       preserve_order_(preserve_order),
-      read_opts_(
-          read_opts_override.has_value()
-              ? *read_opts_override
-              : scan_detail::SelectScanReadOptions(
-                    plan_node, /*is_parallel=*/false,
-                    /*null_plan_is_cold=*/
-                    !(spec_.AllPointLookups() &&
-                      spec_.ranges.size() <
-                          static_cast<size_t>(
-                              scan_detail::kColdScanCacheBypassRows)))),
+      read_opts_(read_opts_override.has_value()
+                     ? *read_opts_override
+                     : scan_detail::SelectScanReadOptions(
+                           plan_node, /*is_parallel=*/false,
+                           /*null_plan_is_cold=*/
+                           !(spec_.AllPointLookups() &&
+                             spec_.ranges.size() <
+                                 static_cast<size_t>(
+                                     scan_detail::kColdScanCacheBypassRows)))),
       has_read_opts_override_(read_opts_override.has_value()) {
   if (table_ == nullptr) {
     return;
@@ -144,7 +143,9 @@ PhysicalIndexScan::PhysicalIndexScan(
   }
 }
 
-PhysicalIndexScan::~PhysicalIndexScan() { Close(); }
+PhysicalIndexScan::~PhysicalIndexScan() {
+  Close();
+}
 
 void PhysicalIndexScan::Close() noexcept {
   iter_.reset();
@@ -340,16 +341,11 @@ Status PhysicalIndexScan::BatchPointLookup(
           : read_opts_;
 
   const IndexDecodeContext decode_ctx{
-      table_.get(),
-      spec_.index.has_value() ? &(*spec_.index) : nullptr,
-      spec_.is_covering,
-      projected_col_indices_,
-      full_schema_types_,
-      pk_types_,
-      idx_types_,
-      &idx_is_desc_,
-      covering_slots_,
-      txn_,
+      table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,  projected_col_indices_,
+      full_schema_types_, pk_types_,
+      idx_types_,         &idx_is_desc_,
+      covering_slots_,    txn_,
       eff_read_opts,
   };
 
@@ -372,9 +368,9 @@ Status PhysicalIndexScan::BatchPointLookup(
   if (!active_rfs_.empty() && inner_row_count > 0) {
     SelectionVector rf_sel;
     uint32_t surviving_count = 0;
-    scan_detail::RunRuntimeFilterCascadeMask(
-        *out_inner_chunk, active_rfs_, &rf_sel, &surviving_count,
-        &rf_jsonb_scratch_);
+    scan_detail::RunRuntimeFilterCascadeMask(*out_inner_chunk, active_rfs_,
+                                             &rf_sel, &surviving_count,
+                                             &rf_jsonb_scratch_);
     inner_rf_passed.assign(inner_row_count, 0u);
     for (uint32_t i = 0; i < surviving_count; ++i) {
       const uint32_t idx = rf_sel.indices[i];
@@ -539,9 +535,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     initialized_ = true;
   }
 
-  size_t batch_cap =
-      (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
-                            : kStandardVectorSize;
+  size_t batch_cap = (max_batch_rows_ > 0)
+                         ? std::min(max_batch_rows_, kStandardVectorSize)
+                         : kStandardVectorSize;
   if (chunk->capacity() > 0) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
@@ -655,16 +651,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     }
 
     const IndexDecodeContext decode_ctx{
-        table_.get(),
-        spec_.index.has_value() ? &(*spec_.index) : nullptr,
-        spec_.is_covering,
-        projected_col_indices_,
-        full_schema_types_,
-        pk_types_,
-        idx_types_,
-        &idx_is_desc_,
-        covering_slots_,
-        txn_,
+        table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
+        spec_.is_covering,  projected_col_indices_,
+        full_schema_types_, pk_types_,
+        idx_types_,         &idx_is_desc_,
+        covering_slots_,    txn_,
         eff_read_opts,
     };
     if (Status st = ExecuteMultiKeyPointBatch(
@@ -747,24 +738,19 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     return iter_->status();
   }
 
-  size_t batch_cap =
-      (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
-                            : kStandardVectorSize;
+  size_t batch_cap = (max_batch_rows_ > 0)
+                         ? std::min(max_batch_rows_, kStandardVectorSize)
+                         : kStandardVectorSize;
   if (chunk->capacity() > 0) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
 
   const IndexDecodeContext decode_ctx{
-      table_.get(),
-      spec_.index.has_value() ? &(*spec_.index) : nullptr,
-      spec_.is_covering,
-      projected_col_indices_,
-      full_schema_types_,
-      pk_types_,
-      idx_types_,
-      &idx_is_desc_,
-      covering_slots_,
-      txn_,
+      table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,  projected_col_indices_,
+      full_schema_types_, pk_types_,
+      idx_types_,         &idx_is_desc_,
+      covering_slots_,    txn_,
       read_opts_,
   };
 
@@ -780,10 +766,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
         range_cursor_ <= scan_ranges_.size()) {
       std::string resume_key(iter_->LogicalKey());
       read_opts_ = kOlapScanReadOptions;
-      iter_ = txn_->ScanRangeNoSsi(resume_key,
-                                   scan_ranges_[range_cursor_ - 1].end_key,
-                                   ScanDirection::FORWARD, read_opts_,
-                                   exec_ctx_->services.activity);
+      iter_ = txn_->ScanRangeNoSsi(
+          resume_key, scan_ranges_[range_cursor_ - 1].end_key,
+          ScanDirection::FORWARD, read_opts_, exec_ctx_->services.activity);
       if (!iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -801,15 +786,17 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     }
     return (iter_ != nullptr && iter_->Valid()) ? iter_.get() : nullptr;
   };
-  auto noop_hook = []() noexcept {};
-  auto on_cancelled = [&]() noexcept { iter_.reset(); };
+  auto noop_hook = []() noexcept {
+  };
+  auto on_cancelled = [&]() noexcept {
+    iter_.reset();
+  };
 
   auto res = ExecuteRangeScanBatch(
       decode_ctx, batch_cap, active_rfs_, exec_ctx_, chunk, &batch_pk_keys_,
       &rf_jsonb_scratch_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
-      &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook,
-      on_cancelled, &keys_res_, &point_keys_, &budget_last_clock_ns_,
-      &budget_chunk_counter_);
+      &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook, on_cancelled,
+      &keys_res_, &point_keys_, &budget_last_clock_ns_, &budget_chunk_counter_);
 
   if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);

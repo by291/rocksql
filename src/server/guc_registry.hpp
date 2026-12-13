@@ -68,8 +68,8 @@ class GucRegistry {
 
   // Executes `SET [SESSION|LOCAL]`, `RESET <name>`, or `RESET ALL`, returning
   // the PostgreSQL command tag (`"SET"` or `"RESET"`).
-  [[nodiscard]] Result<std::string> ExecuteSet(
-      const ast::SetGucStmt& stmt, const GucSetContext& ctx) const;
+  [[nodiscard]] Result<std::string> ExecuteSet(const ast::SetGucStmt& stmt,
+                                               const GucSetContext& ctx) const;
 
   // Executes `SHOW <name>`, returning the formatted display string.
   [[nodiscard]] Result<std::string> ExecuteShow(

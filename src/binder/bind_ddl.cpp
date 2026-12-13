@@ -40,7 +40,6 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
     bool if_not_exists, const ast::SequenceOptions& opts,
     LogicalType default_type);
 
-
 Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     const ast::CreateTableStmt& stmt, const CatalogView& catalog) {
   if (stmt.table_name.empty()) {
@@ -162,9 +161,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       CreateSequenceRequest seq_req;
       seq_req.schema_name = req.schema_name;
       seq_req.data_type = col_type;
-      req.auto_sequences.push_back(
-          CreateTableAutoSeqSpec{idx, /*is_identity=*/false,
-                                 std::move(seq_req)});
+      req.auto_sequences.push_back(CreateTableAutoSeqSpec{
+          idx, /*is_identity=*/false, std::move(seq_req)});
     } else if (spec.identity != IdentityKind::NONE) {
       ast::SequenceOptions id_opts =
           spec.identity_options.value_or(ast::SequenceOptions{});
@@ -174,9 +172,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       if (!seq_req_res.ok()) {
         return seq_req_res.status();
       }
-      req.auto_sequences.push_back(
-          CreateTableAutoSeqSpec{idx, /*is_identity=*/true,
-                                 std::move(seq_req_res.value())});
+      req.auto_sequences.push_back(CreateTableAutoSeqSpec{
+          idx, /*is_identity=*/true, std::move(seq_req_res.value())});
     }
   }
 
@@ -194,10 +191,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
             "column \"" + pk_name + "\" named in key does not exist");
       }
       if (!seen_pk.insert(it->second).second) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            "column \"" + pk_name +
-                "\" appears twice in primary key constraint");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "column \"" + pk_name +
+                                 "\" appears twice in primary key constraint");
       }
       req.columns[it->second].nullable = false;
       req.pk_column_names.push_back(pk_name);
@@ -237,14 +233,14 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   }
   for (const ast::UniqueConstraintSpec& uq : stmt.unique_constraints) {
     if (uq.columns.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR,
-                           "UNIQUE constraint must specify at least one column");
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "UNIQUE constraint must specify at least one column");
     }
     if (!uq.name.empty() && !used_constraint_names.insert(uq.name).second) {
-      return Status::Errorf(
-          SqlState::DUPLICATE_OBJECT,
-          "duplicate constraint name \"{}\" on table \"{}\"", uq.name,
-          req.table_name);
+      return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                            "duplicate constraint name \"{}\" on table \"{}\"",
+                            uq.name, req.table_name);
     }
     std::unordered_set<uint32_t> seen_uq_cols;
     for (const std::string& col_name : uq.columns) {
@@ -257,11 +253,11 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       if (!seen_uq_cols.insert(it->second).second) {
         return Status::Error(
             SqlState::SYNTAX_ERROR,
-            "column \"" + col_name +
-                "\" appears twice in unique constraint");
+            "column \"" + col_name + "\" appears twice in unique constraint");
       }
     }
-    req.unique_constraints.push_back(CreateTableUniqueSpec{uq.name, uq.columns});
+    req.unique_constraints.push_back(
+        CreateTableUniqueSpec{uq.name, uq.columns});
   }
 
   // 4. Validate column-level and table-level `CHECK` constraints in a single-
@@ -317,8 +313,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       if (!used_constraint_names.insert(final_name).second) {
         return Status::Errorf(
             SqlState::DUPLICATE_OBJECT,
-            "duplicate constraint name \"{}\" on table \"{}\"",
-            final_name, req.table_name);
+            "duplicate constraint name \"{}\" on table \"{}\"", final_name,
+            req.table_name);
       }
     } else {
       final_name = auto_base;
@@ -372,8 +368,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       if (!seen_child_cols.insert(cname).second) {
         return Status::Error(
             SqlState::INVALID_FOREIGN_KEY,
-            "column \"" + cname +
-                "\" appears twice in foreign key constraint");
+            "column \"" + cname + "\" appears twice in foreign key constraint");
       }
       child_types.push_back(req.columns[cit->second].type);
     }
@@ -390,8 +385,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         (fk.ref_table == req.table_name) &&
         (fk.ref_schema.empty() ? stmt.schema_name.empty()
                                : (fk.ref_schema == req.schema_name));
-    std::string ref_schema =
-        is_self_ref ? req.schema_name : fk.ref_schema;
+    std::string ref_schema = is_self_ref ? req.schema_name : fk.ref_schema;
     std::vector<std::string> resolved_ref_cols = fk.ref_columns;
     std::vector<LogicalType> parent_types;
 
@@ -426,9 +420,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       for (const std::string& rcol : resolved_ref_cols) {
         const auto rit = col_indices.find(rcol);
         if (rit == col_indices.end()) {
-          return Status::Error(
-              SqlState::UNDEFINED_COLUMN,
-              "column \"" + rcol + "\" referenced in foreign key constraint "
+          return Status::Error(SqlState::UNDEFINED_COLUMN,
+                               "column \"" + rcol +
+                                   "\" referenced in foreign key constraint "
                                    "does not exist");
         }
         parent_types.push_back(req.columns[rit->second].type);
@@ -445,7 +439,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         }
       }
       for (const CreateTableUniqueSpec& uq : req.unique_constraints) {
-        if (has_unique_match) break;
+        if (has_unique_match)
+          break;
         std::vector<std::string> sorted_uq = uq.col_names;
         std::sort(sorted_uq.begin(), sorted_uq.end());
         if (sorted_uq == sorted_ref) {
@@ -495,9 +490,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         const auto ridx = parent.FindColumnIndex(rcol);
         if (!ridx.has_value() ||
             (parent.has_hidden_rowid && *ridx + 1 == parent.columns.size())) {
-          return Status::Error(
-              SqlState::UNDEFINED_COLUMN,
-              "column \"" + rcol + "\" referenced in foreign key constraint "
+          return Status::Error(SqlState::UNDEFINED_COLUMN,
+                               "column \"" + rcol +
+                                   "\" referenced in foreign key constraint "
                                    "does not exist");
         }
         const uint32_t rcid = parent.columns[*ridx].col_id;
@@ -581,8 +576,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   // 6. Validate optional `WITH (...)` table storage parameters.
   if (!stmt.storage_options.empty()) {
-    auto opts_res =
-        Binder::BindTableStorageOptions(stmt.storage_options, /*is_reset=*/false);
+    auto opts_res = Binder::BindTableStorageOptions(stmt.storage_options,
+                                                    /*is_reset=*/false);
     if (!opts_res.ok()) {
       return opts_res.status();
     }
@@ -600,7 +595,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       ColumnarReplicaSpec spec;
       spec.replica_id = 0;  // Allocated atomically in `CreateTableInTxn`.
       spec.state = ColumnarReplicaState::READY;
-      spec.row_group_target_rows = opts.columnar_row_group_rows.value_or(65536u);
+      spec.row_group_target_rows =
+          opts.columnar_row_group_rows.value_or(65536u);
       spec.compression =
           opts.columnar_compression.value_or(ColumnarCompression::ZSTD);
       spec.auto_managed = false;
@@ -610,7 +606,6 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   return std::make_unique<BoundCreateTable>(std::move(req));
 }
-
 
 Result<std::unique_ptr<BoundStatement>> BindDropTable(
     const ast::DropTableStmt& stmt, const CatalogView& catalog) {
@@ -626,13 +621,13 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
   targets.reserve(refs.size());
   for (const ast::TableRef& ref : refs) {
     if (ref.table_name.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "table name cannot be empty");
     }
     if (ref.schema_name == "pg_catalog") {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot drop system catalog relation \"pg_catalog." + ref.table_name +
-              "\"");
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot drop system catalog relation \"pg_catalog." +
+                               ref.table_name + "\"");
     }
 
     auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
@@ -675,11 +670,11 @@ Result<std::unique_ptr<BoundStatement>> BindTruncate(
   targets.reserve(stmt.targets.size());
   for (const ast::TableRef& ref : stmt.targets) {
     if (ref.table_name.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "table name cannot be empty");
     }
-    auto tbl_res =
-        ResolveDmlTargetTable(catalog, ref.schema_name, ref.table_name,
-                              "truncate");
+    auto tbl_res = ResolveDmlTargetTable(catalog, ref.schema_name,
+                                         ref.table_name, "truncate");
     if (!tbl_res.ok()) {
       return tbl_res.status();
     }
@@ -687,8 +682,8 @@ Result<std::unique_ptr<BoundStatement>> BindTruncate(
                          tbl_res.value()->table_name);
   }
 
-  return std::make_unique<BoundTruncate>(
-      std::move(targets), stmt.restart_identity, stmt.cascade);
+  return std::make_unique<BoundTruncate>(std::move(targets),
+                                         stmt.restart_identity, stmt.cascade);
 }
 
 // Translates parsed `ast::SequenceOptions` into a `CreateSequenceRequest` (also
@@ -703,9 +698,8 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
   req.if_not_exists = if_not_exists;
   req.data_type = opts.data_type.value_or(default_type);
   if (req.data_type.id != TypeId::INT4 && req.data_type.id != TypeId::INT8) {
-    return Status::Errorf(
-        SqlState::DATATYPE_MISMATCH,
-        "sequence type must be smallint, integer, or bigint");
+    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                          "sequence type must be smallint, integer, or bigint");
   }
 
   if (opts.increment.has_value()) {
@@ -751,9 +745,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
   }
   std::string schema = std::move(sch_res).value();
 
-  auto req_res = BuildCreateSequenceRequest(
-      schema, stmt.seq_name, stmt.if_not_exists, stmt.options,
-      LogicalType{TypeId::INT8});
+  auto req_res =
+      BuildCreateSequenceRequest(schema, stmt.seq_name, stmt.if_not_exists,
+                                 stmt.options, LogicalType{TypeId::INT8});
   if (!req_res.ok()) {
     return req_res.status();
   }
@@ -821,10 +815,10 @@ Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
   req.has_owned_by = stmt.options.has_owned_by;
   req.owned_by_none = stmt.options.owned_by_none;
   if (stmt.options.has_owned_by && !stmt.options.owned_by_none) {
-    req.owned_by_schema = stmt.options.owned_by_schema.empty()
-                              ? req.schema_name
-                              : NormalizeSchemaName(
-                                    stmt.options.owned_by_schema);
+    req.owned_by_schema =
+        stmt.options.owned_by_schema.empty()
+            ? req.schema_name
+            : NormalizeSchemaName(stmt.options.owned_by_schema);
     req.owned_by_table = stmt.options.owned_by_table;
     req.owned_by_col = stmt.options.owned_by_col;
   }
@@ -842,8 +836,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropSequence(
   if (stmt.schema_name == "pg_catalog") {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot drop system catalog sequence \"pg_catalog.{}\"",
-        stmt.seq_name);
+        "cannot drop system catalog sequence \"pg_catalog.{}\"", stmt.seq_name);
   }
 
   std::string schema = stmt.schema_name;
@@ -870,7 +863,6 @@ Result<std::unique_ptr<BoundStatement>> BindDropSequence(
   return std::make_unique<BoundDropSequence>(std::move(schema), stmt.seq_name,
                                              stmt.if_exists);
 }
-
 
 // Binds `CREATE [UNIQUE] INDEX` against `catalog`:
 //   - Resolves target table (`42P01` if absent).
@@ -919,15 +911,14 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     const std::optional<uint32_t> col_idx =
         table->FindColumnIndex(col.col_name);
     if (!col_idx.has_value() || *col_idx >= user_col_count) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column \"" + col.col_name + "\" does not exist");
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + col.col_name + "\" does not exist");
     }
     if (!seen_cols.insert(*col_idx).second) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "index \"" + stmt.index_name + "\" contains duplicate column \"" +
-              col.col_name + "\"");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "index \"" + stmt.index_name +
+                               "\" contains duplicate column \"" +
+                               col.col_name + "\"");
     }
     req.key_columns.push_back(IndexColumnDef{*col_idx, col.is_desc});
   }
@@ -941,15 +932,15 @@ Result<std::unique_ptr<BoundStatement>> BindDropIndex(
     return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
   }
   if (stmt.schema_name == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot drop system catalog index \"pg_catalog." + stmt.index_name +
-            "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot drop system catalog index \"pg_catalog." +
+                             stmt.index_name + "\"");
   }
 
   std::string schema = stmt.schema_name;
   if (schema.empty()) {
-    if (auto idx_res = catalog.ResolveIndex("", stmt.index_name); idx_res.ok()) {
+    if (auto idx_res = catalog.ResolveIndex("", stmt.index_name);
+        idx_res.ok()) {
       schema = idx_res.value().schema_name;
     } else {
       schema = std::string(Catalog::kDefaultSchema);
@@ -958,7 +949,6 @@ Result<std::unique_ptr<BoundStatement>> BindDropIndex(
   return std::make_unique<BoundDropIndex>(std::move(schema), stmt.index_name,
                                           stmt.if_exists, stmt.cascade);
 }
-
 
 // Binds `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
 Result<std::unique_ptr<BoundStatement>> BindCreateSchema(
@@ -1042,9 +1032,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
                          "CREATE VIEW missing defining SELECT query");
   }
   if (stmt.schema_name == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create view in system schema \"pg_catalog\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot create view in system schema \"pg_catalog\"");
   }
 
   auto schema_res = catalog.ResolveCreationSchema(stmt.schema_name);
@@ -1074,8 +1063,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
       static_cast<const BoundSelect&>(*query_res.value());
 
   if (stmt.col_names.size() > bound_select.select_list.size()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "CREATE VIEW specifies more column names than columns");
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "CREATE VIEW specifies more column names than columns");
   }
 
   std::vector<ViewColumnDef> columns;
@@ -1155,10 +1145,9 @@ Result<std::unique_ptr<BoundStatement>> BindDropView(
       return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
     }
     if (ref.schema_name == "pg_catalog") {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot drop system catalog relation \"pg_catalog." + ref.table_name +
-              "\"");
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot drop system catalog relation \"pg_catalog." +
+                               ref.table_name + "\"");
     }
 
     auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
@@ -1220,17 +1209,15 @@ Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
                          "extended statistics require at least 2 columns");
   }
   if (stmt.column_names.size() > kMaxExtendedStatColumns) {
-    return Status::Errorf(
-        SqlState::PROGRAM_LIMIT_EXCEEDED,
-        "cannot have more than {} columns in statistics",
-        kMaxExtendedStatColumns);
+    return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                          "cannot have more than {} columns in statistics",
+                          kMaxExtendedStatColumns);
   }
 
   // 3. Resolve target table (reject `pg_catalog`, views, sequences, missing).
   if (stmt.table_schema == Catalog::kPgCatalogSchema) {
-    return Status::Error(
-        SqlState::RESERVED_NAME,
-        "cannot create statistics on system catalog relation");
+    return Status::Error(SqlState::RESERVED_NAME,
+                         "cannot create statistics on system catalog relation");
   }
   auto rel_res = catalog.ResolveRelation(stmt.table_schema, stmt.table_name);
   if (!rel_res.ok()) {
@@ -1242,13 +1229,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
                           "relation \"{}\" does not exist", stmt.table_name);
   }
   if (rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
-    return Status::Error(
-        SqlState::RESERVED_NAME,
-        "cannot create statistics on system catalog relation");
+    return Status::Error(SqlState::RESERVED_NAME,
+                         "cannot create statistics on system catalog relation");
   }
   if (rel.kind != ResolvedRelationKind::TABLE || rel.table == nullptr) {
-    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
-                          "\"{}\" is not a table", stmt.table_name);
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE, "\"{}\" is not a table",
+                          stmt.table_name);
   }
   const TableCatalogEntry& tbl = *rel.table;
 
@@ -1282,10 +1268,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
 
   // 5. Validate column existence, reject hidden `_rowid` and duplicates, and
   //    canonicalize `col_ids` in ascending `ColumnDef::col_id` order.
-  const size_t user_col_cnt =
-      (tbl.has_hidden_rowid && !tbl.columns.empty())
-          ? (tbl.columns.size() - 1)
-          : tbl.columns.size();
+  const size_t user_col_cnt = (tbl.has_hidden_rowid && !tbl.columns.empty())
+                                  ? (tbl.columns.size() - 1)
+                                  : tbl.columns.size();
 
   std::vector<uint32_t> col_ids;
   col_ids.reserve(stmt.column_names.size());
@@ -1342,12 +1327,13 @@ Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
           "permission denied to drop statistics in \"pg_catalog\"");
     }
 
-    auto resolved = catalog.ResolveExtendedStat(ref.schema_name, ref.table_name);
+    auto resolved =
+        catalog.ResolveExtendedStat(ref.schema_name, ref.table_name);
     if (!resolved.ok()) {
       if (stmt.if_exists) {
-        std::string fallback_sch =
-            ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
-                                    : ref.schema_name;
+        std::string fallback_sch = ref.schema_name.empty()
+                                       ? std::string(Catalog::kDefaultSchema)
+                                       : ref.schema_name;
         targets.emplace_back(std::move(fallback_sch), ref.table_name);
         continue;
       }
@@ -1369,10 +1355,9 @@ Result<std::unique_ptr<BoundStatement>> BindAlterView(
     return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
   }
   if (stmt.schema_name == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot alter system catalog relation \"pg_catalog." + stmt.view_name +
-            "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot alter system catalog relation \"pg_catalog." +
+                             stmt.view_name + "\"");
   }
 
   auto rel_res = catalog.ResolveRelation(stmt.schema_name, stmt.view_name);
@@ -1409,9 +1394,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateType(
     return Status::Error(SqlState::SYNTAX_ERROR, "type name cannot be empty");
   }
   if (stmt.schema_name == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create type in system schema \"pg_catalog\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot create type in system schema \"pg_catalog\"");
   }
   auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
   if (!sch_res.ok()) {
@@ -1453,9 +1437,8 @@ Result<std::unique_ptr<BoundStatement>> BindDropType(
   targets.reserve(stmt.targets.size());
   for (const ast::TableRef& ref : stmt.targets) {
     if (ref.schema_name == "pg_catalog") {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot drop system type in schema \"pg_catalog\"");
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot drop system type in schema \"pg_catalog\"");
     }
     std::string sch = ref.schema_name;
     if (sch.empty()) {
@@ -1473,7 +1456,6 @@ Result<std::unique_ptr<BoundStatement>> BindDropType(
   return std::make_unique<BoundDropType>(std::move(targets), stmt.if_exists,
                                          stmt.cascade);
 }
-
 
 }  // namespace binder_detail
 
@@ -1525,8 +1507,7 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 
   const TableCatalogEntry* parent_ptr = nullptr;
   std::shared_ptr<const TableCatalogEntry> parent_holder;
-  if (!spec.ref_schema.empty() &&
-      spec.ref_schema == child_table.schema_name &&
+  if (!spec.ref_schema.empty() && spec.ref_schema == child_table.schema_name &&
       spec.ref_table == child_table.table_name) {
     parent_ptr = &child_table;
   } else {
@@ -1551,10 +1532,9 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
   std::vector<std::string> resolved_ref_cols = spec.ref_columns;
   if (resolved_ref_cols.empty()) {
     if (parent.has_hidden_rowid || parent.pk_col_indices.empty()) {
-      return Status::Error(
-          SqlState::INVALID_FOREIGN_KEY,
-          "there is no primary key for referenced table \"" +
-              parent.table_name + "\"");
+      return Status::Error(SqlState::INVALID_FOREIGN_KEY,
+                           "there is no primary key for referenced table \"" +
+                               parent.table_name + "\"");
     }
     resolved_ref_cols.reserve(parent.pk_col_indices.size());
     for (uint32_t pk_idx : parent.pk_col_indices) {
@@ -1662,8 +1642,8 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
-    const ast::Expr& expr, LogicalType target_type, const CatalogView& catalog) {
-
+    const ast::Expr& expr, LogicalType target_type,
+    const CatalogView& catalog) {
   BindContext empty_ctx;
   empty_ctx.allow_aggregates = false;
   empty_ctx.catalog = catalog;
@@ -1790,7 +1770,8 @@ bool TryExtractDefaultStaticSeqLiteral(const ast::Expr* arg,
   return ParseDefaultSeqLiteralName(lit.value.GetText(), schema_out, name_out);
 }
 
-void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const CatalogView& catalog,
+void WalkDefaultExprForSeqRefs(const ast::Expr* expr,
+                               const CatalogView& catalog,
                                std::vector<DefaultSequenceRef>* out) {
   if (expr == nullptr || expr->kind == ast::ExprKind::SUBQUERY) {
     return;
@@ -1850,7 +1831,6 @@ std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
 Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
     const TableCatalogEntry& table, const ast::Expr& expr,
     const CatalogView& catalog) {
-
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
           ? static_cast<uint32_t>(table.columns.size() - 1)
@@ -1888,10 +1868,9 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
 
   const TypeId ret_id = bound_res.value()->return_type.id;
   if (ret_id != TypeId::BOOLEAN && ret_id != TypeId::SQL_NULL) {
-    return Status::Errorf(
-        SqlState::DATATYPE_MISMATCH,
-        "argument of CHECK must be type boolean, not type {}",
-        bound_res.value()->return_type.Name());
+    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                          "argument of CHECK must be type boolean, not type {}",
+                          bound_res.value()->return_type.Name());
   }
 
   std::unique_ptr<BoundExpr> result = std::move(bound_res.value());
@@ -1918,7 +1897,6 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
     const TableCatalogEntry& table, uint32_t target_col_idx,
     LogicalType new_type, const ast::Expr* using_expr,
     const CatalogView& catalog) {
-
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
           ? static_cast<uint32_t>(table.columns.size() - 1)
@@ -2111,9 +2089,9 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
       }
 
       if (opt.value_kind != ast::TableStorageOption::ValueKind::INTEGER) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "invalid value for integer parameter \"{}\"", key);
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "invalid value for integer parameter \"{}\"",
+                              key);
       }
       if (opt.int_val < kMinRowGroupRows || opt.int_val > kMaxRowGroupRows) {
         return Status::Errorf(
@@ -2131,6 +2109,5 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
 
   return out;
 }
-
 
 }  // namespace rocksql

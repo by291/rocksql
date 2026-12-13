@@ -20,9 +20,10 @@
 
 namespace rocksql {
 
-std::vector<ColumnSchema> JoinOutputSchema(
-    JoinType jt, std::span<const ColumnSchema> lhs,
-    std::span<const ColumnSchema> rhs, std::string_view mark_name) {
+std::vector<ColumnSchema> JoinOutputSchema(JoinType jt,
+                                           std::span<const ColumnSchema> lhs,
+                                           std::span<const ColumnSchema> rhs,
+                                           std::string_view mark_name) {
   if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
     return std::vector<ColumnSchema>(lhs.begin(), lhs.end());
   }

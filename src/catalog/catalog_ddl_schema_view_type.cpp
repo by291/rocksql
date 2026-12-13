@@ -35,9 +35,9 @@ namespace {
                          "view query definition cannot be empty");
   }
   if (req.columns.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "view \"" + req.view_name +
-                             "\" must have at least one column");
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "view \"" + req.view_name + "\" must have at least one column");
   }
 
   std::unordered_set<std::string_view> seen_cols;
@@ -53,9 +53,9 @@ namespace {
           "view column \"" + col.name + "\" has unsupported type");
     }
     if (!seen_cols.insert(col.name).second) {
-      return Status::Error(SqlState::DUPLICATE_COLUMN,
-                           "column \"" + col.name +
-                               "\" specified more than once");
+      return Status::Error(
+          SqlState::DUPLICATE_COLUMN,
+          "column \"" + col.name + "\" specified more than once");
     }
   }
   return Status::Ok();
@@ -96,8 +96,7 @@ namespace {
     return true;
   };
   auto skip_ws = [&](size_t& pos) noexcept {
-    while (pos < sql.size() &&
-           is_space(static_cast<unsigned char>(sql[pos]))) {
+    while (pos < sql.size() && is_space(static_cast<unsigned char>(sql[pos]))) {
       ++pos;
     }
   };
@@ -124,8 +123,7 @@ namespace {
       return false;
     }
     const size_t start = pos;
-    while (pos < sql.size() &&
-           is_ident(static_cast<unsigned char>(sql[pos]))) {
+    while (pos < sql.size() && is_ident(static_cast<unsigned char>(sql[pos]))) {
       out->push_back(to_lower(static_cast<unsigned char>(sql[pos++])));
     }
     return pos > start;
@@ -248,8 +246,7 @@ Result<SchemaCatalogEntry> CatalogStore::CreateSchemaInTxn(
                          "CatalogStore::CreateSchemaInTxn null Transaction");
   }
   if (schema_name.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "schema name cannot be empty");
+    return Status::Error(SqlState::SYNTAX_ERROR, "schema name cannot be empty");
   }
   if (catalog_detail::IsReservedSchemaName(schema_name)) {
     return Status::Error(
@@ -279,9 +276,9 @@ Result<SchemaCatalogEntry> CatalogStore::CreateSchemaInTxn(
   if (!sch_pb.ok()) {
     return sch_pb.status();
   }
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaSchemaKey(entry.schema_id),
-          std::move(sch_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaSchemaKey(entry.schema_id),
+                            std::move(sch_pb).value());
       !st.ok()) {
     return st;
   }
@@ -296,10 +293,10 @@ Status CatalogStore::DropSchemaInTxn(std::string_view schema_name,
                          "CatalogStore::DropSchemaInTxn null Transaction");
   }
   if (schema_name.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "schema name cannot be empty");
+    return Status::Error(SqlState::SYNTAX_ERROR, "schema name cannot be empty");
   }
-  if (schema_name == kPgCatalogSchema || catalog_detail::IsReservedSchemaName(schema_name)) {
+  if (schema_name == kPgCatalogSchema ||
+      catalog_detail::IsReservedSchemaName(schema_name)) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot drop system schema \"" + std::string(schema_name) + "\"");
@@ -379,10 +376,10 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
                          "CatalogStore::RenameSchemaInTxn null Transaction");
   }
   if (old_name.empty() || new_name.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "schema name cannot be empty");
+    return Status::Error(SqlState::SYNTAX_ERROR, "schema name cannot be empty");
   }
-  if (old_name == kPgCatalogSchema || catalog_detail::IsReservedSchemaName(old_name)) {
+  if (old_name == kPgCatalogSchema ||
+      catalog_detail::IsReservedSchemaName(old_name)) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot rename system schema \"" + std::string(old_name) + "\"");
@@ -527,8 +524,8 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
             col.default_expr_sql.has_value()) {
           if (const auto sit = owned_seq_by_col.find({tid, col.col_id});
               sit != owned_seq_by_col.end()) {
-            const std::string qualified_seq =
-                QuoteSqlIdent(new_name) + "." + QuoteSqlIdent(sit->second.second);
+            const std::string qualified_seq = QuoteSqlIdent(new_name) + "." +
+                                              QuoteSqlIdent(sit->second.second);
             col.default_expr_sql =
                 "nextval('" + EscapeSqlSingleQuotes(qualified_seq) + "')";
             for (DefaultSequenceRef& ref : col.default_seq_refs) {
@@ -559,8 +556,8 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
           !st.ok()) {
         return st;
       }
-      txn->ddl_journal().RecordTableEpochMutation(
-          tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
+      txn->ddl_journal().RecordTableEpochMutation(tid, /*schema_mutated=*/true,
+                                                  /*replica_mutated=*/false);
     }
   }
 
@@ -570,9 +567,9 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
     if (!spb.ok()) {
       return spb.status();
     }
-    if (Status st = txn->ApplyMetaPut(
-            KeyCodec::EncodeMetaSequenceKey(seq.seq_id),
-            std::move(spb).value());
+    if (Status st =
+            txn->ApplyMetaPut(KeyCodec::EncodeMetaSequenceKey(seq.seq_id),
+                              std::move(spb).value());
         !st.ok()) {
       return st;
     }
@@ -625,12 +622,13 @@ Result<std::shared_ptr<const ViewCatalogEntry>> CatalogStore::CreateViewInTxn(
     return st;
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(req.schema_name);
-  if (norm_schema == kPgCatalogSchema || catalog_detail::IsReservedSchemaName(norm_schema)) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create view in system schema \"" + std::string(norm_schema) +
-            "\"");
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  if (norm_schema == kPgCatalogSchema ||
+      catalog_detail::IsReservedSchemaName(norm_schema)) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot create view in system schema \"" +
+                             std::string(norm_schema) + "\"");
   }
 
   auto snap = VisibleSnapshot(txn);
@@ -652,9 +650,8 @@ Result<std::shared_ptr<const ViewCatalogEntry>> CatalogStore::CreateViewInTxn(
 
   if (existing_view != nullptr) {
     if (!req.or_replace) {
-      return Status::Error(
-          SqlState::DUPLICATE_TABLE,
-          "relation \"" + req.view_name + "\" already exists");
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + req.view_name + "\" already exists");
     }
 
     if (req.columns.size() < existing_view->columns.size()) {
@@ -709,9 +706,8 @@ Result<std::shared_ptr<const ViewCatalogEntry>> CatalogStore::CreateViewInTxn(
       return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                            "\"" + req.view_name + "\" is not a view");
     }
-    return Status::Error(
-        SqlState::DUPLICATE_TABLE,
-        "relation \"" + req.view_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_TABLE,
+                         "relation \"" + req.view_name + "\" already exists");
   }
 
   if (!is_replacing) {
@@ -880,12 +876,13 @@ CatalogStore::CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
                              "\" must have at least one attribute");
   }
 
-  const std::string_view norm_schema = catalog_detail::NormalizeSchema(req.schema_name);
-  if (norm_schema == kPgCatalogSchema || catalog_detail::IsReservedSchemaName(norm_schema)) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create type in system schema \"" + std::string(norm_schema) +
-            "\"");
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  if (norm_schema == kPgCatalogSchema ||
+      catalog_detail::IsReservedSchemaName(norm_schema)) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot create type in system schema \"" +
+                             std::string(norm_schema) + "\"");
   }
 
   std::unordered_set<std::string_view> seen_fields;
@@ -895,9 +892,9 @@ CatalogStore::CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
                            "composite type attribute name cannot be empty");
     }
     if (!seen_fields.insert(f.name).second) {
-      return Status::Error(SqlState::DUPLICATE_COLUMN,
-                           "column \"" + f.name +
-                               "\" specified more than once");
+      return Status::Error(
+          SqlState::DUPLICATE_COLUMN,
+          "column \"" + f.name + "\" specified more than once");
     }
     if (!catalog_detail::IsValidColumnStorageType(f.type)) {
       return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
@@ -917,9 +914,8 @@ CatalogStore::CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
         "schema \"" + std::string(norm_schema) + "\" does not exist");
   }
   if (snap->RelationNameExists(norm_schema, req.type_name)) {
-    return Status::Error(
-        SqlState::DUPLICATE_OBJECT,
-        "type \"" + req.type_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_OBJECT,
+                         "type \"" + req.type_name + "\" already exists");
   }
 
   auto typid_res = seq_mgr_->AllocateTypeId();
@@ -957,11 +953,11 @@ Status CatalogStore::DropCompositeTypeInTxn(std::string_view schema,
   }
 
   const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
-  if (norm_schema == kPgCatalogSchema || catalog_detail::IsReservedSchemaName(norm_schema)) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot drop type in system schema \"" + std::string(norm_schema) +
-            "\"");
+  if (norm_schema == kPgCatalogSchema ||
+      catalog_detail::IsReservedSchemaName(norm_schema)) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot drop type in system schema \"" +
+                             std::string(norm_schema) + "\"");
   }
 
   auto snap = VisibleSnapshot(txn);
@@ -1024,7 +1020,8 @@ Status CatalogStore::DropCompositeTypeInTxn(std::string_view schema,
     }
     for (const ColumnDef& col : tbl->columns) {
       for (const auto& doomed : drop_types) {
-        if (catalog_detail::LogicalTypeReferencesOid(col.type, doomed->type_id)) {
+        if (catalog_detail::LogicalTypeReferencesOid(col.type,
+                                                     doomed->type_id)) {
           return Status::Errorf(
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
               "cannot drop type \"{}\" because table \"{}.{}\" column \"{}\" "

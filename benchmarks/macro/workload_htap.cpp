@@ -150,9 +150,10 @@ void ExecSqlOrThrow(Session* sess, std::string_view sql,
                     std::string_view context) {
   auto res = sess->Execute(sql);
   if (!res.ok()) {
-    throw std::runtime_error(std::string(context) + ": [" +
-                             std::string(SqlStateCode(res.status().sql_state())) +
-                             "] " + std::string(res.status().message()));
+    throw std::runtime_error(
+        std::string(context) + ": [" +
+        std::string(SqlStateCode(res.status().sql_state())) + "] " +
+        std::string(res.status().message()));
   }
 }
 
@@ -188,7 +189,8 @@ std::string BuildInsertHtapWideBatchSql(uint64_t start_id, uint64_t end_id) {
   return oss.str();
 }
 
-std::string ComputeHtapFingerprint(BenchScale scale, const HtapScaleSpec& spec) {
+std::string ComputeHtapFingerprint(BenchScale scale,
+                                   const HtapScaleSpec& spec) {
   std::ostringstream fp;
   fp << kHtapSchemaVersion << ":scale=" << BenchScaleName(scale)
      << ":accounts=" << spec.account_rows << ":wide=" << spec.wide_rows
@@ -421,9 +423,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
   auto log_err = [&](std::string_view tag, const Status& st) {
     if (logged_errors.fetch_add(1, std::memory_order_relaxed) < 5u) {
       std::lock_guard<std::mutex> lk(err_mu);
-      std::cerr << "[" << tag << "] error: ["
-                << SqlStateCode(st.sql_state()) << "] " << st.message()
-                << "\n";
+      std::cerr << "[" << tag << "] error: [" << SqlStateCode(st.sql_state())
+                << "] " << st.message() << "\n";
     }
   };
 
@@ -451,9 +452,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
         while (!stop_storm.load(std::memory_order_acquire) &&
                !IsStopRequested()) {
           const std::string_view sql =
-              (((iter + static_cast<uint64_t>(w)) & 1u) == 0u)
-                  ? kWideColSql
-                  : kUnanalyzedSql;
+              (((iter + static_cast<uint64_t>(w)) & 1u) == 0u) ? kWideColSql
+                                                               : kUnanalyzedSql;
           bool stopped = false;
           Status st = ExecuteOnScheduler(
               scheduler, WorkloadTier::L2_OLAP, slot,
@@ -512,9 +512,9 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
       std::shared_ptr<Session> sess = oltp_sessions[tid];
       auto slot = std::make_shared<ScheduledTaskSlot>();
       CooperativeScheduler* scheduler = db->scheduler();
-      std::mt19937_64 rng(0x485441505F4F4C54ULL ^
-                          (static_cast<uint64_t>(tid + 1u) *
-                           0x9E3779B97F4A7C15ULL));
+      std::mt19937_64 rng(
+          0x485441505F4F4C54ULL ^
+          (static_cast<uint64_t>(tid + 1u) * 0x9E3779B97F4A7C15ULL));
 
       auto run_one_oltp_op = [&](uint64_t seq) -> Status {
         if ((seq & 1u) == 0u) {
@@ -606,7 +606,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
             std::chrono::duration_cast<std::chrono::microseconds>(op_t1 - op_t0)
                 .count();
         if (ep >= 0 && ep < num_epochs) {
-          auto& vec = oltp_stats[tid].epoch_latencies_us[static_cast<size_t>(ep)];
+          auto& vec =
+              oltp_stats[tid].epoch_latencies_us[static_cast<size_t>(ep)];
           if (vec.size() < 500'000u) {
             vec.push_back(std::max<int64_t>(0, us));
           }
@@ -674,8 +675,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
     const uint64_t cur_olap = olap_completed.load(std::memory_order_acquire);
 
     if (dt > 0.0) {
-      out.epoch_ops_per_sec.push_back(
-          static_cast<double>(cur_ops - prev_ops) / dt);
+      out.epoch_ops_per_sec.push_back(static_cast<double>(cur_ops - prev_ops) /
+                                      dt);
       out.epoch_olap_qpm.push_back(
           (static_cast<double>(cur_olap - prev_olap) / dt) * 60.0);
     }
@@ -758,7 +759,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
 
 }  // namespace
 
-void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
+void RunHtapSuite(const MacroOptions& opts,
+                  std::vector<MacroBenchResult>* out) {
   if (out == nullptr || IsStopRequested()) {
     return;
   }
@@ -771,8 +773,7 @@ void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
   constexpr std::string_view kOlapQpmId = "htap/olap_qpm";
 
   const bool want_baseline = MatchesFilter(kBaselineP99Id, opts.filter);
-  const bool want_under_load_p99 =
-      MatchesFilter(kUnderLoadP99Id, opts.filter);
+  const bool want_under_load_p99 = MatchesFilter(kUnderLoadP99Id, opts.filter);
   const bool want_ratio = MatchesFilter(kOverheadRatioId, opts.filter);
   const bool want_ops = MatchesFilter(kUnderLoadOpsId, opts.filter);
   const bool want_qpm = MatchesFilter(kOlapQpmId, opts.filter);
@@ -832,8 +833,7 @@ void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
 
   OltpPhaseOutput baseline;
   if (run_phase1) {
-    baseline =
-        RunHtapPhase(db.get(), opts, spec, /*with_olap_storm=*/false);
+    baseline = RunHtapPhase(db.get(), opts, spec, /*with_olap_storm=*/false);
     if (IsStopRequested()) {
       return;
     }
@@ -963,9 +963,9 @@ void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
         break;
       }
     }
-    std::vector<double> qpm_samples =
-        all_nonzero_epochs ? mixed.epoch_olap_qpm
-                           : std::vector<double>{total_qpm};
+    std::vector<double> qpm_samples = all_nonzero_epochs
+                                          ? mixed.epoch_olap_qpm
+                                          : std::vector<double>{total_qpm};
 
     MacroBenchResult r;
     r.id = std::string(kOlapQpmId);
@@ -984,9 +984,9 @@ void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
         static_cast<double>(sched_stats.cooperative_yields);
     r.counters["resident_query_bytes"] =
         static_cast<double>(resident_query_bytes);
-    r.counters["error_count"] = static_cast<double>(
-        mixed.total_oltp_errors + mixed.total_olap_errors + mem_leak_err +
-        zero_olap_err);
+    r.counters["error_count"] =
+        static_cast<double>(mixed.total_oltp_errors + mixed.total_olap_errors +
+                            mem_leak_err + zero_olap_err);
     out->push_back(std::move(r));
   }
 }

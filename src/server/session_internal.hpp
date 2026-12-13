@@ -69,10 +69,11 @@ namespace session_detail {
 // stages in topological order inside `txn`, rolls back only `stmt_write_set_`
 // on runtime failure, and promotes statement writes into `txn_write_set_` on
 // success.
-[[nodiscard]] Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
-    const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
-    bool collect_telemetry, const ExecContext* exec_ctx,
-    double* out_elapsed_ms, bool discard_results = false);
+[[nodiscard]] Result<std::unique_ptr<PipelineExecutor>>
+ExecutePhysicalPlanInTxn(const PhysicalPlanNode& physical_plan,
+                         Transaction* txn, Catalog* catalog,
+                         bool collect_telemetry, const ExecContext* exec_ctx,
+                         double* out_elapsed_ms, bool discard_results = false);
 
 // Unwraps leading `PhysicalCteAnchorNode`s to inspect the true consumer plan
 // node (e.g., `WITH ... INSERT/UPDATE/DELETE` wraps its DML sink beneath one

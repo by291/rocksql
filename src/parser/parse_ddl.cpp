@@ -43,7 +43,8 @@ Result<int64_t> ParseSequenceInt64(const PgQuery__Node* arg,
                           "sequence option '{}' requires an integer value",
                           opt_name);
   }
-  if (arg->node_case == PG_QUERY__NODE__NODE_INTEGER && arg->integer != nullptr) {
+  if (arg->node_case == PG_QUERY__NODE__NODE_INTEGER &&
+      arg->integer != nullptr) {
     return static_cast<int64_t>(arg->integer->ival);
   }
   if (arg->node_case == PG_QUERY__NODE__NODE_FLOAT && arg->float_ != nullptr) {
@@ -100,11 +101,11 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
                              "AS option requires a type name");
       }
       auto dt = ParseTypeName(*de.arg->type_name);
-      if (!dt.ok()) return dt.status();
+      if (!dt.ok())
+        return dt.status();
       if (dt.value().id != TypeId::INT4 && dt.value().id != TypeId::INT8) {
-        return Status::Error(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "sequence type must be integer or bigint");
+        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                             "sequence type must be integer or bigint");
       }
       out->data_type = dt.value();
     } else if (opt_name == "increment") {
@@ -115,7 +116,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
       }
       seen_inc = true;
       auto val = ParseSequenceInt64(de.arg, "INCREMENT");
-      if (!val.ok()) return val.status();
+      if (!val.ok())
+        return val.status();
       out->increment = val.value();
     } else if (opt_name == "minvalue") {
       if (seen_min) {
@@ -128,7 +130,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
         out->no_min_value = true;
       } else {
         auto val = ParseSequenceInt64(de.arg, "MINVALUE");
-        if (!val.ok()) return val.status();
+        if (!val.ok())
+          return val.status();
         out->min_value = val.value();
       }
     } else if (opt_name == "maxvalue") {
@@ -142,7 +145,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
         out->no_max_value = true;
       } else {
         auto val = ParseSequenceInt64(de.arg, "MAXVALUE");
-        if (!val.ok()) return val.status();
+        if (!val.ok())
+          return val.status();
         out->max_value = val.value();
       }
     } else if (opt_name == "start") {
@@ -152,7 +156,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
       }
       seen_start = true;
       auto val = ParseSequenceInt64(de.arg, "START");
-      if (!val.ok()) return val.status();
+      if (!val.ok())
+        return val.status();
       out->start_value = val.value();
     } else if (opt_name == "restart") {
       if (!allow_restart) {
@@ -169,7 +174,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
       out->has_restart = true;
       if (de.arg != nullptr) {
         auto val = ParseSequenceInt64(de.arg, "RESTART");
-        if (!val.ok()) return val.status();
+        if (!val.ok())
+          return val.status();
         out->restart_value = val.value();
       }
     } else if (opt_name == "cache") {
@@ -179,7 +185,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
       }
       seen_cache = true;
       auto val = ParseSequenceInt64(de.arg, "CACHE");
-      if (!val.ok()) return val.status();
+      if (!val.ok())
+        return val.status();
       out->cache_size = val.value();
     } else if (opt_name == "cycle") {
       if (seen_cycle) {
@@ -215,7 +222,8 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
       const auto parts = PbNodes(de.arg->list->items, de.arg->list->n_items);
       if (parts.size() == 1) {
         auto s0 = ExtractPgStringNode(parts[0]);
-        if (!s0.ok()) return s0.status();
+        if (!s0.ok())
+          return s0.status();
         if (ToLowerAscii(s0.value()) != "none") {
           return Status::Error(
               SqlState::SYNTAX_ERROR,
@@ -224,18 +232,23 @@ Status ParseSequenceOptions(std::span<PgQuery__Node* const> opt_nodes,
         out->owned_by_none = true;
       } else if (parts.size() == 2) {
         auto tbl = ExtractPgStringNode(parts[0]);
-        if (!tbl.ok()) return tbl.status();
+        if (!tbl.ok())
+          return tbl.status();
         auto col = ExtractPgStringNode(parts[1]);
-        if (!col.ok()) return col.status();
+        if (!col.ok())
+          return col.status();
         out->owned_by_table = std::move(tbl.value());
         out->owned_by_col = std::move(col.value());
       } else if (parts.size() == 3) {
         auto sch = ExtractPgStringNode(parts[0]);
-        if (!sch.ok()) return sch.status();
+        if (!sch.ok())
+          return sch.status();
         auto tbl = ExtractPgStringNode(parts[1]);
-        if (!tbl.ok()) return tbl.status();
+        if (!tbl.ok())
+          return tbl.status();
         auto col = ExtractPgStringNode(parts[2]);
-        if (!col.ok()) return col.status();
+        if (!col.ok())
+          return col.status();
         out->owned_by_schema = std::move(sch.value());
         out->owned_by_table = std::move(tbl.value());
         out->owned_by_col = std::move(col.value());
@@ -258,16 +271,17 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateSeqStmt(
                          "Parser: CreateSeqStmt missing sequence");
   }
   auto rel = ParseRangeVar(*stmt.sequence, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::CreateSequenceStmt>();
   out->schema_name = std::move(rel.value().schema_name);
   out->seq_name = std::move(rel.value().table_name);
   out->if_not_exists = (stmt.if_not_exists != 0);
 
-  if (Status st = ParseSequenceOptions(
-          PbNodes(stmt.options, stmt.n_options), /*allow_restart=*/false,
-          /*allow_owned_by=*/true, &out->options);
+  if (Status st = ParseSequenceOptions(PbNodes(stmt.options, stmt.n_options),
+                                       /*allow_restart=*/false,
+                                       /*allow_owned_by=*/true, &out->options);
       !st.ok()) {
     return st;
   }
@@ -281,16 +295,17 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterSeqStmt(
                          "Parser: AlterSeqStmt missing sequence");
   }
   auto rel = ParseRangeVar(*stmt.sequence, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::AlterSequenceStmt>();
   out->schema_name = std::move(rel.value().schema_name);
   out->seq_name = std::move(rel.value().table_name);
   out->if_exists = (stmt.missing_ok != 0);
 
-  if (Status st = ParseSequenceOptions(
-          PbNodes(stmt.options, stmt.n_options), /*allow_restart=*/true,
-          /*allow_owned_by=*/true, &out->options);
+  if (Status st = ParseSequenceOptions(PbNodes(stmt.options, stmt.n_options),
+                                       /*allow_restart=*/true,
+                                       /*allow_owned_by=*/true, &out->options);
       !st.ok()) {
     return st;
   }
@@ -302,11 +317,16 @@ namespace {
 // Translates PostgreSQL's 1-character `fk_del_action` / `fk_upd_action` code
 // (`""` or `"a"`, `"r"`, `"c"`, `"n"`, `"d"`) into `ForeignKeyAction`.
 Result<ForeignKeyAction> ParseFkActionCode(std::string_view code) {
-  if (code.empty() || code == "a") return ForeignKeyAction::NO_ACTION;
-  if (code == "r") return ForeignKeyAction::RESTRICT;
-  if (code == "c") return ForeignKeyAction::CASCADE;
-  if (code == "n") return ForeignKeyAction::SET_NULL;
-  if (code == "d") return ForeignKeyAction::SET_DEFAULT;
+  if (code.empty() || code == "a")
+    return ForeignKeyAction::NO_ACTION;
+  if (code == "r")
+    return ForeignKeyAction::RESTRICT;
+  if (code == "c")
+    return ForeignKeyAction::CASCADE;
+  if (code == "n")
+    return ForeignKeyAction::SET_NULL;
+  if (code == "d")
+    return ForeignKeyAction::SET_DEFAULT;
   return Unsupported(fmt::format("FOREIGN KEY action '{}'", code));
 }
 
@@ -339,12 +359,15 @@ Result<ast::ForeignKeySpec> ParseForeignKeyConstraint(
                          "Parser: CONSTR_FOREIGN missing pktable");
   }
   auto ref_rel = ParseRangeVar(*constraint.pktable, /*allow_alias=*/false);
-  if (!ref_rel.ok()) return ref_rel.status();
+  if (!ref_rel.ok())
+    return ref_rel.status();
 
   auto on_del = ParseFkActionCode(PbStr(constraint.fk_del_action));
-  if (!on_del.ok()) return on_del.status();
+  if (!on_del.ok())
+    return on_del.status();
   auto on_upd = ParseFkActionCode(PbStr(constraint.fk_upd_action));
-  if (!on_upd.ok()) return on_upd.status();
+  if (!on_upd.ok())
+    return on_upd.status();
 
   ast::ForeignKeySpec spec;
   spec.name = std::string(PbStr(constraint.conname));
@@ -364,7 +387,8 @@ Result<ast::ForeignKeySpec> ParseForeignKeyConstraint(
     spec.columns.reserve(fk_nodes.size());
     for (const PgQuery__Node* n : fk_nodes) {
       auto col_name = ExtractPgStringNode(n);
-      if (!col_name.ok()) return col_name.status();
+      if (!col_name.ok())
+        return col_name.status();
       spec.columns.push_back(std::move(col_name.value()));
     }
   }
@@ -373,7 +397,8 @@ Result<ast::ForeignKeySpec> ParseForeignKeyConstraint(
   spec.ref_columns.reserve(pk_nodes.size());
   for (const PgQuery__Node* n : pk_nodes) {
     auto col_name = ExtractPgStringNode(n);
-    if (!col_name.ok()) return col_name.status();
+    if (!col_name.ok())
+      return col_name.status();
     spec.ref_columns.push_back(std::move(col_name.value()));
   }
 
@@ -445,7 +470,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
                              "Parser: DEFAULT constraint missing raw_expr");
       }
       auto expr = ParseExpr(constraint.raw_expr);
-      if (!expr.ok()) return expr.status();
+      if (!expr.ok())
+        return expr.status();
       col->default_expr_sql = ast::FormatExpr(*expr.value());
       col->default_expr = std::move(expr.value());
       return Status::Ok();
@@ -484,9 +510,9 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
       const auto opts = PbNodes(constraint.options, constraint.n_options);
       if (!opts.empty()) {
         ast::SequenceOptions seq_opts;
-        if (Status st = ParseSequenceOptions(opts, /*allow_restart=*/false,
-                                             /*allow_owned_by=*/false,
-                                             &seq_opts);
+        if (Status st =
+                ParseSequenceOptions(opts, /*allow_restart=*/false,
+                                     /*allow_owned_by=*/false, &seq_opts);
             !st.ok()) {
           return st;
         }
@@ -507,7 +533,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
                              "Parser: CHECK constraint missing raw_expr");
       }
       auto expr = ParseExpr(constraint.raw_expr);
-      if (!expr.ok()) return expr.status();
+      if (!expr.ok())
+        return expr.status();
       std::string expr_sql = ast::FormatExpr(*expr.value());
       col->checks.push_back(ast::CheckConstraintSpec{
           std::string(PbStr(constraint.conname)),
@@ -524,7 +551,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
       if (!PbNodes(constraint.including, constraint.n_including).empty() ||
           constraint.where_clause != nullptr ||
           !PbStr(constraint.indexspace).empty()) {
-        return Unsupported("UNIQUE constraint INCLUDE/WHERE/TABLESPACE options");
+        return Unsupported(
+            "UNIQUE constraint INCLUDE/WHERE/TABLESPACE options");
       }
       col->is_unique = true;
       if (!PbStr(constraint.conname).empty()) {
@@ -535,7 +563,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
 
     case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
       auto fk_res = ParseForeignKeyConstraint(constraint, col->name);
-      if (!fk_res.ok()) return fk_res.status();
+      if (!fk_res.ok())
+        return fk_res.status();
       col->foreign_keys.push_back(std::move(fk_res.value()));
       return Status::Ok();
     }
@@ -580,7 +609,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
       }
       for (const PgQuery__Node* key_node : key_nodes) {
         auto col_name = ExtractPgStringNode(key_node);
-        if (!col_name.ok()) return col_name.status();
+        if (!col_name.ok())
+          return col_name.status();
         out->table_pk_cols.push_back(std::move(col_name.value()));
       }
       return Status::Ok();
@@ -593,7 +623,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
       if (!PbNodes(constraint.including, constraint.n_including).empty() ||
           constraint.where_clause != nullptr ||
           !PbStr(constraint.indexspace).empty()) {
-        return Unsupported("UNIQUE constraint INCLUDE/WHERE/TABLESPACE options");
+        return Unsupported(
+            "UNIQUE constraint INCLUDE/WHERE/TABLESPACE options");
       }
 
       const auto key_nodes = PbNodes(constraint.keys, constraint.n_keys);
@@ -607,7 +638,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
       uq.columns.reserve(key_nodes.size());
       for (const PgQuery__Node* key_node : key_nodes) {
         auto col_name = ExtractPgStringNode(key_node);
-        if (!col_name.ok()) return col_name.status();
+        if (!col_name.ok())
+          return col_name.status();
         uq.columns.push_back(std::move(col_name.value()));
       }
       out->unique_constraints.push_back(std::move(uq));
@@ -626,7 +658,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
                              "Parser: CHECK constraint missing raw_expr");
       }
       auto expr = ParseExpr(constraint.raw_expr);
-      if (!expr.ok()) return expr.status();
+      if (!expr.ok())
+        return expr.status();
       std::string expr_sql = ast::FormatExpr(*expr.value());
       out->check_constraints.push_back(ast::CheckConstraintSpec{
           std::string(PbStr(constraint.conname)),
@@ -638,7 +671,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
 
     case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
       auto fk_res = ParseForeignKeyConstraint(constraint, /*inline_col=*/"");
-      if (!fk_res.ok()) return fk_res.status();
+      if (!fk_res.ok())
+        return fk_res.status();
       out->foreign_keys.push_back(std::move(fk_res.value()));
       return Status::Ok();
     }
@@ -660,7 +694,8 @@ Result<std::optional<LogicalType>> TryParseSerialPseudoType(
     return std::optional<LogicalType>{std::nullopt};
   }
   auto qname = ExtractPgQualifiedName(names, "qualified serial type name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
   if (!qname.value().schema.empty() &&
       ToLowerAscii(qname.value().schema) != "pg_catalog") {
     return std::optional<LogicalType>{std::nullopt};
@@ -715,7 +750,8 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
   spec.name = std::string(colname);
 
   auto serial_res = TryParseSerialPseudoType(*col_def.type_name);
-  if (!serial_res.ok()) return serial_res.status();
+  if (!serial_res.ok())
+    return serial_res.status();
   if (serial_res.value().has_value()) {
     spec.type = *serial_res.value();
     spec.type_ref = ast::TypeRef::FromResolved(*serial_res.value());
@@ -723,7 +759,8 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
     spec.nullable = false;
   } else {
     auto col_tref = ParseTypeRef(*col_def.type_name);
-    if (!col_tref.ok()) return col_tref.status();
+    if (!col_tref.ok())
+      return col_tref.status();
     spec.type_ref = std::move(col_tref.value());
     spec.type = spec.type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
     spec.nullable = !col_def.is_not_null;
@@ -741,7 +778,8 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
     }
     Status st = ApplyColumnConstraint(*c_node->constraint, &spec, &saw_null,
                                       &saw_not_null);
-    if (!st.ok()) return st;
+    if (!st.ok())
+      return st;
   }
 
   return spec;
@@ -949,7 +987,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   }
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::CreateTableStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -959,14 +998,14 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   const auto opt_nodes = PbNodes(stmt.options, stmt.n_options);
   if (!opt_nodes.empty()) {
     auto opts_res = ParseTableStorageOptions(opt_nodes, /*is_reset=*/false);
-    if (!opts_res.ok()) return opts_res.status();
+    if (!opts_res.ok())
+      return opts_res.status();
     out->storage_options = std::move(opts_res).value();
   }
 
   size_t inline_pk_count = 0;
 
-  for (const PgQuery__Node* elt :
-       PbNodes(stmt.table_elts, stmt.n_table_elts)) {
+  for (const PgQuery__Node* elt : PbNodes(stmt.table_elts, stmt.n_table_elts)) {
     if (elt == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Parser: null table element in CreateStmt");
@@ -975,7 +1014,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
     if (elt->node_case == PG_QUERY__NODE__NODE_COLUMN_DEF &&
         elt->column_def != nullptr) {
       auto spec_res = ParseColumnDef(*elt->column_def);
-      if (!spec_res.ok()) return spec_res.status();
+      if (!spec_res.ok())
+        return spec_res.status();
       if (spec_res.value().is_primary_key) {
         ++inline_pk_count;
       }
@@ -985,7 +1025,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
       // PostgreSQL places table-level `PRIMARY KEY`, `UNIQUE`, and `CHECK`
       // constraints inside `table_elts` as `Constraint` nodes.
       Status st = ApplyTableConstraint(*elt->constraint, out.get());
-      if (!st.ok()) return st;
+      if (!st.ok())
+        return st;
     } else {
       return Unsupported(
           fmt::format("table element '{}'", PbNodeTypeName(elt)));
@@ -1000,7 +1041,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
       return Unsupported("unexpected table constraint node");
     }
     Status st = ApplyTableConstraint(*c_node->constraint, out.get());
-    if (!st.ok()) return st;
+    if (!st.ok())
+      return st;
   }
 
   if (inline_pk_count > 1 ||
@@ -1055,7 +1097,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCompositeTypeStmt(
                            "Parser: CREATE TYPE attribute missing name/type");
     }
     auto tref = ParseTypeRef(*cdef.type_name);
-    if (!tref.ok()) return tref.status();
+    if (!tref.ok())
+      return tref.status();
     out->fields.push_back(
         ast::TypeFieldSpec{std::string(fname), std::move(tref.value())});
   }
@@ -1127,7 +1170,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       const auto items = PbNodes(tn.names, tn.n_names);
       auto qname = ExtractPgQualifiedName(
           items, "cross-database catalog qualification in DROP TYPE");
-      if (!qname.ok()) return qname.status();
+      if (!qname.ok())
+        return qname.status();
       out->targets.push_back(ast::TableRef{
           std::move(qname.value().schema),
           std::move(qname.value().name),
@@ -1147,7 +1191,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     // `NODE_STRING` inside `DropStmt.objects` (not wrapped in a `NODE_LIST`).
     for (const PgQuery__Node* target : objects) {
       auto sname = ExtractPgStringNode(target);
-      if (!sname.ok()) return sname.status();
+      if (!sname.ok())
+        return sname.status();
       if (sname.value().empty()) {
         return Status::Error(SqlState::SYNTAX_ERROR,
                              "schema name cannot be empty");
@@ -1172,8 +1217,9 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       }
       const auto items = PbNodes(target->list->items, target->list->n_items);
       if (items.empty()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Parser: empty object name list in DROP STATISTICS");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: empty object name list in DROP STATISTICS");
       }
       auto qname = ExtractPgQualifiedName(
           items, "cross-database catalog qualification in DROP STATISTICS");
@@ -1208,7 +1254,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       }
       auto qname = ExtractPgQualifiedName(
           items, "cross-database catalog qualification in DROP");
-      if (!qname.ok()) return qname.status();
+      if (!qname.ok())
+        return qname.status();
 
       out->targets.push_back(ast::TableRef{
           std::move(qname.value().schema),
@@ -1238,7 +1285,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       }
       auto qname = ExtractPgQualifiedName(
           items, "cross-database catalog qualification in DROP");
-      if (!qname.ok()) return qname.status();
+      if (!qname.ok())
+        return qname.status();
 
       out->targets.push_back(ast::TableRef{
           std::move(qname.value().schema),
@@ -1269,7 +1317,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
 
   auto qname = ExtractPgQualifiedName(
       items, "cross-database catalog qualification in DROP");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   std::string schema_name = std::move(qname.value().schema);
   std::string obj_name = std::move(qname.value().name);
@@ -1304,7 +1353,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
   }
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::AlterTableStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -1339,7 +1389,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
                                "Parser: AT_AddColumn missing ColumnDef");
         }
         auto col_res = ParseColumnDef(*cmd.def->column_def);
-        if (!col_res.ok()) return col_res.status();
+        if (!col_res.ok())
+          return col_res.status();
         action.kind = ast::AlterTableActionKind::ADD_COLUMN;
         action.column_spec = std::move(col_res.value());
         break;
@@ -1365,7 +1416,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
           action.kind = ast::AlterTableActionKind::DROP_DEFAULT;
         } else {
           auto expr = ParseExpr(cmd.def);
-          if (!expr.ok()) return expr.status();
+          if (!expr.ok())
+            return expr.status();
           action.kind = ast::AlterTableActionKind::SET_DEFAULT;
           action.default_expr_sql = ast::FormatExpr(*expr.value());
           action.default_expr = std::move(expr.value());
@@ -1406,7 +1458,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
           return Unsupported("COLLATE in ALTER COLUMN TYPE");
         }
         auto new_tref = ParseTypeRef(*cdef.type_name);
-        if (!new_tref.ok()) return new_tref.status();
+        if (!new_tref.ok())
+          return new_tref.status();
 
         action.kind = ast::AlterTableActionKind::ALTER_COLUMN_TYPE;
         action.col_name = std::string(PbStr(cmd.name));
@@ -1415,7 +1468,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
             action.new_type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
         if (cdef.raw_default != nullptr) {
           auto using_res = ParseExpr(cdef.raw_default);
-          if (!using_res.ok()) return using_res.status();
+          if (!using_res.ok())
+            return using_res.status();
           action.using_expr = std::move(using_res.value());
         }
         break;
@@ -1452,7 +1506,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
             action.pk_columns.reserve(keys.size());
             for (const PgQuery__Node* k : keys) {
               auto cn = ExtractPgStringNode(k);
-              if (!cn.ok()) return cn.status();
+              if (!cn.ok())
+                return cn.status();
               action.pk_columns.push_back(std::move(cn.value()));
             }
             break;
@@ -1463,8 +1518,7 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
               return Unsupported("UNIQUE NULLS NOT DISTINCT in ALTER TABLE");
             }
             if (!PbNodes(con.including, con.n_including).empty() ||
-                con.where_clause != nullptr ||
-                !PbStr(con.indexspace).empty()) {
+                con.where_clause != nullptr || !PbStr(con.indexspace).empty()) {
               return Unsupported(
                   "UNIQUE INCLUDE/WHERE/TABLESPACE in ALTER TABLE");
             }
@@ -1478,7 +1532,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
             action.unique_spec.columns.reserve(keys.size());
             for (const PgQuery__Node* k : keys) {
               auto cn = ExtractPgStringNode(k);
-              if (!cn.ok()) return cn.status();
+              if (!cn.ok())
+                return cn.status();
               action.unique_spec.columns.push_back(std::move(cn.value()));
             }
             break;
@@ -1493,7 +1548,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
                                    "Parser: ADD CHECK missing raw_expr");
             }
             auto expr = ParseExpr(con.raw_expr);
-            if (!expr.ok()) return expr.status();
+            if (!expr.ok())
+              return expr.status();
             action.kind = ast::AlterTableActionKind::ADD_CHECK;
             action.check_spec.name = std::string(PbStr(con.conname));
             action.check_spec.expr_sql = ast::FormatExpr(*expr.value());
@@ -1503,7 +1559,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
 
           case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
             auto fk_res = ParseForeignKeyConstraint(con, /*inline_col=*/"");
-            if (!fk_res.ok()) return fk_res.status();
+            if (!fk_res.ok())
+              return fk_res.status();
             action.kind = ast::AlterTableActionKind::ADD_FOREIGN_KEY;
             action.fk_spec = std::move(fk_res.value());
             break;
@@ -1534,18 +1591,20 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
         if (cmd.def == nullptr ||
             cmd.def->node_case != PG_QUERY__NODE__NODE_LIST ||
             cmd.def->list == nullptr) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Parser: AT_SetRelOptions/AT_ResetRelOptions missing option list");
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_SetRelOptions/AT_ResetRelOptions "
+                               "missing option list");
         }
-        const auto items = PbNodes(cmd.def->list->items, cmd.def->list->n_items);
+        const auto items =
+            PbNodes(cmd.def->list->items, cmd.def->list->n_items);
         if (items.empty()) {
           return Status::Error(
               SqlState::SYNTAX_ERROR,
               "ALTER TABLE SET/RESET requires at least one storage parameter");
         }
         auto opts_res = ParseTableStorageOptions(items, is_reset);
-        if (!opts_res.ok()) return opts_res.status();
+        if (!opts_res.ok())
+          return opts_res.status();
 
         action.kind = is_reset ? ast::AlterTableActionKind::RESET_RELOPTIONS
                                : ast::AlterTableActionKind::SET_RELOPTIONS;
@@ -1663,7 +1722,8 @@ Result<std::unique_ptr<ast::Statement>> ParseViewStmt(
   }
 
   auto rel = ParseRangeVar(*stmt.view, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   if (stmt.query == nullptr ||
       stmt.query->node_case != PG_QUERY__NODE__NODE_SELECT_STMT ||
@@ -1673,10 +1733,12 @@ Result<std::unique_ptr<ast::Statement>> ParseViewStmt(
 
   auto parsed_query = ParseSelectStmtNode(*stmt.query->select_stmt,
                                           /*allow_locking_clause=*/false);
-  if (!parsed_query.ok()) return parsed_query.status();
+  if (!parsed_query.ok())
+    return parsed_query.status();
 
   auto deparsed_sql = DeparseQueryNode(stmt.query);
-  if (!deparsed_sql.ok()) return deparsed_sql.status();
+  if (!deparsed_sql.ok())
+    return deparsed_sql.status();
 
   auto out = std::make_unique<ast::CreateViewStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -1689,7 +1751,8 @@ Result<std::unique_ptr<ast::Statement>> ParseViewStmt(
   out->col_names.reserve(alias_nodes.size());
   for (const PgQuery__Node* a_node : alias_nodes) {
     auto col_name = ExtractPgStringNode(a_node);
-    if (!col_name.ok()) return col_name.status();
+    if (!col_name.ok())
+      return col_name.status();
     out->col_names.push_back(std::move(col_name.value()));
   }
 
@@ -1727,7 +1790,8 @@ Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
 
   if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
     auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-    if (!rel.ok()) return rel.status();
+    if (!rel.ok())
+      return rel.status();
     auto out = std::make_unique<ast::AlterViewStmt>();
     out->schema_name = std::move(rel.value().schema_name);
     out->view_name = std::move(rel.value().table_name);
@@ -1745,7 +1809,8 @@ Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
   }
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::AlterTableStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -1792,7 +1857,8 @@ Result<std::unique_ptr<ast::Statement>> ParseTruncateStmt(
       return Unsupported("unexpected node in TruncateStmt.relations");
     }
     auto ref = ParseRangeVar(*r_node->range_var, /*allow_alias=*/false);
-    if (!ref.ok()) return ref.status();
+    if (!ref.ok())
+      return ref.status();
     out->targets.push_back(std::move(ref.value()));
   }
   return out;
@@ -1831,17 +1897,18 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateTableAsStmt(
   }
 
   auto rel = ParseRangeVar(*into.rel, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   if (stmt.query == nullptr ||
       stmt.query->node_case != PG_QUERY__NODE__NODE_SELECT_STMT ||
       stmt.query->select_stmt == nullptr) {
     return Unsupported("non-SELECT query in CREATE TABLE AS");
   }
-  auto bound_query =
-      ParseSelectStmtNode(*stmt.query->select_stmt,
-                          /*allow_locking_clause=*/false);
-  if (!bound_query.ok()) return bound_query.status();
+  auto bound_query = ParseSelectStmtNode(*stmt.query->select_stmt,
+                                         /*allow_locking_clause=*/false);
+  if (!bound_query.ok())
+    return bound_query.status();
 
   auto out = std::make_unique<ast::CreateTableAsStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -1854,7 +1921,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateTableAsStmt(
   out->col_names.reserve(cnames.size());
   for (const PgQuery__Node* cn : cnames) {
     auto s = ExtractPgStringNode(cn);
-    if (!s.ok()) return s.status();
+    if (!s.ok())
+      return s.status();
     out->col_names.push_back(std::move(s.value()));
   }
 
@@ -1915,7 +1983,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
                          "Parser: IndexStmt missing relation");
   }
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   const auto params = PbNodes(stmt.index_params, stmt.n_index_params);
   if (params.empty()) {

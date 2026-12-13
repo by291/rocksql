@@ -68,9 +68,7 @@ class SortedSpillFile {
     RunCursor(RunCursor&&) noexcept = default;
     RunCursor& operator=(RunCursor&&) noexcept = default;
 
-    [[nodiscard]] bool Valid() const noexcept {
-      return valid_ && status_.ok();
-    }
+    [[nodiscard]] bool Valid() const noexcept { return valid_ && status_.ok(); }
 
     void Next();
 

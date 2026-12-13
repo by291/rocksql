@@ -49,14 +49,13 @@ using hash_agg_detail::UpdateGroupAggregate;
 // HashAggSink — Construction, Serial Consume & Finalize
 // =============================================================================
 
-HashAggSink::HashAggSink(
-    std::shared_ptr<HashAggState> state,
-    std::vector<std::unique_ptr<PhysicalExpr>> group_by,
-    std::vector<PhysicalAggSpec> aggregates,
-    const ExecContext* exec_ctx,
-    std::vector<std::vector<size_t>> grouping_sets,
-    std::vector<std::vector<size_t>> grouping_func_args,
-    uint64_t estimated_groups)
+HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
+                         std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+                         std::vector<PhysicalAggSpec> aggregates,
+                         const ExecContext* exec_ctx,
+                         std::vector<std::vector<size_t>> grouping_sets,
+                         std::vector<std::vector<size_t>> grouping_func_args,
+                         uint64_t estimated_groups)
     : state_(std::move(state)),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
@@ -66,7 +65,6 @@ HashAggSink::HashAggSink(
       estimated_groups_(estimated_groups),
       gb_exec_(exec_ctx),
       unfiltered_arg_exec_(exec_ctx) {
-
   // Initialize persistent stateful executors for `group_by_` and every
   // aggregate's optional `FILTER` and argument expressions.
   gb_vecs_.reserve(group_by_.size());
@@ -421,7 +419,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         for (size_t a = 0; a < agg.args.size(); ++a) {
           Vector& dst_vec = slot.arg_vecs[a];
           if (!has_selective_filter) {
-            if (Status st = slot.arg_exec.EvaluateExpression(a, chunk, &dst_vec);
+            if (Status st =
+                    slot.arg_exec.EvaluateExpression(a, chunk, &dst_vec);
                 !st.ok()) {
               state_->Cleanup();
               return st;
@@ -504,8 +503,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
       state_->SyncGroupVecTrackedBytes();
-      if (Status init_st =
-              InitGroupAggBuffer(state_.get(), &state_->groups[0]);
+      if (Status init_st = InitGroupAggBuffer(state_.get(), &state_->groups[0]);
           !init_st.ok()) {
         state_->Cleanup();
         return init_st;
@@ -611,8 +609,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   //    overestimated plans never trigger a false premature spill.
   if (!state_->spilled && state_->group_ht.Capacity() == 0 &&
       estimated_groups_ > 0u) {
-    const size_t expected = static_cast<size_t>(std::min<uint64_t>(
-        estimated_groups_, kMaxEstimatedPreSizeEntries));
+    const size_t expected = static_cast<size_t>(
+        std::min<uint64_t>(estimated_groups_, kMaxEstimatedPreSizeEntries));
     const uint64_t max_ht_bytes = ComputeBoundedHtBudgetBytes(state_->tracker);
     const uint64_t planned_bytes =
         PlannedReserveBoundedBytes(expected, max_ht_bytes);
@@ -660,9 +658,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       key_vecs[c].ToUnifiedFormat(row_count, &key_fmts_[c]);
     }
     batch_hashes_.resize(row_count);
-    group_layout.HashVectorTupleBatchUnified(
-        key_vecs, key_fmts_, row_count, seed0, batch_hashes_.data(),
-        &jsonb_scratch_);
+    group_layout.HashVectorTupleBatchUnified(key_vecs, key_fmts_, row_count,
+                                             seed0, batch_hashes_.data(),
+                                             &jsonb_scratch_);
 
     constexpr size_t kPrefetchDist = 16;
 
@@ -736,8 +734,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
               return st;
             }
             const size_t part_idx = PartitionOfHash(h);
-            if (Status st = state_->sink_partitions.AppendRecord(part_idx,
-                                                                 spill_buf_);
+            if (Status st =
+                    state_->sink_partitions.AppendRecord(part_idx, spill_buf_);
                 !st.ok()) {
               return st;
             }
@@ -989,9 +987,9 @@ Status HashAggSink::Finalize() {
     return Status::Ok();
   }
 
-  if (state_->output_types.size() !=
-      state_->num_group_cols + state_->agg_specs.size() +
-          state_->num_grouping_funcs) {
+  if (state_->output_types.size() != state_->num_group_cols +
+                                         state_->agg_specs.size() +
+                                         state_->num_grouping_funcs) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HashAggSink::Finalize: schema arity mismatch");
   }
@@ -1108,8 +1106,8 @@ Status HashAggSink::Finalize() {
       !state_->pending_raw_handles.empty() ||
       !state_->pending_partial_handles.empty()) {
     if (state_->sink_partitions.NumPartitions() > 0) {
-      if (Status st = state_->sink_partitions.FlushAllAndRecord(
-              &state_->tracker);
+      if (Status st =
+              state_->sink_partitions.FlushAllAndRecord(&state_->tracker);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -1188,8 +1186,8 @@ bool HashAggSink::HasDistinctAgg() const noexcept {
 }
 
 std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
-  auto local_state = std::make_shared<HashAggState>(
-      exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  auto local_state = std::make_shared<HashAggState>(exec_ctx_, /*tel=*/nullptr,
+                                                    /*node=*/nullptr);
   if (state_ != nullptr) {
     local_state->output_types = state_->output_types;
     local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());

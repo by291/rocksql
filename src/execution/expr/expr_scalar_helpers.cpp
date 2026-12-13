@@ -39,9 +39,8 @@ namespace {
 template <typename IntT>
 Status EvalIntBinaryScalar(BinaryOp op, IntT l, IntT r, bool* out_bool,
                            IntT* out_int) {
-  const char* range_msg = std::is_same_v<IntT, int32_t>
-                              ? "integer out of range"
-                              : "bigint out of range";
+  const char* range_msg = std::is_same_v<IntT, int32_t> ? "integer out of range"
+                                                        : "bigint out of range";
 
   switch (op) {
     case BinaryOp::ADD: {
@@ -457,7 +456,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       if (!lhs_res.ok()) {
         return lhs_res.status();
       }
-      const jsonb::JsonbNode res = jsonb::JsonbDeletePath(lhs_res.value(), path);
+      const jsonb::JsonbNode res =
+          jsonb::JsonbDeletePath(lhs_res.value(), path);
       out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res));
       return Status::Ok();
     }
@@ -474,8 +474,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         return Status::Ok();
       }
       if (r_tid == TypeId::INT4) {
-        auto res =
-            jsonb::JsonbDeleteIndex(lhs_res.value(), right_vec.GetInt4(row_idx));
+        auto res = jsonb::JsonbDeleteIndex(lhs_res.value(),
+                                           right_vec.GetInt4(row_idx));
         if (!res.ok()) {
           return res.status();
         }
@@ -495,8 +495,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     const int64_t ts = (l_tid == TypeId::TIMESTAMP)
                            ? left_vec.GetTimestamp(row_idx)
                            : right_vec.GetTimestamp(row_idx);
-    PgInterval iv = (l_tid == TypeId::INTERVAL) ? left_vec.GetInterval(row_idx)
-                                                : right_vec.GetInterval(row_idx);
+    PgInterval iv = (l_tid == TypeId::INTERVAL)
+                        ? left_vec.GetInterval(row_idx)
+                        : right_vec.GetInterval(row_idx);
     if (op == BinaryOp::SUB) {
       auto neg = datetime_utils::NegateInterval(iv);
       if (!neg.ok()) {
@@ -517,8 +518,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     const int64_t tz_us = (l_tid == TypeId::TIMESTAMPTZ)
                               ? left_vec.GetTimestampTz(row_idx)
                               : right_vec.GetTimestampTz(row_idx);
-    PgInterval iv = (l_tid == TypeId::INTERVAL) ? left_vec.GetInterval(row_idx)
-                                                : right_vec.GetInterval(row_idx);
+    PgInterval iv = (l_tid == TypeId::INTERVAL)
+                        ? left_vec.GetInterval(row_idx)
+                        : right_vec.GetInterval(row_idx);
     if (op == BinaryOp::SUB) {
       auto neg = datetime_utils::NegateInterval(iv);
       if (!neg.ok()) {
@@ -542,8 +544,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     const double factor = (l_tid == TypeId::FLOAT8)
                               ? left_vec.GetFloat8(row_idx)
                               : right_vec.GetFloat8(row_idx);
-    auto res = (op == BinaryOp::DIV) ? datetime_utils::DivideInterval(iv, factor)
-                                     : datetime_utils::ScaleInterval(iv, factor);
+    auto res = (op == BinaryOp::DIV)
+                   ? datetime_utils::DivideInterval(iv, factor)
+                   : datetime_utils::ScaleInterval(iv, factor);
     if (!res.ok()) {
       return res.status();
     }
@@ -587,9 +590,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     case TypeId::INT4: {
       bool bool_res = false;
       int32_t int_res = 0;
-      Status st = EvalIntBinaryScalar<int32_t>(
-          op, left_vec.GetInt4(row_idx), right_vec.GetInt4(row_idx), &bool_res,
-          &int_res);
+      Status st = EvalIntBinaryScalar<int32_t>(op, left_vec.GetInt4(row_idx),
+                                               right_vec.GetInt4(row_idx),
+                                               &bool_res, &int_res);
       if (!st.ok()) {
         return st;
       }
@@ -604,9 +607,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     case TypeId::INT8: {
       bool bool_res = false;
       int64_t int_res = 0;
-      Status st = EvalIntBinaryScalar<int64_t>(
-          op, left_vec.GetInt8(row_idx), right_vec.GetInt8(row_idx), &bool_res,
-          &int_res);
+      Status st = EvalIntBinaryScalar<int64_t>(op, left_vec.GetInt8(row_idx),
+                                               right_vec.GetInt8(row_idx),
+                                               &bool_res, &int_res);
       if (!st.ok()) {
         return st;
       }
@@ -622,8 +625,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       bool bool_res = false;
       double float_res = 0.0;
       Status st = EvalFloatBinaryScalar(op, left_vec.GetFloat8(row_idx),
-                                        right_vec.GetFloat8(row_idx),
-                                        &bool_res, &float_res);
+                                        right_vec.GetFloat8(row_idx), &bool_res,
+                                        &float_res);
       if (!st.ok()) {
         return st;
       }
@@ -667,8 +670,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
           op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH) {
         const bool case_insensitive =
             (op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH);
-        const bool negated =
-            (op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+        const bool negated = (op == BinaryOp::REGEX_NOT_MATCH ||
+                              op == BinaryOp::REGEX_NOT_IMATCH);
         bool matched = false;
         Status st = text_utils::EvalPosixRegex(l_sv, r_sv, case_insensitive,
                                                negated, &matched);
@@ -832,7 +835,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         if (!rn.ok()) {
           return rn.status();
         }
-        const jsonb::JsonbNode merged = jsonb::JsonbConcat(ln.value(), rn.value());
+        const jsonb::JsonbNode merged =
+            jsonb::JsonbConcat(ln.value(), rn.value());
         out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(merged));
         return Status::Ok();
       }
@@ -950,9 +954,9 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       eq = left_vec.GetInt8(row_idx) == right_vec.GetInt8(row_idx);
       break;
     case TypeId::FLOAT8:
-      eq = expr_detail::ApplyFloat8Comparison(
-          BinaryOp::EQ, left_vec.GetFloat8(row_idx),
-          right_vec.GetFloat8(row_idx));
+      eq = expr_detail::ApplyFloat8Comparison(BinaryOp::EQ,
+                                              left_vec.GetFloat8(row_idx),
+                                              right_vec.GetFloat8(row_idx));
       break;
     case TypeId::TEXT:
       eq = left_vec.GetText(row_idx) == right_vec.GetText(row_idx);

@@ -40,8 +40,8 @@ struct ScopedWorkerTlsGuard {
       : prev(TlsState()) {
     WorkerTlsState& tls = TlsState();
     tls.scheduler = sched;
-    tls.current_tier = is_control ? WorkloadTier::L0_TXN_CONTROL
-                                  : WorkloadTier::L0_OLTP;
+    tls.current_tier =
+        is_control ? WorkloadTier::L0_TXN_CONTROL : WorkloadTier::L0_OLTP;
     tls.holding_token = false;
     tls.is_l0_control_reserved = is_control;
     tls.in_parallel_worker = false;

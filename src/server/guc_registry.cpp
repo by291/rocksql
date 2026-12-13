@@ -61,8 +61,8 @@ std::string ToLowerAscii(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
   for (char ch : sv) {
-    out.push_back(
-        (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+    out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
+                                           : ch);
   }
   return out;
 }
@@ -218,8 +218,8 @@ Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
 
   if (sv.front() == '+') {
     sv.remove_prefix(1);
-    if (sv.empty() || !((sv.front() >= '0' && sv.front() <= '9') ||
-                        sv.front() == '.')) {
+    if (sv.empty() ||
+        !((sv.front() >= '0' && sv.front() <= '9') || sv.front() == '.')) {
       return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                             "invalid value for parameter \"{}\": \"{}\"", name,
                             raw);
@@ -301,11 +301,10 @@ Result<uint32_t> ParseMaxParallelWorkers(std::string_view raw) {
   }
 
   if (negative || val > kMaxParallelWorkersPerGather) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "\"{}\" is outside the valid range for parameter "
-        "\"max_parallel_workers_per_gather\" (0 .. {})",
-        raw, kMaxParallelWorkersPerGather);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "\"{}\" is outside the valid range for parameter "
+                          "\"max_parallel_workers_per_gather\" (0 .. {})",
+                          raw, kMaxParallelWorkersPerGather);
   }
 
   return static_cast<uint32_t>(val);
@@ -336,16 +335,14 @@ Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
     }
 
     if (in_quotes) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "invalid list syntax in parameter \"search_path\"");
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "invalid list syntax in parameter \"search_path\"");
     }
 
     std::string_view seg = TrimAsciiWs(raw.substr(start, pos - start));
     if (seg.empty()) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "invalid list syntax in parameter \"search_path\"");
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "invalid list syntax in parameter \"search_path\"");
     }
 
     if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
@@ -503,11 +500,10 @@ Result<int64_t> ParseLogMinDurationStatementMs(std::string_view raw) {
     return int64_t{-1};
   }
   if (sv.front() == '-') {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "\"{}\" is outside the valid range for parameter "
-        "\"log_min_duration_statement\" (-1 .. {}ms)",
-        raw, kMaxPgTimeoutMs);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "\"{}\" is outside the valid range for parameter "
+                          "\"log_min_duration_statement\" (-1 .. {}ms)",
+                          raw, kMaxPgTimeoutMs);
   }
 
   auto ms_res = ParsePgTimeoutMs(raw);
@@ -636,7 +632,8 @@ GucDescriptor MakeCostParamGuc(std::string_view name,
         return Status::Ok();
       },
       [field](const GucShowContext& ctx) -> std::string {
-        return fmt::format("{:g}", ctx.config->effective().optimizer.cost.*field);
+        return fmt::format("{:g}",
+                           ctx.config->effective().optimizer.cost.*field);
       },
   };
 }
@@ -743,8 +740,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
         }
         const std::string new_spec = FormatComponentLogLevels();
         RSQL_LOG(AUDIT, INFO, "guc_log_components_changed",
-                 KV("old_components", old_spec),
-                 KV("new_components", new_spec),
+                 KV("old_components", old_spec), KV("new_components", new_spec),
                  KV("is_reset", stmt.is_default || stmt.is_reset));
         return Status::Ok();
       },
@@ -841,9 +837,8 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       GucMutability::POSTMASTER_RO,
       nullptr,
       [](const GucShowContext& ctx) -> std::string {
-        const uint64_t bytes = (ctx.db_config != nullptr)
-                                   ? ctx.db_config->block_cache_bytes
-                                   : 0u;
+        const uint64_t bytes =
+            (ctx.db_config != nullptr) ? ctx.db_config->block_cache_bytes : 0u;
         return FormatWorkMemBytes(bytes);
       },
   });
@@ -902,10 +897,9 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       GucMutability::POSTMASTER_RO,
       nullptr,
       [](const GucShowContext& ctx) -> std::string {
-        const uint64_t bps =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->spill_io_limit_bytes_per_sec
-                : 0u;
+        const uint64_t bps = (ctx.db_config != nullptr)
+                                 ? ctx.db_config->spill_io_limit_bytes_per_sec
+                                 : 0u;
         return std::to_string(bps);
       },
   });
@@ -984,14 +978,14 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                                    &OptimizerToggles::enable_partitioned_topn));
   d.push_back(MakeOptToggleBoolGuc("enable_cost_based_cte",
                                    &OptimizerToggles::enable_cost_based_cte));
-  d.push_back(MakeOptToggleBoolGuc(
-      "enable_multi_index_scan", &OptimizerToggles::enable_multi_index_scan));
+  d.push_back(MakeOptToggleBoolGuc("enable_multi_index_scan",
+                                   &OptimizerToggles::enable_multi_index_scan));
 
   d.push_back(MakeOptConfigBoolGuc("enable_extended_stats",
                                    &OptimizerConfig::enable_extended_stats));
-  d.push_back(MakeOptConfigBoolGuc(
-      "enable_exponential_backoff",
-      &OptimizerConfig::enable_exponential_backoff));
+  d.push_back(
+      MakeOptConfigBoolGuc("enable_exponential_backoff",
+                           &OptimizerConfig::enable_exponential_backoff));
 
   // --- 4. Session Runtime Bools & Spill Codec ------------------------------
   d.push_back(MakeSessionBoolGuc("enable_aqe", &SessionGucs::enable_aqe));
@@ -1063,7 +1057,8 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   });
 
   // --- 5. Optimizer Cost Weights (4) ---------------------------------------
-  d.push_back(MakeCostParamGuc("seq_page_cost", &CostParameters::seq_page_cost));
+  d.push_back(
+      MakeCostParamGuc("seq_page_cost", &CostParameters::seq_page_cost));
   d.push_back(
       MakeCostParamGuc("random_page_cost", &CostParameters::random_page_cost));
   d.push_back(MakeCostParamGuc("parallel_setup_cost",
@@ -1254,8 +1249,8 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       GucMutability::INTERNAL_RO,
       nullptr,
       [](const GucShowContext& ctx) -> std::string {
-        return std::string(
-            PgIsolationDisplay(ctx.config->default_txn_chars().isolation_level));
+        return std::string(PgIsolationDisplay(
+            ctx.config->default_txn_chars().isolation_level));
       },
   });
 
@@ -1304,8 +1299,7 @@ Result<std::string> GucRegistry::ExecuteSet(const ast::SetGucStmt& stmt,
   if (stmt.is_reset_all) {
     ctx.config->ResetAll();
     if (ctx.on_application_name_changed) {
-      ctx.on_application_name_changed(
-          ctx.config->effective().application_name);
+      ctx.on_application_name_changed(ctx.config->effective().application_name);
     }
     return std::string("RESET");
   }

@@ -75,7 +75,9 @@ TupleDataCollection::TupleDataCollection(RowLayout layout,
   heap_block_bytes_ = target_heap;
 }
 
-TupleDataCollection::~TupleDataCollection() noexcept { Reset(); }
+TupleDataCollection::~TupleDataCollection() noexcept {
+  Reset();
+}
 
 TupleDataCollection::TupleDataCollection(TupleDataCollection&& other) noexcept
     : layout_(std::move(other.layout_)),
@@ -150,18 +152,21 @@ Status TupleDataCollection::AllocateRowSlotImpl(bool enforce_cap,
 
   if (block_idx >= data_blocks_.size()) {
     if (enforce_cap) {
-      if (Status st = TryTrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
+      if (Status st =
+              TryTrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
           !st.ok()) {
         return st;
       }
-      std::unique_ptr<uint8_t[]> block(new (std::nothrow) uint8_t[block_bytes_]);
+      std::unique_ptr<uint8_t[]> block(new (std::nothrow)
+                                           uint8_t[block_bytes_]);
       if (!block) {
         tracked_bytes_ -= static_cast<uint64_t>(block_bytes_);
         if (tracker_ != nullptr) {
           tracker_->Release(static_cast<uint64_t>(block_bytes_));
         }
-        return Status::Error(SqlState::OUT_OF_MEMORY,
-                             "TupleDataCollection data block allocation failed");
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "TupleDataCollection data block allocation failed");
       }
       data_blocks_.push_back(std::move(block));
     } else {
@@ -196,8 +201,9 @@ Status TupleDataCollection::CopyVarLenToArenaImpl(bool enforce_cap,
         if (tracker_ != nullptr) {
           tracker_->Release(static_cast<uint64_t>(sv.size()));
         }
-        return Status::Error(SqlState::OUT_OF_MEMORY,
-                             "TupleDataCollection varlen block allocation failed");
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "TupleDataCollection varlen block allocation failed");
       }
       std::memcpy(buf.get(), sv.data(), sv.size());
       *out_ptr = buf.get();
@@ -228,8 +234,9 @@ Status TupleDataCollection::CopyVarLenToArenaImpl(bool enforce_cap,
         if (tracker_ != nullptr) {
           tracker_->Release(static_cast<uint64_t>(heap_block_bytes_));
         }
-        return Status::Error(SqlState::OUT_OF_MEMORY,
-                             "TupleDataCollection heap block allocation failed");
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "TupleDataCollection heap block allocation failed");
       }
       HeapBlock block;
       block.data = std::move(data);
@@ -488,8 +495,8 @@ Status TupleDataCollection::AppendChunkImpl(bool enforce_cap,
       }
       data_blocks_.reserve(required_blocks);
       for (size_t b = 0; b < new_blocks; ++b) {
-        std::unique_ptr<uint8_t[]> block(
-            new (std::nothrow) uint8_t[block_bytes_]);
+        std::unique_ptr<uint8_t[]> block(new (std::nothrow)
+                                             uint8_t[block_bytes_]);
         if (!block) {
           rollback();
           return Status::Error(
@@ -635,34 +642,34 @@ Status TupleDataCollection::AppendChunkImpl(bool enforce_cap,
 
     if (layout_.types()[c].IsVarLenBytes()) {
       const auto* data = fmt.GetData<std::string_view>();
-      Status st = for_each_segment([&](size_t seg_start, size_t seg_len,
-                                       uint8_t* seg_base) -> Status {
-        uint8_t* row_ptr = seg_base;
-        for (size_t i = 0; i < seg_len; ++i) {
-          const size_t r = seg_start + i;
-          const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
-          if (!all_valid && !fmt.IsValid(phys)) {
-            row_ptr[null_byte] |= null_mask;
-            row_ptr += row_width_;
-            continue;
-          }
-          const std::string_view sv = data[phys];
-          uint8_t* col_ptr = row_ptr + col_off;
-          if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
-            CompactStringSlot::WriteInline(col_ptr, sv);
-          } else {
-            const char* heap_ptr = nullptr;
-            if (Status copy_st =
-                    CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
-                !copy_st.ok()) {
-              return copy_st;
+      Status st = for_each_segment(
+          [&](size_t seg_start, size_t seg_len, uint8_t* seg_base) -> Status {
+            uint8_t* row_ptr = seg_base;
+            for (size_t i = 0; i < seg_len; ++i) {
+              const size_t r = seg_start + i;
+              const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
+              if (!all_valid && !fmt.IsValid(phys)) {
+                row_ptr[null_byte] |= null_mask;
+                row_ptr += row_width_;
+                continue;
+              }
+              const std::string_view sv = data[phys];
+              uint8_t* col_ptr = row_ptr + col_off;
+              if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+                CompactStringSlot::WriteInline(col_ptr, sv);
+              } else {
+                const char* heap_ptr = nullptr;
+                if (Status copy_st =
+                        CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
+                    !copy_st.ok()) {
+                  return copy_st;
+                }
+                CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+              }
+              row_ptr += row_width_;
             }
-            CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
-          }
-          row_ptr += row_width_;
-        }
-        return Status::Ok();
-      });
+            return Status::Ok();
+          });
       if (!st.ok()) {
         if (enforce_cap) {
           rollback();
@@ -673,38 +680,38 @@ Status TupleDataCollection::AppendChunkImpl(bool enforce_cap,
     }
 
     if (layout_.types()[c].IsComposite()) {
-      Status st = for_each_segment([&](size_t seg_start, size_t seg_len,
-                                       uint8_t* seg_base) -> Status {
-        uint8_t* row_ptr = seg_base;
-        for (size_t i = 0; i < seg_len; ++i) {
-          const size_t r = seg_start + i;
-          const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
-          if (!all_valid && !fmt.IsValid(phys)) {
-            row_ptr[null_byte] |= null_mask;
-            row_ptr += row_width_;
-            continue;
-          }
-          composite_buf.clear();
-          // Pass *logical* row index `r` to `GetValue` so `DICTIONARY`-sliced
-          // `ARRAY`/`STRUCT` vectors apply `sel_` once.
-          EncodeCompositeCell(vec.GetValue(r), &composite_buf);
-          const std::string_view sv(composite_buf);
-          uint8_t* col_ptr = row_ptr + col_off;
-          if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
-            CompactStringSlot::WriteInline(col_ptr, sv);
-          } else {
-            const char* heap_ptr = nullptr;
-            if (Status copy_st =
-                    CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
-                !copy_st.ok()) {
-              return copy_st;
+      Status st = for_each_segment(
+          [&](size_t seg_start, size_t seg_len, uint8_t* seg_base) -> Status {
+            uint8_t* row_ptr = seg_base;
+            for (size_t i = 0; i < seg_len; ++i) {
+              const size_t r = seg_start + i;
+              const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
+              if (!all_valid && !fmt.IsValid(phys)) {
+                row_ptr[null_byte] |= null_mask;
+                row_ptr += row_width_;
+                continue;
+              }
+              composite_buf.clear();
+              // Pass *logical* row index `r` to `GetValue` so `DICTIONARY`-sliced
+              // `ARRAY`/`STRUCT` vectors apply `sel_` once.
+              EncodeCompositeCell(vec.GetValue(r), &composite_buf);
+              const std::string_view sv(composite_buf);
+              uint8_t* col_ptr = row_ptr + col_off;
+              if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+                CompactStringSlot::WriteInline(col_ptr, sv);
+              } else {
+                const char* heap_ptr = nullptr;
+                if (Status copy_st =
+                        CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
+                    !copy_st.ok()) {
+                  return copy_st;
+                }
+                CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+              }
+              row_ptr += row_width_;
             }
-            CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
-          }
-          row_ptr += row_width_;
-        }
-        return Status::Ok();
-      });
+            return Status::Ok();
+          });
       if (!st.ok()) {
         if (enforce_cap) {
           rollback();
@@ -1087,8 +1094,8 @@ void TupleDataCollection::GatherColumnsFromRowPtrs(
             dst_vec.SetNull(dst_row_offset + i);
             continue;
           }
-          tuple_data_detail::WriteCompactCellToVector(layout, row, src_col, &dst_vec,
-                                   dst_row_offset + i);
+          tuple_data_detail::WriteCompactCellToVector(
+              layout, row, src_col, &dst_vec, dst_row_offset + i);
         }
       } else {
         ValidityMask& dst_val = dst_vec.validity();

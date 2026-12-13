@@ -127,10 +127,9 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbStrictParsingAndCanonicalization) {
 
   // Embedded `\u0000` in string value, object key, and top-level string
   // must all fail with SQLSTATE 22P05.
-  for (std::string_view bad_nul :
-       {std::string_view(R"({"k": "a\u0000b"})"),
-        std::string_view(R"({"a\u0000b": 1})"),
-        std::string_view(R"("a\u0000b")")}) {
+  for (std::string_view bad_nul : {std::string_view(R"({"k": "a\u0000b"})"),
+                                   std::string_view(R"({"a\u0000b": 1})"),
+                                   std::string_view(R"("a\u0000b")")}) {
     auto nul_err = jsonb::ParseTextToBinary(bad_nul);
     EXPECT_FALSE(nul_err.ok()) << bad_nul;
     EXPECT_EQ(nul_err.status().sql_state(), SqlState::UNTRANSLATABLE_CHARACTER)
@@ -162,9 +161,8 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbStrictParsingAndCanonicalization) {
         std::string_view("123 456"), std::string_view("123abc"),
         std::string_view("true false"), std::string_view("null 1"),
         std::string_view(R"("hi" 2)"), std::string_view("{} []"),
-        std::string_view("01"), std::string_view("-01"),
-        std::string_view("1."), std::string_view(".5"),
-        std::string_view("+1"), std::string_view("1e"),
+        std::string_view("01"), std::string_view("-01"), std::string_view("1."),
+        std::string_view(".5"), std::string_view("+1"), std::string_view("1e"),
         std::string_view("1e+")}) {
     auto err = jsonb::ParseTextToBinary(invalid);
     EXPECT_FALSE(err.ok()) << "expected error for: " << invalid;
@@ -217,8 +215,9 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbBinaryZeroDomOperatorsAndRoundTrip) {
   const std::string& doc = doc_res.value();
 
   // PG `(length, lex)` key order places `"z"` before `"aa"`.
-  EXPECT_EQ(jsonb::FormatBinaryToText(doc),
-            R"({"z": 1, "aa": [10, {"n": 1.00, "nested": "ok"}, null, true], "flag": false})");
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(doc),
+      R"({"z": 1, "aa": [10, {"n": 1.00, "nested": "ok"}, null, true], "flag": false})");
 
   // Binary <-> DOM round-trip produces bit-for-bit identical bytes.
   auto decoded = jsonb::DecodeBinaryToNode(doc);
@@ -279,7 +278,8 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbBinaryZeroDomOperatorsAndRoundTrip) {
   // Corrupt / truncated binary array & object offsets must NEVER throw or
   // terminate inside `noexcept` operators and must return `INTERNAL_ERROR` from
   // `DecodeBinaryToNode`.
-  const std::string corrupt_arr("\x06\x02\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00", 13);
+  const std::string corrupt_arr(
+      "\x06\x02\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00", 13);
   EXPECT_FALSE(jsonb::DecodeBinaryToNode(corrupt_arr).ok());
   EXPECT_FALSE(jsonb::BinaryGetIndex(corrupt_arr, 1).has_value());
   EXPECT_FALSE(jsonb::BinaryExists(corrupt_arr, "x"));
@@ -366,8 +366,10 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbMemComparableAscAndDescMonotonicity) {
     asc_keys.push_back(asc_k);
 
     std::string_view asc_cur(asc_k);
-    auto dec_asc = KeyCodec::DecodeValueAsc(LogicalType{TypeId::JSONB}, &asc_cur);
-    ASSERT_TRUE(dec_asc.ok()) << raw_docs[i] << ": " << dec_asc.status().message();
+    auto dec_asc =
+        KeyCodec::DecodeValueAsc(LogicalType{TypeId::JSONB}, &asc_cur);
+    ASSERT_TRUE(dec_asc.ok())
+        << raw_docs[i] << ": " << dec_asc.status().message();
     EXPECT_TRUE(asc_cur.empty());
     EXPECT_EQ(CompareNonNullPgValues(dec_asc.value(), vals[i]), 0)
         << raw_docs[i];
@@ -403,14 +405,16 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbMemComparableAscAndDescMonotonicity) {
 // =============================================================================
 
 TEST(ExtendedTypesFunctionsUnitTest, AllFiveNewTypesRowAndKeyCodecRoundTrip) {
-  auto tz_val =
-      Value::ParseFromText(TypeId::TIMESTAMPTZ, "2026-12-01 14:30:00.123456+08");
+  auto tz_val = Value::ParseFromText(TypeId::TIMESTAMPTZ,
+                                     "2026-12-01 14:30:00.123456+08");
   auto iv_val =
       Value::ParseFromText(TypeId::INTERVAL, "1 year 2 mons 3 days 04:05:06.5");
-  auto uuid_val = Value::ParseFromText(
-      TypeId::UUID, "550e8400-e29b-41d4-a716-446655440000");
-  auto bytea_val = Value::MakeBytea(std::string("\x00\x01\x02\xff\x00\xde\xad\xbe\xef\x00", 10));
-  auto jsonb_val = Value::ParseFromText(TypeId::JSONB, R"({"k": [-42.5, true]})");
+  auto uuid_val = Value::ParseFromText(TypeId::UUID,
+                                       "550e8400-e29b-41d4-a716-446655440000");
+  auto bytea_val = Value::MakeBytea(
+      std::string("\x00\x01\x02\xff\x00\xde\xad\xbe\xef\x00", 10));
+  auto jsonb_val =
+      Value::ParseFromText(TypeId::JSONB, R"({"k": [-42.5, true]})");
 
   ASSERT_TRUE(tz_val.ok() && iv_val.ok() && uuid_val.ok() && jsonb_val.ok());
 
@@ -424,7 +428,8 @@ TEST(ExtendedTypesFunctionsUnitTest, AllFiveNewTypesRowAndKeyCodecRoundTrip) {
                                   jsonb_val.value()};
 
   // RowCodec round-trip.
-  const std::string encoded_row = RowCodec::EncodeLiveRow(/*schema_version=*/1, row);
+  const std::string encoded_row =
+      RowCodec::EncodeLiveRow(/*schema_version=*/1, row);
   const std::vector<uint32_t> proj = {0, 1, 2, 3, 4};
   auto decoded_row = RowCodec::DecodeRow(encoded_row, schema, proj);
   ASSERT_TRUE(decoded_row.ok()) << decoded_row.status().message();

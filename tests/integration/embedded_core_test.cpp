@@ -41,8 +41,10 @@ struct ScopedTempDir {
 
 }  // namespace
 
-TEST(EmbeddedCoreTest, MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_embedded_m1_test";
+TEST(EmbeddedCoreTest,
+     MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_embedded_m1_test";
   std::filesystem::remove_all(tmp);
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -51,15 +53,19 @@ TEST(EmbeddedCoreTest, MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
 
-    ASSERT_TRUE(sess->Execute("CREATE TABLE nums (k INT PRIMARY KEY, grp INT NOT NULL, label TEXT)").ok());
+    ASSERT_TRUE(sess->Execute("CREATE TABLE nums (k INT PRIMARY KEY, grp INT "
+                              "NOT NULL, label TEXT)")
+                    .ok());
     // Insert 2,500 rows (> 2x STANDARD_VECTOR_SIZE) so middle batch [1024..2047] has grp=0
     for (int base = 0; base < 2500; base += 100) {
       std::string sql = "INSERT INTO nums VALUES ";
       for (int i = 0; i < 100; ++i) {
         int k = base + i;
         int grp = (k >= 1024 && k < 2048) ? 0 : 1;
-        if (i > 0) sql += ",";
-        sql += "(" + std::to_string(k) + "," + std::to_string(grp) + ",'row_" + std::to_string(k) + "')";
+        if (i > 0)
+          sql += ",";
+        sql += "(" + std::to_string(k) + "," + std::to_string(grp) + ",'row_" +
+               std::to_string(k) + "')";
       }
       ASSERT_TRUE(sess->Execute(sql).ok());
     }
@@ -67,7 +73,8 @@ TEST(EmbeddedCoreTest, MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence
     // PK-accelerated IndexScan + residual filter (`k >= 2498 AND grp = 1`),
     // plus unindexed SeqScan (`grp = 1`) eliminating 100% of middle chunk [1024..2047]
     // while still scanning [2048..2499] across 3 batches (`1024 + 452 = 1476` rows).
-    auto res = sess->Execute("SELECT k, label FROM nums WHERE grp = 1 AND k >= 2498");
+    auto res =
+        sess->Execute("SELECT k, label FROM nums WHERE grp = 1 AND k >= 2498");
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().size(), 1u);
     ASSERT_EQ(res.value()[0].rows.size(), 2u);
@@ -180,7 +187,8 @@ TEST(EmbeddedCoreTest, MultiStatementDdlEmptyQueriesAndZeroColPrunedScan) {
   // Large multi-row INSERT (> 1024 rows) + zero-column pruned SeqScan (`SELECT 1 FROM big`).
   std::string big_insert = "INSERT INTO items VALUES ";
   for (int i = 100; i < 1600; ++i) {
-    if (i > 100) big_insert += ",";
+    if (i > 100)
+      big_insert += ",";
     big_insert += "(" + std::to_string(i) + "," + std::to_string(i % 2) + ")";
   }
   auto ins_big = sess->Execute(big_insert);
@@ -223,12 +231,13 @@ TEST(EmbeddedCoreTest, InsertAtomicRollbackAndIntraStatementDuplicatePk) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-      "CREATE TABLE acct (id INT PRIMARY KEY, balance INT NOT NULL, note TEXT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE acct (id INT PRIMARY KEY, balance "
+                            "INT NOT NULL, note TEXT)")
+                  .ok());
 
   // Intra-statement duplicate PK on row 2 must reject the entire statement (0 rows committed).
-  auto intra_dup = sess->Execute(
-      "INSERT INTO acct VALUES (1, 100, 'ok'), (1, 200, 'dup')");
+  auto intra_dup =
+      sess->Execute("INSERT INTO acct VALUES (1, 100, 'ok'), (1, 200, 'dup')");
   EXPECT_FALSE(intra_dup.ok());
   EXPECT_EQ(intra_dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
 
@@ -248,7 +257,8 @@ TEST(EmbeddedCoreTest, InsertAtomicRollbackAndIntraStatementDuplicatePk) {
   auto bad_cast = sess->Execute(
       "INSERT INTO acct VALUES (5, 50, 'row1'), (6, 'not_an_int', 'boom')");
   EXPECT_FALSE(bad_cast.ok());
-  EXPECT_EQ(bad_cast.status().sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
+  EXPECT_EQ(bad_cast.status().sql_state(),
+            SqlState::INVALID_TEXT_REPRESENTATION);
 
   auto verify = sess->Execute("SELECT * FROM acct");
   ASSERT_TRUE(verify.ok());
@@ -264,16 +274,18 @@ TEST(EmbeddedCoreTest, AllTypesNullLogicAndConcurrentSessions) {
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-      "CREATE TABLE all_types ("
-      "k1 INT, k2 TEXT, flag BOOLEAN, big BIGINT, ratio DOUBLE PRECISION, "
-      "PRIMARY KEY (k1, k2))").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE all_types ("
+                            "k1 INT, k2 TEXT, flag BOOLEAN, big BIGINT, ratio "
+                            "DOUBLE PRECISION, "
+                            "PRIMARY KEY (k1, k2))")
+                  .ok());
 
-  ASSERT_TRUE(sess->Execute(
-      "INSERT INTO all_types (k2, k1, flag, big, ratio) VALUES "
-      "('alpha', 1, true, 9000000000, 1.5), "
-      "('beta', 1, NULL, -42, 'NaN'::DOUBLE PRECISION), "
-      "('gamma', 2, false, NULL, NULL)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO all_types (k2, k1, flag, big, ratio) VALUES "
+                    "('alpha', 1, true, 9000000000, 1.5), "
+                    "('beta', 1, NULL, -42, 'NaN'::DOUBLE PRECISION), "
+                    "('gamma', 2, false, NULL, NULL)")
+          .ok());
 
   auto res = sess->Execute(
       "SELECT t.k1, t.k2, t.flag, t.big, t.ratio "
@@ -291,7 +303,8 @@ TEST(EmbeddedCoreTest, AllTypesNullLogicAndConcurrentSessions) {
   EXPECT_TRUE(std::isnan(res.value()[0].rows[1][4].GetFloat8()));
 
   // Concurrent sessions inserting into a hidden-_rowid table must never collide.
-  ASSERT_TRUE(sess->Execute("CREATE TABLE events (src INT NOT NULL, msg TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE events (src INT NOT NULL, msg TEXT)").ok());
   std::vector<std::thread> workers;
   for (int t = 0; t < 4; ++t) {
     workers.emplace_back([&db, t]() {

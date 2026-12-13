@@ -167,9 +167,8 @@ Status CollectProbeOperatorChunks(PhysicalOperator* probe_op,
                                   std::span<const LogicalType> output_types,
                                   std::vector<DataChunk>* out_chunks) {
   if (probe_op == nullptr || out_chunks == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "CollectProbeOperatorChunks called with null pointer");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "CollectProbeOperatorChunks called with null pointer");
   }
 
   DataChunk out_chunk;
@@ -448,16 +447,15 @@ namespace {
 // across `active_rows` logical rows (accounting for fixed slot storage,
 // validity bitset words, active variable-length string bytes, and nested
 // `ARRAY`/`STRUCT` children).
-[[nodiscard]] uint64_t EstimateVectorMemoryBytes(
-    const Vector& vec, size_t active_rows) noexcept {
+[[nodiscard]] uint64_t EstimateVectorMemoryBytes(const Vector& vec,
+                                                 size_t active_rows) noexcept {
   const size_t cap = vec.capacity();
   if (cap == 0 && active_rows == 0) {
     return 0;
   }
 
   // Validity bitset storage (`ValidityMask` stores 1 bit per slot in uint64_t).
-  uint64_t bytes =
-      static_cast<uint64_t>((cap + 63u) / 64u) * sizeof(uint64_t);
+  uint64_t bytes = static_cast<uint64_t>((cap + 63u) / 64u) * sizeof(uint64_t);
 
   switch (vec.type().id) {
     case TypeId::BOOLEAN:
@@ -499,10 +497,9 @@ namespace {
       // Sum variable-length string arena payloads across valid rows. For a
       // broadcast `CONSTANT` vector, count physical slot 0 only once so we do
       // not over-report repeated references by `active_rows`x.
-      const size_t scan_rows =
-          (vec.vector_type() == VectorType::CONSTANT)
-              ? ((active_rows > 0) ? 1u : 0u)
-              : active_rows;
+      const size_t scan_rows = (vec.vector_type() == VectorType::CONSTANT)
+                                   ? ((active_rows > 0) ? 1u : 0u)
+                                   : active_rows;
       for (size_t r = 0; r < scan_rows; ++r) {
         if (vec.IsNull(r)) {
           continue;
@@ -599,8 +596,9 @@ namespace {
 // Recursively estimates incremental owned payload bytes added when copying
 // logical rows `[start_row, start_row + count)` of `vec` into a pre-allocated
 // `FLAT` destination vector via `CopySlotFrom`.
-[[nodiscard]] uint64_t EstimateVectorSlicePayloadBytes(
-    const Vector& vec, size_t start_row, size_t count) noexcept {
+[[nodiscard]] uint64_t EstimateVectorSlicePayloadBytes(const Vector& vec,
+                                                       size_t start_row,
+                                                       size_t count) noexcept {
   if (count == 0) {
     return 0;
   }
@@ -643,8 +641,8 @@ namespace {
           continue;
         }
         bytes += static_cast<uint64_t>(entry.length) * elem_fixed_bytes;
-        bytes += EstimateVectorSlicePayloadBytes(child, entry.offset,
-                                                 entry.length);
+        bytes +=
+            EstimateVectorSlicePayloadBytes(child, entry.offset, entry.length);
       }
       break;
     }
@@ -752,8 +750,8 @@ uint64_t EstimateRowsMemoryBytes(
     return 0;
   }
 
-  uint64_t total = static_cast<uint64_t>(rows.capacity()) *
-                   sizeof(std::vector<Value>);
+  uint64_t total =
+      static_cast<uint64_t>(rows.capacity()) * sizeof(std::vector<Value>);
   for (const auto& row : rows) {
     total += static_cast<uint64_t>(row.capacity()) * sizeof(Value);
     for (const Value& v : row) {

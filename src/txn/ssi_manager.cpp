@@ -655,10 +655,9 @@ void SsiManager::CleanupCommittedLocked(State& state) {
   // any sleeping `READ ONLY DEFERRABLE` safe-snapshot waiters, allowing older
   // unpinned committed transactions to be reclaimed continuously even while a
   // deferrable reader blocks.
-  uint64_t prune_floor =
-      state.active_read_ts_counts.empty()
-          ? std::numeric_limits<uint64_t>::max()
-          : state.active_read_ts_counts.begin()->first;
+  uint64_t prune_floor = state.active_read_ts_counts.empty()
+                             ? std::numeric_limits<uint64_t>::max()
+                             : state.active_read_ts_counts.begin()->first;
   if (!state.deferrable_waiter_read_ts_counts.empty()) {
     prune_floor = std::min(
         prune_floor, state.deferrable_waiter_read_ts_counts.begin()->first);
@@ -991,15 +990,14 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
   return RecordReadMatchesAndCheckPatternB(txn_id, std::move(matched_writers));
 }
 
-Status SsiManager::OnReadPoints(
-    uint64_t txn_id, std::span<const std::string_view> logical_keys,
-    std::span<const uint32_t> logical_table_ids) {
+Status SsiManager::OnReadPoints(uint64_t txn_id,
+                                std::span<const std::string_view> logical_keys,
+                                std::span<const uint32_t> logical_table_ids) {
   if (logical_keys.empty()) {
     return Status::Ok();
   }
   if (logical_keys.size() == 1) {
-    const uint32_t ltid =
-        logical_table_ids.empty() ? 0u : logical_table_ids[0];
+    const uint32_t ltid = logical_table_ids.empty() ? 0u : logical_table_ids[0];
     return OnReadPoint(txn_id, logical_keys[0], ltid);
   }
 
@@ -1540,36 +1538,35 @@ Status SsiManager::ValidateCommit(
   // `TableSsiShard::readers_by_table[tid]` for the modified/dropped tables
   // (never scanning unrelated transactions in `active_txns`/`committed_txns`).
   TxnIdSet discovered_in_set;
-  auto probe_table_readers =
-      [&](uint32_t table_id, const TableWriteSet* ws, bool is_drop) {
-        const TableSsiShard& shard =
-            state_->table_shards[TableShardIndex(table_id)];
-        const auto t_it = shard.readers_by_table.find(table_id);
-        if (t_it == shard.readers_by_table.end()) {
-          return;
-        }
-        for (const auto& [r_id, pred] : t_it->second) {
-          if (r_id == txn_id || txn.in_conflicts.contains(r_id) ||
-              discovered_in_set.contains(r_id)) {
-            continue;
-          }
-          const SsiTxn* r_txn = FindTxnLocked(*state_, r_id);
-          if (r_txn == nullptr || r_txn->state == SsiTxn::State::ABORTED ||
-              r_txn->safe_snapshot_exempt || r_txn->ro_safe ||
-              r_txn->read_ts >= candidate_commit_ts) {
-            continue;
-          }
-          const bool overlaps =
-              is_drop
-                  ? (pred.table_lock || !pred.point_keys.empty() ||
+  auto probe_table_readers = [&](uint32_t table_id, const TableWriteSet* ws,
+                                 bool is_drop) {
+    const TableSsiShard& shard =
+        state_->table_shards[TableShardIndex(table_id)];
+    const auto t_it = shard.readers_by_table.find(table_id);
+    if (t_it == shard.readers_by_table.end()) {
+      return;
+    }
+    for (const auto& [r_id, pred] : t_it->second) {
+      if (r_id == txn_id || txn.in_conflicts.contains(r_id) ||
+          discovered_in_set.contains(r_id)) {
+        continue;
+      }
+      const SsiTxn* r_txn = FindTxnLocked(*state_, r_id);
+      if (r_txn == nullptr || r_txn->state == SsiTxn::State::ABORTED ||
+          r_txn->safe_snapshot_exempt || r_txn->ro_safe ||
+          r_txn->read_ts >= candidate_commit_ts) {
+        continue;
+      }
+      const bool overlaps =
+          is_drop ? (pred.table_lock || !pred.point_keys.empty() ||
                      !pred.ranges.empty())
                   : TablePredMatchesWriteSet(pred, *ws);
-          if (overlaps) {
-            discovered_in_set.insert(r_id);
-            prepared->new_in_conflicts.push_back(r_id);
-          }
-        }
-      };
+      if (overlaps) {
+        discovered_in_set.insert(r_id);
+        prepared->new_in_conflicts.push_back(r_id);
+      }
+    }
+  };
 
   for (const auto& [tid, ws] : write_sets) {
     probe_table_readers(tid, &ws, /*is_drop=*/false);
@@ -1658,8 +1655,7 @@ Status SsiManager::ValidateCommit(
     if (t1->state == SsiTxn::State::COMMITTED || t1->committing) {
       return false;
     }
-    if (std::find(prepared->txns_to_doom.begin(),
-                  prepared->txns_to_doom.end(),
+    if (std::find(prepared->txns_to_doom.begin(), prepared->txns_to_doom.end(),
                   t1_id) == prepared->txns_to_doom.end()) {
       prepared->txns_to_doom.push_back(t1_id);
     }
@@ -1710,10 +1706,9 @@ Status SsiManager::ValidateCommit(
             continue;
           }
           const bool overlaps =
-              is_drop
-                  ? (pred.table_lock || !pred.point_keys.empty() ||
-                     !pred.ranges.empty())
-                  : TablePredMatchesWriteSet(pred, *ws);
+              is_drop ? (pred.table_lock || !pred.point_keys.empty() ||
+                         !pred.ranges.empty())
+                      : TablePredMatchesWriteSet(pred, *ws);
           if (overlaps && !handle_pattern_c_t1(r_id)) {
             return false;
           }
@@ -1831,10 +1826,9 @@ void SsiManager::FinalizeCommitLocked(
               continue;
             }
             const bool overlaps =
-                is_drop
-                    ? (pred.table_lock || !pred.point_keys.empty() ||
-                       !pred.ranges.empty())
-                    : TablePredMatchesWriteSet(pred, *ws);
+                is_drop ? (pred.table_lock || !pred.point_keys.empty() ||
+                           !pred.ranges.empty())
+                        : TablePredMatchesWriteSet(pred, *ws);
             if (overlaps) {
               link_in_conflict(r_id);
               if (txn.min_committed_out_ts !=

@@ -143,8 +143,7 @@ void PrebuiltColumnarBackfill::CleanupStagingDirNow() noexcept {
       RSQL_LOG(COLUMNAR, WARN, "columnar_staging_cleanup_failed",
                KV("table_id", table_id), KV("replica_id", new_replica_id),
                KV("dir", staging_dir), KV("msg", ec.message()));
-    } catch (...) {
-    }
+    } catch (...) {}
   }
 }
 
@@ -187,7 +186,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!bound_res.ok()) {
       return bound_res.status();
     }
-    const auto& create = static_cast<const BoundCreateTable&>(*bound_res.value());
+    const auto& create =
+        static_cast<const BoundCreateTable&>(*bound_res.value());
     auto tbl_res = catalog->CreateTableInTxn(create.request, txn);
     if (!tbl_res.ok()) {
       return tbl_res.status();
@@ -306,9 +306,10 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!bound_res.ok()) {
       return bound_res.status();
     }
-    const auto& create = static_cast<const BoundCreateSchema&>(*bound_res.value());
-    auto sch_res =
-        catalog->CreateSchemaInTxn(create.schema_name, create.if_not_exists, txn);
+    const auto& create =
+        static_cast<const BoundCreateSchema&>(*bound_res.value());
+    auto sch_res = catalog->CreateSchemaInTxn(create.schema_name,
+                                              create.if_not_exists, txn);
     if (!sch_res.ok()) {
       return sch_res.status();
     }
@@ -394,8 +395,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             schemas_to_drop.front());
       }
       for (const std::string& sch : schemas_to_drop) {
-        if (Status st =
-                catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn);
+        if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn);
             !st.ok()) {
           return st;
         }
@@ -428,7 +428,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       });
       if (Status st = catalog->StageTableMutationInTxn(
               txn,
-              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+              std::make_shared<const TableCatalogEntry>(std::move(updated)),
+              {});
           !st.ok()) {
         return st;
       }
@@ -476,12 +477,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         continue;
       }
       TableCatalogEntry updated = *c_res.value();
-      std::erase_if(updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
-        return in_tids.contains(f.ref_table_id);
-      });
+      std::erase_if(updated.foreign_keys,
+                    [&](const ForeignKeyConstraintDef& f) {
+                      return in_tids.contains(f.ref_table_id);
+                    });
       if (Status st = catalog->StageTableMutationInTxn(
               txn,
-              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+              std::make_shared<const TableCatalogEntry>(std::move(updated)),
+              {});
           !st.ok()) {
         return st;
       }
@@ -575,7 +578,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!bound_res.ok()) {
       return bound_res.status();
     }
-    const auto& create = static_cast<const BoundCreateType&>(*bound_res.value());
+    const auto& create =
+        static_cast<const BoundCreateType&>(*bound_res.value());
     auto res = catalog->CreateCompositeTypeInTxn(create.request, txn);
     if (!res.ok()) {
       return res.status();
@@ -647,7 +651,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!bound_res.ok()) {
       return bound_res.status();
     }
-    const auto& create = static_cast<const BoundCreateView&>(*bound_res.value());
+    const auto& create =
+        static_cast<const BoundCreateView&>(*bound_res.value());
     auto view_res = catalog->CreateViewInTxn(create.request, txn);
     if (!view_res.ok()) {
       return view_res.status();
@@ -777,9 +782,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       ++dropped_count;
     }
 
-    const std::string joined_views = join_names(
-        drop_views,
-        [](const auto& v) { return v->schema_name + "." + v->view_name; });
+    const std::string joined_views = join_names(drop_views, [](const auto& v) {
+      return v->schema_name + "." + v->view_name;
+    });
     RSQL_LOG(AUDIT, INFO, "ddl_drop_view", KV("conn_id", ctx.conn_id),
              KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
              KV("views", joined_views), KV("dropped", dropped_count),
@@ -829,7 +834,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   if (stmt.kind == ast::StmtKind::CREATE_TABLE_AS) {
     const auto& ctas = static_cast<const ast::CreateTableAsStmt&>(stmt);
     if (ctas.table_name.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "table name cannot be empty");
     }
     if (ctas.schema_name == "pg_catalog") {
       return Status::Error(
@@ -849,8 +855,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       if (ctas.if_not_exists) {
         return DdlResult{.command_tag = "SELECT 0"};
       }
-      return Status::Error(SqlState::DUPLICATE_TABLE,
-                           "relation \"" + ctas.table_name + "\" already exists");
+      return Status::Error(
+          SqlState::DUPLICATE_TABLE,
+          "relation \"" + ctas.table_name + "\" already exists");
     }
 
     if (ctas.query == nullptr) {
@@ -889,9 +896,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         col_name = "?column?";
       }
       if (!seen_cols.insert(col_name).second) {
-        return Status::Error(SqlState::DUPLICATE_COLUMN,
-                             "column \"" + col_name +
-                                 "\" specified more than once");
+        return Status::Error(
+            SqlState::DUPLICATE_COLUMN,
+            "column \"" + col_name + "\" specified more than once");
       }
 
       LogicalType col_type = bound_sel->select_list[i].expr->return_type;
@@ -939,8 +946,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
              KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
              KV("schema", schema), KV("table", ctas.table_name),
              KV("cols", create_req.columns.size()), KV("rows", rows),
-             KV("skip_data", false),
-             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+             KV("skip_data", false), KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{
         .command_tag = fmt::format("SELECT {}", rows),
         .rows_affected = rows,
@@ -1035,13 +1041,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         continue;
       }
       TableCatalogEntry updated = *c_res.value();
-      stripped_fks += std::erase_if(
-          updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
-            return drop_tids.contains(f.ref_table_id);
-          });
+      stripped_fks += std::erase_if(updated.foreign_keys,
+                                    [&](const ForeignKeyConstraintDef& f) {
+                                      return drop_tids.contains(f.ref_table_id);
+                                    });
       if (Status st = catalog->StageTableMutationInTxn(
               txn,
-              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+              std::make_shared<const TableCatalogEntry>(std::move(updated)),
+              {});
           !st.ok()) {
         return st;
       }
@@ -1121,8 +1128,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
               fks_to_drop_by_child;
           for (const auto& [child_tbl, fk] :
                cat_view.ListReferencingForeignKeys(owner.table_id)) {
-            if (!Catalog::HasCoveringUniqueKey(owner, fk.ref_col_ids,
-                                               /*excluded_index_id=*/idx.index_id)) {
+            if (!Catalog::HasCoveringUniqueKey(
+                    owner, fk.ref_col_ids,
+                    /*excluded_index_id=*/idx.index_id)) {
               fks_to_drop_by_child[child_tbl->table_id].insert(fk.fk_id);
             }
           }
@@ -1257,7 +1265,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
 
       if (trunc.restart_identity) {
-        for (const SequenceCatalogEntry& seq : cat_view.ListOwnedSequences(tid)) {
+        for (const SequenceCatalogEntry& seq :
+             cat_view.ListOwnedSequences(tid)) {
           AlterSequenceRequest sreq;
           sreq.schema_name = seq.schema_name;
           sreq.seq_name = seq.seq_name;

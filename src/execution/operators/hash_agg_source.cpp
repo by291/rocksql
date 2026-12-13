@@ -122,15 +122,14 @@ Status LoadSingleHashAggPartition(
         SpillCompressionForExec(state->exec_ctx);
     SpillEngine* engine = SpillEngineForExec(state->exec_ctx);
     const std::string child_prefix = fmt::format("hashagg_d{}", part.depth + 1);
-    child_spill_file = std::make_shared<SpillBackingFile>(
-        state->spill_dir, child_prefix, engine);
+    child_spill_file = std::make_shared<SpillBackingFile>(state->spill_dir,
+                                                          child_prefix, engine);
     child_partitions.Init(HashAggState::kNumPartitions, state->spill_dir,
                           child_prefix, compress, engine,
                           &state->spill_scratch_pool, child_spill_file);
-    child_partial_partitions.Init(HashAggState::kNumPartitions,
-                                  state->spill_dir, child_prefix, compress,
-                                  engine, &state->spill_scratch_pool,
-                                  child_spill_file);
+    child_partial_partitions.Init(
+        HashAggState::kNumPartitions, state->spill_dir, child_prefix, compress,
+        engine, &state->spill_scratch_pool, child_spill_file);
     part_frozen = true;
   };
 
@@ -193,8 +192,7 @@ Status LoadSingleHashAggPartition(
 
           if (part_frozen) {
             const size_t c_idx = PartitionOfHash(h);
-            if (Status st =
-                    child_partial_partitions.AppendRecord(c_idx, rec);
+            if (Status st = child_partial_partitions.AppendRecord(c_idx, rec);
                 !st.ok()) {
               return st;
             }
@@ -351,8 +349,8 @@ Status LoadSingleHashAggPartition(
             }
 
             if (part_frozen) {
-              if (Status st = spill_layout.SerializeVectorTuple(
-                      batch.columns(), r, &spill_buf);
+              if (Status st = spill_layout.SerializeVectorTuple(batch.columns(),
+                                                                r, &spill_buf);
                   !st.ok()) {
                 return st;
               }
@@ -434,8 +432,8 @@ Status LoadSingleHashAggPartition(
           }
 
           if (part_frozen) {
-            if (Status st = spill_layout.SerializeVectorTuple(
-                    batch.columns(), r, &spill_buf);
+            if (Status st = spill_layout.SerializeVectorTuple(batch.columns(),
+                                                              r, &spill_buf);
                 !st.ok()) {
               return st;
             }
@@ -518,8 +516,7 @@ Status LoadSingleHashAggPartition(
     }
     child_partitions.ReleaseWriteBuffers();
 
-    if (Status st =
-            child_partial_partitions.FlushAllAndRecord(&state->tracker);
+    if (Status st = child_partial_partitions.FlushAllAndRecord(&state->tracker);
         !st.ok()) {
       return st;
     }
@@ -570,8 +567,8 @@ Status HashAggSource::LoadNextPartition() {
     state_->pending_partitions.pop_back();
     cursor_ = 0;
 
-    if (Status st = LoadSingleHashAggPartition(
-            state_.get(), std::move(part), &state_->pending_partitions);
+    if (Status st = LoadSingleHashAggPartition(state_.get(), std::move(part),
+                                               &state_->pending_partitions);
         !st.ok()) {
       return st;
     }
@@ -611,9 +608,9 @@ Result<SourceResult> HashAggSource::GetData(DataChunk* chunk) {
   // then zero-copy `partitioned_results` (parallel radix finalize), and finally
   // any spilled `pending_partitions`.
   while (true) {
-    const uint64_t active_count =
-        (state_->active_results != nullptr) ? state_->active_results->RowCount()
-                                            : 0;
+    const uint64_t active_count = (state_->active_results != nullptr)
+                                      ? state_->active_results->RowCount()
+                                      : 0;
     if (cursor_ < active_count) {
       const uint64_t remaining = active_count - cursor_;
       const size_t batch = static_cast<size_t>(
@@ -886,8 +883,7 @@ HashAggSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     }
     const uint64_t total = coll->RowCount();
     for (uint64_t off = 0; off < total; off += kStandardVectorSize) {
-      const uint64_t cnt =
-          std::min<uint64_t>(total - off, kStandardVectorSize);
+      const uint64_t cnt = std::min<uint64_t>(total - off, kStandardVectorSize);
       gs->resident_slices.push_back(
           HashAggGlobalState::ResultSlice{coll, off, cnt});
     }
@@ -915,9 +911,8 @@ HashAggSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     gs->effective_workers_cap =
         (gs->resident_slices.size() <= 1)
             ? 1u
-            : static_cast<uint32_t>(
-                  std::min<size_t>(req.max_workers,
-                                   gs->resident_slices.size()));
+            : static_cast<uint32_t>(std::min<size_t>(
+                  req.max_workers, gs->resident_slices.size()));
     return gs;
   }
 
@@ -942,8 +937,8 @@ HashAggSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 std::unique_ptr<PhysicalSource> HashAggSource::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
     uint32_t /*worker_id*/) const {
-  auto typed = std::static_pointer_cast<HashAggGlobalState>(
-      std::move(global_state));
+  auto typed =
+      std::static_pointer_cast<HashAggGlobalState>(std::move(global_state));
   return std::make_unique<HashAggWorkerSource>(std::move(typed));
 }
 

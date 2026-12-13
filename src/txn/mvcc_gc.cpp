@@ -12,7 +12,7 @@
 namespace rocksql {
 
 Result<GcStats> MvccGc::AdvanceWatermark(RocksEngine* engine,
-                                          uint64_t safe_gc_ts) {
+                                         uint64_t safe_gc_ts) {
   if (engine == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

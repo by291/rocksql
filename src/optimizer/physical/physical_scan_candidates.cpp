@@ -121,9 +121,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  bool zero_output_cols) {
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
-  const BoundExpr* filter_pred =
-      (enclosing_filter != nullptr) ? enclosing_filter->predicate.get()
-                                    : nullptr;
+  const BoundExpr* filter_pred = (enclosing_filter != nullptr)
+                                     ? enclosing_filter->predicate.get()
+                                     : nullptr;
 
   std::optional<SlotMap> get_slots;
   auto ensure_get_slots = [&]() -> Result<const SlotMap*> {
@@ -146,8 +146,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   auto lower_single_index_candidate =
       [&](index_selection_detail::FilterSingleIndexCandidate& single)
       -> Result<LoweredSingleIndex> {
-    const bool shrink_zero_cols = zero_output_cols &&
-                                  required_order.Empty() &&
+    const bool shrink_zero_cols = zero_output_cols && required_order.Empty() &&
                                   single.residual_predicate == nullptr;
     const std::vector<uint32_t> empty_cols;
     const std::vector<ColumnSchema> empty_schema;
@@ -213,8 +212,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
 
     const bool always_prefer_pk =
         single.is_pk_point && !tuned_spec.index.has_value() &&
-        tuned_spec.ranges.size() == 1 &&
-        tuned_spec.ranges[0].is_point_lookup && single.est_scan_rows <= 1.0;
+        tuned_spec.ranges.size() == 1 && tuned_spec.ranges[0].is_point_lookup &&
+        single.est_scan_rows <= 1.0;
 
     auto cand_scan = std::make_unique<PhysicalIndexScanNode>(
         get.table, std::move(phys_spec_res).value(), scan_proj_cols,
@@ -292,9 +291,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   // vs extra `Sort`/`TopN` cost) while respecting `enable_columnar_scan`,
   // `enable_seqscan` disable penalties, and `lctx.force_row_store` for DML /
   // row-locking scans.
-  const bool seq_shrink_zero_cols = zero_output_cols &&
-                                    required_order.Empty() &&
-                                    enclosing_filter == nullptr;
+  const bool seq_shrink_zero_cols =
+      zero_output_cols && required_order.Empty() && enclosing_filter == nullptr;
   const std::vector<uint32_t> empty_seq_cols;
   const std::vector<ColumnSchema> empty_seq_schema;
 
@@ -305,17 +303,16 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
       return slots_res.status();
     }
 
-    auto pred_res = LowerBoundExprToPhysical(
-        enclosing_filter->predicate.get(), *slots_res.value(), lctx);
+    auto pred_res = LowerBoundExprToPhysical(enclosing_filter->predicate.get(),
+                                             *slots_res.value(), lctx);
     if (!pred_res.ok()) {
       return pred_res.status();
     }
     lowered_enclosing_pred = std::move(pred_res).value();
   }
 
-  auto has_simple_zonemap_predicate = [](const auto& self,
-                                         const BoundExpr* expr) noexcept
-      -> bool {
+  auto has_simple_zonemap_predicate =
+      [](const auto& self, const BoundExpr* expr) noexcept -> bool {
     if (expr == nullptr) {
       return false;
     }
@@ -382,9 +379,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  std::unique_ptr<PhysicalExpr> filter_expr)
       -> std::tuple<std::unique_ptr<PhysicalPlanNode>, PhysicalProperties, bool,
                     double> {
-    PhysicalProperties props =
-        seq_shrink_zero_cols ? PhysicalProperties{}
-                             : DeriveSeqScanProperties(get, format);
+    PhysicalProperties props = seq_shrink_zero_cols
+                                   ? PhysicalProperties{}
+                                   : DeriveSeqScanProperties(get, format);
     if (filter_pred != nullptr) {
       props = PropagateFilterProperties(props, filter_pred);
     }
@@ -619,15 +616,14 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   for (const std::optional<IndexCatalogEntry>& idx_opt : candidates) {
     auto base_cand = BuildIndexCandidateForOrder(
         get, filter_pred, idx_opt, ScanDirection::FORWARD, std::nullopt,
-        lctx.opt_ctx.catalog, cost_params,
-        SelectivityConfigFrom(lctx.opt_ctx));
+        lctx.opt_ctx.catalog, cost_params, SelectivityConfigFrom(lctx.opt_ctx));
     if (!base_cand.has_value()) {
       continue;
     }
 
-    const bool is_single_col_unique =
-        idx_opt.has_value() && idx_opt->is_unique &&
-        idx_opt->key_columns.size() == 1;
+    const bool is_single_col_unique = idx_opt.has_value() &&
+                                      idx_opt->is_unique &&
+                                      idx_opt->key_columns.size() == 1;
 
     std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
     if (is_single_col_unique) {
@@ -717,9 +713,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   return best_plan;
 }
 
-Result<LoweredPlan> LowerSortNode(
-    const LogicalSort& sort, std::optional<double> enclosing_limit_rows,
-    const LowerContext& lctx) {
+Result<LoweredPlan> LowerSortNode(const LogicalSort& sort,
+                                  std::optional<double> enclosing_limit_rows,
+                                  const LowerContext& lctx) {
   std::unique_ptr<PhysicalPlanNode> phys;
   PhysicalProperties out_props;
   const std::optional<OrderSpec> sort_order_opt =
@@ -748,22 +744,22 @@ Result<LoweredPlan> LowerSortNode(
 
   out_props = DeriveSortProperties(child.value().props, sort.order_by);
 
-  auto order_by_res =
-      LowerOrderByItems(sort.order_by, slots_res.value(), lctx);
+  auto order_by_res = LowerOrderByItems(sort.order_by, slots_res.value(), lctx);
   if (!order_by_res.ok()) {
     return order_by_res.status();
   }
 
-  phys = std::make_unique<PhysicalSortNode>(
-      std::move(order_by_res).value(), std::move(child.value().node));
+  phys = std::make_unique<PhysicalSortNode>(std::move(order_by_res).value(),
+                                            std::move(child.value().node));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(sort, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
 
-Result<LoweredPlan> LowerLimitNode(
-    const LogicalLimit& lim, const OrderSpec& required_order,
-    std::optional<double> enclosing_limit_rows, const LowerContext& lctx,
-    bool zero_output_cols) {
+Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
+                                   const OrderSpec& required_order,
+                                   std::optional<double> enclosing_limit_rows,
+                                   const LowerContext& lctx,
+                                   bool zero_output_cols) {
   std::unique_ptr<PhysicalPlanNode> phys;
   PhysicalProperties out_props;
   if (lim.children.size() != 1 || lim.children[0] == nullptr) {
@@ -784,8 +780,7 @@ Result<LoweredPlan> LowerLimitNode(
     // skip all `N` rows before delivering `min(K, M)` rows!
     const double eff_limit =
         enclosing_limit_rows.has_value()
-            ? std::min(*enclosing_limit_rows,
-                       static_cast<double>(*const_limit))
+            ? std::min(*enclosing_limit_rows, static_cast<double>(*const_limit))
             : static_cast<double>(*const_limit);
     child_limit_rows = static_cast<double>(*const_offset) + eff_limit;
   } else if (!const_limit.has_value() && const_offset.has_value() &&
@@ -879,9 +874,9 @@ Result<LoweredPlan> LowerLimitNode(
       const OrderSpec child_req =
           sort_order_opt.has_value() ? *sort_order_opt : OrderSpec{};
 
-      auto sort_child_res = LowerLogicalNode(
-          *fused_sort->children[0], child_req, child_limit_rows, lctx,
-          /*zero_output_cols=*/false);
+      auto sort_child_res = LowerLogicalNode(*fused_sort->children[0],
+                                             child_req, child_limit_rows, lctx,
+                                             /*zero_output_cols=*/false);
       if (!sort_child_res.ok()) {
         return sort_child_res.status();
       }
@@ -897,8 +892,8 @@ Result<LoweredPlan> LowerLimitNode(
         PhysicalProperties lim_props = std::move(sort_child.props);
 
         if (strip_proj != nullptr) {
-          auto slots_res = BuildSlotMap(fused_sort->bindings,
-                                        "LogicalProjection");
+          auto slots_res =
+              BuildSlotMap(fused_sort->bindings, "LogicalProjection");
           if (!slots_res.ok()) {
             return slots_res.status();
           }
@@ -907,8 +902,7 @@ Result<LoweredPlan> LowerLimitNode(
           if (!exprs_res.ok()) {
             return exprs_res.status();
           }
-          lim_props =
-              PropagateProjectionProperties(lim_props, *strip_proj);
+          lim_props = PropagateProjectionProperties(lim_props, *strip_proj);
           auto proj_node = std::make_unique<PhysicalProjectionNode>(
               std::move(exprs_res).value(), strip_proj->schema,
               std::move(lim_child));
@@ -924,8 +918,7 @@ Result<LoweredPlan> LowerLimitNode(
           PropagateSmallLimitBatchCap(lim_node->children[0].get(),
                                       small_batch_cap);
         }
-        AnnotateNodeCost(lim_node.get(), lctx,
-                         LookupLogicalProps(lim, lctx));
+        AnnotateNodeCost(lim_node.get(), lctx, LookupLogicalProps(lim, lctx));
         return LoweredPlan{std::move(lim_node), std::move(lim_props)};
       }
 
@@ -940,8 +933,8 @@ Result<LoweredPlan> LowerLimitNode(
       PhysicalProperties topn_props =
           DeriveSortProperties(sort_child.props, fused_sort->order_by);
 
-      auto order_by_res = LowerOrderByItems(
-          fused_sort->order_by, sort_slots_res.value(), lctx);
+      auto order_by_res =
+          LowerOrderByItems(fused_sort->order_by, sort_slots_res.value(), lctx);
       if (!order_by_res.ok()) {
         return order_by_res.status();
       }
@@ -949,8 +942,7 @@ Result<LoweredPlan> LowerLimitNode(
       auto topn_node = std::make_unique<PhysicalTopNNode>(
           std::move(order_by_res).value(), std::move(limit_expr),
           std::move(offset_expr), std::move(sort_child.node));
-      AnnotateNodeCost(topn_node.get(), lctx,
-                       LookupLogicalProps(lim, lctx));
+      AnnotateNodeCost(topn_node.get(), lctx, LookupLogicalProps(lim, lctx));
 
       if (strip_proj != nullptr) {
         auto proj_slots_res =
@@ -968,8 +960,7 @@ Result<LoweredPlan> LowerLimitNode(
         auto proj_node = std::make_unique<PhysicalProjectionNode>(
             std::move(exprs_res).value(), strip_proj->schema,
             std::move(topn_node));
-        AnnotateNodeCost(proj_node.get(), lctx,
-                         LookupLogicalProps(lim, lctx));
+        AnnotateNodeCost(proj_node.get(), lctx, LookupLogicalProps(lim, lctx));
         return LoweredPlan{std::move(proj_node), std::move(proj_props)};
       }
 
@@ -984,9 +975,9 @@ Result<LoweredPlan> LowerLimitNode(
   }
 
   out_props = std::move(child.value().props);
-  phys = std::make_unique<PhysicalLimitNode>(
-      std::move(limit_expr), std::move(offset_expr),
-      std::move(child.value().node));
+  phys = std::make_unique<PhysicalLimitNode>(std::move(limit_expr),
+                                             std::move(offset_expr),
+                                             std::move(child.value().node));
   if (small_batch_cap > 0 && !phys->children.empty()) {
     PropagateSmallLimitBatchCap(phys->children[0].get(), small_batch_cap);
   }

@@ -4,9 +4,9 @@
 
 #include "server/cli_config.hpp"
 
-#include <CLI/CLI.hpp>
 #include <fmt/format.h>
 #include <unistd.h>
+#include <CLI/CLI.hpp>
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -116,8 +116,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   // `0` in embedded `DbConfig{}` so C++ unit tests stay deterministic).
   cfg.total_memory_budget_bytes = AutoDetectTotalMemoryBudgetBytes();
   cfg.idle_in_transaction_timeout_ms = kCliDefaultIdleInTxnTimeoutMs;
-  cfg.rocksdb_rate_limit_bytes_per_sec =
-      kCliDefaultRocksDbRateLimitBytesPerSec;
+  cfg.rocksdb_rate_limit_bytes_per_sec = kCliDefaultRocksDbRateLimitBytesPerSec;
   cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
   cfg.auto_analyze_interval_ms = 5000;
   cfg.unix_socket_dir = "/tmp";
@@ -164,8 +163,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->envname("ROCKSQL_DATA_DIR")
       ->capture_default_str();
 
-  app.add_option("--sync-wal", cfg.sync_wal,
-                 "Sync WAL on commits: true|false")
+  app.add_option("--sync-wal", cfg.sync_wal, "Sync WAL on commits: true|false")
       ->envname("ROCKSQL_SYNC_WAL")
       ->capture_default_str();
 
@@ -178,10 +176,9 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       app.add_option("--log-level", cfg.log_level,
                      "Log verbosity: trace|debug|info|warn|error|critical|off")
           ->envname("ROCKSQL_LOG_LEVEL")
-          ->check(CLI::IsMember(
-              {"trace", "debug", "info", "warn", "warning", "error", "err",
-               "critical", "crit", "off"},
-              CLI::ignore_case))
+          ->check(CLI::IsMember({"trace", "debug", "info", "warn", "warning",
+                                 "error", "err", "critical", "crit", "off"},
+                                CLI::ignore_case))
           ->capture_default_str();
 
   app.add_option("--log-file", cfg.log_file,
@@ -195,10 +192,9 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::IsMember({"text", "json"}, CLI::ignore_case))
           ->capture_default_str();
 
-  app.add_option(
-         "--log-components", cfg.log_components,
-         "Comma-separated per-component log level overrides "
-         "(e.g. columnar=debug,txn=trace)")
+  app.add_option("--log-components", cfg.log_components,
+                 "Comma-separated per-component log level overrides "
+                 "(e.g. columnar=debug,txn=trace)")
       ->envname("ROCKSQL_LOG_COMPONENTS");
 
   app.add_option("--slow-query-ms", cfg.slow_query_ms,
@@ -317,8 +313,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   //   - txn_commit_chunk_bytes in [64 KiB, 1 GiB]: target WriteBatch chunk
   //     ceiling for large streaming DML & DDL commits (default 16 MiB).
   constexpr uint64_t kMaxTxnBufferSpillBytes = 1024ULL * 1024ULL * 1024ULL;
-  constexpr uint64_t kMaxTxnMaxWriteBytes =
-      64ULL * 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMaxTxnMaxWriteBytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
 
   CLI::Option* opt_txn_spill_bytes =
       app.add_option("--txn-buffer-spill-bytes", cfg.txn_buffer_spill_bytes,
@@ -370,10 +365,11 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->capture_default_str();
 
   CLI::Option* opt_total_memory_budget =
-      app.add_option("--total-memory-budget", cfg.total_memory_budget_bytes,
-                     "Unified instance memory budget coordinating RocksDB "
-                     "caches and query memory (default RAM/2 in 512MiB..144GiB, "
-                     "0 = independent knobs, explicit range 32MiB..144GiB)")
+      app.add_option(
+             "--total-memory-budget", cfg.total_memory_budget_bytes,
+             "Unified instance memory budget coordinating RocksDB "
+             "caches and query memory (default RAM/2 in 512MiB..144GiB, "
+             "0 = independent knobs, explicit range 32MiB..144GiB)")
           ->envname("ROCKSQL_TOTAL_MEMORY_BUDGET")
           ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))
@@ -474,8 +470,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       app.add_option("--spill-compression", spill_compression_str,
                      "Default spill compression codec: lz4|zstd|none|off")
           ->envname("ROCKSQL_SPILL_COMPRESSION")
-          ->check(CLI::IsMember({"none", "off", "lz4", "zstd"},
-                                CLI::ignore_case))
+          ->check(
+              CLI::IsMember({"none", "off", "lz4", "zstd"}, CLI::ignore_case))
           ->capture_default_str();
 
   CLI::Option* opt_temp_file_limit =
@@ -517,19 +513,37 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
     };
   }
 
-  const CliParseResult env_check = ValidateUnconsumedEnvVars(
-      {opt_port, opt_io_threads, opt_log_level, opt_log_format,
-       opt_max_worker_threads,
-       opt_statement_timeout, opt_idle_in_txn_timeout, opt_lock_timeout,
-       opt_lock_escalation_threshold, opt_gc_delay, opt_gc_batch_size,
-       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
-       opt_txn_commit_chunk_bytes, opt_work_mem, opt_max_query_memory,
-       opt_total_memory_budget, opt_auto_analyze_interval,
-       opt_auto_analyze_threshold, opt_auto_analyze_scale,
-       opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
-       opt_rocksdb_background_jobs, opt_rocksdb_rate_limit, opt_olap_max_cores,
-       opt_max_parallel_workers_per_gather, opt_spill_compression,
-       opt_temp_file_limit, opt_spill_io_limit});
+  const CliParseResult env_check =
+      ValidateUnconsumedEnvVars({opt_port,
+                                 opt_io_threads,
+                                 opt_log_level,
+                                 opt_log_format,
+                                 opt_max_worker_threads,
+                                 opt_statement_timeout,
+                                 opt_idle_in_txn_timeout,
+                                 opt_lock_timeout,
+                                 opt_lock_escalation_threshold,
+                                 opt_gc_delay,
+                                 opt_gc_batch_size,
+                                 opt_gc_batch_bytes,
+                                 opt_txn_spill_bytes,
+                                 opt_txn_max_write_bytes,
+                                 opt_txn_commit_chunk_bytes,
+                                 opt_work_mem,
+                                 opt_max_query_memory,
+                                 opt_total_memory_budget,
+                                 opt_auto_analyze_interval,
+                                 opt_auto_analyze_threshold,
+                                 opt_auto_analyze_scale,
+                                 opt_block_cache_bytes,
+                                 opt_rocksdb_write_buffer_bytes,
+                                 opt_rocksdb_background_jobs,
+                                 opt_rocksdb_rate_limit,
+                                 opt_olap_max_cores,
+                                 opt_max_parallel_workers_per_gather,
+                                 opt_spill_compression,
+                                 opt_temp_file_limit,
+                                 opt_spill_io_limit});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }
@@ -563,10 +577,9 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       cfg.block_cache_bytes < kMinBlockCacheBytes) {
     return CliParseResult{
         .status = CliParseStatus::ERROR,
-        .message = fmt::format(
-            "--block-cache-bytes must be 0 or in [{}, {}].\n"
-            "Run with --help for usage.",
-            kMinBlockCacheBytes, kMaxBlockCacheBytes),
+        .message = fmt::format("--block-cache-bytes must be 0 or in [{}, {}].\n"
+                               "Run with --help for usage.",
+                               kMinBlockCacheBytes, kMaxBlockCacheBytes),
     };
   }
 
@@ -585,10 +598,10 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       cfg.total_memory_budget_bytes < kMinTotalMemoryBudgetBytes) {
     return CliParseResult{
         .status = CliParseStatus::ERROR,
-        .message = fmt::format(
-            "--total-memory-budget must be 0 or in [{}, {}].\n"
-            "Run with --help for usage.",
-            kMinTotalMemoryBudgetBytes, kMaxTotalMemoryBudgetBytes),
+        .message =
+            fmt::format("--total-memory-budget must be 0 or in [{}, {}].\n"
+                        "Run with --help for usage.",
+                        kMinTotalMemoryBudgetBytes, kMaxTotalMemoryBudgetBytes),
     };
   }
 
@@ -619,8 +632,9 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       cfg.auto_analyze_scale_factor > 10.0) {
     return CliParseResult{
         .status = CliParseStatus::ERROR,
-        .message = "--auto-analyze-scale-factor must be a finite number in "
-                   "[0.0, 10.0].\nRun with --help for usage.",
+        .message =
+            "--auto-analyze-scale-factor must be a finite number in "
+            "[0.0, 10.0].\nRun with --help for usage.",
     };
   }
 

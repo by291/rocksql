@@ -116,8 +116,8 @@ std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
     std::vector<ColumnDef> cols, std::vector<std::string> pk_col_names,
     uint32_t rg_rows = 65536,
     ColumnarCompression compression = ColumnarCompression::ZSTD) {
-  auto txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                            AccessMode::READ_WRITE);
+  auto txn =
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
   CreateTableRequest req;
   req.schema_name = "public";
   req.table_name = table_name;
@@ -155,8 +155,8 @@ std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
 uint64_t CommitRowPut(TxnManager* txn_mgr, const TableCatalogEntry& table,
                       const std::vector<Value>& pk_vals,
                       const std::vector<Value>& row_vals) {
-  auto txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                            AccessMode::READ_WRITE);
+  auto txn =
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
   const std::string key =
       KeyCodec::EncodeTableLogicalKey(table.effective_storage_id(), pk_vals);
   const std::string val =
@@ -170,8 +170,8 @@ uint64_t CommitRowPut(TxnManager* txn_mgr, const TableCatalogEntry& table,
 // Helper deleting a single row via `TxnManager` from `cf_data`.
 uint64_t CommitRowDelete(TxnManager* txn_mgr, const TableCatalogEntry& table,
                          const std::vector<Value>& pk_vals) {
-  auto txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                            AccessMode::READ_WRITE);
+  auto txn =
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
   const std::string key =
       KeyCodec::EncodeTableLogicalKey(table.effective_storage_id(), pk_vals);
   EXPECT_TRUE(txn->BufferDelete(key).ok());
@@ -388,7 +388,8 @@ TEST(ColumnarManagerTest, DeltaStoreMixedEvolutionFlushAndRead) {
     const std::string r2_v2 = RowCodec::EncodeLiveRow(
         /*schema_version=*/2,
         std::vector<Value>{Value::MakeInt4(2), Value::MakeInt4(777),
-                           Value::MakeText("n2"), Value::MakeText("custom_t2")});
+                           Value::MakeText("n2"),
+                           Value::MakeText("custom_t2")});
 
     // PK 3: v1 row at ts=15, deleted at ts=25.
     const std::string r3_v1 = RowCodec::EncodeLiveRow(
@@ -418,9 +419,8 @@ TEST(ColumnarManagerTest, DeltaStoreMixedEvolutionFlushAndRead) {
 
     // Flush `DeltaStore` to `.pax` + `SegmentDeleteMap`.
     SegmentDeleteMap del_map(&pool);
-    auto meta_res = delta.FlushToPaxSegment(tbl, /*segment_id=*/1, pax_path,
-                                            PaxWriterOptions{}, &pool,
-                                            &del_map);
+    auto meta_res = delta.FlushToPaxSegment(
+        tbl, /*segment_id=*/1, pax_path, PaxWriterOptions{}, &pool, &del_map);
     ASSERT_TRUE(meta_res.ok()) << meta_res.status().message();
     ASSERT_TRUE(meta_res.value().has_value());
     // 4 PUT versions written: PK1@10, PK1@30, PK2@20, PK3@15.
@@ -440,16 +440,17 @@ TEST(ColumnarManagerTest, DeltaStoreMixedEvolutionFlushAndRead) {
     Vector note_vec(LogicalType{TypeId::TEXT}, 4);
     Vector tag_vec(LogicalType{TypeId::TEXT}, 4);
     ASSERT_TRUE(
-        reader->DecodeMiniBlockColumn(0, 0, 0, LogicalType{TypeId::INT4}, &id_vec)
-            .ok());
-    ASSERT_TRUE(
         reader
-            ->DecodeMiniBlockColumn(0, 0, 2, LogicalType{TypeId::TEXT}, &note_vec)
+            ->DecodeMiniBlockColumn(0, 0, 0, LogicalType{TypeId::INT4}, &id_vec)
             .ok());
-    ASSERT_TRUE(
-        reader
-            ->DecodeMiniBlockColumn(0, 0, 3, LogicalType{TypeId::TEXT}, &tag_vec)
-            .ok());
+    ASSERT_TRUE(reader
+                    ->DecodeMiniBlockColumn(0, 0, 2, LogicalType{TypeId::TEXT},
+                                            &note_vec)
+                    .ok());
+    ASSERT_TRUE(reader
+                    ->DecodeMiniBlockColumn(0, 0, 3, LogicalType{TypeId::TEXT},
+                                            &tag_vec)
+                    .ok());
 
     auto collect_at = [&](uint64_t read_ts) {
       std::vector<std::tuple<int32_t, std::string, std::string>> rows;
@@ -507,12 +508,12 @@ TEST(ColumnarManagerTest, ReplicaSyncWorkerLiveCatchUpAndResync) {
   ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
 
   // Commit PUTs, an UPDATE, and a DELETE through `TxnManager`.
-  const uint64_t ts1 = CommitRowPut(
-      db->txn_manager(), *table, {Value::MakeInt4(1)},
-      {Value::MakeInt4(1), Value::MakeInt4(100)});
-  const uint64_t ts2 = CommitRowPut(
-      db->txn_manager(), *table, {Value::MakeInt4(2)},
-      {Value::MakeInt4(2), Value::MakeInt4(200)});
+  const uint64_t ts1 =
+      CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(1)},
+                   {Value::MakeInt4(1), Value::MakeInt4(100)});
+  const uint64_t ts2 =
+      CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(2)},
+                   {Value::MakeInt4(2), Value::MakeInt4(200)});
   ASSERT_GT(ts2, ts1);
 
   // Pin an active historical `REPEATABLE READ` snapshot at `ts2` BEFORE update
@@ -525,9 +526,9 @@ TEST(ColumnarManagerTest, ReplicaSyncWorkerLiveCatchUpAndResync) {
   (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(1)},
                      {Value::MakeInt4(1), Value::MakeInt4(150)});
   (void)CommitRowDelete(db->txn_manager(), *table, {Value::MakeInt4(2)});
-  const uint64_t ts_latest = CommitRowPut(
-      db->txn_manager(), *table, {Value::MakeInt4(3)},
-      {Value::MakeInt4(3), Value::MakeInt4(300)});
+  const uint64_t ts_latest =
+      CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(3)},
+                   {Value::MakeInt4(3), Value::MakeInt4(300)});
 
   // Cooperative `WaitForVisibleTs` catches up live via `ChangeStream`.
   auto wait_res = db->columnar_manager()->WaitForVisibleTs(
@@ -582,9 +583,9 @@ TEST(ColumnarManagerTest, ReplicaSyncWorkerLiveCatchUpAndResync) {
 
   // Trigger `RESYNC_REQUIRED` via `PublishOversized` after inserting row 4,
   // verifying automatic `ResetCursorToLatest` + clean snapshot rebuild!
-  const uint64_t ts4 = CommitRowPut(
-      db->txn_manager(), *table, {Value::MakeInt4(4)},
-      {Value::MakeInt4(4), Value::MakeInt4(400)});
+  const uint64_t ts4 =
+      CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(4)},
+                   {Value::MakeInt4(4), Value::MakeInt4(400)});
   db->change_stream()->PublishOversized(ts4, ts4);
   ASSERT_TRUE(db->columnar_manager()->SyncTableNow(table->table_id).ok());
 
@@ -713,12 +714,9 @@ TEST(ColumnarManagerTest, ZeroWalStartupRecoveryTailReplayAndFullRebuild) {
     auto db = std::move(db_res).value();
 
     // Stray `.tmp` files and orphan `r_999999` directory must be removed.
-    EXPECT_FALSE(
-        fs::exists(fs::path(tmp.Dir()) / "columnar" / "r_999999"));
-    EXPECT_FALSE(
-        fs::exists(fs::path(tmp.Dir()) / "columnar" / "stray.tmp"));
-    EXPECT_FALSE(
-        fs::exists(fs::path(replica_dir) / "seg_777.pax.tmp.1"));
+    EXPECT_FALSE(fs::exists(fs::path(tmp.Dir()) / "columnar" / "r_999999"));
+    EXPECT_FALSE(fs::exists(fs::path(tmp.Dir()) / "columnar" / "stray.tmp"));
+    EXPECT_FALSE(fs::exists(fs::path(replica_dir) / "seg_777.pax.tmp.1"));
 
     auto tbl_res = db->catalog()->GetTableById(table_id);
     ASSERT_TRUE(tbl_res.ok());
@@ -840,7 +838,8 @@ TEST(ColumnarManagerTest, ZeroWalStartupRecoveryTailReplayAndFullRebuild) {
 // 5. Background Compactor: Purging `<= safe_gc_ts` While Preserving `> safe_gc_ts`
 // =============================================================================
 
-TEST(ColumnarManagerTest, CompactorPurgesOldDeletesAndPreservesActiveSnapshots) {
+TEST(ColumnarManagerTest,
+     CompactorPurgesOldDeletesAndPreservesActiveSnapshots) {
   TempDirGuard tmp("col_compactor");
   DbConfig cfg;
   cfg.data_dir = tmp.Dir();
@@ -864,14 +863,16 @@ TEST(ColumnarManagerTest, CompactorPurgesOldDeletesAndPreservesActiveSnapshots) 
 
   // Produce 2 distinct `.pax` segments: seg1 (ids 1..5), seg2 (ids 6..10).
   for (int32_t i = 1; i <= 5; ++i) {
-    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
-                       {Value::MakeInt4(i), Value::MakeText("p_" + std::to_string(i))});
+    (void)CommitRowPut(
+        db->txn_manager(), *table, {Value::MakeInt4(i)},
+        {Value::MakeInt4(i), Value::MakeText("p_" + std::to_string(i))});
   }
   ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
 
   for (int32_t i = 6; i <= 10; ++i) {
-    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
-                       {Value::MakeInt4(i), Value::MakeText("p_" + std::to_string(i))});
+    (void)CommitRowPut(
+        db->txn_manager(), *table, {Value::MakeInt4(i)},
+        {Value::MakeInt4(i), Value::MakeText("p_" + std::to_string(i))});
   }
   ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
 
@@ -960,7 +961,8 @@ TEST(ColumnarManagerTest, CompactorPurgesOldDeletesAndPreservesActiveSnapshots) 
 //    Fallback Guarantees
 // =============================================================================
 
-TEST(ColumnarManagerTest, ScanSessionSsiPruningLateMatCountStarRyowAndFallback) {
+TEST(ColumnarManagerTest,
+     ScanSessionSsiPruningLateMatCountStarRyowAndFallback) {
   TempDirGuard tmp("col_scan_session");
   DbConfig cfg;
   cfg.data_dir = tmp.Dir();
@@ -1139,8 +1141,7 @@ TEST(ColumnarManagerTest, ScanSessionSsiPruningLateMatCountStarRyowAndFallback) 
           table->schema_version,
           std::vector<Value>{Value::MakeInt4(10), Value::MakeInt4(1010),
                              Value::MakeText("ryow_upd")});
-      ASSERT_TRUE(
-          txn->BufferPut(k10, v10, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(txn->BufferPut(k10, v10, WriteIntent::UPDATE_OR_DELETE).ok());
 
       const std::string k20 = KeyCodec::EncodeTableLogicalKey(
           table->effective_storage_id(),
@@ -1189,10 +1190,14 @@ TEST(ColumnarManagerTest, ScanSessionSsiPruningLateMatCountStarRyowAndFallback) 
     for (const auto& r : rows) {
       const int32_t id = r[0].GetInt4();
       const int32_t k = r[1].GetInt4();
-      if (id == 10 && k == 1010) saw_10_updated = true;
-      if (id == 20) saw_20 = true;
-      if (id == 5000 && k == 5000) saw_5000 = true;
-      if (id == 6000) saw_6000 = true;
+      if (id == 10 && k == 1010)
+        saw_10_updated = true;
+      if (id == 20)
+        saw_20 = true;
+      if (id == 5000 && k == 5000)
+        saw_5000 = true;
+      if (id == 6000)
+        saw_6000 = true;
     }
     EXPECT_TRUE(saw_10_updated);
     EXPECT_FALSE(saw_20);
@@ -1274,8 +1279,9 @@ TEST(ColumnarManagerTest, PgCatalogRocksqlColumnarReplicasView) {
   ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
 
   for (int32_t i = 1; i <= 5; ++i) {
-    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
-                       {Value::MakeInt4(i), Value::MakeText("n" + std::to_string(i))});
+    (void)CommitRowPut(
+        db->txn_manager(), *table, {Value::MakeInt4(i)},
+        {Value::MakeInt4(i), Value::MakeText("n" + std::to_string(i))});
   }
   ASSERT_TRUE(db->FlushColumnarReplicas().ok());
   // Add 1 buffered delta row (unflushed) and 1 delete of an existing row.
@@ -1292,12 +1298,24 @@ TEST(ColumnarManagerTest, PgCatalogRocksqlColumnarReplicasView) {
   const QueryResult& qr = res.value()[0];
 
   const std::vector<std::string> expected_cols = {
-      "table_id",        "schema_name",      "table_name",
-      "replica_id",      "state",            "compression",
-      "row_group_target_rows", "applied_ts", "visible_ts",
-      "lag_ts",          "segment_count",    "row_group_count",
-      "live_rows",       "deleted_rows",     "delta_rows",
-      "compressed_bytes", "uncompressed_bytes", "compaction_count",
+      "table_id",
+      "schema_name",
+      "table_name",
+      "replica_id",
+      "state",
+      "compression",
+      "row_group_target_rows",
+      "applied_ts",
+      "visible_ts",
+      "lag_ts",
+      "segment_count",
+      "row_group_count",
+      "live_rows",
+      "deleted_rows",
+      "delta_rows",
+      "compressed_bytes",
+      "uncompressed_bytes",
+      "compaction_count",
   };
   std::vector<std::string> actual_cols;
   actual_cols.reserve(qr.columns.size());
@@ -1316,13 +1334,13 @@ TEST(ColumnarManagerTest, PgCatalogRocksqlColumnarReplicasView) {
   EXPECT_EQ(row[4].GetText(), "READY");
   EXPECT_EQ(row[5].GetText(), "lz4");
   EXPECT_EQ(row[6].GetInt4(), 8192);
-  EXPECT_GT(row[7].GetInt8(), 0);  // applied_ts
+  EXPECT_GT(row[7].GetInt8(), 0);                 // applied_ts
   EXPECT_GE(row[8].GetInt8(), row[7].GetInt8());  // visible_ts >= applied_ts
-  EXPECT_EQ(row[9].GetInt8(), 0);  // lag_ts == 0 after sync
-  EXPECT_EQ(row[10].GetInt8(), 1);  // segment_count
-  EXPECT_EQ(row[11].GetInt8(), 1);  // row_group_count
-  EXPECT_EQ(row[12].GetInt8(), 4);  // live_rows (5 - 1 deleted)
-  EXPECT_EQ(row[13].GetInt8(), 1);  // deleted_rows
+  EXPECT_EQ(row[9].GetInt8(), 0);                 // lag_ts == 0 after sync
+  EXPECT_EQ(row[10].GetInt8(), 1);                // segment_count
+  EXPECT_EQ(row[11].GetInt8(), 1);                // row_group_count
+  EXPECT_EQ(row[12].GetInt8(), 4);                // live_rows (5 - 1 deleted)
+  EXPECT_EQ(row[13].GetInt8(), 1);                // deleted_rows
   EXPECT_EQ(row[14].GetInt8(), 2);  // delta_rows (1 PUT + 1 DELETE)
   EXPECT_GT(row[15].GetInt8(), 0);  // compressed_bytes
   EXPECT_GT(row[16].GetInt8(), 0);  // uncompressed_bytes
@@ -1376,8 +1394,8 @@ TEST(ColumnarManagerTest, ParallelWorkersActivatePrebuiltAndDeferredReclaim) {
   ChangeStream::Subscription pre_sub =
       db->change_stream()->Subscribe({table->table_id});
   const uint64_t backfill_read_ts = db->txn_manager()->CurrentTimestamp();
-  const std::string replica_dir =
-      db->columnar_manager()->ReplicaDirPath(table->columnar_replica->replica_id);
+  const std::string replica_dir = db->columnar_manager()->ReplicaDirPath(
+      table->columnar_replica->replica_id);
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table, db->storage_access(), replica_dir,
@@ -1503,9 +1521,9 @@ TEST(ColumnarManagerTest,
 
   ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
 
-  const uint64_t ts1 = CommitRowPut(
-      db->txn_manager(), *table, {Value::MakeInt4(1)},
-      {Value::MakeInt4(1), Value::MakeInt4(10)});
+  const uint64_t ts1 =
+      CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(1)},
+                   {Value::MakeInt4(1), Value::MakeInt4(10)});
   ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
 
   // Open a historical `REPEATABLE READ` snapshot BEFORE `ChangeOp::TRUNCATE`.
@@ -1619,8 +1637,7 @@ TEST(ColumnarManagerTest, ZeroColumnScanWithSingleAndCompositeRuntimeFilters) {
                                       AccessMode::READ_WRITE);
   for (int32_t i = 16; i <= 20; ++i) {
     const std::string key = KeyCodec::EncodeTableLogicalKey(
-        table->effective_storage_id(),
-        std::vector<Value>{Value::MakeInt4(i)});
+        table->effective_storage_id(), std::vector<Value>{Value::MakeInt4(i)});
     const std::string val = RowCodec::EncodeLiveRow(
         table->schema_version,
         std::vector<Value>{Value::MakeInt4(i), Value::MakeText("ryow")});
@@ -1687,7 +1704,8 @@ TEST(ColumnarManagerTest, ZeroColumnScanWithSingleAndCompositeRuntimeFilters) {
     PushedRuntimeFilter comp_rf;
     comp_rf.col_idx = PushedRuntimeFilter::kCompositeColSentinel;
     comp_rf.col_id = PushedRuntimeFilter::kCompositeColSentinel;
-    comp_rf.eval_fn = [](const DataChunk&, SelectionVector*, uint32_t*) {};
+    comp_rf.eval_fn = [](const DataChunk&, SelectionVector*, uint32_t*) {
+    };
 
     ColumnarScanSession sess(db->columnar_manager());
     TableScanRequest req;
@@ -1767,9 +1785,9 @@ TEST(ColumnarManagerTest, LockFreeCompactionPreservesConcurrentDeletesAndPuts) {
               [&]() {
                 (void)CommitRowDelete(db->txn_manager(), *table,
                                       {Value::MakeInt4(4)});
-                (void)CommitRowPut(
-                    db->txn_manager(), *table, {Value::MakeInt4(8)},
-                    {Value::MakeInt4(8), Value::MakeInt4(888)});
+                (void)CommitRowPut(db->txn_manager(), *table,
+                                   {Value::MakeInt4(8)},
+                                   {Value::MakeInt4(8), Value::MakeInt4(888)});
                 ts_concurrent = CommitRowPut(
                     db->txn_manager(), *table, {Value::MakeInt4(11)},
                     {Value::MakeInt4(11), Value::MakeInt4(110)});
@@ -1832,7 +1850,7 @@ TEST(ColumnarManagerTest, LockFreeCompactionPreservesConcurrentDeletesAndPuts) {
       actual.emplace_back(r[0].GetInt4(), r[1].GetInt4());
     }
     const std::vector<std::pair<int32_t, int32_t>> expected = {
-        {3, 30}, {5, 50}, {6, 60}, {7, 70},
+        {3, 30},  {5, 50}, {6, 60},   {7, 70},
         {8, 888}, {9, 90}, {10, 100}, {11, 110},
     };
     EXPECT_EQ(actual, expected);
@@ -2054,7 +2072,8 @@ TEST(ColumnarManagerTest,
       reader.FindColumn(0, kSystemCommitTsColId);
   ASSERT_NE(commit_ts_meta, nullptr);
   ASSERT_EQ(commit_ts_meta->mini_blocks.size(), 1u);
-  const uint64_t commit_ts_bytes = commit_ts_meta->mini_blocks[0].compressed_size;
+  const uint64_t commit_ts_bytes =
+      commit_ts_meta->mini_blocks[0].compressed_size;
   ASSERT_GT(commit_ts_bytes, 0u);
 
   // Direct `SegmentDeleteMap::FilterVisibleMiniBlockRows` null-`commit_ts`
@@ -2448,10 +2467,10 @@ TEST(ColumnarManagerTest,
   auto db = std::move(db_res).value();
 
   const LogicalType arr_i4 = LogicalType::Array(LogicalType{TypeId::INT4});
-  const LogicalType struct_t = LogicalType::Struct(
-      {StructField{"a", LogicalType{TypeId::INT4}},
-       StructField{"b", LogicalType{TypeId::TEXT}}},
-      "pair_t", 0);
+  const LogicalType struct_t =
+      LogicalType::Struct({StructField{"a", LogicalType{TypeId::INT4}},
+                           StructField{"b", LogicalType{TypeId::TEXT}}},
+                          "pair_t", 0);
 
   auto table = CreateTableWithReplicaInCatalog(
       db->catalog(), db->txn_manager(), "comp_handoff_tbl",
@@ -2479,8 +2498,8 @@ TEST(ColumnarManagerTest,
     if (i % 23 == 0) {
       return Value::Null(TypeId::JSONB);
     }
-    auto res = Value::ParseFromText(
-        TypeId::JSONB, "{\"n\":" + std::to_string(i) + "}");
+    auto res = Value::ParseFromText(TypeId::JSONB,
+                                    "{\"n\":" + std::to_string(i) + "}");
     EXPECT_TRUE(res.ok());
     return std::move(res).value();
   };
@@ -2488,18 +2507,18 @@ TEST(ColumnarManagerTest,
     if (i % 17 == 0) {
       return Value::Null(arr_i4);
     }
-    return Value::MakeArray(
-        arr_i4, {Value::MakeInt4(i), Value::Null(TypeId::INT4),
-                 Value::MakeInt4(i * 2)});
+    return Value::MakeArray(arr_i4,
+                            {Value::MakeInt4(i), Value::Null(TypeId::INT4),
+                             Value::MakeInt4(i * 2)});
   };
   auto make_struct = [&](int32_t i) -> Value {
     if (i % 13 == 0) {
       return Value::Null(struct_t);
     }
     return Value::MakeStruct(
-        struct_t,
-        {Value::MakeInt4(i), (i % 3 == 0) ? Value::Null(TypeId::TEXT)
-                                          : Value::MakeText("st_" + std::to_string(i))});
+        struct_t, {Value::MakeInt4(i),
+                   (i % 3 == 0) ? Value::Null(TypeId::TEXT)
+                                : Value::MakeText("st_" + std::to_string(i))});
   };
 
   {
@@ -2607,10 +2626,14 @@ TEST(ColumnarManagerTest,
         const Value v_jsonb = chunk.data(2).GetValue(r);
         const Value v_arr = chunk.data(3).GetValue(r);
         const Value v_struct = chunk.data(4).GetValue(r);
-        if (v_bytea.IsNull()) ++saw_null_bytea;
-        if (v_jsonb.IsNull()) ++saw_null_jsonb;
-        if (v_arr.IsNull()) ++saw_null_arr;
-        if (v_struct.IsNull()) ++saw_null_struct;
+        if (v_bytea.IsNull())
+          ++saw_null_bytea;
+        if (v_jsonb.IsNull())
+          ++saw_null_jsonb;
+        if (v_arr.IsNull())
+          ++saw_null_arr;
+        if (v_struct.IsNull())
+          ++saw_null_struct;
         EXPECT_EQ(v_bytea, make_bytea(id));
         EXPECT_EQ(v_jsonb, make_jsonb(id));
         EXPECT_EQ(v_arr, make_arr(id));

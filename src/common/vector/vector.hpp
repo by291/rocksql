@@ -138,11 +138,7 @@ class StringHeap {
 };
 
 // Physical representation tag for a `Vector`.
-enum class VectorType {
-  FLAT,
-  CONSTANT,
-  DICTIONARY
-};
+enum class VectorType { FLAT, CONSTANT, DICTIONARY };
 
 // Zero-branch read-only view unifying `FLAT`, `CONSTANT`, and `DICTIONARY`
 // `Vector` layouts for tight expression and operator loops.
@@ -209,17 +205,12 @@ class Vector;
 //     == type.StructFields().size()`, and every `struct_children[i]` is ALWAYS
 //     `VectorType::FLAT` with `capacity() >= capacity`.
 struct VectorBuffer {
-  using PayloadStorage = std::variant<
-      std::monostate,
-      std::vector<uint8_t>,
-      std::vector<int32_t>,
-      std::vector<int64_t>,
-      std::vector<double>,
-      std::vector<std::string_view>,
-      std::vector<Int128>,
-      std::vector<PgInterval>,
-      std::vector<PgUuid>,
-      std::vector<ListEntry>>;
+  using PayloadStorage =
+      std::variant<std::monostate, std::vector<uint8_t>, std::vector<int32_t>,
+                   std::vector<int64_t>, std::vector<double>,
+                   std::vector<std::string_view>, std::vector<Int128>,
+                   std::vector<PgInterval>, std::vector<PgUuid>,
+                   std::vector<ListEntry>>;
 
   VectorBuffer(LogicalType col_type, size_t cap);
   ~VectorBuffer();

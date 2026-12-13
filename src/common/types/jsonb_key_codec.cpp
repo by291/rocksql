@@ -222,7 +222,8 @@ void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
         std::string_view k;
         std::string_view v;
         const bool ok = ov.TryKey(i, &k) && ov.TryVal(i, &v);
-        binary_codec::AppendU32Be(out, static_cast<uint32_t>(ok ? k.size() : 0u));
+        binary_codec::AppendU32Be(out,
+                                  static_cast<uint32_t>(ok ? k.size() : 0u));
         if (ok) {
           out->append(k);
         }
@@ -288,7 +289,8 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
         num.neg = false;
         num.exp10 = exp10;
         num.sig_digits = std::move(sig).value();
-        num.raw = detail::FormatDecimalFromNormalized(false, num.exp10, num.sig_digits);
+        num.raw = detail::FormatDecimalFromNormalized(false, num.exp10,
+                                                      num.sig_digits);
         return JsonbNode::MakeNumber(std::move(num));
       }
 
@@ -300,8 +302,7 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
       std::string uninv;
       uninv.reserve(32);
       for (size_t i = 0; i < 4; ++i) {
-        uninv.push_back(
-            static_cast<char>(~static_cast<uint8_t>((*cursor)[i])));
+        uninv.push_back(static_cast<char>(~static_cast<uint8_t>((*cursor)[i])));
       }
       cursor->remove_prefix(4);
 
@@ -311,8 +312,7 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
         return st;
       }
       for (size_t i = 0; i < off; ++i) {
-        uninv.push_back(
-            static_cast<char>(~static_cast<uint8_t>((*cursor)[i])));
+        uninv.push_back(static_cast<char>(~static_cast<uint8_t>((*cursor)[i])));
       }
       cursor->remove_prefix(off);
 
@@ -330,7 +330,8 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
       num.neg = true;
       num.exp10 = exp10;
       num.sig_digits = std::move(sig).value();
-      num.raw = detail::FormatDecimalFromNormalized(true, num.exp10, num.sig_digits);
+      num.raw =
+          detail::FormatDecimalFromNormalized(true, num.exp10, num.sig_digits);
       return JsonbNode::MakeNumber(std::move(num));
     }
 
@@ -408,7 +409,8 @@ Status ScanInvertedNodeSpan(std::string_view buf, size_t* off, size_t depth) {
                          "Corrupt DESC JSONB key: truncated kind tag");
   }
 
-  const uint8_t asc_tag = static_cast<uint8_t>(~static_cast<uint8_t>(buf[*off]));
+  const uint8_t asc_tag =
+      static_cast<uint8_t>(~static_cast<uint8_t>(buf[*off]));
   ++(*off);
 
   auto read_inverted_be32 = [&](uint32_t* out) -> Status {
@@ -530,8 +532,7 @@ Result<std::string> DecodeJsonbAsc(std::string_view* cursor) {
   return EncodeNodeToBinary(node.value());
 }
 
-Result<size_t> ScanInvertedJsonbPayloadSpan(
-    std::string_view inverted_payload) {
+Result<size_t> ScanInvertedJsonbPayloadSpan(std::string_view inverted_payload) {
   size_t off = 0;
   if (Status st = ScanInvertedNodeSpan(inverted_payload, &off, /*depth=*/0);
       !st.ok()) {

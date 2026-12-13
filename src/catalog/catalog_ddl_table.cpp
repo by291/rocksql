@@ -55,13 +55,14 @@ namespace {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
   if (req.columns.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "table \"" + req.table_name +
-                             "\" must have at least one column");
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "table \"" + req.table_name + "\" must have at least one column");
   }
 
   TableCatalogEntry entry;
-  entry.schema_name = std::string(catalog_detail::NormalizeSchema(req.schema_name));
+  entry.schema_name =
+      std::string(catalog_detail::NormalizeSchema(req.schema_name));
   entry.table_name = req.table_name;
   entry.schema_version = 1;
   entry.columns.reserve(req.columns.size() +
@@ -103,9 +104,9 @@ namespace {
     const auto [it, inserted] =
         col_index_by_name.emplace(entry.columns.back().name, col_idx);
     if (!inserted) {
-      return Status::Error(SqlState::SYNTAX_ERROR,
-                           "column \"" + src.name +
-                               "\" specified more than once");
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "column \"" + src.name + "\" specified more than once");
     }
   }
 
@@ -128,17 +129,16 @@ namespace {
     for (const std::string& pk_name : req.pk_column_names) {
       const auto col_it = col_index_by_name.find(pk_name);
       if (col_it == col_index_by_name.end()) {
-        return Status::Error(SqlState::UNDEFINED_COLUMN,
-                             "column \"" + pk_name +
-                                 "\" named in key does not exist");
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + pk_name + "\" named in key does not exist");
       }
 
       const uint32_t pk_idx = col_it->second;
       if (!seen_pk_cols.insert(pk_idx).second) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            "column \"" + pk_name +
-                "\" appears twice in primary key constraint");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "column \"" + pk_name +
+                                 "\" appears twice in primary key constraint");
       }
 
       entry.columns[pk_idx].nullable = false;
@@ -161,10 +161,9 @@ namespace {
       entry.check_constraints.push_back(chk);
       if (!seen_check_names.insert(entry.check_constraints.back().name)
                .second) {
-        return Status::Error(
-            SqlState::DUPLICATE_OBJECT,
-            "constraint \"" + chk.name + "\" for relation \"" +
-                entry.table_name + "\" already exists");
+        return Status::Error(SqlState::DUPLICATE_OBJECT,
+                             "constraint \"" + chk.name + "\" for relation \"" +
+                                 entry.table_name + "\" already exists");
       }
     }
   }
@@ -195,9 +194,8 @@ namespace {
 // Transactional Table DDL Staging
 // =============================================================================
 
-Result<std::shared_ptr<const TableCatalogEntry>>
-CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
-                               Transaction* txn) {
+Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
+    const CreateTableRequest& req, Transaction* txn) {
   if (txn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "CatalogStore::CreateTableInTxn null Transaction");
@@ -268,24 +266,25 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
   // 1. Materialize inline/table `UNIQUE` constraint indexes.
   for (const CreateTableUniqueSpec& uq : req.unique_constraints) {
     if (uq.col_names.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR,
-                           "UNIQUE constraint must specify at least one column");
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "UNIQUE constraint must specify at least one column");
     }
     std::vector<IndexColumnDef> key_cols;
     key_cols.reserve(uq.col_names.size());
     std::unordered_set<uint32_t> seen_uq_cols;
     for (const std::string& col_name : uq.col_names) {
       const auto col_idx = new_entry.FindColumnIndex(col_name);
-      if (!col_idx.has_value() || catalog_detail::IsHiddenRowIdColumn(new_entry, *col_idx)) {
-        return Status::Error(SqlState::UNDEFINED_COLUMN,
-                             "column \"" + col_name +
-                                 "\" named in key does not exist");
+      if (!col_idx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(new_entry, *col_idx)) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + col_name + "\" named in key does not exist");
       }
       if (!seen_uq_cols.insert(*col_idx).second) {
         return Status::Error(
             SqlState::SYNTAX_ERROR,
-            "column \"" + col_name +
-                "\" appears twice in unique constraint");
+            "column \"" + col_name + "\" appears twice in unique constraint");
       }
       key_cols.push_back(IndexColumnDef{*col_idx, /*is_desc=*/false});
     }
@@ -316,12 +315,9 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
     }
 
     IndexCatalogEntry idx_entry{
-        iid_res.value(),
-        new_entry.table_id,
-        new_entry.schema_name,
-        std::move(idx_name),
-        /*is_unique=*/true,
-        std::move(key_cols),
+        iid_res.value(),         new_entry.table_id,
+        new_entry.schema_name,   std::move(idx_name),
+        /*is_unique=*/true,      std::move(key_cols),
         /*created_commit_ts=*/0,
         /*is_constraint=*/true,
     };
@@ -341,10 +337,9 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
 
     ColumnDef& col = new_entry.columns[spec.col_idx];
     if (col.type.id != TypeId::INT4 && col.type.id != TypeId::INT8) {
-      return Status::Error(
-          SqlState::DATATYPE_MISMATCH,
-          "identity or serial column \"" + col.name +
-              "\" must have integer or bigint type");
+      return Status::Error(SqlState::DATATYPE_MISMATCH,
+                           "identity or serial column \"" + col.name +
+                               "\" must have integer or bigint type");
     }
 
     CreateSequenceRequest sreq = spec.seq_options;
@@ -356,9 +351,8 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
                                                  base, reserved_names);
     } else if (reserved_names.contains(sreq.seq_name) ||
                snap->RelationNameExists(new_entry.schema_name, sreq.seq_name)) {
-      return Status::Error(
-          SqlState::DUPLICATE_TABLE,
-          "relation \"" + sreq.seq_name + "\" already exists");
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + sreq.seq_name + "\" already exists");
     }
     reserved_names.insert(sreq.seq_name);
 
@@ -383,9 +377,8 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
       col.default_expr_sql.reset();
       col.default_seq_refs.clear();
     } else {
-      const std::string qualified_seq =
-          QuoteSqlIdent(seq_entry.schema_name) + "." +
-          QuoteSqlIdent(seq_entry.seq_name);
+      const std::string qualified_seq = QuoteSqlIdent(seq_entry.schema_name) +
+                                        "." + QuoteSqlIdent(seq_entry.seq_name);
       col.default_expr_sql =
           "nextval('" + EscapeSqlSingleQuotes(qualified_seq) + "')";
       col.default_seq_refs = {DefaultSequenceRef{
@@ -404,7 +397,8 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
     child_col_ids.reserve(fk_spec.col_names.size());
     for (const std::string& cn : fk_spec.col_names) {
       const auto cidx = new_entry.FindColumnIndex(cn);
-      if (!cidx.has_value() || catalog_detail::IsHiddenRowIdColumn(new_entry, *cidx)) {
+      if (!cidx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(new_entry, *cidx)) {
         return Status::Error(
             SqlState::UNDEFINED_COLUMN,
             "column \"" + cn + "\" referenced in foreign key does not exist");
@@ -412,7 +406,8 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
       child_col_ids.push_back(new_entry.columns[*cidx].col_id);
     }
 
-    const std::string_view ref_schema = catalog_detail::NormalizeSchema(fk_spec.ref_schema);
+    const std::string_view ref_schema =
+        catalog_detail::NormalizeSchema(fk_spec.ref_schema);
     const bool is_self = (ref_schema == new_entry.schema_name &&
                           fk_spec.ref_table == new_entry.table_name);
     const TableCatalogEntry* parent_ptr = nullptr;
@@ -433,7 +428,8 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
     ref_col_ids.reserve(fk_spec.ref_col_names.size());
     for (const std::string& rcn : fk_spec.ref_col_names) {
       const auto ridx = parent_ptr->FindColumnIndex(rcn);
-      if (!ridx.has_value() || catalog_detail::IsHiddenRowIdColumn(*parent_ptr, *ridx)) {
+      if (!ridx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(*parent_ptr, *ridx)) {
         return Status::Error(
             SqlState::UNDEFINED_COLUMN,
             "column \"" + rcn + "\" referenced in foreign key does not exist");
@@ -496,9 +492,9 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
                          std::move(spb).value());
   }
 
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaTableKey(new_entry.table_id),
-          std::move(tbl_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(new_entry.table_id),
+                            std::move(tbl_pb).value());
       !st.ok()) {
     return st;
   }
@@ -547,10 +543,9 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     if (if_exists) {
       return Status::Ok();
     }
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "table \"" + std::string(norm_schema) + "." + std::string(name) +
-            "\" does not exist");
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "table \"" + std::string(norm_schema) + "." +
+                             std::string(name) + "\" does not exist");
   }
 
   const std::shared_ptr<const TableCatalogEntry> target =
@@ -650,10 +645,9 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
 
   // Record post-commit replica detachment when either the active staged entry
   // or the pre-existing committed entry carried a columnar replica.
-  const uint64_t target_rid =
-      target->columnar_replica.has_value()
-          ? target->columnar_replica->replica_id
-          : 0u;
+  const uint64_t target_rid = target->columnar_replica.has_value()
+                                  ? target->columnar_replica->replica_id
+                                  : 0u;
   uint64_t committed_rid = 0;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr &&
@@ -685,9 +679,8 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         "CatalogStore::TruncateTableInTxn called on non-active transaction");
   }
   if (txn->is_read_only()) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute TRUNCATE in a read-only transaction");
+    return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                         "cannot execute TRUNCATE in a read-only transaction");
   }
 
   auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
@@ -1018,13 +1011,12 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
-  const uint64_t old_replica_id =
-      cur->columnar_replica.has_value() ? cur->columnar_replica->replica_id
-                                        : 0u;
-  const uint64_t new_replica_id =
-      updated->columnar_replica.has_value()
-          ? updated->columnar_replica->replica_id
-          : 0u;
+  const uint64_t old_replica_id = cur->columnar_replica.has_value()
+                                      ? cur->columnar_replica->replica_id
+                                      : 0u;
+  const uint64_t new_replica_id = updated->columnar_replica.has_value()
+                                      ? updated->columnar_replica->replica_id
+                                      : 0u;
   if (old_replica_id != new_replica_id) {
     txn->ddl_journal().RecordColumnarReplicaOp(
         tid, new_replica_id, old_replica_id,

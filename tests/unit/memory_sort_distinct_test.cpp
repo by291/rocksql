@@ -70,18 +70,12 @@ class ScopedSpillTempDir {
 
 std::vector<LogicalType> AllThirteenTypes() {
   return {
-      LogicalType{TypeId::BOOLEAN},
-      LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT8},
-      LogicalType{TypeId::FLOAT8},
-      LogicalType{TypeId::TEXT},
-      LogicalType::Numeric(18, 4),
-      LogicalType{TypeId::DATE},
-      LogicalType{TypeId::TIMESTAMP},
-      LogicalType{TypeId::TIMESTAMPTZ},
-      LogicalType{TypeId::INTERVAL},
-      LogicalType{TypeId::UUID},
-      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::BOOLEAN},     LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},        LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::TEXT},        LogicalType::Numeric(18, 4),
+      LogicalType{TypeId::DATE},        LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ}, LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},        LogicalType{TypeId::BYTEA},
       LogicalType{TypeId::JSONB},
   };
 }
@@ -94,7 +88,8 @@ PgUuid MakeSampleUuid(uint8_t seed) {
   return u;
 }
 
-TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) {
+TEST(MemorySortDistinctUnitTest,
+     DecodeLiveRowToChunkAllThirteenTypesAndErrors) {
   const std::vector<LogicalType> schema = AllThirteenTypes();
 
   std::string binary_blob("ab\0cd\xff\0ef", 9);
@@ -131,8 +126,8 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
   TableCatalogEntry tbl;
   tbl.schema_version = 1;
   for (size_t i = 0; i < schema.size(); ++i) {
-    tbl.columns.emplace_back(static_cast<uint32_t>(i),
-                             "c" + std::to_string(i), schema[i], true);
+    tbl.columns.emplace_back(static_cast<uint32_t>(i), "c" + std::to_string(i),
+                             schema[i], true);
   }
 
   DataChunk chunk;
@@ -166,7 +161,8 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
       DecodeLiveRowToChunk(truncated, tbl, schema, all_proj, &chunk, 0).ok());
 }
 
-TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRoundTrip) {
+TEST(MemorySortDistinctUnitTest,
+     TupleDataCollectionInlineHeapLargeAndSpillRoundTrip) {
   RootMemoryPool mgr(0);
   {
     OperatorMemoryPool tracker(&mgr, 4ULL * 1024ULL * 1024ULL,
@@ -189,7 +185,8 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     const std::string jb_1 =
         Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb();
     const std::string jb_heap =
-        Value::ParseFromText(TypeId::JSONB, "{\"k\": \"val_exceeding_12_bytes\"}")
+        Value::ParseFromText(TypeId::JSONB,
+                             "{\"k\": \"val_exceeding_12_bytes\"}")
             .value()
             .GetJsonb();
     const std::string jb_1_0 =
@@ -253,14 +250,13 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
 
       ASSERT_TRUE(
           col.layout().DeserializeRowToBuffer(serialized, &row_buf).ok());
-      EXPECT_TRUE(
-          col.layout().EqualCompactRows(col.RowPtr(r), row_buf.Data()));
+      EXPECT_TRUE(col.layout().EqualCompactRows(col.RowPtr(r), row_buf.Data()));
 
-      ASSERT_TRUE(
-          col.layout()
-              .DeserializeRowToChunk(serialized, 0, types.size(), &direct_chunk,
-                                     static_cast<size_t>(r))
-              .ok());
+      ASSERT_TRUE(col.layout()
+                      .DeserializeRowToChunk(serialized, 0, types.size(),
+                                             &direct_chunk,
+                                             static_cast<size_t>(r))
+                      .ok());
     }
     direct_chunk.SetCardinality(3);
     EXPECT_EQ(direct_chunk.data(1).GetText(2), large_str);
@@ -301,7 +297,8 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 }
 
-TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparison) {
+TEST(MemorySortDistinctUnitTest,
+     CanonicalPgHashingEqualityAndTotalOrderComparison) {
   const std::vector<LogicalType> types = {
       LogicalType{TypeId::FLOAT8},
       LogicalType{TypeId::INTERVAL},
@@ -347,8 +344,10 @@ TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparis
 
   std::string scratch;
   for (uint64_t seed : {uint64_t{0}, uint64_t{0x9e3779b97f4a7c15ULL}}) {
-    const uint64_t h0_chunk = col.layout().HashChunkRow(chunk, 0, seed, &scratch);
-    const uint64_t h1_chunk = col.layout().HashChunkRow(chunk, 1, seed, &scratch);
+    const uint64_t h0_chunk =
+        col.layout().HashChunkRow(chunk, 0, seed, &scratch);
+    const uint64_t h1_chunk =
+        col.layout().HashChunkRow(chunk, 1, seed, &scratch);
     const uint64_t h0_compact =
         col.layout().HashCompactRow(col.RowPtr(0), seed, &scratch);
     const uint64_t h1_compact =
@@ -357,8 +356,10 @@ TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparis
     EXPECT_EQ(h0_chunk, h0_compact);
     EXPECT_EQ(h1_chunk, h1_compact);
 
-    const uint64_t h2 = col.layout().HashCompactRow(col.RowPtr(2), seed, &scratch);
-    const uint64_t h3 = col.layout().HashCompactRow(col.RowPtr(3), seed, &scratch);
+    const uint64_t h2 =
+        col.layout().HashCompactRow(col.RowPtr(2), seed, &scratch);
+    const uint64_t h3 =
+        col.layout().HashCompactRow(col.RowPtr(3), seed, &scratch);
     EXPECT_EQ(h2, h3);
     EXPECT_NE(h0_compact, h2);
   }
@@ -370,15 +371,19 @@ TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparis
 
   // PG FLOAT8 total order: finite < NaN, and NULLS FIRST/LAST override.
   const SortOrderSpec asc_nulls_last[1] = {{false, false}};
-  EXPECT_EQ(col.layout().CompareRows(col.RowPtr(0), col.RowPtr(1), asc_nulls_last),
-            0);
-  EXPECT_LT(col.layout().CompareRows(col.RowPtr(0), col.RowPtr(2), asc_nulls_last),
-            0);
-  EXPECT_EQ(col.layout().CompareRows(col.RowPtr(2), col.RowPtr(3), asc_nulls_last),
-            0);
+  EXPECT_EQ(
+      col.layout().CompareRows(col.RowPtr(0), col.RowPtr(1), asc_nulls_last),
+      0);
+  EXPECT_LT(
+      col.layout().CompareRows(col.RowPtr(0), col.RowPtr(2), asc_nulls_last),
+      0);
+  EXPECT_EQ(
+      col.layout().CompareRows(col.RowPtr(2), col.RowPtr(3), asc_nulls_last),
+      0);
 }
 
-TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracking) {
+TEST(MemorySortDistinctUnitTest,
+     LinearProbingHashTableHighVolumeAndMemoryTracking) {
   RootMemoryPool mgr(0);
   {
     OperatorMemoryPool tracker(&mgr, 64ULL * 1024ULL * 1024ULL,
@@ -399,9 +404,8 @@ TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracki
     for (size_t i = 0; i < kTotalKeys; ++i) {
       const uint64_t key = static_cast<uint64_t>(i);
       const uint64_t h = mix(key);
-      auto [ptr, inserted] = ht.Emplace(h, key, [&](uint64_t existing) {
-        return existing == key;
-      });
+      auto [ptr, inserted] = ht.Emplace(
+          h, key, [&](uint64_t existing) { return existing == key; });
       ASSERT_TRUE(inserted);
       ASSERT_NE(ptr, nullptr);
       EXPECT_EQ(*ptr, key);
@@ -420,9 +424,8 @@ TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracki
       ASSERT_NE(found, nullptr);
       EXPECT_EQ(*found, key);
 
-      auto [ptr, inserted] = ht.Emplace(h, key + 999999, [&](uint64_t existing) {
-        return existing == key;
-      });
+      auto [ptr, inserted] = ht.Emplace(
+          h, key + 999999, [&](uint64_t existing) { return existing == key; });
       EXPECT_FALSE(inserted);
       EXPECT_EQ(*ptr, key);
     }
@@ -440,7 +443,8 @@ TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracki
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 }
 
-TEST(MemorySortDistinctUnitTest, RootMemoryPoolConcurrentReserveReleaseAndLimit) {
+TEST(MemorySortDistinctUnitTest,
+     RootMemoryPoolConcurrentReserveReleaseAndLimit) {
   constexpr uint64_t kLimit = 1024ULL * 1024ULL;  // 1 MiB
   RootMemoryPool mgr(kLimit);
 
@@ -539,8 +543,7 @@ TEST(MemorySortDistinctUnitTest, SpillStreamMultiRunNewRangeReader) {
 }
 
 TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
-  const LogicalType arr_int4 =
-      LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType arr_int4 = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_t = LogicalType::Struct(
       {{"a", LogicalType{TypeId::INT4}}, {"b", LogicalType{TypeId::TEXT}}},
       "hash_pair", 20001);
@@ -583,8 +586,10 @@ TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
   chunk.data(7).SetValue(0, Value::MakeTimestampTz(2000000));
   chunk.data(8).SetValue(0, Value::MakeInterval(PgInterval{1, 0, 0}));
   chunk.data(9).SetValue(0, Value::MakeUuid(uuid1));
-  chunk.data(10).SetValue(0, Value::MakeText("xxh3_long_text_payload_0123456789"));
-  chunk.data(11).SetValue(0, Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
+  chunk.data(10).SetValue(0,
+                          Value::MakeText("xxh3_long_text_payload_0123456789"));
+  chunk.data(11).SetValue(0,
+                          Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
   chunk.data(12).SetValue(0, Value::ParseFromText(TypeId::JSONB, "1").value());
   chunk.data(13).SetValue(
       0, Value::MakeArray(arr_int4, {Value::MakeInt4(10), Value::Null(),
@@ -604,9 +609,12 @@ TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
   chunk.data(7).SetValue(1, Value::MakeTimestampTz(2000000));
   chunk.data(8).SetValue(1, Value::MakeInterval(PgInterval{0, 30, 0}));
   chunk.data(9).SetValue(1, Value::MakeUuid(uuid1));
-  chunk.data(10).SetValue(1, Value::MakeText("xxh3_long_text_payload_0123456789"));
-  chunk.data(11).SetValue(1, Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
-  chunk.data(12).SetValue(1, Value::ParseFromText(TypeId::JSONB, "1.0").value());
+  chunk.data(10).SetValue(1,
+                          Value::MakeText("xxh3_long_text_payload_0123456789"));
+  chunk.data(11).SetValue(1,
+                          Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
+  chunk.data(12).SetValue(1,
+                          Value::ParseFromText(TypeId::JSONB, "1.0").value());
   chunk.data(13).SetValue(
       1, Value::MakeArray(arr_int4, {Value::MakeInt4(10), Value::Null(),
                                      Value::MakeInt4(30)}));
@@ -618,8 +626,8 @@ TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
   for (size_t c = 0; c < types.size(); ++c) {
     chunk.data(c).SetNull(2);
   }
-  chunk.data(3).SetValue(2, Value::MakeFloat8(
-                                std::numeric_limits<double>::quiet_NaN()));
+  chunk.data(3).SetValue(
+      2, Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
   chunk.SetCardinality(3);
 
   col.AppendChunk(chunk);
@@ -637,14 +645,12 @@ TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
                                       &scratch);
 
     for (size_t r = 0; r < 3; ++r) {
-      const uint64_t h_chunk =
-          col.layout().HashChunkRowRange(chunk, r, 0, types.size(), seed,
-                                         &scratch);
+      const uint64_t h_chunk = col.layout().HashChunkRowRange(
+          chunk, r, 0, types.size(), seed, &scratch);
       const uint64_t h_vec =
           col.layout().HashVectorTuple(chunk.columns(), r, seed, &scratch);
-      const uint64_t h_compact_range =
-          col.layout().HashCompactRowRange(col.RowPtr(r), 0, types.size(), seed,
-                                           &scratch);
+      const uint64_t h_compact_range = col.layout().HashCompactRowRange(
+          col.RowPtr(r), 0, types.size(), seed, &scratch);
       const uint64_t h_compact_cols = col.layout().HashCompactRowCols(
           col.RowPtr(r), all_cols, seed, &scratch);
 

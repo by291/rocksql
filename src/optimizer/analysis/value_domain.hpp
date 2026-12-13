@@ -59,14 +59,12 @@ class ValueDomain {
   // Tightens `col > v` / `col >= v`. Returns true iff the lower bound became
   // strictly tighter. Updates contradiction state; when `pin_singleton` is
   // true and `lower == upper` with both inclusive, pins `eq_const_`.
-  bool TightenLower(const Value& v, bool inclusive,
-                    bool pin_singleton = false);
+  bool TightenLower(const Value& v, bool inclusive, bool pin_singleton = false);
 
   // Tightens `col < v` / `col <= v`. Returns true iff the upper bound became
   // strictly tighter. Updates contradiction state; when `pin_singleton` is
   // true and `lower == upper` with both inclusive, pins `eq_const_`.
-  bool TightenUpper(const Value& v, bool inclusive,
-                    bool pin_singleton = false);
+  bool TightenUpper(const Value& v, bool inclusive, bool pin_singleton = false);
 
   // Pins `col = v`. When `tighten_bounds` is true, also tightens both
   // `lower_` and `upper_` to `[v, v]`. Marks contradicted if an unequal

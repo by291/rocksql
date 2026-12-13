@@ -34,19 +34,18 @@ uint64_t ReadBeU64(const char* p) noexcept {
   return binary_codec::DecodeU64Be(p);
 }
 
-Status ValidateWireFormatCodes(
-    const std::vector<int16_t>& formats, size_t expected_count,
-    std::string_view kind_name,
-    std::span<const LogicalType> param_types = {}) {
+Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
+                               size_t expected_count,
+                               std::string_view kind_name,
+                               std::span<const LogicalType> param_types = {}) {
   // PG v3 format code rules:
   //   - 0 entries: default text (0) for all items
   //   - 1 entry:   broadcast format code to all items
   //   - N entries: 1:1 per item
   if (formats.size() > 1 && formats.size() != expected_count) {
-    return Status::Errorf(
-        SqlState::PROTOCOL_VIOLATION,
-        "bind message has {} {} format codes but expected {}", formats.size(),
-        kind_name, expected_count);
+    return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
+                          "bind message has {} {} format codes but expected {}",
+                          formats.size(), kind_name, expected_count);
   }
 
   for (size_t i = 0; i < formats.size(); ++i) {
@@ -179,10 +178,9 @@ Status PayloadReader::ReadInt32(int32_t* out) {
 Status PayloadReader::ReadCString(std::string* out) {
   const size_t nul = payload_.find('\0', pos_);
   if (nul == std::string_view::npos) {
-    return Status::Error(
-        SqlState::PROTOCOL_VIOLATION,
-        "malformed PostgreSQL " + std::string(msg_name_) +
-            " message: unterminated string");
+    return Status::Error(SqlState::PROTOCOL_VIOLATION,
+                         "malformed PostgreSQL " + std::string(msg_name_) +
+                             " message: unterminated string");
   }
   out->assign(payload_.data() + pos_, nul - pos_);
   pos_ = nul + 1;
@@ -200,19 +198,17 @@ Status PayloadReader::ReadBytes(size_t len, std::string* out) {
 
 Status PayloadReader::EnsureFullyConsumed() const {
   if (pos_ != payload_.size()) {
-    return Status::Error(
-        SqlState::PROTOCOL_VIOLATION,
-        "malformed PostgreSQL " + std::string(msg_name_) +
-            " message: unexpected trailing bytes");
+    return Status::Error(SqlState::PROTOCOL_VIOLATION,
+                         "malformed PostgreSQL " + std::string(msg_name_) +
+                             " message: unexpected trailing bytes");
   }
   return Status::Ok();
 }
 
 Status PayloadReader::Truncated(std::string_view field) const {
-  return Status::Error(
-      SqlState::PROTOCOL_VIOLATION,
-      "truncated PostgreSQL " + std::string(msg_name_) +
-          " message while reading " + std::string(field));
+  return Status::Error(SqlState::PROTOCOL_VIOLATION,
+                       "truncated PostgreSQL " + std::string(msg_name_) +
+                           " message while reading " + std::string(field));
 }
 
 // -----------------------------------------------------------------------------
@@ -251,7 +247,9 @@ size_t PgWireBatchSink::MaxRowsRemaining() const noexcept {
   return (rows_emitted_ < max_rows_) ? (max_rows_ - rows_emitted_) : 0;
 }
 
-void PgWireBatchSink::OnPortalSuspended() { AppendPortalSuspended(&pkt_); }
+void PgWireBatchSink::OnPortalSuspended() {
+  AppendPortalSuspended(&pkt_);
+}
 
 void PgWireBatchSink::OnCommandComplete(std::string_view command_tag) {
   AppendCommandComplete(&pkt_, command_tag);

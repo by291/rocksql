@@ -84,10 +84,9 @@ void StorageWriteBatch::DeleteRangeUdt(std::string_view start_key,
   rocksdb::EncodeU64Ts(ts, &ts_buf);
   rocksdb::ColumnFamilyHandle* cf =
       impl_->engine->impl_->DataCfForKey(start_key);
-  impl_->batch.DeleteRange(cf,
-                           rocksdb::Slice(start_key.data(), start_key.size()),
-                           rocksdb::Slice(end_key.data(), end_key.size()),
-                           rocksdb::Slice(ts_buf));
+  impl_->batch.DeleteRange(
+      cf, rocksdb::Slice(start_key.data(), start_key.size()),
+      rocksdb::Slice(end_key.data(), end_key.size()), rocksdb::Slice(ts_buf));
 }
 
 void StorageWriteBatch::PutSys(std::string_view key, std::string_view value) {
@@ -111,9 +110,8 @@ Status StorageWriteBatch::AppendFrom(const StorageWriteBatch& other) {
         SqlState::INTERNAL_ERROR,
         "StorageWriteBatch::AppendFrom cannot append a batch into itself");
   }
-  if (impl_ == nullptr || other.impl_ == nullptr ||
-      impl_->engine == nullptr || impl_->engine != other.impl_->engine ||
-      impl_->engine->impl_ == nullptr) {
+  if (impl_ == nullptr || other.impl_ == nullptr || impl_->engine == nullptr ||
+      impl_->engine != other.impl_->engine || impl_->engine->impl_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "StorageWriteBatch::AppendFrom requires batches on the same engine");
@@ -389,9 +387,9 @@ class RocksStorageIterator final : public StorageIterator {
 
   Status status() const override {
     if (iter_ == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RocksStorageIterator failed to allocate underlying RocksDB iterator");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RocksStorageIterator failed to allocate underlying "
+                           "RocksDB iterator");
     }
     const rocksdb::Status st = iter_->status();
     if (!st.ok()) {
@@ -520,9 +518,9 @@ class RocksPlainStorageIterator final : public StorageIterator {
 Result<std::optional<std::string>> RocksEngine::GetSys(
     std::string_view key) const {
   std::string value;
-  const rocksdb::Status status = impl_->db->Get(
-      rocksdb::ReadOptions(), impl_->cf_sys,
-      rocksdb::Slice(key.data(), key.size()), &value);
+  const rocksdb::Status status =
+      impl_->db->Get(rocksdb::ReadOptions(), impl_->cf_sys,
+                     rocksdb::Slice(key.data(), key.size()), &value);
 
   if (status.IsNotFound()) {
     return std::optional<std::string>{std::nullopt};
@@ -585,8 +583,8 @@ Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {
   write_opts.sync = sync_wal;
   write_opts.disableWAL = false;
 
-  const rocksdb::Status status = impl_->db->Write(write_opts,
-                                                  &batch->impl_->batch);
+  const rocksdb::Status status =
+      impl_->db->Write(write_opts, &batch->impl_->batch);
   if (!status.ok()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksDB WriteBatch failed: " + status.ToString());
@@ -807,7 +805,8 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
     read_opts.total_order_seek = true;
   }
 
-  std::unique_ptr<rocksdb::Iterator> iter(impl_->db->NewIterator(read_opts, cf));
+  std::unique_ptr<rocksdb::Iterator> iter(
+      impl_->db->NewIterator(read_opts, cf));
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -816,10 +815,9 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
 
   iter->Seek(rocksdb::Slice(logical_key.data(), logical_key.size()));
   if (!iter->status().ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::HasPutInTimestampRange seek failed: " +
-            iter->status().ToString());
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::HasPutInTimestampRange seek failed: " +
+                             iter->status().ToString());
   }
 
   if (!iter->Valid()) {

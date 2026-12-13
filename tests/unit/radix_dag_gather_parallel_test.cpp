@@ -74,8 +74,8 @@ TEST(RadixDagGatherParallelTest,
   std::atomic<uint32_t> gate_arrived{0};
 
   for (int i = 0; i < 2; ++i) {
-    ASSERT_TRUE(pool.SubmitAsync(
-        WorkloadTier::L2_OLAP, pool.NextFairKey(), [&]() {
+    ASSERT_TRUE(
+        pool.SubmitAsync(WorkloadTier::L2_OLAP, pool.NextFairKey(), [&]() {
           gate_arrived.fetch_add(1, std::memory_order_acq_rel);
           std::unique_lock<std::mutex> lk(gate_mu);
           gate_cv.wait(lk, [&]() { return gate_open; });
@@ -166,7 +166,8 @@ TEST(RadixDagGatherParallelTest,
       pool.SubmitAsync(WorkloadTier::L2_OLAP, pool.NextFairKey(), []() {}));
 }
 
-TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
+TEST(RadixDagGatherParallelTest,
+     TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   OperatorMemoryPool tracker_a(&mgr, 16ULL * 1024ULL * 1024ULL,
                                /*is_spillable=*/true);
@@ -347,7 +348,8 @@ class StubParallelFinalizeSink final : public PhysicalSink {
 
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
 
-  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override {
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink()
+      const override {
     return std::make_unique<StubParallelFinalizeSink>(false, nullptr);
   }
 
@@ -452,9 +454,9 @@ bool IsPrefixFreeRelativeToBounds(std::string_view lo, std::string_view hi,
 
 std::filesystem::path MakeTempTestDir(const std::string& tag) {
   static std::atomic<uint64_t> seq{0};
-  const auto dir = std::filesystem::temp_directory_path() /
-                   ("rocksql_p54b_" + tag + "_" +
-                    std::to_string(seq.fetch_add(1)));
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_p54b_" + tag + "_" + std::to_string(seq.fetch_add(1)));
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -555,7 +557,8 @@ TEST(RadixDagGatherParallelTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
   }
 }
 
-TEST(RadixDagGatherParallelTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
+TEST(RadixDagGatherParallelTest,
+     DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
   // Part A: `allow_wait = true` — 1 hot range `[0, 10000)` + 3 empty ranges;
   // idle workers must trigger dynamic splits and steal disjoint sub-ranges.
   {
@@ -586,50 +589,50 @@ TEST(RadixDagGatherParallelTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode)
     std::atomic<uint32_t> workers_with_work{0};
 
     CooperativeScheduler pool(CooperativeSchedulerConfig{
-      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
     Status st = pool.RunParallel(
         4, WorkloadTier::L2_OLAP, nullptr, [&](uint32_t wid) -> Status {
-      uint64_t local_processed = 0;
-      KeyRange rng;
-      while (queue.ClaimRange(wid, &rng)) {
-        std::string local_end = rng.end_key;
-        auto decode_be = [](const std::string& s) -> uint32_t {
-          uint32_t v = 0;
-          for (size_t i = 0; i < 4; ++i) {
-            v = (v << 8) |
-                (i < s.size() ? static_cast<uint8_t>(s[i]) : 0u);
-          }
-          return v;
-        };
+          uint64_t local_processed = 0;
+          KeyRange rng;
+          while (queue.ClaimRange(wid, &rng)) {
+            std::string local_end = rng.end_key;
+            auto decode_be = [](const std::string& s) -> uint32_t {
+              uint32_t v = 0;
+              for (size_t i = 0; i < 4; ++i) {
+                v = (v << 8) | (i < s.size() ? static_cast<uint8_t>(s[i]) : 0u);
+              }
+              return v;
+            };
 
-        uint32_t cur = decode_be(rng.start_key);
-        uint64_t rows_in_range = 0;
+            uint32_t cur = decode_be(rng.start_key);
+            uint64_t rows_in_range = 0;
 
-        while (cur < 10000) {
-          const std::string cur_key = encode_key(cur);
-          if (cur_key >= local_end) {
-            break;
-          }
-          seen[cur].fetch_add(1, std::memory_order_relaxed);
-          ++cur;
-          ++rows_in_range;
-          ++local_processed;
+            while (cur < 10000) {
+              const std::string cur_key = encode_key(cur);
+              if (cur_key >= local_end) {
+                break;
+              }
+              seen[cur].fetch_add(1, std::memory_order_relaxed);
+              ++cur;
+              ++rows_in_range;
+              ++local_processed;
 
-          if ((rows_in_range % 1024) == 0 && cur < 10000) {
-            const std::string next_key = encode_key(cur);
-            if (next_key < local_end) {
-              queue.MaybeSplitActive(wid, next_key, &local_end, rows_in_range);
+              if ((rows_in_range % 1024) == 0 && cur < 10000) {
+                const std::string next_key = encode_key(cur);
+                if (next_key < local_end) {
+                  queue.MaybeSplitActive(wid, next_key, &local_end,
+                                         rows_in_range);
+                }
+              }
             }
+            queue.MarkWorkerInactive(wid);
           }
-        }
-        queue.MarkWorkerInactive(wid);
-      }
 
-      if (local_processed > 0) {
-        workers_with_work.fetch_add(1, std::memory_order_relaxed);
-      }
-      return Status::Ok();
-    });
+          if (local_processed > 0) {
+            workers_with_work.fetch_add(1, std::memory_order_relaxed);
+          }
+          return Status::Ok();
+        });
     ASSERT_TRUE(st.ok()) << st.message();
 
     // Every key `[0, 10000)` processed strictly once; multiple workers helped.
@@ -663,7 +666,8 @@ TEST(RadixDagGatherParallelTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode)
   }
 }
 
-TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
+TEST(RadixDagGatherParallelTest,
+     ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
   const auto dir = MakeTempTestDir("scan_split_parity");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -680,7 +684,8 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
   Session& sess = *sess_opt;
 
   ASSERT_TRUE(
-      sess.Execute("CREATE TABLE t_int (id INT PRIMARY KEY, grp INT, payload TEXT)")
+      sess.Execute(
+              "CREATE TABLE t_int (id INT PRIMARY KEY, grp INT, payload TEXT)")
           .ok());
   ASSERT_TRUE(sess.Execute("CREATE INDEX idx_t_int_grp ON t_int (grp)").ok());
   ASSERT_TRUE(
@@ -700,9 +705,10 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
             ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
             .ok());
     ASSERT_TRUE(
-        sess.Execute("INSERT INTO t_txt SELECT 'key_' || lpad(g::TEXT, 6, '0'), g "
-                     "FROM generate_series(" +
-                     std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
+        sess.Execute(
+                "INSERT INTO t_txt SELECT 'key_' || lpad(g::TEXT, 6, '0'), g "
+                "FROM generate_series(" +
+                std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
             .ok());
     ASSERT_TRUE(
         RocksEngineTestAccess::Db(db->engine())
@@ -713,11 +719,11 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
   ASSERT_TRUE(sess.Execute("ANALYZE t_int").ok());
   ASSERT_TRUE(sess.Execute("ANALYZE t_txt").ok());
 
-  auto query_one = [&](const std::string& sql, int workers) -> std::vector<Value> {
-    EXPECT_TRUE(
-        sess.Execute("SET max_parallel_workers_per_gather = " +
-                     std::to_string(workers))
-            .ok());
+  auto query_one = [&](const std::string& sql,
+                       int workers) -> std::vector<Value> {
+    EXPECT_TRUE(sess.Execute("SET max_parallel_workers_per_gather = " +
+                             std::to_string(workers))
+                    .ok());
     auto res = sess.Execute(sql);
     EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
     if (!res.ok() || res.value().empty() || res.value()[0].rows.empty()) {
@@ -754,7 +760,8 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
 // Task 3: Radix-Partitioned Parallel Finalize for HashAggSink & SortSink
 // -----------------------------------------------------------------------------
 
-TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
+TEST(RadixDagGatherParallelTest,
+     HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
@@ -806,10 +813,8 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
     }
 
     state->output_types = {
-        LogicalType{TypeId::INT4},
-        LogicalType{TypeId::INT8},
-        LogicalType{TypeId::INT8},
-        LogicalType{TypeId::FLOAT8},
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::FLOAT8},
         LogicalType{TypeId::TEXT},
     };
     return std::make_unique<HashAggSink>(std::move(state), std::move(gb),
@@ -994,7 +999,8 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
   std::filesystem::remove_all(spill_dir);
 }
 
-TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
+TEST(RadixDagGatherParallelTest,
+     SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
@@ -1009,10 +1015,10 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
   auto make_sort_sink = [&](std::shared_ptr<SortState> state,
                             const ExecContext* ctx) {
     std::vector<PhysicalOrderByItem> ob;
-    ob.push_back(PhysicalOrderByItem{
-        std::make_unique<PhysicalColumnRefExpr>(uint32_t{0},
-                                                LogicalType{TypeId::INT8}),
-        /*is_desc=*/false, /*nulls_first=*/true});
+    ob.push_back(
+        PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                uint32_t{0}, LogicalType{TypeId::INT8}),
+                            /*is_desc=*/false, /*nulls_first=*/true});
     return std::make_unique<SortSink>(std::move(state), std::move(ob), schema,
                                       ctx);
   };
@@ -1249,7 +1255,8 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
 // Task 4: Radix-Partitioned Parallel Finalize for HashJoinBuildSink
 // -----------------------------------------------------------------------------
 
-TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
+TEST(RadixDagGatherParallelTest,
+     HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
@@ -1283,15 +1290,13 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
                              LogicalType{TypeId::BOOLEAN}};
       state->mark_uncorrelated_equi = true;
     } else if (jt == JoinType::SINGLE) {
-      state->output_types = {LogicalType{TypeId::INT4},
-                             LogicalType{TypeId::INT8},
-                             LogicalType{TypeId::INT4},
-                             LogicalType{TypeId::INT8}};
+      state->output_types = {
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8}};
     } else {
-      state->output_types = {LogicalType{TypeId::INT4},
-                             LogicalType{TypeId::INT8},
-                             LogicalType{TypeId::INT4},
-                             LogicalType{TypeId::INT8}};
+      state->output_types = {
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8}};
     }
     state->null_safe_keys = {false};
     state->InitLayouts({LogicalType{TypeId::INT4}});
@@ -1336,8 +1341,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
         } else {
           // For `SINGLE` join, keep keys strictly unique; otherwise include
           // duplicate keys (`idx % (count * 2)`).
-          const int32_t key =
-              unique_keys ? (idx + 1) : ((idx % 3000) + 1);
+          const int32_t key = unique_keys ? (idx + 1) : ((idx % 3000) + 1);
           chunk.data(0).SetInt4(r, key);
         }
         chunk.data(1).SetInt8(r, static_cast<int64_t>(idx));
@@ -1378,8 +1382,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     int emitted = 0;
     while (emitted < probe_rows) {
       in.Reset();
-      const size_t n =
-          static_cast<size_t>(std::min(256, probe_rows - emitted));
+      const size_t n = static_cast<size_t>(std::min(256, probe_rows - emitted));
       for (size_t r = 0; r < n; ++r) {
         const int idx = emitted + static_cast<int>(r);
         if ((idx % 199) == 0) {
@@ -1490,14 +1493,16 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
       auto rf = par_ctx.state.runtime_filters->Find(0);
       ASSERT_NE(rf, nullptr);
       EXPECT_TRUE(rf->published);
-      EXPECT_FALSE(rf->MayContainValue(Value::MakeInt4(1)));  // idx%3000==0 => NULL
+      EXPECT_FALSE(
+          rf->MayContainValue(Value::MakeInt4(1)));  // idx%3000==0 => NULL
       EXPECT_TRUE(rf->MayContainValue(Value::MakeInt4(2)));
       EXPECT_TRUE(rf->MayContainValue(Value::MakeInt4(3000)));
       EXPECT_FALSE(rf->MayContainValue(Value::MakeInt4(999999)));
     }
 
     auto par_probe = make_probe_op(par_state, &par_ctx);
-    const auto par_res = run_probe_checksum(par_probe.get(), /*probe_rows=*/2000);
+    const auto par_res =
+        run_probe_checksum(par_probe.get(), /*probe_rows=*/2000);
     par_state->Cleanup();
 
     // Compare against 1-worker sequential build.
@@ -1512,7 +1517,8 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     }
     ASSERT_TRUE(seq_sink->Finalize().ok());
     auto seq_probe = make_probe_op(seq_state, &seq_ctx);
-    const auto seq_res = run_probe_checksum(seq_probe.get(), /*probe_rows=*/2000);
+    const auto seq_res =
+        run_probe_checksum(seq_probe.get(), /*probe_rows=*/2000);
     seq_state->Cleanup();
 
     EXPECT_EQ(par_res, seq_res) << "JoinType=" << static_cast<int>(jt);
@@ -1545,7 +1551,8 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     EXPECT_TRUE(par_state->spilled);
 
     auto par_probe = make_probe_op(par_state, &par_ctx);
-    const auto par_res = run_probe_checksum(par_probe.get(), /*probe_rows=*/1200);
+    const auto par_res =
+        run_probe_checksum(par_probe.get(), /*probe_rows=*/1200);
     par_state->Cleanup();
 
     ExecContext seq_ctx;
@@ -1559,7 +1566,8 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     }
     ASSERT_TRUE(seq_sink->Finalize().ok());
     auto seq_probe = make_probe_op(seq_state, &seq_ctx);
-    const auto seq_res = run_probe_checksum(seq_probe.get(), /*probe_rows=*/1200);
+    const auto seq_res =
+        run_probe_checksum(seq_probe.get(), /*probe_rows=*/1200);
     seq_state->Cleanup();
 
     EXPECT_EQ(par_res, seq_res) << "Spilled JoinType=" << static_cast<int>(jt);
@@ -1643,8 +1651,7 @@ TEST(RadixDagGatherParallelTest,
             const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
             int prev_max = max_concurrent.load(std::memory_order_relaxed);
             while (cur > prev_max &&
-                   !max_concurrent.compare_exchange_weak(prev_max, cur)) {
-            }
+                   !max_concurrent.compare_exchange_weak(prev_max, cur)) {}
             {
               std::unique_lock<std::mutex> lk(barrier_mu);
               ++arrived;
@@ -1876,7 +1883,8 @@ TEST(RadixDagGatherParallelTest,
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (uint32_t bi = 0; bi < 4; ++bi) {
       auto p = std::make_unique<Pipeline>(
-          std::make_unique<BranchSeqSource>(static_cast<int32_t>(bi * 100), 100),
+          std::make_unique<BranchSeqSource>(static_cast<int32_t>(bi * 100),
+                                            100),
           std::vector<std::unique_ptr<PhysicalOperator>>{},
           std::make_unique<UnionSink>(ustate, bi, 4u));
       p->SetExecContext(ctx.get());
@@ -1908,7 +1916,8 @@ TEST(RadixDagGatherParallelTest,
   }
 }
 
-TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
+TEST(RadixDagGatherParallelTest,
+     SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p54b_dag_sql_" +
@@ -1925,7 +1934,8 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
   std::optional<Session> sess_opt;
   sess_opt.emplace(db.get());
   Session& sess = *sess_opt;
-  auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
+  auto run_sql =
+      [&](const std::string& sql) -> std::vector<std::vector<Value>> {
     auto res = sess.Execute(sql);
     EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
     if (!res.ok() || res.value().empty()) {
@@ -1938,23 +1948,23 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
   run_sql("CREATE TABLE d2 (id INT PRIMARY KEY, v INT)");
   run_sql("CREATE TABLE d3 (id INT PRIMARY KEY, v INT)");
   run_sql("CREATE TABLE empty_dim (id INT PRIMARY KEY, v INT)");
-  run_sql("CREATE TABLE fact (id INT PRIMARY KEY, k1 INT, k2 INT, k3 INT, val INT)");
+  run_sql(
+      "CREATE TABLE fact (id INT PRIMARY KEY, k1 INT, k2 INT, k3 INT, val "
+      "INT)");
   run_sql("CREATE TABLE snow_mid (id INT PRIMARY KEY, k3 INT, v INT)");
 
-  run_sql(
-      "INSERT INTO d1 SELECT g, g * 2 FROM generate_series(1, 200) AS g");
-  run_sql(
-      "INSERT INTO d2 SELECT g, g * 3 FROM generate_series(1, 200) AS g");
-  run_sql(
-      "INSERT INTO d3 SELECT g, g * 5 FROM generate_series(1, 100) AS g");
+  run_sql("INSERT INTO d1 SELECT g, g * 2 FROM generate_series(1, 200) AS g");
+  run_sql("INSERT INTO d2 SELECT g, g * 3 FROM generate_series(1, 200) AS g");
+  run_sql("INSERT INTO d3 SELECT g, g * 5 FROM generate_series(1, 100) AS g");
   run_sql(
       "INSERT INTO snow_mid SELECT g, (g % 100) + 1, g * 7 "
       "FROM generate_series(1, 300) AS g");
   run_sql(
       "INSERT INTO fact SELECT g, (g % 200) + 1, (g % 200) + 1, "
       "(g % 100) + 1, g FROM generate_series(1, 2000) AS g");
-  run_sql("ANALYZE d1; ANALYZE d2; ANALYZE d3; ANALYZE empty_dim; "
-          "ANALYZE snow_mid; ANALYZE fact;");
+  run_sql(
+      "ANALYZE d1; ANALYZE d2; ANALYZE d3; ANALYZE empty_dim; "
+      "ANALYZE snow_mid; ANALYZE fact;");
 
   // 1. Inspect lowered DAG for 3-dimension star INNER JOIN under default
   // `enable_aqe = on`: sibling `is_hash_join_build` stages MUST have disjoint
@@ -1976,8 +1986,8 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
     ASSERT_TRUE(logical.ok());
     auto opt = Planner::OptimizeLogicalPlan(
         std::move(logical).value(), db->catalog()->View(), txn->read_ts());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, db->catalog()->View(), txn->read_ts());
+    auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View(),
+                                            txn->read_ts());
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
@@ -2071,8 +2081,8 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
     ASSERT_TRUE(logical.ok());
     auto opt = Planner::OptimizeLogicalPlan(
         std::move(logical).value(), db->catalog()->View(), txn->read_ts());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, db->catalog()->View(), txn->read_ts());
+    auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View(),
+                                            txn->read_ts());
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
@@ -2134,8 +2144,8 @@ TEST(RadixDagGatherParallelTest,
     }
 
     [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
-      const uint64_t start = gs_->next_row.fetch_add(
-          kStandardVectorSize, std::memory_order_relaxed);
+      const uint64_t start = gs_->next_row.fetch_add(kStandardVectorSize,
+                                                     std::memory_order_relaxed);
       if (start >= gs_->total_rows) {
         chunk->Reset();
         return SourceResult::FINISHED;
@@ -2145,8 +2155,8 @@ TEST(RadixDagGatherParallelTest,
       const size_t n = static_cast<size_t>(end - start);
       chunk->Reset();
       for (size_t i = 0; i < n; ++i) {
-        chunk->data(0).SetValue(i,
-                                Value::MakeInt4(static_cast<int32_t>(start + i)));
+        chunk->data(0).SetValue(
+            i, Value::MakeInt4(static_cast<int32_t>(start + i)));
       }
       chunk->SetCardinality(n);
       return SourceResult::HAVE_MORE_OUTPUT;
@@ -2255,7 +2265,8 @@ TEST(RadixDagGatherParallelTest,
     ASSERT_GT(first.size(), 0u);
     EXPECT_TRUE(p->IsUsingParallelGather());
     for (size_t r = 0; r < first.size(); ++r) {
-      portal_sum[i] += static_cast<uint64_t>(first.data(0).GetValue(r).GetInt4());
+      portal_sum[i] +=
+          static_cast<uint64_t>(first.data(0).GetValue(r).GetInt4());
     }
     portal_rows[i] += first.size();
     portals.push_back(std::move(p));
@@ -2335,8 +2346,8 @@ TEST(RadixDagGatherParallelTest,
   //    cleanly from parallel Gather into post-gather unmatched `Drain()` with
   //    exact row parity against sequential execution.
   for (JoinType jt : {JoinType::LEFT, JoinType::FULL}) {
-    auto run_join = [&](uint32_t workers, bool* saw_gather)
-        -> std::pair<uint64_t, int64_t> {
+    auto run_join = [&](uint32_t workers,
+                        bool* saw_gather) -> std::pair<uint64_t, int64_t> {
       ExecContext run_ctx = *ctx;
       run_ctx.config.max_parallel_workers = workers;
 
@@ -2347,7 +2358,8 @@ TEST(RadixDagGatherParallelTest,
       state->output_build_first = true;
       state->build_types = {LogicalType(TypeId::INT4)};
       state->probe_types = {LogicalType(TypeId::INT4)};
-      state->output_types = {LogicalType(TypeId::INT4), LogicalType(TypeId::INT4)};
+      state->output_types = {LogicalType(TypeId::INT4),
+                             LogicalType(TypeId::INT4)};
 
       // Build keys: even integers `0, 2, 4, ..., 11998` (6000 rows).
       // Probe keys: `0..7999` (8000 rows).
@@ -2355,15 +2367,15 @@ TEST(RadixDagGatherParallelTest,
       //   - Unmatched build (drained post-Gather!): even keys `8000..11998` (2000 rows).
       //   - Unmatched probe (FULL only): odd keys `1..7999` (4000 rows).
       std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
-      bkeys.push_back(
-          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType(TypeId::INT4)));
+      bkeys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          0u, LogicalType(TypeId::INT4)));
       HashJoinBuildSink bsink(state, std::move(bkeys), &run_ctx);
       DataChunk bchunk;
       bchunk.Initialize(state->build_types, kStandardVectorSize);
       for (int32_t idx = 0; idx < 6000;
            idx += static_cast<int32_t>(kStandardVectorSize)) {
-        const size_t n = std::min<size_t>(
-            kStandardVectorSize, static_cast<size_t>(6000 - idx));
+        const size_t n = std::min<size_t>(kStandardVectorSize,
+                                          static_cast<size_t>(6000 - idx));
         bchunk.Reset();
         for (size_t i = 0; i < n; ++i) {
           bchunk.data(0).SetValue(
@@ -2375,15 +2387,14 @@ TEST(RadixDagGatherParallelTest,
       EXPECT_TRUE(bsink.Finalize().ok());
 
       std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
-      pkeys.push_back(
-          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType(TypeId::INT4)));
+      pkeys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          0u, LogicalType(TypeId::INT4)));
       std::vector<std::unique_ptr<PhysicalOperator>> ops;
-      ops.push_back(std::make_unique<HashJoinProbeOp>(
-          state, std::move(pkeys), nullptr, &run_ctx));
+      ops.push_back(std::make_unique<HashJoinProbeOp>(state, std::move(pkeys),
+                                                      nullptr, &run_ctx));
 
-      Pipeline pipe(
-          std::make_unique<StreamGatherSource>(8000, false, nullptr),
-          std::move(ops), std::make_unique<QueryResultSink>());
+      Pipeline pipe(std::make_unique<StreamGatherSource>(8000, false, nullptr),
+                    std::move(ops), std::make_unique<QueryResultSink>());
       pipe.SetExecContext(&run_ctx);
 
       uint64_t rows = 0;
@@ -2431,7 +2442,8 @@ TEST(RadixDagGatherParallelTest,
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
-TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
+TEST(RadixDagGatherParallelTest,
+     AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p54b_aqe3_reg_" +
@@ -2449,7 +2461,8 @@ TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNot
   std::optional<Session> sess_opt;
   sess_opt.emplace(db.get());
   Session& sess = *sess_opt;
-  auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
+  auto run_sql =
+      [&](const std::string& sql) -> std::vector<std::vector<Value>> {
     auto res = sess.Execute(sql);
     EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
     if (!res.ok() || res.value().empty()) {
@@ -2460,8 +2473,11 @@ TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNot
 
   run_sql("CREATE TABLE big_src (id INT PRIMARY KEY, v INT NOT NULL)");
   run_sql("CREATE TABLE small_probe (id INT PRIMARY KEY, v INT NOT NULL)");
-  run_sql("INSERT INTO big_src SELECT g, g * 2 FROM generate_series(1, 5000) AS g");
-  run_sql("INSERT INTO small_probe SELECT g, g * 3 FROM generate_series(1, 2000) AS g");
+  run_sql(
+      "INSERT INTO big_src SELECT g, g * 2 FROM generate_series(1, 5000) AS g");
+  run_sql(
+      "INSERT INTO small_probe SELECT g, g * 3 FROM generate_series(1, 2000) "
+      "AS g");
   run_sql("ANALYZE big_src; ANALYZE small_probe;");
 
   // Materialized CTE (`5000` rows >= 4096 Radix HashJoin threshold) joined

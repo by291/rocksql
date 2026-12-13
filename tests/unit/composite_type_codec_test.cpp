@@ -121,11 +121,11 @@ TEST(CompositeTypeCodecTest, ValuePgTextFormatParseAndCastRoundTrip) {
   const LogicalType int_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType mat_t = LogicalType::Array(int_arr_t);
   const Value mat = Value::MakeArray(
-      mat_t, {Value::MakeArray(int_arr_t,
-                               {Value::MakeInt4(1),
-                                Value::Null(LogicalType{TypeId::INT4})}),
-              Value::MakeArray(int_arr_t,
-                               {Value::MakeInt4(-42), Value::MakeInt4(7)})});
+      mat_t,
+      {Value::MakeArray(int_arr_t, {Value::MakeInt4(1),
+                                    Value::Null(LogicalType{TypeId::INT4})}),
+       Value::MakeArray(int_arr_t,
+                        {Value::MakeInt4(-42), Value::MakeInt4(7)})});
   const std::string mat_pg = mat.ToPgText();
   EXPECT_EQ(mat_pg, "{{1,NULL},{-42,7}}");
   auto mat_parsed = Value::ParseFromText(mat_t, mat_pg);
@@ -133,28 +133,26 @@ TEST(CompositeTypeCodecTest, ValuePgTextFormatParseAndCastRoundTrip) {
   EXPECT_EQ(CompareNonNullPgValues(mat, mat_parsed.value()), 0);
 
   // Nested STRUCT containing ARRAY and special characters.
-  const LogicalType rec_t = LogicalType::Struct(
-      {{"id", LogicalType{TypeId::INT4}},
-       {"label", LogicalType{TypeId::TEXT}},
-       {"tags", text_arr_t}},
-      "item_rec", 20010);
+  const LogicalType rec_t =
+      LogicalType::Struct({{"id", LogicalType{TypeId::INT4}},
+                           {"label", LogicalType{TypeId::TEXT}},
+                           {"tags", text_arr_t}},
+                          "item_rec", 20010);
   const Value rec = Value::MakeStruct(
       rec_t,
       {Value::MakeInt4(9), Value::MakeText("a, \"b\" (c)\\d"),
-       Value::MakeArray(text_arr_t,
-                        {Value::MakeText("x"),
-                         Value::Null(LogicalType{TypeId::TEXT}),
-                         Value::MakeText("y,z")})});
+       Value::MakeArray(text_arr_t, {Value::MakeText("x"),
+                                     Value::Null(LogicalType{TypeId::TEXT}),
+                                     Value::MakeText("y,z")})});
   const std::string rec_pg = rec.ToPgText();
   auto rec_parsed = Value::ParseFromText(rec_t, rec_pg);
-  ASSERT_TRUE(rec_parsed.ok()) << rec_pg << " -> "
-                               << rec_parsed.status().message();
+  ASSERT_TRUE(rec_parsed.ok())
+      << rec_pg << " -> " << rec_parsed.status().message();
   EXPECT_EQ(CompareNonNullPgValues(rec, rec_parsed.value()), 0);
 
   // ARRAY<STRUCT> round-trip + JSONB cast.
   const LogicalType rec_arr_t = LogicalType::Array(rec_t);
-  const Value rec_arr =
-      Value::MakeArray(rec_arr_t, {rec, Value::Null(rec_t)});
+  const Value rec_arr = Value::MakeArray(rec_arr_t, {rec, Value::Null(rec_t)});
   auto arr_rec_parsed = Value::ParseFromText(rec_arr_t, rec_arr.ToPgText());
   ASSERT_TRUE(arr_rec_parsed.ok()) << arr_rec_parsed.status().message();
   EXPECT_EQ(CompareNonNullPgValues(rec_arr, arr_rec_parsed.value()), 0);
@@ -174,16 +172,14 @@ TEST(CompositeTypeCodecTest, RowCodecAndKeyCodecAscDescOrderingMatchesPg) {
   // 1. RowCodec round-trip for a multi-column row with ARRAY & STRUCT & NULLs.
   const std::vector<LogicalType> row_schema = {int_arr_t, pt_t, pt_arr_t};
   const std::vector<Value> row = {
-      Value::MakeArray(int_arr_t,
-                       {Value::MakeInt4(-5),
-                        Value::Null(LogicalType{TypeId::INT4}),
-                        Value::MakeInt4(100)}),
+      Value::MakeArray(int_arr_t, {Value::MakeInt4(-5),
+                                   Value::Null(LogicalType{TypeId::INT4}),
+                                   Value::MakeInt4(100)}),
       Value::MakeStruct(pt_t, {Value::MakeInt4(7), Value::MakeText("alpha")}),
       Value::MakeArray(
           pt_arr_t,
-          {Value::MakeStruct(pt_t,
-                             {Value::Null(LogicalType{TypeId::INT4}),
-                              Value::MakeText("z")}),
+          {Value::MakeStruct(pt_t, {Value::Null(LogicalType{TypeId::INT4}),
+                                    Value::MakeText("z")}),
            Value::Null(pt_t)}),
   };
   const std::string encoded = RowCodec::EncodeLiveRow(1, row);
@@ -202,17 +198,14 @@ TEST(CompositeTypeCodecTest, RowCodecAndKeyCodecAscDescOrderingMatchesPg) {
       Value::MakeArray(int_arr_t, {}),
       Value::MakeArray(int_arr_t, {Value::MakeInt4(-10)}),
       Value::MakeArray(int_arr_t, {Value::MakeInt4(-10), Value::MakeInt4(0)}),
-      Value::MakeArray(int_arr_t,
-                       {Value::MakeInt4(-10),
-                        Value::Null(LogicalType{TypeId::INT4})}),
+      Value::MakeArray(int_arr_t, {Value::MakeInt4(-10),
+                                   Value::Null(LogicalType{TypeId::INT4})}),
       Value::MakeArray(int_arr_t, {Value::MakeInt4(0)}),
       Value::MakeArray(int_arr_t, {Value::MakeInt4(1), Value::MakeInt4(2)}),
-      Value::MakeArray(int_arr_t,
-                       {Value::MakeInt4(1), Value::MakeInt4(2),
-                        Value::MakeInt4(3)}),
-      Value::MakeArray(int_arr_t,
-                       {Value::Null(LogicalType{TypeId::INT4}),
-                        Value::MakeInt4(1)}),
+      Value::MakeArray(int_arr_t, {Value::MakeInt4(1), Value::MakeInt4(2),
+                                   Value::MakeInt4(3)}),
+      Value::MakeArray(int_arr_t, {Value::Null(LogicalType{TypeId::INT4}),
+                                   Value::MakeInt4(1)}),
   };
 
   for (size_t i = 0; i < arr_samples.size(); ++i) {
@@ -258,11 +251,11 @@ TEST(CompositeTypeCodecTest, RowCodecAndKeyCodecAscDescOrderingMatchesPg) {
   const std::vector<Value> struct_samples = {
       Value::MakeStruct(pt_t, {Value::MakeInt4(1), Value::MakeText("a")}),
       Value::MakeStruct(pt_t, {Value::MakeInt4(1), Value::MakeText("b")}),
-      Value::MakeStruct(pt_t, {Value::MakeInt4(1),
-                               Value::Null(LogicalType{TypeId::TEXT})}),
+      Value::MakeStruct(
+          pt_t, {Value::MakeInt4(1), Value::Null(LogicalType{TypeId::TEXT})}),
       Value::MakeStruct(pt_t, {Value::MakeInt4(2), Value::MakeText("a")}),
-      Value::MakeStruct(pt_t, {Value::Null(LogicalType{TypeId::INT4}),
-                               Value::MakeText("a")}),
+      Value::MakeStruct(
+          pt_t, {Value::Null(LogicalType{TypeId::INT4}), Value::MakeText("a")}),
   };
   for (size_t i = 0; i < struct_samples.size(); ++i) {
     std::string ki_asc, ki_desc;
@@ -284,8 +277,7 @@ TEST(CompositeTypeCodecTest, RowCodecAndKeyCodecAscDescOrderingMatchesPg) {
   }
 }
 
-TEST(CompositeTypeCodecTest,
-     ColumnarVectorCowProjectionAndRowLayoutHashSpill) {
+TEST(CompositeTypeCodecTest, ColumnarVectorCowProjectionAndRowLayoutHashSpill) {
   const LogicalType int_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType pt_t = LogicalType::Struct(
       {{"x", LogicalType{TypeId::INT4}}, {"tags", int_arr_t}});
@@ -293,17 +285,16 @@ TEST(CompositeTypeCodecTest,
   // 1. Deep CoW isolation: shallow-copied `Vector` must NOT alias nested child
   //    buffers when mutated.
   Vector orig(pt_t, 3);
-  orig.SetValue(0, Value::MakeStruct(
-                       pt_t,
-                       {Value::MakeInt4(10),
-                        Value::MakeArray(int_arr_t, {Value::MakeInt4(1)})}));
+  orig.SetValue(0,
+                Value::MakeStruct(
+                    pt_t, {Value::MakeInt4(10),
+                           Value::MakeArray(int_arr_t, {Value::MakeInt4(1)})}));
   orig.SetNull(1);
-  orig.SetValue(2, Value::MakeStruct(
-                       pt_t,
-                       {Value::MakeInt4(30),
-                        Value::MakeArray(int_arr_t,
-                                         {Value::MakeInt4(2),
-                                          Value::MakeInt4(3)})}));
+  orig.SetValue(
+      2, Value::MakeStruct(
+             pt_t, {Value::MakeInt4(30),
+                    Value::MakeArray(
+                        int_arr_t, {Value::MakeInt4(2), Value::MakeInt4(3)})}));
 
   Vector shallow_copy = orig;
   shallow_copy.SetValue(
@@ -362,7 +353,8 @@ TEST(CompositeTypeCodecTest,
 
   std::string scratch;
   for (size_t r = 0; r < 3; ++r) {
-    const uint64_t h_vec = layout.HashVectorTuple(chunk.columns(), r, 42, &scratch);
+    const uint64_t h_vec =
+        layout.HashVectorTuple(chunk.columns(), r, 42, &scratch);
     const uint64_t h_row = layout.HashCompactRow(col.RowPtr(r), 42, &scratch);
     EXPECT_EQ(h_vec, h_row) << "hash mismatch at row " << r;
     EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(col.RowPtr(r), 0,
@@ -376,8 +368,8 @@ TEST(CompositeTypeCodecTest,
     ASSERT_TRUE(
         layout.DeserializeRowToChunkAt(serialized, 0, 2, &dst, 0, 0).ok());
     dst.SetCardinality(1);
-    EXPECT_TRUE(
-        layout.EqualCompactRowRangeToVectors(col.RowPtr(r), 0, dst.columns(), 0));
+    EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(col.RowPtr(r), 0,
+                                                     dst.columns(), 0));
   }
 }
 

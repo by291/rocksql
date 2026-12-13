@@ -84,8 +84,7 @@ PipelineExecutor::PipelineExecutor(
   }
 }
 
-bool PipelineExecutor::HasPotentialDagParallelism(
-    size_t count) const noexcept {
+bool PipelineExecutor::HasPotentialDagParallelism(size_t count) const noexcept {
   if (count <= 1 || stage_meta_.size() < count) {
     return false;
   }
@@ -130,8 +129,7 @@ Status PipelineExecutor::RunStages(size_t count) {
 
   const bool can_run_dag =
       exec_ctx_ != nullptr && exec_ctx_->services.scheduler != nullptr &&
-      recommended_workers > 1 &&
-      !CooperativeScheduler::InParallelWorker() &&
+      recommended_workers > 1 && !CooperativeScheduler::InParallelWorker() &&
       HasPotentialDagParallelism(count);
 
   if (!can_run_dag) {
@@ -353,8 +351,8 @@ Status PipelineExecutor::RunStages(size_t count) {
             {
               std::lock_guard<std::mutex> lk(dag_mu);
               --active_bg_count;
-              discarded_err = finish_stage_locked(bg_idx, std::move(st),
-                                                  &first_err_state);
+              discarded_err =
+                  finish_stage_locked(bg_idx, std::move(st), &first_err_state);
               dag_cv.notify_all();
             }
             if (!discarded_err.ok()) {

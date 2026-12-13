@@ -176,8 +176,8 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
                           std::string_view expected_tag) {
     ExecOk(sess, "SET enable_aqe = on");
     const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
-    EXPECT_NE(plan_on.find(expected_tag), std::string::npos)
-        << label << ":\n" << plan_on;
+    EXPECT_NE(plan_on.find(expected_tag), std::string::npos) << label << ":\n"
+                                                             << plan_on;
     const auto rows_on = NormalizeRows(ExecQuery(sess, sql).rows);
 
     ExecOk(sess, "SET enable_aqe = off");
@@ -226,22 +226,22 @@ TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
          ")");
   ExecOk(sess, "CREATE INDEX idx_int_events_tenant ON int_events (tenant)");
   ExecOk(sess, "CREATE INDEX idx_int_events_ts ON int_events (ts)");
-  ExecOk(sess,
-         "INSERT INTO int_events "
-         "SELECT g, "
-         "  CASE WHEN g <= 1900 THEN 'MEGA' ELSE 'TINY_' || (g - 1900)::TEXT END, "
-         "  g::INT8, 'ev_' || g::TEXT "
-         "FROM generate_series(1, 2000) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO int_events "
+      "SELECT g, "
+      "  CASE WHEN g <= 1900 THEN 'MEGA' ELSE 'TINY_' || (g - 1900)::TEXT END, "
+      "  g::INT8, 'ev_' || g::TEXT "
+      "FROM generate_series(1, 2000) AS g");
   ExecOk(sess, "ANALYZE int_events");
 
   // 1. Streaming cursor portal (`max_rows = 100`) over PSP-cached prepared
   //    statement across hot ('MEGA' -> 1900 rows) and rare ('TINY_5' -> 1 row).
-  ASSERT_TRUE(
-      sess.Parse("p_ev",
-                 "SELECT id, payload FROM int_events WHERE tenant = $1 "
-                 "ORDER BY id",
-                 {})
-          .ok());
+  ASSERT_TRUE(sess.Parse("p_ev",
+                         "SELECT id, payload FROM int_events WHERE tenant = $1 "
+                         "ORDER BY id",
+                         {})
+                  .ok());
 
   // Rare tenant: 1 row, miss #1.
   {
@@ -291,12 +291,11 @@ TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
   //    skewed predicate joined to `int_events` — when bound to an absent rare
   //    value ('TINY_999'), PSP hits the LOW variant AND AQE-1 empty-build
   //    short-circuit cleanly yields 0 without error or leak.
-  ASSERT_TRUE(
-      sess.Parse("p_synergy",
-                 "SELECT COUNT(*) FROM int_events a JOIN int_events b "
-                 "ON a.ts = b.ts WHERE a.tenant = $1",
-                 {})
-          .ok());
+  ASSERT_TRUE(sess.Parse("p_synergy",
+                         "SELECT COUNT(*) FROM int_events a JOIN int_events b "
+                         "ON a.ts = b.ts WHERE a.tenant = $1",
+                         {})
+                  .ok());
   {
     ASSERT_TRUE(sess.BindText("", "p_synergy", {"TINY_999"}).ok());
     auto res = sess.ExecutePortal("", 0);

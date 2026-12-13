@@ -64,7 +64,8 @@ inline void AppendU32Be(std::string* out, uint32_t v) {
 
 inline void AppendU64Be(std::string* out, uint64_t v) {
   for (int shift = 56; shift >= 0; shift -= 8) {
-    out->push_back(static_cast<char>((v >> static_cast<unsigned>(shift)) & 0xFFu));
+    out->push_back(
+        static_cast<char>((v >> static_cast<unsigned>(shift)) & 0xFFu));
   }
 }
 

@@ -99,10 +99,8 @@ TEST(ChangeStreamTest, TableFilteringMultiSubscriberOrderingAndBlockingPoll) {
     ChangeBatch mixed;
     mixed.min_commit_ts = 10;
     mixed.max_commit_ts = 11;
-    mixed.events.push_back(
-        ChangeEvent{1, 10, ChangeOp::PUT, "pk1", "val1"});
-    mixed.events.push_back(
-        ChangeEvent{2, 11, ChangeOp::PUT, "pk2", "val2"});
+    mixed.events.push_back(ChangeEvent{1, 10, ChangeOp::PUT, "pk1", "val1"});
+    mixed.events.push_back(ChangeEvent{2, 11, ChangeOp::PUT, "pk2", "val2"});
     stream.Publish(std::move(mixed));
   }
   stream.Publish(MakeSingleEventBatch(2, 12, ChangeOp::DELETE, "pk2", ""));
@@ -213,9 +211,12 @@ TEST(ChangeStreamTest, BoundedRingEvictionTriggersResyncAndResetCursor) {
     ChangeStream stream(cfg);
 
     auto slow_sub = stream.Subscribe();
-    stream.Publish(MakeSingleEventBatch(1, 10, ChangeOp::PUT, "k", big_payload));
-    stream.Publish(MakeSingleEventBatch(1, 11, ChangeOp::PUT, "k", big_payload));
-    stream.Publish(MakeSingleEventBatch(1, 12, ChangeOp::PUT, "k", big_payload));
+    stream.Publish(
+        MakeSingleEventBatch(1, 10, ChangeOp::PUT, "k", big_payload));
+    stream.Publish(
+        MakeSingleEventBatch(1, 11, ChangeOp::PUT, "k", big_payload));
+    stream.Publish(
+        MakeSingleEventBatch(1, 12, ChangeOp::PUT, "k", big_payload));
 
     std::vector<ChangeBatch> out;
     uint64_t resync_ts = 0;
@@ -236,9 +237,8 @@ TEST(ChangeStreamTest, PublishOversizedWakesWaitingConsumersWithResync) {
   std::vector<ChangeBatch> out;
   uint64_t resync_ts = 0;
   ChangePollStatus st = ChangePollStatus::TIMEOUT;
-  std::thread waiter([&]() {
-    st = stream.Poll(&sub, /*timeout_ms=*/5000, &out, &resync_ts);
-  });
+  std::thread waiter(
+      [&]() { st = stream.Poll(&sub, /*timeout_ms=*/5000, &out, &resync_ts); });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   stream.PublishOversized(/*min_commit_ts=*/20, /*max_commit_ts=*/25);

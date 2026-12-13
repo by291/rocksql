@@ -103,20 +103,19 @@ Status RejectVirtualCatalogWrite(const CatalogView& catalog,
                                  std::string_view table_name,
                                  std::string_view action) {
   if (schema == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot " + std::string(action) +
-            " system catalog relation \"pg_catalog." + std::string(table_name) +
-            "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot " + std::string(action) +
+                             " system catalog relation \"pg_catalog." +
+                             std::string(table_name) + "\"");
   }
   if (schema.empty()) {
     auto rel_res = catalog.ResolveRelation("", table_name);
     if (rel_res.ok() &&
         rel_res.value().kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot " + std::string(action) + " system catalog relation \"" +
-              std::string(table_name) + "\"");
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot " + std::string(action) +
+                               " system catalog relation \"" +
+                               std::string(table_name) + "\"");
     }
   }
   return Status::Ok();
@@ -126,10 +125,9 @@ Status AddTableBinding(BindContext* ctx, TableBinding binding) {
   const std::string_view eff_name = EffectiveBindingName(binding);
   for (const TableBinding& existing : ctx->tables) {
     if (EffectiveBindingName(existing) == eff_name) {
-      return Status::Error(
-          SqlState::DUPLICATE_ALIAS,
-          "table name \"" + std::string(eff_name) +
-              "\" specified more than once");
+      return Status::Error(SqlState::DUPLICATE_ALIAS,
+                           "table name \"" + std::string(eff_name) +
+                               "\" specified more than once");
     }
   }
   ctx->tables.push_back(std::move(binding));
@@ -186,8 +184,6 @@ Result<const TableBinding*> ResolveTableBinding(std::string_view schema_qual,
   }
   return match;
 }
-
-
 
 // Returns true when `expr` contains a subquery node (`0A000` in `DEFAULT` and
 // `CHECK` expressions).
@@ -281,8 +277,7 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 
   out.reserve(table.check_constraints.size());
   for (const CheckConstraintDef& def : table.check_constraints) {
-    auto parsed_res =
-        ParsedExprCache::Instance().GetOrParseExpr(def.expr_sql);
+    auto parsed_res = ParsedExprCache::Instance().GetOrParseExpr(def.expr_sql);
     if (!parsed_res.ok()) {
       return parsed_res.status();
     }
@@ -306,13 +301,12 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
                                        LogicalType{TypeId::BOOLEAN});
     }
 
-    out.push_back(BoundCheckConstraint{def.name, std::move(expr),
-                                       def.created_commit_ts});
+    out.push_back(
+        BoundCheckConstraint{def.name, std::move(expr), def.created_commit_ts});
   }
 
   return out;
 }
-
 
 // Resolves a DML or `ANALYZE` target relation through `Catalog::ResolveRelation`:
 //   - Base table -> returns `TableCatalogEntry`
@@ -323,7 +317,8 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
     const CatalogView& catalog, std::string_view schema,
     std::string_view table_name, std::string_view action) {
-  if (Status st = RejectVirtualCatalogWrite(catalog, schema, table_name, action);
+  if (Status st =
+          RejectVirtualCatalogWrite(catalog, schema, table_name, action);
       !st.ok()) {
     return st;
   }
@@ -338,30 +333,28 @@ Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
     return rel.table;
   }
   if (rel.kind == ResolvedRelationKind::VIEW) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot " + std::string(action) + " view \"" + std::string(table_name) +
-            "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot " + std::string(action) + " view \"" +
+                             std::string(table_name) + "\"");
   }
   if (rel.kind == ResolvedRelationKind::SEQUENCE) {
     return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                          "\"" + std::string(table_name) + "\" is not a table");
   }
   if (rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot " + std::string(action) + " system catalog relation \"" +
-            std::string(table_name) + "\"");
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot " + std::string(action) +
+                             " system catalog relation \"" +
+                             std::string(table_name) + "\"");
   }
 
-  return Status::Error(
-      SqlState::UNDEFINED_TABLE,
-      "relation \"" +
-          (schema.empty() ? std::string(table_name)
-                          : (std::string(schema) + "." + std::string(table_name))) +
-          "\" does not exist");
+  return Status::Error(SqlState::UNDEFINED_TABLE,
+                       "relation \"" +
+                           (schema.empty() ? std::string(table_name)
+                                           : (std::string(schema) + "." +
+                                              std::string(table_name))) +
+                           "\" does not exist");
 }
-
 
 // Binds `ANALYZE [table]`, validating the target table if specified (`42P01`).
 }  // namespace binder_detail
@@ -376,8 +369,8 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
     return std::make_unique<BoundAnalyze>();
   }
 
-  auto table_res = ResolveDmlTargetTable(
-      catalog, stmt.table->schema_name, stmt.table->table_name, "analyze");
+  auto table_res = ResolveDmlTargetTable(catalog, stmt.table->schema_name,
+                                         stmt.table->table_name, "analyze");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -397,10 +390,10 @@ void CollectViewSelectDepsImpl(
 // query, recording `(table_id, col_id)` for every `BoundColumnRefExpr` or
 // `BoundOuterColRefExpr` whose `table_index` belongs to a depth-0 base table
 // referenced directly by the view definition.
-void CollectViewExprDeps(
-    const BoundExpr* expr, const binder_detail::ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
-    std::vector<uint32_t>* out_type_ids = nullptr) {
+void CollectViewExprDeps(const BoundExpr* expr,
+                         const binder_detail::ViewExpandState& view_state,
+                         std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+                         std::vector<uint32_t>* out_type_ids = nullptr) {
   if (expr == nullptr) {
     return;
   }
@@ -657,10 +650,9 @@ void CollectViewSelectDepsImpl(
   CollectViewExprDeps(sel.offset.get(), view_state, out_cols, out_type_ids);
 }
 
-
 Result<std::unique_ptr<BoundStatement>> BindStatement(
-    const ast::Statement& stmt, const CatalogView& catalog, ParamBindState* params,
-    binder_detail::ViewExpandState* view_state);
+    const ast::Statement& stmt, const CatalogView& catalog,
+    ParamBindState* params, binder_detail::ViewExpandState* view_state);
 
 // Binds `EXPLAIN [ANALYZE] <inner>` and verifies `inner` is one of `SELECT`,
 // `INSERT`, `UPDATE`, or `DELETE`.
@@ -754,8 +746,7 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       const auto& set_sess =
           static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt);
       return std::make_unique<BoundSetSessionCharacteristics>(
-          set_sess.isolation_level, set_sess.access_mode,
-          set_sess.deferrable);
+          set_sess.isolation_level, set_sess.access_mode, set_sess.deferrable);
     }
 
     case ast::StmtKind::SET_GUC:
@@ -778,8 +769,8 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
           static_cast<const ast::CreateSequenceStmt&>(stmt), catalog);
 
     case ast::StmtKind::ALTER_SEQUENCE:
-      return BindAlterSequence(
-          static_cast<const ast::AlterSequenceStmt&>(stmt), catalog);
+      return BindAlterSequence(static_cast<const ast::AlterSequenceStmt&>(stmt),
+                               catalog);
 
     case ast::StmtKind::DROP_SEQUENCE:
       return BindDropSequence(static_cast<const ast::DropSequenceStmt&>(stmt),
@@ -847,7 +838,8 @@ namespace binder_detail {
 
 void CollectTypeOidsFromType(const LogicalType& t,
                              std::vector<uint32_t>* out_type_ids) {
-  if (out_type_ids == nullptr) return;
+  if (out_type_ids == nullptr)
+    return;
   if (t.id == TypeId::ARRAY) {
     CollectTypeOidsFromType(t.ArrayElemType(), out_type_ids);
   } else if (t.id == TypeId::STRUCT) {
@@ -863,10 +855,10 @@ void CollectTypeOidsFromType(const LogicalType& t,
   }
 }
 
-void CollectViewSelectDeps(
-    const BoundSelect& sel, const ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
-    std::vector<uint32_t>* out_type_ids) {
+void CollectViewSelectDeps(const BoundSelect& sel,
+                           const ViewExpandState& view_state,
+                           std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+                           std::vector<uint32_t>* out_type_ids) {
   CollectViewSelectDepsImpl(sel, view_state, out_cols, out_type_ids);
 }
 
@@ -888,7 +880,8 @@ Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
   }
 
   if (ref.type_name.empty()) {
-    return Status::Error(SqlState::UNDEFINED_OBJECT, "type name cannot be empty");
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "type name cannot be empty");
   }
 
   auto ct_res = catalog.ResolveCompositeType(ref.schema_name, ref.type_name);
@@ -914,9 +907,8 @@ Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
   return resolved;
 }
 
-Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
-                                                     const CatalogView& catalog) {
-
+Result<std::unique_ptr<BoundStatement>> Binder::Bind(
+    const ast::Statement& stmt, const CatalogView& catalog) {
   std::vector<LogicalType> inferred_params;
   auto res = BindWithParams(stmt, catalog, {}, &inferred_params);
   if (!res.ok()) {
@@ -933,7 +925,6 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
     const ast::Statement& stmt, const CatalogView& catalog,
     const std::vector<LogicalType>& param_type_hints,
     std::vector<LogicalType>* out_param_types) {
-
   ParamBindState state;
   state.param_types.reserve(param_type_hints.size());
   state.hinted.reserve(param_type_hints.size());
@@ -941,10 +932,9 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
   for (size_t i = 0; i < param_type_hints.size(); ++i) {
     const LogicalType hint = param_type_hints[i];
     if (hint.id == TypeId::INVALID) {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "unsupported parameter data type for parameter $" +
-              std::to_string(i + 1));
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "unsupported parameter data type for parameter $" +
+                               std::to_string(i + 1));
     }
     state.param_types.push_back(hint);
     state.hinted.push_back(hint.id != TypeId::SQL_NULL);
@@ -978,25 +968,23 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
                          "could not resolve parameter data types");
   }
 
-  const size_t total_params =
-      std::max(param_type_hints.size(),
-               static_cast<size_t>(state.max_referenced_idx));
+  const size_t total_params = std::max(
+      param_type_hints.size(), static_cast<size_t>(state.max_referenced_idx));
   for (size_t i = 0; i < total_params; ++i) {
     const LogicalType t = (i < state.param_types.size())
                               ? state.param_types[i]
                               : LogicalType{TypeId::SQL_NULL};
     if (t.id == TypeId::SQL_NULL || t.id == TypeId::INVALID) {
-      return Status::Error(
-          SqlState::INDETERMINATE_DATATYPE,
-          "could not determine data type of parameter $" +
-              std::to_string(i + 1));
+      return Status::Error(SqlState::INDETERMINATE_DATATYPE,
+                           "could not determine data type of parameter $" +
+                               std::to_string(i + 1));
     }
   }
 
   if (out_param_types != nullptr) {
-    out_param_types->assign(state.param_types.begin(),
-                            state.param_types.begin() +
-                                static_cast<ptrdiff_t>(total_params));
+    out_param_types->assign(
+        state.param_types.begin(),
+        state.param_types.begin() + static_cast<ptrdiff_t>(total_params));
   }
 
   return bound;

@@ -404,8 +404,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
             "PipelineBuilder: PhysicalNestedLoopJoinNode expected 2 children");
       }
 
-      auto state = std::make_shared<NestedLoopJoinState>(
-          ctx.exec_ctx, ctx.telemetry, &node);
+      auto state = std::make_shared<NestedLoopJoinState>(ctx.exec_ctx,
+                                                         ctx.telemetry, &node);
       state->join_type = nlj.join_type;
       state->left_outer =
           (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL);
@@ -462,13 +462,12 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
         return lc;
       }
 
-      return EmitBreaker(
-          ctx, std::move(lc),
-          std::make_unique<NestedLoopProbeSink>(state, std::move(cond),
-                                                ctx.exec_ctx),
-          std::make_unique<NestedLoopUnmatchedSource>(state,
-                                                      state->output_types),
-          &node);
+      return EmitBreaker(ctx, std::move(lc),
+                         std::make_unique<NestedLoopProbeSink>(
+                             state, std::move(cond), ctx.exec_ctx),
+                         std::make_unique<NestedLoopUnmatchedSource>(
+                             state, state->output_types),
+                         &node);
     }
 
     case PhysicalPlanKind::DEPENDENT_JOIN: {

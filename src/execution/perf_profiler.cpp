@@ -32,13 +32,11 @@ void ScopedRocksPerfGuard::Exit() noexcept {
   }
 
   if (end.block_cache_hit_count >= start_cache_hits_) {
-    accum_->block_cache_hits +=
-        (end.block_cache_hit_count - start_cache_hits_);
+    accum_->block_cache_hits += (end.block_cache_hit_count - start_cache_hits_);
   }
 
   if (end.block_read_count >= start_cache_misses_) {
-    accum_->block_cache_misses +=
-        (end.block_read_count - start_cache_misses_);
+    accum_->block_cache_misses += (end.block_read_count - start_cache_misses_);
   }
 
   if (end.logical_read_bytes >= start_logical_bytes_) {

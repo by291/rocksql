@@ -95,7 +95,8 @@ double EstimatePgNamespaceRows(const CatalogView& catalog) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgNamespace(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
 
   // Always emit built-in `pg_catalog` (OID 11).
@@ -205,7 +206,8 @@ double EstimatePgTypeRows(const CatalogView& catalog) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgType(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   rows.reserve(std::size(kBuiltinPgTypes));
 
@@ -308,28 +310,28 @@ std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
       Value::MakeInt8(oid),
       Value::MakeText(relname),
       Value::MakeInt8(relnamespace),
-      Value::MakeInt8(0),                      // reltype
-      Value::MakeInt8(0),                      // reloftype
+      Value::MakeInt8(0),  // reltype
+      Value::MakeInt8(0),  // reloftype
       Value::MakeInt8(kDefaultOwnerOid),
       Value::MakeInt8(relam),
-      Value::MakeInt8(oid),                    // relfilenode
-      Value::MakeInt8(0),                      // reltablespace
-      Value::MakeInt4(0),                      // relpages
+      Value::MakeInt8(oid),  // relfilenode
+      Value::MakeInt8(0),    // reltablespace
+      Value::MakeInt4(0),    // relpages
       Value::MakeFloat8(reltuples),
-      Value::MakeInt4(0),                      // relallvisible
-      Value::MakeInt8(0),                      // reltoastrelid
+      Value::MakeInt4(0),  // relallvisible
+      Value::MakeInt8(0),  // reltoastrelid
       Value::MakeBool(relhasindex),
-      Value::MakeBool(false),                  // relisshared
-      Value::MakeText("p"),                    // relpersistence
+      Value::MakeBool(false),  // relisshared
+      Value::MakeText("p"),    // relpersistence
       Value::MakeText(std::move(relkind)),
       Value::MakeInt4(relnatts),
       Value::MakeInt4(relchecks),
-      Value::MakeBool(false),                  // relhasrules
-      Value::MakeBool(false),                  // relhastriggers
-      Value::MakeBool(false),                  // relhassubclass
-      Value::MakeBool(false),                  // relrowsecurity
-      Value::MakeBool(false),                  // relforcerowsecurity
-      Value::MakeBool(true),                   // relispopulated
+      Value::MakeBool(false),  // relhasrules
+      Value::MakeBool(false),  // relhastriggers
+      Value::MakeBool(false),  // relhassubclass
+      Value::MakeBool(false),  // relrowsecurity
+      Value::MakeBool(false),  // relforcerowsecurity
+      Value::MakeBool(true),   // relispopulated
       Value::MakeText(std::move(relreplident)),
       Value::MakeBool(false),                  // relispartition
       Value::MakeInt8(0),                      // relrewrite
@@ -341,7 +343,8 @@ std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
 }
 
 std::vector<std::vector<Value>> MaterializePgClass(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -393,9 +396,9 @@ std::vector<std::vector<Value>> MaterializePgClass(
   // `PgSequenceOid(seq_id)`.
   for (const SequenceCatalogEntry& seq : catalog.ListSequences()) {
     const int64_t ns_oid = ResolveNamespaceOid(catalog, seq.schema_name);
-    const std::vector<Value> seq_row = MakePgClassRow(
-        PgSequenceOid(seq.seq_id), seq.seq_name, ns_oid, 0, false, "S", 3, 0,
-        1.0, "n");
+    const std::vector<Value> seq_row =
+        MakePgClassRow(PgSequenceOid(seq.seq_id), seq.seq_name, ns_oid, 0,
+                       false, "S", 3, 0, 1.0, "n");
     rows.push_back(ProjectVirtualRow(seq_row, projected_col_indices));
   }
 
@@ -507,9 +510,8 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
       const uint8_t p = (type.precision > 0)
                             ? type.precision
                             : LogicalType::kDefaultNumericPrecision;
-      const uint8_t s = (type.precision > 0)
-                            ? type.scale
-                            : LogicalType::kDefaultNumericScale;
+      const uint8_t s =
+          (type.precision > 0) ? type.scale : LogicalType::kDefaultNumericScale;
       meta.atttypmod = EncodeNumericTypmod(p, s);
       break;
     }
@@ -538,7 +540,8 @@ int32_t ComputeArrayDims(const LogicalType& type) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgAttribute(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -568,24 +571,24 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeInt8(rel_oid),
           Value::MakeText(col.name),
           Value::MakeInt8(static_cast<int64_t>(col.type.PgOid())),
-          Value::MakeInt4(-1),                            // attstattarget
+          Value::MakeInt4(-1),  // attstattarget
           Value::MakeInt4(meta.attlen),
-          Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
-          Value::MakeInt4(ComputeArrayDims(col.type)),    // attndims
-          Value::MakeInt4(-1),                            // attcacheoff
+          Value::MakeInt4(static_cast<int32_t>(i + 1)),  // 1-based attnum
+          Value::MakeInt4(ComputeArrayDims(col.type)),   // attndims
+          Value::MakeInt4(-1),                           // attcacheoff
           Value::MakeInt4(meta.atttypmod),
           Value::MakeBool(meta.attbyval),
           Value::MakeText(meta.attalign),
           Value::MakeText(meta.attstorage),
-          Value::MakeText(""),                            // attcompression
+          Value::MakeText(""),  // attcompression
           Value::MakeBool(!col.nullable),
-          Value::MakeBool(has_def),                       // atthasdef
-          Value::MakeBool(false),                         // atthasmissing
-          Value::MakeText(attidentity_str),               // attidentity
-          Value::MakeText(""),                            // attgenerated
-          Value::MakeBool(false),                         // attisdropped
-          Value::MakeBool(true),                          // attislocal
-          Value::MakeInt4(0),                             // attinhcount
+          Value::MakeBool(has_def),          // atthasdef
+          Value::MakeBool(false),            // atthasmissing
+          Value::MakeText(attidentity_str),  // attidentity
+          Value::MakeText(""),               // attgenerated
+          Value::MakeBool(false),            // attisdropped
+          Value::MakeBool(true),             // attislocal
+          Value::MakeInt4(0),                // attinhcount
           Value::MakeInt8(meta.attcollation),
       };
       rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
@@ -606,24 +609,24 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeInt8(rel_oid),
           Value::MakeText(col.name),
           Value::MakeInt8(static_cast<int64_t>(col.type.PgOid())),
-          Value::MakeInt4(-1),                            // attstattarget
+          Value::MakeInt4(-1),  // attstattarget
           Value::MakeInt4(meta.attlen),
-          Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
-          Value::MakeInt4(ComputeArrayDims(col.type)),    // attndims
-          Value::MakeInt4(-1),                            // attcacheoff
+          Value::MakeInt4(static_cast<int32_t>(i + 1)),  // 1-based attnum
+          Value::MakeInt4(ComputeArrayDims(col.type)),   // attndims
+          Value::MakeInt4(-1),                           // attcacheoff
           Value::MakeInt4(meta.atttypmod),
           Value::MakeBool(meta.attbyval),
           Value::MakeText(meta.attalign),
           Value::MakeText(meta.attstorage),
-          Value::MakeText(""),                            // attcompression
-          Value::MakeBool(false),                         // attnotnull
-          Value::MakeBool(false),                         // atthasdef
-          Value::MakeBool(false),                         // atthasmissing
-          Value::MakeText(""),                            // attidentity
-          Value::MakeText(""),                            // attgenerated
-          Value::MakeBool(false),                         // attisdropped
-          Value::MakeBool(true),                          // attislocal
-          Value::MakeInt4(0),                             // attinhcount
+          Value::MakeText(""),     // attcompression
+          Value::MakeBool(false),  // attnotnull
+          Value::MakeBool(false),  // atthasdef
+          Value::MakeBool(false),  // atthasmissing
+          Value::MakeText(""),     // attidentity
+          Value::MakeText(""),     // attgenerated
+          Value::MakeBool(false),  // attisdropped
+          Value::MakeBool(true),   // attislocal
+          Value::MakeInt4(0),      // attinhcount
           Value::MakeInt8(meta.attcollation),
       };
       rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
@@ -662,7 +665,8 @@ const VirtualColumnDef kPgIndexCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgIndex(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -693,9 +697,8 @@ std::vector<std::vector<Value>> MaterializePgIndex(
 
         const uint32_t ci = col_indices[i];
         indkey += std::to_string(ci + 1);
-        const bool is_text =
-            (ci < tbl->columns.size() &&
-             tbl->columns[ci].type.id == TypeId::TEXT);
+        const bool is_text = (ci < tbl->columns.size() &&
+                              tbl->columns[ci].type.id == TypeId::TEXT);
         indcoll += std::to_string(is_text ? kDefaultCollationOid : int64_t{0});
         indclass += "0";
         const bool desc = (i < is_descs.size()) ? (is_descs[i] != 0) : false;
@@ -709,16 +712,16 @@ std::vector<std::vector<Value>> MaterializePgIndex(
           Value::MakeInt4(natts),
           Value::MakeInt4(natts),
           Value::MakeBool(is_unique),
-          Value::MakeBool(false),                  // indnullsnotdistinct
+          Value::MakeBool(false),  // indnullsnotdistinct
           Value::MakeBool(is_pk),
-          Value::MakeBool(false),                  // indisexclusion
-          Value::MakeBool(true),                   // indimmediate
-          Value::MakeBool(false),                  // indisclustered
-          Value::MakeBool(true),                   // indisvalid
-          Value::MakeBool(false),                  // indcheckxmin
-          Value::MakeBool(true),                   // indisready
-          Value::MakeBool(true),                   // indislive
-          Value::MakeBool(false),                  // indisreplident
+          Value::MakeBool(false),  // indisexclusion
+          Value::MakeBool(true),   // indimmediate
+          Value::MakeBool(false),  // indisclustered
+          Value::MakeBool(true),   // indisvalid
+          Value::MakeBool(false),  // indcheckxmin
+          Value::MakeBool(true),   // indisready
+          Value::MakeBool(true),   // indislive
+          Value::MakeBool(false),  // indisreplident
           Value::MakeText(std::move(indkey)),
           Value::MakeText(std::move(indcoll)),
           Value::MakeText(std::move(indclass)),
@@ -785,7 +788,8 @@ double EstimatePgStatActivityRows(const CatalogView& catalog) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgStatActivity(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.session_registry() == nullptr) {
     return rows;
@@ -815,22 +819,18 @@ std::vector<std::vector<Value>> MaterializePgStatActivity(
             : Value::Null(LogicalType{TypeId::TIMESTAMP}),
         Value::MakeTimestamp(snap.state_change_pg_usecs),
         Value::MakeText(snap.state),
-        snap.backend_xid.has_value()
-            ? Value::MakeInt8(*snap.backend_xid)
-            : Value::Null(LogicalType{TypeId::INT8}),
+        snap.backend_xid.has_value() ? Value::MakeInt8(*snap.backend_xid)
+                                     : Value::Null(LogicalType{TypeId::INT8}),
         Value::MakeText(snap.query),
         snap.wait_event_type.has_value()
             ? Value::MakeText(*snap.wait_event_type)
             : Value::Null(LogicalType{TypeId::TEXT}),
-        snap.wait_event.has_value()
-            ? Value::MakeText(*snap.wait_event)
-            : Value::Null(LogicalType{TypeId::TEXT}),
-        snap.workload_tier.has_value()
-            ? Value::MakeText(*snap.workload_tier)
-            : Value::Null(LogicalType{TypeId::TEXT}),
-        snap.backend_xmin.has_value()
-            ? Value::MakeInt8(*snap.backend_xmin)
-            : Value::Null(LogicalType{TypeId::INT8}),
+        snap.wait_event.has_value() ? Value::MakeText(*snap.wait_event)
+                                    : Value::Null(LogicalType{TypeId::TEXT}),
+        snap.workload_tier.has_value() ? Value::MakeText(*snap.workload_tier)
+                                       : Value::Null(LogicalType{TypeId::TEXT}),
+        snap.backend_xmin.has_value() ? Value::MakeInt8(*snap.backend_xmin)
+                                      : Value::Null(LogicalType{TypeId::INT8}),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }
@@ -869,7 +869,8 @@ double EstimatePgLocksRows(const CatalogView& catalog) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgLocks(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -912,10 +913,9 @@ std::vector<std::vector<Value>> MaterializePgLocks(
     }
 
     const bool is_mdl = (entry.kind != LockResourceKind::TUPLE);
-    Value relation_val =
-        (!is_mdl || entry.table_id != 0)
-            ? Value::MakeInt8(PgTableOid(entry.table_id))
-            : Value::Null(LogicalType{TypeId::INT8});
+    Value relation_val = (!is_mdl || entry.table_id != 0)
+                             ? Value::MakeInt8(PgTableOid(entry.table_id))
+                             : Value::Null(LogicalType{TypeId::INT8});
 
     const char* mode_str = "AccessShareLock";
     if (!is_mdl) {
@@ -995,7 +995,8 @@ const VirtualColumnDef kPgAttrdefCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgAttrdef(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -1143,9 +1144,9 @@ std::vector<Value> MakePgConstraintRow(
       Value::MakeBool(false),  // condeferred
       Value::MakeBool(true),   // convalidated
       Value::MakeInt8(conrelid),
-      Value::MakeInt8(0),      // contypid
+      Value::MakeInt8(0),  // contypid
       Value::MakeInt8(conindid),
-      Value::MakeInt8(0),      // conparentid
+      Value::MakeInt8(0),  // conparentid
       Value::MakeInt8(confrelid),
       Value::MakeText(std::move(confupdtype)),
       Value::MakeText(std::move(confdeltype)),
@@ -1160,7 +1161,8 @@ std::vector<Value> MakePgConstraintRow(
 }
 
 std::vector<std::vector<Value>> MaterializePgConstraint(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -1268,7 +1270,8 @@ double EstimatePgViewsRows(const CatalogView& catalog) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgViews(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -1327,8 +1330,7 @@ double EstimatePgStatisticExtRows(const CatalogView& catalog) noexcept {
   if (!catalog) {
     return 1.0;
   }
-  return std::max(1.0,
-                  static_cast<double>(catalog.ListExtendedStats().size()));
+  return std::max(1.0, static_cast<double>(catalog.ListExtendedStats().size()));
 }
 
 std::string FormatExtStatKindCodes(uint8_t kinds) {
@@ -1384,7 +1386,8 @@ std::string FormatFloat6(double v) {
 }
 
 std::vector<std::vector<Value>> MaterializePgStatisticExt(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -1430,7 +1433,8 @@ std::vector<std::vector<Value>> MaterializePgStatisticExt(
 }
 
 std::vector<std::vector<Value>> MaterializePgStatsExt(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog) {
     return rows;
@@ -1513,8 +1517,8 @@ std::vector<std::vector<Value>> MaterializePgStatsExt(
               s += ", ";
             }
             s.push_back('"');
-            for (size_t j = 0;
-                 j < ext_data->dependencies[i].det_col_ids.size(); ++j) {
+            for (size_t j = 0; j < ext_data->dependencies[i].det_col_ids.size();
+                 ++j) {
               if (j > 0) {
                 s += ", ";
               }
@@ -1615,7 +1619,8 @@ double EstimateRocksqlMemoryPoolsRows(const CatalogView& /*catalog*/) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializeRocksqlMemoryPools(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.telemetry_provider() == nullptr) {
     return rows;
@@ -1663,7 +1668,8 @@ double EstimateRocksqlSingleRow(const CatalogView& /*catalog*/) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializeRocksqlStorageStats(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.telemetry_provider() == nullptr) {
     return rows;
@@ -1711,7 +1717,8 @@ const VirtualColumnDef kRocksqlSpillStatsCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializeRocksqlSpillStats(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.telemetry_provider() == nullptr) {
     return rows;
@@ -1762,7 +1769,8 @@ const VirtualColumnDef kRocksqlSchedulerStatsCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializeRocksqlSchedulerStats(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.telemetry_provider() == nullptr) {
     return rows;
@@ -1821,7 +1829,8 @@ const VirtualColumnDef kRocksqlColumnarReplicasCols[] = {
     {"compaction_count", LogicalType{TypeId::INT8}},
 };
 
-double EstimateRocksqlColumnarReplicasRows(const CatalogView& catalog) noexcept {
+double EstimateRocksqlColumnarReplicasRows(
+    const CatalogView& catalog) noexcept {
   if (!catalog) {
     return 1.0;
   }
@@ -1835,7 +1844,8 @@ double EstimateRocksqlColumnarReplicasRows(const CatalogView& catalog) noexcept 
 }
 
 std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   if (!catalog || catalog.telemetry_provider() == nullptr) {
     return rows;

@@ -202,7 +202,8 @@ TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
   }
 
   {
-    const char* argv[] = {"rocksql-server", "--rocksdb-write-buffer-bytes=1024"};
+    const char* argv[] = {"rocksql-server",
+                          "--rocksdb-write-buffer-bytes=1024"};
     DbConfig cfg;
     const CliParseResult parsed = ParseServerConfig(2, argv, &cfg);
     EXPECT_EQ(parsed.status, CliParseStatus::ERROR);
@@ -245,13 +246,11 @@ TEST(HtapIsolationTest, H1OlapColdScanDoesNotEvictOltpBlockCache) {
   // Create a small hot OLTP table and a much larger cold OLAP table (~6 MiB of
   // SST data >> 2 MiB block cache).
   ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
+      sess->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE cold_olap (id INT PRIMARY KEY, grp INT, payload TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE cold_olap (id INT PRIMARY KEY, grp "
+                            "INT, payload TEXT)")
+                  .ok());
 
   ASSERT_TRUE(
       sess->Execute(
@@ -259,18 +258,18 @@ TEST(HtapIsolationTest, H1OlapColdScanDoesNotEvictOltpBlockCache) {
               "SELECT g, REPEAT('h', 512) FROM generate_series(1, 100) AS g")
           .ok());
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO cold_olap "
-              "SELECT g, g % 17, REPEAT(CAST(g AS TEXT) || 'x', 200) "
-              "FROM generate_series(1, 3000) AS g")
+      sess->Execute("INSERT INTO cold_olap "
+                    "SELECT g, g % 17, REPEAT(CAST(g AS TEXT) || 'x', 200) "
+                    "FROM generate_series(1, 3000) AS g")
           .ok());
 
   // Flush `cf_data` memtables to SSTs so reads exercise the RocksDB Block Cache.
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
-                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+          .ok());
 
   // Run `ANALYZE` on both tables (itself a cold `kOlapScanReadOptions` scan).
   ASSERT_TRUE(sess->Execute("ANALYZE hot_oltp").ok());
@@ -346,9 +345,9 @@ TEST(HtapIsolationTest, H1OlapColdScanDoesNotEvictOltpBlockCache) {
     ASSERT_EQ(lim1.value().size(), 1u);
     ASSERT_EQ(lim1.value()[0].rows.size(), 5u);
 
-    const std::string lim2_exp = ExplainText(
-        sess.get(), "SELECT id, grp FROM cold_olap LIMIT 5",
-        /*analyze=*/true, /*buffers=*/true);
+    const std::string lim2_exp =
+        ExplainText(sess.get(), "SELECT id, grp FROM cold_olap LIMIT 5",
+                    /*analyze=*/true, /*buffers=*/true);
     EXPECT_NE(lim2_exp.find("cache_hit="), std::string::npos) << lim2_exp;
     EXPECT_EQ(lim2_exp.find("cache_hit=0 "), std::string::npos) << lim2_exp;
   }
@@ -491,17 +490,17 @@ TEST(HtapIsolationTest, H2PrefixBloomConflictValidationAndCompactCancel) {
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
 
-  ASSERT_TRUE(
-      s1->Execute("CREATE TABLE c_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s1->Execute("CREATE TABLE c_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(s1->Execute("INSERT INTO c_t VALUES (1, 10), (2, 20)").ok());
 
   // Flush to SST so `NewPointDataIterator()` conflict checks probe SST Prefix
   // Bloom filters on disk.
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
-                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+          .ok());
 
   // 1. Verify duplicate PK (`23505`) detected cleanly via Prefix Bloom.
   auto dup_res = s1->Execute("INSERT INTO c_t VALUES (1, 99)");
@@ -603,25 +602,24 @@ TEST(SmartTwoModeGc, DeferredDropTriggersTargetedRangeCompactionOnly) {
 
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
-                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+          .ok());
 
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE drop_t (id INT PRIMARY KEY, v INT, pad TEXT)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE INDEX idx_drop_v ON drop_t (v)").ok());
-  ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO drop_t "
-              "SELECT g, g % 100, REPEAT('d', 256) "
-              "FROM generate_series(1, 1500) AS g")
-          .ok());
-
-  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_drop_v ON drop_t (v)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO drop_t "
+                            "SELECT g, g % 100, REPEAT('d', 256) "
+                            "FROM generate_series(1, 1500) AS g")
                   .ok());
+
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+          .ok());
   ASSERT_TRUE(
       RocksEngineTestAccess::Db(db->engine())
           ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(db->engine()))
@@ -699,9 +697,10 @@ TEST(SmartTwoModeGc, ExplicitVacuumRunsNonExclusiveFullCompaction) {
 
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
-                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+          .ok());
   ASSERT_TRUE(
       RocksEngineTestAccess::Db(db->engine())
           ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(db->engine()))
@@ -789,30 +788,26 @@ TEST(RuntimeDemotionTest,
           .ok());
   ASSERT_TRUE(s1->Execute("ANALYZE hot_oltp").ok());
 
-  ASSERT_TRUE(
-      s1->Execute(
-            "CREATE TABLE unanalyzed_big ("
-            "id INT PRIMARY KEY, grp INT, v INT, pad TEXT)")
-          .ok());
+  ASSERT_TRUE(s1->Execute("CREATE TABLE unanalyzed_big ("
+                          "id INT PRIMARY KEY, grp INT, v INT, pad TEXT)")
+                  .ok());
   // Insert in two batches so insert DML stays fast and leaves `unanalyzed_big`
   // completely unanalyzed.
-  ASSERT_TRUE(
-      s1->Execute("INSERT INTO unanalyzed_big "
-                  "SELECT g, g % 20, g * 2, repeat('U', 40) "
-                  "FROM generate_series(1, 34000) AS g")
-          .ok());
-  ASSERT_TRUE(
-      s1->Execute("INSERT INTO unanalyzed_big "
-                  "SELECT g, g % 20, g * 2, repeat('U', 40) "
-                  "FROM generate_series(34001, 68000) AS g")
-          .ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO unanalyzed_big "
+                          "SELECT g, g % 20, g * 2, repeat('U', 40) "
+                          "FROM generate_series(1, 34000) AS g")
+                  .ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO unanalyzed_big "
+                          "SELECT g, g % 20, g * 2, repeat('U', 40) "
+                          "FROM generate_series(34001, 68000) AS g")
+                  .ok());
   {
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
-                    ->Flush(flush_opts,
-                            RocksEngineTestAccess::CfData(db->engine()))
-                    .ok());
+    ASSERT_TRUE(
+        RocksEngineTestAccess::Db(db->engine())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+            .ok());
   }
 
   // 1. Short OLTP point lookup and `LIMIT 5` stay strictly in `L0_OLTP` with
@@ -841,10 +836,10 @@ TEST(RuntimeDemotionTest,
   //      - Past 65,536 scanned rows: demotes `L1 -> L2` and retains `L2_OLAP`
   //        on `ActiveStreamWorkloadTier()` with zero mid-stream `53300`.
   const auto before_stream = db->scheduler()->GetStats();
-  ASSERT_TRUE(
-      s1->Parse("p_unanalyzed",
-                "SELECT id, grp, v FROM unanalyzed_big WHERE id > 0", {})
-          .ok());
+  ASSERT_TRUE(s1->Parse("p_unanalyzed",
+                        "SELECT id, grp, v FROM unanalyzed_big WHERE id > 0",
+                        {})
+                  .ok());
   ASSERT_TRUE(s1->BindText("portal_u", "p_unanalyzed", {}).ok());
 
   auto fetch_portal_page = [&](uint32_t page_limit, bool first_call,
@@ -902,10 +897,9 @@ TEST(RuntimeDemotionTest,
   // stays cached (dynamic `fill_cache = false` prevents cache thrash).
   {
     for (int i = 1; i <= 32; ++i) {
-      ASSERT_TRUE(
-          s2->Execute("SELECT pad FROM hot_oltp WHERE id = " +
-                      std::to_string(i))
-              .ok());
+      ASSERT_TRUE(s2->Execute("SELECT pad FROM hot_oltp WHERE id = " +
+                              std::to_string(i))
+                      .ok());
     }
     const std::string warm_exp = ExplainText(
         s2.get(), "SELECT id, pad FROM hot_oltp WHERE id IN (1, 8, 16, 24, 32)",
@@ -996,11 +990,10 @@ TEST(RuntimeDemotionTest,
       sess->Execute("CREATE TABLE spill_small (id INT PRIMARY KEY, k INT, "
                     "payload TEXT)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO spill_small "
-                    "SELECT g, g % 1500, repeat('S', 256) || g::TEXT "
-                    "FROM generate_series(1, 1500) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO spill_small "
+                            "SELECT g, g % 1500, repeat('S', 256) || g::TEXT "
+                            "FROM generate_series(1, 1500) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
 
   {
@@ -1051,15 +1044,17 @@ TEST(RuntimeDemotionTest,
     ASSERT_TRUE(
         setup->Execute("CREATE TABLE txn_oltp (id INT PRIMARY KEY, v INT)")
             .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO txn_oltp "
+                              "SELECT g, 0 FROM generate_series(1, 20) AS g")
+                    .ok());
     ASSERT_TRUE(
-        setup->Execute("INSERT INTO txn_oltp "
-                       "SELECT g, 0 FROM generate_series(1, 20) AS g")
+        setup->Execute("CREATE TABLE txn_big (id INT PRIMARY KEY, v INT)")
             .ok());
     ASSERT_TRUE(
-        setup->Execute("CREATE TABLE txn_big (id INT PRIMARY KEY, v INT)").ok());
-    ASSERT_TRUE(
-        setup->Execute("INSERT INTO txn_big "
-                       "SELECT g, g % 100 FROM generate_series(1, 20000) AS g")
+        setup
+            ->Execute("INSERT INTO txn_big "
+                      "SELECT g, g % 100 FROM generate_series(1, 20000) AS g")
             .ok());
   }
 
@@ -1076,31 +1071,32 @@ TEST(RuntimeDemotionTest,
   // hijacking scenario). Both must demote out of L0 within 4,096 rows / 5ms
   // CPU and cooperatively yield to concurrent OLTP `COMMIT`s!
   for (int i = 0; i < 2; ++i) {
-    ASSERT_EQ(sched->TrySubmit(
-                  WorkloadTier::L0_TXN_CONTROL,
-                  [&]() {
-                    auto s = db->CreateSession();
-                    if (!s->Execute("BEGIN").ok()) {
-                      any_error.store(true, std::memory_order_release);
-                    }
-                    auto r = s->Execute(
-                        "SELECT COUNT(*), SUM(v) FROM txn_big "
-                        "UNION ALL "
-                        "SELECT COUNT(*), SUM(g) FROM generate_series(1, 80000) "
-                        "AS g");
-                    if (!r.ok()) {
-                      any_error.store(true, std::memory_order_release);
-                    }
-                    if (!s->Execute("COMMIT").ok()) {
-                      any_error.store(true, std::memory_order_release);
-                    }
-                    std::lock_guard<std::mutex> lk(done_mu);
-                    if (++completed_olap == 2) {
-                      olap_done.store(true, std::memory_order_release);
-                      done_cv.notify_all();
-                    }
-                  }),
-              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_EQ(
+        sched->TrySubmit(
+            WorkloadTier::L0_TXN_CONTROL,
+            [&]() {
+              auto s = db->CreateSession();
+              if (!s->Execute("BEGIN").ok()) {
+                any_error.store(true, std::memory_order_release);
+              }
+              auto r = s->Execute(
+                  "SELECT COUNT(*), SUM(v) FROM txn_big "
+                  "UNION ALL "
+                  "SELECT COUNT(*), SUM(g) FROM generate_series(1, 80000) "
+                  "AS g");
+              if (!r.ok()) {
+                any_error.store(true, std::memory_order_release);
+              }
+              if (!s->Execute("COMMIT").ok()) {
+                any_error.store(true, std::memory_order_release);
+              }
+              std::lock_guard<std::mutex> lk(done_mu);
+              if (++completed_olap == 2) {
+                olap_done.store(true, std::memory_order_release);
+                done_cv.notify_all();
+              }
+            }),
+        CooperativeScheduler::SubmitStatus::ACCEPTED);
   }
 
   // Concurrently dispatch 10 short OLTP transactions (`BEGIN; UPDATE; COMMIT;`)
@@ -1110,26 +1106,27 @@ TEST(RuntimeDemotionTest,
   std::mutex oltp_mu;
   std::condition_variable oltp_cv;
   for (int i = 1; i <= 10; ++i) {
-    ASSERT_EQ(sched->TrySubmit(
-                  WorkloadTier::L0_OLTP,
-                  [&, i]() {
-                    auto s = db->CreateSession();
-                    auto r = s->Execute("BEGIN; UPDATE txn_oltp SET v = v + 1 "
-                                        "WHERE id = " +
-                                        std::to_string(i) + "; COMMIT;");
-                    if (r.ok()) {
-                      oltp_commits.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                      any_error.store(true, std::memory_order_release);
-                    }
-                    if (oltp_finished.fetch_add(1, std::memory_order_acq_rel) +
-                            1 ==
-                        10) {
-                      std::lock_guard<std::mutex> lk(oltp_mu);
-                      oltp_cv.notify_all();
-                    }
-                  }),
-              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_EQ(
+        sched->TrySubmit(
+            WorkloadTier::L0_OLTP,
+            [&, i]() {
+              auto s = db->CreateSession();
+              auto r = s->Execute(
+                  "BEGIN; UPDATE txn_oltp SET v = v + 1 "
+                  "WHERE id = " +
+                  std::to_string(i) + "; COMMIT;");
+              if (r.ok()) {
+                oltp_commits.fetch_add(1, std::memory_order_relaxed);
+              } else {
+                any_error.store(true, std::memory_order_release);
+              }
+              if (oltp_finished.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                  10) {
+                std::lock_guard<std::mutex> lk(oltp_mu);
+                oltp_cv.notify_all();
+              }
+            }),
+        CooperativeScheduler::SubmitStatus::ACCEPTED);
   }
 
   {
@@ -1250,14 +1247,12 @@ TEST(HtapIsolationTest, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
     auto s2 = db->CreateSession();
     Catalog* cat = db->catalog();
 
-    ASSERT_TRUE(
-        s1->Execute("CREATE TABLE parent_p (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(s1->Execute("CREATE TABLE parent_p (id INT PRIMARY KEY)").ok());
     ASSERT_TRUE(s1->Execute("CREATE TABLE unref_u (id INT PRIMARY KEY)").ok());
-    ASSERT_TRUE(
-        s1->Execute("CREATE TABLE child_a ("
-                    "id INT PRIMARY KEY, "
-                    "pid INT REFERENCES parent_p(id))")
-            .ok());
+    ASSERT_TRUE(s1->Execute("CREATE TABLE child_a ("
+                            "id INT PRIMARY KEY, "
+                            "pid INT REFERENCES parent_p(id))")
+                    .ok());
     ASSERT_TRUE(
         s1->Execute("CREATE TABLE child_c (id INT PRIMARY KEY, pid INT)").ok());
 
@@ -1283,10 +1278,9 @@ TEST(HtapIsolationTest, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
     //    `COMMIT`!
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     ASSERT_TRUE(s1->Execute("INSERT INTO parent_p VALUES (1)").ok());
-    ASSERT_TRUE(
-        s1->Execute("ALTER TABLE child_c ADD CONSTRAINT fk_c_p "
-                    "FOREIGN KEY (pid) REFERENCES parent_p(id)")
-            .ok());
+    ASSERT_TRUE(s1->Execute("ALTER TABLE child_c ADD CONSTRAINT fk_c_p "
+                            "FOREIGN KEY (pid) REFERENCES parent_p(id)")
+                    .ok());
     {
       // `s2` (no overlay) still sees only `child_a`.
       auto refs_before = cat->ListReferencingForeignKeys(parent_id);
@@ -1306,8 +1300,7 @@ TEST(HtapIsolationTest, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
     // 4. Transactional `DROP CONSTRAINT` + `ROLLBACK` leaves reverse FK intact;
     //    `DROP TABLE child_a` unindexes `child_a` cleanly.
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
-    ASSERT_TRUE(
-        s1->Execute("ALTER TABLE child_c DROP CONSTRAINT fk_c_p").ok());
+    ASSERT_TRUE(s1->Execute("ALTER TABLE child_c DROP CONSTRAINT fk_c_p").ok());
     ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
     EXPECT_EQ(cat->ListReferencingForeignKeys(parent_id).size(), 2u);
 
@@ -1348,9 +1341,10 @@ TEST(HtapIsolationTest, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
   ASSERT_TRUE(
       setup->Execute("CREATE TABLE idx_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
-      setup->Execute(
-               "INSERT INTO idx_t "
-               "SELECT g, (g * 31) % 997 FROM generate_series(1, 3000) AS g")
+      setup
+          ->Execute(
+              "INSERT INTO idx_t "
+              "SELECT g, (g * 31) % 997 FROM generate_series(1, 3000) AS g")
           .ok());
   ASSERT_TRUE(setup->Execute("CREATE TABLE keyless_t (v INT)").ok());
   ASSERT_TRUE(setup->Execute("CREATE SEQUENCE seq_a START 1").ok());
@@ -1458,7 +1452,8 @@ TEST(HtapIsolationTest, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
   ASSERT_EQ(all_rowids.size(), 300u);
   EXPECT_EQ(all_rowids.front(), 1);
   EXPECT_EQ(all_rowids.back(), 300);
-  EXPECT_EQ(std::unique(all_rowids.begin(), all_rowids.end()), all_rowids.end());
+  EXPECT_EQ(std::unique(all_rowids.begin(), all_rowids.end()),
+            all_rowids.end());
 
   // Verify independent sequences `seq_a` (`1..150`) and `seq_b` (`1000..1149`).
   ASSERT_EQ(vals_a.size(), 150u);
@@ -1488,15 +1483,15 @@ TEST(HtapIsolationTest, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
     auto db = std::move(db_res).value();
     auto s = db->CreateSession();
 
-    ASSERT_TRUE(s->Execute("CREATE SEQUENCE race_seq START 1 MAXVALUE 10000").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE SEQUENCE race_seq START 1 MAXVALUE 10000").ok());
     ASSERT_TRUE(s->Execute("CREATE SEQUENCE drop_seq START 1").ok());
     ASSERT_TRUE(s->Execute("CREATE TABLE drop_rid_t (v INT)").ok());
     ASSERT_TRUE(
         s->Execute("CREATE TABLE trunc_t (id INT PRIMARY KEY, v INT)").ok());
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO trunc_t "
-                   "SELECT g, g FROM generate_series(1, 200) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO trunc_t "
+                           "SELECT g, g FROM generate_series(1, 200) AS g")
+                    .ok());
 
     const uint32_t race_sid =
         db->catalog()->GetSequence("public", "race_seq").value().seq_id;
@@ -1555,7 +1550,8 @@ TEST(HtapIsolationTest, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
   }
 }
 
-TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne) {
+TEST(HtapIsolationTest,
+     H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne) {
   TempDirGuard dir("h4_review_regressions");
 
   DbConfig cfg;
@@ -1616,10 +1612,9 @@ TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAn
     //    when rolled back.
     ASSERT_TRUE(
         s->Execute("CREATE TABLE stat_ov_t (id INT PRIMARY KEY, v INT)").ok());
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO stat_ov_t "
-                   "SELECT g, g FROM generate_series(1, 50) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO stat_ov_t "
+                           "SELECT g, g FROM generate_series(1, 50) AS g")
+                    .ok());
     ASSERT_TRUE(s->Execute("ANALYZE stat_ov_t").ok());
     const uint32_t stat_tid =
         db->catalog()->GetTable("public", "stat_ov_t").value()->table_id;
@@ -1627,8 +1622,7 @@ TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAn
     EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
 
     ASSERT_TRUE(s->Execute("BEGIN").ok());
-    ASSERT_TRUE(
-        s->Execute("ALTER TABLE stat_ov_t ADD COLUMN extra INT").ok());
+    ASSERT_TRUE(s->Execute("ALTER TABLE stat_ov_t ADD COLUMN extra INT").ok());
     auto bad_an = s->Execute("ANALYZE stat_ov_t");
     ASSERT_FALSE(bad_an.ok());
     EXPECT_EQ(bad_an.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
@@ -1713,16 +1707,15 @@ TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO hot_oltp "
-                      "SELECT g, REPEAT('h', 512) "
-                      "FROM generate_series(1, 40) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO hot_oltp "
+                            "SELECT g, REPEAT('h', 512) "
+                            "FROM generate_series(1, 40) AS g")
                   .ok());
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE cold_t ("
-                      "id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE cold_t ("
+                    "id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_cold_k ON cold_t (k)").ok());
 
   rocksdb::FlushOptions flush_opts;
@@ -1735,26 +1728,23 @@ TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
   };
 
   // Insert 5,000 rows across 2 flushed batches (~3.2 MiB uncompressed > 1 MiB).
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO cold_t "
-                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
-                      "FROM generate_series(1, 2500) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO cold_t "
+                            "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
+                            "FROM generate_series(1, 2500) AS g")
                   .ok());
   flush_data_and_idx();
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO cold_t "
-                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
-                      "FROM generate_series(2501, 5000) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO cold_t "
+                            "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
+                            "FROM generate_series(2501, 5000) AS g")
                   .ok());
   flush_data_and_idx();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE bka_outer (id INT PRIMARY KEY, fk INT)")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO bka_outer "
-                      "SELECT g, ((g - 1) % 5000) + 1 "
-                      "FROM generate_series(1, 1500) AS g")
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE bka_outer (id INT PRIMARY KEY, fk INT)")
+          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO bka_outer "
+                            "SELECT g, ((g - 1) % 5000) + 1 "
+                            "FROM generate_series(1, 1500) AS g")
                   .ok());
   flush_data_and_idx();
 
@@ -1777,7 +1767,8 @@ TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
     EXPECT_NE(warm_exp.find("cache_miss=0 "), std::string::npos) << warm_exp;
   }
 
-  const uint64_t usage_baseline = eng->GetStorageStats().block_cache_usage_bytes;
+  const uint64_t usage_baseline =
+      eng->GetStorageStats().block_cache_usage_bytes;
   ASSERT_LT(usage_baseline, 512ULL * 1024ULL);
 
   auto verify_hot_still_cached = [&](std::string_view label) {
@@ -1786,7 +1777,8 @@ TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
         "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
         /*analyze=*/true, /*buffers=*/true);
     EXPECT_NE(after_exp.find("cache_miss=0 "), std::string::npos)
-        << label << ":\n" << after_exp;
+        << label << ":\n"
+        << after_exp;
     const uint64_t usage_now = eng->GetStorageStats().block_cache_usage_bytes;
     EXPECT_LE(usage_now, usage_baseline + 256ULL * 1024ULL)
         << label << " usage_now=" << usage_now
@@ -1957,77 +1949,70 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO hot_oltp "
-                      "SELECT g, REPEAT('h', 512) "
-                      "FROM generate_series(1, 40) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO hot_oltp "
+                            "SELECT g, REPEAT('h', 512) "
+                            "FROM generate_series(1, 40) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE hot_oltp").ok());
 
   // 1. MultiIndexScan table (5,000 rows, two secondary indexes -> BITMAP_OR).
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE mi_t ("
-                      "id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, "
-                      "pad TEXT NOT NULL)")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE mi_t ("
+                    "id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, "
+                    "pad TEXT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_mi_a ON mi_t (a)").ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_mi_b ON mi_t (b)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO mi_t "
-                      "SELECT g, g % 4, g % 4, "
-                      "       REPEAT(CAST(g AS TEXT) || 'm', 110) "
-                      "FROM generate_series(1, 5000) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO mi_t "
+                            "SELECT g, g % 4, g % 4, "
+                            "       REPEAT(CAST(g AS TEXT) || 'm', 110) "
+                            "FROM generate_series(1, 5000) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE mi_t").ok());
 
   // 2. DDL target table (`ALTER TABLE ADD UNIQUE` + `TRUNCATE`).
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE ddl_t ("
-                      "id INT PRIMARY KEY, u INT NOT NULL, pad TEXT NOT NULL)")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE ddl_t ("
+                    "id INT PRIMARY KEY, u INT NOT NULL, pad TEXT NOT NULL)")
+          .ok());
   ASSERT_TRUE(sess->Execute("CREATE INDEX idx_ddl_u ON ddl_t (u)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO ddl_t "
-                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'd', 110) "
-                      "FROM generate_series(1, 3000) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO ddl_t "
+                            "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'd', 110) "
+                            "FROM generate_series(1, 3000) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE ddl_t").ok());
 
   // 3. FK tables: unindexed child vs indexed child.
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE fk_parent_unidx (id INT PRIMARY KEY)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE fk_child_unidx ("
-                      "cid INT PRIMARY KEY, "
-                      "pid INT REFERENCES fk_parent_unidx(id) ON DELETE CASCADE, "
-                      "pad TEXT NOT NULL)")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO fk_parent_unidx VALUES (1), (2)")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO fk_child_unidx "
-                      "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
-                      "FROM generate_series(1, 3000) AS g")
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fk_child_unidx ("
+                    "cid INT PRIMARY KEY, "
+                    "pid INT REFERENCES fk_parent_unidx(id) ON DELETE CASCADE, "
+                    "pad TEXT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO fk_parent_unidx VALUES (1), (2)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO fk_child_unidx "
+                            "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
+                            "FROM generate_series(1, 3000) AS g")
                   .ok());
 
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE fk_parent_idx (id INT PRIMARY KEY)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE fk_child_idx ("
-                      "cid INT PRIMARY KEY, "
-                      "pid INT REFERENCES fk_parent_idx(id) ON DELETE CASCADE, "
-                      "pad TEXT NOT NULL)")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fk_child_idx ("
+                    "cid INT PRIMARY KEY, "
+                    "pid INT REFERENCES fk_parent_idx(id) ON DELETE CASCADE, "
+                    "pad TEXT NOT NULL)")
+          .ok());
   ASSERT_TRUE(
       sess->Execute("CREATE INDEX idx_fk_child_pid ON fk_child_idx (pid)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO fk_parent_idx VALUES (1), (2)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO fk_child_idx "
-                      "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
-                      "FROM generate_series(1, 3000) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO fk_parent_idx VALUES (1), (2)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO fk_child_idx "
+                            "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
+                            "FROM generate_series(1, 3000) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE fk_parent_unidx").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE fk_parent_idx").ok());
@@ -2035,25 +2020,23 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
   // 4. AQE-2 tables: tiny analyzed outer (1 row) -> grown to 2,500 rows
   //    without re-ANALYZE so `inlj_plan_node_->estimated_rows < 1000`, joining
   //    a 2,000-row inner table (`aqe_inner`, ~1.3 MiB > 1 MiB BlockCache).
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE aqe_outer (id INT PRIMARY KEY, k INT NOT NULL)")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE aqe_inner ("
-                      "k INT PRIMARY KEY, payload TEXT NOT NULL)")
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE aqe_outer (id INT PRIMARY KEY, k INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE aqe_inner ("
+                            "k INT PRIMARY KEY, payload TEXT NOT NULL)")
                   .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO aqe_outer VALUES (1, 1)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO aqe_inner "
-                      "SELECT g, REPEAT(CAST(g AS TEXT) || 'a', 130) "
-                      "FROM generate_series(1, 2000) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO aqe_inner "
+                            "SELECT g, REPEAT(CAST(g AS TEXT) || 'a', 130) "
+                            "FROM generate_series(1, 2000) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE aqe_outer").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE aqe_inner").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO aqe_outer "
-                      "SELECT g, ((g - 1) % 2000) + 1 "
-                      "FROM generate_series(2, 2500) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO aqe_outer "
+                            "SELECT g, ((g - 1) % 2000) + 1 "
+                            "FROM generate_series(2, 2500) AS g")
                   .ok());
   db->catalog()->ResetTableMutations(
       db->catalog()->GetTable("public", "aqe_outer").value()->table_id);
@@ -2086,7 +2069,8 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
         "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
         /*analyze=*/true, /*buffers=*/true);
     EXPECT_NE(after_exp.find("cache_miss=0 "), std::string::npos)
-        << label << ":\n" << after_exp;
+        << label << ":\n"
+        << after_exp;
   };
 
   // A. MultiIndexScan (`BITMAP_OR` over `a = 1 OR b = 2`, ~2500 rows >= 1000).
@@ -2138,11 +2122,10 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
   {
     const uint64_t iters_before =
         RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
-    ASSERT_TRUE(
-        sess->Execute("DELETE FROM fk_parent_unidx WHERE id = 1").ok());
-    EXPECT_GE(RocksEngineTestAccess::BypassCacheIteratorCalls(eng) -
-                  iters_before,
-              1u);
+    ASSERT_TRUE(sess->Execute("DELETE FROM fk_parent_unidx WHERE id = 1").ok());
+    EXPECT_GE(
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng) - iters_before,
+        1u);
     verify_hot_still_cached("FkEnforcer unindexed child delete scan");
   }
   {
@@ -2199,14 +2182,12 @@ TEST(RuntimeDemotionTest,
   // Seed a tiny analyzed table (`estimated_rows = 20 < 1000` so `PhysicalSeqScan`
   // initializes `read_opts_ = kOltpScanReadOptions` with `fill_cache = true`),
   // then grow it to 12,020 rows without re-`ANALYZE` across flushed SSTs.
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE par_stale ("
-                      "id INT PRIMARY KEY, grp INT, pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE par_stale ("
+                            "id INT PRIMARY KEY, grp INT, pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO par_stale "
-                      "SELECT g, g % 10, REPEAT('p', 220) "
-                      "FROM generate_series(1, 20) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO par_stale "
+                            "SELECT g, g % 10, REPEAT('p', 220) "
+                            "FROM generate_series(1, 20) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE par_stale").ok());
 
@@ -2215,12 +2196,11 @@ TEST(RuntimeDemotionTest,
   for (int batch = 0; batch < 4; ++batch) {
     const int lo = 21 + batch * 3000;
     const int hi = lo + 2999;
-    ASSERT_TRUE(sess->Execute(
-                        "INSERT INTO par_stale "
-                        "SELECT g, g % 10, REPEAT('p', 220) "
-                        "FROM generate_series(" +
-                        std::to_string(lo) + ", " + std::to_string(hi) +
-                        ") AS g")
+    ASSERT_TRUE(sess->Execute("INSERT INTO par_stale "
+                              "SELECT g, g % 10, REPEAT('p', 220) "
+                              "FROM generate_series(" +
+                              std::to_string(lo) + ", " + std::to_string(hi) +
+                              ") AS g")
                     .ok());
     ASSERT_TRUE(
         raw_db->Flush(flush_opts, RocksEngineTestAccess::CfData(eng)).ok());
@@ -2231,8 +2211,7 @@ TEST(RuntimeDemotionTest,
   //    rows mid-scan, demotes `L0 -> L1`, and switches parallel iterators to
   //    `fill_cache = false` (Mode A and/or Mode B).
   {
-    const std::string sql =
-        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM par_stale";
+    const std::string sql = "SELECT COUNT(*), SUM(LENGTH(pad)) FROM par_stale";
     const auto sched_before = db->scheduler()->GetStats();
     const uint64_t bypass_before =
         RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
@@ -2302,19 +2281,16 @@ TEST(RuntimeDemotionTest,
       sess->Execute("CREATE TABLE nlj_a (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE nlj_b (id INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO nlj_a "
-                      "SELECT g, g FROM generate_series(1, 100) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO nlj_a "
+                            "SELECT g, g FROM generate_series(1, 100) AS g")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO nlj_b "
-                      "SELECT g, g FROM generate_series(1, 100) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO nlj_b "
+                            "SELECT g, g FROM generate_series(1, 100) AS g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE nlj_a").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE nlj_b").ok());
 
-  const std::string sql =
-      "SELECT a.id, b.id FROM nlj_a a CROSS JOIN nlj_b b";
+  const std::string sql = "SELECT a.id, b.id FROM nlj_a a CROSS JOIN nlj_b b";
   const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
   EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
 

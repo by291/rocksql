@@ -130,9 +130,8 @@ void CountCteRefsInTableRef(const BoundTableRef* ref, bool in_subquery,
   }
 }
 
-void PropagateLiveCteRefs(
-    const std::vector<std::unique_ptr<BoundCteDef>>& ctes, bool in_subquery,
-    LiveCteUsageMap* out) {
+void PropagateLiveCteRefs(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
+                          bool in_subquery, LiveCteUsageMap* out) {
   for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
     const BoundCteDef* cte = it->get();
     if (cte == nullptr) {
@@ -275,9 +274,9 @@ std::unique_ptr<LogicalPlanNode> AlignBranchToSchema(
       cast_exprs.push_back(std::move(ref));
     }
   }
-  return std::make_unique<LogicalProjection>(
-      std::move(cast_exprs), target_schema, std::move(branch),
-      AllocateTableIndex());
+  return std::make_unique<LogicalProjection>(std::move(cast_exprs),
+                                             target_schema, std::move(branch),
+                                             AllocateTableIndex());
 }
 
 // Builds the producer logical plan for `cte` (either a non-recursive
@@ -331,10 +330,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildCteProducerPlan(
           ? cte.recursive_output_table_index
           : AllocateTableIndex();
 
-  std::unique_ptr<LogicalPlanNode> cur = std::make_unique<LogicalRecursiveUnion>(
-      cte.cte_id, cte.name, cte.union_all, cte_schema,
-      AlignBranchToSchema(std::move(anchor_res.value()), cte_schema),
-      AlignBranchToSchema(std::move(rec_res.value()), cte_schema), rec_tbl_idx);
+  std::unique_ptr<LogicalPlanNode> cur =
+      std::make_unique<LogicalRecursiveUnion>(
+          cte.cte_id, cte.name, cte.union_all, cte_schema,
+          AlignBranchToSchema(std::move(anchor_res.value()), cte_schema),
+          AlignBranchToSchema(std::move(rec_res.value()), cte_schema),
+          rec_tbl_idx);
 
   if (!cte.recursive_order_by.empty()) {
     cur = std::make_unique<LogicalSort>(
@@ -375,8 +376,7 @@ PlannerCteMap BuildScopedCteMap(
 
 Result<std::unique_ptr<LogicalPlanNode>> WrapWithCteAnchors(
     const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
-    const PlannerCteMap& local_map,
-    std::unique_ptr<LogicalPlanNode> consumer) {
+    const PlannerCteMap& local_map, std::unique_ptr<LogicalPlanNode> consumer) {
   for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
     const BoundCteDef* cte = it->get();
     if (cte == nullptr) {
@@ -503,7 +503,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildJoinFromRef(
 // `ColumnBinding` in the query.
 Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
     const BoundTableRef& ref, const PlannerCteMap* cte_map = nullptr,
-    const ankerl::unordered_dense::set<uint64_t>* locked_table_indices = nullptr) {
+    const ankerl::unordered_dense::set<uint64_t>* locked_table_indices =
+        nullptr) {
   if (ref.kind == BoundTableRefKind::BASE_TABLE) {
     const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
     const uint64_t tbl_idx =
@@ -635,9 +636,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
         (tf.table_index != ColumnBinding::kInvalidTableIndex)
             ? tf.table_index
             : AllocateTableIndex();
-    return std::make_unique<LogicalTableFunc>(
-        tf.func, CloneExprList(tf.args), tf.bind_data, std::move(out_schema),
-        tbl_idx);
+    return std::make_unique<LogicalTableFunc>(tf.func, CloneExprList(tf.args),
+                                              tf.bind_data,
+                                              std::move(out_schema), tbl_idx);
   }
 
   return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,
@@ -1229,7 +1230,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
   if (sel.set_op == ast::SetOpKind::UNION ||
       sel.set_op == ast::SetOpKind::UNION_ALL) {
     cur = std::make_unique<LogicalUnion>(
-        union_schema, AlignBranchToSchema(std::move(left_res.value()), union_schema),
+        union_schema,
+        AlignBranchToSchema(std::move(left_res.value()), union_schema),
         AlignBranchToSchema(std::move(right_res.value()), union_schema),
         union_table_index);
     if (sel.set_op == ast::SetOpKind::UNION) {
@@ -1307,11 +1309,10 @@ PostAggStageResult BuildAggregateAndHaving(
   stage.order_items.reserve(sel.order_by.size());
   stage.windows.reserve(sel.windows.size());
 
-  const bool is_agg_query = !sel.group_by.empty() ||
-                            !sel.grouping_sets.empty() ||
-                            !sel.aggregates.empty() ||
-                            !sel.grouping_funcs.empty() ||
-                            sel.having_expr != nullptr;
+  const bool is_agg_query =
+      !sel.group_by.empty() || !sel.grouping_sets.empty() ||
+      !sel.aggregates.empty() || !sel.grouping_funcs.empty() ||
+      sel.having_expr != nullptr;
   if (!is_agg_query) {
     for (const BoundSelectItem& item : sel.select_list) {
       stage.proj_schema.push_back(
@@ -1343,8 +1344,8 @@ PostAggStageResult BuildAggregateAndHaving(
       if (!ref.col_name.empty()) {
         name = ref.col_name;
       } else if (ref.binding.IsValid()) {
-        for (size_t k = 0;
-             k < cur->bindings.size() && k < cur->schema.size(); ++k) {
+        for (size_t k = 0; k < cur->bindings.size() && k < cur->schema.size();
+             ++k) {
           if (cur->bindings[k] == ref.binding) {
             name = cur->schema[k].name;
             break;
@@ -1365,8 +1366,8 @@ PostAggStageResult BuildAggregateAndHaving(
   std::vector<std::vector<size_t>> grouping_func_args;
   grouping_func_args.reserve(sel.grouping_funcs.size());
   for (size_t f = 0; f < sel.grouping_funcs.size(); ++f) {
-    agg_schema.push_back(
-        ColumnSchema{"grouping_" + std::to_string(f), LogicalType{TypeId::INT4}});
+    agg_schema.push_back(ColumnSchema{"grouping_" + std::to_string(f),
+                                      LogicalType{TypeId::INT4}});
     grouping_func_args.push_back(sel.grouping_funcs[f]->group_by_indices);
   }
 
@@ -1378,16 +1379,16 @@ PostAggStageResult BuildAggregateAndHaving(
   for (const BoundSelectItem& item : sel.select_list) {
     stage.proj_schema.push_back(
         ColumnSchema{item.name, item.expr->return_type});
-    stage.proj_exprs.push_back(RewriteAggOutputRefs(
-        *item.expr, agg_table_index, sel.group_by, sel.aggregates,
-        sel.grouping_funcs, agg_schema));
+    stage.proj_exprs.push_back(
+        RewriteAggOutputRefs(*item.expr, agg_table_index, sel.group_by,
+                             sel.aggregates, sel.grouping_funcs, agg_schema));
   }
 
   std::unique_ptr<BoundExpr> rewritten_having;
   if (sel.having_expr != nullptr) {
-    rewritten_having = RewriteAggOutputRefs(
-        *sel.having_expr, agg_table_index, sel.group_by, sel.aggregates,
-        sel.grouping_funcs, agg_schema);
+    rewritten_having =
+        RewriteAggOutputRefs(*sel.having_expr, agg_table_index, sel.group_by,
+                             sel.aggregates, sel.grouping_funcs, agg_schema);
   }
 
   for (const BoundOrderByItem& ob : sel.order_by) {
@@ -1406,9 +1407,9 @@ PostAggStageResult BuildAggregateAndHaving(
     if (w == nullptr) {
       continue;
     }
-    std::unique_ptr<BoundExpr> rewritten = RewriteAggOutputRefs(
-        *w, agg_table_index, sel.group_by, sel.aggregates, sel.grouping_funcs,
-        agg_schema);
+    std::unique_ptr<BoundExpr> rewritten =
+        RewriteAggOutputRefs(*w, agg_table_index, sel.group_by, sel.aggregates,
+                             sel.grouping_funcs, agg_schema);
     if (rewritten != nullptr && rewritten->kind == BoundExprKind::WINDOW) {
       stage.windows.emplace_back(
           static_cast<BoundWindowExpr*>(rewritten.release()));
@@ -1417,8 +1418,8 @@ PostAggStageResult BuildAggregateAndHaving(
 
   cur = std::make_unique<LogicalAggregate>(
       CloneExprList(sel.group_by), CloneAggList(sel.aggregates),
-      std::move(agg_schema), std::move(cur), agg_table_index,
-      sel.grouping_sets, std::move(grouping_func_args));
+      std::move(agg_schema), std::move(cur), agg_table_index, sel.grouping_sets,
+      std::move(grouping_func_args));
 
   if (rewritten_having != nullptr) {
     cur = std::make_unique<LogicalFilter>(std::move(rewritten_having),
@@ -1537,8 +1538,7 @@ void BuildWindowStage(PostAggStageResult* stage) {
           (w.win_kind == WindowFuncKind::AGGREGATE && w.agg_func != nullptr)
               ? w.agg_func->explain_name
               : WindowFuncExplainName(w.win_kind);
-      std::string label =
-          std::string(base_label) + "_" + std::to_string(i);
+      std::string label = std::string(base_label) + "_" + std::to_string(i);
       win_schemas.push_back(ColumnSchema{label, w.return_type});
       win_bindings.push_back(WindowOutputBinding{
           w.CloneWindow(),
@@ -1595,9 +1595,9 @@ Result<std::vector<BoundOrderByItem>> ResolveOrderByOnProjection(
 
   for (BoundOrderByItem& ob : order_items) {
     bool all_resolved = true;
-    auto rewritten_ob = RewriteExprOnProjection(
-        *ob.expr, proj_table_index, *proj_exprs, *proj_schema, select_count,
-        &all_resolved);
+    auto rewritten_ob =
+        RewriteExprOnProjection(*ob.expr, proj_table_index, *proj_exprs,
+                                *proj_schema, select_count, &all_resolved);
     if (all_resolved) {
       final_order_by.push_back(BoundOrderByItem{
           std::move(rewritten_ob),
@@ -1824,9 +1824,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   std::vector<BoundOrderByItem> final_order_by = std::move(order_res.value());
 
   // 5. Stack `Projection -> [Distinct] -> [Sort] -> [Strip Projection] -> [Limit]`.
-  cur = std::make_unique<LogicalProjection>(
-      std::move(stage.proj_exprs), stage.proj_schema, std::move(cur),
-      proj_table_index);
+  cur = std::make_unique<LogicalProjection>(std::move(stage.proj_exprs),
+                                            stage.proj_schema, std::move(cur),
+                                            proj_table_index);
 
   if (sel.is_distinct) {
     cur = std::make_unique<LogicalDistinct>(std::move(cur));
@@ -1993,8 +1993,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
           child->bindings[i], child->schema[i].type, child->schema[i].name);
 
       if (col_ref->return_type != target_type) {
-        col_ref = std::make_unique<BoundCastExpr>(std::move(col_ref),
-                                                  target_type);
+        col_ref =
+            std::make_unique<BoundCastExpr>(std::move(col_ref), target_type);
       }
       aligned_exprs[target_col_idx] = std::move(col_ref);
     }

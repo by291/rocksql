@@ -242,9 +242,8 @@ namespace index_scan_detail {
   constexpr size_t kIndexPrefixBytes = 9;
   if (logical_key.size() < kIndexPrefixBytes ||
       static_cast<uint8_t>(logical_key[0]) != KeyCodec::kIndexPrefix) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalIndexScan: invalid index logical key prefix");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalIndexScan: invalid index logical key prefix");
   }
 
   std::string_view key_cursor = logical_key.substr(kIndexPrefixBytes);
@@ -311,9 +310,8 @@ namespace index_scan_detail {
   }
 
   if (!key_cursor.empty() || !val_cursor.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalIndexScan: trailing bytes in index entry");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalIndexScan: trailing bytes in index entry");
   }
 
   return Status::Ok();
@@ -352,8 +350,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
 
 [[nodiscard]] uint64_t EstimateKeyVecBytes(
     const std::vector<std::string>& keys) noexcept {
-  uint64_t bytes =
-      static_cast<uint64_t>(keys.capacity()) * sizeof(std::string);
+  uint64_t bytes = static_cast<uint64_t>(keys.capacity()) * sizeof(std::string);
   for (const std::string& k : keys) {
     bytes += static_cast<uint64_t>(k.capacity());
   }
@@ -362,8 +359,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
 
 [[nodiscard]] Status SyncKeyVecReservation(
     const std::vector<std::string>& point_keys,
-    const std::vector<std::string>& batch_keys,
-    TrackedReservation* keys_res) {
+    const std::vector<std::string>& batch_keys, TrackedReservation* keys_res) {
   if (keys_res == nullptr) {
     return Status::Ok();
   }
@@ -388,8 +384,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
     const PhysicalIndexScanSpec& spec, const std::vector<bool>& idx_is_desc,
     std::span<const PhysicalIndexScan::ResolvedRange> resolved,
     bool reverse_for_backward, std::vector<std::string>* out_keys,
-    TrackedReservation* keys_res,
-    const std::vector<std::string>* batch_keys) {
+    TrackedReservation* keys_res, const std::vector<std::string>* batch_keys) {
   static const std::vector<std::string> kEmptyKeys;
   const std::vector<std::string>& other =
       (batch_keys != nullptr) ? *batch_keys : kEmptyKeys;
@@ -449,8 +444,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
     }
     const bool large_key = (encoded_key.capacity() >= 4096u);
     out_keys->push_back(std::move(encoded_key));
-    if (keys_res != nullptr &&
-        (large_key || (out_keys->size() & 255u) == 0u)) {
+    if (keys_res != nullptr && (large_key || (out_keys->size() & 255u) == 0u)) {
       if (Status st = SyncKeyVecReservation(*out_keys, other, keys_res);
           !st.ok()) {
         clear_out_keys();
@@ -489,8 +483,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
     const IndexDecodeContext& ctx, std::span<const std::string_view> key_views,
     DataChunk* chunk, size_t* io_row_count,
     std::vector<std::string>* batch_pk_keys, RocksPerfAccum* perf_accum,
-    std::vector<uint32_t>* out_key_to_output_row,
-    TrackedReservation* keys_res,
+    std::vector<uint32_t>* out_key_to_output_row, TrackedReservation* keys_res,
     const std::vector<std::string>* point_keys) {
   if (out_key_to_output_row != nullptr) {
     out_key_to_output_row->assign(key_views.size(),
@@ -650,8 +643,8 @@ void ApplyRuntimeFiltersToRangesShared(
     std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
     std::vector<PhysicalIndexScan::ActiveRuntimeFilter>* active_rfs,
     std::string* jsonb_scratch) {
-  if (scan_detail::ResolveActiveRuntimeFilters(
-          rf_probes, output_col_count, exec_ctx, active_rfs)) {
+  if (scan_detail::ResolveActiveRuntimeFilters(rf_probes, output_col_count,
+                                               exec_ctx, active_rfs)) {
     // Empty or all-NULL build side: short-circuit with 0 RocksDB seeks!
     resolved_ranges->clear();
     return;
@@ -721,9 +714,8 @@ void ApplyRuntimeFiltersToRangesShared(
         if (!rf.IsComposite() && rf.table_col_idx == rcol &&
             rf.state->exact_in_list_enabled &&
             !rf.state->exact_values.empty()) {
-          if (exact_rf == nullptr ||
-              rf.state->exact_values.size() <
-                  exact_rf->state->exact_values.size()) {
+          if (exact_rf == nullptr || rf.state->exact_values.size() <
+                                         exact_rf->state->exact_values.size()) {
             exact_rf = &rf;
           }
         }
@@ -810,8 +802,8 @@ void ApplyRuntimeFiltersToRangesShared(
       }
 
       if (rng.range_low.has_value() && rng.range_high.has_value()) {
-        const int cmp = CompareNonNullPgValues(rng.range_low->value,
-                                               rng.range_high->value);
+        const int cmp =
+            CompareNonNullPgValues(rng.range_low->value, rng.range_high->value);
         if (cmp > 0 || (cmp == 0 && (!rng.range_low->inclusive ||
                                      !rng.range_high->inclusive))) {
           continue;
@@ -974,9 +966,9 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
   // separate vectors for single-column unique indexes so `PrefixUpperBound(
   // prefix + 0x00) == prefix + 0x01` NEVER coalesces them into a single
   // interval and we can order NULLs FIRST vs NULLS LAST independently.
-  const bool split_single_col_unique =
-      spec.index.has_value() && spec.index->is_unique &&
-      spec.index->key_columns.size() == 1;
+  const bool split_single_col_unique = spec.index.has_value() &&
+                                       spec.index->is_unique &&
+                                       spec.index->key_columns.size() == 1;
 
   std::vector<ScanRange> null_partition_ranges;
   std::vector<ScanRange> main_ranges;
@@ -1051,9 +1043,9 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
     const size_t matched_prefix = rng.eq_prefix.size() + (has_range ? 1u : 0u);
     const bool exclude_nulls =
         rng.exclude_range_col_nulls && (rng.eq_prefix.size() < key_col_count);
-    const bool rcol_is_desc =
-        (has_range || exclude_nulls) ? idx_is_desc[rng.eq_prefix.size()]
-                                     : false;
+    const bool rcol_is_desc = (has_range || exclude_nulls)
+                                  ? idx_is_desc[rng.eq_prefix.size()]
+                                  : false;
 
     if (idx.is_unique && matched_prefix < key_col_count &&
         !all_index_cols_not_null() && !exclude_nulls) {
@@ -1076,9 +1068,9 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
         eff_sid, idx.index_id, idx.is_unique, rng.eq_prefix, idx_is_desc);
     const bool narrow_main_non_null =
         exclude_nulls && !(split_single_col_unique && rng.eq_prefix.empty());
-    auto [main_start, main_end] = BuildRangeForBasePrefix(
-        main_prefix, rng.range_low, rng.range_high, rcol_is_desc,
-        narrow_main_non_null);
+    auto [main_start, main_end] =
+        BuildRangeForBasePrefix(main_prefix, rng.range_low, rng.range_high,
+                                rcol_is_desc, narrow_main_non_null);
     push_if_non_empty(&main_ranges, std::move(main_start), std::move(main_end));
   }
 

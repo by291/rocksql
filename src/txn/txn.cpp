@@ -77,7 +77,9 @@ Transaction::~Transaction() {
   }
 }
 
-StorageAccess* Transaction::storage_access() const noexcept { return engine_; }
+StorageAccess* Transaction::storage_access() const noexcept {
+  return engine_;
+}
 
 void Transaction::RecordStorageTableMapping(uint32_t storage_id,
                                             uint32_t table_id) const {
@@ -117,9 +119,8 @@ Status Transaction::BufferPut(std::string logical_key,
   // writes, so reaching BufferPut in READ_ONLY mode indicates a missed guard.
   assert(!is_read_only() && "Transaction::BufferPut called on READ_ONLY txn");
   if (is_read_only()) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute BufferPut in a read-only transaction");
+    return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                         "cannot execute BufferPut in a read-only transaction");
   }
 
   return write_buffer_.BufferPut(std::move(logical_key),
@@ -283,9 +284,8 @@ Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
   // durably published versions (whose holders already released row locks after
   // `watermark_->Complete()`), while never peeking at unpublished in-flight
   // writes above `VisibleTs()`.
-  const uint64_t visible_ts =
-      watermark_ ? watermark_->VisibleTs()
-                 : std::numeric_limits<uint64_t>::max();
+  const uint64_t visible_ts = watermark_ ? watermark_->VisibleTs()
+                                         : std::numeric_limits<uint64_t>::max();
 
   std::string value;
   uint64_t commit_ts = 0;
@@ -354,8 +354,8 @@ Result<bool> Transaction::HasLocalWrite(std::string_view logical_key) const {
   return write_buffer_.HasCommitted(logical_key);
 }
 
-Status Transaction::RecordReadCommittedConflictTs(
-    std::string_view logical_key, uint64_t conflict_ts) {
+Status Transaction::RecordReadCommittedConflictTs(std::string_view logical_key,
+                                                  uint64_t conflict_ts) {
   return write_buffer_.RecordReadCommittedConflictTs(logical_key, conflict_ts);
 }
 
@@ -445,8 +445,8 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
         logical_tids.push_back(
             ResolveLogicalTableId(SsiManager::DecodeKeyTableId(lk)));
       }
-      if (Status st = ssi_manager_->OnReadPoints(txn_id_, logical_keys,
-                                                 logical_tids);
+      if (Status st =
+              ssi_manager_->OnReadPoints(txn_id_, logical_keys, logical_tids);
           !st.ok()) {
         return st;
       }
@@ -532,8 +532,7 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
 
 Status Transaction::RecordSsiReadRange(std::string_view start_key,
                                        std::string_view end_key) const {
-  if (engine_ != nullptr &&
-      isolation_level_ == IsolationLevel::SERIALIZABLE &&
+  if (engine_ != nullptr && isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
     const uint32_t logical_tid =
         ResolveLogicalTableId(SsiManager::DecodeKeyTableId(start_key));
@@ -644,9 +643,9 @@ Status Transaction::ForEachPrefixIncludingLatest(
     return local_it.status();
   }
 
-  auto db_iter = engine_->NewStorageIterator(
-      prefix, visible_ts, prefix, upper_bound, read_opts,
-      ScanDirection::FORWARD);
+  auto db_iter =
+      engine_->NewStorageIterator(prefix, visible_ts, prefix, upper_bound,
+                                  read_opts, ScanDirection::FORWARD);
   if (!db_iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -669,9 +668,8 @@ Status Transaction::ForEachPrefixIncludingLatest(
   uint64_t skipped_tombstones = 0;
   while (true) {
     const bool has_local = local_it.Valid();
-    const bool has_db =
-        db_iter->Valid() &&
-        (upper_bound.empty() || db_iter->Key() < upper_bound);
+    const bool has_db = db_iter->Valid() &&
+                        (upper_bound.empty() || db_iter->Key() < upper_bound);
 
     if (!has_local && !has_db) {
       break;

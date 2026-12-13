@@ -80,7 +80,8 @@ void Session::OnProtocolError() noexcept {
   }
 }
 
-void Session::RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept {
+void Session::RemovePreparedFromPlanCacheLru(
+    PreparedStatement* entry) noexcept {
   if (entry == nullptr || !entry->in_plan_cache_lru) {
     return;
   }
@@ -107,7 +108,8 @@ void Session::EvictPlanCacheLruIfNeeded(
                        : (8ULL * 1024ULL * 1024ULL);
 
   while (!plan_cache_lru_.empty()) {
-    const bool over_count = (max_plans > 0 && plan_cache_lru_.size() > max_plans);
+    const bool over_count =
+        (max_plans > 0 && plan_cache_lru_.size() > max_plans);
     const bool over_bytes = (max_bytes > 0 && plan_cache_bytes_ > max_bytes);
     if (!over_count && !over_bytes) {
       break;
@@ -187,8 +189,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
-    return fail(Status::Error(SqlState::INTERNAL_ERROR,
-                              "Session::Parse called on uninitialized Database"));
+    return fail(
+        Status::Error(SqlState::INTERNAL_ERROR,
+                      "Session::Parse called on uninitialized Database"));
   }
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
@@ -238,9 +241,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   // Named statements cannot be silently overwritten without Close ('C').
   if (!stmt_name.empty() && prepared_statements_.contains(stmt_name)) {
-    return fail(FailInTxn(Status::Errorf(
-        SqlState::DUPLICATE_PREPARED_STATEMENT,
-        "prepared statement \"{}\" already exists", stmt_name)));
+    return fail(FailInTxn(
+        Status::Errorf(SqlState::DUPLICATE_PREPARED_STATEMENT,
+                       "prepared statement \"{}\" already exists", stmt_name)));
   }
 
   const bool parse_use_latest =
@@ -282,17 +285,16 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   if (stmts[0] == nullptr) {
-    return fail(FailInTxn(Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Session::Parse encountered null parsed statement")));
+    return fail(FailInTxn(
+        Status::Error(SqlState::INTERNAL_ERROR,
+                      "Session::Parse encountered null parsed statement")));
   }
 
   // Snapshot the parsed immutable AST and allocate a fresh `PlanCacheState`
   // immediately BEFORE any early-return branch (`SET_GUC`, `SHOW_GUC`,
   // `ALTER_TABLE`, `CREATE_TABLE_AS`) so every non-empty `PreparedStatement`
   // carries a non-null `parsed_ast` and `ExecutePortal` never re-parses SQL.
-  entry.parsed_ast =
-      std::shared_ptr<const ast::Statement>(std::move(stmts[0]));
+  entry.parsed_ast = std::shared_ptr<const ast::Statement>(std::move(stmts[0]));
   entry.plan_cache = std::make_shared<PlanCacheState>();
 
   if (entry.parsed_ast->kind == ast::StmtKind::SET_GUC ||
@@ -400,9 +402,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::INSERT ||
        bound.kind == BoundStmtKind::UPDATE ||
        bound.kind == BoundStmtKind::DELETE) &&
-      (active_txn_ == nullptr ||
-       (!active_txn_->HasMetaWrites() &&
-        !parse_cat_view.IsHistoricalSnapshot()));
+      (active_txn_ == nullptr || (!active_txn_->HasMetaWrites() &&
+                                  !parse_cat_view.IsHistoricalSnapshot()));
   if (bind_cacheable && entry.plan_cache != nullptr) {
     PlanDependencySet bind_deps = PlanCacheManager::BuildPlanDependencySet(
         *entry.parsed_ast, bound_res.value().get(), parse_cat_view);
@@ -432,10 +433,11 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   };
 
   if (db_ == nullptr) {
-    return fail(stmt_name,
-                Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Session::BindWithDecoder called on uninitialized Database"));
+    return fail(
+        stmt_name,
+        Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Session::BindWithDecoder called on uninitialized Database"));
   }
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
@@ -464,11 +466,11 @@ Status Session::BindWithDecoder(const std::string& portal_name,
 
   if (txn_state_ == TxnState::FAILED_TXN && !stmt.is_empty &&
       !stmt.is_txn_end && !stmt.is_rollback_to_savepoint) {
-    return fail(stmt.sql,
-                Status::Error(
-                    SqlState::IN_FAILED_SQL_TRANSACTION,
-                    "current transaction is aborted, commands ignored until "
-                    "end of transaction block"));
+    return fail(
+        stmt.sql,
+        Status::Error(SqlState::IN_FAILED_SQL_TRANSACTION,
+                      "current transaction is aborted, commands ignored until "
+                      "end of transaction block"));
   }
 
   // Cleanly close or abort any existing portal being overwritten (unnamed `""`
@@ -614,9 +616,9 @@ Result<StatementDescription> Session::DescribeStatement(
 
   const auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
-    Status err = FailInTxn(Status::Errorf(
-        SqlState::INVALID_SQL_STATEMENT_NAME,
-        "prepared statement \"{}\" does not exist", stmt_name));
+    Status err = FailInTxn(
+        Status::Errorf(SqlState::INVALID_SQL_STATEMENT_NAME,
+                       "prepared statement \"{}\" does not exist", stmt_name));
     LogQueryError("extended_describe", stmt_name,
                   active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
     return err;
@@ -644,9 +646,9 @@ Result<StatementDescription> Session::DescribePortal(
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    Status err = FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                          "cursor \"{}\" does not exist",
-                                          portal_name));
+    Status err =
+        FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                 "cursor \"{}\" does not exist", portal_name));
     LogQueryError("extended_describe", portal_name,
                   active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
     return err;
@@ -733,9 +735,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   RowMaterializingSink sink(&out);
   uint64_t rows_fetched = 0;
 
-  auto status_res = ExecutePortalWithSink(
-      portal_name, max_rows, /*is_first_batch=*/true, &rows_fetched, sink,
-      &out.columns);
+  auto status_res =
+      ExecutePortalWithSink(portal_name, max_rows, /*is_first_batch=*/true,
+                            &rows_fetched, sink, &out.columns);
   if (!status_res.ok()) {
     return status_res.status();
   }
@@ -768,7 +770,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
   auto elapsed_ms = [this]() {
     return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - active_portal_exec_started_at_)
+               std::chrono::steady_clock::now() -
+               active_portal_exec_started_at_)
         .count();
   };
 
@@ -804,9 +807,9 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    Status err = FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                          "cursor \"{}\" does not exist",
-                                          portal_name));
+    Status err =
+        FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                 "cursor \"{}\" does not exist", portal_name));
     disarm_activity();
     LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
     return err;
@@ -916,10 +919,9 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
         .command_tag_out = &point_tag,
         .executed = false,
     };
-    auto open_res = OpenStreamingQuery(*parsed_ast, sql, &param_types,
-                                       &bound_params, plan_cache.get(),
-                                       &is_streamable, &non_streaming,
-                                       &point_direct);
+    auto open_res = OpenStreamingQuery(
+        *parsed_ast, sql, &param_types, &bound_params, plan_cache.get(),
+        &is_streamable, &non_streaming, &point_direct);
     if (!open_res.ok()) {
       disarm_activity();
       LogQueryError("extended", sql, last_txn_id_, open_res.status(),
@@ -1130,8 +1132,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     const size_t avail = chunk.size() - portal.row_in_chunk_cursor;
     size_t limit_rows = std::min(avail, sink.MaxRowsRemaining());
     if (max_rows > 0) {
-      const size_t rem_for_exec = static_cast<size_t>(
-          static_cast<uint64_t>(max_rows) - fetched_so_far);
+      const size_t rem_for_exec =
+          static_cast<size_t>(static_cast<uint64_t>(max_rows) - fetched_so_far);
       limit_rows = std::min(limit_rows, rem_for_exec);
     }
     if (limit_rows == 0) {
@@ -1182,7 +1184,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   return StreamBatchStatus{.finished = true, .suspended = false};
 }
 
-void Session::AbortActivePortalExecute(const std::string& portal_name) noexcept {
+void Session::AbortActivePortalExecute(
+    const std::string& portal_name) noexcept {
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     if (it->second.stream != nullptr) {
       std::unique_ptr<StreamingQueryState> owned_st =
@@ -1190,8 +1193,8 @@ void Session::AbortActivePortalExecute(const std::string& portal_name) noexcept 
       AbortStreamingState(owned_st.get(), /*fail_in_txn=*/false);
       owned_st.reset();
       it->second.ResetMaterializedState();
-      it->second.failed_status = Status::Error(
-          SqlState::QUERY_CANCELED, "portal execution aborted");
+      it->second.failed_status =
+          Status::Error(SqlState::QUERY_CANCELED, "portal execution aborted");
     }
   }
   if (active_portal_exec_armed_) {
@@ -1242,9 +1245,8 @@ std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
     stats.has_cached_generic_plan = cache->generic_plan.has_value();
 
     if (cache->custom_plan_count > 0) {
-      stats.avg_custom_cost =
-          cache->total_custom_cost /
-          static_cast<double>(cache->custom_plan_count);
+      stats.avg_custom_cost = cache->total_custom_cost /
+                              static_cast<double>(cache->custom_plan_count);
     }
 
     if (cache->generic_plan.has_value()) {

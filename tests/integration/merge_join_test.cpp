@@ -30,8 +30,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshMergeJoinDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p32b_mj_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p32b_mj_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -245,16 +245,16 @@ TEST_F(MergeJoinTest, AllSixJoinTypesPreSortedPkAndResidualRejection) {
   //    - INNER returns 0 rows cleanly (non-empty chunk loop invariant!)
   //    - FULL returns all 20 lhs NULL-padded + all 21 rhs NULL-padded = 41 rows!
   {
-    const auto inner_zero = QueryRows(
-        *sess,
-        "SELECT l.id, r.id FROM lhs l INNER JOIN rhs r "
-        "ON l.id = r.id AND l.v + r.w < 0");
+    const auto inner_zero =
+        QueryRows(*sess,
+                  "SELECT l.id, r.id FROM lhs l INNER JOIN rhs r "
+                  "ON l.id = r.id AND l.v + r.w < 0");
     EXPECT_TRUE(inner_zero.empty());
 
-    const auto full_all = QueryRows(
-        *sess,
-        "SELECT l.id, r.id FROM lhs l FULL JOIN rhs r "
-        "ON l.id = r.id AND l.v + r.w < 0");
+    const auto full_all =
+        QueryRows(*sess,
+                  "SELECT l.id, r.id FROM lhs l FULL JOIN rhs r "
+                  "ON l.id = r.id AND l.v + r.w < 0");
     EXPECT_EQ(full_all.size(), 41u);
   }
 
@@ -265,22 +265,18 @@ TEST_F(MergeJoinTest,
        CompositeNullKeysBackwardDescSortElimAndLimitShortCircuit) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE c_left ("
-                    "id INT PRIMARY KEY, "
-                    "k1 INT, "
-                    "k2 INT)")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE c_right ("
-                    "id INT PRIMARY KEY, "
-                    "k1 INT, "
-                    "k2 INT)")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE INDEX idx_cl_k12 ON c_left(k1, k2)").ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE INDEX idx_cr_k12 ON c_right(k1, k2)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE c_left ("
+                            "id INT PRIMARY KEY, "
+                            "k1 INT, "
+                            "k2 INT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE c_right ("
+                            "id INT PRIMARY KEY, "
+                            "k1 INT, "
+                            "k2 INT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_cl_k12 ON c_left(k1, k2)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_cr_k12 ON c_right(k1, k2)").ok());
 
   // Include tricky composite NULLs `(1, NULL)`, `(NULL, 5)`, `(NULL, NULL)`
   // alongside matching `(1, 5)` and `(2, 10)`!
@@ -299,19 +295,19 @@ TEST_F(MergeJoinTest,
   //    NOT match `(1, NULL)`, MUST NOT skip `(1, 5)`, and FULL JOIN emits every
   //    unmatched NULL-containing row exactly once!
   {
-    const auto inner_asc = QueryRows(
-        *sess,
-        "SELECT l.id, r.id FROM c_left l INNER JOIN c_right r "
-        "ON l.k1 = r.k1 AND l.k2 = r.k2 "
-        "ORDER BY l.k1 ASC, l.k2 ASC");
+    const auto inner_asc =
+        QueryRows(*sess,
+                  "SELECT l.id, r.id FROM c_left l INNER JOIN c_right r "
+                  "ON l.k1 = r.k1 AND l.k2 = r.k2 "
+                  "ORDER BY l.k1 ASC, l.k2 ASC");
     ASSERT_EQ(inner_asc.size(), 2u);
     EXPECT_EQ(inner_asc[0], (std::vector<std::string>{"1", "10"}));
     EXPECT_EQ(inner_asc[1], (std::vector<std::string>{"3", "12"}));
 
-    const auto full_rows = QueryRows(
-        *sess,
-        "SELECT l.id, r.id FROM c_left l FULL JOIN c_right r "
-        "ON l.k1 = r.k1 AND l.k2 = r.k2");
+    const auto full_rows =
+        QueryRows(*sess,
+                  "SELECT l.id, r.id FROM c_left l FULL JOIN c_right r "
+                  "ON l.k1 = r.k1 AND l.k2 = r.k2");
     // 2 matched + 4 unmatched left + 4 unmatched right = 10 rows!
     EXPECT_EQ(full_rows.size(), 10u);
   }
@@ -319,11 +315,11 @@ TEST_F(MergeJoinTest,
   // 2. Composite NULLs under `DESC NULLS FIRST`: `(1, NULL)` arrives BEFORE
   //    `(1, 5)` in both streams -> still MUST match `(1, 5)` cleanly!
   {
-    const auto left_desc = QueryRows(
-        *sess,
-        "SELECT l.id, r.id FROM c_left l LEFT JOIN c_right r "
-        "ON l.k1 = r.k1 AND l.k2 = r.k2 "
-        "ORDER BY l.k1 DESC NULLS FIRST, l.k2 DESC NULLS FIRST");
+    const auto left_desc =
+        QueryRows(*sess,
+                  "SELECT l.id, r.id FROM c_left l LEFT JOIN c_right r "
+                  "ON l.k1 = r.k1 AND l.k2 = r.k2 "
+                  "ORDER BY l.k1 DESC NULLS FIRST, l.k2 DESC NULLS FIRST");
     ASSERT_EQ(left_desc.size(), 6u);
     int matched = 0;
     for (const auto& r : left_desc) {
@@ -378,41 +374,37 @@ TEST_F(MergeJoinTest,
 TEST_F(MergeJoinTest, SkewedDuplicateKeyGroupSpillsUnderWorkMemAndCleansUp) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE dup_l ("
-                    "id INT NOT NULL, "
-                    "k INT NOT NULL, "
-                    "lpad TEXT NOT NULL, "
-                    "PRIMARY KEY (k, id))")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE dup_r ("
-                    "id INT NOT NULL, "
-                    "k INT NOT NULL, "
-                    "rpad TEXT NOT NULL, "
-                    "PRIMARY KEY (k, id))")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE dup_l ("
+                            "id INT NOT NULL, "
+                            "k INT NOT NULL, "
+                            "lpad TEXT NOT NULL, "
+                            "PRIMARY KEY (k, id))")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE dup_r ("
+                            "id INT NOT NULL, "
+                            "k INT NOT NULL, "
+                            "rpad TEXT NOT NULL, "
+                            "PRIMARY KEY (k, id))")
+                  .ok());
 
   // Key `k = 1`: 10 left rows x 80 right rows (each right row ~2 KiB -> ~160 KiB
   // > 64 KiB `work_mem`!), forcing `RightGroupBuffer` to spill and rewind
   // across 10 left rows -> 800 matched rows!
   // Plus unmatched left (`k = 0`: 2 rows) and unmatched right (`k = 2`: 3 rows).
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO dup_l VALUES (1, 0, 'l0'), (2, 0, 'l1')").ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO dup_l "
-                    "SELECT g + 10, 1, 'L_' || g::text "
-                    "FROM generate_series(1, 10) AS g")
+      sess->Execute("INSERT INTO dup_l VALUES (1, 0, 'l0'), (2, 0, 'l1')")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO dup_r "
-                    "SELECT g, 1, repeat('R', 2000) || g::text "
-                    "FROM generate_series(1, 80) AS g")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO dup_r VALUES "
-                    "(201, 2, 'r0'), (202, 2, 'r1'), (203, 2, 'r2')")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO dup_l "
+                            "SELECT g + 10, 1, 'L_' || g::text "
+                            "FROM generate_series(1, 10) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO dup_r "
+                            "SELECT g, 1, repeat('R', 2000) || g::text "
+                            "FROM generate_series(1, 80) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO dup_r VALUES "
+                            "(201, 2, 'r0'), (202, 2, 'r1'), (203, 2, 'r2')")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE dup_l").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE dup_r").ok());
 
@@ -473,7 +465,8 @@ TEST_F(MergeJoinTest,
 
   // 2. P2 #5: Lossless `INT4 -> INT8` widening cast across PK-ordered tables
   //    selects `MergeJoin` with ZERO input Sorts!
-  ASSERT_TRUE(sess->Execute("CREATE TABLE t4 (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t4 (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE t8 (id BIGINT PRIMARY KEY, w INT)").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t4 SELECT g, g * 2 "
@@ -502,12 +495,10 @@ TEST_F(MergeJoinTest,
 
   // 3. P2 #4: Leading constant `WHERE a.k = 5 ORDER BY a.k ASC, a.y DESC`
   //    still aligns MergeJoin on `y DESC` and eliminates Sort!
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE ca (k INT NOT NULL, y INT NOT NULL, "
-                    "PRIMARY KEY (k, y))")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE cb (y INT PRIMARY KEY, w INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE ca (k INT NOT NULL, y INT NOT NULL, "
+                            "PRIMARY KEY (k, y))")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE cb (y INT PRIMARY KEY, w INT)").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO ca SELECT 5, g "
                             "FROM generate_series(1, 40) AS g")
                   .ok());

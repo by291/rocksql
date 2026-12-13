@@ -157,7 +157,11 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   bad_fk_entry.table_id = 10;
   bad_fk_entry.table_name = "bad_fk_t";
   bad_fk_entry.foreign_keys = {
-      ForeignKeyConstraintDef{1, "bad_fk", {99}, 1, {0},
+      ForeignKeyConstraintDef{1,
+                              "bad_fk",
+                              {99},
+                              1,
+                              {0},
                               ForeignKeyAction::NO_ACTION,
                               ForeignKeyAction::NO_ACTION},
   };
@@ -186,8 +190,9 @@ TEST_F(CatalogFkOverlayTest,
   const auto parent_tbl = parent_res.value();
 
   // Add a unique index on parents(code).
-  CreateIndexRequest uq_req{"public", "parents_code_key", "parents", true,
-                            false, {IndexColumnDef{1, false}}};
+  CreateIndexRequest uq_req{"public",  "parents_code_key",
+                            "parents", true,
+                            false,     {IndexColumnDef{1, false}}};
   auto uq_res =
       test_helpers::TestCreateIndex(catalog_.get(), txn_mgr_.get(), uq_req);
   ASSERT_TRUE(uq_res.ok()) << uq_res.status().message();
@@ -226,7 +231,8 @@ TEST_F(CatalogFkOverlayTest,
     ASSERT_TRUE(catalog_
                     ->StageTableMutationInTxn(
                         txn.get(),
-                        std::make_shared<const TableCatalogEntry>(mutated), flags)
+                        std::make_shared<const TableCatalogEntry>(mutated),
+                        flags)
                     .ok());
 
     // Inside txn view: old name is gone, new name is visible, PK name preserved.
@@ -251,7 +257,8 @@ TEST_F(CatalogFkOverlayTest,
     ASSERT_TRUE(catalog_
                     ->StageTableMutationInTxn(
                         txn.get(),
-                        std::make_shared<const TableCatalogEntry>(mutated), flags)
+                        std::make_shared<const TableCatalogEntry>(mutated),
+                        flags)
                     .ok());
   }
 
@@ -313,12 +320,12 @@ TEST_F(CatalogFkOverlayTest,
         ForeignKeyAction::CASCADE,
         ForeignKeyAction::NO_ACTION,
     });
-    ASSERT_TRUE(
-        catalog_
-            ->StageTableMutationInTxn(
-                txn.get(), std::make_shared<const TableCatalogEntry>(updated_c),
-                {})
-            .ok());
+    ASSERT_TRUE(catalog_
+                    ->StageTableMutationInTxn(
+                        txn.get(),
+                        std::make_shared<const TableCatalogEntry>(updated_c),
+                        {})
+                    .ok());
 
     auto refs = view.ListReferencingForeignKeys(p_tbl->table_id);
     ASSERT_EQ(refs.size(), 1u);

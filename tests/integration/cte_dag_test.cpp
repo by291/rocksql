@@ -46,8 +46,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshCteDagDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33b_cte_dag_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33b_cte_dag_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -58,7 +58,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -120,7 +121,8 @@ class CteDagTest : public ::testing::Test {
 TEST_F(CteDagTest, AutoPolicyHintsVolatilityAndOptimizationFence) {
   auto sess = MakeSession();
 
-  ExecOk(*sess, "CREATE TABLE items (id INT PRIMARY KEY, grp INT, payload TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE items (id INT PRIMARY KEY, grp INT, payload TEXT)");
   ExecOk(*sess,
          "INSERT INTO items "
          "SELECT g, g % 10, 'val_' || g::text "
@@ -130,10 +132,10 @@ TEST_F(CteDagTest, AutoPolicyHintsVolatilityAndOptimizationFence) {
 
   // (a) Single-ref non-volatile DEFAULT CTE is inlined: no CTEAnchor/CTEScan,
   //     and `id = 42` pushes through to PK IndexScan.
-  const std::string inline_plan = ExplainText(
-      *sess,
-      "EXPLAIN WITH c AS (SELECT id, payload FROM items) "
-      "SELECT payload FROM c WHERE id = 42");
+  const std::string inline_plan =
+      ExplainText(*sess,
+                  "EXPLAIN WITH c AS (SELECT id, payload FROM items) "
+                  "SELECT payload FROM c WHERE id = 42");
   EXPECT_EQ(inline_plan.find("CTEAnchor"), std::string::npos) << inline_plan;
   EXPECT_EQ(inline_plan.find("CTEScan"), std::string::npos) << inline_plan;
   EXPECT_NE(inline_plan.find("IndexScan"), std::string::npos) << inline_plan;
@@ -148,25 +150,24 @@ TEST_F(CteDagTest, AutoPolicyHintsVolatilityAndOptimizationFence) {
   EXPECT_NE(mat_plan.find("CTEScan on c"), std::string::npos) << mat_plan;
   EXPECT_EQ(mat_plan.find("IndexScan"), std::string::npos) << mat_plan;
 
-  auto mat_res = ExecOk(
-      *sess,
-      "WITH c AS MATERIALIZED (SELECT id, payload FROM items) "
-      "SELECT payload FROM c WHERE id = 42");
+  auto mat_res =
+      ExecOk(*sess,
+             "WITH c AS MATERIALIZED (SELECT id, payload FROM items) "
+             "SELECT payload FROM c WHERE id = 42");
   ASSERT_EQ(mat_res.rows.size(), 1u);
   EXPECT_EQ(mat_res.rows[0][0].GetText(), "val_42");
 
   // (c) Multi-ref DEFAULT CTE materializes ONCE even with volatile `nextval`:
   //     self-join sees identical sequence value `1` on both sides.
-  const std::string multi_plan = ExplainText(
-      *sess,
-      "EXPLAIN WITH c AS (SELECT nextval('cte_seq') AS v) "
-      "SELECT a.v, b.v FROM c a JOIN c b ON true");
+  const std::string multi_plan =
+      ExplainText(*sess,
+                  "EXPLAIN WITH c AS (SELECT nextval('cte_seq') AS v) "
+                  "SELECT a.v, b.v FROM c a JOIN c b ON true");
   EXPECT_NE(multi_plan.find("CTEAnchor (c)"), std::string::npos) << multi_plan;
 
-  auto multi_res = ExecOk(
-      *sess,
-      "WITH c AS (SELECT nextval('cte_seq') AS v) "
-      "SELECT a.v, b.v FROM c a JOIN c b ON true");
+  auto multi_res = ExecOk(*sess,
+                          "WITH c AS (SELECT nextval('cte_seq') AS v) "
+                          "SELECT a.v, b.v FROM c a JOIN c b ON true");
   ASSERT_EQ(multi_res.rows.size(), 1u);
   EXPECT_EQ(multi_res.rows[0][0].GetInt8(), 1);
   EXPECT_EQ(multi_res.rows[0][1].GetInt8(), 1);
@@ -179,10 +180,10 @@ TEST_F(CteDagTest, AutoPolicyHintsVolatilityAndOptimizationFence) {
       "SELECT a.v, b.v FROM c a JOIN c b ON true");
   EXPECT_EQ(notmat_plan.find("CTEAnchor"), std::string::npos) << notmat_plan;
 
-  auto notmat_res = ExecOk(
-      *sess,
-      "WITH c AS NOT MATERIALIZED (SELECT nextval('cte_seq') AS v) "
-      "SELECT a.v, b.v FROM c a JOIN c b ON true");
+  auto notmat_res =
+      ExecOk(*sess,
+             "WITH c AS NOT MATERIALIZED (SELECT nextval('cte_seq') AS v) "
+             "SELECT a.v, b.v FROM c a JOIN c b ON true");
   ASSERT_EQ(notmat_res.rows.size(), 1u);
   EXPECT_NE(notmat_res.rows[0][0].GetInt8(), notmat_res.rows[0][1].GetInt8());
   EXPECT_EQ(notmat_res.rows[0][0].GetInt8() + notmat_res.rows[0][1].GetInt8(),
@@ -209,11 +210,11 @@ TEST_F(CteDagTest, AutoPolicyHintsVolatilityAndOptimizationFence) {
   // (g) `NOT MATERIALIZED` CTE referencing a `DEFAULT` CTE once must NOT
   //     double-count `ref_count` during Binder validation (so `base` stays
   //     inlined rather than spuriously materialized).
-  const std::string no_double_count_plan = ExplainText(
-      *sess,
-      "EXPLAIN WITH base AS (SELECT id, payload FROM items), "
-      "wrap AS NOT MATERIALIZED (SELECT id, payload FROM base) "
-      "SELECT payload FROM wrap WHERE id = 7");
+  const std::string no_double_count_plan =
+      ExplainText(*sess,
+                  "EXPLAIN WITH base AS (SELECT id, payload FROM items), "
+                  "wrap AS NOT MATERIALIZED (SELECT id, payload FROM base) "
+                  "SELECT payload FROM wrap WHERE id = 7");
   EXPECT_EQ(no_double_count_plan.find("CTEAnchor"), std::string::npos)
       << no_double_count_plan;
   EXPECT_NE(no_double_count_plan.find("IndexScan"), std::string::npos)
@@ -228,8 +229,7 @@ TEST_F(CteDagTest, DiamondDagSubqueriesShadowingAndCorrelatedOverwrite) {
   auto sess = MakeSession();
 
   ExecOk(*sess, "CREATE TABLE nums (n INT PRIMARY KEY)");
-  ExecOk(*sess,
-         "INSERT INTO nums SELECT g FROM generate_series(1, 20) AS g");
+  ExecOk(*sess, "INSERT INTO nums SELECT g FROM generate_series(1, 20) AS g");
   ExecOk(*sess, "CREATE SEQUENCE dag_seq START 100");
 
   // (a) Diamond DAG: `c1` materialized once and read by both `c2` and `c3`.
@@ -254,30 +254,29 @@ TEST_F(CteDagTest, DiamondDagSubqueriesShadowingAndCorrelatedOverwrite) {
       "SELECT n FROM nums WHERE n IN (SELECT n FROM evens) ORDER BY n");
   EXPECT_NE(sub_plan.find("CTEAnchor (evens)"), std::string::npos) << sub_plan;
 
-  auto in_res = ExecOk(
-      *sess,
-      "WITH evens AS (SELECT n FROM nums WHERE n % 2 = 0) "
-      "SELECT COUNT(*), SUM(n) FROM nums "
-      "WHERE n IN (SELECT n FROM evens) "
-      "  AND EXISTS (SELECT 1 FROM evens WHERE evens.n = nums.n AND evens.n <= 10)");
+  auto in_res = ExecOk(*sess,
+                       "WITH evens AS (SELECT n FROM nums WHERE n % 2 = 0) "
+                       "SELECT COUNT(*), SUM(n) FROM nums "
+                       "WHERE n IN (SELECT n FROM evens) "
+                       "  AND EXISTS (SELECT 1 FROM evens WHERE evens.n = "
+                       "nums.n AND evens.n <= 10)");
   ASSERT_EQ(in_res.rows.size(), 1u);
   EXPECT_EQ(in_res.rows[0][0].GetInt8(), 5);
   EXPECT_EQ(in_res.rows[0][1].GetInt8(), 30);
 
-  auto scalar_res = ExecOk(
-      *sess,
-      "WITH top_n AS (SELECT MAX(n) AS m FROM nums) "
-      "SELECT (SELECT m FROM top_n) + 100");
+  auto scalar_res = ExecOk(*sess,
+                           "WITH top_n AS (SELECT MAX(n) AS m FROM nums) "
+                           "SELECT (SELECT m FROM top_n) + 100");
   ASSERT_EQ(scalar_res.rows.size(), 1u);
   EXPECT_EQ(scalar_res.rows[0][0].GetInt4(), 120);
 
   // (c) Inner `WITH` shadows outer CTE name cleanly without clobbering outer.
-  auto shadow_res = ExecOk(
-      *sess,
-      "WITH x AS MATERIALIZED (SELECT 10 AS v) "
-      "SELECT x.v, (WITH x AS MATERIALIZED (SELECT 99 AS v) "
-      "             SELECT a.v + b.v FROM x a JOIN x b ON true) "
-      "FROM x");
+  auto shadow_res =
+      ExecOk(*sess,
+             "WITH x AS MATERIALIZED (SELECT 10 AS v) "
+             "SELECT x.v, (WITH x AS MATERIALIZED (SELECT 99 AS v) "
+             "             SELECT a.v + b.v FROM x a JOIN x b ON true) "
+             "FROM x");
   ASSERT_EQ(shadow_res.rows.size(), 1u);
   EXPECT_EQ(shadow_res.rows[0][0].GetInt4(), 10);
   EXPECT_EQ(shadow_res.rows[0][1].GetInt4(), 198);
@@ -317,7 +316,8 @@ TEST_F(CteDagTest, SpilledMaterializedCteSelfJoinAndEarlyLimitCleanup) {
       "SELECT COUNT(*), MIN(a.id), MAX(b.id) "
       "FROM wide a JOIN wide b ON a.id = b.id AND a.pad = b.pad";
 
-  const std::string analyze = ExplainText(*sess, "EXPLAIN ANALYZE " + spill_sql);
+  const std::string analyze =
+      ExplainText(*sess, "EXPLAIN ANALYZE " + spill_sql);
   EXPECT_NE(analyze.find("CTEAnchor (wide)"), std::string::npos) << analyze;
   EXPECT_NE(analyze.find("spill="), std::string::npos) << analyze;
 
@@ -330,12 +330,11 @@ TEST_F(CteDagTest, SpilledMaterializedCteSelfJoinAndEarlyLimitCleanup) {
 
   // Early `LIMIT` consumer on a spilled materialized CTE closes cleanly and
   // unlinks temporary spill files with zero leaks.
-  auto lim_res = ExecOk(
-      *sess,
-      "WITH wide AS MATERIALIZED ("
-      "  SELECT g AS id, repeat('y', 120) AS pad "
-      "  FROM generate_series(1, 2500) AS g"
-      ") SELECT id FROM wide LIMIT 5");
+  auto lim_res = ExecOk(*sess,
+                        "WITH wide AS MATERIALIZED ("
+                        "  SELECT g AS id, repeat('y', 120) AS pad "
+                        "  FROM generate_series(1, 2500) AS g"
+                        ") SELECT id FROM wide LIMIT 5");
   ASSERT_EQ(lim_res.rows.size(), 5u);
   EXPECT_EQ(lim_res.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(lim_res.rows[4][0].GetInt4(), 5);
@@ -352,11 +351,11 @@ TEST_F(CteDagTest, DmlInsertUpdateDeleteWithMaterializedCtesAndReturning) {
   ExecOk(*sess, "CREATE TABLE target (id INT PRIMARY KEY, val INT)");
 
   // (a) Non-RETURNING `WITH ... INSERT INTO ... SELECT` under `CTEAnchor`.
-  auto ins_qr = ExecOk(
-      *sess,
-      "WITH src AS MATERIALIZED ("
-      "  SELECT g AS id, g * 10 AS val FROM generate_series(1, 5) AS g"
-      ") INSERT INTO target SELECT id, val FROM src");
+  auto ins_qr =
+      ExecOk(*sess,
+             "WITH src AS MATERIALIZED ("
+             "  SELECT g AS id, g * 10 AS val FROM generate_series(1, 5) AS g"
+             ") INSERT INTO target SELECT id, val FROM src");
   EXPECT_EQ(ins_qr.rows_affected, 5u);
   EXPECT_EQ(ins_qr.command_tag, "INSERT 0 5");
 
@@ -382,11 +381,11 @@ TEST_F(CteDagTest, DmlInsertUpdateDeleteWithMaterializedCtesAndReturning) {
       << upd_analyze;
 
   // (d) `WITH ... UPDATE ... FROM ... RETURNING`.
-  auto upd_ret = ExecOk(
-      *sess,
-      "WITH delta AS MATERIALIZED (VALUES (3, 300)) "
-      "UPDATE target SET val = target.val + delta.column2 "
-      "FROM delta WHERE target.id = delta.column1 RETURNING target.id, target.val");
+  auto upd_ret = ExecOk(*sess,
+                        "WITH delta AS MATERIALIZED (VALUES (3, 300)) "
+                        "UPDATE target SET val = target.val + delta.column2 "
+                        "FROM delta WHERE target.id = delta.column1 RETURNING "
+                        "target.id, target.val");
   EXPECT_EQ(upd_ret.rows_affected, 1u);
   ASSERT_EQ(upd_ret.rows.size(), 1u);
   EXPECT_EQ(upd_ret.rows[0][0].GetInt4(), 3);
@@ -401,11 +400,11 @@ TEST_F(CteDagTest, DmlInsertUpdateDeleteWithMaterializedCtesAndReturning) {
   EXPECT_EQ(del_qr.command_tag, "DELETE 2");
 
   // (f) `WITH ... DELETE ... USING ... RETURNING`.
-  auto del_ret = ExecOk(
-      *sess,
-      "WITH doomed AS MATERIALIZED (VALUES (5)) "
-      "DELETE FROM target USING doomed WHERE target.id = doomed.column1 "
-      "RETURNING target.id");
+  auto del_ret =
+      ExecOk(*sess,
+             "WITH doomed AS MATERIALIZED (VALUES (5)) "
+             "DELETE FROM target USING doomed WHERE target.id = doomed.column1 "
+             "RETURNING target.id");
   EXPECT_EQ(del_ret.rows_affected, 1u);
   ASSERT_EQ(del_ret.rows.size(), 1u);
   EXPECT_EQ(del_ret.rows[0][0].GetInt4(), 5);
@@ -441,8 +440,7 @@ TEST_F(CteDagTest, PreparedPlanCacheAndStreamingPortalsWithCteAnchor) {
   for (int run = 1; run <= 7; ++run) {
     const int cutoff = run * 3;
     ASSERT_TRUE(
-        sess->BindText("p_sel", "s_cte_sel", {std::to_string(cutoff)})
-            .ok());
+        sess->BindText("p_sel", "s_cte_sel", {std::to_string(cutoff)}).ok());
     // Pull in small streaming batches (`max_rows = 4`) to test portal suspend.
     size_t total = 0;
     while (true) {
@@ -460,14 +458,13 @@ TEST_F(CteDagTest, PreparedPlanCacheAndStreamingPortalsWithCteAnchor) {
   // (b) Extended protocol non-RETURNING DML wrapped in `CTEAnchor`:
   //     `OpenStreamingQuery` must unwrap `CTEAnchor` and execute via non-
   //     streaming DML path returning `INSERT 0 3`.
-  ASSERT_TRUE(
-      sess->Parse(
-              "s_cte_ins",
-              "WITH src AS MATERIALIZED ("
-              "  SELECT g AS id, $1::text AS tag FROM generate_series(1, 3) AS g"
-              ") INSERT INTO log_tbl SELECT id, tag FROM src",
-              {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("s_cte_ins",
+                          "WITH src AS MATERIALIZED ("
+                          "  SELECT g AS id, $1::text AS tag FROM "
+                          "generate_series(1, 3) AS g"
+                          ") INSERT INTO log_tbl SELECT id, tag FROM src",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_ins", "s_cte_ins", {"batch_a"}).ok());
   auto ins_exec = sess->ExecutePortal("p_ins", /*max_rows=*/0);
   ASSERT_TRUE(ins_exec.ok()) << ins_exec.status().message();

@@ -216,16 +216,16 @@ void AppendBinaryObjectFromEntries(
   for (uint32_t i = 0; i < count; ++i) {
     out->append(entries[i].first);
     const uint32_t key_end = static_cast<uint32_t>(out->size() - keys_start);
-    binary_codec::EncodeU32Le(key_end,
-                              &(*out)[key_offs_pos + static_cast<size_t>(i) * 4u]);
+    binary_codec::EncodeU32Le(
+        key_end, &(*out)[key_offs_pos + static_cast<size_t>(i) * 4u]);
   }
 
   const size_t vals_start = out->size();
   for (uint32_t i = 0; i < count; ++i) {
     out->append(entries[i].second);
     const uint32_t val_end = static_cast<uint32_t>(out->size() - vals_start);
-    binary_codec::EncodeU32Le(val_end,
-                              &(*out)[val_offs_pos + static_cast<size_t>(i) * 4u]);
+    binary_codec::EncodeU32Le(
+        val_end, &(*out)[val_offs_pos + static_cast<size_t>(i) * 4u]);
   }
 }
 
@@ -938,7 +938,8 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
   const int64_t shift = static_cast<int64_t>(int_part.size()) -
                         static_cast<int64_t>(first_nz) - 1;
   const int64_t norm_exp = exp_val + shift;
-  if (norm_exp > detail::kMaxAbsJsonbExponent || norm_exp < -detail::kMaxAbsJsonbExponent) {
+  if (norm_exp > detail::kMaxAbsJsonbExponent ||
+      norm_exp < -detail::kMaxAbsJsonbExponent) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                          "jsonb numeric exponent out of range");
   }

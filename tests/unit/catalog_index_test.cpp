@@ -50,7 +50,8 @@ int CountCfDataPrefix(const RocksEngine* eng, std::string_view prefix) {
 
 }  // namespace
 
-TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly) {
+TEST(CatalogIndexTest,
+     CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly) {
   auto tmp = FreshTestDir("rocksql_cat_idx_test");
 
   uint32_t table_id = 0, idx_id = 0;
@@ -95,7 +96,8 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     // Verify backfilled index has 3 live entries visible to a new snapshot.
     auto reader = mgr.Begin();
     {
-      auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
+      auto it =
+          reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
       int count = 0;
       for (; it->Valid(); it->Next()) {
         ++count;
@@ -119,10 +121,9 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     ASSERT_TRUE(fetched.ok());
     EXPECT_EQ(fetched.value().index_id, idx_id);
 
-    ASSERT_TRUE(
-        test_helpers::TestDropIndex(cat.get(), &mgr, "public",
-                                    "idx_users_email", false)
-            .ok());
+    ASSERT_TRUE(test_helpers::TestDropIndex(cat.get(), &mgr, "public",
+                                            "idx_users_email", false)
+                    .ok());
     EXPECT_TRUE(cat->GetTable("public", "users").value()->indexes.empty());
     EXPECT_EQ(cat->GetIndex("public", "idx_users_email").status().sql_state(),
               SqlState::UNDEFINED_OBJECT);
@@ -136,7 +137,8 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
 
     auto reader = mgr.Begin();
     {
-      auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
+      auto it =
+          reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
       EXPECT_FALSE(it->Valid());
     }
     mgr.Abort(reader.get());
@@ -191,8 +193,9 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
   EXPECT_TRUE(cat->GetTable("public", "accounts").value()->indexes.empty());
   EXPECT_EQ(cat->GetIndex("public", "idx_code_uniq").status().sql_state(),
             SqlState::UNDEFINED_OBJECT);
-  EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(table_id, 1)),
-            0);
+  EXPECT_EQ(
+      CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(table_id, 1)),
+      0);
 
   // A subsequent non-unique index on the exact same column succeeds and receives
   // a monotonic `index_id` (aborted backfills never reuse IDs in-memory so
@@ -206,8 +209,8 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
 
   auto reader = mgr.Begin();
   {
-    auto it =
-        reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, committed_iid));
+    auto it = reader->ScanPrefix(
+        KeyCodec::EncodeIndexPrefix(table_id, committed_iid));
     int count = 0;
     for (; it->Valid(); it->Next()) {
       ++count;
@@ -289,9 +292,9 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
   {
     auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(tid, iid));
     for (; it->Valid(); it->Next()) {
-      auto decoded = KeyCodec::DecodeIndexEntry(
-          it->LogicalKey(), it->Value(), /*is_unique=*/false, idx_types, is_desc,
-          pk_types);
+      auto decoded = KeyCodec::DecodeIndexEntry(it->LogicalKey(), it->Value(),
+                                                /*is_unique=*/false, idx_types,
+                                                is_desc, pk_types);
       ASSERT_TRUE(decoded.ok()) << decoded.status().message();
       ordered_players.push_back(decoded.value().idx_vals[1].GetText());
     }
@@ -315,7 +318,8 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
 
   CreateTableRequest t1;
   t1.table_name = "t1";
-  t1.columns = {{0, "a", {TypeId::INT4}, false}, {1, "b", {TypeId::INT4}, true}};
+  t1.columns = {{0, "a", {TypeId::INT4}, false},
+                {1, "b", {TypeId::INT4}, true}};
   t1.pk_column_names = {"a"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, t1).ok());
 
@@ -325,13 +329,15 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   t2.pk_column_names = {"a"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, t2).ok());
 
-  ASSERT_TRUE(test_helpers::TestCreateSchema(cat.get(), &mgr, "analytics").ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateSchema(cat.get(), &mgr, "analytics").ok());
   CreateTableRequest other_schema;
   other_schema.schema_name = "analytics";
   other_schema.table_name = "t1";
   other_schema.columns = {{0, "a", {TypeId::INT4}, false}};
   other_schema.pk_column_names = {"a"};
-  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, other_schema).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), &mgr, other_schema).ok());
 
   // Null Transaction -> INTERNAL_ERROR.
   {
@@ -429,7 +435,8 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   auto existing =
       test_helpers::TestCreateIndex(cat.get(), &mgr, conflict_other_tbl);
   ASSERT_TRUE(existing.ok());
-  EXPECT_EQ(existing.value(), cat->GetIndex("public", "idx_shared_name").value());
+  EXPECT_EQ(existing.value(),
+            cat->GetIndex("public", "idx_shared_name").value());
   EXPECT_EQ(existing.value().index_id, created.value().index_id);
   EXPECT_EQ(mgr.CurrentTimestamp(), ts_before);
 
@@ -475,35 +482,35 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
                   {1, "a", {TypeId::INT4}, true},
                   {2, "b", {TypeId::TEXT}, true}};
     r1.pk_column_names = {"id"};
-    t1_id = test_helpers::TestCreateTable(cat.get(), &mgr, r1).value()->table_id;
+    t1_id =
+        test_helpers::TestCreateTable(cat.get(), &mgr, r1).value()->table_id;
 
     CreateTableRequest r2;
     r2.table_name = "t2";
     r2.columns = {{0, "id", {TypeId::INT4}, false},
                   {1, "a", {TypeId::INT4}, true}};
     r2.pk_column_names = {"id"};
-    t2_id = test_helpers::TestCreateTable(cat.get(), &mgr, r2).value()->table_id;
+    t2_id =
+        test_helpers::TestCreateTable(cat.get(), &mgr, r2).value()->table_id;
 
     auto txn = mgr.Begin();
-    ASSERT_TRUE(txn
-                    ->BufferPut(
-                        KeyCodec::EncodeTableLogicalKey(
-                            t1_id, std::vector<Value>{Value::MakeInt4(1)}),
-                        RowCodec::EncodeLiveRow(
-                            1, std::vector<Value>{Value::MakeInt4(1),
-                                                  Value::MakeInt4(10),
-                                                  Value::MakeText("x")}),
-                        WriteIntent::INSERT)
-                    .ok());
-    ASSERT_TRUE(txn
-                    ->BufferPut(
-                        KeyCodec::EncodeTableLogicalKey(
-                            t2_id, std::vector<Value>{Value::MakeInt4(1)}),
-                        RowCodec::EncodeLiveRow(
-                            1, std::vector<Value>{Value::MakeInt4(1),
-                                                  Value::MakeInt4(20)}),
-                        WriteIntent::INSERT)
-                    .ok());
+    ASSERT_TRUE(
+        txn->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                           t1_id, std::vector<Value>{Value::MakeInt4(1)}),
+                       RowCodec::EncodeLiveRow(
+                           1, std::vector<Value>{Value::MakeInt4(1),
+                                                 Value::MakeInt4(10),
+                                                 Value::MakeText("x")}),
+                       WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(
+        txn->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                           t2_id, std::vector<Value>{Value::MakeInt4(1)}),
+                       RowCodec::EncodeLiveRow(
+                           1, std::vector<Value>{Value::MakeInt4(1),
+                                                 Value::MakeInt4(20)}),
+                       WriteIntent::INSERT)
+            .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
 
@@ -523,9 +530,15 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
                  .value()
                  .index_id;
 
-    ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx1)), 1);
-    ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)), 1);
-    ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)), 1);
+    ASSERT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t1_id, t1_idx1)),
+              1);
+    ASSERT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)),
+              1);
+    ASSERT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)),
+              1);
 
     ASSERT_TRUE(
         test_helpers::TestDropTable(cat.get(), &mgr, "public", "t1", false)
@@ -539,11 +552,19 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     ASSERT_TRUE(eng->CompactKeyRanges(reclaimed.value().ranges).ok());
 
     // t1 table & secondary index key ranges must all be purged; t2 untouched.
-    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t1_id)), 0);
-    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx1)), 0);
-    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)), 0);
-    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t2_id)), 1);
-    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)), 1);
+    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t1_id)),
+              0);
+    EXPECT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t1_id, t1_idx1)),
+              0);
+    EXPECT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)),
+              0);
+    EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t2_id)),
+              1);
+    EXPECT_EQ(CountCfDataPrefix(eng.get(),
+                                KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)),
+              1);
 
     // Index names of dropped table are unregistered from indexes_by_name_.
     EXPECT_EQ(cat->GetIndex("public", "idx_t1_a").status().sql_state(),

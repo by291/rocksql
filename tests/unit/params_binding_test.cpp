@@ -86,8 +86,8 @@ void CreateStandardTables(TestDbEnv& env) {
 }
 
 Result<std::vector<std::vector<Value>>> RunParameterizedSql(
-    TestDbEnv& env, std::string_view sql,
-    const std::vector<LogicalType>& hints, const std::vector<Value>& params,
+    TestDbEnv& env, std::string_view sql, const std::vector<LogicalType>& hints,
+    const std::vector<Value>& params,
     std::vector<LogicalType>* out_param_types = nullptr,
     uint64_t* out_rows_affected = nullptr) {
   auto stmts = Parser::Parse(sql);
@@ -99,8 +99,8 @@ Result<std::vector<std::vector<Value>>> RunParameterizedSql(
   }
 
   std::vector<LogicalType> inferred;
-  auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), hints,
-                                      &inferred);
+  auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                      hints, &inferred);
   if (!bound.ok()) {
     return bound.status();
   }
@@ -180,9 +180,9 @@ TEST(ParamsBindingTest, SqlStateCodesAndFromPgOidRoundTrips) {
   EXPECT_EQ(LogicalType::FromPgOid(999999), LogicalType{TypeId::INVALID});
 
   const std::vector<LogicalType> round_trip_types = {
-      LogicalType{TypeId::BOOLEAN},  LogicalType{TypeId::INT4},
-      LogicalType{TypeId::INT8},     LogicalType{TypeId::FLOAT8},
-      LogicalType{TypeId::TEXT},     LogicalType{TypeId::DATE},
+      LogicalType{TypeId::BOOLEAN},   LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},      LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::TEXT},      LogicalType{TypeId::DATE},
       LogicalType{TypeId::TIMESTAMP}, LogicalType::Numeric(),
   };
   for (LogicalType t : round_trip_types) {
@@ -191,13 +191,12 @@ TEST(ParamsBindingTest, SqlStateCodesAndFromPgOidRoundTrips) {
 }
 
 TEST(ParamsBindingTest, ParserParsesParamRefAndTypeAliases) {
-  auto parsed = Parser::Parse(
-      "SELECT $1 + 1, $2 FROM items WHERE id = $1 AND name = $2");
+  auto parsed =
+      Parser::Parse("SELECT $1 + 1, $2 FROM items WHERE id = $1 AND name = $2");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   ASSERT_EQ(parsed.value().size(), 1u);
 
-  const auto& sel =
-      static_cast<const ast::SelectStmt&>(*parsed.value()[0]);
+  const auto& sel = static_cast<const ast::SelectStmt&>(*parsed.value()[0]);
   ASSERT_EQ(sel.targets.size(), 2u);
   ASSERT_EQ(sel.targets[0].expr->kind, ast::ExprKind::BINARY_OP);
   const auto& add_expr =
@@ -253,8 +252,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         "SELECT $1 + 1, $2 FROM items WHERE id = $1 AND name = $2");
     ASSERT_TRUE(stmts.ok()) << stmts.status().message();
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 2u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT4});
@@ -281,8 +280,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         "INSERT INTO items (id, name, price) VALUES ($1, $2, $3)");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 3u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT4});
@@ -293,8 +292,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("UPDATE items SET name = $1 WHERE id = $2");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 2u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::TEXT});
@@ -304,8 +303,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("DELETE FROM items WHERE id = $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT4});
@@ -317,8 +316,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         Parser::Parse("SELECT id FROM items WHERE id = $1 AND big_id = $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
@@ -338,8 +337,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         "ORDER BY id + $1 DESC");
     ASSERT_TRUE(stmts.ok()) << stmts.status().message();
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 6u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT4});
@@ -355,8 +354,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         "$1");
     ASSERT_TRUE(stmts.ok()) << stmts.status().message();
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
@@ -365,8 +364,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("EXPLAIN SELECT id FROM items WHERE id = $1");
     ASSERT_TRUE(stmts.ok()) << stmts.status().message();
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT4});
@@ -378,8 +377,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("SELECT $2 + 1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     EXPECT_FALSE(bound.ok());
     EXPECT_EQ(bound.status().sql_state(), SqlState::INDETERMINATE_DATATYPE);
   }
@@ -389,8 +388,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
         Parser::Parse("SELECT id FROM items WHERE id = $1 AND name = $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     EXPECT_FALSE(bound.ok());
     EXPECT_EQ(bound.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
   }
@@ -399,8 +398,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("SELECT $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     EXPECT_FALSE(bound.ok());
     EXPECT_EQ(bound.status().sql_state(), SqlState::INDETERMINATE_DATATYPE);
   }
@@ -417,9 +416,9 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("SELECT id FROM items LIMIT $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(
-        *stmts.value()[0], env.catalog->View(), {LogicalType{TypeId::INT8}},
-        &out_types);
+    auto bound =
+        Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                               {LogicalType{TypeId::INT8}}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
@@ -428,8 +427,8 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
     auto stmts = Parser::Parse("SELECT id FROM items OFFSET $1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> out_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {},
-                                        &out_types);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {}, &out_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(out_types.size(), 1u);
     EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
@@ -440,13 +439,13 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
   TestDbEnv env("rocksql_m4_params_opt_test");
   CreateStandardTables(env);
 
-  auto stmts = Parser::Parse(
-      "SELECT $1 + 1, name FROM items WHERE id = $1 AND 1 = 1");
+  auto stmts =
+      Parser::Parse("SELECT $1 + 1, name FROM items WHERE id = $1 AND 1 = 1");
   ASSERT_TRUE(stmts.ok());
 
   std::vector<LogicalType> out_types;
-  auto bound =
-      Binder::BindWithParams(*stmts.value()[0], env.catalog->View(), {}, &out_types);
+  auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                      {}, &out_types);
   ASSERT_TRUE(bound.ok()) << bound.status().message();
 
   auto logical = Planner::CreateLogicalPlan(*bound.value());
@@ -471,8 +470,8 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
         Parser::Parse("SELECT id FROM items WHERE name = $1 AND 1 = 1");
     ASSERT_TRUE(seq_stmts.ok());
     std::vector<LogicalType> seq_types;
-    auto seq_bound = Binder::BindWithParams(*seq_stmts.value()[0], env.catalog->View(),
-                                            {}, &seq_types);
+    auto seq_bound = Binder::BindWithParams(
+        *seq_stmts.value()[0], env.catalog->View(), {}, &seq_types);
     ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
     auto seq_opt = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*seq_bound.value()).value(),
@@ -486,7 +485,8 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
   }
 }
 
-TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {
+TEST(ParamsBindingTest,
+     ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {
   TestDbEnv env("rocksql_m4_params_exec_test");
   CreateStandardTables(env);
 
@@ -495,9 +495,7 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     uint64_t rows = 0;
     std::vector<LogicalType> ptypes;
     auto res = RunParameterizedSql(
-        env,
-        "INSERT INTO items VALUES ($1, $2, $3, $4, $5)",
-        {},
+        env, "INSERT INTO items VALUES ($1, $2, $3, $4, $5)", {},
         {Value::MakeInt4(1), Value::MakeInt8(100), Value::MakeText("alpha"),
          Value::MakeNumeric(1250, 10, 2), Value::MakeBool(true)},
         &ptypes, &rows);
@@ -509,9 +507,7 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
   {
     uint64_t rows = 0;
     auto res = RunParameterizedSql(
-        env,
-        "INSERT INTO items VALUES ($1, $2, $3, $4, $5)",
-        {},
+        env, "INSERT INTO items VALUES ($1, $2, $3, $4, $5)", {},
         {Value::MakeInt4(2), Value::MakeInt8(200), Value::MakeText("beta"),
          Value::Null(), Value::MakeBool(false)},
         nullptr, &rows);
@@ -568,9 +564,9 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     ASSERT_TRUE(upd.ok()) << upd.status().message();
     EXPECT_EQ(rows, 1u);
 
-    auto sel = RunParameterizedSql(
-        env, "SELECT name, price FROM items WHERE id = $1", {},
-        {Value::MakeInt4(2)});
+    auto sel =
+        RunParameterizedSql(env, "SELECT name, price FROM items WHERE id = $1",
+                            {}, {Value::MakeInt4(2)});
     ASSERT_TRUE(sel.ok()) << sel.status().message();
     ASSERT_EQ(sel.value().size(), 1u);
     EXPECT_EQ(sel.value()[0][0], Value::MakeText("beta_v2"));
@@ -603,8 +599,9 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
         "WHERE id BETWEEN $1 AND $5 AND id IN ($6, $5) "
         "ORDER BY id + $1 DESC",
         {},
-        {Value::MakeInt4(2), Value::MakeNumeric(7, 10, 0), Value::MakeBool(true),
-         Value::MakeText("!"), Value::MakeInt4(3), Value::MakeInt4(2)});
+        {Value::MakeInt4(2), Value::MakeNumeric(7, 10, 0),
+         Value::MakeBool(true), Value::MakeText("!"), Value::MakeInt4(3),
+         Value::MakeInt4(2)});
     ASSERT_TRUE(complex_res.ok()) << complex_res.status().message();
     ASSERT_EQ(complex_res.value().size(), 2u);
     // Ordered DESC -> id=3 first, id=2 second.
@@ -618,9 +615,9 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     EXPECT_EQ(complex_res.value()[1][4], Value::MakeInt4(2));
 
     // Hinted INT4 parameter cast explicitly via CAST($1 AS NUMERIC(10, 2)).
-    auto cast_hinted = RunParameterizedSql(
-        env, "SELECT CAST($1 AS NUMERIC(10, 2))", {LogicalType{TypeId::INT4}},
-        {Value::MakeInt4(7)});
+    auto cast_hinted =
+        RunParameterizedSql(env, "SELECT CAST($1 AS NUMERIC(10, 2))",
+                            {LogicalType{TypeId::INT4}}, {Value::MakeInt4(7)});
     ASSERT_TRUE(cast_hinted.ok()) << cast_hinted.status().message();
     ASSERT_EQ(cast_hinted.value().size(), 1u);
     EXPECT_EQ(cast_hinted.value()[0][0], Value::MakeNumeric(700, 10, 2));
@@ -635,11 +632,11 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     EXPECT_EQ(having_res.value().size(), 2u);
 
     // Parameterized HashJoin (key + unpushable residual) and NestedLoopJoin.
-    auto hj_res = RunParameterizedSql(
-        env,
-        "SELECT a.id, b.id FROM items a JOIN items b "
-        "ON a.id + $1 = b.id AND a.big_id + b.big_id > $2",
-        {}, {Value::MakeInt4(1), Value::MakeInt8(400)});
+    auto hj_res =
+        RunParameterizedSql(env,
+                            "SELECT a.id, b.id FROM items a JOIN items b "
+                            "ON a.id + $1 = b.id AND a.big_id + b.big_id > $2",
+                            {}, {Value::MakeInt4(1), Value::MakeInt8(400)});
     ASSERT_TRUE(hj_res.ok()) << hj_res.status().message();
     ASSERT_EQ(hj_res.value().size(), 1u);
     EXPECT_EQ(hj_res.value()[0][0], Value::MakeInt4(2));
@@ -669,7 +666,8 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
           env, "SELECT id FROM items UNION SELECT $1 ORDER BY 1", {},
           {Value::MakeInt4(1)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 3u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(1));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(2));
@@ -679,11 +677,11 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     //   2) Bare $1 on left, literal 42 on right (`SELECT $1 UNION ALL SELECT 42`)
     {
       std::vector<LogicalType> union_ptypes;
-      auto u_res = RunParameterizedSql(
-          env, "SELECT $1 UNION ALL SELECT 42", {},
-          {Value::MakeInt4(42)}, &union_ptypes);
+      auto u_res = RunParameterizedSql(env, "SELECT $1 UNION ALL SELECT 42", {},
+                                       {Value::MakeInt4(42)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 2u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(42));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(42));
@@ -697,9 +695,9 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
           {LogicalType{TypeId::INT4}, LogicalType{TypeId::SQL_NULL}},
           {Value::MakeInt4(7), Value::MakeInt4(3)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
-                                  LogicalType{TypeId::INT4},
-                                  LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                          LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 2u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(3));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(7));
@@ -709,13 +707,12 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     {
       std::vector<LogicalType> union_ptypes;
       auto u_res = RunParameterizedSql(
-          env,
-          "SELECT $1 FROM items WHERE id = $1 UNION SELECT $2 ORDER BY 1",
+          env, "SELECT $1 FROM items WHERE id = $1 UNION SELECT $2 ORDER BY 1",
           {}, {Value::MakeInt4(2), Value::MakeInt4(9)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
-                                  LogicalType{TypeId::INT4},
-                                  LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                          LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 2u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(2));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(9));
@@ -723,13 +720,12 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     {
       std::vector<LogicalType> union_ptypes;
       auto u_res = RunParameterizedSql(
-          env,
-          "SELECT $1 UNION SELECT $2 FROM items WHERE id = $2 ORDER BY 1",
+          env, "SELECT $1 UNION SELECT $2 FROM items WHERE id = $2 ORDER BY 1",
           {}, {Value::MakeInt4(9), Value::MakeInt4(3)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
-                                  LogicalType{TypeId::INT4},
-                                  LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                          LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 2u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(3));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(9));
@@ -739,10 +735,11 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     {
       std::vector<LogicalType> union_ptypes;
       auto u_res = RunParameterizedSql(
-          env, "SELECT -$1 UNION SELECT id FROM items ORDER BY 1",
-          {}, {Value::MakeInt4(5)}, &union_ptypes);
+          env, "SELECT -$1 UNION SELECT id FROM items ORDER BY 1", {},
+          {Value::MakeInt4(5)}, &union_ptypes);
       ASSERT_TRUE(u_res.ok()) << u_res.status().message();
-      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      EXPECT_EQ(union_ptypes,
+                (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
       ASSERT_EQ(u_res.value().size(), 3u);
       EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(-5));
       EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(2));
@@ -755,11 +752,12 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     auto stmts = Parser::Parse("SELECT $1 + 1");
     ASSERT_TRUE(stmts.ok());
     std::vector<LogicalType> ptypes;
-    auto bound = Binder::BindWithParams(
-        *stmts.value()[0], env.catalog->View(), {LogicalType{TypeId::INT4}}, &ptypes);
+    auto bound = Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                        {LogicalType{TypeId::INT4}}, &ptypes);
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
-    auto phys = Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
     auto txn = env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
 
     // Null ExecContext -> INTERNAL_ERROR.

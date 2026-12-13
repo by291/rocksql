@@ -29,16 +29,23 @@ using namespace rocksql;
 
 TEST(VectorExecTest, ThreeValuedLogicAndNullPropagation) {
   DataChunk chunk;
-  chunk.Initialize(std::vector<LogicalType>{{TypeId::BOOLEAN}, {TypeId::BOOLEAN}}, 4);
+  chunk.Initialize(
+      std::vector<LogicalType>{{TypeId::BOOLEAN}, {TypeId::BOOLEAN}}, 4);
   // Rows: (T, NULL), (F, NULL), (NULL, T), (NULL, F)
-  chunk.data(0).SetValue(0, Value::MakeBool(true));   chunk.data(1).SetValue(0, Value::Null(TypeId::BOOLEAN));
-  chunk.data(0).SetValue(1, Value::MakeBool(false));  chunk.data(1).SetValue(1, Value::Null(TypeId::BOOLEAN));
-  chunk.data(0).SetValue(2, Value::Null(TypeId::BOOLEAN)); chunk.data(1).SetValue(2, Value::MakeBool(true));
-  chunk.data(0).SetValue(3, Value::Null(TypeId::BOOLEAN)); chunk.data(1).SetValue(3, Value::MakeBool(false));
+  chunk.data(0).SetValue(0, Value::MakeBool(true));
+  chunk.data(1).SetValue(0, Value::Null(TypeId::BOOLEAN));
+  chunk.data(0).SetValue(1, Value::MakeBool(false));
+  chunk.data(1).SetValue(1, Value::Null(TypeId::BOOLEAN));
+  chunk.data(0).SetValue(2, Value::Null(TypeId::BOOLEAN));
+  chunk.data(1).SetValue(2, Value::MakeBool(true));
+  chunk.data(0).SetValue(3, Value::Null(TypeId::BOOLEAN));
+  chunk.data(1).SetValue(3, Value::MakeBool(false));
   chunk.SetCardinality(4);
 
-  auto c0 = std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN});
-  auto c1 = std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN});
+  auto c0 =
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN});
+  auto c1 =
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN});
   PhysicalBoolExpr and_expr(BoolOp::AND, std::move(c0), std::move(c1));
 
   Vector out({TypeId::BOOLEAN}, 4);
@@ -219,8 +226,9 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
   // INT32_MIN negation -> 22003
   {
     chunk.data(0).SetInt4(0, std::numeric_limits<int32_t>::min());
-    PhysicalUnaryExpr neg(UnaryOp::MINUS, {TypeId::INT4},
-                       std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
+    PhysicalUnaryExpr neg(
+        UnaryOp::MINUS, {TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
     Vector out({TypeId::INT4}, 1);
     Status st = ExpressionExecutor::Evaluate(neg, chunk, &out);
     EXPECT_FALSE(st.ok());
@@ -297,7 +305,8 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
   // FLOAT8 division by 0.0 / -0.0 / 0.0/0.0 -> 22012, finite->Inf -> 22003
   {
     DataChunk f_chunk;
-    f_chunk.Initialize(std::vector<LogicalType>{{TypeId::FLOAT8}, {TypeId::FLOAT8}}, 1);
+    f_chunk.Initialize(
+        std::vector<LogicalType>{{TypeId::FLOAT8}, {TypeId::FLOAT8}}, 1);
     f_chunk.SetCardinality(1);
     Vector out({TypeId::FLOAT8}, 1);
 
@@ -305,10 +314,11 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
       for (double den : {0.0, -0.0}) {
         f_chunk.data(0).SetFloat8(0, num);
         f_chunk.data(1).SetFloat8(0, den);
-        PhysicalBinaryExpr fdiv(
-            BinaryOp::DIV, {TypeId::FLOAT8},
-            std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-            std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+        PhysicalBinaryExpr fdiv(BinaryOp::DIV, {TypeId::FLOAT8},
+                                std::make_unique<PhysicalColumnRefExpr>(
+                                    0, LogicalType{TypeId::FLOAT8}),
+                                std::make_unique<PhysicalColumnRefExpr>(
+                                    1, LogicalType{TypeId::FLOAT8}));
         Status st = ExpressionExecutor::Evaluate(fdiv, f_chunk, &out);
         EXPECT_FALSE(st.ok());
         EXPECT_EQ(st.sql_state(), SqlState::DIVISION_BY_ZERO);
@@ -320,7 +330,8 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
     PhysicalBinaryExpr fmul(
         BinaryOp::MUL, {TypeId::FLOAT8},
         std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+        std::make_unique<PhysicalColumnRefExpr>(1,
+                                                LogicalType{TypeId::FLOAT8}));
     Status st = ExpressionExecutor::Evaluate(fmul, f_chunk, &out);
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
@@ -331,7 +342,8 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
     PhysicalBinaryExpr fadd(
         BinaryOp::ADD, {TypeId::FLOAT8},
         std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+        std::make_unique<PhysicalColumnRefExpr>(1,
+                                                LogicalType{TypeId::FLOAT8}));
     ASSERT_TRUE(ExpressionExecutor::Evaluate(fadd, f_chunk, &out).ok());
     EXPECT_TRUE(std::isinf(out.GetValue(0).GetFloat8()));
   }
@@ -356,7 +368,8 @@ TEST(VectorExecTest, NaryBoolNotShortCircuitAndNullTest) {
       std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::DIV, LogicalType{TypeId::INT4},
           std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)),
-          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4})),
+          std::make_unique<PhysicalColumnRefExpr>(0,
+                                                  LogicalType{TypeId::INT4})),
       std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1))));
   args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeBool(true)));
   PhysicalBoolExpr nary_and(BoolOp::AND, std::move(args));
@@ -407,7 +420,8 @@ TEST(VectorExecTest, NaryBoolNotShortCircuitAndNullTest) {
 TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
   // PG FLOAT8 total ordering: -Inf < finite < +Inf < NaN, -0.0 == +0.0, NaN == NaN
   DataChunk f_chunk;
-  f_chunk.Initialize(std::vector<LogicalType>{{TypeId::FLOAT8}, {TypeId::FLOAT8}}, 4);
+  f_chunk.Initialize(
+      std::vector<LogicalType>{{TypeId::FLOAT8}, {TypeId::FLOAT8}}, 4);
   f_chunk.data(0).SetFloat8(0, -0.0);
   f_chunk.data(1).SetFloat8(0, 0.0);
   f_chunk.data(0).SetFloat8(1, std::numeric_limits<double>::quiet_NaN());
@@ -434,12 +448,13 @@ TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
       std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
       std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(gt_expr, f_chunk, &out).ok());
-  EXPECT_EQ(out.GetValue(2).GetBool(), true);   // NaN > +Inf in PG
+  EXPECT_EQ(out.GetValue(2).GetBool(), true);  // NaN > +Inf in PG
 
   // TEXT binary UTF-8 comparison with embedded NUL
   using namespace std::string_literals;
   DataChunk t_chunk;
-  t_chunk.Initialize(std::vector<LogicalType>{{TypeId::TEXT}, {TypeId::TEXT}}, 2);
+  t_chunk.Initialize(std::vector<LogicalType>{{TypeId::TEXT}, {TypeId::TEXT}},
+                     2);
   t_chunk.data(0).SetText(0, "a\0b"s);
   t_chunk.data(1).SetText(0, "a\0c"s);
   t_chunk.data(0).SetText(1, "42");
@@ -580,7 +595,8 @@ TEST(VectorExecTest, TextVectorResetAndSetConstantCoWSafety) {
   }
 }
 
-TEST(VectorExecTest, DataChunkDetachSharedBuffersAllLayoutsAndNestedComposites) {
+TEST(VectorExecTest,
+     DataChunkDetachSharedBuffersAllLayoutsAndNestedComposites) {
   const LogicalType arr_text = LogicalType::Array(LogicalType{TypeId::TEXT});
   const LogicalType struct_t = LogicalType::Struct(
       {{"k", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::TEXT}}},
@@ -605,9 +621,9 @@ TEST(VectorExecTest, DataChunkDetachSharedBuffersAllLayoutsAndNestedComposites) 
                             {Value::MakeText("elem_a_" + std::to_string(r)),
                              Value::MakeText("elem_b_" + std::to_string(r))}));
     src.data(5).SetValue(
-        r, Value::MakeStruct(
-               struct_t, {Value::MakeInt4(static_cast<int32_t>(r)),
-                          Value::MakeText("sv_" + std::to_string(r))}));
+        r, Value::MakeStruct(struct_t,
+                             {Value::MakeInt4(static_cast<int32_t>(r)),
+                              Value::MakeText("sv_" + std::to_string(r))}));
   }
   src.data(1).SetConstant(Value::MakeText("const_payload"));
   // Build a typed CONSTANT NULL (`type = INT4`, `IsNull(0) == true`).
@@ -665,7 +681,8 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
     } else {
       row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(i)));
     }
-    row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeText(payload)));
+    row.push_back(
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText(payload)));
     rows.push_back(std::move(row));
   }
 
@@ -732,9 +749,8 @@ TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
       std::is_same_v<TypeTraits<TypeId::FLOAT8>::VectorStorageType, double>);
   static_assert(
       std::is_same_v<TypeTraits<TypeId::NUMERIC>::VectorStorageType, Int128>);
-  static_assert(
-      std::is_same_v<TypeTraits<TypeId::TEXT>::VectorStorageType,
-                     std::string_view>);
+  static_assert(std::is_same_v<TypeTraits<TypeId::TEXT>::VectorStorageType,
+                               std::string_view>);
   static_assert(
       std::is_same_v<TypeTraits<TypeId::TEXT>::ValueType, std::string>);
   static_assert(TypeTraits<TypeId::TEXT>::kIsVarLenBytes);
@@ -746,12 +762,11 @@ TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
 
   // Verify `VisitType` and `VisitFixedType` across all 17 `TypeId`s.
   constexpr TypeId kAllTypes[] = {
-      TypeId::BOOLEAN,   TypeId::INT4,        TypeId::INT8,
-      TypeId::FLOAT8,    TypeId::TEXT,        TypeId::NUMERIC,
-      TypeId::DATE,      TypeId::TIMESTAMP,   TypeId::TIMESTAMPTZ,
-      TypeId::INTERVAL,  TypeId::UUID,        TypeId::BYTEA,
-      TypeId::JSONB,     TypeId::ARRAY,       TypeId::STRUCT,
-      TypeId::SQL_NULL,  TypeId::INVALID,
+      TypeId::BOOLEAN,     TypeId::INT4,     TypeId::INT8,   TypeId::FLOAT8,
+      TypeId::TEXT,        TypeId::NUMERIC,  TypeId::DATE,   TypeId::TIMESTAMP,
+      TypeId::TIMESTAMPTZ, TypeId::INTERVAL, TypeId::UUID,   TypeId::BYTEA,
+      TypeId::JSONB,       TypeId::ARRAY,    TypeId::STRUCT, TypeId::SQL_NULL,
+      TypeId::INVALID,
   };
   size_t fixed_count = 0;
   for (TypeId tid : kAllTypes) {
@@ -761,9 +776,8 @@ TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
 
     TypeId fixed_visited = TypeId::INVALID;
     const bool is_fixed = VisitFixedType(
-        tid, [&fixed_visited]<TypeId T>(TypeTag<T>) noexcept {
-          fixed_visited = T;
-        });
+        tid,
+        [&fixed_visited]<TypeId T>(TypeTag<T>) noexcept { fixed_visited = T; });
     if (is_fixed) {
       EXPECT_EQ(fixed_visited, tid);
       ++fixed_count;
@@ -774,13 +788,16 @@ TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
   // Verify unboxed `CopyChunkRowToChunk` & `Vector::CopySlotFrom` across
   // scalar, varlen, composite, and `SQL_NULL -> typed` slots.
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
-  const LogicalType struct_type = LogicalType::Struct(
-      {StructField{"a", LogicalType{TypeId::INT4}},
-       StructField{"b", LogicalType{TypeId::TEXT}}});
+  const LogicalType struct_type =
+      LogicalType::Struct({StructField{"a", LogicalType{TypeId::INT4}},
+                           StructField{"b", LogicalType{TypeId::TEXT}}});
   const std::vector<LogicalType> schema = {
-      LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::INT8},
-      LogicalType::Numeric(10, 2),  LogicalType{TypeId::TEXT},
-      arr_type,                     struct_type,
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT8},
+      LogicalType::Numeric(10, 2),
+      LogicalType{TypeId::TEXT},
+      arr_type,
+      struct_type,
   };
 
   DataChunk src;

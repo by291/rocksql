@@ -21,7 +21,9 @@
 namespace rocksql {
 namespace {
 
-bool IsPowerOfTwo(size_t n) noexcept { return n > 0 && (n & (n - 1)) == 0; }
+bool IsPowerOfTwo(size_t n) noexcept {
+  return n > 0 && (n & (n - 1)) == 0;
+}
 
 [[noreturn]] void AbortOnRegistryError(const Status& st) {
   RSQL_LOG(OPS, CRITICAL, "function_registry_fatal", KV("msg", st.message()));
@@ -111,9 +113,9 @@ Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
                             fn.name);
     }
     if (!pending_names.insert(alias).second) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Duplicate alias '{}' within scalar function '{}'", alias, fn.name);
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "Duplicate alias '{}' within scalar function '{}'",
+                            alias, fn.name);
     }
     if (scalar_by_name_.contains(alias) || aggregate_by_name_.contains(alias)) {
       return Status::Errorf(
@@ -165,9 +167,9 @@ Status FunctionRegistry::TryRegisterAggregate(AggregateFunction fn) {
                           fn.name);
   }
   if (fn.state_size == 0) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AggregateFunction::state_size must be > 0 for '{}'", fn.name);
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "AggregateFunction::state_size must be > 0 for '{}'",
+                          fn.name);
   }
   if (!IsPowerOfTwo(fn.state_align)) {
     return Status::Errorf(
@@ -303,9 +305,9 @@ Status FunctionRegistry::TryRegisterTable(TableFunction fn) {
                             fn.name);
     }
     if (!pending_names.insert(alias).second) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Duplicate alias '{}' within table function '{}'", alias, fn.name);
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "Duplicate alias '{}' within table function '{}'",
+                            alias, fn.name);
     }
     if (table_by_name_.contains(alias)) {
       return Status::Errorf(

@@ -56,10 +56,9 @@ std::string PendingLargeTxnPrefixForTs(uint64_t commit_ts) {
 // stored in `cf_sys` atomically alongside each intermediate chunk's UDT writes.
 std::string PendingLargeTxnChunkKey(uint64_t commit_ts, size_t chunk_idx) {
   char buf[64];
-  const int n = std::snprintf(buf, sizeof(buf),
-                              "pending_large_txn:%020llu:%010zu",
-                              static_cast<unsigned long long>(commit_ts),
-                              chunk_idx);
+  const int n =
+      std::snprintf(buf, sizeof(buf), "pending_large_txn:%020llu:%010zu",
+                    static_cast<unsigned long long>(commit_ts), chunk_idx);
   return std::string(buf, static_cast<size_t>(n));
 }
 
@@ -116,7 +115,8 @@ void ResetChunkKeyManifest(std::string* manifest, uint32_t* count) {
 
 void AppendKeyToManifest(std::string* manifest, uint32_t* count,
                          std::string_view logical_key) {
-  binary_codec::AppendU32Be(manifest, static_cast<uint32_t>(logical_key.size()));
+  binary_codec::AppendU32Be(manifest,
+                            static_cast<uint32_t>(logical_key.size()));
   manifest->append(logical_key.data(), logical_key.size());
   ++(*count);
 }
@@ -181,10 +181,9 @@ Status TxnManager::CommitChunkedWriteStream(
   assert(flushed_intermediate_chunks_out != nullptr);
   *flushed_intermediate_chunks_out = 0;
 
-  const uint64_t chunk_limit_bytes =
-      (txn_buffer_config_.commit_chunk_bytes > 0)
-          ? txn_buffer_config_.commit_chunk_bytes
-          : kDefaultTxnCommitChunkBytes;
+  const uint64_t chunk_limit_bytes = (txn_buffer_config_.commit_chunk_bytes > 0)
+                                         ? txn_buffer_config_.commit_chunk_bytes
+                                         : kDefaultTxnCommitChunkBytes;
 
   StorageWriteBatch chunk_batch = engine_->NewWriteBatch();
   std::string chunk_key_manifest;
@@ -261,7 +260,8 @@ Status TxnManager::CommitChunkedWriteStream(
     }
   }
 
-  chunk_batch.PutSys(kLastCommitTsMetaKey, txn_detail::EncodeUint64BE(commit_ts));
+  chunk_batch.PutSys(kLastCommitTsMetaKey,
+                     txn_detail::EncodeUint64BE(commit_ts));
   for (size_t j = 0; j < flushed_intermediate; ++j) {
     chunk_batch.DeleteSys(PendingLargeTxnChunkKey(commit_ts, j));
   }
@@ -287,10 +287,9 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
   }
 
   constexpr size_t kRollbackMultiGetBatchSize = 256;
-  const uint64_t chunk_limit_bytes =
-      (txn_buffer_config_.commit_chunk_bytes > 0)
-          ? txn_buffer_config_.commit_chunk_bytes
-          : kDefaultTxnCommitChunkBytes;
+  const uint64_t chunk_limit_bytes = (txn_buffer_config_.commit_chunk_bytes > 0)
+                                         ? txn_buffer_config_.commit_chunk_bytes
+                                         : kDefaultTxnCommitChunkBytes;
 
   StorageWriteBatch restore_batch = engine_->NewWriteBatch();
   size_t recovery_chunk_idx = 0;
@@ -387,7 +386,8 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
   // `meta:last_commit_ts = restore_ts`, and deletes all pending manifests with
   // `sync_wal = true`. Leaving manifests untouched until this final batch
   // guarantees 100% idempotence across repeated crashes during recovery.
-  restore_batch.PutSys(kLastCommitTsMetaKey, txn_detail::EncodeUint64BE(restore_ts));
+  restore_batch.PutSys(kLastCommitTsMetaKey,
+                       txn_detail::EncodeUint64BE(restore_ts));
   for (const std::string& mk : manifest_keys) {
     restore_batch.DeleteSys(mk);
   }
@@ -416,10 +416,10 @@ Status TxnManager::RecoverPendingLargeTxns(uint64_t* recovered_ts) {
       uint64_t pending_ts = 0;
       size_t chunk_idx = 0;
       if (!ParsePendingLargeTxnKey(key, &pending_ts, &chunk_idx)) {
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "TxnManager recovery encountered malformed pending_large_txn key: {}",
-            key);
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "TxnManager recovery encountered malformed "
+                              "pending_large_txn key: {}",
+                              key);
       }
       if (pending_ts <= *recovered_ts) {
         stale_manifest_keys.emplace_back(key.data(), key.size());
@@ -465,10 +465,9 @@ Status TxnManager::RecoverPendingLargeTxns(uint64_t* recovered_ts) {
   }
 
   if (!stale_manifest_keys.empty() || !active_pending_ts.empty()) {
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
     RSQL_LOG(TXN, INFO, "large_txn_recovery_complete",
              KV("rolled_back", active_pending_ts.size()),
              KV("stale_cleaned", stale_manifest_keys.size()),
@@ -641,10 +640,9 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
       }
       ReleaseOrHandoffLeader();
 
-      const double rb_ms =
-          std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - rb_t0)
-              .count();
+      const double rb_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - rb_t0)
+                               .count();
       RSQL_LOG(TXN, WARN, "chunked_commit_emergency_rollback",
                KV("source", "large_txn"), KV("txn_id", txn->txn_id_),
                KV("commit_ts", commit_ts), KV("restore_ts", restore_ts),
@@ -700,10 +698,9 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   }
   watermark_->Complete(commit_ts, 1);
   if (track_ssi) {
-    ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
-                                 std::move(staged.written_keys_by_table),
-                                 ssi_prepared, /*dropped_table_ids=*/{},
-                                 staged.escalated_write_tables);
+    ssi_manager_->FinalizeCommit(
+        txn->txn_id_, commit_ts, std::move(staged.written_keys_by_table),
+        ssi_prepared, /*dropped_table_ids=*/{}, staged.escalated_write_tables);
   }
 
   if (change_stream_ != nullptr) {
@@ -756,7 +753,6 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   return Status::Ok();
 }
 
-
 // =============================================================================
 // Exclusive Barrier DDL Commit
 // =============================================================================
@@ -794,10 +790,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   }
 
   const uint64_t current_ts = watermark_->AllocatedTs();
-  const bool use_chunked_stream =
-      txn_buffer_config_.commit_chunk_bytes > 0 &&
-      txn->write_buffer_.EstimatedWriteBytes() >
-          txn_buffer_config_.commit_chunk_bytes;
+  const bool use_chunked_stream = txn_buffer_config_.commit_chunk_bytes > 0 &&
+                                  txn->write_buffer_.EstimatedWriteBytes() >
+                                      txn_buffer_config_.commit_chunk_bytes;
   const bool can_bump =
       use_chunked_stream
           ? (current_ts <= std::numeric_limits<uint64_t>::max() - 2)
@@ -986,8 +981,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   // `SequenceManager` slot locks held by `participant`) once all `cf_meta` and
   // `cf_sys` mutations have been validated and staged into `batch`.
   bool did_durable_write = false;
-  auto write_and_publish_fn =
-      [&](bool has_surviving_ddl_writes) -> Status {
+  auto write_and_publish_fn = [&](bool has_surviving_ddl_writes) -> Status {
     if (!staged.has_surviving_data_writes && !has_surviving_ddl_writes) {
       return Status::Ok();
     }
@@ -1077,10 +1071,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
             publish_cv_.notify_all();
           }
 
-          const double rb_ms =
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - rb_t0)
-                  .count();
+          const double rb_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - rb_t0)
+                                   .count();
           RSQL_LOG(TXN, WARN, "chunked_commit_emergency_rollback",
                    KV("source", "barrier_ddl"), KV("txn_id", txn->txn_id_),
                    KV("commit_ts", commit_ts), KV("restore_ts", restore_ts),

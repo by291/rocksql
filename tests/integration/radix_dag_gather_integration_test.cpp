@@ -193,7 +193,8 @@ TEST(RadixDagGatherIntegrationTest,
   const std::vector<std::string> join_queries = {
       // INNER + Runtime Filter + residual
       "SELECT COUNT(*), SUM(m.val + b.v) "
-      "FROM r_main m INNER JOIN r_build b ON m.nullable_k = b.k AND m.id <> b.id",
+      "FROM r_main m INNER JOIN r_build b ON m.nullable_k = b.k AND m.id <> "
+      "b.id",
       // LEFT
       "SELECT COUNT(*), SUM(COALESCE(b.v, -1)) "
       "FROM r_main m LEFT JOIN r_build b ON m.nullable_k = b.k",
@@ -248,7 +249,8 @@ TEST(RadixDagGatherIntegrationTest,
 
   const std::string win_sql =
       "SELECT COUNT(*), SUM(rn), SUM(rs) FROM ("
-      "  SELECT id, ROW_NUMBER() OVER (PARTITION BY grp % 64 ORDER BY val DESC, id ASC) AS rn, "
+      "  SELECT id, ROW_NUMBER() OVER (PARTITION BY grp % 64 ORDER BY val "
+      "DESC, id ASC) AS rn, "
       "         SUM(val) OVER (PARTITION BY grp % 64) AS rs "
       "  FROM r_main"
       ") w";
@@ -263,7 +265,8 @@ TEST(RadixDagGatherIntegrationTest,
 // 2. Concurrent DAG Execution: Star Join, Snowflake RF, UNION ALL & CTEs
 // =============================================================================
 
-TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) {
+TEST(RadixDagGatherIntegrationTest,
+     DagConcurrentStarJoinSnowflakeUnionAndCtes) {
   ScopedDbDir dir("rocksql_p54b_int_dag");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -273,15 +276,20 @@ TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) 
   ExecOk(sess, "CREATE TABLE d2 (id INT PRIMARY KEY, v INT NOT NULL)");
   ExecOk(sess, "CREATE TABLE d3 (id INT PRIMARY KEY, v INT NOT NULL)");
   ExecOk(sess, "CREATE TABLE d_empty (id INT PRIMARY KEY, v INT NOT NULL)");
-  ExecOk(sess, "CREATE TABLE mid (id INT PRIMARY KEY, k3 INT NOT NULL, v INT NOT NULL)");
+  ExecOk(
+      sess,
+      "CREATE TABLE mid (id INT PRIMARY KEY, k3 INT NOT NULL, v INT NOT NULL)");
   ExecOk(sess,
          "CREATE TABLE fact ("
          "  id INT PRIMARY KEY, k1 INT NOT NULL, k2 INT NOT NULL, "
          "  k3 INT NOT NULL, amt INT NOT NULL)");
 
-  ExecOk(sess, "INSERT INTO d1 SELECT g, g * 2 FROM generate_series(1, 500) AS g");
-  ExecOk(sess, "INSERT INTO d2 SELECT g, g * 3 FROM generate_series(1, 500) AS g");
-  ExecOk(sess, "INSERT INTO d3 SELECT g, g * 5 FROM generate_series(1, 250) AS g");
+  ExecOk(sess,
+         "INSERT INTO d1 SELECT g, g * 2 FROM generate_series(1, 500) AS g");
+  ExecOk(sess,
+         "INSERT INTO d2 SELECT g, g * 3 FROM generate_series(1, 500) AS g");
+  ExecOk(sess,
+         "INSERT INTO d3 SELECT g, g * 5 FROM generate_series(1, 250) AS g");
   ExecOk(sess,
          "INSERT INTO mid SELECT g, (g % 250) + 1, g * 7 "
          "FROM generate_series(1, 600) AS g");
@@ -306,14 +314,13 @@ TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) 
       /*ordered=*/false);
 
   // 2b. Snowflake join with pushed RF from outer `d3` into `mid` -> `fact`.
-  ExpectParallelEqualsSequential(
-      sess,
-      "SELECT COUNT(*), SUM(f.amt + m.v + d3.v) "
-      "FROM fact f "
-      "JOIN mid m ON f.k1 = m.id "
-      "JOIN d3 ON m.k3 = d3.id "
-      "WHERE d3.v <= 200",
-      /*ordered=*/false);
+  ExpectParallelEqualsSequential(sess,
+                                 "SELECT COUNT(*), SUM(f.amt + m.v + d3.v) "
+                                 "FROM fact f "
+                                 "JOIN mid m ON f.k1 = m.id "
+                                 "JOIN d3 ON m.k3 = d3.id "
+                                 "WHERE d3.v <= 200",
+                                 /*ordered=*/false);
 
   // 2c. `small_empty JOIN HashAgg(big_probe)` preserves AQE-1 empty-build skip.
   {
@@ -328,15 +335,14 @@ TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) 
   }
 
   // 2d. 4-branch `UNION ALL` lock-free concurrent branch materialization.
-  ExpectParallelEqualsSequential(
-      sess,
-      "SELECT COUNT(*), SUM(x) FROM ("
-      "  SELECT id AS x FROM d1 "
-      "  UNION ALL SELECT id AS x FROM d2 "
-      "  UNION ALL SELECT id AS x FROM d3 "
-      "  UNION ALL SELECT id AS x FROM mid"
-      ") u",
-      /*ordered=*/false);
+  ExpectParallelEqualsSequential(sess,
+                                 "SELECT COUNT(*), SUM(x) FROM ("
+                                 "  SELECT id AS x FROM d1 "
+                                 "  UNION ALL SELECT id AS x FROM d2 "
+                                 "  UNION ALL SELECT id AS x FROM d3 "
+                                 "  UNION ALL SELECT id AS x FROM mid"
+                                 ") u",
+                                 /*ordered=*/false);
 
   // 2e. 2 independent + 1 chained materialized CTEs.
   ExpectParallelEqualsSequential(
@@ -362,14 +368,16 @@ TEST(RadixDagGatherIntegrationTest,
 
   Session setup_sess(db.get());
   ExecOk(setup_sess,
-         "CREATE TABLE g_items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)");
+         "CREATE TABLE g_items (id INT PRIMARY KEY, grp INT NOT NULL, val INT "
+         "NOT NULL)");
   ExecOk(setup_sess,
          "INSERT INTO g_items SELECT g, g % 100, g * 2 "
          "FROM generate_series(1, 8192) AS g");
   ExecOk(setup_sess,
          "CREATE TABLE g_dim (id INT PRIMARY KEY, label INT NOT NULL)");
-  ExecOk(setup_sess,
-         "INSERT INTO g_dim SELECT g, g * 10 FROM generate_series(1, 200) AS g");
+  ExecOk(
+      setup_sess,
+      "INSERT INTO g_dim SELECT g, g * 10 FROM generate_series(1, 200) AS g");
   ExecOk(setup_sess, "ANALYZE g_items; ANALYZE g_dim;");
 
   // Open 12 concurrently suspended streaming portals (`max_rows = 50`) across
@@ -385,8 +393,7 @@ TEST(RadixDagGatherIntegrationTest,
     const std::string stmt_name = "p54b_stmt_" + std::to_string(i);
     const std::string portal_name = "p54b_portal_" + std::to_string(i);
     ASSERT_TRUE(
-        s->Parse(stmt_name,
-                 "SELECT id, val FROM g_items WHERE grp < 50", {})
+        s->Parse(stmt_name, "SELECT id, val FROM g_items WHERE grp < 50", {})
             .ok());
     ASSERT_TRUE(s->BindText(portal_name, stmt_name, {}).ok());
     auto first = s->ExecutePortal(portal_name, /*max_rows=*/50);

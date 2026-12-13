@@ -54,7 +54,8 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
 Result<std::unique_ptr<ast::TableExpr>> ParseRangeVarTableExpr(
     const PgQuery__RangeVar& rv) {
   auto ref = ParseRangeVar(rv, /*allow_alias=*/true);
-  if (!ref.ok()) return ref.status();
+  if (!ref.ok())
+    return ref.status();
   return std::make_unique<ast::TableRefExpr>(std::move(ref.value()));
 }
 
@@ -74,7 +75,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
     col_aliases.reserve(alias_cols.size());
     for (const PgQuery__Node* col_node : alias_cols) {
       auto col_name = ExtractPgStringNode(col_node);
-      if (!col_name.ok()) return col_name.status();
+      if (!col_name.ok())
+        return col_name.status();
       col_aliases.push_back(std::move(col_name.value()));
     }
   }
@@ -90,7 +92,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
 
   auto inner_sel = ParseSelectStmtNode(*sub.subquery->select_stmt,
                                        /*allow_locking_clause=*/false);
-  if (!inner_sel.ok()) return inner_sel.status();
+  if (!inner_sel.ok())
+    return inner_sel.status();
 
   return std::make_unique<ast::SubqueryTableExpr>(
       std::move(inner_sel.value()), std::move(alias_name),
@@ -100,8 +103,10 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
 Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     const PgQuery__RangeFunction& rf) {
   const bool is_lateral = (rf.lateral != 0);
-  if (rf.ordinality) return Unsupported("WITH ORDINALITY table function");
-  if (rf.is_rowsfrom) return Unsupported("ROWS FROM table function");
+  if (rf.ordinality)
+    return Unsupported("WITH ORDINALITY table function");
+  if (rf.is_rowsfrom)
+    return Unsupported("ROWS FROM table function");
   if (!PbNodes(rf.coldeflist, rf.n_coldeflist).empty()) {
     return Unsupported("column definition list on table function");
   }
@@ -141,7 +146,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
 
   auto qname =
       ExtractPgQualifiedName(funcname_nodes, "multi-part table function name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   if (!qname.value().schema.empty() &&
       ToLowerAscii(qname.value().schema) != "pg_catalog") {
@@ -159,7 +165,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
   args.reserve(raw_args.size());
   for (const PgQuery__Node* a_node : raw_args) {
     auto a_res = ParseExpr(a_node);
-    if (!a_res.ok()) return a_res.status();
+    if (!a_res.ok())
+      return a_res.status();
     args.push_back(std::move(a_res.value()));
   }
 
@@ -178,21 +185,25 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     col_aliases.reserve(colnames.size());
     for (const PgQuery__Node* col_node : colnames) {
       auto cn = ExtractPgStringNode(col_node);
-      if (!cn.ok()) return cn.status();
+      if (!cn.ok())
+        return cn.status();
       col_aliases.push_back(std::move(cn.value()));
     }
   }
 
   return std::make_unique<ast::TableFuncExpr>(
-      func_name, std::move(args), std::move(alias_name),
-      std::move(col_aliases), is_lateral);
+      func_name, std::move(args), std::move(alias_name), std::move(col_aliases),
+      is_lateral);
 }
 
 Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(
     const PgQuery__JoinExpr& join) {
-  if (join.is_natural) return Unsupported("NATURAL JOIN");
-  if (join.alias != nullptr) return Unsupported("alias on JOIN expression");
-  if (join.join_using_alias != nullptr) return Unsupported("JOIN USING alias");
+  if (join.is_natural)
+    return Unsupported("NATURAL JOIN");
+  if (join.alias != nullptr)
+    return Unsupported("alias on JOIN expression");
+  if (join.join_using_alias != nullptr)
+    return Unsupported("JOIN USING alias");
 
   if (join.larg == nullptr || join.rarg == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -200,9 +211,11 @@ Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(
   }
 
   auto left = ParseTableExpr(join.larg);
-  if (!left.ok()) return left.status();
+  if (!left.ok())
+    return left.status();
   auto right = ParseTableExpr(join.rarg);
-  if (!right.ok()) return right.status();
+  if (!right.ok())
+    return right.status();
 
   const bool has_quals = (join.quals != nullptr);
   const auto using_nodes = PbNodes(join.using_clause, join.n_using_clause);
@@ -238,7 +251,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(
   std::unique_ptr<ast::Expr> cond;
   if (has_quals) {
     auto cond_res = ParseExpr(join.quals);
-    if (!cond_res.ok()) return cond_res.status();
+    if (!cond_res.ok())
+      return cond_res.status();
     cond = std::move(cond_res.value());
   }
 
@@ -247,7 +261,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(
     using_cols.reserve(using_nodes.size());
     for (const PgQuery__Node* u_node : using_nodes) {
       auto col_name = ExtractPgStringNode(u_node);
-      if (!col_name.ok()) return col_name.status();
+      if (!col_name.ok())
+        return col_name.status();
       using_cols.push_back(std::move(col_name.value()));
     }
   }
@@ -268,19 +283,23 @@ Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(
 
   switch (node->node_case) {
     case PG_QUERY__NODE__NODE_RANGE_VAR:
-      if (node->range_var == nullptr) break;
+      if (node->range_var == nullptr)
+        break;
       return ParseRangeVarTableExpr(*node->range_var);
 
     case PG_QUERY__NODE__NODE_RANGE_SUBSELECT:
-      if (node->range_subselect == nullptr) break;
+      if (node->range_subselect == nullptr)
+        break;
       return ParseRangeSubselect(*node->range_subselect);
 
     case PG_QUERY__NODE__NODE_RANGE_FUNCTION:
-      if (node->range_function == nullptr) break;
+      if (node->range_function == nullptr)
+        break;
       return ParseRangeFunction(*node->range_function);
 
     case PG_QUERY__NODE__NODE_JOIN_EXPR:
-      if (node->join_expr == nullptr) break;
+      if (node->join_expr == nullptr)
+        break;
       return ParseJoinExpr(*node->join_expr);
 
     default:
@@ -304,7 +323,8 @@ Result<std::vector<std::vector<std::unique_ptr<ast::Expr>>>> ParseValuesLists(
   rows.reserve(values_lists.size());
 
   for (const PgQuery__Node* row_node : values_lists) {
-    if (row_node == nullptr || row_node->node_case != PG_QUERY__NODE__NODE_LIST ||
+    if (row_node == nullptr ||
+        row_node->node_case != PG_QUERY__NODE__NODE_LIST ||
         row_node->list == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Parser: expected List for VALUES row");
@@ -320,7 +340,8 @@ Result<std::vector<std::vector<std::unique_ptr<ast::Expr>>>> ParseValuesLists(
     row_exprs.reserve(items.size());
     for (const PgQuery__Node* val_node : items) {
       auto expr = ParseExpr(val_node);
-      if (!expr.ok()) return expr.status();
+      if (!expr.ok())
+        return expr.status();
       row_exprs.push_back(std::move(expr.value()));
     }
     rows.push_back(std::move(row_exprs));
@@ -354,8 +375,10 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
     }
     const PgQuery__CommonTableExpr& cte = *cte_node->common_table_expr;
 
-    if (cte.search_clause != nullptr) return Unsupported("CTE SEARCH clause");
-    if (cte.cycle_clause != nullptr) return Unsupported("CTE CYCLE clause");
+    if (cte.search_clause != nullptr)
+      return Unsupported("CTE SEARCH clause");
+    if (cte.cycle_clause != nullptr)
+      return Unsupported("CTE CYCLE clause");
 
     ast::CteMaterialize mat = ast::CteMaterialize::DEFAULT;
     switch (cte.ctematerialized) {
@@ -385,7 +408,8 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
       col_aliases.reserve(alias_cols.size());
       for (const PgQuery__Node* col_node : alias_cols) {
         auto col_name = ExtractPgStringNode(col_node);
-        if (!col_name.ok()) return col_name.status();
+        if (!col_name.ok())
+          return col_name.status();
         col_aliases.push_back(std::move(col_name.value()));
       }
     }
@@ -401,12 +425,12 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
 
     auto cte_query = ParseSelectStmtNode(*cte.ctequery->select_stmt,
                                          /*allow_locking_clause=*/false);
-    if (!cte_query.ok()) return cte_query.status();
+    if (!cte_query.ok())
+      return cte_query.status();
 
-    out_ctes->push_back(ast::CteDef{std::string(ctename),
-                                    std::move(col_aliases),
-                                    std::move(cte_query.value()), mat,
-                                    cte.cterecursive != 0});
+    out_ctes->push_back(
+        ast::CteDef{std::string(ctename), std::move(col_aliases),
+                    std::move(cte_query.value()), mat, cte.cterecursive != 0});
   }
 
   return Status::Ok();
@@ -461,21 +485,24 @@ Status ParseOrderAndLimit(const PgQuery__SelectStmt& stmt,
                              "Parser: SortBy missing node");
       }
       auto expr_res = ParseExpr(sb.node);
-      if (!expr_res.ok()) return expr_res.status();
+      if (!expr_res.ok())
+        return expr_res.status();
 
-      out->order_by.push_back(ast::OrderByItem{
-          std::move(expr_res.value()), is_desc, nulls_first});
+      out->order_by.push_back(
+          ast::OrderByItem{std::move(expr_res.value()), is_desc, nulls_first});
     }
   }
 
   if (stmt.limit_count != nullptr) {
     auto lim_res = ParseExpr(stmt.limit_count);
-    if (!lim_res.ok()) return lim_res.status();
+    if (!lim_res.ok())
+      return lim_res.status();
     out->limit = std::move(lim_res.value());
   }
   if (stmt.limit_offset != nullptr) {
     auto off_res = ParseExpr(stmt.limit_offset);
-    if (!off_res.ok()) return off_res.status();
+    if (!off_res.ok())
+      return off_res.status();
     out->offset = std::move(off_res.value());
   }
   return Status::Ok();
@@ -484,7 +511,8 @@ Status ParseOrderAndLimit(const PgQuery__SelectStmt& stmt,
 Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(
     const PgQuery__SelectStmt& stmt) {
   auto res = ParseSelectStmtNode(stmt, /*allow_locking_clause=*/true);
-  if (!res.ok()) return res.status();
+  if (!res.ok())
+    return res.status();
   return std::move(res.value());
 }
 
@@ -640,8 +668,9 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
           "Parser: ON CONFLICT DO UPDATE ResTarget missing column name");
     }
     if (rt.val == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Parser: ON CONFLICT DO UPDATE ResTarget missing val");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Parser: ON CONFLICT DO UPDATE ResTarget missing val");
     }
 
     auto val_expr = ParseExpr(rt.val);
@@ -687,7 +716,8 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
                          "Parser: InsertStmt missing relation");
   }
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/true);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::InsertStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -753,25 +783,29 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
 
     if (is_plain_values) {
       auto rows_res = ParseValuesLists(values_lists);
-      if (!rows_res.ok()) return rows_res.status();
+      if (!rows_res.ok())
+        return rows_res.status();
       out->values_rows = std::move(rows_res.value());
     } else {
       auto query_res =
           ParseSelectStmtNode(inner_sel, /*allow_locking_clause=*/false);
-      if (!query_res.ok()) return query_res.status();
+      if (!query_res.ok())
+        return query_res.status();
       out->query = std::move(query_res.value());
     }
   }
 
   if (stmt.on_conflict_clause != nullptr) {
     auto oc_res = ParseOnConflictClause(*stmt.on_conflict_clause);
-    if (!oc_res.ok()) return oc_res.status();
+    if (!oc_res.ok())
+      return oc_res.status();
     out->on_conflict = std::move(oc_res.value());
   }
 
   if (stmt.returning_clause != nullptr) {
     auto ret_res = ParseReturningClause(*stmt.returning_clause);
-    if (!ret_res.ok()) return ret_res.status();
+    if (!ret_res.ok())
+      return ret_res.status();
     out->returning = std::move(ret_res.value());
   }
 
@@ -788,7 +822,8 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
                          "Parser: UpdateStmt missing relation");
   }
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/true);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   const auto targets = PbNodes(stmt.target_list, stmt.n_target_list);
   if (targets.empty()) {
@@ -810,11 +845,13 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
   const auto from_nodes = PbNodes(stmt.from_clause, stmt.n_from_clause);
   if (!from_nodes.empty()) {
     auto root_from = ParseTableExpr(from_nodes[0]);
-    if (!root_from.ok()) return root_from.status();
+    if (!root_from.ok())
+      return root_from.status();
     std::unique_ptr<ast::TableExpr> cur = std::move(root_from.value());
     for (size_t i = 1; i < from_nodes.size(); ++i) {
       auto next = ParseTableExpr(from_nodes[i]);
-      if (!next.ok()) return next.status();
+      if (!next.ok())
+        return next.status();
       cur = std::make_unique<ast::JoinTableExpr>(
           ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
     }
@@ -845,7 +882,8 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
     }
 
     auto val_expr = ParseExpr(rt.val);
-    if (!val_expr.ok()) return val_expr.status();
+    if (!val_expr.ok())
+      return val_expr.status();
 
     out->assignments.push_back(ast::UpdateAssignment{
         std::string(col_name), std::move(val_expr.value())});
@@ -853,13 +891,15 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
 
   if (stmt.where_clause != nullptr) {
     auto where_expr = ParseExpr(stmt.where_clause);
-    if (!where_expr.ok()) return where_expr.status();
+    if (!where_expr.ok())
+      return where_expr.status();
     out->where_clause = std::move(where_expr.value());
   }
 
   if (stmt.returning_clause != nullptr) {
     auto ret_res = ParseReturningClause(*stmt.returning_clause);
-    if (!ret_res.ok()) return ret_res.status();
+    if (!ret_res.ok())
+      return ret_res.status();
     out->returning = std::move(ret_res.value());
   }
 
@@ -875,7 +915,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
                          "Parser: DeleteStmt missing relation");
   }
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/true);
-  if (!rel.ok()) return rel.status();
+  if (!rel.ok())
+    return rel.status();
 
   auto out = std::make_unique<ast::DeleteStmt>();
   out->target = std::move(rel.value());
@@ -891,11 +932,13 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
   const auto using_nodes = PbNodes(stmt.using_clause, stmt.n_using_clause);
   if (!using_nodes.empty()) {
     auto root_using = ParseTableExpr(using_nodes[0]);
-    if (!root_using.ok()) return root_using.status();
+    if (!root_using.ok())
+      return root_using.status();
     std::unique_ptr<ast::TableExpr> cur = std::move(root_using.value());
     for (size_t i = 1; i < using_nodes.size(); ++i) {
       auto next = ParseTableExpr(using_nodes[i]);
-      if (!next.ok()) return next.status();
+      if (!next.ok())
+        return next.status();
       cur = std::make_unique<ast::JoinTableExpr>(
           ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
     }
@@ -904,13 +947,15 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
 
   if (stmt.where_clause != nullptr) {
     auto where_expr = ParseExpr(stmt.where_clause);
-    if (!where_expr.ok()) return where_expr.status();
+    if (!where_expr.ok())
+      return where_expr.status();
     out->where_clause = std::move(where_expr.value());
   }
 
   if (stmt.returning_clause != nullptr) {
     auto ret_res = ParseReturningClause(*stmt.returning_clause);
-    if (!ret_res.ok()) return ret_res.status();
+    if (!ret_res.ok())
+      return ret_res.status();
     out->returning = std::move(ret_res.value());
   }
 
@@ -1024,12 +1069,14 @@ Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
       }
     } else if (defname == "transaction_read_only") {
       auto read_only = ExtractTxnBoolOption(de, defname);
-      if (!read_only.ok()) return read_only.status();
-      *mode = read_only.value() ? AccessMode::READ_ONLY
-                                : AccessMode::READ_WRITE;
+      if (!read_only.ok())
+        return read_only.status();
+      *mode =
+          read_only.value() ? AccessMode::READ_ONLY : AccessMode::READ_WRITE;
     } else if (defname == "transaction_deferrable") {
       auto is_deferrable = ExtractTxnBoolOption(de, defname);
-      if (!is_deferrable.ok()) return is_deferrable.status();
+      if (!is_deferrable.ok())
+        return is_deferrable.status();
       *deferrable = is_deferrable.value();
     } else {
       return Unsupported(fmt::format("transaction option '{}'", defname));
@@ -1044,8 +1091,7 @@ Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
 // while older grammar variants encoded `DefElem("savepoint_name", String|AConst)`
 // inside `stmt.options`; checking both avoids fragility while still rejecting
 // `AND CHAIN` or unexpected extra options with `0A000`.
-Result<std::string> ExtractSavepointName(
-    const PgQuery__TransactionStmt& stmt) {
+Result<std::string> ExtractSavepointName(const PgQuery__TransactionStmt& stmt) {
   if (stmt.chain) {
     return Unsupported("AND CHAIN on savepoint statement");
   }
@@ -1144,20 +1190,23 @@ Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_SAVEPOINT) {
     auto sp_name = ExtractSavepointName(stmt);
-    if (!sp_name.ok()) return sp_name.status();
+    if (!sp_name.ok())
+      return sp_name.status();
     return std::make_unique<ast::SavepointStmt>(std::move(sp_name).value());
   }
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_ROLLBACK_TO) {
     auto sp_name = ExtractSavepointName(stmt);
-    if (!sp_name.ok()) return sp_name.status();
+    if (!sp_name.ok())
+      return sp_name.status();
     return std::make_unique<ast::RollbackToSavepointStmt>(
         std::move(sp_name).value());
   }
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_RELEASE) {
     auto sp_name = ExtractSavepointName(stmt);
-    if (!sp_name.ok()) return sp_name.status();
+    if (!sp_name.ok())
+      return sp_name.status();
     return std::make_unique<ast::ReleaseSavepointStmt>(
         std::move(sp_name).value());
   }
@@ -1191,8 +1240,7 @@ Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
 
   // `SET TIME ZONE -5` or `SET TIME ZONE +8` may emit a unary `A_Expr`
   // wrapping an integer/float `A_Const`.
-  if (arg->node_case == PG_QUERY__NODE__NODE_A_EXPR &&
-      arg->a_expr != nullptr &&
+  if (arg->node_case == PG_QUERY__NODE__NODE_A_EXPR && arg->a_expr != nullptr &&
       arg->a_expr->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP &&
       arg->a_expr->lexpr == nullptr && arg->a_expr->rexpr != nullptr) {
     const auto op_nodes = PbNodes(arg->a_expr->name, arg->a_expr->n_name);
@@ -1200,7 +1248,8 @@ Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
       auto op_res = ExtractPgStringNode(op_nodes[0]);
       if (op_res.ok() && (op_res.value() == "-" || op_res.value() == "+")) {
         auto rhs_res = ExtractGucValueText(arg->a_expr->rexpr);
-        if (!rhs_res.ok()) return rhs_res.status();
+        if (!rhs_res.ok())
+          return rhs_res.status();
         return op_res.value() + rhs_res.value();
       }
     }
@@ -1286,8 +1335,8 @@ Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
       break;
   }
 
-  return Unsupported(fmt::format("non-constant expression '{}' in SET",
-                                 PbNodeTypeName(arg)));
+  return Unsupported(
+      fmt::format("non-constant expression '{}' in SET", PbNodeTypeName(arg)));
 }
 
 // Parses `VariableSetStmt`:
@@ -1339,8 +1388,9 @@ Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
 
     case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_VALUE: {
       if (lower_name.empty()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Parser: VariableSetStmt VAR_SET_VALUE missing name");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: VariableSetStmt VAR_SET_VALUE missing name");
       }
 
       const auto args = PbNodes(stmt.args, stmt.n_args);
@@ -1413,9 +1463,9 @@ Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
 
     case PG_QUERY__VARIABLE_SET_KIND__VARIABLE_SET_KIND_UNDEFINED:
     default:
-      return Unsupported(fmt::format(
-          "SET/RESET statement '{}'",
-          lower_name.empty() ? "<all>" : lower_name));
+      return Unsupported(
+          fmt::format("SET/RESET statement '{}'",
+                      lower_name.empty() ? "<all>" : lower_name));
   }
 }
 
@@ -1526,7 +1576,8 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
                              "conflicting or redundant options");
       }
       auto flag = ParseDefElemBoolean(de);
-      if (!flag.ok()) return flag.status();
+      if (!flag.ok())
+        return flag.status();
       analyze = flag.value();
       saw_analyze = true;
     } else if (lower == "buffers") {
@@ -1535,7 +1586,8 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
                              "conflicting or redundant options");
       }
       auto flag = ParseDefElemBoolean(de);
-      if (!flag.ok()) return flag.status();
+      if (!flag.ok())
+        return flag.status();
       buffers = flag.value();
       saw_buffers = true;
     } else {
@@ -1554,7 +1606,8 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
   }
 
   auto inner = ParseSingleStatement(stmt.query);
-  if (!inner.ok()) return inner.status();
+  if (!inner.ok())
+    return inner.status();
 
   const ast::StmtKind k = inner.value()->kind;
   if (k != ast::StmtKind::SELECT && k != ast::StmtKind::INSERT &&
@@ -1610,7 +1663,8 @@ Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(
     }
 
     auto rel = ParseRangeVar(*vrel.relation, /*allow_alias=*/false);
-    if (!rel.ok()) return rel.status();
+    if (!rel.ok())
+      return rel.status();
     out->table = std::move(rel.value());
     return out;
   }
@@ -1638,91 +1692,113 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
 
   switch (node->node_case) {
     case PG_QUERY__NODE__NODE_SELECT_STMT:
-      if (node->select_stmt == nullptr) break;
+      if (node->select_stmt == nullptr)
+        break;
       return ParseSelectStmt(*node->select_stmt);
 
     case PG_QUERY__NODE__NODE_INSERT_STMT:
-      if (node->insert_stmt == nullptr) break;
+      if (node->insert_stmt == nullptr)
+        break;
       return ParseInsertStmt(*node->insert_stmt);
 
     case PG_QUERY__NODE__NODE_UPDATE_STMT:
-      if (node->update_stmt == nullptr) break;
+      if (node->update_stmt == nullptr)
+        break;
       return ParseUpdateStmt(*node->update_stmt);
 
     case PG_QUERY__NODE__NODE_DELETE_STMT:
-      if (node->delete_stmt == nullptr) break;
+      if (node->delete_stmt == nullptr)
+        break;
       return ParseDeleteStmt(*node->delete_stmt);
 
     case PG_QUERY__NODE__NODE_CREATE_STMT:
-      if (node->create_stmt == nullptr) break;
+      if (node->create_stmt == nullptr)
+        break;
       return ParseCreateStmt(*node->create_stmt);
 
     case PG_QUERY__NODE__NODE_INDEX_STMT:
-      if (node->index_stmt == nullptr) break;
+      if (node->index_stmt == nullptr)
+        break;
       return ParseIndexStmt(*node->index_stmt);
 
     case PG_QUERY__NODE__NODE_DROP_STMT:
-      if (node->drop_stmt == nullptr) break;
+      if (node->drop_stmt == nullptr)
+        break;
       return ParseDropStmt(*node->drop_stmt);
 
     case PG_QUERY__NODE__NODE_CREATE_STATS_STMT:
-      if (node->create_stats_stmt == nullptr) break;
+      if (node->create_stats_stmt == nullptr)
+        break;
       return ParseCreateStatsStmt(*node->create_stats_stmt);
 
     case PG_QUERY__NODE__NODE_TRANSACTION_STMT:
-      if (node->transaction_stmt == nullptr) break;
+      if (node->transaction_stmt == nullptr)
+        break;
       return ParseTransactionStmt(*node->transaction_stmt);
 
     case PG_QUERY__NODE__NODE_VARIABLE_SET_STMT:
-      if (node->variable_set_stmt == nullptr) break;
+      if (node->variable_set_stmt == nullptr)
+        break;
       return ParseVariableSetStmt(*node->variable_set_stmt);
 
     case PG_QUERY__NODE__NODE_VARIABLE_SHOW_STMT:
-      if (node->variable_show_stmt == nullptr) break;
+      if (node->variable_show_stmt == nullptr)
+        break;
       return ParseVariableShowStmt(*node->variable_show_stmt);
 
     case PG_QUERY__NODE__NODE_EXPLAIN_STMT:
-      if (node->explain_stmt == nullptr) break;
+      if (node->explain_stmt == nullptr)
+        break;
       return ParseExplainStmt(*node->explain_stmt);
 
     case PG_QUERY__NODE__NODE_VACUUM_STMT:
-      if (node->vacuum_stmt == nullptr) break;
+      if (node->vacuum_stmt == nullptr)
+        break;
       return ParseVacuumStmt(*node->vacuum_stmt);
 
     case PG_QUERY__NODE__NODE_CREATE_SEQ_STMT:
-      if (node->create_seq_stmt == nullptr) break;
+      if (node->create_seq_stmt == nullptr)
+        break;
       return ParseCreateSeqStmt(*node->create_seq_stmt);
 
     case PG_QUERY__NODE__NODE_ALTER_SEQ_STMT:
-      if (node->alter_seq_stmt == nullptr) break;
+      if (node->alter_seq_stmt == nullptr)
+        break;
       return ParseAlterSeqStmt(*node->alter_seq_stmt);
 
     case PG_QUERY__NODE__NODE_ALTER_TABLE_STMT:
-      if (node->alter_table_stmt == nullptr) break;
+      if (node->alter_table_stmt == nullptr)
+        break;
       return ParseAlterTableStmt(*node->alter_table_stmt);
 
     case PG_QUERY__NODE__NODE_RENAME_STMT:
-      if (node->rename_stmt == nullptr) break;
+      if (node->rename_stmt == nullptr)
+        break;
       return ParseRenameStmt(*node->rename_stmt);
 
     case PG_QUERY__NODE__NODE_TRUNCATE_STMT:
-      if (node->truncate_stmt == nullptr) break;
+      if (node->truncate_stmt == nullptr)
+        break;
       return ParseTruncateStmt(*node->truncate_stmt);
 
     case PG_QUERY__NODE__NODE_CREATE_TABLE_AS_STMT:
-      if (node->create_table_as_stmt == nullptr) break;
+      if (node->create_table_as_stmt == nullptr)
+        break;
       return ParseCreateTableAsStmt(*node->create_table_as_stmt);
 
     case PG_QUERY__NODE__NODE_CREATE_SCHEMA_STMT:
-      if (node->create_schema_stmt == nullptr) break;
+      if (node->create_schema_stmt == nullptr)
+        break;
       return ParseCreateSchemaStmt(*node->create_schema_stmt);
 
     case PG_QUERY__NODE__NODE_VIEW_STMT:
-      if (node->view_stmt == nullptr) break;
+      if (node->view_stmt == nullptr)
+        break;
       return ParseViewStmt(*node->view_stmt);
 
     case PG_QUERY__NODE__NODE_COMPOSITE_TYPE_STMT:
-      if (node->composite_type_stmt == nullptr) break;
+      if (node->composite_type_stmt == nullptr)
+        break;
       return ParseCompositeTypeStmt(*node->composite_type_stmt);
 
     default:
@@ -1742,9 +1818,7 @@ struct PgProtobufParseResultGuard {
   explicit PgProtobufParseResultGuard(const char* sql) noexcept
       : result(pg_query_parse_protobuf(sql)) {}
 
-  ~PgProtobufParseResultGuard() {
-    pg_query_free_protobuf_parse_result(result);
-  }
+  ~PgProtobufParseResultGuard() { pg_query_free_protobuf_parse_result(result); }
 
   PgProtobufParseResultGuard(const PgProtobufParseResultGuard&) = delete;
   PgProtobufParseResultGuard& operator=(const PgProtobufParseResultGuard&) =
@@ -1797,9 +1871,10 @@ Status ParseLockingClauses(std::span<PgQuery__Node* const> locking_nodes,
         clause.mode = RowLockMode::SHARE;
         break;
       default:
-        return Unsupported(fmt::format(
-            "row locking strength '{}'",
-            PbEnumName(pg_query__lock_clause_strength__descriptor, lc.strength)));
+        return Unsupported(
+            fmt::format("row locking strength '{}'",
+                        PbEnumName(pg_query__lock_clause_strength__descriptor,
+                                   lc.strength)));
     }
 
     switch (lc.wait_policy) {
@@ -1814,17 +1889,19 @@ Status ParseLockingClauses(std::span<PgQuery__Node* const> locking_nodes,
         clause.wait_policy = LockWaitPolicy::SKIP_LOCKED;
         break;
       default:
-        return Unsupported(fmt::format(
-            "row locking wait policy '{}'",
-            PbEnumName(pg_query__lock_wait_policy__descriptor, lc.wait_policy)));
+        return Unsupported(
+            fmt::format("row locking wait policy '{}'",
+                        PbEnumName(pg_query__lock_wait_policy__descriptor,
+                                   lc.wait_policy)));
     }
 
     const auto rel_nodes = PbNodes(lc.locked_rels, lc.n_locked_rels);
     clause.locked_rels.reserve(rel_nodes.size());
     for (const PgQuery__Node* rel_node : rel_nodes) {
       if (rel_node == nullptr) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Parser: null relation node in FOR UPDATE/SHARE OF");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: null relation node in FOR UPDATE/SHARE OF");
       }
 
       if (rel_node->node_case == PG_QUERY__NODE__NODE_RANGE_VAR &&
@@ -1849,8 +1926,9 @@ Status ParseLockingClauses(std::span<PgQuery__Node* const> locking_nodes,
                  rel_node->string != nullptr) {
         clause.locked_rels.emplace_back(PbStr(rel_node->string->sval));
       } else {
-        return Unsupported(fmt::format("relation target '{}' in FOR UPDATE/SHARE OF",
-                                       PbNodeTypeName(rel_node)));
+        return Unsupported(
+            fmt::format("relation target '{}' in FOR UPDATE/SHARE OF",
+                        PbNodeTypeName(rel_node)));
       }
     }
 
@@ -1892,12 +1970,14 @@ Result<ast::GroupingSetItem> ParseGroupingSetNode(const PgQuery__Node* node) {
                 PbNodes(c->row_expr->args, c->row_expr->n_args);
             for (const PgQuery__Node* ra : row_args) {
               auto expr_res = ParseExpr(ra);
-              if (!expr_res.ok()) return expr_res.status();
+              if (!expr_res.ok())
+                return expr_res.status();
               item.exprs.push_back(std::move(expr_res.value()));
             }
           } else {
             auto expr_res = ParseExpr(c);
-            if (!expr_res.ok()) return expr_res.status();
+            if (!expr_res.ok())
+              return expr_res.status();
             item.exprs.push_back(std::move(expr_res.value()));
           }
         }
@@ -1923,7 +2003,8 @@ Result<ast::GroupingSetItem> ParseGroupingSetNode(const PgQuery__Node* node) {
     item.children.reserve(content.size());
     for (const PgQuery__Node* c : content) {
       auto child_res = ParseGroupingSetNode(c);
-      if (!child_res.ok()) return child_res.status();
+      if (!child_res.ok())
+        return child_res.status();
       item.children.push_back(std::move(child_res.value()));
     }
     return item;
@@ -1939,14 +2020,16 @@ Result<ast::GroupingSetItem> ParseGroupingSetNode(const PgQuery__Node* node) {
     item.exprs.reserve(row_args.size());
     for (const PgQuery__Node* ra : row_args) {
       auto expr_res = ParseExpr(ra);
-      if (!expr_res.ok()) return expr_res.status();
+      if (!expr_res.ok())
+        return expr_res.status();
       item.exprs.push_back(std::move(expr_res.value()));
     }
     return item;
   }
 
   auto expr_res = ParseExpr(node);
-  if (!expr_res.ok()) return expr_res.status();
+  if (!expr_res.ok())
+    return expr_res.status();
   ast::GroupingSetItem item;
   item.kind = ast::GroupingSetKind::SIMPLE;
   item.exprs.push_back(std::move(expr_res.value()));
@@ -1963,10 +2046,13 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     const PgQuery__SelectStmt& stmt, bool allow_locking_clause) {
   // Reject unsupported SELECT clauses explicitly with `0A000` so unsupported
   // features are never silently dropped.
-  if (stmt.into_clause != nullptr) return Unsupported("SELECT ... INTO");
-  const auto locking_nodes = PbNodes(stmt.locking_clause, stmt.n_locking_clause);
+  if (stmt.into_clause != nullptr)
+    return Unsupported("SELECT ... INTO");
+  const auto locking_nodes =
+      PbNodes(stmt.locking_clause, stmt.n_locking_clause);
   if (!locking_nodes.empty() && !allow_locking_clause) {
-    return Unsupported("FOR UPDATE / FOR SHARE in subquery, CTE, or UNION branch");
+    return Unsupported(
+        "FOR UPDATE / FOR SHARE in subquery, CTE, or UNION branch");
   }
   if (stmt.limit_option == PG_QUERY__LIMIT_OPTION__LIMIT_OPTION_WITH_TIES) {
     return Unsupported("LIMIT / FETCH WITH TIES");
@@ -1977,7 +2063,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   if (stmt.with_clause != nullptr) {
     Status w_st =
         ParseWithClause(*stmt.with_clause, &out->ctes, &out->with_recursive);
-    if (!w_st.ok()) return w_st;
+    if (!w_st.ok())
+      return w_st;
   }
 
   if (stmt.op != PG_QUERY__SET_OPERATION__SET_OPERATION_UNDEFINED &&
@@ -1986,8 +2073,9 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
       return Unsupported("FOR UPDATE / FOR SHARE with set operations");
     }
     if (stmt.larg == nullptr || stmt.rarg == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Parser: set-operation SelectStmt missing larg or rarg");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Parser: set-operation SelectStmt missing larg or rarg");
     }
     switch (stmt.op) {
       case PG_QUERY__SET_OPERATION__SETOP_UNION:
@@ -2008,10 +2096,12 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
 
     auto left_res =
         ParseSelectStmtNode(*stmt.larg, /*allow_locking_clause=*/false);
-    if (!left_res.ok()) return left_res.status();
+    if (!left_res.ok())
+      return left_res.status();
     auto right_res =
         ParseSelectStmtNode(*stmt.rarg, /*allow_locking_clause=*/false);
-    if (!right_res.ok()) return right_res.status();
+    if (!right_res.ok())
+      return right_res.status();
     out->set_left = std::move(left_res.value());
     out->set_right = std::move(right_res.value());
 
@@ -2027,7 +2117,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
       return Unsupported("FOR UPDATE / FOR SHARE with VALUES");
     }
     auto rows_res = ParseValuesLists(values_lists);
-    if (!rows_res.ok()) return rows_res.status();
+    if (!rows_res.ok())
+      return rows_res.status();
     out->values_rows = std::move(rows_res.value());
 
     if (Status ol_st = ParseOrderAndLimit(stmt, out.get()); !ol_st.ok()) {
@@ -2075,7 +2166,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     }
 
     auto expr = ParseExpr(rt.val);
-    if (!expr.ok()) return expr.status();
+    if (!expr.ok())
+      return expr.status();
 
     out->targets.push_back(
         ast::TargetEntry{std::move(expr.value()), std::string(PbStr(rt.name))});
@@ -2086,12 +2178,14 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   const auto from_nodes = PbNodes(stmt.from_clause, stmt.n_from_clause);
   if (!from_nodes.empty()) {
     auto root_from = ParseTableExpr(from_nodes[0]);
-    if (!root_from.ok()) return root_from.status();
+    if (!root_from.ok())
+      return root_from.status();
     std::unique_ptr<ast::TableExpr> cur = std::move(root_from.value());
 
     for (size_t i = 1; i < from_nodes.size(); ++i) {
       auto next = ParseTableExpr(from_nodes[i]);
-      if (!next.ok()) return next.status();
+      if (!next.ok())
+        return next.status();
       cur = std::make_unique<ast::JoinTableExpr>(
           ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
     }
@@ -2105,7 +2199,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   // Optional `WHERE` predicate.
   if (stmt.where_clause != nullptr) {
     auto where_expr = ParseExpr(stmt.where_clause);
-    if (!where_expr.ok()) return where_expr.status();
+    if (!where_expr.ok())
+      return where_expr.status();
     out->where_clause = std::move(where_expr.value());
   }
 
@@ -2128,14 +2223,16 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
       out->grouping_sets.reserve(group_nodes.size());
       for (const PgQuery__Node* g_node : group_nodes) {
         auto gs_res = ParseGroupingSetNode(g_node);
-        if (!gs_res.ok()) return gs_res.status();
+        if (!gs_res.ok())
+          return gs_res.status();
         out->grouping_sets.push_back(std::move(gs_res.value()));
       }
     } else {
       out->group_by.reserve(group_nodes.size());
       for (const PgQuery__Node* g_node : group_nodes) {
         auto g_expr = ParseExpr(g_node);
-        if (!g_expr.ok()) return g_expr.status();
+        if (!g_expr.ok())
+          return g_expr.status();
         out->group_by.push_back(std::move(g_expr.value()));
       }
     }
@@ -2144,7 +2241,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   // Optional `HAVING` predicate.
   if (stmt.having_clause != nullptr) {
     auto having_expr = ParseExpr(stmt.having_clause);
-    if (!having_expr.ok()) return having_expr.status();
+    if (!having_expr.ok())
+      return having_expr.status();
     out->having = std::move(having_expr.value());
   }
 
@@ -2160,7 +2258,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
                              "Parser: window_clause expected WindowDef");
       }
       auto wd_res = ParseWindowDef(*w_node->window_def);
-      if (!wd_res.ok()) return wd_res.status();
+      if (!wd_res.ok())
+        return wd_res.status();
       out->window_clause.push_back(std::move(wd_res.value()));
     }
   }
@@ -2173,7 +2272,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   // Optional `FOR UPDATE / FOR SHARE` locking clauses (already gated above
   // against subqueries, CTEs, UNION, and VALUES).
   if (!locking_nodes.empty()) {
-    if (Status lc_st = ParseLockingClauses(locking_nodes, &out->locking_clauses);
+    if (Status lc_st =
+            ParseLockingClauses(locking_nodes, &out->locking_clauses);
         !lc_st.ok()) {
       return lc_st;
     }
@@ -2251,7 +2351,8 @@ Result<std::vector<std::unique_ptr<ast::Statement>>> Parser::Parse(
       }
 
       auto parsed = parser_detail::ParseSingleStatement(raw_stmt->stmt);
-      if (!parsed.ok()) return parsed.status();
+      if (!parsed.ok())
+        return parsed.status();
       statements.push_back(std::move(parsed.value()));
     }
 

@@ -75,11 +75,9 @@ void InterestingOrderCatalog::AddOrder(OrderSpec spec) {
     for (size_t i = 0; i < existing.keys.size(); ++i) {
       const OrderKey& a = existing.keys[i];
       const OrderKey& b = spec.keys[i];
-      const bool same_b =
-          (a.binding == b.binding) ||
-          pure_inner_ec.AreEquivalent(a.binding, b.binding);
-      if (!same_b || a.is_desc != b.is_desc ||
-          a.nulls_first != b.nulls_first) {
+      const bool same_b = (a.binding == b.binding) ||
+                          pure_inner_ec.AreEquivalent(a.binding, b.binding);
+      if (!same_b || a.is_desc != b.is_desc || a.nulls_first != b.nulls_first) {
         same = false;
         break;
       }
@@ -187,9 +185,9 @@ InterestingOrderCatalog BuildInterestingOrderCatalog(
             it != cls->member_names.end()) {
           j_name = it->second;
         }
-        (void)cat.pure_inner_ec.AddColumnEquality(
-            first, cls->member_type, first_name, cls->members[j],
-            cls->member_type, j_name);
+        (void)cat.pure_inner_ec.AddColumnEquality(first, cls->member_type,
+                                                  first_name, cls->members[j],
+                                                  cls->member_type, j_name);
       }
     }
   }
@@ -212,9 +210,9 @@ InterestingOrderCatalog BuildInterestingOrderCatalog(
       // Register leading prefixes of multi-column required orders.
       for (size_t len = 1; len < required_order.keys.size(); ++len) {
         OrderSpec pref;
-        pref.keys.assign(required_order.keys.begin(),
-                         required_order.keys.begin() +
-                             static_cast<ptrdiff_t>(len));
+        pref.keys.assign(
+            required_order.keys.begin(),
+            required_order.keys.begin() + static_cast<ptrdiff_t>(len));
         pref.strict_prefix_count =
             std::min(required_order.strict_prefix_count, len);
         cat.AddOrder(std::move(pref));
@@ -329,8 +327,7 @@ void HypergraphDpSolver::MarkBudgetExceeded(const char* reason) {
                     static_cast<int64_t>(subset_visit_count),
                     static_cast<int64_t>(hg.leaves.size()));
   RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "dphyp_budget_exceeded",
-                      KV("reason", reason),
-                      KV("csg_cmp_count", csg_cmp_count),
+                      KV("reason", reason), KV("csg_cmp_count", csg_cmp_count),
                       KV("subset_visits", subset_visit_count),
                       KV("leaves", hg.leaves.size()));
 }
@@ -347,7 +344,8 @@ void HypergraphDpSolver::EmitCsgCmp(NodeSet s1, NodeSet s2) {
   TryJoinSubsets(s1, s2);
 }
 
-void HypergraphDpSolver::EnumerateCmpRec(NodeSet s1, NodeSet s2, NodeSet excluded) {
+void HypergraphDpSolver::EnumerateCmpRec(NodeSet s1, NodeSet s2,
+                                         NodeSet excluded) {
   if (budget_exceeded) {
     return;
   }
@@ -400,7 +398,8 @@ void HypergraphDpSolver::EnumerateCmpRec(NodeSet s1, NodeSet s2, NodeSet exclude
   }
 }
 
-void HypergraphDpSolver::EmitCsg(NodeSet s1, NodeSet comp_mask, NodeSet outside_comp) {
+void HypergraphDpSolver::EmitCsg(NodeSet s1, NodeSet comp_mask,
+                                 NodeSet outside_comp) {
   if (budget_exceeded) {
     return;
   }
@@ -410,8 +409,7 @@ void HypergraphDpSolver::EmitCsg(NodeSet s1, NodeSet comp_mask, NodeSet outside_
   }
 
   const size_t min_v = MinBitIndex(s1);
-  const NodeSet x =
-      outside_comp | s1 | (LowerBitsInclusive(min_v) & comp_mask);
+  const NodeSet x = outside_comp | s1 | (LowerBitsInclusive(min_v) & comp_mask);
   const NodeSet n_mask = hg.Neighborhood(s1, x);
   if (n_mask == 0) {
     return;
@@ -442,8 +440,9 @@ void HypergraphDpSolver::EmitCsg(NodeSet s1, NodeSet comp_mask, NodeSet outside_
   }
 }
 
-void HypergraphDpSolver::EnumerateCsgRec(NodeSet s1, NodeSet excluded, NodeSet comp_mask,
-                     NodeSet outside_comp) {
+void HypergraphDpSolver::EnumerateCsgRec(NodeSet s1, NodeSet excluded,
+                                         NodeSet comp_mask,
+                                         NodeSet outside_comp) {
   if (budget_exceeded) {
     return;
   }
@@ -508,9 +507,9 @@ void HypergraphDpSolver::ClearNonLeafDpForComponent(NodeSet comp_mask) {
   }
 }
 
-double HypergraphDpSolver::QuickEstimateGooPairCost(const DpPlanEntry& left,
-                                const DpPlanEntry& right,
-                                const ApplicableSplit& split) const {
+double HypergraphDpSolver::QuickEstimateGooPairCost(
+    const DpPlanEntry& left, const DpPlanEntry& right,
+    const ApplicableSplit& split) const {
   bool any_equi = false;
   bool any_null_safe = false;
   auto cond_exprs = hg.CollectSplitPredicates(
@@ -615,8 +614,8 @@ std::vector<size_t> HypergraphDpSolver::BuildGooLeafOrder(NodeSet comp_mask) {
         best_split, l_plan.mask, r_plan.mask, l_plan.visible_leaves,
         r_plan.visible_leaves, &any_equi, &any_null_safe);
     auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
-    const LogicalColumnStatMap combined_stats = CollectVisibleStats(
-        hg, l_plan.visible_leaves | r_plan.visible_leaves);
+    const LogicalColumnStatMap combined_stats =
+        CollectVisibleStats(hg, l_plan.visible_leaves | r_plan.visible_leaves);
     JoinCostContext jctx;
     jctx.catalog = ctx.catalog;
     jctx.snapshot_read_ts = ctx.snapshot_read_ts;
@@ -641,12 +640,11 @@ std::vector<size_t> HypergraphDpSolver::BuildGooLeafOrder(NodeSet comp_mask) {
       combined.visible_leaves = l_plan.visible_leaves;
       combined.row_width_bytes = l_plan.row_width_bytes;
     } else {
-      combined.visible_leaves =
-          l_plan.visible_leaves | r_plan.visible_leaves;
-      combined.row_width_bytes = std::max(
-          CostModel::kTupleHeaderOverheadBytes,
-          l_plan.row_width_bytes + r_plan.row_width_bytes -
-              CostModel::kTupleHeaderOverheadBytes);
+      combined.visible_leaves = l_plan.visible_leaves | r_plan.visible_leaves;
+      combined.row_width_bytes =
+          std::max(CostModel::kTupleHeaderOverheadBytes,
+                   l_plan.row_width_bytes + r_plan.row_width_bytes -
+                       CostModel::kTupleHeaderOverheadBytes);
     }
 
     const size_t new_idx = pool.size();
@@ -678,15 +676,16 @@ std::vector<size_t> HypergraphDpSolver::BuildGooLeafOrder(NodeSet comp_mask) {
   return ast_order;
 }
 
-void HypergraphDpSolver::RunLinearizedDp(const std::vector<size_t>& order, NodeSet comp_mask) {
+void HypergraphDpSolver::RunLinearizedDp(const std::vector<size_t>& order,
+                                         NodeSet comp_mask) {
   ClearNonLeafDpForComponent(comp_mask);
   const size_t k = order.size();
   if (k <= 1) {
     return;
   }
 
-  std::vector<std::vector<NodeSet>> interval_mask(
-      k, std::vector<NodeSet>(k, 0));
+  std::vector<std::vector<NodeSet>> interval_mask(k,
+                                                  std::vector<NodeSet>(k, 0));
   for (size_t lo = 0; lo < k; ++lo) {
     NodeSet acc = 0;
     for (size_t hi = lo; hi < k; ++hi) {
@@ -715,7 +714,8 @@ void HypergraphDpSolver::RunLinearizedDp(const std::vector<size_t>& order, NodeS
 
 // Solves `comp_mask` and returns the full winning Pareto frontier
 // `dp[comp_mask]`.
-const std::vector<size_t>& HypergraphDpSolver::SolveComponent(NodeSet comp_mask) {
+const std::vector<size_t>& HypergraphDpSolver::SolveComponent(
+    NodeSet comp_mask) {
   const size_t k = PopCount(comp_mask);
   assert(k >= 1);
   if (k == 1) {
@@ -929,9 +929,9 @@ std::unique_ptr<LogicalPlanNode> OptimizeJoinHypergraphRegion(
   auto combined_plan = BuildLogicalPlanFromDp(comp_roots[0], solver, &hg);
   for (size_t i = 1; i < comp_roots.size(); ++i) {
     auto next_plan = BuildLogicalPlanFromDp(comp_roots[i], solver, &hg);
-    combined_plan = std::make_unique<LogicalJoin>(
-        JoinType::CROSS, nullptr, std::move(combined_plan),
-        std::move(next_plan));
+    combined_plan = std::make_unique<LogicalJoin>(JoinType::CROSS, nullptr,
+                                                  std::move(combined_plan),
+                                                  std::move(next_plan));
   }
   return combined_plan;
 }
@@ -962,8 +962,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
         if (anc.children[0] != nullptr) {
           const std::vector<ColumnBinding> orig_bindings =
               anc.children[0]->bindings;
-          const std::vector<ColumnSchema> orig_schema =
-              anc.children[0]->schema;
+          const std::vector<ColumnSchema> orig_schema = anc.children[0]->schema;
           anc.children[0] =
               OptimizeNode(std::move(anc.children[0]), OrderSpec{}, ctx);
           if (anc.children[0] != nullptr &&
@@ -976,8 +975,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
                   orig_bindings[i], orig_schema[i].type, orig_schema[i].name));
             }
             anc.children[0] = std::make_unique<LogicalProjection>(
-                std::move(proj_exprs), orig_schema,
-                std::move(anc.children[0]), AllocateTableIndex());
+                std::move(proj_exprs), orig_schema, std::move(anc.children[0]),
+                AllocateTableIndex());
           }
         }
         if (anc.children[1] != nullptr) {
@@ -989,9 +988,9 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
             LogicalPropertyDeriver prod_deriver(
                 ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
                 SelectivityConfigFrom(ctx));
-            scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
-                prod_deriver.Derive(*anc.children[0]),
-                anc.children[0]->bindings};
+            scoped_ctes.cte_producers[anc.cte_id] =
+                CteProducerProperties{prod_deriver.Derive(*anc.children[0]),
+                                      anc.children[0]->bindings};
           }
           OptimizerContext cons_ctx = ctx;
           cons_ctx.cte_props = &scoped_ctes;
@@ -1193,9 +1192,9 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
         win.children[0] =
             OptimizeNode(std::move(win.children[0]), child_req, ctx);
         const size_t win_count = win.windows.size();
-        const size_t old_prefix =
-            (win.schema.size() >= win_count) ? (win.schema.size() - win_count)
-                                             : 0;
+        const size_t old_prefix = (win.schema.size() >= win_count)
+                                      ? (win.schema.size() - win_count)
+                                      : 0;
         std::vector<ColumnSchema> new_schema = win.children[0]->schema;
         std::vector<ColumnBinding> new_bindings = win.children[0]->bindings;
         for (size_t i = old_prefix; i < win.schema.size(); ++i) {

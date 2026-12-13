@@ -216,8 +216,8 @@ void HashJoinState::ProbeKeysBatch(std::span<const Vector> key_vecs,
 
     const uint32_t p_row = s1_rows[j];
     const uint64_t head_id = s1_heads[j];
-    if (build_layout.EqualCompactRowRangeToVectors(
-            BuildRowPtr(head_id), 0, key_vecs, p_row)) {
+    if (build_layout.EqualCompactRowRangeToVectors(BuildRowPtr(head_id), 0,
+                                                   key_vecs, p_row)) {
       local->probe_heads[p_row] = head_id;
     }
   }
@@ -419,9 +419,9 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
       const size_t cand_count = local->cand_build_indices.size();
       const TimeZoneSpec* tz =
           (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-      if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                          local->probe_out_sel, cand_count,
-                                          &local->cand_chunk, 0, tz);
+      if (Status st =
+              ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                  cand_count, &local->cand_chunk, 0, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -444,8 +444,8 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
 
       const size_t matched_count = sel_res.value();
       for (size_t i = 0; i < matched_count; ++i) {
-        local->semi_mark_state[local->cand_probe_rows[local->residual_sel
-                                                          .get_index(i)]] = 1;
+        local->semi_mark_state
+            [local->cand_probe_rows[local->residual_sel.get_index(i)]] = 1;
       }
     }
     return Status::Ok();
@@ -467,9 +467,8 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
     const size_t out_row = local->probe_out_sel.indices.size();
     const TimeZoneSpec* tz =
         (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-    if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                        local->probe_out_sel, out_row, output,
-                                        0, tz);
+    if (Status st = ProjectProbeColumns(
+            probe_payload_vecs, local->probe_out_sel, out_row, output, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -649,9 +648,9 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
     const size_t cand_count = local->cand_build_indices.size();
     const TimeZoneSpec* tz =
         (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-    if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                        local->probe_out_sel, cand_count,
-                                        &local->cand_chunk, 0, tz);
+    if (Status st =
+            ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                cand_count, &local->cand_chunk, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -832,9 +831,9 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
       const size_t cand_count = local->cand_build_indices.size();
       const TimeZoneSpec* tz =
           (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-      if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                          local->probe_out_sel, cand_count,
-                                          &local->cand_chunk, 0, tz);
+      if (Status st =
+              ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                  cand_count, &local->cand_chunk, 0, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -1023,10 +1022,9 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
         }
         const TimeZoneSpec* tz =
             (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-        if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                            local->probe_out_sel, cand_count,
-                                            &local->cand_chunk, probe_offset,
-                                            tz);
+        if (Status st = ProjectProbeColumns(
+                probe_payload_vecs, local->probe_out_sel, cand_count,
+                &local->cand_chunk, probe_offset, tz);
             !st.ok()) {
           local->ResetCursor();
           return st;
@@ -1047,9 +1045,9 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
         // `local->cand_chunk`.
         local->probe_out_sel.indices.clear();
         const size_t matched_count = sel_res.value();
-        local->build_gather_ids.reserve(
-            matched_count + local->finished_cand_probes.size() +
-            local->direct_unmatched_probes.size());
+        local->build_gather_ids.reserve(matched_count +
+                                        local->finished_cand_probes.size() +
+                                        local->direct_unmatched_probes.size());
         local->probe_out_sel.indices.reserve(
             matched_count + local->finished_cand_probes.size() +
             local->direct_unmatched_probes.size());
@@ -1088,9 +1086,9 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
       }
       const TimeZoneSpec* tz =
           (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-      if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                          local->probe_out_sel, out_row, output,
-                                          probe_offset, tz);
+      if (Status st =
+              ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                  out_row, output, probe_offset, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -1152,12 +1150,12 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
       return;
     }
     const uint32_t shift = static_cast<uint32_t>((g_row & 3u) * 2u);
-    const uint8_t cur = static_cast<uint8_t>(
-        (skew_probe_state[byte_idx] >> shift) & 0x3u);
+    const uint8_t cur =
+        static_cast<uint8_t>((skew_probe_state[byte_idx] >> shift) & 0x3u);
     if (st_val > cur) {
-      skew_probe_state[byte_idx] = static_cast<uint8_t>(
-          (skew_probe_state[byte_idx] & ~(0x3u << shift)) |
-          ((st_val & 0x3u) << shift));
+      skew_probe_state[byte_idx] =
+          static_cast<uint8_t>((skew_probe_state[byte_idx] & ~(0x3u << shift)) |
+                               ((st_val & 0x3u) << shift));
     }
   };
 
@@ -1223,9 +1221,9 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
         }
         local->cand_chunk.Reset();
         const size_t cand_count = local->cand_build_indices.size();
-        if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                            local->probe_out_sel, cand_count,
-                                            &local->cand_chunk, 0, tz);
+        if (Status st =
+                ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                    cand_count, &local->cand_chunk, 0, tz);
             !st.ok()) {
           local->ResetCursor();
           return st;
@@ -1272,9 +1270,8 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
     }
     const size_t out_row = local->probe_out_sel.indices.size();
     if (out_row > 0) {
-      if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                          local->probe_out_sel, out_row,
-                                          output, 0, tz);
+      if (Status st = ProjectProbeColumns(
+              probe_payload_vecs, local->probe_out_sel, out_row, output, 0, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -1356,9 +1353,9 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
         }
         local->cand_chunk.Reset();
         const size_t cand_count = local->cand_build_indices.size();
-        if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                            local->probe_out_sel, cand_count,
-                                            &local->cand_chunk, 0, tz);
+        if (Status st =
+                ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                    cand_count, &local->cand_chunk, 0, tz);
             !st.ok()) {
           local->ResetCursor();
           return st;
@@ -1443,8 +1440,7 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
       if (head == kNoNext) {
         continue;
       }
-      if (NextInChain(head) != kNoNext ||
-          test_skew_bit(probe_start_row + r)) {
+      if (NextInChain(head) != kNoNext || test_skew_bit(probe_start_row + r)) {
         local->ResetCursor();
         return Status::Error(
             SqlState::CARDINALITY_VIOLATION,
@@ -1497,9 +1493,9 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
       }
       local->cand_chunk.Reset();
       const size_t cand_count = local->cand_build_indices.size();
-      if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                          local->probe_out_sel, cand_count,
-                                          &local->cand_chunk, 0, tz);
+      if (Status st =
+              ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
+                                  cand_count, &local->cand_chunk, 0, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -1512,8 +1508,8 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
       local->cand_chunk.SetCardinality(cand_count);
       EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
                                   &local->residual_exec);
-      auto sel_res = local->residual_exec.Select(local->cand_chunk,
-                                                 &local->residual_sel);
+      auto sel_res =
+          local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
       if (!sel_res.ok()) {
         local->ResetCursor();
         return sel_res.status();
@@ -1545,9 +1541,8 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
   }
   const size_t out_row = local->probe_out_sel.indices.size();
   if (out_row > 0) {
-    if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                        local->probe_out_sel, out_row, output,
-                                        0, tz);
+    if (Status st = ProjectProbeColumns(
+            probe_payload_vecs, local->probe_out_sel, out_row, output, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1569,8 +1564,8 @@ Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
 HashJoinProbeOp::HashJoinProbeOp(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<PhysicalExpr>> probe_keys,
-    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
-    bool owns_shared_cleanup)
+    std::unique_ptr<PhysicalExpr> residual_condition,
+    const ExecContext* exec_ctx, bool owns_shared_cleanup)
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
       exec_ctx_(exec_ctx),
@@ -1710,8 +1705,8 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
       continue;
     }
 
-    if (Status st = state_->probe_layout.SerializeVectorTuple(
-            combined_probe_, r, &spill_buf);
+    if (Status st = state_->probe_layout.SerializeVectorTuple(combined_probe_,
+                                                              r, &spill_buf);
         !st.ok()) {
       return st;
     }
@@ -1886,9 +1881,9 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
   const bool emit_matched = state_->IsRightSemi();
   bool all_exhausted = false;
   if (!state_->use_partitioned_build) {
-    const uint64_t build_count =
-        (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount()
-                                          : 0;
+    const uint64_t build_count = (state_->build_tuples != nullptr)
+                                     ? state_->build_tuples->RowCount()
+                                     : 0;
     while (in_mem_build_cursor_ < build_count &&
            probe_local_.build_gather_ids.size() < kStandardVectorSize) {
       if ((in_mem_build_cursor_ % kCancelCheckStride) == 0 &&
@@ -2004,11 +1999,10 @@ Result<uint32_t> HashJoinProbeOp::PrepareParallelDrain(uint32_t max_workers) {
 
   state_->parallel_null_key_claimed.store(false, std::memory_order_relaxed);
   const size_t work_units =
-      state_->pending_pairs.size() +
-      ((state_->PreservesUnmatchedBuild() &&
-        !state_->null_key_build_handle.Empty())
-           ? 1u
-           : 0u);
+      state_->pending_pairs.size() + ((state_->PreservesUnmatchedBuild() &&
+                                       !state_->null_key_build_handle.Empty())
+                                          ? 1u
+                                          : 0u);
   if (work_units == 0) {
     return uint32_t{0};
   }

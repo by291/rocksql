@@ -203,8 +203,7 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
   MustExecOne(
       s1.get(),
       "CREATE TABLE doctors (id INT PRIMARY KEY, on_call BOOLEAN NOT NULL)");
-  MustExecOne(s1.get(),
-              "INSERT INTO doctors VALUES (1, true), (2, true)");
+  MustExecOne(s1.get(), "INSERT INTO doctors VALUES (1, true), (2, true)");
 
   // 1. Predicate-level Doctor-on-Call (`SELECT COUNT(*) WHERE on_call = true`):
   //    both sessions observe 2 doctors on call, then each takes a distinct
@@ -215,12 +214,12 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
     EXPECT_EQ(
-        QueryInt8Scalar(
-            s1.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
+        QueryInt8Scalar(s1.get(),
+                        "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
         2);
     EXPECT_EQ(
-        QueryInt8Scalar(
-            s2.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
+        QueryInt8Scalar(s2.get(),
+                        "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
         2);
 
     MustExecOne(s1.get(), "UPDATE doctors SET on_call = false WHERE id = 1");
@@ -236,8 +235,8 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
 
     // Domain invariant holds: exactly one doctor remains on call.
     EXPECT_EQ(
-        QueryInt8Scalar(
-            obs.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
+        QueryInt8Scalar(obs.get(),
+                        "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
         1);
   }
 
@@ -254,19 +253,23 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_TRUE(MustExecOne(s1.get(), "SELECT on_call FROM doctors WHERE id = 1")
-                    .rows[0][0]
-                    .GetBool());
-    EXPECT_TRUE(MustExecOne(s1.get(), "SELECT on_call FROM doctors WHERE id = 2")
-                    .rows[0][0]
-                    .GetBool());
+    EXPECT_TRUE(
+        MustExecOne(s1.get(), "SELECT on_call FROM doctors WHERE id = 1")
+            .rows[0][0]
+            .GetBool());
+    EXPECT_TRUE(
+        MustExecOne(s1.get(), "SELECT on_call FROM doctors WHERE id = 2")
+            .rows[0][0]
+            .GetBool());
 
-    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT on_call FROM doctors WHERE id = 1")
-                    .rows[0][0]
-                    .GetBool());
-    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT on_call FROM doctors WHERE id = 2")
-                    .rows[0][0]
-                    .GetBool());
+    EXPECT_TRUE(
+        MustExecOne(s2.get(), "SELECT on_call FROM doctors WHERE id = 1")
+            .rows[0][0]
+            .GetBool());
+    EXPECT_TRUE(
+        MustExecOne(s2.get(), "SELECT on_call FROM doctors WHERE id = 2")
+            .rows[0][0]
+            .GetBool());
 
     MustExecOne(s1.get(), "UPDATE doctors SET on_call = false WHERE id = 1");
     MustExecOne(s2.get(), "UPDATE doctors SET on_call = false WHERE id = 2");
@@ -280,13 +283,14 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
     EXPECT_EQ(s2->TransactionStatusChar(), 'I');
 
     EXPECT_EQ(
-        QueryInt8Scalar(
-            obs.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
+        QueryInt8Scalar(obs.get(),
+                        "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
         1);
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -326,20 +330,20 @@ TEST(SerializableSsiTest, Area2FineGrainedNonConflictZeroFalseTableAborts) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s1.get(), "SELECT salary FROM emp WHERE id = 1"), 100);
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(), "SELECT salary FROM emp WHERE id = 2"), 200);
+    EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT salary FROM emp WHERE id = 1"),
+              100);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT salary FROM emp WHERE id = 2"),
+              200);
 
     MustExecOne(s1.get(), "UPDATE emp SET salary = salary + 10 WHERE id = 1");
     MustExecOne(s2.get(), "UPDATE emp SET salary = salary + 20 WHERE id = 2");
 
     EXPECT_TRUE(s1->Execute("COMMIT").ok());
     EXPECT_TRUE(s2->Execute("COMMIT").ok());
-    EXPECT_EQ(
-        QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 1"), 110);
-    EXPECT_EQ(
-        QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 2"), 220);
+    EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 1"),
+              110);
+    EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 2"),
+              220);
   }
 
   // (b) Disjoint secondary-index ranges (`dept = 'eng'` vs `dept = 'sales'`)
@@ -348,14 +352,12 @@ TEST(SerializableSsiTest, Area2FineGrainedNonConflictZeroFalseTableAborts) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s1.get(),
-                        "SELECT id, salary FROM emp WHERE dept = 'eng'"),
-        1);
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(),
-                        "SELECT id, salary FROM emp WHERE dept = 'sales'"),
-        2);
+    EXPECT_EQ(QueryInt4Scalar(s1.get(),
+                              "SELECT id, salary FROM emp WHERE dept = 'eng'"),
+              1);
+    EXPECT_EQ(QueryInt4Scalar(
+                  s2.get(), "SELECT id, salary FROM emp WHERE dept = 'sales'"),
+              2);
 
     MustExecOne(s1.get(),
                 "UPDATE emp SET salary = salary + 50 WHERE dept = 'eng'");
@@ -366,16 +368,17 @@ TEST(SerializableSsiTest, Area2FineGrainedNonConflictZeroFalseTableAborts) {
     EXPECT_TRUE(s1->Execute("COMMIT").ok());
     EXPECT_TRUE(s2->Execute("COMMIT").ok());
 
-    EXPECT_EQ(
-        QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 1"), 160);
-    EXPECT_EQ(
-        QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 2"), 280);
-    EXPECT_EQ(
-        QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 4"), 250);
+    EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 1"),
+              160);
+    EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 2"),
+              280);
+    EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT salary FROM emp WHERE id = 4"),
+              250);
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -461,12 +464,10 @@ TEST(SerializableSsiTest, Area3PhantomWriteSkewAcrossAllFourScanPaths) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_TRUE(
-        MustExecOne(s1.get(), "SELECT id FROM pt WHERE dept = 'eng'")
-            .rows.empty());
-    EXPECT_TRUE(
-        MustExecOne(s2.get(), "SELECT id FROM pt WHERE dept = 'sales'")
-            .rows.empty());
+    EXPECT_TRUE(MustExecOne(s1.get(), "SELECT id FROM pt WHERE dept = 'eng'")
+                    .rows.empty());
+    EXPECT_TRUE(MustExecOne(s2.get(), "SELECT id FROM pt WHERE dept = 'sales'")
+                    .rows.empty());
 
     MustExecOne(s1.get(), "INSERT INTO pt VALUES (201, 'sales', 1)");
     MustExecOne(s2.get(), "INSERT INTO pt VALUES (202, 'eng', 2)");
@@ -482,13 +483,11 @@ TEST(SerializableSsiTest, Area3PhantomWriteSkewAcrossAllFourScanPaths) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_TRUE(
-        MustExecOne(s1.get(), "SELECT id FROM pt WHERE dept = 'eng'")
-            .rows.empty());
-    EXPECT_EQ(
-        MustExecOne(s2.get(), "SELECT id FROM pt WHERE dept = 'sales'")
-            .rows.size(),
-        1u);
+    EXPECT_TRUE(MustExecOne(s1.get(), "SELECT id FROM pt WHERE dept = 'eng'")
+                    .rows.empty());
+    EXPECT_EQ(MustExecOne(s2.get(), "SELECT id FROM pt WHERE dept = 'sales'")
+                  .rows.size(),
+              1u);
 
     MustExecOne(s1.get(), "INSERT INTO pt VALUES (203, 'hr', 3)");
     MustExecOne(s2.get(), "INSERT INTO pt VALUES (204, 'hr', 4)");
@@ -524,8 +523,9 @@ TEST(SerializableSsiTest, Area3PhantomWriteSkewAcrossAllFourScanPaths) {
     EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM seq_tbl"), 2);
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -553,14 +553,14 @@ TEST(SerializableSsiTest, Area4ThreeTxnFeketeReadOnlyAnomaly) {
     MustExecOne(s3.get(), "COMMIT");
 
     MustExecOne(s_ro.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 1"), 100);
-    EXPECT_EQ(
-        QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"), 200);
+    EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 1"),
+              100);
+    EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"),
+              200);
     EXPECT_TRUE(s_ro->Execute("COMMIT").ok());
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"),
+              100);
     MustExecOne(s2.get(), "UPDATE acct SET bal = 150 WHERE id = 1");
 
     auto c2 = s2->Execute("COMMIT");
@@ -581,11 +581,11 @@ TEST(SerializableSsiTest, Area4ThreeTxnFeketeReadOnlyAnomaly) {
     MustExecOne(s3.get(), "COMMIT");
 
     MustExecOne(s_ro.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"), 200);
+    EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"),
+              200);
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"),
+              100);
     MustExecOne(s2.get(), "UPDATE acct SET bal = 150 WHERE id = 1");
     EXPECT_TRUE(s2->Execute("COMMIT").ok());
 
@@ -605,24 +605,25 @@ TEST(SerializableSsiTest, Area4ThreeTxnFeketeReadOnlyAnomaly) {
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s3.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 1"), 100);
-    EXPECT_EQ(
-        QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 1"),
+              100);
+    EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT bal FROM acct WHERE id = 2"),
+              100);
 
     MustExecOne(s3.get(), "UPDATE acct SET bal = 200 WHERE id = 2");
     MustExecOne(s3.get(), "COMMIT");
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT bal FROM acct WHERE id = 2"),
+              100);
     MustExecOne(s2.get(), "UPDATE acct SET bal = 150 WHERE id = 1");
 
     EXPECT_TRUE(s2->Execute("COMMIT").ok());
     EXPECT_TRUE(s_ro->Execute("COMMIT").ok());
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -649,10 +650,11 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     // Run a read/write so `s_rw` is visibly registered with `SIReadLock` in
     // `pg_locks` before starting the deferrable reader.
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"),
+              100);
     MustExecOne(s_rw.get(), "UPDATE acct SET bal = 120 WHERE id = 1");
-    EXPECT_TRUE(WaitForLockEntry(obs.get(), s_rw->conn_id(), "SIReadLock", true));
+    EXPECT_TRUE(
+        WaitForLockEntry(obs.get(), s_rw->conn_id(), "SIReadLock", true));
 
     // `BEGIN` + `SET TRANSACTION` must return immediately without blocking.
     const auto t_begin = std::chrono::steady_clock::now();
@@ -697,17 +699,17 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     // and never receives `40001` when concurrent RW txns modify the same rows.
     EXPECT_EQ(
         QueryInt8Scalar(
-            obs.get(),
-            "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                std::to_string(s_def->conn_id()) + " AND mode = 'SIReadLock'"),
+            obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                           std::to_string(s_def->conn_id()) +
+                           " AND mode = 'SIReadLock'"),
         0);
 
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s_rw.get(), "UPDATE acct SET bal = 125 WHERE id = 1");
     MustExecOne(s_rw.get(), "COMMIT");
 
-    EXPECT_EQ(
-        QueryInt4Scalar(s_def.get(), "SELECT bal FROM acct WHERE id = 1"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s_def.get(), "SELECT bal FROM acct WHERE id = 1"),
+              100);
     EXPECT_TRUE(s_def->Execute("COMMIT").ok());
   }
 
@@ -722,8 +724,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
     // T2 starts (`read_ts = N`) and reads `id = 2`.
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 2"), 100);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 2"),
+              100);
 
     // T3 starts (`read_ts = N`), updates `id = 2` to `200`, and commits.
     MustExecOne(s3.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
@@ -765,8 +767,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
   //    AND lock-free admin bypass.
   {
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 150);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"),
+              150);
 
     // 3a. `statement_timeout = '60ms'` aborts waiting DEFERRABLE reader (`57014`).
     MustExecOne(s_def.get(), "SET statement_timeout = '60ms'");
@@ -794,12 +796,11 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
     ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
     const auto t_cancel = std::chrono::steady_clock::now();
-    EXPECT_TRUE(
-        MustExecOne(obs.get(),
-                    "SELECT pg_cancel_backend(" +
-                        std::to_string(s_def->conn_id()) + ")")
-            .rows[0][0]
-            .GetBool());
+    EXPECT_TRUE(MustExecOne(obs.get(), "SELECT pg_cancel_backend(" +
+                                           std::to_string(s_def->conn_id()) +
+                                           ")")
+                    .rows[0][0]
+                    .GetBool());
 
     auto cancel_res = cancel_future.get();
     cancel_thread.join();
@@ -814,14 +815,13 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     //     `SERIALIZABLE, READ ONLY, DEFERRABLE` must NOT block on autocommit
     //     `pg_catalog.pg_locks` / `pg_stat_activity`, while user-table
     //     autocommit SELECT still waits behind `s_rw`.
-    MustExecOne(
-        s_def.get(),
-        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
-        "SERIALIZABLE, READ ONLY, DEFERRABLE");
+    MustExecOne(s_def.get(),
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+                "SERIALIZABLE, READ ONLY, DEFERRABLE");
     const auto t_admin = std::chrono::steady_clock::now();
-    EXPECT_GE(
-        QueryInt8Scalar(s_def.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-        1);
+    EXPECT_GE(QueryInt8Scalar(s_def.get(),
+                              "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+              1);
     EXPECT_GE(
         QueryInt8Scalar(s_def.get(),
                         "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity"),
@@ -854,8 +854,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
   //    `SAVEPOINT` restoring `SET SESSION CHARACTERISTICS ... DEFERRABLE`.
   {
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 150);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"),
+              150);
 
     MustExecOne(s_def.get(),
                 "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
@@ -867,9 +867,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
     std::promise<Result<PortalExecuteResult>> portal_promise;
     auto portal_future = portal_promise.get_future();
-    std::thread portal_thread([&]() {
-      portal_promise.set_value(s_def->ExecutePortal("p_def", 0));
-    });
+    std::thread portal_thread(
+        [&]() { portal_promise.set_value(s_def->ExecutePortal("p_def", 0)); });
 
     ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
     EXPECT_EQ(portal_future.wait_for(std::chrono::milliseconds(0)),
@@ -892,10 +891,9 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
     // `SAVEPOINT` rolls back `SET SESSION CHARACTERISTICS ... DEFERRABLE`.
     MustExecOne(s_def.get(), "SAVEPOINT sp_chars");
-    MustExecOne(
-        s_def.get(),
-        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
-        "SERIALIZABLE, READ ONLY, DEFERRABLE");
+    MustExecOne(s_def.get(),
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+                "SERIALIZABLE, READ ONLY, DEFERRABLE");
     EXPECT_EQ(ShowOne(s_def.get(), "default_transaction_isolation"),
               "serializable");
     EXPECT_EQ(ShowOne(s_def.get(), "default_transaction_deferrable"), "on");
@@ -929,12 +927,12 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
     MustExecOne(s_def.get(),
                 "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_def.get(), "SELECT bal FROM acct WHERE id = 2"), 250);
+    EXPECT_EQ(QueryInt4Scalar(s_def.get(), "SELECT bal FROM acct WHERE id = 2"),
+              250);
 
     MustExecOne(s_rw.get(), "SET TRANSACTION READ WRITE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 2"), 250);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 2"),
+              250);
     MustExecOne(s_rw.get(), "UPDATE acct SET bal = 175 WHERE id = 1");
     MustExecOne(s_rw.get(), "COMMIT");
     MustExecOne(s_def.get(), "COMMIT");
@@ -943,8 +941,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     //     DEFERRABLE` blocks behind an active RW `SERIALIZABLE` txn until RW
     //     finishes (Spec Section 4.5 #3).
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 175);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"),
+              175);
 
     MustExecOne(s_def.get(),
                 "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
@@ -970,8 +968,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     //     succeeds without blocking.
     auto victim = db->CreateSession();
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 175);
+    EXPECT_EQ(QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"),
+              175);
 
     MustExecOne(victim.get(),
                 "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
@@ -983,12 +981,11 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     });
 
     ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
-    EXPECT_TRUE(
-        MustExecOne(obs.get(),
-                    "SELECT pg_terminate_backend(" +
-                        std::to_string(victim->conn_id()) + ")")
-            .rows[0][0]
-            .GetBool());
+    EXPECT_TRUE(MustExecOne(obs.get(), "SELECT pg_terminate_backend(" +
+                                           std::to_string(victim->conn_id()) +
+                                           ")")
+                    .rows[0][0]
+                    .GetBool());
 
     auto term_res = term_future.get();
     term_thread.join();
@@ -1005,8 +1002,9 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     MustExecOne(obs.get(), "RESET lock_timeout");
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -1030,13 +1028,13 @@ TEST(SerializableSsiTest, Area6SavepointSsiRetentionAndForUpdateNoEpq) {
   {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s1.get(), "SAVEPOINT sp1");
-    EXPECT_EQ(
-        QueryInt4Scalar(s1.get(), "SELECT v FROM items WHERE id = 1"), 10);
+    EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM items WHERE id = 1"),
+              10);
     MustExecOne(s1.get(), "ROLLBACK TO sp1");
 
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
-    EXPECT_EQ(
-        QueryInt4Scalar(s2.get(), "SELECT v FROM items WHERE id = 2"), 20);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT v FROM items WHERE id = 2"),
+              20);
     MustExecOne(s2.get(), "UPDATE items SET v = 100 WHERE id = 1");
 
     MustExecOne(s1.get(), "UPDATE items SET v = 200 WHERE id = 2");
@@ -1082,8 +1080,9 @@ TEST(SerializableSsiTest, Area6SavepointSsiRetentionAndForUpdateNoEpq) {
     MustExecOne(s2.get(), "ROLLBACK");
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }
 
 // -----------------------------------------------------------------------------
@@ -1093,12 +1092,12 @@ TEST(SerializableSsiTest, Area6SavepointSsiRetentionAndForUpdateNoEpq) {
 TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
   ScopedTempDir tmp("rocksql_ssi_area7_pglocks_test");
   auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
-  auto s1 = db->CreateSession(SessionInitInfo{
-      /*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_s1", ""});
-  auto s2 = db->CreateSession(SessionInitInfo{
-      /*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_s2", ""});
-  auto obs = db->CreateSession(SessionInitInfo{
-      /*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_obs", ""});
+  auto s1 = db->CreateSession(
+      SessionInitInfo{/*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_s1", ""});
+  auto s2 = db->CreateSession(
+      SessionInitInfo{/*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_s2", ""});
+  auto obs = db->CreateSession(
+      SessionInitInfo{/*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_obs", ""});
 
   MustExecOne(s1.get(),
               "CREATE TABLE esc_tbl (id INT PRIMARY KEY, v INT NOT NULL)");
@@ -1170,22 +1169,21 @@ TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     MustExecOne(s2.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    EXPECT_EQ(
-        MustExecOne(s1.get(),
-                    "SELECT id FROM other_tbl WHERE id BETWEEN 1 AND 2")
-            .rows.size(),
-        2u);
+    EXPECT_EQ(MustExecOne(s1.get(),
+                          "SELECT id FROM other_tbl WHERE id BETWEEN 1 AND 2")
+                  .rows.size(),
+              2u);
     // Commit a write on `esc_tbl` so `s1` advances `global_ts_` past
     // `s2.read_ts` while keeping `other_tbl` with strictly its single
     // `'relation'` `SIReadLock` entry from the range scan.
     MustExecOne(s1.get(), "UPDATE esc_tbl SET v = 15 WHERE id = 1");
 
-    QueryResult before_commit = MustExecOne(
-        obs.get(),
-        "SELECT l.locktype, l.mode, l.pid "
-        "FROM pg_catalog.pg_locks l "
-        "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
-        "WHERE c.relname = 'other_tbl' AND l.mode = 'SIReadLock'");
+    QueryResult before_commit =
+        MustExecOne(obs.get(),
+                    "SELECT l.locktype, l.mode, l.pid "
+                    "FROM pg_catalog.pg_locks l "
+                    "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
+                    "WHERE c.relname = 'other_tbl' AND l.mode = 'SIReadLock'");
     ASSERT_EQ(before_commit.rows.size(), 1u);
     EXPECT_EQ(before_commit.rows[0][0].GetText(), "relation");
     EXPECT_EQ(before_commit.rows[0][1].GetText(), "SIReadLock");
@@ -1226,48 +1224,42 @@ TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
 
     MustExecOne(s1.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     for (int i = 1; i <= 255; ++i) {
-      EXPECT_EQ(
-          QueryInt4Scalar(s1.get(),
-                          "SELECT v FROM esc_tbl WHERE id = " +
-                              std::to_string(i)),
-          i * 10);
+      EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM esc_tbl WHERE id = " +
+                                              std::to_string(i)),
+                i * 10);
     }
 
     EXPECT_EQ(
-        QueryInt8Scalar(obs.get(),
-                        "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                            std::to_string(s1->conn_id()) +
-                            " AND locktype = 'tuple' AND mode = 'SIReadLock'"),
-        255);
-    EXPECT_EQ(
         QueryInt8Scalar(
-            obs.get(),
-            "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                std::to_string(s1->conn_id()) +
-                " AND locktype = 'relation' AND mode = 'SIReadLock'"),
-        0);
+            obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                           std::to_string(s1->conn_id()) +
+                           " AND locktype = 'tuple' AND mode = 'SIReadLock'"),
+        255);
+    EXPECT_EQ(QueryInt8Scalar(
+                  obs.get(),
+                  "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                      std::to_string(s1->conn_id()) +
+                      " AND locktype = 'relation' AND mode = 'SIReadLock'"),
+              0);
 
     for (int i = 256; i <= 260; ++i) {
-      EXPECT_EQ(
-          QueryInt4Scalar(s1.get(),
-                          "SELECT v FROM esc_tbl WHERE id = " +
-                              std::to_string(i)),
-          i * 10);
+      EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM esc_tbl WHERE id = " +
+                                              std::to_string(i)),
+                i * 10);
     }
 
     EXPECT_EQ(
-        QueryInt8Scalar(obs.get(),
-                        "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                            std::to_string(s1->conn_id()) +
-                            " AND locktype = 'tuple' AND mode = 'SIReadLock'"),
-        0);
-    EXPECT_EQ(
         QueryInt8Scalar(
-            obs.get(),
-            "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                std::to_string(s1->conn_id()) +
-                " AND locktype = 'relation' AND mode = 'SIReadLock'"),
-        1);
+            obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                           std::to_string(s1->conn_id()) +
+                           " AND locktype = 'tuple' AND mode = 'SIReadLock'"),
+        0);
+    EXPECT_EQ(QueryInt8Scalar(
+                  obs.get(),
+                  "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                      std::to_string(s1->conn_id()) +
+                      " AND locktype = 'relation' AND mode = 'SIReadLock'"),
+              1);
 
     // Confirm the escalated relation lock catches a write skew cycle involving
     // unread row `id = 261`: `s2` reads `id = 1` and updates `id = 261`, while
@@ -1285,6 +1277,7 @@ TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
     EXPECT_EQ(s1->TransactionStatusChar(), 'I');
   }
 
-  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-            0);
+  EXPECT_EQ(
+      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+      0);
 }

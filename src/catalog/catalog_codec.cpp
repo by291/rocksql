@@ -51,11 +51,10 @@ namespace pb = ::rocksql::catalog::pb;
 template <typename MsgT>
 Status ParseProtoStrict(std::string_view raw_bytes, const char* kind_name,
                         MsgT* out) {
-  if (raw_bytes.size() >
-      static_cast<size_t>(std::numeric_limits<int>::max())) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         std::string("Catalog: oversized Protobuf payload for ") +
-                             kind_name);
+  if (raw_bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: oversized Protobuf payload for ") + kind_name);
   }
 
   if (!out->ParseFromArray(raw_bytes.data(),
@@ -143,10 +142,9 @@ Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
   }
 
   if (!IsValidPersistedTypeId(in.type_id())) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: unsupported or corrupt persisted TypeId " +
-            std::to_string(in.type_id()));
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: unsupported or corrupt persisted TypeId " +
+                             std::to_string(in.type_id()));
   }
 
   const TypeId id = static_cast<TypeId>(in.type_id());
@@ -172,8 +170,8 @@ Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
           SqlState::INTERNAL_ERROR,
           "Catalog: ARRAY type missing elem_type in persisted metadata");
     }
-    auto elem = ReadLogicalTypePb(in.elem_type(),
-                                  static_cast<uint8_t>(depth + 1));
+    auto elem =
+        ReadLogicalTypePb(in.elem_type(), static_cast<uint8_t>(depth + 1));
     if (!elem.ok()) {
       return elem.status();
     }
@@ -235,16 +233,15 @@ Status ValidateStatNonNullValueType(const ColumnDef& col,
                                     std::string_view field_name,
                                     const Value& val) {
   if (val.IsNull()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: unexpected NULL value in '" + std::string(field_name) +
-            "' for column '" + col.name + "'");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: unexpected NULL value in '" +
+                             std::string(field_name) + "' for column '" +
+                             col.name + "'");
   }
   if (!(val.Type() == col.type)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: " + std::string(field_name) + " type mismatch for column '" +
-            col.name + "'");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: " + std::string(field_name) +
+                             " type mismatch for column '" + col.name + "'");
   }
   return Status::Ok();
 }
@@ -315,10 +312,10 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
                               std::string_view field_name, bool allow_null) {
   if (in.is_null()) {
     if (!allow_null) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: unexpected NULL StatValuePb in '" +
-              std::string(field_name) + "' for column '" + col.name + "'");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: unexpected NULL StatValuePb in '" +
+                               std::string(field_name) + "' for column '" +
+                               col.name + "'");
     }
     return Value::Null(col.type);
   }
@@ -342,10 +339,9 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
 
     case TypeId::DATE:
       if (in.data_case() != pb::StatValuePb::kInt32Val) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: expected int32_val (DATE) in '" +
-                std::string(field_name) + "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: expected int32_val (DATE) in '" +
+                                 std::string(field_name) + "'");
       }
       return Value::MakeDate(in.int32_val());
 
@@ -359,28 +355,25 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
 
     case TypeId::TIMESTAMP:
       if (in.data_case() != pb::StatValuePb::kInt64Val) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: expected int64_val (TIMESTAMP) in '" +
-                std::string(field_name) + "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: expected int64_val (TIMESTAMP) in '" +
+                                 std::string(field_name) + "'");
       }
       return Value::MakeTimestamp(in.int64_val());
 
     case TypeId::TIMESTAMPTZ:
       if (in.data_case() != pb::StatValuePb::kInt64Val) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: expected int64_val (TIMESTAMPTZ) in '" +
-                std::string(field_name) + "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: expected int64_val (TIMESTAMPTZ) in '" +
+                                 std::string(field_name) + "'");
       }
       return Value::MakeTimestampTz(in.int64_val());
 
     case TypeId::FLOAT8:
       if (in.data_case() != pb::StatValuePb::kDoubleVal) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: expected double_val in '" + std::string(field_name) +
-                "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: expected double_val in '" +
+                                 std::string(field_name) + "'");
       }
       return Value::MakeFloat8(in.double_val());
 
@@ -559,10 +552,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
 Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
                                                 uint32_t expected_table_id) {
   if (raw_bytes.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: empty Protobuf payload for table_id " +
-            std::to_string(expected_table_id));
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf payload for table_id " +
+                             std::to_string(expected_table_id));
   }
 
   pb::TableCatalogEntryPb doc;
@@ -588,9 +580,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
         "Catalog: invalid schema_version in Protobuf table metadata");
   }
   if (doc.columns_size() == 0) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: table metadata has zero columns");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: table metadata has zero columns");
   }
 
   TableCatalogEntry entry;
@@ -742,9 +733,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
 
   // Validate primary-key column indices.
   if (doc.pk_col_indices_size() == 0) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: table metadata has empty pk_col_indices");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: table metadata has empty pk_col_indices");
   }
   entry.pk_col_indices.reserve(static_cast<size_t>(doc.pk_col_indices_size()));
   std::unordered_set<uint32_t> seen_pk_idx;
@@ -805,7 +795,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             SqlState::INTERNAL_ERROR,
             "Catalog: invalid key_column in Protobuf index metadata");
       }
-      idx.key_columns.push_back(IndexColumnDef{kc_pb.col_idx(), kc_pb.is_desc()});
+      idx.key_columns.push_back(
+          IndexColumnDef{kc_pb.col_idx(), kc_pb.is_desc()});
     }
     entry.indexes.push_back(std::move(idx));
   }
@@ -839,11 +830,13 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     if (fk_pb.fk_id() == 0 || fk_pb.name().empty() ||
         fk_pb.ref_table_id() == 0 || fk_pb.col_ids_size() == 0 ||
         fk_pb.col_ids_size() != fk_pb.ref_col_ids_size() ||
-        fk_pb.on_delete() > static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT) ||
-        fk_pb.on_update() > static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT)) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed FOREIGN KEY constraint in Protobuf table metadata");
+        fk_pb.on_delete() >
+            static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT) ||
+        fk_pb.on_update() >
+            static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT)) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: malformed FOREIGN KEY constraint in "
+                           "Protobuf table metadata");
     }
     if (!seen_fk_ids.insert(fk_pb.fk_id()).second ||
         !seen_fk_names.insert(fk_pb.name()).second) {
@@ -1009,17 +1002,15 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
   for (const ColumnStats& cs : stats.column_stats) {
     const ColumnDef* col = FindColumnById(table, cs.col_id);
     if (col == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: stats reference unknown col_id " +
-              std::to_string(cs.col_id) + " on table " +
-              std::to_string(table.table_id));
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: stats reference unknown col_id " +
+                               std::to_string(cs.col_id) + " on table " +
+                               std::to_string(table.table_id));
     }
     if (!seen_col_ids.insert(cs.col_id).second) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: duplicate col_id " + std::to_string(cs.col_id) +
-              " in TableStats");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: duplicate col_id " +
+                               std::to_string(cs.col_id) + " in TableStats");
     }
     if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
         cs.null_frac > 1.0) {
@@ -1050,7 +1041,8 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
               "'");
     }
 
-    const double non_null_budget = std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
+    const double non_null_budget =
+        std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
     if (!clean_cs.mcv.empty() && non_null_budget <= 0.0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1070,8 +1062,7 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
           !st.ok()) {
         return st;
       }
-      if (!std::isfinite(entry.freq) || entry.freq <= 0.0 ||
-          entry.freq > 1.0) {
+      if (!std::isfinite(entry.freq) || entry.freq <= 0.0 || entry.freq > 1.0) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "Catalog: invalid mcv frequency for column '" + col->name + "'");
@@ -1250,11 +1241,12 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
         }
         const ColumnDef* col = FindColumnById(table, def.col_ids[i]);
         if (col == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "Catalog: extended MCV references unknown col_id");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: extended MCV references unknown col_id");
         }
-        if (Status st = ValidateStatNonNullValueType(*col, "extended_mcv",
-                                                     m.values[i]);
+        if (Status st =
+                ValidateStatNonNullValueType(*col, "extended_mcv", m.values[i]);
             !st.ok()) {
           return st;
         }
@@ -1344,10 +1336,9 @@ Result<std::string> SerializeTableStatsProto(const TableStats& stats) {
 Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
                                               const TableCatalogEntry& table) {
   if (raw_bytes.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: empty Protobuf stats payload for table_id " +
-            std::to_string(table.table_id));
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf stats payload for table_id " +
+                             std::to_string(table.table_id));
   }
 
   pb::TableStatsPb doc;
@@ -1368,10 +1359,9 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
   for (const pb::ColumnStatsPb& cs_pb : doc.column_stats()) {
     const ColumnDef* col = FindColumnById(table, cs_pb.col_id());
     if (col == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: Protobuf stats reference unknown col_id " +
-              std::to_string(cs_pb.col_id()));
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: Protobuf stats reference unknown col_id " +
+                               std::to_string(cs_pb.col_id()));
     }
 
     ColumnStats cs;
@@ -1630,9 +1620,8 @@ Result<SequenceCatalogEntry> DeserializeSequenceProto(
 
   const TypeId dt = static_cast<TypeId>(doc.data_type_id());
   if (dt != TypeId::INT4 && dt != TypeId::INT8) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: unsupported sequence data_type in Protobuf");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: unsupported sequence data_type in Protobuf");
   }
 
   SequenceCatalogEntry entry;
@@ -1704,9 +1693,8 @@ Result<SchemaCatalogEntry> DeserializeSchemaProto(std::string_view raw_bytes,
 
   if (doc.schema_id() == 0 || doc.schema_id() != expected_schema_id ||
       doc.schema_name().empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: malformed Protobuf SchemaCatalogEntry");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: malformed Protobuf SchemaCatalogEntry");
   }
 
   return SchemaCatalogEntry{doc.schema_id(), doc.schema_name()};

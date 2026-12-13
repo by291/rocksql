@@ -183,7 +183,8 @@ using VirtualRowEstimateFn = double (*)(const CatalogView& catalog) noexcept;
 // Materializes live or static rows for a virtual relation, projecting only the
 // column indices listed in `projected_col_indices`.
 using VirtualMaterializeFn = std::vector<std::vector<Value>> (*)(
-    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices);
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices);
 
 // Immutable descriptor pairing a virtual `pg_catalog` relation's canonical
 // name, static column schema span, row-count estimator, and row synthesizer.
@@ -266,8 +267,8 @@ class VirtualCatalogRegistry {
 
 // Formats PostgreSQL's `format_type(type_oid, typmod)` string representation
 // (consulting `catalog` for user-defined composite OIDs when provided).
-[[nodiscard]] std::string FormatPgTypeName(
-    int64_t type_oid, int32_t typmod, const CatalogView& catalog = {});
+[[nodiscard]] std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
+                                           const CatalogView& catalog = {});
 
 // Maps PostgreSQL type name strings (with optional `pg_catalog.` prefix or
 // `[]` array suffix) into `pg_type.oid` values for `'name'::regtype` casts.

@@ -14,7 +14,7 @@
 // only their specific category header to keep incremental rebuild fanout small.
 // =============================================================================
 
+#include "execution/operator_base.hpp"
 #include "execution/operators/analytics_operators.hpp"
 #include "execution/operators/dml_operators.hpp"
-#include "execution/operator_base.hpp"
 #include "execution/operators/scan_operators.hpp"

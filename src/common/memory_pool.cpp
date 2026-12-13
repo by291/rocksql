@@ -75,8 +75,7 @@ void SpillableStageGroup::OnMemberActivate() noexcept {
   // Boundary `0 -> 1` transition (or race near 0): serialize under `edge_mu`
   // so `RegisterSpillableGroup()` strictly matches `active_members`.
   std::lock_guard<std::mutex> lk(edge_mu);
-  const uint32_t prev =
-      active_members.fetch_add(1u, std::memory_order_acq_rel);
+  const uint32_t prev = active_members.fetch_add(1u, std::memory_order_acq_rel);
   if (prev == 0u && root != nullptr) {
     root->RegisterSpillableGroup();
   }
@@ -117,11 +116,10 @@ void SpillableStageGroup::OnMemberDeactivate() noexcept {
 RootMemoryPool::RootMemoryPool(uint64_t max_query_memory_bytes,
                                uint64_t oltp_shield_bytes) noexcept
     : global_limit_(max_query_memory_bytes),
-      oltp_shield_bytes_(
-          (max_query_memory_bytes > 0)
-              ? std::min<uint64_t>(oltp_shield_bytes,
-                                   max_query_memory_bytes / 2u)
-              : 0u) {
+      oltp_shield_bytes_((max_query_memory_bytes > 0)
+                             ? std::min<uint64_t>(oltp_shield_bytes,
+                                                  max_query_memory_bytes / 2u)
+                             : 0u) {
   // Precompute the 85% soft spillable OLAP cap once at construction using
   // overflow-safe integer arithmetic (both `global_limit_` and
   // `oltp_shield_bytes_` are immutable for the lifetime of `RootMemoryPool`).
@@ -169,8 +167,7 @@ void RootMemoryPool::UpdateMax(std::atomic<uint64_t>& peak,
   while (candidate > observed &&
          !peak.compare_exchange_weak(observed, candidate,
                                      std::memory_order_relaxed,
-                                     std::memory_order_relaxed)) {
-  }
+                                     std::memory_order_relaxed)) {}
 }
 
 uint64_t RootMemoryPool::SteadyNowNs() noexcept {
@@ -233,7 +230,8 @@ std::atomic<uint64_t>* RootMemoryPool::TierPeakCounter(
 
 void RootMemoryPool::SetElasticCacheHook(ElasticCacheConfig cfg) {
   std::lock_guard<std::mutex> lk(elastic_mu_);
-  const uint64_t init_cache = std::max(cfg.min_cache_bytes, cfg.max_cache_bytes);
+  const uint64_t init_cache =
+      std::max(cfg.min_cache_bytes, cfg.max_cache_bytes);
   elastic_cfg_ = std::move(cfg);
   current_elastic_cache_bytes_.store(init_cache, std::memory_order_relaxed);
   last_adjust_ns_.store(0u, std::memory_order_relaxed);
@@ -265,8 +263,7 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
   const uint64_t prev_ns = last_adjust_ns_.load(std::memory_order_relaxed);
   const uint64_t throttle_ns =
       elastic_throttle_ns_.load(std::memory_order_relaxed);
-  if (prev_ns != 0u &&
-      (now_ns < prev_ns || (now_ns - prev_ns) < throttle_ns)) {
+  if (prev_ns != 0u && (now_ns < prev_ns || (now_ns - prev_ns) < throttle_ns)) {
     return;
   }
 
@@ -366,7 +363,7 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
 }
 
 void RootMemoryPool::RecordTierAddition(uint64_t bytes, MemoryPoolKind tier,
-                                          uint64_t known_total) noexcept {
+                                        uint64_t known_total) noexcept {
   std::atomic<uint64_t>* tier_counter = TierCounter(tier);
   std::atomic<uint64_t>* tier_peak = TierPeakCounter(tier);
   if (tier_counter != nullptr) {
@@ -465,18 +462,16 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
   }
 
   if (used_shield_bypass) {
-    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "oltp_shield_activated",
-                        KV("requested_bytes", bytes),
-                        KV("oltp_used_bytes", snap_oltp),
-                        KV("oltp_shield_bytes", oltp_shield_bytes_),
-                        KV("total_bytes", snap_total),
-                        KV("global_limit_bytes", global_limit_));
+    RSQL_LOG_EVERY_N_MS(
+        GOVERNANCE, WARN, 5000, "oltp_shield_activated",
+        KV("requested_bytes", bytes), KV("oltp_used_bytes", snap_oltp),
+        KV("oltp_shield_bytes", oltp_shield_bytes_),
+        KV("total_bytes", snap_total), KV("global_limit_bytes", global_limit_));
   } else if (!reserved) {
-    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "memory_pool_exhausted",
-                        KV("tier", MemoryPoolKindName(tier)),
-                        KV("requested_bytes", bytes),
-                        KV("total_bytes", snap_total),
-                        KV("global_limit_bytes", global_limit_));
+    RSQL_LOG_EVERY_N_MS(
+        GOVERNANCE, WARN, 5000, "memory_pool_exhausted",
+        KV("tier", MemoryPoolKindName(tier)), KV("requested_bytes", bytes),
+        KV("total_bytes", snap_total), KV("global_limit_bytes", global_limit_));
   }
 
   if (reserved) {
@@ -563,8 +558,8 @@ void RootMemoryPool::TransferTierBytes(uint64_t bytes, MemoryPoolKind from,
   }
 }
 
-void RootMemoryPool::ReparentOltpToOlap(
-    uint64_t spillable_bytes, uint64_t non_spillable_bytes) noexcept {
+void RootMemoryPool::ReparentOltpToOlap(uint64_t spillable_bytes,
+                                        uint64_t non_spillable_bytes) noexcept {
   const uint64_t total_move =
       SaturatingAddVal(spillable_bytes, non_spillable_bytes);
   if (total_move == 0u) {
@@ -752,11 +747,9 @@ void RootMemoryPool::RegisterSpillableGroup() noexcept {
 
 void RootMemoryPool::UnregisterSpillableGroup() noexcept {
   uint32_t current = active_spillable_groups_.load(std::memory_order_relaxed);
-  while (current > 0u &&
-         !active_spillable_groups_.compare_exchange_weak(
-             current, current - 1u, std::memory_order_relaxed,
-             std::memory_order_relaxed)) {
-  }
+  while (current > 0u && !active_spillable_groups_.compare_exchange_weak(
+                             current, current - 1u, std::memory_order_relaxed,
+                             std::memory_order_relaxed)) {}
 }
 
 // =============================================================================
@@ -788,7 +781,8 @@ void QueryMemoryPool::ReparentToOlap() noexcept {
 
 OperatorMemoryPool::OperatorMemoryPool(
     std::shared_ptr<QueryMemoryPool> query_pool, uint64_t work_mem_bytes,
-    bool is_spillable, std::shared_ptr<SpillableStageGroup> stage_group) noexcept
+    bool is_spillable,
+    std::shared_ptr<SpillableStageGroup> stage_group) noexcept
     : root_(query_pool != nullptr ? query_pool->root() : nullptr),
       query_pool_(std::move(query_pool)),
       work_mem_bytes_(work_mem_bytes),
@@ -1119,7 +1113,8 @@ void OperatorMemoryPool::Reserve(uint64_t bytes) noexcept {
       (query_pool_ != nullptr) ? query_pool_->mem_class() : static_class_;
 
   if (root_ != nullptr) {
-    root_->ForceReserve(delta, RootMemoryPool::TierForClass(cls, is_spillable_));
+    root_->ForceReserve(delta,
+                        RootMemoryPool::TierForClass(cls, is_spillable_));
   }
 
   if (is_spillable_) {
@@ -1295,9 +1290,9 @@ void OperatorMemoryPool::TransferTo(OperatorMemoryPool& dst,
           spill_take, RootMemoryPool::TierForClass(src_cls, true), dst_tier);
     }
     if (non_spill_take > 0u) {
-      root_->TransferTierBytes(
-          non_spill_take, RootMemoryPool::TierForClass(src_cls, false),
-          dst_tier);
+      root_->TransferTierBytes(non_spill_take,
+                               RootMemoryPool::TierForClass(src_cls, false),
+                               dst_tier);
     }
 
     // Register `dst` before unregistering `this` so `active_spillable_groups_`
@@ -1368,19 +1363,17 @@ bool OperatorMemoryPool::ShouldSpill(uint64_t additional_bytes) const noexcept {
         }
       }
 
-      eff_budget =
-          (members <= 1u)
-              ? stage_budget
-              : std::clamp<uint64_t>(stage_budget / members, member_floor_0,
-                                     work_mem_bytes_);
+      eff_budget = (members <= 1u)
+                       ? stage_budget
+                       : std::clamp<uint64_t>(stage_budget / members,
+                                              member_floor_0, work_mem_bytes_);
     }
 
     if (used > eff_budget || additional_bytes > (eff_budget - used)) {
       return true;
     }
 
-    if (used <= shortcut_floor &&
-        additional_bytes <= (shortcut_floor - used)) {
+    if (used <= shortcut_floor && additional_bytes <= (shortcut_floor - used)) {
       return false;
     }
   }
@@ -1577,9 +1570,9 @@ Status TrackedReservation::TryAdd(uint64_t bytes) {
     const bool ok = pool_->IsSpillable() ? pool_->TryReserve(bytes)
                                          : pool_->TryReserveNonSpillable(bytes);
     if (!ok) {
-      return Status::Errorf(
-          SqlState::OUT_OF_MEMORY,
-          "memory pool exhausted reserving {} tracked bytes", bytes);
+      return Status::Errorf(SqlState::OUT_OF_MEMORY,
+                            "memory pool exhausted reserving {} tracked bytes",
+                            bytes);
     }
   }
 

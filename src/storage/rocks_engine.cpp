@@ -142,8 +142,7 @@ class TeeRocksLogger final : public rocksdb::Logger {
           RSQL_LOG_LEVEL(STORAGE, mapped, "rocksdb_log",
                          KV("msg", std::string_view(stack_buf, len)));
         }
-      } catch (...) {
-      }
+      } catch (...) {}
     }
 
     if (inner_ != nullptr) {
@@ -226,8 +225,7 @@ class RocksEventListener final : public rocksdb::EventListener {
  public:
   const char* Name() const override { return "RockSqlEventListener"; }
 
-  void OnStallConditionsChanged(
-      const rocksdb::WriteStallInfo& info) override {
+  void OnStallConditionsChanged(const rocksdb::WriteStallInfo& info) override {
     const char* prev_str = WriteStallConditionName(info.condition.prev);
     const char* cur_str = WriteStallConditionName(info.condition.cur);
 
@@ -344,9 +342,8 @@ rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfIndex(
 
 rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfSys(
     const RocksEngine* engine) noexcept {
-  return (engine != nullptr && engine->impl_ != nullptr)
-             ? engine->impl_->cf_sys
-             : nullptr;
+  return (engine != nullptr && engine->impl_ != nullptr) ? engine->impl_->cf_sys
+                                                         : nullptr;
 }
 
 std::shared_ptr<rocksdb::Cache> RocksEngineTestAccess::BlockCache(
@@ -372,18 +369,16 @@ uint64_t RocksEngineTestAccess::BypassCacheGetCalls(
 
 uint64_t RocksEngineTestAccess::BypassCacheMultiGetCalls(
     const RocksEngine* engine) noexcept {
-  return (engine != nullptr)
-             ? engine->cache_bypass_multiget_calls_.load(
-                   std::memory_order_relaxed)
-             : 0u;
+  return (engine != nullptr) ? engine->cache_bypass_multiget_calls_.load(
+                                   std::memory_order_relaxed)
+                             : 0u;
 }
 
 uint64_t RocksEngineTestAccess::BypassCacheIteratorCalls(
     const RocksEngine* engine) noexcept {
-  return (engine != nullptr)
-             ? engine->cache_bypass_iterator_calls_.load(
-                   std::memory_order_relaxed)
-             : 0u;
+  return (engine != nullptr) ? engine->cache_bypass_iterator_calls_.load(
+                                   std::memory_order_relaxed)
+                             : 0u;
 }
 
 uint64_t RocksEngineTestAccess::GetAtTimestampCalls(
@@ -463,12 +458,13 @@ Result<uint64_t> RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
   }
 
   std::string ts_buf;
-  const rocksdb::Status st = engine->impl_->db->GetFullHistoryTsLow(cf, &ts_buf);
+  const rocksdb::Status st =
+      engine->impl_->db->GetFullHistoryTsLow(cf, &ts_buf);
   if (!st.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(" +
-            std::string(cf_name) + ") failed: " + st.ToString());
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(" +
+                             std::string(cf_name) +
+                             ") failed: " + st.ToString());
   }
 
   return DecodeTsLowBuffer(ts_buf);
@@ -496,10 +492,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   std::error_code ec;
   std::filesystem::create_directories(data_dir, ec);
   if (ec) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Failed to create RocksDB data directory '" + data_dir +
-            "': " + ec.message());
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Failed to create RocksDB data directory '" +
+                             data_dir + "': " + ec.message());
   }
 
   // Normalize HTAP storage budgets so standalone callers and tests using
@@ -521,8 +516,8 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     const unsigned int hw = std::thread::hardware_concurrency();
     eff_bg_jobs = std::clamp<uint32_t>(hw, 4u, 8u);
   } else {
-    eff_bg_jobs = std::clamp<uint32_t>(eff_bg_jobs, 1u,
-                                       kMaxRocksDbBackgroundJobs);
+    eff_bg_jobs =
+        std::clamp<uint32_t>(eff_bg_jobs, 1u, kMaxRocksDbBackgroundJobs);
   }
 
   // Verify that the linked RocksDB library was compiled with both LZ4 and ZSTD
@@ -609,8 +604,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     db_options.rate_limiter.reset(rocksdb::NewGenericRateLimiter(
         static_cast<int64_t>(eff_rate_limit),
         /*refill_period_us=*/100'000,
-        /*fairness=*/10,
-        rocksdb::RateLimiter::Mode::kWritesOnly,
+        /*fairness=*/10, rocksdb::RateLimiter::Mode::kWritesOnly,
         /*auto_tuned=*/true));
   }
 
@@ -619,8 +613,8 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   constexpr uint64_t kSixtyFourMiB = 64ULL << 20;
   const size_t sys_meta_wbs = static_cast<size_t>(
       std::clamp<uint64_t>(eff_write_buffer_bytes / 16u, kOneMiB, kFourMiB));
-  const size_t data_index_wbs = static_cast<size_t>(
-      std::clamp<uint64_t>(eff_write_buffer_bytes / 4u, kFourMiB, kSixtyFourMiB));
+  const size_t data_index_wbs = static_cast<size_t>(std::clamp<uint64_t>(
+      eff_write_buffer_bytes / 4u, kFourMiB, kSixtyFourMiB));
 
   auto configure_active_table_factory =
       [&](rocksdb::ColumnFamilyOptions* cf_opts, size_t block_size_bytes,
@@ -773,10 +767,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     cleanup_handles();
     const rocksdb::Status& first_err =
         !s_data.ok() ? s_data : (!s_index.ok() ? s_index : s_meta);
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::Open: GetFullHistoryTsLow failed: " +
-            first_err.ToString());
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::Open: GetFullHistoryTsLow failed: " +
+                             first_err.ToString());
   }
 
   auto data_ts_res = DecodeTsLowBuffer(data_ts_low_buf);
@@ -844,10 +837,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   impl->cf_index = cf_index;
   impl->cf_sys = cf_sys;
 
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - open_start)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - open_start)
+                                .count();
   RSQL_LOG(STORAGE, INFO, "rocksdb_opened", KV("data_dir", data_dir),
            KV("full_history_ts_low", recovered_ts_low),
            KV("block_cache_bytes", eff_block_cache_bytes),
@@ -937,8 +929,8 @@ RocksStorageStats RocksEngine::GetStorageStats() const noexcept {
             &val)) {
       stats.pending_compaction_bytes += val;
     }
-    if (impl_->db->GetIntProperty(
-            cf, rocksdb::DB::Properties::kIsWriteStopped, &val) &&
+    if (impl_->db->GetIntProperty(cf, rocksdb::DB::Properties::kIsWriteStopped,
+                                  &val) &&
         val != 0) {
       stats.is_write_stopped = true;
     }
@@ -1096,8 +1088,9 @@ Status RocksEngine::CompactKeyRanges(
     const rocksdb::Slice* begin_ptr = start.empty() ? nullptr : &start_slice;
     const rocksdb::Slice* end_ptr = end.empty() ? nullptr : &end_slice;
 
-    if (Status st = impl_->CompactCfRange(compact_opts, cf, cf_name, begin_ptr,
-                                          end_ptr, "CompactKeyRanges", canceled);
+    if (Status st =
+            impl_->CompactCfRange(compact_opts, cf, cf_name, begin_ptr, end_ptr,
+                                  "CompactKeyRanges", canceled);
         !st.ok()) {
       return st;
     }

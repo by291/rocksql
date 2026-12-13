@@ -140,7 +140,8 @@ TEST(VectorKernelsIntegrationTest,
          "       WHEN g % 7 = 0 THEN (-0.0)::DOUBLE PRECISION "
          "       ELSE (g::DOUBLE PRECISION) * 0.5 END, "
          "  CASE WHEN g % 23 = 0 THEN NULL "
-         "       ELSE ((g % 500) - 250)::NUMERIC(12, 2) / 10.00::NUMERIC(12, 2) END, "
+         "       ELSE ((g % 500) - 250)::NUMERIC(12, 2) / 10.00::NUMERIC(12, "
+         "2) END, "
          "  DATE '2026-01-01' + (g % 365), "
          "  CASE WHEN g % 17 = 0 THEN NULL "
          "       WHEN g % 2 = 0 THEN 'Prod_' || g::TEXT || '_ok' "
@@ -182,9 +183,9 @@ TEST(VectorKernelsIntegrationTest,
     ASSERT_EQ(r_nan.rows.size(), 1u);
     EXPECT_EQ(r_nan.rows[0][0].GetInt8(), 2600 / 101);  // 25 rows
 
-    auto r_gt_inf = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM metrics WHERE score > 'Infinity'::DOUBLE PRECISION");
+    auto r_gt_inf = ExecQuery(sess,
+                              "SELECT COUNT(*) FROM metrics WHERE score > "
+                              "'Infinity'::DOUBLE PRECISION");
     ASSERT_EQ(r_gt_inf.rows.size(), 1u);
     EXPECT_EQ(r_gt_inf.rows[0][0].GetInt8(), 2600 / 101);
 
@@ -200,17 +201,16 @@ TEST(VectorKernelsIntegrationTest,
   // ---------------------------------------------------------------------------
   {
     ExecOk(sess, "SET TIME ZONE '+08:00'");
-    auto r = ExecQuery(
-        sess,
-        "SELECT id, "
-        "       id::BIGINT::TEXT, "
-        "       (id::TEXT)::INT, "
-        "       amt::NUMERIC(18, 4), "
-        "       (ev_date::TIMESTAMP)::TIMESTAMPTZ::TEXT, "
-        "       (ev_date::TIMESTAMPTZ)::DATE = ev_date "
-        "FROM metrics "
-        "WHERE amt IS NOT NULL AND id <= 5 "
-        "ORDER BY id");
+    auto r = ExecQuery(sess,
+                       "SELECT id, "
+                       "       id::BIGINT::TEXT, "
+                       "       (id::TEXT)::INT, "
+                       "       amt::NUMERIC(18, 4), "
+                       "       (ev_date::TIMESTAMP)::TIMESTAMPTZ::TEXT, "
+                       "       (ev_date::TIMESTAMPTZ)::DATE = ev_date "
+                       "FROM metrics "
+                       "WHERE amt IS NOT NULL AND id <= 5 "
+                       "ORDER BY id");
     ASSERT_EQ(r.rows.size(), 5u);
     EXPECT_EQ(r.rows[0][1].GetText(), "1");
     EXPECT_EQ(r.rows[0][2].GetInt4(), 1);
@@ -222,7 +222,8 @@ TEST(VectorKernelsIntegrationTest,
   // ---------------------------------------------------------------------------
   // 4. Exact SQLSTATE error checks (`22003`, `22012`, `22P02`, `22007`, `2201B`)
   // ---------------------------------------------------------------------------
-  ExecExpectError(sess, "SELECT 2147483647 + 1", SqlState::NUMERIC_OUT_OF_RANGE);
+  ExecExpectError(sess, "SELECT 2147483647 + 1",
+                  SqlState::NUMERIC_OUT_OF_RANGE);
   ExecExpectError(sess, "SELECT (-2147483648)::INT / -1",
                   SqlState::NUMERIC_OUT_OF_RANGE);
   ExecExpectError(sess, "SELECT 10 / 0", SqlState::DIVISION_BY_ZERO);
@@ -265,9 +266,11 @@ TEST(VectorKernelsIntegrationTest,
   ExecOk(sess,
          "INSERT INTO orders_p52b "
          "SELECT g, g % 20, "
-         "  CASE WHEN g % 11 = 0 THEN NULL WHEN g % 7 = 0 THEN 0 ELSE (g % 15) + 1 END, "
+         "  CASE WHEN g % 11 = 0 THEN NULL WHEN g % 7 = 0 THEN 0 ELSE (g % 15) "
+         "+ 1 END, "
          "  ((g % 100) + 1)::NUMERIC(10, 2) * 1.25::NUMERIC(10, 2), "
-         "  CASE WHEN g % 2 = 0 THEN 'Order_' || g::TEXT ELSE 'Refund_' || g::TEXT END "
+         "  CASE WHEN g % 2 = 0 THEN 'Order_' || g::TEXT ELSE 'Refund_' || "
+         "g::TEXT END "
          "FROM generate_series(1, 2800) AS g");
   ExecOk(sess, "ANALYZE orders_p52b");
 

@@ -117,8 +117,8 @@ TEST(CommonUtilsTest, ParseQualifiedIdentifierHandlesQuotesEscapesAndErrors) {
   EXPECT_EQ(schema, "myschema");
   EXPECT_EQ(name, "mytable");
 
-  ASSERT_TRUE(ParseQualifiedIdentifier("\"My.Schema\".\"Ta\"\"ble\"", &schema,
-                                       &name));
+  ASSERT_TRUE(
+      ParseQualifiedIdentifier("\"My.Schema\".\"Ta\"\"ble\"", &schema, &name));
   EXPECT_EQ(schema, "My.Schema");
   EXPECT_EQ(name, "Ta\"ble");
 

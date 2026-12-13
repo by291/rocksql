@@ -21,11 +21,6 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
-#include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
-#include <asio/executor_work_guard.hpp>
-#include <asio/generic/stream_protocol.hpp>
-#include <asio/io_context.hpp>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -33,6 +28,11 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
+#include <asio/executor_work_guard.hpp>
+#include <asio/generic/stream_protocol.hpp>
+#include <asio/io_context.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -95,8 +95,10 @@ struct SocketPairGuard {
   }
 
   ~SocketPairGuard() {
-    if (fds[0] >= 0) ::close(fds[0]);
-    if (fds[1] >= 0) ::close(fds[1]);
+    if (fds[0] >= 0)
+      ::close(fds[0]);
+    if (fds[1] >= 0)
+      ::close(fds[1]);
   }
 };
 
@@ -222,9 +224,9 @@ std::unordered_map<char, std::string> DecodeErrorFields(
     while (pos < body.size() && body[pos] != 0) {
       ++pos;
     }
-    fields.emplace(code,
-                   std::string(reinterpret_cast<const char*>(body.data() + start),
-                               pos - start));
+    fields.emplace(
+        code, std::string(reinterpret_cast<const char*>(body.data() + start),
+                          pos - start));
     if (pos < body.size()) {
       ++pos;
     }
@@ -379,7 +381,9 @@ void SendCloseFrame(int fd, char target, std::string_view name) {
   SendFrontendPacket(fd, 'C', body);
 }
 
-void SendSyncFrame(int fd) { SendFrontendPacket(fd, 'S', ""); }
+void SendSyncFrame(int fd) {
+  SendFrontendPacket(fd, 'S', "");
+}
 
 void DrainQueryCheckingNoError(int fd, char* out_txn_status = nullptr) {
   while (true) {
@@ -603,7 +607,8 @@ TEST(AsioServerTest, SelfTerminateBackendEmitsFatal57P01WithoutReadyForQuery) {
 
   auto verify = db->CreateSession();
   ASSERT_TRUE(
-      verify->Execute("CREATE TABLE after_self_term (id INT PRIMARY KEY)").ok());
+      verify->Execute("CREATE TABLE after_self_term (id INT PRIMARY KEY)")
+          .ok());
 }
 
 TEST(AsioServerTest, ExternalTerminateWakesIdleInTxnCoroutineImmediately) {
@@ -805,7 +810,8 @@ TEST(AsioServerTest,
   auto db = Database::Open(cfg).value();
   {
     auto setup = db->CreateSession();
-    ASSERT_TRUE(setup->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(setup->Execute("INSERT INTO t VALUES (1, 1)").ok());
   }
 
@@ -904,8 +910,9 @@ TEST(AsioServerTest,
     // RockSQL defaults to REPEATABLE READ (which raises 40001 on concurrent
     // write-write conflicts); use READ COMMITTED so Conns 2 & 3 serialize on
     // LockManager and apply `v = v + 1` sequentially via EvalPlanQual (EPQ).
-    SendSimpleQuery(
-        fd, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;");
+    SendSimpleQuery(fd,
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION "
+                    "LEVEL READ COMMITTED;");
     DrainQueryCheckingNoError(fd, &status);
     ASSERT_EQ(status, 'I');
   }
@@ -1104,25 +1111,21 @@ TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
 
   // Occupy the single general thread and fill the 1 queue slot so any new
   // `L0_OLTP` submission from `PgConnection` hits `SubmitStatus::QUEUE_FULL`.
-  ASSERT_EQ(pool.TrySubmit(WorkloadTier::L0_OLTP,
-                           [&]() {
-                             worker_blocked.store(true,
-                                                  std::memory_order_release);
-                             std::unique_lock<std::mutex> lk(latch_mu);
-                             latch_cv.wait(lk,
-                                           [&]() { return latch_released; });
-                             filler_done.fetch_add(1,
-                                                   std::memory_order_release);
-                           }),
-            CooperativeScheduler::SubmitStatus::ACCEPTED);
-  ASSERT_TRUE(
-      WaitUntil([&]() { return worker_blocked.load(std::memory_order_acquire); }));
+  ASSERT_EQ(
+      pool.TrySubmit(WorkloadTier::L0_OLTP,
+                     [&]() {
+                       worker_blocked.store(true, std::memory_order_release);
+                       std::unique_lock<std::mutex> lk(latch_mu);
+                       latch_cv.wait(lk, [&]() { return latch_released; });
+                       filler_done.fetch_add(1, std::memory_order_release);
+                     }),
+      CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return worker_blocked.load(std::memory_order_acquire); }));
 
-  ASSERT_EQ(pool.TrySubmit(WorkloadTier::L0_OLTP,
-                           [&]() {
-                             filler_done.fetch_add(1,
-                                                   std::memory_order_release);
-                           }),
+  ASSERT_EQ(pool.TrySubmit(
+                WorkloadTier::L0_OLTP,
+                [&]() { filler_done.fetch_add(1, std::memory_order_release); }),
             CooperativeScheduler::SubmitStatus::ACCEPTED);
 
   SocketPairGuard sp;
@@ -1205,9 +1208,8 @@ TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
     latch_released = true;
   }
   latch_cv.notify_all();
-  ASSERT_TRUE(WaitUntil([&]() {
-    return filler_done.load(std::memory_order_acquire) == 2;
-  }));
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return filler_done.load(std::memory_order_acquire) == 2; }));
 
   SendSimpleQuery(sp.fds[0], "SELECT 42;");
   char txn_status = '\0';
@@ -1253,8 +1255,7 @@ TEST(AsioServerTest,
   {
     auto setup = db->CreateSession();
     ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE stream_big (id INT PRIMARY KEY, pad TEXT)")
+        setup->Execute("CREATE TABLE stream_big (id INT PRIMARY KEY, pad TEXT)")
             .ok());
     ASSERT_TRUE(
         setup
@@ -1405,7 +1406,8 @@ TEST(AsioServerTest,
   //    Hop 1 runs on an idle queue (zero flake risk); `start_flood()` triggers
   //    immediately on `RowDescription` ('T') so batches `2..N` stream under
   //    verified `QUEUE_FULL` saturation with zero `53300` errors.
-  const uint64_t rejected_before_simple = sched->GetStats().rejected_submissions;
+  const uint64_t rejected_before_simple =
+      sched->GetStats().rejected_submissions;
   SendSimpleQuery(sp.fds[0], "SELECT id, pad FROM stream_big;");
   size_t simple_rows = 0;
   bool simple_flood_started = false;
@@ -1522,7 +1524,8 @@ TEST(AsioServerTest,
   // usable across both sessions and across `server.Stop()`.
   for (uint32_t round = 0; round < 2; ++round) {
     SocketPairGuard sp;
-    std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 7000 + round); });
+    std::thread srv(
+        [&]() { server.ServeClientFdForTest(sp.fds[1], 7000 + round); });
 
     SendStartupV3(sp.fds[0], "borrow_user");
     DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
@@ -1570,10 +1573,10 @@ TEST(AsioServerTest,
     ASSERT_TRUE(
         setup->Execute("CREATE TABLE cursor_t (id INT PRIMARY KEY, pad TEXT)")
             .ok());
-    ASSERT_TRUE(setup->Execute(
-                         "INSERT INTO cursor_t "
-                         "SELECT g, repeat('c', 64) "
-                         "FROM generate_series(1, 6000) AS g")
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO cursor_t "
+                              "SELECT g, repeat('c', 64) "
+                              "FROM generate_series(1, 6000) AS g")
                     .ok());
   }
 
@@ -1732,7 +1735,8 @@ TEST(AsioServerTest,
   // then resume `Execute("p_cur", max_rows = 100)` across BOTH pre-demotion
   // `L0_OLTP` pages (rows 101..4096) AND post-demotion `L1_INTERACTIVE` pages
   // (rows 4097..6000). Zero `53300` aborts may occur on any fetch.
-  const uint64_t rejected_before_resume = sched->GetStats().rejected_submissions;
+  const uint64_t rejected_before_resume =
+      sched->GetStats().rejected_submissions;
   start_flood();
   const auto wait_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1861,9 +1865,13 @@ std::string EncodeExecuteFrameBytes(std::string_view portal_name,
   return EncodeFrontendPacketBytes('E', body);
 }
 
-std::string EncodeSyncFrameBytes() { return EncodeFrontendPacketBytes('S', ""); }
+std::string EncodeSyncFrameBytes() {
+  return EncodeFrontendPacketBytes('S', "");
+}
 
-std::string EncodeFlushFrameBytes() { return EncodeFrontendPacketBytes('H', ""); }
+std::string EncodeFlushFrameBytes() {
+  return EncodeFrontendPacketBytes('H', "");
+}
 
 std::string EncodeSimpleQueryBytes(std::string_view sql) {
   std::string body(sql);
@@ -1920,9 +1928,9 @@ TEST(AsioServerTest, BufferedWireFusesBindExecuteSyncIntoOneHopAndOneWrite) {
     auto setup = db->CreateSession();
     ASSERT_TRUE(
         setup->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val TEXT)").ok());
-    ASSERT_TRUE(setup->Execute(
-                         "INSERT INTO kv VALUES (1, 'alice'), (2, 'bob'), "
-                         "(3, 'charlie')")
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO kv VALUES (1, 'alice'), (2, 'bob'), "
+                              "(3, 'charlie')")
                     .ok());
   }
 
@@ -2033,8 +2041,8 @@ TEST(AsioServerTest, BufferedWireFusesBindExecuteSyncIntoOneHopAndOneWrite) {
   {
     const WireIoStats before = server.GetWireIoStats();
 
-    const std::string q = EncodeSimpleQueryBytes(
-        "SELECT id, val FROM kv WHERE id = 1");
+    const std::string q =
+        EncodeSimpleQueryBytes("SELECT id, val FROM kv WHERE id = 1");
     WriteAll(sp.fds[0], q.data(), q.size());
 
     std::vector<char> types;
@@ -2074,14 +2082,14 @@ TEST(AsioServerTest,
         setup->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val TEXT)").ok());
     ASSERT_TRUE(
         setup->Execute("INSERT INTO kv VALUES (1, 'alice'), (2, 'bob')").ok());
-    ASSERT_TRUE(setup->Execute(
-                         "CREATE TABLE big_fused "
-                         "(id INT PRIMARY KEY, pad TEXT)")
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE big_fused "
+                              "(id INT PRIMARY KEY, pad TEXT)")
                     .ok());
-    ASSERT_TRUE(setup->Execute(
-                         "INSERT INTO big_fused "
-                         "SELECT g, repeat('x', 32) "
-                         "FROM generate_series(1, 5000) AS g")
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO big_fused "
+                              "SELECT g, repeat('x', 32) "
+                              "FROM generate_series(1, 5000) AS g")
                     .ok());
   }
 
@@ -2556,9 +2564,8 @@ struct FdGuard {
   }
 };
 
-int ConnectTcpLoopback(uint16_t port,
-                       std::chrono::milliseconds rcv_timeout =
-                           std::chrono::milliseconds{0}) {
+int ConnectTcpLoopback(uint16_t port, std::chrono::milliseconds rcv_timeout =
+                                          std::chrono::milliseconds{0}) {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return -1;
@@ -2650,8 +2657,8 @@ bool TrySendTerminate(int fd) {
   return TryWriteAll(fd, pkt.data(), pkt.size());
 }
 
-bool TryDrainUntilReadyForQuery(
-    int fd, const std::atomic<bool>* abort_flag = nullptr) {
+bool TryDrainUntilReadyForQuery(int fd,
+                                const std::atomic<bool>* abort_flag = nullptr) {
   while (true) {
     char type = '\0';
     uint32_t net_len = 0;
@@ -2680,8 +2687,7 @@ void CloseClientCleanlyAndWaitEof(FdGuard* client) {
   }
   SendTerminate(client->fd);
   WirePacket trailing;
-  while (TryReadBackendPacket(client->fd, &trailing)) {
-  }
+  while (TryReadBackendPacket(client->fd, &trailing)) {}
   client->reset();
 }
 
@@ -2879,8 +2885,8 @@ TEST(AsioServerTest, PgServerMultiReactorConcurrentQueriesAndStats) {
           if (pkt.type == 'D') {
             auto vals = DecodeDataRowValues(pkt.body);
             ASSERT_EQ(vals.size(), 1u);
-            EXPECT_EQ(vals[0], std::optional<std::string>(
-                                   std::to_string(c * 100 + i)));
+            EXPECT_EQ(vals[0],
+                      std::optional<std::string>(std::to_string(c * 100 + i)));
             saw_row = true;
           } else if (pkt.type == 'E') {
             auto fields = DecodeErrorFields(pkt.body);
@@ -3082,8 +3088,7 @@ TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
     std::atomic<uint64_t> completed_queries{0};
     std::thread churn([port, &stop_churn, &completed_queries]() {
       while (!stop_churn.load(std::memory_order_acquire)) {
-        FdGuard fd(
-            ConnectTcpLoopback(port, std::chrono::milliseconds{200}));
+        FdGuard fd(ConnectTcpLoopback(port, std::chrono::milliseconds{200}));
         if (fd.fd < 0) {
           std::this_thread::yield();
           continue;
@@ -3123,7 +3128,8 @@ TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
 TEST(AsioServerTest, PgServerUnixSocketQueriesAndCleanup) {
   ScopedTempDir tmp("uds_queries_cleanup");
   ScopedShortUnixDir short_dir("uds_q");
-  ASSERT_LT(short_dir.path.string().size() + 20u, sizeof(sockaddr_un::sun_path));
+  ASSERT_LT(short_dir.path.string().size() + 20u,
+            sizeof(sockaddr_un::sun_path));
 
   DbConfig cfg;
   cfg.data_dir = tmp.path.string();
@@ -3147,7 +3153,7 @@ TEST(AsioServerTest, PgServerUnixSocketQueriesAndCleanup) {
       short_dir.path.string() + "/.s.PGSQL." + std::to_string(port);
   EXPECT_EQ(server.unix_socket_path(), expected_sock);
 
-  struct stat st {};
+  struct stat st{};
   ASSERT_EQ(::lstat(expected_sock.c_str(), &st), 0);
   EXPECT_TRUE(S_ISSOCK(st.st_mode));
   EXPECT_EQ(st.st_mode & 0777, 0700);
@@ -3245,7 +3251,7 @@ TEST(AsioServerTest, PgServerUnixSocketStaleLiveAndNonSocketSafety) {
       FdGuard stale = BindUnixSocket(sock_path, /*listen_socket=*/false);
       ASSERT_GE(stale.fd, 0);
     }
-    struct stat st {};
+    struct stat st{};
     ASSERT_EQ(::lstat(sock_path.c_str(), &st), 0);
     ASSERT_TRUE(S_ISSOCK(st.st_mode));
 
@@ -3292,7 +3298,7 @@ TEST(AsioServerTest, PgServerUnixSocketStaleLiveAndNonSocketSafety) {
     EXPECT_TRUE(server.unix_socket_path().empty());
 
     // Live socket file must still exist and accept incoming connections.
-    struct stat st {};
+    struct stat st{};
     ASSERT_EQ(::lstat(sock_path.c_str(), &st), 0);
     EXPECT_TRUE(S_ISSOCK(st.st_mode));
     FdGuard probe_client(ConnectUnixDomainSocket(sock_path));

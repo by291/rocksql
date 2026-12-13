@@ -75,8 +75,8 @@ struct P21bTestDb {
 
 QueryResult MustExec(Session& s, std::string_view sql) {
   auto res = s.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return QueryResult{};
   }
@@ -128,13 +128,13 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
 
   // 2. `EXPLAIN` for `ON CONFLICT (id) DO UPDATE ... RETURNING *` with target
   //    alias, `EXCLUDED`, `WHERE`, and an uncorrelated subquery (`InitPlan`).
-  const std::string exp_update = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO users AS u VALUES (1, 'a@x', 10) "
-      "ON CONFLICT (id) DO UPDATE "
-      "  SET v = u.v + EXCLUDED.v + (SELECT COUNT(*) FROM bonus) "
-      "  WHERE u.v < 100 "
-      "RETURNING u.id, u.v");
+  const std::string exp_update =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO users AS u VALUES (1, 'a@x', 10) "
+                  "ON CONFLICT (id) DO UPDATE "
+                  "  SET v = u.v + EXCLUDED.v + (SELECT COUNT(*) FROM bonus) "
+                  "  WHERE u.v < 100 "
+                  "RETURNING u.id, u.v");
   EXPECT_NE(exp_update.find(
                 "Insert into users (on_conflict=DO UPDATE, returning=true)"),
             std::string::npos)
@@ -142,18 +142,18 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
   EXPECT_NE(exp_update.find("InitPlan"), std::string::npos) << exp_update;
 
   // 3. Unique secondary index arbiter & `ON CONSTRAINT` arbiter bind cleanly.
-  const std::string exp_uq = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO users VALUES (2, 'b@x', 20) "
-      "ON CONFLICT (email) DO UPDATE SET v = EXCLUDED.v");
+  const std::string exp_uq =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO users VALUES (2, 'b@x', 20) "
+                  "ON CONFLICT (email) DO UPDATE SET v = EXCLUDED.v");
   EXPECT_NE(exp_uq.find("Insert into users (on_conflict=DO UPDATE)"),
             std::string::npos)
       << exp_uq;
 
-  const std::string exp_con = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO users VALUES (2, 'b@x', 20) "
-      "ON CONFLICT ON CONSTRAINT uq_users_email DO NOTHING");
+  const std::string exp_con =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO users VALUES (2, 'b@x', 20) "
+                  "ON CONFLICT ON CONSTRAINT uq_users_email DO NOTHING");
   EXPECT_NE(exp_con.find("Insert into users (on_conflict=DO NOTHING)"),
             std::string::npos)
       << exp_con;
@@ -254,16 +254,15 @@ TEST(UpsertAndJoinDmlTest,
 
   // 2. Omitted-arbiter `DO NOTHING` skips PK conflict, unique index conflict,
   //    and intra-statement duplicate, returning only newly inserted rows.
-  QueryResult dn1 = MustExec(
-      *env.session,
-      "INSERT INTO users VALUES "
-      "  (1, 'new1@x', 1), "
-      "  (3, 'b@x', 2), "
-      "  (4, 'd@x', 40), "
-      "  (4, 'd2@x', 41), "
-      "  (5, NULL, 50), "
-      "  (6, NULL, 60) "
-      "ON CONFLICT DO NOTHING RETURNING id, email, v");
+  QueryResult dn1 = MustExec(*env.session,
+                             "INSERT INTO users VALUES "
+                             "  (1, 'new1@x', 1), "
+                             "  (3, 'b@x', 2), "
+                             "  (4, 'd@x', 40), "
+                             "  (4, 'd2@x', 41), "
+                             "  (5, NULL, 50), "
+                             "  (6, NULL, 60) "
+                             "ON CONFLICT DO NOTHING RETURNING id, email, v");
   EXPECT_EQ(dn1.command_tag, "INSERT 0 3");
   EXPECT_EQ(dn1.rows_affected, 3u);
   ASSERT_EQ(dn1.rows.size(), 3u);
@@ -284,16 +283,15 @@ TEST(UpsertAndJoinDmlTest,
   //    - id=1 (`v=10 < 15`): updates to `v = 10 + 5 = 15`, returned!
   //    - id=2 (`v=20 >= 15`): skipped by `WHERE`, NOT mutated, NOT returned!
   //    - id=7: inserted freshly (`v = 70`), returned!
-  QueryResult du1 = MustExec(
-      *env.session,
-      "INSERT INTO users AS u VALUES "
-      "  (1, 'a@x', 5), "
-      "  (2, 'b@x', 5), "
-      "  (7, 'g@x', 70) "
-      "ON CONFLICT (id) DO UPDATE "
-      "  SET v = u.v + EXCLUDED.v "
-      "  WHERE u.v < 15 "
-      "RETURNING u.id, u.v");
+  QueryResult du1 = MustExec(*env.session,
+                             "INSERT INTO users AS u VALUES "
+                             "  (1, 'a@x', 5), "
+                             "  (2, 'b@x', 5), "
+                             "  (7, 'g@x', 70) "
+                             "ON CONFLICT (id) DO UPDATE "
+                             "  SET v = u.v + EXCLUDED.v "
+                             "  WHERE u.v < 15 "
+                             "RETURNING u.id, u.v");
   EXPECT_EQ(du1.command_tag, "INSERT 0 2");
   ASSERT_EQ(du1.rows.size(), 2u);
   EXPECT_EQ(du1.rows[0][0].GetInt4(), 1);
@@ -311,19 +309,19 @@ TEST(UpsertAndJoinDmlTest,
   //    the row AND changing its PK (`id: 1 -> 101`) while keeping `email='a@x'`
   //    unchanged: verifies the unchanged non-NULL unique index value rewrites
   //    its embedded PK (`101`) so an index lookup on `email = 'a@x'` succeeds!
-  QueryResult du_pk = MustExec(
-      *env.session,
-      "INSERT INTO users VALUES (999, 'a@x', 500) "
-      "ON CONFLICT (email) DO UPDATE SET id = 101, v = EXCLUDED.v "
-      "RETURNING id, email, v");
+  QueryResult du_pk =
+      MustExec(*env.session,
+               "INSERT INTO users VALUES (999, 'a@x', 500) "
+               "ON CONFLICT (email) DO UPDATE SET id = 101, v = EXCLUDED.v "
+               "RETURNING id, email, v");
   EXPECT_EQ(du_pk.command_tag, "INSERT 0 1");
   ASSERT_EQ(du_pk.rows.size(), 1u);
   EXPECT_EQ(du_pk.rows[0][0].GetInt4(), 101);
   EXPECT_EQ(du_pk.rows[0][1].GetText(), "a@x");
   EXPECT_EQ(du_pk.rows[0][2].GetInt4(), 500);
 
-  QueryResult by_email = MustExec(
-      *env.session, "SELECT id, v FROM users WHERE email = 'a@x'");
+  QueryResult by_email =
+      MustExec(*env.session, "SELECT id, v FROM users WHERE email = 'a@x'");
   ASSERT_EQ(by_email.rows.size(), 1u);
   EXPECT_EQ(by_email.rows[0][0].GetInt4(), 101);
   EXPECT_EQ(by_email.rows[0][1].GetInt4(), 500);
@@ -331,11 +329,11 @@ TEST(UpsertAndJoinDmlTest,
   // 6. Intra-statement vacated-key reuse:
   //    Row 1 conflicts on `id=2`, shifts its PK `2 -> 202` (vacating `id=2`);
   //    Row 2 in the SAME statement inserts fresh `id=2` cleanly!
-  QueryResult reuse = MustExec(
-      *env.session,
-      "INSERT INTO users VALUES (2, 'b@x', 222), (2, 'b_new@x', 2) "
-      "ON CONFLICT (id) DO UPDATE SET id = 202, v = EXCLUDED.v "
-      "RETURNING id, email, v");
+  QueryResult reuse =
+      MustExec(*env.session,
+               "INSERT INTO users VALUES (2, 'b@x', 222), (2, 'b_new@x', 2) "
+               "ON CONFLICT (id) DO UPDATE SET id = 202, v = EXCLUDED.v "
+               "RETURNING id, email, v");
   EXPECT_EQ(reuse.command_tag, "INSERT 0 2");
   ASSERT_EQ(reuse.rows.size(), 2u);
   EXPECT_EQ(reuse.rows[0][0].GetInt4(), 202);
@@ -351,12 +349,12 @@ TEST(UpsertAndJoinDmlTest,
   // 8. Keyless table with unique secondary index `ON CONFLICT ON CONSTRAINT`
   //    preserves hidden `_rowid` and excludes it from `RETURNING *`.
   MustExec(*env.session, "INSERT INTO keyless_u VALUES ('k1', 10)");
-  QueryResult kl_up = MustExec(
-      *env.session,
-      "INSERT INTO keyless_u VALUES ('k1', 99), ('k2', 20) "
-      "ON CONFLICT ON CONSTRAINT uq_keyless_code "
-      "  DO UPDATE SET v = keyless_u.v + EXCLUDED.v "
-      "RETURNING *");
+  QueryResult kl_up =
+      MustExec(*env.session,
+               "INSERT INTO keyless_u VALUES ('k1', 99), ('k2', 20) "
+               "ON CONFLICT ON CONSTRAINT uq_keyless_code "
+               "  DO UPDATE SET v = keyless_u.v + EXCLUDED.v "
+               "RETURNING *");
   EXPECT_EQ(kl_up.command_tag, "INSERT 0 2");
   ASSERT_EQ(kl_up.columns.size(), 2u);
   ASSERT_EQ(kl_up.rows.size(), 2u);
@@ -374,8 +372,7 @@ TEST(UpsertAndJoinDmlTest,
 //      NOTHING` inserts the new row cleanly instead of dropping it on stale
 //      snapshot visibility.
 //   3. Concurrent `REPEATABLE READ` conflicting commit raises `40001`.
-TEST(UpsertAndJoinDmlTest,
-     OnConflictConcurrentReadCommittedAndRepeatableRead) {
+TEST(UpsertAndJoinDmlTest, OnConflictConcurrentReadCommittedAndRepeatableRead) {
   P21bTestDb env("on_conflict_conc");
 
   MustExec(*env.session, "CREATE TABLE counters (id INT PRIMARY KEY, v INT)");
@@ -397,11 +394,11 @@ TEST(UpsertAndJoinDmlTest,
   std::promise<QueryResult> upsert_promise;
   auto upsert_future = upsert_promise.get_future();
   std::thread t_upsert([&]() {
-    QueryResult qr = MustExec(
-        *s2,
-        "INSERT INTO counters VALUES (1, 5) "
-        "ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v "
-        "RETURNING id, v");
+    QueryResult qr =
+        MustExec(*s2,
+                 "INSERT INTO counters VALUES (1, 5) "
+                 "ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v "
+                 "RETURNING id, v");
     upsert_promise.set_value(std::move(qr));
   });
 
@@ -424,10 +421,10 @@ TEST(UpsertAndJoinDmlTest,
   std::promise<QueryResult> del_ins_promise;
   auto del_ins_future = del_ins_promise.get_future();
   std::thread t_del_ins([&]() {
-    QueryResult qr = MustExec(
-        *s2,
-        "INSERT INTO counters VALUES (1, 99) ON CONFLICT DO NOTHING "
-        "RETURNING id, v");
+    QueryResult qr =
+        MustExec(*s2,
+                 "INSERT INTO counters VALUES (1, 99) ON CONFLICT DO NOTHING "
+                 "RETURNING id, v");
     del_ins_promise.set_value(std::move(qr));
   });
 
@@ -471,10 +468,10 @@ TEST(UpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
   //    small_s.id` uses an equi-join (`MergeJoin` on PK-ordered scans or
   //    `HashJoin`) and prunes `unused_a` / `unused_b` / `tag` from `small_s`
   //    while keeping ALL `big_t` columns intact.
-  const std::string upd_exp = MustExplain(
-      *env.session,
-      "EXPLAIN UPDATE big_t SET v = small_s.v "
-      "FROM small_s WHERE big_t.id = small_s.id");
+  const std::string upd_exp =
+      MustExplain(*env.session,
+                  "EXPLAIN UPDATE big_t SET v = small_s.v "
+                  "FROM small_s WHERE big_t.id = small_s.id");
   EXPECT_NE(upd_exp.find("Update big_t"), std::string::npos) << upd_exp;
   EXPECT_TRUE(upd_exp.find("MergeJoin") != std::string::npos ||
               upd_exp.find("HashJoin") != std::string::npos)
@@ -493,10 +490,10 @@ TEST(UpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
       << upd_idx_exp;
 
   // 3. `DELETE ... USING ... RETURNING` exposes both target and `USING` cols.
-  const std::string del_exp = MustExplain(
-      *env.session,
-      "EXPLAIN DELETE FROM big_t AS t USING small_s AS s "
-      "WHERE t.id = s.id RETURNING t.id, s.tag");
+  const std::string del_exp =
+      MustExplain(*env.session,
+                  "EXPLAIN DELETE FROM big_t AS t USING small_s AS s "
+                  "WHERE t.id = s.id RETURNING t.id, s.tag");
   EXPECT_NE(del_exp.find("Projection (id, tag)"), std::string::npos) << del_exp;
   EXPECT_NE(del_exp.find("Delete from big_t (returning=true)"),
             std::string::npos)
@@ -573,9 +570,10 @@ TEST(UpsertAndJoinDmlTest,
            "tag TEXT)");
   MustExec(*env.session, "CREATE TABLE keyless_t (a INT, b TEXT)");
 
-  MustExec(*env.session,
-           "INSERT INTO items VALUES "
-           "  (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three'), (4, 40, 'four')");
+  MustExec(
+      *env.session,
+      "INSERT INTO items VALUES "
+      "  (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three'), (4, 40, 'four')");
   // Notice `item_id = 1` appears TWICE (`k=10` and `k=11`) to test dedup!
   MustExec(*env.session,
            "INSERT INTO deltas VALUES "
@@ -586,11 +584,10 @@ TEST(UpsertAndJoinDmlTest,
   // 1. `UPDATE ... FROM ... RETURNING t.id, t.v, s.tag` with duplicate match
   //    on `id = 1`: `id = 1` must be updated AT MOST ONCE (not `10 + 5 + 50`),
   //    and `id = 2` updated to `27`, returning exactly 2 rows (`UPDATE 2`).
-  QueryResult u1 = MustExec(
-      *env.session,
-      "UPDATE items AS t SET v = t.v + s.dv "
-      "FROM deltas AS s WHERE t.id = s.item_id "
-      "RETURNING t.id, t.v, s.tag");
+  QueryResult u1 = MustExec(*env.session,
+                            "UPDATE items AS t SET v = t.v + s.dv "
+                            "FROM deltas AS s WHERE t.id = s.item_id "
+                            "RETURNING t.id, t.v, s.tag");
   EXPECT_EQ(u1.command_tag, "UPDATE 2");
   EXPECT_EQ(u1.rows_affected, 2u);
   ASSERT_EQ(u1.rows.size(), 2u);
@@ -610,16 +607,17 @@ TEST(UpsertAndJoinDmlTest,
   EXPECT_EQ(v2_seen, 27);
 
   // 2. Slow-path PK-shifting `UPDATE ... FROM ... RETURNING t.id, t.label, s.tag`.
-  MustExec(*env.session,
-           "CREATE TABLE pk_map (old_id INT PRIMARY KEY, new_id INT, tag TEXT)");
+  MustExec(
+      *env.session,
+      "CREATE TABLE pk_map (old_id INT PRIMARY KEY, new_id INT, tag TEXT)");
   MustExec(*env.session,
            "INSERT INTO pk_map VALUES (3, 300, 'm3'), (4, 400, 'm4')");
 
-  QueryResult u_slow = MustExec(
-      *env.session,
-      "UPDATE items AS t SET id = m.new_id, label = m.tag "
-      "FROM pk_map AS m WHERE t.id = m.old_id "
-      "RETURNING t.id, t.label, m.tag");
+  QueryResult u_slow =
+      MustExec(*env.session,
+               "UPDATE items AS t SET id = m.new_id, label = m.tag "
+               "FROM pk_map AS m WHERE t.id = m.old_id "
+               "RETURNING t.id, t.label, m.tag");
   EXPECT_EQ(u_slow.command_tag, "UPDATE 2");
   ASSERT_EQ(u_slow.rows.size(), 2u);
   std::unordered_set<int32_t> moved_ids;
@@ -646,21 +644,21 @@ TEST(UpsertAndJoinDmlTest,
   EXPECT_EQ(rem.rows[1][0].GetInt4(), 400);
 
   // 4. `WITH ... UPDATE` and `WITH ... DELETE` end-to-end.
-  QueryResult wu = MustExec(
-      *env.session,
-      "WITH bump AS (SELECT 300 AS target_id, 999 AS new_v) "
-      "UPDATE items SET v = bump.new_v FROM bump "
-      "WHERE items.id = bump.target_id RETURNING items.id, items.v");
+  QueryResult wu =
+      MustExec(*env.session,
+               "WITH bump AS (SELECT 300 AS target_id, 999 AS new_v) "
+               "UPDATE items SET v = bump.new_v FROM bump "
+               "WHERE items.id = bump.target_id RETURNING items.id, items.v");
   EXPECT_EQ(wu.command_tag, "UPDATE 1");
   ASSERT_EQ(wu.rows.size(), 1u);
   EXPECT_EQ(wu.rows[0][0].GetInt4(), 300);
   EXPECT_EQ(wu.rows[0][1].GetInt4(), 999);
 
-  QueryResult wd = MustExec(
-      *env.session,
-      "WITH gone AS (SELECT 400 AS target_id) "
-      "DELETE FROM items USING gone WHERE items.id = gone.target_id "
-      "RETURNING items.id");
+  QueryResult wd =
+      MustExec(*env.session,
+               "WITH gone AS (SELECT 400 AS target_id) "
+               "DELETE FROM items USING gone WHERE items.id = gone.target_id "
+               "RETURNING items.id");
   EXPECT_EQ(wd.command_tag, "DELETE 1");
   ASSERT_EQ(wd.rows.size(), 1u);
   EXPECT_EQ(wd.rows[0][0].GetInt4(), 400);
@@ -668,19 +666,19 @@ TEST(UpsertAndJoinDmlTest,
   // 5. Keyless table `UPDATE ... FROM` and `DELETE ... USING` (`RETURNING *`
   //    never leaks `_rowid`).
   MustExec(*env.session, "INSERT INTO keyless_t VALUES (300, 'init')");
-  QueryResult klu = MustExec(
-      *env.session,
-      "UPDATE keyless_t SET b = items.label FROM items "
-      "WHERE keyless_t.a = items.id RETURNING keyless_t.*");
+  QueryResult klu =
+      MustExec(*env.session,
+               "UPDATE keyless_t SET b = items.label FROM items "
+               "WHERE keyless_t.a = items.id RETURNING keyless_t.*");
   EXPECT_EQ(klu.command_tag, "UPDATE 1");
   ASSERT_EQ(klu.columns.size(), 2u);
   ASSERT_EQ(klu.rows.size(), 1u);
   EXPECT_EQ(klu.rows[0][1].GetText(), "m3");
 
-  QueryResult kld = MustExec(
-      *env.session,
-      "DELETE FROM keyless_t USING items WHERE keyless_t.a = items.id "
-      "RETURNING keyless_t.*");
+  QueryResult kld =
+      MustExec(*env.session,
+               "DELETE FROM keyless_t USING items WHERE keyless_t.a = items.id "
+               "RETURNING keyless_t.*");
   EXPECT_EQ(kld.command_tag, "DELETE 1");
   ASSERT_EQ(kld.columns.size(), 2u);
   ASSERT_EQ(kld.rows.size(), 1u);
@@ -723,17 +721,17 @@ TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
   // Finding 2: Non-default column ordering (`DESC`, `NULLS FIRST`, `ASC`) in
   // `ON CONFLICT` arbiter must be rejected with `0A000`.
   ExpectError(*env.session,
-            "INSERT INTO users VALUES (1, 'a@x', 10) "
-            "ON CONFLICT (email DESC) DO NOTHING",
-            SqlState::FEATURE_NOT_SUPPORTED);
+              "INSERT INTO users VALUES (1, 'a@x', 10) "
+              "ON CONFLICT (email DESC) DO NOTHING",
+              SqlState::FEATURE_NOT_SUPPORTED);
   ExpectError(*env.session,
-            "INSERT INTO users VALUES (1, 'a@x', 10) "
-            "ON CONFLICT (email NULLS FIRST) DO NOTHING",
-            SqlState::FEATURE_NOT_SUPPORTED);
+              "INSERT INTO users VALUES (1, 'a@x', 10) "
+              "ON CONFLICT (email NULLS FIRST) DO NOTHING",
+              SqlState::FEATURE_NOT_SUPPORTED);
   ExpectError(*env.session,
-            "INSERT INTO users VALUES (1, 'a@x', 10) "
-            "ON CONFLICT (email ASC) DO NOTHING",
-            SqlState::FEATURE_NOT_SUPPORTED);
+              "INSERT INTO users VALUES (1, 'a@x', 10) "
+              "ON CONFLICT (email ASC) DO NOTHING",
+              SqlState::FEATURE_NOT_SUPPORTED);
 
   // Finding 1a: Concurrent `ON CONFLICT (id)` inserting `(1, 'a@x', 10)` vs
   // `READ COMMITTED` `ON CONFLICT (email) DO UPDATE` inserting `(2, 'a@x', 20)`
@@ -805,9 +803,9 @@ TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
   std::promise<Result<std::vector<QueryResult>>> p3;
   auto f3 = p3.get_future();
   std::thread t3([&]() {
-    p3.set_value(s_rc->Execute(
-        "INSERT INTO users VALUES (11, 'b@x', 77) "
-        "ON CONFLICT (email) DO NOTHING RETURNING id"));
+    p3.set_value(
+        s_rc->Execute("INSERT INTO users VALUES (11, 'b@x', 77) "
+                      "ON CONFLICT (email) DO NOTHING RETURNING id"));
   });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -849,31 +847,30 @@ TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
   MustExec(*env.session,
            "CREATE TABLE comp (a INT, b INT, v INT, PRIMARY KEY (a, b))");
   MustExec(*env.session, "INSERT INTO comp VALUES (1, 2, 10)");
-  QueryResult comp_up = MustExec(
-      *env.session,
-      "INSERT INTO comp VALUES (1, 2, 5) "
-      "ON CONFLICT (b, a) DO UPDATE SET v = comp.v + EXCLUDED.v "
-      "RETURNING a, b, v");
+  QueryResult comp_up =
+      MustExec(*env.session,
+               "INSERT INTO comp VALUES (1, 2, 5) "
+               "ON CONFLICT (b, a) DO UPDATE SET v = comp.v + EXCLUDED.v "
+               "RETURNING a, b, v");
   ASSERT_EQ(comp_up.rows.size(), 1u);
   EXPECT_EQ(comp_up.rows[0][2].GetInt4(), 15);
 
   ExpectError(*env.session,
-            "INSERT INTO comp VALUES (1, 2, 5) "
-            "ON CONFLICT (a, a) DO NOTHING",
-            SqlState::SYNTAX_ERROR);
+              "INSERT INTO comp VALUES (1, 2, 5) "
+              "ON CONFLICT (a, a) DO NOTHING",
+              SqlState::SYNTAX_ERROR);
   ExpectError(*env.session,
-            "INSERT INTO comp VALUES (1, 2, 5) "
-            "ON CONFLICT (a, b) DO UPDATE SET v = 1, v = 2",
-            SqlState::SYNTAX_ERROR);
+              "INSERT INTO comp VALUES (1, 2, 5) "
+              "ON CONFLICT (a, b) DO UPDATE SET v = 1, v = 2",
+              SqlState::SYNTAX_ERROR);
   MustExec(*env.session, "CREATE TABLE keyless_err (a INT)");
   ExpectError(*env.session,
-            "INSERT INTO keyless_err VALUES (1) "
-            "ON CONFLICT (_rowid) DO NOTHING",
-            SqlState::UNDEFINED_COLUMN);
+              "INSERT INTO keyless_err VALUES (1) "
+              "ON CONFLICT (_rowid) DO NOTHING",
+              SqlState::UNDEFINED_COLUMN);
 
   // Correlated subquery inside `DO UPDATE SET` and `INSERT ... SELECT` + `WITH`.
-  MustExec(*env.session,
-           "CREATE TABLE weights (k INT PRIMARY KEY, w INT)");
+  MustExec(*env.session, "CREATE TABLE weights (k INT PRIMARY KEY, w INT)");
   MustExec(*env.session, "INSERT INTO weights VALUES (1, 7), (2, 11)");
   QueryResult corr_up = MustExec(
       *env.session,
@@ -902,19 +899,18 @@ TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
   MustExec(*env.session,
            "CREATE TABLE sp_s (old_id INT PRIMARY KEY, new_id INT, tag TEXT)");
   for (int i = 1; i <= 60; ++i) {
-    MustExec(*env.session,
-             "INSERT INTO sp_t VALUES (" + std::to_string(i) + ", 'row_" +
-                 std::to_string(i) + "_padding_for_spill')");
-    MustExec(*env.session,
-             "INSERT INTO sp_s VALUES (" + std::to_string(i) + ", " +
-                 std::to_string(i + 1000) + ", 'tag_" + std::to_string(i) +
-                 "')");
+    MustExec(*env.session, "INSERT INTO sp_t VALUES (" + std::to_string(i) +
+                               ", 'row_" + std::to_string(i) +
+                               "_padding_for_spill')");
+    MustExec(*env.session, "INSERT INTO sp_s VALUES (" + std::to_string(i) +
+                               ", " + std::to_string(i + 1000) + ", 'tag_" +
+                               std::to_string(i) + "')");
   }
 
-  QueryResult sp_upd = MustExec(
-      *env.session,
-      "UPDATE sp_t AS t SET id = s.new_id FROM sp_s AS s "
-      "WHERE t.id = s.old_id RETURNING t.id, t.payload, s.tag");
+  QueryResult sp_upd =
+      MustExec(*env.session,
+               "UPDATE sp_t AS t SET id = s.new_id FROM sp_s AS s "
+               "WHERE t.id = s.old_id RETURNING t.id, t.payload, s.tag");
   EXPECT_EQ(sp_upd.command_tag, "UPDATE 60");
   ASSERT_EQ(sp_upd.rows.size(), 60u);
   std::unordered_set<int32_t> sp_ids;
@@ -930,10 +926,10 @@ TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
 
   // Target-side `IndexScan` in `UPDATE ... FROM` (selective PK predicate on
   // target table).
-  QueryResult exp_tgt_idx = MustExec(
-      *env.session,
-      "EXPLAIN UPDATE sp_t SET payload = sp_s.tag FROM sp_s "
-      "WHERE sp_t.id = 1001 AND sp_s.old_id = 1");
+  QueryResult exp_tgt_idx =
+      MustExec(*env.session,
+               "EXPLAIN UPDATE sp_t SET payload = sp_s.tag FROM sp_s "
+               "WHERE sp_t.id = 1001 AND sp_s.old_id = 1");
   std::string exp_text;
   for (const auto& r : exp_tgt_idx.rows) {
     exp_text += r[0].GetText() + "\n";

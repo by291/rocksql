@@ -267,8 +267,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           uint64_t row_hash = 0;
           bool have_row_hash = false;
           if (dedup_build_keys) {
-            if (Status st = build_layout.DeserializeRowToBuffer(
-                    payload, &dedup_row_buf);
+            if (Status st = build_layout.DeserializeRowToBuffer(payload,
+                                                                &dedup_row_buf);
                 !st.ok()) {
               Cleanup();
               return st;
@@ -503,9 +503,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                   cp_handle = child_probes.TakePartition(c);
                 }
 
-                pending_pairs.push_back(PendingPair{std::move(cb_handle),
-                                                    std::move(cp_handle),
-                                                    next_depth});
+                pending_pairs.push_back(PendingPair{
+                    std::move(cb_handle), std::move(cp_handle), next_depth});
               }
 
               child_builds.ReleaseWriteBuffers();
@@ -595,8 +594,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
         if (skew_slice_mode) {
           ++skew_slice_count;
-          skew_max_build_rows = std::max<uint64_t>(
-              skew_max_build_rows, build_tuples->RowCount());
+          skew_max_build_rows =
+              std::max<uint64_t>(skew_max_build_rows, build_tuples->RowCount());
         }
 
         if (skew_slice_mode && skew_slice_has_more &&
@@ -797,9 +796,9 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               &spilled_probe_local);
         } else {
           suppress_unmatched_probe = (skew_slice_mode && probe_outer);
-          probe_res = ProbeBatch(
-              key_span, payload_span, spilled_probe_chunk.size(), output,
-              active_pair_seed, &spilled_probe_local);
+          probe_res =
+              ProbeBatch(key_span, payload_span, spilled_probe_chunk.size(),
+                         output, active_pair_seed, &spilled_probe_local);
           if (probe_res.ok() && suppress_unmatched_probe &&
               probe_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
             const size_t n = spilled_probe_local.probe_matched.size();
@@ -859,9 +858,9 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         const size_t out_row = spilled_probe_local.build_gather_ids.size();
         if (out_row > 0) {
           if (build_cols > 0) {
-            build_tuples->GatherColumns(
-                spilled_probe_local.build_gather_ids, k, build_cols, output, 0,
-                build_offset, &spilled_probe_local.gather_row_ptrs);
+            build_tuples->GatherColumns(spilled_probe_local.build_gather_ids, k,
+                                        build_cols, output, 0, build_offset,
+                                        &spilled_probe_local.gather_row_ptrs);
           }
           if (build_outer && probe_cols > 0) {
             for (size_t c = 0; c < probe_cols; ++c) {
@@ -1052,8 +1051,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
 
     local_state_ = std::make_shared<HashJoinState>(
         parent_->exec_ctx, parent_->telemetry, parent_->plan_node, worker_wm);
-    local_state_->tracker.AttachStageGroup(
-        parent_->tracker.EnsureStageGroup());
+    local_state_->tracker.AttachStageGroup(parent_->tracker.EnsureStageGroup());
 
     CloneJoinWorkerMetadata(*parent_, local_state_.get());
     local_state_->key_types = parent_->key_types;
@@ -1120,8 +1118,8 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
       // `parent_->null_key_build_handle`, stream NULL-padded unmatched build
       // rows straight out of it.
       if (streaming_null_keys_) {
-        auto rows_res = StreamUnmatchedSpillBuildBatch(
-            *parent_, null_key_reader_, output);
+        auto rows_res =
+            StreamUnmatchedSpillBuildBatch(*parent_, null_key_reader_, output);
         if (!rows_res.ok()) {
           Close();
           return rows_res.status();
@@ -1228,8 +1226,8 @@ namespace hash_join_detail {
 
 std::unique_ptr<PhysicalOperator> MakeSpilledHashJoinDrainWorker(
     std::shared_ptr<HashJoinState> shared_state, uint32_t drain_workers) {
-  return std::make_unique<SpilledHashJoinDrainWorkerOp>(
-      std::move(shared_state), drain_workers);
+  return std::make_unique<SpilledHashJoinDrainWorkerOp>(std::move(shared_state),
+                                                        drain_workers);
 }
 
 }  // namespace hash_join_detail

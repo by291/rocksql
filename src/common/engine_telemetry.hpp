@@ -123,8 +123,8 @@ class EngineTelemetryProvider {
  public:
   virtual ~EngineTelemetryProvider() = default;
 
-  [[nodiscard]] virtual std::vector<MemoryPoolSnapshotRow>
-  SnapshotMemoryPools() const = 0;
+  [[nodiscard]] virtual std::vector<MemoryPoolSnapshotRow> SnapshotMemoryPools()
+      const = 0;
 
   [[nodiscard]] virtual StorageStatsSnapshot SnapshotStorageStats() const = 0;
 

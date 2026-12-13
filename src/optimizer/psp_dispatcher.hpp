@@ -33,7 +33,7 @@ enum class PspSelectivityBucket : uint8_t {
 // Discriminator for single-predicate, paired two-sided range, and `= ANY($p)`
 // array-parameter PSP specs.
 enum class PspSpecKind : uint8_t {
-  SINGLE = 0,      // `col <op> $p` (`EQ`, `LT`, `LTE`, `GT`, `GTE`) or `IN` item
+  SINGLE = 0,  // `col <op> $p` (`EQ`, `LT`, `LTE`, `GT`, `GTE`) or `IN` item
   RANGE_PAIR = 1,  // `col >/>= $p_low AND col </<= $p_high` (`BETWEEN`)
   ANY_ARRAY = 2,   // `col = ANY($p)` where `$p` is a bound `ARRAY` parameter
 };
@@ -80,8 +80,8 @@ struct PspStatementProfile {
 // Classifies `bound_params` against `profile` into a packed 2-bit-per-spec
 // `uint32_t` bucket key using `CostModel::EstimateColumnParamSelectivity` and
 // `CostModel::EstimateColumnRangeSelectivity`.
-[[nodiscard]] uint32_t ClassifyPspBucket(
-    const PspStatementProfile& profile, const std::vector<Value>& bound_params,
-    const CatalogView& catalog);
+[[nodiscard]] uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
+                                         const std::vector<Value>& bound_params,
+                                         const CatalogView& catalog);
 
 }  // namespace rocksql

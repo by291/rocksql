@@ -131,10 +131,7 @@ enum class JoinType {
 };
 
 // Discriminator for immutable recursive metadata attached to `LogicalType`.
-enum class ExtraTypeInfoKind : uint8_t {
-  ARRAY = 1,
-  STRUCT = 2
-};
+enum class ExtraTypeInfoKind : uint8_t { ARRAY = 1, STRUCT = 2 };
 
 // Base class for immutable recursive metadata attached to composite
 // `LogicalType` instances via `std::shared_ptr<const ExtraTypeInfo>`.
@@ -144,8 +141,8 @@ struct ExtraTypeInfo {
   explicit ExtraTypeInfo(ExtraTypeInfoKind k) noexcept : kind(k) {}
   virtual ~ExtraTypeInfo() = default;
 
-  [[nodiscard]] virtual bool Equals(const ExtraTypeInfo& other) const noexcept =
-      0;
+  [[nodiscard]] virtual bool Equals(
+      const ExtraTypeInfo& other) const noexcept = 0;
 };
 
 struct ArrayTypeInfo;
@@ -227,8 +224,8 @@ struct LogicalType {
 
   // True for arithmetic numeric types (INT4, INT8, NUMERIC, FLOAT8).
   [[nodiscard]] bool IsNumeric() const noexcept {
-    return id == TypeId::INT4 || id == TypeId::INT8 ||
-           id == TypeId::NUMERIC || id == TypeId::FLOAT8;
+    return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::NUMERIC ||
+           id == TypeId::FLOAT8;
   }
 
   // True strictly for `StringHeap`-backed variable-length byte/text types
@@ -264,8 +261,7 @@ struct ArrayTypeInfo final : ExtraTypeInfo {
   LogicalType elem_type;
 
   explicit ArrayTypeInfo(LogicalType elem) noexcept
-      : ExtraTypeInfo(ExtraTypeInfoKind::ARRAY),
-        elem_type(std::move(elem)) {}
+      : ExtraTypeInfo(ExtraTypeInfoKind::ARRAY), elem_type(std::move(elem)) {}
 
   [[nodiscard]] bool Equals(const ExtraTypeInfo& other) const noexcept override;
 };

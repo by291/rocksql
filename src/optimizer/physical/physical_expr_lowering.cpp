@@ -43,51 +43,51 @@ Status StampClonedSubqueryOuterSlots(
           return;
         }
 
-        VisitBoundExprMut(*e, [cur_depth, &outer_slots,
-                               &err](BoundExpr& node) -> bool {
-          if (!err.ok()) {
-            return false;
-          }
-
-          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-            if (oref.outer_depth == cur_depth) {
-              if (!oref.binding.IsValid()) {
-                err = Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "LowerBoundExprToPhysical: BoundOuterColRefExpr missing "
-                    "ColumnBinding for '" +
-                        oref.col_name + "'");
+        VisitBoundExprMut(
+            *e, [cur_depth, &outer_slots, &err](BoundExpr& node) -> bool {
+              if (!err.ok()) {
                 return false;
               }
 
-              const auto it = outer_slots.find(oref.binding);
-              if (it == outer_slots.end()) {
-                err = Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "LowerBoundExprToPhysical: unresolved outer "
-                    "ColumnBinding (" +
-                        std::to_string(oref.binding.table_index) + ", " +
-                        std::to_string(oref.binding.column_index) + ") for '" +
-                        oref.col_name + "'");
-                return false;
-              }
-              oref.outer_col_idx = it->second;
-            }
-          } else if (node.kind == BoundExprKind::SUBQUERY) {
-            auto& sub = static_cast<BoundSubqueryExpr&>(node);
-            if (sub.subquery != nullptr) {
-              Status nested = StampClonedSubqueryOuterSlots(
-                  sub.subquery.get(), cur_depth + 1, outer_slots);
-              if (!nested.ok()) {
-                err = std::move(nested);
-                return false;
-              }
-            }
-          }
+              if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+                auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+                if (oref.outer_depth == cur_depth) {
+                  if (!oref.binding.IsValid()) {
+                    err = Status::Error(SqlState::INTERNAL_ERROR,
+                                        "LowerBoundExprToPhysical: "
+                                        "BoundOuterColRefExpr missing "
+                                        "ColumnBinding for '" +
+                                            oref.col_name + "'");
+                    return false;
+                  }
 
-          return true;
-        });
+                  const auto it = outer_slots.find(oref.binding);
+                  if (it == outer_slots.end()) {
+                    err = Status::Error(
+                        SqlState::INTERNAL_ERROR,
+                        "LowerBoundExprToPhysical: unresolved outer "
+                        "ColumnBinding (" +
+                            std::to_string(oref.binding.table_index) + ", " +
+                            std::to_string(oref.binding.column_index) +
+                            ") for '" + oref.col_name + "'");
+                    return false;
+                  }
+                  oref.outer_col_idx = it->second;
+                }
+              } else if (node.kind == BoundExprKind::SUBQUERY) {
+                auto& sub = static_cast<BoundSubqueryExpr&>(node);
+                if (sub.subquery != nullptr) {
+                  Status nested = StampClonedSubqueryOuterSlots(
+                      sub.subquery.get(), cur_depth + 1, outer_slots);
+                  if (!nested.ok()) {
+                    err = std::move(nested);
+                    return false;
+                  }
+                }
+              }
+
+              return true;
+            });
       });
 
   return err;
@@ -105,8 +105,8 @@ Status CollectSubqueryOuterSlotFingerprint(
   Status err = Status::Ok();
   VisitBoundSelectAtDepth(
       sel, base_depth,
-      [&input_slots, &outer_slot_stack, out_fingerprint,
-       &err](const BoundExpr& expr, uint32_t cur_depth) -> bool {
+      [&input_slots, &outer_slot_stack, out_fingerprint, &err](
+          const BoundExpr& expr, uint32_t cur_depth) -> bool {
         if (!err.ok()) {
           return false;
         }
@@ -180,8 +180,8 @@ Status CollectSubqueryOuterSlotFingerprint(
 Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
     const BoundExpr& expr, const planner_detail::SlotMap* input_slots,
     const planner_detail::LowerContext* lctx) {
-  auto lower_child = [&](const BoundExpr* child)
-      -> Result<std::unique_ptr<PhysicalExpr>> {
+  auto lower_child =
+      [&](const BoundExpr* child) -> Result<std::unique_ptr<PhysicalExpr>> {
     if (child == nullptr) {
       return std::unique_ptr<PhysicalExpr>{};
     }
@@ -635,10 +635,9 @@ Result<PhysicalWindowSpec> LowerWindowSpec(
   // Per-window `partition_by` and `order_by` are intentionally dropped here:
   // they are stored once on `PhysicalWindowNode` so subqueries inside window
   // clauses are never lowered or labeled twice.
-  return PhysicalWindowSpec(win.win_kind, win.agg_func, win.return_type,
-                            std::move(args_res).value(), win.is_star,
-                            std::move(filter_res).value(),
-                            std::move(phys_frame));
+  return PhysicalWindowSpec(
+      win.win_kind, win.agg_func, win.return_type, std::move(args_res).value(),
+      win.is_star, std::move(filter_res).value(), std::move(phys_frame));
 }
 
 Result<std::vector<PhysicalWindowSpec>> LowerWindowSpecList(
@@ -761,8 +760,8 @@ Result<PhysicalIndexScanSpec> LowerIndexScanSpec(
     pr.eq_prefix_exprs = std::move(eq_res).value();
 
     if (r.range_low.has_value()) {
-      auto low_res = LowerBoundExprToPhysical(r.range_low->expr.get(),
-                                              input_slots, lctx);
+      auto low_res =
+          LowerBoundExprToPhysical(r.range_low->expr.get(), input_slots, lctx);
       if (!low_res.ok()) {
         return low_res.status();
       }
@@ -771,8 +770,8 @@ Result<PhysicalIndexScanSpec> LowerIndexScanSpec(
     }
 
     if (r.range_high.has_value()) {
-      auto high_res = LowerBoundExprToPhysical(r.range_high->expr.get(),
-                                               input_slots, lctx);
+      auto high_res =
+          LowerBoundExprToPhysical(r.range_high->expr.get(), input_slots, lctx);
       if (!high_res.ok()) {
         return high_res.status();
       }

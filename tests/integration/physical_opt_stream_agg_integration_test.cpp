@@ -70,7 +70,8 @@ std::string ExplainText(Session& sess, const std::string& sql,
   return out;
 }
 
-TEST(PhysicalOptStreamAggIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNullableRows) {
+TEST(PhysicalOptStreamAggIntegrationTest,
+     ExplainAnalyzeIndexMinMaxTenThousandNullableRows) {
   const auto dir = MakeFreshDir("minmax_10k");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -134,8 +135,9 @@ TEST(PhysicalOptStreamAggIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNu
   const std::string off_plan =
       ExplainText(*sess, "SELECT MIN(v_asc) FROM telemetry");
   EXPECT_EQ(off_plan.find("Limit (limit=1)"), std::string::npos) << off_plan;
-  EXPECT_EQ(ExecOk(*sess, "SELECT MIN(v_asc) FROM telemetry").rows[0][0].GetInt4(),
-            7001);
+  EXPECT_EQ(
+      ExecOk(*sess, "SELECT MIN(v_asc) FROM telemetry").rows[0][0].GetInt4(),
+      7001);
   ExecOk(*sess, "SET enable_indexscan = on");
 
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
@@ -268,10 +270,10 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   //    verify BOTH that the cached generic plan retains `Limit (limit=1) ->
   //    IndexScan` (via `EXPLAIN` with `$1`) AND executes accurately across
   //    valid groups, empty group, and SQL NULL!
-  ASSERT_TRUE(sess->Parse("s_explain_max_dept",
-                          "EXPLAIN SELECT MAX(amount) FROM sales WHERE dept = $1",
-                          {23})
-                  .ok());
+  ASSERT_TRUE(
+      sess->Parse("s_explain_max_dept",
+                  "EXPLAIN SELECT MAX(amount) FROM sales WHERE dept = $1", {23})
+          .ok());
   ASSERT_TRUE(
       sess->BindText("p_explain_max", "s_explain_max_dept", {"7"}).ok());
   auto explain_generic = sess->ExecutePortal("p_explain_max", 0);
@@ -291,8 +293,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   ASSERT_TRUE(sess->ClosePortal("p_explain_max").ok());
 
   ASSERT_TRUE(sess->Parse("s_max_dept",
-                          "SELECT MAX(amount) FROM sales WHERE dept = $1",
-                          {23})
+                          "SELECT MAX(amount) FROM sales WHERE dept = $1", {23})
                   .ok());
   for (int32_t d : {0, 3, 7, 9, 99}) {
     ASSERT_TRUE(
@@ -310,8 +311,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   }
 
   // NULL parameter -> returns single row `[NULL]`.
-  ASSERT_TRUE(sess->BindText("p_max_null", "s_max_dept", {std::nullopt})
-                  .ok());
+  ASSERT_TRUE(sess->BindText("p_max_null", "s_max_dept", {std::nullopt}).ok());
   auto null_res = sess->ExecutePortal("p_max_null", 0);
   ASSERT_TRUE(null_res.ok()) << null_res.status().message();
   ASSERT_EQ(null_res.value().rows.size(), 1u);
@@ -325,8 +325,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
                           {23})
                   .ok());
   for (int32_t lo : {0, 5, 8}) {
-    ASSERT_TRUE(
-        sess->BindText("p_sa", "s_sa_dept", {std::to_string(lo)}).ok());
+    ASSERT_TRUE(sess->BindText("p_sa", "s_sa_dept", {std::to_string(lo)}).ok());
     auto res = sess->ExecutePortal("p_sa", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), static_cast<size_t>(10 - lo));
@@ -370,16 +369,14 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   ExecOk(*sess2, "CREATE INDEX idx_items_k_tag ON items (k, tag)");
   ExecOk(*sess2, "ANALYZE items");
 
-  const std::string s1_plan =
-      ExplainText(*sess1, "SELECT MIN(k) FROM items");
+  const std::string s1_plan = ExplainText(*sess1, "SELECT MIN(k) FROM items");
   EXPECT_EQ(s1_plan.find("idx_items_k_tag"), std::string::npos) << s1_plan;
   EXPECT_EQ(ExecOk(*sess1, "SELECT MIN(k) FROM items").rows[0][0].GetInt4(), 0);
   ExecOk(*sess1, "COMMIT");
 
   // After commit, a new query in `sess1` sees `idx_items_k_tag` and uses
   // `Index-Only MIN/MAX`!
-  const std::string s1_after =
-      ExplainText(*sess1, "SELECT MIN(k) FROM items");
+  const std::string s1_after = ExplainText(*sess1, "SELECT MIN(k) FROM items");
   EXPECT_NE(s1_after.find("idx_items_k_tag"), std::string::npos) << s1_after;
   EXPECT_NE(s1_after.find("Limit (limit=1)"), std::string::npos) << s1_after;
 

@@ -68,9 +68,9 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
   return std::move(res.value().back());
 }
 
-void WaitUntilWaitingLockCount(LockManager* lm, size_t expected_waiting,
-                               std::chrono::milliseconds timeout =
-                                   std::chrono::milliseconds(3000)) {
+void WaitUntilWaitingLockCount(
+    LockManager* lm, size_t expected_waiting,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     size_t waiting = 0;
@@ -245,10 +245,10 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
         auto s = db->CreateSession();
         for (int i = 0; i < kTxnsPerWorker; ++i) {
           const int pk = w * kTxnsPerWorker + i + 1;
-          auto r1 = s->Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-          auto r2 =
-              s->Execute("UPDATE oltp_kv SET v = v + 1 WHERE id = " +
-                         std::to_string(pk));
+          auto r1 =
+              s->Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+          auto r2 = s->Execute("UPDATE oltp_kv SET v = v + 1 WHERE id = " +
+                               std::to_string(pk));
           auto r3 = s->Execute("COMMIT");
           if (!r1.ok() || !r2.ok() || !r3.ok()) {
             oltp_errors.fetch_add(1);
@@ -312,9 +312,8 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     ExecOk(*s_setup, "CREATE TABLE d_t4 (id INT PRIMARY KEY, v INT)");
 
     for (const char* t : {"a_t1", "b_t2", "c_t3", "d_t4"}) {
-      ExecOk(*s_setup,
-             std::string("INSERT INTO ") + t +
-                 " SELECT g, g FROM generate_series(1, 30) AS g");
+      ExecOk(*s_setup, std::string("INSERT INTO ") + t +
+                           " SELECT g, g FROM generate_series(1, 30) AS g");
     }
 
     // Create dead MVCC versions on `a_t1` so we can verify `VACUUM` reclaims

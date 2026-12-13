@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "server/mdl_extractor.hpp"
 #include "storage/rocks_engine.hpp"
@@ -67,7 +67,8 @@ TEST(MdlExtractorTest, SelectJoinsSubqueriesAndUnionExtractShareTargets) {
         "FROM (SELECT id FROM t_from) a, "
         "generate_series(1, (SELECT max(id) FROM t_func)) g "
         "WHERE a.id IN (SELECT id FROM t_in) "
-        "AND EXISTS (SELECT 1 FROM t_exists WHERE id = (SELECT min(id) FROM t_scalar))");
+        "AND EXISTS (SELECT 1 FROM t_exists WHERE id = (SELECT min(id) FROM "
+        "t_scalar))");
     auto targets = ExtractMdlTargets(*stmt);
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t_exists", RowLockMode::SHARE},
@@ -82,8 +83,8 @@ TEST(MdlExtractorTest, SelectJoinsSubqueriesAndUnionExtractShareTargets) {
 
   // UNION / UNION ALL branches.
   {
-    auto stmt = ParseOne(
-        "SELECT id FROM t_right UNION ALL SELECT id FROM t_left");
+    auto stmt =
+        ParseOne("SELECT id FROM t_right UNION ALL SELECT id FROM t_left");
     auto targets = ExtractMdlTargets(*stmt);
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t_left", RowLockMode::SHARE},
@@ -107,14 +108,12 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
   auto tmp = FreshTestDir("rocksql_mdl_cte_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(cat.get(), eng.get(),
-                                    MakeSimpleTableReq("public", "t1"))
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(cat.get(), eng.get(),
-                                    MakeSimpleTableReq("public", "t2"))
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                            MakeSimpleTableReq("public", "t1"))
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                            MakeSimpleTableReq("public", "t2"))
+                  .ok());
 
   // CTE named `t1` shadows real table `public.t1` -> zero MDL locks.
   {
@@ -182,19 +181,16 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
   auto cat = Catalog::Load(eng.get(), false).value();
   TxnManager txn_mgr(eng.get(), false);
 
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
-                                    MakeSimpleTableReq("public", "b_tbl"))
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
-                                    MakeSimpleTableReq("public", "a_tbl"))
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  cat.get(), &txn_mgr, MakeSimpleTableReq("public", "b_tbl"))
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  cat.get(), &txn_mgr, MakeSimpleTableReq("public", "a_tbl"))
+                  .ok());
   ASSERT_TRUE(test_helpers::TestCreateSchema(cat.get(), &txn_mgr, "s1").ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
-                                    MakeSimpleTableReq("s1", "c_tbl"))
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &txn_mgr,
+                                            MakeSimpleTableReq("s1", "c_tbl"))
+                  .ok());
 
   CreateIndexRequest idx_req;
   idx_req.schema_name = "public";
@@ -211,8 +207,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     std::vector<MdlLockTarget> exp_ins = {
         {LockResourceKind::RELATION, "public", "t1",
          RowLockMode::ROW_EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "t2",
-         RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*ins), exp_ins);
 
@@ -222,10 +217,8 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     std::vector<MdlLockTarget> exp_upd = {
         {LockResourceKind::RELATION, "public", "t1",
          RowLockMode::ROW_EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "t2",
-         RowLockMode::ACCESS_SHARE},
-        {LockResourceKind::RELATION, "public", "t3",
-         RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t3", RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*upd), exp_upd);
 
@@ -234,8 +227,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     std::vector<MdlLockTarget> exp_del = {
         {LockResourceKind::RELATION, "public", "t1",
          RowLockMode::ROW_EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "t2",
-         RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*del), exp_del);
   }
@@ -360,21 +352,18 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
   EXPECT_TRUE(
       ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), cat->View())
           .empty());
-  EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_stat_activity"),
-                        cat->View())
-          .empty());
+  EXPECT_TRUE(ExtractMdlTargets(*ParseOne("SELECT * FROM pg_stat_activity"),
+                                cat->View())
+                  .empty());
   EXPECT_TRUE(
       ExtractMdlTargets(*ParseOne("SELECT * FROM pg_class"), cat->View())
           .empty());
-  EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_catalog.pg_class"),
-                        cat->View())
-          .empty());
-  EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("CREATE TABLE pg_catalog.x (id INT)"),
-                        cat->View())
-          .empty());
+  EXPECT_TRUE(ExtractMdlTargets(*ParseOne("SELECT * FROM pg_catalog.pg_class"),
+                                cat->View())
+                  .empty());
+  EXPECT_TRUE(ExtractMdlTargets(*ParseOne("CREATE TABLE pg_catalog.x (id INT)"),
+                                cat->View())
+                  .empty());
   EXPECT_TRUE(
       ExtractMdlTargets(*ParseOne("DROP TABLE pg_catalog.x"), cat->View())
           .empty());
@@ -513,7 +502,8 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
   //    in canonical sorted order (`child` before `parent`).
   {
     auto stmt = ParseOne(
-        "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))");
+        "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES "
+        "parent(id))");
     auto targets = ExtractMdlTargets(*stmt);
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "child",
@@ -539,7 +529,8 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
     EXPECT_EQ(t1, e1);
 
     auto r2 = ParseOne(
-        "ALTER TABLE orders ADD CONSTRAINT fk1 FOREIGN KEY (uid) REFERENCES users(id)");
+        "ALTER TABLE orders ADD CONSTRAINT fk1 FOREIGN KEY (uid) REFERENCES "
+        "users(id)");
     auto t2 = ExtractMdlTargets(*r2);
     std::vector<MdlLockTarget> e2 = {
         {LockResourceKind::RELATION, "public", "orders",
@@ -552,13 +543,14 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
 
   // 3. CREATE TABLE AS locks target EXCLUSIVE and source tables SHARE.
   {
-    auto stmt =
-        ParseOne("CREATE TABLE summary AS SELECT * FROM b JOIN a ON a.id = b.id");
+    auto stmt = ParseOne(
+        "CREATE TABLE summary AS SELECT * FROM b JOIN a ON a.id = b.id");
     auto targets = ExtractMdlTargets(*stmt);
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "a", RowLockMode::SHARE},
         {LockResourceKind::RELATION, "public", "b", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "summary", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "summary",
+         RowLockMode::EXCLUSIVE},
     };
     EXPECT_EQ(targets, expected);
   }
@@ -662,7 +654,8 @@ TEST(MdlExtractorTest, SchemaAndViewMdlOrdering) {
     ASSERT_TRUE(test_helpers::TestCreateTable(
                     cat.get(), eng.get(),
                     CreateTableRequest{
-                        "public", "t",
+                        "public",
+                        "t",
                         {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}},
                         {"id"}})
                     .ok());

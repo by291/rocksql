@@ -296,9 +296,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan,
     case PhysicalPlanKind::UPDATE:
     case PhysicalPlanKind::DELETE: {
       if (plan.children.size() != 1 || plan.children[0] == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PipelineBuilder: root DML node expected 1 child");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "PipelineBuilder: root DML node expected 1 child");
       }
 
       auto child_res =

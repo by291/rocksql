@@ -76,7 +76,9 @@ DependentJoinOp::DependentJoinOp(
   }
 }
 
-DependentJoinOp::~DependentJoinOp() noexcept { Close(); }
+DependentJoinOp::~DependentJoinOp() noexcept {
+  Close();
+}
 
 void DependentJoinOp::CloseActiveRightStream() noexcept {
   if (active_right_exec_ != nullptr) {
@@ -97,7 +99,9 @@ void DependentJoinOp::ResetInputCursor() noexcept {
   active_left_matched_ = false;
 }
 
-void DependentJoinOp::Close() noexcept { ResetInputCursor(); }
+void DependentJoinOp::Close() noexcept {
+  ResetInputCursor();
+}
 
 Status DependentJoinOp::OpenRightStreamForRow(const DataChunk& input,
                                               size_t l_row) {
@@ -404,9 +408,8 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
         }
 
         if (right_cols > 0) {
-          single_row = ExtractChunkRow(active_right_chunk_,
-                                       right_pass_sel_.indices[0],
-                                       right_types_);
+          single_row = ExtractChunkRow(
+              active_right_chunk_, right_pass_sel_.indices[0], right_types_);
         }
       }
       CloseActiveRightStream();

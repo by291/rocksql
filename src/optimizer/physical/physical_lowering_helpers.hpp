@@ -189,8 +189,7 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
 // and single-threaded seek cost (`max_parallel_workers = 1`), keeping
 // `physical_planner.cpp` the sole writer of `PhysicalPlanNode::estimated_*`.
 void AnnotateInljInnerScanCost(PhysicalIndexScanNode* inner_scan,
-                               double per_probe_rows,
-                               const LowerContext& lctx);
+                               double per_probe_rows, const LowerContext& lctx);
 
 // Returns the cached `LogicalProperties` for `logical` when a pre-warmed
 // `LogicalPropertyDeriver` is attached to `lctx.opt_ctx`, or `nullptr`.

@@ -98,7 +98,8 @@ class MockWorkerSource final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
     chunk->Reset();
-    const size_t start = global_->next_idx.fetch_add(64, std::memory_order_acq_rel);
+    const size_t start =
+        global_->next_idx.fetch_add(64, std::memory_order_acq_rel);
     if (start >= global_->values.size()) {
       chunk->SetCardinality(0);
       return SourceResult::FINISHED;
@@ -248,7 +249,8 @@ class MockWorkerLocalDrainOp final : public PhysicalOperator {
 // Custom mock operator simulating concurrent parallel drain + mixed drain test.
 class MockConcurrentDrainOp final : public PhysicalOperator {
  public:
-  MockConcurrentDrainOp(bool concurrent_drain, std::shared_ptr<std::atomic<int>> extra_items,
+  MockConcurrentDrainOp(bool concurrent_drain,
+                        std::shared_ptr<std::atomic<int>> extra_items,
                         std::atomic<int>* drain_workers_created)
       : types_{LogicalType{TypeId::INT8}},
         concurrent_drain_(concurrent_drain),
@@ -362,7 +364,8 @@ class MockSumSink final : public PhysicalSink {
   int64_t local_sum_ = 0;
 };
 
-TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallback) {
+TEST(NativeParallelExecTest,
+     NativeVirtualParallelInterfacesMockPipelineAndFallback) {
   CooperativeScheduler pool(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   ExecContext ctx;
@@ -386,11 +389,11 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
 
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<MockWorkerLocalDrainOp>(&worker_ops));
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/4,
-                                             /*short_circuit=*/false,
-                                             &worker_src, &global_closed),
-        std::move(ops), std::make_unique<MockSumSink>(out_sum, &worker_sinks));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/4,
+                      /*short_circuit=*/false, &worker_src, &global_closed),
+                  std::move(ops),
+                  std::make_unique<MockSumSink>(out_sum, &worker_sinks));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, expected_sum);
@@ -411,11 +414,11 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
 
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<MockWorkerLocalDrainOp>(&worker_ops));
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/1,
-                                             /*short_circuit=*/false,
-                                             &worker_src, &global_closed),
-        std::move(ops), std::make_unique<MockSumSink>(out_sum, &worker_sinks));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/1,
+                      /*short_circuit=*/false, &worker_src, &global_closed),
+                  std::move(ops),
+                  std::make_unique<MockSumSink>(out_sum, &worker_sinks));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, expected_sum);
@@ -436,12 +439,12 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
 
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<MockWorkerLocalDrainOp>(&worker_ops));
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/4,
-                                             /*short_circuit=*/false,
-                                             &worker_src, &global_closed,
-                                             /*materialized_rows=*/512u),
-        std::move(ops), std::make_unique<MockSumSink>(out_sum, &worker_sinks));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/4,
+                      /*short_circuit=*/false, &worker_src, &global_closed,
+                      /*materialized_rows=*/512u),
+                  std::move(ops),
+                  std::make_unique<MockSumSink>(out_sum, &worker_sinks));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, expected_sum);
@@ -454,11 +457,10 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
     std::atomic<int> worker_src{0};
     std::atomic<int> global_closed{0};
     auto out_sum = std::make_shared<int64_t>(-1);
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/4,
-                                             /*short_circuit=*/true,
-                                             &worker_src, &global_closed),
-        {}, std::make_unique<MockSumSink>(out_sum));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/4,
+                      /*short_circuit=*/true, &worker_src, &global_closed),
+                  {}, std::make_unique<MockSumSink>(out_sum));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, 0);
@@ -478,11 +480,10 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<MockConcurrentDrainOp>(
         /*concurrent_drain=*/true, extra, &drain_workers));
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/4,
-                                             /*short_circuit=*/false,
-                                             &worker_src, &global_closed),
-        std::move(ops), std::make_unique<MockSumSink>(out_sum));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/4,
+                      /*short_circuit=*/false, &worker_src, &global_closed),
+                  std::move(ops), std::make_unique<MockSumSink>(out_sum));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, expected_sum + 1000);
@@ -505,11 +506,10 @@ TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallb
         /*concurrent_drain=*/false, extra1, &drain_workers));
     ops.push_back(std::make_unique<MockConcurrentDrainOp>(
         /*concurrent_drain=*/true, extra2, &drain_workers));
-    Pipeline pipe(
-        std::make_unique<MockParallelSource>(vals, /*forced_w=*/4,
-                                             /*short_circuit=*/false,
-                                             &worker_src, &global_closed),
-        std::move(ops), std::make_unique<MockSumSink>(out_sum));
+    Pipeline pipe(std::make_unique<MockParallelSource>(
+                      vals, /*forced_w=*/4,
+                      /*short_circuit=*/false, &worker_src, &global_closed),
+                  std::move(ops), std::make_unique<MockSumSink>(out_sum));
     pipe.SetExecContext(&ctx);
     ASSERT_TRUE(pipe.Execute().ok());
     EXPECT_EQ(*out_sum, expected_sum + 600);
@@ -627,14 +627,14 @@ TEST(NativeParallelExecTest,
 
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
-                    ->Flush(flush_opts,
-                            RocksEngineTestAccess::CfData(engine.get()))
-                    .ok());
-    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
-                    ->Flush(flush_opts,
-                            RocksEngineTestAccess::CfIndex(engine.get()))
-                    .ok());
+    ASSERT_TRUE(
+        RocksEngineTestAccess::Db(engine.get())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfData(engine.get()))
+            .ok());
+    ASSERT_TRUE(
+        RocksEngineTestAccess::Db(engine.get())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(engine.get()))
+            .ok());
   }
 
   for (int32_t batch = 0; batch < 4; ++batch) {
@@ -653,10 +653,10 @@ TEST(NativeParallelExecTest,
 
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
-                    ->Flush(flush_opts,
-                            RocksEngineTestAccess::CfIndex(engine.get()))
-                    .ok());
+    ASSERT_TRUE(
+        RocksEngineTestAccess::Db(engine.get())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(engine.get()))
+            .ok());
   }
 
   // 1. Verify `RocksEngine::CollectRangeSplitKeys(start_key, end_key, max)`
@@ -711,12 +711,11 @@ TEST(NativeParallelExecTest,
     auto sink = std::make_unique<QueryResultSink>();
     QueryResultSink* sink_ptr = sink.get();
 
-    Pipeline pipe(
-        std::make_unique<PhysicalIndexScan>(tbl, spec.Clone(), cols, txn, &ctx,
-                                            std::vector<RuntimeFilterProbeSpec>{},
-                                            &tel, &dummy_node, 0,
-                                            preserve_order),
-        {}, std::move(sink), &dummy_node, {}, nullptr, &tel, &ctx);
+    Pipeline pipe(std::make_unique<PhysicalIndexScan>(
+                      tbl, spec.Clone(), cols, txn, &ctx,
+                      std::vector<RuntimeFilterProbeSpec>{}, &tel, &dummy_node,
+                      0, preserve_order),
+                  {}, std::move(sink), &dummy_node, {}, nullptr, &tel, &ctx);
     Status st = pipe.Execute();
     EXPECT_TRUE(st.ok()) << st.message();
     if (out_workers != nullptr) {
@@ -750,7 +749,8 @@ TEST(NativeParallelExecTest,
     spec.ranges.push_back(std::move(r));
 
     uint32_t workers = 99;
-    auto rows = run_scan(read_txn.get(), spec, {0, 2}, false, par_ctx, &workers);
+    auto rows =
+        run_scan(read_txn.get(), spec, {0, 2}, false, par_ctx, &workers);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0][0].GetInt4(), 42);
     EXPECT_EQ(rows[0][1].GetInt4(), 420);
@@ -846,9 +846,8 @@ TEST(NativeParallelExecTest,
     narrow_spec.ranges.push_back(std::move(nr));
 
     uint32_t narrow_w = 99;
-    auto narrow_rows =
-        run_scan(read_txn.get(), narrow_spec, {0, 1}, false, par_ctx,
-                 &narrow_w);
+    auto narrow_rows = run_scan(read_txn.get(), narrow_spec, {0, 1}, false,
+                                par_ctx, &narrow_w);
     EXPECT_EQ(narrow_rows.size(), 41u);
     EXPECT_EQ(narrow_w, 0u);
 
@@ -976,7 +975,8 @@ class PairSource final : public PhysicalSource {
 
 }  // namespace
 
-TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
+TEST(NativeParallelExecTest,
+     ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
   ScopedTestTempDir spill_tmp("task3_spills");
   CooperativeScheduler par_exec(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
@@ -985,7 +985,8 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
   ExecContext ctx;
   ctx.services.scheduler = &par_exec;
   ctx.config.max_parallel_workers = 4;
-  ctx.config.enable_aqe = false;  // exercise parallel paths directly at unit scale
+  ctx.config.enable_aqe =
+      false;  // exercise parallel paths directly at unit scale
   ctx.services.memory_pool = &mem_mgr;
   ctx.config.work_mem_bytes = 4 * 1024 * 1024;
   ctx.config.spill_dir = spill_tmp.path();
@@ -1009,7 +1010,8 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
     for (bool force_spill : {false, true}) {
       ExecContext run_ctx = ctx;
       if (force_spill) {
-        run_ctx.config.work_mem_bytes = 32 * 1024;  // force 16-way partition spill
+        run_ctx.config.work_mem_bytes =
+            32 * 1024;  // force 16-way partition spill
       }
 
       std::vector<std::pair<int32_t, int32_t>> agg_input;
@@ -1035,10 +1037,10 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
         aggs.push_back(std::move(s));
       }
 
-      Pipeline build_pipe(std::make_unique<PairSource>(agg_input), {},
-                          std::make_unique<HashAggSink>(
-                              agg_state, std::move(gb), std::move(aggs),
-                              &run_ctx));
+      Pipeline build_pipe(
+          std::make_unique<PairSource>(agg_input), {},
+          std::make_unique<HashAggSink>(agg_state, std::move(gb),
+                                        std::move(aggs), &run_ctx));
       build_pipe.SetExecContext(&run_ctx);
       ASSERT_TRUE(build_pipe.Execute().ok());
       if (force_spill) {
@@ -1173,25 +1175,25 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
   //    `SortSource` -> `PhysicalWindowOperator` (multi-partition parallel vs
   //    1-giant-partition sequential collapse).
   {
-    auto build_sort_state = [&](const std::vector<std::pair<int32_t, int32_t>>&
-                                    rows) {
-      auto sstate = std::make_shared<SortState>(&ctx, nullptr, nullptr);
-      std::vector<PhysicalOrderByItem> ob;
-      ob.push_back(PhysicalOrderByItem{
-          std::make_unique<PhysicalColumnRefExpr>(uint32_t{0},
-                                                  LogicalType{TypeId::INT4}),
-          /*is_desc=*/false, /*nulls_first=*/false});
-      ob.push_back(PhysicalOrderByItem{
-          std::make_unique<PhysicalColumnRefExpr>(uint32_t{1},
-                                                  LogicalType{TypeId::INT4}),
-          /*is_desc=*/false, /*nulls_first=*/false});
-      Pipeline sp(std::make_unique<PairSource>(rows), {},
-                  std::make_unique<SortSink>(sstate, std::move(ob), two_int4,
-                                             &ctx));
-      sp.SetExecContext(&ctx);
-      EXPECT_TRUE(sp.Execute().ok());
-      return sstate;
-    };
+    auto build_sort_state =
+        [&](const std::vector<std::pair<int32_t, int32_t>>& rows) {
+          auto sstate = std::make_shared<SortState>(&ctx, nullptr, nullptr);
+          std::vector<PhysicalOrderByItem> ob;
+          ob.push_back(
+              PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                      uint32_t{0}, LogicalType{TypeId::INT4}),
+                                  /*is_desc=*/false, /*nulls_first=*/false});
+          ob.push_back(
+              PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                      uint32_t{1}, LogicalType{TypeId::INT4}),
+                                  /*is_desc=*/false, /*nulls_first=*/false});
+          Pipeline sp(std::make_unique<PairSource>(rows), {},
+                      std::make_unique<SortSink>(sstate, std::move(ob),
+                                                 two_int4, &ctx));
+          sp.SetExecContext(&ctx);
+          EXPECT_TRUE(sp.Execute().ok());
+          return sstate;
+        };
 
     // 5a. Ordered parallel `SortSource` -> `QueryResultSink` preserves exact order.
     {
@@ -1208,8 +1210,8 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       ASSERT_EQ(out.size(), 4096u);
       EXPECT_GT(tel.records[0].workers_used, 1u);
       for (size_t i = 1; i < out.size(); ++i) {
-        const auto prev = std::make_pair(out[i - 1][0].GetInt4(),
-                                         out[i - 1][1].GetInt4());
+        const auto prev =
+            std::make_pair(out[i - 1][0].GetInt4(), out[i - 1][1].GetInt4());
         const auto cur =
             std::make_pair(out[i][0].GetInt4(), out[i][1].GetInt4());
         EXPECT_LE(prev, cur);
@@ -1223,10 +1225,10 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       pby.push_back(std::make_unique<PhysicalColumnRefExpr>(
           uint32_t{0}, LogicalType{TypeId::INT4}));
       std::vector<PhysicalOrderByItem> wob;
-      wob.push_back(PhysicalOrderByItem{
-          std::make_unique<PhysicalColumnRefExpr>(uint32_t{1},
-                                                  LogicalType{TypeId::INT4}),
-          false, false});
+      wob.push_back(
+          PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                  uint32_t{1}, LogicalType{TypeId::INT4}),
+                              false, false});
 
       PhysicalWindowSpec wspec;
       wspec.win_kind = WindowFuncKind::ROW_NUMBER;
@@ -1423,7 +1425,8 @@ std::string CanonicalRowKey(const std::vector<Value>& row) {
 
 }  // namespace
 
-TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
+TEST(NativeParallelExecTest,
+     SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
   ScopedTestTempDir spill_tmp("task4_hj_spills");
   CooperativeScheduler par_exec(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
@@ -1534,9 +1537,9 @@ TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEig
     return canonical;
   };
 
-  for (JoinType jt : {JoinType::INNER, JoinType::LEFT, JoinType::RIGHT,
-                      JoinType::FULL, JoinType::SEMI, JoinType::ANTI,
-                      JoinType::MARK, JoinType::SINGLE}) {
+  for (JoinType jt :
+       {JoinType::INNER, JoinType::LEFT, JoinType::RIGHT, JoinType::FULL,
+        JoinType::SEMI, JoinType::ANTI, JoinType::MARK, JoinType::SINGLE}) {
     uint32_t par_w = 0;
     auto seq_out = run_join(jt, /*workers=*/1, nullptr);
     auto par_out = run_join(jt, /*workers=*/4, &par_w);
@@ -1620,10 +1623,10 @@ TEST(NativeParallelExecTest,
     auto flush_data = [&]() {
       rocksdb::FlushOptions flush_opts;
       flush_opts.wait = true;
-      ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
-                      ->Flush(flush_opts,
-                              RocksEngineTestAccess::CfData(engine.get()))
-                      .ok());
+      ASSERT_TRUE(
+          RocksEngineTestAccess::Db(engine.get())
+              ->Flush(flush_opts, RocksEngineTestAccess::CfData(engine.get()))
+              .ok());
     };
 
     const uint32_t tid = 901;
@@ -1632,10 +1635,10 @@ TEST(NativeParallelExecTest,
       auto wtxn = txn_mgr.Begin();
       const std::vector<Value> pk{Value::MakeInt4(k)};
       const std::vector<Value> row{Value::MakeInt4(k), Value::MakeText("s")};
-      ASSERT_TRUE(
-          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tid, pk),
-                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tid, pk),
+                                  RowCodec::EncodeLiveRow(1, row),
+                                  WriteIntent::INSERT)
+                      .ok());
       ASSERT_TRUE(wtxn->CommitStatement().ok());
       ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
       flush_data();
@@ -1710,11 +1713,11 @@ TEST(NativeParallelExecTest,
         const std::vector<Value> pk{Value::MakeInt4(id)};
         const std::vector<Value> row{Value::MakeInt4(id),
                                      Value::MakeInt4(id * 2)};
-        ASSERT_TRUE(wtxn->BufferPut(
-                            KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+        ASSERT_TRUE(
+            wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
                             RowCodec::EncodeLiveRow(1, row),
                             WriteIntent::INSERT)
-                        .ok());
+                .ok());
       }
       ASSERT_TRUE(wtxn->CommitStatement().ok());
       ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
@@ -1727,19 +1730,19 @@ TEST(NativeParallelExecTest,
     auto rw_txn = txn_mgr.Begin();
     const std::vector<Value> pk0{Value::MakeInt4(0)};
     const std::vector<Value> row0{Value::MakeInt4(0), Value::MakeInt4(777)};
-    ASSERT_TRUE(rw_txn
-                    ->BufferPut(
-                        KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk0),
+    ASSERT_TRUE(
+        rw_txn
+            ->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk0),
                         RowCodec::EncodeLiveRow(1, row0), WriteIntent::INSERT)
-                    .ok());
+            .ok());
     const std::vector<Value> pk_hi{Value::MakeInt4(999999)};
     const std::vector<Value> row_hi{Value::MakeInt4(999999),
                                     Value::MakeInt4(888)};
-    ASSERT_TRUE(rw_txn
-                    ->BufferPut(
-                        KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk_hi),
+    ASSERT_TRUE(
+        rw_txn
+            ->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk_hi),
                         RowCodec::EncodeLiveRow(1, row_hi), WriteIntent::INSERT)
-                    .ok());
+            .ok());
     const std::vector<Value> pk_mid{Value::MakeInt4(4500)};
     const std::vector<Value> row_mid{Value::MakeInt4(4500),
                                      Value::MakeInt4(-4500)};

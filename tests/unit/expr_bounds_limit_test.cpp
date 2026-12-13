@@ -33,10 +33,10 @@
 #include "execution/exec_context.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -104,8 +104,9 @@ TEST(ExprBoundsLimitTest, ParameterizedLimitOffsetBindAndExecute) {
   auto parsed = Parser::Parse(kSql);
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   std::vector<LogicalType> inferred;
-  auto bound = Binder::BindWithParams(*parsed.value()[0], env.db->catalog()->View(),
-                                      /*param_type_hints=*/{}, &inferred);
+  auto bound =
+      Binder::BindWithParams(*parsed.value()[0], env.db->catalog()->View(),
+                             /*param_type_hints=*/{}, &inferred);
   ASSERT_TRUE(bound.ok()) << bound.status().message();
   ASSERT_EQ(inferred.size(), 2u);
   EXPECT_EQ(inferred[0], LogicalType{TypeId::INT8});
@@ -147,13 +148,13 @@ TEST(ExprBoundsLimitTest, DynamicLimitNegativeOnEmptyTableFails) {
   // Even when `empty_t` contains 0 rows, dynamic negative `LIMIT $1` or
   // `OFFSET $1` MUST fail with `NUMERIC_OUT_OF_RANGE` (`22003`) before pulling
   // from the table source.
-  auto neg_lim = env.ExecPrepared("s_neg_lim",
-                                  "SELECT id FROM empty_t LIMIT $1", {"-1"});
+  auto neg_lim =
+      env.ExecPrepared("s_neg_lim", "SELECT id FROM empty_t LIMIT $1", {"-1"});
   EXPECT_FALSE(neg_lim.ok());
   EXPECT_EQ(neg_lim.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-  auto neg_off = env.ExecPrepared("s_neg_off",
-                                  "SELECT id FROM empty_t OFFSET $1", {"-5"});
+  auto neg_off =
+      env.ExecPrepared("s_neg_off", "SELECT id FROM empty_t OFFSET $1", {"-5"});
   EXPECT_FALSE(neg_off.ok());
   EXPECT_EQ(neg_off.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 }
@@ -216,15 +217,15 @@ TEST(ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit) {
       env.session->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
           .ok());
   ASSERT_TRUE(
-      env.session
-          ->Execute("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)")
+      env.session->Execute("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)")
           .ok());
 
   auto tbl_res = env.db->catalog()->GetTable("public", "items");
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   const auto& table = tbl_res.value();
 
-  auto run_pk_lookup = [&](const Value& param_val) -> Result<std::vector<int32_t>> {
+  auto run_pk_lookup =
+      [&](const Value& param_val) -> Result<std::vector<int32_t>> {
     std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
 
     PhysicalIndexScanSpec spec;
@@ -336,14 +337,11 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
 
   ASSERT_TRUE(
       env.session
-          ->Execute(
-              "CREATE TABLE users (id INT PRIMARY KEY, k INT, val INT, "
-              "note TEXT)")
+          ->Execute("CREATE TABLE users (id INT PRIMARY KEY, k INT, val INT, "
+                    "note TEXT)")
           .ok());
-  ASSERT_TRUE(
-      env.session->Execute("CREATE INDEX idx_k ON users (k)").ok());
-  ASSERT_TRUE(
-      env.session->Execute("CREATE INDEX idx_val ON users (val)").ok());
+  ASSERT_TRUE(env.session->Execute("CREATE INDEX idx_k ON users (k)").ok());
+  ASSERT_TRUE(env.session->Execute("CREATE INDEX idx_val ON users (val)").ok());
 
   // Populate enough rows and run ANALYZE so `CostModel` uses live `TableStats`
   // when comparing parameterized `IndexScan` against `SeqScan`.
@@ -362,8 +360,8 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << sql;
     std::vector<LogicalType> param_types;
-    auto bound = Binder::BindWithParams(*parsed.value()[0], env.db->catalog()->View(),
-                                        {}, &param_types);
+    auto bound = Binder::BindWithParams(
+        *parsed.value()[0], env.db->catalog()->View(), {}, &param_types);
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql;
@@ -377,8 +375,7 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
 
   // 1. Parameterized PK point lookup (`WHERE id = $1`) eliminates Filter.
   {
-    auto [plan, exp] =
-        plan_and_explain("SELECT note FROM users WHERE id = $1");
+    auto [plan, exp] = plan_and_explain("SELECT note FROM users WHERE id = $1");
     ASSERT_EQ(plan->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
     const auto* scan =
@@ -389,8 +386,8 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
         << exp;
     EXPECT_NE(exp.find("cond=[id = $1]"), std::string::npos) << exp;
 
-    auto res = env.ExecPrepared(
-        "s_pk_eq", "SELECT note FROM users WHERE id = $1", {"42"});
+    auto res = env.ExecPrepared("s_pk_eq",
+                                "SELECT note FROM users WHERE id = $1", {"42"});
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 1u);
     EXPECT_EQ(res.value().rows[0][0].GetText(), "row42");
@@ -420,8 +417,7 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
   // 3. Covering secondary index equality (`SELECT id FROM users WHERE val = $1`)
   //    with live `TableStats` still picks covering `IndexScan`.
   {
-    auto [plan, exp] =
-        plan_and_explain("SELECT id FROM users WHERE val = $1");
+    auto [plan, exp] = plan_and_explain("SELECT id FROM users WHERE val = $1");
     ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
@@ -440,8 +436,8 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
 
   // 4. Parameterized secondary range scan (`WHERE k >= $1 AND k <= $2`).
   {
-    auto [plan, exp] = plan_and_explain(
-        "SELECT id FROM users WHERE k >= $1 AND k <= $2");
+    auto [plan, exp] =
+        plan_and_explain("SELECT id FROM users WHERE k >= $1 AND k <= $2");
     ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
@@ -451,8 +447,7 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
     EXPECT_NE(exp.find("k <= $2"), std::string::npos) << exp;
 
     auto res = env.ExecPrepared(
-        "s_range",
-        "SELECT id FROM users WHERE k >= $1 AND k <= $2 ORDER BY id",
+        "s_range", "SELECT id FROM users WHERE k >= $1 AND k <= $2 ORDER BY id",
         {"200", "230"});
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 4u);
@@ -474,29 +469,26 @@ TEST(ExprBoundsLimitTest,
   P12TestDb env("volatile_and_multibound");
 
   ASSERT_TRUE(
-      env.session
-          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, k INT)")
-          .ok());
+      env.session->Execute("CREATE TABLE t (id INT PRIMARY KEY, k INT)").ok());
   ASSERT_TRUE(env.session->Execute("CREATE INDEX idx_k ON t (k)").ok());
   ASSERT_TRUE(
       env.session
-          ->Execute(
-              "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), "
-              "(5, 50)")
+          ->Execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), "
+                    "(5, 50)")
           .ok());
 
   // 1. Volatile function (`pg_backend_pid()`) MUST NOT be pushed into an
   //    `IndexScanSpec` bound (must remain `SeqScan` + `Filter`).
   {
-    auto parsed =
-        Parser::Parse("SELECT id FROM t WHERE id = pg_backend_pid()");
+    auto parsed = Parser::Parse("SELECT id FROM t WHERE id = pg_backend_pid()");
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
     auto bound = Binder::Bind(*parsed.value()[0], env.db->catalog()->View());
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
     auto opt = Planner::OptimizeLogicalPlan(std::move(logical),
                                             env.db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
     EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::SEQ_SCAN)
         << Planner::FormatExplain(*phys);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::FILTER)
@@ -512,12 +504,14 @@ TEST(ExprBoundsLimitTest,
     auto parsed = Parser::Parse(kSql);
     ASSERT_TRUE(parsed.ok());
     std::vector<LogicalType> pt;
-    auto bound = Binder::BindWithParams(*parsed.value()[0], env.db->catalog()->View(),
-                                        {}, &pt);
+    auto bound = Binder::BindWithParams(*parsed.value()[0],
+                                        env.db->catalog()->View(), {}, &pt);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto opt = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value(), env.db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound.value()).value(),
+        env.db->catalog()->View());
+    auto phys =
+        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
     const std::string exp = Planner::FormatExplain(*phys);
     EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::INDEX_SCAN)
         << exp;
@@ -567,8 +561,7 @@ TEST(ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
               "INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 999)")
           .ok());
   ASSERT_TRUE(
-      env.session
-          ->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
+      env.session->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
           .ok());
 
   constexpr std::string_view kSql =
@@ -593,14 +586,15 @@ TEST(ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
     auto inner_opt = Planner::OptimizeLogicalPlan(std::move(inner_logical),
                                                   env.db->catalog()->View());
     auto inner_phys =
-        Planner::CreatePhysicalPlan(*inner_opt, env.db->catalog()->View()).value();
+        Planner::CreatePhysicalPlan(*inner_opt, env.db->catalog()->View())
+            .value();
     const std::string inner_exp = Planner::FormatExplain(*inner_phys);
 
     ASSERT_EQ(inner_phys->children.size(), 1u);
     ASSERT_EQ(inner_phys->children[0]->kind, PhysicalPlanKind::INDEX_SCAN)
         << inner_exp;
-    const auto* scan =
-        static_cast<const PhysicalIndexScanNode*>(inner_phys->children[0].get());
+    const auto* scan = static_cast<const PhysicalIndexScanNode*>(
+        inner_phys->children[0].get());
     EXPECT_TRUE(scan->spec.AllPointLookups());
     ASSERT_EQ(scan->spec.ranges.size(), 1u);
     ASSERT_EQ(scan->spec.ranges[0].eq_prefix_exprs.size(), 1u);
@@ -629,12 +623,10 @@ TEST(ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
 TEST(ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
   P12TestDb env("composite_desc_unique_dyn");
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE events ("
-              "id INT PRIMARY KEY, grp INT, ts INT, tag TEXT)")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE events ("
+                            "id INT PRIMARY KEY, grp INT, ts INT, tag TEXT)")
+                  .ok());
   ASSERT_TRUE(
       env.session
           ->Execute("CREATE INDEX idx_grp_ts_desc ON events (grp ASC, ts DESC)")
@@ -644,16 +636,14 @@ TEST(ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
           ->Execute("CREATE UNIQUE INDEX idx_u_grp_tag ON events (grp, tag)")
           .ok());
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "INSERT INTO events VALUES "
-              "(1, 1, 100, 'a'), "
-              "(2, 1, 200, NULL), "
-              "(3, 1, 300, 'b'), "
-              "(4, 1, NULL, 'c'), "
-              "(5, 2, 200, 'a')")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO events VALUES "
+                            "(1, 1, 100, 'a'), "
+                            "(2, 1, 200, NULL), "
+                            "(3, 1, 300, 'b'), "
+                            "(4, 1, NULL, 'c'), "
+                            "(5, 2, 200, 'a')")
+                  .ok());
 
   // 1. Composite `(grp ASC, ts DESC)` with parameterized equality + range:
   //    MUST exclude NULL `ts` rows and handle inverted DESC byte order.
@@ -682,20 +672,21 @@ TEST(ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
   //    `WHERE grp = $1` MUST return BOTH non-NULL-tag rows (`0x01` partition)
   //    and NULL-tag rows (`0x00` partition) including row id=2!
   {
-    ASSERT_TRUE(
-        env.session->Execute("DROP INDEX idx_grp_ts_desc").ok());
+    ASSERT_TRUE(env.session->Execute("DROP INDEX idx_grp_ts_desc").ok());
 
     constexpr std::string_view kSql =
         "SELECT id FROM events WHERE grp = $1 ORDER BY id";
     auto parsed = Parser::Parse(kSql);
     ASSERT_TRUE(parsed.ok());
     std::vector<LogicalType> pt;
-    auto bound = Binder::BindWithParams(*parsed.value()[0], env.db->catalog()->View(),
-                                        {}, &pt);
+    auto bound = Binder::BindWithParams(*parsed.value()[0],
+                                        env.db->catalog()->View(), {}, &pt);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto opt = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value(), env.db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound.value()).value(),
+        env.db->catalog()->View());
+    auto phys =
+        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
     const auto* leaf = FindPlanLeaf(phys.get());
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN)
         << Planner::FormatExplain(*phys);

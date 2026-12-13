@@ -177,9 +177,8 @@ bool IsEquiJoinConjunct(
     return false;
   }
 
-  const bool spans =
-      (IsSubset(lm, s1) && IsSubset(rm, s2)) ||
-      (IsSubset(lm, s2) && IsSubset(rm, s1));
+  const bool spans = (IsSubset(lm, s1) && IsSubset(rm, s2)) ||
+                     (IsSubset(lm, s2) && IsSubset(rm, s1));
   if (!spans) {
     return false;
   }
@@ -270,14 +269,12 @@ struct HypergraphBuilder {
         bool left_has_pinned = false;
         bool right_has_pinned = false;
 
-        const NodeSet left_mask =
-            ExtractNode(std::move(join->children[0]), budget_l, &left_desc_ops,
-                        &left_has_non_inner, &left_has_unsafe,
-                        &left_has_pinned);
-        const NodeSet right_mask =
-            ExtractNode(std::move(join->children[1]), budget_r, &right_desc_ops,
-                        &right_has_non_inner, &right_has_unsafe,
-                        &right_has_pinned);
+        const NodeSet left_mask = ExtractNode(
+            std::move(join->children[0]), budget_l, &left_desc_ops,
+            &left_has_non_inner, &left_has_unsafe, &left_has_pinned);
+        const NodeSet right_mask = ExtractNode(
+            std::move(join->children[1]), budget_r, &right_desc_ops,
+            &right_has_non_inner, &right_has_unsafe, &right_has_pinned);
 
         const size_t edge_id = hg.edges.size();
         HyperEdge edge;
@@ -342,9 +339,9 @@ struct HypergraphBuilder {
         } else if (edge.is_degenerate) {
           // Pure empty `CROSS` without non-inner descendants keeps `tes = 0`;
           // empty non-inner edges stay pinned to their full subtree.
-          const bool pure_empty_cross =
-              IsInnerOrCross(norm_jt) && edge.predicates.empty() &&
-              !edge.has_non_inner_descendant;
+          const bool pure_empty_cross = IsInnerOrCross(norm_jt) &&
+                                        edge.predicates.empty() &&
+                                        !edge.has_non_inner_descendant;
           if (!pure_empty_cross) {
             tes = left_mask | right_mask;
           }
@@ -380,12 +377,10 @@ struct HypergraphBuilder {
               CollectBindingsForMask(hg.leaves, oa.left_subtree);
           const auto ea2_bindings =
               CollectBindingsForMask(hg.leaves, oa.right_subtree);
-          const bool rej_oa_ea1 =
-              AnyConjunctRejectsNulls(hg.edges[oa.edge_id].predicates,
-                                      ea1_bindings);
-          const bool rej_oa_ea2 =
-              AnyConjunctRejectsNulls(hg.edges[oa.edge_id].predicates,
-                                      ea2_bindings);
+          const bool rej_oa_ea1 = AnyConjunctRejectsNulls(
+              hg.edges[oa.edge_id].predicates, ea1_bindings);
+          const bool rej_oa_ea2 = AnyConjunctRejectsNulls(
+              hg.edges[oa.edge_id].predicates, ea2_bindings);
           const bool rej_ob_ea1 =
               AnyConjunctRejectsNulls(edge.predicates, ea1_bindings);
           const bool rej_ob_ea2 =
@@ -416,14 +411,12 @@ struct HypergraphBuilder {
               CollectBindingsForMask(hg.leaves, oa.right_subtree);
           const bool rej_ob_ea1 =
               AnyConjunctRejectsNulls(edge.predicates, ea1_bindings);
-          const bool rej_oa_ea1 =
-              AnyConjunctRejectsNulls(hg.edges[oa.edge_id].predicates,
-                                      ea1_bindings);
+          const bool rej_oa_ea1 = AnyConjunctRejectsNulls(
+              hg.edges[oa.edge_id].predicates, ea1_bindings);
           const bool rej_ob_ea2 =
               AnyConjunctRejectsNulls(edge.predicates, ea2_bindings);
-          const bool rej_oa_ea2 =
-              AnyConjunctRejectsNulls(hg.edges[oa.edge_id].predicates,
-                                      ea2_bindings);
+          const bool rej_oa_ea2 = AnyConjunctRejectsNulls(
+              hg.edges[oa.edge_id].predicates, ea2_bindings);
 
           if (!IsJoinAssociative(norm_jt, oa.join_type, rej_ob_ea1,
                                  rej_oa_ea1)) {
@@ -502,8 +495,7 @@ struct HypergraphBuilder {
       leaf.est = CostModel::EstimateLogicalPlan(*opt_leaf, ctx);
       leaf.base_scan_cost = leaf.est.cost;
       LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                     ctx.cte_props,
-                                     SelectivityConfigFrom(ctx));
+                                     ctx.cte_props, SelectivityConfigFrom(ctx));
       const LogicalProperties& lp = deriver.Derive(*opt_leaf);
       leaf.stat_map = lp.column_stats;
       leaf.row_width_bytes = std::max(
@@ -594,8 +586,9 @@ struct HypergraphBuilder {
       std::sort(list.begin(), list.end());
       sorted_comps.push_back(std::move(list));
     }
-    std::sort(sorted_comps.begin(), sorted_comps.end(),
-              [](const auto& a, const auto& b) { return a.front() < b.front(); });
+    std::sort(
+        sorted_comps.begin(), sorted_comps.end(),
+        [](const auto& a, const auto& b) { return a.front() < b.front(); });
 
     for (const auto& edge_ids : sorted_comps) {
       InnerEcGroup grp;
@@ -667,7 +660,8 @@ struct HypergraphBuilder {
         if (cls == nullptr || cls->members.size() < 2) {
           continue;
         }
-        ankerl::unordered_dense::map<size_t, std::vector<ColumnBinding>> by_leaf;
+        ankerl::unordered_dense::map<size_t, std::vector<ColumnBinding>>
+            by_leaf;
         for (const ColumnBinding& b : cls->members) {
           if (const auto it = grp.binding_to_leaf.find(b);
               it != grp.binding_to_leaf.end()) {
@@ -815,7 +809,8 @@ struct HypergraphBuilder {
   }
 };
 
-bool EcGroupSpansSplit(const InnerEcGroup& grp, NodeSet s1, NodeSet s2) noexcept {
+bool EcGroupSpansSplit(const InnerEcGroup& grp, NodeSet s1,
+                       NodeSet s2) noexcept {
   for (size_t cid : grp.ec_set.ActiveClassIds()) {
     const EquivalenceClass* cls = grp.ec_set.GetClass(cid);
     if (cls == nullptr || cls->members.size() < 2) {

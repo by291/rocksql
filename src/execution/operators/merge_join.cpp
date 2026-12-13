@@ -183,13 +183,12 @@ bool MergeJoinSource::StreamCursor::CurrentKeyHasNull() const noexcept {
 MergeJoinSource::MergeJoinSource(
     JoinType join_type, std::unique_ptr<Pipeline> left_pipe,
     std::unique_ptr<Pipeline> right_pipe, std::vector<LogicalType> left_types,
-    std::vector<LogicalType> right_types,
-    std::vector<LogicalType> output_types,
+    std::vector<LogicalType> right_types, std::vector<LogicalType> output_types,
     std::vector<std::unique_ptr<PhysicalExpr>> left_keys,
     std::vector<std::unique_ptr<PhysicalExpr>> right_keys,
     std::vector<SortOrderSpec> key_order_specs,
-    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
-    detail::PipelineTelemetryTable* telemetry,
+    std::unique_ptr<PhysicalExpr> residual_condition,
+    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
     : tracker_(MakeOperatorPool(
           exec_ctx,
@@ -202,7 +201,8 @@ MergeJoinSource::MergeJoinSource(
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
+                                       : std::string{}),
       join_type_(join_type),
       left_types_(std::move(left_types)),
       right_types_(std::move(right_types)),
@@ -240,7 +240,9 @@ MergeJoinSource::MergeJoinSource(
   right_cursor_.InitExecutor(exec_ctx_);
 }
 
-MergeJoinSource::~MergeJoinSource() { Close(); }
+MergeJoinSource::~MergeJoinSource() {
+  Close();
+}
 
 void MergeJoinSource::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
@@ -338,10 +340,9 @@ Status MergeJoinSource::LoadRightGroup() {
       if (can_spill && tracker_.ShouldSpill(est_bytes)) {
         // Spill all currently buffered rows in this group to
         // `group_spill_file_` and reclaim `TupleDataCollection` memory!
-        group_spill_file_.Configure(spill_dir_, "merge_join_grp",
-                                    SpillCompressionForExec(exec_ctx_),
-                                    SpillEngineForExec(exec_ctx_),
-                                    &spill_scratch_pool_);
+        group_spill_file_.Configure(
+            spill_dir_, "merge_join_grp", SpillCompressionForExec(exec_ctx_),
+            SpillEngineForExec(exec_ctx_), &spill_scratch_pool_);
         spill_rec_buf_.reserve(right_layout_.row_width() + 64);
 
         const uint64_t buffered = right_group_tuples_->RowCount();
@@ -426,8 +427,7 @@ Result<bool> MergeJoinSource::EvaluateResidual(const uint8_t* right_row_ptr) {
                                          &eval_chunk_, 0, left_types_.size());
   eval_chunk_.SetCardinality(1);
 
-  if (Status st =
-          residual_exec_.EvaluateExpression(0, eval_chunk_, &eval_out_);
+  if (Status st = residual_exec_.EvaluateExpression(0, eval_chunk_, &eval_out_);
       !st.ok()) {
     eval_out_.ReleaseSharedRef();
     return st;
@@ -449,8 +449,9 @@ void MergeJoinSource::WriteRightCursorCells(DataChunk* out,
                                             size_t out_row) const {
   const size_t offset = left_types_.size();
   for (size_t c = 0; c < right_types_.size(); ++c) {
-    out->data(offset + c).CopySlotFrom(out_row, right_cursor_.data_chunk.data(c),
-                                       right_cursor_.row_idx);
+    out->data(offset + c)
+        .CopySlotFrom(out_row, right_cursor_.data_chunk.data(c),
+                      right_cursor_.row_idx);
   }
 }
 
@@ -546,8 +547,7 @@ Result<SourceResult> MergeJoinSource::GetData(DataChunk* chunk) {
           break;
         }
         if (!left_cursor_.valid) {
-          state_ =
-              emit_unmatched_right ? State::DRAIN_RIGHT_TAIL : State::DONE;
+          state_ = emit_unmatched_right ? State::DRAIN_RIGHT_TAIL : State::DONE;
           break;
         }
         if (!right_cursor_.valid) {
@@ -729,9 +729,9 @@ Result<SourceResult> MergeJoinSource::GetData(DataChunk* chunk) {
           const uint64_t cur_pos = group_scan_pos_++;
           if (right_matched_flags_[static_cast<size_t>(cur_pos)] == 0) {
             WriteNullRange(chunk, 0, left_types_.size(), out_row);
-            right_layout_.WriteCompactRowToChunkAt(
-                right_ptr_res.value(), 0, right_types_.size(), chunk, out_row,
-                left_types_.size());
+            right_layout_.WriteCompactRowToChunkAt(right_ptr_res.value(), 0,
+                                                   right_types_.size(), chunk,
+                                                   out_row, left_types_.size());
             ++out_row;
           }
         } else {

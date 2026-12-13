@@ -90,7 +90,8 @@ struct ColumnStatSource {
 
 // Position-independent logical column statistics lookup keyed by
 // `ColumnBinding` (used by logical optimizer passes before physical lowering).
-using LogicalColumnStatMap = ankerl::unordered_dense::map<ColumnBinding, ColumnStatSource>;
+using LogicalColumnStatMap =
+    ankerl::unordered_dense::map<ColumnBinding, ColumnStatSource>;
 
 // Per-join metadata passed into `EstimateJoinStep*` and
 // `EstimateLogicalJoinBaseline` to support MVCC-safe FK-PK join cardinality
@@ -168,11 +169,10 @@ class CostModel {
   // charges per-range RocksDB seek overhead (`2.0 * max(1, range_count)`).
   // Trailing width/LSM/parallel parameters default to narrow sequential
   // baseline values so existing 2/4-arg callers stay bit-identical.
-  [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
-                                                  const CatalogView& catalog);
+  [[nodiscard]] static double EstimateSeqScanRows(
+      const TableCatalogEntry& table, const CatalogView& catalog);
   [[nodiscard]] static double EstimateSeqScanCost(
-      double table_rows,
-      const CostParameters& params = kDefaultCostParameters,
+      double table_rows, const CostParameters& params = kDefaultCostParameters,
       double row_width_bytes = 64.0,
       uint32_t max_parallel_workers = 1) noexcept;
   [[nodiscard]] static double EstimateIndexScanCost(
@@ -219,8 +219,7 @@ class CostModel {
   // combining per-branch index collection, PK sort/merge, and clustered PK
   // base-table fetches (skipped when `zero_col_projection == true`).
   [[nodiscard]] static double EstimateMultiIndexScanCost(
-      MultiIndexCombineOp combine_op,
-      const std::vector<double>& branch_rows,
+      MultiIndexCombineOp combine_op, const std::vector<double>& branch_rows,
       const std::vector<size_t>& branch_range_counts, double combined_rows,
       bool zero_col_projection,
       const CostParameters& params = kDefaultCostParameters,
@@ -308,8 +307,7 @@ class CostModel {
   // `ColumnBinding`, merging same-column range intervals cleanly.
   [[nodiscard]] static double EstimateLogicalAndConjunctsSelectivity(
       const std::vector<const BoundExpr*>& conjuncts,
-      const LogicalColumnStatMap& col_sources,
-      SelectivityConfig sel_cfg = {});
+      const LogicalColumnStatMap& col_sources, SelectivityConfig sel_cfg = {});
 
   // Resolves logical column statistics keyed by `ColumnBinding` for any
   // `LogicalPlanNode` subtree (reusing `ctx.logical_props` when attached and

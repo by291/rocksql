@@ -126,8 +126,7 @@ void ExpectResultsIdentical(const QueryResult& lhs, const QueryResult& rhs,
                             std::string_view label) {
   ASSERT_EQ(lhs.rows.size(), rhs.rows.size()) << label;
   for (size_t r = 0; r < lhs.rows.size(); ++r) {
-    ASSERT_EQ(lhs.rows[r].size(), rhs.rows[r].size())
-        << label << " row=" << r;
+    ASSERT_EQ(lhs.rows[r].size(), rhs.rows[r].size()) << label << " row=" << r;
     for (size_t c = 0; c < lhs.rows[r].size(); ++c) {
       EXPECT_EQ(lhs.rows[r][c], rhs.rows[r][c])
           << label << " row=" << r << " col=" << c;
@@ -166,18 +165,17 @@ uint64_t ParseStorageBytesRead(std::string_view explain) {
   }
   const size_t num_start = pos + kKey.size();
   size_t cur = num_start;
-  while (cur < explain.size() &&
-         ((explain[cur] >= '0' && explain[cur] <= '9') ||
-          explain[cur] == '.')) {
+  while (
+      cur < explain.size() &&
+      ((explain[cur] >= '0' && explain[cur] <= '9') || explain[cur] == '.')) {
     ++cur;
   }
   if (cur == num_start) {
     return 0;
   }
 
-  const double num =
-      std::strtod(std::string(explain.substr(num_start, cur - num_start)).c_str(),
-                  nullptr);
+  const double num = std::strtod(
+      std::string(explain.substr(num_start, cur - num_start)).c_str(), nullptr);
   const std::string_view tail = explain.substr(cur);
   double mult = 1.0;
   if (tail.starts_with("GB")) {
@@ -267,12 +265,13 @@ ScheduledOutcome ExecuteScheduled(CooperativeScheduler* scheduler,
   auto state = std::make_shared<ScheduledCompletion>();
   const auto t0 = std::chrono::steady_clock::now();
 
-  const auto sub = scheduler->TrySubmit(
-      tier, [sess, sql = std::move(sql), state]() {
+  const auto sub =
+      scheduler->TrySubmit(tier, [sess, sql = std::move(sql), state]() {
         auto res = sess->Execute(sql);
         Status st = res.ok() ? Status::Ok() : res.status();
-        const size_t nrows =
-            (res.ok() && !res.value().empty()) ? res.value().back().rows.size() : 0u;
+        const size_t nrows = (res.ok() && !res.value().empty())
+                                 ? res.value().back().rows.size()
+                                 : 0u;
         {
           std::lock_guard<std::mutex> lk(state->mu);
           state->status = std::move(st);
@@ -436,8 +435,7 @@ TEST(HtapColumnarBenchmarkTest,
   const std::string kFullApSql =
       "SELECT grp, COUNT(*), SUM(val) FROM wide_htap GROUP BY grp ORDER BY grp";
 
-  auto run_ap_comparison = [&](std::string_view label,
-                               const std::string& sql) {
+  auto run_ap_comparison = [&](std::string_view label, const std::string& sql) {
     MustExec(ap_sess.get(), "SET enable_columnar_scan = on");
     const std::string ex_col =
         ExplainText(ap_sess.get(), "EXPLAIN (ANALYZE, BUFFERS) " + sql);
@@ -458,9 +456,8 @@ TEST(HtapColumnarBenchmarkTest,
     MustExec(ap_sess.get(), "SET enable_columnar_scan = off");
     const std::string ex_row =
         ExplainText(ap_sess.get(), "EXPLAIN (ANALYZE, BUFFERS) " + sql);
-    EXPECT_EQ(ex_row.find("ColumnarScan"), std::string::npos)
-        << label << ":\n"
-        << ex_row;
+    EXPECT_EQ(ex_row.find("ColumnarScan"), std::string::npos) << label << ":\n"
+                                                              << ex_row;
     EXPECT_NE(ex_row.find("SeqScan on wide_htap"), std::string::npos)
         << label << ":\n"
         << ex_row;
@@ -532,11 +529,11 @@ TEST(HtapColumnarBenchmarkTest,
     ap_threads.emplace_back([&, w, sess = std::move(sess)]() {
       uint64_t iter = 0;
       while (!stop_ap.load(std::memory_order_acquire) || iter < 2u) {
-        const std::string& sql =
-            ((iter + static_cast<uint64_t>(w)) % 2 == 0) ? kSelectiveApSql
-                                                         : kFullApSql;
-        const ScheduledOutcome res = ExecuteScheduled(
-            db->scheduler(), sess, WorkloadTier::L2_OLAP, sql);
+        const std::string& sql = ((iter + static_cast<uint64_t>(w)) % 2 == 0)
+                                     ? kSelectiveApSql
+                                     : kFullApSql;
+        const ScheduledOutcome res =
+            ExecuteScheduled(db->scheduler(), sess, WorkloadTier::L2_OLAP, sql);
         if (!res.status.ok()) {
           record_error("AP worker " + std::to_string(w) + ": " +
                        res.status.message());
@@ -627,8 +624,8 @@ TEST(HtapColumnarBenchmarkTest,
             << " ms | Speedup=" << full_speedup << "x\n"
             << "  Concurrent Mixed HTAP (sync_wal=true OLTP + "
             << ap_completed.load() << " AP queries):\n"
-            << "    OLTP ops=" << oltp_lat.count
-            << " | P50=" << oltp_lat.p50_ms << " ms | P95=" << oltp_lat.p95_ms
+            << "    OLTP ops=" << oltp_lat.count << " | P50=" << oltp_lat.p50_ms
+            << " ms | P95=" << oltp_lat.p95_ms
             << " ms | P99=" << oltp_lat.p99_ms
             << " ms | Max=" << oltp_lat.max_ms << " ms\n"
             << "=========================================================\n";

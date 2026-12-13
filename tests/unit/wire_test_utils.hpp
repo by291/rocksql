@@ -79,8 +79,7 @@ auto RunOnFd(int fd, Fn&& coro_fn) {
   raw->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd);
   wire_async::BufferedAsyncStream stream(std::move(raw));
 
-  using AwaitableT =
-      std::invoke_result_t<Fn, wire_async::BufferedAsyncStream&>;
+  using AwaitableT = std::invoke_result_t<Fn, wire_async::BufferedAsyncStream&>;
   using ResultT = typename AwaitableT::value_type;
   std::optional<ResultT> out;
 

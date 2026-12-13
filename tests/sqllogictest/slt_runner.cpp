@@ -51,9 +51,9 @@ class ScopedTempDbDir {
       stem = "slt";
     }
 
-    const std::string dir_name =
-        "rocksql_slt_" + stem + "_" + std::to_string(::getpid()) + "_" +
-        std::to_string(seq.fetch_add(1));
+    const std::string dir_name = "rocksql_slt_" + stem + "_" +
+                                 std::to_string(::getpid()) + "_" +
+                                 std::to_string(seq.fetch_add(1));
 
     std::error_code ec;
     std::filesystem::path base_tmp = std::filesystem::temp_directory_path(ec);
@@ -340,17 +340,17 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     // -------------------------------------------------------------------------
     if (tokens[0] == "connection") {
       if (tokens.size() != 2) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": malformed connection directive (expected 'connection <name>')");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": malformed connection directive (expected "
+                                 "'connection <name>')");
       }
       if (!IsValidConnectionName(tokens[1])) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": invalid connection name '" + std::string(tokens[1]) +
-                "' (allowed: alphanumeric, '_', '-')");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": invalid connection name '" +
+                                 std::string(tokens[1]) +
+                                 "' (allowed: alphanumeric, '_', '-')");
       }
 
       active_conn = std::string(tokens[1]);
@@ -363,26 +363,25 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     // -------------------------------------------------------------------------
     if (tokens[0] == "disconnect") {
       if (tokens.size() != 2) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": malformed disconnect directive (expected 'disconnect <name>')");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": malformed disconnect directive (expected "
+                                 "'disconnect <name>')");
       }
       if (!IsValidConnectionName(tokens[1])) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": invalid connection name '" + std::string(tokens[1]) + "'");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": invalid connection name '" +
+                                 std::string(tokens[1]) + "'");
       }
 
       const std::string target(tokens[1]);
       auto it = sessions.find(target);
       if (it == sessions.end()) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": disconnect target '" + target +
-                "' is not an open connection");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": disconnect target '" + target +
+                                 "' is not an open connection");
       }
 
       // Erasing destroys the `Session` immediately, aborting any uncommitted
@@ -400,17 +399,17 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     // -------------------------------------------------------------------------
     if (tokens[0] == "txn-state") {
       if (tokens.size() != 2) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": malformed txn-state directive (expected 'txn-state <I|T|E>')");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": malformed txn-state directive (expected "
+                                 "'txn-state <I|T|E>')");
       }
       if (tokens[1] != "I" && tokens[1] != "T" && tokens[1] != "E") {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": invalid txn-state '" + std::string(tokens[1]) +
-                "' (expected 'I', 'T', or 'E')");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": invalid txn-state '" +
+                                 std::string(tokens[1]) +
+                                 "' (expected 'I', 'T', or 'E')");
       }
 
       const char expected_state = tokens[1][0];
@@ -446,11 +445,10 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
 
       auto reopen_res = Database::Open(cfg);
       if (!reopen_res.ok()) {
-        return Status::Error(
-            reopen_res.status().sql_state(),
-            FormatLocation(file_label, directive_line) +
-                ": restart failed to reopen database: " +
-                reopen_res.status().message());
+        return Status::Error(reopen_res.status().sql_state(),
+                             FormatLocation(file_label, directive_line) +
+                                 ": restart failed to reopen database: " +
+                                 reopen_res.status().message());
       }
       db = std::move(reopen_res).value();
       active_conn = "default";
@@ -474,8 +472,7 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
           // multi-word PostgreSQL tags (e.g., `"INSERT 0 2"`, `"CREATE TABLE"`)
           // are preserved verbatim while outer padding is trimmed.
           const size_t ok_end_offset = static_cast<size_t>(
-              (tokens[1].data() + tokens[1].size()) -
-              directive_line_sv.data());
+              (tokens[1].data() + tokens[1].size()) - directive_line_sv.data());
           std::string_view rest =
               TrimAsciiSpacesAndTabs(directive_line_sv.substr(ok_end_offset));
           if (!rest.starts_with("tag=")) {
@@ -501,11 +498,10 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
       } else if (tokens.size() == 3 && tokens[1] == "error") {
         expect_ok = false;
         if (!IsValidSqlStateToken(tokens[2])) {
-          return Status::Error(
-              SqlState::SYNTAX_ERROR,
-              FormatLocation(file_label, directive_line) +
-                  ": invalid 5-character SQLSTATE token '" +
-                  std::string(tokens[2]) + "'");
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               FormatLocation(file_label, directive_line) +
+                                   ": invalid 5-character SQLSTATE token '" +
+                                   std::string(tokens[2]) + "'");
         }
         expected_sqlstate = std::string(tokens[2]);
       } else {
@@ -542,8 +538,8 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
           return Status::Error(
               exec_res.status().sql_state(),
               FormatLocation(file_label, directive_line) +
-                  ": statement ok failed with SQLSTATE " + actual_state +
-                  " (" + exec_res.status().message() + ")\nSQL:\n" + sql);
+                  ": statement ok failed with SQLSTATE " + actual_state + " (" +
+                  exec_res.status().message() + ")\nSQL:\n" + sql);
         }
 
         if (expected_tag.has_value()) {
@@ -568,14 +564,13 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
         }
       } else {
         if (exec_res.ok()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              FormatLocation(file_label, directive_line) +
-                  ": expected statement error" +
-                  (expected_sqlstate.empty()
-                       ? ""
-                       : (" [" + expected_sqlstate + "]")) +
-                  ", but statement succeeded\nSQL:\n" + sql);
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               FormatLocation(file_label, directive_line) +
+                                   ": expected statement error" +
+                                   (expected_sqlstate.empty()
+                                        ? ""
+                                        : (" [" + expected_sqlstate + "]")) +
+                                   ", but statement succeeded\nSQL:\n" + sql);
         }
 
         const std::string actual_state(
@@ -607,11 +602,11 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
 
       const std::string_view col_types = tokens[1];
       if (!IsValidColTypes(col_types)) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": invalid query column type specification '" +
-                std::string(col_types) + "' (allowed characters: I, R, T)");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": invalid query column type specification '" +
+                                 std::string(col_types) +
+                                 "' (allowed characters: I, R, T)");
       }
 
       bool rowsort = false;
@@ -621,11 +616,11 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
         } else if (tokens[2] == "rowsort") {
           rowsort = true;
         } else {
-          return Status::Error(
-              SqlState::SYNTAX_ERROR,
-              FormatLocation(file_label, directive_line) +
-                  ": unknown query sort mode '" + std::string(tokens[2]) +
-                  "' (expected 'nosort' or 'rowsort')");
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               FormatLocation(file_label, directive_line) +
+                                   ": unknown query sort mode '" +
+                                   std::string(tokens[2]) +
+                                   "' (expected 'nosort' or 'rowsort')");
         }
       }
 
@@ -650,10 +645,9 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
       }
 
       if (!found_sep) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            FormatLocation(file_label, directive_line) +
-                ": missing '----' separator in query record");
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             FormatLocation(file_label, directive_line) +
+                                 ": missing '----' separator in query record");
       }
       if (sql.empty()) {
         return Status::Error(
@@ -694,7 +688,8 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
             SqlState::INTERNAL_ERROR,
             FormatLocation(file_label, directive_line) +
                 ": query produced a non-tabular QueryResult with 0 columns "
-                "(command tag '" + results[0].command_tag + "')\nSQL:\n" + sql);
+                "(command tag '" +
+                results[0].command_tag + "')\nSQL:\n" + sql);
       }
 
       const QueryResult& qr = results[0];
@@ -704,7 +699,8 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
             << ": query column count mismatch: expected " << col_types.size()
             << " ('" << col_types << "'), got " << qr.columns.size() << " [";
         for (size_t c = 0; c < qr.columns.size(); ++c) {
-          if (c > 0) oss << ", ";
+          if (c > 0)
+            oss << ", ";
           oss << qr.columns[c].name << ":" << qr.columns[c].type.Name();
         }
         oss << "]\nSQL:\n" << sql;
@@ -715,9 +711,9 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
         if (!MatchesColTypeLetter(col_types[c], qr.columns[c].type.id)) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
-              FormatLocation(file_label, directive_line) +
-                  ": column " + std::to_string(c) + " ('" +
-                  qr.columns[c].name + "') type mismatch: expected " +
+              FormatLocation(file_label, directive_line) + ": column " +
+                  std::to_string(c) + " ('" + qr.columns[c].name +
+                  "') type mismatch: expected " +
                   ExpectedTypeDescription(col_types[c]) + ", actual " +
                   qr.columns[c].type.Name() + "\nSQL:\n" + sql);
         }
@@ -754,10 +750,10 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     // -------------------------------------------------------------------------
     // Unknown directive
     // -------------------------------------------------------------------------
-    return Status::Error(
-        SqlState::SYNTAX_ERROR,
-        FormatLocation(file_label, directive_line) +
-            ": unknown .test directive '" + std::string(tokens[0]) + "'");
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         FormatLocation(file_label, directive_line) +
+                             ": unknown .test directive '" +
+                             std::string(tokens[0]) + "'");
   }
 
   return summary;

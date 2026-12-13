@@ -49,12 +49,10 @@ std::vector<std::vector<Value>> MaterializePgAm(
     std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   const std::vector<Value> r0 = {Value::MakeInt8(kHeapAmOid),
-                                 Value::MakeText("heap"),
-                                 Value::MakeInt8(0),
+                                 Value::MakeText("heap"), Value::MakeInt8(0),
                                  Value::MakeText("t")};
   const std::vector<Value> r1 = {Value::MakeInt8(kBtreeAmOid),
-                                 Value::MakeText("btree"),
-                                 Value::MakeInt8(0),
+                                 Value::MakeText("btree"), Value::MakeInt8(0),
                                  Value::MakeText("i")};
   rows.push_back(ProjectVirtualRow(r0, projected_col_indices));
   rows.push_back(ProjectVirtualRow(r1, projected_col_indices));

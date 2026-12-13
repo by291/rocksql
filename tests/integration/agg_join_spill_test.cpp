@@ -125,8 +125,8 @@ class AggJoinSpillTest : public ::testing::Test {
 
   [[nodiscard]] QueryResult ExecSingle(Session* sess, const std::string& sql) {
     auto res = sess->Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << " -> " << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
+                          << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -155,16 +155,15 @@ TEST_F(AggJoinSpillTest,
   OpenDb();
   auto sess = db_->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE agg_t ("
-                      "  k TEXT, "
-                      "  f DOUBLE PRECISION, "
-                      "  iv INTERVAL, "
-                      "  doc JSONB, "
-                      "  v INT, "
-                      "  flag BOOLEAN, "
-                      "  tag TEXT"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE agg_t ("
+                            "  k TEXT, "
+                            "  f DOUBLE PRECISION, "
+                            "  iv INTERVAL, "
+                            "  doc JSONB, "
+                            "  v INT, "
+                            "  flag BOOLEAN, "
+                            "  tag TEXT"
+                            ")")
                   .ok());
 
   // Populate 1,400 rows across ~700 wide unique keys (~2 KiB each => ~1.4 MiB
@@ -210,8 +209,7 @@ TEST_F(AggJoinSpillTest,
 
   // 3. EXPLAIN ANALYZE on pure HashAgg confirms spill telemetry.
   const std::string plan = ExecExplainText(
-      sess.get(),
-      "SELECT k, COUNT(*), SUM(v) FROM agg_t GROUP BY k");
+      sess.get(), "SELECT k, COUNT(*), SUM(v) FROM agg_t GROUP BY k");
   EXPECT_NE(plan.find("HashAgg"), std::string::npos) << plan;
   EXPECT_NE(plan.find("memory="), std::string::npos) << plan;
   EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
@@ -227,8 +225,9 @@ TEST_F(AggJoinSpillTest,
 
   // 5. 0-row grouped vs ungrouped SQL semantics under tight work_mem.
   ASSERT_TRUE(sess->Execute("CREATE TABLE empty_agg (k TEXT, v INT)").ok());
-  EXPECT_TRUE(ExecSingle(sess.get(), "SELECT k, COUNT(*) FROM empty_agg GROUP BY k")
-                  .rows.empty());
+  EXPECT_TRUE(
+      ExecSingle(sess.get(), "SELECT k, COUNT(*) FROM empty_agg GROUP BY k")
+          .rows.empty());
   const QueryResult global_zero =
       ExecSingle(sess.get(), "SELECT COUNT(*), SUM(v) FROM empty_agg");
   ASSERT_EQ(global_zero.rows.size(), 1U);
@@ -245,28 +244,25 @@ TEST_F(AggJoinSpillTest,
   OpenDb();
   auto sess = db_->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE hj_a ("
-                      "  id INT PRIMARY KEY, "
-                      "  k TEXT, "
-                      "  v INT, "
-                      "  pad TEXT"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE hj_a ("
+                            "  id INT PRIMARY KEY, "
+                            "  k TEXT, "
+                            "  v INT, "
+                            "  pad TEXT"
+                            ")")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE hj_b ("
-                      "  id INT PRIMARY KEY, "
-                      "  k TEXT, "
-                      "  v INT, "
-                      "  pad TEXT"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE hj_b ("
+                            "  id INT PRIMARY KEY, "
+                            "  k TEXT, "
+                            "  v INT, "
+                            "  pad TEXT"
+                            ")")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE hj_c ("
-                      "  id INT PRIMARY KEY, "
-                      "  k TEXT, "
-                      "  pad TEXT"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE hj_c ("
+                            "  id INT PRIMARY KEY, "
+                            "  k TEXT, "
+                            "  pad TEXT"
+                            ")")
                   .ok());
 
   // `hj_a`: 420 rows × ~1.5 KiB (~630 KiB > 64 KiB `work_mem`), containing:
@@ -396,30 +392,28 @@ TEST_F(AggJoinSpillTest,
   //    suspended streaming spilled `HashJoin` portal (tests `PullNextChunk`
   //    `Drain()` + immediate `.spill` cleanup!).
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
-  const QueryResult lim_inner = ExecSingle(
-      sess.get(),
-      "SELECT a.id, b.id, length(a.pad), length(b.pad) "
-      "FROM hj_a a INNER JOIN hj_b b ON a.k = b.k LIMIT 7");
+  const QueryResult lim_inner =
+      ExecSingle(sess.get(),
+                 "SELECT a.id, b.id, length(a.pad), length(b.pad) "
+                 "FROM hj_a a INNER JOIN hj_b b ON a.k = b.k LIMIT 7");
   EXPECT_EQ(lim_inner.rows.size(), 7U);
   EXPECT_EQ(CountSpillFiles(), 0U);
   EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
-  const QueryResult lim_full = ExecSingle(
-      sess.get(),
-      "SELECT a.id, b.id, length(a.pad), length(b.pad) "
-      "FROM hj_a a FULL JOIN hj_b b ON a.k = b.k LIMIT 7");
+  const QueryResult lim_full =
+      ExecSingle(sess.get(),
+                 "SELECT a.id, b.id, length(a.pad), length(b.pad) "
+                 "FROM hj_a a FULL JOIN hj_b b ON a.k = b.k LIMIT 7");
   EXPECT_EQ(lim_full.rows.size(), 7U);
   EXPECT_EQ(CountSpillFiles(), 0U);
   EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
-  ASSERT_TRUE(
-      sess->Parse("spilled_hj_stmt",
-                  "SELECT a.id, b.id, length(a.pad), length(b.pad) "
-                  "FROM hj_a a INNER JOIN hj_b b ON a.k = b.k",
-                  {})
-          .ok());
-  ASSERT_TRUE(
-      sess->BindText("spilled_hj_portal", "spilled_hj_stmt", {}).ok());
+  ASSERT_TRUE(sess->Parse("spilled_hj_stmt",
+                          "SELECT a.id, b.id, length(a.pad), length(b.pad) "
+                          "FROM hj_a a INNER JOIN hj_b b ON a.k = b.k",
+                          {})
+                  .ok());
+  ASSERT_TRUE(sess->BindText("spilled_hj_portal", "spilled_hj_stmt", {}).ok());
   auto partial = sess->ExecutePortal("spilled_hj_portal", /*max_rows=*/5);
   ASSERT_TRUE(partial.ok()) << partial.status().message();
   EXPECT_TRUE(partial.value().suspended);
@@ -443,21 +437,22 @@ TEST_F(AggJoinSpillTest,
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE nlj_r (id INT PRIMARY KEY, v INT, pad TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO nlj_l SELECT g, g FROM generate_series(1, 20) g")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO nlj_r SELECT g, g * 2, repeat('N', 100) "
-                      "FROM generate_series(1, 15) g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO nlj_l SELECT g, g FROM generate_series(1, 20) g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO nlj_r SELECT g, g * 2, repeat('N', 100) "
+                    "FROM generate_series(1, 15) g")
+          .ok());
 
   // NestedLoopJoin: CROSS, non-equi INNER, LEFT, RIGHT, FULL, and 0-column
   // pruned right side (`SELECT COUNT(*) FROM nlj_l CROSS JOIN nlj_r`).
-  EXPECT_EQ(ExecSingle(sess.get(),
-                       "SELECT COUNT(*) FROM nlj_l CROSS JOIN nlj_r")
-                .rows[0][0]
-                .GetInt8(),
-            300);
+  EXPECT_EQ(
+      ExecSingle(sess.get(), "SELECT COUNT(*) FROM nlj_l CROSS JOIN nlj_r")
+          .rows[0][0]
+          .GetInt8(),
+      300);
 
   const QueryResult nlj_full = ExecSingle(
       sess.get(),
@@ -488,14 +483,16 @@ TEST_F(AggJoinSpillTest,
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE big_p (id INT PRIMARY KEY, k INT, pad TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO big_b "
-                      "SELECT g, g, repeat('X', 2500) FROM generate_series(1, 1000) g")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO big_p "
-                      "SELECT g, g, repeat('Y', 200) FROM generate_series(1, 1000) g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO big_b "
+              "SELECT g, g, repeat('X', 2500) FROM generate_series(1, 1000) g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO big_p "
+              "SELECT g, g, repeat('Y', 200) FROM generate_series(1, 1000) g")
+          .ok());
 
   const std::string join_sql =
       "SELECT COUNT(b.pad), COUNT(p.pad) "
@@ -512,18 +509,16 @@ TEST_F(AggJoinSpillTest,
   sess.reset();
 }
 
-TEST_F(AggJoinSpillTest,
-       CancellationDuringSpilledHashAggAndHashJoinZeroLeaks) {
+TEST_F(AggJoinSpillTest, CancellationDuringSpilledHashAggAndHashJoinZeroLeaks) {
   OpenDb();
   auto sess = db_->CreateSession();
 
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE c_t (id INT PRIMARY KEY, k TEXT, v INT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO c_t "
-                      "SELECT g, repeat('Q', 1500) || '_' || g::text, g "
-                      "FROM generate_series(1, 600) g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO c_t "
+                            "SELECT g, repeat('Q', 1500) || '_' || g::text, g "
+                            "FROM generate_series(1, 600) g")
                   .ok());
 
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
@@ -553,38 +548,38 @@ TEST_F(AggJoinSpillTest,
   sess.reset();
 }
 
-TEST_F(AggJoinSpillTest,
-       FlippedOrientationEmptyPartitionsSkewErrorsAndNlj) {
+TEST_F(AggJoinSpillTest, FlippedOrientationEmptyPartitionsSkewErrorsAndNlj) {
   OpenDb();
   auto sess = db_->CreateSession();
 
   // 1. Spilled `HashJoin` with `output_build_first == false` on `LEFT`, `RIGHT`,
   //    and `FULL` (left table has 900 rows >> right table 200 rows, so CBO
   //    selects right as Build and left as Probe!).
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE big_l ("
-                      "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
-                      ")")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE small_r ("
-                      "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
-                      ")")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO big_l "
-                      "SELECT g, g % 40, CASE WHEN g % 19 = 0 THEN NULL "
-                      "                       ELSE 'K_' || (g % 25)::text END, "
-                      "       g % 10, repeat('L', 800) "
-                      "FROM generate_series(1, 900) g")
-                  .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO small_r "
-                      "SELECT g, g % 40, CASE WHEN g % 17 = 0 THEN NULL "
-                      "                       ELSE 'K_' || (g % 20)::text END, "
-                      "       g % 10, repeat('R', 790) || '_' || (100000000 + g)::text "
-                      "FROM generate_series(1, 200) g")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE big_l ("
+                    "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
+                    ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE small_r ("
+                    "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
+                    ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO big_l "
+                    "SELECT g, g % 40, CASE WHEN g % 19 = 0 THEN NULL "
+                    "                       ELSE 'K_' || (g % 25)::text END, "
+                    "       g % 10, repeat('L', 800) "
+                    "FROM generate_series(1, 900) g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO small_r "
+              "SELECT g, g % 40, CASE WHEN g % 17 = 0 THEN NULL "
+              "                       ELSE 'K_' || (g % 20)::text END, "
+              "       g % 10, repeat('R', 790) || '_' || (100000000 + g)::text "
+              "FROM generate_series(1, 200) g")
+          .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE big_l").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE small_r").ok());
 
@@ -627,35 +622,32 @@ TEST_F(AggJoinSpillTest,
   };
 
   // Composite multi-column key `(k1, k2)` + residual + `build_first=false`.
-  verify_equiv_and_plan(
-      "FLIPPED_LEFT_COMPOSITE",
-      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
-      "FROM big_l l LEFT JOIN small_r r "
-      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v <= r.v "
-      "ORDER BY l.id ASC, r.id ASC NULLS LAST",
-      "build_first=false");
+  verify_equiv_and_plan("FLIPPED_LEFT_COMPOSITE",
+                        "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+                        "FROM big_l l LEFT JOIN small_r r "
+                        "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v <= r.v "
+                        "ORDER BY l.id ASC, r.id ASC NULLS LAST",
+                        "build_first=false");
 
-  verify_equiv_and_plan(
-      "FLIPPED_RIGHT_COMPOSITE",
-      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
-      "FROM big_l l RIGHT JOIN small_r r "
-      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v >= r.v "
-      "ORDER BY r.id ASC, l.id ASC NULLS LAST",
-      "build_first=false");
+  verify_equiv_and_plan("FLIPPED_RIGHT_COMPOSITE",
+                        "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+                        "FROM big_l l RIGHT JOIN small_r r "
+                        "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v >= r.v "
+                        "ORDER BY r.id ASC, l.id ASC NULLS LAST",
+                        "build_first=false");
 
-  verify_equiv_and_plan(
-      "FLIPPED_FULL_COMPOSITE",
-      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
-      "FROM big_l l FULL OUTER JOIN small_r r "
-      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v = r.v "
-      "ORDER BY l.id ASC NULLS LAST, r.id ASC NULLS LAST",
-      "build_first=false");
+  verify_equiv_and_plan("FLIPPED_FULL_COMPOSITE",
+                        "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+                        "FROM big_l l FULL OUTER JOIN small_r r "
+                        "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v = r.v "
+                        "ORDER BY l.id ASC NULLS LAST, r.id ASC NULLS LAST",
+                        "build_first=false");
 
   // 2. Empty-probe and sparse-build partitions under spill (`INNER`, `LEFT`,
   //    `RIGHT`, `FULL`, `ANTI`), plus 0-column pruned probe side.
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, k1 INT, k2 TEXT, pad TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, k1 INT, "
+                            "k2 TEXT, pad TEXT)")
+                  .ok());
   verify_equiv_and_plan(
       "EMPTY_PROBE_LEFT",
       "SELECT r.id, e.id, length(r.pad), length(e.pad) "
@@ -677,32 +669,30 @@ TEST_F(AggJoinSpillTest,
 
   // Wide join-key SEMI (`build_types` carries only the join key `pad`, 0 extra
   // payload columns) exceeding `work_mem = '64kB'`!
-  verify_equiv_and_plan(
-      "PRUNED_BUILD_SIDE_SEMI",
-      "SELECT l.id FROM big_l l "
-      "WHERE l.pad IN (SELECT r.pad FROM small_r r) "
-      "ORDER BY l.id",
-      "");
+  verify_equiv_and_plan("PRUNED_BUILD_SIDE_SEMI",
+                        "SELECT l.id FROM big_l l "
+                        "WHERE l.pad IN (SELECT r.pad FROM small_r r) "
+                        "ORDER BY l.id",
+                        "");
 
   // 3. Single-key extreme skew + `> 1024` fan-out with residual predicate and
   //    `probe_outer` (`RIGHT JOIN`) under `work_mem = '64kB'`.
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE skew_b (id INT PRIMARY KEY, k TEXT, v INT, pad TEXT)")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE skew_p (id INT PRIMARY KEY, k TEXT, v INT, pad TEXT)")
-          .ok());
-  // 1100 identical-key rows (> kStandardVectorSize=1024 AND > 64 KiB work_mem!)
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO skew_b "
-                      "SELECT g, 'HOT', g % 10, repeat('S', 120) "
-                      "FROM generate_series(1, 1100) g")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE skew_b (id INT PRIMARY KEY, k TEXT, "
+                            "v INT, pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO skew_p "
-                      "SELECT g, CASE WHEN g <= 3 THEN 'HOT' ELSE 'MISS_' || g::text END, "
-                      "       g % 10, repeat('P', 120) "
-                      "FROM generate_series(1, 10) g")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE skew_p (id INT PRIMARY KEY, k TEXT, "
+                            "v INT, pad TEXT)")
+                  .ok());
+  // 1100 identical-key rows (> kStandardVectorSize=1024 AND > 64 KiB work_mem!)
+  ASSERT_TRUE(sess->Execute("INSERT INTO skew_b "
+                            "SELECT g, 'HOT', g % 10, repeat('S', 120) "
+                            "FROM generate_series(1, 1100) g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO skew_p "
+                            "SELECT g, CASE WHEN g <= 3 THEN 'HOT' ELSE "
+                            "'MISS_' || g::text END, "
+                            "       g % 10, repeat('P', 120) "
+                            "FROM generate_series(1, 10) g")
                   .ok());
 
   verify_equiv_and_plan(
@@ -756,14 +746,13 @@ TEST_F(AggJoinSpillTest,
   EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 6. Suspended `ClosePortal()` on BOTH spilled `HashAgg` and spilled `FULL JOIN`.
-  ASSERT_TRUE(
-      sess->Parse("spilled_agg_portal_stmt",
-                  "SELECT k1, k2, COUNT(*), MAX(length(pad)) "
-                  "FROM big_l GROUP BY k1, k2",
-                  {})
-          .ok());
-  ASSERT_TRUE(sess->BindText("spilled_agg_portal", "spilled_agg_portal_stmt", {})
+  ASSERT_TRUE(sess->Parse("spilled_agg_portal_stmt",
+                          "SELECT k1, k2, COUNT(*), MAX(length(pad)) "
+                          "FROM big_l GROUP BY k1, k2",
+                          {})
                   .ok());
+  ASSERT_TRUE(
+      sess->BindText("spilled_agg_portal", "spilled_agg_portal_stmt", {}).ok());
   auto agg_part = sess->ExecutePortal("spilled_agg_portal", /*max_rows=*/3);
   ASSERT_TRUE(agg_part.ok()) << agg_part.status().message();
   EXPECT_TRUE(agg_part.value().suspended);
@@ -777,8 +766,9 @@ TEST_F(AggJoinSpillTest,
                   "FROM big_l l FULL OUTER JOIN small_r r ON l.k2 = r.k2",
                   {})
           .ok());
-  ASSERT_TRUE(sess->BindText("spilled_full_portal", "spilled_full_portal_stmt", {})
-                  .ok());
+  ASSERT_TRUE(
+      sess->BindText("spilled_full_portal", "spilled_full_portal_stmt", {})
+          .ok());
   auto full_part = sess->ExecutePortal("spilled_full_portal", /*max_rows=*/5);
   ASSERT_TRUE(full_part.ok()) << full_part.status().message();
   EXPECT_TRUE(full_part.value().suspended);
@@ -793,11 +783,12 @@ TEST_F(AggJoinSpillTest,
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE nlj2_b (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
-      sess->Execute("INSERT INTO nlj2_a SELECT g, g FROM generate_series(1, 15) g")
+      sess->Execute(
+              "INSERT INTO nlj2_a SELECT g, g FROM generate_series(1, 15) g")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO nlj2_b SELECT g, g * 2 FROM generate_series(1, 10) g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO nlj2_b SELECT g, g * 2 FROM "
+                            "generate_series(1, 10) g")
+                  .ok());
 
   EXPECT_GT(ExecSingle(sess.get(),
                        "SELECT a.id, b.id FROM nlj2_a a INNER JOIN nlj2_b b "

@@ -56,7 +56,8 @@ std::vector<size_t> CollectLanes(MaskT mask) {
 // Task 1: 16-Byte SwissTable SIMD vs Portable SWAR `LinearProbingHashTable`
 // =============================================================================
 
-TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
+TEST(HashJoinSwissTableTest,
+     SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
   // ---------------------------------------------------------------------------
   // 1. Exhaustive lane-by-lane equivalence between `SwissGroupNative` and
   //    `SwissGroupPortable`, explicitly pinning adjacent `(b, b ^ 1)` salt
@@ -164,8 +165,8 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
       const uint64_t payload = 1'000'000ULL + i;
       auto [pn, ins_n] = ht_native.Emplace(
           h, payload, [&](uint64_t p) { return p == payload; });
-      auto [ps, ins_s] = ht_swar.Emplace(
-          h, payload, [&](uint64_t p) { return p == payload; });
+      auto [ps, ins_s] =
+          ht_swar.Emplace(h, payload, [&](uint64_t p) { return p == payload; });
       ASSERT_TRUE(ins_n);
       ASSERT_TRUE(ins_s);
       ASSERT_EQ(*pn, payload);
@@ -211,8 +212,10 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
         EXPECT_EQ(ht_native.NextGrowthBytes(), cap128);
       }
       const uint64_t h = mix(k);
-      auto [pn, ins_n] = ht_native.Emplace(h, k, [&](uint64_t p) { return p == k; });
-      auto [ps, ins_s] = ht_swar.Emplace(h, k, [&](uint64_t p) { return p == k; });
+      auto [pn, ins_n] =
+          ht_native.Emplace(h, k, [&](uint64_t p) { return p == k; });
+      auto [ps, ins_s] =
+          ht_swar.Emplace(h, k, [&](uint64_t p) { return p == k; });
       ASSERT_TRUE(ins_n);
       ASSERT_TRUE(ins_s);
       ASSERT_EQ(*pn, k);
@@ -240,7 +243,8 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
       EXPECT_EQ(cand_n, k);
       EXPECT_EQ(cand_s, k);
 
-      const uint64_t* fn = ht_native.Find(h, [&](uint64_t p) { return p == k; });
+      const uint64_t* fn =
+          ht_native.Find(h, [&](uint64_t p) { return p == k; });
       const uint64_t* fs = ht_swar.Find(h, [&](uint64_t p) { return p == k; });
       ASSERT_NE(fn, nullptr);
       ASSERT_NE(fs, nullptr);
@@ -346,7 +350,8 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
 // Task 2: Bit-Exact `RowLayout::HashVectorTupleBatch` & `GatherColumns`
 // =============================================================================
 
-TEST(HashJoinSwissTableTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
+TEST(HashJoinSwissTableTest,
+     HashVectorTupleBatchBitExactAndGatherColumnsParity) {
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_type = LogicalType::Struct({
       {"a", LogicalType{TypeId::INT4}},
@@ -415,11 +420,16 @@ TEST(HashJoinSwissTableTest, HashVectorTupleBatchBitExactAndGatherColumnsParity)
       chunk.data(3).SetNull(r);
     } else {
       double fv = static_cast<double>(r) * 0.125 - 50.0;
-      if (r % 11 == 1) fv = -0.0;
-      if (r % 11 == 2) fv = +0.0;
-      if (r % 11 == 3) fv = std::numeric_limits<double>::quiet_NaN();
-      if (r % 11 == 4) fv = std::numeric_limits<double>::infinity();
-      if (r % 11 == 5) fv = -std::numeric_limits<double>::infinity();
+      if (r % 11 == 1)
+        fv = -0.0;
+      if (r % 11 == 2)
+        fv = +0.0;
+      if (r % 11 == 3)
+        fv = std::numeric_limits<double>::quiet_NaN();
+      if (r % 11 == 4)
+        fv = std::numeric_limits<double>::infinity();
+      if (r % 11 == 5)
+        fv = -std::numeric_limits<double>::infinity();
       chunk.data(3).SetFloat8(r, fv);
     }
 
@@ -717,8 +727,8 @@ TEST(HashJoinSwissTableTest, HashVectorTupleBatchBitExactAndGatherColumnsParity)
     }
 
     std::vector<const uint8_t*> ptr_scratch;
-    const std::vector<uint64_t> part1 = {
-        TupleDataCollection::kNullRowId, 1, 2, TupleDataCollection::kNullRowId};
+    const std::vector<uint64_t> part1 = {TupleDataCollection::kNullRowId, 1, 2,
+                                         TupleDataCollection::kNullRowId};
     const std::vector<uint64_t> part2 = {3, 4, 5, 6};
 
     tdc.GatherColumns(part1, 0, all_types.size(), &multi_part, 0, 1,
@@ -757,7 +767,8 @@ TEST(HashJoinSwissTableTest, HashVectorTupleBatchBitExactAndGatherColumnsParity)
 //         & Zero-Pinning Invariants (All 8 Join Types)
 // =============================================================================
 
-TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
+TEST(HashJoinSwissTableTest,
+     VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
   auto make_col = [](uint32_t idx,
                      LogicalType t) -> std::unique_ptr<PhysicalExpr> {
     return std::make_unique<PhysicalColumnRefExpr>(idx, t);
@@ -766,140 +777,139 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
   // Helper to run an in-memory `HashJoinBuildSink` + `HashJoinProbeOp` and
   // verify both zero `RootMemoryPool` leaks and zero upstream `input` pinning
   // after `output.Reset()`.
-  auto run_join = [&](JoinType jtype, bool build_outer, bool probe_outer,
-                      bool output_build_first, bool mark_uncorr,
-                      bool mark_null_aware, std::vector<bool> null_safe_keys,
-                      const DataChunk& build_chunk,
-                      const DataChunk& probe_chunk,
-                      std::vector<LogicalType> probe_schema,
-                      std::unique_ptr<PhysicalExpr> residual,
-                      std::unique_ptr<PhysicalExpr> mark_test,
-                      std::vector<std::vector<Value>>* out_rows,
-                      Status* out_status = nullptr) {
-    RootMemoryPool mgr(0);
-    ExecContext ctx;
-    ctx.services.memory_pool = &mgr;
-    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+  auto run_join =
+      [&](JoinType jtype, bool build_outer, bool probe_outer,
+          bool output_build_first, bool mark_uncorr, bool mark_null_aware,
+          std::vector<bool> null_safe_keys, const DataChunk& build_chunk,
+          const DataChunk& probe_chunk, std::vector<LogicalType> probe_schema,
+          std::unique_ptr<PhysicalExpr> residual,
+          std::unique_ptr<PhysicalExpr> mark_test,
+          std::vector<std::vector<Value>>* out_rows,
+          Status* out_status = nullptr) {
+        RootMemoryPool mgr(0);
+        ExecContext ctx;
+        ctx.services.memory_pool = &mgr;
+        ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
 
-    auto state = std::make_shared<HashJoinState>(&ctx);
-    state->join_type = jtype;
-    state->build_outer = build_outer;
-    state->probe_outer = probe_outer;
-    state->output_build_first = output_build_first;
-    state->has_residual_condition = (residual != nullptr);
-    state->null_safe_keys = std::move(null_safe_keys);
-    state->mark_uncorrelated_equi = mark_uncorr;
-    state->mark_null_aware = mark_null_aware;
-    state->mark_test_expr = std::move(mark_test);
-    state->build_types = build_chunk.types();
-    state->probe_types = std::move(probe_schema);
+        auto state = std::make_shared<HashJoinState>(&ctx);
+        state->join_type = jtype;
+        state->build_outer = build_outer;
+        state->probe_outer = probe_outer;
+        state->output_build_first = output_build_first;
+        state->has_residual_condition = (residual != nullptr);
+        state->null_safe_keys = std::move(null_safe_keys);
+        state->mark_uncorrelated_equi = mark_uncorr;
+        state->mark_null_aware = mark_null_aware;
+        state->mark_test_expr = std::move(mark_test);
+        state->build_types = build_chunk.types();
+        state->probe_types = std::move(probe_schema);
 
-    if (jtype == JoinType::SEMI || jtype == JoinType::ANTI) {
-      state->output_types = state->probe_types;
-    } else if (jtype == JoinType::MARK) {
-      state->output_types = state->probe_types;
-      state->output_types.push_back(LogicalType{TypeId::BOOLEAN});
-    } else if (jtype == JoinType::SINGLE) {
-      state->output_types = state->probe_types;
-      state->output_types.insert(state->output_types.end(),
-                                 state->build_types.begin(),
-                                 state->build_types.end());
-    } else if (output_build_first) {
-      state->output_types = state->build_types;
-      state->output_types.insert(state->output_types.end(),
-                                 state->probe_types.begin(),
-                                 state->probe_types.end());
-    } else {
-      state->output_types = state->probe_types;
-      state->output_types.insert(state->output_types.end(),
-                                 state->build_types.begin(),
-                                 state->build_types.end());
-    }
-
-    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
-    bkeys.push_back(make_col(0, state->build_types[0]));
-    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
-    if (build_chunk.size() > 0) {
-      auto cres = sink.Consume(build_chunk);
-      ASSERT_TRUE(cres.ok()) << cres.status().message();
-    }
-    ASSERT_TRUE(sink.Finalize().ok());
-
-    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
-    pkeys.push_back(make_col(0, state->probe_types[0]));
-    HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
-                             &ctx);
-
-    DataChunk out;
-    out.Initialize(state->output_types, kStandardVectorSize);
-    out_rows->clear();
-
-    auto collect = [&]() {
-      for (size_t r = 0; r < out.size(); ++r) {
-        std::vector<Value> row;
-        row.reserve(out.column_count());
-        for (size_t c = 0; c < out.column_count(); ++c) {
-          row.push_back(out.data(c).GetValue(r));
-        }
-        out_rows->push_back(std::move(row));
-      }
-    };
-
-    // Execute probe (handling multi-round `HAVE_MORE_OUTPUT` fan-out).
-    while (true) {
-      auto pres = probe_op.Execute(probe_chunk, &out);
-      if (!pres.ok()) {
-        if (out_status != nullptr) {
-          *out_status = pres.status();
+        if (jtype == JoinType::SEMI || jtype == JoinType::ANTI) {
+          state->output_types = state->probe_types;
+        } else if (jtype == JoinType::MARK) {
+          state->output_types = state->probe_types;
+          state->output_types.push_back(LogicalType{TypeId::BOOLEAN});
+        } else if (jtype == JoinType::SINGLE) {
+          state->output_types = state->probe_types;
+          state->output_types.insert(state->output_types.end(),
+                                     state->build_types.begin(),
+                                     state->build_types.end());
+        } else if (output_build_first) {
+          state->output_types = state->build_types;
+          state->output_types.insert(state->output_types.end(),
+                                     state->probe_types.begin(),
+                                     state->probe_types.end());
         } else {
-          FAIL() << "Unexpected probe error: " << pres.status().message();
+          state->output_types = state->probe_types;
+          state->output_types.insert(state->output_types.end(),
+                                     state->build_types.begin(),
+                                     state->build_types.end());
         }
-        out.Reset();
-        probe_op.Close();
-        // Verify zero upstream buffer pinning even on error exit (C1).
+
+        std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+        bkeys.push_back(make_col(0, state->build_types[0]));
+        HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+        if (build_chunk.size() > 0) {
+          auto cres = sink.Consume(build_chunk);
+          ASSERT_TRUE(cres.ok()) << cres.status().message();
+        }
+        ASSERT_TRUE(sink.Finalize().ok());
+
+        std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+        pkeys.push_back(make_col(0, state->probe_types[0]));
+        HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
+                                 &ctx);
+
+        DataChunk out;
+        out.Initialize(state->output_types, kStandardVectorSize);
+        out_rows->clear();
+
+        auto collect = [&]() {
+          for (size_t r = 0; r < out.size(); ++r) {
+            std::vector<Value> row;
+            row.reserve(out.column_count());
+            for (size_t c = 0; c < out.column_count(); ++c) {
+              row.push_back(out.data(c).GetValue(r));
+            }
+            out_rows->push_back(std::move(row));
+          }
+        };
+
+        // Execute probe (handling multi-round `HAVE_MORE_OUTPUT` fan-out).
+        while (true) {
+          auto pres = probe_op.Execute(probe_chunk, &out);
+          if (!pres.ok()) {
+            if (out_status != nullptr) {
+              *out_status = pres.status();
+            } else {
+              FAIL() << "Unexpected probe error: " << pres.status().message();
+            }
+            out.Reset();
+            probe_op.Close();
+            // Verify zero upstream buffer pinning even on error exit (C1).
+            for (size_t c = 0; c < probe_chunk.column_count(); ++c) {
+              EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
+                  << "Upstream probe column " << c << " pinned after error";
+            }
+            EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+            return;
+          }
+
+          collect();
+          const OperatorResult op_res = pres.value();
+          out.Reset();
+
+          if (op_res != OperatorResult::HAVE_MORE_OUTPUT) {
+            break;
+          }
+        }
+
+        // Strict zero-pinning invariant (C1): once `Execute` finishes an input
+        // chunk and downstream resets `out`, NO persistent probe operator state
+        // (`active_key_vecs_`, `cand_chunk`, `mark_test_vec`) may retain a shared
+        // reference to `probe_chunk`'s buffers.
         for (size_t c = 0; c < probe_chunk.column_count(); ++c) {
           EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
-              << "Upstream probe column " << c << " pinned after error";
+              << "Upstream probe column " << c << " still pinned after Execute";
+        }
+
+        // Drain unmatched build rows (for LEFT/FULL joins).
+        while (true) {
+          auto dres = probe_op.Drain(&out);
+          ASSERT_TRUE(dres.ok()) << dres.status().message();
+          collect();
+          out.Reset();
+          if (dres.value() == OperatorResult::FINISHED) {
+            break;
+          }
+        }
+
+        probe_op.Close();
+        if (out_status != nullptr) {
+          *out_status = Status::Ok();
         }
         EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
-        return;
-      }
-
-      collect();
-      const OperatorResult op_res = pres.value();
-      out.Reset();
-
-      if (op_res != OperatorResult::HAVE_MORE_OUTPUT) {
-        break;
-      }
-    }
-
-    // Strict zero-pinning invariant (C1): once `Execute` finishes an input
-    // chunk and downstream resets `out`, NO persistent probe operator state
-    // (`active_key_vecs_`, `cand_chunk`, `mark_test_vec`) may retain a shared
-    // reference to `probe_chunk`'s buffers.
-    for (size_t c = 0; c < probe_chunk.column_count(); ++c) {
-      EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
-          << "Upstream probe column " << c << " still pinned after Execute";
-    }
-
-    // Drain unmatched build rows (for LEFT/FULL joins).
-    while (true) {
-      auto dres = probe_op.Drain(&out);
-      ASSERT_TRUE(dres.ok()) << dres.status().message();
-      collect();
-      out.Reset();
-      if (dres.value() == OperatorResult::FINISHED) {
-        break;
-      }
-    }
-
-    probe_op.Close();
-    if (out_status != nullptr) {
-      *out_status = Status::Ok();
-    }
-    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
-  };
+      };
 
   // ---------------------------------------------------------------------------
   // 1. `INNER` / `LEFT` / `RIGHT` / `FULL` across both `output_build_first`
@@ -1227,7 +1237,7 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
     DataChunk base_probe;
     base_probe.Initialize(src_ptypes, 4);
     base_probe.data(0).SetInt4(0, 99);
-    base_probe.data(1).SetNumeric(0, 111);   // 1.11
+    base_probe.data(1).SetNumeric(0, 111);  // 1.11
     base_probe.data(0).SetInt4(1, 10);
     base_probe.data(1).SetNumeric(1, 1234);  // 12.34
     base_probe.data(0).SetInt4(2, 20);
@@ -1390,7 +1400,8 @@ TEST(HashJoinSwissTableTest,
 
     auto out_keys = probe_all(state, probe_chunk, nullptr, &ctx);
     if (jt == JoinType::SEMI) {
-      EXPECT_EQ(out_keys, (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+      EXPECT_EQ(out_keys,
+                (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
     } else {
       EXPECT_EQ(out_keys, (std::vector<int32_t>{-999, 11, 12, 13, 14, 15}));
     }
@@ -1653,79 +1664,78 @@ TEST(HashJoinSwissTableTest,
     return std::make_unique<PhysicalColumnRefExpr>(idx, t);
   };
 
-  auto run_right_semi_anti =
-      [&](JoinType jt, bool is_null_safe, const DataChunk& build_chunk,
-          const std::vector<DataChunk>& probe_chunks,
-          std::unique_ptr<PhysicalExpr> residual, ExecContext* ctx) {
-        auto state = std::make_shared<HashJoinState>(ctx);
-        state->join_type = jt;
-        state->output_build_first = true;
-        state->has_residual_condition = (residual != nullptr);
-        state->build_types = build_chunk.types();
-        state->probe_types = probe_chunks.front().types();
-        state->output_types = state->build_types;
-        state->null_safe_keys = {is_null_safe};
+  auto run_right_semi_anti = [&](JoinType jt, bool is_null_safe,
+                                 const DataChunk& build_chunk,
+                                 const std::vector<DataChunk>& probe_chunks,
+                                 std::unique_ptr<PhysicalExpr> residual,
+                                 ExecContext* ctx) {
+    auto state = std::make_shared<HashJoinState>(ctx);
+    state->join_type = jt;
+    state->output_build_first = true;
+    state->has_residual_condition = (residual != nullptr);
+    state->build_types = build_chunk.types();
+    state->probe_types = probe_chunks.front().types();
+    state->output_types = state->build_types;
+    state->null_safe_keys = {is_null_safe};
 
-        EXPECT_FALSE(state->CanDeduplicateBuildKeys());
-        EXPECT_TRUE(state->NeedsBuildMatchedBitmap());
-        EXPECT_EQ(state->PreservesUnmatchedBuild(), jt == JoinType::ANTI);
+    EXPECT_FALSE(state->CanDeduplicateBuildKeys());
+    EXPECT_TRUE(state->NeedsBuildMatchedBitmap());
+    EXPECT_EQ(state->PreservesUnmatchedBuild(), jt == JoinType::ANTI);
 
-        std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
-        bkeys.push_back(make_col(0, state->build_types[0]));
-        HashJoinBuildSink sink(state, std::move(bkeys), ctx);
-        if (build_chunk.size() > 0) {
-          EXPECT_TRUE(sink.Consume(build_chunk).ok());
-        }
-        EXPECT_TRUE(sink.Finalize().ok());
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(make_col(0, state->build_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), ctx);
+    if (build_chunk.size() > 0) {
+      EXPECT_TRUE(sink.Consume(build_chunk).ok());
+    }
+    EXPECT_TRUE(sink.Finalize().ok());
 
-        std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
-        pkeys.push_back(make_col(0, state->probe_types[0]));
-        HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
-                                 ctx);
+    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+    pkeys.push_back(make_col(0, state->probe_types[0]));
+    HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual), ctx);
 
-        DataChunk out;
-        out.Initialize(state->output_types, kStandardVectorSize);
-        std::vector<std::pair<int32_t, int32_t>> rows;
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    std::vector<std::pair<int32_t, int32_t>> rows;
 
-        for (const DataChunk& pchunk : probe_chunks) {
-          while (true) {
-            auto pres = probe_op.Execute(pchunk, &out);
-            EXPECT_TRUE(pres.ok()) << pres.status().message();
-            // Flipped SEMI/ANTI (`RIGHT_SEMI`/`RIGHT_ANTI`) emits 0 rows
-            // directly from in-memory Probe (`Drain()` emits outer rows).
-            if (!state->spilled) {
-              EXPECT_EQ(out.size(), 0U);
-            } else {
-              for (size_t r = 0; r < out.size(); ++r) {
-                rows.emplace_back(
-                    out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
-                    out.data(1).GetInt4(r));
-              }
-            }
-            out.Reset();
-            if (!pres.ok() || pres.value() != OperatorResult::HAVE_MORE_OUTPUT) {
-              break;
-            }
-          }
-        }
-
-        while (true) {
-          auto dres = probe_op.Drain(&out);
-          EXPECT_TRUE(dres.ok()) << dres.status().message();
+    for (const DataChunk& pchunk : probe_chunks) {
+      while (true) {
+        auto pres = probe_op.Execute(pchunk, &out);
+        EXPECT_TRUE(pres.ok()) << pres.status().message();
+        // Flipped SEMI/ANTI (`RIGHT_SEMI`/`RIGHT_ANTI`) emits 0 rows
+        // directly from in-memory Probe (`Drain()` emits outer rows).
+        if (!state->spilled) {
+          EXPECT_EQ(out.size(), 0U);
+        } else {
           for (size_t r = 0; r < out.size(); ++r) {
             rows.emplace_back(
                 out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
                 out.data(1).GetInt4(r));
           }
-          out.Reset();
-          if (!dres.ok() || dres.value() == OperatorResult::FINISHED) {
-            break;
-          }
         }
-        probe_op.Close();
-        std::sort(rows.begin(), rows.end());
-        return rows;
-      };
+        out.Reset();
+        if (!pres.ok() || pres.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+          break;
+        }
+      }
+    }
+
+    while (true) {
+      auto dres = probe_op.Drain(&out);
+      EXPECT_TRUE(dres.ok()) << dres.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        rows.emplace_back(out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
+                          out.data(1).GetInt4(r));
+      }
+      out.Reset();
+      if (!dres.ok() || dres.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+    probe_op.Close();
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
 
   const std::vector<LogicalType> row_types = {LogicalType{TypeId::INT4},
                                               LogicalType{TypeId::INT4}};
@@ -1772,25 +1782,22 @@ TEST(HashJoinSwissTableTest,
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
 
-    EXPECT_EQ(
-        run_right_semi_anti(JoinType::SEMI, false, outer_chunk, {inner_chunk},
-                            nullptr, &ctx),
-        (std::vector<std::pair<int32_t, int32_t>>{{10, 1}, {10, 2}}));
+    EXPECT_EQ(run_right_semi_anti(JoinType::SEMI, false, outer_chunk,
+                                  {inner_chunk}, nullptr, &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{{10, 1}, {10, 2}}));
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 
-    EXPECT_EQ(
-        run_right_semi_anti(JoinType::ANTI, false, outer_chunk, {inner_chunk},
-                            nullptr, &ctx),
-        (std::vector<std::pair<int32_t, int32_t>>{
-            {-999, 5}, {-999, 6}, {20, 3}, {20, 4}, {30, 7}}));
+    EXPECT_EQ(run_right_semi_anti(JoinType::ANTI, false, outer_chunk,
+                                  {inner_chunk}, nullptr, &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{
+                  {-999, 5}, {-999, 6}, {20, 3}, {20, 4}, {30, 7}}));
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 
     // Null-safe `IS NOT DISTINCT FROM`: NULLs match inner NULL!
-    EXPECT_EQ(
-        run_right_semi_anti(JoinType::SEMI, true, outer_chunk, {inner_chunk},
-                            nullptr, &ctx),
-        (std::vector<std::pair<int32_t, int32_t>>{
-            {-999, 5}, {-999, 6}, {10, 1}, {10, 2}}));
+    EXPECT_EQ(run_right_semi_anti(JoinType::SEMI, true, outer_chunk,
+                                  {inner_chunk}, nullptr, &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{
+                  {-999, 5}, {-999, 6}, {10, 1}, {10, 2}}));
     EXPECT_EQ(
         run_right_semi_anti(JoinType::ANTI, true, outer_chunk, {inner_chunk},
                             nullptr, &ctx),
@@ -1806,11 +1813,15 @@ TEST(HashJoinSwissTableTest,
     EXPECT_TRUE(run_right_semi_anti(JoinType::SEMI, false, outer_chunk,
                                     {empty_chunk}, nullptr, &ctx)
                     .empty());
-    EXPECT_EQ(
-        run_right_semi_anti(JoinType::ANTI, false, outer_chunk, {empty_chunk},
-                            nullptr, &ctx),
-        (std::vector<std::pair<int32_t, int32_t>>{
-            {-999, 5}, {-999, 6}, {10, 1}, {10, 2}, {20, 3}, {20, 4}, {30, 7}}));
+    EXPECT_EQ(run_right_semi_anti(JoinType::ANTI, false, outer_chunk,
+                                  {empty_chunk}, nullptr, &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{{-999, 5},
+                                                        {-999, 6},
+                                                        {10, 1},
+                                                        {10, 2},
+                                                        {20, 3},
+                                                        {20, 4},
+                                                        {30, 7}}));
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
   }
 
@@ -1924,8 +1935,8 @@ TEST(HashJoinSwissTableTest,
             pc.Initialize(row_types, 100);
             for (size_t r = 0; r < 100; ++r) {
               // Each worker probes keys [1..25] repeatedly + key 999.
-              const int32_t k = (r < 50) ? static_cast<int32_t>((r % 25) + 1)
-                                         : 999;
+              const int32_t k =
+                  (r < 50) ? static_cast<int32_t>((r % 25) + 1) : 999;
               pc.data(0).SetInt4(r, k);
               pc.data(1).SetInt4(r, static_cast<int32_t>(wid * 100 + r));
             }
@@ -1979,9 +1990,9 @@ TEST(HashJoinSwissTableTest,
 
     SpillEngine spill_engine(spill_dir.string());
     RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
-    const std::vector<LogicalType> wide_types = {
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
-        LogicalType{TypeId::TEXT}};
+    const std::vector<LogicalType> wide_types = {LogicalType{TypeId::INT4},
+                                                 LogicalType{TypeId::INT4},
+                                                 LogicalType{TypeId::TEXT}};
 
     auto run_wide = [&](JoinType jt, uint64_t wm_bytes) {
       ExecContext ctx;

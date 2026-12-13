@@ -45,27 +45,108 @@ std::string FormatSqlStringLiteral(std::string_view s) {
 // `Parser::ParseExpr` (e.g. column named `"order"`, `"user"`, `"default"`).
 bool IsReservedSqlKeyword(std::string_view ident) noexcept {
   static constexpr std::string_view kKeywords[] = {
-      "all",          "analyse",   "analyze",   "and",       "any",
-      "array",        "as",        "asc",       "asymmetric","authorization",
-      "between",      "binary",    "both",      "case",      "cast",
-      "check",        "collate",   "collation", "column",    "concurrently",
-      "constraint",   "create",    "cross",     "current_catalog",
-      "current_date", "current_role", "current_schema", "current_time",
-      "current_timestamp", "current_user", "default", "deferrable", "desc",
-      "distinct",     "do",        "else",      "end",       "except",
-      "false",        "fetch",     "for",       "foreign",   "freeze",
-      "from",         "full",      "grant",     "group",     "having",
-      "ilike",        "in",        "initially", "inner",     "intersect",
-      "into",         "is",        "isnull",    "join",      "lateral",
-      "leading",      "left",      "like",      "limit",     "localtime",
-      "localtimestamp", "natural", "not",       "notnull",   "null",
-      "offset",       "on",        "only",      "or",        "order",
-      "outer",        "overlaps",  "placing",   "primary",   "references",
-      "returning",    "right",     "select",    "session_user", "similar",
-      "some",         "symmetric", "system_user", "table",   "tablesample",
-      "then",         "to",        "trailing",  "true",      "union",
-      "unique",       "user",      "using",     "variadic",  "verbose",
-      "when",         "where",     "window",    "with",
+      "all",
+      "analyse",
+      "analyze",
+      "and",
+      "any",
+      "array",
+      "as",
+      "asc",
+      "asymmetric",
+      "authorization",
+      "between",
+      "binary",
+      "both",
+      "case",
+      "cast",
+      "check",
+      "collate",
+      "collation",
+      "column",
+      "concurrently",
+      "constraint",
+      "create",
+      "cross",
+      "current_catalog",
+      "current_date",
+      "current_role",
+      "current_schema",
+      "current_time",
+      "current_timestamp",
+      "current_user",
+      "default",
+      "deferrable",
+      "desc",
+      "distinct",
+      "do",
+      "else",
+      "end",
+      "except",
+      "false",
+      "fetch",
+      "for",
+      "foreign",
+      "freeze",
+      "from",
+      "full",
+      "grant",
+      "group",
+      "having",
+      "ilike",
+      "in",
+      "initially",
+      "inner",
+      "intersect",
+      "into",
+      "is",
+      "isnull",
+      "join",
+      "lateral",
+      "leading",
+      "left",
+      "like",
+      "limit",
+      "localtime",
+      "localtimestamp",
+      "natural",
+      "not",
+      "notnull",
+      "null",
+      "offset",
+      "on",
+      "only",
+      "or",
+      "order",
+      "outer",
+      "overlaps",
+      "placing",
+      "primary",
+      "references",
+      "returning",
+      "right",
+      "select",
+      "session_user",
+      "similar",
+      "some",
+      "symmetric",
+      "system_user",
+      "table",
+      "tablesample",
+      "then",
+      "to",
+      "trailing",
+      "true",
+      "union",
+      "unique",
+      "user",
+      "using",
+      "variadic",
+      "verbose",
+      "when",
+      "where",
+      "window",
+      "with",
   };
   for (std::string_view kw : kKeywords) {
     if (ident == kw) {
@@ -226,8 +307,7 @@ std::string FormatLiteralValue(const Value& val) {
              " AS timestamp with time zone)";
 
     case TypeId::INTERVAL:
-      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) +
-             " AS interval)";
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS interval)";
 
     case TypeId::UUID:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS uuid)";
@@ -248,7 +328,8 @@ std::string FormatLiteralValue(const Value& val) {
         std::string out = "ROW(";
         const auto& fields = val.GetStruct();
         for (size_t i = 0; i < fields.size(); ++i) {
-          if (i > 0) out += ", ";
+          if (i > 0)
+            out += ", ";
           out += FormatLiteralValue(fields[i]);
         }
         out.push_back(')');
@@ -350,7 +431,8 @@ std::string FormatExpr(const Expr& expr) {
       if (!e.parts.empty()) {
         std::string out;
         for (size_t i = 0; i < e.parts.size(); ++i) {
-          if (i > 0) out.push_back('.');
+          if (i > 0)
+            out.push_back('.');
           out += FormatSqlIdentifier(e.parts[i]);
         }
         return out;
@@ -572,8 +654,7 @@ std::string FormatExpr(const Expr& expr) {
           e.args[2] != nullptr && e.args[0]->kind == ExprKind::LITERAL) {
         const auto& op_lit = static_cast<const LiteralExpr&>(*e.args[0]);
         if (!op_lit.value.IsNull() && op_lit.value.Type().id == TypeId::TEXT) {
-          const char* quant =
-              (e.func_name == "__array_op_any") ? "ANY" : "ALL";
+          const char* quant = (e.func_name == "__array_op_any") ? "ANY" : "ALL";
           return "(" + FormatExpr(*e.args[1]) + " " + op_lit.value.GetText() +
                  " " + quant + " (" + FormatExpr(*e.args[2]) + "))";
         }
@@ -617,9 +698,9 @@ std::string FormatExpr(const Expr& expr) {
       if (e.over != nullptr) {
         const WindowDef& w = *e.over;
         const std::string& wref = !w.ref_name.empty() ? w.ref_name : w.name;
-        const bool bare_ref =
-            !wref.empty() && w.ref_name.empty() && w.partition_by.empty() &&
-            w.order_by.empty() && (!w.frame.has_value() || w.frame->is_default);
+        const bool bare_ref = !wref.empty() && w.ref_name.empty() &&
+                              w.partition_by.empty() && w.order_by.empty() &&
+                              (!w.frame.has_value() || w.frame->is_default);
         if (bare_ref) {
           out += " OVER " + FormatSqlIdentifier(wref);
         } else {
@@ -629,59 +710,70 @@ std::string FormatExpr(const Expr& expr) {
             out += FormatSqlIdentifier(wref);
             need_space = true;
           }
-        if (!w.partition_by.empty()) {
-          if (need_space) out += " ";
-          out += "PARTITION BY ";
-          for (size_t i = 0; i < w.partition_by.size(); ++i) {
-            if (i > 0) out += ", ";
-            out += w.partition_by[i] ? FormatExpr(*w.partition_by[i]) : "NULL";
+          if (!w.partition_by.empty()) {
+            if (need_space)
+              out += " ";
+            out += "PARTITION BY ";
+            for (size_t i = 0; i < w.partition_by.size(); ++i) {
+              if (i > 0)
+                out += ", ";
+              out +=
+                  w.partition_by[i] ? FormatExpr(*w.partition_by[i]) : "NULL";
+            }
+            need_space = true;
           }
-          need_space = true;
-        }
-        if (!w.order_by.empty()) {
-          if (need_space) out += " ";
-          out += "ORDER BY ";
-          for (size_t i = 0; i < w.order_by.size(); ++i) {
-            if (i > 0) out += ", ";
-            out += w.order_by[i].expr ? FormatExpr(*w.order_by[i].expr) : "NULL";
-            out += w.order_by[i].is_desc ? " DESC" : " ASC";
-            if (w.order_by[i].nulls_first.has_value()) {
-              out += *w.order_by[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+          if (!w.order_by.empty()) {
+            if (need_space)
+              out += " ";
+            out += "ORDER BY ";
+            for (size_t i = 0; i < w.order_by.size(); ++i) {
+              if (i > 0)
+                out += ", ";
+              out +=
+                  w.order_by[i].expr ? FormatExpr(*w.order_by[i].expr) : "NULL";
+              out += w.order_by[i].is_desc ? " DESC" : " ASC";
+              if (w.order_by[i].nulls_first.has_value()) {
+                out +=
+                    *w.order_by[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+              }
+            }
+            need_space = true;
+          }
+          if (w.frame.has_value() && !w.frame->is_default) {
+            if (need_space)
+              out += " ";
+            const WindowFrame& f = *w.frame;
+            out +=
+                (f.mode == WindowFrameMode::ROWS)
+                    ? "ROWS BETWEEN "
+                    : ((f.mode == WindowFrameMode::GROUPS) ? "GROUPS BETWEEN "
+                                                           : "RANGE BETWEEN ");
+            auto fmt_bound = [](const WindowFrameBound& b) -> std::string {
+              switch (b.kind) {
+                case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+                  return "UNBOUNDED PRECEDING";
+                case WindowFrameBoundKind::OFFSET_PRECEDING:
+                  return (b.offset ? FormatExpr(*b.offset) : "0") +
+                         " PRECEDING";
+                case WindowFrameBoundKind::CURRENT_ROW:
+                  return "CURRENT ROW";
+                case WindowFrameBoundKind::OFFSET_FOLLOWING:
+                  return (b.offset ? FormatExpr(*b.offset) : "0") +
+                         " FOLLOWING";
+                case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+                  return "UNBOUNDED FOLLOWING";
+              }
+              return "CURRENT ROW";
+            };
+            out += fmt_bound(f.start) + " AND " + fmt_bound(f.end);
+            if (f.exclude == WindowFrameExclude::CURRENT_ROW) {
+              out += " EXCLUDE CURRENT ROW";
+            } else if (f.exclude == WindowFrameExclude::GROUP) {
+              out += " EXCLUDE GROUP";
+            } else if (f.exclude == WindowFrameExclude::TIES) {
+              out += " EXCLUDE TIES";
             }
           }
-          need_space = true;
-        }
-        if (w.frame.has_value() && !w.frame->is_default) {
-          if (need_space) out += " ";
-          const WindowFrame& f = *w.frame;
-          out += (f.mode == WindowFrameMode::ROWS)
-                     ? "ROWS BETWEEN "
-                     : ((f.mode == WindowFrameMode::GROUPS) ? "GROUPS BETWEEN "
-                                                            : "RANGE BETWEEN ");
-          auto fmt_bound = [](const WindowFrameBound& b) -> std::string {
-            switch (b.kind) {
-              case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
-                return "UNBOUNDED PRECEDING";
-              case WindowFrameBoundKind::OFFSET_PRECEDING:
-                return (b.offset ? FormatExpr(*b.offset) : "0") + " PRECEDING";
-              case WindowFrameBoundKind::CURRENT_ROW:
-                return "CURRENT ROW";
-              case WindowFrameBoundKind::OFFSET_FOLLOWING:
-                return (b.offset ? FormatExpr(*b.offset) : "0") + " FOLLOWING";
-              case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
-                return "UNBOUNDED FOLLOWING";
-            }
-            return "CURRENT ROW";
-          };
-          out += fmt_bound(f.start) + " AND " + fmt_bound(f.end);
-          if (f.exclude == WindowFrameExclude::CURRENT_ROW) {
-            out += " EXCLUDE CURRENT ROW";
-          } else if (f.exclude == WindowFrameExclude::GROUP) {
-            out += " EXCLUDE GROUP";
-          } else if (f.exclude == WindowFrameExclude::TIES) {
-            out += " EXCLUDE TIES";
-          }
-        }
           out += ")";
         }
       }

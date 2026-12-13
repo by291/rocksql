@@ -155,9 +155,8 @@ namespace {
 
 template <typename IntT>
 [[nodiscard]] Result<Value> EvalIntArithmetic(BinaryOp op, IntT l, IntT r) {
-  const char* range_msg = std::is_same_v<IntT, int32_t>
-                              ? "integer out of range"
-                              : "bigint out of range";
+  const char* range_msg = std::is_same_v<IntT, int32_t> ? "integer out of range"
+                                                        : "bigint out of range";
 
   auto wrap = [](IntT v) -> Value {
     if constexpr (std::is_same_v<IntT, int32_t>) {
@@ -299,10 +298,10 @@ template <typename IntT>
       }
       if (param.param_idx == 0 ||
           param.param_idx > exec_ctx.config.params->size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PointExecutor: parameter $" + std::to_string(param.param_idx) +
-                " index out of bounds");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "PointExecutor: parameter $" +
+                                 std::to_string(param.param_idx) +
+                                 " index out of bounds");
       }
 
       const Value& val = (*exec_ctx.config.params)[param.param_idx - 1];
@@ -313,11 +312,10 @@ template <typename IntT>
         if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
           return val.CastTo(param.return_type, exec_ctx.TimeZone());
         }
-        return Status::Error(
-            SqlState::UNDEFINED_FUNCTION,
-            "parameter $" + std::to_string(param.param_idx) +
-                " expected type " + param.return_type.Name() + ", got " +
-                val.Type().Name());
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "parameter $" + std::to_string(param.param_idx) +
+                                 " expected type " + param.return_type.Name() +
+                                 ", got " + val.Type().Name());
       }
       return val;
     }
@@ -499,9 +497,10 @@ template <typename IntT>
       const bool is_cmp = IsComparisonBinaryOp(bin.op);
       const bool is_distinct = (bin.op == BinaryOp::IS_DISTINCT_FROM ||
                                 bin.op == BinaryOp::IS_NOT_DISTINCT_FROM);
-      const bool is_arith = (bin.op == BinaryOp::ADD || bin.op == BinaryOp::SUB ||
-                             bin.op == BinaryOp::MUL || bin.op == BinaryOp::DIV ||
-                             bin.op == BinaryOp::MOD);
+      const bool is_arith =
+          (bin.op == BinaryOp::ADD || bin.op == BinaryOp::SUB ||
+           bin.op == BinaryOp::MUL || bin.op == BinaryOp::DIV ||
+           bin.op == BinaryOp::MOD);
       const bool is_concat = (bin.op == BinaryOp::CONCAT);
       if (!is_cmp && !is_distinct && !is_arith && !is_concat) {
         return EvalViaFallbackChunk(expr, row_vals, row_types, exec_ctx);
@@ -737,9 +736,8 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
   std::vector<Value> needed_vals;
   if (!plan.unique_index.has_value()) {
     if (key_vals.size() != plan.table->pk_col_indices.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "ExecutePointSelect: PK key arity mismatch");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ExecutePointSelect: PK key arity mismatch");
     }
 
     const std::string pk_key =
@@ -752,9 +750,9 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
       return false;
     }
 
-    auto dec_res = DecodeTableRow(*plan.table, *row_res.value(),
-                                  plan.full_table_types,
-                                  plan.needed_col_indices);
+    auto dec_res =
+        DecodeTableRow(*plan.table, *row_res.value(), plan.full_table_types,
+                       plan.needed_col_indices);
     if (!dec_res.ok()) {
       return dec_res.status();
     }
@@ -768,8 +766,7 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
     }
 
     const std::string idx_key = KeyCodec::EncodeIndexSearchPrefix(
-        read_sid, idx.index_id, /*is_unique=*/true, key_vals,
-        plan.idx_is_desc);
+        read_sid, idx.index_id, /*is_unique=*/true, key_vals, plan.idx_is_desc);
     auto idx_res = txn->Get(idx_key, kOltpScanReadOptions);
     if (!idx_res.ok()) {
       return idx_res.status();
@@ -820,9 +817,9 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
             "table row");
       }
 
-      auto dec_res = DecodeTableRow(*plan.table, *base_res.value(),
-                                    plan.full_table_types,
-                                    plan.needed_col_indices);
+      auto dec_res =
+          DecodeTableRow(*plan.table, *base_res.value(), plan.full_table_types,
+                         plan.needed_col_indices);
       if (!dec_res.ok()) {
         return dec_res.status();
       }

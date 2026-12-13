@@ -68,9 +68,8 @@ namespace rocksql {
     std::string out;
     out.reserve(seg.size());
     for (char ch : seg) {
-      out.push_back((ch >= 'A' && ch <= 'Z')
-                        ? static_cast<char>(ch - 'A' + 'a')
-                        : ch);
+      out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
+                                             : ch);
     }
 
     return out;

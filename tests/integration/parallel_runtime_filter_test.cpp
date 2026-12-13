@@ -57,8 +57,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshTestDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p34a_par_rf_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p34a_par_rf_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -69,7 +69,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -152,9 +153,9 @@ class ParallelRuntimeFilterTest : public ::testing::Test {
     ASSERT_NE(db_->engine(), nullptr);
     rocksdb::FlushOptions fopts;
     fopts.wait = true;
-    const rocksdb::Status st = RocksEngineTestAccess::Db(db_->engine())
-                                   ->Flush(fopts, RocksEngineTestAccess::CfData(
-                                                      db_->engine()));
+    const rocksdb::Status st =
+        RocksEngineTestAccess::Db(db_->engine())
+            ->Flush(fopts, RocksEngineTestAccess::CfData(db_->engine()));
     ASSERT_TRUE(st.ok()) << st.ToString();
   }
 
@@ -317,8 +318,7 @@ TEST_F(ParallelRuntimeFilterTest,
          "INSERT INTO dim_b "
          "SELECT g, CASE WHEN g IN (7, 14, 21) THEN 'vip' ELSE 'reg' END "
          "FROM generate_series(1, 300) AS g");
-  ExecOk(*sess,
-         "INSERT INTO null_dim VALUES (1, NULL), (2, NULL), (3, NULL)");
+  ExecOk(*sess, "INSERT INTO null_dim VALUES (1, NULL), (2, NULL), (3, NULL)");
   ExecOk(*sess,
          "ANALYZE fact; ANALYZE dim_a; ANALYZE dim_b; ANALYZE empty_dim; "
          "ANALYZE null_dim;");
@@ -326,7 +326,8 @@ TEST_F(ParallelRuntimeFilterTest,
   // 2a. Empty build side -> instant short-circuit (0 rows scanned on fact!).
   {
     const std::string sql =
-        "SELECT COUNT(*) FROM fact JOIN empty_dim ON fact.dim_a_id = empty_dim.id";
+        "SELECT COUNT(*) FROM fact JOIN empty_dim ON fact.dim_a_id = "
+        "empty_dim.id";
     const std::string plan = ExplainText(*sess, sql, /*analyze=*/true);
     EXPECT_NE(plan.find("rf_build="), std::string::npos) << plan;
     EXPECT_NE(plan.find("rf="), std::string::npos) << plan;
@@ -419,38 +420,43 @@ TEST_F(ParallelRuntimeFilterTest,
 
   ExecOk(*sess,
          "INSERT INTO probe_t VALUES "
-         "(1, -0.0, 1.50, INTERVAL '1 month', '{\"a\": 1.0, \"b\": 2}'::jsonb, 'alpha'),"
-         "(2, 'NaN'::double precision, 2.25, INTERVAL '30 days', '{\"b\": 2, \"a\": 1}'::jsonb, 'beta'),"
+         "(1, -0.0, 1.50, INTERVAL '1 month', '{\"a\": 1.0, \"b\": 2}'::jsonb, "
+         "'alpha'),"
+         "(2, 'NaN'::double precision, 2.25, INTERVAL '30 days', '{\"b\": 2, "
+         "\"a\": 1}'::jsonb, 'beta'),"
          "(3, 3.14, NULL, INTERVAL '2 hours', NULL, NULL),"
          "(4, NULL, 9.99, NULL, '[1, 2.0]'::jsonb, 'gamma')");
   // Pad probe_t so hash join chooses build_t as build side.
   ExecOk(*sess,
          "INSERT INTO probe_t "
-         "SELECT g, g::double precision, g::numeric(10,2), INTERVAL '1 day', '{\"k\": 99}'::jsonb, 'pad_' || g::text "
+         "SELECT g, g::double precision, g::numeric(10,2), INTERVAL '1 day', "
+         "'{\"k\": 99}'::jsonb, 'pad_' || g::text "
          "FROM generate_series(10, 200) AS g");
 
   ExecOk(*sess,
          "INSERT INTO build_t VALUES "
-         "(1, 0.0, 1.5000, INTERVAL '30 days', '{\"a\": 1, \"b\": 2.0}'::jsonb, 'alpha'),"
-         "(2, 'NaN'::double precision, 2.2500, INTERVAL '1 month', '[1.0, 2]'::jsonb, 'beta'),"
+         "(1, 0.0, 1.5000, INTERVAL '30 days', '{\"a\": 1, \"b\": "
+         "2.0}'::jsonb, 'alpha'),"
+         "(2, 'NaN'::double precision, 2.2500, INTERVAL '1 month', '[1.0, "
+         "2]'::jsonb, 'beta'),"
          "(3, NULL, NULL, NULL, NULL, NULL)");
   ExecOk(*sess, "ANALYZE probe_t; ANALYZE build_t;");
 
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.f = b.f ORDER BY p.id, b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.n = b.n ORDER BY p.id, b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.iv = b.iv ORDER BY p.id, b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.j = b.j ORDER BY p.id, b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.t = b.t ORDER BY p.id, b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.f "
+                      "= b.f ORDER BY p.id, b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.n "
+                      "= b.n ORDER BY p.id, b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.iv "
+                      "= b.iv ORDER BY p.id, b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.j "
+                      "= b.j ORDER BY p.id, b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT p.id, b.id FROM probe_t p JOIN build_t b ON p.t "
+                      "= b.t ORDER BY p.id, b.id");
 
   // `IS NOT DISTINCT FROM` MUST NOT drop NULL == NULL rows!
   {
@@ -478,34 +484,34 @@ TEST_F(ParallelRuntimeFilterTest,
          "INSERT INTO j_small VALUES (1, 2), (2, 4), (3, 6), (4, 100);"
          "ANALYZE j_big; ANALYZE j_small;");
 
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id, s.id FROM j_big b INNER JOIN j_small s ON b.k = s.k ORDER BY b.id, s.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id, s.id FROM j_big b LEFT JOIN j_small s ON b.k = s.k ORDER BY b.id, s.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id, s.id FROM j_big b RIGHT JOIN j_small s ON b.k = s.k ORDER BY b.id, s.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id, s.id FROM j_big b FULL JOIN j_small s ON b.k = s.k ORDER BY b.id, s.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id FROM j_big b WHERE EXISTS (SELECT 1 FROM j_small s WHERE s.k = b.k) ORDER BY b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id FROM j_big b WHERE NOT EXISTS (SELECT 1 FROM j_small s WHERE s.k = b.k) ORDER BY b.id");
-  AssertRfMatchesNoRf(
-      *sess,
-      "SELECT b.id FROM j_big b WHERE b.k NOT IN (SELECT s.k FROM j_small s) ORDER BY b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id, s.id FROM j_big b INNER JOIN j_small s ON "
+                      "b.k = s.k ORDER BY b.id, s.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id, s.id FROM j_big b LEFT JOIN j_small s ON "
+                      "b.k = s.k ORDER BY b.id, s.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id, s.id FROM j_big b RIGHT JOIN j_small s ON "
+                      "b.k = s.k ORDER BY b.id, s.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id, s.id FROM j_big b FULL JOIN j_small s ON "
+                      "b.k = s.k ORDER BY b.id, s.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id FROM j_big b WHERE EXISTS (SELECT 1 FROM "
+                      "j_small s WHERE s.k = b.k) ORDER BY b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id FROM j_big b WHERE NOT EXISTS (SELECT 1 "
+                      "FROM j_small s WHERE s.k = b.k) ORDER BY b.id");
+  AssertRfMatchesNoRf(*sess,
+                      "SELECT b.id FROM j_big b WHERE b.k NOT IN (SELECT s.k "
+                      "FROM j_small s) ORDER BY b.id");
 
   // SINGLE scalar subquery raising `21000` must STILL raise `21000` with RF on.
   ExecOk(*sess, "INSERT INTO j_small VALUES (5, 2)");
   {
-    const Status st = ExecErr(
-        *sess,
-        "SELECT b.id, (SELECT s.id FROM j_small s WHERE s.k = b.k) FROM j_big b");
+    const Status st = ExecErr(*sess,
+                              "SELECT b.id, (SELECT s.id FROM j_small s WHERE "
+                              "s.k = b.k) FROM j_big b");
     EXPECT_EQ(st.sql_state(), SqlState::CARDINALITY_VIOLATION);
   }
   ExecOk(*sess, "DELETE FROM j_small WHERE id = 5");
@@ -515,13 +521,15 @@ TEST_F(ParallelRuntimeFilterTest,
     ExecOk(*sess,
            "CREATE TABLE sp_build (id INT PRIMARY KEY, k INT, pad TEXT);"
            "CREATE TABLE sp_probe (id INT PRIMARY KEY, k INT, pad TEXT);"
-           "INSERT INTO sp_build SELECT g, g, repeat('B', 200) FROM generate_series(1, 600) AS g;"
-           "INSERT INTO sp_probe SELECT g, g % 1200, repeat('P', 100) FROM generate_series(1, 2400) AS g;"
+           "INSERT INTO sp_build SELECT g, g, repeat('B', 200) FROM "
+           "generate_series(1, 600) AS g;"
+           "INSERT INTO sp_probe SELECT g, g % 1200, repeat('P', 100) FROM "
+           "generate_series(1, 2400) AS g;"
            "ANALYZE sp_build; ANALYZE sp_probe;");
     ExecOk(*sess, "SET work_mem = '64kB'");
-    AssertRfMatchesNoRf(
-        *sess,
-        "SELECT COUNT(*), SUM(p.id) FROM sp_probe p JOIN sp_build b ON p.k = b.k");
+    AssertRfMatchesNoRf(*sess,
+                        "SELECT COUNT(*), SUM(p.id) FROM sp_probe p JOIN "
+                        "sp_build b ON p.k = b.k");
     ExecOk(*sess, "RESET work_mem");
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
   }
@@ -622,9 +630,9 @@ TEST_F(ParallelRuntimeFilterTest,
       *sess,
       "SELECT grp % 3 AS g1, COUNT(*) FROM big_fact WHERE id < 0 "
       "GROUP BY ROLLUP(grp % 3) ORDER BY g1");
-  AssertParallelMatchesSequential(
-      *sess,
-      "SELECT grp, COUNT(DISTINCT tag) FROM big_fact GROUP BY grp ORDER BY grp");
+  AssertParallelMatchesSequential(*sess,
+                                  "SELECT grp, COUNT(DISTINCT tag) FROM "
+                                  "big_fact GROUP BY grp ORDER BY grp");
 
   // 4c. HashJoin (all join types including LEFT `HashJoinProbeLocalSink`,
   //     SEMI, ANTI, MARK, SINGLE) + Sort + TopN + Distinct + QueryResultSink.
@@ -654,18 +662,15 @@ TEST_F(ParallelRuntimeFilterTest,
   AssertParallelMatchesSequential(
       *sess,
       "SELECT id, val FROM big_fact WHERE grp < 5 ORDER BY val DESC, id ASC");
+  AssertParallelMatchesSequential(*sess,
+                                  "SELECT id, val FROM big_fact ORDER BY val "
+                                  "DESC, id ASC LIMIT 25 OFFSET 10");
   AssertParallelMatchesSequential(
-      *sess,
-      "SELECT id, val FROM big_fact ORDER BY val DESC, id ASC LIMIT 25 OFFSET 10");
+      *sess, "SELECT id, val FROM big_fact ORDER BY val DESC, id ASC LIMIT 0");
   AssertParallelMatchesSequential(
-      *sess,
-      "SELECT id, val FROM big_fact ORDER BY val DESC, id ASC LIMIT 0");
+      *sess, "SELECT DISTINCT grp, tag FROM big_fact ORDER BY grp, tag");
   AssertParallelMatchesSequential(
-      *sess,
-      "SELECT DISTINCT grp, tag FROM big_fact ORDER BY grp, tag");
-  AssertParallelMatchesSequential(
-      *sess,
-      "SELECT id, grp, val FROM big_fact WHERE val % 19 = 0",
+      *sess, "SELECT id, grp, val FROM big_fact WHERE val % 19 = 0",
       /*sorted=*/true);
 
   // 4d. Materialized CTE parallel scan (in-memory & spilled CTE).
@@ -694,7 +699,8 @@ TEST_F(ParallelRuntimeFilterTest,
          "INSERT INTO mem_fact SELECT g, g % 20, g * 2 "
          "FROM generate_series(1, 3000) AS g;");
   ExecOk(*sess, "BEGIN");
-  ExecOk(*sess, "INSERT INTO mem_fact VALUES (3001, 1, 99999), (3002, 2, 88888)");
+  ExecOk(*sess,
+         "INSERT INTO mem_fact VALUES (3001, 1, 99999), (3002, 2, 88888)");
   ExecOk(*sess, "UPDATE mem_fact SET val = val + 5 WHERE id <= 50");
   ExecOk(*sess, "DELETE FROM mem_fact WHERE id BETWEEN 100 AND 199");
   AssertParallelMatchesSequential(
@@ -735,12 +741,10 @@ TEST_F(ParallelRuntimeFilterTest,
   for (int b = 0; b < 3; ++b) {
     const int lo = b * 500 + 1;
     const int hi = (b + 1) * 500;
-    ExecOk(*s1,
-           "INSERT INTO ssi_a SELECT g, 1 FROM generate_series(" +
-               std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
-    ExecOk(*s1,
-           "INSERT INTO ssi_b SELECT g, 1 FROM generate_series(" +
-               std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
+    ExecOk(*s1, "INSERT INTO ssi_a SELECT g, 1 FROM generate_series(" +
+                    std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
+    ExecOk(*s1, "INSERT INTO ssi_b SELECT g, 1 FROM generate_series(" +
+                    std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
     FlushDataCf();
   }
 
@@ -779,7 +783,8 @@ TEST_F(ParallelRuntimeFilterTest,
     const int hi = (b + 1) * 1500;
     ExecOk(*s1,
            "INSERT INTO spill_t "
-           "SELECT g, g % 1200, (g * 31) % 5000, repeat('X', 120) || (g % 100)::text "
+           "SELECT g, g % 1200, (g * 31) % 5000, repeat('X', 120) || (g % "
+           "100)::text "
            "FROM generate_series(" +
                std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
     FlushDataCf();
@@ -796,16 +801,15 @@ TEST_F(ParallelRuntimeFilterTest,
       *s1,
       "SELECT k % 250 AS gk, COUNT(*), SUM(val) "
       "FROM spill_t GROUP BY ROLLUP(k % 250) ORDER BY gk");
-  AssertParallelMatchesSequential(
-      *s1,
-      "SELECT id, val, LEFT(payload, 8) FROM spill_t ORDER BY val DESC, id ASC");
+  AssertParallelMatchesSequential(*s1,
+                                  "SELECT id, val, LEFT(payload, 8) FROM "
+                                  "spill_t ORDER BY val DESC, id ASC");
   AssertParallelMatchesSequential(
       *s1,
       "SELECT id, val, LEFT(payload, 8) FROM spill_t "
       "ORDER BY val DESC, id ASC LIMIT 300 OFFSET 50");
   AssertParallelMatchesSequential(
-      *s1,
-      "SELECT DISTINCT k, LEFT(payload, 10) FROM spill_t ORDER BY k");
+      *s1, "SELECT DISTINCT k, LEFT(payload, 10) FROM spill_t ORDER BY k");
   AssertParallelMatchesSequential(
       *s1,
       "SELECT COUNT(*), SUM(a.val) "
@@ -858,10 +862,12 @@ TEST_F(ParallelRuntimeFilterTest,
     EXPECT_EQ(FormatRows(ExecOk(*g, "SHOW enable_runtime_filter")),
               (std::vector<std::vector<std::string>>{{"on"}}));
 
-    EXPECT_EQ(ExecErr(*g, "SET max_parallel_workers_per_gather = -1").sql_state(),
-              SqlState::INVALID_PARAMETER_VALUE);
-    EXPECT_EQ(ExecErr(*g, "SET max_parallel_workers_per_gather = 65").sql_state(),
-              SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_EQ(
+        ExecErr(*g, "SET max_parallel_workers_per_gather = -1").sql_state(),
+        SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_EQ(
+        ExecErr(*g, "SET max_parallel_workers_per_gather = 65").sql_state(),
+        SqlState::INVALID_PARAMETER_VALUE);
     EXPECT_EQ(ExecErr(*g, "SET enable_runtime_filter = maybe").sql_state(),
               SqlState::INVALID_PARAMETER_VALUE);
 
@@ -944,9 +950,9 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
 
     // 2026-06-01 02:30:00 UTC in America/New_York (EDT, UTC-4) is
     // 2026-05-31 22:30:00 -> ALL 4800 rows MUST land in (22, 2026-05-31).
-    EXPECT_EQ(FormatRows(ExecOk(*sess, grp_sql)),
-              (std::vector<std::vector<std::string>>{
-                  {"22", "2026-05-31", "4800"}}));
+    EXPECT_EQ(
+        FormatRows(ExecOk(*sess, grp_sql)),
+        (std::vector<std::vector<std::string>>{{"22", "2026-05-31", "4800"}}));
     AssertParallelMatchesSequential(*sess, grp_sql);
 
     const std::string filt_sql =
@@ -980,9 +986,8 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     ASSERT_EQ(oid_res.rows.size(), 1u);
     const std::string view_oid = oid_res.rows[0][0].ToPgText();
 
-    const std::string view_sql =
-        "SELECT pg_get_viewdef(" + view_oid +
-        "), COUNT(*) FROM tz_events GROUP BY 1";
+    const std::string view_sql = "SELECT pg_get_viewdef(" + view_oid +
+                                 "), COUNT(*) FROM tz_events GROUP BY 1";
     ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
     const auto par_rows = FormatRows(ExecOk(*sess, view_sql));
     ASSERT_EQ(par_rows.size(), 1u);
@@ -1001,8 +1006,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     ExecOk(*sess, "SET work_mem = '64kB'");
     ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
     const std::string sort_plan = ExplainText(
-        *sess,
-        "SELECT id, val, pad FROM tz_events ORDER BY val DESC, id ASC",
+        *sess, "SELECT id, val, pad FROM tz_events ORDER BY val DESC, id ASC",
         /*analyze=*/true);
     EXPECT_NE(sort_plan.find("workers="), std::string::npos) << sort_plan;
     EXPECT_NE(sort_plan.find("memory="), std::string::npos) << sort_plan;

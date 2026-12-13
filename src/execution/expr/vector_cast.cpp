@@ -592,11 +592,10 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
             [](std::string_view sv) { return scalar_cast::ParseInt8Raw(sv); });
 
       case TypeId::FLOAT8:
-        return EvalFromTextCast<double>(src, count, *fmt, out,
-                                        [](std::string_view sv) {
-                                          return scalar_cast::ParseFloat8Raw(
-                                              sv);
-                                        });
+        return EvalFromTextCast<double>(
+            src, count, *fmt, out, [](std::string_view sv) {
+              return scalar_cast::ParseFloat8Raw(sv);
+            });
 
       case TypeId::NUMERIC:
         return EvalFromTextCast<Int128>(
@@ -636,13 +635,15 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
     case TypeId::BOOLEAN:
       if (target.id == TypeId::INT4) {
         return EvalInfallibleFixedCast<uint8_t, int32_t>(
-            src, count, *fmt, out,
-            [](uint8_t b) noexcept { return b != 0 ? int32_t{1} : int32_t{0}; });
+            src, count, *fmt, out, [](uint8_t b) noexcept {
+              return b != 0 ? int32_t{1} : int32_t{0};
+            });
       }
       if (target.id == TypeId::INT8) {
         return EvalInfallibleFixedCast<uint8_t, int64_t>(
-            src, count, *fmt, out,
-            [](uint8_t b) noexcept { return b != 0 ? int64_t{1} : int64_t{0}; });
+            src, count, *fmt, out, [](uint8_t b) noexcept {
+              return b != 0 ? int64_t{1} : int64_t{0};
+            });
       }
       break;
 

@@ -26,8 +26,8 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 QueryResult ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return QueryResult{};
   }
@@ -52,7 +52,8 @@ std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
   for (const auto& row : qr.rows) {
     std::string line;
     for (size_t i = 0; i < row.size(); ++i) {
-      if (i > 0) line += "|";
+      if (i > 0)
+        line += "|";
       line += row[i].IsNull() ? "NULL" : row[i].ToPgText();
     }
     lines.push_back(std::move(line));
@@ -61,7 +62,8 @@ std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
   return lines;
 }
 
-TEST(CteStatsPropagationTest, LargeMaterializedCteFlipsHashJoinBuildToSmallTable) {
+TEST(CteStatsPropagationTest,
+     LargeMaterializedCteFlipsHashJoinBuildToSmallTable) {
   auto dir = FreshTestDir("rocksql_cte_stats_build_probe");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -207,10 +209,10 @@ TEST(CteStatsPropagationTest,
         "  SELECT id, cid FROM c"
         ") sub JOIN items i ON sub.id = i.oid";
     const auto res = FormatSortedRows(ExecOk(*sess, sql));
-    const auto base = FormatSortedRows(ExecOk(
-        *sess,
-        "SELECT o.id, i.qty FROM orders o JOIN items i ON o.id = i.oid "
-        "WHERE o.cid = 5"));
+    const auto base = FormatSortedRows(
+        ExecOk(*sess,
+               "SELECT o.id, i.qty FROM orders o JOIN items i ON o.id = i.oid "
+               "WHERE o.cid = 5"));
     EXPECT_EQ(res, base);
   }
 

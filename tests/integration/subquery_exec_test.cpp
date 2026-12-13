@@ -65,31 +65,27 @@ std::unique_ptr<Database> OpenSubqueryDb(const ScopedTempDir& dir) {
       s->Execute("CREATE TABLE items (id INT PRIMARY KEY, order_id INT, "
                  "tag TEXT)")
           .ok());
-  EXPECT_TRUE(
-      s->Execute("CREATE TABLE empty_tbl (v INT)").ok());
+  EXPECT_TRUE(s->Execute("CREATE TABLE empty_tbl (v INT)").ok());
 
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO customers VALUES "
-                 "(1, 'alice', 'gold', 50), "
-                 "(2, 'bob', 'silver', 20), "
-                 "(3, 'carol', 'bronze', 10), "
-                 "(4, 'dave', 'gold', 30)")
-          .ok());
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO orders VALUES "
-                 "(10, 1, 150, 'paid'), "
-                 "(11, 1, 80, 'paid'), "
-                 "(12, 2, 200, 'pending'), "
-                 "(13, 4, 40, 'paid')")
-          .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO customers VALUES "
+                         "(1, 'alice', 'gold', 50), "
+                         "(2, 'bob', 'silver', 20), "
+                         "(3, 'carol', 'bronze', 10), "
+                         "(4, 'dave', 'gold', 30)")
+                  .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO orders VALUES "
+                         "(10, 1, 150, 'paid'), "
+                         "(11, 1, 80, 'paid'), "
+                         "(12, 2, 200, 'pending'), "
+                         "(13, 4, 40, 'paid')")
+                  .ok());
   // Customer 3 ('carol') intentionally has 0 orders!
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO items VALUES "
-                 "(100, 10, 'gold'), "
-                 "(101, 11, 'silver'), "
-                 "(102, 12, 'silver'), "
-                 "(103, 13, 'gold')")
-          .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO items VALUES "
+                         "(100, 10, 'gold'), "
+                         "(101, 11, 'silver'), "
+                         "(102, 12, 'silver'), "
+                         "(103, 13, 'gold')")
+                  .ok());
   return db;
 }
 
@@ -119,7 +115,8 @@ TEST(SubqueryExecTest, UncorrelatedScalarInAndExistsSemantics) {
   // 1. Uncorrelated scalar subqueries: SELECT list, WHERE, empty -> NULL,
   //    > 1 row -> 21000 (CARDINALITY_VIOLATION).
   {
-    QueryResult r1 = MustExecOne(s.get(), "SELECT (SELECT MAX(amount) FROM orders)");
+    QueryResult r1 =
+        MustExecOne(s.get(), "SELECT (SELECT MAX(amount) FROM orders)");
     ASSERT_EQ(r1.rows.size(), 1u);
     EXPECT_EQ(r1.rows[0][0].GetInt4(), 200);
 
@@ -137,23 +134,23 @@ TEST(SubqueryExecTest, UncorrelatedScalarInAndExistsSemantics) {
     ASSERT_EQ(empty_scalar.rows.size(), 1u);
     EXPECT_TRUE(empty_scalar.rows[0][0].IsNull());
 
+    EXPECT_EQ(ExecErrorState(s.get(), "SELECT (SELECT amount FROM orders)"),
+              SqlState::CARDINALITY_VIOLATION);
     EXPECT_EQ(
-        ExecErrorState(s.get(), "SELECT (SELECT amount FROM orders)"),
-        SqlState::CARDINALITY_VIOLATION);
-    EXPECT_EQ(
-        ExecErrorState(s.get(),
-                       "SELECT id FROM customers WHERE id = (SELECT cust_id FROM orders)"),
+        ExecErrorState(
+            s.get(),
+            "SELECT id FROM customers WHERE id = (SELECT cust_id FROM orders)"),
         SqlState::CARDINALITY_VIOLATION);
   }
 
   // 2. Uncorrelated EXISTS / NOT EXISTS, including SELECT NULL inside EXISTS!
   {
-    QueryResult ex_true = MustExecOne(
-        s.get(),
-        "SELECT EXISTS (SELECT 1 FROM orders WHERE amount > 190), "
-        "       EXISTS (SELECT NULL FROM orders WHERE id = 10), "
-        "       EXISTS (SELECT v FROM empty_tbl), "
-        "       NOT EXISTS (SELECT v FROM empty_tbl)");
+    QueryResult ex_true =
+        MustExecOne(s.get(),
+                    "SELECT EXISTS (SELECT 1 FROM orders WHERE amount > 190), "
+                    "       EXISTS (SELECT NULL FROM orders WHERE id = 10), "
+                    "       EXISTS (SELECT v FROM empty_tbl), "
+                    "       NOT EXISTS (SELECT v FROM empty_tbl)");
     ASSERT_EQ(ex_true.rows.size(), 1u);
     EXPECT_TRUE(ex_true.rows[0][0].GetBool());
     EXPECT_TRUE(ex_true.rows[0][1].GetBool());
@@ -262,7 +259,8 @@ TEST(SubqueryExecTest, CorrelatedScalarExistsInAndNestedSubqueries) {
         s.get(),
         "SELECT c.name, "
         "       (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id) AS cnt, "
-        "       (SELECT MAX(o.amount) FROM orders o WHERE o.cust_id = c.id) AS mx "
+        "       (SELECT MAX(o.amount) FROM orders o WHERE o.cust_id = c.id) AS "
+        "mx "
         "FROM customers c ORDER BY c.id");
     ASSERT_EQ(r.rows.size(), 4u);
 
@@ -289,12 +287,12 @@ TEST(SubqueryExecTest, CorrelatedScalarExistsInAndNestedSubqueries) {
 
   // 2. Correlated EXISTS and NOT EXISTS.
   {
-    QueryResult ex = MustExecOne(
-        s.get(),
-        "SELECT c.name FROM customers c "
-        "WHERE EXISTS (SELECT 1 FROM orders o "
-        "              WHERE o.cust_id = c.id AND o.amount > 100) "
-        "ORDER BY c.id");
+    QueryResult ex =
+        MustExecOne(s.get(),
+                    "SELECT c.name FROM customers c "
+                    "WHERE EXISTS (SELECT 1 FROM orders o "
+                    "              WHERE o.cust_id = c.id AND o.amount > 100) "
+                    "ORDER BY c.id");
     ASSERT_EQ(ex.rows.size(), 2u);
     EXPECT_EQ(ex.rows[0][0].GetText(), "alice");
     EXPECT_EQ(ex.rows[1][0].GetText(), "bob");
@@ -326,12 +324,12 @@ TEST(SubqueryExecTest, CorrelatedScalarExistsInAndNestedSubqueries) {
   }
 
   // 4. Correlated scalar subquery raising 21000 when > 1 row matches an outer row.
-  EXPECT_EQ(
-      ExecErrorState(s.get(),
-                     "SELECT c.name, "
-                     "       (SELECT o.amount FROM orders o WHERE o.cust_id = c.id) "
-                     "FROM customers c"),
-      SqlState::CARDINALITY_VIOLATION);
+  EXPECT_EQ(ExecErrorState(
+                s.get(),
+                "SELECT c.name, "
+                "       (SELECT o.amount FROM orders o WHERE o.cust_id = c.id) "
+                "FROM customers c"),
+            SqlState::CARDINALITY_VIOLATION);
 
   // 5. 2-level nested correlation (referencing both parent `o` and grandparent `c`,
   //    plus grandparent-only inner correlation that must NOT be cached globally).
@@ -374,23 +372,25 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
 
   // 1. Subquery in CASE WHEN EXISTS (...) THEN ..., and HAVING COUNT(*) > (SELECT ...).
   {
-    QueryResult cs = MustExecOne(
-        s.get(),
-        "SELECT c.name, "
-        "       CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id) "
-        "            THEN 'active' ELSE 'inactive' END AS state "
-        "FROM customers c ORDER BY c.id");
+    QueryResult cs =
+        MustExecOne(s.get(),
+                    "SELECT c.name, "
+                    "       CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE "
+                    "o.cust_id = c.id) "
+                    "            THEN 'active' ELSE 'inactive' END AS state "
+                    "FROM customers c ORDER BY c.id");
     ASSERT_EQ(cs.rows.size(), 4u);
     EXPECT_EQ(cs.rows[0][1].GetText(), "active");
     EXPECT_EQ(cs.rows[2][1].GetText(), "inactive");
 
     // Orders count per cust_id: 1 -> 2, 2 -> 1, 4 -> 1.
     // Avg per-customer count threshold via scalar subquery: (SELECT 1) -> > 1 -> cust_id 1.
-    QueryResult hv = MustExecOne(
-        s.get(),
-        "SELECT o.cust_id, COUNT(*) AS cnt FROM orders o "
-        "GROUP BY o.cust_id "
-        "HAVING COUNT(*) > (SELECT COUNT(*) FROM customers WHERE tier = 'silver')");
+    QueryResult hv =
+        MustExecOne(s.get(),
+                    "SELECT o.cust_id, COUNT(*) AS cnt FROM orders o "
+                    "GROUP BY o.cust_id "
+                    "HAVING COUNT(*) > (SELECT COUNT(*) FROM customers WHERE "
+                    "tier = 'silver')");
     ASSERT_EQ(hv.rows.size(), 1u);
     EXPECT_EQ(hv.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(hv.rows[0][1].GetInt8(), 2);
@@ -429,13 +429,13 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
 
     // Outer join where correlated EXISTS depends ONLY on the right-side table
     // (`orders`), exercising predicate pushdown + `ShiftColumnIndices`!
-    QueryResult join_push = MustExecOne(
-        s.get(),
-        "SELECT c.name, o.id FROM customers c "
-        "JOIN orders o ON c.id = o.cust_id "
-        "WHERE EXISTS (SELECT 1 FROM items i "
-        "              WHERE i.order_id = o.id AND i.tag = 'gold') "
-        "ORDER BY o.id");
+    QueryResult join_push =
+        MustExecOne(s.get(),
+                    "SELECT c.name, o.id FROM customers c "
+                    "JOIN orders o ON c.id = o.cust_id "
+                    "WHERE EXISTS (SELECT 1 FROM items i "
+                    "              WHERE i.order_id = o.id AND i.tag = 'gold') "
+                    "ORDER BY o.id");
     ASSERT_EQ(join_push.rows.size(), 2u);
     EXPECT_EQ(join_push.rows[0][0].GetText(), "alice");
     EXPECT_EQ(join_push.rows[0][1].GetInt4(), 10);
@@ -445,13 +445,13 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
     // Join filter referencing BOTH outer tables (`c.tier` and `o.id`),
     // exercising `join_order.cpp` `RewriteExprColRefs` on `BoundSubqueryExpr`
     // and join residual `exec_ctx_` propagation.
-    QueryResult join_both = MustExecOne(
-        s.get(),
-        "SELECT c.name, o.id FROM customers c "
-        "JOIN orders o ON c.id = o.cust_id "
-        "WHERE EXISTS (SELECT 1 FROM items i "
-        "              WHERE i.order_id = o.id AND i.tag = c.tier) "
-        "ORDER BY o.id");
+    QueryResult join_both =
+        MustExecOne(s.get(),
+                    "SELECT c.name, o.id FROM customers c "
+                    "JOIN orders o ON c.id = o.cust_id "
+                    "WHERE EXISTS (SELECT 1 FROM items i "
+                    "              WHERE i.order_id = o.id AND i.tag = c.tier) "
+                    "ORDER BY o.id");
     ASSERT_EQ(join_both.rows.size(), 3u);
     EXPECT_EQ(join_both.rows[0][0].GetText(), "alice");
     EXPECT_EQ(join_both.rows[0][1].GetInt4(), 10);
@@ -464,9 +464,11 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
     // plus `ORDER BY` correlated scalar subquery.
     QueryResult derived_pruned = MustExecOne(
         s.get(),
-        "SELECT s.cname FROM (SELECT id AS cid, name AS cname FROM customers) s "
+        "SELECT s.cname FROM (SELECT id AS cid, name AS cname FROM customers) "
+        "s "
         "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = s.cid) "
-        "ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.cust_id = s.cid) DESC, "
+        "ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.cust_id = s.cid) "
+        "DESC, "
         "         s.cid ASC");
     ASSERT_EQ(derived_pruned.rows.size(), 3u);
     EXPECT_EQ(derived_pruned.rows[0][0].GetText(), "alice");  // 2 orders
@@ -476,11 +478,12 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
 
   // 3. CTE + EXPLAIN formatting (`EXISTS(`, `IN(`, `SCALAR(`, `outer#`).
   {
-    QueryResult with_sub = MustExecOne(
-        s.get(),
-        "WITH paid AS (SELECT cust_id, amount FROM orders WHERE status = 'paid') "
-        "SELECT c.name FROM customers c "
-        "WHERE c.id IN (SELECT cust_id FROM paid) ORDER BY c.id");
+    QueryResult with_sub =
+        MustExecOne(s.get(),
+                    "WITH paid AS (SELECT cust_id, amount FROM orders WHERE "
+                    "status = 'paid') "
+                    "SELECT c.name FROM customers c "
+                    "WHERE c.id IN (SELECT cust_id FROM paid) ORDER BY c.id");
     ASSERT_EQ(with_sub.rows.size(), 2u);
     EXPECT_EQ(with_sub.rows[0][0].GetText(), "alice");
     EXPECT_EQ(with_sub.rows[1][0].GetText(), "dave");
@@ -488,7 +491,8 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
     QueryResult exp = MustExecOne(
         s.get(),
         "EXPLAIN SELECT c.name, "
-        "  (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id OFFSET 0) AS cnt "
+        "  (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id OFFSET 0) AS "
+        "cnt "
         "FROM customers c "
         "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id OFFSET 0) "
         "   OR 1 IN (SELECT cust_id FROM orders)");
@@ -529,16 +533,16 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
         "((SELECT MAX(id) + 1 FROM customers), 'eve', 'bronze', 5)");
     EXPECT_EQ(ins.rows_affected, 1u);
 
-    QueryResult upd = MustExecOne(
-        s.get(),
-        "UPDATE customers SET bonus = "
-        "  COALESCE((SELECT SUM(o.amount) FROM orders o "
-        "            WHERE o.cust_id = customers.id), 0) "
-        "WHERE id IN (SELECT cust_id FROM orders)");
+    QueryResult upd =
+        MustExecOne(s.get(),
+                    "UPDATE customers SET bonus = "
+                    "  COALESCE((SELECT SUM(o.amount) FROM orders o "
+                    "            WHERE o.cust_id = customers.id), 0) "
+                    "WHERE id IN (SELECT cust_id FROM orders)");
     EXPECT_EQ(upd.rows_affected, 3u);
 
-    QueryResult check_upd = MustExecOne(
-        s.get(), "SELECT id, bonus FROM customers ORDER BY id");
+    QueryResult check_upd =
+        MustExecOne(s.get(), "SELECT id, bonus FROM customers ORDER BY id");
     ASSERT_EQ(check_upd.rows.size(), 5u);
     EXPECT_EQ(check_upd.rows[0][1].GetInt4(), 230);  // alice: 150 + 80
     EXPECT_EQ(check_upd.rows[1][1].GetInt4(), 200);  // bob: 200
@@ -546,14 +550,14 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
     EXPECT_EQ(check_upd.rows[3][1].GetInt4(), 40);   // dave: 40
     EXPECT_EQ(check_upd.rows[4][1].GetInt4(), 5);    // eve: untouched
 
-    QueryResult del = MustExecOne(
-        s.get(),
-        "DELETE FROM customers "
-        "WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = customers.id)");
+    QueryResult del = MustExecOne(s.get(),
+                                  "DELETE FROM customers "
+                                  "WHERE NOT EXISTS (SELECT 1 FROM orders o "
+                                  "WHERE o.cust_id = customers.id)");
     EXPECT_EQ(del.rows_affected, 2u);
 
-    QueryResult remaining = MustExecOne(
-        s.get(), "SELECT name FROM customers ORDER BY id");
+    QueryResult remaining =
+        MustExecOne(s.get(), "SELECT name FROM customers ORDER BY id");
     ASSERT_EQ(remaining.rows.size(), 3u);
     EXPECT_EQ(remaining.rows[0][0].GetText(), "alice");
     EXPECT_EQ(remaining.rows[1][0].GetText(), "bob");

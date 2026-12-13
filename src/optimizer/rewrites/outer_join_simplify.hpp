@@ -41,15 +41,15 @@ namespace rocksql {
 // Returns `true` iff replacing all columns in `target_bindings` with SQL `NULL`
 // is guaranteed to evaluate `expr` strictly to SQL `NULL`.
 [[nodiscard]] bool IsGuaranteedNullWhenNull(
-    const BoundExpr& expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept;
+    const BoundExpr& expr, const ankerl::unordered_dense::set<ColumnBinding>&
+                               target_bindings) noexcept;
 
 // Returns `true` iff replacing all columns in `target_bindings` with SQL `NULL`
 // guarantees `expr` cannot evaluate to `TRUE` (i.e. evaluates to `NULL` or
 // `FALSE`).
 [[nodiscard]] bool RejectsNulls(
-    const BoundExpr& expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept;
+    const BoundExpr& expr, const ankerl::unordered_dense::set<ColumnBinding>&
+                               target_bindings) noexcept;
 
 // Pass 3 of the logical optimizer pipeline: simplifies `LEFT`, `RIGHT`, and
 // `FULL` outer joins whose nullable side(s) are rejected by enclosing `WHERE`

@@ -79,9 +79,9 @@ bool IsUnsafeConjunct(const BoundExpr* expr) noexcept {
 //   - Valid non-NULL SQL type
 //   - Pure, subquery-free, and fault-free (`!MayRaiseRuntimeError(lhs)`)
 //   - References >= 1 binding in `child_bindings` and 0 outside bindings
-bool IsEligibleLhs(
-    const BoundExpr* lhs,
-    const ankerl::unordered_dense::set<ColumnBinding>& child_bindings) noexcept {
+bool IsEligibleLhs(const BoundExpr* lhs,
+                   const ankerl::unordered_dense::set<ColumnBinding>&
+                       child_bindings) noexcept {
   if (lhs == nullptr || lhs->return_type.id == TypeId::INVALID ||
       lhs->return_type.id == TypeId::SQL_NULL) {
     return false;
@@ -269,9 +269,8 @@ std::optional<uint32_t> ResolveIndexableTableCol(
   if (get.table == nullptr) {
     return std::nullopt;
   }
-  for (size_t i = 0; i < get.bindings.size() &&
-                     i < get.projected_col_indices.size();
-       ++i) {
+  for (size_t i = 0;
+       i < get.bindings.size() && i < get.projected_col_indices.size(); ++i) {
     if (get.bindings[i] == binding) {
       const uint32_t col_idx = get.projected_col_indices[i];
       if (optimizer_detail::IsHiddenRowIdColumn(*get.table, col_idx)) {
@@ -605,9 +604,9 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
       if (!CanIndexAbsorbInList(base_child, matched->lhs,
                                 matched->raw_disjunct_count, safe_eq_cols,
                                 ctx)) {
-        joins_to_insert.push_back(PendingJoin{
-            JoinType::SEMI, matched->lhs->Clone(),
-            std::move(matched->dedup_values)});
+        joins_to_insert.push_back(
+            PendingJoin{JoinType::SEMI, matched->lhs->Clone(),
+                        std::move(matched->dedup_values)});
         ++i;
         continue;
       }
@@ -728,8 +727,8 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::LOCK_ROWS: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        node->children[0] = RewriteRecursive(std::move(node->children[0]),
-                                             required_order, ctx);
+        node->children[0] =
+            RewriteRecursive(std::move(node->children[0]), required_order, ctx);
       }
       return node;
     }

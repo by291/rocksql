@@ -254,8 +254,8 @@ struct CacheProbeResult {
                                                       int probe_keys) {
   const auto [hits_before, misses_before] = QueryBlockCacheCounters(sess);
   for (int id = 1; id <= probe_keys; ++id) {
-    auto r = sess->Execute(
-        "SELECT bal, tag FROM oltp_accounts WHERE id = " + std::to_string(id));
+    auto r = sess->Execute("SELECT bal, tag FROM oltp_accounts WHERE id = " +
+                           std::to_string(id));
     EXPECT_TRUE(r.ok()) << (r.ok() ? "" : r.status().message());
     if (r.ok() && !r.value().empty()) {
       EXPECT_EQ(r.value()[0].rows.size(), 1u);
@@ -372,10 +372,9 @@ class StormThreadGroup {
           return;
         }
         if ((op & 1) == 0 && res.result_rows != 1u) {
-          errors->RecordOltp("session=" + std::to_string(s_idx) +
-                             " op=" + std::to_string(op) +
-                             " expected 1 row, got " +
-                             std::to_string(res.result_rows));
+          errors->RecordOltp(
+              "session=" + std::to_string(s_idx) + " op=" + std::to_string(op) +
+              " expected 1 row, got " + std::to_string(res.result_rows));
           return;
         }
         samples.push_back(res.elapsed_us);
@@ -449,28 +448,27 @@ TEST(HtapP99IsolationTest,
 
     ASSERT_TRUE(
         setup
-            ->Execute("CREATE TABLE oltp_accounts ("
-                      "id INT PRIMARY KEY, bal INT NOT NULL, tag TEXT NOT NULL)")
+            ->Execute(
+                "CREATE TABLE oltp_accounts ("
+                "id INT PRIMARY KEY, bal INT NOT NULL, tag TEXT NOT NULL)")
             .ok());
     ASSERT_TRUE(
         setup
-            ->Execute(
-                "INSERT INTO oltp_accounts "
-                "SELECT g, 1000, 'acct_' || CAST(g AS TEXT) || '_' || "
-                "       REPEAT(CAST((g * 31) % 997 AS TEXT), 16) "
-                "FROM generate_series(1, " +
-                std::to_string(kOltpAccountRows) + ") AS g")
+            ->Execute("INSERT INTO oltp_accounts "
+                      "SELECT g, 1000, 'acct_' || CAST(g AS TEXT) || '_' || "
+                      "       REPEAT(CAST((g * 31) % 997 AS TEXT), 16) "
+                      "FROM generate_series(1, " +
+                      std::to_string(kOltpAccountRows) + ") AS g")
             .ok());
     ASSERT_TRUE(setup->Execute("ANALYZE oltp_accounts").ok());
 
     // Intentionally unanalyzed large analytical table (> 65,536 rows, varied
     // per-row payload so SST blocks comfortably exceed the 4 MiB BlockCache).
-    ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE olap_orders ("
-                      "id INT PRIMARY KEY, grp INT NOT NULL, "
-                      "amt INT NOT NULL, payload TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE olap_orders ("
+                              "id INT PRIMARY KEY, grp INT NOT NULL, "
+                              "amt INT NOT NULL, payload TEXT NOT NULL)")
+                    .ok());
     {
       auto ins_orders = setup->Execute(
           "INSERT INTO olap_orders "
@@ -484,12 +482,11 @@ TEST(HtapP99IsolationTest,
     }
 
     // Second large analytical table joined against unanalyzed `olap_orders`.
-    ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE olap_items ("
-                      "id INT PRIMARY KEY, order_id INT NOT NULL, "
-                      "qty INT NOT NULL, payload TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE olap_items ("
+                              "id INT PRIMARY KEY, order_id INT NOT NULL, "
+                              "qty INT NOT NULL, payload TEXT NOT NULL)")
+                    .ok());
     {
       auto ins_items = setup->Execute(
           "INSERT INTO olap_items "
@@ -509,18 +506,18 @@ TEST(HtapP99IsolationTest,
     // analyzing `olap_orders`.
     ASSERT_TRUE(
         setup
-            ->Execute("CREATE TABLE olap_analyze_target ("
-                      "id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)")
+            ->Execute(
+                "CREATE TABLE olap_analyze_target ("
+                "id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)")
             .ok());
     ASSERT_TRUE(
         setup
-            ->Execute(
-                "INSERT INTO olap_analyze_target "
-                "SELECT g, g % 50, "
-                "       CAST((g * 40503) % 65521 AS TEXT) || '_' || "
-                "       REPEAT('z', 64) "
-                "FROM generate_series(1, " +
-                std::to_string(kAnalyzeTargetRows) + ") AS g")
+            ->Execute("INSERT INTO olap_analyze_target "
+                      "SELECT g, g % 50, "
+                      "       CAST((g * 40503) % 65521 AS TEXT) || '_' || "
+                      "       REPEAT('z', 64) "
+                      "FROM generate_series(1, " +
+                      std::to_string(kAnalyzeTargetRows) + ") AS g")
             .ok());
 
     auto orders_tbl = db->catalog()->GetTable("public", "olap_orders");
@@ -556,9 +553,8 @@ TEST(HtapP99IsolationTest,
 
     // Warm the hot OLTP read slice (`id = 1..kHotReadKeys`) into BlockCache.
     for (int id = 1; id <= kHotReadKeys; ++id) {
-      auto r = setup->Execute(
-          "SELECT bal, tag FROM oltp_accounts WHERE id = " +
-          std::to_string(id));
+      auto r = setup->Execute("SELECT bal, tag FROM oltp_accounts WHERE id = " +
+                              std::to_string(id));
       ASSERT_TRUE(r.ok()) << r.status().message();
       ASSERT_EQ(r.value()[0].rows.size(), 1u);
     }
@@ -582,8 +578,8 @@ TEST(HtapP99IsolationTest,
   // ---------------------------------------------------------------------------
   // Phase 1: Baseline OLTP Phase (`sync_wal = true`, zero concurrent OLAP)
   // ---------------------------------------------------------------------------
-  const LatencySummary baseline = RunOltpWorkloadPhase(
-      db.get(), kOltpOpsPerSession, kHotReadKeys, errors);
+  const LatencySummary baseline =
+      RunOltpWorkloadPhase(db.get(), kOltpOpsPerSession, kHotReadKeys, errors);
   ASSERT_TRUE(errors->oltp_errors.empty()) << errors->oltp_errors[0];
   ASSERT_EQ(baseline.count, static_cast<size_t>(2 * kOltpOpsPerSession));
 
@@ -617,10 +613,10 @@ TEST(HtapP99IsolationTest,
                              olap_iters_unanalyzed_agg, errors]() {
         storm_active_workers->fetch_add(1, std::memory_order_release);
         while (!storm_stop->load(std::memory_order_acquire)) {
-          const ScheduledExecResult res = ExecuteScheduled(
-              db_ptr->scheduler(), sess, WorkloadTier::L0_OLTP,
-              "SELECT grp, COUNT(*), SUM(amt) "
-              "FROM olap_orders GROUP BY grp");
+          const ScheduledExecResult res =
+              ExecuteScheduled(db_ptr->scheduler(), sess, WorkloadTier::L0_OLTP,
+                               "SELECT grp, COUNT(*), SUM(amt) "
+                               "FROM olap_orders GROUP BY grp");
           if (!res.status.ok()) {
             errors->RecordOlap(res.status, "unanalyzed_agg");
             return;
@@ -659,9 +655,9 @@ TEST(HtapP99IsolationTest,
             return;
           }
 
-          const ScheduledExecResult commit_res = ExecuteScheduled(
-              db_ptr->scheduler(), sess, WorkloadTier::L0_TXN_CONTROL,
-              "COMMIT");
+          const ScheduledExecResult commit_res =
+              ExecuteScheduled(db_ptr->scheduler(), sess,
+                               WorkloadTier::L0_TXN_CONTROL, "COMMIT");
           if (!commit_res.status.ok()) {
             errors->RecordOlap(commit_res.status, "in_txn_join COMMIT");
             return;
@@ -696,9 +692,9 @@ TEST(HtapP99IsolationTest,
           const ScheduledExecResult res = ExecuteScheduled(
               db_ptr->scheduler(), sess, WorkloadTier::L0_OLTP, std::move(sql));
           if (!res.status.ok()) {
-            errors->RecordOlap(res.status,
-                               ((iter & 1u) == 0u) ? "generate_series"
-                                                   : "recursive_cte");
+            errors->RecordOlap(res.status, ((iter & 1u) == 0u)
+                                               ? "generate_series"
+                                               : "recursive_cte");
             return;
           }
           ++iter;
@@ -716,11 +712,11 @@ TEST(HtapP99IsolationTest,
                              olap_iters_unanalyzed_sort, errors]() {
         storm_active_workers->fetch_add(1, std::memory_order_release);
         while (!storm_stop->load(std::memory_order_acquire)) {
-          const ScheduledExecResult res = ExecuteScheduled(
-              db_ptr->scheduler(), sess, WorkloadTier::L0_OLTP,
-              "SELECT grp, COUNT(*), MAX(amt) "
-              "FROM olap_orders WHERE amt > 10 "
-              "GROUP BY grp ORDER BY grp");
+          const ScheduledExecResult res =
+              ExecuteScheduled(db_ptr->scheduler(), sess, WorkloadTier::L0_OLTP,
+                               "SELECT grp, COUNT(*), MAX(amt) "
+                               "FROM olap_orders WHERE amt > 10 "
+                               "GROUP BY grp ORDER BY grp");
           if (!res.status.ok()) {
             errors->RecordOlap(res.status, "unanalyzed_sort");
             return;
@@ -764,9 +760,8 @@ TEST(HtapP99IsolationTest,
     while (std::chrono::steady_clock::now() < warmup_deadline) {
       const bool all_entered =
           storm_active_workers->load(std::memory_order_acquire) >= 5;
-      const bool demoted_yet =
-          db->scheduler()->GetStats().demotions_l0_to_l1 >
-          demotions_l1_before_storm;
+      const bool demoted_yet = db->scheduler()->GetStats().demotions_l0_to_l1 >
+                               demotions_l1_before_storm;
       if (all_entered && demoted_yet) {
         break;
       }
@@ -818,51 +813,52 @@ TEST(HtapP99IsolationTest,
       bypass_iters_before_storm;
 
   // Emit structured empirical benchmark report to stdout and GTest properties.
-  std::cout
-      << "\n=== HTAP Mixed-Workload OLTP P95/P99 Isolation Report ===\n"
-      << "  Config: sync_wal=true worker_threads=" << sql_compute_cores
-      << " olap_max_cores=" << sql_olap_max_cores
-      << " block_cache_mb=" << (cfg.block_cache_bytes / (1024ULL * 1024ULL))
-      << " sanitizer=" << (kUnderSanitizer ? "true" : "false") << "\n"
-      << "  Baseline OLTP (" << baseline.count << " ops): "
-      << "P50=" << FormatDouble(baseline.p50_ms) << "ms "
-      << "P95=" << FormatDouble(baseline.p95_ms) << "ms "
-      << "P99=" << FormatDouble(baseline.p99_ms) << "ms "
-      << "Max=" << FormatDouble(baseline.max_ms) << "ms "
-      << "Mean=" << FormatDouble(baseline.mean_ms) << "ms\n"
-      << "  Mixed    OLTP (" << mixed.count << " ops): "
-      << "P50=" << FormatDouble(mixed.p50_ms) << "ms "
-      << "P95=" << FormatDouble(mixed.p95_ms) << "ms "
-      << "P99=" << FormatDouble(mixed.p99_ms) << "ms "
-      << "Max=" << FormatDouble(mixed.max_ms) << "ms "
-      << "Mean=" << FormatDouble(mixed.mean_ms) << "ms\n"
-      << "  OLAP Storm Completions: total=" << total_olap_iters
-      << " (unanalyzed_agg="
-      << olap_iters_unanalyzed_agg->load(std::memory_order_relaxed)
-      << ", in_txn_join="
-      << olap_iters_in_txn_join->load(std::memory_order_relaxed)
-      << ", zero_table="
-      << olap_iters_zero_table->load(std::memory_order_relaxed)
-      << ", unanalyzed_sort="
-      << olap_iters_unanalyzed_sort->load(std::memory_order_relaxed)
-      << ", auto_analyze_ticks="
-      << auto_analyze_ticks->load(std::memory_order_relaxed)
-      << ", gc_ticks=" << gc_ticks->load(std::memory_order_relaxed) << ")\n"
-      << "  Scheduler Stats: demotions_l0_to_l1=" << sql_demotions_l0_to_l1
-      << " demotions_l1_to_l2=" << sql_demotions_l1_to_l2
-      << " cooperative_yields=" << sql_cooperative_yields
-      << " rejected_submissions=" << sql_rejected_submissions << "\n"
-      << "  BlockCache Hot OLTP Hit Ratio: pre="
-      << FormatDouble(pre_storm_cache.hit_ratio * 100.0) << "% ("
-      << pre_storm_cache.delta_hits << "/"
-      << (pre_storm_cache.delta_hits + pre_storm_cache.delta_misses)
-      << ") post=" << FormatDouble(post_storm_cache.hit_ratio * 100.0) << "% ("
-      << post_storm_cache.delta_hits << "/"
-      << (post_storm_cache.delta_hits + post_storm_cache.delta_misses)
-      << ") bypass_cache_iters=" << bypass_iters_delta << "\n"
-      << "  Idle QueryMemoryPool Bytes: " << idle_query_mem_bytes << "\n"
-      << "=========================================================\n"
-      << std::flush;
+  std::cout << "\n=== HTAP Mixed-Workload OLTP P95/P99 Isolation Report ===\n"
+            << "  Config: sync_wal=true worker_threads=" << sql_compute_cores
+            << " olap_max_cores=" << sql_olap_max_cores << " block_cache_mb="
+            << (cfg.block_cache_bytes / (1024ULL * 1024ULL))
+            << " sanitizer=" << (kUnderSanitizer ? "true" : "false") << "\n"
+            << "  Baseline OLTP (" << baseline.count << " ops): "
+            << "P50=" << FormatDouble(baseline.p50_ms) << "ms "
+            << "P95=" << FormatDouble(baseline.p95_ms) << "ms "
+            << "P99=" << FormatDouble(baseline.p99_ms) << "ms "
+            << "Max=" << FormatDouble(baseline.max_ms) << "ms "
+            << "Mean=" << FormatDouble(baseline.mean_ms) << "ms\n"
+            << "  Mixed    OLTP (" << mixed.count << " ops): "
+            << "P50=" << FormatDouble(mixed.p50_ms) << "ms "
+            << "P95=" << FormatDouble(mixed.p95_ms) << "ms "
+            << "P99=" << FormatDouble(mixed.p99_ms) << "ms "
+            << "Max=" << FormatDouble(mixed.max_ms) << "ms "
+            << "Mean=" << FormatDouble(mixed.mean_ms) << "ms\n"
+            << "  OLAP Storm Completions: total=" << total_olap_iters
+            << " (unanalyzed_agg="
+            << olap_iters_unanalyzed_agg->load(std::memory_order_relaxed)
+            << ", in_txn_join="
+            << olap_iters_in_txn_join->load(std::memory_order_relaxed)
+            << ", zero_table="
+            << olap_iters_zero_table->load(std::memory_order_relaxed)
+            << ", unanalyzed_sort="
+            << olap_iters_unanalyzed_sort->load(std::memory_order_relaxed)
+            << ", auto_analyze_ticks="
+            << auto_analyze_ticks->load(std::memory_order_relaxed)
+            << ", gc_ticks=" << gc_ticks->load(std::memory_order_relaxed)
+            << ")\n"
+            << "  Scheduler Stats: demotions_l0_to_l1="
+            << sql_demotions_l0_to_l1
+            << " demotions_l1_to_l2=" << sql_demotions_l1_to_l2
+            << " cooperative_yields=" << sql_cooperative_yields
+            << " rejected_submissions=" << sql_rejected_submissions << "\n"
+            << "  BlockCache Hot OLTP Hit Ratio: pre="
+            << FormatDouble(pre_storm_cache.hit_ratio * 100.0) << "% ("
+            << pre_storm_cache.delta_hits << "/"
+            << (pre_storm_cache.delta_hits + pre_storm_cache.delta_misses)
+            << ") post=" << FormatDouble(post_storm_cache.hit_ratio * 100.0)
+            << "% (" << post_storm_cache.delta_hits << "/"
+            << (post_storm_cache.delta_hits + post_storm_cache.delta_misses)
+            << ") bypass_cache_iters=" << bypass_iters_delta << "\n"
+            << "  Idle QueryMemoryPool Bytes: " << idle_query_mem_bytes << "\n"
+            << "=========================================================\n"
+            << std::flush;
 
   RecordProperty("baseline_p50_ms", FormatDouble(baseline.p50_ms));
   RecordProperty("baseline_p95_ms", FormatDouble(baseline.p95_ms));

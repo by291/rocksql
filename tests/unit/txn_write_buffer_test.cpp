@@ -529,7 +529,8 @@ TEST(TxnWriteBufferTest, SmallTxnZeroSpillFastPath) {
   EXPECT_FALSE(std::filesystem::exists(tmp.path));
 }
 
-TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) {
+TEST(TxnWriteBufferTest,
+     SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) {
   ScopedTempDir tmp("rocksql_twb_spill_bounds");
   TxnBufferConfig cfg;
   cfg.spill_bytes = 2048;
@@ -548,7 +549,8 @@ TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) 
       const std::string key = MakePaddedKey(k_id);
       if (stmt >= 3 && i % 5 == 0) {
         ASSERT_TRUE(buf.BufferDelete(key).ok());
-        oracle[key] = WriteEntry{true, WriteIntent::UPDATE_OR_DELETE, tombstone};
+        oracle[key] =
+            WriteEntry{true, WriteIntent::UPDATE_OR_DELETE, tombstone};
       } else {
         const std::string val = MakePaddedVal(stmt * 100 + i, 128);
         const WriteIntent intent = (stmt == 0 || !oracle.contains(key))
@@ -559,8 +561,7 @@ TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) 
         if (!oracle.contains(key)) {
           oracle[key] = WriteEntry{false, intent, val};
         } else if (oracle[key].is_delete && intent == WriteIntent::INSERT) {
-          oracle[key] =
-              WriteEntry{false, WriteIntent::UPDATE_OR_DELETE, val};
+          oracle[key] = WriteEntry{false, WriteIntent::UPDATE_OR_DELETE, val};
         } else if (!oracle[key].is_delete &&
                    oracle[key].intent == WriteIntent::INSERT &&
                    intent == WriteIntent::UPDATE_OR_DELETE) {
@@ -570,10 +571,9 @@ TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) 
         }
       }
     }
-    ASSERT_TRUE(
-        buf.CommitStatement(static_cast<uint64_t>(stmt + 1),
-                            IsolationLevel::REPEATABLE_READ)
-            .ok());
+    ASSERT_TRUE(buf.CommitStatement(static_cast<uint64_t>(stmt + 1),
+                                    IsolationLevel::REPEATABLE_READ)
+                    .ok());
     EXPECT_LE(buf.GetStats().resident_mem_bytes, cfg.spill_bytes);
   }
 
@@ -618,13 +618,12 @@ TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) 
   {
     std::vector<std::string> visited_keys;
     ASSERT_TRUE(
-        buf.ForEachCommittedWrite(
-               [&](std::string_view k, const WriteEntry& e,
-                   std::optional<uint64_t>) -> bool {
-                 visited_keys.emplace_back(k);
-                 EXPECT_EQ(e.value, oracle.at(std::string(k)).value);
-                 return true;
-               })
+        buf.ForEachCommittedWrite([&](std::string_view k, const WriteEntry& e,
+                                      std::optional<uint64_t>) -> bool {
+             visited_keys.emplace_back(k);
+             EXPECT_EQ(e.value, oracle.at(std::string(k)).value);
+             return true;
+           })
             .ok());
     EXPECT_EQ(visited_keys.size(), oracle.size());
   }
@@ -690,9 +689,9 @@ TEST(TxnWriteBufferTest,
     ASSERT_TRUE(it1.status().ok());
     ASSERT_TRUE(it2.status().ok());
     EXPECT_EQ(keys1.size(), 6u);
-    EXPECT_EQ(keys2, (std::vector<std::string>{MakePaddedKey(2),
-                                               MakePaddedKey(3),
-                                               MakePaddedKey(4)}));
+    EXPECT_EQ(keys2,
+              (std::vector<std::string>{MakePaddedKey(2), MakePaddedKey(3),
+                                        MakePaddedKey(4)}));
   }
 
   // Once iterators close, CommitStatement() promotes stmt_spill_ and spills
@@ -705,7 +704,8 @@ TEST(TxnWriteBufferTest,
   // advance them interleaved via positional pread(), while another stmt spills.
   {
     auto sp_it1 = buf.NewCommittedIterator("", "");
-    auto sp_it2 = buf.NewCommittedIterator(MakePaddedKey(110), MakePaddedKey(130));
+    auto sp_it2 =
+        buf.NewCommittedIterator(MakePaddedKey(110), MakePaddedKey(130));
     ASSERT_TRUE(buf.BufferPut(MakePaddedKey(999), MakePaddedVal(999, 2048),
                               WriteIntent::INSERT)
                     .ok());
@@ -823,22 +823,21 @@ TEST(TxnWriteBufferTest,
 
   std::optional<WriteIntent> del_ins_intent;
   std::optional<WriteIntent> ins_upd_intent;
-  ASSERT_TRUE(
-      buf.ForEachCommittedWrite(
-             [&](std::string_view key, const WriteEntry& entry,
-                 std::optional<uint64_t>) -> bool {
-               if (key == "k_del_ins") {
-                 EXPECT_FALSE(entry.is_delete);
-                 EXPECT_EQ(entry.value, "reinserted_v");
-                 del_ins_intent = entry.intent;
-               } else if (key == "k_ins_upd") {
-                 EXPECT_FALSE(entry.is_delete);
-                 EXPECT_EQ(entry.value, "updated_v");
-                 ins_upd_intent = entry.intent;
-               }
-               return true;
-             })
-          .ok());
+  ASSERT_TRUE(buf.ForEachCommittedWrite([&](std::string_view key,
+                                            const WriteEntry& entry,
+                                            std::optional<uint64_t>) -> bool {
+                   if (key == "k_del_ins") {
+                     EXPECT_FALSE(entry.is_delete);
+                     EXPECT_EQ(entry.value, "reinserted_v");
+                     del_ins_intent = entry.intent;
+                   } else if (key == "k_ins_upd") {
+                     EXPECT_FALSE(entry.is_delete);
+                     EXPECT_EQ(entry.value, "updated_v");
+                     ins_upd_intent = entry.intent;
+                   }
+                   return true;
+                 })
+                  .ok());
   EXPECT_EQ(del_ins_intent, WriteIntent::UPDATE_OR_DELETE);
   EXPECT_EQ(ins_upd_intent, WriteIntent::INSERT);
 
@@ -895,13 +894,13 @@ TEST(TxnWriteBufferTest,
     EXPECT_FALSE(buf.FindCommitted(MakePaddedKey(3)).value().has_value());
     EXPECT_FALSE(buf.NewCommittedIterator("", "").Valid());
     size_t visited = 0;
-    ASSERT_TRUE(buf.ForEachCommittedWrite(
-                       [&](std::string_view, const WriteEntry&,
-                           std::optional<uint64_t>) -> bool {
-                         ++visited;
-                         return true;
-                       })
-                    .ok());
+    ASSERT_TRUE(
+        buf.ForEachCommittedWrite([&](std::string_view, const WriteEntry&,
+                                      std::optional<uint64_t>) -> bool {
+             ++visited;
+             return true;
+           })
+            .ok());
     EXPECT_EQ(visited, 0u);
 
     ASSERT_TRUE(buf.ReleaseSavepoint("sp").ok());
@@ -1015,12 +1014,11 @@ TEST(TxnWriteBufferTest, ReadCommittedConflictTsPreservedAcrossSpill) {
 
   std::map<std::string, std::optional<uint64_t>> seen_ts;
   ASSERT_TRUE(
-      buf.ForEachCommittedWrite(
-             [&](std::string_view k, const WriteEntry&,
-                 std::optional<uint64_t> ts) -> bool {
-               seen_ts.emplace(std::string(k), ts);
-               return true;
-             })
+      buf.ForEachCommittedWrite([&](std::string_view k, const WriteEntry&,
+                                    std::optional<uint64_t> ts) -> bool {
+           seen_ts.emplace(std::string(k), ts);
+           return true;
+         })
           .ok());
   EXPECT_EQ(seen_ts.size(), 36u);
   EXPECT_EQ(seen_ts.at(MakePaddedKey(0)), 250u);
@@ -1032,7 +1030,8 @@ TEST(TxnWriteBufferTest, ReadCommittedConflictTsPreservedAcrossSpill) {
   EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
 }
 
-TEST(TxnWriteBufferTest, HardWriteCap53400PreservesPriorStatementsAndSavepoints) {
+TEST(TxnWriteBufferTest,
+     HardWriteCap53400PreservesPriorStatementsAndSavepoints) {
   ScopedTempDir tmp("rocksql_twb_hard_cap");
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
@@ -1127,7 +1126,8 @@ TEST(TxnWriteBufferTest, HardWriteCap53400PreservesPriorStatementsAndSavepoints)
   EXPECT_FALSE(buf.HasUncommittedStatementWrites());
   EXPECT_EQ(buf.CommittedCount(), pre_fail_count);
   EXPECT_EQ(buf.EstimatedWriteBytes(), pre_fail_bytes);
-  EXPECT_EQ(buf.FindCommitted(MakePaddedKey(0)).value()->value, pre_fail_k0_val);
+  EXPECT_EQ(buf.FindCommitted(MakePaddedKey(0)).value()->value,
+            pre_fail_k0_val);
 
   buf.Clear();
   EXPECT_EQ(CountSpillFiles(tmp.path), 0u);

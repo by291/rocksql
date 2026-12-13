@@ -70,15 +70,14 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   // Route to `cf_index` when scanning `0x02` secondary index keyspaces, or
   // `cf_data` for `0x01` table rows. RocksDB UDT resolves snapshot visibility
   // (`commit_ts <= read_ts`) and suppresses deletion tombstones natively.
-  const std::string_view cf_hint =
-      !start_key_.empty() ? std::string_view(start_key_)
-                          : std::string_view(end_key_);
+  const std::string_view cf_hint = !start_key_.empty()
+                                       ? std::string_view(start_key_)
+                                       : std::string_view(end_key_);
   db_iter_ = engine->NewStorageIterator(cf_hint, read_ts, start_key_, end_key_,
                                         scan_read_opts, dir_);
   if (!db_iter_) {
-    status_ = Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "TxnIterator failed to allocate storage iterator");
+    status_ = Status::Error(SqlState::INTERNAL_ERROR,
+                            "TxnIterator failed to allocate storage iterator");
     return;
   }
 
@@ -233,10 +232,9 @@ void TxnIterator::PositionToNextLiveEntry() {
     // Branch 1: `mem_iter_` key precedes storage's key in the active scan
     // direction (or storage is exhausted).
     const bool mem_precedes_db =
-        has_mem && (!has_db ||
-                    ((dir_ == ScanDirection::FORWARD)
-                         ? (mem_iter_.Key() < db_iter_->Key())
-                         : (mem_iter_.Key() > db_iter_->Key())));
+        has_mem && (!has_db || ((dir_ == ScanDirection::FORWARD)
+                                    ? (mem_iter_.Key() < db_iter_->Key())
+                                    : (mem_iter_.Key() > db_iter_->Key())));
     if (mem_precedes_db) {
       if (mem_iter_.Entry().is_delete) {
         // Tombstone for a key with no visible storage version: suppress and

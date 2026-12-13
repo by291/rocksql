@@ -69,8 +69,7 @@ Status UpdateAggSlotWithTracking(HashAggState* state,
                                  const std::vector<const Vector*>& arg_ptrs,
                                  size_t r, uint8_t* slot) {
   const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
-  const uint64_t before =
-      track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
+  const uint64_t before = track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
   Status st = spec.func->update(spec, arg_ptrs, r, slot);
   if (track_dyn) {
     const uint64_t after = spec.func->dynamic_bytes(spec, slot);
@@ -136,11 +135,11 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
   // (never sharing `state->worker_spill_file`) so draining tracker `j` unlinks
   // its disk file immediately before tracker `j + 1` begins.
   auto init_distinct_spill_partitions = [&]() {
-    dt->spill_partitions.Init(
-        HashAggState::kNumPartitions, state->spill_dir,
-        fmt::format("hashagg_dist_a{}_d0", agg_idx),
-        SpillCompressionForExec(state->exec_ctx),
-        SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
+    dt->spill_partitions.Init(HashAggState::kNumPartitions, state->spill_dir,
+                              fmt::format("hashagg_dist_a{}_d0", agg_idx),
+                              SpillCompressionForExec(state->exec_ctx),
+                              SpillEngineForExec(state->exec_ctx),
+                              &state->spill_scratch_pool);
     dt->spilled = true;
   };
 
@@ -262,11 +261,11 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       PartitionedSpillWriter child_parts;
 
       auto freeze_distinct_part = [&]() {
-        child_parts.Init(
-            HashAggState::kNumPartitions, state->spill_dir,
-            fmt::format("hashagg_dist_a{}_d{}", j, part.depth + 1),
-            SpillCompressionForExec(state->exec_ctx),
-            SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
+        child_parts.Init(HashAggState::kNumPartitions, state->spill_dir,
+                         fmt::format("hashagg_dist_a{}_d{}", j, part.depth + 1),
+                         SpillCompressionForExec(state->exec_ctx),
+                         SpillEngineForExec(state->exec_ctx),
+                         &state->spill_scratch_pool);
         part_frozen = true;
       };
 
@@ -305,8 +304,8 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
           d_batch.SetCardinality(batch_rows);
 
           for (size_t r = 0; r < batch_rows; ++r) {
-            const uint64_t h = dt->layout.HashVectorTuple(
-                d_batch.columns(), r, seed, &jsonb_scratch);
+            const uint64_t h = dt->layout.HashVectorTuple(d_batch.columns(), r,
+                                                          seed, &jsonb_scratch);
 
             const uint64_t* found = dt->ht.Find(h, [&](uint64_t existing_row) {
               return dt->layout.EqualCompactRowRangeToVectors(
@@ -323,8 +322,8 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
             }
 
             if (part_frozen) {
-              if (Status st = dt->layout.SerializeVectorTuple(
-                      d_batch.columns(), r, &spill_buf);
+              if (Status st = dt->layout.SerializeVectorTuple(d_batch.columns(),
+                                                              r, &spill_buf);
                   !st.ok()) {
                 return st;
               }
@@ -483,9 +482,8 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
         const AggregateExecSpec& spec = state->agg_specs[j];
         if (spec.func == nullptr || spec.func->finalize == nullptr) {
           state->DestroyActiveGroups();
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "HashAgg: missing AggregateFunction::finalize");
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "HashAgg: missing AggregateFunction::finalize");
         }
         auto val_res =
             spec.func->finalize(spec, grp.state_buf + spec.state_offset);
@@ -498,8 +496,7 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
 
       for (size_t f = 0; f < f_count; ++f) {
         int32_t mask = 0;
-        if (state->has_set_id_col &&
-            set_id < state->grouping_bitmasks.size() &&
+        if (state->has_set_id_col && set_id < state->grouping_bitmasks.size() &&
             f < state->grouping_bitmasks[set_id].size()) {
           mask = state->grouping_bitmasks[set_id][f];
         }
@@ -818,12 +815,9 @@ void EnsureSinkPartitions(HashAggState* state) {
 
 // Serializes every resident group in `src` into `dst->partial_agg_partitions`
 // using depth-0 partition hashing (`HashSeedForDepth(0)`).
-Status SpillResidentGroupsToPartialPartitions(HashAggState* src,
-                                              HashAggState* dst,
-                                              std::string* jsonb_scratch,
-                                              std::string* key_buf,
-                                              std::string* agg_buf,
-                                              std::string* rec_buf) {
+Status SpillResidentGroupsToPartialPartitions(
+    HashAggState* src, HashAggState* dst, std::string* jsonb_scratch,
+    std::string* key_buf, std::string* agg_buf, std::string* rec_buf) {
   if (src->groups.empty()) {
     return Status::Ok();
   }
@@ -865,7 +859,9 @@ Status SpillResidentGroupsToPartialPartitions(HashAggState* src,
 AggStateArena::AggStateArena(OperatorMemoryPool* tracker) noexcept
     : tracker_(tracker) {}
 
-AggStateArena::~AggStateArena() noexcept { Reset(); }
+AggStateArena::~AggStateArena() noexcept {
+  Reset();
+}
 
 size_t AggStateArena::ComputeNextBlockSize(size_t slot_bytes,
                                            size_t block_align) const noexcept {
@@ -980,7 +976,9 @@ HashAggState::HashAggState(const ExecContext* ctx,
       group_ht(&tracker),
       state_arena(&tracker) {}
 
-HashAggState::~HashAggState() noexcept { Cleanup(); }
+HashAggState::~HashAggState() noexcept {
+  Cleanup();
+}
 
 void HashAggState::SyncGroupVecTrackedBytes() noexcept {
   const uint64_t desired =

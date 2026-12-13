@@ -80,8 +80,8 @@ bool IsIndexedColumnWithBoundPrefix(
     }
     for (size_t pos = 0; pos < idx.key_columns.size(); ++pos) {
       if (idx.key_columns[pos].col_idx == col_idx &&
-          prefix_all_eq(
-              [&](size_t p) { return idx.key_columns[p].col_idx; }, pos)) {
+          prefix_all_eq([&](size_t p) { return idx.key_columns[p].col_idx; },
+                        pos)) {
         return true;
       }
     }
@@ -106,8 +106,9 @@ bool ColumnPassesSkewOrRangeCriterion(const ColumnStats& cs,
     const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
     const double rem_mass = std::max(0.0, non_null - sum_mcv);
     if (rem_mass > 1e-12) {
-      const double rem_ndv = std::max(
-          1.0, static_cast<double>(cs.ndv) - static_cast<double>(cs.mcv.size()));
+      const double rem_ndv =
+          std::max(1.0, static_cast<double>(cs.ndv) -
+                            static_cast<double>(cs.mcv.size()));
       const double non_mcv_avg = rem_mass / rem_ndv;
       if (non_mcv_avg > 0.0 &&
           max_mcv_freq >= PspStatementProfile::kMinMcvSkewRatio * non_mcv_avg) {
@@ -176,7 +177,8 @@ void AnalyzeBoundSelect(const BoundSelect& sel, const CatalogView& catalog,
                         uint64_t snapshot_read_ts,
                         std::vector<RawCandidate>* out_candidates);
 
-void ScanExprForNestedSubqueries(const BoundExpr* expr, const CatalogView& catalog,
+void ScanExprForNestedSubqueries(const BoundExpr* expr,
+                                 const CatalogView& catalog,
                                  uint64_t snapshot_read_ts,
                                  std::vector<RawCandidate>* out_candidates) {
   if (expr == nullptr) {
@@ -235,8 +237,7 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
   //    table) so trailing composite index columns `idx.key_columns[pos]`
   //    qualify whenever prefix columns `0 .. pos - 1` have true index-usable
   //    equality predicates.
-  ankerl::unordered_dense::map<uint64_t,
-                               ankerl::unordered_dense::set<uint32_t>>
+  ankerl::unordered_dense::map<uint64_t, ankerl::unordered_dense::set<uint32_t>>
       eq_cols_by_table;
   auto is_valid_prefix_eq_rhs = [&](const BoundExpr* other,
                                     uint64_t col_table_index) noexcept -> bool {
@@ -293,9 +294,9 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
   // Helper validating table stats, MCV/histogram sensitivity, and index/join
   // plan impact before appending a `RawCandidate`.
   auto try_emit_candidate = [&](const BoundColumnRefExpr* col_ref,
-                                const BoundExpr* col_side,
-                                uint32_t param_idx, BinaryOp norm_op,
-                                LogicalType cmp_type, PspSpecKind cand_kind) {
+                                const BoundExpr* col_side, uint32_t param_idx,
+                                BinaryOp norm_op, LogicalType cmp_type,
+                                PspSpecKind cand_kind) {
     if (col_ref == nullptr || param_idx < 1 || !col_ref->binding.IsValid()) {
       return;
     }
@@ -342,8 +343,7 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
     cand.table_id = table.table_id;
     cand.col_id = col_def.col_id;
     cand.col_type = col_def.type;
-    cand.cmp_type =
-        (cmp_type.id != TypeId::INVALID) ? cmp_type : col_def.type;
+    cand.cmp_type = (cmp_type.id != TypeId::INVALID) ? cmp_type : col_def.type;
     cand.param_idx = param_idx;
     cand.op = norm_op;
     cand.kind = cand_kind;
@@ -812,10 +812,10 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
     const size_t orig_size = specs.size();
     specs.resize(PspStatementProfile::kMaxTrackedParams);
 
-    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "psp_tracked_params_truncated",
-                        KV("total_params", orig_size),
-                        KV("max_tracked",
-                           PspStatementProfile::kMaxTrackedParams));
+    RSQL_LOG_EVERY_N_MS(
+        OPTIMIZER, WARN, 5000, "psp_tracked_params_truncated",
+        KV("total_params", orig_size),
+        KV("max_tracked", PspStatementProfile::kMaxTrackedParams));
   }
 
   profile.is_sensitive = !specs.empty();
@@ -835,9 +835,9 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
     PspSelectivityBucket bucket = PspSelectivityBucket::MEDIUM;
 
     const LiveTableStatsView live = catalog.GetLiveTableStats(sp.table_id);
-    const ColumnStats* cs =
-        (live.base != nullptr) ? FindColumnStats(*live.base, sp.col_id)
-                               : nullptr;
+    const ColumnStats* cs = (live.base != nullptr)
+                                ? FindColumnStats(*live.base, sp.col_id)
+                                : nullptr;
 
     if (cs != nullptr) {
       const double table_rows =
@@ -855,7 +855,8 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
       }
 
       if (sp.kind == PspSpecKind::SINGLE) {
-        auto val_opt = ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);
+        auto val_opt =
+            ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);
         if (!val_opt.has_value()) {
           bucket = PspSelectivityBucket::NULL_VAL;
         } else {
@@ -908,26 +909,26 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
                   continue;
                 }
 
-                const double elem_sel = std::clamp(
-                    CostModel::EstimateColumnParamSelectivity(
-                        *cs, sp.col_type, BinaryOp::EQ, *cast_elem, table_rows,
-                        &live_ctx),
-                    0.0, 1.0);
+                const double elem_sel =
+                    std::clamp(CostModel::EstimateColumnParamSelectivity(
+                                   *cs, sp.col_type, BinaryOp::EQ, *cast_elem,
+                                   table_rows, &live_ctx),
+                               0.0, 1.0);
                 prob_none *= (1.0 - elem_sel);
               }
               if (!any_non_null) {
                 bucket = PspSelectivityBucket::NULL_VAL;
               } else {
-                bucket = SelectivityToBucket(
-                    std::clamp(1.0 - prob_none, 0.0, 1.0));
+                bucket =
+                    SelectivityToBucket(std::clamp(1.0 - prob_none, 0.0, 1.0));
               }
             }
           }
         }
       } else {
         auto lo_opt = ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);
-        auto hi_opt = ReadAndCastParam(bound_params, sp.high_param_idx,
-                                       sp.high_cmp_type);
+        auto hi_opt =
+            ReadAndCastParam(bound_params, sp.high_param_idx, sp.high_cmp_type);
         if (!lo_opt.has_value() || !hi_opt.has_value()) {
           bucket = PspSelectivityBucket::NULL_VAL;
         } else {

@@ -58,13 +58,13 @@ struct OperatorTelemetry {
   uint8_t aqe_flags = 0;
 
   // Fine-grained execution profiling (`EXPLAIN (ANALYZE, BUFFERS)`).
-  double io_wait_ms = 0.0;            // RocksDB block read I/O wall time (ms)
-  double lock_wait_ms = 0.0;          // Row-lock acquisition wait time (ms)
-  uint64_t multiget_calls = 0;        // Transaction::MultiGet batch calls
-  uint64_t multiget_keys = 0;         // Total keys fetched via MultiGet
-  uint64_t block_cache_hits = 0;      // RocksDB PerfContext block_cache_hit_count
-  uint64_t block_cache_misses = 0;    // RocksDB PerfContext block_read_count
-  uint64_t storage_bytes_read = 0;    // Logical KV bytes (get + multiget + iter)
+  double io_wait_ms = 0.0;          // RocksDB block read I/O wall time (ms)
+  double lock_wait_ms = 0.0;        // Row-lock acquisition wait time (ms)
+  uint64_t multiget_calls = 0;      // Transaction::MultiGet batch calls
+  uint64_t multiget_keys = 0;       // Total keys fetched via MultiGet
+  uint64_t block_cache_hits = 0;    // RocksDB PerfContext block_cache_hit_count
+  uint64_t block_cache_misses = 0;  // RocksDB PerfContext block_read_count
+  uint64_t storage_bytes_read = 0;  // Logical KV bytes (get + multiget + iter)
 
   // Native PAX columnar scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
   uint64_t row_groups_total = 0;
@@ -414,15 +414,13 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
   PhysicalHashJoinNode(JoinType jt,
                        std::vector<std::unique_ptr<PhysicalExpr>> b_keys,
                        std::vector<std::unique_ptr<PhysicalExpr>> p_keys,
-                       std::unique_ptr<PhysicalExpr> residual,
-                       bool build_first,
+                       std::unique_ptr<PhysicalExpr> residual, bool build_first,
                        std::vector<ColumnSchema> out_schema,
                        std::unique_ptr<PhysicalPlanNode> build_child,
                        std::unique_ptr<PhysicalPlanNode> probe_child,
                        std::vector<bool> null_safe = {},
                        std::unique_ptr<PhysicalExpr> m_test = nullptr,
-                       bool m_null_aware = false,
-                       bool m_uncorr_equi = false)
+                       bool m_null_aware = false, bool m_uncorr_equi = false)
       : PhysicalPlanNode(PhysicalPlanKind::HASH_JOIN, std::move(out_schema)),
         join_type(jt),
         build_keys(std::move(b_keys)),
@@ -653,14 +651,13 @@ struct PhysicalIndexNestedLoopJoinNode : PhysicalPlanNode {
   std::unique_ptr<PhysicalExpr> residual_condition;
   AdaptiveJoinCostSpec cost_spec;
 
-  PhysicalIndexNestedLoopJoinNode(
-      JoinType jt, bool outer_first,
-      std::unique_ptr<PhysicalExpr> inner_filter,
-      std::unique_ptr<PhysicalExpr> residual_cond,
-      std::vector<ColumnSchema> out_schema,
-      std::unique_ptr<PhysicalPlanNode> outer,
-      std::unique_ptr<PhysicalIndexScanNode> inner,
-      AdaptiveJoinCostSpec adaptive_cost_spec = {})
+  PhysicalIndexNestedLoopJoinNode(JoinType jt, bool outer_first,
+                                  std::unique_ptr<PhysicalExpr> inner_filter,
+                                  std::unique_ptr<PhysicalExpr> residual_cond,
+                                  std::vector<ColumnSchema> out_schema,
+                                  std::unique_ptr<PhysicalPlanNode> outer,
+                                  std::unique_ptr<PhysicalIndexScanNode> inner,
+                                  AdaptiveJoinCostSpec adaptive_cost_spec = {})
       : PhysicalPlanNode(PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN,
                          std::move(out_schema)),
         join_type(jt),
@@ -809,12 +806,12 @@ struct PhysicalPartitionedTopNNode : PhysicalPlanNode {
   // (zero pipeline breaker, zero hash-partition map, preserving input order).
   bool input_presorted = false;
 
-  PhysicalPartitionedTopNNode(PartitionedTopNFunc fk, int64_t k,
-                              std::vector<std::unique_ptr<PhysicalExpr>> part_by,
-                              std::vector<PhysicalOrderByItem> ord_by,
-                              std::vector<ColumnSchema> out_schema,
-                              std::unique_ptr<PhysicalPlanNode> child,
-                              bool input_presorted_in = false)
+  PhysicalPartitionedTopNNode(
+      PartitionedTopNFunc fk, int64_t k,
+      std::vector<std::unique_ptr<PhysicalExpr>> part_by,
+      std::vector<PhysicalOrderByItem> ord_by,
+      std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalPlanNode> child, bool input_presorted_in = false)
       : PhysicalPlanNode(PhysicalPlanKind::PARTITIONED_TOP_N,
                          std::move(out_schema)),
         func_kind(fk),

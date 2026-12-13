@@ -71,8 +71,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
 
 [[nodiscard]] Status SyncKeyVecReservation(
     const std::vector<std::string>& point_keys,
-    const std::vector<std::string>& batch_keys,
-    TrackedReservation* keys_res);
+    const std::vector<std::string>& batch_keys, TrackedReservation* keys_res);
 
 // Encodes `resolved` point lookups into sorted, deduplicated RocksDB logical
 // keys (`out_keys`), reversing order when `reverse_for_backward` is true.
@@ -132,8 +131,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
     RocksPerfAccum* perf_accum, uint64_t* out_rf_filtered_rows,
     EnsureValidIterFn&& ensure_valid_iter, OnRowAdvancedFn&& on_row_advanced,
     OnBatchKeysCollectedFn&& on_batch_keys_collected,
-    OnCancelledFn&& on_cancelled,
-    TrackedReservation* keys_res = nullptr,
+    OnCancelledFn&& on_cancelled, TrackedReservation* keys_res = nullptr,
     const std::vector<std::string>* point_keys = nullptr,
     int64_t* budget_last_clock_ns = nullptr,
     uint32_t* budget_chunk_counter = nullptr) {
@@ -226,8 +224,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
           return st;
         }
 
-        const uint64_t pk_cap =
-            static_cast<uint64_t>(table_pk_key.capacity());
+        const uint64_t pk_cap = static_cast<uint64_t>(table_pk_key.capacity());
         batch_pk_keys->push_back(std::move(table_pk_key));
         unsynced_pk_bytes += pk_cap;
         if (keys_res != nullptr &&
@@ -260,8 +257,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
         return SourceResult::FINISHED;
       }
       if (keys_res != nullptr) {
-        if (Status st =
-                SyncKeyVecReservation(pkeys, *batch_pk_keys, keys_res);
+        if (Status st = SyncKeyVecReservation(pkeys, *batch_pk_keys, keys_res);
             !st.ok()) {
           clear_batch_pk_keys();
           on_cancelled();

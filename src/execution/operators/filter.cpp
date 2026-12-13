@@ -24,7 +24,7 @@ PhysicalFilter::PhysicalFilter(std::unique_ptr<PhysicalExpr> predicate,
 }
 
 Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
-                                             DataChunk* output) {
+                                               DataChunk* output) {
   if (output == nullptr || predicate_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

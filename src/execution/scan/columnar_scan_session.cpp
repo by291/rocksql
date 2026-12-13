@@ -162,7 +162,9 @@ void GatherFlatVector(const Vector& src, const SelectionVector& map,
 ColumnarScanSession::ColumnarScanSession(ColumnarManager* manager) noexcept
     : manager_(manager) {}
 
-ColumnarScanSession::~ColumnarScanSession() noexcept { Close(); }
+ColumnarScanSession::~ColumnarScanSession() noexcept {
+  Close();
+}
 
 Status ColumnarScanSession::Open(const TableScanRequest& req) {
   Close();
@@ -196,7 +198,8 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   // empty/pruned columnar scans still detect concurrent write-skew and phantom
   // inserts under `SERIALIZABLE`.
   req.txn->RecordStorageTableMapping(read_sid, table_->table_id);
-  if (Status ssi_st = req.txn->RecordSsiReadRange(table_prefix, table_prefix_end);
+  if (Status ssi_st =
+          req.txn->RecordSsiReadRange(table_prefix, table_prefix_end);
       !ssi_st.ok()) {
     return ssi_st;
   }
@@ -232,15 +235,14 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
       return wait_res.status();
     }
     if (!wait_res.value()) {
-      RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_scan_fallback",
-                          KV("reason", "catchup_timeout"),
-                          KV("table_id", table_->table_id),
-                          KV("table", table_->table_name),
-                          KV("replica_id", expected_replica_id),
-                          KV("read_ts", read_ts_),
-                          KV("visible_ts", replica->visible_ts()),
-                          KV("timeout_ms", req.catchup_timeout_ms),
-                          KV("fallback", "row_store"));
+      RSQL_LOG_EVERY_N_MS(
+          COLUMNAR, WARN, 5000, "columnar_scan_fallback",
+          KV("reason", "catchup_timeout"), KV("table_id", table_->table_id),
+          KV("table", table_->table_name),
+          KV("replica_id", expected_replica_id), KV("read_ts", read_ts_),
+          KV("visible_ts", replica->visible_ts()),
+          KV("timeout_ms", req.catchup_timeout_ms),
+          KV("fallback", "row_store"));
       needs_row_store_fallback_ = true;
       closed_telemetry_.fell_back_to_row_store = true;
       opened_ = true;
@@ -449,9 +451,8 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
       out->Initialize({}, take);
       out->SetCardinality(take);
       if (workload_budget_ != nullptr) {
-        workload_budget_->OnBatchCheckpoint(take, /*spilled_now=*/false,
-                                            &w->last_clock_ns,
-                                            &w->chunk_counter);
+        workload_budget_->OnBatchCheckpoint(
+            take, /*spilled_now=*/false, &w->last_clock_ns, &w->chunk_counter);
       }
       return Status::Ok();
     }
@@ -525,10 +526,9 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
       }
       if (out->size() > 0) {
         if (workload_budget_ != nullptr) {
-          workload_budget_->OnBatchCheckpoint(out->size(),
-                                              /*spilled_now=*/false,
-                                              &w->last_clock_ns,
-                                              &w->chunk_counter);
+          workload_budget_->OnBatchCheckpoint(
+              out->size(),
+              /*spilled_now=*/false, &w->last_clock_ns, &w->chunk_counter);
         }
         return Status::Ok();
       }
@@ -614,7 +614,8 @@ Status ColumnarScanSession::CheckCancelled() const {
       return st;
     }
   }
-  if (cancel_flag_ != nullptr && cancel_flag_->load(std::memory_order_acquire)) {
+  if (cancel_flag_ != nullptr &&
+      cancel_flag_->load(std::memory_order_acquire)) {
     return Status::Error(SqlState::QUERY_CANCELED,
                          "canceling statement due to user request");
   }
@@ -823,8 +824,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       const auto* pk_views = pk_uf.GetData<std::string_view>();
 
       if (w->mb_sel.empty()) {
-        mb_sel_count = CompactIdentitySelection(
-            mb_sel_count, &w->mb_sel, [&](uint32_t k) {
+        mb_sel_count =
+            CompactIdentitySelection(mb_sel_count, &w->mb_sel, [&](uint32_t k) {
               const uint32_t phys = pk_uf.get_index(k);
               const std::string_view pk = pk_views[phys];
               return !delta_snapshot_.override_pks.contains(pk) &&
@@ -912,9 +913,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
           // keeps `use_count() == 1` across Mini-Blocks for in-place reuse.
           std::swap(*rf_slot_vec, filter_vec);
           rf_eval_chunk->SetCardinality(mb_sel_count);
-          ScopeExit restore_rf_slot([&]() noexcept {
-            std::swap(*rf_slot_vec, filter_vec);
-          });
+          ScopeExit restore_rf_slot(
+              [&]() noexcept { std::swap(*rf_slot_vec, filter_vec); });
 
           for (uint32_t rf_idx : grp.rf_indices) {
             const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
@@ -1080,8 +1080,8 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     return Status::Ok();
   }
 
-  const size_t total_rows = is_ryow ? ryow_live_rows_.size()
-                                    : delta_snapshot_.visible_rows.size();
+  const size_t total_rows =
+      is_ryow ? ryow_live_rows_.size() : delta_snapshot_.visible_rows.size();
 
   while (w->row_cursor < total_rows) {
     if (Status st = CheckCancelled(); !st.ok()) {
@@ -1093,8 +1093,8 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       uint32_t count = 0;
       while (w->row_cursor < total_rows && count < max_batch_rows_) {
         const size_t idx = w->row_cursor++;
-        if (!is_ryow &&
-            ryow_overlay_.contains(delta_snapshot_.visible_rows[idx].logical_pk)) {
+        if (!is_ryow && ryow_overlay_.contains(
+                            delta_snapshot_.visible_rows[idx].logical_pk)) {
           continue;
         }
         ++count;

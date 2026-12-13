@@ -65,11 +65,16 @@ enum class ForeignKeyAction : uint8_t {
 // Parses a 1-character PostgreSQL catalog code into `ForeignKeyAction`.
 [[nodiscard]] constexpr std::optional<ForeignKeyAction>
 ForeignKeyActionFromCode(std::string_view code) noexcept {
-  if (code == "a") return ForeignKeyAction::NO_ACTION;
-  if (code == "r") return ForeignKeyAction::RESTRICT;
-  if (code == "c") return ForeignKeyAction::CASCADE;
-  if (code == "n") return ForeignKeyAction::SET_NULL;
-  if (code == "d") return ForeignKeyAction::SET_DEFAULT;
+  if (code == "a")
+    return ForeignKeyAction::NO_ACTION;
+  if (code == "r")
+    return ForeignKeyAction::RESTRICT;
+  if (code == "c")
+    return ForeignKeyAction::CASCADE;
+  if (code == "n")
+    return ForeignKeyAction::SET_NULL;
+  if (code == "d")
+    return ForeignKeyAction::SET_DEFAULT;
 
   return std::nullopt;
 }
@@ -126,7 +131,7 @@ enum class RowLockMode : uint8_t {
   SHARE_UPDATE_EXCLUSIVE = 3,  // PG ShareUpdateExclusiveLock (ANALYZE/STATS)
   SHARE_LOCK = 4,              // PG ShareLock             (self-compatible)
   SHARE_ROW_EXCLUSIVE = 5,     // PG ShareRowExclusiveLock (CREATE INDEX/FK)
-  ACCESS_EXCLUSIVE = 6,        // PG AccessExclusiveLock   (TUPLE: ExclusiveLock)
+  ACCESS_EXCLUSIVE = 6,  // PG AccessExclusiveLock   (TUPLE: ExclusiveLock)
 
   // Backward-compatible aliases for TUPLE row locks and 2-mode callers.
   SHARE = ACCESS_SHARE,

@@ -266,8 +266,8 @@ LogicalType HintDateTruncArgs(size_t arg_idx, size_t /*total_args*/,
                                         : LogicalType{TypeId::INVALID};
 }
 
-Result<FunctionBindResult> ResolveTimezoneFunc(
-    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+Result<FunctionBindResult> ResolveTimezoneFunc(const ScalarFunction& /*self*/,
+                                               const FunctionBindInput& input) {
   if (input.args.size() != 2) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function timezone expects 2 arguments, got {}",
@@ -550,8 +550,8 @@ Status EvalExtractRow(LogicalType /*return_type*/,
     const DecomposedTimestamp d = DecomposePgDate(pg_days);
     const double epoch_secs =
         static_cast<double>(pg_days + 10'957LL) * 86'400.0;
-    auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/false, 0,
-                                          epoch_secs);
+    auto res =
+        ExtractFromDateOrTimestamp(field, d, /*has_tz=*/false, 0, epoch_secs);
     if (!res.ok()) {
       return res.status();
     }
@@ -562,8 +562,8 @@ Status EvalExtractRow(LogicalType /*return_type*/,
   if (src_id == TypeId::TIMESTAMP) {
     const int64_t pg_usecs = arg_vecs[1].GetTimestamp(in_idx);
     const DecomposedTimestamp d = DecomposePgTimestamp(pg_usecs);
-    auto res = ExtractFromDateOrTimestamp(
-        field, d, /*has_tz=*/false, 0, PgUsecsToUnixEpochSeconds(pg_usecs));
+    auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/false, 0,
+                                          PgUsecsToUnixEpochSeconds(pg_usecs));
     if (!res.ok()) {
       return res.status();
     }
@@ -577,9 +577,9 @@ Status EvalExtractRow(LogicalType /*return_type*/,
         (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
     const LocalTimeInfo local = tz->UtcToLocal(utc_usecs);
     const DecomposedTimestamp d = DecomposePgTimestamp(local.local_pg_usecs);
-    auto res = ExtractFromDateOrTimestamp(
-        field, d, /*has_tz=*/true, local.utc_offset_sec,
-        PgUsecsToUnixEpochSeconds(utc_usecs));
+    auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/true,
+                                          local.utc_offset_sec,
+                                          PgUsecsToUnixEpochSeconds(utc_usecs));
     if (!res.ok()) {
       return res.status();
     }
@@ -618,9 +618,10 @@ Result<FunctionBindResult> ResolveDateTruncFunc(
 
   if (input.args.size() == 3) {
     if (src_type.id != TypeId::TIMESTAMPTZ && src_type.id != TypeId::SQL_NULL) {
-      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                            "function date_trunc(text, {}, text) does not exist",
-                            src_type.Name());
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function date_trunc(text, {}, text) does not exist",
+          src_type.Name());
     }
     if (src_type.id == TypeId::SQL_NULL) {
       src_type = LogicalType{TypeId::TIMESTAMPTZ};
@@ -905,7 +906,8 @@ Result<FunctionBindResult> ResolveAgeFunc(const ScalarFunction& /*self*/,
 PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
                               const DecomposedTimestamp& b) noexcept {
   int64_t years = a.year - b.year;
-  int64_t months = static_cast<int64_t>(a.month) - static_cast<int64_t>(b.month);
+  int64_t months =
+      static_cast<int64_t>(a.month) - static_cast<int64_t>(b.month);
   int64_t days = static_cast<int64_t>(a.day) - static_cast<int64_t>(b.day);
   const int64_t tod_a =
       (static_cast<int64_t>(a.hour) * 3600LL +
@@ -919,8 +921,8 @@ PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
       static_cast<int64_t>(b.usec);
   int64_t usecs = tod_a - tod_b;
 
-  const bool a_ge_b = (a.pg_days > b.pg_days) ||
-                      (a.pg_days == b.pg_days && tod_a >= tod_b);
+  const bool a_ge_b =
+      (a.pg_days > b.pg_days) || (a.pg_days == b.pg_days && tod_a >= tod_b);
 
   if (a_ge_b) {
     if (usecs < 0) {
@@ -949,7 +951,8 @@ PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
       ++days;
     }
     if (days > 0) {
-      days -= static_cast<int64_t>(datetime_utils::DaysInMonth(a.year, a.month));
+      days -=
+          static_cast<int64_t>(datetime_utils::DaysInMonth(a.year, a.month));
       ++months;
     }
     if (months > 0) {
@@ -989,17 +992,17 @@ Status EvalAgeRow(LogicalType /*return_type*/,
     local_a = today_days * kUsecsPerDay;
 
     if (arg_vecs[0].type().id == TypeId::TIMESTAMPTZ) {
-      local_b = tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
-                    .local_pg_usecs;
+      local_b =
+          tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx)).local_pg_usecs;
     } else {
       local_b = arg_vecs[0].GetTimestamp(in_idx);
     }
   } else {
     if (arg_vecs[0].type().id == TypeId::TIMESTAMPTZ) {
-      local_a = tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
-                    .local_pg_usecs;
-      local_b = tz->UtcToLocal(arg_vecs[1].GetTimestampTz(in_idx))
-                    .local_pg_usecs;
+      local_a =
+          tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx)).local_pg_usecs;
+      local_b =
+          tz->UtcToLocal(arg_vecs[1].GetTimestampTz(in_idx)).local_pg_usecs;
     } else {
       local_a = arg_vecs[0].GetTimestamp(in_idx);
       local_b = arg_vecs[1].GetTimestamp(in_idx);

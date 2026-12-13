@@ -205,16 +205,14 @@ Status ColumnarManifest::SaveAtomic(const std::string& replica_dir,
   const uint64_t seq =
       g_manifest_tmp_seq.fetch_add(1, std::memory_order_relaxed);
   const std::string tmp_path =
-      final_path + ".tmp." +
-      std::to_string(static_cast<uint64_t>(::getpid())) + "." +
-      std::to_string(seq);
+      final_path + ".tmp." + std::to_string(static_cast<uint64_t>(::getpid())) +
+      "." + std::to_string(seq);
 
   const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "ColumnarManifest::SaveAtomic: failed to open {}: {}", tmp_path,
-        std::strerror(errno));
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "ColumnarManifest::SaveAtomic: failed to open {}: {}",
+                          tmp_path, std::strerror(errno));
   }
 
   Status st = WriteAllFd(fd, serialized.data(), serialized.size(), tmp_path);

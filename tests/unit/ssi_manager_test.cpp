@@ -106,12 +106,9 @@ TEST(SsiManagerTest, PointRangeMatchingPhantomDisjointAndEscalation) {
     const std::string k20 = MakeRowKey(10, 20);
     const std::string k25 = MakeRowKey(10, 25);
 
-    ssi.RegisterTxn(1, 101, /*read_ts=*/1, /*declared_read_only=*/false,
-                    false);
-    ssi.RegisterTxn(2, 102, /*read_ts=*/1, /*declared_read_only=*/false,
-                    false);
-    ssi.RegisterTxn(3, 103, /*read_ts=*/1, /*declared_read_only=*/false,
-                    false);
+    ssi.RegisterTxn(1, 101, /*read_ts=*/1, /*declared_read_only=*/false, false);
+    ssi.RegisterTxn(2, 102, /*read_ts=*/1, /*declared_read_only=*/false, false);
+    ssi.RegisterTxn(3, 103, /*read_ts=*/1, /*declared_read_only=*/false, false);
 
     // T1 reads range [k10, k20) and empty point k25 (phantom lookup).
     ASSERT_TRUE(ssi.OnReadRange(1, k10, k20).ok());
@@ -252,8 +249,7 @@ TEST(SsiManagerTest, PointRangeMatchingPhantomDisjointAndEscalation) {
     EXPECT_EQ(prep3.new_in_conflicts.size(), 2u);
 
     SsiPreparedCommit prep3_other_table;
-    ASSERT_TRUE(ssi.ValidateCommit(3, 2,
-                                   MakeWriteSet(11, {MakeRowKey(11, 99)}),
+    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(11, {MakeRowKey(11, 99)}),
                                    &prep3_other_table)
                     .ok());
     EXPECT_TRUE(prep3_other_table.new_in_conflicts.empty());
@@ -302,9 +298,9 @@ TEST(SsiManagerTest, TwoTxnWriteSkewBothOrdersAndPureValidateCommit) {
     ASSERT_TRUE(ssi.OnReadOnlyCommit(4, 2).ok());
 
     SsiPreparedCommit prep3;
-    ASSERT_TRUE(ssi.ValidateCommit(3, 3, MakeWriteSet(10, {MakeRowKey(10, 4)}),
-                                   &prep3)
-                    .ok());
+    ASSERT_TRUE(
+        ssi.ValidateCommit(3, 3, MakeWriteSet(10, {MakeRowKey(10, 4)}), &prep3)
+            .ok());
     EXPECT_TRUE(prep3.new_in_conflicts.empty());
     ssi.FinalizeCommit(3, 3, MakeWriteSet(10, {MakeRowKey(10, 4)}), prep3);
 
@@ -612,8 +608,7 @@ TEST(SsiManagerTest, FeketeReadOnlyAnomalyAndNonConflictOptimization) {
     SsiManager ssi;
     ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
     ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
-    ssi.RegisterTxn(10, 110, /*read_ts=*/1, /*declared_read_only=*/true,
-                    false);
+    ssi.RegisterTxn(10, 110, /*read_ts=*/1, /*declared_read_only=*/true, false);
 
     ASSERT_TRUE(ssi.OnReadPoint(2, kx).ok());
     ASSERT_TRUE(ssi.OnReadPoint(10, kx).ok());
@@ -682,8 +677,7 @@ TEST(SsiManagerTest, ValidateCommitFinalizeCommitReadOnlyWindow) {
 
     // Concurrent R_ro observing T3 (read_ts=2) reads y & commits read-only
     // before T2.FinalizeCommit() executes -> caught by committing-window check!
-    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true,
-                    false);
+    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true, false);
     ASSERT_TRUE(ssi.OnReadPoint(10, kx).ok());
     ASSERT_TRUE(ssi.OnReadPoint(10, ky).ok());
     Status ro_st = ssi.OnReadOnlyCommit(10, /*current_global_ts=*/2);
@@ -691,8 +685,7 @@ TEST(SsiManagerTest, ValidateCommitFinalizeCommitReadOnlyWindow) {
 
     // Concurrent R_ro_early (read_ts=1 < T2.min_committed_out_ts=2) commits
     // cleanly during the same window.
-    ssi.RegisterTxn(11, 111, /*read_ts=*/1, /*declared_read_only=*/true,
-                    false);
+    ssi.RegisterTxn(11, 111, /*read_ts=*/1, /*declared_read_only=*/true, false);
     ASSERT_TRUE(ssi.OnReadPoint(11, ky).ok());
     ASSERT_TRUE(ssi.OnReadOnlyCommit(11, /*current_global_ts=*/2).ok());
 
@@ -719,8 +712,7 @@ TEST(SsiManagerTest, ValidateCommitFinalizeCommitReadOnlyWindow) {
     // Simulate RocksDB WriteBatch failure -> TxnManager aborts T2.
     ssi.OnAbort(2);
 
-    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true,
-                    false);
+    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true, false);
     ASSERT_TRUE(ssi.OnReadPoint(10, kx).ok());
     ASSERT_TRUE(ssi.OnReadPoint(10, ky).ok());
     ASSERT_TRUE(ssi.OnReadOnlyCommit(10, /*current_global_ts=*/2).ok());
@@ -966,8 +958,8 @@ TEST(SsiManagerTest, AcquireSafeSnapshotZeroPollingWaitRetryAndInterrupts) {
       ssi.RegisterTxn(3, 303, 1, true, true);
 
       const auto t0 = std::chrono::steady_clock::now();
-      Status wait_status = ssi.AcquireSafeSnapshot(
-          3, &activity, []() { return uint64_t{1}; });
+      Status wait_status =
+          ssi.AcquireSafeSnapshot(3, &activity, []() { return uint64_t{1}; });
       const auto elapsed = std::chrono::steady_clock::now() - t0;
       EXPECT_EQ(wait_status.sql_state(), SqlState::QUERY_CANCELED);
       EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
@@ -1048,15 +1040,15 @@ TEST(SsiManagerTest, SnapshotMultiplicityAndDeterministicSorting) {
 
   ASSERT_TRUE(ssi.OnReadPoint(20, "synthetic_key").ok());
   ASSERT_TRUE(ssi.OnReadPoint(20, MakeRowKey(102, 1)).ok());
-  ASSERT_TRUE(ssi.OnReadRange(20, MakeRowKey(101, 5), MakeRowKey(101, 10)).ok());
+  ASSERT_TRUE(
+      ssi.OnReadRange(20, MakeRowKey(101, 5), MakeRowKey(101, 10)).ok());
   ASSERT_TRUE(ssi.OnReadPoint(20, MakeRowKey(101, 2)).ok());
 
   ASSERT_TRUE(ssi.OnReadPoint(10, MakeRowKey(102, 9)).ok());
-  ASSERT_TRUE(
-      ssi.OnReadRange(10, KeyCodec::EncodeTablePrefix(101),
-                      KeyCodec::PrefixUpperBound(
-                          KeyCodec::EncodeTablePrefix(101)))
-          .ok());
+  ASSERT_TRUE(ssi.OnReadRange(10, KeyCodec::EncodeTablePrefix(101),
+                              KeyCodec::PrefixUpperBound(
+                                  KeyCodec::EncodeTablePrefix(101)))
+                  .ok());
 
   // Commit txn 10 read-only while txn 20 stays active -> txn 10 is retained
   // with session_pid = 0 while txn 20 keeps session_pid = 420.
@@ -1121,8 +1113,7 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
 
     SsiPreparedCommit prep2;
     ASSERT_TRUE(
-        ssi.ValidateCommit(2, 2, WriteSetMap{}, &prep2, /*dropped=*/{10})
-            .ok());
+        ssi.ValidateCommit(2, 2, WriteSetMap{}, &prep2, /*dropped=*/{10}).ok());
     ASSERT_EQ(prep2.new_in_conflicts.size(), 1u);
     EXPECT_EQ(prep2.new_in_conflicts[0], 1u);
     ssi.FinalizeCommit(2, 2, WriteSetMap{}, prep2, /*dropped=*/{10});
@@ -1141,12 +1132,12 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     ssi.RegisterTxn(1, 101, 1, false, false);
     ssi.RegisterTxn(2, 102, 1, false, false);
 
-    ASSERT_TRUE(
-        ssi.OnReadRange(1, MakeRowKey(10, 5), MakeRowKey(10, 99)).ok());
+    ASSERT_TRUE(ssi.OnReadRange(1, MakeRowKey(10, 5), MakeRowKey(10, 99)).ok());
     ASSERT_TRUE(ssi.OnReadPoint(2, k_t11).ok());
 
     SsiPreparedCommit prep1;
-    ASSERT_TRUE(ssi.ValidateCommit(1, 2, MakeWriteSet(11, {k_t11}), &prep1).ok());
+    ASSERT_TRUE(
+        ssi.ValidateCommit(1, 2, MakeWriteSet(11, {k_t11}), &prep1).ok());
     ssi.FinalizeCommit(1, 2, MakeWriteSet(11, {k_t11}), prep1);
 
     SsiPreparedCommit prep2;
@@ -1168,14 +1159,14 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     // T2 reads k_t11; T3 writes k_t11 at ts=2 -> T2.min_committed_out_ts = 2.
     ASSERT_TRUE(ssi.OnReadPoint(2, k_t11).ok());
     SsiPreparedCommit prep3;
-    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(11, {k_t11}), &prep3).ok());
+    ASSERT_TRUE(
+        ssi.ValidateCommit(3, 2, MakeWriteSet(11, {k_t11}), &prep3).ok());
     ssi.FinalizeCommit(3, 2, MakeWriteSet(11, {k_t11}), prep3);
 
     // T2 passes ValidateCommit dropping table 10 (in WriteBatch window).
     SsiPreparedCommit prep2;
     ASSERT_TRUE(
-        ssi.ValidateCommit(2, 3, WriteSetMap{}, &prep2, /*dropped=*/{10})
-            .ok());
+        ssi.ValidateCommit(2, 3, WriteSetMap{}, &prep2, /*dropped=*/{10}).ok());
 
     // R_ro (read_ts=2 >= 2) reads k_t10 & commits read-only during window ->
     // caught by pending_dropped_table_ids!
@@ -1347,9 +1338,9 @@ TEST(SsiManagerTest, SameBatchTwoTxnWriteSkewRejectsSecondAndPreservesFirst) {
   // Retrying T2 now still fails 40001 against finalized T1; aborting T2 prunes
   // T1 cleanly to 0.
   SsiPreparedCommit prep2_retry;
-  EXPECT_EQ(
-      ssi.ValidateCommit(2, 9, MakeWriteSet(10, {kx}), &prep2_retry).sql_state(),
-      SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(ssi.ValidateCommit(2, 9, MakeWriteSet(10, {kx}), &prep2_retry)
+                .sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
   ssi.OnAbort(2);
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1386,10 +1377,10 @@ TEST(SsiManagerTest, SameBatchThreeTxnCyclePatternARejectsPivot) {
   ASSERT_TRUE(ssi.ValidateCommit(1, 7, MakeWriteSet(10, {kx}), &prep1).ok());
 
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kz}),
-                                     std::move(prep3), {}});
-  batch.push_back(SsiBatchCommitItem{1, 7, MakeWriteSet(10, {kx}),
-                                     std::move(prep1), {}});
+  batch.push_back(
+      SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kz}), std::move(prep3), {}});
+  batch.push_back(
+      SsiBatchCommitItem{1, 7, MakeWriteSet(10, {kx}), std::move(prep1), {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1432,15 +1423,16 @@ TEST(SsiManagerTest, SameBatchPatternCDoomsAndRejectsThirdTxnInSameBatch) {
 
   ssi.OnAbort(kT0);
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(SsiBatchCommitItem{kT1, 6, MakeWriteSet(10, {ka}),
-                                     std::move(prep1), {}});
-  batch.push_back(SsiBatchCommitItem{kT2, 7, MakeWriteSet(10, {kb}),
-                                     std::move(prep2), {}});
+  batch.push_back(
+      SsiBatchCommitItem{kT1, 6, MakeWriteSet(10, {ka}), std::move(prep1), {}});
+  batch.push_back(
+      SsiBatchCommitItem{kT2, 7, MakeWriteSet(10, {kb}), std::move(prep2), {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
 
-TEST(SsiManagerTest, SameBatchPatternBRejectsWhenPendingOutTargetHasOutConflict) {
+TEST(SsiManagerTest,
+     SameBatchPatternBRejectsWhenPendingOutTargetHasOutConflict) {
   SsiManager ssi;
   const std::string k1 = MakeRowKey(10, 1);
   const std::string k2 = MakeRowKey(10, 2);
@@ -1471,8 +1463,8 @@ TEST(SsiManagerTest, SameBatchPatternBRejectsWhenPendingOutTargetHasOutConflict)
 
   ssi.OnAbort(1);
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(SsiBatchCommitItem{2, 6, MakeWriteSet(10, {k2}),
-                                     std::move(prep2), {}});
+  batch.push_back(
+      SsiBatchCommitItem{2, 6, MakeWriteSet(10, {k2}), std::move(prep2), {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1511,10 +1503,10 @@ TEST(SsiManagerTest, ReadOnlyCommitCatchesFeketeAcrossSameBatchPendingChain) {
   ASSERT_TRUE(ssi.OnReadOnlyCommit(11, /*current_global_ts=*/6).ok());
 
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kx}),
-                                     std::move(prep3), {}});
-  batch.push_back(SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}),
-                                     std::move(prep2), {}});
+  batch.push_back(
+      SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kx}), std::move(prep3), {}});
+  batch.push_back(
+      SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1553,12 +1545,12 @@ TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
     // Pass items unsorted by commit_ts to verify FinalizeCommitBatch sorts in
     // ascending commit_ts order before calling FinalizeCommitLocked.
     std::vector<SsiBatchCommitItem> batch;
-    batch.push_back(SsiBatchCommitItem{3, 8, MakeWriteSet(10, {kb}),
-                                       std::move(prep3), {}});
-    batch.push_back(SsiBatchCommitItem{1, 6, MakeWriteSet(10, {kx}),
-                                       std::move(prep1), {}});
-    batch.push_back(SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}),
-                                       std::move(prep2), {}});
+    batch.push_back(
+        SsiBatchCommitItem{3, 8, MakeWriteSet(10, {kb}), std::move(prep3), {}});
+    batch.push_back(
+        SsiBatchCommitItem{1, 6, MakeWriteSet(10, {kx}), std::move(prep1), {}});
+    batch.push_back(
+        SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}});
     ssi.FinalizeCommitBatch(std::move(batch));
 
     // T_check_out (read_ts=1) keeps all 3 committed records retained.
@@ -1577,9 +1569,9 @@ TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
     // T_keep writes kz (which T2 read) -> Pattern C triggers 40001 via
     // T2.has_committed_rw_in_conflict (preserved after T1 was pruned)!
     SsiPreparedCommit prep_keep;
-    EXPECT_EQ(
-        ssi.ValidateCommit(5, 9, MakeWriteSet(10, {kz}), &prep_keep).sql_state(),
-        SqlState::SERIALIZATION_FAILURE);
+    EXPECT_EQ(ssi.ValidateCommit(5, 9, MakeWriteSet(10, {kz}), &prep_keep)
+                  .sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
     ssi.OnAbort(5);
 
     // T_r3 reads T3's written key kb and writes T3's read key ka -> 40001!
@@ -1615,19 +1607,20 @@ TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
         ssi.ValidateCommit(13, 8, MakeWriteSet(10, {kb}), &prep13).ok());
 
     std::vector<SsiBatchCommitItem> batch;
-    batch.push_back(SsiBatchCommitItem{12, 7, MakeWriteSet(10, {kz}),
-                                       std::move(prep12), {}});
-    batch.push_back(SsiBatchCommitItem{13, 8, MakeWriteSet(10, {kb}),
-                                       std::move(prep13), {}});
-    batch.push_back(SsiBatchCommitItem{11, 6, MakeWriteSet(10, {ky}),
-                                       std::move(prep11), {}});
+    batch.push_back(SsiBatchCommitItem{
+        12, 7, MakeWriteSet(10, {kz}), std::move(prep12), {}});
+    batch.push_back(SsiBatchCommitItem{
+        13, 8, MakeWriteSet(10, {kb}), std::move(prep13), {}});
+    batch.push_back(SsiBatchCommitItem{
+        11, 6, MakeWriteSet(10, {ky}), std::move(prep11), {}});
     ssi.FinalizeCommitBatch(std::move(batch));
 
     EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
   }
 }
 
-TEST(SsiManagerTest, CancelPendingCommitsCleansStateAndNotifiesDeferrableWaiter) {
+TEST(SsiManagerTest,
+     CancelPendingCommitsCleansStateAndNotifiesDeferrableWaiter) {
   SsiManager ssi;
   const std::string k0 = MakeRowKey(10, 0);
   const std::string k1 = MakeRowKey(10, 1);
@@ -1694,7 +1687,9 @@ TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
     const std::string key = MakeRowKey(kTableId, static_cast<int32_t>(i));
     ssi.RegisterTxn(tid, 200, /*read_ts=*/1, false, false);
     SsiPreparedCommit prep;
-    ASSERT_TRUE(ssi.ValidateCommit(tid, cts, MakeWriteSet(kTableId, {key}), &prep).ok());
+    ASSERT_TRUE(
+        ssi.ValidateCommit(tid, cts, MakeWriteSet(kTableId, {key}), &prep)
+            .ok());
     ssi.FinalizeCommit(tid, cts, MakeWriteSet(kTableId, {key}), prep);
   }
   EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 500u);
@@ -1711,7 +1706,8 @@ TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
   ASSERT_TRUE(ssi.OnReadPoint(3, k900).ok());
 
   SsiPreparedCommit prep2;
-  Status st2 = ssi.ValidateCommit(2, 502, MakeWriteSet(kTableId, {k900}), &prep2);
+  Status st2 =
+      ssi.ValidateCommit(2, 502, MakeWriteSet(kTableId, {k900}), &prep2);
   EXPECT_FALSE(st2.ok());
   EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
   ssi.OnAbort(2);
@@ -1740,7 +1736,8 @@ TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
   ASSERT_TRUE(ssi.OnReadPoint(5, k998).ok());
 
   SsiPreparedCommit prep4;
-  Status st4 = ssi.ValidateCommit(4, 504, MakeWriteSet(kTableId, {k998}), &prep4);
+  Status st4 =
+      ssi.ValidateCommit(4, 504, MakeWriteSet(kTableId, {k998}), &prep4);
   EXPECT_FALSE(st4.ok());
   EXPECT_EQ(st4.sql_state(), SqlState::SERIALIZATION_FAILURE);
   ssi.OnAbort(4);
@@ -1807,7 +1804,8 @@ TEST(SsiManagerTest, PreEscalatedWriteTablesEnforceWriteSkewWithZeroKeys) {
   SsiPreparedCommit prep3;
   ASSERT_TRUE(ssi.ValidateCommit(3, 12, {}, &prep3, {}, {kTableB}).ok());
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(SsiBatchCommitItem{3, 12, {}, std::move(prep3), {}, {kTableB}});
+  batch.push_back(
+      SsiBatchCommitItem{3, 12, {}, std::move(prep3), {}, {kTableB}});
   ssi.FinalizeCommitBatch(std::move(batch));
 
   // T4 writes escalated table A while holding `T4 --rw--> T3` -> 40001!
@@ -1873,9 +1871,9 @@ TEST(SsiManagerTest, LogicalTableIdMappingDetectsSkewAcrossStorageGenerations) {
     // committing at ts=21.
     ASSERT_TRUE(ssi.OnReadPoint(11, u_k1).ok());
     SsiPreparedCommit prep11;
-    ASSERT_TRUE(
-        ssi.ValidateCommit(11, 21, {}, &prep11, /*dropped_table_ids=*/{kLogicalT})
-            .ok());
+    ASSERT_TRUE(ssi.ValidateCommit(11, 21, {}, &prep11,
+                                   /*dropped_table_ids=*/{kLogicalT})
+                    .ok());
     ssi.FinalizeCommit(11, 21, {}, prep11, /*dropped_table_ids=*/{kLogicalT});
 
     // T10 batch-reads T under `kNewStorageT` mapped to `kLogicalT` and writes U
@@ -1912,16 +1910,17 @@ TEST(SsiManagerTest, LogicalTableIdMappingDetectsSkewAcrossStorageGenerations) {
     const auto snap = ssi.Snapshot();
     bool saw_relation_lock = false;
     for (const SsiLockSnapshotEntry& e : snap) {
-      if (e.txn_id == 20 && e.table_id == kLogicalT && !e.is_tuple_granularity) {
+      if (e.txn_id == 20 && e.table_id == kLogicalT &&
+          !e.is_tuple_granularity) {
         saw_relation_lock = true;
       }
     }
     EXPECT_TRUE(saw_relation_lock);
 
     SsiPreparedCommit prep21;
-    ASSERT_TRUE(
-        ssi.ValidateCommit(21, 31, MakeWriteSet(kLogicalT, {t_norm_k99}), &prep21)
-            .ok());
+    ASSERT_TRUE(ssi.ValidateCommit(
+                       21, 31, MakeWriteSet(kLogicalT, {t_norm_k99}), &prep21)
+                    .ok());
     ssi.FinalizeCommit(21, 31, MakeWriteSet(kLogicalT, {t_norm_k99}), prep21);
 
     SsiPreparedCommit prep20;
@@ -1934,7 +1933,8 @@ TEST(SsiManagerTest, LogicalTableIdMappingDetectsSkewAcrossStorageGenerations) {
   }
 }
 
-TEST(SsiManagerTest, ScopedDeferrablePruningReclaimsOlderCommittedWhileSleeping) {
+TEST(SsiManagerTest,
+     ScopedDeferrablePruningReclaimsOlderCommittedWhileSleeping) {
   SsiManager ssi;
   const std::string k1 = MakeRowKey(50, 1);
   const std::string k2 = MakeRowKey(50, 2);
@@ -2003,7 +2003,8 @@ TEST(SsiManagerTest, ScopedDeferrablePruningReclaimsOlderCommittedWhileSleeping)
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
 
-TEST(SsiManagerTest, DeferrableWaitSetPinningPreventsPruningOfEarlyPipelinedCommit) {
+TEST(SsiManagerTest,
+     DeferrableWaitSetPinningPreventsPruningOfEarlyPipelinedCommit) {
   // Simulates a pipelined commit where a waited-on RW txn `W` has `commit_ts`
   // strictly less than the deferrable waiter's `candidate_s` AND carries an
   // `out_conflict` with `min_committed_out_ts <= candidate_s`.
@@ -2062,7 +2063,8 @@ TEST(SsiManagerTest, DeferrableWaitSetPinningPreventsPruningOfEarlyPipelinedComm
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
 
-TEST(SsiManagerTest, ReadOnlySafeFastPathPromotionShedsLocksUnpinsAndCatchesFekete) {
+TEST(SsiManagerTest,
+     ReadOnlySafeFastPathPromotionShedsLocksUnpinsAndCatchesFekete) {
   const std::string kx = MakeRowKey(60, 1);
   const std::string ky = MakeRowKey(60, 2);
   const std::string kz = MakeRowKey(60, 3);
@@ -2094,8 +2096,8 @@ TEST(SsiManagerTest, ReadOnlySafeFastPathPromotionShedsLocksUnpinsAndCatchesFeke
       const uint64_t cts = 2 + i;
       ssi.RegisterTxn(wid, 400, /*read_ts=*/cts - 1, false, false);
       SsiPreparedCommit prep;
-      ASSERT_TRUE(ssi.ValidateCommit(wid, cts, MakeWriteSet(60, {kx}), &prep)
-                      .ok());
+      ASSERT_TRUE(
+          ssi.ValidateCommit(wid, cts, MakeWriteSet(60, {kx}), &prep).ok());
       ssi.FinalizeCommit(wid, cts, MakeWriteSet(60, {kx}), prep);
     }
     EXPECT_EQ(ssi.TrackedTxnCount(), 1u);  // Only active RO_SAFE txn 1!
@@ -2205,7 +2207,9 @@ TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
     ssi.RegisterTxn(1, 401, /*read_ts=*/5, /*declared_read_only=*/true, false);
     EXPECT_TRUE(ssi.IsReadOnlySafe(1));
 
-    const std::function<uint64_t()> refresh_to_10 = []() { return uint64_t{10}; };
+    const std::function<uint64_t()> refresh_to_10 = []() {
+      return uint64_t{10};
+    };
     ssi.UpdateTxnModes(1, /*declared_read_only=*/false, /*deferrable=*/false,
                        &refresh_to_10);
     EXPECT_FALSE(ssi.IsReadOnlySafe(1));
@@ -2226,7 +2230,8 @@ TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
   //    MUST NOT falsely promote to RO_SAFE, while still unblocking other RO
   //    txns waiting on it!
   {
-    ssi.RegisterTxn(10, 410, /*read_ts=*/1, false, false);  // RW -> RO (no refresh)
+    ssi.RegisterTxn(10, 410, /*read_ts=*/1, false,
+                    false);  // RW -> RO (no refresh)
     ssi.RegisterTxn(11, 411, /*read_ts=*/5, /*declared_read_only=*/true, false);
     EXPECT_FALSE(ssi.IsReadOnlySafe(11));
 
@@ -2236,7 +2241,9 @@ TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
     EXPECT_TRUE(ssi.IsReadOnlySafe(11));   // Dependent 11 promoted cleanly!
 
     // Now refresh txn 10's snapshot -> eligible and promoted!
-    const std::function<uint64_t()> refresh_to_6 = []() { return uint64_t{6}; };
+    const std::function<uint64_t()> refresh_to_6 = []() {
+      return uint64_t{6};
+    };
     ssi.UpdateTxnModes(10, /*declared_read_only=*/true, /*deferrable=*/false,
                        &refresh_to_6);
     EXPECT_TRUE(ssi.IsReadOnlySafe(10));
@@ -2251,7 +2258,9 @@ TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
   //    `ro_safe` when a new RW txn is active at the refreshed timestamp.
   {
     ssi.RegisterTxn(20, 420, /*read_ts=*/1, false, false);
-    const std::function<uint64_t()> refresh_to_10 = []() { return uint64_t{10}; };
+    const std::function<uint64_t()> refresh_to_10 = []() {
+      return uint64_t{10};
+    };
     ssi.UpdateTxnModes(20, /*declared_read_only=*/true, /*deferrable=*/false,
                        &refresh_to_10);
     EXPECT_TRUE(ssi.IsReadOnlySafe(20));
@@ -2259,7 +2268,9 @@ TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
     // A new RW txn 21 starts; refreshing txn 20's snapshot to ts = 12 must
     // revoke `ro_safe` until txn 21 finishes!
     ssi.RegisterTxn(21, 421, /*read_ts=*/10, false, false);
-    const std::function<uint64_t()> refresh_to_12 = []() { return uint64_t{12}; };
+    const std::function<uint64_t()> refresh_to_12 = []() {
+      return uint64_t{12};
+    };
     ssi.UpdateTxnModes(20, /*declared_read_only=*/true, /*deferrable=*/false,
                        &refresh_to_12);
     EXPECT_FALSE(ssi.IsReadOnlySafe(20));

@@ -100,7 +100,8 @@ void WatcherLoop() {
       }
     }
 
-    if (db_to_cancel != nullptr && db_to_cancel->session_registry() != nullptr) {
+    if (db_to_cancel != nullptr &&
+        db_to_cancel->session_registry() != nullptr) {
       db_to_cancel->session_registry()->CancelAllForShutdown();
     }
   }
@@ -111,7 +112,7 @@ void EnsureSignalHandlersInstalledOnce() {
   std::call_once(st.install_once, []() {
     std::signal(SIGPIPE, SIG_IGN);
 
-    struct sigaction sa {};
+    struct sigaction sa{};
     sa.sa_handler = HandleMacroSignal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -182,7 +183,8 @@ bool ParseDoubleAfter(std::string_view text, std::string_view key,
   return true;
 }
 
-bool StartsWithIgnoreCase(std::string_view sv, std::string_view prefix) noexcept {
+bool StartsWithIgnoreCase(std::string_view sv,
+                          std::string_view prefix) noexcept {
   if (sv.size() < prefix.size()) {
     return false;
   }
@@ -385,8 +387,8 @@ std::string ResolveSuiteDataDir(const MacroOptions& opts,
   if (!opts.data_dir.empty()) {
     return (fs::path(opts.data_dir) / std::string(suite_name)).string();
   }
-  *owned_temp =
-      std::make_unique<ScopedTempDir>("rocksql_bench_" + std::string(suite_name));
+  *owned_temp = std::make_unique<ScopedTempDir>("rocksql_bench_" +
+                                                std::string(suite_name));
   return ((*owned_temp)->path() / std::string(suite_name)).string();
 }
 
@@ -394,8 +396,8 @@ std::string ResolveSuiteDataDir(const MacroOptions& opts,
 // DbConfig Resource Profile Builder
 // -----------------------------------------------------------------------------
 
-DbConfig BuildBenchDbConfig(const MacroOptions& opts, const std::string& data_dir,
-                            bool sync_wal) {
+DbConfig BuildBenchDbConfig(const MacroOptions& opts,
+                            const std::string& data_dir, bool sync_wal) {
   DbConfig cfg;
   cfg.data_dir = data_dir;
   cfg.sync_wal = sync_wal;
@@ -426,9 +428,9 @@ DbConfig BuildBenchDbConfig(const MacroOptions& opts, const std::string& data_di
     cfg.olap_max_cores = 0;               // 0 = auto max(1, compute_cores / 2)
     cfg.temp_file_limit_bytes = 8ULL * kGiB;
   } else {
-    const uint32_t safe_cores =
-        (opts.max_cores > 0) ? opts.max_cores
-                             : std::clamp<uint32_t>(hw / 2u, 2u, 8u);
+    const uint32_t safe_cores = (opts.max_cores > 0)
+                                    ? opts.max_cores
+                                    : std::clamp<uint32_t>(hw / 2u, 2u, 8u);
     cfg.worker_threads = safe_cores;
     cfg.olap_max_cores = std::max<uint32_t>(1u, safe_cores / 2u);
     cfg.max_parallel_workers_per_gather =
@@ -543,7 +545,8 @@ void WriteDataFingerprint(const std::string& dir,
   fs::create_directories(dir_path, ec);
 
   const fs::path fp_path = dir_path / ".bench_fingerprint";
-  std::ofstream ofs(fp_path, std::ios::out | std::ios::trunc | std::ios::binary);
+  std::ofstream ofs(fp_path,
+                    std::ios::out | std::ios::trunc | std::ios::binary);
   ofs << fingerprint << '\n';
   ofs.flush();
 }
@@ -761,10 +764,9 @@ void ParseExplainTelemetry(std::string_view explain_text,
     }
     const uint64_t total_lookups = total_cache_hits + total_cache_misses;
     (*counters)["cache_hit_ratio"] =
-        (total_lookups > 0)
-            ? (static_cast<double>(total_cache_hits) /
-               static_cast<double>(total_lookups))
-            : 0.0;
+        (total_lookups > 0) ? (static_cast<double>(total_cache_hits) /
+                               static_cast<double>(total_lookups))
+                            : 0.0;
   }
 
   if (top_ops != nullptr) {
@@ -792,7 +794,8 @@ void WriteMacroJson(const std::string& path, const MacroOptions& opts,
     fs::create_directories(out_path.parent_path(), ec);
   }
 
-  std::ofstream ofs(out_path, std::ios::out | std::ios::trunc | std::ios::binary);
+  std::ofstream ofs(out_path,
+                    std::ios::out | std::ios::trunc | std::ios::binary);
   if (!ofs.is_open()) {
     throw std::runtime_error("Failed to open --json-out path for writing: " +
                              path);

@@ -100,11 +100,9 @@ struct ProjectedColumnTarget {
 // skipping dropped columns in O(1)), and writes each projected column directly
 // into `dst->data(out_c)` at row `dst_row`.
 [[nodiscard]] Status DecodeLiveRowToChunk(
-    std::string_view raw_val,
-    const TableCatalogEntry& table,
+    std::string_view raw_val, const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
-    std::span<const uint32_t> projected_col_indices,
-    DataChunk* dst,
+    std::span<const uint32_t> projected_col_indices, DataChunk* dst,
     size_t dst_row);
 
 // Decodes only the column subset specified by `targets` from `raw_val` into
@@ -114,11 +112,9 @@ struct ProjectedColumnTarget {
 // support. Validates the `RowCodec` live row header even when `targets.empty()`
 // (supporting zero-column pure filters such as `WHERE 1 = 0` or `WHERE $1 > 0`).
 [[nodiscard]] Status DecodeLiveRowColumnsToChunk(
-    std::string_view raw_val,
-    const TableCatalogEntry& table,
+    std::string_view raw_val, const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
-    std::span<const ProjectedColumnTarget> targets,
-    DataChunk* dst,
+    std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
     size_t dst_row);
 
 // Computes a deterministic owned-memory byte estimate for `chunk` across all
@@ -135,8 +131,9 @@ struct ProjectedColumnTarget {
 // `src` into an already-allocated destination `DataChunk`. Used to run
 // `TryReserveNonSpillable()` BEFORE mutating the destination chunk so a
 // `53200 out_of_memory` failure leaves the chunk completely untouched.
-[[nodiscard]] uint64_t EstimateChunkSlicePayloadBytes(
-    const DataChunk& src, size_t start_row, size_t count) noexcept;
+[[nodiscard]] uint64_t EstimateChunkSlicePayloadBytes(const DataChunk& src,
+                                                      size_t start_row,
+                                                      size_t count) noexcept;
 
 // Computes a deterministic owned-memory byte estimate for a boxed `Value`
 // (recursively accounting `TEXT`/`BYTEA`/`JSONB`/`NUMERIC`/`ARRAY`/`STRUCT`

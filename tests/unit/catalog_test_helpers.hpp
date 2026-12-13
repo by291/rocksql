@@ -199,17 +199,19 @@ inline Status TestDropSequence(Catalog* catalog, RocksEngine* engine,
 
 // --- Schema / View / Type / Extended Stats DDL -------------------------------
 
-inline Result<SchemaCatalogEntry> TestCreateSchema(
-    Catalog* catalog, TxnManager* txn_mgr, std::string_view schema_name,
-    bool if_not_exists = false) {
+inline Result<SchemaCatalogEntry> TestCreateSchema(Catalog* catalog,
+                                                   TxnManager* txn_mgr,
+                                                   std::string_view schema_name,
+                                                   bool if_not_exists = false) {
   return RunDdlTxn(catalog, txn_mgr, [&](Transaction* txn) {
     return catalog->CreateSchemaInTxn(schema_name, if_not_exists, txn);
   });
 }
 
-inline Result<SchemaCatalogEntry> TestCreateSchema(
-    Catalog* catalog, RocksEngine* engine, std::string_view schema_name,
-    bool if_not_exists = false) {
+inline Result<SchemaCatalogEntry> TestCreateSchema(Catalog* catalog,
+                                                   RocksEngine* engine,
+                                                   std::string_view schema_name,
+                                                   bool if_not_exists = false) {
   return RunDdlTxn(catalog, engine, [&](Transaction* txn) {
     return catalog->CreateSchemaInTxn(schema_name, if_not_exists, txn);
   });

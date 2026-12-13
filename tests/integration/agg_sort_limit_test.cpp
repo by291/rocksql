@@ -62,18 +62,22 @@ struct ExecutedQuery {
 Result<ExecutedQuery> RunSqlViaExecutor(Database* db, const char* sql,
                                         bool collect_telemetry = true) {
   auto stmts = Parser::Parse(sql);
-  if (!stmts.ok()) return stmts.status();
+  if (!stmts.ok())
+    return stmts.status();
   if (stmts.value().empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR, "expected one statement");
   }
 
   auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
-  if (!bound.ok()) return bound.status();
+  if (!bound.ok())
+    return bound.status();
 
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog()->View());
+      Planner::CreateLogicalPlan(*bound.value()).value(),
+      db->catalog()->View());
   auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View());
-  if (!phys.ok()) return phys.status();
+  if (!phys.ok())
+    return phys.status();
 
   auto txn = db->txn_manager()->Begin();
   auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
@@ -93,8 +97,7 @@ Result<ExecutedQuery> RunSqlViaExecutor(Database* db, const char* sql,
   out.rows = exec.value()->TakeResultRows();
   out.telemetry = exec.value()->telemetry();
   if (collect_telemetry) {
-    out.explain_analyze =
-        Planner::FormatExplain(*phys.value(), &out.telemetry);
+    out.explain_analyze = Planner::FormatExplain(*phys.value(), &out.telemetry);
   }
 
   if (exec.value()->root_kind() == PhysicalPlanKind::INSERT ||
@@ -200,7 +203,8 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, amt INT)")
+      s->Execute(
+           "CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, amt INT)")
           .ok());
 
   auto run_query = [&](const char* sql) {
@@ -208,7 +212,8 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)
@@ -239,7 +244,8 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
     std::string sql = "INSERT INTO sales VALUES ";
     for (int i = 0; i < 100; ++i) {
       int id = base + i;
-      if (i > 0) sql += ",";
+      if (i > 0)
+        sql += ",";
       std::string reg =
           (id % 3 == 0) ? "NULL" : ((id % 3 == 1) ? "'east'" : "'west'");
       sql += "(" + std::to_string(id) + "," + reg + "," +
@@ -281,17 +287,15 @@ TEST(AggSortLimitTest, FloatCanonicalGroupingNumericAvgAndOverflowChecks) {
   auto db = Database::Open(cfg).value();
   auto s = db->CreateSession();
 
-  ASSERT_TRUE(
-      s->Execute(
-           "CREATE TABLE metrics ("
-           "id INT PRIMARY KEY, "
-           "f DOUBLE PRECISION, "
-           "n NUMERIC(12, 2), "
-           "big BIGINT, "
-           "d DATE, "
-           "ts TIMESTAMP, "
-           "flag BOOLEAN)")
-          .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE metrics ("
+                         "id INT PRIMARY KEY, "
+                         "f DOUBLE PRECISION, "
+                         "n NUMERIC(12, 2), "
+                         "big BIGINT, "
+                         "d DATE, "
+                         "ts TIMESTAMP, "
+                         "flag BOOLEAN)")
+                  .ok());
 
   ASSERT_TRUE(
       s->Execute(
@@ -374,17 +378,15 @@ TEST(AggSortLimitTest, FloatCanonicalGroupingNumericAvgAndOverflowChecks) {
   }
 
   // INT8 / FLOAT8 / NUMERIC SUM overflow -> 22003
-  ASSERT_TRUE(
-      s->Execute("CREATE TABLE ovf (id INT PRIMARY KEY, bi BIGINT, "
-                 "fp DOUBLE PRECISION, num NUMERIC(38, 6))")
-          .ok());
-  ASSERT_TRUE(
-      s->Execute("INSERT INTO ovf VALUES "
-                 "(1, 9223372036854775800, 1e308, "
-                 "'90000000000000000000000000000000.000000'), "
-                 "(2, 100, 1e308, "
-                 "'90000000000000000000000000000000.000000')")
-          .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE ovf (id INT PRIMARY KEY, bi BIGINT, "
+                         "fp DOUBLE PRECISION, num NUMERIC(38, 6))")
+                  .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO ovf VALUES "
+                         "(1, 9223372036854775800, 1e308, "
+                         "'90000000000000000000000000000000.000000'), "
+                         "(2, 100, 1e308, "
+                         "'90000000000000000000000000000000.000000')")
+                  .ok());
 
   auto int_ovf = RunSqlViaExecutor(db.get(), "SELECT SUM(bi) FROM ovf");
   EXPECT_FALSE(int_ovf.ok());
@@ -428,7 +430,8 @@ TEST(AggSortLimitTest, MultiBatchSortDistinctLimitAndTelemetry) {
     std::string sql = "INSERT INTO items VALUES ";
     for (int i = 0; i < 250; ++i) {
       int id = base + i;
-      if (i > 0) sql += ",";
+      if (i > 0)
+        sql += ",";
       sql += "(" + std::to_string(id) + "," + std::to_string(id % 1200) + "," +
              std::to_string(2500 - id) + ")";
     }
@@ -466,15 +469,15 @@ TEST(AggSortLimitTest, MultiBatchSortDistinctLimitAndTelemetry) {
 
   // Multi-key stable sort with mixed directions & NULLS FIRST / NULLS LAST
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE pairs (id INT PRIMARY KEY, a INT, b INT)")
-          .ok());
+      s->Execute("CREATE TABLE pairs (id INT PRIMARY KEY, a INT, b INT)").ok());
   ASSERT_TRUE(
-      s->Execute("INSERT INTO pairs VALUES "
-                 "(1, 1, 10), (2, 1, 20), (3, NULL, 5), (4, 2, NULL), (5, 2, 1)")
+      s->Execute(
+           "INSERT INTO pairs VALUES "
+           "(1, 1, 10), (2, 1, 20), (3, NULL, 5), (4, 2, NULL), (5, 2, 1)")
           .ok());
-  auto sorted = RunSqlViaExecutor(
-      db.get(),
-      "SELECT id, a, b FROM pairs ORDER BY a ASC NULLS FIRST, b DESC NULLS LAST");
+  auto sorted = RunSqlViaExecutor(db.get(),
+                                  "SELECT id, a, b FROM pairs ORDER BY a ASC "
+                                  "NULLS FIRST, b DESC NULLS LAST");
   ASSERT_TRUE(sorted.ok());
   ASSERT_EQ(sorted.value().rows.size(), 5u);
   EXPECT_EQ(sorted.value().rows[0][0].GetInt4(), 3);
@@ -559,8 +562,8 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
   ASSERT_TRUE(s->Execute("CREATE TABLE a (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s->Execute("CREATE TABLE b (id INT PRIMARY KEY)").ok());
 
-  auto join_res = RunSqlViaExecutor(
-      db.get(), "SELECT a.id FROM a JOIN b ON a.id = b.id");
+  auto join_res =
+      RunSqlViaExecutor(db.get(), "SELECT a.id FROM a JOIN b ON a.id = b.id");
   ASSERT_TRUE(join_res.ok()) << join_res.status().message();
   EXPECT_TRUE(join_res.value().rows.empty());
 
@@ -570,7 +573,8 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)

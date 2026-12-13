@@ -80,10 +80,10 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
             !ExprHasOuterRefAtMinDepth(c.get(), /*min_depth=*/1)) {
           ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(c.get(), &refs);
-          if (!refs.empty() &&
-              std::all_of(refs.begin(), refs.end(), [&](const ColumnBinding& b) {
-                return left_bindings.contains(b);
-              })) {
+          if (!refs.empty() && std::all_of(refs.begin(), refs.end(),
+                                           [&](const ColumnBinding& b) {
+                                             return left_bindings.contains(b);
+                                           })) {
             push_to_left.push_back(std::move(c));
             continue;
           }
@@ -131,8 +131,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
   if (dst == TypeId::TEXT) {
     return true;
   }
-  if (src == TypeId::INT4 &&
-      (dst == TypeId::INT8 || dst == TypeId::FLOAT8)) {
+  if (src == TypeId::INT4 && (dst == TypeId::INT8 || dst == TypeId::FLOAT8)) {
     return true;
   }
   if (src == TypeId::INT8 && dst == TypeId::FLOAT8) {
@@ -183,9 +182,9 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
       return op == BinaryOp::ADD || op == BinaryOp::SUB ||
              op == BinaryOp::MUL || op == BinaryOp::DIV ||
              op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-             op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
-             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_IMATCH ||
+             op == BinaryOp::REGEX_NOT_IMATCH || op == BinaryOp::JSON_PATH ||
+             op == BinaryOp::JSON_PATH_TEXT ||
              op == BinaryOp::JSON_EXISTS_ANY ||
              op == BinaryOp::JSON_EXISTS_ALL ||
              op == BinaryOp::JSON_DELETE_PATH;
@@ -265,8 +264,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
 
 // Determines whether a `BoundSubqueryExpr` is eligible and fault-safe to hoist.
 [[nodiscard]] bool IsHoistSafe(const BoundSubqueryExpr& sub,
-                               bool in_conditional,
-                               bool after_prior_filter) {
+                               bool in_conditional, bool after_prior_filter) {
   if (sub.subquery == nullptr || sub.sub_kind == SubqueryKind::ARRAY) {
     return false;
   }
@@ -450,8 +448,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
       for (size_t i = 0; i < c.whens.size(); ++i) {
         HoistSubqueriesInExpr(c.whens[i].cond, current,
                               in_conditional || (i > 0), after_prior_filter);
-        HoistSubqueriesInExpr(c.whens[i].result, current, /*in_conditional=*/true,
-                              after_prior_filter);
+        HoistSubqueriesInExpr(c.whens[i].result, current,
+                              /*in_conditional=*/true, after_prior_filter);
       }
       HoistSubqueriesInExpr(c.else_expr, current, /*in_conditional=*/true,
                             after_prior_filter);
@@ -534,8 +532,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
           return;
         }
 
-        expr = std::make_unique<BoundColumnRefExpr>(rhs_b, rhs_s.type,
-                                                    rhs_s.name);
+        expr =
+            std::make_unique<BoundColumnRefExpr>(rhs_b, rhs_s.type, rhs_s.name);
         return;
       }
 
@@ -568,8 +566,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
           std::make_unique<BoundColumnRefExpr>(
               right->bindings[0], right->schema[0].type, right->schema[0].name);
       if (rhs_expr->return_type != sub.test_expr->return_type) {
-        rhs_expr = std::make_unique<BoundCastExpr>(
-            std::move(rhs_expr), sub.test_expr->return_type);
+        rhs_expr = std::make_unique<BoundCastExpr>(std::move(rhs_expr),
+                                                   sub.test_expr->return_type);
       }
       auto mark_test = std::make_unique<BoundBinaryExpr>(
           test_op, LogicalType{TypeId::BOOLEAN}, sub.test_expr->Clone(),
@@ -587,8 +585,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
           std::make_unique<BoundColumnRefExpr>(
               mark_b, LogicalType{TypeId::BOOLEAN}, "__mark");
       if (is_all) {
-        expr = std::make_unique<BoundBoolExpr>(BoolOp::NOT,
-                                               std::move(mark_ref));
+        expr =
+            std::make_unique<BoundBoolExpr>(BoolOp::NOT, std::move(mark_ref));
       } else {
         expr = std::move(mark_ref);
       }
@@ -643,9 +641,9 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
 
   // `EXISTS` -> `SEMI`; `NOT EXISTS` -> `ANTI`.
   if (sub->sub_kind == SubqueryKind::EXISTS) {
-    return TryCommitDependentJoin(
-        current, negated ? JoinType::ANTI : JoinType::SEMI, nullptr,
-        std::move(right));
+    return TryCommitDependentJoin(current,
+                                  negated ? JoinType::ANTI : JoinType::SEMI,
+                                  nullptr, std::move(right));
   }
 
   // `IN_SUBQUERY` / `ANY_SUBQUERY` / `ALL_SUBQUERY`:
@@ -658,12 +656,12 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
     std::unique_ptr<BoundExpr> rhs_expr = std::make_unique<BoundColumnRefExpr>(
         right->bindings[0], right->schema[0].type, right->schema[0].name);
     if (rhs_expr->return_type != sub->test_expr->return_type) {
-      rhs_expr = std::make_unique<BoundCastExpr>(
-          std::move(rhs_expr), sub->test_expr->return_type);
+      rhs_expr = std::make_unique<BoundCastExpr>(std::move(rhs_expr),
+                                                 sub->test_expr->return_type);
     }
-    return std::make_unique<BoundBinaryExpr>(
-        op, LogicalType{TypeId::BOOLEAN}, sub->test_expr->Clone(),
-        std::move(rhs_expr));
+    return std::make_unique<BoundBinaryExpr>(op, LogicalType{TypeId::BOOLEAN},
+                                             sub->test_expr->Clone(),
+                                             std::move(rhs_expr));
   };
 
   if (sub->sub_kind == SubqueryKind::IN_SUBQUERY ||
@@ -717,8 +715,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
   auto not_mark = std::make_unique<BoundBoolExpr>(
       BoolOp::NOT, std::make_unique<BoundColumnRefExpr>(
                        mark_b, LogicalType{TypeId::BOOLEAN}, "__mark"));
-  *current = std::make_unique<LogicalFilter>(std::move(not_mark),
-                                             std::move(*current));
+  *current =
+      std::make_unique<LogicalFilter>(std::move(not_mark), std::move(*current));
   return true;
 }
 

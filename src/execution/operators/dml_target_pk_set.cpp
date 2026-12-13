@@ -4,8 +4,8 @@
 
 #include "execution/operators/dml_target_pk_set.hpp"
 
-#include <algorithm>
 #include <fmt/format.h>
+#include <algorithm>
 #include <unordered_set>
 #include <vector>
 
@@ -36,7 +36,7 @@ struct TransparentStringEq {
 struct DmlTargetPkSet::Impl {
   explicit Impl(const ExecContext* exec_ctx, const Transaction* txn)
       : tracker(MakeOperatorPool(exec_ctx, ComputeBudgetBytes(exec_ctx, txn),
-                               ComputeBudgetBytes(exec_ctx, txn) > 0)),
+                                 ComputeBudgetBytes(exec_ctx, txn) > 0)),
         spill_dir(ResolveSpillDir(exec_ctx, txn)),
         spill_engine(SpillEngineForExec(exec_ctx)),
         max_write_bytes((txn != nullptr) ? txn->spill_config().max_write_bytes

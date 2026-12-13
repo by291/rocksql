@@ -22,7 +22,8 @@ using namespace rocksql;
 
 TEST(ParserTest, ParsesCoreStatementsAndMultiStatements) {
   auto r = Parser::Parse(
-      "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION);"
+      "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE "
+      "PRECISION);"
       "INSERT INTO t VALUES (1, 'alice', 9.5), (2, 'bob', NULL);"
       "SELECT id, name::TEXT AS n FROM t WHERE id > 0 AND score IS NOT NULL;");
   ASSERT_TRUE(r.ok()) << r.status().message();
@@ -117,8 +118,8 @@ TEST(ParserTest, ProtobufOmittedDefaultsAndNumericLiteralBoundaries) {
 
   // NULL -> SQL_NULL
   ASSERT_EQ(sel->targets[4].expr->kind, ast::ExprKind::LITERAL);
-  EXPECT_TRUE(
-      static_cast<ast::LiteralExpr*>(sel->targets[4].expr.get())->value.IsNull());
+  EXPECT_TRUE(static_cast<ast::LiteralExpr*>(sel->targets[4].expr.get())
+                  ->value.IsNull());
 
   // 2147483648 -> INT8(2147483648)
   ASSERT_EQ(sel->targets[5].expr->kind, ast::ExprKind::LITERAL);
@@ -222,11 +223,11 @@ TEST(ParserTest, InsertAndSelectExpressionsAndOperators) {
 
   // * and u.*
   ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::STAR);
-  EXPECT_TRUE(
-      static_cast<ast::StarExpr*>(sel->targets[0].expr.get())->table_name.empty());
+  EXPECT_TRUE(static_cast<ast::StarExpr*>(sel->targets[0].expr.get())
+                  ->table_name.empty());
   ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::STAR);
-  EXPECT_EQ(
-      static_cast<ast::StarExpr*>(sel->targets[1].expr.get())->table_name, "u");
+  EXPECT_EQ(static_cast<ast::StarExpr*>(sel->targets[1].expr.get())->table_name,
+            "u");
 
   // u.id
   ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::COLUMN_REF);
@@ -266,8 +267,10 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT id FROM t ORDER BY id USING <",
       "SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES",
       "WITH c AS (SELECT id FROM t FOR UPDATE) SELECT * FROM c",
-      "WITH RECURSIVE cte AS (SELECT 1 AS x) SEARCH BREADTH FIRST BY x SET seq SELECT * FROM cte",
-      "WITH RECURSIVE cte AS (SELECT 1 AS x) CYCLE x SET is_cycle USING path SELECT * FROM cte",
+      "WITH RECURSIVE cte AS (SELECT 1 AS x) SEARCH BREADTH FIRST BY x SET seq "
+      "SELECT * FROM cte",
+      "WITH RECURSIVE cte AS (SELECT 1 AS x) CYCLE x SET is_cycle USING path "
+      "SELECT * FROM cte",
       "SELECT * FROM a NATURAL JOIN b",
       "SELECT 'a' LIKE ANY (SELECT 'a')",
       "GRANT SELECT ON t TO PUBLIC",
@@ -297,7 +300,8 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
       "CREATE TABLE types_all ("
       "  c1 INT, c2 INTEGER, c3 INT4, c4 BIGINT, c5 INT8,"
       "  c6 DOUBLE PRECISION, c7 FLOAT, c8 FLOAT(53), c9 FLOAT8,"
-      "  c10 BOOL, c11 BOOLEAN, c12 TEXT, c13 VARCHAR, c14 CHARACTER VARYING(12),"
+      "  c10 BOOL, c11 BOOLEAN, c12 TEXT, c13 VARCHAR, c14 CHARACTER "
+      "VARYING(12),"
       "  c15 CHAR, c16 CHARACTER(3)"
       ");");
   ASSERT_TRUE(r.ok()) << r.status().message();
@@ -323,7 +327,8 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
   ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::TYPE_CAST);
   auto* cast_null = static_cast<ast::TypeCastExpr*>(sel->targets[2].expr.get());
   EXPECT_EQ(cast_null->target_type, LogicalType{TypeId::INT4});
-  EXPECT_TRUE(static_cast<ast::LiteralExpr*>(cast_null->arg.get())->value.IsNull());
+  EXPECT_TRUE(
+      static_cast<ast::LiteralExpr*>(cast_null->arg.get())->value.IsNull());
 
   // INT64_MAX -> INT8
   EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[3].expr.get())->value,
@@ -410,16 +415,11 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
 
   // Additional unsupported constructs -> FEATURE_NOT_SUPPORTED
   const char* extra_unsup[] = {
-      "CREATE TABLE t (a CIDR)",
-      "SELECT B'101'",
-      "SELECT 'a' LIKE ALL (SELECT 'a')",
-      "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
-      "SELECT 'abc' SIMILAR TO 'a%'",
-      "SELECT * FROM ONLY t",
-      "SELECT db.s.t.col.field FROM t",
-      "SELECT 1 IS DOCUMENT",
-      "CREATE TEMP TABLE tmp (id INT)",
-      "DROP INDEX idx1, idx2",
+      "CREATE TABLE t (a CIDR)",          "SELECT B'101'",
+      "SELECT 'a' LIKE ALL (SELECT 'a')", "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
+      "SELECT 'abc' SIMILAR TO 'a%'",     "SELECT * FROM ONLY t",
+      "SELECT db.s.t.col.field FROM t",   "SELECT 1 IS DOCUMENT",
+      "CREATE TEMP TABLE tmp (id INT)",   "DROP INDEX idx1, idx2",
   };
   for (const char* sql : extra_unsup) {
     auto res = Parser::Parse(sql);
@@ -484,8 +484,7 @@ TEST(ParserTest, P22aSequencesDefaultsCheckUniqueAndFormatRoundTrip) {
       "  CONSTRAINT chk_qty CHECK (qty < 1000)"
       ")");
   ASSERT_TRUE(ct_res.ok()) << ct_res.status().message();
-  const auto& ct =
-      static_cast<const ast::CreateTableStmt&>(*ct_res.value()[0]);
+  const auto& ct = static_cast<const ast::CreateTableStmt&>(*ct_res.value()[0]);
   ASSERT_EQ(ct.columns.size(), 4u);
   EXPECT_EQ(ct.columns[0].identity, IdentityKind::ALWAYS);
   ASSERT_TRUE(ct.columns[0].identity_options.has_value());
@@ -515,9 +514,8 @@ TEST(ParserTest, P22aSequencesDefaultsCheckUniqueAndFormatRoundTrip) {
   const auto& ins1 = static_cast<const ast::InsertStmt&>(*dml_res.value()[1]);
   EXPECT_EQ(ins1.overriding, ast::OverridingKind::SYSTEM_VALUE);
   EXPECT_EQ(ins1.values_rows[0][1]->kind, ast::ExprKind::DEFAULT_VALUE);
-  EXPECT_EQ(
-      static_cast<const ast::InsertStmt&>(*dml_res.value()[2]).overriding,
-      ast::OverridingKind::USER_VALUE);
+  EXPECT_EQ(static_cast<const ast::InsertStmt&>(*dml_res.value()[2]).overriding,
+            ast::OverridingKind::USER_VALUE);
   EXPECT_EQ(static_cast<const ast::UpdateStmt&>(*dml_res.value()[3])
                 .assignments[0]
                 .value->kind,
@@ -646,7 +644,8 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
   {
     auto r = Parser::Parse(
         "TRUNCATE TABLE a, public.b RESTART IDENTITY CASCADE;"
-        "CREATE TABLE IF NOT EXISTS snap (c1, c2) AS SELECT 1, 'hi' WITH NO DATA;"
+        "CREATE TABLE IF NOT EXISTS snap (c1, c2) AS SELECT 1, 'hi' WITH NO "
+        "DATA;"
         "DROP TABLE IF EXISTS t1, t2 CASCADE;"
         "DROP INDEX IF EXISTS idx1 CASCADE;");
     ASSERT_TRUE(r.ok()) << r.status().message();
@@ -657,7 +656,8 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
     EXPECT_TRUE(tr.restart_identity);
     EXPECT_TRUE(tr.cascade);
 
-    const auto& ctas = static_cast<const ast::CreateTableAsStmt&>(*r.value()[1]);
+    const auto& ctas =
+        static_cast<const ast::CreateTableAsStmt&>(*r.value()[1]);
     EXPECT_TRUE(ctas.if_not_exists);
     EXPECT_TRUE(ctas.skip_data);
     EXPECT_EQ(ctas.col_names, (std::vector<std::string>{"c1", "c2"}));
@@ -676,7 +676,8 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
   const char* unsup_22b[] = {
       "CREATE TABLE c (id INT REFERENCES p(id) MATCH FULL)",
       "CREATE TABLE c (id INT REFERENCES p(id) DEFERRABLE)",
-      "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT VALID",
+      "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT "
+      "VALID",
       "CREATE MATERIALIZED VIEW mv AS SELECT 1",
       "SELECT 1 INTO new_t",
       "ALTER TABLE t SET LOGGED",
@@ -732,8 +733,8 @@ TEST(ParserTest, SchemaViewAndSearchPathStatements) {
     EXPECT_FALSE(cv.query_sql.empty());
     // Re-parsing deparsed `query_sql` must succeed cleanly.
     auto reparsed = Parser::Parse(cv.query_sql);
-    ASSERT_TRUE(reparsed.ok()) << cv.query_sql << ": "
-                               << reparsed.status().message();
+    ASSERT_TRUE(reparsed.ok())
+        << cv.query_sql << ": " << reparsed.status().message();
     ASSERT_EQ(reparsed.value().size(), 1u);
     EXPECT_EQ(reparsed.value()[0]->kind, ast::StmtKind::SELECT);
 
@@ -767,7 +768,8 @@ TEST(ParserTest, SchemaViewAndSearchPathStatements) {
     const auto& s1 = static_cast<const ast::SetGucStmt&>(*r.value()[0]);
     EXPECT_EQ(s1.name, "search_path");
     EXPECT_FALSE(s1.is_local);
-    EXPECT_EQ(s1.value_list, (std::vector<std::string>{"$user", "app", "public"}));
+    EXPECT_EQ(s1.value_list,
+              (std::vector<std::string>{"$user", "app", "public"}));
 
     const auto& s2 = static_cast<const ast::SetGucStmt&>(*r.value()[1]);
     EXPECT_EQ(s2.name, "search_path");

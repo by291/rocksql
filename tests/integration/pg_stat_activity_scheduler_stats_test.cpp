@@ -179,16 +179,16 @@ TEST(PgStatActivityAndSchedulerStatsTest, PgStatActivityHas17ColumnsInOrder) {
   EXPECT_EQ(row[3].GetText(), "obs_user");
   EXPECT_EQ(row[4].GetText(), "obs_app");
   EXPECT_EQ(row[5].GetText(), "127.0.0.1:54321");
-  EXPECT_FALSE(row[6].IsNull());   // backend_start
-  EXPECT_FALSE(row[7].IsNull());   // xact_start (autocommit active!)
-  EXPECT_FALSE(row[8].IsNull());   // query_start
-  EXPECT_FALSE(row[9].IsNull());   // state_change
+  EXPECT_FALSE(row[6].IsNull());  // backend_start
+  EXPECT_FALSE(row[7].IsNull());  // xact_start (autocommit active!)
+  EXPECT_FALSE(row[8].IsNull());  // query_start
+  EXPECT_FALSE(row[9].IsNull());  // state_change
   EXPECT_EQ(row[10].GetText(), "active");
   ASSERT_FALSE(row[11].IsNull());
   EXPECT_GT(row[11].GetInt8(), 0);  // backend_xid > 0
   EXPECT_NE(row[12].GetText().find("pg_stat_activity"), std::string::npos);
-  EXPECT_TRUE(row[13].IsNull());   // wait_event_type NULL while running on CPU
-  EXPECT_TRUE(row[14].IsNull());   // wait_event NULL while running on CPU
+  EXPECT_TRUE(row[13].IsNull());  // wait_event_type NULL while running on CPU
+  EXPECT_TRUE(row[14].IsNull());  // wait_event NULL while running on CPU
   ASSERT_FALSE(row[15].IsNull());
   EXPECT_EQ(row[15].GetText(), "L0_OLTP");
   ASSERT_FALSE(row[16].IsNull());
@@ -220,8 +220,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
   // `workload_tier = 'L0_OLTP'`.
   {
     Result<std::vector<QueryResult>> sleep_res = Status::Ok();
-    std::thread t(
-        [&]() { sleep_res = worker->Execute("SELECT pg_sleep(5)"); });
+    std::thread t([&]() { sleep_res = worker->Execute("SELECT pg_sleep(5)"); });
 
     std::vector<Value> row;
     const bool observed = WaitForActivityRow(
@@ -232,10 +231,9 @@ TEST(PgStatActivityAndSchedulerStatsTest,
         },
         &row);
 
-    EXPECT_TRUE(
-        MustExecOne(observer.get(), "SELECT pg_cancel_backend(4301)")
-            .rows[0][0]
-            .GetBool());
+    EXPECT_TRUE(MustExecOne(observer.get(), "SELECT pg_cancel_backend(4301)")
+                    .rows[0][0]
+                    .GetBool());
     t.join();
     ASSERT_TRUE(observed) << "Expected active pg_sleep wait event";
     EXPECT_EQ(row[10].GetText(), "active");
@@ -290,10 +288,9 @@ TEST(PgStatActivityAndSchedulerStatsTest,
         },
         &row);
 
-    EXPECT_TRUE(
-        MustExecOne(observer.get(), "SELECT pg_cancel_backend(4301)")
-            .rows[0][0]
-            .GetBool());
+    EXPECT_TRUE(MustExecOne(observer.get(), "SELECT pg_cancel_backend(4301)")
+                    .rows[0][0]
+                    .GetBool());
     t.join();
     ASSERT_TRUE(observed) << "Expected demoted OLAP workload_tier";
     EXPECT_EQ(row[10].GetText(), "active");
@@ -364,7 +361,8 @@ TEST(PgStatActivityAndSchedulerStatsTest,
     EXPECT_FALSE(holder_row[11].IsNull());
     EXPECT_TRUE(holder_row[13].IsNull());
     EXPECT_TRUE(holder_row[14].IsNull());
-    EXPECT_TRUE(holder_row[15].IsNull());  // workload_tier cleared when idle in txn
+    EXPECT_TRUE(
+        holder_row[15].IsNull());  // workload_tier cleared when idle in txn
     ASSERT_FALSE(holder_row[16].IsNull());
     EXPECT_GT(holder_row[16].GetInt8(), 0);
 
@@ -431,8 +429,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
     ASSERT_TRUE(
         waiter
-            ->Execute(
-                "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
+            ->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
             .ok());
     Result<std::vector<QueryResult>> ro_res = Status::Ok();
     std::thread t(
@@ -488,7 +485,8 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
     Result<std::vector<QueryResult>> follower_res = Status::Ok();
     std::thread follower_t([&]() {
-      follower_res = waiter->Execute("INSERT INTO lock_t VALUES (101, 2, NULL)");
+      follower_res =
+          waiter->Execute("INSERT INTO lock_t VALUES (101, 2, NULL)");
     });
 
     std::vector<Value> wal_row;
@@ -519,14 +517,13 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
   // 3e. `READ COMMITTED` statement snapshot refresh updates `backend_xmin`.
   {
-    ASSERT_TRUE(
-        holder->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+    ASSERT_TRUE(holder->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
     ASSERT_TRUE(holder->Execute("SELECT COUNT(*) FROM lock_t").ok());
 
-    QueryResult snap1 = MustExecOne(
-        observer.get(),
-        "SELECT state, workload_tier, backend_xmin FROM pg_catalog.pg_stat_activity "
-        "WHERE pid = 4401");
+    QueryResult snap1 = MustExecOne(observer.get(),
+                                    "SELECT state, workload_tier, backend_xmin "
+                                    "FROM pg_catalog.pg_stat_activity "
+                                    "WHERE pid = 4401");
     ASSERT_EQ(snap1.rows.size(), 1u);
     EXPECT_EQ(snap1.rows[0][0].GetText(), "idle in transaction");
     EXPECT_TRUE(snap1.rows[0][1].IsNull());
@@ -540,9 +537,10 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
     // Next statement in `READ COMMITTED` refreshes `read_ts` -> `backend_xmin`.
     ASSERT_TRUE(holder->Execute("SELECT COUNT(*) FROM lock_t").ok());
-    QueryResult snap2 = MustExecOne(
-        observer.get(),
-        "SELECT backend_xmin FROM pg_catalog.pg_stat_activity WHERE pid = 4401");
+    QueryResult snap2 =
+        MustExecOne(observer.get(),
+                    "SELECT backend_xmin FROM pg_catalog.pg_stat_activity "
+                    "WHERE pid = 4401");
     ASSERT_EQ(snap2.rows.size(), 1u);
     ASSERT_FALSE(snap2.rows[0][0].IsNull());
     EXPECT_GT(snap2.rows[0][0].GetInt8(), xmin1);
@@ -567,7 +565,8 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
 TEST(PgStatActivityAndSchedulerStatsTest,
      RocksqlSchedulerStats20ColumnsAndShowGucs) {
-  const VirtualTable* tbl = LookupVirtualCatalogTable("rocksql_scheduler_stats");
+  const VirtualTable* tbl =
+      LookupVirtualCatalogTable("rocksql_scheduler_stats");
   ASSERT_NE(tbl, nullptr);
 
   const std::vector<std::pair<std::string_view, TypeId>> expected_cols = {
@@ -619,8 +618,8 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
   // Initial snapshot before heavy queries.
   {
-    QueryResult res =
-        MustExecOne(sess.get(), "SELECT * FROM pg_catalog.rocksql_scheduler_stats");
+    QueryResult res = MustExecOne(
+        sess.get(), "SELECT * FROM pg_catalog.rocksql_scheduler_stats");
     ASSERT_EQ(res.columns.size(), 20u);
     ASSERT_EQ(res.rows.size(), 1u);
     const auto& row = res.rows[0];
@@ -629,9 +628,10 @@ TEST(PgStatActivityAndSchedulerStatsTest,
       EXPECT_FALSE(row[i].IsNull()) << "column " << i;
     }
 
-    EXPECT_EQ(row[0].GetInt4(), 4);   // compute_cores
-    EXPECT_EQ(row[1].GetInt4(), 2);   // olap_max_cores
-    EXPECT_EQ(row[2].GetInt4(), 3);   // interactive_max_cores = max(2, ceil(4*3/4))
+    EXPECT_EQ(row[0].GetInt4(), 4);  // compute_cores
+    EXPECT_EQ(row[1].GetInt4(), 2);  // olap_max_cores
+    EXPECT_EQ(row[2].GetInt4(),
+              3);  // interactive_max_cores = max(2, ceil(4*3/4))
     EXPECT_GE(row[3].GetInt4(), 4);   // max_threads
     EXPECT_EQ(row[14].GetInt8(), 0);  // demotions_l0_to_l1
     EXPECT_EQ(row[15].GetInt8(), 0);  // demotions_l1_to_l2
@@ -697,23 +697,21 @@ TEST(PgStatActivityAndSchedulerStatsTest,
     // Saturate the remaining 3 compute cores temporarily with blocking L0 tasks
     // while 1 L2 task yields for a queued L0 task so `l0_waiting_count_ > 0`.
     for (int i = 0; i < 3; ++i) {
-      const auto st_submit = sched->TrySubmit(
-          WorkloadTier::L0_OLTP,
-          [state]() {
-            {
-              std::lock_guard<std::mutex> lk(state->mu);
-              ++state->blockers_entered;
-              state->cv.notify_all();
-            }
-            while (!state->release_blockers.load(std::memory_order_acquire)) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            {
-              std::lock_guard<std::mutex> lk(state->mu);
-              ++state->blockers_exited;
-              state->cv.notify_all();
-            }
-          });
+      const auto st_submit = sched->TrySubmit(WorkloadTier::L0_OLTP, [state]() {
+        {
+          std::lock_guard<std::mutex> lk(state->mu);
+          ++state->blockers_entered;
+          state->cv.notify_all();
+        }
+        while (!state->release_blockers.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        {
+          std::lock_guard<std::mutex> lk(state->mu);
+          ++state->blockers_exited;
+          state->cv.notify_all();
+        }
+      });
       if (st_submit == CooperativeScheduler::SubmitStatus::ACCEPTED) {
         std::lock_guard<std::mutex> lk(state->mu);
         ++state->blockers_submitted;
@@ -723,8 +721,9 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
     {
       std::unique_lock<std::mutex> lk(state->mu);
-      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
-                                     [&]() { return state->blockers_entered == 3; }));
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5), [&]() {
+        return state->blockers_entered == 3;
+      }));
     }
 
     {
@@ -740,8 +739,8 @@ TEST(PgStatActivityAndSchedulerStatsTest,
               std::unique_lock<std::mutex> lk(state->mu);
               state->cv.wait(lk, [&]() { return state->allow_l2_yield; });
             }
-            sched->YieldIfHigherPriorityWaiting(
-                WorkloadTier::L2_OLAP, &state->synthetic_activity);
+            sched->YieldIfHigherPriorityWaiting(WorkloadTier::L2_OLAP,
+                                                &state->synthetic_activity);
             {
               std::lock_guard<std::mutex> lk(state->mu);
               state->l2_done = true;
@@ -789,8 +788,9 @@ TEST(PgStatActivityAndSchedulerStatsTest,
       std::unique_lock<std::mutex> lk(state->mu);
       ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
                                      [&]() { return state->l2_done; }));
-      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
-                                     [&]() { return state->blockers_exited == 3; }));
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5), [&]() {
+        return state->blockers_exited == 3;
+      }));
     }
   }
 
@@ -818,10 +818,10 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
   auto db2 = Database::Open(cfg2).value();
   auto sess2 = db2->CreateSession(4502);
-  QueryResult res2 = MustExecOne(
-      sess2.get(),
-      "SELECT gc_thread_running, auto_analyze_thread_running "
-      "FROM pg_catalog.rocksql_scheduler_stats");
+  QueryResult res2 =
+      MustExecOne(sess2.get(),
+                  "SELECT gc_thread_running, auto_analyze_thread_running "
+                  "FROM pg_catalog.rocksql_scheduler_stats");
   ASSERT_EQ(res2.rows.size(), 1u);
   EXPECT_FALSE(res2.rows[0][0].GetBool());
   EXPECT_FALSE(res2.rows[0][1].GetBool());

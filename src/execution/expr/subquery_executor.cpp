@@ -43,9 +43,10 @@ namespace {
 // accumulate this subplan's `actual_rows`, `elapsed_ms`, and `loops`.
 Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
     const PhysicalPlanNode& plan, const ExecContext* ctx) {
-  const bool collect_telemetry = (ctx != nullptr && ctx->state.telemetry != nullptr);
-  auto exec_res = PipelineBuilder::BuildExecutor(plan, ctx->config.txn, ctx->services.catalog,
-                                                 collect_telemetry, ctx);
+  const bool collect_telemetry =
+      (ctx != nullptr && ctx->state.telemetry != nullptr);
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      plan, ctx->config.txn, ctx->services.catalog, collect_telemetry, ctx);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -300,7 +301,8 @@ void WriteInResultAtRow(const CachedSubqueryResult& rhs, const Vector& test_vec,
 Status EvalOuterColumnRef(const PhysicalOuterColRefExpr& outer,
                           const DataChunk& chunk, Vector* out,
                           const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->state.outer_rows == nullptr || outer.outer_depth == 0 ||
+  if (ctx == nullptr || ctx->state.outer_rows == nullptr ||
+      outer.outer_depth == 0 ||
       outer.outer_depth > ctx->state.outer_rows->size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -310,7 +312,8 @@ Status EvalOuterColumnRef(const PhysicalOuterColRefExpr& outer,
   }
 
   const std::vector<Value>& frame =
-      (*ctx->state.outer_rows)[ctx->state.outer_rows->size() - outer.outer_depth];
+      (*ctx->state
+            .outer_rows)[ctx->state.outer_rows->size() - outer.outer_depth];
   if (outer.outer_col_idx >= frame.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -323,8 +326,8 @@ Status EvalOuterColumnRef(const PhysicalOuterColRefExpr& outer,
   if (!val.IsNull() && val.Type() != outer.return_type) {
     if (val.Type().id == TypeId::NUMERIC &&
         outer.return_type.id == TypeId::NUMERIC) {
-      auto rescaled = val.CastTo(
-          outer.return_type, ctx != nullptr ? ctx->TimeZone() : nullptr);
+      auto rescaled = val.CastTo(outer.return_type,
+                                 ctx != nullptr ? ctx->TimeZone() : nullptr);
       if (!rescaled.ok()) {
         return rescaled.status();
       }
@@ -387,7 +390,8 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->config.txn == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->config.txn == nullptr ||
+      ctx->services.catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: ExecContext missing txn/catalog for subquery");
@@ -396,10 +400,9 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
 
   std::optional<Vector> owned_test_vec;
   const Vector* test_vec_ptr = pre_eval_test_vec;
-  const bool needs_test_expr =
-      (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
-       sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
-       sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
+  const bool needs_test_expr = (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
+                                sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
+                                sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
   if (needs_test_expr && test_vec_ptr == nullptr) {
     if (sub.test_expr == nullptr) {
       return Status::Error(
@@ -447,9 +450,9 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
       if (!rows_res.ok()) {
         return rows_res.status();
       }
-      const LogicalType expected_rhs_type =
-          (sub.test_expr != nullptr) ? sub.test_expr->return_type
-                                     : sub.return_type;
+      const LogicalType expected_rhs_type = (sub.test_expr != nullptr)
+                                                ? sub.test_expr->return_type
+                                                : sub.return_type;
       auto mat_res = MaterializeSubqueryResult(
           sub.sub_kind, expected_rhs_type, rows_res.value(),
           ctx != nullptr ? ctx->TimeZone() : nullptr);
@@ -465,21 +468,22 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
 
         // Double-check under `mu` BEFORE reserving so racing threads never
         // double-charge `SubqueryExecCache::tracker` or spuriously trip `53200`.
-        auto it =
-            ctx->state.subquery_cache->uncorrelated_results.find(sub.subquery_id);
+        auto it = ctx->state.subquery_cache->uncorrelated_results.find(
+            sub.subquery_id);
         if (it != ctx->state.subquery_cache->uncorrelated_results.end()) {
           cached_owner = it->second;
           rhs = cached_owner.get();
         } else {
-          if (!ctx->state.subquery_cache->tracker.TryReserveNonSpillable(est_bytes)) {
+          if (!ctx->state.subquery_cache->tracker.TryReserveNonSpillable(
+                  est_bytes)) {
             return Status::Error(
                 SqlState::OUT_OF_MEMORY,
                 "uncorrelated subquery cache exceeded max_query_memory_bytes");
           }
-          cached_owner = std::make_shared<CachedSubqueryResult>(
-              std::move(local_computed));
-          ctx->state.subquery_cache->uncorrelated_results.emplace(sub.subquery_id,
-                                                            cached_owner);
+          cached_owner =
+              std::make_shared<CachedSubqueryResult>(std::move(local_computed));
+          ctx->state.subquery_cache->uncorrelated_results.emplace(
+              sub.subquery_id, cached_owner);
           rhs = cached_owner.get();
         }
       } else {
@@ -565,9 +569,9 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
     if (!rows_res.ok()) {
       return rows_res.status();
     }
-    const LogicalType expected_rhs_type =
-        (sub.test_expr != nullptr) ? sub.test_expr->return_type
-                                   : sub.return_type;
+    const LogicalType expected_rhs_type = (sub.test_expr != nullptr)
+                                              ? sub.test_expr->return_type
+                                              : sub.return_type;
     auto mat_res = MaterializeSubqueryResult(
         sub.sub_kind, expected_rhs_type, rows_res.value(),
         ctx != nullptr ? ctx->TimeZone() : nullptr);

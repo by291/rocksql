@@ -103,14 +103,14 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     }
   }
 
-  auto scope_res = TxnStatementScope::BeginForStatement(
-      this, stmt,
-      TxnScopeOptions{
-          .is_ddl = false,
-          .allow_lock_free_admin = is_idle,
-          .check_read_only = true,
-          .plan_cache = plan_cache,
-      });
+  auto scope_res =
+      TxnStatementScope::BeginForStatement(this, stmt,
+                                           TxnScopeOptions{
+                                               .is_ddl = false,
+                                               .allow_lock_free_admin = is_idle,
+                                               .check_read_only = true,
+                                               .plan_cache = plan_cache,
+                                           });
   if (!scope_res.ok()) {
     return scope_res.status();
   }
@@ -119,9 +119,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   ExecContext temp_ctx = BuildExecContext();
   temp_ctx.config.params = bound_params;
 
-  auto prepared_res = PreparePlanForExecution(stmt, scope.txn(),
-                                              param_type_hints, &temp_ctx,
-                                              plan_cache);
+  auto prepared_res = PreparePlanForExecution(
+      stmt, scope.txn(), param_type_hints, &temp_ctx, plan_cache);
   if (!prepared_res.ok()) {
     return scope.Fail(prepared_res.status());
   }
@@ -144,8 +143,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     }
 
     std::vector<Value> row;
-    auto found_res = ExecutePointSelect(*prepared.point_plan, scope.txn(),
-                                        temp_ctx, &row);
+    auto found_res =
+        ExecutePointSelect(*prepared.point_plan, scope.txn(), temp_ctx, &row);
     if (!found_res.ok()) {
       return scope.Fail(found_res.status());
     }
@@ -224,8 +223,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     QueryResult result;
     result.rows_affected = exec->rows_affected();
     result.command_tag = session_detail::FormatPlanCommandTag(
-        prepared.physical_plan.get(), prepared.bound_kind,
-        result.rows_affected, /*row_count=*/0);
+        prepared.physical_plan.get(), prepared.bound_kind, result.rows_affected,
+        /*row_count=*/0);
     if (out_non_streaming != nullptr) {
       *out_non_streaming = std::move(result);
     }
@@ -385,9 +384,9 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       (db_ != nullptr) ? db_->memory_pool() : nullptr;
   const std::shared_ptr<ExecContext> exec_ctx =
       (st->executor != nullptr) ? st->executor->shared_exec_ctx() : nullptr;
-  const MemoryClass portal_mem_class =
-      (exec_ctx != nullptr) ? exec_ctx->MemoryClassForQuery()
-                            : MemoryClass::OLTP_SHIELDED;
+  const MemoryClass portal_mem_class = (exec_ctx != nullptr)
+                                           ? exec_ctx->MemoryClassForQuery()
+                                           : MemoryClass::OLTP_SHIELDED;
   std::shared_ptr<QueryMemoryPool> local_query_pool =
       (exec_ctx != nullptr) ? exec_ctx->state.query_memory_pool : nullptr;
   if (local_query_pool == nullptr && root_pool != nullptr) {
@@ -419,9 +418,8 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     // Reserve incoming payload BEFORE mutating `drained_chunks.back()` so a
     // `53200 out_of_memory` rejection leaves `StringHeap`, `ARRAY`
     // `list_child_size`, and cardinality untouched, then reconcile exact bytes.
-    if (!drained_chunks.empty() &&
-        drained_chunks.back().size() + count <=
-            drained_chunks.back().capacity()) {
+    if (!drained_chunks.empty() && drained_chunks.back().size() + count <=
+                                       drained_chunks.back().capacity()) {
       const uint64_t incoming_est =
           EstimateChunkSlicePayloadBytes(src, start_row, count);
       if (incoming_est > 0 &&
@@ -433,9 +431,9 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
 
       AppendChunkRows(&drained_chunks.back(), src, start_row, count);
 
-      const uint64_t new_bytes = EstimateChunkMemoryBytes(drained_chunks.back());
-      const uint64_t expected_tracked =
-          last_chunk_tracked_bytes + incoming_est;
+      const uint64_t new_bytes =
+          EstimateChunkMemoryBytes(drained_chunks.back());
+      const uint64_t expected_tracked = last_chunk_tracked_bytes + incoming_est;
       if (new_bytes > expected_tracked) {
         local_pool->Reserve(new_bytes - expected_tracked);
       } else if (new_bytes < expected_tracked) {
@@ -445,10 +443,9 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       return Status::Ok();
     }
 
-    const size_t new_cap =
-        (drained_chunks.empty() && count < 512u)
-            ? count
-            : std::max<size_t>(kStandardVectorSize, count);
+    const size_t new_cap = (drained_chunks.empty() && count < 512u)
+                               ? count
+                               : std::max<size_t>(kStandardVectorSize, count);
     DataChunk owned;
     owned.Initialize(col_types, new_cap);
     AppendChunkRows(&owned, src, start_row, count);
@@ -509,8 +506,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     }
 
     const size_t n = chunk.size();
-    if (Status app_st = append_slice(chunk, /*start_row=*/0, n);
-        !app_st.ok()) {
+    if (Status app_st = append_slice(chunk, /*start_row=*/0, n); !app_st.ok()) {
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
@@ -653,8 +649,8 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
     const size_t avail = state->current_chunk.size() - state->chunk_cursor;
     size_t limit_rows = std::min(avail, sink.MaxRowsRemaining());
     if (max_rows > 0) {
-      const size_t rem_for_exec = static_cast<size_t>(
-          static_cast<uint64_t>(max_rows) - fetched_so_far);
+      const size_t rem_for_exec =
+          static_cast<size_t>(static_cast<uint64_t>(max_rows) - fetched_so_far);
       limit_rows = std::min(limit_rows, rem_for_exec);
     }
     if (limit_rows == 0) {
@@ -768,8 +764,8 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   }
 
   StreamBatchStatus direct_point_status;
-  auto start_res = StartNextSimpleStatementInternal(&first_batch_sink,
-                                                    &direct_point_status);
+  auto start_res =
+      StartNextSimpleStatementInternal(&first_batch_sink, &direct_point_status);
   if (!start_res.ok()) {
     return start_res.status();
   }
@@ -807,8 +803,8 @@ Status Session::BeginSimpleQueryStream(std::string_view sql) {
   AbortSimpleQueryStream();
 
   active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(
-      MakeLogContext(active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
+  ScopedLogContext log_ctx_guard(MakeLogContext(
+      active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
 
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
@@ -883,9 +879,9 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
 
   if (activity_ && activity_->IsTerminated()) {
     AbortForTermination();
-    Status err = Status::Error(
-        SqlState::ADMIN_SHUTDOWN,
-        "terminating connection due to administrator command");
+    Status err =
+        Status::Error(SqlState::ADMIN_SHUTDOWN,
+                      "terminating connection due to administrator command");
     LogQueryError("simple", sql, last_txn_id_, err, 0.0);
     simple_stream_.reset();
     return err;
@@ -938,8 +934,7 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   auto open_res = OpenStreamingQuery(
       *stmt_ptr, sql, /*param_type_hints=*/nullptr,
       /*bound_params=*/nullptr, /*plan_cache=*/nullptr, &is_streamable,
-      &non_streaming,
-      (direct_point_sink != nullptr) ? &point_direct : nullptr);
+      &non_streaming, (direct_point_sink != nullptr) ? &point_direct : nullptr);
   if (!open_res.ok()) {
     return fail_stmt(open_res.status());
   }
@@ -977,8 +972,8 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
     if (ShouldLogQueryComplete(ms)) {
       const uint64_t n = non_streaming.TotalRowCount();
       const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
-      LogQueryComplete("simple", sql, last_txn_id_,
-                       non_streaming.command_tag, rows, ms);
+      LogQueryComplete("simple", sql, last_txn_id_, non_streaming.command_tag,
+                       rows, ms);
     }
     bool more_stmts = false;
     if (simple_stream_ != nullptr) {
@@ -1000,9 +995,8 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   }
 
   if (simple_stream_ == nullptr) {
-    return Status::Error(
-        SqlState::ADMIN_SHUTDOWN,
-        "terminating connection due to administrator command");
+    return Status::Error(SqlState::ADMIN_SHUTDOWN,
+                         "terminating connection due to administrator command");
   }
 
   simple_stream_->active_stmt = std::move(open_res).value();

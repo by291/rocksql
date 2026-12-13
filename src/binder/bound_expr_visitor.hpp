@@ -53,7 +53,7 @@ VisitControl InvokeVisitControl(Fn& fn, Arg&& arg) {
     static_assert(std::is_convertible_v<Ret, bool>,
                   "Visitor callback must return void, bool, or VisitControl");
     return fn(std::forward<Arg>(arg)) ? VisitControl::CONTINUE
-                                       : VisitControl::STOP;
+                                      : VisitControl::STOP;
   }
 }
 
@@ -131,8 +131,7 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
     }
 
     case BoundExprKind::COALESCE:
-      for (const auto& arg :
-           static_cast<const BoundCoalesceExpr&>(expr).args) {
+      for (const auto& arg : static_cast<const BoundCoalesceExpr&>(expr).args) {
         if (!visit(arg)) {
           return false;
         }
@@ -479,8 +478,7 @@ namespace detail {
 
 template <typename Fn, typename Arg>
 inline bool InvokeDepthBool(Fn&& fn, Arg&& arg, uint32_t depth) {
-  if constexpr (std::is_void_v<
-                    std::invoke_result_t<Fn&, Arg&&, uint32_t>>) {
+  if constexpr (std::is_void_v<std::invoke_result_t<Fn&, Arg&&, uint32_t>>) {
     fn(std::forward<Arg>(arg), depth);
     return true;
   } else {
@@ -507,9 +505,8 @@ bool VisitBoundTableRefAtDepth(const BoundTableRef& ref, uint32_t depth,
     case BoundTableRefKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryTableRef&>(ref);
       if (sub.subquery != nullptr) {
-        return VisitBoundSelectAtDepth(*sub.subquery,
-                                       sub.is_lateral ? (depth + 1) : depth,
-                                       fn);
+        return VisitBoundSelectAtDepth(
+            *sub.subquery, sub.is_lateral ? (depth + 1) : depth, fn);
       }
       return true;
     }
@@ -560,9 +557,8 @@ bool VisitBoundTableRefAtDepthMut(BoundTableRef& ref, uint32_t depth,
     case BoundTableRefKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryTableRef&>(ref);
       if (sub.subquery != nullptr) {
-        return VisitBoundSelectAtDepthMut(*sub.subquery,
-                                          sub.is_lateral ? (depth + 1) : depth,
-                                          fn);
+        return VisitBoundSelectAtDepthMut(
+            *sub.subquery, sub.is_lateral ? (depth + 1) : depth, fn);
       }
       return true;
     }
@@ -1049,8 +1045,7 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
     return detail::InvokeChildBool(fn, expr);
   };
 
-  if (sel.set_left != nullptr &&
-      !VisitBoundSelectExprsMut(*sel.set_left, fn)) {
+  if (sel.set_left != nullptr && !VisitBoundSelectExprsMut(*sel.set_left, fn)) {
     return false;
   }
   if (sel.set_right != nullptr &&

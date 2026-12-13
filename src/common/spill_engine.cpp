@@ -37,7 +37,9 @@ namespace rocksql {
 // PinnedBlockGuard
 // =============================================================================
 
-PinnedBlockGuard::~PinnedBlockGuard() noexcept { Reset(); }
+PinnedBlockGuard::~PinnedBlockGuard() noexcept {
+  Reset();
+}
 
 PinnedBlockGuard::PinnedBlockGuard(PinnedBlockGuard&& other) noexcept
     : engine_(std::exchange(other.engine_, nullptr)),
@@ -250,10 +252,10 @@ Status SpillEngine::TryReserveDiskBytes(uint64_t bytes) noexcept {
   uint64_t cur = live_disk_bytes_.load(std::memory_order_relaxed);
   for (;;) {
     if (cfg_.max_disk_bytes > 0u) {
-      if (bytes > cfg_.max_disk_bytes ||
-          cur > cfg_.max_disk_bytes - bytes) {
+      if (bytes > cfg_.max_disk_bytes || cur > cfg_.max_disk_bytes - bytes) {
         RecordFlightEvent(LogComp::STORAGE, FlightEvent::SPILL_QUOTA_EXCEEDED,
-                          static_cast<int64_t>(bytes), static_cast<int64_t>(cur),
+                          static_cast<int64_t>(bytes),
+                          static_cast<int64_t>(cur),
                           static_cast<int64_t>(cfg_.max_disk_bytes));
         RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_quota_exceeded",
                             KV("requested_bytes", bytes),
@@ -268,9 +270,8 @@ Status SpillEngine::TryReserveDiskBytes(uint64_t bytes) noexcept {
     }
     const uint64_t headroom = std::numeric_limits<uint64_t>::max() - cur;
     const uint64_t next = cur + std::min(bytes, headroom);
-    if (live_disk_bytes_.compare_exchange_weak(cur, next,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_relaxed)) {
+    if (live_disk_bytes_.compare_exchange_weak(
+            cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
       return Status::Ok();
     }
   }
@@ -295,8 +296,8 @@ void SpillEngine::ReleaseDiskBytes(uint64_t bytes) noexcept {
   }
 }
 
-void SpillEngine::ThrottleWrite(
-    uint64_t bytes, const std::atomic<bool>* cancel_flag) noexcept {
+void SpillEngine::ThrottleWrite(uint64_t bytes,
+                                const std::atomic<bool>* cancel_flag) noexcept {
   if (bytes == 0u || cfg_.max_write_bytes_per_sec == 0u) {
     return;
   }
@@ -322,8 +323,7 @@ void SpillEngine::ThrottleWrite(
         // quiet engine stays responsive to small writes without bypassing the
         // configured rate limiter on bursts.
         const double max_burst = std::max<double>(65536.0, rate * 0.1);
-        rate_tokens_ =
-            std::min(max_burst, rate_tokens_ + elapsed_sec * rate);
+        rate_tokens_ = std::min(max_burst, rate_tokens_ + elapsed_sec * rate);
         rate_last_refill_ = ref_time;
       }
     }
@@ -360,10 +360,9 @@ void SpillEngine::ThrottleWrite(
     std::this_thread::sleep_for(slice);
   }
 
-  const double waited_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - ref_time)
-          .count();
+  const double waited_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - ref_time)
+                               .count();
   if (waited_ms >= 50.0) {
     RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_io_throttled",
                         KV("bytes", bytes), KV("wait_ms", LogFixed2{waited_ms}),
@@ -624,9 +623,8 @@ Result<SpillBlockId> SpillEngine::CreateBlock(std::vector<uint8_t> raw_bytes,
   uint64_t disk_bytes = 0;
 
   if (!keep_resident) {
-    if (Status st =
-            SpillBufferToDisk(raw_bytes.data(), raw_len, codec, &disk_path,
-                              &stored_flag, &disk_bytes);
+    if (Status st = SpillBufferToDisk(raw_bytes.data(), raw_len, codec,
+                                      &disk_path, &stored_flag, &disk_bytes);
         !st.ok()) {
       return st;
     }
@@ -802,13 +800,12 @@ Result<PinnedBlockGuard> SpillEngine::PinBlock(SpillBlockId id) {
               stored_len, raw_len);
         } else {
           std::vector<uint8_t> stored_buf(stored_len);
-          load_st =
-              io_detail::PreadAll(fd, stored_buf.data(), stored_len, sizeof(hdr));
+          load_st = io_detail::PreadAll(fd, stored_buf.data(), stored_len,
+                                        sizeof(hdr));
           if (load_st.ok()) {
             loaded.resize(raw_len);
-            load_st = spill_detail::DecompressBlockPayload(flags, stored_buf.data(),
-                                             stored_len, loaded.data(),
-                                             raw_len);
+            load_st = spill_detail::DecompressBlockPayload(
+                flags, stored_buf.data(), stored_len, loaded.data(), raw_len);
           }
         }
       }
@@ -976,8 +973,7 @@ void SpillEngine::OnStreamFileClosed() noexcept {
   uint64_t cur = active_stream_files_.load(std::memory_order_relaxed);
   while (cur > 0u && !active_stream_files_.compare_exchange_weak(
                          cur, cur - 1u, std::memory_order_relaxed,
-                         std::memory_order_relaxed)) {
-  }
+                         std::memory_order_relaxed)) {}
 }
 
 void SpillEngine::OnSortedFileOpened() noexcept {
@@ -988,8 +984,7 @@ void SpillEngine::OnSortedFileClosed() noexcept {
   uint64_t cur = active_sorted_files_.load(std::memory_order_relaxed);
   while (cur > 0u && !active_sorted_files_.compare_exchange_weak(
                          cur, cur - 1u, std::memory_order_relaxed,
-                         std::memory_order_relaxed)) {
-  }
+                         std::memory_order_relaxed)) {}
 }
 
 void SpillEngine::RecordSpillWrite(uint64_t disk_bytes,

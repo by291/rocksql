@@ -27,7 +27,9 @@ constexpr uint64_t kChainEntryOverheadBytes =
 DeltaStore::DeltaStore(RootMemoryPool* memory_pool) noexcept
     : memory_pool_(memory_pool) {}
 
-DeltaStore::~DeltaStore() noexcept { ReleaseTrackedMemory(); }
+DeltaStore::~DeltaStore() noexcept {
+  ReleaseTrackedMemory();
+}
 
 void DeltaStore::AppendPut(std::string_view logical_pk, uint64_t commit_ts,
                            std::string_view raw_row_payload) {
@@ -70,11 +72,10 @@ DeltaSnapshot DeltaStore::BuildSnapshotAt(uint64_t read_ts) const {
 
     // Chains are strictly ascending by `commit_ts`. Locate the newest version
     // with `commit_ts <= read_ts`.
-    auto it = std::upper_bound(
-        chain.begin(), chain.end(), read_ts,
-        [](uint64_t target, const DeltaVersion& v) {
-          return target < v.commit_ts;
-        });
+    auto it = std::upper_bound(chain.begin(), chain.end(), read_ts,
+                               [](uint64_t target, const DeltaVersion& v) {
+                                 return target < v.commit_ts;
+                               });
     if (it == chain.begin()) {
       continue;
     }
@@ -176,8 +177,8 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
         continue;
       }
 
-      auto decoded_res = DecodeTableRow(*table, ver.raw_row_payload,
-                                        full_schema, all_indices);
+      auto decoded_res =
+          DecodeTableRow(*table, ver.raw_row_payload, full_schema, all_indices);
       if (!decoded_res.ok()) {
         writer.Abort();
         return decoded_res.status();
@@ -271,11 +272,10 @@ void DeltaStore::AppendVersionLocked(std::string_view logical_pk,
   }
 
   // Binary search for exact match (idempotent update) or sorted insertion slot.
-  auto pos = std::lower_bound(
-      chain.begin(), chain.end(), commit_ts,
-      [](const DeltaVersion& v, uint64_t target) {
-        return v.commit_ts < target;
-      });
+  auto pos = std::lower_bound(chain.begin(), chain.end(), commit_ts,
+                              [](const DeltaVersion& v, uint64_t target) {
+                                return v.commit_ts < target;
+                              });
   if (pos != chain.end() && pos->commit_ts == commit_ts) {
     const uint64_t old_bytes = VersionBytes(pos->raw_row_payload);
     pos->is_delete = is_delete;
@@ -298,13 +298,13 @@ void DeltaStore::AppendVersionLocked(std::string_view logical_pk,
     return;
   }
 
-  chain.insert(pos, DeltaVersion{
-                        .commit_ts = commit_ts,
-                        .is_delete = is_delete,
-                        .raw_row_payload = is_delete
-                                               ? std::string{}
-                                               : std::string(raw_row_payload),
-                    });
+  chain.insert(pos,
+               DeltaVersion{
+                   .commit_ts = commit_ts,
+                   .is_delete = is_delete,
+                   .raw_row_payload =
+                       is_delete ? std::string{} : std::string(raw_row_payload),
+               });
 
   estimated_bytes_ +=
       VersionBytes(is_delete ? std::string_view{} : raw_row_payload);

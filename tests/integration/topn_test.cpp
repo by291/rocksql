@@ -29,8 +29,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshTopNDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p32b_topn_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p32b_topn_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -130,24 +130,23 @@ class TopNTest : public ::testing::Test {
 TEST_F(TopNTest, FusionPatternsPrecedenceStabilityAndLimitZero) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE events ("
-                    "id INT PRIMARY KEY, "
-                    "bucket INT, "
-                    "val INT, "
-                    "label TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE events ("
+                            "id INT PRIMARY KEY, "
+                            "bucket INT, "
+                            "val INT, "
+                            "label TEXT)")
+                  .ok());
 
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
   for (int i = 1; i <= 100; ++i) {
     const std::string bucket_str =
         (i % 20 == 0) ? "NULL" : std::to_string(i % 7);
     const int val = ((i * 37) % 50);
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO events VALUES (" + std::to_string(i) + ", " +
-                      bucket_str + ", " + std::to_string(val) + ", 'ev_" +
-                      std::to_string(i) + "')")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO events VALUES (" +
+                              std::to_string(i) + ", " + bucket_str + ", " +
+                              std::to_string(val) + ", 'ev_" +
+                              std::to_string(i) + "')")
+                    .ok());
   }
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE events").ok());
@@ -165,8 +164,7 @@ TEST_F(TopNTest, FusionPatternsPrecedenceStabilityAndLimitZero) {
     const auto topn_rows = QueryRows(*sess, sql);
     // Compare against full sorted table (pure OFFSET 0 keeps Sort).
     const auto full_rows = QueryRows(
-        *sess,
-        "SELECT id, val FROM events ORDER BY val DESC, id ASC OFFSET 0");
+        *sess, "SELECT id, val FROM events ORDER BY val DESC, id ASC OFFSET 0");
     ASSERT_EQ(topn_rows.size(), 5u);
     ASSERT_GE(full_rows.size(), 7u);
     for (size_t i = 0; i < 5; ++i) {
@@ -228,8 +226,7 @@ TEST_F(TopNTest, FusionPatternsPrecedenceStabilityAndLimitZero) {
     EXPECT_NE(plan_off.find("Sort"), std::string::npos) << plan_off;
 
     const std::string plan_lock = ExplainText(
-        *sess,
-        "SELECT id, val FROM events ORDER BY val LIMIT 5 FOR UPDATE");
+        *sess, "SELECT id, val FROM events ORDER BY val LIMIT 5 FOR UPDATE");
     EXPECT_EQ(plan_lock.find("TopN"), std::string::npos) << plan_lock;
     EXPECT_NE(plan_lock.find("LockRows"), std::string::npos) << plan_lock;
   }
@@ -257,10 +254,9 @@ TEST_F(TopNTest, DynamicParamsNegative22003AndOverflowSafeBounds) {
   // 1. Overflow safety: `LIMIT 9223372036854775807 OFFSET 1` must NOT trigger
   //    signed `int64_t` overflow UB and must fall back cleanly to Sort slicing!
   {
-    const auto rows = QueryRows(
-        *sess,
-        "SELECT id, v FROM nums ORDER BY v ASC "
-        "LIMIT 9223372036854775807 OFFSET 1");
+    const auto rows = QueryRows(*sess,
+                                "SELECT id, v FROM nums ORDER BY v ASC "
+                                "LIMIT 9223372036854775807 OFFSET 1");
     ASSERT_EQ(rows.size(), 2u);
     EXPECT_EQ(rows[0][0], "3");
     EXPECT_EQ(rows[1][0], "1");
@@ -286,19 +282,20 @@ TEST_F(TopNTest, DynamicParamsNegative22003AndOverflowSafeBounds) {
   // 3. Negative dynamic `LIMIT $1` / `OFFSET $2` fails with SQLSTATE `22003`
   //    even on an EMPTY table!
   {
-    ASSERT_TRUE(
-        sess->Parse("p_neg",
-                    "SELECT id, v FROM empty_t ORDER BY v ASC "
-                    "LIMIT $1 OFFSET $2",
-                    {0, 0})
-            .ok());
-    ASSERT_TRUE(sess->BindText("pt_neg_lim", "p_neg", {std::string("-1"), std::string("0")})
+    ASSERT_TRUE(sess->Parse("p_neg",
+                            "SELECT id, v FROM empty_t ORDER BY v ASC "
+                            "LIMIT $1 OFFSET $2",
+                            {0, 0})
+                    .ok());
+    ASSERT_TRUE(sess->BindText("pt_neg_lim", "p_neg",
+                               {std::string("-1"), std::string("0")})
                     .ok());
     auto res_lim = sess->ExecutePortal("pt_neg_lim", 0);
     EXPECT_FALSE(res_lim.ok());
     EXPECT_EQ(res_lim.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-    ASSERT_TRUE(sess->BindText("pt_neg_off", "p_neg", {std::string("5"), std::string("-2")})
+    ASSERT_TRUE(sess->BindText("pt_neg_off", "p_neg",
+                               {std::string("5"), std::string("-2")})
                     .ok());
     auto res_off = sess->ExecutePortal("pt_neg_off", 0);
     EXPECT_FALSE(res_off.ok());
@@ -311,12 +308,11 @@ TEST_F(TopNTest, DynamicParamsNegative22003AndOverflowSafeBounds) {
 TEST_F(TopNTest, MidStreamWorkMemSpillHandoffPreservesStabilityAndCleansUp) {
   auto sess = std::make_unique<Session>(db_.get());
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE wide_rows ("
-                    "id INT PRIMARY KEY, "
-                    "k INT NOT NULL, "
-                    "pad TEXT NOT NULL)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE wide_rows ("
+                            "id INT PRIMARY KEY, "
+                            "k INT NOT NULL, "
+                            "pad TEXT NOT NULL)")
+                  .ok());
 
   // 240 rows x ~2 KiB payload (~480 KiB total) with heavy key ties (`k = i % 8`).
   // With `work_mem = '64kB'` and `LIMIT 80 OFFSET 10` (`K = 90` rows ~ 180 KiB),
@@ -330,8 +326,8 @@ TEST_F(TopNTest, MidStreamWorkMemSpillHandoffPreservesStabilityAndCleansUp) {
   ASSERT_TRUE(sess->Execute("ANALYZE wide_rows").ok());
 
   // Reference exact stable order under large work_mem (`OFFSET 0` -> Sort).
-  const auto ref_rows = QueryRows(
-      *sess, "SELECT id, k FROM wide_rows ORDER BY k ASC OFFSET 0");
+  const auto ref_rows =
+      QueryRows(*sess, "SELECT id, k FROM wide_rows ORDER BY k ASC OFFSET 0");
   ASSERT_EQ(ref_rows.size(), 240u);
 
   // Drop `work_mem` to `64kB` and execute `TopN` with wide payload (`pad`).

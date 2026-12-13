@@ -136,8 +136,8 @@ int main(int argc, char* argv[]) {
                            config.max_worker_threads, config.io_threads,
                            config.unix_socket_dir);
   if (rocksql::Status st = server.Start(); !st.ok()) {
-    RSQL_LOG(OPS, ERROR, "server_start_failed", rocksql::KV("host", config.host),
-             rocksql::KV("port", config.port),
+    RSQL_LOG(OPS, ERROR, "server_start_failed",
+             rocksql::KV("host", config.host), rocksql::KV("port", config.port),
              rocksql::KV("sqlstate", st.sql_state()),
              rocksql::KV("msg", st.message()));
     return 1;

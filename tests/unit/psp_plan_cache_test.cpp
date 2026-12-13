@@ -27,11 +27,11 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
 #include "optimizer/psp_dispatcher.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
 #include "plan/physical_expr_visitor.hpp"
-#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
@@ -130,14 +130,15 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
          "CREATE TABLE customers (cid INT PRIMARY KEY, tag TEXT NOT NULL)");
 
   // 1000 rows: 950 'ACTIVE', 50 rare ('RARE_1'..'RARE_50'), ts in 1..1000.
-  ExecOk(sess,
-         "INSERT INTO orders "
-         "SELECT g, "
-         "  CASE WHEN g <= 950 THEN 'ACTIVE' ELSE 'RARE_' || (g - 950)::TEXT END, "
-         "  g::INT8, "
-         "  CASE WHEN g <= 950 THEN 'HOT' ELSE 'COLD_' || (g - 950)::TEXT END, "
-         "  'p_' || g::TEXT "
-         "FROM generate_series(1, 1000) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO orders "
+      "SELECT g, "
+      "  CASE WHEN g <= 950 THEN 'ACTIVE' ELSE 'RARE_' || (g - 950)::TEXT END, "
+      "  g::INT8, "
+      "  CASE WHEN g <= 950 THEN 'HOT' ELSE 'COLD_' || (g - 950)::TEXT END, "
+      "  'p_' || g::TEXT "
+      "FROM generate_series(1, 1000) AS g");
   ExecOk(sess,
          "INSERT INTO customers "
          "SELECT g, 'c_' || g::TEXT FROM generate_series(1, 200) AS g");
@@ -148,9 +149,9 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
 
   // 1. Skewed MCV indexed column (`status = $1`): sensitive + exact buckets.
   {
-    auto bound = BindSql(
-        *db, "SELECT id, payload FROM orders WHERE status = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto bound =
+        BindSql(*db, "SELECT id, payload FROM orders WHERE status = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
         AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
@@ -159,13 +160,12 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     EXPECT_EQ(prof.specs[0].kind, PspSpecKind::SINGLE);
     EXPECT_EQ(prof.specs[0].param_idx, 1u);
 
-    const uint32_t b_hot =
-        ClassifyPspBucket(prof, {Value::MakeText("ACTIVE")}, db->catalog()->View());
-    const uint32_t b_rare =
-        ClassifyPspBucket(prof, {Value::MakeText("RARE_1")}, db->catalog()->View());
-    const uint32_t b_null =
-        ClassifyPspBucket(prof, {Value::Null(LogicalType{TypeId::TEXT})},
-                          db->catalog()->View());
+    const uint32_t b_hot = ClassifyPspBucket(prof, {Value::MakeText("ACTIVE")},
+                                             db->catalog()->View());
+    const uint32_t b_rare = ClassifyPspBucket(prof, {Value::MakeText("RARE_1")},
+                                              db->catalog()->View());
+    const uint32_t b_null = ClassifyPspBucket(
+        prof, {Value::Null(LogicalType{TypeId::TEXT})}, db->catalog()->View());
     EXPECT_EQ(b_hot, static_cast<uint32_t>(PspSelectivityBucket::HIGH));
     EXPECT_EQ(b_rare, static_cast<uint32_t>(PspSelectivityBucket::LOW));
     EXPECT_EQ(b_null, static_cast<uint32_t>(PspSelectivityBucket::NULL_VAL));
@@ -185,12 +185,13 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
   // 3. Unindexed skewed column in single-table query: NOT sensitive;
   //    in 2-table join: SENSITIVE!
   {
-    auto single = BindSql(
-        *db, "SELECT id FROM orders WHERE unindexed_skew = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto single =
+        BindSql(*db, "SELECT id FROM orders WHERE unindexed_skew = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(single, nullptr);
     EXPECT_FALSE(
-        AnalyzePspSensitivity(*single, db->catalog()->View(), latest_ts).is_sensitive);
+        AnalyzePspSensitivity(*single, db->catalog()->View(), latest_ts)
+            .is_sensitive);
 
     auto joined = BindSql(
         *db,
@@ -198,16 +199,16 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         "WHERE o.unindexed_skew = $1",
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(joined, nullptr);
-    EXPECT_TRUE(
-        AnalyzePspSensitivity(*joined, db->catalog()->View(), latest_ts).is_sensitive);
+    EXPECT_TRUE(AnalyzePspSensitivity(*joined, db->catalog()->View(), latest_ts)
+                    .is_sensitive);
   }
 
   // 4. Paired range (`ts >= $1 AND ts <= $2`): single `RANGE_PAIR` spec with
   //    narrow -> LOW, medium -> MEDIUM, wide -> HIGH, inverted -> LOW, NULL -> 0.
   {
-    auto bound = BindSql(
-        *db, "SELECT id FROM orders WHERE ts >= $1 AND ts <= $2",
-        {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}});
+    auto bound =
+        BindSql(*db, "SELECT id FROM orders WHERE ts >= $1 AND ts <= $2",
+                {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
         AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
@@ -249,10 +250,12 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     const PspStatementProfile prof =
         AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
     ASSERT_TRUE(prof.is_sensitive);
-    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(999)}, db->catalog()->View()),
-              static_cast<uint32_t>(PspSelectivityBucket::LOW));
-    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(10)}, db->catalog()->View()),
-              static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+    EXPECT_EQ(
+        ClassifyPspBucket(prof, {Value::MakeInt4(999)}, db->catalog()->View()),
+        static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    EXPECT_EQ(
+        ClassifyPspBucket(prof, {Value::MakeInt4(10)}, db->catalog()->View()),
+        static_cast<uint32_t>(PspSelectivityBucket::HIGH));
   }
 
   // 6. Nested CTE, derived FROM subquery, UNION, and EXISTS subquery all
@@ -269,8 +272,8 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
        }) {
     auto bound = BindSql(*db, sql, {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr) << sql;
-    EXPECT_TRUE(
-        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive)
+    EXPECT_TRUE(AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts)
+                    .is_sensitive)
         << sql;
   }
 
@@ -279,8 +282,8 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     auto bound = BindSql(*db, "SELECT id FROM orders WHERE status LIKE $1",
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
-    EXPECT_FALSE(
-        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive);
+    EXPECT_FALSE(AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts)
+                     .is_sensitive);
   }
 
   // 8. MVCC snapshot gating: an older snapshot before `idx_orders_status`
@@ -289,8 +292,8 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     auto bound = BindSql(*db, "SELECT id FROM orders WHERE status = $1",
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
-    const PspStatementProfile old_prof =
-        AnalyzePspSensitivity(*bound, db->catalog()->View(), /*snapshot_read_ts=*/0);
+    const PspStatementProfile old_prof = AnalyzePspSensitivity(
+        *bound, db->catalog()->View(), /*snapshot_read_ts=*/0);
     EXPECT_FALSE(old_prof.is_sensitive);
   }
 
@@ -301,8 +304,8 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     auto bound = BindSql(*db, "SELECT id FROM orders WHERE ts::TEXT >= $1",
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
-    EXPECT_FALSE(
-        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive);
+    EXPECT_FALSE(AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts)
+                     .is_sensitive);
   }
 }
 
@@ -325,7 +328,8 @@ TEST(PspPlanCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
   ExecOk(sess,
          "INSERT INTO events "
          "SELECT g, "
-         "  CASE WHEN g <= 1900 THEN 'COMMON' ELSE 'RARE_' || (g - 1900)::TEXT END, "
+         "  CASE WHEN g <= 1900 THEN 'COMMON' ELSE 'RARE_' || (g - 1900)::TEXT "
+         "END, "
          "  'body_' || g::TEXT "
          "FROM generate_series(1, 2000) AS g");
   ExecOk(sess, "ANALYZE events");
@@ -343,7 +347,8 @@ TEST(PspPlanCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
     if (!logical_res.ok()) {
       return std::unique_ptr<PhysicalPlanNode>{};
     }
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical_res).value(), ctx);
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical_res).value(), ctx);
     auto plan_res = Planner::CreatePhysicalPlan(*opt, ctx);
     EXPECT_TRUE(plan_res.ok()) << plan_res.status().message();
     return plan_res.ok() ? std::move(plan_res).value() : nullptr;
@@ -438,7 +443,8 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
   ExecOk(sess,
          "INSERT INTO psp_orders "
          "SELECT g, "
-         "  CASE WHEN g <= 1900 THEN 'ACTIVE' ELSE 'RARE_' || (g - 1900)::TEXT END, "
+         "  CASE WHEN g <= 1900 THEN 'ACTIVE' ELSE 'RARE_' || (g - 1900)::TEXT "
+         "END, "
          "  g::INT8, "
          "  (g % 50) + 1, "
          "  'order_' || g::TEXT "
@@ -452,16 +458,14 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
   // 1. Skewed MCV equality: distinct rare values share 1 cached IndexScan
   //    variant with ZERO replanning; hot 'ACTIVE' uses SeqScan variant; NULL
   //    gets its own bucket returning 0 rows.
-  ASSERT_TRUE(sess.Parse(
-                      "s_status",
-                      "SELECT id, payload FROM psp_orders WHERE status = $1",
-                      {})
+  ASSERT_TRUE(sess.Parse("s_status",
+                         "SELECT id, payload FROM psp_orders WHERE status = $1",
+                         {})
                   .ok());
   ASSERT_TRUE(
-      sess.Parse(
-              "ex_status",
-              "EXPLAIN SELECT id, payload FROM psp_orders WHERE status = $1",
-              {})
+      sess.Parse("ex_status",
+                 "EXPLAIN SELECT id, payload FROM psp_orders WHERE status = $1",
+                 {})
           .ok());
 
   {
@@ -527,14 +531,15 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
 
   // 2. Paired `BETWEEN` / range query (`ts >= $1 AND ts <= $2`): narrow vs
   //    wide ranges cache distinct variants and reuse across distinct intervals.
-  ASSERT_TRUE(sess.Parse("s_range",
-                         "SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2",
-                         {})
-                  .ok());
   ASSERT_TRUE(
-      sess.Parse("ex_range",
-                 "EXPLAIN SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2",
-                 {})
+      sess.Parse("s_range",
+                 "SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2", {})
+          .ok());
+  ASSERT_TRUE(
+      sess.Parse(
+              "ex_range",
+              "EXPLAIN SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2",
+              {})
           .ok());
   {
     auto n1 = RunPreparedTextParams(sess, "s_range", {"10", "12"});
@@ -605,10 +610,10 @@ TEST(PspPlanCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
   // 1. Bounded LRU eviction (`kMaxPspVariants = 8`):
   //    2 histogram-backed range params (`a >= $1 AND b >= $2`) produce up to
   //    4 x 4 = 16 distinct bucket keys.
-  ASSERT_TRUE(
-      s1.Parse("s_lru", "SELECT COUNT(*) FROM grid WHERE a >= $1 AND b >= $2",
-               {})
-          .ok());
+  ASSERT_TRUE(s1.Parse("s_lru",
+                       "SELECT COUNT(*) FROM grid WHERE a >= $1 AND b >= $2",
+                       {})
+                  .ok());
 
   // 4 distinct buckets per param: NULL (0), >=998 -> LOW (1), >=920 -> MED (2),
   // >=100 -> HIGH (3).
@@ -843,13 +848,12 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
 
   // 1000 rows: 950 'ACTIVE', 50 rare ('RARE_1'..'RARE_50').
   for (const char* tbl : {"tickets", "comp_only"}) {
-    ExecOk(sess,
-           std::string("INSERT INTO ") + tbl +
-               " SELECT g, 'T1', 'US', "
-               "   CASE WHEN g <= 950 THEN 'ACTIVE' "
-               "        ELSE 'RARE_' || (g - 950)::TEXT END, "
-               "   'body_' || g::TEXT "
-               " FROM generate_series(1, 1000) AS g");
+    ExecOk(sess, std::string("INSERT INTO ") + tbl +
+                     " SELECT g, 'T1', 'US', "
+                     "   CASE WHEN g <= 950 THEN 'ACTIVE' "
+                     "        ELSE 'RARE_' || (g - 950)::TEXT END, "
+                     "   'body_' || g::TEXT "
+                     " FROM generate_series(1, 1000) AS g");
     ExecOk(sess, std::string("ANALYZE ") + tbl);
   }
 
@@ -889,9 +893,9 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
 
   // 2. Mixed literal + parameter `IN ($1, 'RARE_2')`: tracks `$1`.
   {
-    auto bound = BindSql(
-        *db, "SELECT id FROM tickets WHERE status IN ($1, 'RARE_2')",
-        {LogicalType{TypeId::TEXT}});
+    auto bound =
+        BindSql(*db, "SELECT id FROM tickets WHERE status IN ($1, 'RARE_2')",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
 
     const PspStatementProfile prof =
@@ -951,9 +955,9 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
 
   // 4. `= ANY(ARRAY[$1, $2])`: extracts both parameters.
   {
-    auto bound = BindSql(
-        *db, "SELECT id FROM tickets WHERE status = ANY(ARRAY[$1, $2])",
-        {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
+    auto bound =
+        BindSql(*db, "SELECT id FROM tickets WHERE status = ANY(ARRAY[$1, $2])",
+                {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
 
     const PspStatementProfile prof =
@@ -974,50 +978,50 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
         BindSql(*db, "SELECT id FROM comp_only WHERE status = $1",
                 {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_no_prefix, nullptr);
-    EXPECT_FALSE(AnalyzePspSensitivity(*b_no_prefix, view, latest_ts)
-                     .is_sensitive);
+    EXPECT_FALSE(
+        AnalyzePspSensitivity(*b_no_prefix, view, latest_ts).is_sensitive);
 
     auto b_partial_prefix = BindSql(
         *db, "SELECT id FROM comp_only WHERE tenant = 'T1' AND status = $1",
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_partial_prefix, nullptr);
-    EXPECT_FALSE(AnalyzePspSensitivity(*b_partial_prefix, view, latest_ts)
-                     .is_sensitive);
+    EXPECT_FALSE(
+        AnalyzePspSensitivity(*b_partial_prefix, view, latest_ts).is_sensitive);
 
-    auto b_range_prefix = BindSql(
-        *db,
-        "SELECT id FROM comp_only "
-        "WHERE tenant > 'T0' AND region = 'US' AND status = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto b_range_prefix =
+        BindSql(*db,
+                "SELECT id FROM comp_only "
+                "WHERE tenant > 'T0' AND region = 'US' AND status = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_range_prefix, nullptr);
-    EXPECT_FALSE(AnalyzePspSensitivity(*b_range_prefix, view, latest_ts)
-                     .is_sensitive);
+    EXPECT_FALSE(
+        AnalyzePspSensitivity(*b_range_prefix, view, latest_ts).is_sensitive);
 
     // Same-table column equality (`tenant = region`) and `= NULL` must NOT
     // count as index-prefix equality bindings.
-    auto b_same_table_col_eq = BindSql(
-        *db,
-        "SELECT id FROM comp_only "
-        "WHERE tenant = region AND region = 'US' AND status = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto b_same_table_col_eq =
+        BindSql(*db,
+                "SELECT id FROM comp_only "
+                "WHERE tenant = region AND region = 'US' AND status = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_same_table_col_eq, nullptr);
     EXPECT_FALSE(AnalyzePspSensitivity(*b_same_table_col_eq, view, latest_ts)
                      .is_sensitive);
 
-    auto b_null_eq_prefix = BindSql(
-        *db,
-        "SELECT id FROM comp_only "
-        "WHERE tenant = NULL AND region = 'US' AND status = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto b_null_eq_prefix =
+        BindSql(*db,
+                "SELECT id FROM comp_only "
+                "WHERE tenant = NULL AND region = 'US' AND status = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_null_eq_prefix, nullptr);
-    EXPECT_FALSE(AnalyzePspSensitivity(*b_null_eq_prefix, view, latest_ts)
-                     .is_sensitive);
+    EXPECT_FALSE(
+        AnalyzePspSensitivity(*b_null_eq_prefix, view, latest_ts).is_sensitive);
 
-    auto b_full_prefix = BindSql(
-        *db,
-        "SELECT id, body FROM comp_only "
-        "WHERE tenant = 'T1' AND region = 'US' AND status = $1",
-        {LogicalType{TypeId::TEXT}});
+    auto b_full_prefix =
+        BindSql(*db,
+                "SELECT id, body FROM comp_only "
+                "WHERE tenant = 'T1' AND region = 'US' AND status = $1",
+                {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_full_prefix, nullptr);
     const PspStatementProfile prof_full =
         AnalyzePspSensitivity(*b_full_prefix, view, latest_ts);
@@ -1028,11 +1032,11 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
     EXPECT_EQ(ClassifyPspBucket(prof_full, {Value::MakeText("ACTIVE")}, view),
               static_cast<uint32_t>(PspSelectivityBucket::HIGH));
 
-    auto b_full_prefix_in = BindSql(
-        *db,
-        "SELECT id FROM comp_only "
-        "WHERE tenant = 'T1' AND region = 'US' AND status IN ($1, $2)",
-        {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
+    auto b_full_prefix_in =
+        BindSql(*db,
+                "SELECT id FROM comp_only "
+                "WHERE tenant = 'T1' AND region = 'US' AND status IN ($1, $2)",
+                {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_full_prefix_in, nullptr);
     const PspStatementProfile prof_in =
         AnalyzePspSensitivity(*b_full_prefix_in, view, latest_ts);

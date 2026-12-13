@@ -173,7 +173,8 @@ WriteBufferDataset MakeWriteBufferDataset(size_t n) {
   for (size_t i = 0; i < n; ++i) {
     const int64_t pk = static_cast<int64_t>(put_perm[i]) + 1LL;
     const std::array<Value, 1> pk_vals = {Value::MakeInt8(pk)};
-    std::string key = KeyCodec::EncodeTableLogicalKey(/*table_id=*/100, pk_vals);
+    std::string key =
+        KeyCodec::EncodeTableLogicalKey(/*table_id=*/100, pk_vals);
 
     std::string text = "txn_payload_" + std::to_string(pk) + "_";
     text.append(32u, static_cast<char>('a' + (pk % 26)));
@@ -198,8 +199,8 @@ WriteBufferDataset MakeWriteBufferDataset(size_t n) {
 Status PopulateAndCommitWriteBuffer(const WriteBufferDataset& ds,
                                     TxnWriteBuffer* buf) {
   for (size_t i = 0; i < ds.put_keys.size(); ++i) {
-    if (Status st = buf->BufferPut(ds.put_keys[i], ds.put_vals[i],
-                                   WriteIntent::INSERT);
+    if (Status st =
+            buf->BufferPut(ds.put_keys[i], ds.put_vals[i], WriteIntent::INSERT);
         !st.ok()) {
       return st;
     }
@@ -321,8 +322,7 @@ BENCHMARK_DEFINE_F(LockManagerFixture, WeakMdlAndRowLock)
     row_keys.push_back(KeyCodec::EncodeTableLogicalKey(kTableId, pk_val));
   }
 
-  const uint32_t session_pid =
-      kBaseSessionPid + static_cast<uint32_t>(tid_idx);
+  const uint32_t session_pid = kBaseSessionPid + static_cast<uint32_t>(tid_idx);
   uint64_t seq = 0;
   size_t key_idx = 0;
   size_t cycles_done = 0;
@@ -497,8 +497,8 @@ class PointExecutorFixture : public TempDbFixtureBase {
     size_t checksum = 0;
 
     for (auto _ : state) {
-      if (Status st = sess_->BindValues(
-              "", stmt_name, {Value::MakeInt4(probe_ids_[idx])});
+      if (Status st = sess_->BindValues("", stmt_name,
+                                        {Value::MakeInt4(probe_ids_[idx])});
           !st.ok()) {
         state.SkipWithError(std::string(st.message()));
         return;
@@ -506,9 +506,9 @@ class PointExecutorFixture : public TempDbFixtureBase {
 
       auto res = sess_->ExecutePortal("", /*max_rows=*/0);
       if (!res.ok() || res.value().rows.size() != 1u) {
-        state.SkipWithError(
-            res.ok() ? "Expected 1 row in PointExecutor PK lookup"
-                     : std::string(res.status().message()));
+        state.SkipWithError(res.ok()
+                                ? "Expected 1 row in PointExecutor PK lookup"
+                                : std::string(res.status().message()));
         return;
       }
 
@@ -561,9 +561,12 @@ class PlanCacheJoinFixture : public TempDbFixtureBase {
   void SetUp(const benchmark::State& state) override {
     (void)state;
     constexpr std::array<std::string_view, 12> kSetupSql = {
-        "CREATE TABLE t1 (id INT PRIMARY KEY, k2 INT NOT NULL, val INT NOT NULL)",
-        "CREATE TABLE t2 (id INT PRIMARY KEY, k3 INT NOT NULL, val INT NOT NULL)",
-        "CREATE TABLE t3 (id INT PRIMARY KEY, k4 INT NOT NULL, val INT NOT NULL)",
+        "CREATE TABLE t1 (id INT PRIMARY KEY, k2 INT NOT NULL, val INT NOT "
+        "NULL)",
+        "CREATE TABLE t2 (id INT PRIMARY KEY, k3 INT NOT NULL, val INT NOT "
+        "NULL)",
+        "CREATE TABLE t3 (id INT PRIMARY KEY, k4 INT NOT NULL, val INT NOT "
+        "NULL)",
         "CREATE TABLE t4 (id INT PRIMARY KEY, val INT NOT NULL)",
         "INSERT INTO t1 SELECT g, g, g * 10 FROM generate_series(1, 200) AS g",
         "INSERT INTO t2 SELECT g, g, g * 20 FROM generate_series(1, 200) AS g",
@@ -607,8 +610,8 @@ class PlanCacheJoinFixture : public TempDbFixtureBase {
     int64_t checksum = 0;
 
     for (auto _ : state) {
-      if (Status st = sess_->BindValues(
-              "", "join_q", {Value::MakeInt4(probe_ids_[idx])});
+      if (Status st = sess_->BindValues("", "join_q",
+                                        {Value::MakeInt4(probe_ids_[idx])});
           !st.ok()) {
         state.SkipWithError(std::string(st.message()));
         return;
@@ -616,9 +619,8 @@ class PlanCacheJoinFixture : public TempDbFixtureBase {
 
       auto res = sess_->ExecutePortal("", /*max_rows=*/0);
       if (!res.ok() || res.value().rows.size() != 1u) {
-        state.SkipWithError(
-            res.ok() ? "Expected 1 row from 4-table join lookup"
-                     : std::string(res.status().message()));
+        state.SkipWithError(res.ok() ? "Expected 1 row from 4-table join lookup"
+                                     : std::string(res.status().message()));
         return;
       }
 
@@ -677,7 +679,8 @@ BENCHMARK_DEFINE_F(PlanCacheJoinFixture, PreparedHit)
   const auto post_stats = sess_->GetPreparedStatementStats("join_q");
   if (!post_stats.has_value() || post_stats->cache_invalidations != 0u ||
       post_stats->custom_plan_executions != 0u) {
-    state.SkipWithError("Unexpected invalidation or custom plan in PreparedHit");
+    state.SkipWithError(
+        "Unexpected invalidation or custom plan in PreparedHit");
   }
 }
 

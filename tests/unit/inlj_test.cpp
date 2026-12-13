@@ -103,7 +103,8 @@ TEST(InljTest, CboCrossoverInnerLeftRightSemiAntiAndTelemetry) {
   {
     std::string ins_u = "INSERT INTO users VALUES ";
     for (int u = 1; u <= 100; ++u) {
-      if (u > 1) ins_u += ", ";
+      if (u > 1)
+        ins_u += ", ";
       const std::string ref = (u == 99) ? "NULL" : std::to_string(u);
       ins_u += "(" + std::to_string(u) + ", 'u" + std::to_string(u) + "', " +
                ref + ")";
@@ -114,7 +115,8 @@ TEST(InljTest, CboCrossoverInnerLeftRightSemiAntiAndTelemetry) {
     int oid = 1;
     for (int u = 1; u <= 80; ++u) {
       for (int k = 1; k <= 5; ++k) {
-        if (oid > 1) ins_o += ", ";
+        if (oid > 1)
+          ins_o += ", ";
         const char* st = (k % 2 == 0) ? "open" : "closed";
         ins_o += "(" + std::to_string(oid) + ", " + std::to_string(u) + ", '" +
                  st + "', " + std::to_string(k * 10) + ")";
@@ -151,7 +153,8 @@ TEST(InljTest, CboCrossoverInnerLeftRightSemiAntiAndTelemetry) {
   //    HashJoin over INLJ!
   {
     const std::string sql =
-        "SELECT u.name, o.amount FROM users u JOIN orders o ON o.user_id = u.id";
+        "SELECT u.name, o.amount FROM users u JOIN orders o ON o.user_id = "
+        "u.id";
     const std::string plan = env.MustExplain(sql);
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
@@ -260,7 +263,8 @@ TEST(InljTest, MultiWayChainLimitEarlyCloseForUpdateAndUpdateFrom) {
   {
     std::string iu = "INSERT INTO users VALUES ";
     for (int u = 1; u <= 50; ++u) {
-      if (u > 1) iu += ", ";
+      if (u > 1)
+        iu += ", ";
       iu += "(" + std::to_string(u) + ", 'u" + std::to_string(u) + "')";
     }
     env.MustExec(iu);
@@ -271,10 +275,12 @@ TEST(InljTest, MultiWayChainLimitEarlyCloseForUpdateAndUpdateFrom) {
     int iid = 1;
     for (int u = 1; u <= 50; ++u) {
       for (int k = 1; k <= 4; ++k) {
-        if (oid > 1) io += ", ";
+        if (oid > 1)
+          io += ", ";
         io += "(" + std::to_string(oid) + ", " + std::to_string(u) + ", 'n')";
         for (int j = 1; j <= 3; ++j) {
-          if (iid > 1) ii += ", ";
+          if (iid > 1)
+            ii += ", ";
           ii += "(" + std::to_string(iid) + ", " + std::to_string(oid) +
                 ", 'sku" + std::to_string(j) + "', " + std::to_string(j) + ")";
           ++iid;
@@ -359,8 +365,7 @@ TEST(InljTest, MultiWayChainLimitEarlyCloseForUpdateAndUpdateFrom) {
         "FROM users u WHERE orders.user_id = u.id AND u.id = 6");
     EXPECT_EQ(upd.rows_affected, 4u);
 
-    QueryResult chk = env.MustExec(
-        "SELECT note FROM orders WHERE user_id = 6");
+    QueryResult chk = env.MustExec("SELECT note FROM orders WHERE user_id = 6");
     ASSERT_EQ(chk.rows.size(), 4u);
     for (const auto& r : chk.rows) {
       EXPECT_EQ(r[0].GetText(), "u6");
@@ -419,8 +424,9 @@ TEST(InljTest, RepeatableReadSnapshotGatesPostSnapshotInljIndex) {
   EXPECT_EQ(r2.rows[0][1].GetInt4(), 100);
 }
 
-TEST(InljTest,
-     CompositePkPrefixJoinSwitchesToHashJoinAtMediumOuterAndKeepsInljAtSmallOuter) {
+TEST(
+    InljTest,
+    CompositePkPrefixJoinSwitchesToHashJoinAtMediumOuterAndKeepsInljAtSmallOuter) {
   P23InljDb env("composite_pk_prefix_crossover");
   env.MustExec("CREATE TABLE orders (o_orderkey INT PRIMARY KEY, o_tag INT)");
   env.MustExec(

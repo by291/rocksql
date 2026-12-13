@@ -90,8 +90,8 @@ Status SubstituteInExprSlot(std::unique_ptr<BoundExpr>& expr_slot,
           // Preserve the bound parameter's resolved SQL type for NULL values
           // so downstream type checks and operators see exact `return_type`.
           if (raw_val.IsNull()) {
-            node =
-                std::make_unique<BoundConstantExpr>(Value::Null(param.return_type));
+            node = std::make_unique<BoundConstantExpr>(
+                Value::Null(param.return_type));
             return VisitControl::SKIP_CHILDREN;
           }
 
@@ -243,7 +243,8 @@ Status SubstituteInCheckConstraints(std::vector<BoundCheckConstraint>& checks,
 // -----------------------------------------------------------------------------
 
 using TableByIdMap =
-    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableCatalogEntry>>;
+    ankerl::unordered_dense::map<uint32_t,
+                                 std::shared_ptr<const TableCatalogEntry>>;
 
 void RecordTable(const std::shared_ptr<const TableCatalogEntry>& tbl,
                  TableByIdMap* out) {
@@ -349,9 +350,8 @@ void CollectTablesInSelect(const BoundSelect& sel, TableByIdMap* out) {
   // Visit every expression attached to `sel` to catch nested scalar / EXISTS /
   // IN subqueries inside `WHERE`, `SELECT`, `HAVING`, `ORDER BY`, `VALUES`,
   // `GROUP BY`, `LIMIT`, and `OFFSET`.
-  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) {
-    CollectTablesInExpr(&expr, out);
-  });
+  VisitBoundSelectExprs(
+      sel, [&](const BoundExpr& expr) { CollectTablesInExpr(&expr, out); });
 }
 
 void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
@@ -376,7 +376,8 @@ void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
         CollectTablesInExpr(expr.get(), out);
       }
       if (ins.on_conflict.has_value()) {
-        for (const BoundUpdateAssignment& assign : ins.on_conflict->assignments) {
+        for (const BoundUpdateAssignment& assign :
+             ins.on_conflict->assignments) {
           CollectTablesInExpr(assign.value.get(), out);
         }
         CollectTablesInExpr(ins.on_conflict->where_expr.get(), out);
@@ -480,7 +481,8 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
           return st;
         }
       }
-      if (Status st = SubstituteInCheckConstraints(ins.check_constraints, params);
+      if (Status st =
+              SubstituteInCheckConstraints(ins.check_constraints, params);
           !st.ok()) {
         return st;
       }
@@ -504,7 +506,8 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
       if (Status st = SubstituteInExprSlot(upd.where_expr, params); !st.ok()) {
         return st;
       }
-      if (Status st = SubstituteInCheckConstraints(upd.check_constraints, params);
+      if (Status st =
+              SubstituteInCheckConstraints(upd.check_constraints, params);
           !st.ok()) {
         return st;
       }
@@ -517,7 +520,8 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
         return st;
       }
       if (del.using_ref != nullptr) {
-        if (Status st = SubstituteInTableRef(*del.using_ref, params); !st.ok()) {
+        if (Status st = SubstituteInTableRef(*del.using_ref, params);
+            !st.ok()) {
           return st;
         }
       }

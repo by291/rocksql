@@ -155,10 +155,9 @@ void AppendPortalSuspended(PacketBuffer* buf);
 // bounds).
 class PgWireBatchSink final : public ResultBatchSink {
  public:
-  explicit PgWireBatchSink(
-      size_t max_rows = kWireStreamBatchMaxRows,
-      size_t target_bytes = kWireStreamBatchTargetBytes,
-      size_t initial_reserve_bytes = 4096);
+  explicit PgWireBatchSink(size_t max_rows = kWireStreamBatchMaxRows,
+                           size_t target_bytes = kWireStreamBatchTargetBytes,
+                           size_t initial_reserve_bytes = 4096);
 
   void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
                          size_t row_count, const TimeZoneSpec* tz) override;

@@ -434,10 +434,10 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
     }
 
     if (v.Type() != buf.type) {
-      return Status::Errorf(
-          SqlState::DATATYPE_MISMATCH,
-          "PaxSegmentWriter: column '{}' expects {}, got {}",
-          table_->columns[c].name, buf.type.Name(), v.Type().Name());
+      return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                            "PaxSegmentWriter: column '{}' expects {}, got {}",
+                            table_->columns[c].name, buf.type.Name(),
+                            v.Type().Name());
     }
 
     buf.valid.push_back(1);
@@ -525,9 +525,9 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
   return Status::Ok();
 }
 
-Status PaxSegmentWriter::AppendBatch(
-    const DataChunk& chunk, std::span<const std::string_view> pk_bytes,
-    std::span<const uint64_t> commit_ts) {
+Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
+                                     std::span<const std::string_view> pk_bytes,
+                                     std::span<const uint64_t> commit_ts) {
   if (!opened_ || finished_) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxSegmentWriter::AppendBatch: writer is not open");
@@ -661,61 +661,71 @@ Status PaxSegmentWriter::AppendBatch(
           case TypeId::BOOLEAN: {
             const bool v = uf.GetData<uint8_t>()[phys] != 0;
             buf.bools.push_back(v ? 1u : 0u);
-            if (need_zm) kb.AppendBool(v);
+            if (need_zm)
+              kb.AppendBool(v);
             break;
           }
           case TypeId::INT4: {
             const int32_t v = uf.GetData<int32_t>()[phys];
             buf.i32s.push_back(v);
-            if (need_zm) kb.AppendInt4(v);
+            if (need_zm)
+              kb.AppendInt4(v);
             break;
           }
           case TypeId::DATE: {
             const int32_t v = uf.GetData<int32_t>()[phys];
             buf.i32s.push_back(v);
-            if (need_zm) kb.AppendDate(v);
+            if (need_zm)
+              kb.AppendDate(v);
             break;
           }
           case TypeId::INT8: {
             const int64_t v = uf.GetData<int64_t>()[phys];
             buf.i64s.push_back(v);
-            if (need_zm) kb.AppendInt8(v);
+            if (need_zm)
+              kb.AppendInt8(v);
             break;
           }
           case TypeId::TIMESTAMP: {
             const int64_t v = uf.GetData<int64_t>()[phys];
             buf.i64s.push_back(v);
-            if (need_zm) kb.AppendTimestamp(v);
+            if (need_zm)
+              kb.AppendTimestamp(v);
             break;
           }
           case TypeId::TIMESTAMPTZ: {
             const int64_t v = uf.GetData<int64_t>()[phys];
             buf.i64s.push_back(v);
-            if (need_zm) kb.AppendTimestampTz(v);
+            if (need_zm)
+              kb.AppendTimestampTz(v);
             break;
           }
           case TypeId::FLOAT8: {
             const double v = uf.GetData<double>()[phys];
             buf.u64s.push_back(std::bit_cast<uint64_t>(v));
-            if (need_zm) kb.AppendFloat8(v);
+            if (need_zm)
+              kb.AppendFloat8(v);
             break;
           }
           case TypeId::NUMERIC: {
             const Int128 v = uf.GetData<Int128>()[phys];
             buf.i128s.push_back(v);
-            if (need_zm) kb.AppendNumeric(v);
+            if (need_zm)
+              kb.AppendNumeric(v);
             break;
           }
           case TypeId::INTERVAL: {
             const PgInterval v = uf.GetData<PgInterval>()[phys];
             buf.intervals.push_back(v);
-            if (need_zm) kb.AppendInterval(v);
+            if (need_zm)
+              kb.AppendInterval(v);
             break;
           }
           case TypeId::UUID: {
             const PgUuid v = uf.GetData<PgUuid>()[phys];
             buf.uuids.push_back(v);
-            if (need_zm) kb.AppendUuid(v);
+            if (need_zm)
+              kb.AppendUuid(v);
             break;
           }
           case TypeId::TEXT: {
@@ -723,7 +733,8 @@ Status PaxSegmentWriter::AppendBatch(
             buf.varlen_bytes.append(sv.data(), sv.size());
             buf.varlen_offsets.push_back(
                 static_cast<uint32_t>(buf.varlen_bytes.size()));
-            if (need_zm) kb.AppendText(sv);
+            if (need_zm)
+              kb.AppendText(sv);
             break;
           }
           case TypeId::BYTEA: {
@@ -731,7 +742,8 @@ Status PaxSegmentWriter::AppendBatch(
             buf.varlen_bytes.append(sv.data(), sv.size());
             buf.varlen_offsets.push_back(
                 static_cast<uint32_t>(buf.varlen_bytes.size()));
-            if (need_zm) kb.AppendBytea(sv);
+            if (need_zm)
+              kb.AppendBytea(sv);
             break;
           }
           case TypeId::JSONB: {
@@ -739,7 +751,8 @@ Status PaxSegmentWriter::AppendBatch(
             buf.varlen_bytes.append(sv.data(), sv.size());
             buf.varlen_offsets.push_back(
                 static_cast<uint32_t>(buf.varlen_bytes.size()));
-            if (need_zm) kb.AppendJsonb(sv);
+            if (need_zm)
+              kb.AppendJsonb(sv);
             break;
           }
           case TypeId::ARRAY:
@@ -748,7 +761,8 @@ Status PaxSegmentWriter::AppendBatch(
             EncodeCompositeCell(val, &buf.varlen_bytes);
             buf.varlen_offsets.push_back(
                 static_cast<uint32_t>(buf.varlen_bytes.size()));
-            if (need_zm) kb.AppendValue(val);
+            if (need_zm)
+              kb.AppendValue(val);
             break;
           }
           default:
@@ -845,7 +859,8 @@ Status PaxSegmentWriter::FlushRowGroup() {
 
       encoded.meta.offset = current_offset_;
       if (!encoded.payload.empty()) {
-        if (Status st = WriteAll(encoded.payload.data(), encoded.payload.size());
+        if (Status st =
+                WriteAll(encoded.payload.data(), encoded.payload.size());
             !st.ok()) {
           return st;
         }
@@ -914,7 +929,8 @@ Result<PaxSegmentMeta> PaxSegmentWriter::Finish() {
   // Write 16-byte trailer: `[footer_len: u32 LE | footer_xxh3: u64 LE | "RSPX"]`.
   std::string trailer;
   trailer.reserve(kPaxTrailerBytes);
-  binary_codec::AppendU32Le(&trailer, static_cast<uint32_t>(footer_bytes.size()));
+  binary_codec::AppendU32Le(&trailer,
+                            static_cast<uint32_t>(footer_bytes.size()));
   binary_codec::AppendU64Le(&trailer, footer_xxh3);
   trailer.append(kPaxMagic.data(), kPaxMagic.size());
 

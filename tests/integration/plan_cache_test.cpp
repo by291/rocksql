@@ -47,8 +47,7 @@ namespace {
 class PlanCacheTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -77,8 +76,8 @@ class PlanCacheTest : public ::testing::Test {
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
     auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                          << "\n  error: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -97,8 +96,8 @@ class PlanCacheTest : public ::testing::Test {
       const std::vector<std::optional<std::string>>& params = {},
       const std::string& portal_name = "") {
     Status bind_st = sess.BindText(portal_name, stmt_name, params);
-    EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
-                              << bind_st.message();
+    EXPECT_TRUE(bind_st.ok())
+        << "Bind failed for " << stmt_name << ": " << bind_st.message();
     if (!bind_st.ok()) {
       return PortalExecuteResult{};
     }
@@ -213,8 +212,7 @@ TEST_F(PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
   ExecOk(*sess, "ANALYZE items");
 
   // --- (a) 0-parameter prepared statement caches immediately on run #1 ---
-  ASSERT_TRUE(
-      sess->Parse("zero_p", "SELECT COUNT(*) FROM items", {}).ok());
+  ASSERT_TRUE(sess->Parse("zero_p", "SELECT COUNT(*) FROM items", {}).ok());
   auto z1 = RunPrepared(*sess, "zero_p");
   ASSERT_EQ(z1.rows.size(), 1u);
   EXPECT_EQ(z1.rows[0][0].GetInt8(), 400);
@@ -309,10 +307,9 @@ TEST_F(PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
             1u);
 
   // --- (d) `EXPLAIN` substitutes params strictly under `force_custom_plan` ---
-  ASSERT_TRUE(
-      sess->Parse("exp_like",
-                  "EXPLAIN SELECT id FROM items WHERE tag LIKE $1", {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("exp_like",
+                          "EXPLAIN SELECT id FROM items WHERE tag LIKE $1", {})
+                  .ok());
 
   // `force_generic_plan`: preserves `$1` and uses `SeqScan`.
   const std::string exp_gen =
@@ -375,10 +372,9 @@ TEST_F(PlanCacheTest, InvalidationOnDdlAnalyzeSearchPathAndOverlayBypass) {
 
   // --- (b) Constant-folded warmup branch still invalidates on `ANALYZE` ---
   ExecOk(*sess, "SET plan_cache_mode = auto");
-  ASSERT_TRUE(
-      sess->Parse("q_fold",
-                  "SELECT id FROM t_main WHERE ($1 = 1 AND v = 1)", {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("q_fold",
+                          "SELECT id FROM t_main WHERE ($1 = 1 AND v = 1)", {})
+                  .ok());
 
   // Warm up with `$1 = 0` so constant folding collapses `WHERE FALSE`.
   auto folded_res = RunPrepared(*sess, "q_fold", {"0"});
@@ -465,8 +461,7 @@ TEST_F(PlanCacheTest, RepeatableReadSnapshotBypassSerialMdlAndPortalAliasing) {
   auto sess_main = MakeSession();
   auto sess_ddl = MakeSession();
 
-  ExecOk(*sess_main,
-         "CREATE TABLE rr_t (id INT PRIMARY KEY, v INT NOT NULL)");
+  ExecOk(*sess_main, "CREATE TABLE rr_t (id INT PRIMARY KEY, v INT NOT NULL)");
   ExecOk(*sess_main, "CREATE TABLE rr_pin (id INT PRIMARY KEY)");
   ExecOk(*sess_main, "INSERT INTO rr_pin VALUES (1)");
   ExecOk(*sess_main,
@@ -518,7 +513,8 @@ TEST_F(PlanCacheTest, RepeatableReadSnapshotBypassSerialMdlAndPortalAliasing) {
           .ok());
 
   for (int i = 1; i <= 3; ++i) {
-    auto ins_res = RunPrepared(*sess_main, "ins_seq", {"lbl_" + std::to_string(i)});
+    auto ins_res =
+        RunPrepared(*sess_main, "ins_seq", {"lbl_" + std::to_string(i)});
     ASSERT_EQ(ins_res.rows.size(), 1u);
     EXPECT_EQ(ins_res.rows[0][0].GetInt4(), i);
   }

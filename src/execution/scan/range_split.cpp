@@ -61,8 +61,7 @@ void DynamicRangeQueue::OverPartitionInitial(size_t target_morsels,
         auto mid = ComputeMidpointKey(cur.start_key, cur.end_key);
         if (mid.has_value()) {
           pending_.push_back(KeyRange{std::move(cur.start_key), *mid});
-          pending_.push_back(
-              KeyRange{std::move(*mid), std::move(cur.end_key)});
+          pending_.push_back(KeyRange{std::move(*mid), std::move(cur.end_key)});
           any_split = true;
           continue;
         }
@@ -97,7 +96,8 @@ bool DynamicRangeQueue::HasSplittableActiveVictimLocked(
       continue;
     }
 
-    const uint64_t rows = slots_[i].rows_scanned.load(std::memory_order_relaxed);
+    const uint64_t rows =
+        slots_[i].rows_scanned.load(std::memory_order_relaxed);
     if (!found || rows > best_rows) {
       best_rows = rows;
       best_victim = i;

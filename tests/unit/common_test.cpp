@@ -90,13 +90,20 @@ TEST(CommonTest, LogicalTypePgOidsAndPromotion) {
   EXPECT_FALSE(LogicalType{TypeId::INT4}.Name().empty());
   EXPECT_EQ(CommonSuperType({TypeId::INT4}, {TypeId::INT8}).id, TypeId::INT8);
   EXPECT_EQ(CommonSuperType({TypeId::INT8}, {TypeId::INT4}).id, TypeId::INT8);
-  EXPECT_EQ(CommonSuperType({TypeId::INT4}, {TypeId::FLOAT8}).id, TypeId::FLOAT8);
-  EXPECT_EQ(CommonSuperType({TypeId::INT8}, {TypeId::FLOAT8}).id, TypeId::FLOAT8);
-  EXPECT_EQ(CommonSuperType({TypeId::FLOAT8}, {TypeId::INT4}).id, TypeId::FLOAT8);
-  EXPECT_EQ(CommonSuperType({TypeId::SQL_NULL}, {TypeId::TEXT}).id, TypeId::TEXT);
-  EXPECT_EQ(CommonSuperType({TypeId::TEXT}, {TypeId::SQL_NULL}).id, TypeId::TEXT);
-  EXPECT_EQ(CommonSuperType({TypeId::BOOLEAN}, {TypeId::INT4}).id, TypeId::INVALID);
-  EXPECT_EQ(CommonSuperType({TypeId::TEXT}, {TypeId::INT8}).id, TypeId::INVALID);
+  EXPECT_EQ(CommonSuperType({TypeId::INT4}, {TypeId::FLOAT8}).id,
+            TypeId::FLOAT8);
+  EXPECT_EQ(CommonSuperType({TypeId::INT8}, {TypeId::FLOAT8}).id,
+            TypeId::FLOAT8);
+  EXPECT_EQ(CommonSuperType({TypeId::FLOAT8}, {TypeId::INT4}).id,
+            TypeId::FLOAT8);
+  EXPECT_EQ(CommonSuperType({TypeId::SQL_NULL}, {TypeId::TEXT}).id,
+            TypeId::TEXT);
+  EXPECT_EQ(CommonSuperType({TypeId::TEXT}, {TypeId::SQL_NULL}).id,
+            TypeId::TEXT);
+  EXPECT_EQ(CommonSuperType({TypeId::BOOLEAN}, {TypeId::INT4}).id,
+            TypeId::INVALID);
+  EXPECT_EQ(CommonSuperType({TypeId::TEXT}, {TypeId::INT8}).id,
+            TypeId::INVALID);
 }
 
 TEST(CommonTest, ValueParsingFormattingAndOverflowCast) {
@@ -111,7 +118,8 @@ TEST(CommonTest, ValueParsingFormattingAndOverflowCast) {
   EXPECT_FALSE(bad.ok());
   EXPECT_EQ(bad.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-  auto cast_overflow = Value::MakeInt8(int64_t{INT32_MAX} + 1).CastTo({TypeId::INT4});
+  auto cast_overflow =
+      Value::MakeInt8(int64_t{INT32_MAX} + 1).CastTo({TypeId::INT4});
   EXPECT_FALSE(cast_overflow.ok());
   EXPECT_EQ(cast_overflow.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 }
@@ -135,7 +143,9 @@ TEST(CommonTest, ValueParsingEdgeCasesAndCastMatrix) {
             SqlState::INVALID_TEXT_REPRESENTATION);
   EXPECT_EQ(Value::ParseFromText(TypeId::INT4, "12abc").status().sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
-  EXPECT_EQ(Value::ParseFromText(TypeId::INT4, "999999999999abc").status().sql_state(),
+  EXPECT_EQ(Value::ParseFromText(TypeId::INT4, "999999999999abc")
+                .status()
+                .sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
   EXPECT_EQ(Value::ParseFromText(TypeId::INT4, "+-5").status().sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
@@ -157,7 +167,8 @@ TEST(CommonTest, ValueParsingEdgeCasesAndCastMatrix) {
   // Float8 special values and scientific notation
   auto f_inf = Value::ParseFromText(TypeId::FLOAT8, "Infinity");
   ASSERT_TRUE(f_inf.ok());
-  EXPECT_TRUE(std::isinf(f_inf.value().GetFloat8()) && f_inf.value().GetFloat8() > 0);
+  EXPECT_TRUE(std::isinf(f_inf.value().GetFloat8()) &&
+              f_inf.value().GetFloat8() > 0);
   EXPECT_EQ(f_inf.value().ToPgText(), "Infinity");
 
   auto f_nan = Value::ParseFromText(TypeId::FLOAT8, "NaN");
@@ -192,16 +203,19 @@ TEST(CommonTest, ValueParsingEdgeCasesAndCastMatrix) {
   ASSERT_TRUE(from_text.ok());
   EXPECT_DOUBLE_EQ(from_text.value().GetFloat8(), 3.25);
 
-  auto i8_underflow = Value::MakeInt8(int64_t{INT32_MIN} - 1).CastTo({TypeId::INT4});
+  auto i8_underflow =
+      Value::MakeInt8(int64_t{INT32_MIN} - 1).CastTo({TypeId::INT4});
   EXPECT_EQ(i8_underflow.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
   // 2^63 is representable in double (approx INT64_MAX + 1) and must fail INT8 cast cleanly!
   double two_pow_63 = std::ldexp(1.0, 63);
   auto f_to_i8_overflow = Value::MakeFloat8(two_pow_63).CastTo({TypeId::INT8});
   EXPECT_FALSE(f_to_i8_overflow.ok());
-  EXPECT_EQ(f_to_i8_overflow.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(f_to_i8_overflow.status().sql_state(),
+            SqlState::NUMERIC_OUT_OF_RANGE);
 
-  auto f_nan_to_i4 = Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()).CastTo({TypeId::INT4});
+  auto f_nan_to_i4 = Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN())
+                         .CastTo({TypeId::INT4});
   EXPECT_EQ(f_nan_to_i4.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 }
 
@@ -240,19 +254,19 @@ TEST(TextUtilsTest, LikeAndUtf8) {
 TEST(TextUtilsTest, PosixRegex) {
   bool matched = false;
 
-  ASSERT_TRUE(text_utils::EvalPosixRegex("abc123", "[0-9]+", false, false,
-                                         &matched)
-                  .ok());
+  ASSERT_TRUE(
+      text_utils::EvalPosixRegex("abc123", "[0-9]+", false, false, &matched)
+          .ok());
   EXPECT_TRUE(matched);
 
-  ASSERT_TRUE(text_utils::EvalPosixRegex("abc123", "[0-9]+", false, true,
-                                         &matched)
-                  .ok());
+  ASSERT_TRUE(
+      text_utils::EvalPosixRegex("abc123", "[0-9]+", false, true, &matched)
+          .ok());
   EXPECT_FALSE(matched);
 
-  ASSERT_TRUE(text_utils::EvalPosixRegex("Hello", "^hello$", true, false,
-                                         &matched)
-                  .ok());
+  ASSERT_TRUE(
+      text_utils::EvalPosixRegex("Hello", "^hello$", true, false, &matched)
+          .ok());
   EXPECT_TRUE(matched);
 
   Status bad =

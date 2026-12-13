@@ -65,10 +65,11 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   UpdatePlanBuffer(const UpdatePlanBuffer&) = delete;
   UpdatePlanBuffer& operator=(const UpdatePlanBuffer&) = delete;
 
-  [[nodiscard]] Status Append(
-      std::span<const Value> old_row, std::span<const Value> new_row,
-      std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
-      std::span<const Value> extra_returning_vals = {});
+  [[nodiscard]] Status Append(std::span<const Value> old_row,
+                              std::span<const Value> new_row,
+                              std::vector<Value>* old_pk_vals,
+                              std::vector<Value>* new_pk_vals,
+                              std::span<const Value> extra_returning_vals = {});
 
   // Step B0: Detect cross-run duplicate target PKs / non-NULL unique index
   // keys via a single linear K-Way merge before Step B1 acquires destination

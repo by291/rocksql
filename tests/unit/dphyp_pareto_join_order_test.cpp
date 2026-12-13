@@ -32,11 +32,11 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/cbo/join_hypergraph.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -96,8 +96,7 @@ std::unique_ptr<LogicalGet> MakeGet(std::shared_ptr<TableCatalogEntry> tbl,
 }
 
 std::unique_ptr<BoundExpr> MakeColEq(uint64_t t1, uint32_t c1, uint64_t t2,
-                                     uint32_t c2,
-                                     BinaryOp op = BinaryOp::EQ) {
+                                     uint32_t c2, BinaryOp op = BinaryOp::EQ) {
   return std::make_unique<BoundBinaryExpr>(
       op, LogicalType{TypeId::BOOLEAN},
       std::make_unique<BoundColumnRefExpr>(ColumnBinding{t1, c1},
@@ -122,7 +121,8 @@ TEST(DphypParetoJoinOrderTest,
 
   // 2. Associativity (MN13 Table 2):
   //    - `(INNER, INNER/LEFT/SEMI/ANTI)` = true; `(INNER, FULL)` = false.
-  EXPECT_TRUE(IsJoinAssociative(JoinType::INNER, JoinType::INNER, false, false));
+  EXPECT_TRUE(
+      IsJoinAssociative(JoinType::INNER, JoinType::INNER, false, false));
   EXPECT_TRUE(IsJoinAssociative(JoinType::INNER, JoinType::LEFT, false, false));
   EXPECT_TRUE(IsJoinAssociative(JoinType::INNER, JoinType::SEMI, false, false));
   EXPECT_TRUE(IsJoinAssociative(JoinType::INNER, JoinType::ANTI, false, false));
@@ -162,7 +162,8 @@ TEST(DphypParetoJoinOrderTest,
   EXPECT_TRUE(IsJoinLeftAsscom(JoinType::FULL, JoinType::FULL, true, true));
 
   // 4. Right-Asscom (MN13 Table 4):
-  EXPECT_TRUE(IsJoinRightAsscom(JoinType::INNER, JoinType::INNER, false, false));
+  EXPECT_TRUE(
+      IsJoinRightAsscom(JoinType::INNER, JoinType::INNER, false, false));
   EXPECT_FALSE(IsJoinRightAsscom(JoinType::LEFT, JoinType::LEFT, true, true));
   EXPECT_FALSE(IsJoinRightAsscom(JoinType::FULL, JoinType::FULL, true, false));
   EXPECT_TRUE(IsJoinRightAsscom(JoinType::FULL, JoinType::FULL, true, true));
@@ -179,12 +180,12 @@ TEST(DphypParetoJoinOrderTest,
   //    Legal l-asscom reordering `(A INNER C) LEFT B` MUST be valid, while
   //    `(B INNER C)` and `(A LEFT C)` MUST be blocked!
   {
-    auto ab = std::make_unique<LogicalJoin>(
-        JoinType::LEFT, MakeColEq(10, 1, 20, 1), MakeGet(ta, 10),
-        MakeGet(tb, 20));
-    auto abc = std::make_unique<LogicalJoin>(
-        JoinType::INNER, MakeColEq(10, 1, 30, 1), std::move(ab),
-        MakeGet(tc, 30));
+    auto ab =
+        std::make_unique<LogicalJoin>(JoinType::LEFT, MakeColEq(10, 1, 20, 1),
+                                      MakeGet(ta, 10), MakeGet(tb, 20));
+    auto abc =
+        std::make_unique<LogicalJoin>(JoinType::INNER, MakeColEq(10, 1, 30, 1),
+                                      std::move(ab), MakeGet(tc, 30));
 
     JoinHypergraph hg = JoinHypergraph::Build(std::move(abc), nullptr, ctx);
     ASSERT_EQ(hg.leaves.size(), 3u);
@@ -214,13 +215,12 @@ TEST(DphypParetoJoinOrderTest,
   //    DISTINCT FROM c.k`: `ass(LEFT, LEFT)` MUST be blocked so `(B LEFT C)`
   //    is forbidden before `A`!
   {
-    auto ab = std::make_unique<LogicalJoin>(
-        JoinType::LEFT, MakeColEq(10, 1, 20, 1), MakeGet(ta, 10),
-        MakeGet(tb, 20));
+    auto ab =
+        std::make_unique<LogicalJoin>(JoinType::LEFT, MakeColEq(10, 1, 20, 1),
+                                      MakeGet(ta, 10), MakeGet(tb, 20));
     auto abc = std::make_unique<LogicalJoin>(
-        JoinType::LEFT,
-        MakeColEq(20, 1, 30, 1, BinaryOp::IS_NOT_DISTINCT_FROM), std::move(ab),
-        MakeGet(tc, 30));
+        JoinType::LEFT, MakeColEq(20, 1, 30, 1, BinaryOp::IS_NOT_DISTINCT_FROM),
+        std::move(ab), MakeGet(tc, 30));
 
     JoinHypergraph hg = JoinHypergraph::Build(std::move(abc), nullptr, ctx);
     const NodeSet A = SingleBit(0);
@@ -239,12 +239,12 @@ TEST(DphypParetoJoinOrderTest,
   //    Meanwhile adding a faulting `1 / b.v = 1` on `(A INNER B)` blocks
   //    `InnerEcGroup` so `(A, C)` CANNOT bypass the faulting predicate!
   {
-    auto ab = std::make_unique<LogicalJoin>(
-        JoinType::INNER, MakeColEq(10, 1, 20, 1), MakeGet(ta, 10),
-        MakeGet(tb, 20));
-    auto abc = std::make_unique<LogicalJoin>(
-        JoinType::INNER, MakeColEq(20, 1, 30, 1), std::move(ab),
-        MakeGet(tc, 30));
+    auto ab =
+        std::make_unique<LogicalJoin>(JoinType::INNER, MakeColEq(10, 1, 20, 1),
+                                      MakeGet(ta, 10), MakeGet(tb, 20));
+    auto abc =
+        std::make_unique<LogicalJoin>(JoinType::INNER, MakeColEq(20, 1, 30, 1),
+                                      std::move(ab), MakeGet(tc, 30));
 
     JoinHypergraph hg = JoinHypergraph::Build(std::move(abc), nullptr, ctx);
     EXPECT_EQ(hg.ec_groups.size(), 1u);
@@ -267,11 +267,11 @@ TEST(DphypParetoJoinOrderTest,
         std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
     auto ab_cond = std::make_unique<BoundBoolExpr>(
         BoolOp::AND, MakeColEq(10, 1, 20, 1), std::move(fault_pred));
-    auto ab = std::make_unique<LogicalJoin>(
-        JoinType::INNER, std::move(ab_cond), MakeGet(ta, 10), MakeGet(tb, 20));
-    auto abc = std::make_unique<LogicalJoin>(
-        JoinType::INNER, MakeColEq(20, 1, 30, 1), std::move(ab),
-        MakeGet(tc, 30));
+    auto ab = std::make_unique<LogicalJoin>(JoinType::INNER, std::move(ab_cond),
+                                            MakeGet(ta, 10), MakeGet(tb, 20));
+    auto abc =
+        std::make_unique<LogicalJoin>(JoinType::INNER, MakeColEq(20, 1, 30, 1),
+                                      std::move(ab), MakeGet(tc, 30));
 
     JoinHypergraph hg = JoinHypergraph::Build(std::move(abc), nullptr, ctx);
     const NodeSet A = SingleBit(0);
@@ -286,9 +286,9 @@ TEST(DphypParetoJoinOrderTest,
   // 4. Lossless `RIGHT JOIN` tagging: `A RIGHT B` normalizes internally to
   //    `B LEFT A` with `originally_right_join == true`.
   {
-    auto ab = std::make_unique<LogicalJoin>(
-        JoinType::RIGHT, MakeColEq(10, 1, 20, 1), MakeGet(ta, 10),
-        MakeGet(tb, 20));
+    auto ab =
+        std::make_unique<LogicalJoin>(JoinType::RIGHT, MakeColEq(10, 1, 20, 1),
+                                      MakeGet(ta, 10), MakeGet(tb, 20));
     JoinHypergraph hg = JoinHypergraph::Build(std::move(ab), nullptr, ctx);
     ASSERT_EQ(hg.edges.size(), 1u);
     EXPECT_EQ(hg.edges[0].join_type, JoinType::LEFT);
@@ -381,8 +381,7 @@ class Phase44bDb {
     OptResult out;
     out.plan = std::move(opt);
     out.stats = stats;
-    out.elapsed_ms =
-        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    out.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return out;
   }
 
@@ -406,8 +405,7 @@ TEST(DphypParetoJoinOrderTest, CrossOuterSemiAntiReorderingAndSqlEquivalence) {
   // Populate `a` (1..300), `b` (even keys 2..300 so odd keys NULL-pad in
   // `a LEFT JOIN b`), `c` (1..300, with `v = 7` ONLY on keys 1, 2, 3), and
   // `d` (keys 2, 4, 6).
-  env.MustExec(
-      "INSERT INTO a SELECT g, g FROM generate_series(1, 300) AS g");
+  env.MustExec("INSERT INTO a SELECT g, g FROM generate_series(1, 300) AS g");
   env.MustExec(
       "INSERT INTO b SELECT g * 2, g * 20 FROM generate_series(1, 150) AS g");
   env.MustExec(
@@ -565,8 +563,7 @@ TEST(DphypParetoJoinOrderTest, DphypScalabilityTwelveAndSixteenTableJoins) {
         "CREATE TABLE fact_star ("
         "k INT PRIMARY KEY, f1 INT, f2 INT, f3 INT, f4 INT, "
         "f5 INT, f6 INT, f7 INT, f8 INT, f9 INT)");
-    env.MustExec(
-        "INSERT INTO fact_star VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 1)");
+    env.MustExec("INSERT INTO fact_star VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 1)");
     env.MustExec("ANALYZE fact_star");
 
     std::string sql = "SELECT fact_star.k, t9.v FROM fact_star";
@@ -746,18 +743,18 @@ TEST(DphypParetoJoinOrderTest,
   //    ORDER BY p.k1, p.k2`: multi-column interesting order preserves full
   //    `(k1, k2)` order across zero-sort `MergeJoin`s into `StreamAgg` with
   //    ZERO `Sort`!
+  env.MustExec("CREATE TABLE p (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+  env.MustExec("CREATE TABLE q (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+  env.MustExec("CREATE TABLE s (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
   env.MustExec(
-      "CREATE TABLE p (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+      "INSERT INTO p SELECT g / 10, g % 10, g FROM generate_series(1, 300) AS "
+      "g");
   env.MustExec(
-      "CREATE TABLE q (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+      "INSERT INTO q SELECT g / 10, g % 10, g * 2 FROM generate_series(1, 300) "
+      "AS g");
   env.MustExec(
-      "CREATE TABLE s (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
-  env.MustExec(
-      "INSERT INTO p SELECT g / 10, g % 10, g FROM generate_series(1, 300) AS g");
-  env.MustExec(
-      "INSERT INTO q SELECT g / 10, g % 10, g * 2 FROM generate_series(1, 300) AS g");
-  env.MustExec(
-      "INSERT INTO s SELECT g / 10, g % 10, g * 3 FROM generate_series(1, 300) AS g");
+      "INSERT INTO s SELECT g / 10, g % 10, g * 3 FROM generate_series(1, 300) "
+      "AS g");
   env.MustExec("ANALYZE p");
   env.MustExec("ANALYZE q");
   env.MustExec("ANALYZE s");
@@ -798,10 +795,10 @@ TEST(DphypParetoJoinOrderTest,
   env.MustExec("CREATE TABLE b (id INT PRIMARY KEY, tag INT, v INT)");
   env.MustExec("CREATE INDEX idx_b_tag ON b (tag)");
   env.MustExec("CREATE TABLE c (id INT PRIMARY KEY, v INT)");
+  env.MustExec("INSERT INTO a SELECT g, g FROM generate_series(1, 600) AS g");
   env.MustExec(
-      "INSERT INTO a SELECT g, g FROM generate_series(1, 600) AS g");
-  env.MustExec(
-      "INSERT INTO b SELECT g, g % 5, g * 10 FROM generate_series(1, 600) AS g");
+      "INSERT INTO b SELECT g, g % 5, g * 10 FROM generate_series(1, 600) AS "
+      "g");
   env.MustExec(
       "INSERT INTO c SELECT g, g * 100 FROM generate_series(1, 600) AS g");
   env.MustExec("ANALYZE a");
@@ -836,10 +833,8 @@ TEST(DphypParetoJoinOrderTest,
   //    `WHERE o.ts <= 50 ORDER BY o.ts, o.cust_id` chooses `orders` via
   //    `idx_orders_ts_cust` as the ordered outer driver feeding `INLJ`s ->
   //    preserves FULL 2-column composite `(ts, cust_id)` order with ZERO `Sort`!
-  env.MustExec(
-      "CREATE TABLE regions (id INT PRIMARY KEY, name TEXT)");
-  env.MustExec(
-      "CREATE TABLE customers (id INT PRIMARY KEY, region_id INT)");
+  env.MustExec("CREATE TABLE regions (id INT PRIMARY KEY, name TEXT)");
+  env.MustExec("CREATE TABLE customers (id INT PRIMARY KEY, region_id INT)");
   env.MustExec(
       "CREATE TABLE orders (id INT PRIMARY KEY, ts INT, cust_id INT, amt INT)");
   env.MustExec("CREATE INDEX idx_orders_ts_cust ON orders (ts, cust_id)");
@@ -868,7 +863,8 @@ TEST(DphypParetoJoinOrderTest,
     const std::string plan = env.MustExplain(sql);
     EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("Sort"), std::string::npos)
-        << "Expected composite (ts, cust_id) order-preserving INLJ chain with ZERO Sort:\n"
+        << "Expected composite (ts, cust_id) order-preserving INLJ chain with "
+           "ZERO Sort:\n"
         << plan;
 
     QueryResult res = env.MustExec(sql);
@@ -1065,8 +1061,7 @@ TEST(DphypParetoJoinOrderTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
   env.MustExec("CREATE TABLE c2a (k INT PRIMARY KEY, v INT)");
   env.MustExec("CREATE TABLE c2b (k INT PRIMARY KEY, v INT)");
   env.MustExec("CREATE TABLE c2c (k INT PRIMARY KEY, v INT)");
-  env.MustExec(
-      "INSERT INTO c2a SELECT g, g FROM generate_series(1, 300) AS g");
+  env.MustExec("INSERT INTO c2a SELECT g, g FROM generate_series(1, 300) AS g");
   env.MustExec("INSERT INTO c2b VALUES (1, 10), (2, 20)");
   env.MustExec("INSERT INTO c2c VALUES (1, 100), (2, 200)");
   env.MustExec("ANALYZE c2a");
@@ -1191,7 +1186,8 @@ TEST(DphypParetoJoinOrderTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
     env.MustExec("CREATE INDEX idx_i4_k_desc ON i4_desc (k DESC)");
     env.MustExec("CREATE TABLE i4_ref (k INT PRIMARY KEY, tag INT)");
     env.MustExec(
-        "INSERT INTO i4_desc SELECT g, g, g * 3 FROM generate_series(1, 400) AS g");
+        "INSERT INTO i4_desc SELECT g, g, g * 3 FROM generate_series(1, 400) "
+        "AS g");
     env.MustExec(
         "INSERT INTO i4_ref SELECT g, 1 FROM generate_series(1, 400) AS g");
     env.MustExec("ANALYZE i4_desc");

@@ -31,11 +31,11 @@
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -64,22 +64,22 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
                                                  const std::string& sql) {
   auto ast_res = Parser::Parse(sql);
-  EXPECT_TRUE(ast_res.ok()) << "Parse failed: " << sql
-                            << " -> " << ast_res.status().message();
+  EXPECT_TRUE(ast_res.ok())
+      << "Parse failed: " << sql << " -> " << ast_res.status().message();
   if (!ast_res.ok() || ast_res.value().empty()) {
     return nullptr;
   }
 
   auto bound_res = Binder::Bind(*ast_res.value()[0], db.catalog()->View());
-  EXPECT_TRUE(bound_res.ok()) << "Bind failed: " << sql
-                              << " -> " << bound_res.status().message();
+  EXPECT_TRUE(bound_res.ok())
+      << "Bind failed: " << sql << " -> " << bound_res.status().message();
   if (!bound_res.ok()) {
     return nullptr;
   }
 
   auto plan_res = Planner::CreateLogicalPlan(*bound_res.value());
-  EXPECT_TRUE(plan_res.ok()) << "LogicalPlan failed: " << sql
-                             << " -> " << plan_res.status().message();
+  EXPECT_TRUE(plan_res.ok())
+      << "LogicalPlan failed: " << sql << " -> " << plan_res.status().message();
   if (!plan_res.ok()) {
     return nullptr;
   }
@@ -162,7 +162,8 @@ TEST(ConstraintRewritesTest,
     auto plan = BuildLogicalSql(*db, "SELECT id, x FROM t");
     ASSERT_NE(plan, nullptr);
 
-    LogicalPropertyDeriver old_deriver(db->catalog()->View(), expected_nn_ts - 1);
+    LogicalPropertyDeriver old_deriver(db->catalog()->View(),
+                                       expected_nn_ts - 1);
     const LogicalProperties& old_props = old_deriver.Derive(*plan);
     ASSERT_EQ(plan->bindings.size(), 2u);
     EXPECT_TRUE(old_props.IsNonNull(plan->bindings[0]));   // PK `id`
@@ -206,8 +207,7 @@ TEST(ConstraintRewritesTest,
 // Task 2: PG-16 Polymorphic `any_value(x)` Aggregate
 // =============================================================================
 
-TEST(ConstraintRewritesTest,
-     AnyValueAggregateAllTypesNullsParallelAndSpill) {
+TEST(ConstraintRewritesTest, AnyValueAggregateAllTypesNullsParallelAndSpill) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("any_value_agg");
   cfg.sync_wal = false;
@@ -302,12 +302,11 @@ TEST(ConstraintRewritesTest,
   for (int i = 0; i < 400; ++i) {
     const int g = i % 120;
     const std::string pad(128, static_cast<char>('a' + (g % 26)));
-    ExecOk(*sess,
-           "INSERT INTO av_big VALUES (" + std::to_string(i) + ", " +
-               std::to_string(g) + ", '" + pad + "', ARRAY[" +
-               std::to_string(g) + ", " + std::to_string(g + 1) +
-               "], '{\"g\":" + std::to_string(g) + "}'::jsonb, ROW(" +
-               std::to_string(g) + ", 'tag')::av_pair)");
+    ExecOk(*sess, "INSERT INTO av_big VALUES (" + std::to_string(i) + ", " +
+                      std::to_string(g) + ", '" + pad + "', ARRAY[" +
+                      std::to_string(g) + ", " + std::to_string(g + 1) +
+                      "], '{\"g\":" + std::to_string(g) + "}'::jsonb, ROW(" +
+                      std::to_string(g) + ", 'tag')::av_pair)");
   }
 
   ExecOk(*sess, "SET work_mem = '64kB'");
@@ -361,8 +360,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db,
   return Optimizer::Optimize(std::move(logical), ctx);
 }
 
-TEST(ConstraintRewritesTest,
-     RedundantDistinctEliminationAndGroupByFdPruning) {
+TEST(ConstraintRewritesTest, RedundantDistinctEliminationAndGroupByFdPruning) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("distinct_groupby_fd");
   cfg.sync_wal = false;
@@ -378,16 +376,14 @@ TEST(ConstraintRewritesTest,
   ExecOk(*sess,
          "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT NOT NULL, "
          "sal INT)");
-  ExecOk(*sess,
-         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)");
+  ExecOk(*sess, "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)");
   ExecOk(*sess, "CREATE TABLE empty_t (id INT PRIMARY KEY, c INT)");
 
   ExecOk(*sess,
          "INSERT INTO dept VALUES (1, 'eng', 'west'), (2, 'sales', 'east')");
   ExecOk(*sess,
          "INSERT INTO emp VALUES (10, 1, 100), (11, 1, 200), (12, 2, 150)");
-  ExecOk(*sess,
-         "INSERT INTO users VALUES (1, 'a@x'), (2, NULL), (3, NULL)");
+  ExecOk(*sess, "INSERT INTO users VALUES (1, 'a@x'), (2, NULL), (3, NULL)");
 
   OptimizerContext ctx;
   ctx.catalog = db->catalog()->View();
@@ -427,17 +423,17 @@ TEST(ConstraintRewritesTest,
     EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::DISTINCT), nullptr);
 
     auto res = ExecOk(
-        *sess,
-        "SELECT DISTINCT email FROM users WHERE email IS NOT NULL");
+        *sess, "SELECT DISTINCT email FROM users WHERE email IS NOT NULL");
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetText(), "a@x");
   }
 
   // 4. `DISTINCT` over `GROUP BY` and `LIMIT 1` (`max_one_row`) eliminated.
   {
-    auto opt_gb = OptimizeSql(
-        *db, "SELECT DISTINCT dept_id FROM (SELECT dept_id FROM emp GROUP BY dept_id) s",
-        ctx);
+    auto opt_gb = OptimizeSql(*db,
+                              "SELECT DISTINCT dept_id FROM (SELECT dept_id "
+                              "FROM emp GROUP BY dept_id) s",
+                              ctx);
     ASSERT_NE(opt_gb, nullptr);
     EXPECT_EQ(FindFirstNode(opt_gb.get(), LogicalPlanKind::DISTINCT), nullptr);
 
@@ -460,7 +456,8 @@ TEST(ConstraintRewritesTest,
     ASSERT_NE(agg_node, nullptr);
     const auto& agg = static_cast<const LogicalAggregate&>(*agg_node);
     EXPECT_EQ(agg.group_by.size(), 1u);
-    EXPECT_EQ(agg.aggregates.size(), 4u);  // COUNT, SUM, ANY_VALUE(name), ANY_VALUE(region)
+    EXPECT_EQ(agg.aggregates.size(),
+              4u);  // COUNT, SUM, ANY_VALUE(name), ANY_VALUE(region)
 
     auto res = ExecOk(*sess, sql);
     ASSERT_EQ(res.rows.size(), 2u);
@@ -497,12 +494,11 @@ TEST(ConstraintRewritesTest,
   //    `SELECT * FROM (SELECT d.id, d.name, COUNT(*) ...)` preserves exact
   //    column order `(id, name, cnt)`.
   {
-    auto res = ExecOk(
-        *sess,
-        "SELECT * FROM ("
-        "  SELECT d.id, d.name, COUNT(*) AS cnt "
-        "  FROM dept d GROUP BY d.id, d.name"
-        ") sub ORDER BY sub.id");
+    auto res = ExecOk(*sess,
+                      "SELECT * FROM ("
+                      "  SELECT d.id, d.name, COUNT(*) AS cnt "
+                      "  FROM dept d GROUP BY d.id, d.name"
+                      ") sub ORDER BY sub.id");
     ASSERT_EQ(res.rows.size(), 2u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[0][1].GetText(), "eng");
@@ -515,8 +511,8 @@ TEST(ConstraintRewritesTest,
   //      pruned to 0 keys (must return 0 rows, NOT 1 synthesized row!).
   {
     auto opt_rollup = OptimizeSql(
-        *db,
-        "SELECT id, name, COUNT(*) FROM dept GROUP BY ROLLUP(id, name)", ctx);
+        *db, "SELECT id, name, COUNT(*) FROM dept GROUP BY ROLLUP(id, name)",
+        ctx);
     ASSERT_NE(opt_rollup, nullptr);
     const auto* agg_node =
         FindFirstNode(opt_rollup.get(), LogicalPlanKind::AGGREGATE);
@@ -524,8 +520,8 @@ TEST(ConstraintRewritesTest,
     EXPECT_EQ(static_cast<const LogicalAggregate&>(*agg_node).group_by.size(),
               2u);
 
-    auto empty_gb = ExecOk(
-        *sess, "SELECT c, COUNT(*) FROM empty_t WHERE c = 1 GROUP BY c");
+    auto empty_gb =
+        ExecOk(*sess, "SELECT c, COUNT(*) FROM empty_t WHERE c = 1 GROUP BY c");
     EXPECT_TRUE(empty_gb.rows.empty());
   }
 }
@@ -534,8 +530,7 @@ TEST(ConstraintRewritesTest,
 // Task 4: Redundant `LEFT` / `RIGHT JOIN` & `FK + NOT NULL` `INNER JOIN`
 // =============================================================================
 
-TEST(ConstraintRewritesTest,
-     RedundantLeftRightAndFkInnerJoinElimination) {
+TEST(ConstraintRewritesTest, RedundantLeftRightAndFkInnerJoinElimination) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("join_elim");
   cfg.sync_wal = false;
@@ -569,8 +564,9 @@ TEST(ConstraintRewritesTest,
   ExecOk(*sess, "CREATE SEQUENCE join_vol_seq START 1");
 
   // Composite FK & self-FK & identical-scale NUMERIC FK & mismatched NUMERIC FK.
-  ExecOk(*sess,
-         "CREATE TABLE comp_p (k1 INT, k2 INT, label TEXT, PRIMARY KEY (k1, k2))");
+  ExecOk(
+      *sess,
+      "CREATE TABLE comp_p (k1 INT, k2 INT, label TEXT, PRIMARY KEY (k1, k2))");
   ExecOk(*sess,
          "CREATE TABLE comp_c ("
          "  id INT PRIMARY KEY, "
@@ -618,11 +614,11 @@ TEST(ConstraintRewritesTest,
 
   // --- Rewrite 1: Redundant `LEFT` & `RIGHT JOIN` positive cases -------------
   {
-    auto opt_left_pk = OptimizeSql(
-        *db,
-        "SELECT o.id, o.amt FROM orders o LEFT JOIN customers c "
-        "ON o.cust_id = c.id",
-        ctx);
+    auto opt_left_pk =
+        OptimizeSql(*db,
+                    "SELECT o.id, o.amt FROM orders o LEFT JOIN customers c "
+                    "ON o.cust_id = c.id",
+                    ctx);
     ASSERT_NE(opt_left_pk, nullptr);
     EXPECT_EQ(FindFirstNode(opt_left_pk.get(), LogicalPlanKind::JOIN), nullptr);
 
@@ -635,20 +631,20 @@ TEST(ConstraintRewritesTest,
               nullptr);
 
     // Nullable `UNIQUE` (`NULLS DISTINCT`) still qualifies under SQL `=`.
-    auto opt_left_uq = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o LEFT JOIN customers c "
-        "ON o.cust_code = c.code",
-        ctx);
+    auto opt_left_uq =
+        OptimizeSql(*db,
+                    "SELECT o.id FROM orders o LEFT JOIN customers c "
+                    "ON o.cust_code = c.code",
+                    ctx);
     ASSERT_NE(opt_left_uq, nullptr);
     EXPECT_EQ(FindFirstNode(opt_left_uq.get(), LogicalPlanKind::JOIN), nullptr);
 
     // `max_one_row` RHS (`LIMIT 1`).
-    auto opt_left_lim = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o "
-        "LEFT JOIN (SELECT id FROM customers LIMIT 1) sub ON TRUE",
-        ctx);
+    auto opt_left_lim =
+        OptimizeSql(*db,
+                    "SELECT o.id FROM orders o "
+                    "LEFT JOIN (SELECT id FROM customers LIMIT 1) sub ON TRUE",
+                    ctx);
     ASSERT_NE(opt_left_lim, nullptr);
     EXPECT_EQ(FindFirstNode(opt_left_lim.get(), LogicalPlanKind::JOIN),
               nullptr);
@@ -657,19 +653,19 @@ TEST(ConstraintRewritesTest,
   // --- Rewrite 1: Negative guards (referenced col, non-unique, fault/vol) ----
   {
     // Referenced right column -> join KEPT.
-    auto opt_ref = OptimizeSql(
-        *db,
-        "SELECT o.id, c.cname FROM orders o LEFT JOIN customers c "
-        "ON o.cust_id = c.id",
-        ctx);
+    auto opt_ref =
+        OptimizeSql(*db,
+                    "SELECT o.id, c.cname FROM orders o LEFT JOIN customers c "
+                    "ON o.cust_id = c.id",
+                    ctx);
     EXPECT_NE(FindFirstNode(opt_ref.get(), LogicalPlanKind::JOIN), nullptr);
 
     // Non-unique right column -> join KEPT.
-    auto opt_nonuq = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o LEFT JOIN customers c "
-        "ON o.cust_id = c.region_id",
-        ctx);
+    auto opt_nonuq =
+        OptimizeSql(*db,
+                    "SELECT o.id FROM orders o LEFT JOIN customers c "
+                    "ON o.cust_id = c.region_id",
+                    ctx);
     EXPECT_NE(FindFirstNode(opt_nonuq.get(), LogicalPlanKind::JOIN), nullptr);
 
     // Faulting `ON` -> join KEPT, raises `22012`.
@@ -688,22 +684,21 @@ TEST(ConstraintRewritesTest,
     EXPECT_EQ(err_agg.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
     // `VOLATILE` RHS -> join KEPT, sequence advances.
-    auto r_vol = ExecOk(
-        *sess,
-        "SELECT o.id FROM orders o "
-        "LEFT JOIN (SELECT id FROM customers WHERE nextval('join_vol_seq') > 0) s "
-        "ON o.cust_id = s.id");
+    auto r_vol = ExecOk(*sess,
+                        "SELECT o.id FROM orders o "
+                        "LEFT JOIN (SELECT id FROM customers WHERE "
+                        "nextval('join_vol_seq') > 0) s "
+                        "ON o.cust_id = s.id");
     EXPECT_EQ(r_vol.rows.size(), 2u);
     auto seq_after = ExecOk(*sess, "SELECT nextval('join_vol_seq')");
     EXPECT_GE(seq_after.rows[0][0].GetInt8(), 3);
 
     // `FOR UPDATE OF c` on FK `INNER JOIN` -> join KEPT (`LOCK_ROWS` protects
     // locked parent rows from join elimination).
-    auto opt_lock = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o JOIN customers c "
-        "ON o.cust_id = c.id FOR UPDATE OF c",
-        ctx);
+    auto opt_lock = OptimizeSql(*db,
+                                "SELECT o.id FROM orders o JOIN customers c "
+                                "ON o.cust_id = c.id FOR UPDATE OF c",
+                                ctx);
     ASSERT_NE(opt_lock, nullptr);
     EXPECT_NE(FindFirstNode(opt_lock.get(), LogicalPlanKind::JOIN), nullptr);
   }
@@ -712,8 +707,8 @@ TEST(ConstraintRewritesTest,
   {
     // Single-column FK + schema `NOT NULL` -> join eliminated.
     auto opt_fk = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o JOIN customers c ON o.cust_id = c.id", ctx);
+        *db, "SELECT o.id FROM orders o JOIN customers c ON o.cust_id = c.id",
+        ctx);
     ASSERT_NE(opt_fk, nullptr);
     EXPECT_EQ(FindFirstNode(opt_fk.get(), LogicalPlanKind::JOIN), nullptr);
 
@@ -748,11 +743,10 @@ TEST(ConstraintRewritesTest,
     EXPECT_EQ(res_nn.rows[0][0].GetInt4(), 10);
 
     // Composite 2-column FK.
-    auto opt_comp = OptimizeSql(
-        *db,
-        "SELECT c.id, p.k2 FROM comp_c c JOIN comp_p p "
-        "ON c.p1 = p.k1 AND c.p2 = p.k2",
-        ctx);
+    auto opt_comp = OptimizeSql(*db,
+                                "SELECT c.id, p.k2 FROM comp_c c JOIN comp_p p "
+                                "ON c.p1 = p.k1 AND c.p2 = p.k2",
+                                ctx);
     ASSERT_NE(opt_comp, nullptr);
     EXPECT_EQ(FindFirstNode(opt_comp.get(), LogicalPlanKind::JOIN), nullptr);
 
@@ -767,8 +761,7 @@ TEST(ConstraintRewritesTest,
 
     // Identical-scale `NUMERIC(10, 2)` FK substitution allowed.
     auto opt_num = OptimizeSql(
-        *db,
-        "SELECT c.id, p.k FROM num_c c JOIN num_p p ON c.pk = p.k", ctx);
+        *db, "SELECT c.id, p.k FROM num_c c JOIN num_p p ON c.pk = p.k", ctx);
     ASSERT_NE(opt_num, nullptr);
     EXPECT_EQ(FindFirstNode(opt_num.get(), LogicalPlanKind::JOIN), nullptr);
 
@@ -777,12 +770,11 @@ TEST(ConstraintRewritesTest,
     OptimizerStats st_2hop;
     OptimizerContext ctx_2hop = ctx;
     ctx_2hop.stats = &st_2hop;
-    auto opt_2hop = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o "
-        "JOIN customers c ON o.cust_id = c.id "
-        "JOIN regions r ON c.region_id = r.id",
-        ctx_2hop);
+    auto opt_2hop = OptimizeSql(*db,
+                                "SELECT o.id FROM orders o "
+                                "JOIN customers c ON o.cust_id = c.id "
+                                "JOIN regions r ON c.region_id = r.id",
+                                ctx_2hop);
     ASSERT_NE(opt_2hop, nullptr);
     EXPECT_TRUE(st_2hop.rewrite_converged);
     EXPECT_EQ(FindFirstNode(opt_2hop.get(), LogicalPlanKind::JOIN), nullptr);
@@ -811,23 +803,23 @@ TEST(ConstraintRewritesTest,
     EXPECT_NE(FindFirstNode(opt_filt_p.get(), LogicalPlanKind::JOIN), nullptr);
 
     // Referenced parent non-key column -> join KEPT.
-    auto opt_nonkey = OptimizeSql(
-        *db,
-        "SELECT o.id, c.cname FROM orders o JOIN customers c "
-        "ON o.cust_id = c.id",
-        ctx);
+    auto opt_nonkey =
+        OptimizeSql(*db,
+                    "SELECT o.id, c.cname FROM orders o JOIN customers c "
+                    "ON o.cust_id = c.id",
+                    ctx);
     EXPECT_NE(FindFirstNode(opt_nonkey.get(), LogicalPlanKind::JOIN), nullptr);
 
     // Faulting wrapper projection on parent -> join KEPT (not eliminated by
     // Rewrite 2; tested directly at the logical optimizer level before Stage 4
     // column pruning drops unused projection expressions, AND via `WHERE`
     // filter at runtime).
-    auto opt_pproj = OptimizeSql(
-        *db,
-        "SELECT o.id FROM orders o "
-        "JOIN (SELECT id, 10 / z AS bad FROM customers) c "
-        "ON o.cust_id = c.id",
-        ctx);
+    auto opt_pproj =
+        OptimizeSql(*db,
+                    "SELECT o.id FROM orders o "
+                    "JOIN (SELECT id, 10 / z AS bad FROM customers) c "
+                    "ON o.cust_id = c.id",
+                    ctx);
     ASSERT_NE(opt_pproj, nullptr);
     EXPECT_NE(FindFirstNode(opt_pproj.get(), LogicalPlanKind::JOIN), nullptr);
 
@@ -840,30 +832,27 @@ TEST(ConstraintRewritesTest,
 
     // `FLOAT8` parent key referenced (`-0.0` vs `0.0` observable via `::TEXT`):
     // join KEPT so `p.k::TEXT` returns `'0'` rather than `'-0'`.
-    auto res_fp = ExecOk(
-        *sess,
-        "SELECT p.k::TEXT FROM fp_c c JOIN fp_p p ON c.fk = p.k");
+    auto res_fp =
+        ExecOk(*sess, "SELECT p.k::TEXT FROM fp_c c JOIN fp_p p ON c.fk = p.k");
     ASSERT_EQ(res_fp.rows.size(), 1u);
     EXPECT_EQ(res_fp.rows[0][0].GetText(), "0");
 
     // `UPDATE ... FROM ... RETURNING` pre- vs post-update barrier (Review Focus #2):
     // `p.id` MUST return pre-update `1`, NOT post-update `2`!
-    auto upd_ret = ExecOk(
-        *sess,
-        "UPDATE orders SET cust_id = 2 FROM customers c "
-        "WHERE orders.cust_id = c.id AND orders.id = 10 "
-        "RETURNING orders.cust_id, c.id");
+    auto upd_ret = ExecOk(*sess,
+                          "UPDATE orders SET cust_id = 2 FROM customers c "
+                          "WHERE orders.cust_id = c.id AND orders.id = 10 "
+                          "RETURNING orders.cust_id, c.id");
     ASSERT_EQ(upd_ret.rows.size(), 1u);
     EXPECT_EQ(upd_ret.rows[0][0].GetInt4(), 2);
     EXPECT_EQ(upd_ret.rows[0][1].GetInt4(), 1);
 
     // `UPDATE ... FROM ... RETURNING` NOT referencing `c`: clean execution
     // without missing `extra_returning_bindings` crash.
-    auto upd_unref = ExecOk(
-        *sess,
-        "UPDATE orders SET amt = 99 FROM customers c "
-        "WHERE orders.cust_id = c.id AND orders.id = 11 "
-        "RETURNING orders.id, orders.amt");
+    auto upd_unref = ExecOk(*sess,
+                            "UPDATE orders SET amt = 99 FROM customers c "
+                            "WHERE orders.cust_id = c.id AND orders.id = 11 "
+                            "RETURNING orders.id, orders.amt");
     ASSERT_EQ(upd_unref.rows.size(), 1u);
     EXPECT_EQ(upd_unref.rows[0][0].GetInt4(), 11);
     EXPECT_EQ(upd_unref.rows[0][1].GetInt4(), 99);
@@ -885,8 +874,7 @@ TEST(ConstraintRewritesTest,
 // Task 5: 3VL `CHECK`-Constraint Contradiction Pruning
 // =============================================================================
 
-TEST(ConstraintRewritesTest,
-     CheckConstraintThreeValuedContradictionPruning) {
+TEST(ConstraintRewritesTest, CheckConstraintThreeValuedContradictionPruning) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("check_pruning");
   cfg.sync_wal = false;
@@ -978,7 +966,8 @@ TEST(ConstraintRewritesTest,
   //    - Nullable `x` with `CHECK (x > 0 AND x <= 100)` + `WHERE x IS NULL`
   //      MUST NOT fold (returns the NULL row!).
   {
-    auto opt_null = OptimizeSql(*db, "SELECT id FROM t_chk WHERE x IS NULL", ctx);
+    auto opt_null =
+        OptimizeSql(*db, "SELECT id FROM t_chk WHERE x IS NULL", ctx);
     ASSERT_NE(opt_null, nullptr);
     EXPECT_NE(FindFirstNode(opt_null.get(), LogicalPlanKind::GET), nullptr);
     auto r = ExecOk(*sess, "SELECT id FROM t_chk WHERE x IS NULL");
@@ -1024,7 +1013,8 @@ TEST(ConstraintRewritesTest,
     // Large `WHERE x IN (1, 2, ..., 80)` (>32 items) against `CHECK (x > 1000)`.
     std::string in80;
     for (int i = 1; i <= 80; ++i) {
-      if (i > 1) in80 += ", ";
+      if (i > 1)
+        in80 += ", ";
       in80 += std::to_string(i);
     }
     expect_folded_empty("SELECT id FROM t_big_chk WHERE x IN (" + in80 + ")");
@@ -1134,29 +1124,33 @@ TEST(ConstraintRewritesTest,
   new_ctx.snapshot_read_ts = ts_after_ddl;
 
   {
-    auto old_plan = OptimizeSql(
-        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc ON l_mvcc.id = r_mvcc.id",
-        old_ctx);
+    auto old_plan = OptimizeSql(*db,
+                                "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc "
+                                "ON l_mvcc.id = r_mvcc.id",
+                                old_ctx);
     ASSERT_NE(old_plan, nullptr);
     EXPECT_NE(FindFirstNode(old_plan.get(), LogicalPlanKind::JOIN), nullptr);
 
-    auto new_plan = OptimizeSql(
-        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc ON l_mvcc.id = r_mvcc.id",
-        new_ctx);
+    auto new_plan = OptimizeSql(*db,
+                                "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc "
+                                "ON l_mvcc.id = r_mvcc.id",
+                                new_ctx);
     ASSERT_NE(new_plan, nullptr);
     EXPECT_EQ(FindFirstNode(new_plan.get(), LogicalPlanKind::JOIN), nullptr);
   }
 
   {
-    auto old_plan = OptimizeSql(
-        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk ON l_mvcc.id = r_nopk.id",
-        old_ctx);
+    auto old_plan = OptimizeSql(*db,
+                                "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk "
+                                "ON l_mvcc.id = r_nopk.id",
+                                old_ctx);
     ASSERT_NE(old_plan, nullptr);
     EXPECT_NE(FindFirstNode(old_plan.get(), LogicalPlanKind::JOIN), nullptr);
 
-    auto new_plan = OptimizeSql(
-        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk ON l_mvcc.id = r_nopk.id",
-        new_ctx);
+    auto new_plan = OptimizeSql(*db,
+                                "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk "
+                                "ON l_mvcc.id = r_nopk.id",
+                                new_ctx);
     ASSERT_NE(new_plan, nullptr);
     EXPECT_EQ(FindFirstNode(new_plan.get(), LogicalPlanKind::JOIN), nullptr);
   }

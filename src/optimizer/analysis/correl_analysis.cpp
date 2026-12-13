@@ -60,13 +60,12 @@ bool ExprHasOuterRefAtDepth(const BoundExpr* expr,
     return false;
   }
   bool found = false;
-  VisitOuterRefsInExpr(
-      expr, /*depth_offset=*/0,
-      [&](const BoundOuterColRefExpr&, uint32_t rel_depth) {
-        if (rel_depth == target_depth) {
-          found = true;
-        }
-      });
+  VisitOuterRefsInExpr(expr, /*depth_offset=*/0,
+                       [&](const BoundOuterColRefExpr&, uint32_t rel_depth) {
+                         if (rel_depth == target_depth) {
+                           found = true;
+                         }
+                       });
   return found;
 }
 
@@ -76,13 +75,12 @@ bool ExprHasOuterRefAtMinDepth(const BoundExpr* expr,
     return false;
   }
   bool found = false;
-  VisitOuterRefsInExpr(
-      expr, /*depth_offset=*/0,
-      [&](const BoundOuterColRefExpr&, uint32_t rel_depth) {
-        if (rel_depth >= min_depth) {
-          found = true;
-        }
-      });
+  VisitOuterRefsInExpr(expr, /*depth_offset=*/0,
+                       [&](const BoundOuterColRefExpr&, uint32_t rel_depth) {
+                         if (rel_depth >= min_depth) {
+                           found = true;
+                         }
+                       });
   return found;
 }
 
@@ -316,7 +314,8 @@ void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth) {
 
 void RewriteLocalColumnRefs(
     std::unique_ptr<BoundExpr>& expr,
-    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>& local_map) {
+    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>&
+        local_map) {
   if (expr == nullptr || local_map.empty()) {
     return;
   }
@@ -575,8 +574,8 @@ std::unique_ptr<BoundExpr> BuildNotDistinctJoinCondition(
   return CombineAndConjuncts(std::move(eqs));
 }
 
-std::unique_ptr<BoundExpr> CombineTwoPredicates(
-    std::unique_ptr<BoundExpr> a, std::unique_ptr<BoundExpr> b) {
+std::unique_ptr<BoundExpr> CombineTwoPredicates(std::unique_ptr<BoundExpr> a,
+                                                std::unique_ptr<BoundExpr> b) {
   if (a == nullptr) {
     return b;
   }

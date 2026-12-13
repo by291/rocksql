@@ -187,11 +187,10 @@ struct LogicalValues : LogicalPlanNode {
                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> row_exprs,
                 uint64_t tbl_idx = AllocateTableIndex(),
                 std::vector<ColumnBinding> explicit_bindings = {})
-      : LogicalPlanNode(
-            LogicalPlanKind::VALUES, std::move(out_schema),
-            explicit_bindings.empty()
-                ? MakeSequentialBindings(tbl_idx, 0)
-                : std::move(explicit_bindings)),
+      : LogicalPlanNode(LogicalPlanKind::VALUES, std::move(out_schema),
+                        explicit_bindings.empty()
+                            ? MakeSequentialBindings(tbl_idx, 0)
+                            : std::move(explicit_bindings)),
         table_index(tbl_idx),
         rows(std::move(row_exprs)) {
     if (bindings.empty() && !schema.empty()) {
@@ -303,11 +302,10 @@ struct LogicalCteScan : LogicalPlanNode {
                  std::vector<ColumnSchema> out_schema,
                  uint64_t tbl_idx = AllocateTableIndex(),
                  std::vector<ColumnBinding> explicit_bindings = {})
-      : LogicalPlanNode(
-            LogicalPlanKind::CTE_SCAN, std::move(out_schema),
-            explicit_bindings.empty()
-                ? MakeSequentialBindings(tbl_idx, 0)
-                : std::move(explicit_bindings)),
+      : LogicalPlanNode(LogicalPlanKind::CTE_SCAN, std::move(out_schema),
+                        explicit_bindings.empty()
+                            ? MakeSequentialBindings(tbl_idx, 0)
+                            : std::move(explicit_bindings)),
         cte_id(id),
         cte_name(std::move(name)),
         alias(std::move(scan_alias)),
@@ -390,11 +388,10 @@ struct LogicalProjection : LogicalPlanNode {
                     std::unique_ptr<LogicalPlanNode> child,
                     uint64_t tbl_idx = AllocateTableIndex(),
                     std::vector<ColumnBinding> explicit_bindings = {})
-      : LogicalPlanNode(
-            LogicalPlanKind::PROJECTION, std::move(out_schema),
-            explicit_bindings.empty()
-                ? MakeSequentialBindings(tbl_idx, 0)
-                : std::move(explicit_bindings)),
+      : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema),
+                        explicit_bindings.empty()
+                            ? MakeSequentialBindings(tbl_idx, 0)
+                            : std::move(explicit_bindings)),
         table_index(tbl_idx),
         expressions(std::move(exprs)) {
     if (bindings.empty() && !schema.empty()) {
@@ -415,11 +412,10 @@ struct LogicalSubquery : LogicalPlanNode {
                   std::unique_ptr<LogicalPlanNode> child,
                   uint64_t tbl_idx = AllocateTableIndex(),
                   std::vector<ColumnBinding> explicit_bindings = {})
-      : LogicalPlanNode(
-            LogicalPlanKind::SUBQUERY, std::move(out_schema),
-            explicit_bindings.empty()
-                ? MakeSequentialBindings(tbl_idx, 0)
-                : std::move(explicit_bindings)),
+      : LogicalPlanNode(LogicalPlanKind::SUBQUERY, std::move(out_schema),
+                        explicit_bindings.empty()
+                            ? MakeSequentialBindings(tbl_idx, 0)
+                            : std::move(explicit_bindings)),
         table_index(tbl_idx),
         alias(std::move(sub_alias)) {
     if (bindings.empty() && !schema.empty()) {
@@ -529,12 +525,11 @@ struct LogicalDependentJoin : LogicalPlanNode {
                        std::string m_col_name = "__mark",
                        std::unique_ptr<BoundExpr> m_test = nullptr,
                        bool m_null_aware = false)
-      : LogicalPlanNode(
-            LogicalPlanKind::DEPENDENT_JOIN,
-            LogicalJoin::JoinOutputSchema(jt, left->schema, right->schema,
-                                          m_col_name),
-            LogicalJoin::JoinOutputBindings(jt, left->bindings, right->bindings,
-                                            m_binding)),
+      : LogicalPlanNode(LogicalPlanKind::DEPENDENT_JOIN,
+                        LogicalJoin::JoinOutputSchema(
+                            jt, left->schema, right->schema, m_col_name),
+                        LogicalJoin::JoinOutputBindings(
+                            jt, left->bindings, right->bindings, m_binding)),
         join_type(jt),
         correlated_bindings(std::move(corr_bindings)),
         condition(std::move(cond)),
@@ -572,11 +567,10 @@ struct LogicalAggregate : LogicalPlanNode {
                    std::vector<std::vector<size_t>> gsets = {},
                    std::vector<std::vector<size_t>> gfuncs = {},
                    std::vector<ColumnBinding> explicit_bindings = {})
-      : LogicalPlanNode(
-            LogicalPlanKind::AGGREGATE, std::move(out_schema),
-            explicit_bindings.empty()
-                ? MakeSequentialBindings(tbl_idx, 0)
-                : std::move(explicit_bindings)),
+      : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema),
+                        explicit_bindings.empty()
+                            ? MakeSequentialBindings(tbl_idx, 0)
+                            : std::move(explicit_bindings)),
         table_index(tbl_idx),
         group_by(std::move(gb)),
         aggregates(std::move(aggs)),
@@ -620,8 +614,7 @@ struct LogicalWindow : LogicalPlanNode {
     bindings.reserve(bindings.size() + win_schemas.size());
     for (size_t i = 0; i < win_schemas.size(); ++i) {
       schema.push_back(std::move(win_schemas[i]));
-      bindings.push_back(
-          ColumnBinding{table_index, static_cast<uint32_t>(i)});
+      bindings.push_back(ColumnBinding{table_index, static_cast<uint32_t>(i)});
     }
     children.push_back(std::move(child));
   }
@@ -725,8 +718,7 @@ struct LogicalLockRows : LogicalPlanNode {
 
   LogicalLockRows(std::vector<LogicalRowLockTarget> logical_lock_targets,
                   bool single_epq, uint64_t epq_tbl_idx,
-                  std::unique_ptr<BoundExpr> epq_pred,
-                  bool streaming_for_limit,
+                  std::unique_ptr<BoundExpr> epq_pred, bool streaming_for_limit,
                   std::unique_ptr<LogicalPlanNode> child)
       : LogicalPlanNode(LogicalPlanKind::LOCK_ROWS, child->schema,
                         child->bindings),

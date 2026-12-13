@@ -134,14 +134,16 @@ using FrontendMessage =
 class PgWire {
  public:
   // Protocol magic numbers defined by the PostgreSQL v3 specification.
-  static constexpr uint32_t kProtocolV3 = 196608;           // (3 << 16) | 0
-  static constexpr uint32_t kCancelRequestCode = 80877102;  // (1234 << 16) | 5678
-  static constexpr uint32_t kSslRequestCode = 80877103;     // (1234 << 16) | 5679
-  static constexpr uint32_t kGssEncRequestCode = 80877104;  // (1234 << 16) | 5680
+  static constexpr uint32_t kProtocolV3 = 196608;  // (3 << 16) | 0
+  static constexpr uint32_t kCancelRequestCode =
+      80877102;                                          // (1234 << 16) | 5678
+  static constexpr uint32_t kSslRequestCode = 80877103;  // (1234 << 16) | 5679
+  static constexpr uint32_t kGssEncRequestCode =
+      80877104;  // (1234 << 16) | 5680
 
   // Defensive packet-size caps preventing OOM on corrupt or hostile frames.
-  static constexpr uint32_t kMaxStartupPacketLen = 64u * 1024u;     // 64 KiB
-  static constexpr uint32_t kMaxMessageLen = 16u * 1024u * 1024u;   // 16 MiB
+  static constexpr uint32_t kMaxStartupPacketLen = 64u * 1024u;    // 64 KiB
+  static constexpr uint32_t kMaxMessageLen = 16u * 1024u * 1024u;  // 16 MiB
 
   // Suppresses SIGPIPE on BSD/macOS sockets via `SO_NOSIGPIPE` (no-op on Linux,
   // where `PgServer` ignores SIGPIPE process-wide).

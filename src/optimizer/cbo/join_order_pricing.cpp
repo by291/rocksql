@@ -116,8 +116,7 @@ void ExtractMergeJoinKeys(
       continue;
     }
     const auto& bin = static_cast<const BoundBinaryExpr&>(*pred);
-    if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
-        bin.right == nullptr ||
+    if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr ||
         bin.left->return_type != bin.right->return_type) {
       continue;
     }
@@ -247,14 +246,12 @@ RfBenefitResult EstimateRuntimeFilterBenefit(
   //   - `RIGHT_ANTI` (`ANTI && left_is_build` filters inner probe)
   //   - Build-outer `LEFT` (`left_is_build`: filtering Probe-side right rows
   //     is sound; filtering Probe-side left rows in physical `RIGHT` is NOT!)
-  const bool eligible_join =
-      (join_type == JoinType::INNER) ||
-      (join_type == JoinType::SEMI) ||
-      (join_type == JoinType::ANTI && left_is_build) ||
-      (join_type == JoinType::LEFT && left_is_build);
+  const bool eligible_join = (join_type == JoinType::INNER) ||
+                             (join_type == JoinType::SEMI) ||
+                             (join_type == JoinType::ANTI && left_is_build) ||
+                             (join_type == JoinType::LEFT && left_is_build);
   if (!eligible_join || probe_entry.rf_traceable_leaves.empty() ||
-      build_entry.est.rows <= 0.0 ||
-      probe_entry.est.rows < kRfMinProbeRows) {
+      build_entry.est.rows <= 0.0 || probe_entry.est.rows < kRfMinProbeRows) {
     return best;
   }
 
@@ -291,8 +288,7 @@ RfBenefitResult EstimateRuntimeFilterBenefit(
       continue;
     }
     const auto& bin = static_cast<const BoundBinaryExpr&>(*pred);
-    if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
-        bin.right == nullptr) {
+    if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
       continue;
     }
     if (bin.left->return_type.id == TypeId::SQL_NULL ||
@@ -347,8 +343,8 @@ RfBenefitResult EstimateRuntimeFilterBenefit(
         build_expr, build_entry.est.rows, combined_stats);
     const double probe_ndv = EstimateExprDistinctCount(
         probe_expr, probe_entry.est.rows, combined_stats);
-    const double rf_sel = std::clamp(
-        build_ndv / std::max(1.0, probe_ndv), kRfMinSelectivity, 1.0);
+    const double rf_sel = std::clamp(build_ndv / std::max(1.0, probe_ndv),
+                                     kRfMinSelectivity, 1.0);
     if (rf_sel >= kRfMaxBeneficialSelectivity) {
       continue;
     }
@@ -522,8 +518,8 @@ void HypergraphDpSolver::SeedLeaves() {
       const std::shared_ptr<const TableStats>& tbl_stats = live_stats.base;
       const double base_rows =
           (tbl_stats != nullptr)
-              ? std::max(1.0, static_cast<double>(
-                                  live_stats.EffectiveRowCount()))
+              ? std::max(1.0,
+                         static_cast<double>(live_stats.EffectiveRowCount()))
               : CostModel::kDefaultTableRows;
       const double filter_cpu =
           (ext.filter_pred != nullptr) ? (base_rows * 0.1) : 0.0;
@@ -652,8 +648,7 @@ void HypergraphDpSolver::SeedLeaves() {
           PhysicalProperties cand_props = DeriveIndexScanProperties(
               tbl, cand_opt->spec, get.projected_col_indices, get.bindings);
           if (ext.filter_pred != nullptr) {
-            cand_props =
-                PropagateFilterProperties(cand_props, ext.filter_pred);
+            cand_props = PropagateFilterProperties(cand_props, ext.filter_pred);
           }
           const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
               cand_props, /*use_region_ec=*/true, hg, SingleBit(i));
@@ -671,13 +666,11 @@ void HypergraphDpSolver::SeedLeaves() {
           const LiveTableStatsView live_stats =
               ctx.catalog ? ctx.catalog.GetLiveTableStats(tbl.table_id)
                           : LiveTableStatsView{};
-          const std::shared_ptr<const TableStats>& tbl_stats =
-              live_stats.base;
+          const std::shared_ptr<const TableStats>& tbl_stats = live_stats.base;
           const double base_rows =
               (tbl_stats != nullptr)
-                  ? std::max(1.0,
-                             static_cast<double>(
-                                 live_stats.EffectiveRowCount()))
+                  ? std::max(1.0, static_cast<double>(
+                                      live_stats.EffectiveRowCount()))
                   : CostModel::kDefaultTableRows;
           double scan_rows = 0.0;
           if (cand_opt->residual_predicate == nullptr &&
@@ -694,8 +687,7 @@ void HypergraphDpSolver::SeedLeaves() {
           }
           if (cand_opt->spec.AllPointLookups()) {
             scan_rows = std::min(
-                scan_rows,
-                static_cast<double>(cand_opt->spec.ranges.size()));
+                scan_rows, static_cast<double>(cand_opt->spec.ranges.size()));
           }
           const StorageAccessPath path = CostModel::BuildIndexScanAccessPath(
               tbl, cand_opt->spec, scan_rows, tbl_stats,
@@ -748,7 +740,7 @@ void HypergraphDpSolver::SeedLeaves() {
 // the Pareto frontiers `dp[s1]` x `dp[s2]`, inserting non-dominated results
 // into `dp[s1 | s2]`.
 void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
-                           const ApplicableSplit& split) {
+                                               const ApplicableSplit& split) {
   const auto it1 = dp.find(s1);
   const auto it2 = dp.find(s2);
   if (it1 == dp.end() || it2 == dp.end() || it1->second.empty() ||
@@ -765,10 +757,10 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
 
   const NodeSet left_vis = pool[l_best_idx].visible_leaves;
   const NodeSet right_vis = pool[r_best_idx].visible_leaves;
-  const NodeSet out_vis = (split.join_type == JoinType::SEMI ||
-                           split.join_type == JoinType::ANTI)
-                              ? left_vis
-                              : (left_vis | right_vis);
+  const NodeSet out_vis =
+      (split.join_type == JoinType::SEMI || split.join_type == JoinType::ANTI)
+          ? left_vis
+          : (left_vis | right_vis);
   const double out_width =
       (split.join_type == JoinType::SEMI || split.join_type == JoinType::ANTI)
           ? pool[l_best_idx].row_width_bytes
@@ -784,19 +776,17 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
       split, s1, s2, left_vis, right_vis, &any_equi, &any_null_safe_equi);
   std::vector<std::unique_ptr<BoundExpr>> merge_left_keys;
   std::vector<std::unique_ptr<BoundExpr>> merge_right_keys;
-  if (any_equi && !any_null_safe_equi &&
-      ctx.config.toggles.enable_mergejoin &&
+  if (any_equi && !any_null_safe_equi && ctx.config.toggles.enable_mergejoin &&
       split.join_type != JoinType::CROSS) {
-    ExtractMergeJoinKeys(cond_exprs, hg, left_vis, right_vis,
-                         &merge_left_keys, &merge_right_keys);
+    ExtractMergeJoinKeys(cond_exprs, hg, left_vis, right_vis, &merge_left_keys,
+                         &merge_right_keys);
   }
 
   // Retain cloned conjuncts for Runtime Filter analysis before combining
   // `cond_exprs` into `combined_cond`.
   std::vector<std::unique_ptr<BoundExpr>> rf_cond_exprs;
   if (any_equi && ctx.config.toggles.enable_runtime_filter &&
-      split.join_type != JoinType::CROSS &&
-      split.join_type != JoinType::FULL) {
+      split.join_type != JoinType::CROSS && split.join_type != JoinType::FULL) {
     rf_cond_exprs = CloneExprList(cond_exprs);
   }
 
@@ -843,8 +833,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
     join_ctx.left_width_bytes = l_best.row_width_bytes;
     join_ctx.right_width_bytes = r_best.row_width_bytes;
     join_ctx.left_parallel_eligible = !unsafe_cond && l_best.parallel_eligible;
-    join_ctx.right_parallel_eligible =
-        !unsafe_cond && r_best.parallel_eligible;
+    join_ctx.right_parallel_eligible = !unsafe_cond && r_best.parallel_eligible;
 
     // Test eligible build orientations so RF pruning benefit can guide
     // Build/Probe selection (e.g. picking a selective dimension as Build to
@@ -908,10 +897,9 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
     if (IsInnerOrCrossJoin(split.join_type)) {
       hj.flip_children = !best_left_is_build;
     }
-    const bool is_flipped_semi_anti =
-        ((split.join_type == JoinType::SEMI ||
-          split.join_type == JoinType::ANTI) &&
-         best_left_is_build);
+    const bool is_flipped_semi_anti = ((split.join_type == JoinType::SEMI ||
+                                        split.join_type == JoinType::ANTI) &&
+                                       best_left_is_build);
     const bool probe_par = best_left_is_build ? r_best.parallel_eligible
                                               : l_best.parallel_eligible;
     hj.parallel_eligible =
@@ -1007,8 +995,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
               (static_cast<const BoundColumnRefExpr&>(*merge_right_keys[i])
                        .binding == req_k.binding ||
                order_cat.pure_inner_ec.AreEquivalent(
-                   static_cast<const BoundColumnRefExpr&>(
-                       *merge_right_keys[i])
+                   static_cast<const BoundColumnRefExpr&>(*merge_right_keys[i])
                        .binding,
                    req_k.binding));
           if (match_l || match_r) {
@@ -1068,8 +1055,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
                   : CostModel::EstimateSortCost(
                         lp.est, ctx.config.cost, lp.row_width_bytes,
                         ctx.config.work_mem_bytes,
-                        ctx.config.max_parallel_workers,
-                        lp.parallel_eligible);
+                        ctx.config.max_parallel_workers, lp.parallel_eligible);
 
           for (size_t ri : right_bucket) {
             const DpPlanEntry& rp = pool[ri];
@@ -1079,20 +1065,18 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
               continue;
             }
             const CostEstimate r_in =
-                r_sorted
-                    ? rp.est
-                    : CostModel::EstimateSortCost(
-                          rp.est, ctx.config.cost, rp.row_width_bytes,
-                          ctx.config.work_mem_bytes,
-                          ctx.config.max_parallel_workers,
-                          rp.parallel_eligible);
+                r_sorted ? rp.est
+                         : CostModel::EstimateSortCost(
+                               rp.est, ctx.config.cost, rp.row_width_bytes,
+                               ctx.config.work_mem_bytes,
+                               ctx.config.max_parallel_workers,
+                               rp.parallel_eligible);
 
             const CostEstimate mj_est = CostModel::EstimateMergeJoinCost(
                 l_in, r_in, out_rows, ctx.config.cost);
 
             PhysicalProperties mj_props = PropagateMergeJoinProperties(
-                split.join_type, lp.props, rp.props, perm_l, perm_r,
-                mj_orders);
+                split.join_type, lp.props, rp.props, perm_l, perm_r, mj_orders);
             const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
                 mj_props, /*use_region_ec=*/true, hg, s1 | s2);
 
@@ -1116,8 +1100,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
       ctx.config.toggles.enable_inlj && ctx.config.toggles.enable_nestloop &&
       ctx.config.toggles.enable_indexscan &&
       (split.join_type == JoinType::INNER ||
-       split.join_type == JoinType::LEFT ||
-       split.join_type == JoinType::SEMI ||
+       split.join_type == JoinType::LEFT || split.join_type == JoinType::SEMI ||
        split.join_type == JoinType::ANTI);
   if (inlj_allowed) {
     if (pool[r_best_idx].is_leaf &&
@@ -1140,8 +1123,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
           const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
               inlj_props, /*use_region_ec=*/false, hg, s1 | s2);
 
-          DpPlanEntry inlj =
-              make_base_entry(li, r_best_idx, DpJoinAlgo::INLJ);
+          DpPlanEntry inlj = make_base_entry(li, r_best_idx, DpJoinAlgo::INLJ);
           inlj.est = CostEstimate{out_rows, *inlj_cost, lp.est.startup_cost};
           inlj.flip_children = false;
           inlj.parallel_eligible = false;
@@ -1168,8 +1150,7 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
           const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
               inlj_props, /*use_region_ec=*/false, hg, s1 | s2);
 
-          DpPlanEntry inlj =
-              make_base_entry(l_best_idx, ri, DpJoinAlgo::INLJ);
+          DpPlanEntry inlj = make_base_entry(l_best_idx, ri, DpJoinAlgo::INLJ);
           inlj.est = CostEstimate{out_rows, *inlj_cost, rp.est.startup_cost};
           inlj.flip_children = true;
           inlj.parallel_eligible = false;

@@ -66,7 +66,8 @@ namespace rocksql {
     for (size_t i = 0; i < table.columns.size(); ++i) {
       stack_types[i] = table.columns[i].type;
     }
-    full_schema = std::span<const LogicalType>(stack_types, table.columns.size());
+    full_schema =
+        std::span<const LogicalType>(stack_types, table.columns.size());
   } else {
     heap_types.reserve(table.columns.size());
     for (const ColumnDef& col : table.columns) {

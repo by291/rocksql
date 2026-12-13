@@ -65,14 +65,19 @@ class StorageWriteBatch;
 // Lightweight atomic pipeline counters summarizing Group Commit batching
 // efficiency, Stage 2 WAL fsync coalescing, and error counts.
 struct CommitPipelineStats {
-  uint64_t total_batches = 0;        // Total durable WriteBatches submitted (DML + barrier)
-  uint64_t coalesced_batches = 0;    // Batches containing >= 2 committed transactions
-  uint64_t committed_txns = 0;       // Total durable transactions committed via pipeline
-  uint64_t barrier_batches = 0;      // Solo barrier commits (DDL overlay)
-  uint64_t max_batch_size = 0;       // High-water mark of committed txns in a single batch
-  uint64_t failed_batches = 0;       // WriteBatch or SyncWAL I/O failures
-  uint64_t wal_sync_calls = 0;       // Physical `SyncWAL()` / synced writes issued
-  uint64_t coalesced_wal_syncs = 0;  // Stage 2 batches covered by an earlier coalesced `SyncWAL()`
+  uint64_t total_batches =
+      0;  // Total durable WriteBatches submitted (DML + barrier)
+  uint64_t coalesced_batches =
+      0;  // Batches containing >= 2 committed transactions
+  uint64_t committed_txns =
+      0;  // Total durable transactions committed via pipeline
+  uint64_t barrier_batches = 0;  // Solo barrier commits (DDL overlay)
+  uint64_t max_batch_size =
+      0;  // High-water mark of committed txns in a single batch
+  uint64_t failed_batches = 0;  // WriteBatch or SyncWAL I/O failures
+  uint64_t wal_sync_calls = 0;  // Physical `SyncWAL()` / synced writes issued
+  uint64_t coalesced_wal_syncs =
+      0;  // Stage 2 batches covered by an earlier coalesced `SyncWAL()`
 };
 
 class TxnManager {
@@ -190,8 +195,8 @@ class TxnManager {
   // RocksDB's strict-`<` `full_history_ts_low` boundary reclaims tombstones and
   // deferred-drop `DeleteRange`s at `ts == expected_ts` immediately. Always
   // returns a Dekker-safe `gc_ts_low <= every active or future read_ts`.
-  [[nodiscard]] uint64_t TryAdvanceIdleWatermarkForGc(
-      uint64_t expected_ts, bool force_bump = false);
+  [[nodiscard]] uint64_t TryAdvanceIdleWatermarkForGc(uint64_t expected_ts,
+                                                      bool force_bump = false);
 
   // Returns true iff any transaction committed a table row write, `TRUNCATE`,
   // or destructive table rewrite on `table_id` with `commit_ts > read_ts`.
@@ -205,8 +210,7 @@ class TxnManager {
   void SetBeforeWriteBatchHookForTest(
       std::function<Status(size_t batch_txn_count)> hook);
   void SetBeforeStage2HookForTest(std::function<void(uint64_t max_ts)> hook);
-  void SetBeforeWalSyncHookForTest(
-      std::function<Status(uint64_t max_ts)> hook);
+  void SetBeforeWalSyncHookForTest(std::function<Status(uint64_t max_ts)> hook);
 
   // Invoked right before `engine_->WriteBatch` of each chunk (`chunk_idx = 0,
   // 1, ...`) during Pass 2 streaming large-txn pre-write.
@@ -399,7 +403,7 @@ class TxnManager {
 
   // Adaptive sync coalescing telemetry (guarded by `wal_sync_mu_`; atomic
   // mirrors read lock-free by Stage 1 / `AcquireLeadershipOrWait`):
-  uint64_t ema_wal_sync_us_ = 0;        // EWMA of `engine_->SyncWAL()` wall time
+  uint64_t ema_wal_sync_us_ = 0;  // EWMA of `engine_->SyncWAL()` wall time
   uint64_t last_synced_wave_txns_ = 0;  // txns covered by last completed sync
   std::chrono::steady_clock::time_point last_sync_complete_tp_{};
   bool has_completed_wal_sync_ = false;

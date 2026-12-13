@@ -110,9 +110,9 @@ struct ParallelTaskGroup {
           std::string("CooperativeScheduler worker threw exception: ") +
               ex.what()));
     } catch (...) {
-      RecordFailure(Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "CooperativeScheduler worker threw unknown exception"));
+      RecordFailure(
+          Status::Error(SqlState::INTERNAL_ERROR,
+                        "CooperativeScheduler worker threw unknown exception"));
     }
   }
 };
@@ -128,7 +128,9 @@ std::chrono::milliseconds ResolveIdleTimeout(uint64_t timeout_ms) noexcept {
 
 namespace scheduler_detail {
 
-WorkerTlsState& TlsState() noexcept { return g_tls_state; }
+WorkerTlsState& TlsState() noexcept {
+  return g_tls_state;
+}
 
 }  // namespace scheduler_detail
 
@@ -283,7 +285,9 @@ CooperativeScheduler::CooperativeScheduler(CooperativeSchedulerConfig cfg) {
   }
 }
 
-CooperativeScheduler::~CooperativeScheduler() { Stop(); }
+CooperativeScheduler::~CooperativeScheduler() {
+  Stop();
+}
 
 void CooperativeScheduler::EnsureStarted() {
   std::vector<SpawnTicket> tickets;
@@ -318,9 +322,8 @@ void CooperativeScheduler::Stop() {
 
     // Wait for any in-flight spawns or worker-side reaps started before
     // `stopping_ = true` so `workers_` contains every live or retiring handle.
-    lifecycle_cv_.wait(lk, [this]() {
-      return pending_spawns_ == 0 && pending_reaps_ == 0;
-    });
+    lifecycle_cv_.wait(
+        lk, [this]() { return pending_spawns_ == 0 && pending_reaps_ == 0; });
     exited_worker_ids_.clear();
     slow_hints_.exited_workers_pending.store(0u, std::memory_order_seq_cst);
   }
@@ -620,7 +623,8 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
   }
 
   if (saturated_general) {
-    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "scheduler_max_threads_saturated",
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000,
+                        "scheduler_max_threads_saturated",
                         KV("lane", "general"), KV("threads", gen_threads_snap),
                         KV("max_threads", max_threads_snap));
   }

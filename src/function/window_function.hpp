@@ -40,17 +40,28 @@ enum class WindowFuncKind {
 // window functions (returns `std::nullopt` for aggregates and scalars).
 [[nodiscard]] constexpr std::optional<WindowFuncKind> LookupDedicatedWindowFunc(
     std::string_view lower_name) noexcept {
-  if (lower_name == "row_number") return WindowFuncKind::ROW_NUMBER;
-  if (lower_name == "rank") return WindowFuncKind::RANK;
-  if (lower_name == "dense_rank") return WindowFuncKind::DENSE_RANK;
-  if (lower_name == "ntile") return WindowFuncKind::NTILE;
-  if (lower_name == "percent_rank") return WindowFuncKind::PERCENT_RANK;
-  if (lower_name == "cume_dist") return WindowFuncKind::CUME_DIST;
-  if (lower_name == "lag") return WindowFuncKind::LAG;
-  if (lower_name == "lead") return WindowFuncKind::LEAD;
-  if (lower_name == "first_value") return WindowFuncKind::FIRST_VALUE;
-  if (lower_name == "last_value") return WindowFuncKind::LAST_VALUE;
-  if (lower_name == "nth_value") return WindowFuncKind::NTH_VALUE;
+  if (lower_name == "row_number")
+    return WindowFuncKind::ROW_NUMBER;
+  if (lower_name == "rank")
+    return WindowFuncKind::RANK;
+  if (lower_name == "dense_rank")
+    return WindowFuncKind::DENSE_RANK;
+  if (lower_name == "ntile")
+    return WindowFuncKind::NTILE;
+  if (lower_name == "percent_rank")
+    return WindowFuncKind::PERCENT_RANK;
+  if (lower_name == "cume_dist")
+    return WindowFuncKind::CUME_DIST;
+  if (lower_name == "lag")
+    return WindowFuncKind::LAG;
+  if (lower_name == "lead")
+    return WindowFuncKind::LEAD;
+  if (lower_name == "first_value")
+    return WindowFuncKind::FIRST_VALUE;
+  if (lower_name == "last_value")
+    return WindowFuncKind::LAST_VALUE;
+  if (lower_name == "nth_value")
+    return WindowFuncKind::NTH_VALUE;
   return std::nullopt;
 }
 
@@ -91,8 +102,7 @@ enum class WindowFuncKind {
 [[nodiscard]] constexpr bool WindowFuncUsesFrame(WindowFuncKind kind) noexcept {
   return kind == WindowFuncKind::FIRST_VALUE ||
          kind == WindowFuncKind::LAST_VALUE ||
-         kind == WindowFuncKind::NTH_VALUE ||
-         kind == WindowFuncKind::AGGREGATE;
+         kind == WindowFuncKind::NTH_VALUE || kind == WindowFuncKind::AGGREGATE;
 }
 
 }  // namespace rocksql

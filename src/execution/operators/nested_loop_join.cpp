@@ -74,15 +74,16 @@ NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
     : tracker(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
                                /*is_spillable=*/false)),
       probe_spill_tracker(MakeOperatorPool(
-          ctx,
-          CanSpillNljContext(ctx) ? ctx->config.work_mem_bytes : 0u,
+          ctx, CanSpillNljContext(ctx) ? ctx->config.work_mem_bytes : 0u,
           CanSpillNljContext(ctx) && ctx->config.work_mem_bytes > 0u)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
       spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}) {}
 
-NestedLoopJoinState::~NestedLoopJoinState() noexcept { Cleanup(); }
+NestedLoopJoinState::~NestedLoopJoinState() noexcept {
+  Cleanup();
+}
 
 void NestedLoopJoinState::ReportTelemetry() noexcept {
   if (telemetry == nullptr || plan_node == nullptr) {
@@ -127,10 +128,9 @@ Status NestedLoopJoinState::SpillProbeOutputToDisk() {
   }
 
   SpillEngine* engine = SpillEngineForExec(exec_ctx);
-  std::string dir =
-      (engine != nullptr && !engine->spill_dir().empty())
-          ? engine->spill_dir()
-          : spill_dir;
+  std::string dir = (engine != nullptr && !engine->spill_dir().empty())
+                        ? engine->spill_dir()
+                        : spill_dir;
   if (dir.empty() && exec_ctx != nullptr) {
     dir = exec_ctx->config.spill_dir;
   }
@@ -184,8 +184,8 @@ Status NestedLoopJoinState::AppendProbeOutputChunk(const DataChunk& chunk) {
   const bool can_spill = CanSpillProbeOutput();
   for (size_t r = 0; r < row_count; ++r) {
     if (probe_spilled) {
-      if (Status st = probe_output_layout.SerializeChunkRow(chunk, r,
-                                                            &probe_ser_buf);
+      if (Status st =
+              probe_output_layout.SerializeChunkRow(chunk, r, &probe_ser_buf);
           !st.ok()) {
         return st;
       }
@@ -202,8 +202,8 @@ Status NestedLoopJoinState::AppendProbeOutputChunk(const DataChunk& chunk) {
         if (Status spill_st = SpillProbeOutputToDisk(); !spill_st.ok()) {
           return spill_st;
         }
-        if (Status st = probe_output_layout.SerializeChunkRow(chunk, r,
-                                                              &probe_ser_buf);
+        if (Status st =
+                probe_output_layout.SerializeChunkRow(chunk, r, &probe_ser_buf);
             !st.ok()) {
           return st;
         }
@@ -270,9 +270,8 @@ NestedLoopBuildSink::NestedLoopBuildSink(
 
 Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "NestedLoopBuildSink::Consume called with null state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "NestedLoopBuildSink::Consume called with null state");
   }
 
   if (chunk.column_count() != state_->right_types.size()) {
@@ -302,11 +301,10 @@ Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
     const size_t need_rows =
         static_cast<size_t>(state_->right_tuples->RowCount());
     if (need_rows > state_->right_matched.capacity()) {
-      const size_t target_cap = std::max(
-          need_rows,
-          state_->right_matched.capacity() == 0
-              ? size_t{64}
-              : state_->right_matched.capacity() * 2u);
+      const size_t target_cap =
+          std::max(need_rows, state_->right_matched.capacity() == 0
+                                  ? size_t{64}
+                                  : state_->right_matched.capacity() * 2u);
       const uint64_t want = static_cast<uint64_t>(target_cap);
       if (want > state_->tracked_matched_bytes) {
         const uint64_t delta = want - state_->tracked_matched_bytes;
@@ -544,7 +542,8 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteMark(const DataChunk& input,
   }
 
   // Unconditional 2VL `EXISTS` against non-empty right: always `TRUE`.
-  if (condition_ == nullptr && (!mark_null_aware_ || mark_test_expr_ == nullptr)) {
+  if (condition_ == nullptr &&
+      (!mark_null_aware_ || mark_test_expr_ == nullptr)) {
     for (size_t r = 0; r < input_count; ++r) {
       CopyChunkRowToChunk(input, r, output, r, 0);
       mark_out.SetBool(r, true);
@@ -1000,9 +999,8 @@ NestedLoopProbeSink::NestedLoopProbeSink(
 
 Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "NestedLoopProbeSink::Consume called with null state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "NestedLoopProbeSink::Consume called with null state");
   }
 
   if (exec_ctx_ != nullptr) {
@@ -1071,7 +1069,9 @@ NestedLoopUnmatchedSource::NestedLoopUnmatchedSource(
     std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
 
-NestedLoopUnmatchedSource::~NestedLoopUnmatchedSource() noexcept { Close(); }
+NestedLoopUnmatchedSource::~NestedLoopUnmatchedSource() noexcept {
+  Close();
+}
 
 Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
   if (chunk == nullptr || state_ == nullptr || !state_->build_finalized ||

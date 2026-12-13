@@ -179,8 +179,7 @@ Result<Value> RowCodec::DecodeCellValue(LogicalType type,
 }
 
 Result<std::vector<Value>> RowCodec::DecodeRow(
-    std::string_view raw_val,
-    std::span<const LogicalType> schema,
+    std::string_view raw_val, std::span<const LogicalType> schema,
     std::span<const uint32_t> projected_col_indices) {
   std::vector<Value> result;
   result.reserve(projected_col_indices.size());

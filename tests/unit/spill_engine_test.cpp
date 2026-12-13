@@ -182,7 +182,8 @@ TEST(SpillEngineTest, PerPoolO1LruEvictsOldestUnpinnedAndTracksLiveDisk) {
                             MemoryClass::STANDARD);
 
   const std::vector<uint8_t> b_payload = MakeCompressiblePayload(4 * kKiB, 99);
-  auto b_res = engine.CreateBlock(b_payload, &pool_b, SpillCompressionCodec::LZ4);
+  auto b_res =
+      engine.CreateBlock(b_payload, &pool_b, SpillCompressionCodec::LZ4);
   ASSERT_TRUE(b_res.ok()) << b_res.status().message();
   SpillBlockHandle b_handle(&engine, b_res.value());
   EXPECT_EQ(pool_b.UsedBytes(), 4 * kKiB);
@@ -378,8 +379,7 @@ TEST(SpillEngineTest, ConcurrentEvictVsDestroyAndPoolTeardown) {
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
 
-  const std::vector<uint8_t> payload =
-      MakeCompressiblePayload(64 * kKiB, 0x3C);
+  const std::vector<uint8_t> payload = MakeCompressiblePayload(64 * kKiB, 0x3C);
 
   constexpr int kRounds = 40;
   for (int r = 0; r < kRounds; ++r) {
@@ -388,8 +388,8 @@ TEST(SpillEngineTest, ConcurrentEvictVsDestroyAndPoolTeardown) {
     {
       auto pool = std::make_unique<OperatorMemoryPool>(
           &root, 128 * kKiB, /*is_spillable=*/true, MemoryClass::STANDARD);
-      auto id_res = engine.CreateBlock(payload, pool.get(),
-                                       SpillCompressionCodec::ZSTD);
+      auto id_res =
+          engine.CreateBlock(payload, pool.get(), SpillCompressionCodec::ZSTD);
       ASSERT_TRUE(id_res.ok()) << id_res.status().message();
       const SpillBlockId id = id_res.value();
 
@@ -564,9 +564,8 @@ TEST(SpillEngineTest, SpillStreamScratchUsesForceReserveAndReleasesOnReset) {
   std::vector<std::string> expected;
   size_t total_payload = 0;
   for (int i = 0; i < 64; ++i) {
-    std::string rec =
-        "rec_" + std::to_string(i) + "_" +
-        std::string(4096, static_cast<char>('A' + (i % 26)));
+    std::string rec = "rec_" + std::to_string(i) + "_" +
+                      std::string(4096, static_cast<char>('A' + (i % 26)));
     total_payload += rec.size();
     expected.push_back(std::move(rec));
     ASSERT_TRUE(stream.AppendRecord(expected.back()).ok());
@@ -617,10 +616,9 @@ TEST(SpillEngineTest, WriteRateLimiterPacesBurst) {
     ASSERT_TRUE(stream.AppendRecord(chunk).ok());
   }
   ASSERT_TRUE(stream.Flush().ok());
-  const auto elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - start)
-          .count();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
 
   EXPECT_GE(elapsed_ms, 100);
   EXPECT_LT(elapsed_ms, 10000);
@@ -638,10 +636,9 @@ TEST(SpillEngineTest, WriteRateLimiterPacesBurst) {
   });
   const auto cancel_start = std::chrono::steady_clock::now();
   slow_engine.ThrottleWrite(1024 * kKiB, &cancel);
-  const auto cancel_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - cancel_start)
-          .count();
+  const auto cancel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - cancel_start)
+                             .count();
   canceller.join();
   EXPECT_LT(cancel_ms, 500);
 }
@@ -789,8 +786,8 @@ TEST(SpillEngineTest, SpillBackingFileLazyOpenSharedWritersAndQuotaRollback) {
   // 1. Lazy open: empty writers sharing a backing file open 0 OS files.
   {
     SpillEngine engine(dir.string());
-    auto shared_file =
-        std::make_shared<SpillBackingFile>(dir.string(), "shared_empty", &engine);
+    auto shared_file = std::make_shared<SpillBackingFile>(
+        dir.string(), "shared_empty", &engine);
     PartitionedSpillWriter w1;
     PartitionedSpillWriter w2;
     w1.Init(16, dir.string(), "unused1", SpillCompressionCodec::LZ4, &engine,
@@ -900,8 +897,8 @@ TEST(SpillEngineTest, SpillBackingFileLazyOpenSharedWritersAndQuotaRollback) {
     // cleanly on second flush, then closed symmetrically on writer reset.
     {
       PartitionedSpillWriter writer;
-      writer.Init(4, dir.string(), "quota_partial",
-                  SpillCompressionCodec::NONE, &tiny_engine, nullptr);
+      writer.Init(4, dir.string(), "quota_partial", SpillCompressionCodec::NONE,
+                  &tiny_engine, nullptr);
       ASSERT_TRUE(writer.AppendRecord(0, std::string(100, 'A')).ok());
       ASSERT_TRUE(writer.FlushPartition(0).ok());
       const uint64_t live_after_first = tiny_engine.GetStats().live_disk_bytes;
@@ -1024,7 +1021,8 @@ TEST(SpillEngineTest,
   // 1. O(1) multi-segment Append, adjacent-file coalescing, self-append, empty
   //    append, and Reader move safety across both RAW and LZ4 extents.
   {
-    auto file_a = std::make_shared<SpillBackingFile>(dir.string(), "fa", &engine);
+    auto file_a =
+        std::make_shared<SpillBackingFile>(dir.string(), "fa", &engine);
     PartitionedSpillWriter wa1;
     PartitionedSpillWriter wa2;
     PartitionedSpillWriter wb;
@@ -1157,13 +1155,14 @@ TEST(SpillEngineTest,
     expect_bad_extent(SpillBlockExtent{0, good_ext.disk_bytes, 0});
     // (c) raw_bytes > kMaxFrameRawBytes (must fail before allocation!)
     expect_bad_extent(SpillBlockExtent{
-        0, 0x7FFFFFFFu, static_cast<uint32_t>(SpillStream::kMaxFrameRawBytes + 1)});
+        0, 0x7FFFFFFFu,
+        static_cast<uint32_t>(SpillStream::kMaxFrameRawBytes + 1)});
     // (d) disk_bytes > 9 + raw_bytes
-    expect_bad_extent(SpillBlockExtent{
-        0,
-        static_cast<uint32_t>(SpillStream::kFrameHeaderBytes +
-                              good_ext.raw_bytes + 1),
-        good_ext.raw_bytes});
+    expect_bad_extent(
+        SpillBlockExtent{0,
+                         static_cast<uint32_t>(SpillStream::kFrameHeaderBytes +
+                                               good_ext.raw_bytes + 1),
+                         good_ext.raw_bytes});
     // (e) header raw_len != extent raw_bytes
     expect_bad_extent(
         SpillBlockExtent{0, good_ext.disk_bytes, good_ext.raw_bytes + 4});
@@ -1252,9 +1251,8 @@ TEST(SpillEngineTest,
   EXPECT_EQ(tracker.SpillCount(), 2u);
   EXPECT_EQ(tracker.SpilledBytesDisk(),
             writer.TotalDiskBytes(0) + writer.TotalDiskBytes(2));
-  EXPECT_EQ(tracker.SpilledBytesRaw(),
-            writer.TotalUncompressedBytes(0) +
-                writer.TotalUncompressedBytes(2));
+  EXPECT_EQ(tracker.SpilledBytesRaw(), writer.TotalUncompressedBytes(0) +
+                                           writer.TotalUncompressedBytes(2));
 
   // Second NewPartitionReader(0) sees Wave 1 + Wave 2 seamlessly.
   {

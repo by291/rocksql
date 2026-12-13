@@ -36,7 +36,8 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
     std::vector<LogicalType> outer_types, std::vector<LogicalType> inner_types,
     std::vector<LogicalType> output_types,
     std::shared_ptr<const TableCatalogEntry> inner_table,
-    PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+    PhysicalIndexScanSpec inner_spec,
+    std::vector<uint32_t> inner_projected_cols,
     std::unique_ptr<PhysicalExpr> inner_residual_filter,
     std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
@@ -131,7 +132,9 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
   }
 }
 
-IndexNestedLoopProbeOp::~IndexNestedLoopProbeOp() { Close(); }
+IndexNestedLoopProbeOp::~IndexNestedLoopProbeOp() {
+  Close();
+}
 
 void IndexNestedLoopProbeOp::ReleaseChunkRangeRefs() noexcept {
   for (EvaluatedRangeVectors& ev : chunk_range_vecs_) {
@@ -309,7 +312,8 @@ void IndexNestedLoopProbeOp::AppendMatchedRow(const DataChunk& outer_chunk,
   const size_t outer_cols = outer_types_.size();
   if (join_type_ == JoinType::SEMI || join_type_ == JoinType::ANTI) {
     for (size_t c = 0; c < outer_cols; ++c) {
-      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+      output->data(c).SetValue(out_row,
+                               outer_chunk.data(c).GetValue(outer_row));
     }
     return;
   }
@@ -317,7 +321,8 @@ void IndexNestedLoopProbeOp::AppendMatchedRow(const DataChunk& outer_chunk,
   const size_t inner_cols = inner_types_.size();
   if (output_outer_first_) {
     for (size_t c = 0; c < outer_cols; ++c) {
-      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+      output->data(c).SetValue(out_row,
+                               outer_chunk.data(c).GetValue(outer_row));
     }
     for (size_t c = 0; c < inner_cols; ++c) {
       output->data(outer_cols + c)
@@ -325,7 +330,8 @@ void IndexNestedLoopProbeOp::AppendMatchedRow(const DataChunk& outer_chunk,
     }
   } else {
     for (size_t c = 0; c < inner_cols; ++c) {
-      output->data(c).SetValue(out_row, inner_chunk_.data(c).GetValue(inner_row));
+      output->data(c).SetValue(out_row,
+                               inner_chunk_.data(c).GetValue(inner_row));
     }
     for (size_t c = 0; c < outer_cols; ++c) {
       output->data(inner_cols + c)
@@ -340,7 +346,8 @@ void IndexNestedLoopProbeOp::AppendUnmatchedOuterRow(
   const size_t outer_cols = outer_types_.size();
   if (join_type_ == JoinType::ANTI) {
     for (size_t c = 0; c < outer_cols; ++c) {
-      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+      output->data(c).SetValue(out_row,
+                               outer_chunk.data(c).GetValue(outer_row));
     }
     return;
   }
@@ -348,7 +355,8 @@ void IndexNestedLoopProbeOp::AppendUnmatchedOuterRow(
   const size_t inner_cols = inner_types_.size();
   if (output_outer_first_) {
     for (size_t c = 0; c < outer_cols; ++c) {
-      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+      output->data(c).SetValue(out_row,
+                               outer_chunk.data(c).GetValue(outer_row));
     }
     for (size_t c = 0; c < inner_cols; ++c) {
       output->data(outer_cols + c).SetNull(out_row);
@@ -440,9 +448,9 @@ Result<OperatorResult> IndexNestedLoopProbeOp::Execute(const DataChunk& input,
 
     while (outer_cursor_ < input.size() && out_count < out_cap) {
       const uint32_t ir = bka_outer_to_inner_[outer_cursor_];
-      bool matched = (ir != PhysicalIndexScan::kNoMatch) &&
-                     (ir >= inner_filter_passed_.size() ||
-                      inner_filter_passed_[ir] != 0);
+      bool matched =
+          (ir != PhysicalIndexScan::kNoMatch) &&
+          (ir >= inner_filter_passed_.size() || inner_filter_passed_[ir] != 0);
 
       if (matched && residual_condition_ != nullptr) {
         auto res_ok = EvaluateJoinResidual(input, outer_cursor_, ir);

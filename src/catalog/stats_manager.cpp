@@ -107,8 +107,7 @@ void WidenPkBounds(const std::string& src_min, const std::string& src_max,
     if ((p.ndv == 0) != (matched->ndv == 0)) {
       return true;
     }
-    if (p.ndv > 0 &&
-        (matched->ndv >= p.ndv * 2 || p.ndv >= matched->ndv * 2)) {
+    if (p.ndv > 0 && (matched->ndv >= p.ndv * 2 || p.ndv >= matched->ndv * 2)) {
       return true;
     }
 
@@ -117,7 +116,8 @@ void WidenPkBounds(const std::string& src_min, const std::string& src_max,
     }
 
     const double prev_top_mcv = p.mcv.empty() ? 0.0 : p.mcv[0].freq;
-    const double next_top_mcv = matched->mcv.empty() ? 0.0 : matched->mcv[0].freq;
+    const double next_top_mcv =
+        matched->mcv.empty() ? 0.0 : matched->mcv[0].freq;
     if (std::abs(prev_top_mcv - next_top_mcv) >= 0.05) {
       return true;
     }
@@ -257,8 +257,8 @@ Status StatsManager::LoadFromDisk(
         continue;
       }
 
-      auto dec_res = catalog_detail::DeserializeTableStatsProto(iter->Value(),
-                                                              *tbl_it->second);
+      auto dec_res = catalog_detail::DeserializeTableStatsProto(
+          iter->Value(), *tbl_it->second);
       if (!dec_res.ok()) {
         // Corrupt statistics payload must never brick startup; warn and skip so
         // `ANALYZE` can rebuild cleanly.
@@ -691,8 +691,7 @@ Status StatsManager::UpdateTableStats(
     const bool slot_invalidated =
         slot->dropped ||
         (initial_slot != nullptr &&
-         (slot != initial_slot ||
-          slot->reset_generation != initial_reset_gen));
+         (slot != initial_slot || slot->reset_generation != initial_reset_gen));
     if (!slot_invalidated) {
       const uint64_t total_mods =
           slot->total_modifications.load(std::memory_order_relaxed);
@@ -701,11 +700,10 @@ Status StatsManager::UpdateTableStats(
 
       uint64_t prev_analyzed =
           slot->analyzed_at_modifications.load(std::memory_order_relaxed);
-      while (prev_analyzed < target_analyzed_at &&
-             !slot->analyzed_at_modifications.compare_exchange_weak(
-                 prev_analyzed, target_analyzed_at,
-                 std::memory_order_relaxed)) {
-      }
+      while (
+          prev_analyzed < target_analyzed_at &&
+          !slot->analyzed_at_modifications.compare_exchange_weak(
+              prev_analyzed, target_analyzed_at, std::memory_order_relaxed)) {}
 
       if (analyzed_read_ts.has_value()) {
         // Advance `last_analyzed_read_ts` monotonically and rebuild
@@ -791,11 +789,11 @@ Status StatsManager::UpdateTableStats(
   // `ANALYZE` cannot reload a stale pre-`ANALYZE` `live_row_delta` and
   // double-count rows on recovery.
   if (persist_mut && slot != nullptr) {
-    if (Status mut_st = engine_->PutSys(
-            StatsMutKey(tid),
-            EncodeMutationRecord(persist_total, persist_analyzed,
-                                 persist_delta),
-            /*sync_wal=*/false);
+    if (Status mut_st =
+            engine_->PutSys(StatsMutKey(tid),
+                            EncodeMutationRecord(
+                                persist_total, persist_analyzed, persist_delta),
+                            /*sync_wal=*/false);
         !mut_st.ok()) {
       LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
                  "stats_sys_persist_failed", mut_st, KV("op", "put_mutation"),
@@ -1146,7 +1144,8 @@ std::vector<uint32_t> StatsManager::GetTablesDueForAutoAnalyze(
           slot->total_modifications.load(std::memory_order_relaxed);
       const uint64_t analyzed_at =
           slot->analyzed_at_modifications.load(std::memory_order_relaxed);
-      const uint64_t pending = (total >= analyzed_at) ? (total - analyzed_at) : 0;
+      const uint64_t pending =
+          (total >= analyzed_at) ? (total - analyzed_at) : 0;
       if (pending > 0 && pending >= threshold) {
         candidates.emplace_back(tid, pending);
       }

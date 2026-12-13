@@ -101,7 +101,8 @@ TEST_F(SchemaViewOverlayTest, SqlStatesAndProtoCodecRoundTrip) {
   ASSERT_TRUE(view_dec.ok()) << view_dec.status().message();
   EXPECT_EQ(view_dec.value(), view);
 
-  EXPECT_FALSE(catalog_detail::DeserializeViewProto(view_proto.value(), 6).ok());
+  EXPECT_FALSE(
+      catalog_detail::DeserializeViewProto(view_proto.value(), 6).ok());
 }
 
 TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
@@ -125,11 +126,10 @@ TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
     EXPECT_EQ(view.GetSchemaOid("app"), PgSchemaOid(2u));
 
     // Duplicate fails with `42P06`, `IF NOT EXISTS` succeeds idempotently.
-    EXPECT_EQ(
-        catalog_->CreateSchemaInTxn("app", false, txn.get())
-            .status()
-            .sql_state(),
-        SqlState::DUPLICATE_SCHEMA);
+    EXPECT_EQ(catalog_->CreateSchemaInTxn("app", false, txn.get())
+                  .status()
+                  .sql_state(),
+              SqlState::DUPLICATE_SCHEMA);
     EXPECT_TRUE(catalog_->CreateSchemaInTxn("app", true, txn.get()).ok());
 
     // Savepoint rollback unwinds uncommitted schema creation.
@@ -173,9 +173,10 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
         ColumnDef{1, "name", LogicalType{TypeId::TEXT}, true},
     };
     treq.pk_column_names = {"id"};
-    treq.unique_constraints = {CreateTableUniqueSpec{"items_name_key", {"name"}}};
-    treq.auto_sequences = {
-        CreateTableAutoSeqSpec{0, /*is_identity=*/false, CreateSequenceRequest{}}};
+    treq.unique_constraints = {
+        CreateTableUniqueSpec{"items_name_key", {"name"}}};
+    treq.auto_sequences = {CreateTableAutoSeqSpec{0, /*is_identity=*/false,
+                                                  CreateSequenceRequest{}}};
 
     auto tbl_res = catalog_->CreateTableInTxn(treq, txn.get());
     ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
@@ -244,17 +245,15 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     dup_req.view_name = "t";
     dup_req.query_sql = "SELECT id FROM public.t";
     dup_req.columns = {ViewColumnDef{"id", LogicalType{TypeId::INT4}}};
-    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::DUPLICATE_TABLE);
+    EXPECT_EQ(
+        catalog_->CreateViewInTxn(dup_req, txn.get()).status().sql_state(),
+        SqlState::DUPLICATE_TABLE);
 
     // `CREATE OR REPLACE VIEW t` against a base table returns `42809`.
     dup_req.or_replace = true;
-    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::WRONG_OBJECT_TYPE);
+    EXPECT_EQ(
+        catalog_->CreateViewInTxn(dup_req, txn.get()).status().sql_state(),
+        SqlState::WRONG_OBJECT_TYPE);
 
     // Create view `v1` depending on `t(id)`.
     CreateViewRequest v1_req;
@@ -272,10 +271,9 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     // Table cannot collide with existing view `v1`.
     CreateTableRequest dup_tbl = treq;
     dup_tbl.table_name = "v1";
-    EXPECT_EQ(catalog_->CreateTableInTxn(dup_tbl, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::DUPLICATE_TABLE);
+    EXPECT_EQ(
+        catalog_->CreateTableInTxn(dup_tbl, txn.get()).status().sql_state(),
+        SqlState::DUPLICATE_TABLE);
 
     // `CREATE OR REPLACE VIEW v1` appending trailing column keeps `v1_id`.
     CreateViewRequest v1_rep = v1_req;
@@ -291,17 +289,15 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     // Dropping a column or changing column type/name fails with `42P16`.
     CreateViewRequest bad_drop = v1_req;
     bad_drop.or_replace = true;
-    EXPECT_EQ(catalog_->CreateViewInTxn(bad_drop, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::INVALID_TABLE_DEFINITION);
+    EXPECT_EQ(
+        catalog_->CreateViewInTxn(bad_drop, txn.get()).status().sql_state(),
+        SqlState::INVALID_TABLE_DEFINITION);
 
     CreateViewRequest bad_type = v1_rep;
     bad_type.columns[0].type = LogicalType{TypeId::INT8};
-    EXPECT_EQ(catalog_->CreateViewInTxn(bad_type, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::INVALID_TABLE_DEFINITION);
+    EXPECT_EQ(
+        catalog_->CreateViewInTxn(bad_type, txn.get()).status().sql_state(),
+        SqlState::INVALID_TABLE_DEFINITION);
 
     // Create nested view `v2` depending on `v1`.
     CreateViewRequest v2_req;
@@ -318,10 +314,9 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     // Cyclic replacement `v1 -> v2` rejected with `42P16`.
     CreateViewRequest cyc_req = v1_rep;
     cyc_req.dep_view_ids = {v2_id};
-    EXPECT_EQ(catalog_->CreateViewInTxn(cyc_req, txn.get())
-                  .status()
-                  .sql_state(),
-              SqlState::INVALID_TABLE_DEFINITION);
+    EXPECT_EQ(
+        catalog_->CreateViewInTxn(cyc_req, txn.get()).status().sql_state(),
+        SqlState::INVALID_TABLE_DEFINITION);
 
     // Dependency checks block `DropTableInTxn(t)`, `DropViewInTxn(v1)`, and
     // `RenameViewInTxn(v1)`.
@@ -331,10 +326,9 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     EXPECT_EQ(
         catalog_->DropViewInTxn("public", "v1", false, txn.get()).sql_state(),
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
-    EXPECT_EQ(
-        catalog_->RenameViewInTxn("public", "v1", "v1_new", txn.get())
-            .sql_state(),
-        SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+    EXPECT_EQ(catalog_->RenameViewInTxn("public", "v1", "v1_new", txn.get())
+                  .sql_state(),
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
     // `DROP VIEW t` returns `42809` even with `IF EXISTS`.
     EXPECT_EQ(
@@ -428,10 +422,9 @@ TEST_F(SchemaViewOverlayTest, CatalogViewSearchPathResolutionAndShadowing) {
     EXPECT_EQ(rel.value().schema_name, "s2");
 
     // Explicit missing schema returns `3F000`.
-    EXPECT_EQ(view.ResolveRelation("missing_sch", "shared")
-                  .status()
-                  .sql_state(),
-              SqlState::INVALID_SCHEMA_NAME);
+    EXPECT_EQ(
+        view.ResolveRelation("missing_sch", "shared").status().sql_state(),
+        SqlState::INVALID_SCHEMA_NAME);
   }
 
   // Empty/non-existent search path rejects creation with `3F000`.

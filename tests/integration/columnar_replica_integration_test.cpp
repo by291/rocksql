@@ -363,8 +363,9 @@ TEST(ColumnarReplicaIntegrationTest,
   bool dropped_pad4 = false;
 
   auto insert_pk_batch = [&](int count) {
-    std::string sql = "INSERT INTO diff_pk (id, grp, val, score, flag, dt, "
-                      "tag, pad1, pad2, pad3";
+    std::string sql =
+        "INSERT INTO diff_pk (id, grp, val, score, flag, dt, "
+        "tag, pad1, pad2, pad3";
     if (!dropped_pad4) {
       sql += ", pad4";
     }
@@ -386,10 +387,9 @@ TEST(ColumnarReplicaIntegrationTest,
              MakeSqlNullableBigint(rng, -50000, 50000, 10) + ", " +
              MakeSqlNullableFloat8(rng, 12) + ", " +
              MakeSqlNullableBool(rng, 10) + ", " +
-             MakeSqlNullableDate(rng, 10) + ", " +
-             MakeSqlNullableTag(rng, 15) + ", '" + MakeWideText(rng(), 96) +
-             "', '" + MakeWideText(rng(), 96) + "', '" +
-             MakeWideText(rng(), 96) + "'";
+             MakeSqlNullableDate(rng, 10) + ", " + MakeSqlNullableTag(rng, 15) +
+             ", '" + MakeWideText(rng(), 96) + "', '" +
+             MakeWideText(rng(), 96) + "', '" + MakeWideText(rng(), 96) + "'";
       if (!dropped_pad4) {
         sql += ", '" + MakeWideText(rng(), 96) + "'";
       }
@@ -449,19 +449,17 @@ TEST(ColumnarReplicaIntegrationTest,
         "ORDER BY id LIMIT 40",
         true, /*require_columnar_plan=*/false);
 
-    AssertDifferentialParity(
-        sess.get(),
-        "SELECT id, grp, val, tag FROM diff_pk "
-        "WHERE grp IN (1, 4, 9, 14) AND tag IS NOT NULL "
-        "ORDER BY tag, id DESC LIMIT 30",
-        true, require_columnar_plan);
+    AssertDifferentialParity(sess.get(),
+                             "SELECT id, grp, val, tag FROM diff_pk "
+                             "WHERE grp IN (1, 4, 9, 14) AND tag IS NOT NULL "
+                             "ORDER BY tag, id DESC LIMIT 30",
+                             true, require_columnar_plan);
 
-    AssertDifferentialParity(
-        sess.get(),
-        "SELECT id, grp, val, tag FROM diff_pk "
-        "WHERE grp IN (1, 4, 9, 14) AND tag IS NOT NULL "
-        "ORDER BY id DESC LIMIT 30",
-        true, /*require_columnar_plan=*/false);
+    AssertDifferentialParity(sess.get(),
+                             "SELECT id, grp, val, tag FROM diff_pk "
+                             "WHERE grp IN (1, 4, 9, 14) AND tag IS NOT NULL "
+                             "ORDER BY id DESC LIMIT 30",
+                             true, /*require_columnar_plan=*/false);
 
     AssertDifferentialParity(
         sess.get(),
@@ -483,13 +481,12 @@ TEST(ColumnarReplicaIntegrationTest,
         true, require_columnar_plan);
 
     // 4. Join with RuntimeFilter pushdown from selective `diff_dim` probe.
-    AssertDifferentialParity(
-        sess.get(),
-        "SELECT d.label, COUNT(*), SUM(p.val) "
-        "FROM diff_pk p JOIN diff_dim d ON p.grp = d.grp "
-        "WHERE d.label IN ('dim_2', 'dim_6', 'dim_11') "
-        "GROUP BY d.label ORDER BY d.label",
-        true, require_columnar_plan);
+    AssertDifferentialParity(sess.get(),
+                             "SELECT d.label, COUNT(*), SUM(p.val) "
+                             "FROM diff_pk p JOIN diff_dim d ON p.grp = d.grp "
+                             "WHERE d.label IN ('dim_2', 'dim_6', 'dim_11') "
+                             "GROUP BY d.label ORDER BY d.label",
+                             true, require_columnar_plan);
 
     // 5. Post-evolution extra columns (when present).
     if (has_extra_num) {
@@ -500,11 +497,10 @@ TEST(ColumnarReplicaIntegrationTest,
           true, require_columnar_plan);
     }
     if (has_extra_txt) {
-      AssertDifferentialParity(
-          sess.get(),
-          "SELECT COUNT(*), COUNT(extra_txt) FROM diff_pk "
-          "WHERE extra_txt IS NULL OR grp BETWEEN 0 AND 4",
-          true, require_columnar_plan);
+      AssertDifferentialParity(sess.get(),
+                               "SELECT COUNT(*), COUNT(extra_txt) FROM diff_pk "
+                               "WHERE extra_txt IS NULL OR grp BETWEEN 0 AND 4",
+                               true, require_columnar_plan);
     }
 
     // 6. Keyless `_rowid` table queries: COUNT(*), BETWEEN, IN, IS NULL,
@@ -525,12 +521,11 @@ TEST(ColumnarReplicaIntegrationTest,
         "WHERE d.label = 'dim_3' "
         "GROUP BY d.label ORDER BY d.label",
         true, require_columnar_plan);
-    AssertDifferentialParity(
-        sess.get(),
-        "SELECT grp, val, tag FROM diff_keyless "
-        "WHERE grp IN (0, 3, 7, 12) AND val IS NOT NULL "
-        "ORDER BY grp, val, tag LIMIT 25",
-        true, require_columnar_plan);
+    AssertDifferentialParity(sess.get(),
+                             "SELECT grp, val, tag FROM diff_keyless "
+                             "WHERE grp IN (0, 3, 7, 12) AND val IS NOT NULL "
+                             "ORDER BY grp, val, tag LIMIT 25",
+                             true, require_columnar_plan);
   };
 
   // Seed initial multi-RowGroup data (> 1,024 rows each) so both tables span
@@ -580,18 +575,16 @@ TEST(ColumnarReplicaIntegrationTest,
                                std::to_string(lo) + " AND " +
                                std::to_string(hi));
       const int del_g = static_cast<int>(rng() % 16);
-      MustExec(sess.get(),
-               "DELETE FROM diff_keyless WHERE grp = " + std::to_string(del_g) +
-                   " AND val < 0");
+      MustExec(sess.get(), "DELETE FROM diff_keyless WHERE grp = " +
+                               std::to_string(del_g) + " AND val < 0");
     } else if (op == 3) {
       // Multi-statement transaction with SAVEPOINT + ROLLBACK TO SAVEPOINT,
       // asserting in-txn RYOW parity BEFORE commit as well as after!
       MustExec(sess.get(), "BEGIN");
       insert_pk_batch(15);
       const int upd_g = static_cast<int>(rng() % 16);
-      MustExec(sess.get(),
-               "UPDATE diff_pk SET val = 77777 WHERE grp = " +
-                   std::to_string(upd_g) + " AND (id % 5 = 0)");
+      MustExec(sess.get(), "UPDATE diff_pk SET val = 77777 WHERE grp = " +
+                               std::to_string(upd_g) + " AND (id % 5 = 0)");
 
       MustExec(sess.get(), "SAVEPOINT sp_diff");
       insert_pk_batch(10);
@@ -756,7 +749,8 @@ TEST(ColumnarReplicaIntegrationTest,
   // BOTH `rr1` and `rr2` remain open! Compactor must preserve every row whose
   // `delete_ts > safe_gc_ts` (`safe_gc_ts <= rr1.read_ts`).
   MustExec(admin.get(), "DELETE FROM rr_snap WHERE id BETWEEN 800 AND 1199");
-  MustExec(admin.get(), "UPDATE rr_snap SET val = 1 WHERE id BETWEEN 1200 AND 1400");
+  MustExec(admin.get(),
+           "UPDATE rr_snap SET val = 1 WHERE id BETWEEN 1200 AND 1400");
   ASSERT_TRUE(db->RunVacuum().ok());
   const uint64_t safe_gc_ts = db->txn_manager()->OldestActiveReadTs();
   ASSERT_TRUE(
@@ -856,7 +850,8 @@ TEST(ColumnarReplicaIntegrationTest,
       "SELECT COUNT(*) FROM doctors WHERE shift_grp = 1 AND on_call = true";
 
   // Confirm the analytical read genuinely routes to `ColumnarScan`!
-  const std::string ex_live = ExplainText(admin.get(), "EXPLAIN " + kCheckOnCallSql);
+  const std::string ex_live =
+      ExplainText(admin.get(), "EXPLAIN " + kCheckOnCallSql);
   ASSERT_NE(ex_live.find("ColumnarScan on doctors [columnar_replica]"),
             std::string::npos)
       << ex_live;
@@ -1127,7 +1122,8 @@ TEST(ColumnarReplicaIntegrationTest,
 
   // Mutate rows, then inject a `ChangeStream` ring-overflow `RESYNC_REQUIRED`
   // event so `ReplicaSyncWorker` performs a full snapshot rebuild.
-  MustExec(sess.get(), "UPDATE resync_t SET val = val + 50 WHERE grp IN (1, 2)");
+  MustExec(sess.get(),
+           "UPDATE resync_t SET val = val + 50 WHERE grp IN (1, 2)");
   MustExec(sess.get(), "DELETE FROM resync_t WHERE id BETWEEN 101 AND 450");
   MustExec(sess.get(),
            "INSERT INTO resync_t "
@@ -1159,7 +1155,9 @@ TEST(ColumnarReplicaIntegrationTest,
   // Inspect all 18 columns of `pg_catalog.rocksql_columnar_replicas` before
   // and after explicit compaction (`VACUUM`).
   const int64_t exact_live_rows =
-      MustExec(sess.get(), "SELECT COUNT(*) FROM resync_t").rows[0][0].GetInt8();
+      MustExec(sess.get(), "SELECT COUNT(*) FROM resync_t")
+          .rows[0][0]
+          .GetInt8();
   ASSERT_EQ(exact_live_rows, 1500 - 350 + 150 - 50);
 
   // Flush and force compaction to verify `compaction_count` increments cleanly
@@ -1189,17 +1187,17 @@ TEST(ColumnarReplicaIntegrationTest,
   EXPECT_EQ(r[4].GetText(), "READY");
   EXPECT_EQ(r[5].GetText(), "zstd");
   EXPECT_EQ(r[6].GetInt4(), 1024);
-  EXPECT_GT(r[7].GetInt8(), 0);                   // applied_ts
-  EXPECT_GE(r[8].GetInt8(), r[7].GetInt8());      // visible_ts >= applied_ts
-  EXPECT_EQ(r[9].GetInt8(), 0);                   // lag_ts == 0
-  EXPECT_GE(r[10].GetInt8(), 1);                  // segment_count
-  EXPECT_GE(r[11].GetInt8(), 1);                  // row_group_count
-  EXPECT_EQ(r[12].GetInt8(), exact_live_rows);    // live_rows
-  EXPECT_EQ(r[13].GetInt8(), 0);                  // deleted_rows purged
-  EXPECT_EQ(r[14].GetInt8(), 0);                  // delta_rows flushed
-  EXPECT_GT(r[15].GetInt8(), 0);                  // compressed_bytes
-  EXPECT_GT(r[16].GetInt8(), 0);                  // uncompressed_bytes
-  EXPECT_GE(r[17].GetInt8(), 1);                  // compaction_count
+  EXPECT_GT(r[7].GetInt8(), 0);                 // applied_ts
+  EXPECT_GE(r[8].GetInt8(), r[7].GetInt8());    // visible_ts >= applied_ts
+  EXPECT_EQ(r[9].GetInt8(), 0);                 // lag_ts == 0
+  EXPECT_GE(r[10].GetInt8(), 1);                // segment_count
+  EXPECT_GE(r[11].GetInt8(), 1);                // row_group_count
+  EXPECT_EQ(r[12].GetInt8(), exact_live_rows);  // live_rows
+  EXPECT_EQ(r[13].GetInt8(), 0);                // deleted_rows purged
+  EXPECT_EQ(r[14].GetInt8(), 0);                // delta_rows flushed
+  EXPECT_GT(r[15].GetInt8(), 0);                // compressed_bytes
+  EXPECT_GT(r[16].GetInt8(), 0);                // uncompressed_bytes
+  EXPECT_GE(r[17].GetInt8(), 1);                // compaction_count
 }
 
 }  // namespace rocksql

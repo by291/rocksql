@@ -300,10 +300,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               !has_old_and_new || !TableDiffersOnlyInColumnarReplica(
                                       *old_tbl_it->second, *delta.table);
           const bool replica_only =
-              !non_replica_changed &&
-              (mut_it != table_epoch_muts.end() &&
-               !mut_it->second.schema_mutated &&
-               mut_it->second.replica_mutated);
+              !non_replica_changed && (mut_it != table_epoch_muts.end() &&
+                                       !mut_it->second.schema_mutated &&
+                                       mut_it->second.replica_mutated);
 
           if (replica_only) {
             ++ep_it->second.replica_epoch;
@@ -403,10 +402,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         if (si != nullptr) {
           if (si->type_oid != 0 &&
               !next_snap->types_by_id.contains(si->type_oid)) {
-            return make_ref_error(
-                SqlState::UNDEFINED_OBJECT,
-                "type with oid " + std::to_string(si->type_oid) +
-                    " does not exist");
+            return make_ref_error(SqlState::UNDEFINED_OBJECT,
+                                  "type with oid " +
+                                      std::to_string(si->type_oid) +
+                                      " does not exist");
           }
           for (const StructField& f : si->fields) {
             if (Status st = self(self, f.type); !st.ok()) {
@@ -487,10 +486,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               const auto pit = next_snap->tables_by_id.find(fk.ref_table_id);
               if (pit == next_snap->tables_by_id.end() ||
                   pit->second == nullptr) {
-                return make_ref_error(
-                    SqlState::UNDEFINED_TABLE,
-                    "referenced table with id " +
-                        std::to_string(fk.ref_table_id) + " does not exist");
+                return make_ref_error(SqlState::UNDEFINED_TABLE,
+                                      "referenced table with id " +
+                                          std::to_string(fk.ref_table_id) +
+                                          " does not exist");
               }
               if (!HasCoveringUniqueKey(*pit->second, fk.ref_col_ids)) {
                 return make_ref_error(
@@ -530,26 +529,26 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             //      still exist in `next_snap`.
             for (uint32_t dep_tid : d.view->dep_table_ids) {
               if (!next_snap->tables_by_id.contains(dep_tid)) {
-                return make_ref_error(
-                    SqlState::UNDEFINED_TABLE,
-                    "relation referenced by view \"" + d.view->view_name +
-                        "\" does not exist");
+                return make_ref_error(SqlState::UNDEFINED_TABLE,
+                                      "relation referenced by view \"" +
+                                          d.view->view_name +
+                                          "\" does not exist");
               }
             }
             for (uint32_t dep_vid : d.view->dep_view_ids) {
               if (!next_snap->views_by_id.contains(dep_vid)) {
-                return make_ref_error(
-                    SqlState::UNDEFINED_TABLE,
-                    "view referenced by view \"" + d.view->view_name +
-                        "\" does not exist");
+                return make_ref_error(SqlState::UNDEFINED_TABLE,
+                                      "view referenced by view \"" +
+                                          d.view->view_name +
+                                          "\" does not exist");
               }
             }
             for (uint32_t dep_typid : d.view->dep_type_ids) {
               if (!next_snap->types_by_id.contains(dep_typid)) {
-                return make_ref_error(
-                    SqlState::UNDEFINED_OBJECT,
-                    "type referenced by view \"" + d.view->view_name +
-                        "\" does not exist");
+                return make_ref_error(SqlState::UNDEFINED_OBJECT,
+                                      "type referenced by view \"" +
+                                          d.view->view_name +
+                                          "\" does not exist");
               }
             }
           }
@@ -581,10 +580,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             if (d.sequence->owned_by_table_id != 0 &&
                 !next_snap->tables_by_id.contains(
                     d.sequence->owned_by_table_id)) {
-              return make_ref_error(
-                  SqlState::UNDEFINED_TABLE,
-                  "table owning sequence \"" + d.sequence->seq_name +
-                      "\" does not exist");
+              return make_ref_error(SqlState::UNDEFINED_TABLE,
+                                    "table owning sequence \"" +
+                                        d.sequence->seq_name +
+                                        "\" does not exist");
             }
           }
           break;
@@ -605,10 +604,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         if (!disappeared_schema_names.contains(sch_name)) {
           return Status::Ok();
         }
-        return make_ref_error(
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot drop or rename schema \"" + std::string(sch_name) +
-                "\" because other objects depend on it");
+        return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                              "cannot drop or rename schema \"" +
+                                  std::string(sch_name) +
+                                  "\" because other objects depend on it");
       };
       for (const auto& [tid, tbl] : next_snap->tables_by_id) {
         (void)tid;
@@ -681,36 +680,37 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         }
         for (uint32_t dep_tid : view->dep_table_ids) {
           if (renamed_tids.contains(dep_tid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot rename schema because view \"" + view->view_name +
-                    "\" depends on objects in it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot rename schema because view \"" +
+                                      view->view_name +
+                                      "\" depends on objects in it");
           }
         }
         for (uint32_t dep_vid : view->dep_view_ids) {
           if (renamed_vids.contains(dep_vid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot rename schema because view \"" + view->view_name +
-                    "\" depends on objects in it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot rename schema because view \"" +
+                                      view->view_name +
+                                      "\" depends on objects in it");
           }
         }
         for (uint32_t dep_typid : view->dep_type_ids) {
           if (renamed_typids.contains(dep_typid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot rename schema because view \"" + view->view_name +
-                    "\" depends on objects in it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot rename schema because view \"" +
+                                      view->view_name +
+                                      "\" depends on objects in it");
           }
         }
         if (!renamed_typids.empty()) {
           for (const ViewColumnDef& vc : view->columns) {
             for (uint32_t renamed_tid : renamed_typids) {
-              if (catalog_detail::LogicalTypeReferencesOid(vc.type, renamed_tid)) {
-                return make_ref_error(
-                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot rename schema because view \"" + view->view_name +
-                        "\" depends on objects in it");
+              if (catalog_detail::LogicalTypeReferencesOid(vc.type,
+                                                           renamed_tid)) {
+                return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                      "cannot rename schema because view \"" +
+                                          view->view_name +
+                                          "\" depends on objects in it");
               }
             }
           }
@@ -739,10 +739,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         (void)sid;
         if (seq.owned_by_table_id != 0 &&
             dropped_tids.contains(seq.owned_by_table_id)) {
-          return make_ref_error(
-              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-              "cannot drop table because sequence \"" + seq.seq_name +
-                  "\" depends on it");
+          return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                "cannot drop table because sequence \"" +
+                                    seq.seq_name + "\" depends on it");
         }
       }
     }
@@ -756,36 +755,33 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         }
         for (uint32_t dep_tid : view->dep_table_ids) {
           if (dropped_tids.contains(dep_tid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop table because view \"" + view->view_name +
-                    "\" depends on it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot drop table because view \"" +
+                                      view->view_name + "\" depends on it");
           }
         }
         for (uint32_t dep_vid : view->dep_view_ids) {
           if (dropped_vids.contains(dep_vid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop view because view \"" + view->view_name +
-                    "\" depends on it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot drop view because view \"" +
+                                      view->view_name + "\" depends on it");
           }
         }
         for (uint32_t dep_typid : view->dep_type_ids) {
           if (dropped_typids.contains(dep_typid)) {
-            return make_ref_error(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop type because view \"" + view->view_name +
-                    "\" depends on it");
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot drop type because view \"" +
+                                      view->view_name + "\" depends on it");
           }
         }
         if (!dropped_typids.empty()) {
           for (const ViewColumnDef& vc : view->columns) {
             for (uint32_t doomed_tid : dropped_typids) {
-              if (catalog_detail::LogicalTypeReferencesOid(vc.type, doomed_tid)) {
-                return make_ref_error(
-                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop type because view \"" + view->view_name +
-                        "\" depends on it");
+              if (catalog_detail::LogicalTypeReferencesOid(vc.type,
+                                                           doomed_tid)) {
+                return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                      "cannot drop type because view \"" +
+                                          view->view_name + "\" depends on it");
               }
             }
           }
@@ -801,11 +797,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         }
         for (const ColumnDef& col : tbl->columns) {
           for (uint32_t doomed_tid : dropped_typids) {
-            if (catalog_detail::LogicalTypeReferencesOid(col.type, doomed_tid)) {
-              return make_ref_error(
-                  SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                  "cannot drop type because column \"" + col.name +
-                      "\" of table \"" + tbl->table_name + "\" depends on it");
+            if (catalog_detail::LogicalTypeReferencesOid(col.type,
+                                                         doomed_tid)) {
+              return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                    "cannot drop type because column \"" +
+                                        col.name + "\" of table \"" +
+                                        tbl->table_name + "\" depends on it");
             }
           }
         }
@@ -817,11 +814,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         }
         for (const StructField& field : ct->fields) {
           for (uint32_t doomed_tid : dropped_typids) {
-            if (catalog_detail::LogicalTypeReferencesOid(field.type, doomed_tid)) {
-              return make_ref_error(
-                  SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                  "cannot drop type because field \"" + field.name +
-                      "\" of type \"" + ct->type_name + "\" depends on it");
+            if (catalog_detail::LogicalTypeReferencesOid(field.type,
+                                                         doomed_tid)) {
+              return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                    "cannot drop type because field \"" +
+                                        field.name + "\" of type \"" +
+                                        ct->type_name + "\" depends on it");
             }
           }
         }
@@ -1018,13 +1016,11 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     const uint64_t safe_gc_ts = QuerySafeGcTsForCommit(txn_id);
 
     StripedSnapshotLock::WriteGuard lock(snapshot_lock_);
-    const uint64_t next_epoch =
-        ddl_epoch_.load(std::memory_order_relaxed) + 1;
+    const uint64_t next_epoch = ddl_epoch_.load(std::memory_order_relaxed) + 1;
     next_snap->ddl_epoch = next_epoch;
     const uint64_t next_schema_epoch =
-        schema_changed
-            ? (schema_ddl_epoch_.load(std::memory_order_relaxed) + 1)
-            : schema_ddl_epoch_.load(std::memory_order_relaxed);
+        schema_changed ? (schema_ddl_epoch_.load(std::memory_order_relaxed) + 1)
+                       : schema_ddl_epoch_.load(std::memory_order_relaxed);
     next_snap->schema_ddl_epoch = next_schema_epoch;
 
     // Publish `next_snap` into `committed_history_` and update

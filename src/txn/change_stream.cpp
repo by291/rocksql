@@ -21,8 +21,7 @@ namespace rocksql {
 // =============================================================================
 
 struct ChangeStream::State {
-  explicit State(ChangeStreamConfig cfg,
-                 std::function<uint64_t()> ts_sampler)
+  explicit State(ChangeStreamConfig cfg, std::function<uint64_t()> ts_sampler)
       : config(cfg), visible_ts_sampler(std::move(ts_sampler)) {}
 
   // Recomputes lock-free hot-path subscriber atomics from the authoritative
@@ -116,7 +115,9 @@ ChangeStream::Subscription::Subscription(
       table_filter_(std::move(table_filter)),
       open_(id != 0) {}
 
-ChangeStream::Subscription::~Subscription() { Close(); }
+ChangeStream::Subscription::~Subscription() {
+  Close();
+}
 
 ChangeStream::Subscription::Subscription(Subscription&& other) noexcept
     : state_(std::move(other.state_)),
@@ -183,7 +184,9 @@ ChangeStream::ChangeStream(ChangeStreamConfig config,
   state_ = std::make_shared<State>(config_, std::move(visible_ts_sampler));
 }
 
-ChangeStream::~ChangeStream() { Close(); }
+ChangeStream::~ChangeStream() {
+  Close();
+}
 
 bool ChangeStream::HasAnySubscriber() const noexcept {
   return state_->active_subscribers.load(std::memory_order_acquire) > 0;
@@ -262,11 +265,10 @@ void ChangeStream::Publish(ChangeBatch batch) {
     state_->PublishOversizedLocked(max_ts);
     lock.unlock();
 
-    RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_oversized_reset",
-                        KV("max_commit_ts", max_ts),
-                        KV("batch_bytes", batch_bytes),
-                        KV("max_ring_bytes", max_ring),
-                        KV("active_subscribers", active_subs));
+    RSQL_LOG_EVERY_N_MS(
+        TXN, WARN, 5000, "change_stream_oversized_reset",
+        KV("max_commit_ts", max_ts), KV("batch_bytes", batch_bytes),
+        KV("max_ring_bytes", max_ring), KV("active_subscribers", active_subs));
     return;
   }
 
@@ -306,8 +308,8 @@ void ChangeStream::PublishOversized(uint64_t min_commit_ts,
   }
 
   RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_oversized_reset",
-                      KV("max_commit_ts", max_commit_ts),
-                      KV("batch_bytes", 0u), KV("max_ring_bytes", max_ring),
+                      KV("max_commit_ts", max_commit_ts), KV("batch_bytes", 0u),
+                      KV("max_ring_bytes", max_ring),
                       KV("active_subscribers", active_subs));
 }
 
@@ -327,11 +329,10 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
   const bool non_blocking = (timeout_ms == 0);
   // Clamp timeout to avoid steady_clock overflow on extreme callers.
   constexpr uint64_t kMaxPollTimeoutMs = 3600ULL * 1000ULL * 24ULL;
-  const auto deadline =
-      non_blocking
-          ? std::chrono::steady_clock::time_point{}
-          : (std::chrono::steady_clock::now() +
-             std::chrono::milliseconds(std::min(timeout_ms, kMaxPollTimeoutMs)));
+  const auto deadline = non_blocking ? std::chrono::steady_clock::time_point{}
+                                     : (std::chrono::steady_clock::now() +
+                                        std::chrono::milliseconds(std::min(
+                                            timeout_ms, kMaxPollTimeoutMs)));
 
   std::unique_lock<std::mutex> lock(state_->mu);
 

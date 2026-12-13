@@ -193,17 +193,15 @@ void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
   std::vector<PipelineTelemetryTable::StatDelta> deltas;
   deltas.reserve(2 + local->op_rows.size());
 
-  if (source_plan != nullptr &&
-      ((record_touched_flags && local->src_touched) || local->src_rows > 0 ||
-       local->src_ms > 0.0)) {
+  if (source_plan != nullptr && ((record_touched_flags && local->src_touched) ||
+                                 local->src_rows > 0 || local->src_ms > 0.0)) {
     deltas.push_back({source_plan, local->src_rows, local->src_ms});
   }
 
   for (size_t i = 0; i < local->op_rows.size(); ++i) {
     const PhysicalPlanNode* op_node =
         (i < op_plans.size()) ? op_plans[i] : nullptr;
-    const bool touched = record_touched_flags &&
-                         i < local->op_touched.size() &&
+    const bool touched = record_touched_flags && i < local->op_touched.size() &&
                          local->op_touched[i] != 0;
     if (op_node != nullptr &&
         (touched || local->op_rows[i] > 0 || local->op_ms[i] > 0.0)) {

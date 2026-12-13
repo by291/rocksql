@@ -168,7 +168,8 @@ void SimplifyRecursive(LogicalPlanNode* node,
       for (size_t i = 0;
            i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
         if (proj.expressions[i] != nullptr &&
-            !HasUnsafeProjectionExprForNullAnalysis(proj.expressions[i].get())) {
+            !HasUnsafeProjectionExprForNullAnalysis(
+                proj.expressions[i].get())) {
           proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
         }
       }
@@ -182,16 +183,15 @@ void SimplifyRecursive(LogicalPlanNode* node,
         CollectReferencedBindings(p.get(), &refs);
         const bool all_mapped =
             !refs.empty() &&
-            std::all_of(refs.begin(), refs.end(),
-                        [&](const ColumnBinding& b) {
-                          return proj_map.contains(b);
-                        });
+            std::all_of(refs.begin(), refs.end(), [&](const ColumnBinding& b) {
+              return proj_map.contains(b);
+            });
         if (!all_mapped) {
           continue;
         }
 
-        auto subst = optimizer_detail::SubstituteColumnBindings(p->Clone(),
-                                                                proj_map);
+        auto subst =
+            optimizer_detail::SubstituteColumnBindings(p->Clone(), proj_map);
         if (subst != nullptr) {
           FlattenAndConjuncts(std::move(subst), &mapped_preds);
         }
@@ -233,10 +233,9 @@ void SimplifyRecursive(LogicalPlanNode* node,
         CollectReferencedBindings(p.get(), &refs);
         const bool all_mapped =
             !refs.empty() &&
-            std::all_of(refs.begin(), refs.end(),
-                        [&](const ColumnBinding& b) {
-                          return sub_map.contains(b);
-                        });
+            std::all_of(refs.begin(), refs.end(), [&](const ColumnBinding& b) {
+              return sub_map.contains(b);
+            });
         if (!all_mapped) {
           continue;
         }
@@ -411,9 +410,9 @@ void SimplifyRecursive(LogicalPlanNode* node,
 
 }  // namespace
 
-bool IsGuaranteedNullWhenNull(
-    const BoundExpr& expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept {
+bool IsGuaranteedNullWhenNull(const BoundExpr& expr,
+                              const ankerl::unordered_dense::set<ColumnBinding>&
+                                  target_bindings) noexcept {
   if (target_bindings.empty()) {
     return false;
   }
@@ -460,8 +459,7 @@ bool IsGuaranteedNullWhenNull(
         return false;
       }
       for (const auto& arg : sf.args) {
-        if (arg != nullptr &&
-            IsGuaranteedNullWhenNull(*arg, target_bindings)) {
+        if (arg != nullptr && IsGuaranteedNullWhenNull(*arg, target_bindings)) {
           return true;
         }
       }
@@ -485,9 +483,9 @@ bool IsGuaranteedNullWhenNull(
   return false;
 }
 
-bool RejectsNulls(
-    const BoundExpr& expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept {
+bool RejectsNulls(const BoundExpr& expr,
+                  const ankerl::unordered_dense::set<ColumnBinding>&
+                      target_bindings) noexcept {
   if (target_bindings.empty()) {
     return false;
   }

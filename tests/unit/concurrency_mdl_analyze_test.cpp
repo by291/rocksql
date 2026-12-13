@@ -81,16 +81,16 @@ std::string MakeRowKey(uint32_t table_id, int32_t pk) {
 }
 
 std::filesystem::path FreshUnitDir(const std::string& suffix) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p6_4a_unit_" + suffix);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p6_4a_unit_" + suffix);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
 }
 
-void WaitUntilLockCount(const LockManager& lm, size_t expected_waiting,
-                        std::chrono::milliseconds timeout =
-                            std::chrono::milliseconds(3000)) {
+void WaitUntilLockCount(
+    const LockManager& lm, size_t expected_waiting,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     size_t waiting = 0;
@@ -120,21 +120,21 @@ WriteSetMap MakeWriteSet(uint32_t table_id, std::vector<std::string> keys) {
 
 TEST(ConcurrencyMdlAnalyzeTest, SixModeSymmetricConflictMatrixAndLatticeJoin) {
   constexpr std::array<RowLockMode, 6> kModes = {
-      RowLockMode::ACCESS_SHARE,        RowLockMode::ROW_EXCLUSIVE,
+      RowLockMode::ACCESS_SHARE,           RowLockMode::ROW_EXCLUSIVE,
       RowLockMode::SHARE_UPDATE_EXCLUSIVE, RowLockMode::SHARE_LOCK,
-      RowLockMode::SHARE_ROW_EXCLUSIVE, RowLockMode::ACCESS_EXCLUSIVE,
+      RowLockMode::SHARE_ROW_EXCLUSIVE,    RowLockMode::ACCESS_EXCLUSIVE,
   };
 
   // Expected PostgreSQL 6x6 conflict matrix (true == conflict).
   //   Row/Col order: AS(0), RE(1), SUE(2), S(3), SRE(4), AE(5).
   constexpr bool kExpected[6][6] = {
       // AS     RE     SUE    S      SRE    AE
-      {false, false, false, false, false, true},   // ACCESS_SHARE
-      {false, false, false, true,  true,  true},   // ROW_EXCLUSIVE
-      {false, false, true,  true,  true,  true},   // SHARE_UPDATE_EXCLUSIVE
-      {false, true,  true,  false, true,  true},   // SHARE_LOCK
-      {false, true,  true,  true,  true,  true},   // SHARE_ROW_EXCLUSIVE
-      {true,  true,  true,  true,  true,  true},   // ACCESS_EXCLUSIVE
+      {false, false, false, false, false, true},  // ACCESS_SHARE
+      {false, false, false, true, true, true},    // ROW_EXCLUSIVE
+      {false, false, true, true, true, true},     // SHARE_UPDATE_EXCLUSIVE
+      {false, true, true, false, true, true},     // SHARE_LOCK
+      {false, true, true, true, true, true},      // SHARE_ROW_EXCLUSIVE
+      {true, true, true, true, true, true},       // ACCESS_EXCLUSIVE
   };
 
   for (size_t i = 0; i < 6; ++i) {
@@ -185,7 +185,8 @@ TEST(ConcurrencyMdlAnalyzeTest, SixModeSymmetricConflictMatrixAndLatticeJoin) {
   }
 }
 
-TEST(ConcurrencyMdlAnalyzeTest, ReentrancyMetadataRefreshAndSavepointDowngradeNotify) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     ReentrancyMetadataRefreshAndSavepointDowngradeNotify) {
   LockManager lm;
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "items");
 
@@ -243,9 +244,11 @@ TEST(ConcurrencyMdlAnalyzeTest, ReentrancyMetadataRefreshAndSavepointDowngradeNo
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(ConcurrencyMdlAnalyzeTest, ConflictAwareFairnessOnlineDdlNeverBlocksSelect) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     ConflictAwareFairnessOnlineDdlNeverBlocksSelect) {
   LockManager lm;
-  const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "orders");
+  const std::string tbl_key =
+      LockManager::EncodeTableMdlKey("public", "orders");
 
   // Case A: T0 holds `ROW_EXCLUSIVE`, T1 queues on `SHARE_ROW_EXCLUSIVE`
   // (like `CREATE INDEX`). Incoming T2 requesting `ACCESS_SHARE` (`SELECT`)
@@ -304,7 +307,8 @@ TEST(ConcurrencyMdlAnalyzeTest, ConflictAwareFairnessOnlineDdlNeverBlocksSelect)
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(ConcurrencyMdlAnalyzeTest, DynamicSixModeUpgradeDeadlockAndSavepointWfgRefresh) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     DynamicSixModeUpgradeDeadlockAndSavepointWfgRefresh) {
   LockManager lm;
   const std::string k1 = LockManager::EncodeTableMdlKey("public", "k1");
   const std::string k2 = LockManager::EncodeTableMdlKey("public", "k2");
@@ -426,7 +430,8 @@ TEST(ConcurrencyMdlAnalyzeTest, DynamicSixModeUpgradeDeadlockAndSavepointWfgRefr
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
   LockManager lm;
 
   // 1. Cross-layer AB-BA deadlock (`RELATION` MDL key <-> `TUPLE` row key):
@@ -451,9 +456,9 @@ TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadCrossShardStressAndCrossLayerMdlRow
 
   WaitUntilLockCount(lm, 1);
 
-  auto dl_row = lm.Acquire(1, 1, 77, row_key, RowLockMode::SHARE,
-                           LockWaitPolicy::BLOCK, nullptr, 3000,
-                           LockResourceKind::TUPLE);
+  auto dl_row =
+      lm.Acquire(1, 1, 77, row_key, RowLockMode::SHARE, LockWaitPolicy::BLOCK,
+                 nullptr, 3000, LockResourceKind::TUPLE);
   EXPECT_FALSE(dl_row.ok());
   EXPECT_EQ(dl_row.status().sql_state(), SqlState::DEADLOCK_DETECTED);
 
@@ -476,9 +481,9 @@ TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadCrossShardStressAndCrossLayerMdlRow
   }
 
   constexpr std::array<RowLockMode, 6> kAllModes = {
-      RowLockMode::ACCESS_SHARE,        RowLockMode::ROW_EXCLUSIVE,
+      RowLockMode::ACCESS_SHARE,           RowLockMode::ROW_EXCLUSIVE,
       RowLockMode::SHARE_UPDATE_EXCLUSIVE, RowLockMode::SHARE_LOCK,
-      RowLockMode::SHARE_ROW_EXCLUSIVE, RowLockMode::ACCESS_EXCLUSIVE,
+      RowLockMode::SHARE_ROW_EXCLUSIVE,    RowLockMode::ACCESS_EXCLUSIVE,
   };
 
   std::atomic<uint64_t> next_txn{1000};
@@ -539,7 +544,8 @@ TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadCrossShardStressAndCrossLayerMdlRow
 // 2. H8.3 — 16-Thread Dekker `seq_cst` ActiveTxnRegistry Stress & OLAP Skip
 // =============================================================================
 
-TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
   detail::ActiveTxnRegistry registry;
   CommitWatermarkTracker watermark(1);
 
@@ -700,16 +706,14 @@ TEST(ConcurrencyMdlAnalyzeTest,
 
     std::atomic<bool> go{false};
     std::thread t_olap([&]() {
-      while (!go.load(std::memory_order_acquire)) {
-      }
+      while (!go.load(std::memory_order_acquire)) {}
       registry.Unregister(olap_tid);
     });
     std::vector<std::thread> t_oltps;
     t_oltps.reserve(oltp_tids.size());
     for (uint64_t tid : oltp_tids) {
       t_oltps.emplace_back([&, tid]() {
-        while (!go.load(std::memory_order_acquire)) {
-        }
+        while (!go.load(std::memory_order_acquire)) {}
         auto alloc = watermark.AllocateBatch(1);
         ASSERT_TRUE(alloc.ok());
         const uint64_t cts = alloc.value();
@@ -735,7 +739,8 @@ TEST(ConcurrencyMdlAnalyzeTest,
 // 3. H8.4 — Table-Sharded SsiManager, Batch `OnReadPoints` & 256-Key Escalation
 // =============================================================================
 
-TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEscalation) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     SsiCrossTableConcurrentReadsSameShardBatchAndEscalation) {
   SsiManager ssi;
 
   // 1. Concurrent cross-table reads under `shared_lock(graph_mu)` plus
@@ -795,9 +800,9 @@ TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEsc
   ASSERT_TRUE(ssi.OnReadPoint(202, ka_row1).ok());
   SsiPreparedCommit prep202;
   const WriteSetMap ws202 = MakeWriteSet(kTableB, {kb_row7});
-  ASSERT_TRUE(ssi.ValidateCommit(202, /*candidate_commit_ts=*/15, ws202,
-                                 &prep202)
-                  .ok());
+  ASSERT_TRUE(
+      ssi.ValidateCommit(202, /*candidate_commit_ts=*/15, ws202, &prep202)
+          .ok());
   ssi.FinalizeCommit(202, /*commit_ts=*/15, ws202, prep202);
 
   // Now T201 attempts to write `ka_row1` -> classic Write Skew (`40001`)!
@@ -833,9 +838,9 @@ TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEsc
 
   SsiPreparedCommit prep302;
   const WriteSetMap ws_big = MakeWriteSet(kBigTbl, big_write_keys);
-  ASSERT_TRUE(ssi.ValidateCommit(302, /*candidate_commit_ts=*/25, ws_big,
-                                 &prep302)
-                  .ok());
+  ASSERT_TRUE(
+      ssi.ValidateCommit(302, /*candidate_commit_ts=*/25, ws_big, &prep302)
+          .ok());
   ssi.FinalizeCommit(302, /*commit_ts=*/25, ws_big, prep302);
 
   // Because T302's escalated write set covered `kBigTbl`, T301 now has an
@@ -865,17 +870,17 @@ TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEsc
 
   SsiPreparedCommit prep402;
   const WriteSetMap ws402 = MakeWriteSet(31, {other_key});
-  ASSERT_TRUE(ssi.ValidateCommit(402, /*candidate_commit_ts=*/32, ws402,
-                                 &prep402)
-                  .ok());
+  ASSERT_TRUE(
+      ssi.ValidateCommit(402, /*candidate_commit_ts=*/32, ws402, &prep402)
+          .ok());
   ssi.FinalizeCommit(402, /*commit_ts=*/32, ws402, prep402);
 
   ssi.RegisterTxn(403, 3, /*read_ts=*/33, /*declared_read_only=*/true, false);
 
   SsiPreparedCommit prep401;
-  ASSERT_TRUE(ssi.ValidateCommit(401, /*candidate_commit_ts=*/35, ws_big,
-                                 &prep401)
-                  .ok());
+  ASSERT_TRUE(
+      ssi.ValidateCommit(401, /*candidate_commit_ts=*/35, ws_big, &prep401)
+          .ok());
   ssi.FinalizeCommit(401, /*commit_ts=*/35, ws_big, prep401);
 
   // T403 reads `hot_unwritten_key` on `kBigTbl` — hits T401's escalated
@@ -897,7 +902,8 @@ TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEsc
 //    Parity & Immediate MVCC Unpinning Before Phase 2
 // =============================================================================
 
-TEST(ConcurrencyMdlAnalyzeTest, TwoPhaseAnalyzeExactParityAndImmediateSnapshotUnpin) {
+TEST(ConcurrencyMdlAnalyzeTest,
+     TwoPhaseAnalyzeExactParityAndImmediateSnapshotUnpin) {
   const auto dir = FreshUnitDir("two_phase_analyze");
 
   DbConfig cfg;
@@ -974,8 +980,7 @@ TEST(ConcurrencyMdlAnalyzeTest, TwoPhaseAnalyzeExactParityAndImmediateSnapshotUn
 
     // Run another committed write; `OldestActiveReadTs()` MUST advance strictly
     // past `scan_read_ts` even before `BuildTableStatsFromSample` executes!
-    ASSERT_TRUE(
-        sess->Execute("UPDATE skew_t SET cat = 99 WHERE id = 1").ok());
+    ASSERT_TRUE(sess->Execute("UPDATE skew_t SET cat = 99 WHERE id = 1").ok());
     EXPECT_GT(txn_mgr->OldestActiveReadTs(), scan_read_ts);
 
     // Phase 2: Pure-CPU construction with zero active transaction.

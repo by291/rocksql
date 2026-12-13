@@ -114,13 +114,13 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
   // Autocommit DDL runs through one implicit `READ_COMMITTED` / `READ_WRITE`
   // transaction adopting its pre-allocated MDL `owner_id` and committing
   // atomically with `Database::catalog()`.
-  auto scope_res = TxnStatementScope::BeginForStatement(
-      this, stmt,
-      TxnScopeOptions{
-          .is_ddl = true,
-          .allow_lock_free_admin = false,
-          .check_read_only = false,
-      });
+  auto scope_res =
+      TxnStatementScope::BeginForStatement(this, stmt,
+                                           TxnScopeOptions{
+                                               .is_ddl = true,
+                                               .allow_lock_free_admin = false,
+                                               .check_read_only = false,
+                                           });
   if (!scope_res.ok()) {
     return scope_res.status();
   }
@@ -164,7 +164,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
         }
         RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
                  KV("table_id", pb.table_id),
-                 KV("replica_id", pb.new_replica_id), KV("msg", act_st.message()),
+                 KV("replica_id", pb.new_replica_id),
+                 KV("msg", act_st.message()),
                  KV("falling_back_to_post_commit_build", true));
         if (Status fb_st =
                 db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
@@ -389,10 +390,9 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     }
   }
 
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
   RSQL_LOG(GOVERNANCE, INFO, "analyze_complete", KV("conn_id", conn_id_),
            KV("tables", analyzed_tables), KV("total_rows", total_rows),
            KV("elapsed_ms", LogFixed2{elapsed_ms}));
@@ -407,10 +407,9 @@ Result<QueryResult> Session::ExecuteExplain(
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
 
-  const auto* explain_ast =
-      (stmt.kind == ast::StmtKind::EXPLAIN)
-          ? &static_cast<const ast::ExplainStmt&>(stmt)
-          : nullptr;
+  const auto* explain_ast = (stmt.kind == ast::StmtKind::EXPLAIN)
+                                ? &static_cast<const ast::ExplainStmt&>(stmt)
+                                : nullptr;
   const bool ast_analyze = (explain_ast != nullptr && explain_ast->analyze);
   const bool inner_lock_free_admin =
       (explain_ast != nullptr && explain_ast->inner != nullptr &&
@@ -462,9 +461,9 @@ Result<QueryResult> Session::ExecuteExplain(
 
       const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
       idle_owner_guard.emplace(lm, owner_id);
-      owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                 def_chars.access_mode, def_chars.deferrable,
-                                 conn_id_, owner_id);
+      owned_txn =
+          txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
+                         def_chars.deferrable, conn_id_, owner_id);
       if (!owned_txn) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -506,9 +505,9 @@ Result<QueryResult> Session::ExecuteExplain(
         }
 
         if (ast_analyze) {
-          owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                     def_chars.access_mode,
-                                     def_chars.deferrable, conn_id_, owner_id);
+          owned_txn =
+              txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
+                             def_chars.deferrable, conn_id_, owner_id);
           if (!owned_txn) {
             return Status::Error(
                 SqlState::INTERNAL_ERROR,
@@ -665,14 +664,12 @@ Result<QueryResult> Session::ExecuteExplain(
       active_txn != nullptr && !ast_analyze &&
       active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
   const CatalogView explain_cat_view =
-      explain_use_latest
-          ? MakeCatalogView(active_txn).WithLatestCommitted()
-          : MakeCatalogView(active_txn);
-  auto bound_res =
-      (param_type_hints != nullptr)
-          ? Binder::BindWithParams(stmt, explain_cat_view, *param_type_hints,
-                                   nullptr)
-          : Binder::Bind(stmt, explain_cat_view);
+      explain_use_latest ? MakeCatalogView(active_txn).WithLatestCommitted()
+                         : MakeCatalogView(active_txn);
+  auto bound_res = (param_type_hints != nullptr)
+                       ? Binder::BindWithParams(stmt, explain_cat_view,
+                                                *param_type_hints, nullptr)
+                       : Binder::Bind(stmt, explain_cat_view);
   if (!bound_res.ok()) {
     rollback_transient_explain_mdl();
     if (owned_txn) {
@@ -705,8 +702,8 @@ Result<QueryResult> Session::ExecuteExplain(
   if (eff.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
       exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
       !exec_ctx->config.params->empty()) {
-    if (Status sub_st = SubstituteParamsInBoundStatement(explain.inner.get(),
-                                                         *exec_ctx->config.params);
+    if (Status sub_st = SubstituteParamsInBoundStatement(
+            explain.inner.get(), *exec_ctx->config.params);
         !sub_st.ok()) {
       rollback_transient_explain_mdl();
       if (owned_txn) {
@@ -716,16 +713,17 @@ Result<QueryResult> Session::ExecuteExplain(
     }
   } else if (eff.plan_cache_mode == PlanCacheMode::AUTO &&
              eff.enable_psp_cache && exec_ctx != nullptr &&
-             exec_ctx->config.params != nullptr && !exec_ctx->config.params->empty()) {
-    const PspStatementProfile psp_prof =
-        AnalyzePspSensitivity(*explain.inner, explain_cat_view,
-                              snapshot_read_ts);
+             exec_ctx->config.params != nullptr &&
+             !exec_ctx->config.params->empty()) {
+    const PspStatementProfile psp_prof = AnalyzePspSensitivity(
+        *explain.inner, explain_cat_view, snapshot_read_ts);
     if (psp_prof.is_sensitive) {
       opt_ctx.psp_sample_params = exec_ctx->config.params;
     }
   }
 
-  auto physical_res = session_detail::BuildPhysicalPlan(*explain.inner, opt_ctx);
+  auto physical_res =
+      session_detail::BuildPhysicalPlan(*explain.inner, opt_ctx);
   if (!physical_res.ok()) {
     rollback_transient_explain_mdl();
     if (owned_txn) {
@@ -773,18 +771,18 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   if (owned_txn) {
-    if (Status commit_st = txn_mgr->Commit(owned_txn.get(),
-                                           /*participant=*/nullptr,
-                                           activity_.get());
+    if (Status commit_st =
+            txn_mgr->Commit(owned_txn.get(),
+                            /*participant=*/nullptr, activity_.get());
         !commit_st.ok()) {
       txn_mgr->Abort(owned_txn.get());
       return commit_st;
     }
   }
 
-  const std::string plan_text = Planner::FormatExplain(
-      physical_plan, &exec_res.value()->telemetry(), elapsed_ms,
-      explain.buffers);
+  const std::string plan_text =
+      Planner::FormatExplain(physical_plan, &exec_res.value()->telemetry(),
+                             elapsed_ms, explain.buffers);
   return FormatExplainQueryResult(plan_text);
 }
 

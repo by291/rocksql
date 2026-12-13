@@ -80,13 +80,13 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
+                                       : std::string{}),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
       output_types_(std::move(output_types)),
       gb_exec_(exec_ctx),
       unfiltered_arg_exec_(exec_ctx) {
-
   std::vector<LogicalType> group_types;
   group_types.reserve(group_by_.size());
   for (size_t i = 0; i < group_by_.size(); ++i) {
@@ -181,14 +181,13 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     spec.return_type = agg.return_type;
     spec.arg_types.reserve(agg.args.size());
     for (const auto& arg : agg.args) {
-      spec.arg_types.push_back(
-          arg ? arg->return_type : LogicalType{TypeId::INVALID});
+      spec.arg_types.push_back(arg ? arg->return_type
+                                   : LogicalType{TypeId::INVALID});
     }
 
     if (spec.is_distinct) {
-      distinct_trackers_.push_back(
-          std::make_unique<StreamAggDistinctTracker>(
-              RowLayout(spec.arg_types), &tracker_));
+      distinct_trackers_.push_back(std::make_unique<StreamAggDistinctTracker>(
+          RowLayout(spec.arg_types), &tracker_));
     } else {
       distinct_trackers_.push_back(nullptr);
     }
@@ -215,7 +214,9 @@ PhysicalStreamAgg::PhysicalStreamAgg(
   group_state_bytes_ = (cur_offset > 0) ? AlignUp(cur_offset, max_align) : 0;
 }
 
-PhysicalStreamAgg::~PhysicalStreamAgg() noexcept { Close(); }
+PhysicalStreamAgg::~PhysicalStreamAgg() noexcept {
+  Close();
+}
 
 void PhysicalStreamAgg::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
@@ -307,8 +308,7 @@ Status PhysicalStreamAgg::UpdateSlotWithTracking(
     const AggregateExecSpec& spec, const std::vector<const Vector*>& arg_ptrs,
     size_t row_idx, uint8_t* slot) {
   const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
-  const uint64_t before =
-      track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
+  const uint64_t before = track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
   Status st = spec.func->update(spec, arg_ptrs, row_idx, slot);
   if (track_dyn) {
     const uint64_t after = spec.func->dynamic_bytes(spec, slot);
@@ -333,9 +333,9 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
     return UpdateSlotWithTracking(spec, arg_ptrs, row_idx, slot);
   }
 
-  StreamAggDistinctTracker* dt =
-      (agg_idx < distinct_trackers_.size()) ? distinct_trackers_[agg_idx].get()
-                                            : nullptr;
+  StreamAggDistinctTracker* dt = (agg_idx < distinct_trackers_.size())
+                                     ? distinct_trackers_[agg_idx].get()
+                                     : nullptr;
   if (dt == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -371,7 +371,8 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   }
 
   if (dt->spilled) {
-    if (Status st = dt->layout.SerializeVectorTuple(arg_vecs, row_idx, spill_buf);
+    if (Status st =
+            dt->layout.SerializeVectorTuple(arg_vecs, row_idx, spill_buf);
         !st.ok()) {
       return st;
     }
@@ -491,11 +492,10 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
 
             const uint64_t h =
                 dt->layout.HashChunkRow(d_batch, r, cur_seed, &jsonb_scratch);
-            const uint64_t* found =
-                dt->ht.Find(h, [&](uint64_t existing_row) {
-                  return dt->layout.EqualCompactRowToChunk(
-                      dt->keys->RowPtr(existing_row), d_batch, r);
-                });
+            const uint64_t* found = dt->ht.Find(h, [&](uint64_t existing_row) {
+              return dt->layout.EqualCompactRowToChunk(
+                  dt->keys->RowPtr(existing_row), d_batch, r);
+            });
             if (found != nullptr) {
               continue;
             }
@@ -638,7 +638,8 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   const size_t needed_cap = std::max<size_t>(row_count, 1);
   if (output->column_count() != output_types_.size() ||
       output->capacity() < needed_cap) {
-    output->Initialize(output_types_, std::max(needed_cap, kStandardVectorSize));
+    output->Initialize(output_types_,
+                       std::max(needed_cap, kStandardVectorSize));
   } else {
     output->Reset();
   }
@@ -762,7 +763,8 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
         for (size_t a = 0; a < agg.args.size(); ++a) {
           Vector& dst_vec = slot.arg_vecs[a];
           if (!has_selective_filter) {
-            if (Status st = slot.arg_exec.EvaluateExpression(a, input, &dst_vec);
+            if (Status st =
+                    slot.arg_exec.EvaluateExpression(a, input, &dst_vec);
                 !st.ok()) {
               return st;
             }
@@ -862,8 +864,9 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
                                      : nullptr;
 
       if (!spec.is_distinct && spec.func->update_batch != nullptr) {
-        uint8_t* slot =
-            (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
+        uint8_t* slot = (state_buf_ != nullptr)
+                            ? (state_buf_ + spec.state_offset)
+                            : nullptr;
         const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
         const uint64_t before =
             track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
@@ -1003,10 +1006,9 @@ Result<OperatorResult> PhysicalSortedDistinct::Execute(const DataChunk& input,
   sel.reserve(row_count);
 
   for (size_t r = 0; r < row_count; ++r) {
-    const bool is_new =
-        !has_last_key_ ||
-        (col_count > 0 &&
-         !layout_.EqualCompactRowToChunk(last_key_buf_.Data(), input, r));
+    const bool is_new = !has_last_key_ ||
+                        (col_count > 0 && !layout_.EqualCompactRowToChunk(
+                                              last_key_buf_.Data(), input, r));
     if (is_new) {
       has_last_key_ = true;
       if (col_count > 0) {

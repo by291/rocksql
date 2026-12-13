@@ -154,8 +154,8 @@ struct PhysicalOuterColRefExpr : PhysicalExpr {
         col_name(std::move(name)) {}
 
   [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override {
-    return std::make_unique<PhysicalOuterColRefExpr>(
-        outer_depth, outer_col_idx, return_type, col_name);
+    return std::make_unique<PhysicalOuterColRefExpr>(outer_depth, outer_col_idx,
+                                                     return_type, col_name);
   }
 };
 
@@ -171,9 +171,9 @@ struct PhysicalUnaryExpr : PhysicalExpr {
         arg(std::move(operand)) {}
 
   PhysicalUnaryExpr(UnaryOp unary_op, std::unique_ptr<PhysicalExpr> operand)
-      : PhysicalExpr(PhysicalExprKind::UNARY,
-                     operand ? operand->return_type
-                             : LogicalType{TypeId::INVALID}),
+      : PhysicalExpr(
+            PhysicalExprKind::UNARY,
+            operand ? operand->return_type : LogicalType{TypeId::INVALID}),
         op(unary_op),
         arg(std::move(operand)) {}
 
@@ -499,10 +499,9 @@ struct PhysicalWindowSpec {
     for (const auto& a : args) {
       cloned_args.push_back(a ? a->Clone() : nullptr);
     }
-    return PhysicalWindowSpec(win_kind, agg_func, return_type,
-                              std::move(cloned_args), is_star,
-                              filter_expr ? filter_expr->Clone() : nullptr,
-                              frame.Clone());
+    return PhysicalWindowSpec(
+        win_kind, agg_func, return_type, std::move(cloned_args), is_star,
+        filter_expr ? filter_expr->Clone() : nullptr, frame.Clone());
   }
 };
 
@@ -613,8 +612,7 @@ using PhysicalIndexScanSpec = IndexScanSpecT<PhysicalExpr>;
 
 // Deep-copies a list of `PhysicalCheckConstraint` entries.
 [[nodiscard]] std::vector<PhysicalCheckConstraint>
-ClonePhysicalCheckConstraints(
-    const std::vector<PhysicalCheckConstraint>& src);
+ClonePhysicalCheckConstraints(const std::vector<PhysicalCheckConstraint>& src);
 
 // Deep-copies a list of `PhysicalUpdateAssignment` entries.
 [[nodiscard]] std::vector<PhysicalUpdateAssignment>

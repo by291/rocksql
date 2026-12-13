@@ -186,17 +186,17 @@ template <typename ExprT>
 CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
                                 const ExprT* limit_expr,
                                 const ExprT* offset_expr) noexcept {
-  const double rem = EstimateLimitRowsT(child_est.rows, limit_expr, offset_expr);
-  const double child_startup = std::clamp(child_est.startup_cost, 0.0,
-                                          std::max(0.0, child_est.cost));
+  const double rem =
+      EstimateLimitRowsT(child_est.rows, limit_expr, offset_expr);
+  const double child_startup =
+      std::clamp(child_est.startup_cost, 0.0, std::max(0.0, child_est.cost));
   const double run_cost = std::max(0.0, child_est.cost - child_startup);
 
   const std::optional<int64_t> const_limit =
       CostModel::ExtractConstLimitValue(limit_expr);
   const std::optional<int64_t> const_offset =
-      (offset_expr == nullptr)
-          ? std::optional<int64_t>{0}
-          : CostModel::ExtractConstLimitValue(offset_expr);
+      (offset_expr == nullptr) ? std::optional<int64_t>{0}
+                               : CostModel::ExtractConstLimitValue(offset_expr);
 
   // Offset proration: exact fraction when constant (`0.0` if absent), or
   // PostgreSQL's `5%` heuristic for parameterized `OFFSET $n`.
@@ -206,10 +206,9 @@ CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
   if (offset_expr != nullptr) {
     if (const_offset.has_value()) {
       offset_rows = static_cast<double>(*const_offset);
-      offset_frac =
-          (child_est.rows > 0.0)
-              ? std::clamp(offset_rows / child_est.rows, 0.0, 1.0)
-              : 0.0;
+      offset_frac = (child_est.rows > 0.0)
+                        ? std::clamp(offset_rows / child_est.rows, 0.0, 1.0)
+                        : 0.0;
     } else {
       offset_frac = kDefaultParamOffsetFraction;
       offset_rows = std::max(0.0, child_est.rows) * kDefaultParamOffsetFraction;
@@ -238,9 +237,8 @@ CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
   } else if (child_est.rows > 0.0) {
     constexpr double kDefaultParamLimitFraction = 0.10;
     constexpr double kMinDynamicLimitRows = 10.0;
-    const double est_limit_rows =
-        std::max(kMinDynamicLimitRows,
-                 child_est.rows * kDefaultParamLimitFraction);
+    const double est_limit_rows = std::max(
+        kMinDynamicLimitRows, child_est.rows * kDefaultParamLimitFraction);
     fetch_frac =
         std::clamp((offset_rows + est_limit_rows) / child_est.rows, 0.0, 1.0);
   }
@@ -307,8 +305,7 @@ bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
         continue;
       }
       const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-      if (bin.op != BinaryOp::EQ &&
-          bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
+      if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
         continue;
       }
       ankerl::unordered_dense::set<ColumnBinding> lset;
@@ -316,14 +313,14 @@ bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
       CollectReferencedBindings(bin.left.get(), &lset);
       CollectReferencedBindings(bin.right.get(), &rset);
 
-      auto all_in = [](const ankerl::unordered_dense::set<ColumnBinding>& refs,
-                       const ankerl::unordered_dense::set<ColumnBinding>& side) {
-        return !refs.empty() &&
-               std::all_of(refs.begin(), refs.end(),
-                           [&](const ColumnBinding& b) {
-                             return side.contains(b);
-                           });
-      };
+      auto all_in =
+          [](const ankerl::unordered_dense::set<ColumnBinding>& refs,
+             const ankerl::unordered_dense::set<ColumnBinding>& side) {
+            return !refs.empty() && std::all_of(refs.begin(), refs.end(),
+                                                [&](const ColumnBinding& b) {
+                                                  return side.contains(b);
+                                                });
+          };
       if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
           (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
         return true;
@@ -391,7 +388,8 @@ double CostModel::EstimateAndConjunctsSelectivity(
 double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
                                       const CatalogView& catalog) {
   if (catalog) {
-    if (const LiveTableStatsView live = catalog.GetLiveTableStats(table.table_id);
+    if (const LiveTableStatsView live =
+            catalog.GetLiveTableStats(table.table_id);
         live.base != nullptr) {
       return static_cast<double>(live.EffectiveRowCount());
     }
@@ -503,9 +501,8 @@ CostEstimate CostModel::EstimateAccessPathCost(
 
   switch (path.kind) {
     case AccessPathKind::ROW_SEQ_SCAN: {
-      const double seq_cost =
-          clamped * params.seq_page_cost *
-          WidthFactor(path.table_row_width_bytes, params);
+      const double seq_cost = clamped * params.seq_page_cost *
+                              WidthFactor(path.table_row_width_bytes, params);
 
       // Charge `parallel_setup_cost` once at the parallel pipeline source while
       // keeping `startup_cost == 0.0` so `LIMIT K` never pays false startup
@@ -596,9 +593,8 @@ CostEstimate CostModel::EstimateAccessPathCost(
       // min/max zone maps.
       const double effective_rows =
           clamped * std::clamp(1.0 - path.zone_map_skip_ratio, 0.0, 1.0);
-      const double width_ratio =
-          std::max(4.0, path.access_width_bytes) /
-          std::max(1.0, params.baseline_row_width_bytes);
+      const double width_ratio = std::max(4.0, path.access_width_bytes) /
+                                 std::max(1.0, params.baseline_row_width_bytes);
       double scan_cost =
           effective_rows * params.columnar_scan_row_cost * width_ratio;
 
@@ -637,14 +633,11 @@ double CostModel::EstimateSeqScanCost(double table_rows,
   return EstimateAccessPathCost(path, params, max_parallel_workers).cost;
 }
 
-double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
-                                        size_t range_count,
-                                        const CostParameters& params,
-                                        bool is_pk_point_get,
-                                        double table_width_bytes,
-                                        double index_width_bytes,
-                                        bool is_pk_range,
-                                        uint32_t max_parallel_workers) noexcept {
+double CostModel::EstimateIndexScanCost(
+    double est_rows, bool no_extra_lookup, size_t range_count,
+    const CostParameters& params, bool is_pk_point_get,
+    double table_width_bytes, double index_width_bytes, bool is_pk_range,
+    uint32_t max_parallel_workers) noexcept {
   StorageAccessPath path;
   path.format = StorageFormat::ROW_ROCKSDB;
   path.estimated_scan_rows = est_rows;
@@ -678,8 +671,9 @@ double CostModel::EstimateMultiIndexScanCost(
   double sum_rows = 0.0;
   for (size_t i = 0; i < branch_rows.size(); ++i) {
     const double br = std::max(0.0, branch_rows[i]);
-    const size_t rc =
-        (i < branch_range_counts.size()) ? std::max<size_t>(1, branch_range_counts[i]) : 1;
+    const size_t rc = (i < branch_range_counts.size())
+                          ? std::max<size_t>(1, branch_range_counts[i])
+                          : 1;
     collect_cost += params.index_seek_cost * static_cast<double>(rc) +
                     br * params.index_covering_row_cost;
     sum_rows += br;
@@ -755,14 +749,13 @@ double EstimateInljPerProbeRowsT(const TableCatalogEntry& table,
   }
 
   const double base_rows = CostModel::EstimateSeqScanRows(table, catalog);
-  const bool has_stats =
-      (static_cast<bool>(catalog) &&
-       catalog.GetTableStats(table.table_id) != nullptr);
+  const bool has_stats = (static_cast<bool>(catalog) &&
+                          catalog.GetTableStats(table.table_id) != nullptr);
 
   double sel = 0.0;
   if (has_stats) {
-    sel = CostModel::EstimateIndexSpecSelectivity(table, spec, catalog,
-                                                  sel_cfg);
+    sel =
+        CostModel::EstimateIndexSpecSelectivity(table, spec, catalog, sel_cfg);
   } else {
     double fail_prob = 1.0;
     for (const IndexScanRangeT<ExprT>& rng : spec.ranges) {
@@ -874,10 +867,9 @@ double CostModel::EstimateInljCost(
   } else if (is_bka_point_lookup) {
     // Full-key BKA point lookup (PK or covering unique secondary index):
     // batched sorted MultiGet + Bloom filter — unchanged from baseline.
-    const double row_factor =
-        params.index_covering_row_cost *
-            WidthFactor(inner_index_width_bytes, params) +
-        residual_extra;
+    const double row_factor = params.index_covering_row_cost *
+                                  WidthFactor(inner_index_width_bytes, params) +
+                              residual_extra;
     inner_rows_cost = clamped_inner * row_factor;
   } else {
     // Non-BKA clustered-PK prefix or covering secondary-index range seek:
@@ -975,11 +967,11 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           }
         }
       } else {
-        est = CostEstimate{
-            props.estimated_rows,
-            EstimateSeqScanCost(props.estimated_rows, params, 64.0,
-                                ctx.config.max_parallel_workers),
-            0.0};
+        est =
+            CostEstimate{props.estimated_rows,
+                         EstimateSeqScanCost(props.estimated_rows, params, 64.0,
+                                             ctx.config.max_parallel_workers),
+                         0.0};
       }
       if (!ctx.config.toggles.enable_seqscan) {
         est.cost += params.disable_cost;
@@ -995,7 +987,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
 
     case LogicalPlanKind::VALUES: {
       const LogicalProperties& props = deriver.Derive(node);
-      return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5, 0.0};
+      return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5,
+                          0.0};
     }
 
     case LogicalPlanKind::TABLE_FUNC: {
@@ -1007,7 +1000,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN: {
       const LogicalProperties& props = deriver.Derive(node);
-      return CostEstimate{props.estimated_rows, props.estimated_rows * 0.1, 0.0};
+      return CostEstimate{props.estimated_rows, props.estimated_rows * 0.1,
+                          0.0};
     }
 
     case LogicalPlanKind::CTE_ANCHOR: {
@@ -1048,14 +1042,14 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       if (ctx.cte_props != nullptr) {
         scoped_ctes = *ctx.cte_props;
       }
-      scoped_ctes.work_table_producers[ru.cte_id] = CteProducerProperties{
-          std::move(wt_props), ru.children[0]->bindings};
+      scoped_ctes.work_table_producers[ru.cte_id] =
+          CteProducerProperties{std::move(wt_props), ru.children[0]->bindings};
       OptimizerContext rec_ctx = ctx;
       rec_ctx.cte_props = &scoped_ctes;
       const CostEstimate re = EstimateLogicalPlan(*ru.children[1], rec_ctx);
       const LogicalProperties& self_props = deriver.Derive(node);
-      return CostEstimate{self_props.estimated_rows,
-                          ae.cost + re.cost * 10.0, ae.startup_cost};
+      return CostEstimate{self_props.estimated_rows, ae.cost + re.cost * 10.0,
+                          ae.startup_cost};
     }
 
     case LogicalPlanKind::WINDOW: {
@@ -1065,7 +1059,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate ce = EstimateLogicalPlan(*win.children[0], ctx);
       const double win_cpu =
-          ce.rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
+          ce.rows * 1.2 *
+          static_cast<double>(std::max<size_t>(1, win.windows.size()));
       return CostEstimate{ce.rows, ce.cost + win_cpu, ce.startup_cost};
     }
 
@@ -1078,11 +1073,10 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const LogicalProperties& self_props = deriver.Derive(node);
       const double row_width =
           EstimateLogicalOutputWidth(*ptn.children[0], deriver);
-      return EstimatePartitionedTopNCost(ce, self_props.estimated_rows,
-                                         ptn.limit_k, row_width,
-                                         ctx.config.work_mem_bytes, params,
-                                         /*input_presorted=*/false,
-                                         !ptn.partition_by.empty());
+      return EstimatePartitionedTopNCost(
+          ce, self_props.estimated_rows, ptn.limit_k, row_width,
+          ctx.config.work_mem_bytes, params,
+          /*input_presorted=*/false, !ptn.partition_by.empty());
     }
 
     case LogicalPlanKind::SET_OP: {
@@ -1094,8 +1088,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const CostEstimate le = EstimateLogicalPlan(*s.children[0], ctx);
       const CostEstimate re = EstimateLogicalPlan(*s.children[1], ctx);
       const LogicalProperties& self_props = deriver.Derive(node);
-      const double total =
-          le.cost + re.cost + (le.rows + re.rows) * 1.5;
+      const double total = le.cost + re.cost + (le.rows + re.rows) * 1.5;
       return CostEstimate{self_props.estimated_rows, total, total};
     }
 
@@ -1211,8 +1204,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       if (agg.children.empty() || agg.children[0] == nullptr) {
         return CostEstimate{1.0, 1.0, 1.0};
       }
-      const CostEstimate child_est =
-          EstimateLogicalPlan(*agg.children[0], ctx);
+      const CostEstimate child_est = EstimateLogicalPlan(*agg.children[0], ctx);
       const size_t set_count =
           agg.grouping_sets.empty() ? 1 : agg.grouping_sets.size();
       const LogicalProperties& self_props = deriver.Derive(node);
@@ -1223,11 +1215,10 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const bool child_par =
           !HasUnsafeAggExpr(agg.group_by, agg.aggregates) &&
           LogicalSubtreeHasParallelSource(*agg.children[0], &ctx);
-      return EstimateHashAggCost(child_est, self_props.estimated_rows,
-                                 set_count, has_distinct_agg, out_width,
-                                 child_width, ctx.config.work_mem_bytes,
-                                 ctx.config.max_parallel_workers, child_par,
-                                 params);
+      return EstimateHashAggCost(
+          child_est, self_props.estimated_rows, set_count, has_distinct_agg,
+          out_width, child_width, ctx.config.work_mem_bytes,
+          ctx.config.max_parallel_workers, child_par, params);
     }
 
     case LogicalPlanKind::SORT: {
@@ -1322,8 +1313,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         }
       }
 
-      const CostEstimate child_est =
-          EstimateLogicalPlan(*lim.children[0], ctx);
+      const CostEstimate child_est = EstimateLogicalPlan(*lim.children[0], ctx);
       CostEstimate est =
           EstimateLimitCost(child_est, lim.limit.get(), lim.offset.get());
       const LogicalProperties& self_props = deriver.Derive(node);
@@ -1400,8 +1390,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
     return ctx.logical_props->Derive(node).column_stats;
   }
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                 ctx.cte_props,
-                                 SelectivityConfigFrom(ctx));
+                                 ctx.cte_props, SelectivityConfigFrom(ctx));
   return deriver.Derive(node).column_stats;
 }
 
@@ -1490,7 +1479,8 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
     CostEstimate mj_est =
         EstimateMergeJoinCost(l_sorted, r_sorted, hash_est.rows, params);
     const double mj_penalized =
-        mj_est.cost + (cfg.toggles.enable_mergejoin ? 0.0 : params.disable_cost);
+        mj_est.cost +
+        (cfg.toggles.enable_mergejoin ? 0.0 : params.disable_cost);
     if (mj_penalized < best.cost) {
       best = mj_est;
       best.cost = mj_penalized;
@@ -1593,9 +1583,9 @@ CostEstimate CostModel::EstimateTopNHeapCost(
   // whenever `fetch_rows > kMaxTopNHeapRows` (`100000`, matching
   // `TopNState::kMaxTopNHeapRows`) OR the bounded heap exceeds `work_mem_bytes`.
   if (fetch_rows > kMaxTopNHeapRows) {
-    const CostEstimate sort_est = EstimateSortCost(
-        child_est, params, row_width_bytes, work_mem_bytes,
-        max_parallel_workers, child_parallel_eligible);
+    const CostEstimate sort_est =
+        EstimateSortCost(child_est, params, row_width_bytes, work_mem_bytes,
+                         max_parallel_workers, child_parallel_eligible);
     return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
   }
   if (work_mem_bytes > 0 && rows > 0.0) {
@@ -1603,9 +1593,9 @@ CostEstimate CostModel::EstimateTopNHeapCost(
     const double heap_mem =
         out_rows * (std::max(0.0, row_width_bytes) + kTopNRowOverheadBytes);
     if (heap_mem > static_cast<double>(work_mem_bytes)) {
-      const CostEstimate sort_est = EstimateSortCost(
-          child_est, params, row_width_bytes, work_mem_bytes,
-          max_parallel_workers, child_parallel_eligible);
+      const CostEstimate sort_est =
+          EstimateSortCost(child_est, params, row_width_bytes, work_mem_bytes,
+                           max_parallel_workers, child_parallel_eligible);
       return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
     }
   }
@@ -1631,9 +1621,9 @@ CostEstimate CostModel::EstimateTopNHeapCost(
 
   // When `K >= child_est.rows`, a bounded heap inspects every row and provides
   // no asymptotic reduction over a full sort.
-  const CostEstimate sort_est = EstimateSortCost(
-      child_est, params, row_width_bytes, work_mem_bytes, max_parallel_workers,
-      child_parallel_eligible);
+  const CostEstimate sort_est =
+      EstimateSortCost(child_est, params, row_width_bytes, work_mem_bytes,
+                       max_parallel_workers, child_parallel_eligible);
   return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
 }
 
@@ -1668,8 +1658,8 @@ CostEstimate CostModel::EstimatePartitionedTopNCost(
   // `N * (hash_cost + log2(max(2, K)) * cpu_cmp_cost)`.
   const double hash_cost =
       has_partition_keys ? params.hash_probe_row_cost : 0.0;
-  const double log_k = std::log2(
-      std::max(2.0, static_cast<double>(std::max<int64_t>(1, limit_per_partition))));
+  const double log_k = std::log2(std::max(
+      2.0, static_cast<double>(std::max<int64_t>(1, limit_per_partition))));
   const double cpu =
       child_rows * (hash_cost + log_k * params.topn_heap_comparison_cost);
   const double total = child_est.cost + cpu;
@@ -1710,10 +1700,9 @@ CostEstimate CostModel::EstimateRangeJoinCost(
 
   // Build sort + Max-Hi segment tree cost.
   const double build_cpu =
-      build_rows *
-      (params.hash_build_row_cost +
-       (log_m + (mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
-           params.sort_comparison_cost);
+      build_rows * (params.hash_build_row_cost +
+                    (log_m + (mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
+                        params.sort_comparison_cost);
   double probe_cpu =
       probe_rows * (params.hash_probe_row_cost +
                     (log_group * num_blocks) * params.sort_comparison_cost) +
@@ -1738,7 +1727,8 @@ CostEstimate CostModel::EstimateRangeJoinCost(
     }
   }
 
-  const double startup_cost = build_est.cost + build_cpu + probe_est.startup_cost;
+  const double startup_cost =
+      build_est.cost + build_cpu + probe_est.startup_cost;
   const double total_cost =
       build_est.cost + probe_est.cost + build_cpu + probe_cpu + spill_io;
   return CostEstimate{clamped_out, total_cost, startup_cost};
@@ -1764,15 +1754,13 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     const double build_rows = std::max(0.0, build_est.rows);
     const double probe_rows = std::max(0.0, probe_est.rows);
     const double build_width =
-        (join_ctx != nullptr)
-            ? (left_is_build ? join_ctx->left_width_bytes
-                             : join_ctx->right_width_bytes)
-            : 64.0;
+        (join_ctx != nullptr) ? (left_is_build ? join_ctx->left_width_bytes
+                                               : join_ctx->right_width_bytes)
+                              : 64.0;
     const double probe_width =
-        (join_ctx != nullptr)
-            ? (left_is_build ? join_ctx->right_width_bytes
-                             : join_ctx->left_width_bytes)
-            : 64.0;
+        (join_ctx != nullptr) ? (left_is_build ? join_ctx->right_width_bytes
+                                               : join_ctx->left_width_bytes)
+                              : 64.0;
     const bool build_par_ok =
         (join_ctx != nullptr) &&
         (left_is_build ? join_ctx->left_parallel_eligible
@@ -1792,18 +1780,17 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     double spill_cost = 0.0;
     if (work_mem_bytes > 0 && build_rows > 0.0) {
       constexpr double kHashJoinBuildOverheadBytes = 48.0;
-      const double build_mem =
-          build_rows * (std::max(0.0, build_width) + kHashJoinBuildOverheadBytes);
+      const double build_mem = build_rows * (std::max(0.0, build_width) +
+                                             kHashJoinBuildOverheadBytes);
       const double limit_bytes = static_cast<double>(work_mem_bytes);
       if (build_mem > limit_bytes) {
         spilled = true;
         const double ratio = build_mem / limit_bytes;
         const double passes =
             std::max(1.0, std::ceil(std::log(ratio) / std::log(16.0)));
-        spill_cost =
-            (build_rows * WidthFactor(build_width, params) +
-             probe_rows * WidthFactor(probe_width, params)) *
-            params.spill_io_penalty * passes;
+        spill_cost = (build_rows * WidthFactor(build_width, params) +
+                      probe_rows * WidthFactor(probe_width, params)) *
+                     params.spill_io_penalty * passes;
       }
     }
 
@@ -1813,9 +1800,8 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     if (build_par_ok) {
       const uint32_t dop = EffectiveParallelDop(build_rows, max_par, params);
       if (dop > 1u) {
-        const double par_build =
-            base_build_cpu / AmdahlSpeedup(dop, params) +
-            build_rows * params.parallel_tuple_cost;
+        const double par_build = base_build_cpu / AmdahlSpeedup(dop, params) +
+                                 build_rows * params.parallel_tuple_cost;
         build_cpu = std::min(base_build_cpu, par_build);
       }
     }
@@ -1823,16 +1809,14 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     // Probe CPU (both in-memory probing and spilled 16-way probe partitioning
     // / concurrent partition-pair drain execute in parallel when probe is
     // eligible).
-    const double base_probe_cpu =
-        probe_rows * params.hash_probe_row_cost +
-        clamped_out * params.join_output_row_cost;
+    const double base_probe_cpu = probe_rows * params.hash_probe_row_cost +
+                                  clamped_out * params.join_output_row_cost;
     double probe_cpu = base_probe_cpu;
     if (probe_par_ok) {
       const uint32_t dop = EffectiveParallelDop(probe_rows, max_par, params);
       if (dop > 1u) {
-        const double par_probe =
-            base_probe_cpu / AmdahlSpeedup(dop, params) +
-            clamped_out * params.parallel_tuple_cost;
+        const double par_probe = base_probe_cpu / AmdahlSpeedup(dop, params) +
+                                 clamped_out * params.parallel_tuple_cost;
         probe_cpu = std::min(base_probe_cpu, par_probe);
       }
     }
@@ -1851,20 +1835,18 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     const double total_cost = left_est.cost + right_est.cost + build_cpu +
                               probe_cpu + flipped_semi_drain_cpu + spill_cost;
 
-    const bool build_outer =
-        (join_type == JoinType::FULL) ||
-        (join_type == JoinType::LEFT && left_is_build) ||
-        (join_type == JoinType::RIGHT && !left_is_build);
+    const bool build_outer = (join_type == JoinType::FULL) ||
+                             (join_type == JoinType::LEFT && left_is_build) ||
+                             (join_type == JoinType::RIGHT && !left_is_build);
     const double startup_cost =
         (build_outer || build_is_outer_semi_anti)
             ? total_cost
             : (build_est.cost + build_cpu + (spilled ? spill_cost : 0.0) +
                probe_est.startup_cost);
 
-    return EvalResult{
-        CostEstimate{clamped_out, total_cost,
-                     std::min(startup_cost, total_cost)},
-        left_is_build, spilled};
+    return EvalResult{CostEstimate{clamped_out, total_cost,
+                                   std::min(startup_cost, total_cost)},
+                      left_is_build, spilled};
   };
 
   EvalResult chosen;
@@ -1917,10 +1899,9 @@ CostEstimate CostModel::EstimateHashAggCost(
     const uint32_t dop =
         EffectiveParallelDop(child_rows, max_parallel_workers, params);
     if (dop > 1u) {
-      const double par_cpu =
-          base_agg_cpu / AmdahlSpeedup(dop, params) +
-          clamped_out * static_cast<double>(dop - 1u) *
-              params.parallel_tuple_cost;
+      const double par_cpu = base_agg_cpu / AmdahlSpeedup(dop, params) +
+                             clamped_out * static_cast<double>(dop - 1u) *
+                                 params.parallel_tuple_cost;
       agg_cpu = std::min(base_agg_cpu, par_cpu);
     }
   }
@@ -1931,8 +1912,8 @@ CostEstimate CostModel::EstimateHashAggCost(
   double spill_cost = 0.0;
   if (work_mem_bytes > 0 && clamped_out > 0.0 && child_rows > 0.0) {
     constexpr double kHashAggRowOverheadBytes = 64.0;
-    const double mem_bytes =
-        clamped_out * (std::max(0.0, out_width_bytes) + kHashAggRowOverheadBytes);
+    const double mem_bytes = clamped_out * (std::max(0.0, out_width_bytes) +
+                                            kHashAggRowOverheadBytes);
     const double limit_bytes = static_cast<double>(work_mem_bytes);
     if (mem_bytes > limit_bytes) {
       const double ratio = mem_bytes / limit_bytes;
@@ -1971,8 +1952,8 @@ CostEstimate CostModel::EstimateDistinctCost(
   double spill_cost = 0.0;
   if (work_mem_bytes > 0 && clamped_out > 0.0 && child_rows > 0.0) {
     constexpr double kDistinctRowOverheadBytes = 40.0;
-    const double mem_bytes =
-        clamped_out * (std::max(0.0, row_width_bytes) + kDistinctRowOverheadBytes);
+    const double mem_bytes = clamped_out * (std::max(0.0, row_width_bytes) +
+                                            kDistinctRowOverheadBytes);
     const double limit_bytes = static_cast<double>(work_mem_bytes);
     if (mem_bytes > limit_bytes) {
       const double ratio = mem_bytes / limit_bytes;
@@ -2142,8 +2123,8 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
   return false;
 }
 
-CostEstimate CostModel::EstimateBoundedLimitCost(
-    const CostEstimate& child_est, double fetch_rows) noexcept {
+CostEstimate CostModel::EstimateBoundedLimitCost(const CostEstimate& child_est,
+                                                 double fetch_rows) noexcept {
   const double rows = std::max(0.0, child_est.rows);
   const double child_startup =
       std::clamp(child_est.startup_cost, 0.0, std::max(0.0, child_est.cost));
@@ -2167,9 +2148,8 @@ CostEstimate CostModel::EstimateMergeJoinCost(
       left_est.cost + right_est.cost +
       (l_rows + r_rows) * params.merge_join_input_row_cost +
       clamped_out * params.merge_join_output_row_cost;
-  const double startup_cost =
-      std::max(0.0, left_est.startup_cost) +
-      std::max(0.0, right_est.startup_cost);
+  const double startup_cost = std::max(0.0, left_est.startup_cost) +
+                              std::max(0.0, right_est.startup_cost);
   return CostEstimate{clamped_out, total_cost,
                       std::min(startup_cost, total_cost)};
 }

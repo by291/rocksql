@@ -34,9 +34,8 @@ void AppendUint128Le(UInt128 value, std::string* out) {
                                                    std::string_view cell,
                                                    uint8_t depth) {
   if (depth > LogicalType::kMaxNestingDepth) {
-    return Status::Error(
-        SqlState::PROGRAM_LIMIT_EXCEEDED,
-        "CompositeCodec: composite payload exceeds max depth");
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "CompositeCodec: composite payload exceeds max depth");
   }
 
   if (cell.size() < 4u) {
@@ -346,17 +345,15 @@ void EncodeCompositeCell(const Value& val, std::string* out) {
 
     // Re-index into `(*out)` after appending each item payload so string
     // reallocation never invalidates the offset-directory write address.
-    const uint32_t end_off =
-        static_cast<uint32_t>(out->size() - payload_start);
+    const uint32_t end_off = static_cast<uint32_t>(out->size() - payload_start);
     binary_codec::EncodeU32Le(end_off, &(*out)[offsets_pos + i * 4u]);
   }
 }
 
 Result<Value> DecodeCompositeCell(LogicalType type, std::string_view cell) {
   if (!type.IsComposite()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "DecodeCompositeCell called with non-composite type");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DecodeCompositeCell called with non-composite type");
   }
 
   return DecodeCompositeCellRec(type, cell, /*depth=*/0);

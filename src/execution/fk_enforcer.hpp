@@ -145,10 +145,9 @@ class FkEnforcer {
   // `Transaction::GetIncludingStatement` (PK / UNIQUE index fast path) or
   // fallback prefix scan, returning its logical PK key or `std::nullopt`.
   [[nodiscard]] Result<std::optional<std::string>>
-  FindParentRowPkIncludingStatement(
-      const TableCatalogEntry& parent_table,
-      const std::vector<uint32_t>& ref_col_ids,
-      const std::vector<Value>& probe_vals);
+  FindParentRowPkIncludingStatement(const TableCatalogEntry& parent_table,
+                                    const std::vector<uint32_t>& ref_col_ids,
+                                    const std::vector<Value>& probe_vals);
 
   // Verifies one child row's outgoing FKs and acquires `RowLockMode::SHARE`
   // on each matched parent PK with post-lock freshness verification.
@@ -168,15 +167,13 @@ class FkEnforcer {
       const std::shared_ptr<const TableCatalogEntry>& child_table,
       const ForeignKeyConstraintDef& fk, ForeignKeyAction action,
       const std::vector<ChildWaveUpdateSpec>& specs,
-      std::vector<ParentEvent>* next_wave,
-      TrackedReservation* next_wave_res);
+      std::vector<ParentEvent>* next_wave, TrackedReservation* next_wave_res);
 
   [[nodiscard]] Status ApplyChildWaveDelete(
       const std::shared_ptr<const TableCatalogEntry>& child_table,
       const ForeignKeyConstraintDef& fk,
       const std::vector<MatchedChildRow>& matches,
-      std::vector<ParentEvent>* next_wave,
-      TrackedReservation* next_wave_res);
+      std::vector<ParentEvent>* next_wave, TrackedReservation* next_wave_res);
 
   void ResetTrackedState() noexcept;
 

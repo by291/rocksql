@@ -36,8 +36,7 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                                const CostEstimate& right_est,
                                const typename Traits::Expr::Expr* condition,
                                const typename Traits::Map& combined_sources,
-                               bool is_hash_join,
-                               const CostParameters& params,
+                               bool is_hash_join, const CostParameters& params,
                                SelectivityConfig sel_cfg = {},
                                const JoinCostContext* join_ctx = nullptr) {
   using ET = typename Traits::Expr;
@@ -106,11 +105,11 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     if (!equi_pairs.empty()) {
       const CatalogView catalog =
           (join_ctx != nullptr) ? join_ctx->catalog : CatalogView{};
-      const uint64_t snapshot_ts =
-          (join_ctx != nullptr) ? join_ctx->snapshot_read_ts
-                                : std::numeric_limits<uint64_t>::max();
-      total_sel *= EstimateEquiJoinPairsSelectivity(
-          equi_pairs, l_rows, r_rows, catalog, snapshot_ts);
+      const uint64_t snapshot_ts = (join_ctx != nullptr)
+                                       ? join_ctx->snapshot_read_ts
+                                       : std::numeric_limits<uint64_t>::max();
+      total_sel *= EstimateEquiJoinPairsSelectivity(equi_pairs, l_rows, r_rows,
+                                                    catalog, snapshot_ts);
     }
 
     // Evaluate all non-equijoin `ON` conjuncts together through
@@ -119,8 +118,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     // MCV / dependencies / exponential backoff consistently with `HashJoin` and
     // `MergeJoin`.
     if (!residual_conjuncts.empty()) {
-      total_sel *= Traits::EstimateAndConjuncts(
-          residual_conjuncts, combined_sources, sel_cfg);
+      total_sel *= Traits::EstimateAndConjuncts(residual_conjuncts,
+                                                combined_sources, sel_cfg);
     }
 
     const double inner_rows = l_rows * r_rows * total_sel;
@@ -157,8 +156,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                                                out_rows, params, join_ctx);
   }
 
-  const double step_cost = left_est.cost + right_est.cost +
-                           l_rows * r_rows * params.nlj_pair_cost;
+  const double step_cost =
+      left_est.cost + right_est.cost + l_rows * r_rows * params.nlj_pair_cost;
   const bool right_outer =
       (join_type == JoinType::RIGHT || join_type == JoinType::FULL);
   const double startup_cost =
@@ -372,12 +371,12 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
     }
   }
 
-  const ColumnStats* l_cs =
-      (l_src != nullptr && l_src->col_stats != nullptr) ? l_src->col_stats.get()
-                                                        : nullptr;
-  const ColumnStats* r_cs =
-      (r_src != nullptr && r_src->col_stats != nullptr) ? r_src->col_stats.get()
-                                                        : nullptr;
+  const ColumnStats* l_cs = (l_src != nullptr && l_src->col_stats != nullptr)
+                                ? l_src->col_stats.get()
+                                : nullptr;
+  const ColumnStats* r_cs = (r_src != nullptr && r_src->col_stats != nullptr)
+                                ? r_src->col_stats.get()
+                                : nullptr;
 
   const double l_nf =
       (l_cs != nullptr) ? std::clamp(l_cs->null_frac, 0.0, 1.0) : 0.0;
@@ -406,8 +405,10 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
           std::max(1.0, static_cast<double>(r_cs->ndv) -
                             static_cast<double>(r_cs->mcv.size()));
 
-      const bool r_has_enc = (r_cs->encoded_mcv_keys.size() == r_cs->mcv.size());
-      const bool l_has_enc = (l_cs->encoded_mcv_keys.size() == l_cs->mcv.size());
+      const bool r_has_enc =
+          (r_cs->encoded_mcv_keys.size() == r_cs->mcv.size());
+      const bool l_has_enc =
+          (l_cs->encoded_mcv_keys.size() == l_cs->mcv.size());
 
       std::vector<std::string> r_fallback_keys;
       if (!r_has_enc) {
@@ -434,9 +435,9 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
         const McvEntry& el = l_cs->mcv[i];
         std::string l_fallback;
         const std::string_view l_key =
-            l_has_enc ? std::string_view(l_cs->encoded_mcv_keys[i])
-                      : std::string_view(l_fallback =
-                                             EncodeCanonicalAsc(el.value));
+            l_has_enc
+                ? std::string_view(l_cs->encoded_mcv_keys[i])
+                : std::string_view(l_fallback = EncodeCanonicalAsc(el.value));
         const auto it = r_mcv_map.find(l_key);
         if (it != r_mcv_map.end()) {
           matched_mcv += el.freq * it->second;
@@ -449,13 +450,11 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
       const double r_unmatched_freq = std::max(0.0, r_mcv_sum - r_matched_freq);
 
       const double cross_lr =
-          (r_rem_mass > 1e-12)
-              ? (l_unmatched_freq * (r_rem_mass / r_rem_ndv))
-              : 0.0;
+          (r_rem_mass > 1e-12) ? (l_unmatched_freq * (r_rem_mass / r_rem_ndv))
+                               : 0.0;
       const double cross_rl =
-          (l_rem_mass > 1e-12)
-              ? (r_unmatched_freq * (l_rem_mass / l_rem_ndv))
-              : 0.0;
+          (l_rem_mass > 1e-12) ? (r_unmatched_freq * (l_rem_mass / l_rem_ndv))
+                               : 0.0;
       const double non_mcv_term =
           (l_rem_mass > 1e-12 && r_rem_mass > 1e-12)
               ? ((l_rem_mass * r_rem_mass) / std::max(l_rem_ndv, r_rem_ndv))
@@ -469,7 +468,8 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
   // 3. Fallback uniform NDV formula when MCVs are absent or types differ.
   double ndv_max = 1.0;
   if (l_cs != nullptr && r_cs != nullptr) {
-    ndv_max = static_cast<double>(std::max<uint64_t>({1, l_cs->ndv, r_cs->ndv}));
+    ndv_max =
+        static_cast<double>(std::max<uint64_t>({1, l_cs->ndv, r_cs->ndv}));
   } else if (l_cs != nullptr) {
     ndv_max = std::max(static_cast<double>(std::max<uint64_t>(1, l_cs->ndv)),
                        std::min(l_rows, r_rows));
@@ -612,8 +612,8 @@ double EstimateEquiJoinPairsSelectivity(
     if (l_src != nullptr && r_src != nullptr &&
         l_src->pinned_constant.has_value() &&
         r_src->pinned_constant.has_value()) {
-      const double sel = EstimateEquiJoinPairSelectivity(l_src, r_src,
-                                                         left_rows, right_rows);
+      const double sel =
+          EstimateEquiJoinPairSelectivity(l_src, r_src, left_rows, right_rows);
       if (sel <= 0.0) {
         return 0.0;
       }
@@ -628,7 +628,8 @@ double EstimateEquiJoinPairsSelectivity(
   if (catalog) {
     // Memoize `CatalogView::GetTableById` per call so multi-column FKs look up
     // each child table at most once.
-    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
+    ankerl::unordered_dense::map<uint32_t,
+                                 std::shared_ptr<const TableCatalogEntry>>
         table_cache;
     auto get_table = [&](uint32_t tid) -> const TableCatalogEntry* {
       auto [it, inserted] = table_cache.try_emplace(tid, nullptr);
@@ -671,9 +672,12 @@ double EstimateEquiJoinPairsSelectivity(
         uint32_t parent_tid = 0;
 
         bool operator<(const DirectedKey& o) const noexcept {
-          if (child_scan != o.child_scan) return child_scan < o.child_scan;
-          if (child_tid != o.child_tid) return child_tid < o.child_tid;
-          if (parent_scan != o.parent_scan) return parent_scan < o.parent_scan;
+          if (child_scan != o.child_scan)
+            return child_scan < o.child_scan;
+          if (child_tid != o.child_tid)
+            return child_tid < o.child_tid;
+          if (parent_scan != o.parent_scan)
+            return parent_scan < o.parent_scan;
           return parent_tid < o.parent_tid;
         }
       };
@@ -799,15 +803,14 @@ double EstimateEquiJoinPairsSelectivity(
                         child_non_null / static_cast<double>(parent_eff_rows),
                         0.0, 1.0);
 
-          const bool better =
-              !best_match.has_value() ||
-              fk.col_ids.size() > best_match->fk_arity ||
-              (fk.col_ids.size() == best_match->fk_arity &&
-               fk.fk_id < best_match->fk_id);
+          const bool better = !best_match.has_value() ||
+                              fk.col_ids.size() > best_match->fk_arity ||
+                              (fk.col_ids.size() == best_match->fk_arity &&
+                               fk.fk_id < best_match->fk_id);
           if (better) {
-            best_match = FkCandidateMatch{std::move(matched_indices),
-                                          fk.col_ids.size(), gkey.child_scan,
-                                          gkey.parent_scan, fk.fk_id, sel_fk};
+            best_match = FkCandidateMatch{
+                std::move(matched_indices), fk.col_ids.size(), gkey.child_scan,
+                gkey.parent_scan,           fk.fk_id,          sel_fk};
           }
         }
       }
@@ -992,9 +995,9 @@ double EstimateDistinctFromSources(
                 entry.col_ids.size() > remaining.size()) {
               continue;
             }
-            const bool is_subset = std::includes(
-                remaining.begin(), remaining.end(), entry.col_ids.begin(),
-                entry.col_ids.end());
+            const bool is_subset =
+                std::includes(remaining.begin(), remaining.end(),
+                              entry.col_ids.begin(), entry.col_ids.end());
             if (!is_subset) {
               continue;
             }
@@ -1025,10 +1028,9 @@ double EstimateDistinctFromSources(
         // Remove covered columns from `remaining` (both vectors are sorted).
         std::vector<uint32_t> next_remaining;
         next_remaining.reserve(remaining.size() - best_entry->col_ids.size());
-        std::set_difference(remaining.begin(), remaining.end(),
-                            best_entry->col_ids.begin(),
-                            best_entry->col_ids.end(),
-                            std::back_inserter(next_remaining));
+        std::set_difference(
+            remaining.begin(), remaining.end(), best_entry->col_ids.begin(),
+            best_entry->col_ids.end(), std::back_inserter(next_remaining));
         remaining = std::move(next_remaining);
       }
     }
@@ -1650,11 +1652,10 @@ TableFuncEstimate EstimateTableFuncProperties(
   return EstimateTableFuncPropertiesT<PhysicalExpr>(func, args, schema);
 }
 
-double EstimateSetOpRows(
-    SetOpKind op, double left_rows, double right_rows,
-    const std::vector<const ColumnStatSource*>& left_srcs,
-    const std::vector<const ColumnStatSource*>& right_srcs,
-    bool enable_extended_stats) {
+double EstimateSetOpRows(SetOpKind op, double left_rows, double right_rows,
+                         const std::vector<const ColumnStatSource*>& left_srcs,
+                         const std::vector<const ColumnStatSource*>& right_srcs,
+                         bool enable_extended_stats) {
   const double l = std::max(0.0, left_rows);
   const double r = std::max(0.0, right_rows);
   const bool is_intersect =
@@ -1681,10 +1682,9 @@ double EstimateSetOpRows(
         return std::nullopt;
       }
     }
-    return EstimateDistinctFromSources(srcs, /*unknown_expr_count=*/0, rows,
-                                       enable_extended_stats,
-                                       /*unknown_col_default_ndv=*/10.0,
-                                       nullptr);
+    return EstimateDistinctFromSources(
+        srcs, /*unknown_expr_count=*/0, rows, enable_extended_stats,
+        /*unknown_col_default_ndv=*/10.0, nullptr);
   };
 
   const std::optional<double> d_left_opt = try_estimate_distinct(left_srcs, l);
@@ -1701,9 +1701,8 @@ double EstimateSetOpRows(
       *d_right_opt > 0.0) {
     const double d_left = *d_left_opt;
     const double d_right = *d_right_opt;
-    const double overlap_ratio =
-        std::clamp(std::min(d_left, d_right) / std::max(d_left, d_right), 0.0,
-                   1.0);
+    const double overlap_ratio = std::clamp(
+        std::min(d_left, d_right) / std::max(d_left, d_right), 0.0, 1.0);
 
     switch (op) {
       case ast::SetOpKind::INTERSECT: {
@@ -1725,8 +1724,7 @@ double EstimateSetOpRows(
         return SafeClampRows(est, cap);
       }
       case ast::SetOpKind::EXCEPT_ALL: {
-        const double elim_frac =
-            std::clamp(r / std::max(1.0, l + r), 0.0, 0.9);
+        const double elim_frac = std::clamp(r / std::max(1.0, l + r), 0.0, 0.9);
         const double est = l * (1.0 - elim_frac);
         return SafeClampRows(est, l);
       }

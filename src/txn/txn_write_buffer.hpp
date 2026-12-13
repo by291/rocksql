@@ -243,8 +243,7 @@ class TxnWriteBuffer {
   // Invisible to `FindCommitted()` and `NewCommittedIterator()` until
   // `CommitStatement()`.
   [[nodiscard]] Status BufferPut(std::string logical_key,
-                                 std::string encoded_value,
-                                 WriteIntent intent);
+                                 std::string encoded_value, WriteIntent intent);
 
   // Buffers a deletion tombstone in the statement tier, enforcing
   // `max_write_bytes` (53400) and phase-restricted statement spilling.
@@ -457,15 +456,13 @@ class TxnWriteBuffer {
   struct UndoRecord {
     std::string key;
     std::optional<InternalCommittedEntry> prev_entry;
-    uint64_t prev_min_write_conflict_ts =
-        std::numeric_limits<uint64_t>::max();
+    uint64_t prev_min_write_conflict_ts = std::numeric_limits<uint64_t>::max();
   };
 
   struct SavepointEntry {
     std::string name;
     size_t undo_pos = 0;
-    uint64_t saved_min_write_conflict_ts =
-        std::numeric_limits<uint64_t>::max();
+    uint64_t saved_min_write_conflict_ts = std::numeric_limits<uint64_t>::max();
   };
 
   void EnsureSpillStoresConfigured() noexcept;

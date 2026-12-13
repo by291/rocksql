@@ -205,7 +205,9 @@ Result<LoweredChain> LowerSetOpOrCteOrDmlNode(const PhysicalPlanNode& node,
         AddUniqueDep(&out.direct_deps, b_idx);
       }
 
-      out.row_count_fn = [s = state]() { return s->ActualOutputRows(); };
+      out.row_count_fn = [s = state]() {
+        return s->ActualOutputRows();
+      };
       out.source =
           std::make_unique<UnionSource>(std::move(state), std::move(out_types));
       out.source_plan = &node;
@@ -261,7 +263,9 @@ Result<LoweredChain> LowerSetOpOrCteOrDmlNode(const PhysicalPlanNode& node,
         }
       }
 
-      out.row_count_fn = [s = state]() { return s->ActualOutputRows(); };
+      out.row_count_fn = [s = state]() {
+        return s->ActualOutputRows();
+      };
       out.source =
           std::make_unique<SetOpSource>(std::move(state), std::move(out_types));
       out.source_plan = &node;
@@ -381,10 +385,10 @@ Result<LoweredChain> LowerSetOpOrCteOrDmlNode(const PhysicalPlanNode& node,
 
       std::shared_ptr<DmlReturningState> ret_state = dml.returning_state;
       // DML write stage MUST run serially (`extra_must_serial = true`).
-      LoweredChain out = EmitBreaker(
-          ctx, std::move(child), std::move(dml.sink),
-          std::make_unique<DmlReturningSource>(ret_state), &node,
-          /*extra_must_serial=*/true);
+      LoweredChain out =
+          EmitBreaker(ctx, std::move(child), std::move(dml.sink),
+                      std::make_unique<DmlReturningSource>(ret_state), &node,
+                      /*extra_must_serial=*/true);
       out.dml_returning_state = std::move(ret_state);
       return out;
     }

@@ -333,7 +333,8 @@ Result<FunctionBindResult> ResolveUnaryFloat8ToText(
   }
 
   const BoundArgInfo& arg = input.args[0];
-  const bool is_str_lit = (arg.type.id == TypeId::TEXT && arg.is_string_literal);
+  const bool is_str_lit =
+      (arg.type.id == TypeId::TEXT && arg.is_string_literal);
   if (!is_str_lit && !arg.type.IsNumeric() && arg.type.id != TypeId::SQL_NULL) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function {} argument has incompatible type {}",
@@ -703,9 +704,8 @@ Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
         "pg_relation_is_publishable requires FunctionContext::catalog");
   }
 
-  dst->SetBool(out_idx,
-               detail::IsPgRelationPublishable(ctx->CatalogView(),
-                                               arg_vecs[0].GetInt8(in_idx)));
+  dst->SetBool(out_idx, detail::IsPgRelationPublishable(
+                            ctx->CatalogView(), arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }
 

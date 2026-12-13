@@ -76,12 +76,12 @@ void QueryExecutionBudget::OnBatchCheckpoint(uint64_t rows_delta,
   // zero clock overhead inside `OnBatchCheckpoint()`.
   constexpr uint32_t kStrideMask =
       WorkloadDemotionThresholds::kPollChunkStride - 1u;
-  const bool yield_hint = (cur_tier >= WorkloadTier::L1_INTERACTIVE &&
-                           scheduler_ != nullptr &&
-                           scheduler_->ShouldYieldFast(cur_tier));
-  const bool should_poll_clock =
-      ((chunk_idx & kStrideMask) == 0u) || (rows_delta >= 512u) || did_spill ||
-      yield_hint;
+  const bool yield_hint =
+      (cur_tier >= WorkloadTier::L1_INTERACTIVE && scheduler_ != nullptr &&
+       scheduler_->ShouldYieldFast(cur_tier));
+  const bool should_poll_clock = ((chunk_idx & kStrideMask) == 0u) ||
+                                 (rows_delta >= 512u) || did_spill ||
+                                 yield_hint;
 
   uint64_t total_cpu_ns = cpu_ns_.load(std::memory_order_relaxed);
   int64_t sampled_now_ns = 0;
@@ -165,7 +165,8 @@ void QueryExecutionBudget::EvaluateDemotion(uint64_t total_rows,
   WorkloadTier cur = tier_.load(std::memory_order_acquire);
 
   if (cur == WorkloadTier::L0_OLTP) {
-    if (did_spill || total_rows >= WorkloadDemotionThresholds::kL0ToL1ScanRows ||
+    if (did_spill ||
+        total_rows >= WorkloadDemotionThresholds::kL0ToL1ScanRows ||
         total_cpu_ns >= WorkloadDemotionThresholds::kL0ToL1CpuNs) {
       const WorkloadTier target =
           (did_spill ||
@@ -183,7 +184,8 @@ void QueryExecutionBudget::EvaluateDemotion(uint64_t total_rows,
   }
 
   if (cur == WorkloadTier::L1_INTERACTIVE) {
-    if (did_spill || total_rows >= WorkloadDemotionThresholds::kL1ToL2ScanRows ||
+    if (did_spill ||
+        total_rows >= WorkloadDemotionThresholds::kL1ToL2ScanRows ||
         total_cpu_ns >= WorkloadDemotionThresholds::kL1ToL2CpuNs) {
       if (tier_.compare_exchange_strong(cur, WorkloadTier::L2_OLAP,
                                         std::memory_order_acq_rel,

@@ -37,8 +37,7 @@ const ast::FuncCallExpr& ParseSingleWindowFunc(
   *keep_alive = std::move(res.value()[0]);
   const auto& sel = static_cast<const ast::SelectStmt&>(**keep_alive);
   EXPECT_EQ(sel.targets.size(), 1u);
-  const auto& fc =
-      static_cast<const ast::FuncCallExpr&>(*sel.targets[0].expr);
+  const auto& fc = static_cast<const ast::FuncCallExpr&>(*sel.targets[0].expr);
   EXPECT_NE(fc.over, nullptr) << sql;
   return fc;
 }
@@ -56,8 +55,7 @@ std::unique_ptr<BoundExpr> ColRef(uint64_t tbl, uint32_t col,
 TEST(WindowParserPropsTest, AllFrameModesBoundsAndExcludes) {
   {
     std::unique_ptr<ast::Statement> st;
-    const auto& fc =
-        ParseSingleWindowFunc("SELECT SUM(x) OVER () FROM t", &st);
+    const auto& fc = ParseSingleWindowFunc("SELECT SUM(x) OVER () FROM t", &st);
     EXPECT_TRUE(fc.over->partition_by.empty());
     EXPECT_TRUE(fc.over->order_by.empty());
     EXPECT_TRUE(!fc.over->frame.has_value() || fc.over->frame->is_default);
@@ -203,10 +201,9 @@ TEST(WindowParserPropsTest, ConstantEquivalenceAndComputedExprRules) {
       OrderKey{ColumnBinding{1, 1}, false, false},
   };
   props.constant_bindings.insert(ColumnBinding{1, 0});
-  props.eq_classes.AddColumnEquality(ColumnBinding{1, 1},
-                                     LogicalType{TypeId::INT4}, "b",
-                                     ColumnBinding{2, 0},
-                                     LogicalType{TypeId::INT4}, "b2");
+  props.eq_classes.AddColumnEquality(
+      ColumnBinding{1, 1}, LogicalType{TypeId::INT4}, "b", ColumnBinding{2, 0},
+      LogicalType{TypeId::INT4}, "b2");
 
   // PARTITION BY a ORDER BY b2 ASC NULLS LAST -> SATISFIED (a is constant,
   // b2 is EC-equivalent to b).

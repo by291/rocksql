@@ -102,16 +102,19 @@ struct CatalogSchemaObjectHash {
 struct CatalogSchemaObjectEqual {
   using is_transparent = void;
 
-  [[nodiscard]] bool operator()(const CatalogSchemaObjectKey& a,
-                                const CatalogSchemaObjectKey& b) const noexcept {
+  [[nodiscard]] bool operator()(
+      const CatalogSchemaObjectKey& a,
+      const CatalogSchemaObjectKey& b) const noexcept {
     return a.schema == b.schema && a.name == b.name;
   }
-  [[nodiscard]] bool operator()(const CatalogSchemaObjectKey& a,
-                                const CatalogSchemaObjectView& b) const noexcept {
+  [[nodiscard]] bool operator()(
+      const CatalogSchemaObjectKey& a,
+      const CatalogSchemaObjectView& b) const noexcept {
     return a.schema == b.schema && a.name == b.name;
   }
-  [[nodiscard]] bool operator()(const CatalogSchemaObjectView& a,
-                                const CatalogSchemaObjectKey& b) const noexcept {
+  [[nodiscard]] bool operator()(
+      const CatalogSchemaObjectView& a,
+      const CatalogSchemaObjectKey& b) const noexcept {
     return a.schema == b.schema && a.name == b.name;
   }
 };
@@ -171,22 +174,25 @@ struct CatalogSnapshot {
   };
 
   template <typename V>
-  using SchemaObjMap = ankerl::unordered_dense::map<
-      CatalogSchemaObjectKey, V, CatalogSchemaObjectHash,
-      CatalogSchemaObjectEqual>;
+  using SchemaObjMap = ankerl::unordered_dense::map<CatalogSchemaObjectKey, V,
+                                                    CatalogSchemaObjectHash,
+                                                    CatalogSchemaObjectEqual>;
 
   template <typename V>
-  using StringMap = ankerl::unordered_dense::map<
-      std::string, V, CatalogTransparentStringHash,
-      CatalogTransparentStringEqual>;
+  using StringMap =
+      ankerl::unordered_dense::map<std::string, V, CatalogTransparentStringHash,
+                                   CatalogTransparentStringEqual>;
 
   // Authoritative primary maps keyed by stable numeric ID.
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const TableCatalogEntry>>
       tables_by_id;
   ankerl::unordered_dense::map<uint32_t, SchemaCatalogEntry> schemas_by_id;
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const ViewCatalogEntry>>
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const ViewCatalogEntry>>
       views_by_id;
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const CompositeTypeEntry>>
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const CompositeTypeEntry>>
       types_by_id;
   ankerl::unordered_dense::map<uint32_t, SequenceCatalogEntry> sequences_by_id;
 
@@ -388,8 +394,7 @@ class CatalogStore {
   // Returns the monotonic schema epoch for `view_id` (`0` if absent) in
   // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
-      uint32_t view_id,
-      const Transaction* viewer_txn = nullptr) const noexcept;
+      uint32_t view_id, const Transaction* viewer_txn = nullptr) const noexcept;
 
   // --- Transactional DDL Staging (`0x03` UDT `cf_meta` + `TxnDdlJournal`) ---
 

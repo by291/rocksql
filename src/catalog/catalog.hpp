@@ -303,9 +303,8 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] Result<bool> HasPostSnapshotCommittedWrites(
       uint32_t table_id, const Transaction& txn) const;
 
-  [[nodiscard]] std::vector<
-      std::pair<std::shared_ptr<const TableCatalogEntry>,
-                ForeignKeyConstraintDef>>
+  [[nodiscard]] std::vector<std::pair<std::shared_ptr<const TableCatalogEntry>,
+                                      ForeignKeyConstraintDef>>
   ListReferencingForeignKeys(uint32_t parent_table_id,
                              CatalogReadContext ctx = {}) const;
 
@@ -483,8 +482,7 @@ class Catalog final : public TxnCommitParticipant {
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
-      uint32_t view_id,
-      const Transaction* viewer_txn = nullptr) const noexcept;
+      uint32_t view_id, const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
 
   // --- Sequence Runtime & `_rowid` Allocation ------------------------------
@@ -543,11 +541,10 @@ class CatalogView {
  public:
   CatalogView() = default;
 
-  explicit CatalogView(
-      const Catalog* catalog, Transaction* txn = nullptr,
-      std::span<const std::string> search_path =
-          CatalogReadContext::DefaultSearchPath(),
-      bool use_latest_committed = false) noexcept
+  explicit CatalogView(const Catalog* catalog, Transaction* txn = nullptr,
+                       std::span<const std::string> search_path =
+                           CatalogReadContext::DefaultSearchPath(),
+                       bool use_latest_committed = false) noexcept
       : catalog_(catalog),
         txn_(txn),
         search_path_(search_path),
@@ -594,9 +591,8 @@ class CatalogView {
 
   // --- Forwarding Read Lookups (Zero-Overhead Delegation) ------------------
 
-  [[nodiscard]] std::vector<
-      std::pair<std::shared_ptr<const TableCatalogEntry>,
-                ForeignKeyConstraintDef>>
+  [[nodiscard]] std::vector<std::pair<std::shared_ptr<const TableCatalogEntry>,
+                                      ForeignKeyConstraintDef>>
   ListReferencingForeignKeys(uint32_t parent_table_id) const {
     return catalog_->ListReferencingForeignKeys(parent_table_id, read_ctx());
   }
@@ -798,8 +794,7 @@ class CatalogView {
   [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept {
     return catalog_->schema_ddl_epoch(use_latest_committed_ ? nullptr : txn_);
   }
-  [[nodiscard]] uint64_t GetTableSchemaEpoch(
-      uint32_t table_id) const noexcept {
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(uint32_t table_id) const noexcept {
     return catalog_->GetTableSchemaEpoch(
         table_id, use_latest_committed_ ? nullptr : txn_);
   }
@@ -809,8 +804,8 @@ class CatalogView {
         table_id, use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {
-    return catalog_->GetViewSchemaEpoch(
-        view_id, use_latest_committed_ ? nullptr : txn_);
+    return catalog_->GetViewSchemaEpoch(view_id,
+                                        use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] bool IsHistoricalSnapshot() const noexcept {
     return !use_latest_committed_ && catalog_->IsHistoricalSnapshot(txn_);

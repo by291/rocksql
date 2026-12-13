@@ -41,15 +41,13 @@ bool CharsEqualLike(std::string_view a, std::string_view b,
 // Strips leading and trailing ASCII whitespace around PostgreSQL array text
 // tokens and outer brace pairs.
 constexpr std::string_view TrimArrayWhitespace(std::string_view sv) noexcept {
-  while (!sv.empty() &&
-         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
-          sv.front() == '\r')) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\n' || sv.front() == '\r')) {
     sv.remove_prefix(1);
   }
 
-  while (!sv.empty() &&
-         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' ||
-          sv.back() == '\r')) {
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\n' || sv.back() == '\r')) {
     sv.remove_suffix(1);
   }
 
@@ -238,7 +236,8 @@ LikePrefixAnalysis AnalyzeLikePrefix(std::string_view pattern) {
     // a backslash splitting a multi-byte sequence), `MatchLike` compares
     // code-point lengths (`tlen == plen`) rather than raw byte prefixes. Mark
     // exactness unsafe so callers retain the residual `LIKE` filter.
-    const unsigned char first_byte = static_cast<unsigned char>(pattern[lit_pi]);
+    const unsigned char first_byte =
+        static_cast<unsigned char>(pattern[lit_pi]);
     if ((first_byte & 0x80u) != 0 && plen == 1) {
       has_malformed_utf8_token = true;
     }
@@ -485,8 +484,8 @@ CompiledPosixRegex::CompiledPosixRegex(CompiledPosixRegex&&) noexcept = default;
 CompiledPosixRegex& CompiledPosixRegex::operator=(
     CompiledPosixRegex&&) noexcept = default;
 
-Result<CompiledPosixRegex> CompiledPosixRegex::Compile(
-    std::string_view pattern, bool case_insensitive) {
+Result<CompiledPosixRegex> CompiledPosixRegex::Compile(std::string_view pattern,
+                                                       bool case_insensitive) {
   re2::RE2::Options opts;
   opts.set_posix_syntax(true);
   opts.set_longest_match(true);
@@ -497,9 +496,8 @@ Result<CompiledPosixRegex> CompiledPosixRegex::Compile(
 
   auto impl = std::make_unique<Impl>(ToAbseilSv(pattern), opts);
   if (!impl->re.ok()) {
-    return Status::Error(
-        SqlState::INVALID_REGULAR_EXPRESSION,
-        "invalid regular expression: " + impl->re.error());
+    return Status::Error(SqlState::INVALID_REGULAR_EXPRESSION,
+                         "invalid regular expression: " + impl->re.error());
   }
 
   CompiledPosixRegex out;
@@ -679,9 +677,9 @@ void ParsePgArrayText(std::string_view raw,
 
       // Unquoted element: bare case-insensitive `NULL` maps to `std::nullopt`.
       const size_t comma = sv.find(',', pos);
-      std::string_view token =
-          (comma == std::string_view::npos) ? sv.substr(pos)
-                                            : sv.substr(pos, comma - pos);
+      std::string_view token = (comma == std::string_view::npos)
+                                   ? sv.substr(pos)
+                                   : sv.substr(pos, comma - pos);
       token = TrimArrayWhitespace(token);
       if (IsAsciiNullKeyword(token)) {
         out->push_back(std::nullopt);
@@ -704,9 +702,8 @@ void ParsePgArrayText(std::string_view raw,
   // Space-delimited vector representation (`int2vector`, `oidvector`, etc.).
   size_t pos = 0;
   while (pos < sv.size()) {
-    while (pos < sv.size() &&
-           (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\n' ||
-            sv[pos] == '\r')) {
+    while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t' ||
+                               sv[pos] == '\n' || sv[pos] == '\r')) {
       ++pos;
     }
     if (pos >= sv.size()) {

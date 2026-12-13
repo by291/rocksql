@@ -182,7 +182,8 @@ TEST(PlannerSubqueryPlanTest,
       env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
       env.session
-          ->Execute("INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, 99, 300)")
+          ->Execute(
+              "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, 99, 300)")
           .ok());
   ASSERT_TRUE(
       env.session->Execute("INSERT INTO u VALUES (10, 1000), (20, 2000)").ok());
@@ -195,7 +196,8 @@ TEST(PlannerSubqueryPlanTest,
   const std::string_view kComplexSql =
       "SELECT t.id, "
       "       (SELECT u.v FROM u WHERE u.id = t.ref_id) AS sv, "
-      "       ARRAY(SELECT u.v FROM u WHERE u.id <= t.ref_id ORDER BY u.id) AS av "
+      "       ARRAY(SELECT u.v FROM u WHERE u.id <= t.ref_id ORDER BY u.id) AS "
+      "av "
       "FROM t "
       "WHERE (EXISTS (SELECT 1 FROM u WHERE u.id = t.ref_id) "
       "       OR t.ref_id NOT IN (SELECT u.id FROM u)) "
@@ -215,7 +217,8 @@ TEST(PlannerSubqueryPlanTest,
   for (const PhysicalSubqueryExpr* sub : subs) {
     ASSERT_NE(sub, nullptr);
     ASSERT_NE(sub->compiled_plan, nullptr)
-        << "PhysicalSubqueryExpr must be eagerly compiled by CreatePhysicalPlan";
+        << "PhysicalSubqueryExpr must be eagerly compiled by "
+           "CreatePhysicalPlan";
 
     // `Clone()` must share the exact same immutable `PhysicalPlanNode*` pointer
     // in O(1) so telemetry node pointers match across `PipelineBuilder`.
@@ -255,13 +258,27 @@ TEST(PlannerSubqueryPlanTest,
 TEST(PlannerSubqueryPlanTest,
      MultiLevelAndGrandparentCorrelatedSubqueriesPreplanAndExecute) {
   P14TestDb env("multilevel_correlated");
-  ASSERT_TRUE(env.session->Execute("CREATE TABLE a (id INT PRIMARY KEY, x INT)").ok());
-  ASSERT_TRUE(env.session->Execute("CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y INT)").ok());
-  ASSERT_TRUE(env.session->Execute("CREATE TABLE c (id INT PRIMARY KEY, b_id INT, z INT)").ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE a (id INT PRIMARY KEY, x INT)").ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE c (id INT PRIMARY KEY, b_id INT, z INT)")
+          .ok());
 
-  ASSERT_TRUE(env.session->Execute("INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)").ok());
-  ASSERT_TRUE(env.session->Execute("INSERT INTO b VALUES (100, 1, 5), (101, 2, 15)").ok());
-  ASSERT_TRUE(env.session->Execute("INSERT INTO c VALUES (1000, 100, 10), (1001, 101, 99)").ok());
+  ASSERT_TRUE(
+      env.session->Execute("INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("INSERT INTO b VALUES (100, 1, 5), (101, 2, 15)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO c VALUES (1000, 100, 10), (1001, 101, 99)")
+          .ok());
 
   // 2-level correlated subquery where innermost `c` references BOTH parent
   // `b.id` (depth 1) AND grandparent `a.x` (depth 2). Verify both decorrelated
@@ -270,14 +287,16 @@ TEST(PlannerSubqueryPlanTest,
       "SELECT a.id, "
       "       (SELECT COUNT(*) FROM b "
       "        WHERE b.a_id = a.id "
-      "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = a.x)) "
+      "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = "
+      "a.x)) "
       "FROM a ORDER BY a.id";
 
   constexpr std::string_view kTwoLevelSubplanSql =
       "SELECT a.id, "
       "       (SELECT COUNT(*) FROM b "
       "        WHERE b.a_id = a.id "
-      "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = a.x) "
+      "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = "
+      "a.x) "
       "        OFFSET 0) "
       "FROM a ORDER BY a.id";
 
@@ -368,8 +387,9 @@ TEST(PlannerSubqueryPlanTest,
       env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").ok());
   ASSERT_TRUE(
       env.session
-          ->Execute("INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, NULL, 3), "
-                    "(4, 99, 4)")
+          ->Execute(
+              "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, NULL, 3), "
+              "(4, 99, 4)")
           .ok());
   ASSERT_TRUE(
       env.session->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
@@ -412,8 +432,8 @@ TEST(PlannerSubqueryPlanTest,
   EXPECT_NE(lim_plan.find("InitPlan 1"), std::string::npos) << lim_plan;
   EXPECT_NE(lim_plan.find("HashAgg"), std::string::npos) << lim_plan;
 
-  const std::string idx_bound_plan = run_explain(
-      "EXPLAIN SELECT v FROM u WHERE id = (SELECT MIN(id) FROM u)");
+  const std::string idx_bound_plan =
+      run_explain("EXPLAIN SELECT v FROM u WHERE id = (SELECT MIN(id) FROM u)");
   EXPECT_NE(idx_bound_plan.find("cond=[id = SCALAR(InitPlan 1)]"),
             std::string::npos)
       << idx_bound_plan;
@@ -466,9 +486,10 @@ TEST(PlannerSubqueryPlanTest,
 
   const std::string tvf_plan = run_explain(
       "EXPLAIN SELECT * FROM generate_series(1, (SELECT COUNT(*) FROM u))");
-  EXPECT_NE(tvf_plan.find(
-                "FunctionScan on generate_series (args=[1, SCALAR(InitPlan 1)])"),
-            std::string::npos)
+  EXPECT_NE(
+      tvf_plan.find(
+          "FunctionScan on generate_series (args=[1, SCALAR(InitPlan 1)])"),
+      std::string::npos)
       << tvf_plan;
   EXPECT_NE(tvf_plan.find("InitPlan 1\n"), std::string::npos) << tvf_plan;
 
@@ -498,13 +519,13 @@ TEST(PlannerSubqueryPlanTest,
      ExplainAnalyzeAccumulatesSubplanLoopsAndReportsNeverExecuted) {
   P14TestDb env("explain_analyze_subplans");
   ASSERT_TRUE(
-      env.session
-          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT)")
+      env.session->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT)")
           .ok());
   ASSERT_TRUE(
       env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").ok());
   ASSERT_TRUE(
-      env.session->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, ref_id INT)")
+      env.session
+          ->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, ref_id INT)")
           .ok());
   ASSERT_TRUE(
       env.session
@@ -655,9 +676,9 @@ TEST(PlannerSubqueryPlanTest,
   opt_out_ctx.state.telemetry = &foreign_table;
 
   auto txn = env.db->txn_manager()->Begin();
-  auto exec_res = PipelineBuilder::BuildExecutor(
-      *sub_phys, txn.get(), env.db->catalog(), /*collect_telemetry=*/false,
-      &opt_out_ctx);
+  auto exec_res =
+      PipelineBuilder::BuildExecutor(*sub_phys, txn.get(), env.db->catalog(),
+                                     /*collect_telemetry=*/false, &opt_out_ctx);
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
   ASSERT_TRUE(exec_res.value()->Execute().ok());
   EXPECT_TRUE(foreign_table.records.empty());

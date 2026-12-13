@@ -159,11 +159,12 @@ bool NullableBoundExprEqualsImpl(const BoundExpr* a, const BoundExpr* b,
 // BoundSubqueryExpr Out-of-Line Lifecycle & Cloning
 // -----------------------------------------------------------------------------
 
-BoundSubqueryExpr::BoundSubqueryExpr(
-    SubqueryKind kind_in, LogicalType ret_type, std::unique_ptr<BoundExpr> test,
-    std::unique_ptr<BoundSelect> sub,
-    std::vector<ColumnBinding> outer_bindings, bool correlated, uint64_t id,
-    BinaryOp cmp_op)
+BoundSubqueryExpr::BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
+                                     std::unique_ptr<BoundExpr> test,
+                                     std::unique_ptr<BoundSelect> sub,
+                                     std::vector<ColumnBinding> outer_bindings,
+                                     bool correlated, uint64_t id,
+                                     BinaryOp cmp_op)
     : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
       sub_kind(kind_in),
       test_expr(std::move(test)),
@@ -241,16 +242,16 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
 
     case BoundTableRefKind::CTE_SCAN: {
       const auto& cs = static_cast<const BoundCteScanRef&>(ref);
-      return std::make_unique<BoundCteScanRef>(
-          cs.cte_id, cs.cte_name, cs.alias, cs.col_names, cs.col_types,
-          cs.table_index);
+      return std::make_unique<BoundCteScanRef>(cs.cte_id, cs.cte_name, cs.alias,
+                                               cs.col_names, cs.col_types,
+                                               cs.table_index);
     }
 
     case BoundTableRefKind::WORK_TABLE: {
       const auto& wt = static_cast<const BoundWorkTableRef&>(ref);
-      return std::make_unique<BoundWorkTableRef>(
-          wt.cte_id, wt.cte_name, wt.alias, wt.col_names, wt.col_types,
-          wt.table_index);
+      return std::make_unique<BoundWorkTableRef>(wt.cte_id, wt.cte_name,
+                                                 wt.alias, wt.col_names,
+                                                 wt.col_types, wt.table_index);
     }
   }
 
@@ -432,9 +433,8 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
       const auto& ta = static_cast<const BoundTableFuncRef&>(*a);
       const auto& tb = static_cast<const BoundTableFuncRef&>(*b);
       const bool same_func =
-          (ta.func == tb.func) ||
-          (ta.func != nullptr && tb.func != nullptr &&
-           ta.func->name == tb.func->name);
+          (ta.func == tb.func) || (ta.func != nullptr && tb.func != nullptr &&
+                                   ta.func->name == tb.func->name);
       if (!same_func || ta.alias != tb.alias || ta.columns != tb.columns ||
           ta.is_lateral != tb.is_lateral || ta.args.size() != tb.args.size()) {
         return false;
@@ -491,7 +491,8 @@ bool BoundCteDefEqualsImpl(const BoundCteDef& a, const BoundCteDef& b,
   }
 
   if ((a.query == nullptr) != (b.query == nullptr) ||
-      (a.query != nullptr && !BoundSelectEqualsImpl(*a.query, *b.query, *env))) {
+      (a.query != nullptr &&
+       !BoundSelectEqualsImpl(*a.query, *b.query, *env))) {
     return false;
   }
   if ((a.anchor_query == nullptr) != (b.anchor_query == nullptr) ||
@@ -532,8 +533,7 @@ bool BoundCteDefEqualsImpl(const BoundCteDef& a, const BoundCteDef& b,
 bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
                            const TableIndexEnv& parent_env) {
   if (a.ctes.size() != b.ctes.size() || a.set_op != b.set_op ||
-      a.table != b.table ||
-      a.is_distinct != b.is_distinct ||
+      a.table != b.table || a.is_distinct != b.is_distinct ||
       a.values_rows.size() != b.values_rows.size() ||
       a.select_list.size() != b.select_list.size() ||
       a.group_by.size() != b.group_by.size() ||
@@ -793,9 +793,8 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       const auto& sa = static_cast<const BoundScalarFuncExpr&>(a);
       const auto& sb = static_cast<const BoundScalarFuncExpr&>(b);
       const bool same_func =
-          (sa.func == sb.func) ||
-          (sa.func != nullptr && sb.func != nullptr &&
-           sa.func->name == sb.func->name);
+          (sa.func == sb.func) || (sa.func != nullptr && sb.func != nullptr &&
+                                   sa.func->name == sb.func->name);
       if (!same_func || sa.args.size() != sb.args.size()) {
         return false;
       }
@@ -812,9 +811,8 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       const auto& aa = static_cast<const BoundAggExpr&>(a);
       const auto& ab = static_cast<const BoundAggExpr&>(b);
       const bool same_func =
-          (aa.func == ab.func) ||
-          (aa.func != nullptr && ab.func != nullptr &&
-           aa.func->name == ab.func->name);
+          (aa.func == ab.func) || (aa.func != nullptr && ab.func != nullptr &&
+                                   aa.func->name == ab.func->name);
       if (!same_func || aa.is_star != ab.is_star ||
           aa.is_distinct != ab.is_distinct ||
           aa.args.size() != ab.args.size() ||
@@ -849,10 +847,9 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
     case BoundExprKind::WINDOW: {
       const auto& wa = static_cast<const BoundWindowExpr&>(a);
       const auto& wb = static_cast<const BoundWindowExpr&>(b);
-      const bool same_agg =
-          (wa.agg_func == wb.agg_func) ||
-          (wa.agg_func != nullptr && wb.agg_func != nullptr &&
-           wa.agg_func->name == wb.agg_func->name);
+      const bool same_agg = (wa.agg_func == wb.agg_func) ||
+                            (wa.agg_func != nullptr && wb.agg_func != nullptr &&
+                             wa.agg_func->name == wb.agg_func->name);
       if (wa.win_kind != wb.win_kind || !same_agg || wa.is_star != wb.is_star ||
           wa.args.size() != wb.args.size() ||
           wa.partition_by.size() != wb.partition_by.size() ||

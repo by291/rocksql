@@ -88,52 +88,46 @@ TEST(HtapIsolationIntegrationTest,
 
   {
     auto setup = db->CreateSession();
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE oltp_acct ("
+                              "id INT PRIMARY KEY, bal INT, tag TEXT)")
+                    .ok());
     ASSERT_TRUE(
         setup
-            ->Execute("CREATE TABLE oltp_acct ("
-                      "id INT PRIMARY KEY, bal INT, tag TEXT)")
+            ->Execute(
+                "CREATE TABLE oltp_audit ("
+                "aid INT PRIMARY KEY, acct_id INT REFERENCES oltp_acct(id))")
             .ok());
-    ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE oltp_audit ("
-                      "aid INT PRIMARY KEY, acct_id INT REFERENCES oltp_acct(id))")
-            .ok());
-    ASSERT_TRUE(
-        setup
-            ->Execute("INSERT INTO oltp_acct "
-                      "SELECT g, 1000, 'acct_' || g::TEXT "
-                      "FROM generate_series(1, 200) AS g")
-            .ok());
-    ASSERT_TRUE(
-        setup
-            ->Execute("INSERT INTO oltp_audit "
-                      "SELECT g, g FROM generate_series(1, 200) AS g")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO oltp_acct "
+                              "SELECT g, 1000, 'acct_' || g::TEXT "
+                              "FROM generate_series(1, 200) AS g")
+                    .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO oltp_audit "
+                              "SELECT g, g FROM generate_series(1, 200) AS g")
+                    .ok());
 
-    ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE olap_dim ("
-                      "dk INT PRIMARY KEY, grp INT, label TEXT)")
-            .ok());
-    ASSERT_TRUE(
-        setup
-            ->Execute("INSERT INTO olap_dim "
-                      "SELECT g, g % 10, repeat('D', 64) || g::TEXT "
-                      "FROM generate_series(1, 200) AS g")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE olap_dim ("
+                              "dk INT PRIMARY KEY, grp INT, label TEXT)")
+                    .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO olap_dim "
+                              "SELECT g, g % 10, repeat('D', 64) || g::TEXT "
+                              "FROM generate_series(1, 200) AS g")
+                    .ok());
 
-    ASSERT_TRUE(
-        setup
-            ->Execute("CREATE TABLE olap_fact ("
-                      "id INT PRIMARY KEY, dk INT, amt INT, pad TEXT)")
-            .ok());
-    ASSERT_TRUE(
-        setup
-            ->Execute("INSERT INTO olap_fact "
-                      "SELECT g, ((g - 1) % 200) + 1, (g % 97) + 1, "
-                      "       repeat('F', 180) || g::TEXT "
-                      "FROM generate_series(1, 5000) AS g")
-            .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("CREATE TABLE olap_fact ("
+                              "id INT PRIMARY KEY, dk INT, amt INT, pad TEXT)")
+                    .ok());
+    ASSERT_TRUE(setup
+                    ->Execute("INSERT INTO olap_fact "
+                              "SELECT g, ((g - 1) % 200) + 1, (g % 97) + 1, "
+                              "       repeat('F', 180) || g::TEXT "
+                              "FROM generate_series(1, 5000) AS g")
+                    .ok());
 
     ASSERT_TRUE(
         setup->Execute("CREATE TABLE keyless_log (worker INT, seq_v BIGINT)")
@@ -207,9 +201,8 @@ TEST(HtapIsolationIntegrationTest,
   // slot release across pauses.
   threads.emplace_back([&]() {
     auto s = db->CreateSession();
-    if (Status st = s->Parse("p_stream",
-                             "SELECT id, dk, amt FROM olap_fact ORDER BY id",
-                             {});
+    if (Status st = s->Parse(
+            "p_stream", "SELECT id, dk, amt FROM olap_fact ORDER BY id", {});
         !st.ok()) {
       record_error("Parse stream: " + st.message());
       return;
@@ -222,9 +215,9 @@ TEST(HtapIsolationIntegrationTest,
     for (int page = 0; page < 5; ++page) {
       uint64_t fetched = 0;
       wire_detail::PgWireBatchSink sink;
-      auto b = s->ExecutePortalBatch("portal_s", /*max_rows=*/25,
-                                     /*is_first_batch=*/(page == 0), &fetched,
-                                     sink);
+      auto b =
+          s->ExecutePortalBatch("portal_s", /*max_rows=*/25,
+                                /*is_first_batch=*/(page == 0), &fetched, sink);
       if (!b.ok()) {
         record_error("ExecutePortalBatch: " + b.status().message());
         return;
@@ -276,9 +269,8 @@ TEST(HtapIsolationIntegrationTest,
           return;
         }
 
-        auto ins = s->Execute(
-            "INSERT INTO keyless_log VALUES (" + std::to_string(w) +
-            ", nextval('ord_seq'))");
+        auto ins = s->Execute("INSERT INTO keyless_log VALUES (" +
+                              std::to_string(w) + ", nextval('ord_seq'))");
         if (!ins.ok()) {
           record_error("OLTP keyless+seq INSERT failed: " +
                        ins.status().message());

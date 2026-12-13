@@ -35,9 +35,10 @@ PhysicalDelete::PhysicalDelete(
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
-      catalog_(catalog != nullptr ? catalog
-                                  : (exec_ctx != nullptr ? exec_ctx->services.catalog
-                                                         : nullptr)),
+      catalog_(
+          catalog != nullptr
+              ? catalog
+              : (exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
@@ -57,11 +58,10 @@ PhysicalDelete::PhysicalDelete(
     }
 
     if (txn_ != nullptr && catalog_ != nullptr) {
-      has_incoming_fks_ =
-          !catalog_
-               ->ListReferencingForeignKeys(table_->table_id,
-                                            CatalogReadContext{txn_})
-               .empty();
+      has_incoming_fks_ = !catalog_
+                               ->ListReferencingForeignKeys(
+                                   table_->table_id, CatalogReadContext{txn_})
+                               .empty();
       if (has_incoming_fks_) {
         fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
                                                     fk_cascade_exprs_);
@@ -141,9 +141,8 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   }
 
   if (has_incoming_fks_ && catalog_ != nullptr) {
-    for (const auto& [child_tbl, fk] :
-         catalog_->ListReferencingForeignKeys(table_->table_id,
-                                              CatalogReadContext{txn_})) {
+    for (const auto& [child_tbl, fk] : catalog_->ListReferencingForeignKeys(
+             table_->table_id, CatalogReadContext{txn_})) {
       (void)child_tbl;
       for (uint32_t ref_cid : fk.ref_col_ids) {
         const auto pidx = table_->FindColumnIndexById(ref_cid);
@@ -285,8 +284,8 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       return st;
     }
     if (epq_conflict_ts.has_value()) {
-      if (Status st = txn_->RecordReadCommittedConflictTs(old_pk_key,
-                                                         *epq_conflict_ts);
+      if (Status st =
+              txn_->RecordReadCommittedConflictTs(old_pk_key, *epq_conflict_ts);
           !st.ok()) {
         return st;
       }
@@ -307,7 +306,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       }
       if (epq_conflict_ts.has_value()) {
         if (Status st = txn_->RecordReadCommittedConflictTs(idx_rec.key,
-                                                           *epq_conflict_ts);
+                                                            *epq_conflict_ts);
             !st.ok()) {
           return st;
         }

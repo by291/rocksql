@@ -134,7 +134,8 @@ TEST(HashJoinSwissTableIntegrationTest,
          "SELECT g, "
          "  CASE WHEN g % 40 = 0 THEN NULL ELSE g % 250 END, "
          "  CASE WHEN g % 40 = 0 THEN NULL ELSE 'k_' || (g % 250)::TEXT END, "
-         "  CASE WHEN g % 40 = 0 THEN NULL ELSE ((g % 250)::NUMERIC(10, 2) / 2.00::NUMERIC(10, 2)) END, "
+         "  CASE WHEN g % 40 = 0 THEN NULL ELSE ((g % 250)::NUMERIC(10, 2) / "
+         "2.00::NUMERIC(10, 2)) END, "
          "  CASE WHEN g % 100 = 0 THEN 'NaN'::DOUBLE PRECISION "
          "       WHEN g % 50 = 0 THEN (-0.0)::DOUBLE PRECISION "
          "       ELSE (g % 250)::DOUBLE PRECISION END, "
@@ -159,13 +160,15 @@ TEST(HashJoinSwissTableIntegrationTest,
          "SELECT g, "
          "  CASE WHEN g % 37 = 0 THEN NULL ELSE g % 300 END, "
          "  CASE WHEN g % 37 = 0 THEN NULL ELSE 'k_' || (g % 300)::TEXT END, "
-         "  CASE WHEN g % 37 = 0 THEN NULL ELSE ((g % 300)::NUMERIC(10, 2) / 2.00::NUMERIC(10, 2)) END, "
+         "  CASE WHEN g % 37 = 0 THEN NULL ELSE ((g % 300)::NUMERIC(10, 2) / "
+         "2.00::NUMERIC(10, 2)) END, "
          "  CASE WHEN g % 100 = 0 THEN 'NaN'::DOUBLE PRECISION "
          "       WHEN g % 50 = 0 THEN (0.0)::DOUBLE PRECISION "
          "       ELSE (g % 300)::DOUBLE PRECISION END, "
          "  g * 2, "
          "  'probe_wide_zero_copy_' || repeat('P', 32) || '_' || g::TEXT, "
-         "  ('{\"id\":' || g::TEXT || ',\"grp\":' || (g % 10)::TEXT || '}')::JSONB, "
+         "  ('{\"id\":' || g::TEXT || ',\"grp\":' || (g % 10)::TEXT || "
+         "'}')::JSONB, "
          "  ARRAY[g, g + 1, g % 7] "
          "FROM generate_series(1, 3200) AS g");
 
@@ -186,12 +189,11 @@ TEST(HashJoinSwissTableIntegrationTest,
   // Confirm the physical optimizer chooses `Hash Join` on our composite-key
   // and `IS NOT DISTINCT FROM` queries (not NestedLoop / MergeJoin fallback).
   {
-    auto exp = ExecQuery(
-        sess,
-        "EXPLAIN SELECT COUNT(*) FROM fact_p p "
-        "INNER JOIN dim_b b "
-        "  ON p.k_int = b.k_int AND p.k_txt = b.k_txt "
-        " AND p.k_num = b.k_num AND p.k_flt = b.k_flt");
+    auto exp = ExecQuery(sess,
+                         "EXPLAIN SELECT COUNT(*) FROM fact_p p "
+                         "INNER JOIN dim_b b "
+                         "  ON p.k_int = b.k_int AND p.k_txt = b.k_txt "
+                         " AND p.k_num = b.k_num AND p.k_flt = b.k_flt");
     std::string plan_text;
     for (const auto& row : exp.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -200,10 +202,10 @@ TEST(HashJoinSwissTableIntegrationTest,
     }
     EXPECT_NE(plan_text.find("HashJoin"), std::string::npos) << plan_text;
 
-    auto exp_ns = ExecQuery(
-        sess,
-        "EXPLAIN SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
-        "  ON p.k_int IS NOT DISTINCT FROM b.k_int");
+    auto exp_ns =
+        ExecQuery(sess,
+                  "EXPLAIN SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
+                  "  ON p.k_int IS NOT DISTINCT FROM b.k_int");
     std::string ns_plan;
     for (const auto& row : exp_ns.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -237,10 +239,9 @@ TEST(HashJoinSwissTableIntegrationTest,
   //    `Drain()` emission, verified against exact `FULL = INNER + LEFT_ONLY +
   //    RIGHT_ONLY` set identity.
   {
-    auto r_inner = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM dim_b b INNER JOIN fact_p p "
-        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+    auto r_inner = ExecQuery(sess,
+                             "SELECT COUNT(*) FROM dim_b b INNER JOIN fact_p p "
+                             "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
     auto r_left = ExecQuery(
         sess,
         "SELECT COUNT(*), COUNT(p.id) FROM dim_b b LEFT JOIN fact_p p "
@@ -249,10 +250,10 @@ TEST(HashJoinSwissTableIntegrationTest,
         sess,
         "SELECT COUNT(*), COUNT(b.id) FROM dim_b b RIGHT JOIN fact_p p "
         "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
-    auto r_full = ExecQuery(
-        sess,
-        "SELECT COUNT(*), COUNT(b.id), COUNT(p.id) FROM dim_b b FULL JOIN fact_p p "
-        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+    auto r_full = ExecQuery(sess,
+                            "SELECT COUNT(*), COUNT(b.id), COUNT(p.id) FROM "
+                            "dim_b b FULL JOIN fact_p p "
+                            "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
 
     const int64_t inner_cnt = r_inner.rows[0][0].GetInt8();
     const int64_t left_total = r_left.rows[0][0].GetInt8();
@@ -273,11 +274,10 @@ TEST(HashJoinSwissTableIntegrationTest,
 
   // 3. Null-safe `IS NOT DISTINCT FROM` join verifying NULL == NULL matches.
   {
-    auto r_ns = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
-        "  ON p.k_int IS NOT DISTINCT FROM b.k_int "
-        "WHERE p.k_int IS NULL AND b.k_int IS NULL");
+    auto r_ns = ExecQuery(sess,
+                          "SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
+                          "  ON p.k_int IS NOT DISTINCT FROM b.k_int "
+                          "WHERE p.k_int IS NULL AND b.k_int IS NULL");
     // fact_p has floor(3200 / 37) = 86 NULLs; dim_b has 1200 / 40 = 30 NULLs.
     EXPECT_EQ(r_ns.rows[0][0].GetInt8(), 86 * 30);
   }
@@ -285,17 +285,16 @@ TEST(HashJoinSwissTableIntegrationTest,
   // 4. SEMI (`IN`), ANTI (`NOT EXISTS`), MARK (3VL `IN` in SELECT list with
   //    NULLs in both sides + correlated `EXISTS`), and SINGLE (scalar subquery).
   {
-    auto r_semi = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM fact_p p "
-        "WHERE p.k_int IN (SELECT b.k_int FROM dim_b b WHERE b.k_int IS NOT NULL)");
-    auto r_anti = ExecQuery(
-        sess,
-        "SELECT COUNT(*) FROM fact_p p "
-        "WHERE NOT EXISTS ("
-        "  SELECT 1 FROM dim_b b "
-        "  WHERE b.k_int = p.k_int AND b.b_val > p.p_val"
-        ")");
+    auto r_semi = ExecQuery(sess,
+                            "SELECT COUNT(*) FROM fact_p p "
+                            "WHERE p.k_int IN (SELECT b.k_int FROM dim_b b "
+                            "WHERE b.k_int IS NOT NULL)");
+    auto r_anti = ExecQuery(sess,
+                            "SELECT COUNT(*) FROM fact_p p "
+                            "WHERE NOT EXISTS ("
+                            "  SELECT 1 FROM dim_b b "
+                            "  WHERE b.k_int = p.k_int AND b.b_val > p.p_val"
+                            ")");
     EXPECT_GT(r_semi.rows[0][0].GetInt8(), 2000);
     EXPECT_GT(r_anti.rows[0][0].GetInt8(), 500);
 
@@ -321,17 +320,17 @@ TEST(HashJoinSwissTableIntegrationTest,
 
     // 3VL MARK without NULLs in build -> unmatched non-NULL yield FALSE,
     // NULL probe still yields NULL!
-    auto r_mark_clean = ExecQuery(
-        sess,
-        "SELECT "
-        "  COUNT(*) FILTER (WHERE m = TRUE), "
-        "  COUNT(*) FILTER (WHERE m = FALSE), "
-        "  COUNT(*) FILTER (WHERE m IS NULL) "
-        "FROM ("
-        "  SELECT p.id, "
-        "         (p.k_int IN (SELECT b.k_int FROM dim_b b WHERE b.k_int IS NOT NULL)) AS m "
-        "  FROM fact_p p"
-        ") t");
+    auto r_mark_clean = ExecQuery(sess,
+                                  "SELECT "
+                                  "  COUNT(*) FILTER (WHERE m = TRUE), "
+                                  "  COUNT(*) FILTER (WHERE m = FALSE), "
+                                  "  COUNT(*) FILTER (WHERE m IS NULL) "
+                                  "FROM ("
+                                  "  SELECT p.id, "
+                                  "         (p.k_int IN (SELECT b.k_int FROM "
+                                  "dim_b b WHERE b.k_int IS NOT NULL)) AS m "
+                                  "  FROM fact_p p"
+                                  ") t");
     EXPECT_EQ(r_mark_clean.rows[0][0].GetInt8(), t_cnt);
     EXPECT_GT(r_mark_clean.rows[0][1].GetInt8(), 400);
     EXPECT_EQ(r_mark_clean.rows[0][2].GetInt8(), 86);  // Exact NULL probe count
@@ -554,11 +553,14 @@ TEST(HashJoinSwissTableIntegrationTest,
         plan += row[0].ToPgText() + "\n";
       }
     }
-    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << label << "\n" << plan;
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << label << "\n"
+                                                        << plan;
     if (expect_spill) {
-      EXPECT_NE(plan.find("spill="), std::string::npos) << label << "\n" << plan;
+      EXPECT_NE(plan.find("spill="), std::string::npos) << label << "\n"
+                                                        << plan;
     } else {
-      EXPECT_EQ(plan.find("spill="), std::string::npos) << label << "\n" << plan;
+      EXPECT_EQ(plan.find("spill="), std::string::npos) << label << "\n"
+                                                        << plan;
     }
   };
   check_hj_spill(semi_sql, "SEMI", /*expect_spill=*/false);
@@ -657,8 +659,8 @@ TEST(HashJoinSwissTableIntegrationTest,
   };
 
   auto explain_text = [&](const std::string& sql, bool analyze = false) {
-    auto exp = ExecQuery(
-        sess, (analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + sql);
+    auto exp =
+        ExecQuery(sess, (analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + sql);
     std::string plan;
     for (const auto& row : exp.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -671,13 +673,15 @@ TEST(HashJoinSwissTableIntegrationTest,
   // Verify plans pick `RIGHT_SEMI` / `RIGHT_ANTI` with RF pushed to `big_inner`.
   {
     const std::string p_semi = explain_text(flipped_queries[0]);
-    EXPECT_NE(p_semi.find("HashJoin [RIGHT_SEMI]"), std::string::npos) << p_semi;
+    EXPECT_NE(p_semi.find("HashJoin [RIGHT_SEMI]"), std::string::npos)
+        << p_semi;
     EXPECT_NE(p_semi.find("build_first=true"), std::string::npos) << p_semi;
     EXPECT_NE(p_semi.find("rf_build=[rf#"), std::string::npos) << p_semi;
     EXPECT_NE(p_semi.find("rf=[rf#"), std::string::npos) << p_semi;
 
     const std::string p_anti = explain_text(flipped_queries[2]);
-    EXPECT_NE(p_anti.find("HashJoin [RIGHT_ANTI]"), std::string::npos) << p_anti;
+    EXPECT_NE(p_anti.find("HashJoin [RIGHT_ANTI]"), std::string::npos)
+        << p_anti;
     EXPECT_NE(p_anti.find("build_first=true"), std::string::npos) << p_anti;
     EXPECT_NE(p_anti.find("rf_build=[rf#"), std::string::npos) << p_anti;
     EXPECT_NE(p_anti.find("rf=[rf#"), std::string::npos) << p_anti;
@@ -726,8 +730,10 @@ TEST(HashJoinSwissTableIntegrationTest,
           << "query=" << qi;
     }
     if (m.expect_spill) {
-      const std::string sp_semi = explain_text(flipped_queries[0], /*analyze=*/true);
-      const std::string sp_anti = explain_text(flipped_queries[2], /*analyze=*/true);
+      const std::string sp_semi =
+          explain_text(flipped_queries[0], /*analyze=*/true);
+      const std::string sp_anti =
+          explain_text(flipped_queries[2], /*analyze=*/true);
       EXPECT_NE(sp_semi.find("spill="), std::string::npos) << sp_semi;
       EXPECT_NE(sp_anti.find("spill="), std::string::npos) << sp_anti;
     }

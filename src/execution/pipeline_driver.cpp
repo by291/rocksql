@@ -207,9 +207,9 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
         }
 
         DataChunk& drain_out = op_chunks_[cur_drain];
-        const PhysicalPlanNode* op_node =
-            (cur_drain < op_plan_nodes_.size()) ? op_plan_nodes_[cur_drain]
-                                                : nullptr;
+        const PhysicalPlanNode* op_node = (cur_drain < op_plan_nodes_.size())
+                                              ? op_plan_nodes_[cur_drain]
+                                              : nullptr;
 
         Result<OperatorResult> drain_res = OperatorResult::FINISHED;
         if (telemetry_ != nullptr && op_node != nullptr) {
@@ -233,7 +233,8 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
           return drain_res.status();
         }
 
-        if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+        if (exec_ctx_ != nullptr &&
+            exec_ctx_->state.workload_budget != nullptr) {
           exec_ctx_->state.workload_budget->OnBatchCheckpoint(
               /*rows_delta=*/0, /*spilled_now=*/false, &budget_last_clock_ns_,
               &budget_chunk_counter_);
@@ -284,7 +285,8 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
           return src_res.status();
         }
 
-        if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+        if (exec_ctx_ != nullptr &&
+            exec_ctx_->state.workload_budget != nullptr) {
           exec_ctx_->state.workload_budget->OnBatchCheckpoint(
               /*rows_delta=*/0, /*spilled_now=*/false, &budget_last_clock_ns_,
               &budget_chunk_counter_);
@@ -393,8 +395,9 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
 
 Result<SourceResult> PipelineDriver::NextChunk(DataChunk* out_chunk) {
   if (out_chunk == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PipelineDriver::NextChunk called with null out_chunk");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineDriver::NextChunk called with null out_chunk");
   }
 
   // Drop caller-held zero-copy references BEFORE resetting internal stage

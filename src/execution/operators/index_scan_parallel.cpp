@@ -142,9 +142,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
                                  uint32_t worker_id = 0)
       : global_(std::move(global)),
         worker_id_(worker_id),
-        tracker_(MakeOperatorPool(
-            global_ != nullptr ? global_->exec_ctx : nullptr,
-            /*work_mem_bytes=*/0, /*is_spillable=*/false)),
+        tracker_(
+            MakeOperatorPool(global_ != nullptr ? global_->exec_ctx : nullptr,
+                             /*work_mem_bytes=*/0, /*is_spillable=*/false)),
         keys_res_(&tracker_) {}
 
   ~IndexScanWorkerSource() override { Close(); }
@@ -182,9 +182,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
         if (!res.ok() || res.value() == SourceResult::FINISHED) {
           return res;
         }
-        if (scan_detail::ApplyRuntimeFiltersToChunk(
-                global_->active_rfs, chunk, &rf_jsonb_scratch_,
-                &local_rf_filtered_rows_)) {
+        if (scan_detail::ApplyRuntimeFiltersToChunk(global_->active_rfs, chunk,
+                                                    &rf_jsonb_scratch_,
+                                                    &local_rf_filtered_rows_)) {
           return SourceResult::HAVE_MORE_OUTPUT;
         }
       }
@@ -338,20 +338,23 @@ class IndexScanWorkerSource final : public PhysicalSource {
       return ActiveIterInBounds() ? iter_.get() : nullptr;
     };
 
-    auto on_row_advanced = [&]() noexcept { ++rows_in_range_; };
+    auto on_row_advanced = [&]() noexcept {
+      ++rows_in_range_;
+    };
 
     // Invoked after collecting keys and BEFORE non-covering base-table
     // `MultiGet`, preserving work-stealing overlap with I/O.
     auto on_batch_keys_collected = [&]() {
-      if (range_active_ &&
-          global_->scan_direction == ScanDirection::FORWARD &&
+      if (range_active_ && global_->scan_direction == ScanDirection::FORWARD &&
           ActiveIterInBounds()) {
-        global_->range_queue.MaybeSplitActive(
-            worker_id_, iter_->LogicalKey(), &local_end_, rows_in_range_);
+        global_->range_queue.MaybeSplitActive(worker_id_, iter_->LogicalKey(),
+                                              &local_end_, rows_in_range_);
       }
     };
 
-    auto on_cancelled = [&]() noexcept { ReleaseRangeSlot(); };
+    auto on_cancelled = [&]() noexcept {
+      ReleaseRangeSlot();
+    };
 
     const size_t batch_cap =
         (chunk->capacity() > 0)
@@ -363,8 +366,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
         global_->telemetry != nullptr ? &perf_accum_ : nullptr,
         &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
         on_batch_keys_collected, on_cancelled, &keys_res_,
-        /*point_keys=*/nullptr, &budget_last_clock_ns_,
-        &budget_chunk_counter_);
+        /*point_keys=*/nullptr, &budget_last_clock_ns_, &budget_chunk_counter_);
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
@@ -462,11 +464,10 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   // Guardrail G1 keeps single-key and small `IN` (< 256 keys) strictly
   // sequential (`effective_workers_cap = 1`, zero SSI work performed here).
   if (all_points) {
-    if (Status st = BuildSortedPointKeys(*table_, read_sid, spec_, idx_is_desc_,
-                                         resolved,
-                                         /*reverse_for_backward=*/false,
-                                         &global->point_keys,
-                                         &global->keys_res);
+    if (Status st = BuildSortedPointKeys(
+            *table_, read_sid, spec_, idx_is_desc_, resolved,
+            /*reverse_for_backward=*/false, &global->point_keys,
+            &global->keys_res);
         !st.ok()) {
       return st;
     }
@@ -521,9 +522,8 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 
   if (txn_->storage_access() != nullptr && req.max_workers > 1 &&
       coalesced.size() < target_morsels) {
-    const size_t splits_per_range =
-        std::max<size_t>(2, (target_morsels + coalesced.size() - 1) /
-                                coalesced.size());
+    const size_t splits_per_range = std::max<size_t>(
+        2, (target_morsels + coalesced.size() - 1) / coalesced.size());
     initial_ranges.reserve(coalesced.size() * splits_per_range);
     for (const ScanRange& rng : coalesced) {
       std::vector<std::string> splits =
@@ -586,10 +586,9 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 }
 
 std::unique_ptr<PhysicalSource> PhysicalIndexScan::CreateWorkerSource(
-    std::shared_ptr<GlobalSourceState> global_state,
-    uint32_t worker_id) const {
-  auto typed = std::static_pointer_cast<IndexScanGlobalState>(
-      std::move(global_state));
+    std::shared_ptr<GlobalSourceState> global_state, uint32_t worker_id) const {
+  auto typed =
+      std::static_pointer_cast<IndexScanGlobalState>(std::move(global_state));
   return std::make_unique<IndexScanWorkerSource>(std::move(typed), worker_id);
 }
 

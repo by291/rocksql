@@ -56,7 +56,8 @@ void AppendFixedElement(const PaxRawColumnSlice& slice, uint32_t local_idx,
 
     case TypeId::INT4:
     case TypeId::DATE:
-      binary_codec::AppendU32Le(out, static_cast<uint32_t>(slice.i32s[abs_idx]));
+      binary_codec::AppendU32Le(out,
+                                static_cast<uint32_t>(slice.i32s[abs_idx]));
       return;
 
     case TypeId::INT8:
@@ -302,17 +303,17 @@ void ApplyOuterCompression(const std::string& raw,
       if (*zstd_dctx != nullptr) {
         auto* dctx = static_cast<ZSTD_DCtx*>(zstd_dctx->get());
         res = ZSTD_decompressDCtx(dctx, decompressed_buf->data(),
-                                  decompressed_buf->size(),
-                                  stored_bytes.data(), stored_bytes.size());
+                                  decompressed_buf->size(), stored_bytes.data(),
+                                  stored_bytes.size());
         if (ZSTD_isError(res) || res != meta.uncompressed_size) {
           // Reset session state defensively so subsequent frames on the same
           // `ZSTD_DCtx` start cleanly after an error.
           ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
         }
       } else {
-        res = ZSTD_decompress(decompressed_buf->data(),
-                              decompressed_buf->size(), stored_bytes.data(),
-                              stored_bytes.size());
+        res =
+            ZSTD_decompress(decompressed_buf->data(), decompressed_buf->size(),
+                            stored_bytes.data(), stored_bytes.size());
       }
     } else {
       res = ZSTD_decompress(decompressed_buf->data(), decompressed_buf->size(),
@@ -337,10 +338,10 @@ void ApplyOuterCompression(const std::string& raw,
           SqlState::INTERNAL_ERROR,
           "PAX decode: LZ4 Mini-Block exceeds maximum int length");
     }
-    const int res = LZ4_decompress_safe(
-        stored_bytes.data(), decompressed_buf->data(),
-        static_cast<int>(stored_bytes.size()),
-        static_cast<int>(decompressed_buf->size()));
+    const int res =
+        LZ4_decompress_safe(stored_bytes.data(), decompressed_buf->data(),
+                            static_cast<int>(stored_bytes.size()),
+                            static_cast<int>(decompressed_buf->size()));
     if (res < 0 || static_cast<uint32_t>(res) != meta.uncompressed_size) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

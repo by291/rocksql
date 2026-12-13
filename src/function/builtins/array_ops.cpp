@@ -400,8 +400,8 @@ Result<FunctionBindResult> ResolveArraySlice(const ScalarFunction& /*self*/,
           : LogicalType::Array(LogicalType{TypeId::TEXT});
   return FunctionBindResult{
       .return_type = ret_type,
-      .arg_actions = {BoundArgAction::Cast(ret_type),
-                      std::move(lo_act.value()), std::move(hi_act.value())},
+      .arg_actions = {BoundArgAction::Cast(ret_type), std::move(lo_act.value()),
+                      std::move(hi_act.value())},
   };
 }
 
@@ -446,10 +446,9 @@ Status EvalArraySliceRow(LogicalType return_type,
 // 3. __array_op_any / __array_op_all(op_sym, lhs, arr) -> BOOLEAN
 // -----------------------------------------------------------------------------
 
-LogicalType HintArrayQuantifiedOp(
-    size_t arg_idx, size_t /*total_args*/,
-    const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType /*expected_type*/) noexcept {
+LogicalType HintArrayQuantifiedOp(size_t arg_idx, size_t /*total_args*/,
+                                  const std::vector<BoundArgInfo>& bound_so_far,
+                                  LogicalType /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::TEXT};
   }
@@ -533,10 +532,10 @@ Status EvalArrayQuantifiedRow(LogicalType /*return_type*/,
 
   BinaryOp cmp_op = BinaryOp::EQ;
   if (!ParseArrayElementOp(arg_vecs[0].GetText(in_idx), &cmp_op)) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "unsupported operator '" + std::string(arg_vecs[0].GetText(in_idx)) +
-            "' in ANY/ALL");
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "unsupported operator '" +
+                             std::string(arg_vecs[0].GetText(in_idx)) +
+                             "' in ANY/ALL");
   }
 
   if (arg_vecs[2].type().id == TypeId::ARRAY) {
@@ -815,7 +814,8 @@ void RegisterArrayOpsBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintArrayOfArg0,
       .resolve = &ResolveArraySetPredicate,
-      .eval = &RunScalarRowLoop<&EvalArraySetPredRow<ArraySetPredKind::CONTAINS>>,
+      .eval =
+          &RunScalarRowLoop<&EvalArraySetPredRow<ArraySetPredKind::CONTAINS>>,
       .is_strict = true,
   });
 
@@ -828,8 +828,8 @@ void RegisterArrayOpsBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintArrayOfArg0,
       .resolve = &ResolveArraySetPredicate,
-      .eval =
-          &RunScalarRowLoop<&EvalArraySetPredRow<ArraySetPredKind::CONTAINED_BY>>,
+      .eval = &RunScalarRowLoop<
+          &EvalArraySetPredRow<ArraySetPredKind::CONTAINED_BY>>,
       .is_strict = true,
   });
 
@@ -842,7 +842,8 @@ void RegisterArrayOpsBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintArrayOfArg0,
       .resolve = &ResolveArraySetPredicate,
-      .eval = &RunScalarRowLoop<&EvalArraySetPredRow<ArraySetPredKind::OVERLAP>>,
+      .eval =
+          &RunScalarRowLoop<&EvalArraySetPredRow<ArraySetPredKind::OVERLAP>>,
       .is_strict = true,
   });
 }

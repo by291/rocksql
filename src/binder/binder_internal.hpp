@@ -356,8 +356,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
     BinaryOp bound_op, std::string_view op_symbol,
     std::unique_ptr<BoundExpr> lhs, std::unique_ptr<BoundExpr> rhs,
-    const ast::Expr* ast_lhs, const ast::Expr* ast_rhs,
-    ParamBindState* params);
+    const ast::Expr* ast_lhs, const ast::Expr* ast_rhs, ParamBindState* params);
 
 // Binds a positional parameter `$n` against `ctx.params`, optionally inferring
 // its type from `expected_type`.
@@ -429,9 +428,10 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 //   - `forbidden_lateral_ctx`: preceding `LEFT` sibling relations across a
 //     `RIGHT` / `FULL` join boundary that MUST fail with `42P01` if referenced.
 [[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
-    const ast::TableExpr& node, const CatalogView& catalog, ParamBindState* params,
-    const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
+    const ast::TableExpr& node, const CatalogView& catalog,
+    ParamBindState* params, const CteScope* cte_scope,
+    const BindContext* parent_ctx, BindContext* out_ctx,
+    const BindContext* lateral_ctx = nullptr,
     const BindContext* forbidden_lateral_ctx = nullptr,
     ViewExpandState* view_state = nullptr);
 
@@ -492,8 +492,8 @@ BuildSubqueryOutputColumns(const BoundSelect& sub,
 [[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindCteReference(
     const CteBindingEntry& entry, const std::string& raw_table_name,
     const std::string& raw_alias, const CatalogView& catalog,
-    ParamBindState* params, const BindContext* parent_ctx,
-    BindContext* out_ctx, ViewExpandState* view_state);
+    ParamBindState* params, const BindContext* parent_ctx, BindContext* out_ctx,
+    ViewExpandState* view_state);
 
 // Binds a persistent catalog table, view, or virtual `pg_catalog` table in `FROM`.
 [[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
@@ -510,10 +510,10 @@ BuildSubqueryOutputColumns(const BoundSelect& sub,
 // views in `view_state.nested_view_table_indices`).
 void CollectTypeOidsFromType(const LogicalType& t,
                              std::vector<uint32_t>* out_type_ids);
-void CollectViewSelectDeps(
-    const BoundSelect& sel, const ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
-    std::vector<uint32_t>* out_type_ids = nullptr);
+void CollectViewSelectDeps(const BoundSelect& sel,
+                           const ViewExpandState& view_state,
+                           std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+                           std::vector<uint32_t>* out_type_ids = nullptr);
 
 // -----------------------------------------------------------------------------
 // Shared Relation/Constraint Helpers (defined in `binder.cpp`)
@@ -580,9 +580,9 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 
 // Builds an AST-free `BoundArgInfo` descriptor from a bound expression and its
 // source AST node (used uniformly across scalar, aggregate, and TVF binding).
-[[nodiscard]] BoundArgInfo BuildBoundArgInfo(
-    const ast::Expr& ast_arg, const BoundExpr& bound,
-    std::string_view arg_name = {});
+[[nodiscard]] BoundArgInfo BuildBoundArgInfo(const ast::Expr& ast_arg,
+                                             const BoundExpr& bound,
+                                             std::string_view arg_name = {});
 
 // Applies per-argument coercion, `$n` parameter propagation, and constant
 // replacement directives returned by a function's `resolve` callback.

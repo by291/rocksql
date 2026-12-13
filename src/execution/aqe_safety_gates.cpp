@@ -34,10 +34,9 @@ bool PhysicalExprIsPureAndFaultFree(const PhysicalExpr* expr) noexcept {
       return op == BinaryOp::ADD || op == BinaryOp::SUB ||
              op == BinaryOp::MUL || op == BinaryOp::DIV ||
              op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-             op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH ||
-             op == BinaryOp::REGEX_NOT_IMATCH ||
-             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_IMATCH ||
+             op == BinaryOp::REGEX_NOT_IMATCH || op == BinaryOp::JSON_PATH ||
+             op == BinaryOp::JSON_PATH_TEXT ||
              op == BinaryOp::JSON_EXISTS_ANY ||
              op == BinaryOp::JSON_EXISTS_ALL ||
              op == BinaryOp::JSON_DELETE_PATH;
@@ -399,10 +398,9 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
 // finishes.
 // Returns true iff `inlj` + `inner_scan_node` can safely switch at the stage
 // boundary from `IndexNestedLoopProbeOp` to an in-place inner-build HashJoin.
-bool IsAdaptiveInljEligible(
-    const PhysicalIndexNestedLoopJoinNode& inlj,
-    const PhysicalIndexScanNode& inner_scan_node,
-    const ExecContext* exec_ctx) noexcept {
+bool IsAdaptiveInljEligible(const PhysicalIndexNestedLoopJoinNode& inlj,
+                            const PhysicalIndexScanNode& inner_scan_node,
+                            const ExecContext* exec_ctx) noexcept {
   if (exec_ctx != nullptr &&
       (!exec_ctx->config.enable_aqe || !exec_ctx->config.enable_hashjoin ||
        !exec_ctx->config.enable_seqscan)) {
@@ -457,6 +455,5 @@ bool IsAdaptiveInljEligible(
   }
   return true;
 }
-
 
 }  // namespace rocksql::aqe_detail

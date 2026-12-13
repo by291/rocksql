@@ -92,12 +92,13 @@ inline constexpr double kTupleHeaderOverheadBytes = 24.0;
 // and lowered into scan nodes, decoupling storage-engine assumptions from
 // generic cost formulas.
 enum class AccessPathKind : uint8_t {
-  ROW_SEQ_SCAN = 0,              // Full clustered row-store table scan (`cf_data`)
-  PK_POINT_GET = 1,              // Clustered PK point lookup (`Get` / `MultiGet`)
-  PK_RANGE_SCAN = 2,             // Clustered PK contiguous range scan (`cf_data`)
+  ROW_SEQ_SCAN = 0,   // Full clustered row-store table scan (`cf_data`)
+  PK_POINT_GET = 1,   // Clustered PK point lookup (`Get` / `MultiGet`)
+  PK_RANGE_SCAN = 2,  // Clustered PK contiguous range scan (`cf_data`)
   SECONDARY_INDEX_COVERING = 3,  // Index-only secondary scan (`cf_index`)
-  SECONDARY_INDEX_LOOKUP = 4,    // Secondary scan (`cf_index`) + PK lookup (`cf_data`)
-  COLUMNAR_SCAN = 5,             // Projected-column scan over columnar/PAX row groups
+  SECONDARY_INDEX_LOOKUP =
+      4,              // Secondary scan (`cf_index`) + PK lookup (`cf_data`)
+  COLUMNAR_SCAN = 5,  // Projected-column scan over columnar/PAX row groups
 };
 
 // Format-agnostic scan access-path descriptor replacing scattered boolean flags

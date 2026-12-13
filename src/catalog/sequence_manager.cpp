@@ -101,12 +101,12 @@ uint32_t ComputeSequenceLeaseCount(const SequenceCatalogEntry& entry,
 
   __int128 extra_steps = 0;
   if (entry.increment > 0) {
-    const __int128 room =
-        static_cast<__int128>(entry.max_value) - static_cast<__int128>(base_val);
+    const __int128 room = static_cast<__int128>(entry.max_value) -
+                          static_cast<__int128>(base_val);
     extra_steps = room / static_cast<__int128>(entry.increment);
   } else {
-    const __int128 room =
-        static_cast<__int128>(base_val) - static_cast<__int128>(entry.min_value);
+    const __int128 room = static_cast<__int128>(base_val) -
+                          static_cast<__int128>(entry.min_value);
     const __int128 abs_inc = -static_cast<__int128>(entry.increment);
     extra_steps = room / abs_inc;
   }
@@ -122,10 +122,9 @@ uint32_t ComputeSequenceLeaseCount(const SequenceCatalogEntry& entry,
 int64_t ComputeSequenceChunkHwm(const SequenceCatalogEntry& entry,
                                 int64_t next_val) noexcept {
   const uint32_t lease_count = ComputeSequenceLeaseCount(entry, next_val);
-  const __int128 projected =
-      static_cast<__int128>(next_val) +
-      static_cast<__int128>(entry.increment) *
-          static_cast<__int128>(lease_count - 1u);
+  const __int128 projected = static_cast<__int128>(next_val) +
+                             static_cast<__int128>(entry.increment) *
+                                 static_cast<__int128>(lease_count - 1u);
   if (projected < static_cast<__int128>(entry.min_value)) {
     return entry.min_value;
   }
@@ -325,8 +324,8 @@ Status SequenceManager::ApplyAlterSequenceOptions(
   if (next_cur_val > updated.max_value) {
     return Status::Errorf(
         SqlState::INVALID_PARAMETER_VALUE,
-        "RESTART value ({}) cannot be greater than MAXVALUE ({})",
-        next_cur_val, updated.max_value);
+        "RESTART value ({}) cannot be greater than MAXVALUE ({})", next_cur_val,
+        updated.max_value);
   }
 
   *out_entry = std::move(updated);
@@ -359,10 +358,9 @@ Status SequenceManager::LoadFromDisk(
     uint32_t persisted = 0;
     if (val_res.value().has_value()) {
       if (!ParseUnsignedDecimalU32(*val_res.value(), &persisted)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "SequenceManager: corrupt cf_sys counter '" +
-                std::string(counter->sys_key) + "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "SequenceManager: corrupt cf_sys counter '" +
+                                 std::string(counter->sys_key) + "'");
       }
     }
     const uint32_t effective_next = std::max(min_floor, persisted);
@@ -373,40 +371,40 @@ Status SequenceManager::LoadFromDisk(
 
   {
     std::lock_guard<std::mutex> id_lock(id_mu_);
-    if (Status st = load_id_counter(&table_id_counter_,
-                                    std::max<uint32_t>(1, floors.max_table_id + 1));
-        !st.ok()) {
-      return st;
-    }
-    if (Status st = load_id_counter(&index_id_counter_,
-                                    std::max<uint32_t>(1, floors.max_index_id + 1));
-        !st.ok()) {
-      return st;
-    }
-    if (Status st = load_id_counter(&seq_id_counter_,
-                                    std::max<uint32_t>(1, floors.max_seq_id + 1));
+    if (Status st = load_id_counter(
+            &table_id_counter_, std::max<uint32_t>(1, floors.max_table_id + 1));
         !st.ok()) {
       return st;
     }
     if (Status st = load_id_counter(
-            &schema_id_counter_,
-            std::max<uint32_t>(2, floors.max_schema_id + 1));
-        !st.ok()) {
-      return st;
-    }
-    if (Status st = load_id_counter(&view_id_counter_,
-                                    std::max<uint32_t>(1, floors.max_view_id + 1));
+            &index_id_counter_, std::max<uint32_t>(1, floors.max_index_id + 1));
         !st.ok()) {
       return st;
     }
     if (Status st = load_id_counter(
-            &type_id_counter_,
-            std::max<uint32_t>(20000, floors.max_type_id + 1));
+            &seq_id_counter_, std::max<uint32_t>(1, floors.max_seq_id + 1));
         !st.ok()) {
       return st;
     }
-    if (Status st = load_id_counter(&stat_id_counter_,
-                                    std::max<uint32_t>(1, floors.max_stat_id + 1));
+    if (Status st =
+            load_id_counter(&schema_id_counter_,
+                            std::max<uint32_t>(2, floors.max_schema_id + 1));
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = load_id_counter(
+            &view_id_counter_, std::max<uint32_t>(1, floors.max_view_id + 1));
+        !st.ok()) {
+      return st;
+    }
+    if (Status st =
+            load_id_counter(&type_id_counter_,
+                            std::max<uint32_t>(20000, floors.max_type_id + 1));
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = load_id_counter(
+            &stat_id_counter_, std::max<uint32_t>(1, floors.max_stat_id + 1));
         !st.ok()) {
       return st;
     }
@@ -429,10 +427,9 @@ Status SequenceManager::LoadFromDisk(
       int64_t hwm = 0;
       if (!ParseUnsignedDecimalU32(key.substr(prefix.size()), &tid) ||
           !ParseSignedDecimalI64(iter->Value(), &hwm) || hwm < 0) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "SequenceManager: corrupt _rowid counter '" + std::string(key) +
-                "'");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "SequenceManager: corrupt _rowid counter '" +
+                                 std::string(key) + "'");
       }
       if (!committed_table_ids.contains(tid)) {
         // Orphaned _rowid counter for a dropped table: ignore safely.
@@ -491,7 +488,8 @@ Status SequenceManager::LoadFromDisk(
         continue;
       }
 
-      auto val_res = catalog_detail::DeserializeSequenceValueProto(iter->Value());
+      auto val_res =
+          catalog_detail::DeserializeSequenceValueProto(iter->Value());
       if (!val_res.ok()) {
         return val_res.status();
       }
@@ -551,9 +549,10 @@ Result<uint32_t> SequenceManager::AllocateFromCounter(
   const uint32_t assigned = counter->next_id;
   if (assigned >= counter->persisted_hwm) {
     const uint32_t remaining = std::numeric_limits<uint32_t>::max() - assigned;
-    const uint32_t new_hwm = assigned + std::min<uint32_t>(kIdChunkSize, remaining);
-    if (Status st =
-            engine_->PutSys(counter->sys_key, std::to_string(new_hwm), sync_wal_);
+    const uint32_t new_hwm =
+        assigned + std::min<uint32_t>(kIdChunkSize, remaining);
+    if (Status st = engine_->PutSys(counter->sys_key, std::to_string(new_hwm),
+                                    sync_wal_);
         !st.ok()) {
       return st;
     }
@@ -611,9 +610,8 @@ bool SequenceManager::TryClaimSeqLeaseFast(AtomicSeqSlot* slot,
     const uint32_t total = slot->lease_total.load(std::memory_order_relaxed);
 
     const uint64_t next_s = PackLease(ver, rem - 1u, /*active=*/true);
-    if (slot->lease_state.compare_exchange_weak(s, next_s,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+    if (slot->lease_state.compare_exchange_weak(
+            s, next_s, std::memory_order_acq_rel, std::memory_order_acquire)) {
       const uint32_t offset = total - rem;
       const __int128 val =
           static_cast<__int128>(base) +
@@ -635,9 +633,8 @@ bool SequenceManager::TryClaimRowIdLeaseFast(AtomicRowIdSlot* slot,
     const uint32_t total = slot->lease_total.load(std::memory_order_relaxed);
 
     const uint64_t next_s = PackLease(ver, rem - 1u, /*active=*/true);
-    if (slot->lease_state.compare_exchange_weak(s, next_s,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+    if (slot->lease_state.compare_exchange_weak(
+            s, next_s, std::memory_order_acq_rel, std::memory_order_acquire)) {
       const uint32_t offset = total - rem;
       const __int128 val =
           static_cast<__int128>(base) + static_cast<__int128>(offset);
@@ -745,10 +742,9 @@ Result<int64_t> SequenceManager::AllocateFromCommittedSeqSlot(
   const bool wrapped = step.value().second;
 
   const uint32_t lease_count = ComputeSequenceLeaseCount(eff_def, base_val);
-  const __int128 lease_end_128 =
-      static_cast<__int128>(base_val) +
-      static_cast<__int128>(eff_def.increment) *
-          static_cast<__int128>(lease_count - 1u);
+  const __int128 lease_end_128 = static_cast<__int128>(base_val) +
+                                 static_cast<__int128>(eff_def.increment) *
+                                     static_cast<__int128>(lease_count - 1u);
   const int64_t lease_end = static_cast<int64_t>(lease_end_128);
 
   const bool needs_flush =
@@ -761,8 +757,8 @@ Result<int64_t> SequenceManager::AllocateFromCommittedSeqSlot(
     if (!val_pb.ok()) {
       return val_pb.status();
     }
-    if (Status st = engine_->PutSys(SeqValKey(seq_id), val_pb.value(),
-                                    sync_wal_);
+    if (Status st =
+            engine_->PutSys(SeqValKey(seq_id), val_pb.value(), sync_wal_);
         !st.ok()) {
       return st;
     }
@@ -821,9 +817,8 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
   if (slot->persisted_hwm >= base_val) {
     // Reuse already-persisted high-water mark budget (e.g., following an
     // in-txn `CREATE TABLE` commit whose HWM was rounded up to `kRowIdLeaseBatch`).
-    const __int128 avail =
-        static_cast<__int128>(slot->persisted_hwm) -
-        static_cast<__int128>(base_val) + 1;
+    const __int128 avail = static_cast<__int128>(slot->persisted_hwm) -
+                           static_cast<__int128>(base_val) + 1;
     lease_count = static_cast<uint32_t>(
         std::min<__int128>(avail, static_cast<__int128>(kRowIdLeaseBatch)));
   } else {
@@ -832,9 +827,8 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
         static_cast<__int128>(base_val) + 1;
     lease_count = static_cast<uint32_t>(
         std::min<__int128>(room, static_cast<__int128>(kRowIdLeaseBatch)));
-    const __int128 new_hwm_128 =
-        static_cast<__int128>(base_val) +
-        static_cast<__int128>(lease_count - 1u);
+    const __int128 new_hwm_128 = static_cast<__int128>(base_val) +
+                                 static_cast<__int128>(lease_count - 1u);
     const int64_t new_hwm = static_cast<int64_t>(new_hwm_128);
     if (Status st = engine_->PutSys(RowIdKey(table_id), std::to_string(new_hwm),
                                     sync_wal_);
@@ -1035,8 +1029,8 @@ Result<int64_t> SequenceManager::NextVal(
     if (!val_pb.ok()) {
       return val_pb.status();
     }
-    if (Status st = engine_->PutSys(SeqValKey(seq_id), val_pb.value(),
-                                    sync_wal_);
+    if (Status st =
+            engine_->PutSys(SeqValKey(seq_id), val_pb.value(), sync_wal_);
         !st.ok()) {
       return st;
     }
@@ -1054,8 +1048,9 @@ Status SequenceManager::SetVal(uint32_t seq_id,
                                bool exists_committed, int64_t val,
                                bool is_called, Transaction* viewer_txn) {
   if (engine_ == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "SequenceManager::SetVal called with null RocksEngine");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequenceManager::SetVal called with null RocksEngine");
   }
 
   // 1. If `seq_id` was created or `RESTART`ed inside `viewer_txn`, validate
@@ -1485,9 +1480,9 @@ void SequenceManager::CommitLockGuard::ApplyCommitted() {
     SeqShard& shard = mgr_->seq_shards_[SlotShardIndex(apply.seq_id)];
     std::unique_lock<std::shared_mutex> lock(shard.mu);
     shard.slots[apply.seq_id] = std::make_shared<AtomicSeqSlot>(
-        apply.new_def, SeqRuntimeState{apply.new_cur_val, apply.new_is_called,
-                                       apply.new_hwm,
-                                       apply.new_persisted_is_called});
+        apply.new_def,
+        SeqRuntimeState{apply.new_cur_val, apply.new_is_called, apply.new_hwm,
+                        apply.new_persisted_is_called});
   }
 }
 

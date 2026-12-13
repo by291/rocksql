@@ -154,8 +154,8 @@ class SortDistinctSpillTest : public ::testing::Test {
 
   [[nodiscard]] QueryResult ExecSingle(Session* sess, const std::string& sql) {
     auto res = sess->Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << " -> " << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
+                          << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -234,15 +234,14 @@ TEST_F(SortDistinctSpillTest,
   OpenDb();
   auto sess = db_->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE sort_t ("
-                      "  id INT PRIMARY KEY, "
-                      "  grp INT, "
-                      "  val DOUBLE PRECISION, "
-                      "  iv INTERVAL, "
-                      "  doc JSONB, "
-                      "  pad TEXT"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE sort_t ("
+                            "  id INT PRIMARY KEY, "
+                            "  grp INT, "
+                            "  val DOUBLE PRECISION, "
+                            "  iv INTERVAL, "
+                            "  doc JSONB, "
+                            "  pad TEXT"
+                            ")")
                   .ok());
 
   // Populate 1,200 rows with ~2.5 KiB padding each (~3 MiB total payload),
@@ -259,7 +258,8 @@ TEST_F(SortDistinctSpillTest,
       "            ELSE INTERVAL '30 days' END, "
       "       CASE WHEN g % 3 = 0 THEN '1.0'::jsonb "
       "            ELSE '{\"k\": 1}'::jsonb END, "
-      "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 2500) "
+      "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), "
+      "2500) "
       "         || '_' || g::text "
       "FROM generate_series(1, 1200) AS g");
   ASSERT_TRUE(ins_res.ok()) << ins_res.status().message();
@@ -325,13 +325,12 @@ TEST_F(SortDistinctSpillTest,
   OpenDb();
   auto sess = db_->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE dist_t ("
-                      "  k TEXT, "
-                      "  f DOUBLE PRECISION, "
-                      "  iv INTERVAL, "
-                      "  doc JSONB"
-                      ")")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE dist_t ("
+                            "  k TEXT, "
+                            "  f DOUBLE PRECISION, "
+                            "  iv INTERVAL, "
+                            "  doc JSONB"
+                            ")")
                   .ok());
 
   // Insert 900 rows with ~450 distinct wide keys (and intentional PG-equal
@@ -404,10 +403,9 @@ TEST_F(SortDistinctSpillTest, GlobalMaxQueryMemoryForcesSpillCleanly) {
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE mem_cap (id INT PRIMARY KEY, body TEXT)")
           .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO mem_cap "
-                      "SELECT g, repeat('M', 1000) || g::text "
-                      "FROM generate_series(1, 300) AS g")
+  ASSERT_TRUE(sess->Execute("INSERT INTO mem_cap "
+                            "SELECT g, repeat('M', 1000) || g::text "
+                            "FROM generate_series(1, 300) AS g")
                   .ok());
 
   const QueryResult explain = ExecSingle(
@@ -521,7 +519,8 @@ TEST_F(SortDistinctSpillTest,
   auto sess = db_->CreateSession();
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE edge_t (id INT PRIMARY KEY, body TEXT)").ok());
+      sess->Execute("CREATE TABLE edge_t (id INT PRIMARY KEY, body TEXT)")
+          .ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, body TEXT)")
           .ok());
@@ -547,10 +546,10 @@ TEST_F(SortDistinctSpillTest,
   EXPECT_EQ(const_ord.rows[4][0].GetInt4(), 5);
 
   // 2. Spilled Sort inside CREATE TABLE AS.
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE ctas_sorted AS "
-                      "SELECT id, body FROM edge_t ORDER BY body DESC, id ASC")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE ctas_sorted AS "
+                    "SELECT id, body FROM edge_t ORDER BY body DESC, id ASC")
+          .ok());
   EXPECT_EQ(ExecSingle(sess.get(), "SELECT count(*) FROM ctas_sorted")
                 .rows[0][0]
                 .GetInt8(),
@@ -560,10 +559,10 @@ TEST_F(SortDistinctSpillTest,
 
   // 3. Spilled Distinct inside InitPlan subquery AND unexecuted SubPlan must
   // NEVER emit `(memory=...)` on `(never executed)`.
-  const QueryResult subplan_explain = ExecSingle(
-      sess.get(),
-      "EXPLAIN ANALYZE SELECT id FROM empty_t "
-      "WHERE EXISTS (SELECT DISTINCT body FROM edge_t)");
+  const QueryResult subplan_explain =
+      ExecSingle(sess.get(),
+                 "EXPLAIN ANALYZE SELECT id FROM empty_t "
+                 "WHERE EXISTS (SELECT DISTINCT body FROM edge_t)");
   ASSERT_FALSE(subplan_explain.rows.empty());
   std::string sp_text;
   for (const auto& row : subplan_explain.rows) {
@@ -589,8 +588,7 @@ TEST_F(SortDistinctSpillTest,
   ASSERT_TRUE(sess->Parse("spilled_sort_stmt",
                           "SELECT id, body FROM edge_t ORDER BY body DESC", {})
                   .ok());
-  ASSERT_TRUE(
-      sess->BindText("spilled_portal", "spilled_sort_stmt", {}).ok());
+  ASSERT_TRUE(sess->BindText("spilled_portal", "spilled_sort_stmt", {}).ok());
   auto partial = sess->ExecutePortal("spilled_portal", /*max_rows=*/5);
   ASSERT_TRUE(partial.ok()) << partial.status().message();
   EXPECT_TRUE(partial.value().suspended);

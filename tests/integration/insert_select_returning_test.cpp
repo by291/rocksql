@@ -70,8 +70,8 @@ struct P21aTestDb {
 
 QueryResult MustExec(Session& s, std::string_view sql) {
   auto res = s.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return QueryResult{};
   }
@@ -119,15 +119,14 @@ TEST(InsertSelectReturningTest,
 
   // 1. Reordered target columns, omitted nullable column (`note`), and implicit
   //    assignment casts (`INT4 -> BIGINT`, `INT4 -> NUMERIC(10, 2)`).
-  QueryResult ins1 = MustExec(
-      *env.session,
-      "INSERT INTO dst (price, total, id) "
-      "SELECT qty, qty * 2, id FROM src WHERE id <= 2");
+  QueryResult ins1 = MustExec(*env.session,
+                              "INSERT INTO dst (price, total, id) "
+                              "SELECT qty, qty * 2, id FROM src WHERE id <= 2");
   EXPECT_EQ(ins1.rows_affected, 2u);
   EXPECT_EQ(ins1.command_tag, "INSERT 0 2");
 
-  QueryResult q1 =
-      MustExec(*env.session, "SELECT id, total, price, note FROM dst ORDER BY id");
+  QueryResult q1 = MustExec(
+      *env.session, "SELECT id, total, price, note FROM dst ORDER BY id");
   ASSERT_EQ(q1.rows.size(), 2u);
   EXPECT_EQ(q1.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(q1.rows[0][1].GetInt8(), 20);
@@ -151,7 +150,8 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(ins2.command_tag, "INSERT 0 2");
 
   QueryResult q2 =
-      MustExec(*env.session, "SELECT id, total, note FROM dst WHERE id >= 10 ORDER BY id");
+      MustExec(*env.session,
+               "SELECT id, total, note FROM dst WHERE id >= 10 ORDER BY id");
   ASSERT_EQ(q2.rows.size(), 2u);
   EXPECT_EQ(q2.rows[0][0].GetInt4(), 13);
   EXPECT_EQ(q2.rows[0][1].GetInt8(), 30);
@@ -161,13 +161,12 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(q2.rows[1][2].GetText(), "tail");
 
   // 3. Parameterized `INSERT ... SELECT` infers `$1` from target column type.
-  ASSERT_TRUE(
-      env.session
-          ->Parse("ins_sel_p",
-                  "INSERT INTO dst (id, total, note) "
-                  "SELECT id + 200, $1, tag FROM src WHERE id = $2",
-                  {})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Parse("ins_sel_p",
+                          "INSERT INTO dst (id, total, note) "
+                          "SELECT id + 200, $1, tag FROM src WHERE id = $2",
+                          {})
+                  .ok());
   auto desc = env.session->DescribeStatement("ins_sel_p");
   ASSERT_TRUE(desc.ok()) << desc.status().message();
   ASSERT_EQ(desc.value().param_types.size(), 2u);
@@ -175,10 +174,10 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(desc.value().param_types[1].id, TypeId::INT4);
   EXPECT_FALSE(desc.value().returns_rows);
 
-  ASSERT_TRUE(
-      env.session
-          ->BindText("ins_sel_portal", "ins_sel_p", {std::string("777"), std::string("1")})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->BindText("ins_sel_portal", "ins_sel_p",
+                             {std::string("777"), std::string("1")})
+                  .ok());
   auto p_res = env.session->ExecutePortal("ins_sel_portal", 0);
   ASSERT_TRUE(p_res.ok()) << p_res.status().message();
   EXPECT_EQ(p_res.value().command_tag, "INSERT 0 1");
@@ -210,8 +209,7 @@ TEST(InsertSelectReturningTest,
 TEST(InsertSelectReturningTest,
      InsertSelectSelfHalloweenSafetyOptimizerAndMdl) {
   P21aTestDb env("insert_select_self_opt_mdl");
-  MustExec(*env.session,
-           "CREATE TABLE items (id INT PRIMARY KEY, v INT)");
+  MustExec(*env.session, "CREATE TABLE items (id INT PRIMARY KEY, v INT)");
   MustExec(*env.session,
            "CREATE TABLE wide_src ("
            "  id INT PRIMARY KEY,"
@@ -220,14 +218,14 @@ TEST(InsertSelectReturningTest,
            "  c TEXT"
            ")");
   MustExec(*env.session, "INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)");
-  MustExec(*env.session,
-           "INSERT INTO wide_src VALUES (1, 100, 'x', 'y'), (2, 200, 'p', 'q')");
+  MustExec(
+      *env.session,
+      "INSERT INTO wide_src VALUES (1, 100, 'x', 'y'), (2, 200, 'p', 'q')");
 
   // 1. Self-insertion (`INSERT INTO items SELECT id + 100, v * 2 FROM items`)
   //    must terminate cleanly (MVCC Halloween safety) and double row count.
   QueryResult self_ins = MustExec(
-      *env.session,
-      "INSERT INTO items SELECT id + 100, v * 2 FROM items");
+      *env.session, "INSERT INTO items SELECT id + 100, v * 2 FROM items");
   EXPECT_EQ(self_ins.rows_affected, 3u);
   EXPECT_EQ(self_ins.command_tag, "INSERT 0 3");
 
@@ -241,10 +239,10 @@ TEST(InsertSelectReturningTest,
 
   // 2. Optimizer pushes PK `IndexScan` and column pruning into `INSERT`'s
   //    `SELECT` child (`wide_src` scans only `[id, a]`, skipping `b` and `c`).
-  const std::string exp = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO items (id, v) "
-      "SELECT id + 50, a FROM wide_src WHERE id = 2");
+  const std::string exp =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO items (id, v) "
+                  "SELECT id + 50, a FROM wide_src WHERE id = 2");
   EXPECT_NE(exp.find("Insert into items"), std::string::npos) << exp;
   EXPECT_NE(exp.find("IndexScan on wide_src using PRIMARY"), std::string::npos)
       << exp;
@@ -282,8 +280,9 @@ TEST(InsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
 
   // 1. `EXPLAIN INSERT ... RETURNING *` stacks `Projection` over
   //    `Insert into items (returning=true)`.
-  const std::string ins_exp = MustExplain(
-      *env.session, "EXPLAIN INSERT INTO items VALUES (1, 10, 'a') RETURNING *");
+  const std::string ins_exp =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO items VALUES (1, 10, 'a') RETURNING *");
   EXPECT_NE(ins_exp.find("Projection (id, v, name)"), std::string::npos)
       << ins_exp;
   EXPECT_NE(ins_exp.find("Insert into items (returning=true)"),
@@ -292,10 +291,10 @@ TEST(InsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
 
   // 2. `EXPLAIN UPDATE ... RETURNING id, v + 1 AS next_v` renders `Projection`
   //    over `Update on items (..., returning=true)`.
-  const std::string upd_exp = MustExplain(
-      *env.session,
-      "EXPLAIN UPDATE items SET v = v + 1 WHERE id = 1 "
-      "RETURNING id, v + 1 AS next_v");
+  const std::string upd_exp =
+      MustExplain(*env.session,
+                  "EXPLAIN UPDATE items SET v = v + 1 WHERE id = 1 "
+                  "RETURNING id, v + 1 AS next_v");
   EXPECT_NE(upd_exp.find("Projection (id, v + 1 AS next_v)"), std::string::npos)
       << upd_exp;
   EXPECT_NE(upd_exp.find("Update items"), std::string::npos) << upd_exp;
@@ -312,10 +311,10 @@ TEST(InsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
 
   // 4. Target table alias (`AS x`) and scalar subquery inside `RETURNING`
   //    reuse subquery pre-planning (`InitPlan`).
-  const std::string alias_sub_exp = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO items AS x VALUES (2, 20, 'b') "
-      "RETURNING x.id, (SELECT COUNT(*) FROM other) AS other_cnt");
+  const std::string alias_sub_exp =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO items AS x VALUES (2, 20, 'b') "
+                  "RETURNING x.id, (SELECT COUNT(*) FROM other) AS other_cnt");
   EXPECT_NE(alias_sub_exp.find("Insert into items (returning=true)"),
             std::string::npos)
       << alias_sub_exp;
@@ -329,14 +328,13 @@ TEST(InsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
   EXPECT_EQ(keyless_exp.find("_rowid"), std::string::npos) << keyless_exp;
 
   // 6. Aggregates are forbidden in `RETURNING` (`42803` / `GROUPING_ERROR`).
-  ExpectError(*env.session,
-              "EXPLAIN INSERT INTO items VALUES (3, 30, 'c') RETURNING COUNT(*)",
+  ExpectError(
+      *env.session,
+      "EXPLAIN INSERT INTO items VALUES (3, 30, 'c') RETURNING COUNT(*)",
+      SqlState::GROUPING_ERROR);
+  ExpectError(*env.session, "EXPLAIN UPDATE items SET v = 1 RETURNING SUM(v)",
               SqlState::GROUPING_ERROR);
-  ExpectError(*env.session,
-              "EXPLAIN UPDATE items SET v = 1 RETURNING SUM(v)",
-              SqlState::GROUPING_ERROR);
-  ExpectError(*env.session,
-              "EXPLAIN DELETE FROM items RETURNING MAX(id)",
+  ExpectError(*env.session, "EXPLAIN DELETE FROM items RETURNING MAX(id)",
               SqlState::GROUPING_ERROR);
 
   // 7. `ExtractMdlTargets` locks tables read inside `RETURNING` subqueries.
@@ -434,9 +432,9 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(kl_del.rows[0][1].GetText(), "k7");
 
   // 4. `UPDATE` fast path (non-PK/non-indexed column `v`) returns new values.
-  QueryResult upd_fast = MustExec(
-      *env.session,
-      "UPDATE items SET v = v + 100 WHERE id = 2 RETURNING id, v");
+  QueryResult upd_fast =
+      MustExec(*env.session,
+               "UPDATE items SET v = v + 100 WHERE id = 2 RETURNING id, v");
   EXPECT_EQ(upd_fast.command_tag, "UPDATE 1");
   ASSERT_EQ(upd_fast.rows.size(), 1u);
   EXPECT_EQ(upd_fast.rows[0][0].GetInt4(), 2);
@@ -444,9 +442,9 @@ TEST(InsertSelectReturningTest,
 
   // 5. `UPDATE` slow path (PK shift `id = id + 1`) updates rows 1->2, 2->3
   //    without intra-statement collision and returns post-update PK values.
-  QueryResult upd_slow = MustExec(
-      *env.session,
-      "UPDATE items SET id = id + 1 WHERE id <= 2 RETURNING id, v");
+  QueryResult upd_slow =
+      MustExec(*env.session,
+               "UPDATE items SET id = id + 1 WHERE id <= 2 RETURNING id, v");
   EXPECT_EQ(upd_slow.command_tag, "UPDATE 2");
   ASSERT_EQ(upd_slow.rows.size(), 2u);
   std::unordered_set<int32_t> shifted_ids;
@@ -464,8 +462,7 @@ TEST(InsertSelectReturningTest,
   // 7. `DELETE ... RETURNING` returns deleted rows, and 0-row delete returns
   //    empty result set with column schema and `DELETE 0`.
   QueryResult del_hit = MustExec(
-      *env.session,
-      "DELETE FROM items WHERE id = 3 RETURNING id, v, name");
+      *env.session, "DELETE FROM items WHERE id = 3 RETURNING id, v, name");
   EXPECT_EQ(del_hit.command_tag, "DELETE 1");
   ASSERT_EQ(del_hit.rows.size(), 1u);
   EXPECT_EQ(del_hit.rows[0][0].GetInt4(), 3);
@@ -480,10 +477,10 @@ TEST(InsertSelectReturningTest,
 
   // 8. `EXPLAIN ANALYZE` executes the DML and reports `actual rows=1` on both
   //    `Projection` and `Insert into items (returning=true)`.
-  const std::string ea = MustExplain(
-      *env.session,
-      "EXPLAIN ANALYZE INSERT INTO items VALUES (99, 990, 'ea') "
-      "RETURNING id, v");
+  const std::string ea =
+      MustExplain(*env.session,
+                  "EXPLAIN ANALYZE INSERT INTO items VALUES (99, 990, 'ea') "
+                  "RETURNING id, v");
   EXPECT_NE(ea.find("Projection (id, v)"), std::string::npos) << ea;
   EXPECT_NE(ea.find("Insert into items (returning=true)"), std::string::npos)
       << ea;
@@ -519,9 +516,11 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(ins_desc.columns[0].name, "id");
   EXPECT_EQ(ins_desc.columns[1].name, "v1");
 
-  ASSERT_TRUE(env.session
-                  ->BindText("p_ins", "s_ins", {std::string("1"), std::string("2"), std::string("3")})
-                  .ok());
+  ASSERT_TRUE(
+      env.session
+          ->BindText("p_ins", "s_ins",
+                     {std::string("1"), std::string("2"), std::string("3")})
+          .ok());
 
   auto page1_res = env.session->ExecutePortal("p_ins", /*max_rows=*/2);
   ASSERT_TRUE(page1_res.ok()) << page1_res.status().message();
@@ -540,29 +539,28 @@ TEST(InsertSelectReturningTest,
 
   // 2. Extended Query `UPDATE ... RETURNING` and `DELETE ... RETURNING`
   //    authentic command tags and `DescribeStatement`.
-  ASSERT_TRUE(env.session
-                  ->Parse("s_upd",
-                          "UPDATE items SET v = v + $1 RETURNING id, v", {})
-                  .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Parse("s_upd", "UPDATE items SET v = v + $1 RETURNING id, v", {})
+          .ok());
   auto upd_desc = env.session->DescribeStatement("s_upd");
   ASSERT_TRUE(upd_desc.ok());
   EXPECT_TRUE(upd_desc.value().returns_rows);
   ASSERT_EQ(upd_desc.value().columns.size(), 2u);
-  ASSERT_TRUE(
-      env.session->BindText("p_upd", "s_upd", {std::string("5")}).ok());
+  ASSERT_TRUE(env.session->BindText("p_upd", "s_upd", {std::string("5")}).ok());
   auto upd_exec = env.session->ExecutePortal("p_upd", /*max_rows=*/0);
   ASSERT_TRUE(upd_exec.ok()) << upd_exec.status().message();
   EXPECT_EQ(upd_exec.value().command_tag, "UPDATE 3");
   EXPECT_EQ(upd_exec.value().rows.size(), 3u);
 
   ASSERT_TRUE(
-      env.session->Parse("s_del", "DELETE FROM items WHERE id = $1 RETURNING id", {})
+      env.session
+          ->Parse("s_del", "DELETE FROM items WHERE id = $1 RETURNING id", {})
           .ok());
   auto del_desc = env.session->DescribeStatement("s_del");
   ASSERT_TRUE(del_desc.ok());
   EXPECT_TRUE(del_desc.value().returns_rows);
-  ASSERT_TRUE(
-      env.session->BindText("p_del", "s_del", {std::string("3")}).ok());
+  ASSERT_TRUE(env.session->BindText("p_del", "s_del", {std::string("3")}).ok());
   auto del_exec = env.session->ExecutePortal("p_del", /*max_rows=*/0);
   ASSERT_TRUE(del_exec.ok()) << del_exec.status().message();
   EXPECT_EQ(del_exec.value().command_tag, "DELETE 1");
@@ -612,8 +610,8 @@ TEST(InsertSelectReturningTest,
   std::promise<QueryResult> del_epq_promise;
   auto del_epq_future = del_epq_promise.get_future();
   std::thread t_del([&]() {
-    QueryResult qr = MustExec(
-        *s2, "DELETE FROM items WHERE id IN (1, 2) RETURNING id");
+    QueryResult qr =
+        MustExec(*s2, "DELETE FROM items WHERE id IN (1, 2) RETURNING id");
     del_epq_promise.set_value(std::move(qr));
   });
 
@@ -655,10 +653,10 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(val_desc.value().param_types[0].id, TypeId::INT4);
   EXPECT_EQ(val_desc.value().param_types[1].id, TypeId::INT4);
 
-  ASSERT_TRUE(
-      env.session
-          ->BindText("p_val_lim", "s_val_lim", {std::string("1"), std::string("10")})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->BindText("p_val_lim", "s_val_lim",
+                             {std::string("1"), std::string("10")})
+                  .ok());
   auto val_exec = env.session->ExecutePortal("p_val_lim", /*max_rows=*/0);
   ASSERT_TRUE(val_exec.ok()) << val_exec.status().message();
   EXPECT_EQ(val_exec.value().command_tag, "INSERT 0 1");
@@ -667,23 +665,22 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(val_exec.value().rows[0][1].GetInt4(), 10);
 
   // 2. `INSERT INTO nums (id, v) SELECT $1, 20 UNION SELECT $2, 30`
-  ASSERT_TRUE(
-      env.session
-          ->Parse("s_union_p",
-                  "INSERT INTO nums (id, v) "
-                  "SELECT $1, 20 UNION SELECT $2, 30 RETURNING id",
-                  {})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Parse("s_union_p",
+                          "INSERT INTO nums (id, v) "
+                          "SELECT $1, 20 UNION SELECT $2, 30 RETURNING id",
+                          {})
+                  .ok());
   auto union_desc = env.session->DescribeStatement("s_union_p");
   ASSERT_TRUE(union_desc.ok()) << union_desc.status().message();
   ASSERT_EQ(union_desc.value().param_types.size(), 2u);
   EXPECT_EQ(union_desc.value().param_types[0].id, TypeId::INT4);
   EXPECT_EQ(union_desc.value().param_types[1].id, TypeId::INT4);
 
-  ASSERT_TRUE(
-      env.session
-          ->BindText("p_union_p", "s_union_p", {std::string("2"), std::string("3")})
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->BindText("p_union_p", "s_union_p",
+                             {std::string("2"), std::string("3")})
+                  .ok());
   auto union_exec = env.session->ExecutePortal("p_union_p", /*max_rows=*/0);
   ASSERT_TRUE(union_exec.ok()) << union_exec.status().message();
   EXPECT_EQ(union_exec.value().command_tag, "INSERT 0 2");
@@ -706,8 +703,9 @@ TEST(InsertSelectReturningTest,
   }
 
   ASSERT_TRUE(env.session
-                  ->BindText("p_coal_case", "s_coal_case", {std::nullopt, std::string("4"), std::string("40"),
-                          std::string("41")})
+                  ->BindText("p_coal_case", "s_coal_case",
+                             {std::nullopt, std::string("4"), std::string("40"),
+                              std::string("41")})
                   .ok());
   auto cc_exec = env.session->ExecutePortal("p_coal_case", /*max_rows=*/0);
   ASSERT_TRUE(cc_exec.ok()) << cc_exec.status().message();
@@ -718,19 +716,19 @@ TEST(InsertSelectReturningTest,
 
   // 4. Bare string literal `'2025-01-01'` coerced to `DATE` in
   //    `INSERT ... VALUES (...) LIMIT 1` and `INSERT ... UNION ALL`.
-  QueryResult ev1 = MustExec(
-      *env.session,
-      "INSERT INTO events (id, dt) VALUES (1, '2025-01-01') LIMIT 1 "
-      "RETURNING id, dt");
+  QueryResult ev1 =
+      MustExec(*env.session,
+               "INSERT INTO events (id, dt) VALUES (1, '2025-01-01') LIMIT 1 "
+               "RETURNING id, dt");
   EXPECT_EQ(ev1.command_tag, "INSERT 0 1");
   ASSERT_EQ(ev1.rows.size(), 1u);
   EXPECT_EQ(ev1.rows[0][1].ToPgText(), "2025-01-01");
 
-  QueryResult ev2 = MustExec(
-      *env.session,
-      "INSERT INTO events (id, dt) "
-      "SELECT 2, '2025-02-02' UNION ALL SELECT 3, '2025-03-03' "
-      "RETURNING id, dt");
+  QueryResult ev2 =
+      MustExec(*env.session,
+               "INSERT INTO events (id, dt) "
+               "SELECT 2, '2025-02-02' UNION ALL SELECT 3, '2025-03-03' "
+               "RETURNING id, dt");
   EXPECT_EQ(ev2.command_tag, "INSERT 0 2");
   ASSERT_EQ(ev2.rows.size(), 2u);
   EXPECT_EQ(ev2.rows[0][1].ToPgText(), "2025-02-02");
@@ -748,12 +746,12 @@ TEST(InsertSelectReturningTest, DmlReturningTightWorkMemSpillAndCleanup) {
   // 1. Large `INSERT ... SELECT ... RETURNING` (> 300 KiB of wide rows) spills
   //    `DmlReturningState` cleanly via `SpillStream`, preserves exact FIFO
   //    returning order, and leaves 0 tracked bytes and 0 active spill streams.
-  QueryResult ins = MustExec(
-      *env.session,
-      "INSERT INTO ret_big "
-      "SELECT g, repeat('returning_payload_', 12) || g::TEXT "
-      "FROM generate_series(1, 1600) AS g "
-      "RETURNING id, pad");
+  QueryResult ins =
+      MustExec(*env.session,
+               "INSERT INTO ret_big "
+               "SELECT g, repeat('returning_payload_', 12) || g::TEXT "
+               "FROM generate_series(1, 1600) AS g "
+               "RETURNING id, pad");
   EXPECT_EQ(ins.command_tag, "INSERT 0 1600");
   ASSERT_EQ(ins.rows.size(), 1600u);
   for (size_t i = 0; i < 1600; ++i) {
@@ -773,8 +771,8 @@ TEST(InsertSelectReturningTest, DmlReturningTightWorkMemSpillAndCleanup) {
   EXPECT_EQ(env.db->spill_engine()->GetStats().active_stream_files, 0u);
   EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
 
-  QueryResult del = MustExec(
-      *env.session, "DELETE FROM ret_big RETURNING id, pad");
+  QueryResult del =
+      MustExec(*env.session, "DELETE FROM ret_big RETURNING id, pad");
   EXPECT_EQ(del.command_tag, "DELETE 1600");
   ASSERT_EQ(del.rows.size(), 1600u);
   EXPECT_EQ(env.db->spill_engine()->GetStats().active_stream_files, 0u);

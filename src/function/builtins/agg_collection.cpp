@@ -246,8 +246,9 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
                              "DeserializeNonNullValue: truncated composite");
       }
       if (expected_type.id != tid) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "DeserializeNonNullValue: composite type mismatch");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "DeserializeNonNullValue: composite type mismatch");
       }
       return DecodeCompositeCell(expected_type, encoded);
     }
@@ -442,9 +443,9 @@ Result<FunctionBindResult> ResolveArrayAgg(const AggregateFunction& /*self*/,
 
   LogicalType elem_type = input.args[0].type;
   if (elem_type.id == TypeId::INVALID) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function array_agg(" + elem_type.Name() +
-                             ") does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function array_agg(" + elem_type.Name() + ") does not exist");
   }
   if (elem_type.id == TypeId::SQL_NULL && input.args[0].has_unresolved_param) {
     return FunctionBindResult{.return_type = LogicalType{TypeId::SQL_NULL}};
@@ -455,10 +456,10 @@ Result<FunctionBindResult> ResolveArrayAgg(const AggregateFunction& /*self*/,
     const LogicalType elem_hint = (input.expected_type.id == TypeId::ARRAY)
                                       ? input.expected_type.ArrayElemType()
                                       : LogicalType{TypeId::INVALID};
-    elem_type = (elem_hint.id != TypeId::INVALID &&
-                 elem_hint.id != TypeId::SQL_NULL)
-                    ? elem_hint
-                    : LogicalType{TypeId::TEXT};
+    elem_type =
+        (elem_hint.id != TypeId::INVALID && elem_hint.id != TypeId::SQL_NULL)
+            ? elem_hint
+            : LogicalType{TypeId::TEXT};
     action = BoundArgAction::Cast(elem_type);
   }
 

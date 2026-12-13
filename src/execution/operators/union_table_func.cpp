@@ -79,7 +79,6 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
       bind_data_(std::move(bind_data)),
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx) {
-
   // Prepare a 1-row, 0-column dummy chunk used to evaluate scan-invariant
   // argument expressions (constants, `$n` parameters, pure scalar expressions)
   // once at execution startup.
@@ -138,12 +137,12 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
       evaluated_args.push_back(vec.GetValue(0));
     }
 
-    const FunctionContext fctx =
-        (exec_ctx_ != nullptr) ? exec_ctx_->AsFunctionContext()
-                               : FunctionContext{};
-    auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
-                                 output_types_,
-                                 (exec_ctx_ != nullptr) ? &fctx : nullptr);
+    const FunctionContext fctx = (exec_ctx_ != nullptr)
+                                     ? exec_ctx_->AsFunctionContext()
+                                     : FunctionContext{};
+    auto state_res =
+        func_->init(*func_, evaluated_args, bind_data_.get(), output_types_,
+                    (exec_ctx_ != nullptr) ? &fctx : nullptr);
     if (!state_res.ok()) {
       init_error_ = state_res.status();
       return *init_error_;
@@ -204,7 +203,9 @@ UnionState::BranchBuffer::BranchBuffer(
                                           /*is_spillable=*/false)),
       layout(std::move(types)) {}
 
-UnionState::BranchBuffer::~BranchBuffer() noexcept { Cleanup(); }
+UnionState::BranchBuffer::~BranchBuffer() noexcept {
+  Cleanup();
+}
 
 void UnionState::BranchBuffer::Cleanup() noexcept {
   in_mem_tuples.reset();
@@ -226,7 +227,9 @@ UnionState::UnionState(std::vector<LogicalType> types, const ExecContext* ctx,
   }
 }
 
-UnionState::~UnionState() noexcept { Cleanup(); }
+UnionState::~UnionState() noexcept {
+  Cleanup();
+}
 
 void UnionState::InitBranches(uint32_t num_branches) {
   total_branches = (num_branches > 0) ? num_branches : 1u;
@@ -560,8 +563,8 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
           w->state_->legacy_branch->tracker.PeakBytes() > 0) {
         std::lock_guard<std::mutex> lk(state_->tel_mu);
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, w->state_->legacy_branch->tracker.PeakBytes(),
-            0, 0);
+            state_->plan_node, w->state_->legacy_branch->tracker.PeakBytes(), 0,
+            0);
       }
     }
   }
@@ -749,7 +752,9 @@ UnionSource::UnionSource(std::shared_ptr<UnionState> state,
                          std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
 
-UnionSource::~UnionSource() noexcept { Close(); }
+UnionSource::~UnionSource() noexcept {
+  Close();
+}
 
 void UnionSource::Close() noexcept {
   spill_reader_.reset();
@@ -788,9 +793,9 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
   size_t out_idx = 0;
 
   while (branch_cursor_ < num_branches && out_idx < batch_cap) {
-    UnionState::BranchBuffer* cur =
-        state_->use_branch_slots ? state_->branches[branch_cursor_].get()
-                                 : state_->legacy_branch.get();
+    UnionState::BranchBuffer* cur = state_->use_branch_slots
+                                        ? state_->branches[branch_cursor_].get()
+                                        : state_->legacy_branch.get();
 
     if (cur == nullptr || cur->row_count == 0) {
       spill_reader_.reset();
@@ -807,9 +812,8 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
         continue;
       }
 
-      const size_t take = static_cast<size_t>(
-          std::min<uint64_t>(batch_cap - out_idx,
-                             cur->in_mem_tuples->RowCount() - cursor_));
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(
+          batch_cap - out_idx, cur->in_mem_tuples->RowCount() - cursor_));
       GatherContiguousRows(*cur->in_mem_tuples, cursor_, take, ncols, chunk,
                            out_idx);
       out_idx += take;
@@ -881,8 +885,7 @@ struct UnionGlobalState final : public GlobalSourceState {
     if (state == nullptr || total_rows <= 1) {
       return 1;
     }
-    return static_cast<uint32_t>(
-        std::min<uint64_t>(requested, total_rows));
+    return static_cast<uint32_t>(std::min<uint64_t>(requested, total_rows));
   }
 
   std::shared_ptr<UnionState> state;
@@ -921,8 +924,8 @@ class UnionWorkerSource final : public PhysicalSource {
     }
 
     const uint64_t total = global_->total_rows;
-    const uint64_t start = global_->next_row.fetch_add(
-        batch_cap, std::memory_order_relaxed);
+    const uint64_t start =
+        global_->next_row.fetch_add(batch_cap, std::memory_order_relaxed);
     if (start >= total) {
       chunk->Reset();
       return SourceResult::FINISHED;
@@ -947,12 +950,10 @@ class UnionWorkerSource final : public PhysicalSource {
       size_t copied = 0;
 
       while (copied < count && bi < global_->state->branches.size()) {
-        const UnionState::BranchBuffer* br =
-            global_->state->branches[bi].get();
-        const uint64_t bcount =
-            (br != nullptr && br->in_mem_tuples != nullptr)
-                ? br->in_mem_tuples->RowCount()
-                : 0;
+        const UnionState::BranchBuffer* br = global_->state->branches[bi].get();
+        const uint64_t bcount = (br != nullptr && br->in_mem_tuples != nullptr)
+                                    ? br->in_mem_tuples->RowCount()
+                                    : 0;
         if (local_pos >= bcount) {
           ++bi;
           local_pos = 0;
@@ -1016,8 +1017,8 @@ Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
 std::unique_ptr<PhysicalSource> UnionSource::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
     uint32_t /*worker_id*/) const {
-  auto typed = std::static_pointer_cast<UnionGlobalState>(
-      std::move(global_state));
+  auto typed =
+      std::static_pointer_cast<UnionGlobalState>(std::move(global_state));
   return std::make_unique<UnionWorkerSource>(std::move(typed));
 }
 

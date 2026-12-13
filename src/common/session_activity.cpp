@@ -64,8 +64,9 @@ Status StatusForCancelReason(CancelReason reason) noexcept {
       return Status::Error(SqlState::QUERY_CANCELED,
                            "canceling statement due to statement timeout");
     case CancelReason::TERMINATE:
-      return Status::Error(SqlState::ADMIN_SHUTDOWN,
-                           "terminating connection due to administrator command");
+      return Status::Error(
+          SqlState::ADMIN_SHUTDOWN,
+          "terminating connection due to administrator command");
   }
 
   return Status::Error(SqlState::QUERY_CANCELED,
@@ -79,9 +80,10 @@ Status StatusForCancelReason(CancelReason reason) noexcept {
 // -----------------------------------------------------------------------------
 
 int64_t CurrentPgTimestampUsecs() noexcept {
-  const auto now_usecs = std::chrono::duration_cast<std::chrono::microseconds>(
-                             std::chrono::system_clock::now().time_since_epoch())
-                             .count();
+  const auto now_usecs =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
   return static_cast<int64_t>(now_usecs) - kPgUnixEpochOffsetUsecs;
 }
 
@@ -95,9 +97,8 @@ int64_t NowSteadyNs() noexcept {
 Result<uint64_t> ParsePgTimeoutMs(std::string_view raw) {
   const std::string_view trimmed = TrimAsciiWhitespace(raw);
   if (trimmed.empty()) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "invalid value for parameter: \"\"");
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "invalid value for parameter: \"\"");
   }
 
   // Reject negative signs and non-digit prefixes up front; PostgreSQL accepts
@@ -122,8 +123,7 @@ Result<uint64_t> ParsePgTimeoutMs(std::string_view raw) {
 
   // Optional whitespace may appear between the integer and unit suffix
   // (e.g., `"5 s"` or `"100 ms"`). Trailing whitespace was already stripped.
-  const std::string_view unit =
-      TrimAsciiWhitespace(trimmed.substr(digit_len));
+  const std::string_view unit = TrimAsciiWhitespace(trimmed.substr(digit_len));
 
   uint64_t multiplier = 1;
   if (unit.empty() || EqualsIgnoreCaseAscii(unit, "ms")) {

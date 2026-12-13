@@ -345,8 +345,7 @@ void FlattenAndConjuncts(const PhysicalExpr* expr,
 void ExtractPushedAndResidualPredicates(
     const PhysicalExpr* pushed_filter, const TableCatalogEntry& table,
     std::span<const uint32_t> projected_col_indices,
-    const ExecContext* exec_ctx,
-    std::vector<PushedColumnPredicate>* out_pushed,
+    const ExecContext* exec_ctx, std::vector<PushedColumnPredicate>* out_pushed,
     std::unique_ptr<PhysicalExpr>* out_residual) {
   out_pushed->clear();
   out_residual->reset();
@@ -401,10 +400,9 @@ void ExtractPushedAndResidualPredicates(
                     TryExtractSingleConjunct(c, table, projected_col_indices,
                                              exec_ctx, &pred);
     if (can_push && has_trailing_faulting[i] != 0u) {
-      const bool never_null_bool =
-          (pred.op == ScanPredOp::IS_NULL ||
-           pred.op == ScanPredOp::IS_NOT_NULL ||
-           is_col_statically_not_null(pred.col_idx));
+      const bool never_null_bool = (pred.op == ScanPredOp::IS_NULL ||
+                                    pred.op == ScanPredOp::IS_NOT_NULL ||
+                                    is_col_statically_not_null(pred.col_idx));
       if (!never_null_bool) {
         can_push = false;
       }
@@ -475,11 +473,10 @@ void ExtractPushedAndResidualPredicates(
 // `PushedRuntimeFilter`s (pre-encoding Min/Max bounds via
 // `KeyCodec::EncodeValueAsc` for ZoneMap pruning and leading-PK range
 // narrowing) and collects referenced output slots for RowStore Stage-1 decode.
-void BuildPushedRuntimeFilters(
-    const TableCatalogEntry& table,
-    std::span<const ActiveRuntimeFilter> active_rfs,
-    std::vector<PushedRuntimeFilter>* out_pushed_rfs,
-    std::vector<uint32_t>* out_early_slots) {
+void BuildPushedRuntimeFilters(const TableCatalogEntry& table,
+                               std::span<const ActiveRuntimeFilter> active_rfs,
+                               std::vector<PushedRuntimeFilter>* out_pushed_rfs,
+                               std::vector<uint32_t>* out_early_slots) {
   out_pushed_rfs->clear();
   out_early_slots->clear();
   out_pushed_rfs->reserve(active_rfs.size());
@@ -545,14 +542,13 @@ void BuildPushedRuntimeFilters(
         }
         const SelectionVector* cur_sel =
             in_out_sel->empty() ? nullptr : in_out_sel;
-        const uint32_t eval_col =
-            (chunk.column_count() == 1u) ? 0u : probe_col;
+        const uint32_t eval_col = (chunk.column_count() == 1u) ? 0u : probe_col;
         size_t surviving = 0;
         if (needs_jsonb_scratch) {
           std::string jsonb_scratch;
-          surviving = state->FilterChunk(chunk, eval_col, cur_sel,
-                                         *in_out_count, in_out_sel,
-                                         &jsonb_scratch);
+          surviving =
+              state->FilterChunk(chunk, eval_col, cur_sel, *in_out_count,
+                                 in_out_sel, &jsonb_scratch);
         } else {
           surviving = state->FilterChunk(chunk, eval_col, cur_sel,
                                          *in_out_count, in_out_sel, nullptr);
@@ -582,9 +578,8 @@ struct OpenedScanSession {
   OpenedScanSession out;
 
   if (scan_format == StorageFormat::COLUMNAR_PAX) {
-    ColumnarManager* mgr = (exec_ctx != nullptr)
-                               ? exec_ctx->services.columnar_manager
-                               : nullptr;
+    ColumnarManager* mgr =
+        (exec_ctx != nullptr) ? exec_ctx->services.columnar_manager : nullptr;
     if (mgr != nullptr) {
       auto col_sess = std::make_unique<ColumnarScanSession>(mgr);
       if (Status st = col_sess->Open(req); !st.ok()) {
@@ -616,16 +611,13 @@ struct OpenedScanSession {
 // Publishes scan telemetry counters (RF filtered rows, RocksDB profile stats,
 // native PAX columnar stats, and disjoint scan-vs-fused-filter stats) into
 // `PipelineTelemetryTable`.
-void PublishScanTelemetry(detail::PipelineTelemetryTable* telemetry,
-                          const PhysicalPlanNode* plan_node,
-                          const PhysicalPlanNode* filter_plan_node,
-                          bool has_pushed_filter, bool using_columnar,
-                          bool fell_back_to_row_store,
-                          const TableScanTelemetry& table_tel,
-                          const RowStoreSessionMetrics* row_metrics,
-                          uint64_t columnar_filter_rows,
-                          double columnar_total_ms,
-                          double columnar_filter_ms) noexcept {
+void PublishScanTelemetry(
+    detail::PipelineTelemetryTable* telemetry,
+    const PhysicalPlanNode* plan_node, const PhysicalPlanNode* filter_plan_node,
+    bool has_pushed_filter, bool using_columnar, bool fell_back_to_row_store,
+    const TableScanTelemetry& table_tel,
+    const RowStoreSessionMetrics* row_metrics, uint64_t columnar_filter_rows,
+    double columnar_total_ms, double columnar_filter_ms) noexcept {
   if (telemetry == nullptr) {
     return;
   }
@@ -636,13 +628,13 @@ void PublishScanTelemetry(detail::PipelineTelemetryTable* telemetry,
 
   if (plan_node != nullptr && row_metrics != nullptr &&
       row_metrics->perf_accum.HasAny()) {
-    telemetry->AddProfileStats(
-        plan_node, row_metrics->perf_accum.io_wait_ms, /*lock_wait_ms=*/0.0,
-        row_metrics->perf_accum.multiget_calls,
-        row_metrics->perf_accum.multiget_keys,
-        row_metrics->perf_accum.block_cache_hits,
-        row_metrics->perf_accum.block_cache_misses,
-        row_metrics->perf_accum.storage_bytes_read);
+    telemetry->AddProfileStats(plan_node, row_metrics->perf_accum.io_wait_ms,
+                               /*lock_wait_ms=*/0.0,
+                               row_metrics->perf_accum.multiget_calls,
+                               row_metrics->perf_accum.multiget_keys,
+                               row_metrics->perf_accum.block_cache_hits,
+                               row_metrics->perf_accum.block_cache_misses,
+                               row_metrics->perf_accum.storage_bytes_read);
   }
 
   const bool effective_fallback =
@@ -753,8 +745,7 @@ bool ResolveActiveRuntimeFilters(
 
 void RunRuntimeFilterCascadeMask(
     const DataChunk& chunk, std::span<const ActiveRuntimeFilter> active_rfs,
-    SelectionVector* out_sel, uint32_t* out_count,
-    std::string* jsonb_scratch) {
+    SelectionVector* out_sel, uint32_t* out_count, std::string* jsonb_scratch) {
   out_sel->clear();
   const size_t row_count = chunk.size();
   if (row_count == 0 || active_rfs.empty()) {
@@ -860,9 +851,8 @@ PhysicalSeqScan::PhysicalSeqScan(
       const bool cleared_in_txn =
           (stats_txn != nullptr &&
            stats_txn->ddl_journal().HasClearedStatsForTable(table_->table_id));
-      if (!cleared_in_txn &&
-          exec_ctx_->services.catalog->GetTableStatsVersion(table_->table_id) >
-              0u) {
+      if (!cleared_in_txn && exec_ctx_->services.catalog->GetTableStatsVersion(
+                                 table_->table_id) > 0u) {
         const LiveTableStatsView live =
             exec_ctx_->services.catalog->GetLiveTableStats(table_->table_id,
                                                            stats_txn);
@@ -875,7 +865,9 @@ PhysicalSeqScan::PhysicalSeqScan(
   }
 }
 
-PhysicalSeqScan::~PhysicalSeqScan() { Close(); }
+PhysicalSeqScan::~PhysicalSeqScan() {
+  Close();
+}
 
 void PhysicalSeqScan::FlushTelemetryOnce() noexcept {
   if (telemetry_flushed_ || !initialized_) {
@@ -1118,7 +1110,9 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
 // Parallel Morsel-Driven SeqScan (`SeqScanGlobalState` & `SeqScanWorkerSource`)
 // =============================================================================
 
-SeqScanGlobalState::~SeqScanGlobalState() noexcept { Close(); }
+SeqScanGlobalState::~SeqScanGlobalState() noexcept {
+  Close();
+}
 
 void SeqScanGlobalState::Close() noexcept {
   const bool should_flush =
@@ -1146,11 +1140,11 @@ void SeqScanGlobalState::Close() noexcept {
       c_filter_ms = columnar_filter_ms;
     }
 
-    PublishScanTelemetry(
-        telemetry, plan_node, filter_plan_node, has_pushed_filter,
-        using_columnar_session, fell_back_to_row_store, table_tel,
-        row_metrics.has_value() ? &(*row_metrics) : nullptr, c_filter_rows,
-        c_total_ms, c_filter_ms);
+    PublishScanTelemetry(telemetry, plan_node, filter_plan_node,
+                         has_pushed_filter, using_columnar_session,
+                         fell_back_to_row_store, table_tel,
+                         row_metrics.has_value() ? &(*row_metrics) : nullptr,
+                         c_filter_rows, c_total_ms, c_filter_ms);
   }
 
   if (session != nullptr) {
@@ -1415,8 +1409,8 @@ PhysicalSeqScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 
 std::unique_ptr<PhysicalSource> PhysicalSeqScan::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state, uint32_t worker_id) const {
-  auto typed = std::static_pointer_cast<SeqScanGlobalState>(
-      std::move(global_state));
+  auto typed =
+      std::static_pointer_cast<SeqScanGlobalState>(std::move(global_state));
   return CreateWorkerSource(std::move(typed), worker_id);
 }
 

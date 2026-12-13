@@ -35,13 +35,13 @@ namespace {
 //
 // Precondition: `!has_from_clause` so every base-table column `c` resides at
 // direct slot `c` inside `chunk`.
-Status EncodeLiveRowFromChunk(
-    const TableCatalogEntry& table, const DataChunk& chunk,
-    std::span<const Vector> assigned_vecs,
-    std::span<const int32_t> col_to_assign_idx,
-    std::span<const UnifiedVectorFormat> chunk_fmts,
-    std::span<const UnifiedVectorFormat> assign_fmts, size_t row_idx,
-    std::string* out_encoded) {
+Status EncodeLiveRowFromChunk(const TableCatalogEntry& table,
+                              const DataChunk& chunk,
+                              std::span<const Vector> assigned_vecs,
+                              std::span<const int32_t> col_to_assign_idx,
+                              std::span<const UnifiedVectorFormat> chunk_fmts,
+                              std::span<const UnifiedVectorFormat> assign_fmts,
+                              size_t row_idx, std::string* out_encoded) {
   const size_t total_cols = table.columns.size();
   assert(total_cols <= std::numeric_limits<uint16_t>::max());
 
@@ -52,18 +52,19 @@ Status EncodeLiveRowFromChunk(
   for (size_t c = 0; c < total_cols; ++c) {
     const ColumnDef& col_def = table.columns[c];
     const int32_t a_idx = col_to_assign_idx[c];
-    const Vector& src_vec = (a_idx >= 0) ? assigned_vecs[static_cast<size_t>(a_idx)]
-                                         : chunk.data(c);
+    const Vector& src_vec = (a_idx >= 0)
+                                ? assigned_vecs[static_cast<size_t>(a_idx)]
+                                : chunk.data(c);
     const UnifiedVectorFormat& ufmt =
         (a_idx >= 0) ? assign_fmts[static_cast<size_t>(a_idx)] : chunk_fmts[c];
     const uint32_t phys_idx = ufmt.get_index(row_idx);
 
     if (!ufmt.IsValid(phys_idx)) {
       if (!col_def.nullable) {
-        return Status::Error(
-            SqlState::NOT_NULL_VIOLATION,
-            "null value in column \"" + col_def.name + "\" of relation \"" +
-                table.table_name + "\" violates not-null constraint");
+        return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                             "null value in column \"" + col_def.name +
+                                 "\" of relation \"" + table.table_name +
+                                 "\" violates not-null constraint");
       }
       builder.AppendNull();
       continue;
@@ -137,9 +138,10 @@ detail::EncodedIndexRecord EncodeIndexRecordFromColumnarRow(
 
   for (const IndexColumnDef& kc : idx.key_columns) {
     const int32_t a_idx = use_assigned ? col_to_assign_idx[kc.col_idx] : -1;
-    Value val = (a_idx >= 0)
-                    ? assigned_vecs[static_cast<size_t>(a_idx)].GetValue(row_idx)
-                    : chunk.data(kc.col_idx).GetValue(row_idx);
+    Value val =
+        (a_idx >= 0)
+            ? assigned_vecs[static_cast<size_t>(a_idx)].GetValue(row_idx)
+            : chunk.data(kc.col_idx).GetValue(row_idx);
     if (val.IsNull() && val.Type().id == TypeId::SQL_NULL) {
       val = Value::Null(table.columns[kc.col_idx].type);
     }
@@ -184,10 +186,10 @@ Status ApplyAssignedValuesAndCheckNotNull(
   for (size_t c = 0; c < total_cols; ++c) {
     const ColumnDef& col_def = table.columns[c];
     if (!col_def.nullable && (*out_new_row)[c].IsNull()) {
-      return Status::Error(
-          SqlState::NOT_NULL_VIOLATION,
-          "null value in column \"" + col_def.name + "\" of relation \"" +
-              table.table_name + "\" violates not-null constraint");
+      return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                           "null value in column \"" + col_def.name +
+                               "\" of relation \"" + table.table_name +
+                               "\" violates not-null constraint");
     }
   }
 
@@ -221,9 +223,10 @@ PhysicalUpdate::PhysicalUpdate(
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       check_constraints_(std::move(check_constraints)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
-      catalog_(catalog != nullptr ? catalog
-                                  : (exec_ctx != nullptr ? exec_ctx->services.catalog
-                                                         : nullptr)) {
+      catalog_(
+          catalog != nullptr
+              ? catalog
+              : (exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -319,8 +322,8 @@ PhysicalUpdate::PhysicalUpdate(
           (exec_ctx_ != nullptr) ? exec_ctx_->config.spill_compression
                                  : SpillCompressionCodec::LZ4;
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
-          table_.get(), txn_, modifies_pk_, affected_index_indices_, spill_codec,
-          exec_ctx_);
+          table_.get(), txn_, modifies_pk_, affected_index_indices_,
+          spill_codec, exec_ctx_);
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least
@@ -341,9 +344,8 @@ PhysicalUpdate::PhysicalUpdate(
     }
 
     if (catalog_ != nullptr) {
-      for (const auto& [child_tbl, fk] :
-           catalog_->ListReferencingForeignKeys(table_->table_id,
-                                                CatalogReadContext{txn_})) {
+      for (const auto& [child_tbl, fk] : catalog_->ListReferencingForeignKeys(
+               table_->table_id, CatalogReadContext{txn_})) {
         (void)child_tbl;
         for (uint32_t ref_cid : fk.ref_col_ids) {
           const auto pidx = table_->FindColumnIndexById(ref_cid);
@@ -390,8 +392,8 @@ Status PhysicalUpdate::EvaluateAssignments(const DataChunk& chunk,
     const LogicalType target_type =
         table_->columns[assignments_[a].col_idx].type;
     out_vecs->emplace_back(target_type, row_count);
-    if (Status st = assignment_exec_.EvaluateExpression(a, chunk,
-                                                        &out_vecs->back());
+    if (Status st =
+            assignment_exec_.EvaluateExpression(a, chunk, &out_vecs->back());
         !st.ok()) {
       return st;
     }
@@ -429,9 +431,9 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
   std::string new_encoded_row =
       RowCodec::EncodeLiveRow(table_->schema_version, new_row);
 
-  if (Status st = txn_->BufferPut(std::string(old_pk_key),
-                                  std::move(new_encoded_row),
-                                  WriteIntent::UPDATE_OR_DELETE);
+  if (Status st =
+          txn_->BufferPut(std::string(old_pk_key), std::move(new_encoded_row),
+                          WriteIntent::UPDATE_OR_DELETE);
       !st.ok()) {
     return st;
   }
@@ -441,25 +443,25 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
 
   for (size_t idx_i : affected_index_indices_) {
     const IndexCatalogEntry& idx = table_->indexes[idx_i];
-    detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-        write_sid, idx, old_row, *pk_vals);
-    detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-        write_sid, idx, new_row, *pk_vals);
+    detail::EncodedIndexRecord old_rec =
+        detail::EncodeIndexRecordFromRow(write_sid, idx, old_row, *pk_vals);
+    detail::EncodedIndexRecord new_rec =
+        detail::EncodeIndexRecordFromRow(write_sid, idx, new_row, *pk_vals);
 
     if (old_rec.key != new_rec.key) {
       if (Status st = txn_->BufferDelete(std::move(old_rec.key)); !st.ok()) {
         return st;
       }
-      if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                      std::move(new_rec.val),
-                                      WriteIntent::INSERT);
+      if (Status st =
+              txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
+                              WriteIntent::INSERT);
           !st.ok()) {
         return st;
       }
     } else if (old_rec.val != new_rec.val) {
-      if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                      std::move(new_rec.val),
-                                      WriteIntent::UPDATE_OR_DELETE);
+      if (Status st =
+              txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
+                              WriteIntent::UPDATE_OR_DELETE);
           !st.ok()) {
         return st;
       }
@@ -468,8 +470,8 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
 
   if (returning_state_ != nullptr) {
     if (extra_returning_vals.empty()) {
-      if (Status st = returning_state_->AppendRow(
-              new_row.subspan(0, user_col_count_));
+      if (Status st =
+              returning_state_->AppendRow(new_row.subspan(0, user_col_count_));
           !st.ok()) {
         return st;
       }
@@ -852,9 +854,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
 
       extract_extra_returning(r);
-      if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
-                                      &new_pk_vals, extra_ret_buf,
-                                      prep[r].old_pk_key);
+      if (Status st =
+              EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals,
+                              extra_ret_buf, prep[r].old_pk_key);
           !st.ok()) {
         return st;
       }
@@ -927,9 +929,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     }
 
     extract_extra_returning(r);
-    if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
-                                    &new_pk_vals, extra_ret_buf,
-                                    prep[r].old_pk_key);
+    if (Status st =
+            EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals,
+                            extra_ret_buf, prep[r].old_pk_key);
         !st.ok()) {
       return st;
     }
@@ -1101,8 +1103,7 @@ Status PhysicalUpdate::FinalizeSlowPath() {
                 return exists.status();
               }
               if (exists.value()) {
-                const IndexCatalogEntry& idx =
-                    table_->indexes[affected_idx[j]];
+                const IndexCatalogEntry& idx = table_->indexes[affected_idx[j]];
                 return Status::Error(
                     SqlState::UNIQUE_VIOLATION,
                     "duplicate key value violates unique constraint \"" +
@@ -1205,9 +1206,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           decoded_user_row = std::move(dec_res.value());
 
           if (!extra_returning_types_.empty()) {
-            auto extra_res = RowCodec::DecodeRow(
-                plan.returning_extra_encoded, extra_returning_types_,
-                extra_returning_indices_);
+            auto extra_res = RowCodec::DecodeRow(plan.returning_extra_encoded,
+                                                 extra_returning_types_,
+                                                 extra_returning_indices_);
             if (!extra_res.ok()) {
               return extra_res.status();
             }
@@ -1228,9 +1229,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           pk_intent = vac_res.value() ? WriteIntent::UPDATE_OR_DELETE
                                       : WriteIntent::INSERT;
         }
-        if (Status st = txn_->BufferPut(std::move(plan.new_pk_key),
-                                        std::move(plan.new_encoded_row),
-                                        pk_intent);
+        if (Status st =
+                txn_->BufferPut(std::move(plan.new_pk_key),
+                                std::move(plan.new_encoded_row), pk_intent);
             !st.ok()) {
           return st;
         }

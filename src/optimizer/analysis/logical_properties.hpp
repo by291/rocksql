@@ -135,7 +135,8 @@ struct CteProducerProperties {
 // and outer CTE scans.
 struct CteLogicalPropertiesMap {
   ankerl::unordered_dense::map<uint64_t, CteProducerProperties> cte_producers;
-  ankerl::unordered_dense::map<uint64_t, CteProducerProperties> work_table_producers;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties>
+      work_table_producers;
 };
 
 // Returns `true` iff values of `type` that compare equal under

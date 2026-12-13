@@ -277,9 +277,8 @@ class SpillEngine {
 
   // Token-bucket write throttle (`0` = disabled). Sleeps outside `rate_mu_` in
   // `<= 10ms` slices checking `cancel_flag`.
-  void ThrottleWrite(
-      uint64_t bytes,
-      const std::atomic<bool>* cancel_flag = nullptr) noexcept;
+  void ThrottleWrite(uint64_t bytes,
+                     const std::atomic<bool>* cancel_flag = nullptr) noexcept;
 
   void OnStreamFileOpened() noexcept;
   void OnStreamFileClosed() noexcept;
@@ -388,9 +387,7 @@ class SpillStream {
   class Reader {
    public:
     explicit Reader(OperatorMemoryPool* mem_pool = nullptr) noexcept
-        : reader_(mem_pool),
-          compressed_buf_(mem_pool),
-          frame_buf_(mem_pool) {}
+        : reader_(mem_pool), compressed_buf_(mem_pool), frame_buf_(mem_pool) {}
     ~Reader() noexcept = default;
 
     Reader(const Reader&) = delete;
@@ -398,9 +395,7 @@ class SpillStream {
     Reader(Reader&&) noexcept = default;
     Reader& operator=(Reader&&) noexcept = default;
 
-    [[nodiscard]] bool Valid() const noexcept {
-      return valid_ && status_.ok();
-    }
+    [[nodiscard]] bool Valid() const noexcept { return valid_ && status_.ok(); }
 
     void Next();
 
@@ -631,9 +626,7 @@ class SpillPartitionHandle {
     Reader(Reader&& other) noexcept;
     Reader& operator=(Reader&& other) noexcept;
 
-    [[nodiscard]] bool Valid() const noexcept {
-      return valid_ && status_.ok();
-    }
+    [[nodiscard]] bool Valid() const noexcept { return valid_ && status_.ok(); }
 
     void Next();
 
@@ -682,8 +675,7 @@ class SpillPartitionHandle {
   // adjacent segments that share the exact same `SpillBackingFile`.
   void Append(SpillPartitionHandle&& other) noexcept;
 
-  [[nodiscard]] Reader NewReader(
-      OperatorMemoryPool* mem_pool = nullptr) const;
+  [[nodiscard]] Reader NewReader(OperatorMemoryPool* mem_pool = nullptr) const;
 
   [[nodiscard]] bool Empty() const noexcept { return record_count_ == 0u; }
   [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }

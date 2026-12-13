@@ -77,8 +77,7 @@ void WriteNullColumns(DataChunk* dst, size_t dst_col_offset, size_t col_count,
 
 // Bitset helpers for persistent per-block `spilled_build_matched`.
 inline void SetBit(std::vector<uint8_t>& bits, uint64_t idx) noexcept {
-  bits[static_cast<size_t>(idx >> 3)] |=
-      static_cast<uint8_t>(1U << (idx & 7U));
+  bits[static_cast<size_t>(idx >> 3)] |= static_cast<uint8_t>(1U << (idx & 7U));
 }
 
 inline bool TestBit(const std::vector<uint8_t>& bits, uint64_t idx) noexcept {
@@ -96,7 +95,8 @@ RangeJoinState::RangeJoinState(const ExecContext* ctx,
                                detail::PipelineTelemetryTable* tel,
                                const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(
-          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ctx,
+          (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
       spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
@@ -110,7 +110,9 @@ RangeJoinState::RangeJoinState(const ExecContext* ctx,
   block_budget_bytes = std::max<uint64_t>(kMinWorkMemBytes / 4, eff_wm / 4);
 }
 
-RangeJoinState::~RangeJoinState() noexcept { Cleanup(); }
+RangeJoinState::~RangeJoinState() noexcept {
+  Cleanup();
+}
 
 void RangeJoinState::ClearIndex() noexcept {
   std::vector<uint32_t>().swap(sorted_ids);
@@ -166,8 +168,7 @@ Status RangeJoinState::BuildIndexForResidentTuples() {
       if (lh_cmp > 0) {
         continue;
       }
-      if (lh_cmp == 0 &&
-          (lo_op == BinaryOp::GT || hi_op == BinaryOp::LT)) {
+      if (lh_cmp == 0 && (lo_op == BinaryOp::GT || hi_op == BinaryOp::LT)) {
         continue;
       }
     }
@@ -239,10 +240,9 @@ Status RangeJoinState::BuildIndexForResidentTuples() {
   }
 
   // Account exact index array footprints in `OperatorMemoryPool`.
-  tracked_index_bytes =
-      sorted_ids.capacity() * sizeof(uint32_t) +
-      equi_groups.capacity() * sizeof(EquiGroup) +
-      seg_max_hi_row.capacity() * sizeof(uint32_t);
+  tracked_index_bytes = sorted_ids.capacity() * sizeof(uint32_t) +
+                        equi_groups.capacity() * sizeof(EquiGroup) +
+                        seg_max_hi_row.capacity() * sizeof(uint32_t);
   if (tracked_index_bytes > 0) {
     tracker.Reserve(tracked_index_bytes);
   }
@@ -256,10 +256,9 @@ Status RangeJoinState::FlushResidentBuildBlock() {
   }
 
   if (!spilled) {
-    build_spill_file.Configure(spill_dir, "range_join_build",
-                               SpillCompressionForExec(exec_ctx),
-                               SpillEngineForExec(exec_ctx),
-                               &spill_scratch_pool);
+    build_spill_file.Configure(
+        spill_dir, "range_join_build", SpillCompressionForExec(exec_ctx),
+        SpillEngineForExec(exec_ctx), &spill_scratch_pool);
     spilled = true;
   }
 
@@ -272,8 +271,8 @@ Status RangeJoinState::FlushResidentBuildBlock() {
         return st;
       }
     }
-    if (Status st =
-            build_row_layout.SerializeRow(build_tuples->RowPtr(r), &spill_rec_buf);
+    if (Status st = build_row_layout.SerializeRow(build_tuples->RowPtr(r),
+                                                  &spill_rec_buf);
         !st.ok()) {
       return st;
     }
@@ -336,17 +335,16 @@ void RangeJoinState::ReportTelemetry() noexcept {
   const uint64_t total_uncomp = build_spill_file.TotalUncompressedBytes();
   const uint32_t total_runs = static_cast<uint32_t>(build_blocks.size());
 
-  const uint64_t delta_disk =
-      (total_disk > reported_spilled_bytes)
-          ? (total_disk - reported_spilled_bytes)
-          : 0u;
+  const uint64_t delta_disk = (total_disk > reported_spilled_bytes)
+                                  ? (total_disk - reported_spilled_bytes)
+                                  : 0u;
   const uint64_t delta_uncomp =
       (total_uncomp > reported_spilled_uncompressed_bytes)
           ? (total_uncomp - reported_spilled_uncompressed_bytes)
           : 0u;
-  const uint32_t delta_runs =
-      (total_runs > reported_spill_runs) ? (total_runs - reported_spill_runs)
-                                         : 0u;
+  const uint32_t delta_runs = (total_runs > reported_spill_runs)
+                                  ? (total_runs - reported_spill_runs)
+                                  : 0u;
 
   if (tracker.PeakBytes() > 0 || delta_disk > 0 || delta_runs > 0 ||
       delta_uncomp > 0) {
@@ -466,9 +464,8 @@ RangeJoinBuildSink::RangeJoinBuildSink(
 
 Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RangeJoinBuildSink::Consume called with null state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RangeJoinBuildSink::Consume called with null state");
   }
 
   const size_t row_count = chunk.size();
@@ -519,11 +516,10 @@ Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
     // budget (`tracker.ShouldSpill()`).
     const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
     const uint64_t dyn_block_budget =
-        (dyn_wm > 0)
-            ? std::min<uint64_t>(
-                  state_->block_budget_bytes,
-                  std::max<uint64_t>(kMinWorkMemBytes / 4, dyn_wm / 4))
-            : state_->block_budget_bytes;
+        (dyn_wm > 0) ? std::min<uint64_t>(
+                           state_->block_budget_bytes,
+                           std::max<uint64_t>(kMinWorkMemBytes / 4, dyn_wm / 4))
+                     : state_->block_budget_bytes;
     if ((state_->build_tuples->ResidentBytes() >= dyn_block_budget ||
          state_->tracker.ShouldSpill()) &&
         state_->build_tuples->RowCount() > 0) {
@@ -541,15 +537,13 @@ Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
 
 Status RangeJoinBuildSink::Finalize() {
   if (state_ == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RangeJoinBuildSink::Finalize called with null state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RangeJoinBuildSink::Finalize called with null state");
   }
 
   const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
-  const uint64_t eff_wm =
-      std::max<uint64_t>(kMinWorkMemBytes,
-                         dyn_wm > 0 ? dyn_wm : state_->tracker.WorkMemBytes());
+  const uint64_t eff_wm = std::max<uint64_t>(
+      kMinWorkMemBytes, dyn_wm > 0 ? dyn_wm : state_->tracker.WorkMemBytes());
   const uint64_t in_mem_limit =
       std::max<uint64_t>(kMinWorkMemBytes / 2, eff_wm / 2);
 
@@ -603,8 +597,8 @@ Status RangeJoinBuildSink::Finalize() {
     if (state_->build_outer && state_->build_tuples != nullptr &&
         state_->build_tuples->RowCount() > 0) {
       const uint64_t n = state_->build_tuples->RowCount();
-      state_->build_matched = std::make_unique<std::atomic<uint8_t>[]>(
-          static_cast<size_t>(n));
+      state_->build_matched =
+          std::make_unique<std::atomic<uint8_t>[]>(static_cast<size_t>(n));
       for (uint64_t i = 0; i < n; ++i) {
         state_->build_matched[static_cast<size_t>(i)].store(
             0u, std::memory_order_relaxed);
@@ -628,8 +622,8 @@ RangeJoinProbeOp::RangeJoinProbeOp(
     std::shared_ptr<RangeJoinState> state,
     std::vector<std::unique_ptr<PhysicalExpr>> probe_equi_keys,
     std::unique_ptr<PhysicalExpr> probe_range_key,
-    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
-    bool owns_shared_cleanup)
+    std::unique_ptr<PhysicalExpr> residual_condition,
+    const ExecContext* exec_ctx, bool owns_shared_cleanup)
     : state_(std::move(state)),
       probe_equi_keys_(std::move(probe_equi_keys)),
       probe_range_key_(std::move(probe_range_key)),
@@ -676,7 +670,9 @@ RangeJoinProbeOp::RangeJoinProbeOp(
   probe_buf_layout_ = RowLayout(std::move(pbuf_types));
 }
 
-RangeJoinProbeOp::~RangeJoinProbeOp() noexcept { Close(); }
+RangeJoinProbeOp::~RangeJoinProbeOp() noexcept {
+  Close();
+}
 
 std::unique_ptr<PhysicalOperator> RangeJoinProbeOp::CloneForWorker() const {
   std::vector<std::unique_ptr<PhysicalExpr>> cloned_equi;
@@ -755,8 +751,8 @@ void RangeJoinProbeOp::CollectCandidateMatchesForVectors(
       const size_t mid = lo + (hi - lo) / 2u;
       const uint8_t* rep =
           tuples->RowPtr(sorted_ids[state_->equi_groups[mid].start]);
-      const int cmp = b_layout.CompareVectorsToCompactRow(equi_vecs, row_idx, rep,
-                                                          eq_specs, 0);
+      const int cmp = b_layout.CompareVectorsToCompactRow(equi_vecs, row_idx,
+                                                          rep, eq_specs, 0);
       if (cmp == 0) {
         g_start = state_->equi_groups[mid].start;
         g_end = state_->equi_groups[mid].end;
@@ -825,7 +821,7 @@ void RangeJoinProbeOp::CollectCandidateMatchesForVectors(
         match_lo = g_start;
         match_hi = find_upper_bound();
         break;
-      case BinaryOp::GT:   // probe > build_lo   <=> build_lo < probe
+      case BinaryOp::GT:  // probe > build_lo   <=> build_lo < probe
         match_lo = g_start;
         match_hi = find_lower_bound();
         break;
@@ -833,7 +829,7 @@ void RangeJoinProbeOp::CollectCandidateMatchesForVectors(
         match_lo = find_lower_bound();
         match_hi = g_end;
         break;
-      case BinaryOp::LT:   // probe < build_lo   <=> build_lo > probe
+      case BinaryOp::LT:  // probe < build_lo   <=> build_lo > probe
         match_lo = find_upper_bound();
         match_hi = g_end;
         break;
@@ -851,8 +847,9 @@ void RangeJoinProbeOp::CollectCandidateMatchesForVectors(
   // 2b. INTERVAL mode: find lower-bound prefix [g_start, hi_bound), then walk
   //     the Max-Hi Segment Tree iteratively in O(log M + K) pruning any subtree
   //     whose max `build_hi_key` cannot satisfy `probe <hi_op> max_hi`.
-  const uint32_t hi_bound =
-      (state_->lo_op == BinaryOp::GTE) ? find_upper_bound() : find_lower_bound();
+  const uint32_t hi_bound = (state_->lo_op == BinaryOp::GTE)
+                                ? find_upper_bound()
+                                : find_lower_bound();
   if (hi_bound <= g_start) {
     return;
   }
@@ -963,9 +960,9 @@ void RangeJoinProbeOp::CollectCandidateMatchesForCompactProbe(
   }
 
   auto cmp_probe_vs_build = [&](uint32_t b_row_id, size_t col_idx) -> int {
-    return CompareNonNullCompactCells(
-        probe_buf_layout_, probe_row_ptr, probe_buf_range_col_, b_layout,
-        tuples->RowPtr(b_row_id), col_idx);
+    return CompareNonNullCompactCells(probe_buf_layout_, probe_row_ptr,
+                                      probe_buf_range_col_, b_layout,
+                                      tuples->RowPtr(b_row_id), col_idx);
   };
 
   auto find_lower_bound = [&]() -> uint32_t {
@@ -1027,8 +1024,9 @@ void RangeJoinProbeOp::CollectCandidateMatchesForCompactProbe(
     return;
   }
 
-  const uint32_t hi_bound =
-      (state_->lo_op == BinaryOp::GTE) ? find_upper_bound() : find_lower_bound();
+  const uint32_t hi_bound = (state_->lo_op == BinaryOp::GTE)
+                                ? find_upper_bound()
+                                : find_lower_bound();
   if (hi_bound <= g_start) {
     return;
   }
@@ -1193,9 +1191,10 @@ void RangeJoinProbeOp::EmitMatchedVectorRow(const DataChunk& probe_chunk,
   }
 }
 
-void RangeJoinProbeOp::EmitUnmatchedVectorProbeRow(
-    const DataChunk& probe_chunk, size_t probe_row, DataChunk* output,
-    size_t out_row) const {
+void RangeJoinProbeOp::EmitUnmatchedVectorProbeRow(const DataChunk& probe_chunk,
+                                                   size_t probe_row,
+                                                   DataChunk* output,
+                                                   size_t out_row) const {
   if (state_->join_type == JoinType::ANTI) {
     CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row, 0);
     return;
@@ -1289,8 +1288,8 @@ Result<OperatorResult> RangeJoinProbeOp::ExecuteInMemory(const DataChunk& input,
 
   if (!active_chunk_ready_) {
     for (size_t k = 0; k < n_equi + 1u; ++k) {
-      if (Status st =
-              probe_key_exec_.EvaluateExpression(k, input, &active_key_vecs_[k]);
+      if (Status st = probe_key_exec_.EvaluateExpression(k, input,
+                                                         &active_key_vecs_[k]);
           !st.ok()) {
         for (size_t j = 0; j < k; ++j) {
           active_key_vecs_[j].ReleaseSharedRef();
@@ -1432,7 +1431,8 @@ Result<OperatorResult> RangeJoinProbeOp::ExecuteSpilledProbeBatch(
       }
 
       while (spill_probe_row_ < n_probes) {
-        if (exec_ctx_ != nullptr && (++cancel_ticks % kCancelCheckStride) == 0) {
+        if (exec_ctx_ != nullptr &&
+            (++cancel_ticks % kCancelCheckStride) == 0) {
           if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
             return st;
           }
@@ -1637,10 +1637,9 @@ Result<OperatorResult> RangeJoinProbeOp::Drain(DataChunk* output) {
     while (in_mem_drain_cursor_ < total_build &&
            out_row < kStandardVectorSize) {
       const uint64_t b = in_mem_drain_cursor_++;
-      const bool matched =
-          (b < state_->build_matched_count &&
-           state_->build_matched[static_cast<size_t>(b)].load(
-               std::memory_order_relaxed) != 0u);
+      const bool matched = (b < state_->build_matched_count &&
+                            state_->build_matched[static_cast<size_t>(b)].load(
+                                std::memory_order_relaxed) != 0u);
       if (!matched) {
         EmitUnmatchedBuildRow(state_->build_tuples->RowPtr(b), output,
                               out_row++);
@@ -1694,11 +1693,11 @@ Result<OperatorResult> RangeJoinProbeOp::Drain(DataChunk* output) {
       state_->ClearIndex();
       state_->build_tuples->Reset();
       const auto& desc = state_->build_blocks[spill_drain_block_idx_];
-      SpillStream::Reader reader =
-          state_->build_spill_file.NewRangeReader(desc.start_offset,
-                                                  desc.end_offset);
+      SpillStream::Reader reader = state_->build_spill_file.NewRangeReader(
+          desc.start_offset, desc.end_offset);
       while (reader.Valid()) {
-        auto row_res = state_->build_tuples->AppendSerializedRow(reader.Payload());
+        auto row_res =
+            state_->build_tuples->AppendSerializedRow(reader.Payload());
         if (!row_res.ok()) {
           return row_res.status();
         }

@@ -28,8 +28,8 @@ namespace rocksql {
 namespace detail {
 
 void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
-                                 std::vector<LogicalType>* out_types,
-                                 std::vector<uint32_t>* out_col_indices) {
+                               std::vector<LogicalType>* out_types,
+                               std::vector<uint32_t>* out_col_indices) {
   assert(out_types != nullptr && out_col_indices != nullptr);
   const size_t total_cols = table.columns.size();
   out_types->clear();
@@ -77,8 +77,8 @@ EncodedIndexRecord EncodeIndexRecordFromRow(uint32_t table_id,
     rec.is_unique_non_null = !has_null;
     rec.val = KeyCodec::EncodeIndexValue(rec.is_unique_non_null, pk_vals);
   } else {
-    rec.key = KeyCodec::EncodeNonUniqueIndexKey(
-        table_id, idx.index_id, idx_vals, is_desc, pk_vals);
+    rec.key = KeyCodec::EncodeNonUniqueIndexKey(table_id, idx.index_id,
+                                                idx_vals, is_desc, pk_vals);
     rec.is_unique_non_null = false;
     rec.val = KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
   }
@@ -185,9 +185,8 @@ Result<PostLockCheckResult> CheckPostLockRow(
   //     (snapshot / serializable isolation never re-evaluates newer tuples).
   //   - READ COMMITTED runs single-table EvalPlanQual (EPQ) re-check.
   if (txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
-    return Status::Error(
-        SqlState::SERIALIZATION_FAILURE,
-        "could not serialize access due to concurrent update");
+    return Status::Error(SqlState::SERIALIZATION_FAILURE,
+                         "could not serialize access due to concurrent update");
   }
 
   if (latest.is_tombstone) {
@@ -197,13 +196,12 @@ Result<PostLockCheckResult> CheckPostLockRow(
   if (!allow_single_table_epq) {
     // Multi-table join EPQ is not supported, so
     // concurrent live updates to join rows serialize cleanly via 40001.
-    return Status::Error(
-        SqlState::SERIALIZATION_FAILURE,
-        "could not serialize access due to concurrent update");
+    return Status::Error(SqlState::SERIALIZATION_FAILURE,
+                         "could not serialize access due to concurrent update");
   }
 
-  auto decoded_res = DecodeTableRow(table, latest.value, full_schema_types,
-                                    all_col_indices);
+  auto decoded_res =
+      DecodeTableRow(table, latest.value, full_schema_types, all_col_indices);
   if (!decoded_res.ok()) {
     return decoded_res.status();
   }
@@ -272,9 +270,10 @@ Status EvaluateCheckConstraints(
 PhysicalLockRows::PhysicalLockRows(
     std::vector<RowLockPlanTarget> targets, bool single_base_table_epq,
     std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
-    std::unique_ptr<PhysicalExpr> epq_filter_predicate, bool single_row_streaming,
-    std::vector<LogicalType> output_types, Transaction* txn,
-    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+    std::unique_ptr<PhysicalExpr> epq_filter_predicate,
+    bool single_row_streaming, std::vector<LogicalType> output_types,
+    Transaction* txn, const ExecContext* exec_ctx,
+    detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node, const Catalog* catalog)
     : targets_(std::move(targets)),
       single_base_table_epq_(single_base_table_epq),
@@ -289,9 +288,8 @@ PhysicalLockRows::PhysicalLockRows(
       catalog_(catalog) {
   if (single_base_table_epq_ && !targets_.empty() &&
       targets_[0].table != nullptr) {
-    detail::BuildFullTableSchemaTypes(*targets_[0].table,
-                                      &epq_full_schema_types_,
-                                      &epq_all_col_indices_);
+    detail::BuildFullTableSchemaTypes(
+        *targets_[0].table, &epq_full_schema_types_, &epq_all_col_indices_);
   }
 }
 
@@ -410,14 +408,13 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       const auto lock_t0 = record_lock_wait
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-      auto lock_res = txn_->AcquireRowLock(
-          logical_key, target.table->table_id, target.mode, target.wait_policy,
-          activity, lock_timeout_ms);
+      auto lock_res =
+          txn_->AcquireRowLock(logical_key, target.table->table_id, target.mode,
+                               target.wait_policy, activity, lock_timeout_ms);
       if (record_lock_wait) {
-        call_lock_wait_ms +=
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - lock_t0)
-                .count();
+        call_lock_wait_ms += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - lock_t0)
+                                 .count();
       }
       if (!lock_res.ok()) {
         return lock_res.status();

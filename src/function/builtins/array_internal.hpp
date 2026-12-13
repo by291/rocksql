@@ -44,10 +44,10 @@ inline Result<LogicalType> UnifyArrayElementType(
 
   const LogicalType common = CommonSuperType(arr_elem_type, elem_type);
   if (common.id == TypeId::INVALID) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + std::string(func_name) + " cannot combine element types " +
-            arr_elem_type.Name() + " and " + elem_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + std::string(func_name) +
+                             " cannot combine element types " +
+                             arr_elem_type.Name() + " and " + elem_type.Name());
   }
   return common;
 }
@@ -56,10 +56,9 @@ inline Result<LogicalType> UnifyArrayElementType(
 inline Status ValidateNativeArrayArg(std::string_view func_name,
                                      const BoundArgInfo& arg) {
   if (arg.type.id != TypeId::ARRAY && arg.type.id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + std::string(func_name) + "(" + arg.type.Name() +
-            ") does not exist");
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + std::string(func_name) + "(" +
+                             arg.type.Name() + ") does not exist");
   }
   return Status::Ok();
 }
@@ -79,10 +78,9 @@ inline LogicalType HintArrayOfArg0(
 
 // Hints arguments `>= 1` with argument 0's `ArrayElemType()` (used by
 // `array_append`, `array_positions`, `array_remove`, `array_replace`).
-inline LogicalType HintElemOfArg0(
-    size_t arg_idx, size_t /*total_args*/,
-    const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType /*expected_type*/) noexcept {
+inline LogicalType HintElemOfArg0(size_t arg_idx, size_t /*total_args*/,
+                                  const std::vector<BoundArgInfo>& bound_so_far,
+                                  LogicalType /*expected_type*/) noexcept {
   if (arg_idx >= 1 && !bound_so_far.empty() &&
       bound_so_far[0].type.id == TypeId::ARRAY) {
     return bound_so_far[0].type.ArrayElemType();

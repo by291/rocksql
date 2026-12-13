@@ -117,7 +117,8 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
   // [interior.back(), next_table_prefix)` by RocksDB approximate bytes
   // (`INCLUDE_FILES | INCLUDE_MEMTABLES`) so downsampled interior splits
   // partition data evenly by byte volume rather than unweighted L0 file count.
-  const std::string next_table_prefix = KeyCodec::PrefixUpperBound(table_prefix);
+  const std::string next_table_prefix =
+      KeyCodec::PrefixUpperBound(table_prefix);
   const size_t elem_count = interior.size() + 1;
   std::vector<KeyRangeSpec> elem_specs;
   elem_specs.reserve(elem_count);
@@ -127,8 +128,8 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
     elem_specs.push_back(
         KeyRangeSpec{interior[i], interior[i + 1], /*inclusive_end=*/false});
   }
-  elem_specs.push_back(
-      KeyRangeSpec{interior.back(), next_table_prefix, /*inclusive_end=*/false});
+  elem_specs.push_back(KeyRangeSpec{interior.back(), next_table_prefix,
+                                    /*inclusive_end=*/false});
 
   std::vector<uint64_t> elem_bytes;
   EstimateRangesApproximateBytesPerRange(elem_specs, &elem_bytes);
@@ -153,10 +154,9 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
       const uint64_t target = static_cast<uint64_t>(
           (static_cast<unsigned __int128>(total_bytes) * (i + 1)) / buckets);
       auto it = std::lower_bound(cum_bytes.begin(), interior_end, target);
-      const size_t idx =
-          (it == interior_end)
-              ? (interior.size() - 1)
-              : static_cast<size_t>(it - cum_bytes.begin());
+      const size_t idx = (it == interior_end)
+                             ? (interior.size() - 1)
+                             : static_cast<size_t>(it - cum_bytes.begin());
       sampled.push_back(interior[idx]);
     }
   } else {
@@ -372,7 +372,8 @@ TableSamplePlan RocksEngine::PlanTableSampleRanges(
     uint32_t storage_id, size_t target_buckets,
     uint64_t min_bytes_for_sampling) const {
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(storage_id);
-  const std::string next_table_prefix = KeyCodec::PrefixUpperBound(table_prefix);
+  const std::string next_table_prefix =
+      KeyCodec::PrefixUpperBound(table_prefix);
 
   TableSamplePlan exact_plan;
   exact_plan.is_sampled = false;
@@ -392,7 +393,8 @@ TableSamplePlan RocksEngine::PlanTableSampleRanges(
   std::vector<uint64_t> total_sizes;
   EstimateRangesApproximateBytesPerRange(std::span{&full_spec, 1},
                                          &total_sizes);
-  const uint64_t estimated_total_bytes = total_sizes.empty() ? 0u : total_sizes[0];
+  const uint64_t estimated_total_bytes =
+      total_sizes.empty() ? 0u : total_sizes[0];
   exact_plan.estimated_total_bytes = estimated_total_bytes;
 
   // Estimate table-scoped MemTable entry count via `GetApproximateMemTableStats`
@@ -545,15 +547,14 @@ TableSamplePlan RocksEngine::PlanTableSampleRanges(
   //    weight every interval in ONE batched `GetApproximateSizes` call.
   std::vector<KeyRangeSpec> elem_specs;
   elem_specs.reserve(interior_keys.size() + 1);
-  elem_specs.push_back(
-      KeyRangeSpec{table_prefix, interior_keys.front(), /*inclusive_end=*/false});
+  elem_specs.push_back(KeyRangeSpec{table_prefix, interior_keys.front(),
+                                    /*inclusive_end=*/false});
   for (size_t i = 0; i + 1 < interior_keys.size(); ++i) {
     elem_specs.push_back(KeyRangeSpec{interior_keys[i], interior_keys[i + 1],
                                       /*inclusive_end=*/false});
   }
-  elem_specs.push_back(
-      KeyRangeSpec{interior_keys.back(), next_table_prefix,
-                   /*inclusive_end=*/false});
+  elem_specs.push_back(KeyRangeSpec{interior_keys.back(), next_table_prefix,
+                                    /*inclusive_end=*/false});
 
   std::vector<uint64_t> elem_sizes;
   EstimateRangesApproximateBytesPerRange(elem_specs, &elem_sizes);
@@ -622,18 +623,19 @@ TableSamplePlan RocksEngine::PlanTableSampleRanges(
     scored.reserve(weighted.size());
     for (size_t i = 0; i < weighted.size(); ++i) {
       const double u = unit_dist(rng);
-      const double w = static_cast<double>(std::max<uint64_t>(1u, weighted[i].bytes));
+      const double w =
+          static_cast<double>(std::max<uint64_t>(1u, weighted[i].bytes));
       scored.emplace_back(std::log(u) / w, i);
     }
 
-    std::partial_sort(
-        scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(k),
-        scored.end(), [](const auto& lhs, const auto& rhs) {
-          if (lhs.first != rhs.first) {
-            return lhs.first > rhs.first;
-          }
-          return lhs.second < rhs.second;
-        });
+    std::partial_sort(scored.begin(),
+                      scored.begin() + static_cast<std::ptrdiff_t>(k),
+                      scored.end(), [](const auto& lhs, const auto& rhs) {
+                        if (lhs.first != rhs.first) {
+                          return lhs.first > rhs.first;
+                        }
+                        return lhs.second < rhs.second;
+                      });
 
     for (size_t i = 0; i < k; ++i) {
       selected_indices.push_back(scored[i].second);
@@ -655,10 +657,10 @@ TableSamplePlan RocksEngine::PlanTableSampleRanges(
   }
 
   if (using_uniform_weights) {
-    sampled_plan.estimated_sampling_fraction = std::clamp(
-        static_cast<double>(selected_indices.size()) /
-            static_cast<double>(weighted.size()),
-        0.0, 1.0);
+    sampled_plan.estimated_sampling_fraction =
+        std::clamp(static_cast<double>(selected_indices.size()) /
+                       static_cast<double>(weighted.size()),
+                   0.0, 1.0);
   } else {
     sampled_plan.estimated_sampling_fraction = std::clamp(
         static_cast<double>(selected_bytes) /

@@ -178,9 +178,9 @@ Status EvalRegexpReplaceVec(LogicalType /*return_type*/,
     if (pat_and_flags_const) {
       if (!cached_re.valid()) {
         bool icase = false;
-        const std::string_view flags =
-            (arg_vecs.size() >= 4) ? arg_vecs[3].GetText(0)
-                                   : std::string_view{};
+        const std::string_view flags = (arg_vecs.size() >= 4)
+                                           ? arg_vecs[3].GetText(0)
+                                           : std::string_view{};
         if (Status st = ParseRegexpReplaceFlags(flags, &cached_global, &icase);
             !st.ok()) {
           return st;
@@ -338,9 +338,12 @@ std::string EncodeHex(std::string_view bytes) {
 
 Result<std::string> DecodeHex(std::string_view text) {
   auto hex_val = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
     return -1;
   };
 
@@ -422,11 +425,16 @@ std::string EncodeBase64(std::string_view bytes) {
 
 Result<std::string> DecodeBase64(std::string_view text) {
   auto b64_val = [](unsigned char c) -> int {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
+    if (c >= 'A' && c <= 'Z')
+      return c - 'A';
+    if (c >= 'a' && c <= 'z')
+      return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+      return c - '0' + 52;
+    if (c == '+')
+      return 62;
+    if (c == '/')
+      return 63;
     return -1;
   };
 
@@ -474,10 +482,9 @@ Result<std::string> DecodeBase64(std::string_view text) {
                            "invalid symbol in base64 input");
     }
 
-    const uint32_t triple = (static_cast<uint32_t>(v0) << 18) |
-                            (static_cast<uint32_t>(v1) << 12) |
-                            (static_cast<uint32_t>(v2) << 6) |
-                            static_cast<uint32_t>(v3);
+    const uint32_t triple =
+        (static_cast<uint32_t>(v0) << 18) | (static_cast<uint32_t>(v1) << 12) |
+        (static_cast<uint32_t>(v2) << 6) | static_cast<uint32_t>(v3);
     out.push_back(static_cast<char>((triple >> 16) & 0xFF));
     if (!pad2) {
       out.push_back(static_cast<char>((triple >> 8) & 0xFF));
@@ -528,10 +535,9 @@ Result<std::string> DecodeEscape(std::string_view text) {
     if (i + 3 < text.size() && text[i + 1] >= '0' && text[i + 1] <= '3' &&
         text[i + 2] >= '0' && text[i + 2] <= '7' && text[i + 3] >= '0' &&
         text[i + 3] <= '7') {
-      const unsigned val =
-          static_cast<unsigned>(text[i + 1] - '0') * 64U +
-          static_cast<unsigned>(text[i + 2] - '0') * 8U +
-          static_cast<unsigned>(text[i + 3] - '0');
+      const unsigned val = static_cast<unsigned>(text[i + 1] - '0') * 64U +
+                           static_cast<unsigned>(text[i + 2] - '0') * 8U +
+                           static_cast<unsigned>(text[i + 3] - '0');
       out.push_back(static_cast<char>(val));
       i += 4;
       continue;
@@ -636,15 +642,18 @@ Status EvalDecodeRow(LogicalType /*return_type*/,
 
   if (fmt == "hex") {
     auto res = DecodeHex(text);
-    if (!res.ok()) return res.status();
+    if (!res.ok())
+      return res.status();
     dst->SetBytea(out_idx, res.value());
   } else if (fmt == "base64") {
     auto res = DecodeBase64(text);
-    if (!res.ok()) return res.status();
+    if (!res.ok())
+      return res.status();
     dst->SetBytea(out_idx, res.value());
   } else if (fmt == "escape") {
     auto res = DecodeEscape(text);
-    if (!res.ok()) return res.status();
+    if (!res.ok())
+      return res.status();
     dst->SetBytea(out_idx, res.value());
   } else {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
@@ -660,9 +669,10 @@ Status EvalDecodeRow(LogicalType /*return_type*/,
 Result<FunctionBindResult> ResolveGenRandomUuid(
     const ScalarFunction& /*self*/, const FunctionBindInput& input) {
   if (!input.args.empty()) {
-    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function gen_random_uuid expects 0 arguments, got {}",
-                          input.args.size());
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function gen_random_uuid expects 0 arguments, got {}",
+        input.args.size());
   }
   return FunctionBindResult{
       .return_type = LogicalType{TypeId::UUID},

@@ -93,11 +93,13 @@ struct ConcurrencyPolicy {
   [[nodiscard]] static uint32_t ResolveInteractiveMaxCores(
       uint32_t olap_max_cores, uint32_t compute_cores) noexcept {
     const uint32_t eff_cores = std::max<uint32_t>(1u, compute_cores);
-    const uint32_t eff_olap = std::clamp<uint32_t>(olap_max_cores, 1u, eff_cores);
+    const uint32_t eff_olap =
+        std::clamp<uint32_t>(olap_max_cores, 1u, eff_cores);
     const uint64_t three_quarters = (uint64_t{eff_cores} * 3u + 3u) / 4u;
-    const uint32_t target = static_cast<uint32_t>(
-        std::min<uint64_t>(three_quarters, eff_cores));
-    return std::clamp<uint32_t>(std::max(eff_olap, target), eff_olap, eff_cores);
+    const uint32_t target =
+        static_cast<uint32_t>(std::min<uint64_t>(three_quarters, eff_cores));
+    return std::clamp<uint32_t>(std::max(eff_olap, target), eff_olap,
+                                eff_cores);
   }
 
   // Resolves lazily spawned `L0_TXN_CONTROL` reserved headroom slots
@@ -134,8 +136,8 @@ struct ConcurrencyPolicy {
 
     policy.olap_max_cores =
         ResolveOlapMaxCores(cfg.olap_max_cores, policy.compute_cores);
-    policy.interactive_max_cores = ResolveInteractiveMaxCores(
-        policy.olap_max_cores, policy.compute_cores);
+    policy.interactive_max_cores =
+        ResolveInteractiveMaxCores(policy.olap_max_cores, policy.compute_cores);
     policy.l0_control_reserved_threads =
         ResolveL0ControlReservedThreads(0, policy.compute_cores);
 

@@ -315,9 +315,9 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
         }
       }
 
-      out.ops.push_back(std::make_unique<PhysicalLimit>(
-          limit_val.value(), offset_val.value(),
-          ExtractSchemaTypes(lim.schema)));
+      out.ops.push_back(
+          std::make_unique<PhysicalLimit>(limit_val.value(), offset_val.value(),
+                                          ExtractSchemaTypes(lim.schema)));
       out.op_plans.push_back(&node);
       return out;
     }

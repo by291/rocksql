@@ -22,8 +22,8 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "optimizer/physical/physical_lowering_helpers.hpp"
@@ -97,21 +97,23 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
   auto big_t = db->catalog()->GetTable("public", "big").value();
   auto small_t = db->catalog()->GetTable("public", "small").value();
   auto tiny_t = db->catalog()->GetTable("public", "tiny").value();
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {big_t->table_id,
-                       10000,
-                       {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
-                        {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
-                        {2, 0.0, 2, Value::MakeInt4(0), Value::MakeInt4(1)}}})
-                  .ok());
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {small_t->table_id,
-                       100,
-                       {{0, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
-                        {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {big_t->table_id,
+               10000,
+               {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
+                {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
+                {2, 0.0, 2, Value::MakeInt4(0), Value::MakeInt4(1)}}})
+          .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {small_t->table_id,
+               100,
+               {{0, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
+                {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)}}})
+          .ok());
   ASSERT_TRUE(db->catalog()
                   ->UpdateTableStats(
                       {tiny_t->table_id,
@@ -125,7 +127,8 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
     return Planner::FormatExplain(*phys);
   };
 
@@ -164,7 +167,8 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE a (id INT PRIMARY KEY, av INT, note TEXT)").ok());
+      s->Execute("CREATE TABLE a (id INT PRIMARY KEY, av INT, note TEXT)")
+          .ok());
   ASSERT_TRUE(
       s->Execute("CREATE TABLE b (id INT PRIMARY KEY, aid INT, bv INT)").ok());
 
@@ -270,8 +274,8 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
 
     auto p_lt = plan_phys("SELECT a.id, b.id FROM a JOIN b ON a.av < b.bv");
     ASSERT_EQ(p_lt->children[0]->kind, PhysicalPlanKind::RANGE_JOIN);
-    const auto* rj = static_cast<const PhysicalRangeJoinNode*>(
-        p_lt->children[0].get());
+    const auto* rj =
+        static_cast<const PhysicalRangeJoinNode*>(p_lt->children[0].get());
     EXPECT_EQ(rj->join_type, JoinType::INNER);
     EXPECT_EQ(rj->mode, RangeJoinMode::SINGLE_INEQ);
   }
@@ -281,7 +285,8 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables) {
+TEST(OptimizerTest,
+     DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables) {
   auto tmp = FreshTestDir("rocksql_m3_dp_join_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -290,27 +295,31 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
   auto s = db->CreateSession();
 
   ASSERT_TRUE(s->Execute("CREATE TABLE big (id INT PRIMARY KEY, k INT)").ok());
-  ASSERT_TRUE(s->Execute("CREATE TABLE med (id INT PRIMARY KEY, bk INT, k INT)").ok());
-  ASSERT_TRUE(s->Execute("CREATE TABLE small (id INT PRIMARY KEY, mk INT)").ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE med (id INT PRIMARY KEY, bk INT, k INT)").ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE small (id INT PRIMARY KEY, mk INT)").ok());
 
   auto big_t = db->catalog()->GetTable("public", "big").value();
   auto med_t = db->catalog()->GetTable("public", "med").value();
   auto small_t = db->catalog()->GetTable("public", "small").value();
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {big_t->table_id,
-                       50000,
-                       {{0, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
-                        {1, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)}}})
-                  .ok());
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {med_t->table_id,
-                       500,
-                       {{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                        {1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                        {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {big_t->table_id,
+               50000,
+               {{0, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
+                {1, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)}}})
+          .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {med_t->table_id,
+               500,
+               {{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+                {1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+                {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
+          .ok());
   ASSERT_TRUE(db->catalog()
                   ->UpdateTableStats(
                       {small_t->table_id,
@@ -323,13 +332,14 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
   //    `med` BEFORE `big`, and swap `build` to the smaller input at both joins!
   {
     auto stmts = Parser::Parse(
-        "SELECT big.id, small.id FROM big, med, small "
-        "WHERE big.k = med.bk AND med.k = small.mk")
+                     "SELECT big.id, small.id FROM big, med, small "
+                     "WHERE big.k = med.bk AND med.k = small.mk")
                      .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     const auto* proj = static_cast<const PhysicalProjectionNode*>(phys.get());
@@ -385,12 +395,14 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
   //    RIGHT JOIN with `small` on build (`children[0]`), `output_build_first == false`.
   {
     auto stmts = Parser::Parse(
-        "SELECT big.id, small.id FROM big LEFT JOIN small ON big.k = small.mk")
+                     "SELECT big.id, small.id FROM big LEFT JOIN small ON "
+                     "big.k = small.mk")
                      .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
 
     const auto* hj = static_cast<const PhysicalHashJoinNode*>(
         FindNodeKind(phys.get(), PhysicalPlanKind::HASH_JOIN));
@@ -423,27 +435,27 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
         2u);
     ASSERT_EQ(hj->build_keys.size(), 1u);
     ASSERT_EQ(hj->probe_keys.size(), 1u);
-    EXPECT_EQ(
-        static_cast<const PhysicalColumnRefExpr*>(hj->build_keys[0].get())
-            ->col_idx,
-        1u);  // small.mk
-    EXPECT_EQ(
-        static_cast<const PhysicalColumnRefExpr*>(hj->probe_keys[0].get())
-            ->col_idx,
-        1u);  // big.k
+    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(hj->build_keys[0].get())
+                  ->col_idx,
+              1u);  // small.mk
+    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(hj->probe_keys[0].get())
+                  ->col_idx,
+              1u);  // big.k
   }
 
   // 2b. Outer join barrier: big LEFT JOIN (med JOIN small) must optimize
   //     `med JOIN small` independently without pulling across LEFT JOIN!
   {
-    auto stmts = Parser::Parse(
-        "SELECT big.id, small.id FROM big "
-        "LEFT JOIN (med JOIN small ON med.k = small.mk) ON big.k = med.bk")
-                     .value();
+    auto stmts =
+        Parser::Parse(
+            "SELECT big.id, small.id FROM big "
+            "LEFT JOIN (med JOIN small ON med.k = small.mk) ON big.k = med.bk")
+            .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::HASH_JOIN);
@@ -457,12 +469,14 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
     const auto* inner_hj =
         static_cast<const PhysicalHashJoinNode*>(top_hj->children[0].get());
     EXPECT_EQ(inner_hj->join_type, JoinType::INNER);
-    EXPECT_EQ(static_cast<const PhysicalSeqScanNode*>(inner_hj->children[0].get())
-                  ->table->table_name,
-              "small");
-    EXPECT_EQ(static_cast<const PhysicalSeqScanNode*>(inner_hj->children[1].get())
-                  ->table->table_name,
-              "med");
+    EXPECT_EQ(
+        static_cast<const PhysicalSeqScanNode*>(inner_hj->children[0].get())
+            ->table->table_name,
+        "small");
+    EXPECT_EQ(
+        static_cast<const PhysicalSeqScanNode*>(inner_hj->children[1].get())
+            ->table->table_name,
+        "med");
   }
 
   // 2c. Mixing inner join and cross-joined table (`big, med, small WHERE
@@ -477,7 +491,8 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION) << mix_sql;
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN)
@@ -510,29 +525,30 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
       auto tbl =
           db->catalog()->GetTable("public", "t" + std::to_string(i)).value();
       uint64_t rc = static_cast<uint64_t>((10 - i) * 100);
-      ASSERT_TRUE(
-          db->catalog()
-              ->UpdateTableStats(
-                  {tbl->table_id,
-                   rc,
-                   {{0, 0.0, rc, Value::MakeInt4(1),
-                     Value::MakeInt4(static_cast<int32_t>(rc))},
-                    {1, 0.0, rc, Value::MakeInt4(1),
-                     Value::MakeInt4(static_cast<int32_t>(rc))}}})
-              .ok());
+      ASSERT_TRUE(db->catalog()
+                      ->UpdateTableStats(
+                          {tbl->table_id,
+                           rc,
+                           {{0, 0.0, rc, Value::MakeInt4(1),
+                             Value::MakeInt4(static_cast<int32_t>(rc))},
+                            {1, 0.0, rc, Value::MakeInt4(1),
+                             Value::MakeInt4(static_cast<int32_t>(rc))}}})
+                      .ok());
     }
 
-    auto stmts = Parser::Parse(
-        "SELECT t0.id, t9.id "
-        "FROM t0, t1, t2, t3, t4, t5, t6, t7, t8, t9 "
-        "WHERE t0.nxt = t1.id AND t1.nxt = t2.id AND t2.nxt = t3.id "
-        "  AND t3.nxt = t4.id AND t4.nxt = t5.id AND t5.nxt = t6.id "
-        "  AND t6.nxt = t7.id AND t7.nxt = t8.id AND t8.nxt = t9.id")
-                     .value();
+    auto stmts =
+        Parser::Parse(
+            "SELECT t0.id, t9.id "
+            "FROM t0, t1, t2, t3, t4, t5, t6, t7, t8, t9 "
+            "WHERE t0.nxt = t1.id AND t1.nxt = t2.id AND t2.nxt = t3.id "
+            "  AND t3.nxt = t4.id AND t4.nxt = t5.id AND t5.nxt = t6.id "
+            "  AND t6.nxt = t7.id AND t7.nxt = t8.id AND t8.nxt = t9.id")
+            .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+    auto phys =
+        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
 
     std::vector<const PhysicalPlanNode*> joins;
     CollectNodesKind(phys.get(), PhysicalPlanKind::HASH_JOIN, &joins);
@@ -553,19 +569,21 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE events (id INT PRIMARY KEY, score INT, tag TEXT)")
+      s->Execute(
+           "CREATE TABLE events (id INT PRIMARY KEY, score INT, tag TEXT)")
           .ok());
   ASSERT_TRUE(s->Execute("CREATE INDEX idx_score ON events (score)").ok());
 
   auto ev_t = db->catalog()->GetTable("public", "events").value();
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {ev_t->table_id,
-                       10000,
-                       {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
-                        {1, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)},
-                        {2, 0.1, 50, Value::MakeText("a"), Value::MakeText("z")}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {ev_t->table_id,
+               10000,
+               {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
+                {1, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)},
+                {2, 0.1, 50, Value::MakeText("a"), Value::MakeText("z")}}})
+          .ok());
 
   auto plan_phys = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
@@ -578,8 +596,8 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   // 1. Wide 80% non-covering range (`score >= 1 AND score <= 800`, projecting
   //    `tag`) costs 8000*4 + 2 = 32002 > SeqScan 10000 -> picks SeqScan!
   {
-    auto p = plan_phys(
-        "SELECT tag FROM events WHERE score >= 1 AND score <= 800");
+    auto p =
+        plan_phys("SELECT tag FROM events WHERE score >= 1 AND score <= 800");
     EXPECT_NE(FindNodeKind(p.get(), PhysicalPlanKind::SEQ_SCAN), nullptr);
     EXPECT_EQ(FindNodeKind(p.get(), PhysicalPlanKind::INDEX_SCAN), nullptr);
   }
@@ -587,8 +605,8 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   // 2. Narrow 1% range (`score >= 1 AND score <= 10`) costs 100*4 + 2 = 402
   //    < SeqScan 10000 -> picks IndexScan!
   {
-    auto p = plan_phys(
-        "SELECT tag FROM events WHERE score >= 1 AND score <= 10");
+    auto p =
+        plan_phys("SELECT tag FROM events WHERE score >= 1 AND score <= 10");
     EXPECT_NE(FindNodeKind(p.get(), PhysicalPlanKind::INDEX_SCAN), nullptr);
   }
 
@@ -599,16 +617,16 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   //     - With sequential SeqScan (`max_parallel_workers = 1`, `cost = 10000`),
   //       even the 80% covering range (`9602 < 10000`) picks covering IndexScan!
   {
-    auto p40 = plan_phys(
-        "SELECT id FROM events WHERE score >= 1 AND score <= 400");
+    auto p40 =
+        plan_phys("SELECT id FROM events WHERE score >= 1 AND score <= 400");
     const auto* idx40 = static_cast<const PhysicalIndexScanNode*>(
         FindNodeKind(p40.get(), PhysicalPlanKind::INDEX_SCAN));
     ASSERT_NE(idx40, nullptr);
     EXPECT_TRUE(idx40->spec.is_covering);
 
-    auto stmts = Parser::Parse(
-                     "SELECT id FROM events WHERE score >= 1 AND score <= 800")
-                     .value();
+    auto stmts =
+        Parser::Parse("SELECT id FROM events WHERE score >= 1 AND score <= 800")
+            .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     OptimizerContext seq_ctx;
     seq_ctx.catalog = db->catalog()->View();
@@ -636,8 +654,8 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   // 3. Boolean simplification (`x AND TRUE -> x`, `x OR FALSE -> x`) enables
   //    PK IndexScan; `WHERE FALSE` short-circuits to empty Values.
   {
-    auto p_simp = plan_phys(
-        "SELECT tag FROM events WHERE (id = 42 AND TRUE) OR FALSE");
+    auto p_simp =
+        plan_phys("SELECT tag FROM events WHERE (id = 42 AND TRUE) OR FALSE");
     ASSERT_EQ(p_simp->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(p_simp->children[0].get());
@@ -665,20 +683,20 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
 
   ASSERT_TRUE(
       s->Execute("CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)").ok());
-  ASSERT_TRUE(
-      s->Execute(
-           "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT, sal INT, age INT)")
-          .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT, "
+                         "sal INT, age INT)")
+                  .ok());
 
-  auto stmts = Parser::Parse(
-      "SELECT DISTINCT d.name AS dept_name, COUNT(*), SUM(e.sal) AS total "
-      "FROM dept d LEFT JOIN emp e ON d.id = e.dept_id "
-      "WHERE d.id > 0 "
-      "GROUP BY d.name "
-      "HAVING COUNT(*) >= 1 "
-      "ORDER BY total DESC NULLS LAST, 1 ASC "
-      "LIMIT 10 OFFSET 2")
-                   .value();
+  auto stmts =
+      Parser::Parse(
+          "SELECT DISTINCT d.name AS dept_name, COUNT(*), SUM(e.sal) AS total "
+          "FROM dept d LEFT JOIN emp e ON d.id = e.dept_id "
+          "WHERE d.id > 0 "
+          "GROUP BY d.name "
+          "HAVING COUNT(*) >= 1 "
+          "ORDER BY total DESC NULLS LAST, 1 ASC "
+          "LIMIT 10 OFFSET 2")
+          .value();
   auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
   auto log = Planner::OptimizeLogicalPlan(
       Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
@@ -731,7 +749,8 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   // Verify column pruning inside emp (only dept_id and sal needed; id & age pruned!).
   // EC range propagation pushes `d.id > 0` one-way into `emp` as a
   // `PhysicalFilterNode(e.dept_id > 0)` above `PhysicalSeqScanNode(emp)`.
-  const auto* hj = static_cast<const PhysicalHashJoinNode*>(agg->children[0].get());
+  const auto* hj =
+      static_cast<const PhysicalHashJoinNode*>(agg->children[0].get());
   ASSERT_EQ(hj->kind, PhysicalPlanKind::HASH_JOIN);
   const PhysicalPlanNode* emp_scan = nullptr;
   for (const auto& c : hj->children) {
@@ -747,9 +766,9 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
     }
   }
   ASSERT_NE(emp_scan, nullptr);
-  EXPECT_EQ(static_cast<const PhysicalSeqScanNode*>(emp_scan)
-                ->projected_col_indices,
-            (std::vector<uint32_t>{1, 2}));  // dept_id, sal
+  EXPECT_EQ(
+      static_cast<const PhysicalSeqScanNode*>(emp_scan)->projected_col_indices,
+      (std::vector<uint32_t>{1, 2}));  // dept_id, sal
 
   // Verify EXPLAIN cost + OperatorTelemetry rendering.
   std::vector<OperatorTelemetry> stats{
@@ -778,7 +797,8 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
     auto ob_bound = Binder::Bind(*ob_stmts[0], db->catalog()->View()).value();
     auto ob_log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*ob_bound).value(), db->catalog()->View());
-    auto ob_phys = Planner::CreatePhysicalPlan(*ob_log, db->catalog()->View()).value();
+    auto ob_phys =
+        Planner::CreatePhysicalPlan(*ob_log, db->catalog()->View()).value();
     ASSERT_EQ(ob_phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(ob_phys->schema.size(), 1u);
     EXPECT_EQ(ob_phys->schema[0].name, "sal");
@@ -1030,7 +1050,8 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
       sess->Execute("INSERT INTO mq_inner VALUES (1, 10, 100), (2, 20, 200)")
           .ok());
 
-  auto find_subquery_expr = [](const BoundExpr* root) -> const BoundSubqueryExpr* {
+  auto find_subquery_expr =
+      [](const BoundExpr* root) -> const BoundSubqueryExpr* {
     const BoundSubqueryExpr* found = nullptr;
     if (root == nullptr) {
       return nullptr;
@@ -1066,12 +1087,11 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
     lctx.opt_ctx.subquery_memo = &memo;
     lctx.opt_ctx.stats = &stats;
 
-    const ColumnBinding outer_v{sel.from_ref != nullptr
-                                    ? static_cast<const BoundBaseTableRef&>(
-                                          *sel.from_ref)
-                                          .table_index
-                                    : 1,
-                                2};
+    const ColumnBinding outer_v{
+        sel.from_ref != nullptr
+            ? static_cast<const BoundBaseTableRef&>(*sel.from_ref).table_index
+            : 1,
+        2};
     planner_detail::SlotMap slots_a{{outer_v, 0u}};
     planner_detail::SlotMap slots_b{{outer_v, 7u}};
 
@@ -1095,11 +1115,10 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
   //    - Differing resolved outer-slot bindings -> clean MISS (distinct plan ptr
   //      compiled with the new stamped `outer_col_idx`!).
   {
-    auto stmts =
-        Parser::Parse(
-            "SELECT o.id FROM mq_outer o "
-            "WHERE EXISTS (SELECT 1 FROM mq_inner i WHERE i.k = o.k)")
-            .value();
+    auto stmts = Parser::Parse(
+                     "SELECT o.id FROM mq_outer o "
+                     "WHERE EXISTS (SELECT 1 FROM mq_inner i WHERE i.k = o.k)")
+                     .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     const auto& sel = static_cast<const BoundSelect&>(*bound);
     const BoundSubqueryExpr* sub = find_subquery_expr(sel.where_expr.get());
@@ -1319,7 +1338,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::INNER, /*probe_col_idx=*/3u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::INNER, /*probe_col_idx=*/3u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     EXPECT_TRUE(outer->rf_probes.empty());
     ASSERT_EQ(inner->rf_probes.size(), 1u);
@@ -1332,7 +1352,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::INNER, /*probe_col_idx=*/0u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::INNER, /*probe_col_idx=*/0u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     ASSERT_EQ(outer->rf_probes.size(), 1u);
     ASSERT_EQ(inner->rf_probes.size(), 1u);
@@ -1344,7 +1365,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::LEFT, /*probe_col_idx=*/3u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::LEFT, /*probe_col_idx=*/3u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     EXPECT_TRUE(outer->rf_probes.empty());
     EXPECT_TRUE(inner->rf_probes.empty());
@@ -1352,7 +1374,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::LEFT, /*probe_col_idx=*/0u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::LEFT, /*probe_col_idx=*/0u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     ASSERT_EQ(outer->rf_probes.size(), 1u);
     EXPECT_TRUE(inner->rf_probes.empty());
@@ -1363,7 +1386,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::SEMI, /*probe_col_idx=*/0u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::SEMI, /*probe_col_idx=*/0u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     ASSERT_EQ(outer->rf_probes.size(), 1u);
     ASSERT_EQ(inner->rf_probes.size(), 1u);
@@ -1374,7 +1398,8 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
   {
     PhysicalSeqScanNode* outer = nullptr;
     PhysicalIndexScanNode* inner = nullptr;
-    auto root = build_plan(JoinType::ANTI, /*probe_col_idx=*/0u, &outer, &inner);
+    auto root =
+        build_plan(JoinType::ANTI, /*probe_col_idx=*/0u, &outer, &inner);
     physical_opt_detail::AttachRuntimeFilters(root.get());
     ASSERT_EQ(outer->rf_probes.size(), 1u);
     EXPECT_TRUE(inner->rf_probes.empty());
@@ -1407,18 +1432,17 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
       s->Execute("CREATE TABLE small_dim (grp INT PRIMARY KEY, lbl TEXT)")
           .ok());
 
-  ASSERT_TRUE(
-      s->Execute(
-           "INSERT INTO wide_fact "
-           "SELECT g, g % 10, g * 2, g, "
-           "  repeat('a', 80), repeat('b', 80), repeat('c', 80), repeat('d', 80),"
-           "  repeat('e', 80), repeat('f', 80), repeat('g', 80), repeat('h', 80) "
-           "FROM generate_series(1, 2500) g")
-          .ok());
-  ASSERT_TRUE(
-      s->Execute("INSERT INTO small_dim SELECT g, 'd' || g::TEXT "
-                 "FROM generate_series(0, 9) g")
-          .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO wide_fact "
+                         "SELECT g, g % 10, g * 2, g, "
+                         "  repeat('a', 80), repeat('b', 80), repeat('c', 80), "
+                         "repeat('d', 80),"
+                         "  repeat('e', 80), repeat('f', 80), repeat('g', 80), "
+                         "repeat('h', 80) "
+                         "FROM generate_series(1, 2500) g")
+                  .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO small_dim SELECT g, 'd' || g::TEXT "
+                         "FROM generate_series(0, 9) g")
+                  .ok());
   ASSERT_TRUE(s->Execute("ANALYZE wide_fact").ok());
   ASSERT_TRUE(s->Execute("ANALYZE small_dim").ok());
 
@@ -1453,9 +1477,9 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
     EXPECT_TRUE(col_props.non_null_bindings.contains(ColumnBinding{1u, 1u}));
   }
 
-  auto plan_sql = [&](const std::string& sql,
-                      OptimizerConfig opt_cfg = {})
-      -> std::unique_ptr<PhysicalPlanNode> {
+  auto plan_sql =
+      [&](const std::string& sql,
+          OptimizerConfig opt_cfg = {}) -> std::unique_ptr<PhysicalPlanNode> {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << sql;
     CatalogView cat_view(db->catalog(), nullptr);
@@ -1485,8 +1509,7 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
     EXPECT_EQ(scan->projected_col_indices.size(), 2u);
     EXPECT_DOUBLE_EQ(scan->estimated_zonemap_skip_ratio, 0.0);
 
-    auto flt_phys =
-        plan_sql("SELECT SUM(val) FROM wide_fact WHERE grp = 3");
+    auto flt_phys = plan_sql("SELECT SUM(val) FROM wide_fact WHERE grp = 3");
     const auto* flt_scan = static_cast<const PhysicalSeqScanNode*>(
         FindNodeKind(flt_phys.get(), PhysicalPlanKind::SEQ_SCAN));
     ASSERT_NE(flt_scan, nullptr);
@@ -1518,8 +1541,8 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
     auto exists_phys = plan_sql(
         "SELECT d.lbl FROM small_dim d WHERE EXISTS (SELECT 1 FROM wide_fact)");
     ASSERT_NE(exists_phys, nullptr);
-    auto cross_phys = plan_sql(
-        "SELECT d.lbl FROM small_dim d CROSS JOIN wide_fact");
+    auto cross_phys =
+        plan_sql("SELECT d.lbl FROM small_dim d CROSS JOIN wide_fact");
     ASSERT_NE(cross_phys, nullptr);
   }
 

@@ -29,7 +29,8 @@
 namespace rocksql::tuple_data_detail {
 
 // Rounds `value` up to a multiple of `alignment` (power of two).
-[[nodiscard]] constexpr size_t AlignUp(size_t value, size_t alignment) noexcept {
+[[nodiscard]] constexpr size_t AlignUp(size_t value,
+                                       size_t alignment) noexcept {
   return (value + (alignment - 1)) & ~(alignment - 1);
 }
 
@@ -57,8 +58,7 @@ inline void AppendU32Le(uint32_t value, std::string* out) {
 }
 
 [[nodiscard]] inline uint32_t ReadU32Le(const uint8_t* src) noexcept {
-  return static_cast<uint32_t>(src[0]) |
-         (static_cast<uint32_t>(src[1]) << 8) |
+  return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
          (static_cast<uint32_t>(src[2]) << 16) |
          (static_cast<uint32_t>(src[3]) << 24);
 }
@@ -105,9 +105,8 @@ template <TypeId T>
 }
 
 template <TypeId T>
-inline void WriteVectorFixed(
-    Vector* dst_vec, size_t dst_row,
-    typename TypeTraits<T>::VectorStorageType val) {
+inline void WriteVectorFixed(Vector* dst_vec, size_t dst_row,
+                             typename TypeTraits<T>::VectorStorageType val) {
   using StorageT = typename TypeTraits<T>::VectorStorageType;
   if constexpr (T == TypeId::BOOLEAN) {
     dst_vec->SetBool(dst_row, val != 0);

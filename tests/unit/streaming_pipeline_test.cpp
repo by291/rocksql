@@ -46,8 +46,7 @@ namespace {
 class StreamingPipelineTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -83,10 +82,9 @@ class StreamingPipelineTest : public ::testing::Test {
 
       if (bound.value()->kind == BoundStmtKind::CREATE_TABLE) {
         auto& ct = static_cast<const BoundCreateTable&>(*bound.value());
-        ASSERT_TRUE(
-            test_helpers::TestCreateTable(catalog_.get(), txn_mgr_.get(),
-                                          ct.request)
-                .ok());
+        ASSERT_TRUE(test_helpers::TestCreateTable(catalog_.get(),
+                                                  txn_mgr_.get(), ct.request)
+                        .ok());
         continue;
       }
       if (bound.value()->kind == BoundStmtKind::CREATE_INDEX) {
@@ -132,8 +130,8 @@ class StreamingPipelineTest : public ::testing::Test {
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << logical.status().message();
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                            catalog_->View(), out.txn->read_ts());
+    auto opt = Planner::OptimizeLogicalPlan(
+        std::move(logical).value(), catalog_->View(), out.txn->read_ts());
     auto phys =
         Planner::CreatePhysicalPlan(*opt, catalog_->View(), out.txn->read_ts());
     EXPECT_TRUE(phys.ok()) << phys.status().message();
@@ -304,8 +302,7 @@ TEST_F(StreamingPipelineTest, FilterEmptyBatchesFanoutJoinsAndLimit) {
 
 TEST_F(StreamingPipelineTest, DependenciesMidStreamErrorAndModeGuards) {
   ExecDdlOrDml("CREATE TABLE vals (id INT PRIMARY KEY)");
-  ExecDdlOrDml(
-      "INSERT INTO vals SELECT g FROM generate_series(1, 2500) AS g");
+  ExecDdlOrDml("INSERT INTO vals SELECT g FROM generate_series(1, 2500) AS g");
 
   // (a) `ORDER BY` breaker runs in `ExecuteDependencies()` and streams sorted.
   {
@@ -602,7 +599,8 @@ TEST(PipelineDriverTest, EarlyFinishDownstreamFanoutDrainAndSinkStop) {
   }
 }
 
-TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap) {
+TEST(PipelineDriverTest,
+     NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap) {
   // Configure a RootMemoryPool with non-zero `work_mem_bytes` and NO spill
   // directory (`!CanSpill()`). Both `DmlReturningState` and `UnionState` must
   // use the `NON_SPILLABLE` tier so `QueryCurrentBytes()` returns strictly to 0

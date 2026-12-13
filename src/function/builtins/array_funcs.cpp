@@ -329,9 +329,9 @@ Result<FunctionBindResult> ResolveArrayToString(
   const LogicalType& t = input.args[0].type;
   if (t.id != TypeId::ARRAY && t.id != TypeId::TEXT &&
       t.id != TypeId::SQL_NULL) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function array_to_string(" + t.Name() +
-                             ", text) does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function array_to_string(" + t.Name() + ", text) does not exist");
   }
 
   auto delim_act = CheckTextArg(input.func_name, input.args[1]);
@@ -537,13 +537,12 @@ Result<FunctionBindResult> ResolveArrayAppendPrepend(
     return st;
   }
 
-  const LogicalType arr_elem =
-      (input.args[arr_idx].type.id == TypeId::ARRAY)
-          ? input.args[arr_idx].type.ArrayElemType()
-          : LogicalType{TypeId::SQL_NULL};
-  auto unified_res = UnifyArrayElementType(input.func_name, arr_elem,
-                                           input.args[elem_idx].type,
-                                           input.args[elem_idx].is_string_literal);
+  const LogicalType arr_elem = (input.args[arr_idx].type.id == TypeId::ARRAY)
+                                   ? input.args[arr_idx].type.ArrayElemType()
+                                   : LogicalType{TypeId::SQL_NULL};
+  auto unified_res = UnifyArrayElementType(
+      input.func_name, arr_elem, input.args[elem_idx].type,
+      input.args[elem_idx].is_string_literal);
   if (!unified_res.ok()) {
     return unified_res.status();
   }
@@ -706,13 +705,12 @@ Result<FunctionBindResult> ResolveArrayPosition(
     return st;
   }
 
-  const LogicalType arr_elem =
-      (input.args[0].type.id == TypeId::ARRAY)
-          ? input.args[0].type.ArrayElemType()
-          : LogicalType{TypeId::SQL_NULL};
-  auto unified_res = UnifyArrayElementType(input.func_name, arr_elem,
-                                           input.args[1].type,
-                                           input.args[1].is_string_literal);
+  const LogicalType arr_elem = (input.args[0].type.id == TypeId::ARRAY)
+                                   ? input.args[0].type.ArrayElemType()
+                                   : LogicalType{TypeId::SQL_NULL};
+  auto unified_res =
+      UnifyArrayElementType(input.func_name, arr_elem, input.args[1].type,
+                            input.args[1].is_string_literal);
   if (!unified_res.ok()) {
     return unified_res.status();
   }
@@ -758,8 +756,8 @@ Status EvalArrayPositionRow(LogicalType /*return_type*/,
 
   const int64_t start_1based =
       (arg_vecs.size() == 3)
-          ? std::max<int64_t>(
-                1, static_cast<int64_t>(arg_vecs[2].GetInt4(in_idx)))
+          ? std::max<int64_t>(1,
+                              static_cast<int64_t>(arg_vecs[2].GetInt4(in_idx)))
           : 1;
   const Value arr_val = arg_vecs[0].GetValue(in_idx);
   const Value needle = arg_vecs[1].GetValue(in_idx);
@@ -791,13 +789,12 @@ Result<FunctionBindResult> ResolveArrayElemSearchOrRemove(
     return st;
   }
 
-  const LogicalType arr_elem =
-      (input.args[0].type.id == TypeId::ARRAY)
-          ? input.args[0].type.ArrayElemType()
-          : LogicalType{TypeId::SQL_NULL};
-  auto unified_res = UnifyArrayElementType(input.func_name, arr_elem,
-                                           input.args[1].type,
-                                           input.args[1].is_string_literal);
+  const LogicalType arr_elem = (input.args[0].type.id == TypeId::ARRAY)
+                                   ? input.args[0].type.ArrayElemType()
+                                   : LogicalType{TypeId::SQL_NULL};
+  auto unified_res =
+      UnifyArrayElementType(input.func_name, arr_elem, input.args[1].type,
+                            input.args[1].is_string_literal);
   if (!unified_res.ok()) {
     return unified_res.status();
   }
@@ -865,8 +862,8 @@ Status EvalArrayRemoveRow(LogicalType return_type,
   return Status::Ok();
 }
 
-Result<FunctionBindResult> ResolveArrayReplace(
-    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+Result<FunctionBindResult> ResolveArrayReplace(const ScalarFunction& /*self*/,
+                                               const FunctionBindInput& input) {
   if (input.args.size() != 3) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function array_replace expects 3 arguments, got {}",
@@ -878,18 +875,17 @@ Result<FunctionBindResult> ResolveArrayReplace(
     return st;
   }
 
-  const LogicalType arr_elem =
-      (input.args[0].type.id == TypeId::ARRAY)
-          ? input.args[0].type.ArrayElemType()
-          : LogicalType{TypeId::SQL_NULL};
+  const LogicalType arr_elem = (input.args[0].type.id == TypeId::ARRAY)
+                                   ? input.args[0].type.ArrayElemType()
+                                   : LogicalType{TypeId::SQL_NULL};
   auto u1 = UnifyArrayElementType(input.func_name, arr_elem, input.args[1].type,
                                   input.args[1].is_string_literal);
   if (!u1.ok()) {
     return u1.status();
   }
-  auto u2 = UnifyArrayElementType(input.func_name, u1.value(),
-                                  input.args[2].type,
-                                  input.args[2].is_string_literal);
+  auto u2 =
+      UnifyArrayElementType(input.func_name, u1.value(), input.args[2].type,
+                            input.args[2].is_string_literal);
   if (!u2.ok()) {
     return u2.status();
   }
@@ -979,10 +975,10 @@ Result<FunctionBindResult> ResolveArrayFill(const ScalarFunction& /*self*/,
                                     : LogicalType{TypeId::SQL_NULL};
   LogicalType elem_t = input.args[0].type;
   if (elem_t.id == TypeId::SQL_NULL) {
-    elem_t = (elem_hint.id != TypeId::SQL_NULL &&
-              elem_hint.id != TypeId::INVALID)
-                 ? elem_hint
-                 : LogicalType{TypeId::TEXT};
+    elem_t =
+        (elem_hint.id != TypeId::SQL_NULL && elem_hint.id != TypeId::INVALID)
+            ? elem_hint
+            : LogicalType{TypeId::TEXT};
   }
 
   const LogicalType int_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
@@ -1052,10 +1048,9 @@ Result<FunctionBindResult> ResolveTrimArray(const ScalarFunction& /*self*/,
     return n_act.status();
   }
 
-  const LogicalType ret_t =
-      (input.args[0].type.id == TypeId::ARRAY)
-          ? input.args[0].type
-          : LogicalType::Array(LogicalType{TypeId::TEXT});
+  const LogicalType ret_t = (input.args[0].type.id == TypeId::ARRAY)
+                                ? input.args[0].type
+                                : LogicalType::Array(LogicalType{TypeId::TEXT});
 
   return FunctionBindResult{
       .return_type = ret_t,

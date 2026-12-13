@@ -129,7 +129,8 @@ class BufferedAsyncStream {
   // Cancels any in-flight async socket operation (used by `TerminateCallback`).
   void CancelSocket() noexcept;
 
-  [[nodiscard]] const std::shared_ptr<AsyncStream>& raw_stream() const noexcept {
+  [[nodiscard]] const std::shared_ptr<AsyncStream>& raw_stream()
+      const noexcept {
     return stream_;
   }
 

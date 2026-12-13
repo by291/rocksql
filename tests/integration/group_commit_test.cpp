@@ -234,8 +234,7 @@ TEST(GroupCommitIntegrationTest,
     EXPECT_EQ(ts_before_close, static_cast<uint64_t>(kTotalTxns) + 1u);
 
     QueryResult rows_qr = MustExecOne(
-        admin.get(),
-        "SELECT id, worker, val, note FROM gc_items ORDER BY id");
+        admin.get(), "SELECT id, worker, val, note FROM gc_items ORDER BY id");
     ASSERT_EQ(rows_qr.rows.size(), static_cast<size_t>(kTotalTxns));
     for (int i = 0; i < kTotalTxns; ++i) {
       const int expected_id = i + 1;
@@ -259,8 +258,7 @@ TEST(GroupCommitIntegrationTest,
 
     auto check = reopened->CreateSession();
     QueryResult rows_qr = MustExecOne(
-        check.get(),
-        "SELECT id, worker, val, note FROM gc_items ORDER BY id");
+        check.get(), "SELECT id, worker, val, note FROM gc_items ORDER BY id");
     ASSERT_EQ(rows_qr.rows.size(), static_cast<size_t>(kTotalTxns));
     for (int i = 0; i < kTotalTxns; ++i) {
       const int expected_id = i + 1;
@@ -343,8 +341,8 @@ TEST(GroupCommitIntegrationTest,
                 s1.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
             2);
       } else {
-        auto qr = MustExecOne(s1.get(),
-                              "SELECT on_call FROM doctors WHERE id = 2");
+        auto qr =
+            MustExecOne(s1.get(), "SELECT on_call FROM doctors WHERE id = 2");
         EXPECT_TRUE(qr.rows[0][0].GetBool());
       }
       read_done_barrier.arrive_and_wait();
@@ -362,8 +360,8 @@ TEST(GroupCommitIntegrationTest,
                 s2.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
             2);
       } else {
-        auto qr = MustExecOne(s2.get(),
-                              "SELECT on_call FROM doctors WHERE id = 1");
+        auto qr =
+            MustExecOne(s2.get(), "SELECT on_call FROM doctors WHERE id = 1");
         EXPECT_TRUE(qr.rows[0][0].GetBool());
       }
       read_done_barrier.arrive_and_wait();
@@ -376,10 +374,10 @@ TEST(GroupCommitIntegrationTest,
     std::thread th3([&]() {
       EXPECT_TRUE(s3->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
       const int id = r * 2 + 1;
-      EXPECT_TRUE(
-          s3->Execute("INSERT INTO disjoint_work VALUES (" +
-                      std::to_string(id) + ", " + std::to_string(100 + r) + ")")
-              .ok());
+      EXPECT_TRUE(s3->Execute("INSERT INTO disjoint_work VALUES (" +
+                              std::to_string(id) + ", " +
+                              std::to_string(100 + r) + ")")
+                      .ok());
       commit_barrier.arrive_and_wait();
       c3_res = s3->Execute("COMMIT");
     });
@@ -387,10 +385,10 @@ TEST(GroupCommitIntegrationTest,
     std::thread th4([&]() {
       EXPECT_TRUE(s4->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
       const int id = r * 2 + 2;
-      EXPECT_TRUE(
-          s4->Execute("INSERT INTO disjoint_work VALUES (" +
-                      std::to_string(id) + ", " + std::to_string(200 + r) + ")")
-              .ok());
+      EXPECT_TRUE(s4->Execute("INSERT INTO disjoint_work VALUES (" +
+                              std::to_string(id) + ", " +
+                              std::to_string(200 + r) + ")")
+                      .ok());
       commit_barrier.arrive_and_wait();
       c4_res = s4->Execute("COMMIT");
     });
@@ -415,14 +413,13 @@ TEST(GroupCommitIntegrationTest,
     EXPECT_EQ(s1->TransactionStatusChar(), 'I');
     EXPECT_EQ(s2->TransactionStatusChar(), 'I');
     EXPECT_EQ(
-        QueryInt8Scalar(
-            obs.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
+        QueryInt8Scalar(obs.get(),
+                        "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
         1);
   }
 
-  EXPECT_EQ(
-      QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM disjoint_work"),
-      kSkewRounds * 2);
+  EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM disjoint_work"),
+            kSkewRounds * 2);
 
   // Part 2: Same-batch 3-transaction dependency cycle (`T1 --rw--> T2 --rw-->
   // T3 --rw--> T1`): every transaction writes a disjoint row (zero LockManager
@@ -450,10 +447,10 @@ TEST(GroupCommitIntegrationTest,
       (void)QueryInt4Scalar(
           s, "SELECT val FROM tri WHERE id = " + std::to_string(read_id));
       read_barrier.arrive_and_wait();
-      EXPECT_TRUE(s->Execute("UPDATE tri SET val = " +
-                             std::to_string(write_val) +
-                             " WHERE id = " + std::to_string(write_id))
-                      .ok());
+      EXPECT_TRUE(
+          s->Execute("UPDATE tri SET val = " + std::to_string(write_val) +
+                     " WHERE id = " + std::to_string(write_id))
+              .ok());
       commit_barrier.arrive_and_wait();
       out = s->Execute("COMMIT");
     };
@@ -572,8 +569,7 @@ TEST(GroupCommitIntegrationTest,
     EXPECT_EQ(s2->TransactionStatusChar(), 'I');
   }
 
-  const CommitPipelineStats stats =
-      db->txn_manager()->GetCommitPipelineStats();
+  const CommitPipelineStats stats = db->txn_manager()->GetCommitPipelineStats();
   EXPECT_GT(stats.coalesced_batches, 0u);
   EXPECT_EQ(stats.failed_batches, 0u);
   EXPECT_EQ(db->txn_manager()->ssi_manager()->TrackedTxnCount(), 0u);
@@ -689,9 +685,9 @@ TEST(GroupCommitIntegrationTest,
             return false;
           };
 
-          const std::string upd_lo =
-              "UPDATE accounts SET bal = bal + (" + std::to_string(delta_lo) +
-              ") WHERE id = " + std::to_string(lo);
+          const std::string upd_lo = "UPDATE accounts SET bal = bal + (" +
+                                     std::to_string(delta_lo) +
+                                     ") WHERE id = " + std::to_string(lo);
           if (auto r1 = sess->Execute(upd_lo); !r1.ok()) {
             if (handle_stmt_err(r1.status())) {
               continue;
@@ -699,9 +695,9 @@ TEST(GroupCommitIntegrationTest,
             return;
           }
 
-          const std::string upd_hi =
-              "UPDATE accounts SET bal = bal + (" + std::to_string(delta_hi) +
-              ") WHERE id = " + std::to_string(hi);
+          const std::string upd_hi = "UPDATE accounts SET bal = bal + (" +
+                                     std::to_string(delta_hi) +
+                                     ") WHERE id = " + std::to_string(hi);
           if (auto r2 = sess->Execute(upd_hi); !r2.ok()) {
             if (handle_stmt_err(r2.status())) {
               continue;
@@ -752,9 +748,9 @@ TEST(GroupCommitIntegrationTest,
     EXPECT_GT(rr_serialization_aborts.load(), 0);
     EXPECT_EQ(QueryInt8Scalar(admin.get(), "SELECT SUM(bal) FROM accounts"),
               4000);
-    EXPECT_EQ(
-        QueryInt4Scalar(admin.get(), "SELECT hits FROM hot_counter WHERE id = 1"),
-        4 * kTransfersPerWorker);
+    EXPECT_EQ(QueryInt4Scalar(admin.get(),
+                              "SELECT hits FROM hot_counter WHERE id = 1"),
+              4 * kTransfersPerWorker);
   }
 
   // Part B: Barrier-aligned `INSERT` uniqueness race (`23505`) across 8 mixed
@@ -798,9 +794,9 @@ TEST(GroupCommitIntegrationTest,
             const std::string ins_uniq =
                 "INSERT INTO unique_claims VALUES (" + std::to_string(uid) +
                 ", " + std::to_string(slot) + ", " + std::to_string(w) + ")";
-            const std::string ins_pk =
-                "INSERT INTO pk_claims VALUES (" + std::to_string(slot) +
-                ", " + std::to_string(w) + ")";
+            const std::string ins_pk = "INSERT INTO pk_claims VALUES (" +
+                                       std::to_string(slot) + ", " +
+                                       std::to_string(w) + ")";
             auto r1 = sess->Execute(ins_uniq);
             if (!r1.ok()) {
               ready_to_commit = false;
@@ -868,8 +864,7 @@ TEST(GroupCommitIntegrationTest,
               kSlots);
   }
 
-  const CommitPipelineStats stats =
-      db->txn_manager()->GetCommitPipelineStats();
+  const CommitPipelineStats stats = db->txn_manager()->GetCommitPipelineStats();
   EXPECT_GT(stats.coalesced_batches, 0u);
   EXPECT_LT(stats.total_batches, stats.committed_txns);
   EXPECT_EQ(stats.failed_batches, 0u);
@@ -1014,16 +1009,16 @@ TEST(GroupCommitIntegrationTest,
         const std::string live_tbl = "ddl_live_" + std::to_string(r);
         const std::string drop_tbl = "ddl_drop_" + std::to_string(r);
 
-        if (auto res = s_ddl->Execute(
-                "BEGIN; "
-                "CREATE TABLE " +
-                live_tbl +
-                " (id INT PRIMARY KEY, v INT NOT NULL); "
-                "INSERT INTO " +
-                live_tbl + " VALUES (1, " + std::to_string(100 + r) +
-                "), (2, " + std::to_string(200 + r) +
-                "); "
-                "COMMIT;");
+        if (auto res = s_ddl->Execute("BEGIN; "
+                                      "CREATE TABLE " +
+                                      live_tbl +
+                                      " (id INT PRIMARY KEY, v INT NOT NULL); "
+                                      "INSERT INTO " +
+                                      live_tbl + " VALUES (1, " +
+                                      std::to_string(100 + r) + "), (2, " +
+                                      std::to_string(200 + r) +
+                                      "); "
+                                      "COMMIT;");
             !res.ok()) {
           record_error("Transactional DDL live failed: " +
                        res.status().message());
@@ -1031,15 +1026,15 @@ TEST(GroupCommitIntegrationTest,
           return;
         }
 
-        if (auto res = s_ddl->Execute(
-                "BEGIN; "
-                "CREATE TABLE " +
-                drop_tbl +
-                " (id INT PRIMARY KEY, v INT NOT NULL); "
-                "INSERT INTO " +
-                drop_tbl + " VALUES (1, " + std::to_string(r) +
-                "); "
-                "COMMIT;");
+        if (auto res =
+                s_ddl->Execute("BEGIN; "
+                               "CREATE TABLE " +
+                               drop_tbl +
+                               " (id INT PRIMARY KEY, v INT NOT NULL); "
+                               "INSERT INTO " +
+                               drop_tbl + " VALUES (1, " + std::to_string(r) +
+                               "); "
+                               "COMMIT;");
             !res.ok()) {
           record_error("Transactional DDL ephemeral create failed: " +
                        res.status().message());
@@ -1047,8 +1042,8 @@ TEST(GroupCommitIntegrationTest,
           return;
         }
 
-        if (auto res = s_ddl->Execute("BEGIN; DROP TABLE " + drop_tbl +
-                                      "; COMMIT;");
+        if (auto res =
+                s_ddl->Execute("BEGIN; DROP TABLE " + drop_tbl + "; COMMIT;");
             !res.ok()) {
           record_error("Transactional DDL drop failed: " +
                        res.status().message());
@@ -1095,12 +1090,10 @@ TEST(GroupCommitIntegrationTest,
 
     // Verify full DML row count, exact sum, and IndexScan consistency for every
     // concurrently built secondary index (`idx_dml_k0..3`).
-    EXPECT_EQ(
-        QueryInt8Scalar(admin.get(), "SELECT COUNT(*) FROM dml_items"),
-        kSeedRows + kDmlWorkers * kDmlTxnsPerWorker);
-    EXPECT_EQ(
-        QueryInt8Scalar(admin.get(), "SELECT SUM(val) FROM dml_items"),
-        expected_sum_val);
+    EXPECT_EQ(QueryInt8Scalar(admin.get(), "SELECT COUNT(*) FROM dml_items"),
+              kSeedRows + kDmlWorkers * kDmlTxnsPerWorker);
+    EXPECT_EQ(QueryInt8Scalar(admin.get(), "SELECT SUM(val) FROM dml_items"),
+              expected_sum_val);
 
     for (int r = 0; r < kIndexCycles; ++r) {
       const int probe_id = 100 + r * kDmlTxnsPerWorker + 1;
@@ -1133,9 +1126,9 @@ TEST(GroupCommitIntegrationTest,
       EXPECT_EQ(missing.status().sql_state(), SqlState::UNDEFINED_TABLE);
     }
 
-    EXPECT_EQ(
-        QueryInt8Scalar(admin.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-        0);
+    EXPECT_EQ(QueryInt8Scalar(admin.get(),
+                              "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
+              0);
   }
 
   // Reopen the database and confirm all DML, indexes, and transactional DDL
@@ -1148,12 +1141,10 @@ TEST(GroupCommitIntegrationTest,
     EXPECT_EQ(reopened->txn_manager()->CurrentTimestamp(), ts_before_close);
 
     auto check = reopened->CreateSession();
-    EXPECT_EQ(
-        QueryInt8Scalar(check.get(), "SELECT COUNT(*) FROM dml_items"),
-        kSeedRows + kDmlWorkers * kDmlTxnsPerWorker);
-    EXPECT_EQ(
-        QueryInt8Scalar(check.get(), "SELECT SUM(val) FROM dml_items"),
-        expected_sum_val);
+    EXPECT_EQ(QueryInt8Scalar(check.get(), "SELECT COUNT(*) FROM dml_items"),
+              kSeedRows + kDmlWorkers * kDmlTxnsPerWorker);
+    EXPECT_EQ(QueryInt8Scalar(check.get(), "SELECT SUM(val) FROM dml_items"),
+              expected_sum_val);
 
     for (int r = 0; r < kIndexCycles; ++r) {
       const int probe_id = 100 + r * kDmlTxnsPerWorker + 1;
@@ -1169,13 +1160,11 @@ TEST(GroupCommitIntegrationTest,
     for (int r = 0; r < kDdlCycles; ++r) {
       const std::string live_tbl = "ddl_live_" + std::to_string(r);
       const std::string drop_tbl = "ddl_drop_" + std::to_string(r);
+      EXPECT_EQ(QueryInt8Scalar(check.get(), "SELECT SUM(v) FROM " + live_tbl),
+                300 + 2 * r);
       EXPECT_EQ(
-          QueryInt8Scalar(check.get(), "SELECT SUM(v) FROM " + live_tbl),
-          300 + 2 * r);
-      EXPECT_EQ(check->Execute("SELECT * FROM " + drop_tbl)
-                    .status()
-                    .sql_state(),
-                SqlState::UNDEFINED_TABLE);
+          check->Execute("SELECT * FROM " + drop_tbl).status().sql_state(),
+          SqlState::UNDEFINED_TABLE);
     }
   }
 }

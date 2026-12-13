@@ -217,19 +217,17 @@ class RowLayout {
   // according to `plan` and `order_specs` so unsigned lexicographical byte
   // order (`std::memcmp`) is strictly monotonic with `CompareRows(lhs, rhs,
   // order_specs)`. Bytes `[plan.active_bytes .. 16)` are strictly zero-filled.
-  void EncodeSortPrefix16(const uint8_t* row,
-                          std::span<const SortOrderSpec> order_specs,
-                          const SortPrefixPlan& plan,
-                          uint8_t out_prefix[SortKeyEntry::kPrefixBytes]) const
-      noexcept;
+  void EncodeSortPrefix16(
+      const uint8_t* row, std::span<const SortOrderSpec> order_specs,
+      const SortPrefixPlan& plan,
+      uint8_t out_prefix[SortKeyEntry::kPrefixBytes]) const noexcept;
 
   // Compares leading key vectors `key_vecs[0 .. order_specs.size())` at
   // `row_idx` directly against compact `compact_row` with zero boxing or
   // temporary allocations (`TopN` fast-reject path).
   [[nodiscard]] int CompareVectorsToCompactRow(
       std::span<const Vector> key_vecs, size_t row_idx,
-      const uint8_t* compact_row,
-      std::span<const SortOrderSpec> order_specs,
+      const uint8_t* compact_row, std::span<const SortOrderSpec> order_specs,
       size_t col_offset = 0) const;
 
   // Zero-copy PG-exact comparison of two `Vector` cells sharing an identical
@@ -358,17 +356,18 @@ class RowLayout {
   // `UnifiedVectorFormat` views `fmts` (`fmts.size() == vecs.size()`) so
   // operators like `HashAggSink` unpack each key column once across hashing,
   // key comparison, and row insertion.
-  void HashVectorTupleBatchUnified(
-      std::span<const Vector> vecs, std::span<const UnifiedVectorFormat> fmts,
-      size_t count, uint64_t seed, uint64_t* out_hashes,
-      std::string* jsonb_scratch = nullptr) const;
+  void HashVectorTupleBatchUnified(std::span<const Vector> vecs,
+                                   std::span<const UnifiedVectorFormat> fmts,
+                                   size_t count, uint64_t seed,
+                                   uint64_t* out_hashes,
+                                   std::string* jsonb_scratch = nullptr) const;
 
   [[nodiscard]] uint64_t HashCompactRow(
       const uint8_t* row, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
   [[nodiscard]] uint64_t HashCompactRowRange(
-      const uint8_t* row, size_t start_col, size_t col_count,
-      uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
+      const uint8_t* row, size_t start_col, size_t col_count, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
   [[nodiscard]] uint64_t HashCompactRowCols(
       const uint8_t* row, std::span<const size_t> col_indices,
       uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
@@ -379,9 +378,10 @@ class RowLayout {
   [[nodiscard]] bool EqualCompactRowToChunk(const uint8_t* compact_row,
                                             const DataChunk& chunk,
                                             size_t chunk_row) const;
-  [[nodiscard]] bool EqualCompactRowRangeToVectors(
-      const uint8_t* compact_row, size_t start_col,
-      std::span<const Vector> vecs, size_t vec_row) const;
+  [[nodiscard]] bool EqualCompactRowRangeToVectors(const uint8_t* compact_row,
+                                                   size_t start_col,
+                                                   std::span<const Vector> vecs,
+                                                   size_t vec_row) const;
 
   // Counterpart of `EqualCompactRowRangeToVectors` reusing caller-unpacked
   // `UnifiedVectorFormat` views `fmts` (`fmts.size() == vecs.size()`), avoiding
@@ -393,8 +393,7 @@ class RowLayout {
   [[nodiscard]] bool EqualCompactRows(const uint8_t* lhs,
                                       const uint8_t* rhs) const;
   [[nodiscard]] bool EqualCompactRowRanges(const uint8_t* lhs,
-                                           const uint8_t* rhs,
-                                           size_t start_col,
+                                           const uint8_t* rhs, size_t start_col,
                                            size_t col_count) const;
 
   // --- Direct Chunk Projection & Binary Spill Serialization ------------------
@@ -511,7 +510,8 @@ class TupleDataCollection {
   // block addressing. Precondition: `row_id < RowCount()`.
   [[nodiscard]] const uint8_t* RowPtr(uint64_t row_id) const noexcept {
     assert(row_id < row_count_);
-    const size_t block_idx = static_cast<size_t>(row_id >> rows_per_block_shift_);
+    const size_t block_idx =
+        static_cast<size_t>(row_id >> rows_per_block_shift_);
     const size_t offset_in_block =
         static_cast<size_t>(row_id & rows_per_block_mask_) * row_width_;
     return data_blocks_[block_idx].get() + offset_in_block;
@@ -548,10 +548,11 @@ class TupleDataCollection {
   // pointers (`nullptr` entries emit SQL NULLs across every gathered column).
   // Reused by `GatherColumns`, multi-collection `SortSource` (`chunked_tuples`),
   // and 16-partition `HashJoinState` (`in_mem_partitions`).
-  static void GatherColumnsFromRowPtrs(
-      const RowLayout& layout, std::span<const uint8_t* const> row_ptrs,
-      size_t src_col_offset, size_t col_count, DataChunk* dst,
-      size_t dst_row_offset, size_t dst_col_offset);
+  static void GatherColumnsFromRowPtrs(const RowLayout& layout,
+                                       std::span<const uint8_t* const> row_ptrs,
+                                       size_t src_col_offset, size_t col_count,
+                                       DataChunk* dst, size_t dst_row_offset,
+                                       size_t dst_col_offset);
 
   // Transfers accounting for currently resident bytes from the previous
   // `OperatorMemoryPool*` to `new_tracker` without copying or reallocating
@@ -596,11 +597,11 @@ class TupleDataCollection {
   [[nodiscard]] Status AllocateRowSlotImpl(bool enforce_cap,
                                            uint8_t** out_slot);
   [[nodiscard]] Status CopyVarLenToArenaImpl(bool enforce_cap,
-                                               std::string_view sv,
-                                               const char** out_ptr);
+                                             std::string_view sv,
+                                             const char** out_ptr);
   [[nodiscard]] Status WriteVectorCellImpl(bool enforce_cap, uint8_t* row_ptr,
-                                             size_t col, const Vector& vec,
-                                             size_t row_idx);
+                                           size_t col, const Vector& vec,
+                                           size_t row_idx);
   [[nodiscard]] Status AppendChunkImpl(bool enforce_cap,
                                        const DataChunk& chunk);
   [[nodiscard]] Status TryTrackAdditionalBytes(uint64_t bytes) noexcept;

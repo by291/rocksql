@@ -58,18 +58,21 @@ inline constexpr uint32_t kMaxRewriteIterationsLimit = 16;
 // coefficients so default plans and existing CBO tests exhibit zero drift.
 struct CostParameters {
   // User-tunable PostgreSQL-compatible I/O weights:
-  double seq_page_cost = 1.0;     // SeqScan per-row cost
-  double random_page_cost = 4.0;  // Non-covering secondary IndexScan / INLJ cost
+  double seq_page_cost = 1.0;  // SeqScan per-row cost
+  double random_page_cost =
+      4.0;  // Non-covering secondary IndexScan / INLJ cost
 
   // Calibrated internal operator coefficients:
-  double index_covering_row_cost = 1.2;  // PK & covering secondary IndexScan/INLJ
-  double index_seek_cost = 2.0;          // Per-range seek overhead & startup
-  double inlj_probe_setup_cost = 10.0;   // Per-probe INLJ seek setup overhead
+  double index_covering_row_cost =
+      1.2;                       // PK & covering secondary IndexScan/INLJ
+  double index_seek_cost = 2.0;  // Per-range seek overhead & startup
+  double inlj_probe_setup_cost = 10.0;  // Per-probe INLJ seek setup overhead
   // Per-probe setup overhead for non-BKA INLJ range/prefix seeks (no RocksDB
   // Bloom filter, no batched MultiGet, per-outer-row TxnIterator seek across
   // overlapping LSM levels).
   double inlj_range_probe_setup_cost = 30.0;
-  double inlj_residual_row_cost = 0.5;   // Per-inner-row INLJ residual filter cost
+  double inlj_residual_row_cost =
+      0.5;  // Per-inner-row INLJ residual filter cost
   double hash_build_row_cost = 1.5;
   double hash_probe_row_cost = 1.0;
   double join_output_row_cost = 0.2;
@@ -97,8 +100,8 @@ struct CostParameters {
   double min_parallel_rows = 4096.0;       // Min rows before parallel speedup
 
   // Calibrated streaming ordered operator weights:
-  double stream_agg_row_cost = 0.6;        // Streaming ordered GROUP BY CPU/row
-  double sorted_distinct_row_cost = 0.4;   // Streaming ordered DISTINCT CPU/row
+  double stream_agg_row_cost = 0.6;       // Streaming ordered GROUP BY CPU/row
+  double sorted_distinct_row_cost = 0.4;  // Streaming ordered DISTINCT CPU/row
 
   // Columnar/PAX scan coefficients (used when `StorageAccessPath::kind ==
   // AccessPathKind::COLUMNAR_SCAN`; inactive for `ROW_ROCKSDB`).

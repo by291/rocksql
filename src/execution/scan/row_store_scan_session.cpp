@@ -45,7 +45,8 @@ namespace {
 
   constexpr uint64_t kTightHeadroomThreshold = 4ULL * 1024ULL * 1024ULL;
   if (avail <= kTightHeadroomThreshold) {
-    const uint64_t tight_cap = std::max<uint64_t>(32ULL * 1024ULL, avail / 8ULL);
+    const uint64_t tight_cap =
+        std::max<uint64_t>(32ULL * 1024ULL, avail / 8ULL);
     return std::min<size_t>(normal_limit, static_cast<size_t>(tight_cap));
   }
 
@@ -127,9 +128,9 @@ void ComputeNarrowedTableRangeFromPushedRfs(
     const Transaction* txn, const std::string& narrowed_start,
     const std::string& narrowed_end, const SessionActivity* activity,
     std::string* out_first, std::string* out_last) {
-  auto fwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::FORWARD, kOlapScanReadOptions,
-                                 activity);
+  auto fwd =
+      txn->ScanRangeNoSsi(narrowed_start, narrowed_end, ScanDirection::FORWARD,
+                          kOlapScanReadOptions, activity);
   if (!fwd) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -144,9 +145,9 @@ void ComputeNarrowedTableRangeFromPushedRfs(
   *out_first = std::string(fwd->LogicalKey());
   fwd.reset();
 
-  auto bwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::BACKWARD, kOlapScanReadOptions,
-                                 activity);
+  auto bwd =
+      txn->ScanRangeNoSsi(narrowed_start, narrowed_end, ScanDirection::BACKWARD,
+                          kOlapScanReadOptions, activity);
   if (!bwd) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -283,7 +284,9 @@ RowStoreScanSession::WorkerState::~WorkerState() noexcept {
 RowStoreScanSession::RowStoreScanSession(RowStoreScanOptions opts) noexcept
     : opts_(std::move(opts)) {}
 
-RowStoreScanSession::~RowStoreScanSession() noexcept { Close(); }
+RowStoreScanSession::~RowStoreScanSession() noexcept {
+  Close();
+}
 
 Status RowStoreScanSession::Open(const TableScanRequest& req) {
   Close();
@@ -402,7 +405,8 @@ Status RowStoreScanSession::Open(const TableScanRequest& req) {
   }
 
   const uint64_t cfg_min_par =
-      (opts_.exec_ctx != nullptr && opts_.exec_ctx->config.min_parallel_rows > 0.0)
+      (opts_.exec_ctx != nullptr &&
+       opts_.exec_ctx->config.min_parallel_rows > 0.0)
           ? static_cast<uint64_t>(opts_.exec_ctx->config.min_parallel_rows)
           : 0u;
   const uint64_t single_sst_mode_a_threshold =
@@ -455,9 +459,9 @@ Status RowStoreScanSession::Open(const TableScanRequest& req) {
     RocksPerfAccum init_perf;
     {
       ScopedRocksPerfGuard init_guard(opts_.collect_perf, &init_perf);
-      shared_iter_ = txn_->ScanRangeNoSsi(narrowed_start_, narrowed_end_,
-                                          ScanDirection::FORWARD, read_opts_,
-                                          activity_);
+      shared_iter_ =
+          txn_->ScanRangeNoSsi(narrowed_start_, narrowed_end_,
+                               ScanDirection::FORWARD, read_opts_, activity_);
     }
     if (init_perf.HasAny()) {
       std::lock_guard<std::mutex> lk(workers_mu_);
@@ -635,8 +639,9 @@ Status RowStoreScanSession::NextChunk(size_t worker_id, DataChunk* out) {
                          "RowStoreScanSession::NextChunk: worker not open");
   }
 
-  const auto call_t0 = opts_.time_filter ? std::chrono::steady_clock::now()
-                                         : std::chrono::steady_clock::time_point{};
+  const auto call_t0 = opts_.time_filter
+                           ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{};
   double call_filter_ms = 0.0;
 
   struct ScanTimingGuard {
@@ -647,10 +652,9 @@ Status RowStoreScanSession::NextChunk(size_t worker_id, DataChunk* out) {
 
     ~ScanTimingGuard() noexcept {
       if (enabled) {
-        const double total_ms =
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0)
-                .count();
+        const double total_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
         *scan_ms_acc += std::max(0.0, total_ms - *filter_ms);
       }
     }
@@ -706,9 +710,9 @@ Status RowStoreScanSession::NextChunk(size_t worker_id, DataChunk* out) {
     const size_t total_seen = batch.row_count + batch.rows_rejected_inline;
 
     if (total_seen > 0 && workload_budget_ != nullptr) {
-      workload_budget_->OnBatchCheckpoint(
-          total_seen, /*spilled_now=*/false, &w->budget_last_clock_ns,
-          &w->budget_chunk_counter);
+      workload_budget_->OnBatchCheckpoint(total_seen, /*spilled_now=*/false,
+                                          &w->budget_last_clock_ns,
+                                          &w->budget_chunk_counter);
     }
 
     if (batch.rows_rejected_inline > 0) {
@@ -848,9 +852,9 @@ void RowStoreScanSession::BuildLateMatPlan() {
     });
   }
 
-  const bool has_any_filter =
-      !bound_pushed_preds_.empty() || !pushed_rfs_.empty() ||
-      opts_.residual_filter != nullptr;
+  const bool has_any_filter = !bound_pushed_preds_.empty() ||
+                              !pushed_rfs_.empty() ||
+                              opts_.residual_filter != nullptr;
   if (!has_any_filter) {
     return;
   }
@@ -898,9 +902,8 @@ bool RowStoreScanSession::EvalInlinePushedPreds(const DataChunk& dst,
                                                 size_t row_pos) const {
   const uint32_t r = static_cast<uint32_t>(row_pos);
   for (const BoundPushedPred& bp : bound_pushed_preds_) {
-    const Vector& vec =
-        bp.in_extra_scratch ? extra_chunk.data(bp.slot_idx)
-                            : dst.data(bp.slot_idx);
+    const Vector& vec = bp.in_extra_scratch ? extra_chunk.data(bp.slot_idx)
+                                            : dst.data(bp.slot_idx);
     if (!EvalPushedPredicateOnRow(pushed_predicates_[bp.pred_idx], vec, r)) {
       return false;
     }
@@ -918,9 +921,9 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
       serial_iter_ != nullptr && serial_iter_->Valid()) {
     std::string resume_key(serial_iter_->LogicalKey());
     read_opts_ = kOlapScanReadOptions;
-    serial_iter_ = txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
-                                        ScanDirection::FORWARD, read_opts_,
-                                        activity_);
+    serial_iter_ =
+        txn_->ScanRangeNoSsi(resume_key, narrowed_end_, ScanDirection::FORWARD,
+                             read_opts_, activity_);
     if (!serial_iter_) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1016,9 +1019,9 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
   size_t row_count = 0;
   while (row_count < cap && serial_iter_->Valid()) {
     const std::string_view val = serial_iter_->Value();
-    if (Status st = DecodeLiveRowToChunk(val, *table_, full_schema_types_,
-                                         projected_col_indices_, dst,
-                                         row_count);
+    if (Status st =
+            DecodeLiveRowToChunk(val, *table_, full_schema_types_,
+                                 projected_col_indices_, dst, row_count);
         !st.ok()) {
       return st;
     }
@@ -1084,9 +1087,9 @@ Status RowStoreScanSession::EnsureModeARangeValid(WorkerState* w) {
     }
     w->range_iter_fill_cache = range_opts.fill_cache;
 
-    w->range_iter = txn_->ScanRangeNoSsi(
-        rng.start_key, rng.end_key, ScanDirection::FORWARD, range_opts,
-        activity_);
+    w->range_iter =
+        txn_->ScanRangeNoSsi(rng.start_key, rng.end_key, ScanDirection::FORWARD,
+                             range_opts, activity_);
     if (!w->range_iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1108,9 +1111,9 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
       w->range_iter->LogicalKey() < w->local_end) {
     std::string resume_key(w->range_iter->LogicalKey());
     w->range_iter_fill_cache = false;
-    w->range_iter = txn_->ScanRangeNoSsi(resume_key, w->local_end,
-                                         ScanDirection::FORWARD,
-                                         kOlapScanReadOptions, activity_);
+    w->range_iter =
+        txn_->ScanRangeNoSsi(resume_key, w->local_end, ScanDirection::FORWARD,
+                             kOlapScanReadOptions, activity_);
     if (!w->range_iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1189,9 +1192,9 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
         return st;
       }
     } else {
-      if (Status st = DecodeLiveRowToChunk(val, *table_, full_schema_types_,
-                                           projected_col_indices_, dst,
-                                           row_count);
+      if (Status st =
+              DecodeLiveRowToChunk(val, *table_, full_schema_types_,
+                                   projected_col_indices_, dst, row_count);
           !st.ok()) {
         return st;
       }
@@ -1259,9 +1262,9 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeBBatch(
         shared_iter_->Valid()) {
       std::string resume_key(shared_iter_->LogicalKey());
       read_opts_ = kOlapScanReadOptions;
-      shared_iter_ = txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
-                                          ScanDirection::FORWARD, read_opts_,
-                                          activity_);
+      shared_iter_ =
+          txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
+                               ScanDirection::FORWARD, read_opts_, activity_);
       if (!shared_iter_) {
         iter_exhausted_ = true;
         return Status::Error(
@@ -1327,9 +1330,9 @@ Result<bool> RowStoreScanSession::ExecuteTwoStageBatch(
       w->extra_stage1_chunk.Reset();
     }
     for (size_t r = 0; r < row_count; ++r) {
-      if (Status st = DecodeLiveRowColumnsToChunk(
-              raw_arena.Row(r), *table_, full_schema_types_, early_targets_,
-              chunk, r);
+      if (Status st = DecodeLiveRowColumnsToChunk(raw_arena.Row(r), *table_,
+                                                  full_schema_types_,
+                                                  early_targets_, chunk, r);
           !st.ok()) {
         return st;
       }
@@ -1479,9 +1482,9 @@ Result<bool> RowStoreScanSession::ExecuteTwoStageBatch(
 
   // 4. Stage 2: decode deferred late payload columns ONLY for surviving rows.
   for (size_t i = 0; i < final_count; ++i) {
-    if (Status st = DecodeLiveRowColumnsToChunk(
-            raw_arena.Row(final_raw_idx[i]), *table_, full_schema_types_,
-            late_targets_, chunk, i);
+    if (Status st = DecodeLiveRowColumnsToChunk(raw_arena.Row(final_raw_idx[i]),
+                                                *table_, full_schema_types_,
+                                                late_targets_, chunk, i);
         !st.ok()) {
       return st;
     }

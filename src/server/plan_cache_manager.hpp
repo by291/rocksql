@@ -249,9 +249,10 @@ class PlanCacheManager {
   // target list `locked_targets`. Returns `std::nullopt` when any `TABLE`
   // target did not resolve to a live table or view (preventing caching of
   // missing-relation error paths).
-  [[nodiscard]] static std::optional<PlanDependencySet> TryBuildMdlDependencySet(
-      const ast::Statement& stmt,
-      const std::vector<MdlLockTarget>& locked_targets, const CatalogView& cat);
+  [[nodiscard]] static std::optional<PlanDependencySet>
+  TryBuildMdlDependencySet(const ast::Statement& stmt,
+                           const std::vector<MdlLockTarget>& locked_targets,
+                           const CatalogView& cat);
 
   // Compiles or reuses a physical or zero-pipeline point execution plan for
   // `stmt` inside `txn`, acquiring any required post-bind DML sequence MDL via

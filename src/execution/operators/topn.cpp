@@ -48,8 +48,7 @@ constexpr size_t kCancelCheckStride = 4096;
 // Computes tracked resident memory footprint of one `TopNState::HeapEntry`.
 uint64_t ComputeEntryTrackedBytes(const RowLayout::RowBuffer& row) noexcept {
   return static_cast<uint64_t>(sizeof(TopNState::HeapEntry) + sizeof(size_t) +
-                               row.fixed_slot.size() +
-                               row.varlen_arena.size());
+                               row.fixed_slot.size() + row.varlen_arena.size());
 }
 
 // Max-heap comparator over slot indices (`heap.front()` is ALWAYS the worst
@@ -63,8 +62,8 @@ struct TopNMaxHeapLess {
     const TopNState::HeapEntry& lhs = *(*slots)[lhs_idx];
     const TopNState::HeapEntry& rhs = *(*slots)[rhs_idx];
 
-    const int cmp = layout->CompareRows(lhs.row.Data(), rhs.row.Data(),
-                                        order_specs);
+    const int cmp =
+        layout->CompareRows(lhs.row.Data(), rhs.row.Data(), order_specs);
     if (cmp != 0) {
       return cmp < 0;
     }
@@ -82,8 +81,8 @@ struct TopNAscendingLess {
     const TopNState::HeapEntry& lhs = *(*slots)[lhs_idx];
     const TopNState::HeapEntry& rhs = *(*slots)[rhs_idx];
 
-    const int cmp = layout->CompareRows(lhs.row.Data(), rhs.row.Data(),
-                                        order_specs);
+    const int cmp =
+        layout->CompareRows(lhs.row.Data(), rhs.row.Data(), order_specs);
     if (cmp != 0) {
       return cmp < 0;
     }
@@ -102,7 +101,8 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(
-          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ctx,
+          (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
@@ -118,10 +118,9 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
 
   // Overflow-safe check strictly BEFORE computing `offset_val + *limit_opt`:
   // prevents signed `int64_t` overflow UB on `LIMIT INT64_MAX OFFSET 1`.
-  const bool use_heap =
-      limit_opt.has_value() && *limit_opt > 0 &&
-      offset_val <= kMaxTopNHeapRows &&
-      *limit_opt <= kMaxTopNHeapRows - offset_val;
+  const bool use_heap = limit_opt.has_value() && *limit_opt > 0 &&
+                        offset_val <= kMaxTopNHeapRows &&
+                        *limit_opt <= kMaxTopNHeapRows - offset_val;
 
   if (use_heap) {
     mode = Mode::HEAP;
@@ -132,7 +131,9 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
   }
 }
 
-TopNState::~TopNState() noexcept { Cleanup(); }
+TopNState::~TopNState() noexcept {
+  Cleanup();
+}
 
 void TopNState::ReleaseHeapMemory() noexcept {
   uint64_t total_tracked = 0;
@@ -258,9 +259,9 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
         exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
     state_->fallback_sort->tracker.AttachStageGroup(
         state_->tracker.EnsureStageGroup());
-    fallback_sink_ = std::make_unique<SortSink>(
-        state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
-        exec_ctx_);
+    fallback_sink_ = std::make_unique<SortSink>(state_->fallback_sort,
+                                                CloneOrderByForFallback(),
+                                                schema_types_, exec_ctx_);
   }
 }
 
@@ -268,8 +269,8 @@ std::vector<PhysicalOrderByItem> TopNSink::CloneOrderByForFallback() const {
   std::vector<PhysicalOrderByItem> cloned;
   cloned.reserve(order_by_.size());
   for (const PhysicalOrderByItem& ob : order_by_) {
-    cloned.push_back(PhysicalOrderByItem{
-        ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
+    cloned.push_back(PhysicalOrderByItem{ob.expr ? ob.expr->Clone() : nullptr,
+                                         ob.is_desc, ob.nulls_first});
   }
   return cloned;
 }
@@ -292,8 +293,8 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
     return Status::Ok();
   }
 
-  const TopNAscendingLess asc_comp{
-      &src_topn->layout, src_topn->order_specs, &src_topn->slots};
+  const TopNAscendingLess asc_comp{&src_topn->layout, src_topn->order_specs,
+                                   &src_topn->slots};
   std::sort(live_heap.begin(), live_heap.end(), asc_comp);
 
   SpillStream& sf = dst_sort->ActiveSpillFile();
@@ -348,13 +349,13 @@ Result<SinkResult> TopNSink::TransitionToSpillFallback(const DataChunk& chunk,
 
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
   //    (zero resident memory allocated yet), sharing the TopN stage group.
-  state_->fallback_sort = std::make_shared<SortState>(
-      exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  state_->fallback_sort =
+      std::make_shared<SortState>(exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
   state_->fallback_sort->tracker.AttachStageGroup(
       state_->tracker.EnsureStageGroup());
-  fallback_sink_ = std::make_unique<SortSink>(
-      state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
-      exec_ctx_);
+  fallback_sink_ = std::make_unique<SortSink>(state_->fallback_sort,
+                                              CloneOrderByForFallback(),
+                                              schema_types_, exec_ctx_);
 
   // 2. Sort the currently buffered heap entries ascending by `(key, seq)` and
   //    flush them directly into `fallback_sort->ActiveSpillFile()` as
@@ -558,8 +559,8 @@ Status TopNSink::Finalize() {
   // Sort the bounded `<= K` heap ascending by `(key, seq)` and compute the
   // `[offset .. size)` output slice.
   if (!state_->heap.empty()) {
-    const TopNAscendingLess asc_comp{
-        &state_->layout, state_->order_specs, &state_->slots};
+    const TopNAscendingLess asc_comp{&state_->layout, state_->order_specs,
+                                     &state_->slots};
     std::sort(state_->heap.begin(), state_->heap.end(), asc_comp);
   }
 
@@ -581,9 +582,9 @@ std::unique_ptr<PhysicalSink> TopNSink::CreateWorkerSink() const {
   if (state_ != nullptr) {
     local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
   }
-  return std::make_unique<TopNSink>(
-      std::move(local_state), CloneOrderByForFallback(), schema_types_,
-      exec_ctx_);
+  return std::make_unique<TopNSink>(std::move(local_state),
+                                    CloneOrderByForFallback(), schema_types_,
+                                    exec_ctx_);
 }
 
 Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
@@ -612,8 +613,8 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
       if (state_->telemetry != nullptr && state_->plan_node != nullptr) {
         uint64_t worker_peak = w->state_->tracker.PeakBytes();
         if (w->state_->fallback_sort != nullptr) {
-          worker_peak = std::max(
-              worker_peak, w->state_->fallback_sort->tracker.PeakBytes());
+          worker_peak = std::max(worker_peak,
+                                 w->state_->fallback_sort->tracker.PeakBytes());
         }
         if (worker_peak > 0) {
           state_->telemetry->RecordMemoryStats(state_->plan_node, worker_peak,
@@ -631,9 +632,9 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
         exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
     state_->fallback_sort->tracker.AttachStageGroup(
         state_->tracker.EnsureStageGroup());
-    fallback_sink_ = std::make_unique<SortSink>(
-        state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
-        exec_ctx_);
+    fallback_sink_ = std::make_unique<SortSink>(state_->fallback_sort,
+                                                CloneOrderByForFallback(),
+                                                schema_types_, exec_ctx_);
     if (!state_->heap.empty()) {
       if (Status st =
               FlushHeapToSortRun(state_->fallback_sort.get(), state_.get());
@@ -713,8 +714,8 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
     // ties within a worker preserve exact original arrival order AND we can
     // early-break as soon as `cmp >= 0` against the full global heap.
     if (!w->state_->heap.empty()) {
-      const TopNAscendingLess w_asc{
-          &w->state_->layout, w->state_->order_specs, &w->state_->slots};
+      const TopNAscendingLess w_asc{&w->state_->layout, w->state_->order_specs,
+                                    &w->state_->slots};
       std::sort(w->state_->heap.begin(), w->state_->heap.end(), w_asc);
     }
 
@@ -845,8 +846,8 @@ Result<SourceResult> TopNSource::GetData(DataChunk* chunk) {
 
     for (size_t i = 0; i < batch; ++i) {
       const size_t slot_idx = state_->heap[state_->sorted_cursor + i];
-      state_->layout.WriteCompactRowToChunk(
-          state_->slots[slot_idx]->row.Data(), num_keys, num_payload, chunk, i);
+      state_->layout.WriteCompactRowToChunk(state_->slots[slot_idx]->row.Data(),
+                                            num_keys, num_payload, chunk, i);
     }
 
     state_->sorted_cursor += batch;

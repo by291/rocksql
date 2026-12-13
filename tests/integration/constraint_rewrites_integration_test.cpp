@@ -156,8 +156,7 @@ TEST(ConstraintRewritesIntegrationTest,
          "  cust_id INT NOT NULL REFERENCES customers(id), "
          "  amt INT NOT NULL CHECK (amt > 0)"
          ")");
-  ExecOk(*sess,
-         "CREATE TABLE notes (order_id INT PRIMARY KEY, body TEXT)");
+  ExecOk(*sess, "CREATE TABLE notes (order_id INT PRIMARY KEY, body TEXT)");
 
   ExecOk(*sess, "INSERT INTO regions VALUES (1, 'NA'), (2, 'EU')");
   ExecOk(*sess,
@@ -251,11 +250,10 @@ TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
   // `UPDATE ... FROM ... RETURNING` referencing `parent.id`: MUST return
   // pre-update `parent.id = 1` alongside post-update `child.pid = 2`.
   {
-    auto res = ExecOk(
-        *sess,
-        "UPDATE child SET pid = 2 FROM parent p "
-        "WHERE child.pid = p.id AND child.id = 10 "
-        "RETURNING child.id, child.pid, p.id");
+    auto res = ExecOk(*sess,
+                      "UPDATE child SET pid = 2 FROM parent p "
+                      "WHERE child.pid = p.id AND child.id = 10 "
+                      "RETURNING child.id, child.pid, p.id");
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 10);
     EXPECT_EQ(res.rows[0][1].GetInt4(), 2);
@@ -265,11 +263,10 @@ TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
   // `DELETE ... USING ... RETURNING` not referencing `parent`: executes cleanly
   // after redundant `parent` join elimination.
   {
-    auto res = ExecOk(
-        *sess,
-        "DELETE FROM child USING parent p "
-        "WHERE child.pid = p.id AND child.id = 11 "
-        "RETURNING child.id, child.val");
+    auto res = ExecOk(*sess,
+                      "DELETE FROM child USING parent p "
+                      "WHERE child.pid = p.id AND child.id = 11 "
+                      "RETURNING child.id, child.val");
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 11);
     EXPECT_EQ(res.rows[0][1].GetInt4(), 60);
@@ -292,7 +289,8 @@ TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
 // 3. MVCC `REPEATABLE READ` & Prepared Plan Cache Isolation
 // =============================================================================
 
-TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIsolation) {
+TEST(ConstraintRewritesIntegrationTest,
+     MvccRepeatableReadAndPreparedPlanCacheIsolation) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("mvcc_plan_cache");
   cfg.sync_wal = false;
@@ -342,8 +340,8 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
   //     NOT eliminate the `INNER JOIN` using post-snapshot `fk_pid` / `SET NOT
   //     NULL`!).
   {
-    auto old_join =
-        ExecOk(*s_old, "SELECT t.id FROM t JOIN p ON t.pid = p.id ORDER BY t.id");
+    auto old_join = ExecOk(
+        *s_old, "SELECT t.id FROM t JOIN p ON t.pid = p.id ORDER BY t.id");
     ASSERT_EQ(old_join.rows.size(), 1u);
     EXPECT_EQ(old_join.rows[0][0].GetInt4(), 2);
   }
@@ -378,8 +376,7 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
   ExecOk(*s_pc, "BEGIN ISOLATION LEVEL REPEATABLE READ");
   ExecOk(*s_pc, "SELECT COUNT(*) FROM anchor");
 
-  ExecOk(*s_ddl,
-         "ALTER TABLE t_rew ADD COLUMN z INT DEFAULT 5 CHECK (z > 0)");
+  ExecOk(*s_ddl, "ALTER TABLE t_rew ADD COLUMN z INT DEFAULT 5 CHECK (z > 0)");
 
   // Pre-existing columns remain readable with pre-DDL rows.
   auto pre_cols = ExecOk(*s_pc, "SELECT id, a FROM t_rew");
@@ -415,9 +412,9 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
 
   ExecOk(*s_ddl, "ALTER TABLE lj_r ADD COLUMN extra INT DEFAULT 0");
 
-  auto lj_ok = ExecOk(
-      *s_lj_old,
-      "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r ON lj_l.id = lj_r.id");
+  auto lj_ok =
+      ExecOk(*s_lj_old,
+             "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r ON lj_l.id = lj_r.id");
   ASSERT_EQ(lj_ok.rows.size(), 1u);
   EXPECT_EQ(lj_ok.rows[0][0].GetInt4(), 1);
   auto lj_dml_err = s_lj_old->Execute("INSERT INTO lj_r VALUES (2)");

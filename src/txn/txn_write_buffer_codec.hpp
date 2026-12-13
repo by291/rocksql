@@ -99,8 +99,9 @@ struct TxnWriteBufferCodec {
   [[nodiscard]] static Status EncodeUndoRecord(
       const TxnWriteBuffer::UndoRecord& rec, std::string* dst);
 
-  [[nodiscard]] static Status DecodeUndoRecord(
-      std::string_view chunk, size_t* pos, TxnWriteBuffer::UndoRecord* out);
+  [[nodiscard]] static Status DecodeUndoRecord(std::string_view chunk,
+                                               size_t* pos,
+                                               TxnWriteBuffer::UndoRecord* out);
 
   // Serializes an entire `undo_mem_` batch into a single pre-sized chunk for
   // positional `UndoSpillLog::PushChunk()`.

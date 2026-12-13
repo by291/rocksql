@@ -119,9 +119,10 @@ struct HashJoinState {
   static constexpr uint32_t kPartShift = 56;
   static constexpr uint64_t kPartRowMask = (uint64_t{1} << kPartShift) - 1;
   static constexpr size_t kNullKeyPartIdx = kNumPartitions;
-  static_assert(kNoNext == TupleDataCollection::kNullRowId,
-                "HashJoinState::kNoNext must equal TupleDataCollection::kNullRowId "
-                "so unmatched build sentinel vectors pass directly to GatherColumns");
+  static_assert(
+      kNoNext == TupleDataCollection::kNullRowId,
+      "HashJoinState::kNoNext must equal TupleDataCollection::kNullRowId "
+      "so unmatched build sentinel vectors pass directly to GatherColumns");
 
   [[nodiscard]] static constexpr uint64_t PackPartRowId(
       size_t part_idx, uint64_t local_row_id) noexcept {
@@ -150,8 +151,7 @@ struct HashJoinState {
 
     explicit BuildPartition(
         RootMemoryPool* root = nullptr, uint64_t work_mem_bytes = 0,
-        bool is_spillable = true,
-        MemoryClass mem_class = MemoryClass::STANDARD,
+        bool is_spillable = true, MemoryClass mem_class = MemoryClass::STANDARD,
         std::shared_ptr<SpillableStageGroup> stage_group = nullptr)
         : part_tracker(root, work_mem_bytes, is_spillable, mem_class,
                        std::move(stage_group)),
@@ -347,8 +347,7 @@ struct HashJoinState {
   // rows `[0 .. input_count)` via `HashVectorTupleBatch`, SwissTable
   // `PrefetchGroup` + `FindSingleHashCandidate`, and build-row prefetching.
   void ProbeKeysBatch(std::span<const Vector> key_vecs, size_t input_count,
-                      uint64_t hash_seed,
-                      HashJoinProbeLocalState* local) const;
+                      uint64_t hash_seed, HashJoinProbeLocalState* local) const;
 
   // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
   // against the currently resident `build_tuples` / `build_ht`. When
@@ -807,7 +806,7 @@ class NestedLoopProbeOp final : public PhysicalOperator {
 
  private:
   [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
-                                                        DataChunk* output);
+                                                       DataChunk* output);
   [[nodiscard]] Result<OperatorResult> ExecuteMark(const DataChunk& input,
                                                    DataChunk* output);
   [[nodiscard]] Result<OperatorResult> ExecuteSingle(const DataChunk& input,
@@ -888,7 +887,8 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
       std::vector<LogicalType> inner_types,
       std::vector<LogicalType> output_types,
       std::shared_ptr<const TableCatalogEntry> inner_table,
-      PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      PhysicalIndexScanSpec inner_spec,
+      std::vector<uint32_t> inner_projected_cols,
       std::unique_ptr<PhysicalExpr> inner_residual_filter,
       std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
       const ExecContext* exec_ctx = nullptr,
@@ -924,8 +924,8 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
 
   void ReleaseChunkRangeRefs() noexcept;
   [[nodiscard]] Status EvaluateChunkRanges(const DataChunk& input);
-  [[nodiscard]] std::vector<PhysicalIndexScan::ResolvedRange>
-  SliceRowRanges(size_t outer_row) const;
+  [[nodiscard]] std::vector<PhysicalIndexScan::ResolvedRange> SliceRowRanges(
+      size_t outer_row) const;
   [[nodiscard]] Status EvaluateInnerFilter();
   [[nodiscard]] Result<bool> EvaluateJoinResidual(const DataChunk& outer_chunk,
                                                   size_t outer_row,
@@ -989,22 +989,23 @@ using MaterializedRowCountFn = std::function<std::optional<uint64_t>()>;
 // `hj_cost < inlj_cost * 0.80`).
 class AdaptiveInljProbeOp final : public PhysicalOperator {
  public:
-  AdaptiveInljProbeOp(
-      JoinType join_type, bool output_outer_first,
-      std::vector<LogicalType> outer_types,
-      std::vector<LogicalType> inner_types,
-      std::vector<LogicalType> output_types,
-      std::shared_ptr<const TableCatalogEntry> inner_table,
-      PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
-      std::unique_ptr<PhysicalExpr> inner_residual_filter,
-      std::unique_ptr<PhysicalExpr> residual_condition,
-      double estimated_outer_rows, MaterializedRowCountFn outer_row_count_fn,
-      Transaction* txn, const ExecContext* exec_ctx,
-      detail::PipelineTelemetryTable* telemetry,
-      const PhysicalPlanNode* inlj_plan_node,
-      const PhysicalPlanNode* inner_plan_node,
-      AdaptiveJoinCostSpec cost_spec = {},
-      std::vector<RuntimeFilterProbeSpec> inner_rf_probes = {});
+  AdaptiveInljProbeOp(JoinType join_type, bool output_outer_first,
+                      std::vector<LogicalType> outer_types,
+                      std::vector<LogicalType> inner_types,
+                      std::vector<LogicalType> output_types,
+                      std::shared_ptr<const TableCatalogEntry> inner_table,
+                      PhysicalIndexScanSpec inner_spec,
+                      std::vector<uint32_t> inner_projected_cols,
+                      std::unique_ptr<PhysicalExpr> inner_residual_filter,
+                      std::unique_ptr<PhysicalExpr> residual_condition,
+                      double estimated_outer_rows,
+                      MaterializedRowCountFn outer_row_count_fn,
+                      Transaction* txn, const ExecContext* exec_ctx,
+                      detail::PipelineTelemetryTable* telemetry,
+                      const PhysicalPlanNode* inlj_plan_node,
+                      const PhysicalPlanNode* inner_plan_node,
+                      AdaptiveJoinCostSpec cost_spec = {},
+                      std::vector<RuntimeFilterProbeSpec> inner_rf_probes = {});
 
   ~AdaptiveInljProbeOp() override;
 
@@ -1063,8 +1064,7 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
 //   - `group_spill_file_` is declared BEFORE `group_spill_reader_`.
 class MergeJoinSource final : public PhysicalSource {
  public:
-  MergeJoinSource(JoinType join_type,
-                  std::unique_ptr<Pipeline> left_pipe,
+  MergeJoinSource(JoinType join_type, std::unique_ptr<Pipeline> left_pipe,
                   std::unique_ptr<Pipeline> right_pipe,
                   std::vector<LogicalType> left_types,
                   std::vector<LogicalType> right_types,
@@ -1469,8 +1469,8 @@ class RangeJoinProbeOp final : public PhysicalOperator {
 class PhysicalAsOfJoinSource final : public PhysicalSource {
  public:
   PhysicalAsOfJoinSource(
-      JoinType join_type, BinaryOp asof_op,
-      std::unique_ptr<Pipeline> left_pipe, std::unique_ptr<Pipeline> right_pipe,
+      JoinType join_type, BinaryOp asof_op, std::unique_ptr<Pipeline> left_pipe,
+      std::unique_ptr<Pipeline> right_pipe,
       std::vector<std::unique_ptr<PhysicalExpr>> left_equi_keys,
       std::vector<std::unique_ptr<PhysicalExpr>> right_equi_keys,
       std::unique_ptr<PhysicalExpr> left_asof_key,

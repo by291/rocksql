@@ -38,8 +38,8 @@ namespace {
 
 // Unsigned byte comparison guarding `min_len > 0` before `std::memcmp` so
 // empty `std::string_view`s with `data() == nullptr` never trigger UB.
-[[nodiscard]] inline int CompareUnsignedBytesSafe(
-    std::string_view a, std::string_view b) noexcept {
+[[nodiscard]] inline int CompareUnsignedBytesSafe(std::string_view a,
+                                                  std::string_view b) noexcept {
   const size_t min_len = std::min(a.size(), b.size());
   if (min_len > 0) {
     const int cmp = std::memcmp(a.data(), b.data(), min_len);
@@ -212,11 +212,10 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
     return IsMin ? (cmp < 0) : (cmp > 0);
   };
 
-  auto minmax_primitive = [&]<typename ElemT, bool TrackBytes = false,
-                              typename CmpFn, typename ExtractFn,
-                              typename MakeValFn>(
-                              CmpFn cmp_fn, ExtractFn extract_fn,
-                              MakeValFn make_val_fn) -> Status {
+  auto minmax_primitive =
+      [&]<typename ElemT, bool TrackBytes = false, typename CmpFn,
+          typename ExtractFn, typename MakeValFn>(
+          CmpFn cmp_fn, ExtractFn extract_fn, MakeValFn make_val_fn) -> Status {
     const auto* data = fmt.GetData<ElemT>();
     if (group_states == nullptr) {
       bool found = false;
@@ -263,8 +262,7 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
       if (!all_valid && !fmt.IsValid(phys)) {
         continue;
       }
-      auto* st =
-          reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
+      auto* st = reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
       const ElemT v = data[phys];
       if (!st->val.has_value() || is_better(cmp_fn(v, extract_fn(*st->val)))) {
         if constexpr (TrackBytes) {
@@ -428,8 +426,8 @@ Status CombineMinMaxBatch(const AggregateExecSpec& /*spec*/,
   int64_t batch_delta = 0;
 
   for (size_t i = 0; i < count; ++i) {
-    const auto* src = reinterpret_cast<const MinMaxState*>(
-        src_group_states[i] + state_offset);
+    const auto* src = reinterpret_cast<const MinMaxState*>(src_group_states[i] +
+                                                           state_offset);
     if (!src->val.has_value()) {
       continue;
     }
@@ -447,8 +445,8 @@ Status CombineMinMaxBatch(const AggregateExecSpec& /*spec*/,
       if (track_delta) {
         const uint64_t old_bytes = EstimateValueHeapBytes(*dst->val);
         const uint64_t new_bytes = EstimateValueHeapBytes(*src->val);
-        batch_delta += static_cast<int64_t>(new_bytes) -
-                       static_cast<int64_t>(old_bytes);
+        batch_delta +=
+            static_cast<int64_t>(new_bytes) - static_cast<int64_t>(old_bytes);
       }
       dst->val = src->val;
     }
@@ -553,8 +551,8 @@ Result<Value> FinalizeBoolAggState(const AggregateExecSpec& spec,
 Status SerializeBoolAggState(const AggregateExecSpec& /*spec*/,
                              const uint8_t* state, std::string* out) {
   const auto* st = reinterpret_cast<const BoolAggState*>(state);
-  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
-                                             (st->acc ? 2u : 0u));
+  const uint8_t flags =
+      static_cast<uint8_t>((st->has_value ? 1u : 0u) | (st->acc ? 2u : 0u));
   AppendPod(out, flags);
   return Status::Ok();
 }
@@ -693,9 +691,9 @@ Result<FunctionBindResult> ResolveAnyValueAgg(const AggregateFunction& /*self*/,
 
   LogicalType ret_type = input.args[0].type;
   if (ret_type.id == TypeId::INVALID) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function any_value(" + ret_type.Name() +
-                             ") does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function any_value(" + ret_type.Name() + ") does not exist");
   }
   if (ret_type.id == TypeId::SQL_NULL && input.args[0].has_unresolved_param) {
     return FunctionBindResult{.return_type = LogicalType{TypeId::SQL_NULL}};
@@ -863,8 +861,8 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
   const uint32_t* sel = fmt.sel;
   const bool all_valid = fmt.all_valid;
 
-  auto any_fixed = [&]<typename ElemT, typename MakeValFn>(
-                       MakeValFn make_val_fn) -> Status {
+  auto any_fixed =
+      [&]<typename ElemT, typename MakeValFn>(MakeValFn make_val_fn) -> Status {
     const auto* data = fmt.GetData<ElemT>();
     for (size_t i = 0; i < count; ++i) {
       auto* st =
@@ -941,10 +939,9 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
 
     case TypeId::NUMERIC: {
       const LogicalType num_t = NormalizeNumericSpec(vec.type());
-      return any_fixed.template operator()<Int128>(
-          [num_t](Int128 x) {
-            return Value::MakeNumeric(x, num_t.precision, num_t.scale);
-          });
+      return any_fixed.template operator()<Int128>([num_t](Int128 x) {
+        return Value::MakeNumeric(x, num_t.precision, num_t.scale);
+      });
     }
 
     case TypeId::INTERVAL:
@@ -956,9 +953,8 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
           [](const PgUuid& x) { return Value::MakeUuid(x); });
 
     case TypeId::TEXT:
-      return any_varlen([](std::string_view sv) {
-        return Value::MakeText(std::string(sv));
-      });
+      return any_varlen(
+          [](std::string_view sv) { return Value::MakeText(std::string(sv)); });
 
     case TypeId::BYTEA:
       return any_varlen([](std::string_view sv) {

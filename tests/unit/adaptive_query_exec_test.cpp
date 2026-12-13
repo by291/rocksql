@@ -85,7 +85,8 @@ std::string ExplainText(Session& sess, std::string_view sql,
 // Task 1: GUCs (`enable_aqe`, `enable_psp_cache`)
 // =============================================================================
 
-TEST(AdaptiveQueryExecTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
+TEST(AdaptiveQueryExecTest,
+     AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
   auto db = OpenFreshDb("rocksql_p45b_gucs");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -115,7 +116,8 @@ TEST(AdaptiveQueryExecTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback
 // Task 1: AQE-1 Empty-Build Stage Short-Circuit & Safety Gates
 // =============================================================================
 
-TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
+TEST(AdaptiveQueryExecTest,
+     EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
   auto db = OpenFreshDb("rocksql_p45b_aqe1");
   ASSERT_NE(db, nullptr);
   Session s1(db.get());
@@ -184,7 +186,8 @@ TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGa
   {
     const std::string fault_sql =
         "SELECT b.id FROM small_empty s JOIN big_probe b ON s.k = b.k "
-        "WHERE s.flag = 999 AND (CASE WHEN b.id = 1 THEN 1 / 0 = 1 ELSE TRUE END)";
+        "WHERE s.flag = 999 AND (CASE WHEN b.id = 1 THEN 1 / 0 = 1 ELSE TRUE "
+        "END)";
     auto res = s1.Execute(fault_sql);
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
@@ -236,14 +239,16 @@ TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGa
 // Task 1: AQE-4 Dynamic DOP on Materialized `CteScan` Stages
 // =============================================================================
 
-TEST(AdaptiveQueryExecTest, DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
+TEST(AdaptiveQueryExecTest,
+     DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
   auto db = OpenFreshDb("rocksql_p45b_aqe4", /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE cte_src (id INT PRIMARY KEY, v INT NOT NULL)");
-  ExecOk(sess,
-         "INSERT INTO cte_src SELECT g, g % 10 FROM generate_series(1, 5000) g");
+  ExecOk(
+      sess,
+      "INSERT INTO cte_src SELECT g, g % 10 FROM generate_series(1, 5000) g");
   ExecOk(sess, "ANALYZE cte_src");
   ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
 
@@ -313,7 +318,8 @@ static std::vector<std::vector<std::string>> NormalizeRows(
   return out;
 }
 
-TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
+TEST(AdaptiveQueryExecTest,
+     AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
   auto db = OpenFreshDb("rocksql_p45b_aqe2");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -346,31 +352,34 @@ TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs
       db->catalog()->GetTable("public", "aqe2_outer").value()->table_id);
   ExecOk(sess, "SET enable_mergejoin = off");
 
-  auto verify_switch_and_parity = [&](std::string_view label,
-                                      std::string_view sql,
-                                      bool expect_switch) {
-    ExecOk(sess, "SET enable_aqe = on");
-    const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
-    if (expect_switch) {
-      EXPECT_NE(plan_on.find("IndexNestedLoopJoin"), std::string::npos)
-          << label << ":\n" << plan_on;
-      EXPECT_NE(plan_on.find("aqe=[inlj-to-hashjoin]"), std::string::npos)
-          << label << ":\n" << plan_on;
-    } else {
-      EXPECT_EQ(plan_on.find("inlj-to-hashjoin"), std::string::npos)
-          << label << ":\n" << plan_on;
-    }
-    const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
+  auto verify_switch_and_parity =
+      [&](std::string_view label, std::string_view sql, bool expect_switch) {
+        ExecOk(sess, "SET enable_aqe = on");
+        const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
+        if (expect_switch) {
+          EXPECT_NE(plan_on.find("IndexNestedLoopJoin"), std::string::npos)
+              << label << ":\n"
+              << plan_on;
+          EXPECT_NE(plan_on.find("aqe=[inlj-to-hashjoin]"), std::string::npos)
+              << label << ":\n"
+              << plan_on;
+        } else {
+          EXPECT_EQ(plan_on.find("inlj-to-hashjoin"), std::string::npos)
+              << label << ":\n"
+              << plan_on;
+        }
+        const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
 
-    ExecOk(sess, "SET enable_aqe = off");
-    const std::string plan_off = ExplainText(sess, sql, /*analyze=*/true);
-    EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos)
-        << label << ":\n" << plan_off;
-    const auto rows_off = NormalizeRows(ExecQuery(sess, sql));
-    ExecOk(sess, "SET enable_aqe = on");
+        ExecOk(sess, "SET enable_aqe = off");
+        const std::string plan_off = ExplainText(sess, sql, /*analyze=*/true);
+        EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos)
+            << label << ":\n"
+            << plan_off;
+        const auto rows_off = NormalizeRows(ExecQuery(sess, sql));
+        ExecOk(sess, "SET enable_aqe = on");
 
-    EXPECT_EQ(rows_on, rows_off) << label;
-  };
+        EXPECT_EQ(rows_on, rows_off) << label;
+      };
 
   // 1. INNER JOIN with pruned inner key column (`i.k` not projected!) +
   //    residual predicate.
@@ -505,8 +514,7 @@ TEST(AdaptiveQueryExecTest,
   // Before growth: `hj_grown` (5 rows) is chosen as Build (`build_first=true`).
   {
     const std::string plan_before = ExplainText(
-        sess,
-        "SELECT b.id, p.id FROM hj_grown b JOIN hj_stable p ON b.k = p.k",
+        sess, "SELECT b.id, p.id FROM hj_grown b JOIN hj_stable p ON b.k = p.k",
         /*analyze=*/false);
     EXPECT_NE(plan_before.find("HashJoin"), std::string::npos) << plan_before;
     EXPECT_NE(plan_before.find("build_first=true"), std::string::npos)
@@ -535,7 +543,8 @@ TEST(AdaptiveQueryExecTest,
         << label << " (expected smaller hj_stable on Build before CTEScan b):\n"
         << plan_on;
     EXPECT_EQ(plan_on.find("build-probe-swap"), std::string::npos)
-        << label << ":\n" << plan_on;
+        << label << ":\n"
+        << plan_on;
     const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
 
     ExecOk(sess, "SET enable_aqe = off");
@@ -613,8 +622,7 @@ TEST(AdaptiveQueryExecTest,
         "SELECT COUNT(*) FROM b JOIN hj_big_probe p ON b.k = p.k";
     const std::string plan_par = ExplainText(sess, par_sql, /*analyze=*/true);
     EXPECT_NE(plan_par.find("workers="), std::string::npos) << plan_par;
-    EXPECT_EQ(plan_par.find("build-probe-swap"), std::string::npos)
-        << plan_par;
+    EXPECT_EQ(plan_par.find("build-probe-swap"), std::string::npos) << plan_par;
 
     auto par_qr = ExecQuery(sess, par_sql);
     ExecOk(sess, "SET max_parallel_workers_per_gather = 1");
@@ -633,7 +641,8 @@ TEST(AdaptiveQueryExecTest,
         "  SELECT id, NULL::INT AS k FROM hj_grown WHERE id <= 5"
         ") "
         "SELECT COUNT(*) FROM b JOIN hj_stable p ON b.k = p.k";
-    const std::string plan = ExplainText(sess, null_build_sql, /*analyze=*/true);
+    const std::string plan =
+        ExplainText(sess, null_build_sql, /*analyze=*/true);
     EXPECT_NE(plan.find("aqe=[empty-build-skip]"), std::string::npos) << plan;
     auto qr = ExecQuery(sess, null_build_sql);
     ASSERT_EQ(qr.rows.size(), 1u);
@@ -695,9 +704,10 @@ TEST(AdaptiveQueryExecTest, Aqe2SwitchesCompositePkPrefixInljToHashJoin) {
 
   // Grow outer to 300 rows WITHOUT re-running ANALYZE and reset online deltas
   // so compile-time stats stay stale (`est_outer = 1`).
-  ExecOk(sess,
-         "INSERT INTO aqe2_comp_outer "
-         "SELECT g, (g % 500) + 1, (g % 4) + 1 FROM generate_series(2, 300) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO aqe2_comp_outer "
+      "SELECT g, (g % 500) + 1, (g % 4) + 1 FROM generate_series(2, 300) AS g");
   db->catalog()->ResetTableMutations(
       db->catalog()->GetTable("public", "aqe2_comp_outer").value()->table_id);
   ExecOk(sess, "SET enable_mergejoin = off");
@@ -720,8 +730,7 @@ TEST(AdaptiveQueryExecTest, Aqe2SwitchesCompositePkPrefixInljToHashJoin) {
     ExecOk(sess, "SET enable_aqe = off");
     const std::string plan_off =
         ExplainText(sess, prefix_sql, /*analyze=*/true);
-    EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos)
-        << plan_off;
+    EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos) << plan_off;
     const auto rows_off = NormalizeRows(ExecQuery(sess, prefix_sql));
     ExecOk(sess, "SET enable_aqe = on");
 

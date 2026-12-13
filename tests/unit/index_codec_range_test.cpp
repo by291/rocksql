@@ -47,10 +47,12 @@ TEST(IndexCodecRangeTest, DescEncodingOrdersNullsFirstAndReversesValues) {
     ASSERT_TRUE(dec.ok()) << dec.status().message();
     EXPECT_TRUE(cur.empty());
     EXPECT_EQ(dec.value().IsNull(), v.IsNull());
-    if (!v.IsNull()) EXPECT_EQ(dec.value().GetInt4(), v.GetInt4());
+    if (!v.IsNull())
+      EXPECT_EQ(dec.value().GetInt4(), v.GetInt4());
   }
   // PG DESC default: NULLS FIRST, then 100 < 0 < -50 in key byte order
-  for (size_t i = 0; i + 1 < enc.size(); ++i) EXPECT_LT(enc[i], enc[i + 1]);
+  for (size_t i = 0; i + 1 < enc.size(); ++i)
+    EXPECT_LT(enc[i], enc[i + 1]);
 }
 
 TEST(IndexCodecRangeTest, DescEncodingAllTypesMultiChunkTextAndComposite) {
@@ -75,10 +77,10 @@ TEST(IndexCodecRangeTest, DescEncodingAllTypesMultiChunkTextAndComposite) {
 
   // INT8 across signed extremes
   {
-    std::vector<Value> ints = {Value::Null(TypeId::INT8),
-                               Value::MakeInt8(INT64_MAX),
-                               Value::MakeInt8(1), Value::MakeInt8(0),
-                               Value::MakeInt8(-1), Value::MakeInt8(INT64_MIN)};
+    std::vector<Value> ints = {
+        Value::Null(TypeId::INT8), Value::MakeInt8(INT64_MAX),
+        Value::MakeInt8(1),        Value::MakeInt8(0),
+        Value::MakeInt8(-1),       Value::MakeInt8(INT64_MIN)};
     std::vector<std::string> enc(ints.size());
     for (size_t i = 0; i < ints.size(); ++i) {
       KeyCodec::EncodeValueDesc(ints[i], &enc[i]);
@@ -88,19 +90,19 @@ TEST(IndexCodecRangeTest, DescEncodingAllTypesMultiChunkTextAndComposite) {
       EXPECT_TRUE(cur.empty());
       EXPECT_EQ(dec.value(), ints[i]);
     }
-    for (size_t i = 0; i + 1 < enc.size(); ++i) EXPECT_LT(enc[i], enc[i + 1]);
+    for (size_t i = 0; i + 1 < enc.size(); ++i)
+      EXPECT_LT(enc[i], enc[i + 1]);
   }
 
   // FLOAT8: NULL < NaN < +Inf < 1.5 < +0.0 == -0.0 < -1.5 < -Inf
   {
-    std::vector<double> nums = {
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::infinity(),
-        1.5,
-        0.0,
-        -0.0,
-        -1.5,
-        -std::numeric_limits<double>::infinity()};
+    std::vector<double> nums = {std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity(),
+                                1.5,
+                                0.0,
+                                -0.0,
+                                -1.5,
+                                -std::numeric_limits<double>::infinity()};
     std::string null_enc;
     KeyCodec::EncodeValueDesc(Value::Null(TypeId::FLOAT8), &null_enc);
     std::vector<std::string> enc;
@@ -129,19 +131,18 @@ TEST(IndexCodecRangeTest, DescEncodingAllTypesMultiChunkTextAndComposite) {
 
   // TEXT: NULLS FIRST, embedded '\0', and multi-chunk strings (0, 8, 9, 17 bytes)
   {
-    std::vector<std::string> desc_strs = {
-        "b"s,
-        "ab"s,
-        "aaaaaaaaaaaaaaaa\0"s,
-        "aaaaaaaaaaaaaaaa"s,
-        "aaaaaaaa\0"s,
-        "aaaaaaaa"s,
-        "a\0b"s,
-        "a\0"s,
-        "a"s,
-        "\0a"s,
-        "\0"s,
-        ""s};
+    std::vector<std::string> desc_strs = {"b"s,
+                                          "ab"s,
+                                          "aaaaaaaaaaaaaaaa\0"s,
+                                          "aaaaaaaaaaaaaaaa"s,
+                                          "aaaaaaaa\0"s,
+                                          "aaaaaaaa"s,
+                                          "a\0b"s,
+                                          "a\0"s,
+                                          "a"s,
+                                          "\0a"s,
+                                          "\0"s,
+                                          ""s};
     std::string null_enc;
     KeyCodec::EncodeValueDesc(Value::Null(TypeId::TEXT), &null_enc);
     std::vector<std::string> enc;
@@ -271,25 +272,21 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
 
   // Non-unique keys with (score DESC, tag ASC) and composite PK (pk_s, pk_i)
   auto k_hi = KeyCodec::EncodeNonUniqueIndexKey(
-      5, 22,
-      std::vector<Value>{Value::MakeInt4(100), Value::MakeText("alpha")}, desc,
-      std::vector<Value>{Value::MakeText("p2"), Value::MakeInt4(2)});
+      5, 22, std::vector<Value>{Value::MakeInt4(100), Value::MakeText("alpha")},
+      desc, std::vector<Value>{Value::MakeText("p2"), Value::MakeInt4(2)});
   auto k_lo_pk1 = KeyCodec::EncodeNonUniqueIndexKey(
-      5, 22,
-      std::vector<Value>{Value::MakeInt4(50), Value::MakeText("beta")}, desc,
-      std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(1)});
+      5, 22, std::vector<Value>{Value::MakeInt4(50), Value::MakeText("beta")},
+      desc, std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(1)});
   auto k_lo_pk2 = KeyCodec::EncodeNonUniqueIndexKey(
-      5, 22,
-      std::vector<Value>{Value::MakeInt4(50), Value::MakeText("beta")}, desc,
-      std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(2)});
+      5, 22, std::vector<Value>{Value::MakeInt4(50), Value::MakeText("beta")},
+      desc, std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(2)});
   EXPECT_LT(k_hi, k_lo_pk1);
   EXPECT_LT(k_lo_pk1, k_lo_pk2);
 
   auto val = KeyCodec::EncodeIndexValue(
       false, std::vector<Value>{Value::MakeText("p2"), Value::MakeInt4(2)});
   EXPECT_TRUE(val.empty());
-  auto dec =
-      KeyCodec::DecodeIndexEntry(k_hi, val, false, idx_t, desc, pk_t);
+  auto dec = KeyCodec::DecodeIndexEntry(k_hi, val, false, idx_t, desc, pk_t);
   ASSERT_TRUE(dec.ok()) << dec.status().message();
   EXPECT_EQ(dec.value().idx_vals[0].GetInt4(), 100);
   EXPECT_EQ(dec.value().idx_vals[1].GetText(), "alpha");
@@ -309,9 +306,9 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
 
   bool has_null = false;
   auto uniq_null = KeyCodec::EncodeUniqueIndexKey(
-      5, 23, std::vector<Value>{Value::Null(TypeId::INT4), Value::MakeText("a")},
-      desc, std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(1)},
-      &has_null);
+      5, 23,
+      std::vector<Value>{Value::Null(TypeId::INT4), Value::MakeText("a")}, desc,
+      std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(1)}, &has_null);
   auto uniq_non_null = KeyCodec::EncodeUniqueIndexKey(
       5, 23, std::vector<Value>{Value::MakeInt4(50), Value::MakeText("beta")},
       desc, std::vector<Value>{Value::MakeText("p1"), Value::MakeInt4(1)},
@@ -342,8 +339,7 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
 
   EXPECT_FALSE(KeyCodec::DecodeTablePkValues("short", pk_t).ok());
   EXPECT_FALSE(KeyCodec::DecodeTablePkValues(k_hi, pk_t).ok());
-  EXPECT_FALSE(
-      KeyCodec::DecodeTablePkValues(tbl_lk + "extra", pk_t).ok());
+  EXPECT_FALSE(KeyCodec::DecodeTablePkValues(tbl_lk + "extra", pk_t).ok());
 }
 
 TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
@@ -354,22 +350,25 @@ TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
 
   auto t1 = mgr.Begin();
   for (int i = 1; i <= 5; ++i) {
-    auto k = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(i)});
-    ASSERT_TRUE(
-        t1->BufferPut(k,
-                      RowCodec::EncodeLiveRow(
-                          1, std::vector<Value>{Value::MakeInt4(i)}),
-                      WriteIntent::INSERT)
-            .ok());
+    auto k = KeyCodec::EncodeTableLogicalKey(
+        1, std::vector<Value>{Value::MakeInt4(i)});
+    ASSERT_TRUE(t1->BufferPut(k,
+                              RowCodec::EncodeLiveRow(
+                                  1, std::vector<Value>{Value::MakeInt4(i)}),
+                              WriteIntent::INSERT)
+                    .ok());
   }
   ASSERT_TRUE(t1->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
   auto t2 = mgr.Begin();
   // Buffer key 3 deleted and key 2 modified in txn_write_set_
-  auto k2 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(2)});
-  auto k3 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(3)});
-  auto k5 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(5)});
+  auto k2 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(2)});
+  auto k3 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(3)});
+  auto k5 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(5)});
   ASSERT_TRUE(t2->BufferDelete(k3).ok());
   ASSERT_TRUE(t2->CommitStatement().ok());
 
@@ -378,8 +377,8 @@ TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
   {
     auto it = t2->ScanRange(k2, k5);
     while (it->Valid()) {
-      auto pk = KeyCodec::DecodeTablePkValues(it->LogicalKey(),
-                                              std::vector<TypeId>{TypeId::INT4});
+      auto pk = KeyCodec::DecodeTablePkValues(
+          it->LogicalKey(), std::vector<TypeId>{TypeId::INT4});
       ASSERT_TRUE(pk.ok());
       seen.push_back(pk.value()[0].GetInt4());
       it->Next();
@@ -398,65 +397,64 @@ TEST(IndexCodecRangeTest, ScanRangeEdgeCasesUnboundedEmptyAndWriteSetBounds) {
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
-  auto k1 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(1)});
-  auto k2 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(2)});
-  auto k3 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(3)});
-  auto k4 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(4)});
-  auto k5 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(5)});
-  auto k_t2 = KeyCodec::EncodeTableLogicalKey(2, std::vector<Value>{Value::MakeInt4(1)});
+  auto k1 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(1)});
+  auto k2 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(2)});
+  auto k3 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(3)});
+  auto k4 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(4)});
+  auto k5 = KeyCodec::EncodeTableLogicalKey(
+      1, std::vector<Value>{Value::MakeInt4(5)});
+  auto k_t2 = KeyCodec::EncodeTableLogicalKey(
+      2, std::vector<Value>{Value::MakeInt4(1)});
 
   {
     auto t1 = mgr.Begin();
-    ASSERT_TRUE(
-        t1->BufferPut(k1,
-                      RowCodec::EncodeLiveRow(
-                          1, std::vector<Value>{Value::MakeInt4(10)}),
-                      WriteIntent::INSERT)
-            .ok());
-    ASSERT_TRUE(
-        t1->BufferPut(k3,
-                      RowCodec::EncodeLiveRow(
-                          1, std::vector<Value>{Value::MakeInt4(30)}),
-                      WriteIntent::INSERT)
-            .ok());
-    ASSERT_TRUE(
-        t1->BufferPut(k_t2,
-                      RowCodec::EncodeLiveRow(
-                          1, std::vector<Value>{Value::MakeInt4(99)}),
-                      WriteIntent::INSERT)
-            .ok());
+    ASSERT_TRUE(t1->BufferPut(k1,
+                              RowCodec::EncodeLiveRow(
+                                  1, std::vector<Value>{Value::MakeInt4(10)}),
+                              WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(t1->BufferPut(k3,
+                              RowCodec::EncodeLiveRow(
+                                  1, std::vector<Value>{Value::MakeInt4(30)}),
+                              WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(t1->BufferPut(k_t2,
+                              RowCodec::EncodeLiveRow(
+                                  1, std::vector<Value>{Value::MakeInt4(99)}),
+                              WriteIntent::INSERT)
+                    .ok());
     ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
   }
 
   auto t2 = mgr.Begin();
   // Write-set adds k2 (inside range), updates k3, adds k4 (at upper bound!), and keeps k5 in-flight
-  ASSERT_TRUE(
-      t2->BufferPut(k2,
-                    RowCodec::EncodeLiveRow(
-                        1, std::vector<Value>{Value::MakeInt4(200)}),
-                    WriteIntent::INSERT)
-          .ok());
-  ASSERT_TRUE(
-      t2->BufferPut(k3,
-                    RowCodec::EncodeLiveRow(
-                        1, std::vector<Value>{Value::MakeInt4(300)}),
-                    WriteIntent::UPDATE_OR_DELETE)
-          .ok());
-  ASSERT_TRUE(
-      t2->BufferPut(k4,
-                    RowCodec::EncodeLiveRow(
-                        1, std::vector<Value>{Value::MakeInt4(400)}),
-                    WriteIntent::INSERT)
-          .ok());
+  ASSERT_TRUE(t2->BufferPut(k2,
+                            RowCodec::EncodeLiveRow(
+                                1, std::vector<Value>{Value::MakeInt4(200)}),
+                            WriteIntent::INSERT)
+                  .ok());
+  ASSERT_TRUE(t2->BufferPut(k3,
+                            RowCodec::EncodeLiveRow(
+                                1, std::vector<Value>{Value::MakeInt4(300)}),
+                            WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
+  ASSERT_TRUE(t2->BufferPut(k4,
+                            RowCodec::EncodeLiveRow(
+                                1, std::vector<Value>{Value::MakeInt4(400)}),
+                            WriteIntent::INSERT)
+                  .ok());
   ASSERT_TRUE(t2->CommitStatement().ok());
   // In-flight stmt_write_set_ write must remain invisible to ScanRange
-  ASSERT_TRUE(
-      t2->BufferPut(k2,
-                    RowCodec::EncodeLiveRow(
-                        1, std::vector<Value>{Value::MakeInt4(999)}),
-                    WriteIntent::UPDATE_OR_DELETE)
-          .ok());
+  ASSERT_TRUE(t2->BufferPut(k2,
+                            RowCodec::EncodeLiveRow(
+                                1, std::vector<Value>{Value::MakeInt4(999)}),
+                            WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
 
   // 1. Half-open [k2, k4) returns k2=200 and k3=300, excluding k1 and write-set k4
   {
@@ -465,9 +463,9 @@ TEST(IndexCodecRangeTest, ScanRangeEdgeCasesUnboundedEmptyAndWriteSetBounds) {
     std::vector<int32_t> vals;
     for (; it->Valid(); it->Next()) {
       keys.emplace_back(it->LogicalKey());
-      auto row = RowCodec::DecodeRow(
-          it->Value(), std::vector<LogicalType>{{TypeId::INT4}},
-          std::vector<uint32_t>{0});
+      auto row = RowCodec::DecodeRow(it->Value(),
+                                     std::vector<LogicalType>{{TypeId::INT4}},
+                                     std::vector<uint32_t>{0});
       ASSERT_TRUE(row.ok());
       vals.push_back(row.value()[0].GetInt4());
     }
@@ -513,17 +511,18 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     auto uniq_non_null = KeyCodec::EncodeUniqueIndexKey(
         1, 2, std::vector<Value>{Value::MakeInt4(7)}, desc,
         std::vector<Value>{Value::MakeInt4(1)}, &has_null);
-    auto val_ok =
-        KeyCodec::EncodeIndexValue(true, std::vector<Value>{Value::MakeInt4(1)});
+    auto val_ok = KeyCodec::EncodeIndexValue(
+        true, std::vector<Value>{Value::MakeInt4(1)});
 
     // Short / wrong-prefix key
     EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry("short", val_ok, true, idx_t, desc, pk_t).ok());
-    EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(
-            KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(7)}),
-            val_ok, true, idx_t, desc, pk_t)
+        KeyCodec::DecodeIndexEntry("short", val_ok, true, idx_t, desc, pk_t)
             .ok());
+    EXPECT_FALSE(KeyCodec::DecodeIndexEntry(
+                     KeyCodec::EncodeTableLogicalKey(
+                         1, std::vector<Value>{Value::MakeInt4(7)}),
+                     val_ok, true, idx_t, desc, pk_t)
+                     .ok());
     // Empty value for non-NULL unique index (missing PK payload)
     EXPECT_FALSE(
         KeyCodec::DecodeIndexEntry(uniq_non_null, "", true, idx_t, desc, pk_t)
@@ -532,7 +531,8 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     std::string bad_disc = KeyCodec::EncodeIndexPrefix(1, 2) + "\x02"s;
     KeyCodec::EncodeValueAsc(Value::MakeInt4(7), &bad_disc);
     EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(bad_disc, val_ok, true, idx_t, desc, pk_t).ok());
+        KeyCodec::DecodeIndexEntry(bad_disc, val_ok, true, idx_t, desc, pk_t)
+            .ok());
     // Unique nullability mismatch (0x00 discriminator with non-NULL idx_val)
     std::string bad_null_disc = KeyCodec::EncodeIndexPrefix(1, 2) + "\x00"s;
     KeyCodec::EncodeValueAsc(Value::MakeInt4(7), &bad_null_disc);
@@ -541,20 +541,18 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
         KeyCodec::DecodeIndexEntry(bad_null_disc, "", true, idx_t, desc, pk_t)
             .ok());
     // Trailing bytes in key or value
-    EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(uniq_non_null + "\x00"s, val_ok, true, idx_t,
-                                   desc, pk_t)
-            .ok());
-    EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(uniq_non_null, val_ok + "\x00"s, true, idx_t,
-                                   desc, pk_t)
-            .ok());
+    EXPECT_FALSE(KeyCodec::DecodeIndexEntry(uniq_non_null + "\x00"s, val_ok,
+                                            true, idx_t, desc, pk_t)
+                     .ok());
+    EXPECT_FALSE(KeyCodec::DecodeIndexEntry(uniq_non_null, val_ok + "\x00"s,
+                                            true, idx_t, desc, pk_t)
+                     .ok());
   }
 
   // 2. Proper-prefix logical key < start_key is cleanly excluded under UDT bounds.
   {
-    auto tmp =
-        std::filesystem::temp_directory_path() / "rocksql_scan_range_prefix_skip";
+    auto tmp = std::filesystem::temp_directory_path() /
+               "rocksql_scan_range_prefix_skip";
     std::filesystem::remove_all(tmp);
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
@@ -588,15 +586,15 @@ TEST(IndexCodecRangeTest, ExtractEncodedPkAndBuildTableKeyParity) {
 
   const uint32_t kTableId = 42;
   const uint32_t kIndexId = 7;
-  const std::vector<LogicalType> idx_types = {
-      LogicalType{TypeId::TEXT}, LogicalType{TypeId::INT4},
-      LogicalType::Numeric(10, 2)};
+  const std::vector<LogicalType> idx_types = {LogicalType{TypeId::TEXT},
+                                              LogicalType{TypeId::INT4},
+                                              LogicalType::Numeric(10, 2)};
   const std::vector<bool> desc_flags = {true, false, true};
-  const std::vector<LogicalType> pk_types = {
-      LogicalType{TypeId::INT8}, LogicalType{TypeId::TEXT}};
+  const std::vector<LogicalType> pk_types = {LogicalType{TypeId::INT8},
+                                             LogicalType{TypeId::TEXT}};
 
-  const std::vector<Value> pk_vals = {
-      Value::MakeInt8(99001LL), Value::MakeText("pk\0part"s)};
+  const std::vector<Value> pk_vals = {Value::MakeInt8(99001LL),
+                                      Value::MakeText("pk\0part"s)};
   const std::string expected_table_key =
       KeyCodec::EncodeTableLogicalKey(kTableId, pk_vals);
 
@@ -636,14 +634,14 @@ TEST(IndexCodecRangeTest, ExtractEncodedPkAndBuildTableKeyParity) {
     EXPECT_EQ(built_key, expected_table_key);
 
     // Reject corrupted trailing bytes or mismatched nullability discriminator.
-    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
-                     idx_key + "\x00"s, idx_val, true, idx_types, desc_flags,
-                     pk_types)
-                     .ok());
-    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
-                     idx_key, idx_val + "\x00"s, true, idx_types, desc_flags,
-                     pk_types)
-                     .ok());
+    EXPECT_FALSE(
+        KeyCodec::ExtractEncodedPkFromIndexEntry(
+            idx_key + "\x00"s, idx_val, true, idx_types, desc_flags, pk_types)
+            .ok());
+    EXPECT_FALSE(
+        KeyCodec::ExtractEncodedPkFromIndexEntry(
+            idx_key, idx_val + "\x00"s, true, idx_types, desc_flags, pk_types)
+            .ok());
     EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
                      idx_key, "", true, idx_types, desc_flags, pk_types)
                      .ok());
@@ -651,9 +649,9 @@ TEST(IndexCodecRangeTest, ExtractEncodedPkAndBuildTableKeyParity) {
 
   // 3. Unique NULL-containing index entry (`0x00` discriminator): PK in key.
   {
-    const std::vector<Value> idx_vals = {
-        Value::Null(TypeId::TEXT), Value::MakeInt4(7),
-        Value::MakeNumeric(Int128{0}, 10, 2)};
+    const std::vector<Value> idx_vals = {Value::Null(TypeId::TEXT),
+                                         Value::MakeInt4(7),
+                                         Value::MakeNumeric(Int128{0}, 10, 2)};
     bool has_null = false;
     const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
         kTableId, kIndexId, idx_vals, desc_flags, pk_vals, &has_null);

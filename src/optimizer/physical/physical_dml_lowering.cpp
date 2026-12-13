@@ -98,13 +98,11 @@ Result<LoweredPlan> LowerLockRowsNode(
   if (lr.epq_filter_predicate != nullptr) {
     SlotMap full_table_slots;
     if (lr.epq_base_table_index != ColumnBinding::kInvalidTableIndex &&
-        !lr.logical_targets.empty() &&
-        lr.logical_targets[0].table != nullptr) {
+        !lr.logical_targets.empty() && lr.logical_targets[0].table != nullptr) {
       const size_t ncols = lr.logical_targets[0].table->columns.size();
       full_table_slots.reserve(ncols);
       for (uint32_t c = 0; c < static_cast<uint32_t>(ncols); ++c) {
-        full_table_slots.emplace(
-            ColumnBinding{lr.epq_base_table_index, c}, c);
+        full_table_slots.emplace(ColumnBinding{lr.epq_base_table_index, c}, c);
       }
     }
     auto epq_res = LowerBoundExprToPhysical(lr.epq_filter_predicate.get(),
@@ -118,8 +116,8 @@ Result<LoweredPlan> LowerLockRowsNode(
   out_props = std::move(child.value().props);
   phys = std::make_unique<PhysicalLockRowsNode>(
       std::move(phys_targets), lr.single_base_table_epq,
-      std::move(epq_base_col_map), std::move(epq_pred),
-      lr.single_row_streaming, std::move(child.value().node));
+      std::move(epq_base_col_map), std::move(epq_pred), lr.single_row_streaming,
+      std::move(child.value().node));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(lr, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -128,8 +126,8 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
                                     const LowerContext& lctx) {
   std::unique_ptr<PhysicalPlanNode> phys;
   PhysicalProperties out_props;
-  auto child = LowerSingleChild(ins, "LogicalInsert", OrderSpec{},
-                                std::nullopt, lctx);
+  auto child =
+      LowerSingleChild(ins, "LogicalInsert", OrderSpec{}, std::nullopt, lctx);
   if (!child.ok()) {
     return child.status();
   }
@@ -143,10 +141,9 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
     //   - `[0 .. user_cols - 1]`: existing target row (`ins.table_index`)
     //   - `[user_cols .. 2 * user_cols - 1]`: proposed `EXCLUDED` row
     const size_t total = ins.table->columns.size();
-    const uint32_t user_cols =
-        (ins.table->has_hidden_rowid && total > 0)
-            ? static_cast<uint32_t>(total - 1)
-            : static_cast<uint32_t>(total);
+    const uint32_t user_cols = (ins.table->has_hidden_rowid && total > 0)
+                                   ? static_cast<uint32_t>(total - 1)
+                                   : static_cast<uint32_t>(total);
 
     conflict_slots.reserve(static_cast<size_t>(user_cols) * 2);
     for (uint32_t c = 0; c < user_cols; ++c) {
@@ -204,8 +201,8 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
   PhysicalProperties out_props;
   LowerContext dml_child_lctx = lctx;
   dml_child_lctx.force_row_store = true;
-  auto child = LowerSingleChild(upd, "LogicalUpdate", OrderSpec{},
-                                std::nullopt, dml_child_lctx);
+  auto child = LowerSingleChild(upd, "LogicalUpdate", OrderSpec{}, std::nullopt,
+                                dml_child_lctx);
   if (!child.ok()) {
     return child.status();
   }
@@ -290,11 +287,11 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
   }
 
   phys = std::make_unique<PhysicalUpdateNode>(
-      upd.table, std::move(assigns_res).value(),
-      std::move(child.value().node), std::move(where_pred_res).value(),
-      upd.has_returning, upd.schema, upd.has_from_clause,
-      std::move(target_col_slots), std::move(extra_returning_col_slots),
-      std::move(phys_checks), std::move(phys_fk_exprs));
+      upd.table, std::move(assigns_res).value(), std::move(child.value().node),
+      std::move(where_pred_res).value(), upd.has_returning, upd.schema,
+      upd.has_from_clause, std::move(target_col_slots),
+      std::move(extra_returning_col_slots), std::move(phys_checks),
+      std::move(phys_fk_exprs));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(upd, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -305,8 +302,8 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
   PhysicalProperties out_props;
   LowerContext dml_child_lctx = lctx;
   dml_child_lctx.force_row_store = true;
-  auto child = LowerSingleChild(del, "LogicalDelete", OrderSpec{},
-                                std::nullopt, dml_child_lctx);
+  auto child = LowerSingleChild(del, "LogicalDelete", OrderSpec{}, std::nullopt,
+                                dml_child_lctx);
   if (!child.ok()) {
     return child.status();
   }
@@ -355,8 +352,7 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
     target_col_slots.reserve(total);
     for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
       const auto it = slots.find(ColumnBinding{del.table_index, c});
-      target_col_slots.push_back(it != slots.end() ? it->second
-                                                   : UINT32_MAX);
+      target_col_slots.push_back(it != slots.end() ? it->second : UINT32_MAX);
     }
   }
 

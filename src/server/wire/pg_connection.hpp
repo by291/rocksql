@@ -58,9 +58,7 @@ class Session;
 //     `1 -> 0` wakeup on x86-64 or ARM64 (`RCpc`).
 class InflightWireTaskTracker {
  public:
-  void Enter() noexcept {
-    inflight_.fetch_add(1, std::memory_order_relaxed);
-  }
+  void Enter() noexcept { inflight_.fetch_add(1, std::memory_order_relaxed); }
 
   void Leave() noexcept {
     if (inflight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
@@ -119,7 +117,8 @@ class PgConnection {
   // the session is in `IN_TXN`/`FAILED_TXN` OR the leading command is explicit
   // transaction control (`COMMIT`, `ROLLBACK`, `ABORT`, `END`, `SAVEPOINT`,
   // `RELEASE`), else `L0_OLTP`.
-  [[nodiscard]] WorkloadTier TaskTierForSql(std::string_view sql) const noexcept;
+  [[nodiscard]] WorkloadTier TaskTierForSql(
+      std::string_view sql) const noexcept;
 
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.

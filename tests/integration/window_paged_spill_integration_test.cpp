@@ -124,7 +124,8 @@ void ExpectRowsEqual(std::string_view label,
 // 1. Concurrent Multi-Session Cooperative Memory Arbitration
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitration) {
+TEST(WindowPagedSpillIntegrationTest,
+     ConcurrentSessionsCooperativeMemoryArbitration) {
   TempDbDir dir("rocksql_p55a_int_arb");
 
   DbConfig cfg;
@@ -143,29 +144,28 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
 
   {
     auto seed = db->CreateSession();
-    ASSERT_TRUE(seed->Execute(
-                        "CREATE TABLE arb_a ("
-                        "  id INT PRIMARY KEY, "
-                        "  k INT NOT NULL, "
-                        "  v INT NOT NULL, "
-                        "  pad TEXT NOT NULL)")
+    ASSERT_TRUE(seed->Execute("CREATE TABLE arb_a ("
+                              "  id INT PRIMARY KEY, "
+                              "  k INT NOT NULL, "
+                              "  v INT NOT NULL, "
+                              "  pad TEXT NOT NULL)")
                     .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "CREATE TABLE arb_b ("
-                        "  id INT PRIMARY KEY, "
-                        "  k INT NOT NULL, "
-                        "  v INT NOT NULL, "
-                        "  pad TEXT NOT NULL)")
+    ASSERT_TRUE(seed->Execute("CREATE TABLE arb_b ("
+                              "  id INT PRIMARY KEY, "
+                              "  k INT NOT NULL, "
+                              "  v INT NOT NULL, "
+                              "  pad TEXT NOT NULL)")
                     .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO arb_a "
-                        "SELECT g, g % 1800, (g * 7) % 97, repeat('A', 600) || g::TEXT "
-                        "FROM generate_series(1, 4500) AS g")
-                    .ok());
-    ASSERT_TRUE(seed->Execute(
-                        "INSERT INTO arb_b "
-                        "SELECT g, g % 1800, (g * 13) % 89, repeat('B', 600) || g::TEXT "
-                        "FROM generate_series(1, 2500) AS g")
+    ASSERT_TRUE(
+        seed->Execute(
+                "INSERT INTO arb_a "
+                "SELECT g, g % 1800, (g * 7) % 97, repeat('A', 600) || g::TEXT "
+                "FROM generate_series(1, 4500) AS g")
+            .ok());
+    ASSERT_TRUE(seed->Execute("INSERT INTO arb_b "
+                              "SELECT g, g % 1800, (g * 13) % 89, repeat('B', "
+                              "600) || g::TEXT "
+                              "FROM generate_series(1, 2500) AS g")
                     .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE arb_a").ok());
     ASSERT_TRUE(seed->Execute("ANALYZE arb_b").ok());
@@ -206,13 +206,14 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
 
   // Launch 4 concurrent sessions executing heavy Sort / HashAgg / HashJoin /
   // Distinct concurrently under the shared 12 MiB ceiling.
-  const std::vector<std::pair<std::string, const std::vector<std::vector<Value>>*>>
+  const std::vector<
+      std::pair<std::string, const std::vector<std::vector<Value>>*>>
       workloads = {
           {q_sort, &exp_sort},
           {q_agg, &exp_agg},
           {q_join, &exp_join},
           {q_dist, &exp_dist},
-      };
+  };
 
   std::atomic<int> failures{0};
   std::mutex err_mu;
@@ -236,7 +237,8 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
       }
 
       for (int iter = 0; iter < 3; ++iter) {
-        const auto& [sql, expected] = workloads[(tid + iter) % workloads.size()];
+        const auto& [sql, expected] =
+            workloads[(tid + iter) % workloads.size()];
         auto res = sess->Execute(sql);
         if (!res.ok() || res.value().empty()) {
           std::string tier_diag;
@@ -247,12 +249,12 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
                          "(peak=" + std::to_string(ts.peak_bytes) +
                          ",lim=" + std::to_string(ts.limit_bytes) + ")";
           }
-          record_err("SQL failed (" + sql + "): " +
-                     (res.ok() ? std::string("empty result")
-                               : res.status().message()) +
-                     " [" + tier_diag + " groups=" +
-                     std::to_string(db->memory_pool()->ActiveSpillableGroups()) +
-                     "]");
+          record_err(
+              "SQL failed (" + sql + "): " +
+              (res.ok() ? std::string("empty result")
+                        : res.status().message()) +
+              " [" + tier_diag + " groups=" +
+              std::to_string(db->memory_pool()->ActiveSpillableGroups()) + "]");
           ++failures;
           return;
         }
@@ -272,7 +274,8 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
   }
 
   EXPECT_EQ(failures.load(), 0) << first_error;
-  EXPECT_GT(db->spill_engine()->GetStats().total_spilled_bytes_raw, spill_before);
+  EXPECT_GT(db->spill_engine()->GetStats().total_spilled_bytes_raw,
+            spill_before);
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
@@ -281,7 +284,8 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
 // 2. Suspended Portal Chunk Materialization, Wire TZ & Immediate EOF Cleanup
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofCleanup) {
+TEST(WindowPagedSpillIntegrationTest,
+     SuspendedPortalChunkMaterializationWireAndEofCleanup) {
   TempDbDir dir("rocksql_p55a_int_portal");
 
   DbConfig cfg;
@@ -291,13 +295,11 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
   std::unique_ptr<Database> db = std::move(db_res).value();
 
   auto sess = db->CreateSession();
-  ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE p_items ("
-              "  id INT PRIMARY KEY, "
-              "  ts TIMESTAMPTZ NOT NULL, "
-              "  note TEXT NOT NULL)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE p_items ("
+                            "  id INT PRIMARY KEY, "
+                            "  ts TIMESTAMPTZ NOT NULL, "
+                            "  note TEXT NOT NULL)")
+                  .ok());
   ASSERT_TRUE(
       sess->Execute(
               "INSERT INTO p_items "
@@ -325,11 +327,10 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
   EXPECT_EQ(f1, 10u);
 
   // Interleaved DML triggers `MaterializeSuspendedInTxnPortals()`.
-  ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO p_items VALUES "
-              "(999, TIMESTAMP WITH TIME ZONE '2025-06-15 00:00:00+00', 'extra')")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO p_items VALUES "
+                            "(999, TIMESTAMP WITH TIME ZONE '2025-06-15 "
+                            "00:00:00+00', 'extra')")
+                  .ok());
   EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Fetch remaining 50 rows directly from tracked chunks into PG Wire frames.
@@ -376,7 +377,8 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
 // 3. Out-of-Core Block-Paged Window SQL Parity (DOP=0 & DOP=4 Parallel Spill)
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillIntegrationTest, OutOfCoreBlockPagedWindowSqlParityAndParallelSpill) {
+TEST(WindowPagedSpillIntegrationTest,
+     OutOfCoreBlockPagedWindowSqlParityAndParallelSpill) {
   TempDbDir dir("rocksql_p55a_int_win");
 
   DbConfig cfg;
@@ -386,37 +388,36 @@ TEST(WindowPagedSpillIntegrationTest, OutOfCoreBlockPagedWindowSqlParityAndParal
   std::unique_ptr<Database> db = std::move(db_res).value();
 
   auto sess = db->CreateSession();
-  ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE p55a_win ("
-              "  id INT PRIMARY KEY, "
-              "  part_id INT NOT NULL, "
-              "  grp INT NOT NULL, "
-              "  f DOUBLE PRECISION, "
-              "  d DATE, "
-              "  val INT NOT NULL, "
-              "  tag TEXT NOT NULL, "
-              "  pad TEXT NOT NULL)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE p55a_win ("
+                            "  id INT PRIMARY KEY, "
+                            "  part_id INT NOT NULL, "
+                            "  grp INT NOT NULL, "
+                            "  f DOUBLE PRECISION, "
+                            "  d DATE, "
+                            "  val INT NOT NULL, "
+                            "  tag TEXT NOT NULL, "
+                            "  pad TEXT NOT NULL)")
+                  .ok());
 
   // 4 partitions x 1,500 rows = 6,000 rows (~1.8 MiB total, ~450 KiB per
   // partition -> every partition spills under `work_mem = '64KB'` AND triggers
   // parallel partition-sharded `CloneForWorker()` under `DOP = 4`!).
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO p55a_win "
-              "SELECT g, (g % 4) + 1, (g / 4) % 300, "
-              "  CASE "
-              "    WHEN g % 23 = 0 THEN NULL "
-              "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
-              "    WHEN g % 41 = 0 THEN 'Infinity'::DOUBLE PRECISION "
-              "    ELSE ((g / 4) % 300)::DOUBLE PRECISION * 0.5 "
-              "  END, "
-              "  CASE WHEN g % 19 = 0 THEN NULL ELSE DATE '2024-03-01' + ((g / 4) % 60) END, "
-              "  (g % 29) - 10, "
-              "  'k' || (g % 17)::TEXT, "
-              "  repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 240) || g::TEXT "
-              "FROM generate_series(1, 6000) AS g")
+      sess->Execute("INSERT INTO p55a_win "
+                    "SELECT g, (g % 4) + 1, (g / 4) % 300, "
+                    "  CASE "
+                    "    WHEN g % 23 = 0 THEN NULL "
+                    "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
+                    "    WHEN g % 41 = 0 THEN 'Infinity'::DOUBLE PRECISION "
+                    "    ELSE ((g / 4) % 300)::DOUBLE PRECISION * 0.5 "
+                    "  END, "
+                    "  CASE WHEN g % 19 = 0 THEN NULL ELSE DATE '2024-03-01' + "
+                    "((g / 4) % 60) END, "
+                    "  (g % 29) - 10, "
+                    "  'k' || (g % 17)::TEXT, "
+                    "  repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + "
+                    "1, 1), 240) || g::TEXT "
+                    "FROM generate_series(1, 6000) AS g")
           .ok());
 
   // Window Group 1: deterministic unique `(part_id, grp, id)` ordering for

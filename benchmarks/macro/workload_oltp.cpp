@@ -199,14 +199,13 @@ Status ExecSqlOrThrow(Session* sess, std::string_view sql) {
 void PopulateOltpDataset(Database* db, const OltpScaleSpec& spec) {
   auto sess = db->CreateSession();
 
-  if (Status st = ExecSqlOrThrow(
-          sess.get(),
-          "CREATE TABLE accounts ("
-          "  id BIGINT PRIMARY KEY,"
-          "  group_id INT NOT NULL,"
-          "  balance BIGINT NOT NULL,"
-          "  payload TEXT NOT NULL"
-          ")");
+  if (Status st = ExecSqlOrThrow(sess.get(),
+                                 "CREATE TABLE accounts ("
+                                 "  id BIGINT PRIMARY KEY,"
+                                 "  group_id INT NOT NULL,"
+                                 "  balance BIGINT NOT NULL,"
+                                 "  payload TEXT NOT NULL"
+                                 ")");
       !st.ok()) {
     throw std::runtime_error("OLTP CREATE TABLE failed: " +
                              std::string(st.message()));
@@ -363,8 +362,9 @@ void RunOltpCase(Database* db, const MacroOptions& opts,
     workers.emplace_back([&, tid, stripe_start, stripe_len]() {
       std::shared_ptr<Session> sess = sessions[tid];
       auto slot = std::make_shared<ScheduledTaskSlot>();
-      std::mt19937_64 rng(0x524F434B53514C00ULL ^
-                          (static_cast<uint64_t>(tid + 1u) * 0x9E3779B97F4A7C15ULL));
+      std::mt19937_64 rng(
+          0x524F434B53514C00ULL ^
+          (static_cast<uint64_t>(tid + 1u) * 0x9E3779B97F4A7C15ULL));
       CooperativeScheduler* scheduler = db->scheduler();
 
       // 1. Warmup phase (primes PlanCache, MdlCache, and RocksDB BlockCache).
@@ -385,8 +385,8 @@ void RunOltpCase(Database* db, const MacroOptions& opts,
           worker_stats[tid].errors.fetch_add(1, std::memory_order_relaxed);
           if (logged_errors.fetch_add(1, std::memory_order_relaxed) < 5u) {
             std::lock_guard<std::mutex> elk(err_log_mu);
-            std::cerr << "[" << case_spec.id << "] warmup error: "
-                      << st.message() << "\n";
+            std::cerr << "[" << case_spec.id
+                      << "] warmup error: " << st.message() << "\n";
           }
           break;
         }
@@ -555,8 +555,8 @@ void RunOltpCase(Database* db, const MacroOptions& opts,
           : 0.0;
 
   if (opts.explain && !case_spec.explain_sql.empty()) {
-    const std::string ex_text = RunExplainCapture(
-        db, case_spec.explain_sql, case_spec.explain_rollback);
+    const std::string ex_text = RunExplainCapture(db, case_spec.explain_sql,
+                                                  case_spec.explain_rollback);
     if (!ex_text.empty()) {
       ParseExplainTelemetry(ex_text, /*counters=*/nullptr,
                             &res.explain_top_ops);
@@ -585,8 +585,7 @@ OltpCaseSpec MakePkSelectCase(std::string id, uint32_t threads,
       .run_op = [total_rows](Session* sess, uint64_t /*stripe_start*/,
                              uint64_t /*stripe_len*/,
                              std::mt19937_64& rng) -> Status {
-        const int64_t key =
-            static_cast<int64_t>(1u + (rng() % total_rows));
+        const int64_t key = static_cast<int64_t>(1u + (rng() % total_rows));
         if (Status st = sess->BindValues("", "pk_sel", {Value::MakeInt8(key)});
             !st.ok()) {
           return st;
@@ -617,7 +616,8 @@ OltpCaseSpec MakeSecondaryIndexRangeCase(uint32_t threads,
       .setup_session = [](Session* sess) -> Status {
         return sess->Parse(
             "sec_rng",
-            "SELECT id, balance FROM accounts WHERE group_id = $1 LIMIT 20", {});
+            "SELECT id, balance FROM accounts WHERE group_id = $1 LIMIT 20",
+            {});
       },
       .run_op = [num_groups](Session* sess, uint64_t /*stripe_start*/,
                              uint64_t /*stripe_len*/,
@@ -770,7 +770,8 @@ OltpCaseSpec MakeTxnTransferCase(std::string id, uint32_t threads,
 
 }  // namespace
 
-void RunOltpSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
+void RunOltpSuite(const MacroOptions& opts,
+                  std::vector<MacroBenchResult>* out) {
   if (out == nullptr || IsStopRequested()) {
     return;
   }
@@ -783,16 +784,13 @@ void RunOltpSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
       MakePkSelectCase("oltp/pk_point_select_4t", 4u, spec.rows));
   phase_a_cases.push_back(
       MakePkSelectCase("oltp/pk_point_select_8t", 8u, spec.rows));
-  phase_a_cases.push_back(
-      MakeSecondaryIndexRangeCase(4u, spec.num_groups));
+  phase_a_cases.push_back(MakeSecondaryIndexRangeCase(4u, spec.num_groups));
   phase_a_cases.push_back(
       MakePkUpdateCase("oltp/pk_update_async_wal_8t", 8u, /*sync_wal=*/false));
   phase_a_cases.push_back(MakeTxnTransferCase(
-      "oltp/txn_transfer_rc_4t", 4u,
-      "BEGIN ISOLATION LEVEL READ COMMITTED"));
+      "oltp/txn_transfer_rc_4t", 4u, "BEGIN ISOLATION LEVEL READ COMMITTED"));
   phase_a_cases.push_back(MakeTxnTransferCase(
-      "oltp/txn_transfer_ssi_4t", 4u,
-      "BEGIN ISOLATION LEVEL SERIALIZABLE"));
+      "oltp/txn_transfer_ssi_4t", 4u, "BEGIN ISOLATION LEVEL SERIALIZABLE"));
 
   std::vector<OltpCaseSpec> phase_b_cases;
   phase_b_cases.push_back(
@@ -869,8 +867,7 @@ void RunOltpSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) 
   // Phase B (`sync_wal = true`): reopens the same preloaded DB directory with
   // strict WAL fsync enabled to measure durable single/group-commit throughput.
   {
-    const DbConfig cfg =
-        BuildBenchDbConfig(opts, suite_dir, /*sync_wal=*/true);
+    const DbConfig cfg = BuildBenchDbConfig(opts, suite_dir, /*sync_wal=*/true);
     auto db_res = Database::Open(cfg);
     if (!db_res.ok()) {
       throw std::runtime_error("Database::Open (OLTP Phase B) failed: " +

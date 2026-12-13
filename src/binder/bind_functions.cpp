@@ -109,7 +109,8 @@ std::optional<Value> TryExtractConstFromBound(const BoundExpr& expr) {
   }
 
   if (expr.kind == BoundExprKind::CAST) {
-    return TryExtractConstFromBound(*static_cast<const BoundCastExpr&>(expr).arg);
+    return TryExtractConstFromBound(
+        *static_cast<const BoundCastExpr&>(expr).arg);
   }
 
   if (expr.kind == BoundExprKind::UNARY) {
@@ -164,9 +165,9 @@ BoundArgInfo BuildBoundArgInfo(const ast::Expr& ast_arg, const BoundExpr& bound,
 
 // Applies per-argument coercion, `$n` parameter propagation, and constant
 // replacement directives returned by a function's `resolve` callback.
-Status ApplyBoundArgActions(
-    std::vector<std::unique_ptr<BoundExpr>>* bound_args,
-    const std::vector<BoundArgAction>& actions, ParamBindState* params) {
+Status ApplyBoundArgActions(std::vector<std::unique_ptr<BoundExpr>>* bound_args,
+                            const std::vector<BoundArgAction>& actions,
+                            ParamBindState* params) {
   if (actions.empty()) {
     return Status::Ok();
   }
@@ -191,7 +192,8 @@ Status ApplyBoundArgActions(
         PropagateParamType((*bound_args)[i].get(), act.target_type, params,
                            act.allow_param_widen);
       }
-      (*bound_args)[i] = EnsureCast(std::move((*bound_args)[i]), act.target_type);
+      (*bound_args)[i] =
+          EnsureCast(std::move((*bound_args)[i]), act.target_type);
     }
   }
 
@@ -211,11 +213,10 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
   // (`ROW()`, `struct_pack()`) retain their exact PostgreSQL diagnostics.
   const size_t nargs = fc.args.size();
   if (nargs > 0 && (nargs < fn.min_args || nargs > fn.max_args)) {
-    std::string expected_str =
-        (fn.min_args == fn.max_args)
-            ? std::to_string(fn.min_args)
-            : (std::to_string(fn.min_args) + " to " +
-               std::to_string(fn.max_args));
+    std::string expected_str = (fn.min_args == fn.max_args)
+                                   ? std::to_string(fn.min_args)
+                                   : (std::to_string(fn.min_args) + " to " +
+                                      std::to_string(fn.max_args));
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function {} expects {} argument(s), got {}",
                           fc.func_name, expected_str, nargs);
@@ -246,9 +247,9 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     }
 
     std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
-    const std::string_view arg_name =
-        (i < fc.arg_names.size()) ? std::string_view{fc.arg_names[i]}
-                                  : std::string_view{};
+    const std::string_view arg_name = (i < fc.arg_names.size())
+                                          ? std::string_view{fc.arg_names[i]}
+                                          : std::string_view{};
     input.args[i] = BuildBoundArgInfo(*fc.args[i], *bound, arg_name);
     bound_args[i] = std::move(bound);
   }
@@ -259,8 +260,8 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
   }
   FunctionBindResult resolved = std::move(resolved_res.value());
 
-  if (Status st = ApplyBoundArgActions(&bound_args, resolved.arg_actions,
-                                       ctx.params);
+  if (Status st =
+          ApplyBoundArgActions(&bound_args, resolved.arg_actions, ctx.params);
       !st.ok()) {
     return st;
   }
@@ -301,19 +302,18 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     if (!resolved_res.ok()) {
       return resolved_res.status();
     }
-    return std::make_unique<BoundAggExpr>(&agg_fn,
-                                          resolved_res.value().return_type,
-                                          std::vector<std::unique_ptr<BoundExpr>>{},
-                                          /*is_star=*/true);
+    return std::make_unique<BoundAggExpr>(
+        &agg_fn, resolved_res.value().return_type,
+        std::vector<std::unique_ptr<BoundExpr>>{},
+        /*is_star=*/true);
   }
 
   const size_t nargs = fc.args.size();
   if (nargs < agg_fn.min_args || nargs > agg_fn.max_args) {
-    std::string expected_str =
-        (agg_fn.min_args == agg_fn.max_args)
-            ? std::to_string(agg_fn.min_args)
-            : (std::to_string(agg_fn.min_args) + " to " +
-               std::to_string(agg_fn.max_args));
+    std::string expected_str = (agg_fn.min_args == agg_fn.max_args)
+                                   ? std::to_string(agg_fn.min_args)
+                                   : (std::to_string(agg_fn.min_args) + " to " +
+                                      std::to_string(agg_fn.max_args));
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function {} expects {} argument(s), got {}",
                           fc.func_name, expected_str, nargs);
@@ -344,9 +344,9 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     }
 
     std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
-    const std::string_view arg_name =
-        (i < fc.arg_names.size()) ? std::string_view{fc.arg_names[i]}
-                                  : std::string_view{};
+    const std::string_view arg_name = (i < fc.arg_names.size())
+                                          ? std::string_view{fc.arg_names[i]}
+                                          : std::string_view{};
     input.args[i] = BuildBoundArgInfo(*fc.args[i], *bound, arg_name);
     bound_args[i] = std::move(bound);
   }
@@ -357,8 +357,8 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
   }
   FunctionBindResult resolved = std::move(resolved_res.value());
 
-  if (Status st = ApplyBoundArgActions(&bound_args, resolved.arg_actions,
-                                       ctx.params);
+  if (Status st =
+          ApplyBoundArgActions(&bound_args, resolved.arg_actions, ctx.params);
       !st.ok()) {
     return st;
   }
@@ -404,9 +404,9 @@ Result<std::unique_ptr<BoundExpr>> BindNullIf(const ast::FuncCallExpr& fc,
     a_expr = EnsureCast(std::move(a_expr), result_type);
   }
 
-  auto cmp_res = BindComparisonPair(
-      BinaryOp::EQ, "=", a_expr->Clone(), std::move(b_expr), fc.args[0].get(),
-      fc.args[1].get(), ctx.params);
+  auto cmp_res =
+      BindComparisonPair(BinaryOp::EQ, "=", a_expr->Clone(), std::move(b_expr),
+                         fc.args[0].get(), fc.args[1].get(), ctx.params);
   if (!cmp_res.ok()) {
     return cmp_res.status();
   }
@@ -524,12 +524,13 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   const std::optional<WindowFuncKind> dedicated_opt =
       LookupDedicatedWindowFunc(fc.func_name);
   const AggregateFunction* agg_fn =
-      dedicated_opt.has_value() ? nullptr : registry.LookupAggregate(fc.func_name);
+      dedicated_opt.has_value() ? nullptr
+                                : registry.LookupAggregate(fc.func_name);
 
   if (!dedicated_opt.has_value() && agg_fn == nullptr) {
-    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
-                         "function " + fc.func_name +
-                             " is not a window function");
+    return Status::Error(
+        SqlState::WRONG_OBJECT_TYPE,
+        "function " + fc.func_name + " is not a window function");
   }
 
   const WindowFuncKind win_kind =
@@ -544,8 +545,8 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "DISTINCT is not implemented for window functions");
   }
-  if (fc.agg_star && (win_kind != WindowFuncKind::AGGREGATE ||
-                      !agg_fn->allow_star)) {
+  if (fc.agg_star &&
+      (win_kind != WindowFuncKind::AGGREGATE || !agg_fn->allow_star)) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + fc.func_name + "(*) does not exist");
   }
@@ -577,9 +578,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
     const bool base_has_order =
         base_win->order_by != nullptr && !base_win->order_by->empty();
     if (base_has_order && !inline_over.order_by.empty()) {
-      return Status::Error(SqlState::WINDOWING_ERROR,
-                           "cannot override ORDER BY clause of window \"" +
-                               win_ref_name + "\"");
+      return Status::Error(
+          SqlState::WINDOWING_ERROR,
+          "cannot override ORDER BY clause of window \"" + win_ref_name + "\"");
     }
     const bool base_has_frame =
         base_win->frame != nullptr && !base_win->frame->is_default;
@@ -672,9 +673,11 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
                                "window function ntile takes 1 argument");
         }
         auto a0 = BindExpr(*fc.args[0], win_ctx, LogicalType{TypeId::INT4});
-        if (!a0.ok()) return a0.status();
+        if (!a0.ok())
+          return a0.status();
         const TypeId t0 = a0.value()->return_type.id;
-        if (t0 != TypeId::INT4 && t0 != TypeId::INT8 && t0 != TypeId::SQL_NULL) {
+        if (t0 != TypeId::INT4 && t0 != TypeId::INT8 &&
+            t0 != TypeId::SQL_NULL) {
           return Status::Error(SqlState::DATATYPE_MISMATCH,
                                "argument of ntile must be integer");
         }
@@ -692,20 +695,25 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
               "window function " + fc.func_name + " takes 1 to 3 arguments");
         }
         auto val_res = BindExpr(*fc.args[0], win_ctx, expected_type);
-        if (!val_res.ok()) return val_res.status();
+        if (!val_res.ok())
+          return val_res.status();
         std::unique_ptr<BoundExpr> val_expr = std::move(val_res.value());
 
         std::unique_ptr<BoundExpr> off_expr;
         if (fc.args.size() >= 2) {
-          auto o_res = BindExpr(*fc.args[1], win_ctx, LogicalType{TypeId::INT4});
-          if (!o_res.ok()) return o_res.status();
+          auto o_res =
+              BindExpr(*fc.args[1], win_ctx, LogicalType{TypeId::INT4});
+          if (!o_res.ok())
+            return o_res.status();
           const TypeId ot = o_res.value()->return_type.id;
-          if (ot != TypeId::INT4 && ot != TypeId::INT8 && ot != TypeId::SQL_NULL) {
+          if (ot != TypeId::INT4 && ot != TypeId::INT8 &&
+              ot != TypeId::SQL_NULL) {
             return Status::Error(
                 SqlState::DATATYPE_MISMATCH,
                 "offset argument of " + fc.func_name + " must be integer");
           }
-          off_expr = EnsureCast(std::move(o_res.value()), LogicalType{TypeId::INT4});
+          off_expr =
+              EnsureCast(std::move(o_res.value()), LogicalType{TypeId::INT4});
         } else {
           off_expr = std::make_unique<BoundConstantExpr>(Value::MakeInt4(1));
         }
@@ -713,15 +721,15 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
         std::unique_ptr<BoundExpr> def_expr;
         if (fc.args.size() == 3) {
           auto d_res = BindExpr(*fc.args[2], win_ctx, val_expr->return_type);
-          if (!d_res.ok()) return d_res.status();
+          if (!d_res.ok())
+            return d_res.status();
           def_expr = std::move(d_res.value());
           const LogicalType common =
               CommonSuperType(val_expr->return_type, def_expr->return_type);
           if (common.id == TypeId::INVALID) {
-            return Status::Error(
-                SqlState::DATATYPE_MISMATCH,
-                "default value type of " + fc.func_name +
-                    " is incompatible with value type");
+            return Status::Error(SqlState::DATATYPE_MISMATCH,
+                                 "default value type of " + fc.func_name +
+                                     " is incompatible with value type");
           }
           ret_type = (common.id == TypeId::SQL_NULL) ? LogicalType{TypeId::TEXT}
                                                      : common;
@@ -749,7 +757,8 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
               "window function " + fc.func_name + " takes 1 argument");
         }
         auto a0 = BindExpr(*fc.args[0], win_ctx, expected_type);
-        if (!a0.ok()) return a0.status();
+        if (!a0.ok())
+          return a0.status();
         ret_type = a0.value()->return_type;
         bound_args.push_back(std::move(a0.value()));
         break;
@@ -761,11 +770,14 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
                                "window function nth_value takes 2 arguments");
         }
         auto a0 = BindExpr(*fc.args[0], win_ctx, expected_type);
-        if (!a0.ok()) return a0.status();
+        if (!a0.ok())
+          return a0.status();
         auto a1 = BindExpr(*fc.args[1], win_ctx, LogicalType{TypeId::INT4});
-        if (!a1.ok()) return a1.status();
+        if (!a1.ok())
+          return a1.status();
         const TypeId t1 = a1.value()->return_type.id;
-        if (t1 != TypeId::INT4 && t1 != TypeId::INT8 && t1 != TypeId::SQL_NULL) {
+        if (t1 != TypeId::INT4 && t1 != TypeId::INT8 &&
+            t1 != TypeId::SQL_NULL) {
           return Status::Error(SqlState::DATATYPE_MISMATCH,
                                "second argument of nth_value must be integer");
         }
@@ -784,8 +796,10 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   // 2. Bind optional `FILTER (WHERE ...)` for window aggregates.
   std::unique_ptr<BoundExpr> bound_filter;
   if (fc.agg_filter != nullptr) {
-    auto f_res = BindExpr(*fc.agg_filter, win_ctx, LogicalType{TypeId::BOOLEAN});
-    if (!f_res.ok()) return f_res.status();
+    auto f_res =
+        BindExpr(*fc.agg_filter, win_ctx, LogicalType{TypeId::BOOLEAN});
+    if (!f_res.ok())
+      return f_res.status();
     bound_filter = std::move(f_res.value());
     if (bound_filter->return_type.id != TypeId::BOOLEAN &&
         bound_filter->return_type.id != TypeId::SQL_NULL) {
@@ -801,7 +815,8 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   bound_part.reserve(eff_part_ast.size());
   for (const auto& p : eff_part_ast) {
     auto p_res = BindExpr(*p, win_ctx);
-    if (!p_res.ok()) return p_res.status();
+    if (!p_res.ok())
+      return p_res.status();
     bound_part.push_back(std::move(p_res.value()));
   }
 
@@ -809,7 +824,8 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   bound_order.reserve(eff_order_ast.size());
   for (const ast::OrderByItem& ob : eff_order_ast) {
     auto o_res = BindExpr(*ob.expr, win_ctx);
-    if (!o_res.ok()) return o_res.status();
+    if (!o_res.ok())
+      return o_res.status();
     const bool nulls_first =
         ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
     bound_order.push_back(BoundOrderByItem{
@@ -866,13 +882,15 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
     if (wf.start.offset != nullptr) {
       auto s_off = BindWindowFrameOffset(*wf.start.offset, bound_frame.mode,
                                          bound_order, win_ctx);
-      if (!s_off.ok()) return s_off.status();
+      if (!s_off.ok())
+        return s_off.status();
       bound_frame.start.offset = std::move(s_off.value());
     }
     if (wf.end.offset != nullptr) {
       auto e_off = BindWindowFrameOffset(*wf.end.offset, bound_frame.mode,
                                          bound_order, win_ctx);
-      if (!e_off.ok()) return e_off.status();
+      if (!e_off.ok())
+        return e_off.status();
       bound_frame.end.offset = std::move(e_off.value());
     }
   }
@@ -910,17 +928,17 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
   if (const AggregateFunction* agg_fn = registry.LookupAggregate(fc.func_name);
       agg_fn != nullptr) {
     if (!ctx.allow_aggregates) {
-      return Status::Error(SqlState::GROUPING_ERROR,
-                           "aggregate functions are not allowed in this clause");
+      return Status::Error(
+          SqlState::GROUPING_ERROR,
+          "aggregate functions are not allowed in this clause");
     }
     if (ctx.inside_aggregate) {
       return Status::Error(SqlState::GROUPING_ERROR,
                            "aggregate function calls cannot be nested");
     }
     if (fc.agg_star && !agg_fn->allow_star) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function " + fc.func_name + "(*) does not exist");
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "function " + fc.func_name + "(*) does not exist");
     }
     if (fc.agg_star && fc.agg_distinct) {
       return Status::Error(SqlState::SYNTAX_ERROR,
@@ -945,8 +963,8 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
       filter_ctx.inside_aggregate = true;
       filter_ctx.collected_aggs = nullptr;
 
-      auto filter_res = BindExpr(*fc.agg_filter, filter_ctx,
-                                 LogicalType{TypeId::BOOLEAN});
+      auto filter_res =
+          BindExpr(*fc.agg_filter, filter_ctx, LogicalType{TypeId::BOOLEAN});
       if (!filter_res.ok()) {
         return filter_res.status();
       }
@@ -1000,9 +1018,8 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
     // are reachable strictly when synthesized by Parser (`is_internal_op ==
     // true`); reject direct user-written SQL calls as undefined functions.
     if (fn->is_internal && !fc.is_internal_op) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function " + fc.func_name + "() does not exist");
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "function " + fc.func_name + "() does not exist");
     }
     if (fn->resolve == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1015,10 +1032,10 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
   // Unknown function: preserve historical error diagnostics (bind single arg
   // first so undefined-column errors still surface before 42883).
   if (fc.args.size() != 1) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 1 argument, got " +
-            std::to_string(fc.args.size()));
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + fc.func_name +
+                             " expects 1 argument, got " +
+                             std::to_string(fc.args.size()));
   }
 
   auto arg_res = BindExpr(*fc.args[0], ctx);

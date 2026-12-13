@@ -64,9 +64,9 @@ Status VirtualCatalogRegistry::TryRegisterTable(VirtualTable table) {
   seen_cols.reserve(table.columns.size());
   for (const VirtualColumnDef& col : table.columns) {
     if (col.name.empty()) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "VirtualTable column name must not be empty in '{}'",
-                            table.name);
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "VirtualTable column name must not be empty in '{}'", table.name);
     }
     if (!seen_cols.insert(col.name).second) {
       return Status::Errorf(
@@ -134,7 +134,8 @@ std::vector<Value> ProjectVirtualRow(
   std::vector<Value> out;
   out.reserve(projected_col_indices.size());
   for (uint32_t col_idx : projected_col_indices) {
-    out.push_back(col_idx < full_row.size() ? full_row[col_idx] : Value::Null());
+    out.push_back(col_idx < full_row.size() ? full_row[col_idx]
+                                            : Value::Null());
   }
   return out;
 }

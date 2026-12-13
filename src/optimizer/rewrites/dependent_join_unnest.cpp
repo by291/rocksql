@@ -86,11 +86,10 @@ namespace optimizer_detail::decorr {
   OuterBindingMap t1_map;
   t1_map.reserve(dj->children[0]->bindings.size());
   for (size_t i = 0; i < dj->children[0]->bindings.size(); ++i) {
-    t1_map.emplace(
-        dj->children[0]->bindings[i],
-        ColumnRefTemplate{dj->children[0]->bindings[i],
-                          dj->children[0]->schema[i].type,
-                          dj->children[0]->schema[i].name});
+    t1_map.emplace(dj->children[0]->bindings[i],
+                   ColumnRefTemplate{dj->children[0]->bindings[i],
+                                     dj->children[0]->schema[i].type,
+                                     dj->children[0]->schema[i].name});
   }
 
   // Verify every depth-1 ref in `filters` (and `proj` if `INNER`/`CROSS`)
@@ -215,9 +214,11 @@ namespace optimizer_detail::decorr {
   // Case 1A: `SEMI` / `ANTI` / `MARK` — `proj` dropped or single expr inlined.
   if (jt == JoinType::SEMI || jt == JoinType::ANTI || jt == JoinType::MARK) {
     if (inline_single_proj_col) {
-      const ColumnBinding exposed_b =
-          (sub_node != nullptr) ? sub_node->bindings[0] : proj_node->bindings[0];
-      std::unique_ptr<BoundExpr> expr_clone = proj_node->expressions[0]->Clone();
+      const ColumnBinding exposed_b = (sub_node != nullptr)
+                                          ? sub_node->bindings[0]
+                                          : proj_node->bindings[0];
+      std::unique_ptr<BoundExpr> expr_clone =
+          proj_node->expressions[0]->Clone();
       RewriteOuterRefsInExprImpl(expr_clone, /*target_depth=*/1,
                                  /*corr_map=*/nullptr,
                                  /*decrement_deeper=*/true);
@@ -250,13 +251,13 @@ namespace optimizer_detail::decorr {
     const std::vector<ColumnBinding> t2_bindings = dj->children[1]->bindings;
 
     if (proj_node == nullptr && sub_node == nullptr) {
-      auto full_cond =
-          CombineTwoPredicates(std::move(pulled_pred), std::move(dj->condition));
+      auto full_cond = CombineTwoPredicates(std::move(pulled_pred),
+                                            std::move(dj->condition));
       const JoinType out_jt =
           (full_cond != nullptr) ? JoinType::INNER : JoinType::CROSS;
-      *out_plan = std::make_unique<LogicalJoin>(
-          out_jt, std::move(full_cond), std::move(dj->children[0]),
-          std::move(base));
+      *out_plan = std::make_unique<LogicalJoin>(out_jt, std::move(full_cond),
+                                                std::move(dj->children[0]),
+                                                std::move(base));
       return true;
     }
 
@@ -326,17 +327,17 @@ namespace optimizer_detail::decorr {
             : jt;
 
     if (proj_node == nullptr && sub_node == nullptr) {
-      auto full_cond =
-          CombineTwoPredicates(std::move(pulled_pred), std::move(dj->condition));
-      *out_plan = std::make_unique<LogicalJoin>(
-          final_jt, std::move(full_cond), std::move(dj->children[0]),
-          std::move(base));
+      auto full_cond = CombineTwoPredicates(std::move(pulled_pred),
+                                            std::move(dj->condition));
+      *out_plan = std::make_unique<LogicalJoin>(final_jt, std::move(full_cond),
+                                                std::move(dj->children[0]),
+                                                std::move(base));
       return true;
     }
 
     // Collect `base` bindings referenced in `pulled_pred`.
-    ankerl::unordered_dense::set<ColumnBinding> base_binding_set(base->bindings.begin(),
-                                                       base->bindings.end());
+    ankerl::unordered_dense::set<ColumnBinding> base_binding_set(
+        base->bindings.begin(), base->bindings.end());
     ankerl::unordered_dense::map<ColumnBinding, ColumnSchema> base_schema_map;
     for (size_t i = 0; i < base->bindings.size(); ++i) {
       base_schema_map.emplace(base->bindings[i], base->schema[i]);
@@ -366,12 +367,14 @@ namespace optimizer_detail::decorr {
       std::vector<std::unique_ptr<BoundExpr>> new_exprs;
       std::vector<ColumnSchema> new_schema = proj_node->schema;
       std::vector<ColumnBinding> new_bindings = proj_node->bindings;
-      new_exprs.reserve(proj_node->expressions.size() + needed_base_cols.size());
+      new_exprs.reserve(proj_node->expressions.size() +
+                        needed_base_cols.size());
 
       // Check which `needed_base_cols` are already directly exposed by `proj`.
       ankerl::unordered_dense::map<ColumnBinding, size_t> direct_exposed_pos;
       for (size_t i = 0; i < proj_node->expressions.size(); ++i) {
-        RewriteOuterRefsInExprImpl(proj_node->expressions[i], /*target_depth=*/1,
+        RewriteOuterRefsInExprImpl(proj_node->expressions[i],
+                                   /*target_depth=*/1,
                                    /*corr_map=*/nullptr,
                                    /*decrement_deeper=*/true);
         if (proj_node->expressions[i] != nullptr &&
@@ -389,12 +392,12 @@ namespace optimizer_detail::decorr {
         const auto pos_it = direct_exposed_pos.find(b);
         if (pos_it != direct_exposed_pos.end()) {
           const size_t idx = pos_it->second;
-          const ColumnBinding exposed_b =
-              (sub_node != nullptr) ? sub_node->bindings[idx]
-                                    : proj_node->bindings[idx];
-          const ColumnSchema& exposed_s =
-              (sub_node != nullptr) ? sub_node->schema[idx]
-                                    : proj_node->schema[idx];
+          const ColumnBinding exposed_b = (sub_node != nullptr)
+                                              ? sub_node->bindings[idx]
+                                              : proj_node->bindings[idx];
+          const ColumnSchema& exposed_s = (sub_node != nullptr)
+                                              ? sub_node->schema[idx]
+                                              : proj_node->schema[idx];
           inner_remap.emplace(
               b, ColumnRefTemplate{exposed_b, exposed_s.type, exposed_s.name});
         } else {
@@ -404,8 +407,7 @@ namespace optimizer_detail::decorr {
               std::make_unique<BoundColumnRefExpr>(b, bs.type, bs.name));
           new_schema.push_back(bs);
           new_bindings.push_back(extra_b);
-          inner_remap.emplace(b,
-                              ColumnRefTemplate{extra_b, bs.type, bs.name});
+          inner_remap.emplace(b, ColumnRefTemplate{extra_b, bs.type, bs.name});
           added_extra_cols = true;
         }
       }
@@ -484,7 +486,7 @@ namespace optimizer_detail::decorr {
   }
 
   ankerl::unordered_dense::set<ColumnBinding> t1_set(t1->bindings.begin(),
-                                           t1->bindings.end());
+                                                     t1->bindings.end());
   for (const ColumnBinding& b : corr) {
     if (!t1_set.contains(b)) {
       return false;
@@ -755,7 +757,8 @@ bool IsConstOneIntExpr(const BoundExpr* expr) noexcept {
 // Clones `expr` while substituting any `BoundColumnRefExpr` present in `subst`.
 std::unique_ptr<BoundExpr> SubstituteProjectionBindings(
     const BoundExpr* expr,
-    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& subst) {
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>&
+        subst) {
   if (expr == nullptr) {
     return nullptr;
   }
@@ -1032,8 +1035,8 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
   //    verify strict monotonicity between `asof_op` and `order_by[0]`:
   //      - `r.ts <= l.ts` or `r.ts < l.ts` (`preceding`)  => `ORDER BY r.ts DESC`
   //      - `r.ts >= l.ts` or `r.ts > l.ts` (`!preceding`) => `ORDER BY r.ts ASC`
-  std::unique_ptr<BoundExpr> primary_sort_expr =
-      SubstituteProjectionBindings(sort_node.order_by[0].expr.get(), inner_subst);
+  std::unique_ptr<BoundExpr> primary_sort_expr = SubstituteProjectionBindings(
+      sort_node.order_by[0].expr.get(), inner_subst);
   if (primary_sort_expr == nullptr ||
       !BoundExprEquals(*primary_sort_expr, *pat.right_asof_key)) {
     return std::nullopt;
@@ -1055,9 +1058,9 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
         ExprHasVolatileOrSubquery(tie_expr.get())) {
       return std::nullopt;
     }
-    pat.right_tie_breakers.push_back(BoundOrderByItem{
-        std::move(tie_expr), sort_node.order_by[i].is_desc,
-        sort_node.order_by[i].nulls_first});
+    pat.right_tie_breakers.push_back(
+        BoundOrderByItem{std::move(tie_expr), sort_node.order_by[i].is_desc,
+                         sort_node.order_by[i].nulls_first});
   }
 
   // 8. Reconstruct final projected RHS output expressions over `base_rhs`.

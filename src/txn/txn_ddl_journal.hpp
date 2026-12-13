@@ -150,9 +150,8 @@ class TxnDdlJournal {
     if (table_id == 0) {
       return;
     }
-    const size_t floor = savepoints_.empty()
-                             ? 0
-                             : savepoints_.back().dropped_prefixes_len;
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().dropped_prefixes_len;
     for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
       const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
       if (!cur.is_index && cur.table_id == table_id) {
@@ -167,9 +166,8 @@ class TxnDdlJournal {
     if (table_id == 0 || index_id == 0) {
       return;
     }
-    const size_t floor = savepoints_.empty()
-                             ? 0
-                             : savepoints_.back().dropped_prefixes_len;
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().dropped_prefixes_len;
     for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
       const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
       if (cur.is_index && cur.table_id == table_id &&
@@ -310,8 +308,7 @@ class TxnDdlJournal {
 
   // --- Inspection Helpers --------------------------------------------------
 
-  [[nodiscard]] bool IsKeyDropped(
-      std::string_view logical_key) const noexcept {
+  [[nodiscard]] bool IsKeyDropped(std::string_view logical_key) const noexcept {
     if (dropped_data_prefixes_.empty() || logical_key.size() < 5) {
       return false;
     }
@@ -339,15 +336,14 @@ class TxnDdlJournal {
     // `0x02` secondary index key: `[0x02][tid 4B BE][iid 4B BE]...`
     const bool has_iid = (logical_key.size() >= 9);
     const uint32_t iid =
-        has_iid
-            ? ((static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5]))
-                << 24) |
-               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[6]))
-                << 16) |
-               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[7]))
-                << 8) |
-               static_cast<uint32_t>(static_cast<uint8_t>(logical_key[8])))
-            : 0u;
+        has_iid ? ((static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5]))
+                    << 24) |
+                   (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[6]))
+                    << 16) |
+                   (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[7]))
+                    << 8) |
+                   static_cast<uint32_t>(static_cast<uint8_t>(logical_key[8])))
+                : 0u;
 
     for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
       if (!p.is_index && p.table_id == tid) {

@@ -256,9 +256,8 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text,
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
-      return Status::Error(
-          SqlState::INVALID_TEXT_REPRESENTATION,
-          "cannot parse text literal into " + type.Name());
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "cannot parse text literal into " + type.Name());
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -334,8 +333,8 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
         return Value::MakeBool(v != 0);
       }
       if (target.id == TypeId::NUMERIC) {
-        auto rescaled = scalar_cast::RescaleNumericRaw(
-            static_cast<Int128>(v), /*src_scale=*/0, target);
+        auto rescaled = scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
+                                                       /*src_scale=*/0, target);
         if (!rescaled.ok()) {
           return rescaled.status();
         }
@@ -362,8 +361,8 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
         return Value::MakeBool(v != 0);
       }
       if (target.id == TypeId::NUMERIC) {
-        auto rescaled = scalar_cast::RescaleNumericRaw(
-            static_cast<Int128>(v), /*src_scale=*/0, target);
+        auto rescaled = scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
+                                                       /*src_scale=*/0, target);
         if (!rescaled.ok()) {
           return rescaled.status();
         }

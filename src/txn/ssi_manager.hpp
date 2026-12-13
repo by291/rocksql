@@ -95,8 +95,7 @@ struct SsiPreparedCommit {
 struct SsiBatchCommitItem {
   uint64_t txn_id = 0;
   uint64_t commit_ts = 0;
-  std::unordered_map<uint32_t, std::vector<std::string>>
-      written_keys_by_table;
+  std::unordered_map<uint32_t, std::vector<std::string>> written_keys_by_table;
   SsiPreparedCommit prepared;
   std::unordered_set<uint32_t> dropped_table_ids;
   std::unordered_set<uint32_t> escalated_write_tables = {};
@@ -406,8 +405,7 @@ class SsiManager {
 
     // Pointer-stable lifecycle maps (`std::unique_ptr<SsiTxn>` keeps `SsiTxn*`
     // addresses stable across flat-table rehashes).
-    ankerl::unordered_dense::map<uint64_t, std::unique_ptr<SsiTxn>>
-        active_txns;
+    ankerl::unordered_dense::map<uint64_t, std::unique_ptr<SsiTxn>> active_txns;
     ankerl::unordered_dense::map<uint64_t, std::unique_ptr<SsiTxn>>
         committed_txns;
     TxnIdSet committing_txn_ids;

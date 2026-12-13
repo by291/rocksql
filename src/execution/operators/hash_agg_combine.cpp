@@ -118,8 +118,8 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       for (HashAggState* local : locals) {
         if (local->partial_agg_partitions.NumPartitions() > 0) {
           if (!local->groups.empty()) {
-            if (Status st = SpillUngroupedGlobalToPartial(
-                    local, local, &agg_buf, &rec_buf);
+            if (Status st = SpillUngroupedGlobalToPartial(local, local,
+                                                          &agg_buf, &rec_buf);
                 !st.ok()) {
               local->Cleanup();
               state_->Cleanup();
@@ -138,8 +138,8 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
               local->partial_agg_partitions.TakePartition(0));
           local->partial_agg_partitions.Reset();
         } else if (!local->groups.empty()) {
-          if (Status st = SpillUngroupedGlobalToPartial(
-                  local, state_.get(), &agg_buf, &rec_buf);
+          if (Status st = SpillUngroupedGlobalToPartial(local, state_.get(),
+                                                        &agg_buf, &rec_buf);
               !st.ok()) {
             local->Cleanup();
             state_->Cleanup();
@@ -324,9 +324,9 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       }
 
       if (state_->spilled) {
-        if (Status st = SerializePartialGroupRecord(
-                *local, key_ptr, local->groups[gid], &key_buf, &agg_buf,
-                &rec_buf);
+        if (Status st =
+                SerializePartialGroupRecord(*local, key_ptr, local->groups[gid],
+                                            &key_buf, &agg_buf, &rec_buf);
             !st.ok()) {
           return st;
         }
@@ -497,9 +497,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
     return false;
   }
 
-  if (state_->output_types.size() !=
-      state_->num_group_cols + state_->agg_specs.size() +
-          state_->num_grouping_funcs) {
+  if (state_->output_types.size() != state_->num_group_cols +
+                                         state_->agg_specs.size() +
+                                         state_->num_grouping_funcs) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "HashAggSink::CombineAndFinalizeParallel: schema arity mismatch");
@@ -549,8 +549,8 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
     // Phase 1: Spill every input state's resident groups into its OWN
     // `partial_agg_partitions` (sharing its single `worker_spill_file`) and
     // flush + release all partition write buffers concurrently across workers.
-    const uint32_t spill_w = static_cast<uint32_t>(
-        std::min<size_t>(pool_workers, inputs.size()));
+    const uint32_t spill_w =
+        static_cast<uint32_t>(std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
     Status p1_st = exec_ctx_->services.scheduler->RunParallel(
@@ -659,8 +659,8 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
       part_refs(num_inputs);
   const uint64_t seed0 = HashSeedForDepth(0);
 
-  const uint32_t hash_w = static_cast<uint32_t>(
-      std::min<size_t>(pool_workers, num_inputs));
+  const uint32_t hash_w =
+      static_cast<uint32_t>(std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
   Status hash_st = exec_ctx_->services.scheduler->RunParallel(
@@ -784,9 +784,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           // so coordinator folds peak RAM & spill deltas once without races.
           // Attach to the parent stage group so 16 radix partitions count as 1
           // global arbitration slot rather than 16.
-          auto ps = std::make_unique<HashAggState>(
-              state_->exec_ctx, /*tel=*/nullptr, /*node=*/nullptr,
-              part_work_mem);
+          auto ps =
+              std::make_unique<HashAggState>(state_->exec_ctx, /*tel=*/nullptr,
+                                             /*node=*/nullptr, part_work_mem);
           ps->tracker.AttachStageGroup(stage_group);
           CopyHashAggStateMetadata(*state_, ps.get());
 
@@ -814,9 +814,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           }
           const size_t max_groups_by_budget =
               static_cast<size_t>(max_ht_bytes / sizeof(HashAggGroupState));
-          const size_t reserve_groups = std::min<size_t>(
-              {max_input_refs, kMaxEstimatedPreSizeEntries,
-               max_groups_by_budget});
+          const size_t reserve_groups =
+              std::min<size_t>({max_input_refs, kMaxEstimatedPreSizeEntries,
+                                max_groups_by_budget});
           if (reserve_groups > 0u) {
             const uint64_t groups_bytes =
                 static_cast<uint64_t>(reserve_groups) *

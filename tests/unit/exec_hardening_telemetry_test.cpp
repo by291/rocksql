@@ -95,7 +95,8 @@ class RepetitiveSortSource final : public PhysicalSource {
       // Reverse integer keys so every external run requires real sorting.
       chunk->data(0).SetInt4(i, static_cast<int32_t>(row_count_ - row_id));
       chunk->data(1).SetText(
-          i, "payload_" + std::string(180, static_cast<char>('a' + (row_id % 4))));
+          i,
+          "payload_" + std::string(180, static_cast<char>('a' + (row_id % 4))));
     }
 
     cursor_ += n;
@@ -182,8 +183,9 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 32u * 1024u;
     ctx.config.spill_dir = tmp.path();
-    ctx.config.spill_compression = enable_compression ? SpillCompressionCodec::LZ4
-                                               : SpillCompressionCodec::NONE;
+    ctx.config.spill_compression = enable_compression
+                                       ? SpillCompressionCodec::LZ4
+                                       : SpillCompressionCodec::NONE;
 
     auto state = std::make_shared<SortState>(&ctx);
     std::vector<PhysicalOrderByItem> order_by;
@@ -194,8 +196,8 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
 
     const std::vector<LogicalType> schema{LogicalType{TypeId::INT4},
                                           LogicalType{TypeId::TEXT}};
-    auto sink = std::make_unique<SortSink>(state, std::move(order_by), schema,
-                                           &ctx);
+    auto sink =
+        std::make_unique<SortSink>(state, std::move(order_by), schema, &ctx);
     auto src = std::make_unique<RepetitiveSortSource>(1200);
 
     Pipeline sort_pipe(std::move(src), {}, std::move(sink));
@@ -369,7 +371,8 @@ std::vector<std::vector<Value>> PullAllRows(Pipeline* pipe) {
 
 }  // namespace
 
-TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
+TEST(ExecHardeningTelemetryTest,
+     StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
   RootMemoryPool mgr(0);
   ExecContext ctx;
   ctx.services.memory_pool = &mgr;
@@ -385,8 +388,7 @@ TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit)
 
   auto run_join = [&](JoinType jt, bool build_first, bool with_residual,
                       bool streaming) {
-    auto state =
-        BuildIntPairHashState(jt, build_rows, &ctx, build_first);
+    auto state = BuildIntPairHashState(jt, build_rows, &ctx, build_first);
 
     std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
     probe_keys.push_back(
@@ -461,8 +463,8 @@ TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit)
 
   size_t pulled_rows = 0;
   {
-    auto state = BuildIntPairHashState(JoinType::LEFT, {{1, 100}, {2, 200}},
-                                       &ctx);
+    auto state =
+        BuildIntPairHashState(JoinType::LEFT, {{1, 100}, {2, 200}}, &ctx);
     std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
     probe_keys.push_back(
         std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
@@ -486,7 +488,8 @@ TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit)
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
-TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
+TEST(ExecHardeningTelemetryTest,
+     EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
   RootMemoryPool mgr(0);
   ExecContext ctx;
   ctx.services.memory_pool = &mgr;
@@ -527,22 +530,22 @@ TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBui
     std::vector<std::vector<Value>> result_rows;
 
     if (streaming) {
-      Pipeline pipe(std::move(src), std::move(ops), /*sink=*/nullptr,
-                    /*source_plan_node=*/nullptr,
-                    std::vector<const PhysicalPlanNode*>{&inner_plan_tag,
-                                                         nullptr},
-                    /*sink_plan_node=*/nullptr, &tel, &ctx);
+      Pipeline pipe(
+          std::move(src), std::move(ops), /*sink=*/nullptr,
+          /*source_plan_node=*/nullptr,
+          std::vector<const PhysicalPlanNode*>{&inner_plan_tag, nullptr},
+          /*sink_plan_node=*/nullptr, &tel, &ctx);
       pipe.AddEmptyBuildGuard(empty_state, &inner_plan_tag,
                               /*guarded_op_idx=*/0);
       result_rows = PullAllRows(&pipe);
     } else {
       auto sink = std::make_unique<QueryResultSink>();
       QueryResultSink* sink_ptr = sink.get();
-      Pipeline pipe(std::move(src), std::move(ops), std::move(sink),
-                    /*source_plan_node=*/nullptr,
-                    std::vector<const PhysicalPlanNode*>{&inner_plan_tag,
-                                                         nullptr},
-                    /*sink_plan_node=*/nullptr, &tel, &ctx);
+      Pipeline pipe(
+          std::move(src), std::move(ops), std::move(sink),
+          /*source_plan_node=*/nullptr,
+          std::vector<const PhysicalPlanNode*>{&inner_plan_tag, nullptr},
+          /*sink_plan_node=*/nullptr, &tel, &ctx);
       pipe.AddEmptyBuildGuard(empty_state, &inner_plan_tag,
                               /*guarded_op_idx=*/0);
       Status st = pipe.Execute();
@@ -565,7 +568,8 @@ TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBui
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
-TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
+TEST(ExecHardeningTelemetryTest,
+     ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
   ScopedTestTempDir tmp("par_left_null_rf");
   DbConfig cfg;
   cfg.data_dir = tmp.path();
@@ -575,10 +579,10 @@ TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDr
 
   auto sess = db->CreateSession();
   ASSERT_TRUE(sess->Execute("CREATE TABLE probe_t (k INT, v INT)").ok());
-  ASSERT_TRUE(sess->Execute(
-                      "INSERT INTO probe_t VALUES (1, 10), (2, 20), (3, 30), "
-                      "(4, 40), (5, 50), (6, 60), (7, 70), (8, 80)")
-                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO probe_t VALUES (1, 10), (2, 20), (3, 30), "
+                    "(4, 40), (5, 50), (6, 60), (7, 70), (8, 80)")
+          .ok());
 
   auto tbl_res = db->catalog()->GetTable("public", "probe_t");
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
@@ -750,7 +754,8 @@ TEST(ExecHardeningTelemetryTest, AddStatsBatchAccumulatesUnderSingleLock) {
   EXPECT_DOUBLE_EQ(table.records[1].elapsed_ms, 0.5);
 }
 
-TEST(ExecHardeningTelemetryTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
+TEST(ExecHardeningTelemetryTest,
+     SequentialAndStreamingLocalTelemetryFlushOnce) {
   const std::vector<ColumnSchema> schema{
       {"k", LogicalType{TypeId::INT4}},
       {"v", LogicalType{TypeId::INT4}},
@@ -774,9 +779,8 @@ TEST(ExecHardeningTelemetryTest, SequentialAndStreamingLocalTelemetryFlushOnce) 
         std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)));
     return std::make_unique<PhysicalFilter>(
-        std::move(pred),
-        std::vector<LogicalType>{LogicalType{TypeId::INT4},
-                                 LogicalType{TypeId::INT4}});
+        std::move(pred), std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                                  LogicalType{TypeId::INT4}});
   };
 
   auto make_proj = []() {
@@ -786,9 +790,8 @@ TEST(ExecHardeningTelemetryTest, SequentialAndStreamingLocalTelemetryFlushOnce) 
     exprs.push_back(
         std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}));
     return std::make_unique<PhysicalProjection>(
-        std::move(exprs),
-        std::vector<LogicalType>{LogicalType{TypeId::INT4},
-                                 LogicalType{TypeId::INT4}});
+        std::move(exprs), std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                                   LogicalType{TypeId::INT4}});
   };
 
   // 1. Sequential `Pipeline::Execute()` flushes exact source/filter/projection

@@ -329,9 +329,8 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
       if (!saw_escape && EqualsIgnoreCaseAscii(token, "null")) {
         elems.push_back(Value::Null(elem_type));
       } else {
-        auto parsed = ParseCompositeTextRec(elem_type, token,
-                                            static_cast<uint8_t>(depth + 1),
-                                            tz);
+        auto parsed = ParseCompositeTextRec(
+            elem_type, token, static_cast<uint8_t>(depth + 1), tz);
         if (!parsed.ok()) {
           return parsed.status();
         }
@@ -373,10 +372,9 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
   const std::string_view inner = s.substr(1, s.size() - 2);
   if (field_defs.empty()) {
     if (!inner.empty()) {
-      return Status::Error(
-          SqlState::INVALID_TEXT_REPRESENTATION,
-          "malformed record literal: too many columns in \"" +
-              std::string(raw) + "\"");
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "malformed record literal: too many columns in \"" +
+                               std::string(raw) + "\"");
     }
     return Value::MakeStruct(struct_type, {});
   }
@@ -392,10 +390,9 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
       // Trailing empty field after final comma, e.g. `(1,)` -> field 1 is NULL.
       values.push_back(Value::Null(ftype));
       if (idx + 1 != field_defs.size()) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "malformed record literal: too few columns in \"" +
-                std::string(raw) + "\"");
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "malformed record literal: too few columns in \"" +
+                                 std::string(raw) + "\"");
       }
       break;
     }
@@ -464,8 +461,8 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
     if (!was_quoted && token.empty()) {
       values.push_back(Value::Null(ftype));
     } else {
-      auto parsed = ParseCompositeTextRec(
-          ftype, token, static_cast<uint8_t>(depth + 1), tz);
+      auto parsed = ParseCompositeTextRec(ftype, token,
+                                          static_cast<uint8_t>(depth + 1), tz);
       if (!parsed.ok()) {
         return parsed.status();
       }
@@ -474,10 +471,9 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
 
     if (idx + 1 < field_defs.size()) {
       if (pos >= inner.size() || inner[pos] != ',') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "malformed record literal: too few columns in \"" +
-                std::string(raw) + "\"");
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "malformed record literal: too few columns in \"" +
+                                 std::string(raw) + "\"");
       }
       ++pos;
     } else {

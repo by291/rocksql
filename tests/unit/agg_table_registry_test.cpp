@@ -65,8 +65,8 @@ Status DummyScalarEval(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Result<FunctionBindResult> DummyAggResolve(
-    const AggregateFunction& /*self*/, const FunctionBindInput& /*input*/) {
+Result<FunctionBindResult> DummyAggResolve(const AggregateFunction& /*self*/,
+                                           const FunctionBindInput& /*input*/) {
   return FunctionBindResult{.return_type = LogicalType{TypeId::INT8}};
 }
 
@@ -163,9 +163,12 @@ TEST(AggTableRegistryTest, AggregateAndTableRegistryValidationAndAtomicity) {
   FunctionRegistry reg;
 
   // 1. Seed one valid scalar, aggregate, and table function.
-  ASSERT_TRUE(reg.TryRegisterScalar(MakeValidScalar("my_scalar", {"sc_alias"})).ok());
-  ASSERT_TRUE(reg.TryRegisterAggregate(MakeValidAgg("my_agg", {"agg_alias"})).ok());
-  ASSERT_TRUE(reg.TryRegisterTable(MakeValidTable("my_tvf", {"tvf_alias"})).ok());
+  ASSERT_TRUE(
+      reg.TryRegisterScalar(MakeValidScalar("my_scalar", {"sc_alias"})).ok());
+  ASSERT_TRUE(
+      reg.TryRegisterAggregate(MakeValidAgg("my_agg", {"agg_alias"})).ok());
+  ASSERT_TRUE(
+      reg.TryRegisterTable(MakeValidTable("my_tvf", {"tvf_alias"})).ok());
 
   // 2. Reject invalid AggregateFunction descriptors atomically.
   {
@@ -202,7 +205,8 @@ TEST(AggTableRegistryTest, AggregateAndTableRegistryValidationAndAtomicity) {
   // 3. Cross-category Scalar <-> Aggregate collisions MUST fail atomically,
   //    leaving neither the canonical name nor earlier aliases registered.
   EXPECT_FALSE(
-      reg.TryRegisterAggregate(MakeValidAgg("my_scalar", {"fresh_agg_a"})).ok());
+      reg.TryRegisterAggregate(MakeValidAgg("my_scalar", {"fresh_agg_a"}))
+          .ok());
   EXPECT_EQ(reg.LookupAggregate("fresh_agg_a"), nullptr);
 
   EXPECT_FALSE(
@@ -246,9 +250,9 @@ TEST(AggTableRegistryTest, AggregateAndTableRegistryValidationAndAtomicity) {
 TEST(AggTableRegistryTest, CustomMockAggregateAndTableRegistration) {
   FunctionRegistry reg;
 
-  ASSERT_TRUE(
-      reg.TryRegisterAggregate(MakeValidAgg("custom_agg", {"c_agg_1", "c_agg_2"}))
-          .ok());
+  ASSERT_TRUE(reg.TryRegisterAggregate(
+                     MakeValidAgg("custom_agg", {"c_agg_1", "c_agg_2"}))
+                  .ok());
   ASSERT_TRUE(
       reg.TryRegisterTable(MakeValidTable("custom_tvf", {"c_tvf_1"})).ok());
 
@@ -473,8 +477,8 @@ TEST(AggTableRegistryTest, BuiltinAggregateCombineAssociativity) {
     Vector va = MakeVectorFromValues(
         LogicalType{TypeId::INT8},
         {Value::MakeInt8(std::numeric_limits<int64_t>::max())});
-    Vector vb = MakeVectorFromValues(LogicalType{TypeId::INT8},
-                                     {Value::MakeInt8(1)});
+    Vector vb =
+        MakeVectorFromValues(LogicalType{TypeId::INT8}, {Value::MakeInt8(1)});
     ASSERT_TRUE(sum_fn->update(a.spec, {&va}, 0, a.mem).ok());
     ASSERT_TRUE(sum_fn->update(b.spec, {&vb}, 0, b.mem).ok());
     Status ovf = sum_fn->combine(a.spec, b.mem, a.mem);
@@ -483,11 +487,11 @@ TEST(AggTableRegistryTest, BuiltinAggregateCombineAssociativity) {
   }
 
   // 4. AVG(INT8 / NUMERIC)
-  check_split_combine(
-      "avg", false, {LogicalType{TypeId::INT8}}, LogicalType{TypeId::FLOAT8},
-      {{Value::MakeInt8(10), Value::MakeInt8(20)}},
-      {{Value::MakeInt8(30), Value::Null(TypeId::INT8)}},
-      Value::MakeFloat8(20.0));
+  check_split_combine("avg", false, {LogicalType{TypeId::INT8}},
+                      LogicalType{TypeId::FLOAT8},
+                      {{Value::MakeInt8(10), Value::MakeInt8(20)}},
+                      {{Value::MakeInt8(30), Value::Null(TypeId::INT8)}},
+                      Value::MakeFloat8(20.0));
 
   check_split_combine(
       "avg", false, {LogicalType::Numeric(10, 2)},
@@ -510,33 +514,29 @@ TEST(AggTableRegistryTest, BuiltinAggregateCombineAssociativity) {
       Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
 
   // 6. STRING_AGG associative join preserving per-row delimiter
-  check_split_combine(
-      "string_agg", false,
-      {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
-      LogicalType{TypeId::TEXT},
-      {{Value::MakeText("a"), Value::MakeText("b")},
-       {Value::MakeText(","), Value::MakeText("-")}},
-      {{Value::MakeText("c"), Value::Null(TypeId::TEXT)},
-       {Value::MakeText(";"), Value::MakeText(":")}},
-      Value::MakeText("a-b;c"));
+  check_split_combine("string_agg", false,
+                      {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+                      LogicalType{TypeId::TEXT},
+                      {{Value::MakeText("a"), Value::MakeText("b")},
+                       {Value::MakeText(","), Value::MakeText("-")}},
+                      {{Value::MakeText("c"), Value::Null(TypeId::TEXT)},
+                       {Value::MakeText(";"), Value::MakeText(":")}},
+                      Value::MakeText("a-b;c"));
 
   // 7. BOOL_AND / BOOL_OR (including empty/all-NULL -> NULL)
-  check_split_combine(
-      "bool_and", false, {LogicalType{TypeId::BOOLEAN}},
-      LogicalType{TypeId::BOOLEAN},
-      {{Value::MakeBool(true), Value::Null(TypeId::BOOLEAN)}},
-      {{Value::MakeBool(true)}}, Value::MakeBool(true));
+  check_split_combine("bool_and", false, {LogicalType{TypeId::BOOLEAN}},
+                      LogicalType{TypeId::BOOLEAN},
+                      {{Value::MakeBool(true), Value::Null(TypeId::BOOLEAN)}},
+                      {{Value::MakeBool(true)}}, Value::MakeBool(true));
 
-  check_split_combine(
-      "bool_and", false, {LogicalType{TypeId::BOOLEAN}},
-      LogicalType{TypeId::BOOLEAN}, {{Value::MakeBool(true)}},
-      {{Value::MakeBool(false)}}, Value::MakeBool(false));
+  check_split_combine("bool_and", false, {LogicalType{TypeId::BOOLEAN}},
+                      LogicalType{TypeId::BOOLEAN}, {{Value::MakeBool(true)}},
+                      {{Value::MakeBool(false)}}, Value::MakeBool(false));
 
-  check_split_combine(
-      "bool_or", false, {LogicalType{TypeId::BOOLEAN}},
-      LogicalType{TypeId::BOOLEAN},
-      {{Value::MakeBool(false), Value::Null(TypeId::BOOLEAN)}},
-      {{Value::MakeBool(true)}}, Value::MakeBool(true));
+  check_split_combine("bool_or", false, {LogicalType{TypeId::BOOLEAN}},
+                      LogicalType{TypeId::BOOLEAN},
+                      {{Value::MakeBool(false), Value::Null(TypeId::BOOLEAN)}},
+                      {{Value::MakeBool(true)}}, Value::MakeBool(true));
 
   check_split_combine(
       "bool_or", false, {LogicalType{TypeId::BOOLEAN}},
@@ -625,17 +625,15 @@ TEST(AggTableRegistryTest, HashAggOverflowDestroysNonTrivialStatesCleanly) {
 
   ASSERT_TRUE(
       env.session
-          ->Execute(
-              "CREATE TABLE big_nums (id INT PRIMARY KEY, grp INT, "
-              "n BIGINT, s TEXT)")
+          ->Execute("CREATE TABLE big_nums (id INT PRIMARY KEY, grp INT, "
+                    "n BIGINT, s TEXT)")
           .ok());
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "INSERT INTO big_nums VALUES "
-              "(1, 1, 9223372036854775807, 'first_heap_allocated_string_value'), "
-              "(2, 1, 1, 'second_heap_allocated_string_value')")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO big_nums VALUES "
+                            "(1, 1, 9223372036854775807, "
+                            "'first_heap_allocated_string_value'), "
+                            "(2, 1, 1, 'second_heap_allocated_string_value')")
+                  .ok());
 
   // Mixing non-trivial states (`STRING_AGG`, `MIN(TEXT)`) with an overflowing
   // `SUM(BIGINT)` must propagate `22003` while RAII-destroying every
@@ -690,8 +688,8 @@ TEST(AggTableRegistryTest,
   EXPECT_EQ(ok_res.value()[0].rows[1][0].GetInt4(), 4);
   EXPECT_EQ(ok_res.value()[0].rows[2][0].GetInt4(), 6);
 
-  auto explain_res =
-      env.session->Execute("EXPLAIN SELECT x FROM generate_series(1, 5) AS g(x)");
+  auto explain_res = env.session->Execute(
+      "EXPLAIN SELECT x FROM generate_series(1, 5) AS g(x)");
   ASSERT_TRUE(explain_res.ok()) << explain_res.status().message();
   std::string explain_text;
   for (const auto& row : explain_res.value()[0].rows) {
@@ -767,10 +765,9 @@ TEST(AggTableRegistryTest,
                     const FunctionContext* /*ctx*/)
       -> Result<std::unique_ptr<TableFuncState>> {
     auto st = std::make_unique<PairState>();
-    st->limit =
-        (evaluated_args.empty() || evaluated_args[0].IsNull())
-            ? 0
-            : evaluated_args[0].GetInt4();
+    st->limit = (evaluated_args.empty() || evaluated_args[0].IsNull())
+                    ? 0
+                    : evaluated_args[0].GetInt4();
     return st;
   };
 
@@ -860,8 +857,8 @@ TEST(AggTableRegistryTest,
       tbl_idx);
   bound_sel->select_list.push_back(BoundSelectItem{
       "label",
-      std::make_unique<BoundColumnRefExpr>(
-          ColumnBinding{tbl_idx, 1}, LogicalType{TypeId::TEXT}, "label"),
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{tbl_idx, 1},
+                                           LogicalType{TypeId::TEXT}, "label"),
   });
 
   auto log_res = Planner::CreateLogicalPlan(*bound_sel);
@@ -1002,8 +999,9 @@ TEST(AggTableRegistryTest,
       Parser::Parse("SELECT BOOL_AND(NOT $1), BOOL_OR($1 AND true) FROM t");
   ASSERT_TRUE(parsed_bool.ok()) << parsed_bool.status().message();
   std::vector<LogicalType> bool_param_types;
-  auto bound_bool = Binder::BindWithParams(
-      *parsed_bool.value()[0], env.db->catalog()->View(), {}, &bool_param_types);
+  auto bound_bool =
+      Binder::BindWithParams(*parsed_bool.value()[0], env.db->catalog()->View(),
+                             {}, &bool_param_types);
   ASSERT_TRUE(bound_bool.ok()) << bound_bool.status().message();
   ASSERT_EQ(bool_param_types.size(), 1u);
   EXPECT_EQ(bool_param_types[0].id, TypeId::BOOLEAN);
@@ -1103,12 +1101,12 @@ TEST(AggTableRegistryTest,
     ScopedAggState serial(
         fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
         LogicalType{TypeId::TEXT});
-    ScopedAggState left(
-        fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
-        LogicalType{TypeId::TEXT});
-    ScopedAggState right(
-        fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
-        LogicalType{TypeId::TEXT});
+    ScopedAggState left(fn, false,
+                        {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+                        LogicalType{TypeId::TEXT});
+    ScopedAggState right(fn, false,
+                         {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+                         LogicalType{TypeId::TEXT});
     for (size_t r = 0; r < 5; ++r) {
       ASSERT_TRUE(
           fn->update(serial.spec, {&vals, &delims}, r, serial.mem).ok());

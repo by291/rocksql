@@ -111,10 +111,7 @@ struct SelectStmt;
 struct WindowDef;
 
 // Unary arithmetic operators.
-enum class UnaryOp {
-  PLUS,
-  MINUS
-};
+enum class UnaryOp { PLUS, MINUS };
 
 // Binary arithmetic, string, pattern, and comparison operators.
 // PostgreSQL `!=` is normalized to `NEQ` alongside `<>`.
@@ -152,17 +149,10 @@ enum class BinaryOp {
 };
 
 // SQL three-valued boolean connectives.
-enum class BoolOp {
-  AND,
-  OR,
-  NOT
-};
+enum class BoolOp { AND, OR, NOT };
 
 // SQL null-testing predicates (never evaluate to NULL themselves).
-enum class NullTestKind {
-  IS_NULL,
-  IS_NOT_NULL
-};
+enum class NullTestKind { IS_NULL, IS_NOT_NULL };
 
 // Base class for all unbound SQL expression nodes.
 struct Expr {
@@ -204,7 +194,9 @@ struct TypeRef {
   bool is_regclass = false;
   bool is_regtype = false;
 
-  [[nodiscard]] bool IsResolved() const noexcept { return resolved.has_value(); }
+  [[nodiscard]] bool IsResolved() const noexcept {
+    return resolved.has_value();
+  }
 
   static TypeRef FromResolved(LogicalType t, bool regclass = false,
                               bool regtype = false) {
@@ -298,9 +290,7 @@ struct NullTestExpr : Expr {
   std::unique_ptr<Expr> arg;
 
   NullTestExpr(NullTestKind kind_in, std::unique_ptr<Expr> expr)
-      : Expr(ExprKind::NULL_TEST),
-        test_kind(kind_in),
-        arg(std::move(expr)) {}
+      : Expr(ExprKind::NULL_TEST), test_kind(kind_in), arg(std::move(expr)) {}
 };
 
 // Explicit type cast (`expr::type` or `CAST(expr AS type)`).
@@ -775,12 +765,7 @@ struct AlterTableStmt : Statement {
 struct SelectStmt;
 
 // Discriminator for unbound `FROM`-clause table expressions.
-enum class TableExprKind {
-  TABLE_REF,
-  SUBQUERY,
-  JOIN,
-  TABLE_FUNC
-};
+enum class TableExprKind { TABLE_REF, SUBQUERY, JOIN, TABLE_FUNC };
 
 // Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,
 // or `JoinTableExpr`).
@@ -862,11 +847,7 @@ struct TableFuncExpr : TableExpr {
 };
 
 // Optional materialization hint on a CTE (`AS [NOT] MATERIALIZED (...)`).
-enum class CteMaterialize {
-  DEFAULT,
-  MATERIALIZED,
-  NOT_MATERIALIZED
-};
+enum class CteMaterialize { DEFAULT, MATERIALIZED, NOT_MATERIALIZED };
 
 // Single Common Table Expression inside a `WITH [RECURSIVE]` clause:
 // `name [(col_alias0, ...)] AS [[NOT] MATERIALIZED] (SELECT ...)`.
@@ -935,13 +916,7 @@ struct LockingClause {
 
 // Discriminator for recursive `GROUP BY` grouping-set specifications parsed
 // from PostgreSQL `GroupingSet`.
-enum class GroupingSetKind {
-  EMPTY,
-  SIMPLE,
-  ROLLUP,
-  CUBE,
-  SETS
-};
+enum class GroupingSetKind { EMPTY, SIMPLE, ROLLUP, CUBE, SETS };
 
 // Recursive grouping-set AST element:
 //   - `EMPTY`: empty grouping set `()`.

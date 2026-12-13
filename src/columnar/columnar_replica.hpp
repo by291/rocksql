@@ -222,9 +222,9 @@ class ColumnarReplica {
   // Returns true iff this replica meets compaction thresholds (`segment_count >=
   // min_segments` or reclaimable deleted rows at `<= safe_gc_ts` reach
   // `delete_ratio_threshold`).
-  [[nodiscard]] bool IsCompactionEligible(
-      uint64_t safe_gc_ts, uint32_t min_segments,
-      double delete_ratio_threshold) const;
+  [[nodiscard]] bool IsCompactionEligible(uint64_t safe_gc_ts,
+                                          uint32_t min_segments,
+                                          double delete_ratio_threshold) const;
 
   // Cooperatively merges current `.pax` segments into one clean segment
   // (physically purging deleted rows strictly where `delete_ts <= safe_gc_ts`
@@ -278,10 +278,10 @@ class ColumnarReplica {
   [[nodiscard]] ColumnarManifest BuildManifestFromSegmentsLocked(
       const std::vector<std::shared_ptr<LiveSegment>>& segments,
       uint64_t new_applied_ts, uint64_t new_generation) const;
-  void PublishSnapshotLocked(
-      std::vector<std::shared_ptr<LiveSegment>> segments,
-      std::shared_ptr<DeltaStore> delta_store, uint64_t new_visible_ts,
-      uint64_t new_applied_ts, uint64_t new_generation);
+  void PublishSnapshotLocked(std::vector<std::shared_ptr<LiveSegment>> segments,
+                             std::shared_ptr<DeltaStore> delta_store,
+                             uint64_t new_visible_ts, uint64_t new_applied_ts,
+                             uint64_t new_generation);
   void AdvanceVisibleTsLocked(uint64_t new_visible_ts);
 
   const uint64_t replica_id_;

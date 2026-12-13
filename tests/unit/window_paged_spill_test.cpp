@@ -60,7 +60,8 @@ namespace {
 // Task 1: Cooperative Wait-Free RootMemoryPool Arbitration & TransferTo
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, MemoryPoolCooperativeArbitrationFloorTransferAndStress) {
+TEST(WindowPagedSpillTest,
+     MemoryPoolCooperativeArbitrationFloorTransferAndStress) {
   constexpr uint64_t kKiB = 1024ULL;
 
   // 1. Unlimited fast path (`max_query_memory_bytes == 0`): zero registration
@@ -153,9 +154,8 @@ TEST(WindowPagedSpillTest, MemoryPoolCooperativeArbitrationFloorTransferAndStres
     EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
 
     // Must NEVER return 0 (`UNLIMITED` sentinel) or drop below `64 KiB` floor!
-    EXPECT_EQ(
-        mgr.ComputeArbitratedBudget(512 * kKiB, 0, MemoryClass::STANDARD),
-        RootMemoryPool::kMinArbitratedWorkMemBytes);
+    EXPECT_EQ(mgr.ComputeArbitratedBudget(512 * kKiB, 0, MemoryClass::STANDARD),
+              RootMemoryPool::kMinArbitratedWorkMemBytes);
     EXPECT_EQ(spill_op.EffectiveWorkMemBytes(), 64 * kKiB);
 
     // Must NOT trigger 1-row thrash while `used + add <= min_floor (64 KiB)`,
@@ -267,7 +267,8 @@ TEST(WindowPagedSpillTest, MemoryPoolCooperativeArbitrationFloorTransferAndStres
 //         CombineWorkerSinks
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombine) {
+TEST(WindowPagedSpillTest,
+     QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombine) {
   const LogicalType kArrText = LogicalType::Array(LogicalType{TypeId::TEXT});
   const LogicalType kStructType = LogicalType::Struct({
       StructField{"a", LogicalType{TypeId::INT4}},
@@ -296,16 +297,16 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
         chunk.data(4).SetNull(i);
         chunk.data(5).SetNull(i);
       } else {
-        chunk.data(1).SetText(i, "payload_" + std::to_string(id) + "_" +
-                                     std::string(64, 'x'));
+        chunk.data(1).SetText(
+            i, "payload_" + std::to_string(id) + "_" + std::string(64, 'x'));
         chunk.data(2).SetNumeric(i, static_cast<Int128>(id) * 100 + 25);
         chunk.data(3).SetTimestampTz(i, 1700000000000000LL + id * 1000LL);
         chunk.data(4).SetArray(
             i, {Value::MakeText("e0_" + std::to_string(id)),
                 Value::Null(TypeId::TEXT), Value::MakeText("e2")});
-        chunk.data(5).SetStruct(
-            i, {Value::MakeInt4(id * 2),
-                Value::MakeText("sf_" + std::to_string(id))});
+        chunk.data(5).SetStruct(i,
+                                {Value::MakeInt4(id * 2),
+                                 Value::MakeText("sf_" + std::to_string(id))});
       }
     }
     chunk.SetCardinality(count);
@@ -369,9 +370,9 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
           EXPECT_TRUE(c.data(4).IsNull(r));
           EXPECT_TRUE(c.data(5).IsNull(r));
         } else {
-          EXPECT_EQ(c.data(1).GetText(r),
-                    "payload_" + std::to_string(expected_id) + "_" +
-                        std::string(64, 'x'));
+          EXPECT_EQ(c.data(1).GetText(r), "payload_" +
+                                              std::to_string(expected_id) +
+                                              "_" + std::string(64, 'x'));
           EXPECT_EQ(c.data(2).GetNumeric(r),
                     static_cast<Int128>(expected_id) * 100 + 25);
           EXPECT_EQ(c.data(3).GetTimestampTz(r),
@@ -463,7 +464,8 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
 // Task 3: Zero-Copy Chunk PG Wire Parity & Materialized Portal Memory Cleanup
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
+TEST(WindowPagedSpillTest,
+     PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
   // 1. Byte-for-byte PG Wire parity between `QueryResult::chunks` and
   //    `QueryResult::rows` across scalar, varlen, numeric, TIMESTAMPTZ (with
   //    explicit non-UTC timezone), ARRAY, and NULLs.
@@ -478,10 +480,8 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
         kArrInt4,
     };
     const std::vector<ColumnSchema> kCols = {
-        ColumnSchema{"id", kTypes[0]},
-        ColumnSchema{"txt", kTypes[1]},
-        ColumnSchema{"num", kTypes[2]},
-        ColumnSchema{"ts", kTypes[3]},
+        ColumnSchema{"id", kTypes[0]},  ColumnSchema{"txt", kTypes[1]},
+        ColumnSchema{"num", kTypes[2]}, ColumnSchema{"ts", kTypes[3]},
         ColumnSchema{"arr", kTypes[4]},
     };
 
@@ -565,8 +565,8 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
   //    `ExecutePortalBatch()` (even BEFORE `ClosePortal()`), and re-executing
   //    the exhausted portal yields 0 rows + `SELECT <N>` command tag.
   {
-    const auto unique_tag =
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto unique_tag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path db_dir =
         std::filesystem::temp_directory_path() /
         ("rocksql_p55a_portal_test_" + unique_tag);
@@ -587,31 +587,29 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     std::unique_ptr<Database> db = std::move(db_res).value();
 
     auto sess = db->CreateSession();
-    ASSERT_TRUE(sess->Execute(
-                        "CREATE TABLE t (id INT PRIMARY KEY, payload TEXT)")
-                    .ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, payload TEXT)")
+            .ok());
 
     // Insert 40 rows with substantial text payloads so materialized portal RAM
     // is unmistakably non-zero in `RootMemoryPool`.
-    ASSERT_TRUE(
-        sess->Execute(
-                "INSERT INTO t "
-                "SELECT g, repeat('z', 256) || g::TEXT "
-                "FROM generate_series(1, 40) AS g")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO t "
+                              "SELECT g, repeat('z', 256) || g::TEXT "
+                              "FROM generate_series(1, 40) AS g")
+                    .ok());
     EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     ASSERT_TRUE(sess->Execute("BEGIN").ok());
-    ASSERT_TRUE(sess->Parse("s1", "SELECT id, payload FROM t ORDER BY id", {})
-                    .ok());
+    ASSERT_TRUE(
+        sess->Parse("s1", "SELECT id, payload FROM t ORDER BY id", {}).ok());
     ASSERT_TRUE(sess->BindText("p1", "s1", {}).ok());
 
     // Fetch first 5 rows -> portal suspends in live streaming state.
     uint64_t fetched = 0;
     wire_detail::PgWireBatchSink sink1;
-    auto batch1 = sess->ExecutePortalBatch("p1", /*max_rows=*/5,
-                                           /*is_first_batch=*/true, &fetched,
-                                           sink1);
+    auto batch1 =
+        sess->ExecutePortalBatch("p1", /*max_rows=*/5,
+                                 /*is_first_batch=*/true, &fetched, sink1);
     ASSERT_TRUE(batch1.ok()) << batch1.status().message();
     EXPECT_TRUE(batch1.value().finished);
     EXPECT_TRUE(batch1.value().suspended);
@@ -627,9 +625,9 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     // Fetch 10 more rows from materialized chunks -> still suspended & tracked.
     uint64_t fetched2 = 0;
     wire_detail::PgWireBatchSink sink2;
-    auto batch2 = sess->ExecutePortalBatch("p1", /*max_rows=*/10,
-                                           /*is_first_batch=*/true, &fetched2,
-                                           sink2);
+    auto batch2 =
+        sess->ExecutePortalBatch("p1", /*max_rows=*/10,
+                                 /*is_first_batch=*/true, &fetched2, sink2);
     ASSERT_TRUE(batch2.ok()) << batch2.status().message();
     EXPECT_TRUE(batch2.value().finished);
     EXPECT_TRUE(batch2.value().suspended);
@@ -663,9 +661,9 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     // Re-executing the exhausted portal MUST still return 0 rows + `SELECT 40`.
     uint64_t re_fetched = 0;
     wire_detail::PgWireBatchSink re_sink;
-    auto re_exec = sess->ExecutePortalBatch("p1", /*max_rows=*/0,
-                                            /*is_first_batch=*/true,
-                                            &re_fetched, re_sink);
+    auto re_exec =
+        sess->ExecutePortalBatch("p1", /*max_rows=*/0,
+                                 /*is_first_batch=*/true, &re_fetched, re_sink);
     ASSERT_TRUE(re_exec.ok()) << re_exec.status().message();
     EXPECT_TRUE(re_exec.value().finished);
     EXPECT_FALSE(re_exec.value().suspended);
@@ -683,14 +681,16 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
 // Task 4: MinMaxState::dynamic_bytes & Byte-Bounded Window Paged Spill Slicing
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
+TEST(WindowPagedSpillTest,
+     MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
   // 1. Verify `MIN` / `MAX` aggregate functions expose `.dynamic_bytes`,
   //    reporting >= 10 KiB for a 10 KiB TEXT payload and 0 for fixed-width INT4.
   for (const char* name : {"min", "max"}) {
     const AggregateFunction* fn =
         FunctionRegistry::Instance().LookupAggregate(name);
     ASSERT_NE(fn, nullptr);
-    ASSERT_NE(fn->dynamic_bytes, nullptr) << "missing dynamic_bytes on " << name;
+    ASSERT_NE(fn->dynamic_bytes, nullptr)
+        << "missing dynamic_bytes on " << name;
 
     // Wide TEXT value -> dynamic_bytes reflects heap string size.
     {
@@ -743,8 +743,8 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
   //    row, NO 64-row minimum blowup!), emits exact rows, leaves 0 `.spill`
   //    files, and returns `RootMemoryPool::QueryCurrentBytes() == 0`.
   {
-    const auto unique_tag =
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto unique_tag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path spill_dir =
         std::filesystem::temp_directory_path() /
         ("rocksql_p55a_win_slice_" + unique_tag);
@@ -761,7 +761,8 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
     RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
     ctx.services.memory_pool = &mgr;
-    ctx.config.work_mem_bytes = 64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
+    ctx.config.work_mem_bytes =
+        64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
     ctx.config.spill_dir = spill_dir.string();
 
     const std::vector<LogicalType> child_types = {
@@ -847,9 +848,10 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
 // Task 5: Out-of-Core Block-Paged Sliding Window Parity & Bounded-RAM Proof
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
-  const auto unique_tag =
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+TEST(WindowPagedSpillTest,
+     OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
+  const auto unique_tag = std::to_string(
+      std::chrono::steady_clock::now().time_since_epoch().count());
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p55a_disk_window_" + unique_tag);
@@ -880,7 +882,8 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
   // separately in `UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit`.
   ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
 
-  auto exec_rows = [&](std::string_view sql) -> std::vector<std::vector<Value>> {
+  auto exec_rows =
+      [&](std::string_view sql) -> std::vector<std::vector<Value>> {
     auto r = sess->Execute(sql);
     EXPECT_TRUE(r.ok()) << "SQL failed: " << sql << " -> "
                         << r.status().message();
@@ -926,21 +929,20 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
   // 1. Wide 4,000-row spilled partition (~1.2 MiB): sliding ROWS + GROUPS +
   //    EXCLUDE + LAG/LEAD + FIRST/LAST/NTH_VALUE + RANK/NTILE + MAX(wide_txt)
   //    + STRING_AGG + FILTER + strict bounded-RAM proof!
-  ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE w_main ("
-              "  id INT PRIMARY KEY, "
-              "  grp INT, "
-              "  val INT, "
-              "  tag TEXT, "
-              "  pad TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE w_main ("
+                            "  id INT PRIMARY KEY, "
+                            "  grp INT, "
+                            "  val INT, "
+                            "  tag TEXT, "
+                            "  pad TEXT)")
+                  .ok());
   {
     auto ins = sess->Execute(
         "INSERT INTO w_main "
         "SELECT g, (g - 1) / 4, (g % 37) - 10, "
         "       't' || (g % 19)::TEXT, "
-        "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 256) || g::TEXT "
+        "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), "
+        "256) || g::TEXT "
         "FROM generate_series(1, 4000) AS g");
     ASSERT_TRUE(ins.ok()) << ins.status().message();
   }
@@ -961,10 +963,8 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
         LogicalType{TypeId::TEXT},
     };
     const std::vector<LogicalType> o_types = {
-        LogicalType{TypeId::INT4},
-        LogicalType{TypeId::INT4},
-        LogicalType{TypeId::TEXT},
-        LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT}, LogicalType{TypeId::INT8},
         LogicalType{TypeId::INT4},
     };
 
@@ -976,10 +976,10 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
       ctx.config.spill_dir = win_spill_dir.string();
 
       std::vector<PhysicalOrderByItem> ob;
-      ob.push_back(PhysicalOrderByItem{
-          std::make_unique<PhysicalColumnRefExpr>(0u,
-                                                  LogicalType{TypeId::INT4}),
-          /*is_desc=*/false, /*nulls_first=*/false});
+      ob.push_back(PhysicalOrderByItem{std::make_unique<PhysicalColumnRefExpr>(
+                                           0u, LogicalType{TypeId::INT4}),
+                                       /*is_desc=*/false,
+                                       /*nulls_first=*/false});
 
       // Window 0: SUM(val) OVER (ORDER BY id ROWS BETWEEN 250 PRECEDING AND
       //           250 FOLLOWING)
@@ -1000,18 +1000,16 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
       w0.win_kind = WindowFuncKind::AGGREGATE;
       w0.agg_func = sum_fn;
       w0.return_type = LogicalType{TypeId::INT8};
-      w0.args.push_back(
-          std::make_unique<PhysicalColumnRefExpr>(1u,
-                                                  LogicalType{TypeId::INT4}));
+      w0.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT4}));
       w0.frame = std::move(f0);
 
       // Window 1: LAG(val, 200, -999) OVER (ORDER BY id)
       PhysicalWindowSpec w1;
       w1.win_kind = WindowFuncKind::LAG;
       w1.return_type = LogicalType{TypeId::INT4};
-      w1.args.push_back(
-          std::make_unique<PhysicalColumnRefExpr>(1u,
-                                                  LogicalType{TypeId::INT4}));
+      w1.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT4}));
       w1.args.push_back(
           std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(200)));
       w1.args.push_back(
@@ -1075,7 +1073,8 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
         << "inmem_peak=" << inmem_peak << " spill_peak=" << spill_peak;
 
     size_t leftover = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(win_spill_dir)) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(win_spill_dir)) {
       (void)entry;
       ++leftover;
     }
@@ -1085,89 +1084,95 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
   // 1b. Full SQL parity: multi-page ROWS, EXCLUDE TIES / CURRENT ROW / GROUP,
   //     GROUPS cross-page, LAG/LEAD, FIRST/LAST/NTH_VALUE, STRING_AGG,
   //     MAX(wide_text), FILTER, ranking functions.
-  check_parity(
-      "sliding_rows_exclude_nav_agg",
-      "SELECT id, "
-      "  SUM(val) FILTER (WHERE val > 0) OVER ("
-      "    ORDER BY grp ROWS BETWEEN 150 PRECEDING AND 150 FOLLOWING EXCLUDE TIES), "
-      "  MAX(pad) OVER ("
-      "    ORDER BY grp ROWS BETWEEN 80 PRECEDING AND 80 FOLLOWING), "
-      "  STRING_AGG(tag, ',') OVER ("
-      "    ORDER BY grp ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW), "
-      "  LAG(val, 180, -77) OVER (ORDER BY grp), "
-      "  LEAD(val, 180, -88) OVER (ORDER BY grp), "
-      "  FIRST_VALUE(id) OVER ("
-      "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW), "
-      "  LAST_VALUE(id) OVER ("
-      "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP), "
-      "  NTH_VALUE(id, 3) OVER ("
-      "    ORDER BY grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS), "
-      "  RANK() OVER (ORDER BY grp), "
-      "  DENSE_RANK() OVER (ORDER BY grp), "
-      "  CUME_DIST() OVER (ORDER BY grp), "
-      "  PERCENT_RANK() OVER (ORDER BY grp), "
-      "  NTILE(7) OVER (ORDER BY grp) "
-      "FROM w_main ORDER BY id");
+  check_parity("sliding_rows_exclude_nav_agg",
+               "SELECT id, "
+               "  SUM(val) FILTER (WHERE val > 0) OVER ("
+               "    ORDER BY grp ROWS BETWEEN 150 PRECEDING AND 150 FOLLOWING "
+               "EXCLUDE TIES), "
+               "  MAX(pad) OVER ("
+               "    ORDER BY grp ROWS BETWEEN 80 PRECEDING AND 80 FOLLOWING), "
+               "  STRING_AGG(tag, ',') OVER ("
+               "    ORDER BY grp ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING "
+               "EXCLUDE CURRENT ROW), "
+               "  LAG(val, 180, -77) OVER (ORDER BY grp), "
+               "  LEAD(val, 180, -88) OVER (ORDER BY grp), "
+               "  FIRST_VALUE(id) OVER ("
+               "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING "
+               "EXCLUDE CURRENT ROW), "
+               "  LAST_VALUE(id) OVER ("
+               "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING "
+               "EXCLUDE GROUP), "
+               "  NTH_VALUE(id, 3) OVER ("
+               "    ORDER BY grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING "
+               "EXCLUDE NO OTHERS), "
+               "  RANK() OVER (ORDER BY grp), "
+               "  DENSE_RANK() OVER (ORDER BY grp), "
+               "  CUME_DIST() OVER (ORDER BY grp), "
+               "  PERCENT_RANK() OVER (ORDER BY grp), "
+               "  NTILE(7) OVER (ORDER BY grp) "
+               "FROM w_main ORDER BY id");
 
   // 2. Constant multi-page peer group (`ORDER BY const`): verifies O(1)
   //    `crossing_peer_bounds_` without forward lookahead page thrashing.
-  check_parity(
-      "constant_multipage_peer_group",
-      "SELECT id, "
-      "  COUNT(*) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP), "
-      "  SUM(val) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES), "
-      "  CUME_DIST() OVER (ORDER BY (id * 0)), "
-      "  DENSE_RANK() OVER (ORDER BY (id * 0)) "
-      "FROM w_main WHERE id <= 2500 ORDER BY id");
+  check_parity("constant_multipage_peer_group",
+               "SELECT id, "
+               "  COUNT(*) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW "
+               "AND CURRENT ROW EXCLUDE GROUP), "
+               "  SUM(val) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW "
+               "AND CURRENT ROW EXCLUDE TIES), "
+               "  CUME_DIST() OVER (ORDER BY (id * 0)), "
+               "  DENSE_RANK() OVER (ORDER BY (id * 0)) "
+               "FROM w_main WHERE id <= 2500 ORDER BY id");
 
   // 3. RANGE frames: FLOAT8 with NaN, +Inf, -Inf, NULL (mixed-NULL boundary
   //    pages, ASC/DESC, NULLS FIRST/LAST) + temporal DATE +/- INT4!
+  ASSERT_TRUE(sess->Execute("CREATE TABLE w_range ("
+                            "  id INT PRIMARY KEY, "
+                            "  f DOUBLE PRECISION, "
+                            "  d DATE, "
+                            "  val INT, "
+                            "  pad TEXT)")
+                  .ok());
   ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE w_range ("
-              "  id INT PRIMARY KEY, "
-              "  f DOUBLE PRECISION, "
-              "  d DATE, "
-              "  val INT, "
-              "  pad TEXT)")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO w_range "
-              "SELECT g, "
-              "  CASE "
-              "    WHEN g % 17 = 0 THEN NULL "
-              "    WHEN g % 29 = 0 THEN 'NaN'::DOUBLE PRECISION "
-              "    WHEN g % 31 = 0 THEN 'Infinity'::DOUBLE PRECISION "
-              "    WHEN g % 37 = 0 THEN '-Infinity'::DOUBLE PRECISION "
-              "    ELSE (g::DOUBLE PRECISION) * 0.5 "
-              "  END, "
-              "  CASE WHEN g % 19 = 0 THEN NULL ELSE DATE '2024-01-01' + (g % 90) END, "
-              "  g % 13, "
-              "  repeat('R', 200) "
-              "FROM generate_series(1, 1500) AS g")
+      sess->Execute("INSERT INTO w_range "
+                    "SELECT g, "
+                    "  CASE "
+                    "    WHEN g % 17 = 0 THEN NULL "
+                    "    WHEN g % 29 = 0 THEN 'NaN'::DOUBLE PRECISION "
+                    "    WHEN g % 31 = 0 THEN 'Infinity'::DOUBLE PRECISION "
+                    "    WHEN g % 37 = 0 THEN '-Infinity'::DOUBLE PRECISION "
+                    "    ELSE (g::DOUBLE PRECISION) * 0.5 "
+                    "  END, "
+                    "  CASE WHEN g % 19 = 0 THEN NULL ELSE DATE '2024-01-01' + "
+                    "(g % 90) END, "
+                    "  g % 13, "
+                    "  repeat('R', 200) "
+                    "FROM generate_series(1, 1500) AS g")
           .ok());
 
-  check_parity(
-      "range_float8_nan_inf_nulls_first_asc",
-      "SELECT id, "
-      "  SUM(val) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING), "
-      "  COUNT(*) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING EXCLUDE CURRENT ROW) "
-      "FROM w_range ORDER BY id");
+  check_parity("range_float8_nan_inf_nulls_first_asc",
+               "SELECT id, "
+               "  SUM(val) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 "
+               "PRECEDING AND 5.0 FOLLOWING), "
+               "  COUNT(*) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 "
+               "PRECEDING AND 5.0 FOLLOWING EXCLUDE CURRENT ROW) "
+               "FROM w_range ORDER BY id");
 
-  check_parity(
-      "range_float8_nan_inf_nulls_last_desc",
-      "SELECT id, "
-      "  SUM(val) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING), "
-      "  COUNT(*) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING EXCLUDE TIES) "
-      "FROM w_range ORDER BY id");
+  check_parity("range_float8_nan_inf_nulls_last_desc",
+               "SELECT id, "
+               "  SUM(val) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 "
+               "PRECEDING AND 5.0 FOLLOWING), "
+               "  COUNT(*) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 "
+               "PRECEDING AND 5.0 FOLLOWING EXCLUDE TIES) "
+               "FROM w_range ORDER BY id");
 
-  check_parity(
-      "range_date_temporal_nulls_first",
-      "SELECT id, "
-      "  SUM(val) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 3 FOLLOWING), "
-      "  FIRST_VALUE(val) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) "
-      "FROM w_range ORDER BY id");
+  check_parity("range_date_temporal_nulls_first",
+               "SELECT id, "
+               "  SUM(val) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 3 "
+               "PRECEDING AND 3 FOLLOWING), "
+               "  FIRST_VALUE(val) OVER (ORDER BY d ASC NULLS FIRST RANGE "
+               "BETWEEN 2 PRECEDING AND 2 FOLLOWING) "
+               "FROM w_range ORDER BY id");
 
   // 4. Error SQLSTATEs (`22013`, `2201G`, `22014`) & early `LIMIT` cleanup
   //    under spilled paged mode (`work_mem = '64KB'`).
@@ -1175,7 +1180,8 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 
   {
     auto r_22013 = sess->Execute(
-        "SELECT SUM(val) OVER (ORDER BY id ROWS BETWEEN (id - 500) PRECEDING AND CURRENT ROW) "
+        "SELECT SUM(val) OVER (ORDER BY id ROWS BETWEEN (id - 500) PRECEDING "
+        "AND CURRENT ROW) "
         "FROM w_main");
     ASSERT_FALSE(r_22013.ok());
     EXPECT_EQ(r_22013.status().sql_state(),
@@ -1185,7 +1191,8 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 
   {
     auto r_2201g = sess->Execute(
-        "SELECT NTILE(CASE WHEN id = 1000 THEN 0 ELSE 4 END) OVER (ORDER BY id), "
+        "SELECT NTILE(CASE WHEN id = 1000 THEN 0 ELSE 4 END) OVER (ORDER BY "
+        "id), "
         "       LAG(val, 5) OVER (ORDER BY id) "
         "FROM w_main");
     ASSERT_FALSE(r_2201g.ok());
@@ -1207,12 +1214,12 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 
   // Early `LIMIT 10` over a spilled sliding window must return exact rows and
   // clean up all tracked RAM & spill files immediately.
-  check_parity(
-      "early_limit_spilled_sliding",
-      "SELECT id, "
-      "  SUM(val) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING), "
-      "  LAG(val, 50, -1) OVER (ORDER BY id) "
-      "FROM w_main ORDER BY id LIMIT 10");
+  check_parity("early_limit_spilled_sliding",
+               "SELECT id, "
+               "  SUM(val) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND "
+               "100 FOLLOWING), "
+               "  LAG(val, 50, -1) OVER (ORDER BY id) "
+               "FROM w_main ORDER BY id LIMIT 10");
 }
 
 // Regression test for the unified paged Window evaluator over SpillEngine:
@@ -1223,9 +1230,10 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 //      and releases 100% of tracked bytes on `Close()`.
 //   3. Parallel partition-aligned `SortSource -> Window` with `SpillEngine`
 //      spill + early `LIMIT` cleans up all blocks and spill files cleanly.
-TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
-  const auto unique_tag =
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+TEST(WindowPagedSpillTest,
+     UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
+  const auto unique_tag = std::to_string(
+      std::chrono::steady_clock::now().time_since_epoch().count());
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p55a_unified_win_" + unique_tag);
@@ -1313,13 +1321,12 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
 
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE w_mono ("
-                      "  id INT PRIMARY KEY, "
-                      "  part_k INT, "
-                      "  peer_k INT, "
-                      "  val INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE w_mono ("
+                            "  id INT PRIMARY KEY, "
+                            "  part_k INT, "
+                            "  peer_k INT, "
+                            "  val INT, "
+                            "  pad TEXT)")
                   .ok());
 
   // 2,400 rows across 4 partitions, with wide 220-byte padding and only 6
@@ -1352,8 +1359,10 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
   // prefix + `COUNT(*) FILTER (WHERE ...)` whole-partition aggregate.
   const std::string mono_sql =
       "SELECT id, "
-      "  SUM(val) OVER (ORDER BY peer_k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-      "  SUM(val) OVER (ORDER BY peer_k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "  SUM(val) OVER (ORDER BY peer_k RANGE BETWEEN UNBOUNDED PRECEDING AND "
+      "CURRENT ROW), "
+      "  SUM(val) OVER (ORDER BY peer_k, id ROWS BETWEEN UNBOUNDED PRECEDING "
+      "AND CURRENT ROW), "
       "  COUNT(*) FILTER (WHERE val > 0) OVER (), "
       "  DENSE_RANK() OVER (ORDER BY peer_k) "
       "FROM w_mono WHERE part_k = 0 ORDER BY id";
@@ -1366,7 +1375,8 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
   // Parallel partition-aligned `SortSource -> Window` with spill + early LIMIT.
   const std::string parallel_limit_sql =
       "SELECT id, part_k, "
-      "  SUM(val) OVER (PARTITION BY part_k ORDER BY peer_k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "  SUM(val) OVER (PARTITION BY part_k ORDER BY peer_k RANGE BETWEEN "
+      "UNBOUNDED PRECEDING AND CURRENT ROW), "
       "  LAG(val, 25, -555) OVER (PARTITION BY part_k ORDER BY peer_k, id) "
       "FROM w_mono ORDER BY id LIMIT 15";
 
@@ -1376,11 +1386,11 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
   EXPECT_EQ(spilled_par, expected_par);
 
   // Confirm zero leftover `.spill` files after all runs.
-  const std::filesystem::path live_spill_dir(
-      db->spill_engine()->spill_dir());
+  const std::filesystem::path live_spill_dir(db->spill_engine()->spill_dir());
   size_t leftover = 0;
   if (std::filesystem::exists(live_spill_dir)) {
-    for (const auto& entry : std::filesystem::directory_iterator(live_spill_dir)) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(live_spill_dir)) {
       (void)entry;
       ++leftover;
     }
@@ -1413,36 +1423,30 @@ TEST(WindowPagedSpillTest,
 
   auto sess = db->CreateSession();
 
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE tbm_left ("
-                      "  id INT PRIMARY KEY, "
-                      "  k INT, "
-                      "  v INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE tbm_left ("
+                            "  id INT PRIMARY KEY, "
+                            "  k INT, "
+                            "  v INT, "
+                            "  pad TEXT)")
                   .ok());
-  ASSERT_TRUE(sess->Execute(
-                      "CREATE TABLE tbm_right ("
-                      "  id INT PRIMARY KEY, "
-                      "  k INT, "
-                      "  v INT, "
-                      "  pad TEXT)")
+  ASSERT_TRUE(sess->Execute("CREATE TABLE tbm_right ("
+                            "  id INT PRIMARY KEY, "
+                            "  k INT, "
+                            "  v INT, "
+                            "  pad TEXT)")
                   .ok());
 
   // 1,600 wide rows per table (~400 KiB raw payload each) so `work_mem = 64KB`
   // guarantees Grace-Hash spill on `HashJoin` and Partition-Freeze spill on
   // `HashAgg` (including `COUNT(DISTINCT ...)`).
-  ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO tbm_left "
-              "SELECT g, g % 800, g % 97, repeat('L', 240) "
-              "FROM generate_series(1, 1600) AS g")
-          .ok());
-  ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO tbm_right "
-              "SELECT g, g % 800, g % 53, repeat('R', 240) "
-              "FROM generate_series(1, 1600) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO tbm_left "
+                            "SELECT g, g % 800, g % 97, repeat('L', 240) "
+                            "FROM generate_series(1, 1600) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO tbm_right "
+                            "SELECT g, g % 800, g % 53, repeat('R', 240) "
+                            "FROM generate_series(1, 1600) AS g")
+                  .ok());
 
   auto assert_clean_resources = [&](std::string_view label) {
     const auto st = db->spill_engine()->GetStats();
@@ -1517,11 +1521,11 @@ TEST(WindowPagedSpillTest,
             before_hj_par.total_spilled_bytes_raw);
 
   const auto before_hj_limit = db->spill_engine()->GetStats();
-  const auto hj_limit = run_sql(
-      "64KB", 0,
-      "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
-      "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k LIMIT 7",
-      "hj_spill_limit");
+  const auto hj_limit =
+      run_sql("64KB", 0,
+              "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
+              "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k LIMIT 7",
+              "hj_spill_limit");
   const auto after_hj_limit = db->spill_engine()->GetStats();
   EXPECT_EQ(hj_limit.size(), 7u);
   EXPECT_GT(after_hj_limit.total_spilled_bytes_disk,
@@ -1564,10 +1568,10 @@ TEST(WindowPagedSpillTest,
             before_ha_par.total_spilled_bytes_raw);
 
   const auto before_ha_limit = db->spill_engine()->GetStats();
-  const auto ha_limit = run_sql(
-      "64KB", 0,
-      "SELECT k, pad, COUNT(*) FROM tbm_left GROUP BY k, pad LIMIT 5",
-      "ha_spill_limit");
+  const auto ha_limit =
+      run_sql("64KB", 0,
+              "SELECT k, pad, COUNT(*) FROM tbm_left GROUP BY k, pad LIMIT 5",
+              "ha_spill_limit");
   const auto after_ha_limit = db->spill_engine()->GetStats();
   EXPECT_EQ(ha_limit.size(), 5u);
   EXPECT_GT(after_ha_limit.total_spilled_bytes_disk,
@@ -1576,8 +1580,7 @@ TEST(WindowPagedSpillTest,
             before_ha_limit.total_spilled_bytes_raw);
 
   // Confirm zero leftover `.spill` files after all spilled join & agg runs.
-  const std::filesystem::path live_spill_dir(
-      db->spill_engine()->spill_dir());
+  const std::filesystem::path live_spill_dir(db->spill_engine()->spill_dir());
   size_t leftover = 0;
   if (std::filesystem::exists(live_spill_dir)) {
     for (const auto& entry :

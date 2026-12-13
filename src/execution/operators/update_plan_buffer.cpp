@@ -132,15 +132,19 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
                           engine, &spill_scratch_pool_);
 }
 
-PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept { Reset(); }
+PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept {
+  Reset();
+}
 
 Status PhysicalUpdate::UpdatePlanBuffer::Append(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
     std::span<const Value> extra_returning_vals) {
   RowMutationPlan plan;
-  plan.old_pk_key = detail::EncodePkFromRowValues(*table_, old_row, old_pk_vals);
-  plan.new_pk_key = detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
+  plan.old_pk_key =
+      detail::EncodePkFromRowValues(*table_, old_row, old_pk_vals);
+  plan.new_pk_key =
+      detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
   plan.new_encoded_row =
       RowCodec::EncodeLiveRow(table_->schema_version, new_row);
 
@@ -166,12 +170,11 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   plan.old_idx.reserve(k);
   plan.new_idx.reserve(k);
   for (size_t j = 0; j < k; ++j) {
-    const IndexCatalogEntry& idx =
-        table_->indexes[affected_index_indices_[j]];
-    detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-        write_sid, idx, old_row, *old_pk_vals);
-    detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-        write_sid, idx, new_row, *new_pk_vals);
+    const IndexCatalogEntry& idx = table_->indexes[affected_index_indices_[j]];
+    detail::EncodedIndexRecord old_rec =
+        detail::EncodeIndexRecordFromRow(write_sid, idx, old_row, *old_pk_vals);
+    detail::EncodedIndexRecord new_rec =
+        detail::EncodeIndexRecordFromRow(write_sid, idx, new_row, *new_pk_vals);
 
     if (old_rec.key != new_rec.key) {
       delta_projected_bytes +=
@@ -196,10 +199,10 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
         projected_write_bytes_ > max_write_bytes_ - base_bytes ||
         delta_projected_bytes >
             max_write_bytes_ - base_bytes - projected_write_bytes_) {
-      return Status::Errorf(
-          SqlState::CONFIGURATION_LIMIT_EXCEEDED,
-          "transaction write buffer exceeded txn_max_write_bytes limit ({} bytes)",
-          max_write_bytes_);
+      return Status::Errorf(SqlState::CONFIGURATION_LIMIT_EXCEEDED,
+                            "transaction write buffer exceeded "
+                            "txn_max_write_bytes limit ({} bytes)",
+                            max_write_bytes_);
     }
   }
 
@@ -216,10 +219,9 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   // and in `Finalize()` Step B0 before locking destination PKs.
   if (modifies_pk_) {
     if (!target_mem_.insert(plan.new_pk_key).second) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              table_->table_name + "_pkey\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               table_->table_name + "_pkey\"");
     }
     target_mem_bytes_ += kSetNodeOverheadBytes + plan.new_pk_key.size();
   }
@@ -232,10 +234,9 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
     if (!target_mem_.insert(new_rec.key).second) {
       const IndexCatalogEntry& idx =
           table_->indexes[affected_index_indices_[j]];
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" + idx.index_name +
-              "\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               idx.index_name + "\"");
     }
     target_mem_bytes_ += kSetNodeOverheadBytes + new_rec.key.size();
   }
@@ -263,8 +264,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   return MaybeSpill();
 }
 
-Status PhysicalUpdate::UpdatePlanBuffer::CheckIntraStatementDuplicates()
-    const {
+Status PhysicalUpdate::UpdatePlanBuffer::CheckIntraStatementDuplicates() const {
   if (!target_spill_.HasRuns()) {
     return Status::Ok();
   }
@@ -383,16 +383,14 @@ uint32_t PhysicalUpdate::UpdatePlanBuffer::ConstraintTagForKey(
 Status PhysicalUpdate::UpdatePlanBuffer::BuildUniqueViolationFromTag(
     uint32_t tag) const {
   if (tag == kPkConstraintTag) {
-    return Status::Error(
-        SqlState::UNIQUE_VIOLATION,
-        "duplicate key value violates unique constraint \"" +
-            table_->table_name + "_pkey\"");
+    return Status::Error(SqlState::UNIQUE_VIOLATION,
+                         "duplicate key value violates unique constraint \"" +
+                             table_->table_name + "_pkey\"");
   }
   if (tag < table_->indexes.size()) {
-    return Status::Error(
-        SqlState::UNIQUE_VIOLATION,
-        "duplicate key value violates unique constraint \"" +
-            table_->indexes[tag].index_name + "\"");
+    return Status::Error(SqlState::UNIQUE_VIOLATION,
+                         "duplicate key value violates unique constraint \"" +
+                             table_->indexes[tag].index_name + "\"");
   }
   return Status::Error(SqlState::UNIQUE_VIOLATION,
                        "duplicate key value violates unique constraint");

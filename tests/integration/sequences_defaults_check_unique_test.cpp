@@ -118,8 +118,8 @@ TEST(SequencesDefaultsCheckUniqueTest,
   //    `SELECT nextval('s_multi') FROM generate_series(1, 10)` MUST evaluate
   //    once per row and yield 10 distinct consecutive values 1..10.
   env.MustExec("CREATE SEQUENCE s_multi");
-  auto multi_res = env.MustExec(
-      "SELECT nextval('s_multi') FROM generate_series(1, 10)");
+  auto multi_res =
+      env.MustExec("SELECT nextval('s_multi') FROM generate_series(1, 10)");
   ASSERT_EQ(multi_res.rows.size(), 10u);
   for (int64_t i = 0; i < 10; ++i) {
     EXPECT_EQ(multi_res.rows[static_cast<size_t>(i)][0].GetInt8(), i + 1);
@@ -202,9 +202,8 @@ TEST(SequencesDefaultsCheckUniqueTest,
       // Fresh session must get `55000` on `currval` even though main session
       // already called `nextval`.
       auto pre = sess->Execute("SELECT currval('s_multi')");
-      if (pre.ok() ||
-          pre.status().sql_state() !=
-              SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) {
+      if (pre.ok() || pre.status().sql_state() !=
+                          SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) {
         any_error.store(true);
         return;
       }
@@ -332,13 +331,11 @@ TEST(SequencesDefaultsCheckUniqueTest,
   EXPECT_EQ(i1.rows[0][2].GetInt4(), 7);
 
   // Explicit non-DEFAULT value into `ALWAYS` without `OVERRIDING` -> `428C9`.
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_ident (id, val) VALUES (999, 1)")
+                .sql_state(),
+            SqlState::GENERATED_ALWAYS);
   EXPECT_EQ(
-      env.ExecStatus("INSERT INTO t_ident (id, val) VALUES (999, 1)")
-          .sql_state(),
-      SqlState::GENERATED_ALWAYS);
-  EXPECT_EQ(
-      env.ExecStatus("INSERT INTO t_ident (id, val) SELECT 999, 1")
-          .sql_state(),
+      env.ExecStatus("INSERT INTO t_ident (id, val) SELECT 999, 1").sql_state(),
       SqlState::GENERATED_ALWAYS);
   EXPECT_EQ(
       env.ExecStatus("UPDATE t_ident SET id = 999 WHERE id = 100").sql_state(),
@@ -393,28 +390,24 @@ TEST(SequencesDefaultsCheckUniqueTest,
   env.MustExec("INSERT INTO t_chk (id, a, b) VALUES (2, NULL, NULL)");
 
   // Violation on plain `INSERT` -> `23514`.
-  EXPECT_EQ(
-      env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (3, -1, 20)")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
-  EXPECT_EQ(
-      env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (3, 2, 3)")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (3, -1, 20)")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (3, 2, 3)")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // Proposed-row `CHECK` MUST run BEFORE `ON CONFLICT DO NOTHING` probing!
   // Row `id = 1` already exists, yet `a = -5` violates `CHECK` -> MUST return
   // `23514`, NOT silently succeed with `INSERT 0 0`.
-  EXPECT_EQ(env.ExecStatus(
-                   "INSERT INTO t_chk (id, a, b) VALUES (1, -5, 20) "
-                   "ON CONFLICT (id) DO NOTHING")
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (1, -5, 20) "
+                           "ON CONFLICT (id) DO NOTHING")
                 .sql_state(),
             SqlState::CHECK_VIOLATION);
 
   // `ON CONFLICT DO UPDATE` violating `CHECK` -> `23514`.
-  EXPECT_EQ(env.ExecStatus(
-                   "INSERT INTO t_chk (id, a, b) VALUES (1, 5, 6) "
-                   "ON CONFLICT (id) DO UPDATE SET a = -1")
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_chk (id, a, b) VALUES (1, 5, 6) "
+                           "ON CONFLICT (id) DO UPDATE SET a = -1")
                 .sql_state(),
             SqlState::CHECK_VIOLATION);
 
@@ -427,38 +420,36 @@ TEST(SequencesDefaultsCheckUniqueTest,
   EXPECT_EQ(r_upsert_def.rows[0][1].GetInt4(), 6);
 
   // `UPDATE` fast path (non-PK) violating `CHECK` -> `23514`.
-  EXPECT_EQ(
-      env.ExecStatus("UPDATE t_chk SET b = -5 WHERE id = 1").sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("UPDATE t_chk SET b = -5 WHERE id = 1").sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // `UPDATE` PK-shifting slow path violating `CHECK` -> `23514`.
-  EXPECT_EQ(
-      env.ExecStatus("UPDATE t_chk SET id = 99, a = -1 WHERE id = 1")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(env.ExecStatus("UPDATE t_chk SET id = 99, a = -1 WHERE id = 1")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // 4. `CREATE TABLE` validation errors:
   //    - non-bool `CHECK` -> `42804`
   //    - aggregate in `CHECK` / `DEFAULT` -> `42803`
   //    - subquery in `CHECK` / `DEFAULT` -> `0A000`
   //    - stray `DEFAULT` in `SELECT` -> `42601`
-  EXPECT_EQ(env.ExecStatus("CREATE TABLE bad1 (a INT CHECK (a + 1))")
-                .sql_state(),
-            SqlState::DATATYPE_MISMATCH);
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE bad1 (a INT CHECK (a + 1))").sql_state(),
+      SqlState::DATATYPE_MISMATCH);
   EXPECT_EQ(env.ExecStatus("CREATE TABLE bad2 (a INT CHECK (COUNT(a) > 0))")
                 .sql_state(),
             SqlState::GROUPING_ERROR);
-  EXPECT_EQ(env.ExecStatus("CREATE TABLE bad3 (a INT DEFAULT SUM(1))")
+  EXPECT_EQ(
+      env.ExecStatus("CREATE TABLE bad3 (a INT DEFAULT SUM(1))").sql_state(),
+      SqlState::GROUPING_ERROR);
+  EXPECT_EQ(
+      env.ExecStatus(
+             "CREATE TABLE bad4 (a INT CHECK (a IN (SELECT id FROM t_chk)))")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(env.ExecStatus("CREATE TABLE bad5 (a INT DEFAULT (SELECT 1))")
                 .sql_state(),
-            SqlState::GROUPING_ERROR);
-  EXPECT_EQ(
-      env.ExecStatus("CREATE TABLE bad4 (a INT CHECK (a IN (SELECT id FROM t_chk)))")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(
-      env.ExecStatus("CREATE TABLE bad5 (a INT DEFAULT (SELECT 1))")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+            SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(env.ExecStatus("SELECT DEFAULT").sql_state(),
             SqlState::SYNTAX_ERROR);
 
@@ -475,14 +466,12 @@ TEST(SequencesDefaultsCheckUniqueTest,
 
   env.MustExec(
       "INSERT INTO t_uq (email, tenant, code) VALUES ('a@b.c', 1, 'k1')");
-  EXPECT_EQ(env.ExecStatus(
-                   "INSERT INTO t_uq (email, tenant, code) "
-                   "VALUES ('a@b.c', 2, 'k2')")
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_uq (email, tenant, code) "
+                           "VALUES ('a@b.c', 2, 'k2')")
                 .sql_state(),
             SqlState::UNIQUE_VIOLATION);
-  EXPECT_EQ(env.ExecStatus(
-                   "INSERT INTO t_uq (email, tenant, code) "
-                   "VALUES ('x@y.z', 1, 'k1')")
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_uq (email, tenant, code) "
+                           "VALUES ('x@y.z', 1, 'k1')")
                 .sql_state(),
             SqlState::UNIQUE_VIOLATION);
 
@@ -535,8 +524,7 @@ TEST(SequencesDefaultsCheckUniqueTest,
             SqlState::UNDEFINED_TABLE);
 }
 
-TEST(SequencesDefaultsCheckUniqueTest,
-     PgCatalogMetadataAndPsqlIntrospection) {
+TEST(SequencesDefaultsCheckUniqueTest, PgCatalogMetadataAndPsqlIntrospection) {
   P22aTestDb env("pg_catalog_introspection");
 
   env.MustExec(
@@ -580,7 +568,8 @@ TEST(SequencesDefaultsCheckUniqueTest,
       "   FROM pg_catalog.pg_attrdef d "
       "   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef) "
       "FROM pg_catalog.pg_attribute a "
-      "WHERE a.attrelid = " + std::to_string(inv_oid) +
+      "WHERE a.attrelid = " +
+      std::to_string(inv_oid) +
       "  AND a.attnum > 0 AND NOT a.attisdropped "
       "ORDER BY a.attnum");
   ASSERT_EQ(cols.rows.size(), 6u);
@@ -619,8 +608,8 @@ TEST(SequencesDefaultsCheckUniqueTest,
   auto cons = env.MustExec(
       "SELECT conname, contype, pg_catalog.pg_get_constraintdef(oid) "
       "FROM pg_catalog.pg_constraint "
-      "WHERE conrelid = " + std::to_string(inv_oid) +
-      " ORDER BY contype, conname");
+      "WHERE conrelid = " +
+      std::to_string(inv_oid) + " ORDER BY contype, conname");
   ASSERT_EQ(cons.rows.size(), 5u);
 
   // `'c'` constraints: `chk_price`, `inv_qty_check`
@@ -647,10 +636,9 @@ TEST(SequencesDefaultsCheckUniqueTest,
   EXPECT_EQ(cons.rows[4][2].GetText(), "UNIQUE (qty, price)");
 
   // Unknown OID returns NULL from `pg_get_constraintdef`.
-  EXPECT_TRUE(
-      env.MustExec("SELECT pg_catalog.pg_get_constraintdef(999999999)")
-          .rows[0][0]
-          .IsNull());
+  EXPECT_TRUE(env.MustExec("SELECT pg_catalog.pg_get_constraintdef(999999999)")
+                  .rows[0][0]
+                  .IsNull());
 
   // Standalone `CREATE UNIQUE INDEX` still works with `ON CONFLICT ON CONSTRAINT`.
   env.MustExec("INSERT INTO inv (sku, price) VALUES ('s1', 50)");
@@ -719,8 +707,8 @@ TEST(SequencesDefaultsCheckUniqueTest, EdgeCasesAndRegressions) {
   // Important #2: Quoted/mixed-case/apostrophe `SERIAL` table & column names
   // ---------------------------------------------------------------------------
   env.MustExec("CREATE TABLE \"Orders\" (\"Id\" SERIAL PRIMARY KEY, v INT)");
-  auto r_q1 =
-      env.MustExec("INSERT INTO \"Orders\" (v) VALUES (10), (20) RETURNING \"Id\"");
+  auto r_q1 = env.MustExec(
+      "INSERT INTO \"Orders\" (v) VALUES (10), (20) RETURNING \"Id\"");
   ASSERT_EQ(r_q1.rows.size(), 2u);
   EXPECT_EQ(r_q1.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(r_q1.rows[1][0].GetInt4(), 2);
@@ -769,26 +757,24 @@ TEST(SequencesDefaultsCheckUniqueTest, EdgeCasesAndRegressions) {
   // ---------------------------------------------------------------------------
   // Important #5: Constraint-name uniqueness across PK, UNIQUE, and CHECK
   // ---------------------------------------------------------------------------
-  EXPECT_EQ(
-      env.ExecStatus(
-             "CREATE TABLE dup_c1 (id INT PRIMARY KEY, "
-             "CONSTRAINT dup_c1_pkey CHECK (id > 0))")
-          .sql_state(),
-      SqlState::DUPLICATE_OBJECT);
-  EXPECT_EQ(
-      env.ExecStatus(
-             "CREATE TABLE dup_c2 (a INT, CONSTRAINT c_same UNIQUE (a), "
-             "CONSTRAINT c_same CHECK (a > 0))")
-          .sql_state(),
-      SqlState::DUPLICATE_OBJECT);
+  EXPECT_EQ(env.ExecStatus("CREATE TABLE dup_c1 (id INT PRIMARY KEY, "
+                           "CONSTRAINT dup_c1_pkey CHECK (id > 0))")
+                .sql_state(),
+            SqlState::DUPLICATE_OBJECT);
+  EXPECT_EQ(env.ExecStatus(
+                   "CREATE TABLE dup_c2 (a INT, CONSTRAINT c_same UNIQUE (a), "
+                   "CONSTRAINT c_same CHECK (a > 0))")
+                .sql_state(),
+            SqlState::DUPLICATE_OBJECT);
 
   // ---------------------------------------------------------------------------
   // Minor #1: `::regclass` unescaping `""` -> `"`
   // ---------------------------------------------------------------------------
   env.MustExec("CREATE SEQUENCE \"q\"\"seq\"");
-  EXPECT_EQ(
-      env.MustExec("SELECT nextval('\"q\"\"seq\"'::regclass)").rows[0][0].GetInt8(),
-      1);
+  EXPECT_EQ(env.MustExec("SELECT nextval('\"q\"\"seq\"'::regclass)")
+                .rows[0][0]
+                .GetInt8(),
+            1);
 
   // ---------------------------------------------------------------------------
   // Minor #5: `ALTER SEQUENCE` direction flip flushes `seq_val` on disk

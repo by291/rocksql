@@ -118,11 +118,10 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   auto db = std::move(db_res.value());
 
   auto setup = std::make_unique<Session>(db.get());
-  ASSERT_TRUE(
-      setup
-          ->Execute("CREATE TABLE rj_ev ("
-                    "id INT PRIMARY KEY, grp INT, ts INT, pad TEXT)")
-          .ok());
+  ASSERT_TRUE(setup
+                  ->Execute("CREATE TABLE rj_ev ("
+                            "id INT PRIMARY KEY, grp INT, ts INT, pad TEXT)")
+                  .ok());
   ASSERT_TRUE(
       setup
           ->Execute("CREATE TABLE rj_win ("
@@ -133,11 +132,10 @@ TEST(RangeAsOfJoinRfIntegrationTest,
           ->Execute("CREATE TABLE asof_t ("
                     "sym INT, ts INT, tid INT, PRIMARY KEY (sym, ts, tid))")
           .ok());
-  ASSERT_TRUE(
-      setup
-          ->Execute("CREATE TABLE asof_q ("
-                    "sym INT, ts INT, px INT, PRIMARY KEY (sym, ts))")
-          .ok());
+  ASSERT_TRUE(setup
+                  ->Execute("CREATE TABLE asof_q ("
+                            "sym INT, ts INT, px INT, PRIMARY KEY (sym, ts))")
+                  .ok());
 
   ASSERT_TRUE(
       setup
@@ -148,24 +146,21 @@ TEST(RangeAsOfJoinRfIntegrationTest,
           .ok());
   ASSERT_TRUE(
       setup
-          ->Execute(
-              "INSERT INTO rj_win "
-              "SELECT g, g % 5, (g * 3) % 450, ((g * 3) % 450) + 18, "
-              "       repeat('W', 160) || g::TEXT "
-              "FROM generate_series(1, 220) AS g")
+          ->Execute("INSERT INTO rj_win "
+                    "SELECT g, g % 5, (g * 3) % 450, ((g * 3) % 450) + 18, "
+                    "       repeat('W', 160) || g::TEXT "
+                    "FROM generate_series(1, 220) AS g")
           .ok());
-  ASSERT_TRUE(
-      setup
-          ->Execute("INSERT INTO asof_t "
-                    "SELECT (g % 8) + 1, (g * 5) % 400, g "
-                    "FROM generate_series(1, 320) AS g")
-          .ok());
-  ASSERT_TRUE(
-      setup
-          ->Execute("INSERT INTO asof_q "
-                    "SELECT (g % 8) + 1, (g * 3), g * 10 "
-                    "FROM generate_series(1, 200) AS g")
-          .ok());
+  ASSERT_TRUE(setup
+                  ->Execute("INSERT INTO asof_t "
+                            "SELECT (g % 8) + 1, (g * 5) % 400, g "
+                            "FROM generate_series(1, 320) AS g")
+                  .ok());
+  ASSERT_TRUE(setup
+                  ->Execute("INSERT INTO asof_q "
+                            "SELECT (g % 8) + 1, (g * 3), g * 10 "
+                            "FROM generate_series(1, 200) AS g")
+                  .ok());
 
   ASSERT_TRUE(setup->Execute("ANALYZE rj_ev").ok());
   ASSERT_TRUE(setup->Execute("ANALYZE rj_win").ok());
@@ -186,7 +181,8 @@ TEST(RangeAsOfJoinRfIntegrationTest,
       ") q ON true";
 
   // Verify specialized physical plans and establish baseline reference results.
-  const std::string rj_plan = ExplainText(setup.get(), rj_sql, /*analyze=*/true);
+  const std::string rj_plan =
+      ExplainText(setup.get(), rj_sql, /*analyze=*/true);
   EXPECT_NE(rj_plan.find("RangeJoin"), std::string::npos) << rj_plan;
 
   const std::string asof_plan =
@@ -221,8 +217,8 @@ TEST(RangeAsOfJoinRfIntegrationTest,
       auto r1 = ExecRows(sess.get(), rj_sql);
       if (r1.size() != 1u || r1[0][0] != rj_ref[0][0] ||
           r1[0][1] != rj_ref[0][1]) {
-        statuses[tid] =
-            Status::Error(SqlState::INTERNAL_ERROR, "RangeJoin parity mismatch");
+        statuses[tid] = Status::Error(SqlState::INTERNAL_ERROR,
+                                      "RangeJoin parity mismatch");
         return;
       }
 
@@ -261,39 +257,34 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   auto sess_a = std::make_unique<Session>(db.get());
   auto sess_b = std::make_unique<Session>(db.get());
 
-  ASSERT_TRUE(
-      sess_a
-          ->Execute("CREATE TABLE mv_dim (k1 INT, k2 INT, tag TEXT, "
-                    "PRIMARY KEY (k1, k2))")
-          .ok());
-  ASSERT_TRUE(
-      sess_a
-          ->Execute("CREATE TABLE mv_fact ("
-                    "id INT PRIMARY KEY, k1 INT, k2 INT, val INT)")
-          .ok());
-  ASSERT_TRUE(
-      sess_a
-          ->Execute("CREATE TABLE mv_mid ("
-                    "mid INT PRIMARY KEY, k1 INT, weight INT)")
-          .ok());
+  ASSERT_TRUE(sess_a
+                  ->Execute("CREATE TABLE mv_dim (k1 INT, k2 INT, tag TEXT, "
+                            "PRIMARY KEY (k1, k2))")
+                  .ok());
+  ASSERT_TRUE(sess_a
+                  ->Execute("CREATE TABLE mv_fact ("
+                            "id INT PRIMARY KEY, k1 INT, k2 INT, val INT)")
+                  .ok());
+  ASSERT_TRUE(sess_a
+                  ->Execute("CREATE TABLE mv_mid ("
+                            "mid INT PRIMARY KEY, k1 INT, weight INT)")
+                  .ok());
 
-  ASSERT_TRUE(
-      sess_a
-          ->Execute("INSERT INTO mv_dim VALUES "
-                    "(10, 1, 'a'), (20, 2, 'b'), (30, 3, 'c')")
-          .ok());
+  ASSERT_TRUE(sess_a
+                  ->Execute("INSERT INTO mv_dim VALUES "
+                            "(10, 1, 'a'), (20, 2, 'b'), (30, 3, 'c')")
+                  .ok());
   ASSERT_TRUE(
       sess_a
           ->Execute("INSERT INTO mv_fact "
                     "SELECT g, ((g - 1) % 200) + 1, ((g - 1) % 7) + 1, g * 2 "
                     "FROM generate_series(1, 3000) AS g")
           .ok());
-  ASSERT_TRUE(
-      sess_a
-          ->Execute("INSERT INTO mv_mid "
-                    "SELECT g, ((g - 1) % 200) + 1, g % 7 "
-                    "FROM generate_series(1, 1600) AS g")
-          .ok());
+  ASSERT_TRUE(sess_a
+                  ->Execute("INSERT INTO mv_mid "
+                            "SELECT g, ((g - 1) % 200) + 1, g % 7 "
+                            "FROM generate_series(1, 1600) AS g")
+                  .ok());
 
   ASSERT_TRUE(sess_a->Execute("ANALYZE mv_dim").ok());
   ASSERT_TRUE(sess_a->Execute("ANALYZE mv_fact").ok());
@@ -376,16 +367,16 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   EXPECT_NE(idx_buf.find("(storage: cache_hit="), std::string::npos) << idx_buf;
   EXPECT_NE(idx_buf.find("multiget="), std::string::npos) << idx_buf;
 
-  const std::string lim_buf = ExplainText(
-      sess.get(), "SELECT id, body FROM b_t LIMIT 3", true, true);
+  const std::string lim_buf =
+      ExplainText(sess.get(), "SELECT id, body FROM b_t LIMIT 3", true, true);
   EXPECT_NE(lim_buf.find("(storage: cache_hit="), std::string::npos) << lim_buf;
   EXPECT_EQ(lim_buf.find("read=0B"), std::string::npos) << lim_buf;
 
   // 2. Spilled Sort `raw=` + ` (ratio=X.Xx)` under `work_mem = '64KB'`.
   ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
-  const std::string spill_buf = ExplainText(
-      sess.get(), "SELECT id, body FROM b_t ORDER BY body DESC, id", true,
-      true);
+  const std::string spill_buf =
+      ExplainText(sess.get(), "SELECT id, body FROM b_t ORDER BY body DESC, id",
+                  true, true);
   EXPECT_NE(spill_buf.find("spill="), std::string::npos) << spill_buf;
   EXPECT_NE(spill_buf.find("raw="), std::string::npos) << spill_buf;
   EXPECT_NE(spill_buf.find(" (ratio="), std::string::npos) << spill_buf;
@@ -411,8 +402,9 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   const size_t lr_pos = waiter_buf.find("LockRows");
   ASSERT_NE(lr_pos, std::string::npos) << waiter_buf;
   const size_t lr_end = waiter_buf.find('\n', lr_pos);
-  const std::string lr_line = waiter_buf.substr(
-      lr_pos, lr_end == std::string::npos ? std::string::npos : lr_end - lr_pos);
+  const std::string lr_line =
+      waiter_buf.substr(lr_pos, lr_end == std::string::npos ? std::string::npos
+                                                            : lr_end - lr_pos);
   EXPECT_NE(lr_line.find("lock="), std::string::npos) << lr_line;
   EXPECT_EQ(lr_line.find("lock=0.00ms"), std::string::npos) << lr_line;
 

@@ -13,8 +13,7 @@ namespace rocksql {
 
 PhysicalProjection::PhysicalProjection(
     std::vector<std::unique_ptr<PhysicalExpr>> expressions,
-    std::vector<LogicalType> output_types,
-    const ExecContext* exec_ctx)
+    std::vector<LogicalType> output_types, const ExecContext* exec_ctx)
     : expressions_(std::move(expressions)),
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx),
@@ -37,7 +36,7 @@ PhysicalProjection::PhysicalProjection(
 }
 
 Result<OperatorResult> PhysicalProjection::Execute(const DataChunk& input,
-                                                 DataChunk* output) {
+                                                   DataChunk* output) {
   if (output == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

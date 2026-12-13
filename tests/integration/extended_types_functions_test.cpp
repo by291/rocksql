@@ -36,8 +36,7 @@ namespace {
 class ExtendedTypesFunctionsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info =
-        ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
@@ -60,8 +59,8 @@ class ExtendedTypesFunctionsTest : public ::testing::Test {
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
     auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  error: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                          << "\n  error: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -129,8 +128,8 @@ TEST_F(ExtendedTypesFunctionsTest, FiveNewTypesStorageIndexesAndAggregates) {
   EXPECT_TRUE(std::find(durs.begin(), durs.end(), "1 mon") != durs.end());
   EXPECT_TRUE(std::find(durs.begin(), durs.end(), "30 days") != durs.end());
 
-  QueryResult json_qr = ExecOk(
-      *sess, "SELECT meta FROM events WHERE meta = '{\"v\": 1}'::jsonb");
+  QueryResult json_qr =
+      ExecOk(*sess, "SELECT meta FROM events WHERE meta = '{\"v\": 1}'::jsonb");
   ASSERT_EQ(json_qr.rows.size(), 2u);
   std::vector<std::string> metas = {json_qr.rows[0][0].ToPgText(),
                                     json_qr.rows[1][0].ToPgText()};
@@ -146,7 +145,8 @@ TEST_F(ExtendedTypesFunctionsTest, FiveNewTypesStorageIndexesAndAggregates) {
             "20 days 00:50:00");
   EXPECT_EQ(ScalarText(*sess, "SELECT MIN(id) FROM events"),
             "00000000-0000-4000-8000-000000000001");
-  EXPECT_EQ(ScalarText(*sess, "SELECT MAX(payload) FROM events"), "\\xdeadbeef");
+  EXPECT_EQ(ScalarText(*sess, "SELECT MAX(payload) FROM events"),
+            "\\xdeadbeef");
 
   sess.reset();
 }
@@ -200,16 +200,14 @@ TEST_F(ExtendedTypesFunctionsTest, TimeZoneGucPlanCacheAndTemporalArithmetic) {
   EXPECT_EQ(ScalarText(*sess, "SHOW TIME ZONE"), "UTC");
 
   // `AT TIME ZONE` both directions.
-  EXPECT_EQ(
-      ScalarText(
-          *sess,
-          "SELECT TIMESTAMPTZ '2026-06-15 00:00:00+00' AT TIME ZONE 'Asia/Shanghai'"),
-      "2026-06-15 08:00:00");
-  EXPECT_EQ(
-      ScalarText(
-          *sess,
-          "SELECT TIMESTAMP '2026-06-15 08:00:00' AT TIME ZONE 'Asia/Shanghai'"),
-      "2026-06-15 00:00:00+00");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT TIMESTAMPTZ '2026-06-15 00:00:00+00' AT TIME "
+                       "ZONE 'Asia/Shanghai'"),
+            "2026-06-15 08:00:00");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT TIMESTAMP '2026-06-15 08:00:00' AT TIME ZONE "
+                       "'Asia/Shanghai'"),
+            "2026-06-15 00:00:00+00");
 
   // Temporal arithmetic & `42725` on ambiguous `timestamp - 'literal'`.
   EXPECT_EQ(ScalarText(*sess, "SELECT DATE '2026-01-31' + INTERVAL '1 month'"),
@@ -229,8 +227,9 @@ TEST_F(ExtendedTypesFunctionsTest, TimeZoneGucPlanCacheAndTemporalArithmetic) {
   // Transaction vs statement clock consistency.
   ExecOk(*sess, "BEGIN");
   EXPECT_EQ(ScalarText(*sess, "SELECT now() = transaction_timestamp()"), "t");
-  EXPECT_EQ(ScalarText(*sess, "SELECT clock_timestamp() >= statement_timestamp()"),
-            "t");
+  EXPECT_EQ(
+      ScalarText(*sess, "SELECT clock_timestamp() >= statement_timestamp()"),
+      "t");
   ExecOk(*sess, "COMMIT");
 
   sess.reset();
@@ -245,24 +244,24 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
 
   // ->, ->>, #>, #>>
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT '{"a": {"b": [10, 20, "hi"]}}'::jsonb -> 'a' -> 'b' ->> -1)"),
+      ScalarText(
+          *sess,
+          R"(SELECT '{"a": {"b": [10, 20, "hi"]}}'::jsonb -> 'a' -> 'b' ->> -1)"),
       "hi");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT '{"a": {"b": [10, 20, "hi"]}}'::jsonb #>> ARRAY['a', 'b', '1'])"),
+      ScalarText(
+          *sess,
+          R"(SELECT '{"a": {"b": [10, 20, "hi"]}}'::jsonb #>> ARRAY['a', 'b', '1'])"),
       "20");
-  EXPECT_EQ(
-      ScalarText(*sess, R"(SELECT '{"x": null}'::jsonb ->> 'x')"),
-      "<NULL>");
+  EXPECT_EQ(ScalarText(*sess, R"(SELECT '{"x": null}'::jsonb ->> 'x')"),
+            "<NULL>");
 
   // @>, <@ (including PG top-level array-contains-scalar vs nested array!)
   EXPECT_EQ(ScalarText(*sess, R"(SELECT '[1, 2, 3]'::jsonb @> '2'::jsonb)"),
             "t");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT '{"a": [1, 2]}'::jsonb @> '{"a": 1}'::jsonb)"),
-      "f");
+  EXPECT_EQ(ScalarText(*sess,
+                       R"(SELECT '{"a": [1, 2]}'::jsonb @> '{"a": 1}'::jsonb)"),
+            "f");
   EXPECT_EQ(
       ScalarText(*sess,
                  R"(SELECT '{"a": 1, "b": 2}'::jsonb @> '{"a": 1.0}'::jsonb)"),
@@ -275,10 +274,8 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
   // ?, ?|, ?&, ||, -, #-
   EXPECT_EQ(ScalarText(*sess, R"(SELECT '{"a": 1, "b": 2}'::jsonb ? 'a')"),
             "t");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT '{"a": 1}'::jsonb ?| ARRAY['b', 'a'])"),
-      "t");
+  EXPECT_EQ(ScalarText(*sess, R"(SELECT '{"a": 1}'::jsonb ?| ARRAY['b', 'a'])"),
+            "t");
   EXPECT_EQ(
       ScalarText(*sess,
                  R"(SELECT '{"a": 1, "b": 2}'::jsonb ?& ARRAY['a', 'b'])"),
@@ -287,21 +284,22 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
       ScalarText(*sess,
                  R"(SELECT '{"a": 1}'::jsonb || '{"b": 2, "a": 9}'::jsonb)"),
       R"({"a": 9, "b": 2})");
-  EXPECT_EQ(
-      ScalarText(*sess, R"(SELECT '{"a": 1, "b": 2}'::jsonb - 'a')"),
-      R"({"b": 2})");
+  EXPECT_EQ(ScalarText(*sess, R"(SELECT '{"a": 1, "b": 2}'::jsonb - 'a')"),
+            R"({"b": 2})");
   EXPECT_EQ(ScalarText(*sess, R"(SELECT '[10, 20, 30]'::jsonb - 1)"),
             "[10, 30]");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT '{"a": {"b": 1, "c": 2}}'::jsonb #- ARRAY['a', 'b'])"),
+      ScalarText(
+          *sess,
+          R"(SELECT '{"a": {"b": 1, "c": 2}}'::jsonb #- ARRAY['a', 'b'])"),
       R"({"a": {"c": 2}})");
 
   // All 10 JSONB functions & strictness rules!
   EXPECT_EQ(ScalarText(*sess, R"(SELECT jsonb_typeof('{"a":1}'::jsonb))"),
             "object");
-  EXPECT_EQ(ScalarText(*sess, R"(SELECT jsonb_array_length('[1, 2, 3]'::jsonb))"),
-            "3");
+  EXPECT_EQ(
+      ScalarText(*sess, R"(SELECT jsonb_array_length('[1, 2, 3]'::jsonb))"),
+      "3");
   EXPECT_EQ(ScalarText(*sess, "SELECT jsonb_build_object('k', 1, 'n', NULL)"),
             R"({"k": 1, "n": null})");
   EXPECT_EQ(ScalarText(*sess, "SELECT jsonb_build_array(1, NULL, true, 'x')"),
@@ -309,24 +307,29 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
   EXPECT_EQ(ScalarText(*sess, "SELECT to_jsonb(NULL::int4)"), "<NULL>");
   EXPECT_EQ(ScalarText(*sess, "SELECT to_jsonb('hello'::text)"), R"("hello")");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT jsonb_extract_path_text('{"u":{"name":"alice"}}'::jsonb, 'u', 'name'))"),
+      ScalarText(
+          *sess,
+          R"(SELECT jsonb_extract_path_text('{"u":{"name":"alice"}}'::jsonb, 'u', 'name'))"),
       "alice");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['b'], '2'::jsonb))"),
+      ScalarText(
+          *sess,
+          R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['b'], '2'::jsonb))"),
       R"({"a": 1, "b": 2})");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['b'], '2'::jsonb, false))"),
+      ScalarText(
+          *sess,
+          R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['b'], '2'::jsonb, false))"),
       R"({"a": 1})");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['a'], NULL::jsonb))"),
+      ScalarText(
+          *sess,
+          R"(SELECT jsonb_set('{"a": 1}'::jsonb, ARRAY['a'], NULL::jsonb))"),
       "<NULL>");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 R"(SELECT jsonb_strip_nulls('{"a": 1, "b": null, "c": [null, 2]}'::jsonb))"),
+      ScalarText(
+          *sess,
+          R"(SELECT jsonb_strip_nulls('{"a": 1, "b": null, "c": [null, 2]}'::jsonb))"),
       R"({"a": 1, "c": [null, 2]})");
 
   // Error SQLSTATEs: NULL key -> 22004, odd args -> 22023, non-array -> 22023.
@@ -334,8 +337,9 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
             SqlState::NULL_VALUE_NOT_ALLOWED);
   EXPECT_EQ(ExecErr(*sess, "SELECT jsonb_build_object('a')").sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(ExecErr(*sess, R"(SELECT jsonb_array_length('{}'::jsonb))").sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecErr(*sess, R"(SELECT jsonb_array_length('{}'::jsonb))").sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
 
   sess.reset();
 }
@@ -344,36 +348,38 @@ TEST_F(ExtendedTypesFunctionsTest, JsonbOperatorsAndFunctions) {
 // 4. High-Frequency Date/Time, String/Bytea/UUID & Math Functions
 // =============================================================================
 
-TEST_F(ExtendedTypesFunctionsTest, HighFrequencyDateStringByteaAndMathFunctions) {
+TEST_F(ExtendedTypesFunctionsTest,
+       HighFrequencyDateStringByteaAndMathFunctions) {
   auto sess = db_->CreateSession();
 
   // --- Date/Time Functions ---------------------------------------------------
+  EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(isoyear FROM DATE '2021-01-01')"),
+            "2020");
+  EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(week FROM DATE '2021-01-01')"),
+            "53");
   EXPECT_EQ(
-      ScalarText(*sess, "SELECT EXTRACT(isoyear FROM DATE '2021-01-01')"),
-      "2020");
-  EXPECT_EQ(
-      ScalarText(*sess, "SELECT EXTRACT(week FROM DATE '2021-01-01')"), "53");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT EXTRACT(epoch FROM TIMESTAMPTZ '1970-01-01 00:01:00+00')"),
+      ScalarText(
+          *sess,
+          "SELECT EXTRACT(epoch FROM TIMESTAMPTZ '1970-01-01 00:01:00+00')"),
       "60");
   EXPECT_EQ(
       ScalarText(*sess,
                  "SELECT date_trunc('month', TIMESTAMP '2026-07-19 14:22:33')"),
       "2026-07-01 00:00:00");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT age(TIMESTAMP '2026-03-01 00:00:00', TIMESTAMP '2025-01-15 00:00:00')"),
-      "1 year 1 mon 14 days");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT age(TIMESTAMP '2026-03-01 00:00:00', TIMESTAMP "
+                       "'2025-01-15 00:00:00')"),
+            "1 year 1 mon 14 days");
   EXPECT_EQ(ScalarText(*sess, "SELECT make_date(2026, 12, 1)"), "2026-12-01");
-  EXPECT_EQ(ScalarText(*sess, "SELECT make_timestamp(2026, 12, 1, 8, 30, 45.5)"),
-            "2026-12-01 08:30:45.5");
+  EXPECT_EQ(
+      ScalarText(*sess, "SELECT make_timestamp(2026, 12, 1, 8, 30, 45.5)"),
+      "2026-12-01 08:30:45.5");
   EXPECT_EQ(ScalarText(*sess, "SELECT make_interval(1, 2, 1, 3, 4, 5, 6)"),
             "1 year 2 mons 10 days 04:05:06");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT to_char(TIMESTAMP '2026-07-04 15:09:05', 'YYYY/MM/DD HH24:MI:SS FMMonth Dy')"),
-      "2026/07/04 15:09:05 July Sat");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT to_char(TIMESTAMP '2026-07-04 15:09:05', "
+                       "'YYYY/MM/DD HH24:MI:SS FMMonth Dy')"),
+            "2026/07/04 15:09:05 July Sat");
 
   // --- String, Bytea & UUID Functions ----------------------------------------
   EXPECT_EQ(ScalarText(*sess, "SELECT substr('你好世界', 2, 2)"), "好世");
@@ -395,8 +401,9 @@ TEST_F(ExtendedTypesFunctionsTest, HighFrequencyDateStringByteaAndMathFunctions)
   EXPECT_EQ(ScalarText(*sess, "SELECT initcap('hello WORLD_foo')"),
             "Hello World_Foo");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT regexp_replace('foo12bar34', '([0-9]+)', '[\\1]', 'g')"),
+      ScalarText(
+          *sess,
+          "SELECT regexp_replace('foo12bar34', '([0-9]+)', '[\\1]', 'g')"),
       "foo[12]bar[34]");
 
   EXPECT_EQ(ScalarText(*sess, "SELECT length('\\x010203'::bytea)"), "3");
@@ -404,8 +411,9 @@ TEST_F(ExtendedTypesFunctionsTest, HighFrequencyDateStringByteaAndMathFunctions)
   EXPECT_EQ(ScalarText(*sess, "SELECT get_byte('\\x0a0b0c'::bytea, 1)"), "11");
   EXPECT_EQ(ScalarText(*sess, "SELECT set_byte('\\x0a0b0c'::bytea, 1, 255)"),
             "\\x0aff0c");
-  EXPECT_EQ(ScalarText(*sess, "SELECT encode(decode('SGVsbG8=', 'base64'), 'hex')"),
-            "48656c6c6f");
+  EXPECT_EQ(
+      ScalarText(*sess, "SELECT encode(decode('SGVsbG8=', 'base64'), 'hex')"),
+      "48656c6c6f");
   EXPECT_EQ(ScalarText(*sess, "SELECT gen_random_uuid() <> gen_random_uuid()"),
             "t");
 
@@ -424,8 +432,10 @@ TEST_F(ExtendedTypesFunctionsTest, HighFrequencyDateStringByteaAndMathFunctions)
             "1200");
   EXPECT_EQ(ScalarText(*sess, "SELECT trunc(123.456::numeric(10,3), 1)"),
             "123.4");
-  EXPECT_EQ(ScalarText(*sess, "SELECT ceil(1.2::numeric(10,2)), floor(1.8::numeric(10,2))"),
-            "2");
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 "SELECT ceil(1.2::numeric(10,2)), floor(1.8::numeric(10,2))"),
+      "2");
   EXPECT_EQ(ScalarText(*sess, "SELECT power(2, 10)"), "1024");
   EXPECT_EQ(ScalarText(*sess, "SELECT sqrt(81)"), "9");
   EXPECT_EQ(ScalarText(*sess, "SELECT mod(17, 5)"), "2");
@@ -465,40 +475,37 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
 
   // Finding #2 (High): Year-boundary POSIX DST rules (southern hemisphere and
   // extended negative hours crossing Jan 1).
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT TIMESTAMPTZ '2025-12-31 15:45:00+00' "
-                 "AT TIME ZONE 'SGT-8SDT,M3.1.0/0,J1/0:30'"),
-      "2025-12-31 23:45:00");
-  EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT TIMESTAMPTZ '2022-12-31 21:30:00+00' "
-                 "AT TIME ZONE 'FOO-2FDT,M1.1.0/-1,M10.1.0/0'"),
-      "2023-01-01 00:30:00");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT TIMESTAMPTZ '2025-12-31 15:45:00+00' "
+                       "AT TIME ZONE 'SGT-8SDT,M3.1.0/0,J1/0:30'"),
+            "2025-12-31 23:45:00");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT TIMESTAMPTZ '2022-12-31 21:30:00+00' "
+                       "AT TIME ZONE 'FOO-2FDT,M1.1.0/-1,M10.1.0/0'"),
+            "2023-01-01 00:30:00");
 
   // Finding #3 (High): Extreme `INTERVAL` text literals return `22003` cleanly
   // without `std::llround` / signed overflow UB.
-  EXPECT_EQ(ExecErr(*sess, "SELECT INTERVAL '99999999999999999999 us'")
-                .sql_state(),
-            SqlState::NUMERIC_OUT_OF_RANGE);
-  EXPECT_EQ(ExecErr(*sess, "SELECT INTERVAL 'P100000000000000000000Y'")
-                .sql_state(),
-            SqlState::NUMERIC_OUT_OF_RANGE);
   EXPECT_EQ(
-      ExecErr(*sess,
-              "SELECT INTERVAL '2000000000:00:00 2000000000:00:00'")
+      ExecErr(*sess, "SELECT INTERVAL '99999999999999999999 us'").sql_state(),
+      SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(
+      ExecErr(*sess, "SELECT INTERVAL 'P100000000000000000000Y'").sql_state(),
+      SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(
+      ExecErr(*sess, "SELECT INTERVAL '2000000000:00:00 2000000000:00:00'")
           .sql_state(),
       SqlState::NUMERIC_OUT_OF_RANGE);
 
   // Finding #4 & #10 (High/Low): Large `DATE` values (`make_date(400000, 1, 1)`)
   // never overflow `pg_days * kUsecsPerDay` in `EXTRACT` / `to_char`, and
   // `1 BC` (`make_date(-1, 1, 1)`) reports `EXTRACT(YEAR) = -1`.
-  EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(YEAR FROM make_date(400000, 1, 1))"),
-            "400000");
   EXPECT_EQ(
-      ScalarText(*sess,
-                 "SELECT to_char(make_date(400000, 1, 1), 'YYYY-MM-DD')"),
-      "400000-01-01");
+      ScalarText(*sess, "SELECT EXTRACT(YEAR FROM make_date(400000, 1, 1))"),
+      "400000");
+  EXPECT_EQ(ScalarText(*sess,
+                       "SELECT to_char(make_date(400000, 1, 1), 'YYYY-MM-DD')"),
+            "400000-01-01");
   EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(YEAR FROM make_date(-1, 1, 1))"),
             "-1");
   EXPECT_EQ(
@@ -508,15 +515,15 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
   // Finding #5 (High): `jsonb_set` rejects unbraced non-array path strings
   // with `22P02`.
   EXPECT_EQ(
-      ExecErr(*sess,
-              R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'not_an_array', '2'::jsonb))")
+      ExecErr(
+          *sess,
+          R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'not_an_array', '2'::jsonb))")
           .sql_state(),
       SqlState::INVALID_TEXT_REPRESENTATION);
-  EXPECT_EQ(
-      ExecErr(*sess,
-              R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'a b', '2'::jsonb))")
-          .sql_state(),
-      SqlState::INVALID_TEXT_REPRESENTATION);
+  EXPECT_EQ(ExecErr(*sess,
+                    R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'a b', '2'::jsonb))")
+                .sql_state(),
+            SqlState::INVALID_TEXT_REPRESENTATION);
 
   // Finding #7 (Medium): `to_char(INTERVAL '-5 minutes', 'HH24:MI:SS')`
   // preserves the negative sign even when `hours == 0`.
@@ -527,8 +534,9 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
   // Finding #8 (Medium): `MayRaiseRuntimeError` blocks `FALSE AND (...)` from
   // swallowing `22P02` errors on faulting JSONB path/key operators.
   EXPECT_EQ(
-      ExecErr(*sess,
-              R"(SELECT FALSE AND ('{"a": 1}'::jsonb #> 'not_an_array' IS NOT NULL))")
+      ExecErr(
+          *sess,
+          R"(SELECT FALSE AND ('{"a": 1}'::jsonb #> 'not_an_array' IS NOT NULL))")
           .sql_state(),
       SqlState::INVALID_TEXT_REPRESENTATION);
 

@@ -38,8 +38,9 @@ namespace rocksql {
 // Collects all logical `ColumnBinding` values referenced inside `expr` (both
 // local `BoundColumnRefExpr::binding` and `BoundSubqueryExpr::outer_col_bindings`
 // for correlated subqueries).
-void CollectReferencedBindings(const BoundExpr* expr,
-                               ankerl::unordered_dense::set<ColumnBinding>* out_bindings);
+void CollectReferencedBindings(
+    const BoundExpr* expr,
+    ankerl::unordered_dense::set<ColumnBinding>* out_bindings);
 
 // Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
@@ -188,8 +189,7 @@ class Optimizer {
 [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
 CollectBoundStatementTables(const BoundStatement& stmt);
 
-void PruneColumnsInPlan(LogicalPlanNode* root,
-                        const CatalogView& catalog = {});
+void PruneColumnsInPlan(LogicalPlanNode* root, const CatalogView& catalog = {});
 
 // -----------------------------------------------------------------------------
 // Order-Driven Index Scan Candidate Synthesis (Physical Planner)

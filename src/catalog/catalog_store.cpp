@@ -155,9 +155,9 @@ Status CatalogStore::LoadFromDisk() {
   //    (`[0x03, 0x04)` at `UINT64_MAX`).
   const std::string meta_prefix = KeyCodec::EncodeMetaPrefix();
   const std::string meta_upper = KeyCodec::EncodeMetaPrefixUpperBound();
-  auto iter = engine_->NewStorageIterator(
-      meta_prefix, std::numeric_limits<uint64_t>::max(), meta_prefix,
-      meta_upper);
+  auto iter = engine_->NewStorageIterator(meta_prefix,
+                                          std::numeric_limits<uint64_t>::max(),
+                                          meta_prefix, meta_upper);
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -173,8 +173,9 @@ Status CatalogStore::LoadFromDisk() {
                            "cf_meta key");
     }
 
-    if (Status st = catalog_detail::ApplyDecodedMetaEntry(snap.get(), kind, obj_id,
-                                          /*is_delete=*/false, iter->Value());
+    if (Status st = catalog_detail::ApplyDecodedMetaEntry(
+            snap.get(), kind, obj_id,
+            /*is_delete=*/false, iter->Value());
         !st.ok()) {
       return st;
     }
@@ -331,10 +332,9 @@ Status CatalogStore::LoadFromDisk() {
     schema_ddl_epoch_.store(0, std::memory_order_release);
   }
 
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - load_start)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - load_start)
+                                .count();
   RSQL_LOG(OPS, INFO, "catalog_recovered", KV("schemas", schema_count),
            KV("tables", table_count), KV("views", view_count),
            KV("types", type_count), KV("sequences", seq_count),
@@ -538,8 +538,8 @@ Result<uint64_t> CatalogStore::AllocateColumnarReplicaId() {
 
   const uint64_t allocated = next_columnar_replica_id_;
   const uint64_t persisted_next = allocated + 1;
-  if (Status st = engine_->PutSys(
-          kNextColumnarReplicaIdKey, std::to_string(persisted_next), sync_wal_);
+  if (Status st = engine_->PutSys(kNextColumnarReplicaIdKey,
+                                  std::to_string(persisted_next), sync_wal_);
       !st.ok()) {
     return st;
   }
@@ -578,8 +578,8 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
           return false;
         }
         CatalogSnapshot::ObjectDelta delta;
-        apply_st = catalog_detail::DecodeMetaWriteToDelta(kind, obj_id, entry.is_delete,
-                                          entry.value, &delta);
+        apply_st = catalog_detail::DecodeMetaWriteToDelta(
+            kind, obj_id, entry.is_delete, entry.value, &delta);
         if (!apply_st.ok()) {
           return false;
         }

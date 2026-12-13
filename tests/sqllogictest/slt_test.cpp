@@ -78,18 +78,17 @@ std::vector<std::filesystem::path> DiscoverSltSuites() {
     return suites;
   }
 
-  for (const auto& entry :
-       std::filesystem::directory_iterator(suite_dir, ec)) {
+  for (const auto& entry : std::filesystem::directory_iterator(suite_dir, ec)) {
     if (entry.is_regular_file(ec) && entry.path().extension() == ".test") {
       suites.push_back(entry.path());
     }
   }
 
-  std::sort(suites.begin(), suites.end(),
-            [](const std::filesystem::path& lhs,
-               const std::filesystem::path& rhs) {
-              return lhs.filename().string() < rhs.filename().string();
-            });
+  std::sort(
+      suites.begin(), suites.end(),
+      [](const std::filesystem::path& lhs, const std::filesystem::path& rhs) {
+        return lhs.filename().string() < rhs.filename().string();
+      });
   return suites;
 }
 
@@ -119,10 +118,9 @@ std::string SanitizeSltSuiteName(
 
 TEST(SltRunnerSelfTest, DetectsBadSqlStateAndUnexpectedSuccess) {
   {
-    TempSltScript script(
-        "wrong_sqlstate",
-        "statement error 23505\n"
-        "SELECT 1 / 0\n");
+    TempSltScript script("wrong_sqlstate",
+                         "statement error 23505\n"
+                         "SELECT 1 / 0\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("23505"), std::string::npos)
@@ -134,10 +132,9 @@ TEST(SltRunnerSelfTest, DetectsBadSqlStateAndUnexpectedSuccess) {
   }
 
   {
-    TempSltScript script(
-        "unexpected_ok",
-        "statement error\n"
-        "SELECT 1 + 1\n");
+    TempSltScript script("unexpected_ok",
+                         "statement error\n"
+                         "SELECT 1 + 1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find(":1"), std::string::npos)
@@ -147,12 +144,11 @@ TEST(SltRunnerSelfTest, DetectsBadSqlStateAndUnexpectedSuccess) {
 
 TEST(SltRunnerSelfTest, DetectsRowMismatchInNosortAndRowsort) {
   {
-    TempSltScript script(
-        "row_val_mismatch",
-        "query I nosort\n"
-        "SELECT 42\n"
-        "----\n"
-        "99\n");
+    TempSltScript script("row_val_mismatch",
+                         "query I nosort\n"
+                         "SELECT 42\n"
+                         "----\n"
+                         "99\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("42"), std::string::npos)
@@ -164,18 +160,17 @@ TEST(SltRunnerSelfTest, DetectsRowMismatchInNosortAndRowsort) {
   }
 
   {
-    TempSltScript script(
-        "row_count_mismatch",
-        "statement ok\n"
-        "CREATE TABLE t (id INT PRIMARY KEY)\n"
-        "\n"
-        "statement ok\n"
-        "INSERT INTO t VALUES (1), (2)\n"
-        "\n"
-        "query I rowsort\n"
-        "SELECT id FROM t\n"
-        "----\n"
-        "1\n");
+    TempSltScript script("row_count_mismatch",
+                         "statement ok\n"
+                         "CREATE TABLE t (id INT PRIMARY KEY)\n"
+                         "\n"
+                         "statement ok\n"
+                         "INSERT INTO t VALUES (1), (2)\n"
+                         "\n"
+                         "query I rowsort\n"
+                         "SELECT id FROM t\n"
+                         "----\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find(":7"), std::string::npos)
@@ -185,12 +180,11 @@ TEST(SltRunnerSelfTest, DetectsRowMismatchInNosortAndRowsort) {
 
 TEST(SltRunnerSelfTest, DetectsColumnTypeAndCountMismatches) {
   {
-    TempSltScript script(
-        "col_type_mismatch",
-        "query T nosort\n"
-        "SELECT 42\n"
-        "----\n"
-        "42\n");
+    TempSltScript script("col_type_mismatch",
+                         "query T nosort\n"
+                         "SELECT 42\n"
+                         "----\n"
+                         "42\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("INT4"), std::string::npos)
@@ -200,12 +194,11 @@ TEST(SltRunnerSelfTest, DetectsColumnTypeAndCountMismatches) {
   }
 
   {
-    TempSltScript script(
-        "col_count_mismatch",
-        "query II nosort\n"
-        "SELECT 42\n"
-        "----\n"
-        "42\n");
+    TempSltScript script("col_count_mismatch",
+                         "query II nosort\n"
+                         "SELECT 42\n"
+                         "----\n"
+                         "42\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find(":1"), std::string::npos)
@@ -215,12 +208,11 @@ TEST(SltRunnerSelfTest, DetectsColumnTypeAndCountMismatches) {
 
 TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
   {
-    TempSltScript script(
-        "missing_sep",
-        "query I nosort\n"
-        "SELECT 1\n"
-        "\n"
-        "1\n");
+    TempSltScript script("missing_sep",
+                         "query I nosort\n"
+                         "SELECT 1\n"
+                         "\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("----"), std::string::npos)
@@ -228,44 +220,40 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
   }
 
   {
-    TempSltScript script(
-        "bad_sort_mode",
-        "query I valuesort\n"
-        "SELECT 1\n"
-        "----\n"
-        "1\n");
+    TempSltScript script("bad_sort_mode",
+                         "query I valuesort\n"
+                         "SELECT 1\n"
+                         "----\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
   }
 
   {
-    TempSltScript script(
-        "bad_col_type_letter",
-        "query X nosort\n"
-        "SELECT 1\n"
-        "----\n"
-        "1\n");
+    TempSltScript script("bad_col_type_letter",
+                         "query X nosort\n"
+                         "SELECT 1\n"
+                         "----\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
   }
 
   {
-    TempSltScript script(
-        "lowercase_sqlstate",
-        "statement error 22p02\n"
-        "SELECT 'bad'::INT4\n");
+    TempSltScript script("lowercase_sqlstate",
+                         "statement error 22p02\n"
+                         "SELECT 'bad'::INT4\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
   }
 
   {
-    TempSltScript script(
-        "non_tabular_query",
-        "query I nosort\n"
-        "CREATE TABLE nt (id INT PRIMARY KEY)\n"
-        "----\n"
-        "0\n");
+    TempSltScript script("non_tabular_query",
+                         "query I nosort\n"
+                         "CREATE TABLE nt (id INT PRIMARY KEY)\n"
+                         "----\n"
+                         "0\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("0 columns"), std::string::npos)
@@ -273,25 +261,23 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
   }
 
   {
-    TempSltScript script(
-        "unknown_directive",
-        "bogus directive\n"
-        "SELECT 1\n");
+    TempSltScript script("unknown_directive",
+                         "bogus directive\n"
+                         "SELECT 1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
   }
 
   {
-    TempSltScript script(
-        "halt_stops_early",
-        "query I nosort\n"
-        "SELECT 7\n"
-        "----\n"
-        "7\n"
-        "\n"
-        "halt\n"
-        "\n"
-        "bogus directive after halt must never be parsed\n");
+    TempSltScript script("halt_stops_early",
+                         "query I nosort\n"
+                         "SELECT 7\n"
+                         "----\n"
+                         "7\n"
+                         "\n"
+                         "halt\n"
+                         "\n"
+                         "bogus directive after halt must never be parsed\n");
     auto res = SltRunner::RunFile(script.path());
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(res.value().queries_executed, 1u);
@@ -301,121 +287,118 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
 
 TEST(SltRunnerSelfTest, MultiConnectionDisconnectAndTxnState) {
   {
-    TempSltScript script(
-        "multi_conn_disconnect",
-        "statement ok\n"
-        "CREATE TABLE items (id INT PRIMARY KEY, v INT)\n"
-        "\n"
-        "statement ok\n"
-        "INSERT INTO items VALUES (1, 10)\n"
-        "\n"
-        "txn-state I\n"
-        "\n"
-        "connection s1\n"
-        "\n"
-        "txn-state I\n"
-        "\n"
-        "statement ok\n"
-        "BEGIN\n"
-        "\n"
-        "txn-state T\n"
-        "\n"
-        "statement ok\n"
-        "INSERT INTO items VALUES (2, 20)\n"
-        "\n"
-        "connection s2\n"
-        "\n"
-        "txn-state I\n"
-        "\n"
-        "query I nosort\n"
-        "SELECT id FROM items ORDER BY id\n"
-        "----\n"
-        "1\n"
-        "\n"
-        "connection s1\n"
-        "\n"
-        "query I nosort\n"
-        "SELECT id FROM items ORDER BY id\n"
-        "----\n"
-        "1\n"
-        "2\n"
-        "\n"
-        "statement error 22012\n"
-        "SELECT 1 / 0\n"
-        "\n"
-        "txn-state E\n"
-        "\n"
-        "connection s2\n"
-        "\n"
-        "disconnect s1\n"
-        "\n"
-        "query I nosort\n"
-        "SELECT id FROM items ORDER BY id\n"
-        "----\n"
-        "1\n"
-        "\n"
-        "statement ok\n"
-        "CREATE INDEX idx_items_v ON items (v)\n"
-        "\n"
-        "connection default\n"
-        "\n"
-        "statement ok\n"
-        "BEGIN\n"
-        "\n"
-        "statement ok\n"
-        "INSERT INTO items VALUES (3, 30)\n"
-        "\n"
-        "txn-state T\n"
-        "\n"
-        "disconnect default\n"
-        "\n"
-        "txn-state I\n"
-        "\n"
-        "query I nosort\n"
-        "SELECT id FROM items ORDER BY id\n"
-        "----\n"
-        "1\n");
+    TempSltScript script("multi_conn_disconnect",
+                         "statement ok\n"
+                         "CREATE TABLE items (id INT PRIMARY KEY, v INT)\n"
+                         "\n"
+                         "statement ok\n"
+                         "INSERT INTO items VALUES (1, 10)\n"
+                         "\n"
+                         "txn-state I\n"
+                         "\n"
+                         "connection s1\n"
+                         "\n"
+                         "txn-state I\n"
+                         "\n"
+                         "statement ok\n"
+                         "BEGIN\n"
+                         "\n"
+                         "txn-state T\n"
+                         "\n"
+                         "statement ok\n"
+                         "INSERT INTO items VALUES (2, 20)\n"
+                         "\n"
+                         "connection s2\n"
+                         "\n"
+                         "txn-state I\n"
+                         "\n"
+                         "query I nosort\n"
+                         "SELECT id FROM items ORDER BY id\n"
+                         "----\n"
+                         "1\n"
+                         "\n"
+                         "connection s1\n"
+                         "\n"
+                         "query I nosort\n"
+                         "SELECT id FROM items ORDER BY id\n"
+                         "----\n"
+                         "1\n"
+                         "2\n"
+                         "\n"
+                         "statement error 22012\n"
+                         "SELECT 1 / 0\n"
+                         "\n"
+                         "txn-state E\n"
+                         "\n"
+                         "connection s2\n"
+                         "\n"
+                         "disconnect s1\n"
+                         "\n"
+                         "query I nosort\n"
+                         "SELECT id FROM items ORDER BY id\n"
+                         "----\n"
+                         "1\n"
+                         "\n"
+                         "statement ok\n"
+                         "CREATE INDEX idx_items_v ON items (v)\n"
+                         "\n"
+                         "connection default\n"
+                         "\n"
+                         "statement ok\n"
+                         "BEGIN\n"
+                         "\n"
+                         "statement ok\n"
+                         "INSERT INTO items VALUES (3, 30)\n"
+                         "\n"
+                         "txn-state T\n"
+                         "\n"
+                         "disconnect default\n"
+                         "\n"
+                         "txn-state I\n"
+                         "\n"
+                         "query I nosort\n"
+                         "SELECT id FROM items ORDER BY id\n"
+                         "----\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     ASSERT_TRUE(res.ok()) << res.status().message();
   }
 
   {
-    TempSltScript script(
-        "disconnect_active_falls_back_to_default",
-        "statement ok\n"
-        "CREATE TABLE t (id INT PRIMARY KEY)\n"
-        "\n"
-        "connection s3\n"
-        "\n"
-        "statement ok\n"
-        "BEGIN\n"
-        "\n"
-        "txn-state T\n"
-        "\n"
-        "disconnect s3\n"
-        "\n"
-        "txn-state I\n"
-        "\n"
-        "statement ok\n"
-        "INSERT INTO t VALUES (1)\n"
-        "\n"
-        "query I nosort\n"
-        "SELECT id FROM t\n"
-        "----\n"
-        "1\n");
+    TempSltScript script("disconnect_active_falls_back_to_default",
+                         "statement ok\n"
+                         "CREATE TABLE t (id INT PRIMARY KEY)\n"
+                         "\n"
+                         "connection s3\n"
+                         "\n"
+                         "statement ok\n"
+                         "BEGIN\n"
+                         "\n"
+                         "txn-state T\n"
+                         "\n"
+                         "disconnect s3\n"
+                         "\n"
+                         "txn-state I\n"
+                         "\n"
+                         "statement ok\n"
+                         "INSERT INTO t VALUES (1)\n"
+                         "\n"
+                         "query I nosort\n"
+                         "SELECT id FROM t\n"
+                         "----\n"
+                         "1\n");
     auto res = SltRunner::RunFile(script.path());
     ASSERT_TRUE(res.ok()) << res.status().message();
   }
 
   {
-    TempSltScript script(
-        "disconnect_default_twice_fails",
-        "statement ok\n"
-        "SELECT 1\n"
-        "\n"
-        "disconnect default\n"
-        "\n"
-        "disconnect default\n");
+    TempSltScript script("disconnect_default_twice_fails",
+                         "statement ok\n"
+                         "SELECT 1\n"
+                         "\n"
+                         "disconnect default\n"
+                         "\n"
+                         "disconnect default\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
@@ -424,9 +407,7 @@ TEST(SltRunnerSelfTest, MultiConnectionDisconnectAndTxnState) {
   }
 
   {
-    TempSltScript script(
-        "disconnect_unknown",
-        "disconnect unknown_conn\n");
+    TempSltScript script("disconnect_unknown", "disconnect unknown_conn\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
@@ -435,9 +416,7 @@ TEST(SltRunnerSelfTest, MultiConnectionDisconnectAndTxnState) {
   }
 
   {
-    TempSltScript script(
-        "txn_state_mismatch",
-        "txn-state T\n");
+    TempSltScript script("txn_state_mismatch", "txn-state T\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find(":1"), std::string::npos)
@@ -479,10 +458,9 @@ TEST(SltRunnerSelfTest, StatementOkTagMatching) {
   }
 
   {
-    TempSltScript script(
-        "tag_empty_query_fails",
-        "statement ok tag=SELECT 1\n"
-        ";\n");
+    TempSltScript script("tag_empty_query_fails",
+                         "statement ok tag=SELECT 1\n"
+                         ";\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find("<0 QueryResults>"),
@@ -491,13 +469,12 @@ TEST(SltRunnerSelfTest, StatementOkTagMatching) {
   }
 
   {
-    TempSltScript script(
-        "tag_mismatch",
-        "statement ok\n"
-        "BEGIN\n"
-        "\n"
-        "statement ok tag=COMMIT\n"
-        "ROLLBACK\n");
+    TempSltScript script("tag_mismatch",
+                         "statement ok\n"
+                         "BEGIN\n"
+                         "\n"
+                         "statement ok tag=COMMIT\n"
+                         "ROLLBACK\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
     EXPECT_NE(res.status().message().find(":4"), std::string::npos)
@@ -610,8 +587,8 @@ TEST(SltRunnerSelfTest, DiscoversAllCuratedSuites) {
 // C++: dropping a new `.test` file into `tests/sqllogictest/suites/` makes it
 // runnable immediately with zero C++ edits and zero recompilation.
 
-class SqllogictestSuite
-    : public testing::TestWithParam<std::filesystem::path> {};
+class SqllogictestSuite : public testing::TestWithParam<std::filesystem::path> {
+};
 
 TEST_P(SqllogictestSuite, RunSuite) {
   const std::filesystem::path& suite_path = GetParam();

@@ -75,10 +75,9 @@ template <TypeId Tid>
   if constexpr (Tid == TypeId::UUID) {
     return true;
   } else if constexpr (pax_detail::kIsLittleEndian) {
-    return Tid == TypeId::INT4 || Tid == TypeId::DATE ||
-           Tid == TypeId::INT8 || Tid == TypeId::TIMESTAMP ||
-           Tid == TypeId::TIMESTAMPTZ || Tid == TypeId::FLOAT8 ||
-           Tid == TypeId::NUMERIC;
+    return Tid == TypeId::INT4 || Tid == TypeId::DATE || Tid == TypeId::INT8 ||
+           Tid == TypeId::TIMESTAMP || Tid == TypeId::TIMESTAMPTZ ||
+           Tid == TypeId::FLOAT8 || Tid == TypeId::NUMERIC;
   } else {
     return false;
   }
@@ -156,13 +155,10 @@ struct RowMapping {
   return Status::Ok();
 }
 
-[[nodiscard]] Status BuildRowMapping(const MiniBlockMeta& meta,
-                                     const uint8_t* raw_data, size_t raw_size,
-                                     const SelectionVector* optional_sel,
-                                     uint32_t sel_count,
-                                     PaxDecodeScratch* scratch,
-                                     RowMapping* out_map,
-                                     size_t* payload_offset) {
+[[nodiscard]] Status BuildRowMapping(
+    const MiniBlockMeta& meta, const uint8_t* raw_data, size_t raw_size,
+    const SelectionVector* optional_sel, uint32_t sel_count,
+    PaxDecodeScratch* scratch, RowMapping* out_map, size_t* payload_offset) {
   const uint32_t row_count = meta.row_count;
   const uint32_t null_count = meta.null_count;
   constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
@@ -179,7 +175,8 @@ struct RowMapping {
 
   const uint32_t non_null_count = row_count - null_count;
   const bool has_bitmap = (null_count > 0 && null_count < row_count);
-  const size_t bitmap_bytes = has_bitmap ? pax_detail::ValidityBitmapBytes(row_count) : 0u;
+  const size_t bitmap_bytes =
+      has_bitmap ? pax_detail::ValidityBitmapBytes(row_count) : 0u;
 
   if (raw_size < bitmap_bytes) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -302,7 +299,8 @@ void DecodePlainFixedTyped(const uint8_t* payload, const RowMapping& row_map,
       std::memcpy(dst, payload, static_cast<size_t>(out_n) * kElemBytes);
     } else {
       for (uint32_t k = 0; k < out_n; ++k) {
-        dst[k] = DecodeFixedAt<Tid>(payload + static_cast<size_t>(k) * kElemBytes);
+        dst[k] =
+            DecodeFixedAt<Tid>(payload + static_cast<size_t>(k) * kElemBytes);
       }
     }
     return;
@@ -311,8 +309,8 @@ void DecodePlainFixedTyped(const uint8_t* payload, const RowMapping& row_map,
   const uint32_t* s2d = row_map.slot_to_dense;
   if (!row_map.has_nulls) {
     for (uint32_t k = 0; k < out_n; ++k) {
-      dst[k] =
-          DecodeFixedAt<Tid>(payload + static_cast<size_t>(s2d[k]) * kElemBytes);
+      dst[k] = DecodeFixedAt<Tid>(payload +
+                                  static_cast<size_t>(s2d[k]) * kElemBytes);
     }
     return;
   }
@@ -339,7 +337,8 @@ void DecodeRleFixedIdentityTyped(const uint8_t* run_lens_ptr, uint32_t num_runs,
 
   uint32_t pos = 0;
   for (uint32_t r = 0; r < num_runs && pos < out_n; ++r) {
-    const uint32_t run_len = pax_detail::LoadU32Le(run_lens_ptr + static_cast<size_t>(r) * 4u);
+    const uint32_t run_len =
+        pax_detail::LoadU32Le(run_lens_ptr + static_cast<size_t>(r) * 4u);
     const uint32_t take = std::min(run_len, out_n - pos);
     const StorageT val =
         DecodeFixedAt<Tid>(val_ptr + static_cast<size_t>(r) * kElemBytes);
@@ -402,7 +401,8 @@ template <TypeId Tid, bool CheckBounds>
                                "PAX decode: DICTIONARY code out of range");
         }
       }
-      dst[k] = DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
+      dst[k] =
+          DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
     }
     return Status::Ok();
   }
@@ -417,7 +417,8 @@ template <TypeId Tid, bool CheckBounds>
                                "PAX decode: DICTIONARY code out of range");
         }
       }
-      dst[k] = DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
+      dst[k] =
+          DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
     }
     return Status::Ok();
   }
@@ -435,7 +436,8 @@ template <TypeId Tid, bool CheckBounds>
                                "PAX decode: DICTIONARY code out of range");
         }
       }
-      dst[k] = DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
+      dst[k] =
+          DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
     }
   }
   return Status::Ok();
@@ -455,7 +457,8 @@ void DecodePlainVarlenBytes(const pax_detail::ParsedVarlenPlain& parsed,
     const uint32_t copy_bytes =
         (out_n == parsed.count)
             ? parsed.total_bytes
-            : pax_detail::LoadU32Le(parsed.offsets_ptr + static_cast<size_t>(out_n) * 4u);
+            : pax_detail::LoadU32Le(parsed.offsets_ptr +
+                                    static_cast<size_t>(out_n) * 4u);
     if (copy_bytes == 0) {
       std::fill_n(str_dst, out_n, std::string_view("", 0));
       return;
@@ -668,10 +671,11 @@ void UnpackBitpackedToPtr(PaxEncoding encoding, const BitpackedHeader& hdr,
   }
 
   if (encoding == PaxEncoding::FOR_BITPACK) {
-    pax_detail::BitUnpackStream(hdr.stream, hdr.stream_avail, out_count, hdr.bit_width,
-                    [dst, base_val](size_t i, uint64_t offset) {
-                      dst[i] = CastU64ToDst<DstT>(base_val + offset);
-                    });
+    pax_detail::BitUnpackStream(
+        hdr.stream, hdr.stream_avail, out_count, hdr.bit_width,
+        [dst, base_val](size_t i, uint64_t offset) {
+          dst[i] = CastU64ToDst<DstT>(base_val + offset);
+        });
     return;
   }
 
@@ -680,11 +684,12 @@ void UnpackBitpackedToPtr(PaxEncoding encoding, const BitpackedHeader& hdr,
   dst[0] = base_dst;
   if (out_count > 1u) {
     uint64_t cur = base_val;
-    pax_detail::BitUnpackStream(hdr.stream, hdr.stream_avail, out_count - 1u, hdr.bit_width,
-                    [dst, &cur](size_t i, uint64_t delta) {
-                      cur += delta;
-                      dst[i + 1u] = CastU64ToDst<DstT>(cur);
-                    });
+    pax_detail::BitUnpackStream(hdr.stream, hdr.stream_avail, out_count - 1u,
+                                hdr.bit_width,
+                                [dst, &cur](size_t i, uint64_t delta) {
+                                  cur += delta;
+                                  dst[i + 1u] = CastU64ToDst<DstT>(cur);
+                                });
   }
 }
 
@@ -747,12 +752,9 @@ void ScatterBitpackedTyped(const uint64_t* dense_vals,
 // Writes one decoded varlen cell (`TEXT`/`BYTEA`/`JSONB` via hoisted `str_dst`
 // + `str_heap`, or `ARRAY`/`STRUCT` via `DecodeCompositeCell`) into `out_vec`
 // at `out_slot`.
-[[nodiscard]] inline Status WriteVarlenCell(const LogicalType& col_type,
-                                            std::string_view cell,
-                                            Vector* out_vec,
-                                            std::string_view* str_dst,
-                                            StringHeap* str_heap,
-                                            uint32_t out_slot) {
+[[nodiscard]] inline Status WriteVarlenCell(
+    const LogicalType& col_type, std::string_view cell, Vector* out_vec,
+    std::string_view* str_dst, StringHeap* str_heap, uint32_t out_slot) {
   if (str_dst != nullptr) {
     str_dst[out_slot] = str_heap->AddString(cell);
     return Status::Ok();
@@ -864,8 +866,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
 
       pax_detail::ParsedVarlenPlain parsed;
       size_t consumed = 0;
-      if (Status st =
-              pax_detail::ParseVarlenPlain(payload, avail, non_null_count, &parsed, &consumed);
+      if (Status st = pax_detail::ParseVarlenPlain(
+              payload, avail, non_null_count, &parsed, &consumed);
           !st.ok()) {
         return st;
       }
@@ -911,8 +913,9 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       const size_t lens_bytes = static_cast<size_t>(num_runs) * 4u;
       if (num_runs == 0 || num_runs > non_null_count ||
           avail < 4u + lens_bytes) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "PAX decode: invalid or truncated RLE run lengths");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PAX decode: invalid or truncated RLE run lengths");
       }
 
       const uint8_t* run_lens_ptr = payload + 4u;
@@ -938,8 +941,9 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
           total_len += run_len;
         }
         if (total_len != non_null_count) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "PAX decode: RLE run lengths do not cover block");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PAX decode: RLE run lengths do not cover block");
         }
 
         out_vec->Reset(row_map.out_count);
@@ -999,7 +1003,7 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       pax_detail::ParsedVarlenPlain parsed_vals;
       size_t consumed = 0;
       if (Status st = pax_detail::ParseVarlenPlain(val_ptr, val_avail, num_runs,
-                                       &parsed_vals, &consumed);
+                                                   &parsed_vals, &consumed);
           !st.ok()) {
         return st;
       }
@@ -1057,13 +1061,14 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       if (!is_varlen) {
         if (elem_bytes == 0 ||
             dict_avail < static_cast<size_t>(dict_size) * elem_bytes) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "PAX decode: truncated DICTIONARY fixed entries");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PAX decode: truncated DICTIONARY fixed entries");
         }
         dict_bytes = static_cast<size_t>(dict_size) * elem_bytes;
       } else {
-        if (Status st = pax_detail::ParseVarlenPlain(dict_ptr, dict_avail, dict_size,
-                                         &parsed_dict, &dict_bytes);
+        if (Status st = pax_detail::ParseVarlenPlain(
+                dict_ptr, dict_avail, dict_size, &parsed_dict, &dict_bytes);
             !st.ok()) {
           return st;
         }
@@ -1074,9 +1079,9 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
                              "PAX decode: truncated DICTIONARY code width");
       }
       const uint8_t code_bw = dict_ptr[dict_bytes];
-      if (Status st = pax_detail::BitUnpackU64(dict_ptr + dict_bytes + 1u,
-                                   dict_avail - dict_bytes - 1u, non_null_count,
-                                   code_bw, &ws->u64_buf);
+      if (Status st = pax_detail::BitUnpackU64(
+              dict_ptr + dict_bytes + 1u, dict_avail - dict_bytes - 1u,
+              non_null_count, code_bw, &ws->u64_buf);
           !st.ok()) {
         return st;
       }
@@ -1108,17 +1113,15 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
 
       if (is_varlen_bytes) {
         return codes_in_range
-                   ? DecodeDictVarlenBytesTyped<false>(parsed_dict, dict_size,
-                                                       codes, row_map, ws,
-                                                       out_vec)
-                   : DecodeDictVarlenBytesTyped<true>(parsed_dict, dict_size,
-                                                      codes, row_map, ws,
-                                                      out_vec);
+                   ? DecodeDictVarlenBytesTyped<false>(
+                         parsed_dict, dict_size, codes, row_map, ws, out_vec)
+                   : DecodeDictVarlenBytesTyped<true>(
+                         parsed_dict, dict_size, codes, row_map, ws, out_vec);
       }
 
-      ValidityMask* validity =
-          (!row_map.is_identity && row_map.has_nulls) ? &out_vec->validity()
-                                                      : nullptr;
+      ValidityMask* validity = (!row_map.is_identity && row_map.has_nulls)
+                                   ? &out_vec->validity()
+                                   : nullptr;
       for (uint32_t k = 0; k < row_map.out_count; ++k) {
         uint32_t d = k;
         if (!row_map.is_identity) {
@@ -1147,10 +1150,10 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
     case PaxEncoding::FOR_BITPACK:
     case PaxEncoding::DELTA_BITPACK: {
       if (!pax_detail::IsBitpackableIntType(col_type.id)) {
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "PAX decode: bit-packed integer encoding invalid for column type {}",
-            col_type.Name());
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "PAX decode: bit-packed integer encoding invalid "
+                              "for column type {}",
+                              col_type.Name());
       }
 
       BitpackedHeader hdr;
@@ -1246,8 +1249,9 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
       const uint32_t num_runs = pax_detail::LoadU32Le(payload);
       const size_t lens_bytes = static_cast<size_t>(num_runs) * 4u;
       if (num_runs == 0 || num_runs > n || avail < 4u + lens_bytes) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "PAX decode: invalid or truncated RLE run lengths");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PAX decode: invalid or truncated RLE run lengths");
       }
       const uint8_t* run_lens_ptr = payload + 4u;
       const uint8_t* val_ptr = run_lens_ptr + lens_bytes;
@@ -1277,7 +1281,8 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
       for (uint32_t r = 0; r < num_runs; ++r) {
         const uint32_t run_len =
             pax_detail::LoadU32Le(run_lens_ptr + static_cast<size_t>(r) * 4u);
-        const uint64_t val = pax_detail::LoadU64Le(val_ptr + static_cast<size_t>(r) * 8u);
+        const uint64_t val =
+            pax_detail::LoadU64Le(val_ptr + static_cast<size_t>(r) * 8u);
         std::fill_n(dst + pos, run_len, val);
         pos += run_len;
       }
@@ -1304,8 +1309,8 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
       }
       const uint8_t code_bw = dict_ptr[dict_bytes];
       if (Status st = pax_detail::BitUnpackU64(dict_ptr + dict_bytes + 1u,
-                                   dict_avail - dict_bytes - 1u, n, code_bw,
-                                   &ws->u64_buf);
+                                               dict_avail - dict_bytes - 1u, n,
+                                               code_bw, &ws->u64_buf);
           !st.ok()) {
         return st;
       }
@@ -1320,7 +1325,8 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "PAX decode: DICTIONARY code out of range");
         }
-        dst[i] = pax_detail::LoadU64Le(dict_ptr + static_cast<size_t>(code) * 8u);
+        dst[i] =
+            pax_detail::LoadU64Le(dict_ptr + static_cast<size_t>(code) * 8u);
       }
       return Status::Ok();
     }
@@ -1328,8 +1334,8 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
     case PaxEncoding::FOR_BITPACK:
     case PaxEncoding::DELTA_BITPACK: {
       BitpackedHeader hdr;
-      if (Status st = ParseAndValidateBitpacked(meta.encoding, payload, avail,
-                                                n, &hdr);
+      if (Status st =
+              ParseAndValidateBitpacked(meta.encoding, payload, avail, n, &hdr);
           !st.ok()) {
         return st;
       }

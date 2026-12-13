@@ -47,8 +47,8 @@ PortalExecuteResult RunPrepared(
     const std::vector<std::optional<std::string>>& params = {},
     const std::string& portal_name = "") {
   Status bind_st = sess.BindText(portal_name, stmt_name, params);
-  EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
-                            << bind_st.message();
+  EXPECT_TRUE(bind_st.ok())
+      << "Bind failed for " << stmt_name << ": " << bind_st.message();
   if (!bind_st.ok()) {
     return PortalExecuteResult{};
   }
@@ -124,7 +124,8 @@ std::string ExtractFirstScanAfterHashJoin(const std::string& explain) {
     return "";
   }
   std::string tail = explain.substr(hj_pos);
-  std::regex re(R"((?:SeqScan|IndexScan) on ([a-zA-Z0-9_]+)|TableFunc ([a-zA-Z0-9_]+))");
+  std::regex re(
+      R"((?:SeqScan|IndexScan) on ([a-zA-Z0-9_]+)|TableFunc ([a-zA-Z0-9_]+))");
   std::smatch m;
   if (std::regex_search(tail, m, re)) {
     return m[1].matched ? m[1].str() : m[2].str();
@@ -228,11 +229,10 @@ TEST(CostModelFkIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
       ExplainText(*sess, "SELECT id, k FROM wide_docs WHERE k <= 250");
   EXPECT_NE(cov_exp.find("IndexScan"), std::string::npos) << cov_exp;
   EXPECT_NE(cov_exp.find("covering=true"), std::string::npos) << cov_exp;
-  EXPECT_EQ(
-      ExecOk(*sess, "SELECT COUNT(*) FROM wide_docs WHERE k <= 250")
-          .rows[0][0]
-          .GetInt8(),
-      250);
+  EXPECT_EQ(ExecOk(*sess, "SELECT COUNT(*) FROM wide_docs WHERE k <= 250")
+                .rows[0][0]
+                .GetInt8(),
+            250);
 
   // 2. Width-aware HashJoin build flip under `work_mem = '64kB'`.
   ExecOk(*sess,
@@ -272,10 +272,8 @@ TEST(CostModelFkIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
 
   // 3. Pre-sorted PK join under tight `work_mem = '64kB'` flips to `MergeJoin`
   //    when both sides would spill HashJoin.
-  ExecOk(*sess,
-         "CREATE TABLE mj_a (id INT PRIMARY KEY, pad TEXT NOT NULL)");
-  ExecOk(*sess,
-         "CREATE TABLE mj_b (id INT PRIMARY KEY, pad TEXT NOT NULL)");
+  ExecOk(*sess, "CREATE TABLE mj_a (id INT PRIMARY KEY, pad TEXT NOT NULL)");
+  ExecOk(*sess, "CREATE TABLE mj_b (id INT PRIMARY KEY, pad TEXT NOT NULL)");
   ExecOk(*sess,
          "INSERT INTO mj_a SELECT g, repeat('A', 600) "
          "FROM generate_series(1, 300) AS g");
@@ -309,7 +307,8 @@ TEST(CostModelFkIntegrationTest,
   auto sess = db->CreateSession();
 
   // 1. Parallel cost GUCs & Prepared Generic Plan Cache invalidation.
-  ExecOk(*sess, "CREATE TABLE par_sales (id INT PRIMARY KEY, grp INT NOT NULL)");
+  ExecOk(*sess,
+         "CREATE TABLE par_sales (id INT PRIMARY KEY, grp INT NOT NULL)");
   ExecOk(*sess,
          "INSERT INTO par_sales SELECT g, g % 10 "
          "FROM generate_series(1, 16000) AS g");
@@ -319,7 +318,8 @@ TEST(CostModelFkIntegrationTest,
       "SELECT grp, COUNT(*) FROM par_sales GROUP BY grp";
   ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
   ExecOk(*sess, "SET parallel_setup_cost = 100");
-  const double low_setup_cost = ExtractTopTotalCost(ExplainText(*sess, agg_sql));
+  const double low_setup_cost =
+      ExtractTopTotalCost(ExplainText(*sess, agg_sql));
 
   ExecOk(*sess, "SET parallel_setup_cost = 5000");
   const double hi_setup_cost = ExtractTopTotalCost(ExplainText(*sess, agg_sql));
@@ -330,8 +330,7 @@ TEST(CostModelFkIntegrationTest,
   // `OptimizerConfig::operator==`.
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
   ASSERT_TRUE(
-      sess->Parse("p_agg",
-                  "SELECT COUNT(*) FROM par_sales WHERE grp = $1", {})
+      sess->Parse("p_agg", "SELECT COUNT(*) FROM par_sales WHERE grp = $1", {})
           .ok());
   auto r0 = RunPrepared(*sess, "p_agg", {"1"});
   ASSERT_EQ(r0.rows.size(), 1u);

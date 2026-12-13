@@ -272,7 +272,8 @@ class CooperativeScheduler {
  private:
   static constexpr uint32_t kMaxHandoffSlots = 64;
   static constexpr uint32_t kNoHandoffSlot = UINT32_MAX;
-  static constexpr size_t kSlotAlignment = 128;  // Isolates both 64B L1 and 128B Apple Silicon L2 lines
+  static constexpr size_t kSlotAlignment =
+      128;  // Isolates both 64B L1 and 128B Apple Silicon L2 lines
   static constexpr uint32_t kMaxSpinBeforeParkUs = 1000;
 
   struct FairSlot {
@@ -322,30 +323,39 @@ class CooperativeScheduler {
   //    `seq_cst` so slow-path <-> lock-free fast-path Dekker handshakes are
   //    total-order.
   struct alignas(64) SlowPathHintAtomics {
-    std::atomic<uint32_t> l0_waiting_count{0};          // l0_control + l0_oltp queued (seq_cst)
-    std::atomic<uint32_t> total_queued{0};              // all 4 queues (seq_cst)
-    std::atomic<uint32_t> slow_tier_runnable_count{0};  // L0 + cap-eligible L1/L2 ignoring compute_cores (seq_cst)
-    std::atomic<uint32_t> slow_eligible_count{0};       // EligibleGeneralDemandLocked() (seq_cst)
-    std::atomic<uint32_t> active_l1{0};                 // relaxed mirror for ShouldYieldFast
-    std::atomic<uint32_t> active_l2{0};                 // relaxed mirror for ShouldYieldFast
-    std::atomic<uint32_t> yielded_total{0};             // yielded_general + yielded_control (seq_cst)
-    std::atomic<uint32_t> exited_workers_pending{0};    // 1 iff !exited_worker_ids_.empty() (seq_cst)
+    std::atomic<uint32_t> l0_waiting_count{
+        0};  // l0_control + l0_oltp queued (seq_cst)
+    std::atomic<uint32_t> total_queued{0};  // all 4 queues (seq_cst)
+    std::atomic<uint32_t> slow_tier_runnable_count{
+        0};  // L0 + cap-eligible L1/L2 ignoring compute_cores (seq_cst)
+    std::atomic<uint32_t> slow_eligible_count{
+        0};  // EligibleGeneralDemandLocked() (seq_cst)
+    std::atomic<uint32_t> active_l1{0};  // relaxed mirror for ShouldYieldFast
+    std::atomic<uint32_t> active_l2{0};  // relaxed mirror for ShouldYieldFast
+    std::atomic<uint32_t> yielded_total{
+        0};  // yielded_general + yielded_control (seq_cst)
+    std::atomic<uint32_t> exited_workers_pending{
+        0};  // 1 iff !exited_worker_ids_.empty() (seq_cst)
     std::atomic<bool> started{false};
-    std::atomic<bool> stopping{false};                  // seq_cst on Stop()
+    std::atomic<bool> stopping{false};  // seq_cst on Stop()
   };
 
   // 3. Hot `L0_OLTP` handoff coordination line: the ONLY shared modified
   //    cache line on the lock-free `L0_OLTP` fast path.
   struct alignas(64) HandoffHotAtomics {
-    std::atomic<uint64_t> spinning_mask{0};   // bit i == 1 iff core slot i is spinning
-    std::atomic<uint32_t> active_compute{0};  // authoritative compute-token count
-    std::atomic<uint32_t> general_running{0}; // authoritative running general workers
+    std::atomic<uint64_t> spinning_mask{
+        0};  // bit i == 1 iff core slot i is spinning
+    std::atomic<uint32_t> active_compute{
+        0};  // authoritative compute-token count
+    std::atomic<uint32_t> general_running{
+        0};  // authoritative running general workers
   };
 
   enum class HandoffSlotState : uint8_t {
-    IDLE = 0,       // Not spinning / executing task (bit in spinning_mask == 0)
-    SPINNING = 1,   // Waiting for handoff (bit == 1, or producer just claimed bit)
-    READY = 2,      // Producer wrote `task` & published with release
+    IDLE = 0,  // Not spinning / executing task (bit in spinning_mask == 0)
+    SPINNING =
+        1,      // Waiting for handoff (bit == 1, or producer just claimed bit)
+    READY = 2,  // Producer wrote `task` & published with release
     CANCELLED = 3,  // Producer claimed bit but aborted (token full / stopping)
   };
 
@@ -358,7 +368,8 @@ class CooperativeScheduler {
   struct alignas(kSlotAlignment) CoreWorkerSlot {
     std::atomic<uint8_t> state{static_cast<uint8_t>(HandoffSlotState::IDLE)};
     std::function<void()> task;
-    std::atomic<uint64_t> direct_handoffs{0};  // Per-slot counter, summed in GetStats()
+    std::atomic<uint64_t> direct_handoffs{
+        0};  // Per-slot counter, summed in GetStats()
   };
 
   struct ResolvedLimits {
@@ -415,8 +426,7 @@ class CooperativeScheduler {
   [[nodiscard]] bool TryPopGeneralTaskLocked(std::function<void()>* out_task,
                                              WorkloadTier* out_tier);
 
-  void ReserveInitialCoreThreadsLocked(
-      std::vector<SpawnTicket>* out_tickets);
+  void ReserveInitialCoreThreadsLocked(std::vector<SpawnTicket>* out_tickets);
   bool PlanGeneralWakeOrSpawnLocked(bool allow_spawn, bool* notify_general,
                                     SpawnTicket* spawn_ticket) noexcept;
   void PlanControlWakeOrSpawnLocked(bool allow_spawn, bool* notify_control,

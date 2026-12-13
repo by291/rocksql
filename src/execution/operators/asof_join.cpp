@@ -178,7 +178,9 @@ PhysicalAsOfJoinSource::PhysicalAsOfJoinSource(
   best_layout_ = RowLayout(std::move(best_types));
 }
 
-PhysicalAsOfJoinSource::~PhysicalAsOfJoinSource() noexcept { Close(); }
+PhysicalAsOfJoinSource::~PhysicalAsOfJoinSource() noexcept {
+  Close();
+}
 
 void PhysicalAsOfJoinSource::Close() noexcept {
   if (closed_) {

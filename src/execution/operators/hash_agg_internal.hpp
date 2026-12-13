@@ -58,8 +58,7 @@ inline constexpr size_t kMaxEstimatedPreSizeEntries = 65536u;
   uint64_t budget = (tracker.WorkMemBytes() > 0u)
                         ? (tracker.EffectiveWorkMemBytes() / 4u)
                         : kDefaultMaxPreSizeHtBytes;
-  if (tracker.Root() != nullptr &&
-      tracker.Root()->MaxQueryMemoryBytes() > 0u) {
+  if (tracker.Root() != nullptr && tracker.Root()->MaxQueryMemoryBytes() > 0u) {
     budget = std::min(budget, tracker.Root()->MaxQueryMemoryBytes() / 4u);
   }
   return budget;
@@ -171,9 +170,8 @@ using rocksql::TypeHasDynamicHeapBytes;
       filtered_states->reserve(active_count);
     }
     for (size_t idx = 0; idx < active_count; ++idx) {
-      const uint32_t r = (active_rows != nullptr)
-                             ? active_rows[idx]
-                             : static_cast<uint32_t>(idx);
+      const uint32_t r = (active_rows != nullptr) ? active_rows[idx]
+                                                  : static_cast<uint32_t>(idx);
       if (RowPassesAggFilter(filter_vec, r)) {
         filtered_rows->push_back(r);
         if (active_states != nullptr) {
@@ -422,19 +420,20 @@ void AppendLenPrefixedBytes(std::string_view payload, std::string* out);
 [[nodiscard]] Status ReadLenPrefixedBytes(std::string_view rec, size_t* offset,
                                           std::string_view* out);
 
-[[nodiscard]] Status MergeGroupStates(HashAggState* dst_state,
-                                      const std::vector<AggregateExecSpec>& specs,
-                                      const HashAggGroupState& src,
-                                      HashAggGroupState* dst);
+[[nodiscard]] Status MergeGroupStates(
+    HashAggState* dst_state, const std::vector<AggregateExecSpec>& specs,
+    const HashAggGroupState& src, HashAggGroupState* dst);
 
 [[nodiscard]] Status DeserializeAndCombinePartialAggs(
     HashAggState* state, std::string_view rec, size_t* off,
     uint8_t* tmp_agg_buf, HashAggGroupState* dst_grp);
 
-[[nodiscard]] Status SerializePartialGroupRecord(
-    const HashAggState& state, const uint8_t* compact_key,
-    const HashAggGroupState& grp, std::string* key_buf, std::string* agg_buf,
-    std::string* out);
+[[nodiscard]] Status SerializePartialGroupRecord(const HashAggState& state,
+                                                 const uint8_t* compact_key,
+                                                 const HashAggGroupState& grp,
+                                                 std::string* key_buf,
+                                                 std::string* agg_buf,
+                                                 std::string* out);
 
 void EnsurePendingHandleSlots(HashAggState* state);
 

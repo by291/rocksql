@@ -50,8 +50,8 @@ struct EncodedIndexRecord {
 // Populates `out_types` (`table.columns[i].type`) and `out_col_indices`
 // (`[0 .. table.columns.size() - 1]`) for full-row EPQ decoding.
 void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
-                                 std::vector<LogicalType>* out_types,
-                                 std::vector<uint32_t>* out_col_indices);
+                               std::vector<LogicalType>* out_types,
+                               std::vector<uint32_t>* out_col_indices);
 
 // Extracts primary-key column values from `row` into `*out_pk_vals` and
 // returns `KeyCodec::EncodeTableLogicalKey(table.table_id, *out_pk_vals)`.
@@ -62,8 +62,8 @@ void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
 // Encodes `(logical_key, encoded_val, is_unique_non_null)` for index `idx` on
 // `row` given `pk_vals`.
 [[nodiscard]] EncodedIndexRecord EncodeIndexRecordFromRow(
-    uint32_t table_id, const IndexCatalogEntry& idx,
-    std::span<const Value> row, std::span<const Value> pk_vals);
+    uint32_t table_id, const IndexCatalogEntry& idx, std::span<const Value> row,
+    std::span<const Value> pk_vals);
 
 // Records `conflict_ts` via `Transaction::RecordReadCommittedConflictTs` for
 // every secondary/unique index key derived from `row` so deleting or updating a

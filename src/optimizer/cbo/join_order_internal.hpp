@@ -36,8 +36,7 @@ inline bool IsInnerOrCrossJoin(JoinType jt) noexcept {
 }
 
 inline bool IsSymmetricJoin(JoinType jt) noexcept {
-  return jt == JoinType::INNER || jt == JoinType::CROSS ||
-         jt == JoinType::FULL;
+  return jt == JoinType::INNER || jt == JoinType::CROSS || jt == JoinType::FULL;
 }
 
 // -----------------------------------------------------------------------------
@@ -69,8 +68,8 @@ struct InterestingOrderCatalog {
 [[nodiscard]] InterestingOrderCatalog BuildInterestingOrderCatalog(
     const JoinHypergraph& hg, const OrderSpec& required_order);
 
-[[nodiscard]] LogicalColumnStatMap CollectVisibleStats(
-    const JoinHypergraph& hg, NodeSet visible_leaves);
+[[nodiscard]] LogicalColumnStatMap CollectVisibleStats(const JoinHypergraph& hg,
+                                                       NodeSet visible_leaves);
 
 // =============================================================================
 // DP State Representation (Pool-Indexed Property-Aware Pareto Frontier)
@@ -144,7 +143,8 @@ struct HypergraphDpSolver {
 
   // Exact cross-order sort threshold: `CostModel::EstimateSortCost` ALREADY
   // includes `base.est.cost` (NEVER add `base.est.cost` twice!).
-  [[nodiscard]] double SortThresholdFor(const DpPlanEntry& base) const noexcept {
+  [[nodiscard]] double SortThresholdFor(
+      const DpPlanEntry& base) const noexcept {
     return CostModel::EstimateSortCost(
                base.est, ctx.config.cost, base.row_width_bytes,
                ctx.config.work_mem_bytes, ctx.config.max_parallel_workers,
@@ -169,10 +169,9 @@ struct HypergraphDpSolver {
   void EnumerateCsgRec(NodeSet s1, NodeSet excluded, NodeSet comp_mask,
                        NodeSet outside_comp);
   void ClearNonLeafDpForComponent(NodeSet comp_mask);
-  [[nodiscard]] double QuickEstimateGooPairCost(const DpPlanEntry& left,
-                                                const DpPlanEntry& right,
-                                                const ApplicableSplit& split)
-      const;
+  [[nodiscard]] double QuickEstimateGooPairCost(
+      const DpPlanEntry& left, const DpPlanEntry& right,
+      const ApplicableSplit& split) const;
   [[nodiscard]] std::vector<size_t> BuildGooLeafOrder(NodeSet comp_mask);
   void RunLinearizedDp(const std::vector<size_t>& order, NodeSet comp_mask);
   const std::vector<size_t>& SolveComponent(NodeSet comp_mask);

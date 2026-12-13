@@ -28,13 +28,13 @@
 #include "binder/binder.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/operators/scan_operators.hpp"
-#include "optimizer/rewrites/cte_cost_optimizer.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
+#include "optimizer/rewrites/cte_cost_optimizer.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
@@ -54,14 +54,14 @@ std::unique_ptr<Database> OpenFreshDb(const char* name) {
 
 void ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return {};
   }
@@ -247,7 +247,8 @@ TEST(CteCostMultiIndexTest,
   //    not duplicated across consumers!).
   {
     const std::string sql =
-        "WITH s AS (SELECT id, nextval('cte_seq') AS seq_v FROM t WHERE id <= 3) "
+        "WITH s AS (SELECT id, nextval('cte_seq') AS seq_v FROM t WHERE id <= "
+        "3) "
         "SELECT a.id, a.seq_v, b.seq_v "
         "FROM s a JOIN s b ON a.id = b.id ORDER BY a.id";
 
@@ -293,8 +294,9 @@ TEST(CteCostMultiIndexTest,
   // 4. Direct unit verification of `CloneLogicalPlanWithFreshBindings`:
   //    cloned tree has 100% disjoint table_indices from the original.
   {
-    auto parsed =
-        Parser::Parse("SELECT id, v FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id)");
+    auto parsed = Parser::Parse(
+        "SELECT id, v FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.id = "
+        "t.id)");
     ASSERT_TRUE(parsed.ok());
     auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
@@ -461,14 +463,15 @@ TEST(CteCostMultiIndexTest,
     // Run 6 times to trigger Generic Plan caching (`BitmapAnd` with `$1, $2`),
     // then pass `NULL` for `$2` to verify runtime 0-range short-circuit!
     for (int i = 0; i < 6; ++i) {
-      ASSERT_TRUE(sess.BindText("", "p_and", {std::string("3"), std::string("7")})
-                      .ok());
+      ASSERT_TRUE(
+          sess.BindText("", "p_and", {std::string("3"), std::string("7")})
+              .ok());
       auto ok_res = sess.ExecutePortal("", /*max_rows=*/0);
       ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
       EXPECT_EQ(ok_res.value().rows.size(), 10u);
     }
-    ASSERT_TRUE(sess.BindText("", "p_and", {std::string("3"), std::nullopt})
-                    .ok());
+    ASSERT_TRUE(
+        sess.BindText("", "p_and", {std::string("3"), std::nullopt}).ok());
     auto null_res = sess.ExecutePortal("", /*max_rows=*/0);
     ASSERT_TRUE(null_res.ok()) << null_res.status().message();
     EXPECT_TRUE(null_res.value().rows.empty());
@@ -602,7 +605,8 @@ TEST(CteCostMultiIndexTest,
   const std::string cte_topn_sql =
       "WITH ranked AS ("
       "  SELECT id, grp, sc, "
-      "         ROW_NUMBER() OVER (PARTITION BY grp ORDER BY sc DESC, id ASC) AS rn "
+      "         ROW_NUMBER() OVER (PARTITION BY grp ORDER BY sc DESC, id ASC) "
+      "AS rn "
       "  FROM score_t"
       ") "
       "SELECT a.id, b.id FROM ranked a JOIN ranked b ON a.grp = b.grp "
@@ -631,7 +635,8 @@ TEST(CteCostMultiIndexTest,
   // Finding 5a: Empty table with `b = (1 / 0)` MUST NOT eagerly evaluate
   // `1 / 0` during MultiIndexScan startup.
   {
-    auto qr = ExecQuery(sess, "SELECT * FROM fault_mi WHERE a = 1 OR b = (1 / 0)");
+    auto qr =
+        ExecQuery(sess, "SELECT * FROM fault_mi WHERE a = 1 OR b = (1 / 0)");
     EXPECT_TRUE(qr.rows.empty());
   }
 
@@ -639,7 +644,8 @@ TEST(CteCostMultiIndexTest,
   ExecOk(sess, "INSERT INTO fault_mi VALUES (1, 1, 10)");
   ExecOk(sess, "ANALYZE fault_mi");
   {
-    const std::string sql = "SELECT id, a, b FROM fault_mi WHERE a = 1 OR b = (1 / 0)";
+    const std::string sql =
+        "SELECT id, a, b FROM fault_mi WHERE a = 1 OR b = (1 / 0)";
     const std::string exp = ExplainPlan(sess, sql);
     EXPECT_EQ(exp.find("MultiIndexScan"), std::string::npos) << exp;
     auto qr = ExecQuery(sess, sql);
@@ -689,16 +695,16 @@ TEST(CteCostMultiIndexTest,
     ASSERT_NE(txn, nullptr);
 
     const std::vector<LogicalType> out_types{LogicalType{TypeId::INT4}};
-    PhysicalMultiIndexScan scan_stale(
-        stale_tbl, MultiIndexCombineOp::BITMAP_OR, {}, {0}, nullptr, txn.get());
+    PhysicalMultiIndexScan scan_stale(stale_tbl, MultiIndexCombineOp::BITMAP_OR,
+                                      {}, {0}, nullptr, txn.get());
     DataChunk chunk;
     chunk.Initialize(out_types);
     auto res_stale = scan_stale.GetData(&chunk);
     ASSERT_FALSE(res_stale.ok());
     EXPECT_EQ(res_stale.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
 
-    PhysicalMultiIndexScan scan_oob(
-        tbl, MultiIndexCombineOp::BITMAP_OR, {}, {999}, nullptr, txn.get());
+    PhysicalMultiIndexScan scan_oob(tbl, MultiIndexCombineOp::BITMAP_OR, {},
+                                    {999}, nullptr, txn.get());
     auto res_oob = scan_oob.GetData(&chunk);
     ASSERT_FALSE(res_oob.ok());
     EXPECT_EQ(res_oob.status().sql_state(), SqlState::INTERNAL_ERROR);

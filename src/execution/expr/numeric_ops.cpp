@@ -163,8 +163,7 @@ inline bool CheckedAddNumeric128(Int128 a, Int128 b, UInt128 max_abs,
                                  UInt128 two_max_abs, Int128* out) noexcept {
   Int128 res = 0;
   const bool signed_ovf = __builtin_add_overflow(a, b, &res);
-  const bool range_ovf =
-      (static_cast<UInt128>(res) + max_abs) > two_max_abs;
+  const bool range_ovf = (static_cast<UInt128>(res) + max_abs) > two_max_abs;
   *out = res;
   return !(signed_ovf || range_ovf);
 }
@@ -174,8 +173,7 @@ inline bool CheckedSubNumeric128(Int128 a, Int128 b, UInt128 max_abs,
                                  UInt128 two_max_abs, Int128* out) noexcept {
   Int128 res = 0;
   const bool signed_ovf = __builtin_sub_overflow(a, b, &res);
-  const bool range_ovf =
-      (static_cast<UInt128>(res) + max_abs) > two_max_abs;
+  const bool range_ovf = (static_cast<UInt128>(res) + max_abs) > two_max_abs;
   *out = res;
   return !(signed_ovf || range_ovf);
 }
@@ -405,8 +403,9 @@ Status EvalNumericBinaryOp(BinaryOp op, LogicalType lhs_type,
   switch (op) {
     case BinaryOp::ADD:
       if (lhs_type != rhs_type || lhs_type != out_type) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "ExpressionExecutor: NUMERIC scale mismatch in +/-");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in +/-");
       }
       return CheckedAddNumeric128(l, r, out_max_abs, out_two_max_abs, out_num)
                  ? Status::Ok()
@@ -414,8 +413,9 @@ Status EvalNumericBinaryOp(BinaryOp op, LogicalType lhs_type,
 
     case BinaryOp::SUB:
       if (lhs_type != rhs_type || lhs_type != out_type) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "ExpressionExecutor: NUMERIC scale mismatch in +/-");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in +/-");
       }
       return CheckedSubNumeric128(l, r, out_max_abs, out_two_max_abs, out_num)
                  ? Status::Ok()
@@ -538,8 +538,9 @@ Status EvalNumericArithOverflowLoop(const Vector& left_vec,
             static_cast<uint8_t>(!op_fn(l[l_sel[i]], r[r_sel[i]], &dst[i]));
       }
     }
-    return (overflow != 0) ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
-                           : Status::Ok();
+    return (overflow != 0)
+               ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
+               : Status::Ok();
   }
 
   ValidityMask& out_val = out->validity();
@@ -779,11 +780,13 @@ Status EvalNumericMulTier1Batch(const Vector& left_vec, const Vector& right_vec,
 // && rhs_p <= 18`): whenever `inputs_ok` holds, `|lv * rv| < 10^36 < 2^127`,
 // so unsigned 128-bit multiplication is exact and precision overflow is tested
 // branchlessly via `(UInt128(prod) + out_max_abs) > out_two_max_abs`.
-Status EvalNumericMulTier2SmallBatch(
-    const Vector& left_vec, const Vector& right_vec, size_t count,
-    const UnifiedVectorFormat& left_fmt, const UnifiedVectorFormat& right_fmt,
-    uint8_t lhs_p, uint8_t rhs_p, UInt128 out_limit, UInt128 out_max_abs,
-    UInt128 out_two_max_abs, Vector* out) {
+Status EvalNumericMulTier2SmallBatch(const Vector& left_vec,
+                                     const Vector& right_vec, size_t count,
+                                     const UnifiedVectorFormat& left_fmt,
+                                     const UnifiedVectorFormat& right_fmt,
+                                     uint8_t lhs_p, uint8_t rhs_p,
+                                     UInt128 out_limit, UInt128 out_max_abs,
+                                     UInt128 out_two_max_abs, Vector* out) {
   const UInt128 lhs_max = Pow10(lhs_p) - UInt128{1};
   const UInt128 lhs_two_max = lhs_max + lhs_max;
   const UInt128 rhs_max = Pow10(rhs_p) - UInt128{1};
@@ -874,8 +877,9 @@ Status EvalNumericMulTier2SmallBatch(
       }
       return Status::Ok();
     }
-    return (overflow != 0) ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
-                           : Status::Ok();
+    return (overflow != 0)
+               ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
+               : Status::Ok();
   }
 
   ValidityMask& out_val = out->validity();
@@ -918,8 +922,9 @@ Status EvalNumericMulTier2SmallBatch(
     }
     return Status::Ok();
   }
-  return (overflow != 0) ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
-                         : Status::Ok();
+  return (overflow != 0)
+             ? NumericArithErrToStatus(NumericArithErr::NUMERIC_OVERFLOW)
+             : Status::Ok();
 }
 
 // Templated `Int128` comparison loop across `FLAT+FLAT`, `FLAT+CONST`,
@@ -1097,27 +1102,33 @@ Status EvalNumericBinaryBatch(BinaryOp op, const Vector& left_vec,
     switch (op) {
       case BinaryOp::EQ:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a == b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a == b; });
         return Status::Ok();
       case BinaryOp::NEQ:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a != b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a != b; });
         return Status::Ok();
       case BinaryOp::LT:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a < b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a < b; });
         return Status::Ok();
       case BinaryOp::LTE:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a <= b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a <= b; });
         return Status::Ok();
       case BinaryOp::GT:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a > b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a > b; });
         return Status::Ok();
       case BinaryOp::GTE:
         EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           out, [](Int128 a, Int128 b) noexcept { return a >= b; });
+                           out,
+                           [](Int128 a, Int128 b) noexcept { return a >= b; });
         return Status::Ok();
       default:
         break;
@@ -1319,27 +1330,33 @@ Status SelectNumericComparisonBatch(BinaryOp op, const Vector& left_vec,
   switch (op) {
     case BinaryOp::EQ:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a == b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a == b; });
       return Status::Ok();
     case BinaryOp::NEQ:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a != b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a != b; });
       return Status::Ok();
     case BinaryOp::LT:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a < b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a < b; });
       return Status::Ok();
     case BinaryOp::LTE:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a <= b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a <= b; });
       return Status::Ok();
     case BinaryOp::GT:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a > b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a > b; });
       return Status::Ok();
     case BinaryOp::GTE:
       SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
-                           sel, [](Int128 a, Int128 b) noexcept { return a >= b; });
+                           sel,
+                           [](Int128 a, Int128 b) noexcept { return a >= b; });
       return Status::Ok();
     default:
       break;

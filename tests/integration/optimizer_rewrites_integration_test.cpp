@@ -26,8 +26,8 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 QueryResult ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return QueryResult{};
   }
@@ -59,7 +59,8 @@ size_t CountOccurrences(const std::string& haystack, std::string_view needle) {
 std::string MakeIntList(int start, int end, bool add_null = false) {
   std::string s;
   for (int i = start; i <= end; ++i) {
-    if (!s.empty()) s += ", ";
+    if (!s.empty())
+      s += ", ";
     s += std::to_string(i);
   }
   if (add_null) {
@@ -68,7 +69,8 @@ std::string MakeIntList(int start, int end, bool add_null = false) {
   return s;
 }
 
-TEST(OptimizerRewritesIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEndToEnd) {
+TEST(OptimizerRewritesIntegrationTest,
+     CrossAggregateUnionSetOpAndCtePushdownEndToEnd) {
   auto dir = FreshTestDir("rocksql_p42a_int_pushdown");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -130,10 +132,10 @@ TEST(OptimizerRewritesIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEnd
     // group for (a,b)) and c in {0,1,2} (3 groups for (a,c)) => 4 groups total.
     EXPECT_EQ(r_gs.rows.size(), 4u);
 
-    auto r_rollup = ExecOk(
-        *sess,
-        "SELECT a, b, COUNT(*) FROM t1 GROUP BY ROLLUP(a, b) "
-        "HAVING a IS NULL");
+    auto r_rollup =
+        ExecOk(*sess,
+               "SELECT a, b, COUNT(*) FROM t1 GROUP BY ROLLUP(a, b) "
+               "HAVING a IS NULL");
     ASSERT_EQ(r_rollup.rows.size(), 1u);
     EXPECT_EQ(r_rollup.rows[0][2].GetInt8(), 1000);
   }
@@ -178,10 +180,10 @@ TEST(OptimizerRewritesIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEnd
   // 4. Explicit `AS MATERIALIZED` keeps optimization fence (`SeqScan`), while
   //    auto-materialized CTE pushes common `a = 42` into producer `IndexScan`!
   {
-    const std::string mat_plan = ExplainText(
-        *sess,
-        "WITH c AS MATERIALIZED (SELECT id, a, v FROM t1) "
-        "SELECT id FROM c WHERE a = 42");
+    const std::string mat_plan =
+        ExplainText(*sess,
+                    "WITH c AS MATERIALIZED (SELECT id, a, v FROM t1) "
+                    "SELECT id FROM c WHERE a = 42");
     EXPECT_NE(mat_plan.find("CTEAnchor (c)"), std::string::npos) << mat_plan;
     EXPECT_EQ(mat_plan.find("IndexScan"), std::string::npos) << mat_plan;
 
@@ -199,7 +201,8 @@ TEST(OptimizerRewritesIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEnd
   }
 }
 
-TEST(OptimizerRewritesIntegrationTest, EcRangePropagationAndCnfFactoringEndToEnd) {
+TEST(OptimizerRewritesIntegrationTest,
+     EcRangePropagationAndCnfFactoringEndToEnd) {
   auto dir = FreshTestDir("rocksql_p42a_int_ec_cnf");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -213,10 +216,12 @@ TEST(OptimizerRewritesIntegrationTest, EcRangePropagationAndCnfFactoringEndToEnd
   ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, k INT, v INT)");
   ExecOk(*sess, "CREATE INDEX idx_t1_k ON t1(k)");
   ExecOk(*sess, "CREATE INDEX idx_t2_k ON t2(k)");
-  ExecOk(*sess,
-         "INSERT INTO t1 SELECT g, g, g % 10 FROM generate_series(1, 1000) AS g");
-  ExecOk(*sess,
-         "INSERT INTO t2 SELECT g, g, g % 10 FROM generate_series(1, 1000) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t1 SELECT g, g, g % 10 FROM generate_series(1, 1000) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t2 SELECT g, g, g % 10 FROM generate_series(1, 1000) AS g");
   ExecOk(*sess, "ANALYZE t1");
   ExecOk(*sess, "ANALYZE t2");
 
@@ -282,9 +287,8 @@ TEST(OptimizerRewritesIntegrationTest, LargeInAndNotInHashJoinParityEndToEnd) {
   // 1. Oversized `IN (1..1500)` (`> 1024`) on PK -> `HashJoin` (`SEMI`) over
   //    `Values`, matching `enable_hashjoin = off` identically!
   {
-    const std::string sql =
-        "SELECT COUNT(*), SUM(id) FROM t WHERE id IN (" +
-        MakeIntList(1, 1500) + ")";
+    const std::string sql = "SELECT COUNT(*), SUM(id) FROM t WHERE id IN (" +
+                            MakeIntList(1, 1500) + ")";
     const std::string plan = ExplainText(*sess, sql);
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
     EXPECT_NE(plan.find("SEMI"), std::string::npos) << plan;
@@ -344,19 +348,17 @@ TEST(OptimizerRewritesIntegrationTest, LargeInAndNotInHashJoinParityEndToEnd) {
     EXPECT_EQ(r_on.rows[0][0].GetInt8(), r_off.rows[0][0].GetInt8());
     EXPECT_EQ(r_on.rows[0][1].GetInt8(), r_off.rows[0][1].GetInt8());
 
-    auto r_null = ExecOk(
-        *sess,
-        "SELECT id FROM t WHERE u NOT IN (" +
-            MakeIntList(1, 120, /*add_null=*/true) + ")");
+    auto r_null =
+        ExecOk(*sess, "SELECT id FROM t WHERE u NOT IN (" +
+                          MakeIntList(1, 120, /*add_null=*/true) + ")");
     EXPECT_TRUE(r_null.rows.empty());
   }
 
   // 4. `ORDER BY id LIMIT 10` with `u IN (1..120)` keeps streaming sort-
   //    eliminated `Limit` (no `TopN` or `Sort` in `EXPLAIN`)!
   {
-    const std::string ord_sql =
-        "SELECT id, u FROM t WHERE u IN (" + MakeIntList(1, 120) +
-        ") ORDER BY id LIMIT 10";
+    const std::string ord_sql = "SELECT id, u FROM t WHERE u IN (" +
+                                MakeIntList(1, 120) + ") ORDER BY id LIMIT 10";
     const std::string plan = ExplainText(*sess, ord_sql);
     EXPECT_NE(plan.find("Limit"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;

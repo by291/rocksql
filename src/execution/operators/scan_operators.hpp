@@ -143,20 +143,18 @@ void RunRuntimeFilterCascadeMask(
 //     PAX columnar counters (`EXPLAIN (ANALYZE, BUFFERS)`).
 class PhysicalSeqScan final : public PhysicalSource {
  public:
-  PhysicalSeqScan(std::shared_ptr<const TableCatalogEntry> table,
-                  std::vector<uint32_t> projected_col_indices,
-                  const Transaction* txn,
-                  std::vector<RuntimeFilterProbeSpec> rf_probes = {},
-                  const ExecContext* exec_ctx = nullptr,
-                  detail::PipelineTelemetryTable* telemetry = nullptr,
-                  const PhysicalPlanNode* plan_node = nullptr,
-                  std::unique_ptr<PhysicalExpr> pushed_filter = nullptr,
-                  const PhysicalPlanNode* filter_plan_node = nullptr,
-                  bool preserve_order = false,
-                  size_t max_batch_rows = 0,
-                  std::optional<ScanReadOptions> read_opts_override =
-                      std::nullopt,
-                  StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
+  PhysicalSeqScan(
+      std::shared_ptr<const TableCatalogEntry> table,
+      std::vector<uint32_t> projected_col_indices, const Transaction* txn,
+      std::vector<RuntimeFilterProbeSpec> rf_probes = {},
+      const ExecContext* exec_ctx = nullptr,
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* plan_node = nullptr,
+      std::unique_ptr<PhysicalExpr> pushed_filter = nullptr,
+      const PhysicalPlanNode* filter_plan_node = nullptr,
+      bool preserve_order = false, size_t max_batch_rows = 0,
+      std::optional<ScanReadOptions> read_opts_override = std::nullopt,
+      StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
 
   ~PhysicalSeqScan() override;
 
@@ -395,18 +393,15 @@ class PhysicalVirtualScan final : public PhysicalSource {
 //     per-row metadata setup overhead.
 class PhysicalIndexScan final : public PhysicalSource {
  public:
-  PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
-                    PhysicalIndexScanSpec spec,
-                    std::vector<uint32_t> projected_col_indices,
-                    const Transaction* txn,
-                    const ExecContext* exec_ctx = nullptr,
-                    std::vector<RuntimeFilterProbeSpec> rf_probes = {},
-                    detail::PipelineTelemetryTable* telemetry = nullptr,
-                    const PhysicalPlanNode* plan_node = nullptr,
-                    size_t max_batch_rows = 0,
-                    bool preserve_order = false,
-                    std::optional<ScanReadOptions> read_opts_override =
-                        std::nullopt);
+  PhysicalIndexScan(
+      std::shared_ptr<const TableCatalogEntry> table,
+      PhysicalIndexScanSpec spec, std::vector<uint32_t> projected_col_indices,
+      const Transaction* txn, const ExecContext* exec_ctx = nullptr,
+      std::vector<RuntimeFilterProbeSpec> rf_probes = {},
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* plan_node = nullptr, size_t max_batch_rows = 0,
+      bool preserve_order = false,
+      std::optional<ScanReadOptions> read_opts_override = std::nullopt);
 
   ~PhysicalIndexScan() override;
 
@@ -531,8 +526,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   //     deduplication) for exact `EXPLAIN ANALYZE` `actual_rows` parity.
   [[nodiscard]] Status BatchPointLookup(
       std::span<const Vector> eq_key_vecs, size_t outer_count,
-      DataChunk* out_inner_chunk,
-      std::vector<uint32_t>* out_outer_to_inner_row,
+      DataChunk* out_inner_chunk, std::vector<uint32_t>* out_outer_to_inner_row,
       uint64_t* out_total_hits = nullptr);
 
  private:
@@ -822,8 +816,7 @@ class PhysicalLockRows final : public PhysicalOperator {
                    std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
                    std::unique_ptr<PhysicalExpr> epq_filter_predicate,
                    bool single_row_streaming,
-                   std::vector<LogicalType> output_types,
-                   Transaction* txn,
+                   std::vector<LogicalType> output_types, Transaction* txn,
                    const ExecContext* exec_ctx = nullptr,
                    detail::PipelineTelemetryTable* telemetry = nullptr,
                    const PhysicalPlanNode* plan_node = nullptr,

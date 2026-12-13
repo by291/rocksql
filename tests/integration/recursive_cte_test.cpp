@@ -39,8 +39,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshRecursiveDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33b_rec_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33b_rec_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -51,7 +51,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -121,25 +122,23 @@ TEST_F(RecursiveCteTest, ClassicRecursionHierarchiesForwardRefsAndDml) {
   auto sess = MakeSession();
 
   // (a) Sum 1..100 via `WITH RECURSIVE ... UNION ALL`.
-  auto sum100 = ExecOk(
-      *sess,
-      "WITH RECURSIVE t(n) AS ("
-      "  VALUES (1) "
-      "  UNION ALL "
-      "  SELECT n + 1 FROM t WHERE n < 100"
-      ") SELECT SUM(n), COUNT(*) FROM t");
+  auto sum100 = ExecOk(*sess,
+                       "WITH RECURSIVE t(n) AS ("
+                       "  VALUES (1) "
+                       "  UNION ALL "
+                       "  SELECT n + 1 FROM t WHERE n < 100"
+                       ") SELECT SUM(n), COUNT(*) FROM t");
   ASSERT_EQ(sum100.rows.size(), 1u);
   EXPECT_EQ(sum100.rows[0][0].GetInt8(), 5050);
   EXPECT_EQ(sum100.rows[0][1].GetInt8(), 100);
 
   // (b) Fibonacci sequence (first 10 values).
-  auto fib = ExecOk(
-      *sess,
-      "WITH RECURSIVE f(k, a, b) AS ("
-      "  SELECT 1, 0::bigint, 1::bigint "
-      "  UNION ALL "
-      "  SELECT k + 1, b, a + b FROM f WHERE k < 10"
-      ") SELECT k, a FROM f ORDER BY k");
+  auto fib = ExecOk(*sess,
+                    "WITH RECURSIVE f(k, a, b) AS ("
+                    "  SELECT 1, 0::bigint, 1::bigint "
+                    "  UNION ALL "
+                    "  SELECT k + 1, b, a + b FROM f WHERE k < 10"
+                    ") SELECT k, a FROM f ORDER BY k");
   ASSERT_EQ(fib.rows.size(), 10u);
   const int64_t expected_fib[10] = {0, 1, 1, 2, 3, 5, 8, 13, 21, 34};
   for (size_t i = 0; i < 10; ++i) {
@@ -147,21 +146,20 @@ TEST_F(RecursiveCteTest, ClassicRecursionHierarchiesForwardRefsAndDml) {
   }
 
   // (c) Org-chart tree traversal with depth and path concatenation.
-  ExecOk(*sess,
-         "CREATE TABLE org (id INT PRIMARY KEY, name TEXT, mgr_id INT)");
+  ExecOk(*sess, "CREATE TABLE org (id INT PRIMARY KEY, name TEXT, mgr_id INT)");
   ExecOk(*sess,
          "INSERT INTO org VALUES "
          "(1, 'CEO', NULL), (2, 'VP1', 1), (3, 'VP2', 1), "
          "(4, 'Dir1', 2), (5, 'Eng1', 4), (6, 'Eng2', 3)");
 
-  auto tree = ExecOk(
-      *sess,
-      "WITH RECURSIVE hierarchy(id, name, depth, path) AS ("
-      "  SELECT id, name, 0, name FROM org WHERE mgr_id IS NULL "
-      "  UNION ALL "
-      "  SELECT o.id, o.name, h.depth + 1, h.path || '/' || o.name "
-      "  FROM org o JOIN hierarchy h ON o.mgr_id = h.id"
-      ") SELECT id, depth, path FROM hierarchy ORDER BY id");
+  auto tree =
+      ExecOk(*sess,
+             "WITH RECURSIVE hierarchy(id, name, depth, path) AS ("
+             "  SELECT id, name, 0, name FROM org WHERE mgr_id IS NULL "
+             "  UNION ALL "
+             "  SELECT o.id, o.name, h.depth + 1, h.path || '/' || o.name "
+             "  FROM org o JOIN hierarchy h ON o.mgr_id = h.id"
+             ") SELECT id, depth, path FROM hierarchy ORDER BY id");
   ASSERT_EQ(tree.rows.size(), 6u);
   EXPECT_EQ(tree.rows[0][1].GetInt4(), 0);
   EXPECT_EQ(tree.rows[0][2].GetText(), "CEO");
@@ -176,13 +174,12 @@ TEST_F(RecursiveCteTest, ClassicRecursionHierarchiesForwardRefsAndDml) {
          "INSERT INTO edges VALUES "
          "(1, 2), (2, 3), (3, 1), (2, 4), (4, 5), (5, 2), (10, 11)");
 
-  auto reach = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(node) AS ("
-      "  SELECT 1 "
-      "  UNION "
-      "  SELECT e.dst FROM edges e JOIN r ON e.src = r.node"
-      ") SELECT node FROM r ORDER BY node");
+  auto reach = ExecOk(*sess,
+                      "WITH RECURSIVE r(node) AS ("
+                      "  SELECT 1 "
+                      "  UNION "
+                      "  SELECT e.dst FROM edges e JOIN r ON e.src = r.node"
+                      ") SELECT node FROM r ORDER BY node");
   ASSERT_EQ(reach.rows.size(), 5u);
   for (int i = 0; i < 5; ++i) {
     EXPECT_EQ(reach.rows[i][0].GetInt4(), i + 1);
@@ -190,61 +187,59 @@ TEST_F(RecursiveCteTest, ClassicRecursionHierarchiesForwardRefsAndDml) {
 
   // (e) Forward CTE reference in `WITH RECURSIVE` resolved by Kahn's
   //     topological sort (`a` references `b` defined after `a`).
-  auto fwd = ExecOk(
-      *sess,
-      "WITH RECURSIVE "
-      "  a AS (SELECT x * 2 AS y FROM b), "
-      "  b AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM b WHERE x < 4) "
-      "SELECT y FROM a ORDER BY y");
+  auto fwd =
+      ExecOk(*sess,
+             "WITH RECURSIVE "
+             "  a AS (SELECT x * 2 AS y FROM b), "
+             "  b AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM b WHERE x < 4) "
+             "SELECT y FROM a ORDER BY y");
   ASSERT_EQ(fwd.rows.size(), 4u);
   EXPECT_EQ(fwd.rows[0][0].GetInt4(), 2);
   EXPECT_EQ(fwd.rows[3][0].GetInt4(), 8);
 
   // (f) Multi-ref recursive CTE materializes once via `CTEAnchor (... [RECURSIVE])`.
-  const std::string multi_plan = ExplainText(
-      *sess,
-      "EXPLAIN WITH RECURSIVE s(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 5"
-      ") SELECT COUNT(*) FROM s a JOIN s b ON a.n = b.n");
+  const std::string multi_plan =
+      ExplainText(*sess,
+                  "EXPLAIN WITH RECURSIVE s(n) AS ("
+                  "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 5"
+                  ") SELECT COUNT(*) FROM s a JOIN s b ON a.n = b.n");
   EXPECT_NE(multi_plan.find("CTEAnchor (s [RECURSIVE])"), std::string::npos)
       << multi_plan;
 
-  auto multi_res = ExecOk(
-      *sess,
-      "WITH RECURSIVE s(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 5"
-      ") SELECT COUNT(*), SUM(a.n) FROM s a JOIN s b ON a.n = b.n");
+  auto multi_res =
+      ExecOk(*sess,
+             "WITH RECURSIVE s(n) AS ("
+             "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 5"
+             ") SELECT COUNT(*), SUM(a.n) FROM s a JOIN s b ON a.n = b.n");
   ASSERT_EQ(multi_res.rows.size(), 1u);
   EXPECT_EQ(multi_res.rows[0][0].GetInt8(), 5);
   EXPECT_EQ(multi_res.rows[0][1].GetInt8(), 15);
 
   // (g) Outer `ORDER BY` / `LIMIT` attached directly to recursive `UNION`.
-  auto rec_lim = ExecOk(
-      *sess,
-      "WITH RECURSIVE s(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20 "
-      "  ORDER BY 1 DESC LIMIT 3"
-      ") SELECT n FROM s");
+  auto rec_lim = ExecOk(*sess,
+                        "WITH RECURSIVE s(n) AS ("
+                        "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 20 "
+                        "  ORDER BY 1 DESC LIMIT 3"
+                        ") SELECT n FROM s");
   ASSERT_EQ(rec_lim.rows.size(), 3u);
   EXPECT_EQ(rec_lim.rows[0][0].GetInt4(), 20);
   EXPECT_EQ(rec_lim.rows[2][0].GetInt4(), 18);
 
   // (h) Recursive CTE feeding `INSERT INTO ... SELECT` and `DELETE ... USING`.
   ExecOk(*sess, "CREATE TABLE out_nums (n INT PRIMARY KEY)");
-  auto ins = ExecOk(
-      *sess,
-      "WITH RECURSIVE s(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 10"
-      ") INSERT INTO out_nums SELECT n FROM s");
+  auto ins = ExecOk(*sess,
+                    "WITH RECURSIVE s(n) AS ("
+                    "  SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 10"
+                    ") INSERT INTO out_nums SELECT n FROM s");
   EXPECT_EQ(ins.rows_affected, 10u);
   EXPECT_EQ(ins.command_tag, "INSERT 0 10");
 
-  auto del = ExecOk(
-      *sess,
-      "WITH RECURSIVE evens(n) AS ("
-      "  SELECT 2 UNION ALL SELECT n + 2 FROM evens WHERE n < 10"
-      ") DELETE FROM out_nums USING evens WHERE out_nums.n = evens.n "
-      "RETURNING out_nums.n");
+  auto del =
+      ExecOk(*sess,
+             "WITH RECURSIVE evens(n) AS ("
+             "  SELECT 2 UNION ALL SELECT n + 2 FROM evens WHERE n < 10"
+             ") DELETE FROM out_nums USING evens WHERE out_nums.n = evens.n "
+             "RETURNING out_nums.n");
   EXPECT_EQ(del.rows_affected, 5u);
   ASSERT_EQ(del.rows.size(), 5u);
 }
@@ -259,25 +254,22 @@ TEST_F(RecursiveCteTest, LazyStreamingLimitCancellationAndExplainLoops) {
   // (a) Unbounded infinite `UNION ALL` recursion + outer `LIMIT 10` terminates
   //     immediately because single-ref recursive CTEs inline lazily without an
   //     upfront `CTEAnchor`.
-  auto inf_lim = ExecOk(
-      *sess,
-      "WITH RECURSIVE inf(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
-      ") SELECT n FROM inf LIMIT 10");
+  auto inf_lim = ExecOk(*sess,
+                        "WITH RECURSIVE inf(n) AS ("
+                        "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
+                        ") SELECT n FROM inf LIMIT 10");
   ASSERT_EQ(inf_lim.rows.size(), 10u);
   EXPECT_EQ(inf_lim.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(inf_lim.rows[9][0].GetInt4(), 10);
 
   // (b) Streaming extended-protocol portal over infinite recursion: fetch 5
   //     rows, suspend, fetch 5 more, close portal cleanly.
-  ASSERT_TRUE(
-      sess->Parse(
-              "s_inf",
-              "WITH RECURSIVE inf(n) AS ("
-              "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
-              ") SELECT n FROM inf",
-              {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("s_inf",
+                          "WITH RECURSIVE inf(n) AS ("
+                          "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
+                          ") SELECT n FROM inf",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_inf", "s_inf", {}).ok());
   auto b1 = sess->ExecutePortal("p_inf", /*max_rows=*/5);
   ASSERT_TRUE(b1.ok()) << b1.status().message();
@@ -308,11 +300,11 @@ TEST_F(RecursiveCteTest, LazyStreamingLimitCancellationAndExplainLoops) {
 
   //     - 4-step recursion (n=1,2,3,4): anchor executes `loops=1`, recursive
   //       branch executes 4 iterations (`loops=4`, yielding 2, 3, 4, then 0).
-  const std::string four_analyze = ExplainText(
-      *sess,
-      "EXPLAIN ANALYZE WITH RECURSIVE r(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4"
-      ") SELECT * FROM r");
+  const std::string four_analyze =
+      ExplainText(*sess,
+                  "EXPLAIN ANALYZE WITH RECURSIVE r(n) AS ("
+                  "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4"
+                  ") SELECT * FROM r");
   EXPECT_NE(four_analyze.find("WorkTableScan on r"), std::string::npos)
       << four_analyze;
   EXPECT_NE(four_analyze.find("loops=4"), std::string::npos) << four_analyze;
@@ -320,12 +312,11 @@ TEST_F(RecursiveCteTest, LazyStreamingLimitCancellationAndExplainLoops) {
   // (d) Unbounded infinite recursion without `LIMIT` cancels promptly under
   //     `statement_timeout = '100ms'` with SQLSTATE `57014`.
   ExecOk(*sess, "SET statement_timeout = '100ms'");
-  ExpectError(
-      *sess,
-      "WITH RECURSIVE inf(n) AS ("
-      "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
-      ") SELECT COUNT(*) FROM inf",
-      SqlState::QUERY_CANCELED);
+  ExpectError(*sess,
+              "WITH RECURSIVE inf(n) AS ("
+              "  SELECT 1 UNION ALL SELECT n + 1 FROM inf"
+              ") SELECT COUNT(*) FROM inf",
+              SqlState::QUERY_CANCELED);
   ExecOk(*sess, "SET statement_timeout = '0'");
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 }
@@ -339,23 +330,22 @@ TEST_F(RecursiveCteTest, SpilledUnionDedupNoDoubleEmitSpecialValuesCleanup) {
 
   // (a) PG `IS NOT DISTINCT FROM` dedup for `NULL`, `-0.0`/`+0.0`, and `NaN`
   //     inside recursive `UNION` (must terminate cleanly with 1 row each!).
-  auto null_rec = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(x) AS ("
-      "  SELECT NULL::int "
-      "  UNION "
-      "  SELECT NULL::int FROM r"
-      ") SELECT COUNT(*) FROM r");
+  auto null_rec = ExecOk(*sess,
+                         "WITH RECURSIVE r(x) AS ("
+                         "  SELECT NULL::int "
+                         "  UNION "
+                         "  SELECT NULL::int FROM r"
+                         ") SELECT COUNT(*) FROM r");
   ASSERT_EQ(null_rec.rows.size(), 1u);
   EXPECT_EQ(null_rec.rows[0][0].GetInt8(), 1);
 
-  auto fp_rec = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(x) AS ("
-      "  VALUES (-0.0::float8), ('NaN'::float8) "
-      "  UNION "
-      "  SELECT CASE WHEN x = 0.0 THEN 0.0::float8 ELSE 'NaN'::float8 END FROM r"
-      ") SELECT COUNT(*) FROM r");
+  auto fp_rec = ExecOk(*sess,
+                       "WITH RECURSIVE r(x) AS ("
+                       "  VALUES (-0.0::float8), ('NaN'::float8) "
+                       "  UNION "
+                       "  SELECT CASE WHEN x = 0.0 THEN 0.0::float8 ELSE "
+                       "'NaN'::float8 END FROM r"
+                       ") SELECT COUNT(*) FROM r");
   ASSERT_EQ(fp_rec.rows.size(), 1u);
   EXPECT_EQ(fp_rec.rows[0][0].GetInt8(), 2);
 
@@ -370,7 +360,8 @@ TEST_F(RecursiveCteTest, SpilledUnionDedupNoDoubleEmitSpecialValuesCleanup) {
       "  SELECT g AS id, repeat('z', 100) || g::text AS pad "
       "  FROM generate_series(0, 999) AS g "
       "  UNION "
-      "  SELECT (id + 500) % 2500, repeat('z', 100) || ((id + 500) % 2500)::text "
+      "  SELECT (id + 500) % 2500, repeat('z', 100) || ((id + 500) % "
+      "2500)::text "
       "  FROM g"
       ") SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM g";
 
@@ -390,14 +381,13 @@ TEST_F(RecursiveCteTest, SpilledUnionDedupNoDoubleEmitSpecialValuesCleanup) {
 
   // (c) Early `LIMIT` interrupting a spilled `UNION` fixpoint leaves 0 `.spill`
   //     files behind.
-  auto early_lim = ExecOk(
-      *sess,
-      "WITH RECURSIVE g(id, pad) AS ("
-      "  SELECT g AS id, repeat('q', 100) AS pad "
-      "  FROM generate_series(0, 1200) AS g "
-      "  UNION "
-      "  SELECT (id + 1) % 3000, repeat('q', 100) FROM g"
-      ") SELECT id FROM g LIMIT 15");
+  auto early_lim = ExecOk(*sess,
+                          "WITH RECURSIVE g(id, pad) AS ("
+                          "  SELECT g AS id, repeat('q', 100) AS pad "
+                          "  FROM generate_series(0, 1200) AS g "
+                          "  UNION "
+                          "  SELECT (id + 1) % 3000, repeat('q', 100) FROM g"
+                          ") SELECT id FROM g LIMIT 15");
   ASSERT_EQ(early_lim.rows.size(), 15u);
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 }
@@ -467,12 +457,12 @@ TEST_F(RecursiveCteTest, PostgresValidationRulesNumericParamsAndViews) {
               ") SELECT * FROM r",
               SqlState::INVALID_RECURSION);
 
-  auto left_preserved = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(n) AS ("
-      "  SELECT 1 UNION ALL "
-      "  SELECT r.n + 1 FROM r LEFT JOIN t ON t.id = r.n WHERE r.n < 3"
-      ") SELECT n FROM r ORDER BY n");
+  auto left_preserved =
+      ExecOk(*sess,
+             "WITH RECURSIVE r(n) AS ("
+             "  SELECT 1 UNION ALL "
+             "  SELECT r.n + 1 FROM r LEFT JOIN t ON t.id = r.n WHERE r.n < 3"
+             ") SELECT n FROM r ORDER BY n");
   ASSERT_EQ(left_preserved.rows.size(), 3u);
 
   // 8. Aggregates / GROUP BY / HAVING / window / DISTINCT / ORDER BY / LIMIT
@@ -531,42 +521,38 @@ TEST_F(RecursiveCteTest, PostgresValidationRulesNumericParamsAndViews) {
               SqlState::DATATYPE_MISMATCH);
 
   // Anchor `NUMERIC(10, 2)` + recursive `INT4` / `NUMERIC` expression succeeds!
-  auto num_rec = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(n) AS ("
-      "  SELECT 1.25::numeric(10, 2) "
-      "  UNION ALL "
-      "  SELECT n + 1 FROM r WHERE n < 4"
-      ") SELECT n::text FROM r ORDER BY n");
+  auto num_rec = ExecOk(*sess,
+                        "WITH RECURSIVE r(n) AS ("
+                        "  SELECT 1.25::numeric(10, 2) "
+                        "  UNION ALL "
+                        "  SELECT n + 1 FROM r WHERE n < 4"
+                        ") SELECT n::text FROM r ORDER BY n");
   ASSERT_EQ(num_rec.rows.size(), 4u);
   EXPECT_EQ(num_rec.rows[0][0].GetText(), "1.25");
   EXPECT_EQ(num_rec.rows[3][0].GetText(), "4.25");
 
   // Anchor bare `NULL` normalizes to `TEXT`.
-  auto null_anchor = ExecOk(
-      *sess,
-      "WITH RECURSIVE r(k, lbl) AS ("
-      "  SELECT 1, NULL "
-      "  UNION ALL "
-      "  SELECT k + 1, 'step_' || k::text FROM r WHERE k < 3"
-      ") SELECT k, lbl FROM r ORDER BY k");
+  auto null_anchor =
+      ExecOk(*sess,
+             "WITH RECURSIVE r(k, lbl) AS ("
+             "  SELECT 1, NULL "
+             "  UNION ALL "
+             "  SELECT k + 1, 'step_' || k::text FROM r WHERE k < 3"
+             ") SELECT k, lbl FROM r ORDER BY k");
   ASSERT_EQ(null_anchor.rows.size(), 3u);
   EXPECT_TRUE(null_anchor.rows[0][1].IsNull());
   EXPECT_EQ(null_anchor.rows[2][1].GetText(), "step_2");
 
   // --- (d) Parameterized prepared recursive CTE (including unhinted `$n`) ---
-  ASSERT_TRUE(
-      sess->Parse(
-              "s_rec_param",
-              "WITH RECURSIVE r(n, tag) AS ("
-              "  SELECT $1::int, 'start' "
-              "  UNION ALL "
-              "  SELECT n + 1, $2 FROM r WHERE n < $3"
-              ") SELECT n, tag FROM r ORDER BY n",
-              {})
-          .ok());
-  ASSERT_TRUE(
-      sess->BindText("p_rp", "s_rec_param", {"2", "step", "5"}).ok());
+  ASSERT_TRUE(sess->Parse("s_rec_param",
+                          "WITH RECURSIVE r(n, tag) AS ("
+                          "  SELECT $1::int, 'start' "
+                          "  UNION ALL "
+                          "  SELECT n + 1, $2 FROM r WHERE n < $3"
+                          ") SELECT n, tag FROM r ORDER BY n",
+                          {})
+                  .ok());
+  ASSERT_TRUE(sess->BindText("p_rp", "s_rec_param", {"2", "step", "5"}).ok());
   auto rp_res = sess->ExecutePortal("p_rp", /*max_rows=*/0);
   ASSERT_TRUE(rp_res.ok()) << rp_res.status().message();
   ASSERT_EQ(rp_res.value().rows.size(), 4u);
@@ -602,18 +588,18 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
   auto sess = MakeSession();
 
   ExecOk(*sess, "CREATE TABLE r_items (id INT PRIMARY KEY, v INT)");
-  ExecOk(*sess,
-         "INSERT INTO r_items SELECT g, g * 10 FROM generate_series(1, 50) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO r_items SELECT g, g * 10 FROM generate_series(1, 50) AS g");
   ExecOk(*sess, "ANALYZE r_items");
 
   // Finding #1a: Transitive dead CTE chain (`c2` unused -> `c1` only used by
   // `c2`) must NEVER execute `c1` even when `c1` is `MATERIALIZED` or volatile.
-  auto dead_chain = ExecOk(
-      *sess,
-      "WITH "
-      "  c1 AS MATERIALIZED (SELECT 1 / 0 AS boom), "
-      "  c2 AS (SELECT * FROM c1) "
-      "SELECT 42");
+  auto dead_chain = ExecOk(*sess,
+                           "WITH "
+                           "  c1 AS MATERIALIZED (SELECT 1 / 0 AS boom), "
+                           "  c2 AS (SELECT * FROM c1) "
+                           "SELECT 42");
   ASSERT_EQ(dead_chain.rows.size(), 1u);
   EXPECT_EQ(dead_chain.rows[0][0].GetInt4(), 42);
 
@@ -634,11 +620,10 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
   // `CTEAnchor` registers `CteMaterializeState` (dynamic `LIMIT $1` with `-1`)
   // must unwind `effective_ctx` before `owned_telemetry` cleanly (`22003`).
   ASSERT_TRUE(
-      sess->Parse(
-              "s_ea_neg_lim",
-              "EXPLAIN ANALYZE WITH c AS MATERIALIZED (SELECT 1 AS x) "
-              "SELECT * FROM c LIMIT $1",
-              {})
+      sess->Parse("s_ea_neg_lim",
+                  "EXPLAIN ANALYZE WITH c AS MATERIALIZED (SELECT 1 AS x) "
+                  "SELECT * FROM c LIMIT $1",
+                  {})
           .ok());
   ASSERT_TRUE(sess->BindText("p_ea_neg", "s_ea_neg_lim", {"-1"}).ok());
   auto neg_res = sess->ExecutePortal("p_ea_neg", /*max_rows=*/0);
@@ -648,23 +633,22 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
 
   // Outer CTE with the same name `r` must NOT leak into outer
   // `LIMIT` subqueries attached to an inner `WITH RECURSIVE r`.
-  ExpectError(
-      *sess,
-      "WITH r(x) AS (SELECT 1 AS x) "
-      "SELECT * FROM ("
-      "  WITH RECURSIVE r(n) AS ("
-      "    SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 "
-      "    LIMIT (SELECT x FROM r)"
-      "  ) SELECT n FROM r"
-      ") sub",
-      SqlState::UNDEFINED_TABLE);
+  ExpectError(*sess,
+              "WITH r(x) AS (SELECT 1 AS x) "
+              "SELECT * FROM ("
+              "  WITH RECURSIVE r(n) AS ("
+              "    SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 "
+              "    LIMIT (SELECT x FROM r)"
+              "  ) SELECT n FROM r"
+              ") sub",
+              SqlState::UNDEFINED_TABLE);
 
   // `EquivalenceClass` merges derived constants into a single
   // `Filter` above `CTEScan` rather than stacking two `Filter` nodes.
-  const std::string ec_plan = ExplainText(
-      *sess,
-      "EXPLAIN WITH c AS MATERIALIZED (SELECT 1 AS a, 1 AS b) "
-      "SELECT a, b FROM c WHERE a = b AND b = 1");
+  const std::string ec_plan =
+      ExplainText(*sess,
+                  "EXPLAIN WITH c AS MATERIALIZED (SELECT 1 AS a, 1 AS b) "
+                  "SELECT a, b FROM c WHERE a = b AND b = 1");
   const size_t first_filter = ec_plan.find("Filter (");
   ASSERT_NE(first_filter, std::string::npos) << ec_plan;
   EXPECT_EQ(ec_plan.find("Filter (", first_filter + 1), std::string::npos)
@@ -674,13 +658,13 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
   // and `WorkingTableState`s bounds concurrent memory cleanly under tight
   // `work_mem = '64kB'` with zero leftover spill files.
   ExecOk(*sess, "SET work_mem = '64kB'");
-  auto shared_mem = ExecOk(
-      *sess,
-      "WITH RECURSIVE s(id, pad) AS ("
-      "  SELECT g, repeat('m', 120) FROM generate_series(1, 800) AS g "
-      "  UNION ALL "
-      "  SELECT id + 800, pad FROM s WHERE id <= 800"
-      ") SELECT COUNT(*) FROM s");
+  auto shared_mem =
+      ExecOk(*sess,
+             "WITH RECURSIVE s(id, pad) AS ("
+             "  SELECT g, repeat('m', 120) FROM generate_series(1, 800) AS g "
+             "  UNION ALL "
+             "  SELECT id + 800, pad FROM s WHERE id <= 800"
+             ") SELECT COUNT(*) FROM s");
   ASSERT_EQ(shared_mem.rows.size(), 1u);
   EXPECT_EQ(shared_mem.rows[0][0].GetInt8(), 1600);
   EXPECT_EQ(CountSpillFiles(dir_), 0u);

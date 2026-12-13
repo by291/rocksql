@@ -103,12 +103,12 @@ Result<int32_t> ParseTypeModInt(const PgQuery__Node* mod_node) {
     if (ae.kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP && ae.lexpr == nullptr &&
         ae.rexpr != nullptr && names.size() == 1) {
       auto op_name = ExtractPgStringNode(names[0]);
-      if (!op_name.ok()) return op_name.status();
+      if (!op_name.ok())
+        return op_name.status();
 
       if (op_name.value() == "-" || op_name.value() == "+") {
         if (ae.rexpr->node_case == PG_QUERY__NODE__NODE_A_CONST &&
-            ae.rexpr->a_const != nullptr &&
-            !ae.rexpr->a_const->isnull &&
+            ae.rexpr->a_const != nullptr && !ae.rexpr->a_const->isnull &&
             ae.rexpr->a_const->val_case == PG_QUERY__A__CONST__VAL_IVAL &&
             ae.rexpr->a_const->ival != nullptr) {
           const int32_t raw = ae.rexpr->a_const->ival->ival;
@@ -256,8 +256,8 @@ Result<std::unique_ptr<ast::Expr>> ParseAConst(const PgQuery__AConst& a_const) {
 Result<std::unique_ptr<ast::Expr>> ParseParamRef(
     const PgQuery__ParamRef& param_ref) {
   if (param_ref.number <= 0) {
-    return Status::Errorf(SqlState::SYNTAX_ERROR,
-                          "there is no parameter ${}", param_ref.number);
+    return Status::Errorf(SqlState::SYNTAX_ERROR, "there is no parameter ${}",
+                          param_ref.number);
   }
   return std::make_unique<ast::ParamExpr>(
       static_cast<uint32_t>(param_ref.number));
@@ -298,9 +298,8 @@ Result<std::unique_ptr<ast::Expr>> ParseColumnRef(
                f->string != nullptr) {
       names.emplace_back(PbStr(f->string->sval));
     } else {
-      return Unsupported(
-          fmt::format("unexpected field node in ColumnRef: {}",
-                      PbNodeTypeName(f)));
+      return Unsupported(fmt::format("unexpected field node in ColumnRef: {}",
+                                     PbNodeTypeName(f)));
     }
   }
 
@@ -324,7 +323,8 @@ Result<std::string> ExtractOperatorName(const PgQuery__AExpr& a_expr) {
   }
 
   auto qname = ExtractPgQualifiedName(names, "multi-part operator name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   if (!qname.value().schema.empty() &&
       ToLowerAscii(qname.value().schema) != "pg_catalog") {
@@ -362,11 +362,14 @@ Result<std::unique_ptr<ast::Expr>> ParseBetweenAExpr(
   }
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
   auto low = ParseExpr(items[0]);
-  if (!low.ok()) return low.status();
+  if (!low.ok())
+    return low.status();
   auto high = ParseExpr(items[1]);
-  if (!high.ok()) return high.status();
+  if (!high.ok())
+    return high.status();
 
   const ast::BinaryOp low_op =
       is_not_between ? ast::BinaryOp::LT : ast::BinaryOp::GE;
@@ -397,7 +400,8 @@ Result<std::unique_ptr<ast::Expr>> ParseInAExpr(const PgQuery__AExpr& a_expr) {
                          "Parser: AEXPR_IN missing operator name");
   }
   auto op_name = ExtractPgStringNode(names[0]);
-  if (!op_name.ok()) return op_name.status();
+  if (!op_name.ok())
+    return op_name.status();
 
   bool is_not_in = false;
   if (op_name.value() == "=") {
@@ -426,14 +430,16 @@ Result<std::unique_ptr<ast::Expr>> ParseInAExpr(const PgQuery__AExpr& a_expr) {
   }
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
 
   const ast::BinaryOp cmp_op =
       is_not_in ? ast::BinaryOp::NEQ : ast::BinaryOp::EQ;
 
   if (items.size() == 1) {
     auto rhs = ParseExpr(items[0]);
-    if (!rhs.ok()) return rhs.status();
+    if (!rhs.ok())
+      return rhs.status();
     return std::make_unique<ast::BinaryOpExpr>(cmp_op, std::move(lhs.value()),
                                                std::move(rhs.value()));
   }
@@ -442,11 +448,12 @@ Result<std::unique_ptr<ast::Expr>> ParseInAExpr(const PgQuery__AExpr& a_expr) {
   comparisons.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
     auto rhs = ParseExpr(items[i]);
-    if (!rhs.ok()) return rhs.status();
+    if (!rhs.ok())
+      return rhs.status();
 
-    std::unique_ptr<ast::Expr> item_lhs =
-        (i + 1 == items.size()) ? std::move(lhs.value())
-                                : CloneExpr(*lhs.value());
+    std::unique_ptr<ast::Expr> item_lhs = (i + 1 == items.size())
+                                              ? std::move(lhs.value())
+                                              : CloneExpr(*lhs.value());
     comparisons.push_back(std::make_unique<ast::BinaryOpExpr>(
         cmp_op, std::move(item_lhs), std::move(rhs.value())));
   }
@@ -464,13 +471,16 @@ Result<std::unique_ptr<ast::Expr>> ParseLikeAExpr(const PgQuery__AExpr& a_expr,
                          "Parser: LIKE/ILIKE A_Expr missing lexpr or rexpr");
   }
   auto op_name_res = ExtractOperatorName(a_expr);
-  if (!op_name_res.ok()) return op_name_res.status();
+  if (!op_name_res.ok())
+    return op_name_res.status();
   const std::string& op_name = op_name_res.value();
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
   auto rhs = ParseExpr(a_expr.rexpr);
-  if (!rhs.ok()) return rhs.status();
+  if (!rhs.ok())
+    return rhs.status();
 
   const ast::BinaryOp base_op =
       is_ilike ? ast::BinaryOp::ILIKE : ast::BinaryOp::LIKE;
@@ -504,9 +514,11 @@ Result<std::unique_ptr<ast::Expr>> ParseDistinctAExpr(
   }
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
   auto rhs = ParseExpr(a_expr.rexpr);
-  if (!rhs.ok()) return rhs.status();
+  if (!rhs.ok())
+    return rhs.status();
 
   const ast::BinaryOp bop = is_not_distinct
                                 ? ast::BinaryOp::IS_NOT_DISTINCT_FROM
@@ -524,7 +536,8 @@ Result<std::unique_ptr<ast::Expr>> ParseQuantifiedArrayAExpr(
                          "Parser: AEXPR_OP_ANY/ALL missing lexpr or rexpr");
   }
   auto op_name_res = ExtractOperatorName(a_expr);
-  if (!op_name_res.ok()) return op_name_res.status();
+  if (!op_name_res.ok())
+    return op_name_res.status();
   const std::string& op_name = op_name_res.value();
 
   static const std::unordered_set<std::string_view> kQuantifiedOps = {
@@ -535,9 +548,11 @@ Result<std::unique_ptr<ast::Expr>> ParseQuantifiedArrayAExpr(
   }
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
   auto rhs = ParseExpr(a_expr.rexpr);
-  if (!rhs.ok()) return rhs.status();
+  if (!rhs.ok())
+    return rhs.status();
 
   std::vector<std::unique_ptr<ast::Expr>> args;
   args.reserve(3);
@@ -587,7 +602,8 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
 // Parses standard `AEXPR_OP` nodes into unary (`+x`, `-x`) or binary operators.
 Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
   auto op_name_res = ExtractOperatorName(a_expr);
-  if (!op_name_res.ok()) return op_name_res.status();
+  if (!op_name_res.ok())
+    return op_name_res.status();
   const std::string& op_name = op_name_res.value();
 
   const bool has_left = (a_expr.lexpr != nullptr);
@@ -610,8 +626,7 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
     // `ParseAConst` widen `9223372036854775808` to `FLOAT8`.
     if (uop == ast::UnaryOp::MINUS &&
         a_expr.rexpr->node_case == PG_QUERY__NODE__NODE_A_CONST &&
-        a_expr.rexpr->a_const != nullptr &&
-        !a_expr.rexpr->a_const->isnull &&
+        a_expr.rexpr->a_const != nullptr && !a_expr.rexpr->a_const->isnull &&
         a_expr.rexpr->a_const->val_case == PG_QUERY__A__CONST__VAL_FVAL &&
         a_expr.rexpr->a_const->fval != nullptr &&
         PbStr(a_expr.rexpr->a_const->fval->fval) == "9223372036854775808") {
@@ -620,7 +635,8 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
     }
 
     auto rhs = ParseExpr(a_expr.rexpr);
-    if (!rhs.ok()) return rhs.status();
+    if (!rhs.ok())
+      return rhs.status();
     return std::make_unique<ast::UnaryOpExpr>(uop, std::move(rhs.value()));
   }
 
@@ -632,9 +648,11 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
   // `array_overlap(a, b)` without adding a new `BinaryOp` enum value.
   if (op_name == "&&") {
     auto lhs = ParseExpr(a_expr.lexpr);
-    if (!lhs.ok()) return lhs.status();
+    if (!lhs.ok())
+      return lhs.status();
     auto rhs = ParseExpr(a_expr.rexpr);
-    if (!rhs.ok()) return rhs.status();
+    if (!rhs.ok())
+      return rhs.status();
     std::vector<std::unique_ptr<ast::Expr>> args;
     args.reserve(2);
     args.push_back(std::move(lhs.value()));
@@ -650,13 +668,14 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
   }
 
   auto lhs = ParseExpr(a_expr.lexpr);
-  if (!lhs.ok()) return lhs.status();
+  if (!lhs.ok())
+    return lhs.status();
   auto rhs = ParseExpr(a_expr.rexpr);
-  if (!rhs.ok()) return rhs.status();
+  if (!rhs.ok())
+    return rhs.status();
 
-  return std::make_unique<ast::BinaryOpExpr>(op_it->second,
-                                             std::move(lhs.value()),
-                                             std::move(rhs.value()));
+  return std::make_unique<ast::BinaryOpExpr>(
+      op_it->second, std::move(lhs.value()), std::move(rhs.value()));
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseAExpr(const PgQuery__AExpr& a_expr) {
@@ -688,9 +707,11 @@ Result<std::unique_ptr<ast::Expr>> ParseAExpr(const PgQuery__AExpr& a_expr) {
                              "Parser: AEXPR_NULLIF missing lexpr or rexpr");
       }
       auto lhs = ParseExpr(a_expr.lexpr);
-      if (!lhs.ok()) return lhs.status();
+      if (!lhs.ok())
+        return lhs.status();
       auto rhs = ParseExpr(a_expr.rexpr);
-      if (!rhs.ok()) return rhs.status();
+      if (!rhs.ok())
+        return rhs.status();
 
       std::vector<std::unique_ptr<ast::Expr>> args;
       args.reserve(2);
@@ -748,7 +769,8 @@ Result<std::unique_ptr<ast::Expr>> ParseBoolExpr(
   args.reserve(raw_args.size());
   for (const PgQuery__Node* arg_node : raw_args) {
     auto arg = ParseExpr(arg_node);
-    if (!arg.ok()) return arg.status();
+    if (!arg.ok())
+      return arg.status();
     args.push_back(std::move(arg.value()));
   }
 
@@ -779,10 +801,10 @@ Result<std::unique_ptr<ast::Expr>> ParseNullTest(
       kind = ast::NullTestKind::IS_NOT_NULL;
       break;
     default:
-      return Unsupported(fmt::format(
-          "null test type '{}'",
-          PbEnumName(pg_query__null_test_type__descriptor,
-                     null_test.nulltesttype)));
+      return Unsupported(
+          fmt::format("null test type '{}'",
+                      PbEnumName(pg_query__null_test_type__descriptor,
+                                 null_test.nulltesttype)));
   }
 
   if (null_test.arg == nullptr) {
@@ -790,7 +812,8 @@ Result<std::unique_ptr<ast::Expr>> ParseNullTest(
                          "Parser: NullTest missing arg");
   }
   auto arg = ParseExpr(null_test.arg);
-  if (!arg.ok()) return arg.status();
+  if (!arg.ok())
+    return arg.status();
 
   return std::make_unique<ast::NullTestExpr>(kind, std::move(arg.value()));
 }
@@ -803,10 +826,12 @@ Result<std::unique_ptr<ast::Expr>> ParseTypeCast(
   }
 
   auto arg = ParseExpr(type_cast.arg);
-  if (!arg.ok()) return arg.status();
+  if (!arg.ok())
+    return arg.status();
 
   auto tref = ParseTypeRef(*type_cast.type_name);
-  if (!tref.ok()) return tref.status();
+  if (!tref.ok())
+    return tref.status();
 
   return std::make_unique<ast::TypeCastExpr>(std::move(arg.value()),
                                              std::move(tref.value()));
@@ -823,14 +848,16 @@ Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(
   std::unique_ptr<ast::Expr> arg;
   if (case_expr.arg != nullptr) {
     auto arg_res = ParseExpr(case_expr.arg);
-    if (!arg_res.ok()) return arg_res.status();
+    if (!arg_res.ok())
+      return arg_res.status();
     arg = std::move(arg_res.value());
   }
 
   std::vector<ast::CaseWhen> whens;
   whens.reserve(raw_whens.size());
   for (const PgQuery__Node* w_node : raw_whens) {
-    if (w_node == nullptr || w_node->node_case != PG_QUERY__NODE__NODE_CASE_WHEN ||
+    if (w_node == nullptr ||
+        w_node->node_case != PG_QUERY__NODE__NODE_CASE_WHEN ||
         w_node->case_when == nullptr) {
       return Unsupported("unexpected node inside CaseExpr.args");
     }
@@ -842,9 +869,11 @@ Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(
     }
 
     auto cond = ParseExpr(w.expr);
-    if (!cond.ok()) return cond.status();
+    if (!cond.ok())
+      return cond.status();
     auto res = ParseExpr(w.result);
-    if (!res.ok()) return res.status();
+    if (!res.ok())
+      return res.status();
     whens.push_back(
         ast::CaseWhen{std::move(cond.value()), std::move(res.value())});
   }
@@ -852,7 +881,8 @@ Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(
   std::unique_ptr<ast::Expr> else_expr;
   if (case_expr.defresult != nullptr) {
     auto def_res = ParseExpr(case_expr.defresult);
-    if (!def_res.ok()) return def_res.status();
+    if (!def_res.ok())
+      return def_res.status();
     else_expr = std::move(def_res.value());
   }
 
@@ -872,7 +902,8 @@ Result<std::unique_ptr<ast::Expr>> ParseCoalesceExpr(
   args.reserve(raw_args.size());
   for (const PgQuery__Node* a_node : raw_args) {
     auto a_res = ParseExpr(a_node);
-    if (!a_res.ok()) return a_res.status();
+    if (!a_res.ok())
+      return a_res.status();
     args.push_back(std::move(a_res.value()));
   }
 
@@ -893,7 +924,8 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(
   args.reserve(raw_args.size());
   for (const PgQuery__Node* a_node : raw_args) {
     auto a_res = ParseExpr(a_node);
-    if (!a_res.ok()) return a_res.status();
+    if (!a_res.ok())
+      return a_res.status();
     args.push_back(std::move(a_res.value()));
   }
 
@@ -936,7 +968,8 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
   out.partition_by.reserve(part_nodes.size());
   for (const PgQuery__Node* p_node : part_nodes) {
     auto p_res = ParseExpr(p_node);
-    if (!p_res.ok()) return p_res.status();
+    if (!p_res.ok())
+      return p_res.status();
     out.partition_by.push_back(std::move(p_res.value()));
   }
 
@@ -944,7 +977,8 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
   const auto order_nodes = PbNodes(wd.order_clause, wd.n_order_clause);
   out.order_by.reserve(order_nodes.size());
   for (const PgQuery__Node* o_node : order_nodes) {
-    if (o_node == nullptr || o_node->node_case != PG_QUERY__NODE__NODE_SORT_BY ||
+    if (o_node == nullptr ||
+        o_node->node_case != PG_QUERY__NODE__NODE_SORT_BY ||
         o_node->sort_by == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Parser: WindowDef order_clause expected SortBy");
@@ -954,7 +988,8 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
       return Unsupported("ORDER BY ... USING operator in window");
     }
     auto expr_res = ParseExpr(sb.node);
-    if (!expr_res.ok()) return expr_res.status();
+    if (!expr_res.ok())
+      return expr_res.status();
 
     ast::OrderByItem item;
     item.expr = std::move(expr_res.value());
@@ -1007,12 +1042,14 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
 
     if (wd.start_offset != nullptr) {
       auto s_res = ParseExpr(wd.start_offset);
-      if (!s_res.ok()) return s_res.status();
+      if (!s_res.ok())
+        return s_res.status();
       frame.start.offset = std::move(s_res.value());
     }
     if (wd.end_offset != nullptr) {
       auto e_res = ParseExpr(wd.end_offset);
-      if (!e_res.ok()) return e_res.status();
+      if (!e_res.ok())
+        return e_res.status();
       frame.end.offset = std::move(e_res.value());
     }
 
@@ -1072,8 +1109,10 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
   if (!PbNodes(fc.agg_order, fc.n_agg_order).empty()) {
     return Unsupported("ORDER BY in function call");
   }
-  if (fc.agg_within_group) return Unsupported("WITHIN GROUP in function call");
-  if (fc.func_variadic) return Unsupported("VARIADIC function call");
+  if (fc.agg_within_group)
+    return Unsupported("WITHIN GROUP in function call");
+  if (fc.func_variadic)
+    return Unsupported("VARIADIC function call");
 
   const auto funcname_nodes = PbNodes(fc.funcname, fc.n_funcname);
   if (funcname_nodes.empty()) {
@@ -1083,7 +1122,8 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 
   auto qname =
       ExtractPgQualifiedName(funcname_nodes, "multi-part function name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   if (!qname.value().schema.empty() &&
       ToLowerAscii(qname.value().schema) != "pg_catalog") {
@@ -1127,13 +1167,15 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
                                "struct_pack field name cannot be empty");
         }
         auto a_res = ParseExpr(a_node->named_arg_expr->arg);
-        if (!a_res.ok()) return a_res.status();
+        if (!a_res.ok())
+          return a_res.status();
         args.push_back(std::move(a_res.value()));
         arg_names.emplace_back(aname);
       } else {
         saw_positional = true;
         auto a_res = ParseExpr(a_node);
-        if (!a_res.ok()) return a_res.status();
+        if (!a_res.ok())
+          return a_res.status();
         args.push_back(std::move(a_res.value()));
         arg_names.emplace_back();
       }
@@ -1150,14 +1192,16 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
   std::unique_ptr<ast::Expr> agg_filter;
   if (fc.agg_filter != nullptr) {
     auto f_res = ParseExpr(fc.agg_filter);
-    if (!f_res.ok()) return f_res.status();
+    if (!f_res.ok())
+      return f_res.status();
     agg_filter = std::move(f_res.value());
   }
 
   std::unique_ptr<ast::WindowDef> over;
   if (fc.over != nullptr) {
     auto over_res = ParseWindowDef(*fc.over);
-    if (!over_res.ok()) return over_res.status();
+    if (!over_res.ok())
+      return over_res.status();
     over = std::make_unique<ast::WindowDef>(std::move(over_res.value()));
   }
 
@@ -1185,15 +1229,21 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 // quantified operators with SQLSTATE `0A000`.
 Result<std::unique_ptr<ast::Expr>> ParseSubLink(
     const PgQuery__SubLink& sublink) {
-  auto parse_quantified_op = [](std::string_view op_name,
-                                std::string_view label)
-      -> Result<ast::BinaryOp> {
-    if (op_name == "=") return ast::BinaryOp::EQ;
-    if (op_name == "<>" || op_name == "!=") return ast::BinaryOp::NEQ;
-    if (op_name == "<") return ast::BinaryOp::LT;
-    if (op_name == "<=") return ast::BinaryOp::LE;
-    if (op_name == ">") return ast::BinaryOp::GT;
-    if (op_name == ">=") return ast::BinaryOp::GE;
+  auto parse_quantified_op =
+      [](std::string_view op_name,
+         std::string_view label) -> Result<ast::BinaryOp> {
+    if (op_name == "=")
+      return ast::BinaryOp::EQ;
+    if (op_name == "<>" || op_name == "!=")
+      return ast::BinaryOp::NEQ;
+    if (op_name == "<")
+      return ast::BinaryOp::LT;
+    if (op_name == "<=")
+      return ast::BinaryOp::LE;
+    if (op_name == ">")
+      return ast::BinaryOp::GT;
+    if (op_name == ">=")
+      return ast::BinaryOp::GE;
     return Unsupported(
         fmt::format("{} subquery operator '{}'", label, op_name));
   };
@@ -1235,7 +1285,8 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
         auto qname = ExtractPgQualifiedName(
             oper_nodes, is_all ? "multi-part ALL subquery operator"
                                : "multi-part ANY subquery operator");
-        if (!qname.ok()) return qname.status();
+        if (!qname.ok())
+          return qname.status();
 
         if (!qname.value().schema.empty() &&
             ToLowerAscii(qname.value().schema) != "pg_catalog") {
@@ -1245,7 +1296,8 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
         }
 
         auto op_res = parse_quantified_op(qname.value().name, quant_label);
-        if (!op_res.ok()) return op_res.status();
+        if (!op_res.ok())
+          return op_res.status();
         compare_op = op_res.value();
       } else if (is_all) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1258,7 +1310,8 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
             fmt::format("Parser: {}_SUBLINK missing testexpr", quant_label));
       }
       auto test_res = ParseExpr(sublink.testexpr);
-      if (!test_res.ok()) return test_res.status();
+      if (!test_res.ok())
+        return test_res.status();
       test_expr = std::move(test_res.value());
 
       if (is_all) {
@@ -1272,10 +1325,10 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
     }
 
     default:
-      return Unsupported(fmt::format(
-          "subquery link type '{}'",
-          PbEnumName(pg_query__sub_link_type__descriptor,
-                     sublink.sub_link_type)));
+      return Unsupported(
+          fmt::format("subquery link type '{}'",
+                      PbEnumName(pg_query__sub_link_type__descriptor,
+                                 sublink.sub_link_type)));
   }
 
   if (sublink.subselect == nullptr) {
@@ -1289,7 +1342,8 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
 
   auto inner_sel = ParseSelectStmtNode(*sublink.subselect->select_stmt,
                                        /*allow_locking_clause=*/false);
-  if (!inner_sel.ok()) return inner_sel.status();
+  if (!inner_sel.ok())
+    return inner_sel.status();
 
   return std::make_unique<ast::SubqueryExpr>(
       sub_kind, std::move(test_expr), std::move(inner_sel.value()), compare_op);
@@ -1307,7 +1361,8 @@ Result<std::unique_ptr<ast::Expr>> ParseCollateClause(
   }
 
   auto qname = ExtractPgQualifiedName(coll_nodes, "multi-part collation name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   const std::string& sch = qname.value().schema;
   const std::string& col = qname.value().name;
@@ -1386,7 +1441,8 @@ Result<std::unique_ptr<ast::Expr>> ParseMinMaxExpr(
   args.reserve(raw_args.size());
   for (const PgQuery__Node* a_node : raw_args) {
     auto a_res = ParseExpr(a_node);
-    if (!a_res.ok()) return a_res.status();
+    if (!a_res.ok())
+      return a_res.status();
     args.push_back(std::move(a_res).value());
   }
 
@@ -1403,7 +1459,8 @@ Result<std::unique_ptr<ast::Expr>> ParseAArrayExpr(
   args.reserve(elems.size());
   for (const PgQuery__Node* elem : elems) {
     auto e_res = ParseExpr(elem);
-    if (!e_res.ok()) return e_res.status();
+    if (!e_res.ok())
+      return e_res.status();
     args.push_back(std::move(e_res).value());
   }
 
@@ -1420,7 +1477,8 @@ Result<std::unique_ptr<ast::Expr>> ParseRowExpr(const PgQuery__RowExpr& row) {
   args.reserve(raw_args.size());
   for (const PgQuery__Node* a_node : raw_args) {
     auto a_res = ParseExpr(a_node);
-    if (!a_res.ok()) return a_res.status();
+    if (!a_res.ok())
+      return a_res.status();
     args.push_back(std::move(a_res).value());
   }
   return MakeInternalFuncCall("__row_expr", std::move(args));
@@ -1437,7 +1495,8 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
   }
 
   auto cur_res = ParseExpr(ind.arg);
-  if (!cur_res.ok()) return cur_res.status();
+  if (!cur_res.ok())
+    return cur_res.status();
   std::unique_ptr<ast::Expr> cur = std::move(cur_res.value());
 
   for (size_t i = 0; i < steps.size(); ++i) {
@@ -1454,7 +1513,8 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
         std::unique_ptr<ast::Expr> lo;
         if (idx.lidx != nullptr) {
           auto l_res = ParseExpr(idx.lidx);
-          if (!l_res.ok()) return l_res.status();
+          if (!l_res.ok())
+            return l_res.status();
           lo = std::move(l_res.value());
         } else {
           lo = std::make_unique<ast::LiteralExpr>(
@@ -1464,7 +1524,8 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
         std::unique_ptr<ast::Expr> hi;
         if (idx.uidx != nullptr) {
           auto u_res = ParseExpr(idx.uidx);
-          if (!u_res.ok()) return u_res.status();
+          if (!u_res.ok())
+            return u_res.status();
           hi = std::move(u_res.value());
         } else {
           hi = std::make_unique<ast::LiteralExpr>(
@@ -1485,7 +1546,8 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
                              "missing array subscript expression");
       }
       auto idx_expr = ParseExpr(idx.uidx);
-      if (!idx_expr.ok()) return idx_expr.status();
+      if (!idx_expr.ok())
+        return idx_expr.status();
 
       std::vector<std::unique_ptr<ast::Expr>> args;
       args.reserve(2);
@@ -1541,14 +1603,17 @@ Result<PgQualifiedName> ExtractPgQualifiedName(
 
   if (name_nodes.size() == 1) {
     auto name = ExtractPgStringNode(name_nodes[0]);
-    if (!name.ok()) return name.status();
+    if (!name.ok())
+      return name.status();
     return PgQualifiedName{"", std::move(name.value())};
   }
   if (name_nodes.size() == 2) {
     auto sch = ExtractPgStringNode(name_nodes[0]);
-    if (!sch.ok()) return sch.status();
+    if (!sch.ok())
+      return sch.status();
     auto name = ExtractPgStringNode(name_nodes[1]);
-    if (!name.ok()) return name.status();
+    if (!name.ok())
+      return name.status();
     return PgQualifiedName{std::move(sch.value()), std::move(name.value())};
   }
   return Unsupported(multi_part_feature);
@@ -1563,7 +1628,8 @@ Result<std::string> ExtractBaseTypeName(const PgQuery__TypeName& type_name) {
 
   auto qname = ExtractPgQualifiedName(
       name_nodes, "schema-qualified or multi-part type name");
-  if (!qname.ok()) return qname.status();
+  if (!qname.ok())
+    return qname.status();
 
   if (!qname.value().schema.empty() &&
       ToLowerAscii(qname.value().schema) != "pg_catalog") {
@@ -1573,11 +1639,13 @@ Result<std::string> ExtractBaseTypeName(const PgQuery__TypeName& type_name) {
 }
 
 Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
-  if (type_name.setof) return Unsupported("SETOF return type");
-  if (type_name.pct_type) return Unsupported("%TYPE reference");
+  if (type_name.setof)
+    return Unsupported("SETOF return type");
+  if (type_name.pct_type)
+    return Unsupported("%TYPE reference");
 
-  const auto arr_bounds = PbNodes(type_name.array_bounds,
-                                  type_name.n_array_bounds);
+  const auto arr_bounds =
+      PbNodes(type_name.array_bounds, type_name.n_array_bounds);
   const size_t array_dims = arr_bounds.size();
   if (array_dims > LogicalType::kMaxNestingDepth) {
     return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -1592,7 +1660,8 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
   }
   auto qname_res = ExtractPgQualifiedName(
       name_nodes, "cross-database catalog qualification in type name");
-  if (!qname_res.ok()) return qname_res.status();
+  if (!qname_res.ok())
+    return qname_res.status();
 
   const std::string& raw_schema = qname_res.value().schema;
   const std::string& raw_type = qname_res.value().name;
@@ -1617,14 +1686,15 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
     // Keep `regclass[]`, `regtype[]`, etc. mapped to `ARRAY<TEXT>` so catalog
     // queries like `('{users}'::regclass[])[1]` stay 100% compatible.
     static const std::unordered_set<std::string_view> kRegTypes = {
-        "regclass",   "regtype",      "regproc",      "regprocedure",
-        "regoper",    "regoperator",  "regconfig",    "regdictionary",
-        "regnamespace", "regrole",    "regcollation",
+        "regclass",     "regtype",     "regproc",      "regprocedure",
+        "regoper",      "regoperator", "regconfig",    "regdictionary",
+        "regnamespace", "regrole",     "regcollation",
     };
 
     const auto& simple_types = GetSimpleTypeTable();
     if (const auto it = simple_types.find(raw_name); it != simple_types.end()) {
-      if (has_typmods) return Unsupported(it->second.typmod_err_msg);
+      if (has_typmods)
+        return Unsupported(it->second.typmod_err_msg);
       const bool is_regclass = (array_dims == 0 && raw_name == "regclass");
       const bool is_regtype = (array_dims == 0 && raw_name == "regtype");
       const LogicalType base_t =
@@ -1642,33 +1712,35 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
           return Unsupported("multi-argument character type modifier");
         }
         auto len = ParseTypeModInt(typmods[0]);
-        if (!len.ok()) return len.status();
+        if (!len.ok())
+          return len.status();
         if (len.value() < 1) {
           return Status::Errorf(SqlState::SYNTAX_ERROR,
                                 "length for type {} must be at least 1",
                                 raw_name);
         }
       }
-      return ast::TypeRef::FromResolved(
-          wrap_arrays(LogicalType{TypeId::TEXT}));
+      return ast::TypeRef::FromResolved(wrap_arrays(LogicalType{TypeId::TEXT}));
     }
 
     if (raw_name == "numeric" || raw_name == "decimal") {
       if (!has_typmods) {
-        return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Numeric(
-            LogicalType::kDefaultNumericPrecision,
-            LogicalType::kDefaultNumericScale)));
+        return ast::TypeRef::FromResolved(wrap_arrays(
+            LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                 LogicalType::kDefaultNumericScale)));
       }
       if (typmods.size() > 2) {
         return Status::Errorf(SqlState::SYNTAX_ERROR,
                               "invalid type modifier for type {}", raw_name);
       }
       auto p_res = ParseTypeModInt(typmods[0]);
-      if (!p_res.ok()) return p_res.status();
+      if (!p_res.ok())
+        return p_res.status();
       int32_t s_val = 0;
       if (typmods.size() == 2) {
         auto s_res = ParseTypeModInt(typmods[1]);
-        if (!s_res.ok()) return s_res.status();
+        if (!s_res.ok())
+          return s_res.status();
         s_val = s_res.value();
       }
       const int32_t p_val = p_res.value();
@@ -1679,9 +1751,8 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
                               "NUMERIC precision/scale out of range: ({}, {})",
                               p_val, s_val);
       }
-      return ast::TypeRef::FromResolved(
-          wrap_arrays(LogicalType::Numeric(static_cast<uint8_t>(p_val),
-                                           static_cast<uint8_t>(s_val))));
+      return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Numeric(
+          static_cast<uint8_t>(p_val), static_cast<uint8_t>(s_val))));
     }
 
     if (raw_name == "timestamp" || raw_name == "timestamptz") {
@@ -1691,16 +1762,17 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
                                 "invalid type modifier for type {}", raw_name);
         }
         auto prec = ParseTypeModInt(typmods[0]);
-        if (!prec.ok()) return prec.status();
+        if (!prec.ok())
+          return prec.status();
         if (prec.value() < 0 || prec.value() > 6) {
           return Status::Errorf(
               SqlState::INVALID_PARAMETER_VALUE,
               "TIMESTAMP({}) precision must be between 0 and 6", prec.value());
         }
       }
-      return ast::TypeRef::FromResolved(wrap_arrays(LogicalType{
-          (raw_name == "timestamptz") ? TypeId::TIMESTAMPTZ
-                                      : TypeId::TIMESTAMP}));
+      return ast::TypeRef::FromResolved(wrap_arrays(
+          LogicalType{(raw_name == "timestamptz") ? TypeId::TIMESTAMPTZ
+                                                  : TypeId::TIMESTAMP}));
     }
 
     if (raw_name == "interval") {
@@ -1710,10 +1782,12 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
                                "invalid type modifier for type interval");
         }
         auto mask_res = ParseTypeModInt(typmods[0]);
-        if (!mask_res.ok()) return mask_res.status();
+        if (!mask_res.ok())
+          return mask_res.status();
         if (typmods.size() == 2) {
           auto prec = ParseTypeModInt(typmods[1]);
-          if (!prec.ok()) return prec.status();
+          if (!prec.ok())
+            return prec.status();
           if (prec.value() < 0 || prec.value() > 6) {
             return Status::Errorf(
                 SqlState::INVALID_PARAMETER_VALUE,
@@ -1728,9 +1802,8 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
     // Reject well-known unsupported PostgreSQL built-in types upfront with
     // `0A000` while allowing arbitrary user-defined composite type names.
     static const std::unordered_set<std::string_view> kUnsupportedPgBuiltins = {
-        "inet",  "cidr",    "macaddr", "macaddr8", "xml",     "money",
-        "bit",   "varbit",  "time",    "timetz",   "tsvector", "tsquery",
-        "json",  "record",
+        "inet",   "cidr", "macaddr", "macaddr8", "xml",     "money", "bit",
+        "varbit", "time", "timetz",  "tsvector", "tsquery", "json",  "record",
     };
     if (kUnsupportedPgBuiltins.contains(raw_name)) {
       return Unsupported(fmt::format("data type '{}'", raw_name));
@@ -1751,7 +1824,8 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
 Result<LogicalType> ParseTypeName(const PgQuery__TypeName& type_name,
                                   bool allow_array) {
   auto ref = ParseTypeRef(type_name);
-  if (!ref.ok()) return ref.status();
+  if (!ref.ok())
+    return ref.status();
   if (!ref.value().IsResolved()) {
     return Unsupported(fmt::format("data type '{}'", ref.value().type_name));
   }
@@ -1819,8 +1893,8 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
     case ast::TableExprKind::SUBQUERY: {
       const auto& s = static_cast<const ast::SubqueryTableExpr&>(node);
       return std::make_unique<ast::SubqueryTableExpr>(
-          s.query ? CloneSelectStmt(*s.query) : nullptr, s.alias,
-          s.col_aliases, s.is_lateral);
+          s.query ? CloneSelectStmt(*s.query) : nullptr, s.alias, s.col_aliases,
+          s.is_lateral);
     }
 
     case ast::TableExprKind::TABLE_FUNC: {
@@ -1857,10 +1931,10 @@ std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   copy->with_recursive = st.with_recursive;
   copy->ctes.reserve(st.ctes.size());
   for (const auto& cte : st.ctes) {
-    copy->ctes.push_back(ast::CteDef{
-        cte.name, cte.col_aliases,
-        cte.query ? CloneSelectStmt(*cte.query) : nullptr, cte.materialize,
-        cte.is_recursive});
+    copy->ctes.push_back(
+        ast::CteDef{cte.name, cte.col_aliases,
+                    cte.query ? CloneSelectStmt(*cte.query) : nullptr,
+                    cte.materialize, cte.is_recursive});
   }
   copy->set_op = st.set_op;
   copy->set_left = st.set_left ? CloneSelectStmt(*st.set_left) : nullptr;
@@ -1928,8 +2002,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       if (!e.parts.empty()) {
         return std::make_unique<ast::ColumnRefExpr>(e.parts);
       }
-      return std::make_unique<ast::ColumnRefExpr>(
-          e.column_name, e.table_name, e.schema_name);
+      return std::make_unique<ast::ColumnRefExpr>(e.column_name, e.table_name,
+                                                  e.schema_name);
     }
     case ast::ExprKind::UNARY_OP: {
       const auto& e = static_cast<const ast::UnaryOpExpr&>(expr);
@@ -2038,92 +2112,112 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
 
   switch (node->node_case) {
     case PG_QUERY__NODE__NODE_A_CONST:
-      if (node->a_const == nullptr) break;
+      if (node->a_const == nullptr)
+        break;
       return ParseAConst(*node->a_const);
 
     case PG_QUERY__NODE__NODE_PARAM_REF:
-      if (node->param_ref == nullptr) break;
+      if (node->param_ref == nullptr)
+        break;
       return ParseParamRef(*node->param_ref);
 
     case PG_QUERY__NODE__NODE_COLUMN_REF:
-      if (node->column_ref == nullptr) break;
+      if (node->column_ref == nullptr)
+        break;
       return ParseColumnRef(*node->column_ref);
 
     case PG_QUERY__NODE__NODE_A_EXPR:
-      if (node->a_expr == nullptr) break;
+      if (node->a_expr == nullptr)
+        break;
       return ParseAExpr(*node->a_expr);
 
     case PG_QUERY__NODE__NODE_BOOL_EXPR:
-      if (node->bool_expr == nullptr) break;
+      if (node->bool_expr == nullptr)
+        break;
       return ParseBoolExpr(*node->bool_expr);
 
     case PG_QUERY__NODE__NODE_NULL_TEST:
-      if (node->null_test == nullptr) break;
+      if (node->null_test == nullptr)
+        break;
       return ParseNullTest(*node->null_test);
 
     case PG_QUERY__NODE__NODE_TYPE_CAST:
-      if (node->type_cast == nullptr) break;
+      if (node->type_cast == nullptr)
+        break;
       return ParseTypeCast(*node->type_cast);
 
     case PG_QUERY__NODE__NODE_CASE_EXPR:
-      if (node->case_expr == nullptr) break;
+      if (node->case_expr == nullptr)
+        break;
       return ParseCaseExpr(*node->case_expr);
 
     case PG_QUERY__NODE__NODE_COALESCE_EXPR:
-      if (node->coalesce_expr == nullptr) break;
+      if (node->coalesce_expr == nullptr)
+        break;
       return ParseCoalesceExpr(*node->coalesce_expr);
 
     case PG_QUERY__NODE__NODE_NULL_IF_EXPR:
-      if (node->null_if_expr == nullptr) break;
+      if (node->null_if_expr == nullptr)
+        break;
       return ParseNullIfExpr(*node->null_if_expr);
 
     case PG_QUERY__NODE__NODE_FUNC_CALL:
-      if (node->func_call == nullptr) break;
+      if (node->func_call == nullptr)
+        break;
       return ParseFuncCall(*node->func_call);
 
     case PG_QUERY__NODE__NODE_GROUPING_FUNC: {
-      if (node->grouping_func == nullptr) break;
+      if (node->grouping_func == nullptr)
+        break;
       const auto raw_args =
           PbNodes(node->grouping_func->args, node->grouping_func->n_args);
       std::vector<std::unique_ptr<ast::Expr>> args;
       args.reserve(raw_args.size());
       for (const PgQuery__Node* a_node : raw_args) {
         auto a_res = ParseExpr(a_node);
-        if (!a_res.ok()) return a_res.status();
+        if (!a_res.ok())
+          return a_res.status();
         args.push_back(std::move(a_res.value()));
       }
       return std::make_unique<ast::GroupingFuncExpr>(std::move(args));
     }
 
     case PG_QUERY__NODE__NODE_SUB_LINK:
-      if (node->sub_link == nullptr) break;
+      if (node->sub_link == nullptr)
+        break;
       return ParseSubLink(*node->sub_link);
 
     case PG_QUERY__NODE__NODE_COLLATE_CLAUSE:
-      if (node->collate_clause == nullptr) break;
+      if (node->collate_clause == nullptr)
+        break;
       return ParseCollateClause(*node->collate_clause);
 
     case PG_QUERY__NODE__NODE_SQLVALUE_FUNCTION:
-      if (node->sqlvalue_function == nullptr) break;
+      if (node->sqlvalue_function == nullptr)
+        break;
       return ParseSQLValueFunction(*node->sqlvalue_function);
 
     case PG_QUERY__NODE__NODE_MIN_MAX_EXPR:
-      if (node->min_max_expr == nullptr) break;
+      if (node->min_max_expr == nullptr)
+        break;
       return ParseMinMaxExpr(*node->min_max_expr);
 
     case PG_QUERY__NODE__NODE_A_ARRAY_EXPR:
-      if (node->a_array_expr == nullptr) break;
+      if (node->a_array_expr == nullptr)
+        break;
       return ParseAArrayExpr(*node->a_array_expr);
 
     case PG_QUERY__NODE__NODE_ROW_EXPR:
-      if (node->row_expr == nullptr) break;
+      if (node->row_expr == nullptr)
+        break;
       return ParseRowExpr(*node->row_expr);
 
     case PG_QUERY__NODE__NODE_MULTI_ASSIGN_REF:
       return Unsupported("multi-column UPDATE SET assignment");
 
     case PG_QUERY__NODE__NODE_A_INDIRECTION:
-      if (node->a_indirection == nullptr) break;
+      if (node->a_indirection == nullptr)
+        break;
       return ParseIndirection(*node->a_indirection);
 
     case PG_QUERY__NODE__NODE_SET_TO_DEFAULT:

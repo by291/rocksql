@@ -207,9 +207,9 @@ class PhysicalSource {
 
   [[nodiscard]] virtual Result<std::shared_ptr<GlobalSourceState>>
   CreateGlobalSourceState(const ParallelSourceRequest& /*req*/) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalSource::CreateGlobalSourceState called on non-parallel source");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalSource::CreateGlobalSourceState called on "
+                         "non-parallel source");
   }
 
   [[nodiscard]] virtual std::unique_ptr<PhysicalSource> CreateWorkerSource(
@@ -402,9 +402,8 @@ class ParallelSinkBase : public PhysicalSink {
 
   // Tag-checked O(1) downcast from `PhysicalSink*` to `Derived*`.
   [[nodiscard]] static Derived* CastWorker(PhysicalSink* sink) noexcept {
-    return (sink != nullptr && sink->Kind() == K)
-               ? static_cast<Derived*>(sink)
-               : nullptr;
+    return (sink != nullptr && sink->Kind() == K) ? static_cast<Derived*>(sink)
+                                                  : nullptr;
   }
 
   [[nodiscard]] Status CombineWorkerSinks(

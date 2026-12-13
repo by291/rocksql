@@ -217,10 +217,10 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
     case PhysicalExprKind::UNARY: {
       const auto& u = static_cast<const PhysicalUnaryExpr&>(*expr);
       const char* prefix = (u.op == UnaryOp::MINUS) ? "-" : "+";
-      return fmt::format("{}{}", prefix,
-                         FormatPhysicalExpr(u.arg.get(), input_schema,
-                                            /*parenthesize=*/true,
-                                            subplan_labels));
+      return fmt::format(
+          "{}{}", prefix,
+          FormatPhysicalExpr(u.arg.get(), input_schema,
+                             /*parenthesize=*/true, subplan_labels));
     }
 
     case PhysicalExprKind::BINARY: {
@@ -239,10 +239,9 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
       const auto& b = static_cast<const PhysicalBoolExpr&>(*expr);
       if (b.op == BoolOp::NOT) {
         std::string arg_str =
-            b.args.empty()
-                ? "<null>"
-                : FormatPhysicalExpr(b.args[0].get(), input_schema, true,
-                                     subplan_labels);
+            b.args.empty() ? "<null>"
+                           : FormatPhysicalExpr(b.args[0].get(), input_schema,
+                                                true, subplan_labels);
         std::string out = fmt::format("NOT {}", arg_str);
         return parenthesize_compound ? fmt::format("({})", out) : out;
       }
@@ -284,12 +283,11 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
       auto out = std::back_inserter(buf);
       fmt::format_to(out, "CASE");
       for (const auto& w : cs.whens) {
-        fmt::format_to(
-            out, " WHEN {} THEN {}",
-            FormatPhysicalExpr(w.cond.get(), input_schema, false,
-                               subplan_labels),
-            FormatPhysicalExpr(w.result.get(), input_schema, false,
-                               subplan_labels));
+        fmt::format_to(out, " WHEN {} THEN {}",
+                       FormatPhysicalExpr(w.cond.get(), input_schema, false,
+                                          subplan_labels),
+                       FormatPhysicalExpr(w.result.get(), input_schema, false,
+                                          subplan_labels));
       }
       if (cs.else_expr != nullptr) {
         fmt::format_to(out, " ELSE {}",
@@ -314,9 +312,9 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
 
     case PhysicalExprKind::SCALAR_FUNC: {
       const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(*expr);
-      const std::string_view label =
-          (sf.func != nullptr) ? sf.func->explain_name
-                               : std::string_view{"UNKNOWN"};
+      const std::string_view label = (sf.func != nullptr)
+                                         ? sf.func->explain_name
+                                         : std::string_view{"UNKNOWN"};
       std::vector<std::string> args;
       args.reserve(sf.args.size());
       for (const auto& arg : sf.args) {
@@ -371,12 +369,12 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
   return "<unknown>";
 }
 
-std::string FormatPhysicalAggSpec(
-    const PhysicalAggSpec& agg, const std::vector<ColumnSchema>* input_schema,
-    const SubplanLabelMap* subplan_labels) {
-  const std::string_view label =
-      (agg.func != nullptr) ? agg.func->explain_name
-                            : std::string_view{"UNKNOWN"};
+std::string FormatPhysicalAggSpec(const PhysicalAggSpec& agg,
+                                  const std::vector<ColumnSchema>* input_schema,
+                                  const SubplanLabelMap* subplan_labels) {
+  const std::string_view label = (agg.func != nullptr)
+                                     ? agg.func->explain_name
+                                     : std::string_view{"UNKNOWN"};
 
   std::string out;
   if (agg.is_star) {
@@ -480,7 +478,7 @@ std::string FormatIndexConditions(
       parts.push_back(fmt::format(
           "{} = {}", col_name_for(i),
           FormatPhysicalExpr(rng.eq_prefix_exprs[i].get(), bound_expr_schema,
-                          false, subplan_labels)));
+                             false, subplan_labels)));
     }
 
     const size_t range_pos = rng.eq_prefix_exprs.size();
@@ -488,15 +486,15 @@ std::string FormatIndexConditions(
       const char* op = rng.range_low->inclusive ? ">=" : ">";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatPhysicalExpr(rng.range_low->expr.get(), bound_expr_schema, false,
-                          subplan_labels)));
+          FormatPhysicalExpr(rng.range_low->expr.get(), bound_expr_schema,
+                             false, subplan_labels)));
     }
     if (rng.range_high.has_value()) {
       const char* op = rng.range_high->inclusive ? "<=" : "<";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatPhysicalExpr(rng.range_high->expr.get(), bound_expr_schema, false,
-                          subplan_labels)));
+          FormatPhysicalExpr(rng.range_high->expr.get(), bound_expr_schema,
+                             false, subplan_labels)));
     }
     if (!rng.range_low.has_value() && !rng.range_high.has_value() &&
         rng.exclude_range_col_nulls && range_pos < key_col_indices.size()) {
@@ -596,9 +594,9 @@ std::string FormatNodeLine(
                      : std::string_view("<unknown>");
       const bool is_columnar =
           (scan.scan_format == StorageFormat::COLUMNAR_PAX);
-      const std::string_view scan_name =
-          is_columnar ? std::string_view("ColumnarScan")
-                      : std::string_view("SeqScan");
+      const std::string_view scan_name = is_columnar
+                                             ? std::string_view("ColumnarScan")
+                                             : std::string_view("SeqScan");
       const std::string_view format_tag =
           is_columnar ? std::string_view(" [columnar_replica]")
                       : std::string_view("");
@@ -657,7 +655,8 @@ std::string FormatNodeLine(
               : (scan.spec.IsFullIndexScan()
                      ? "full"
                      : (scan.spec.ranges.size() > 1 ? "multi-range" : "range"));
-      const std::string_view covering = scan.spec.is_covering ? "true" : "false";
+      const std::string_view covering =
+          scan.spec.is_covering ? "true" : "false";
       const std::string_view dir_suffix =
           (scan.spec.scan_direction == ScanDirection::BACKWARD) ? ", backward"
                                                                 : "";
@@ -704,11 +703,11 @@ std::string FormatNodeLine(
                                    : std::string_view("PRIMARY"));
       }
       if (scan.rf_probes.empty()) {
-        return fmt::format("MultiIndexScan [{}] on {} using [{}] (cols={})",
-                           op_name, tbl, fmt::join(idx_names, ", "),
-                           FormatColumnList(scan.table.get(),
-                                            scan.projected_col_indices,
-                                            scan.schema));
+        return fmt::format(
+            "MultiIndexScan [{}] on {} using [{}] (cols={})", op_name, tbl,
+            fmt::join(idx_names, ", "),
+            FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                             scan.schema));
       }
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
@@ -729,7 +728,7 @@ std::string FormatNodeLine(
       return fmt::format(
           "Filter (cond={})",
           FormatPhysicalExpr(filter.predicate.get(), child_schema, false,
-                          subplan_labels));
+                             subplan_labels));
     }
 
     case PhysicalPlanKind::PROJECTION: {
@@ -762,17 +761,17 @@ std::string FormatNodeLine(
               : nullptr;
 
       std::vector<std::string> keys;
-      for (size_t i = 0;
-           i < hj.build_keys.size() && i < hj.probe_keys.size(); ++i) {
+      for (size_t i = 0; i < hj.build_keys.size() && i < hj.probe_keys.size();
+           ++i) {
         const bool is_ndf =
             (i < hj.null_safe_keys.size() && hj.null_safe_keys[i]);
-        keys.push_back(fmt::format(
-            "{} {} {}",
-            FormatPhysicalExpr(hj.build_keys[i].get(), build_schema, false,
-                            subplan_labels),
-            is_ndf ? "IS NOT DISTINCT FROM" : "=",
-            FormatPhysicalExpr(hj.probe_keys[i].get(), probe_schema, false,
-                            subplan_labels)));
+        keys.push_back(
+            fmt::format("{} {} {}",
+                        FormatPhysicalExpr(hj.build_keys[i].get(), build_schema,
+                                           false, subplan_labels),
+                        is_ndf ? "IS NOT DISTINCT FROM" : "=",
+                        FormatPhysicalExpr(hj.probe_keys[i].get(), probe_schema,
+                                           false, subplan_labels)));
       }
 
       const char* hj_label = JoinTypeLabel(hj.join_type);
@@ -799,19 +798,17 @@ std::string FormatNodeLine(
               FormatPhysicalExpr(hj.residual_condition.get(), &cond_schema,
                                  false, subplan_labels));
         } else {
-          fmt::format_to(
-              out, ", cond={}",
-              FormatPhysicalExpr(hj.residual_condition.get(), &hj.schema, false,
-                                 subplan_labels));
+          fmt::format_to(out, ", cond={}",
+                         FormatPhysicalExpr(hj.residual_condition.get(),
+                                            &hj.schema, false, subplan_labels));
         }
       }
       if (hj.mark_test_expr != nullptr) {
         const std::vector<ColumnSchema> cond_schema =
             CombineSchemasForExplain(probe_schema, build_schema);
-        fmt::format_to(
-            out, ", mark_test={}",
-            FormatPhysicalExpr(hj.mark_test_expr.get(), &cond_schema, false,
-                            subplan_labels));
+        fmt::format_to(out, ", mark_test={}",
+                       FormatPhysicalExpr(hj.mark_test_expr.get(), &cond_schema,
+                                          false, subplan_labels));
       }
 
       fmt::format_to(out, ", build_first={}",
@@ -843,12 +840,12 @@ std::string FormatNodeLine(
       const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
       key_pairs.reserve(n_keys);
       for (size_t i = 0; i < n_keys; ++i) {
-        key_pairs.push_back(fmt::format(
-            "{} = {}",
-            FormatPhysicalExpr(mj.left_keys[i].get(), left_schema, false,
-                            subplan_labels),
-            FormatPhysicalExpr(mj.right_keys[i].get(), right_schema, false,
-                            subplan_labels)));
+        key_pairs.push_back(
+            fmt::format("{} = {}",
+                        FormatPhysicalExpr(mj.left_keys[i].get(), left_schema,
+                                           false, subplan_labels),
+                        FormatPhysicalExpr(mj.right_keys[i].get(), right_schema,
+                                           false, subplan_labels)));
       }
 
       fmt::memory_buffer buf;
@@ -858,10 +855,9 @@ std::string FormatNodeLine(
       if (mj.residual_condition != nullptr) {
         const std::vector<ColumnSchema> cond_schema =
             CombineSchemasForExplain(left_schema, right_schema);
-        fmt::format_to(
-            out, ", residual={}",
-            FormatPhysicalExpr(mj.residual_condition.get(), &cond_schema, false,
-                            subplan_labels));
+        fmt::format_to(out, ", residual={}",
+                       FormatPhysicalExpr(mj.residual_condition.get(),
+                                          &cond_schema, false, subplan_labels));
       }
       fmt::format_to(out, ")");
       return fmt::to_string(buf);
@@ -906,10 +902,10 @@ std::string FormatNodeLine(
         for (size_t i = 0; i < n_equi; ++i) {
           equi_pairs.push_back(fmt::format(
               "{} = {}",
-              FormatPhysicalExpr(rj.build_equi_keys[i].get(), build_schema, false,
-                              subplan_labels),
-              FormatPhysicalExpr(rj.probe_equi_keys[i].get(), probe_schema, false,
-                              subplan_labels)));
+              FormatPhysicalExpr(rj.build_equi_keys[i].get(), build_schema,
+                                 false, subplan_labels),
+              FormatPhysicalExpr(rj.probe_equi_keys[i].get(), probe_schema,
+                                 false, subplan_labels)));
         }
         fmt::format_to(out, "equi=[{}]", fmt::join(equi_pairs, ", "));
         has_field = true;
@@ -938,10 +934,9 @@ std::string FormatNodeLine(
             rj.output_build_first
                 ? CombineSchemasForExplain(build_schema, probe_schema)
                 : CombineSchemasForExplain(probe_schema, build_schema);
-        fmt::format_to(
-            out, ", cond={}",
-            FormatPhysicalExpr(rj.residual_condition.get(), &cond_schema, false,
-                            subplan_labels));
+        fmt::format_to(out, ", cond={}",
+                       FormatPhysicalExpr(rj.residual_condition.get(),
+                                          &cond_schema, false, subplan_labels));
       }
 
       fmt::format_to(out, ", build_first={})",
@@ -988,20 +983,19 @@ std::string FormatNodeLine(
           equi_pairs.push_back(fmt::format(
               "{} = {}",
               FormatPhysicalExpr(aj.left_equi_keys[i].get(), left_schema, false,
-                              subplan_labels),
-              FormatPhysicalExpr(aj.right_equi_keys[i].get(), right_schema, false,
-                              subplan_labels)));
+                                 subplan_labels),
+              FormatPhysicalExpr(aj.right_equi_keys[i].get(), right_schema,
+                                 false, subplan_labels)));
         }
         fmt::format_to(out, "equi=[{}], ", fmt::join(equi_pairs, ", "));
       }
 
-      fmt::format_to(
-          out, "asof=({} {} {}))",
-          FormatPhysicalExpr(aj.right_asof_key.get(), right_schema, false,
-                          subplan_labels),
-          op_str(aj.asof_op),
-          FormatPhysicalExpr(aj.left_asof_key.get(), left_schema, false,
-                          subplan_labels));
+      fmt::format_to(out, "asof=({} {} {}))",
+                     FormatPhysicalExpr(aj.right_asof_key.get(), right_schema,
+                                        false, subplan_labels),
+                     op_str(aj.asof_op),
+                     FormatPhysicalExpr(aj.left_asof_key.get(), left_schema,
+                                        false, subplan_labels));
       return fmt::to_string(buf);
     }
 
@@ -1029,14 +1023,14 @@ std::string FormatNodeLine(
       bool first = true;
       if (nlj.condition != nullptr) {
         fmt::format_to(out, "cond={}",
-                       FormatPhysicalExpr(nlj.condition.get(), &cond_schema, false,
-                                       subplan_labels));
+                       FormatPhysicalExpr(nlj.condition.get(), &cond_schema,
+                                          false, subplan_labels));
         first = false;
       }
       if (nlj.mark_test_expr != nullptr) {
         fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
-                       FormatPhysicalExpr(nlj.mark_test_expr.get(), &cond_schema,
-                                       false, subplan_labels));
+                       FormatPhysicalExpr(nlj.mark_test_expr.get(),
+                                          &cond_schema, false, subplan_labels));
       }
       fmt::format_to(out, ")");
       return fmt::to_string(buf);
@@ -1064,14 +1058,14 @@ std::string FormatNodeLine(
       bool first = true;
       if (dj.condition != nullptr) {
         fmt::format_to(out, "cond={}",
-                       FormatPhysicalExpr(dj.condition.get(), &cond_schema, false,
-                                       subplan_labels));
+                       FormatPhysicalExpr(dj.condition.get(), &cond_schema,
+                                          false, subplan_labels));
         first = false;
       }
       if (dj.mark_test_expr != nullptr) {
         fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
                        FormatPhysicalExpr(dj.mark_test_expr.get(), &cond_schema,
-                                       false, subplan_labels));
+                                          false, subplan_labels));
       }
       fmt::format_to(out, ")");
       return fmt::to_string(buf);
@@ -1099,7 +1093,7 @@ std::string FormatNodeLine(
         attrs.push_back(fmt::format(
             "inner_filter={}",
             FormatPhysicalExpr(inlj.inner_residual_filter.get(), inner_schema,
-                            false, subplan_labels)));
+                               false, subplan_labels)));
       }
       if (inlj.residual_condition != nullptr) {
         // `residual_condition` always evaluates over `outer || inner`
@@ -1109,8 +1103,8 @@ std::string FormatNodeLine(
             CombineSchemasForExplain(outer_schema, inner_schema);
         attrs.push_back(fmt::format(
             "join_filter={}",
-            FormatPhysicalExpr(inlj.residual_condition.get(), &cond_schema, false,
-                            subplan_labels)));
+            FormatPhysicalExpr(inlj.residual_condition.get(), &cond_schema,
+                               false, subplan_labels)));
       }
       if (!inlj.output_outer_first) {
         attrs.push_back("outer_first=false");
@@ -1134,14 +1128,14 @@ std::string FormatNodeLine(
       std::vector<std::string> aggs;
       aggs.reserve(agg.aggregates.size());
       for (const PhysicalAggSpec& a : agg.aggregates) {
-        aggs.push_back(
-            FormatPhysicalAggSpec(a, child_schema, subplan_labels));
+        aggs.push_back(FormatPhysicalAggSpec(a, child_schema, subplan_labels));
       }
 
       if (!agg.grouping_sets.empty()) {
-        return fmt::format("HashAgg (Grouping Sets: {}, group_by=[{}], aggs=[{}])",
-                           agg.grouping_sets.size(), fmt::join(group_keys, ", "),
-                           fmt::join(aggs, ", "));
+        return fmt::format(
+            "HashAgg (Grouping Sets: {}, group_by=[{}], aggs=[{}])",
+            agg.grouping_sets.size(), fmt::join(group_keys, ", "),
+            fmt::join(aggs, ", "));
       }
       return fmt::format("HashAgg (group_by=[{}], aggs=[{}])",
                          fmt::join(group_keys, ", "), fmt::join(aggs, ", "));
@@ -1159,8 +1153,7 @@ std::string FormatNodeLine(
       std::vector<std::string> aggs;
       aggs.reserve(agg.aggregates.size());
       for (const PhysicalAggSpec& a : agg.aggregates) {
-        aggs.push_back(
-            FormatPhysicalAggSpec(a, child_schema, subplan_labels));
+        aggs.push_back(FormatPhysicalAggSpec(a, child_schema, subplan_labels));
       }
 
       return fmt::format("StreamAgg (group_by=[{}], aggs=[{}])",
@@ -1172,11 +1165,12 @@ std::string FormatNodeLine(
       std::vector<std::string> keys;
       keys.reserve(sort.order_by.size());
       for (const auto& ob : sort.order_by) {
-        keys.push_back(fmt::format(
-            "{} {} {}",
-            FormatPhysicalExpr(ob.expr.get(), child_schema, false, subplan_labels),
-            ob.is_desc ? "DESC" : "ASC",
-            ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+        keys.push_back(
+            fmt::format("{} {} {}",
+                        FormatPhysicalExpr(ob.expr.get(), child_schema, false,
+                                           subplan_labels),
+                        ob.is_desc ? "DESC" : "ASC",
+                        ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
       }
       return fmt::format("Sort (keys=[{}])", fmt::join(keys, ", "));
     }
@@ -1186,25 +1180,25 @@ std::string FormatNodeLine(
       std::vector<std::string> keys;
       keys.reserve(topn.order_by.size());
       for (const auto& ob : topn.order_by) {
-        keys.push_back(fmt::format(
-            "{} {} {}",
-            FormatPhysicalExpr(ob.expr.get(), child_schema, false, subplan_labels),
-            ob.is_desc ? "DESC" : "ASC",
-            ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+        keys.push_back(
+            fmt::format("{} {} {}",
+                        FormatPhysicalExpr(ob.expr.get(), child_schema, false,
+                                           subplan_labels),
+                        ob.is_desc ? "DESC" : "ASC",
+                        ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
       }
 
       std::vector<std::string> attrs;
       attrs.push_back(fmt::format("keys=[{}]", fmt::join(keys, ", ")));
       if (topn.limit != nullptr) {
         attrs.push_back(fmt::format(
-            "limit={}",
-            FormatPhysicalExpr(topn.limit.get(), nullptr, false, subplan_labels)));
+            "limit={}", FormatPhysicalExpr(topn.limit.get(), nullptr, false,
+                                           subplan_labels)));
       }
       if (topn.offset != nullptr) {
         attrs.push_back(fmt::format(
-            "offset={}",
-            FormatPhysicalExpr(topn.offset.get(), nullptr, false,
-                            subplan_labels)));
+            "offset={}", FormatPhysicalExpr(topn.offset.get(), nullptr, false,
+                                            subplan_labels)));
       }
       return fmt::format("TopN ({})", fmt::join(attrs, ", "));
     }
@@ -1213,14 +1207,14 @@ std::string FormatNodeLine(
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
       std::vector<std::string> parts;
       if (lim.limit != nullptr) {
-        parts.push_back(fmt::format(
-            "limit={}",
-            FormatPhysicalExpr(lim.limit.get(), nullptr, false, subplan_labels)));
+        parts.push_back(
+            fmt::format("limit={}", FormatPhysicalExpr(lim.limit.get(), nullptr,
+                                                       false, subplan_labels)));
       }
       if (lim.offset != nullptr) {
         parts.push_back(fmt::format(
-            "offset={}",
-            FormatPhysicalExpr(lim.offset.get(), nullptr, false, subplan_labels)));
+            "offset={}", FormatPhysicalExpr(lim.offset.get(), nullptr, false,
+                                            subplan_labels)));
       }
       return fmt::format("Limit ({})", fmt::join(parts, ", "));
     }
@@ -1262,11 +1256,11 @@ std::string FormatNodeLine(
       std::vector<std::string> parts;
       parts.reserve(lr.targets.size());
       for (const RowLockPlanTarget& t : lr.targets) {
-        const std::string_view tbl =
-            t.table ? std::string_view(t.table->table_name)
-                    : std::string_view("<unknown>");
-        parts.push_back(fmt::format(
-            "{}: {}", tbl, format_clause(t.mode, t.wait_policy)));
+        const std::string_view tbl = t.table
+                                         ? std::string_view(t.table->table_name)
+                                         : std::string_view("<unknown>");
+        parts.push_back(
+            fmt::format("{}: {}", tbl, format_clause(t.mode, t.wait_policy)));
       }
       return fmt::format("LockRows (targets=[{}])", fmt::join(parts, ", "));
     }
@@ -1293,9 +1287,8 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
-      const std::string_view fn_name = (tf.func != nullptr)
-                                           ? tf.func->name
-                                           : std::string_view{"<unknown>"};
+      const std::string_view fn_name =
+          (tf.func != nullptr) ? tf.func->name : std::string_view{"<unknown>"};
       if (subplan_labels != nullptr && !subplan_labels->empty() &&
           !tf.args.empty()) {
         std::vector<std::string> arg_strs;
@@ -1385,12 +1378,12 @@ std::string FormatNodeLine(
         std::vector<std::string> o_strs;
         o_strs.reserve(win.order_by.size());
         for (const PhysicalOrderByItem& ob : win.order_by) {
-          o_strs.push_back(fmt::format(
-              "{} {} {}",
-              FormatPhysicalExpr(ob.expr.get(), child_schema, false,
-                                 subplan_labels),
-              ob.is_desc ? "DESC" : "ASC",
-              ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+          o_strs.push_back(
+              fmt::format("{} {} {}",
+                          FormatPhysicalExpr(ob.expr.get(), child_schema, false,
+                                             subplan_labels),
+                          ob.is_desc ? "DESC" : "ASC",
+                          ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
         }
         clauses.push_back(fmt::format("ORDER BY {}", fmt::join(o_strs, ", ")));
       }
@@ -1431,12 +1424,12 @@ std::string FormatNodeLine(
         std::vector<std::string> o_strs;
         o_strs.reserve(ptn.order_by.size());
         for (const PhysicalOrderByItem& ob : ptn.order_by) {
-          o_strs.push_back(fmt::format(
-              "{} {} {}",
-              FormatPhysicalExpr(ob.expr.get(), child_schema, false,
-                              subplan_labels),
-              ob.is_desc ? "DESC" : "ASC",
-              ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+          o_strs.push_back(
+              fmt::format("{} {} {}",
+                          FormatPhysicalExpr(ob.expr.get(), child_schema, false,
+                                             subplan_labels),
+                          ob.is_desc ? "DESC" : "ASC",
+                          ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
         }
         clauses.push_back(fmt::format("ORDER BY {}", fmt::join(o_strs, ", ")));
       }
@@ -1454,9 +1447,9 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);
-      const std::string_view tbl =
-          ins.table ? std::string_view(ins.table->table_name)
-                    : std::string_view("<unknown>");
+      const std::string_view tbl = ins.table
+                                       ? std::string_view(ins.table->table_name)
+                                       : std::string_view("<unknown>");
 
       std::vector<std::string> meta;
       if (ins.on_conflict.has_value()) {
@@ -1481,9 +1474,9 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
-      const std::string_view tbl =
-          upd.table ? std::string_view(upd.table->table_name)
-                    : std::string_view("<unknown>");
+      const std::string_view tbl = upd.table
+                                       ? std::string_view(upd.table->table_name)
+                                       : std::string_view("<unknown>");
       std::vector<std::string> sets;
       sets.reserve(upd.assignments.size());
       for (const auto& a : upd.assignments) {
@@ -1491,14 +1484,15 @@ std::string FormatNodeLine(
             (upd.table != nullptr && a.col_idx < upd.table->columns.size())
                 ? upd.table->columns[a.col_idx].name
                 : fmt::format("${}", a.col_idx);
-        sets.push_back(fmt::format(
-            "{} = {}", col_name,
-            FormatPhysicalExpr(a.value.get(), child_schema, false,
-                            subplan_labels)));
+        sets.push_back(
+            fmt::format("{} = {}", col_name,
+                        FormatPhysicalExpr(a.value.get(), child_schema, false,
+                                           subplan_labels)));
       }
       std::vector<std::string> extras;
       if (!upd.check_constraints.empty()) {
-        extras.push_back(fmt::format("checks={}", upd.check_constraints.size()));
+        extras.push_back(
+            fmt::format("checks={}", upd.check_constraints.size()));
       }
       if (upd.has_returning) {
         extras.push_back("returning=true");
@@ -1512,9 +1506,9 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::DELETE: {
       const auto& del = static_cast<const PhysicalDeleteNode&>(node);
-      const std::string_view tbl =
-          del.table ? std::string_view(del.table->table_name)
-                    : std::string_view("<unknown>");
+      const std::string_view tbl = del.table
+                                       ? std::string_view(del.table->table_name)
+                                       : std::string_view("<unknown>");
       if (del.has_returning) {
         return fmt::format("Delete from {} (returning=true)", tbl);
       }
@@ -1589,9 +1583,8 @@ void AppendPlanLines(
             const auto& sub = static_cast<const PhysicalSubqueryExpr&>(e);
             if (sub.compiled_plan != nullptr) {
               const size_t id = (*next_subplan_id)++;
-              std::string label =
-                  fmt::format("{} {}",
-                              sub.is_correlated ? "SubPlan" : "InitPlan", id);
+              std::string label = fmt::format(
+                  "{} {}", sub.is_correlated ? "SubPlan" : "InitPlan", id);
               subplan_labels.emplace(&sub, label);
               attached_plans.emplace_back(std::move(label),
                                           sub.compiled_plan.get());
@@ -1636,12 +1629,11 @@ void AppendPlanLines(
               static_cast<double>(tel->spilled_bytes);
           // Preserve exact `(memory=... spill=... runs=... raw=...)` token for
           // backward compatibility and emit ` (ratio=X.Xx)` immediately after.
-          fmt::format_to(out, " (memory={} spill={} runs={} raw={}) (ratio={:.2f}x)",
-                         FormatTelemetryBytes(tel->peak_memory_bytes),
-                         FormatTelemetryBytes(tel->spilled_bytes),
-                         tel->spill_runs,
-                         FormatTelemetryBytes(tel->spilled_uncompressed_bytes),
-                         ratio);
+          fmt::format_to(
+              out, " (memory={} spill={} runs={} raw={}) (ratio={:.2f}x)",
+              FormatTelemetryBytes(tel->peak_memory_bytes),
+              FormatTelemetryBytes(tel->spilled_bytes), tel->spill_runs,
+              FormatTelemetryBytes(tel->spilled_uncompressed_bytes), ratio);
         } else {
           fmt::format_to(out, " (memory={} spill={} runs={})",
                          FormatTelemetryBytes(tel->peak_memory_bytes),
@@ -1686,8 +1678,8 @@ void AppendPlanLines(
     // ANALYZE substring assertions remain intact.
     if (!never_executed) {
       if (show_buffers || tel->io_wait_ms > 0.0 || tel->lock_wait_ms > 0.0) {
-        const double cpu_ms =
-            std::max(0.0, tel->elapsed_ms - tel->io_wait_ms - tel->lock_wait_ms);
+        const double cpu_ms = std::max(
+            0.0, tel->elapsed_ms - tel->io_wait_ms - tel->lock_wait_ms);
         fmt::format_to(out, " (cpu={:.2f}ms io={:.2f}ms lock={:.2f}ms)", cpu_ms,
                        tel->io_wait_ms, tel->lock_wait_ms);
       }
@@ -1787,8 +1779,8 @@ void AppendPlanLines(
 
 std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats,
-    double total_elapsed_ms, bool show_buffers) {
+    const std::vector<OperatorTelemetry>* actual_stats, double total_elapsed_ms,
+    bool show_buffers) {
   fmt::memory_buffer buf;
   size_t next_subplan_id = 1;
   AppendPlanLines(plan, /*depth=*/0, /*is_subplan=*/false, actual_stats,

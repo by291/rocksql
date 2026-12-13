@@ -237,10 +237,10 @@ TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
   // 2. Multi-table `JOIN ... FOR UPDATE OF t1` locks only `t1`, leaving `t2`
   //    unlocked for a concurrent `FOR UPDATE NOWAIT` on `t2`.
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
-  QueryResult join_of_res = MustExecOne(
-      s1.get(),
-      "SELECT t1.v, t2.v FROM t1 JOIN t2 ON t1.id = t2.id "
-      "WHERE t1.id = 1 FOR UPDATE OF t1");
+  QueryResult join_of_res =
+      MustExecOne(s1.get(),
+                  "SELECT t1.v, t2.v FROM t1 JOIN t2 ON t1.id = t2.id "
+                  "WHERE t1.id = 1 FOR UPDATE OF t1");
   ASSERT_EQ(join_of_res.rows.size(), 1u);
   EXPECT_EQ(join_of_res.rows[0][0].GetInt4(), 10);
   EXPECT_EQ(join_of_res.rows[0][1].GetInt4(), 100);
@@ -256,9 +256,8 @@ TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
 
   // Mixed targets `FOR UPDATE OF t1 FOR SHARE OF t2`:
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
-  ASSERT_TRUE(s1->Execute(
-                    "SELECT t1.id FROM t1 JOIN t2 ON t1.id = t2.id "
-                    "WHERE t1.id = 2 FOR UPDATE OF t1 FOR SHARE OF t2")
+  ASSERT_TRUE(s1->Execute("SELECT t1.id FROM t1 JOIN t2 ON t1.id = t2.id "
+                          "WHERE t1.id = 2 FOR UPDATE OF t1 FOR SHARE OF t2")
                   .ok());
   EXPECT_EQ(s2->Execute("SELECT id FROM t1 WHERE id = 2 FOR SHARE NOWAIT")
                 .status()
@@ -373,10 +372,10 @@ TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
   ASSERT_TRUE(s1->Execute("SELECT id FROM t2 WHERE id = 1 FOR UPDATE").ok());
 
   ASSERT_TRUE(s2->Execute("BEGIN").ok());
-  QueryResult join_skip = MustExecOne(
-      s2.get(),
-      "SELECT t1.id, t2.id FROM t1 JOIN t2 ON t1.id = t2.id "
-      "ORDER BY t1.id FOR UPDATE SKIP LOCKED");
+  QueryResult join_skip =
+      MustExecOne(s2.get(),
+                  "SELECT t1.id, t2.id FROM t1 JOIN t2 ON t1.id = t2.id "
+                  "ORDER BY t1.id FOR UPDATE SKIP LOCKED");
   ASSERT_EQ(join_skip.rows.size(), 1u);
   EXPECT_EQ(join_skip.rows[0][0].GetInt4(), 2);
   EXPECT_EQ(join_skip.rows[0][1].GetInt4(), 2);
@@ -394,10 +393,10 @@ TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
   ASSERT_TRUE(s1->Execute("SELECT id FROM sj WHERE id = 3 FOR UPDATE").ok());
 
   ASSERT_TRUE(s2->Execute("BEGIN").ok());
-  QueryResult sj_res = MustExecOne(
-      s2.get(),
-      "SELECT a.id, b.id FROM sj a JOIN sj b ON a.id < b.id "
-      "ORDER BY a.id, b.id FOR UPDATE SKIP LOCKED");
+  QueryResult sj_res =
+      MustExecOne(s2.get(),
+                  "SELECT a.id, b.id FROM sj a JOIN sj b ON a.id < b.id "
+                  "ORDER BY a.id, b.id FOR UPDATE SKIP LOCKED");
   // `(1, 2)` is emitted; `(1, 3)` and `(2, 3)` skip on `b=3` while preserving
   // `s2`'s held locks on `id=1` and `id=2`.
   ASSERT_EQ(sj_res.rows.size(), 1u);
@@ -433,12 +432,11 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
   auto s3 = db->CreateSession();
   auto obs = db->CreateSession();
 
-  ASSERT_TRUE(s1->Execute(
-                    "CREATE TABLE acct ("
-                    "  id INT PRIMARY KEY,"
-                    "  bal INT NOT NULL,"
-                    "  status TEXT NOT NULL"
-                    ")")
+  ASSERT_TRUE(s1->Execute("CREATE TABLE acct ("
+                          "  id INT PRIMARY KEY,"
+                          "  bal INT NOT NULL,"
+                          "  status TEXT NOT NULL"
+                          ")")
                   .ok());
   ASSERT_TRUE(
       s1->Execute("INSERT INTO acct VALUES (1, 100, 'active'), (2, 50, 'hold')")
@@ -511,10 +509,11 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
         << waiting_stmt;
 
     ASSERT_TRUE(s2->Execute("COMMIT").ok());
-    EXPECT_EQ(MustExecOne(obs.get(), "SELECT bal, status FROM acct WHERE id = 1")
-                  .rows[0][0]
-                  .GetInt4(),
-              100);
+    EXPECT_EQ(
+        MustExecOne(obs.get(), "SELECT bal, status FROM acct WHERE id = 1")
+            .rows[0][0]
+            .GetInt4(),
+        100);
   }
 
   // 3. Concurrent `DELETE` of target row causes waiting `UPDATE`, `DELETE`, and
@@ -528,10 +527,10 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
     const std::string wait_sql =
         (attempt == 0)
             ? ("UPDATE acct SET bal = 999 WHERE id = " + std::to_string(pk))
-            : (attempt == 1)
-                  ? ("DELETE FROM acct WHERE id = " + std::to_string(pk))
-                  : ("SELECT bal FROM acct WHERE id = " + std::to_string(pk) +
-                     " FOR UPDATE");
+        : (attempt == 1)
+            ? ("DELETE FROM acct WHERE id = " + std::to_string(pk))
+            : ("SELECT bal FROM acct WHERE id = " + std::to_string(pk) +
+               " FOR UPDATE");
 
     ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
     ASSERT_TRUE(
@@ -585,13 +584,12 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
   // 5. Concurrent `UPDATE` changing indexed columns followed by waiting `DELETE`:
   //    `DELETE` refreshes the row and tombstones the NEW index keys (verified on
   //    both a UNIQUE index and a non-unique secondary index via `IndexScan`!).
-  ASSERT_TRUE(s1->Execute(
-                    "CREATE TABLE idx_items ("
-                    "  id INT PRIMARY KEY,"
-                    "  code TEXT NOT NULL,"
-                    "  grp INT NOT NULL,"
-                    "  val INT NOT NULL"
-                    ")")
+  ASSERT_TRUE(s1->Execute("CREATE TABLE idx_items ("
+                          "  id INT PRIMARY KEY,"
+                          "  code TEXT NOT NULL,"
+                          "  grp INT NOT NULL,"
+                          "  val INT NOT NULL"
+                          ")")
                   .ok());
   ASSERT_TRUE(
       s1->Execute("CREATE UNIQUE INDEX idx_items_code ON idx_items (code)")
@@ -604,7 +602,8 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
       if (i > 1) {
         ins += ", ";
       }
-      const std::string code = (i == 1) ? "old_code" : ("c_" + std::to_string(i));
+      const std::string code =
+          (i == 1) ? "old_code" : ("c_" + std::to_string(i));
       const int grp = (i == 1) ? 100 : (1000 + i);
       ins += "(" + std::to_string(i) + ", '" + code + "', " +
              std::to_string(grp) + ", " + std::to_string(i * 10) + ")";
@@ -632,7 +631,8 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
 
   ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
   ASSERT_TRUE(
-      s1->Execute("UPDATE idx_items SET code = 'new_code', grp = 200 WHERE id = 1")
+      s1->Execute(
+            "UPDATE idx_items SET code = 'new_code', grp = 200 WHERE id = 1")
           .ok());
 
   ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
@@ -740,9 +740,10 @@ TEST(RowLocksDeadlockTest, RepeatableReadConcurrentUpdateRaises40001) {
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
     // Force `s2` to establish its `REPEATABLE READ` snapshot before `s1`
     // commits (note `s2`'s snapshot was already pinned on `BEGIN` in RockSQL).
-    EXPECT_EQ(
-        MustExecOne(s2.get(), "SELECT v FROM rr WHERE id = 1").rows[0][0].GetInt4(),
-        100);
+    EXPECT_EQ(MustExecOne(s2.get(), "SELECT v FROM rr WHERE id = 1")
+                  .rows[0][0]
+                  .GetInt4(),
+              100);
 
     ASSERT_TRUE(s1->Execute("UPDATE rr SET v = v + 1 WHERE id = 1").ok());
 
@@ -785,7 +786,8 @@ TEST(RowLocksDeadlockTest, DeadlockDetectionAbBaAndUpgradeDeadlock) {
 
   ASSERT_TRUE(
       s1->Execute("CREATE TABLE dl (id INT PRIMARY KEY, v INT NOT NULL)").ok());
-  ASSERT_TRUE(s1->Execute("INSERT INTO dl VALUES (1, 10), (2, 20), (3, 30)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO dl VALUES (1, 10), (2, 20), (3, 30)").ok());
 
   // 1. Deterministic AB-BA deadlock where the victim's failing multi-row
   //    statement acquires row 3 before deadlocking on row 1:
@@ -1079,9 +1081,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
   EXPECT_EQ(s2->Execute("SET lock_timeout = -1").status().sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   ASSERT_TRUE(s2->Execute("BEGIN").ok());
-  EXPECT_EQ(s2->Execute("SET LOCAL lock_timeout = '10us'")
-                .status()
-                .sql_state(),
+  EXPECT_EQ(s2->Execute("SET LOCAL lock_timeout = '10us'").status().sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(s2->TransactionStatusChar(), 'E');
   EXPECT_EQ(s2->Execute("SHOW lock_timeout").status().sql_state(),
@@ -1144,8 +1144,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
     Result<std::vector<QueryResult>> sleep_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
     std::thread sleeper([&]() {
-      sleep_res =
-          s1->Execute("SELECT id, pg_sleep(5) FROM lt FOR UPDATE");
+      sleep_res = s1->Execute("SELECT id, pg_sleep(5) FROM lt FOR UPDATE");
     });
     ASSERT_TRUE(
         WaitForLockEntry(obs.get(), s1->conn_id(), "ExclusiveLock", true));
@@ -1159,17 +1158,17 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
               SqlState::LOCK_NOT_AVAILABLE);
     EXPECT_LT(elapsed, std::chrono::milliseconds(1500));
 
-    ASSERT_TRUE(
-        obs->Execute("SELECT pg_cancel_backend(" +
-                     std::to_string(s1->conn_id()) + ")")
-            .ok());
+    ASSERT_TRUE(obs->Execute("SELECT pg_cancel_backend(" +
+                             std::to_string(s1->conn_id()) + ")")
+                    .ok());
     sleeper.join();
     EXPECT_FALSE(sleep_res.ok());
     EXPECT_EQ(sleep_res.status().sql_state(), SqlState::QUERY_CANCELED);
   }
 
   // Once `s1` releases `lt`'s MDL lock, `s2`'s DDL succeeds immediately.
-  ASSERT_TRUE(s2->Execute("CREATE TABLE unblocked_ddl (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      s2->Execute("CREATE TABLE unblocked_ddl (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s2->Execute("DROP TABLE lt").ok());
 }
 
@@ -1185,10 +1184,10 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
   cfg.gc_interval_ms = 0;
 
   auto db = Database::Open(cfg).value();
-  auto holder = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "lock_holder_app", ""});
-  auto waiter = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "lock_waiter_app", ""});
+  auto holder = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "lock_holder_app", ""});
+  auto waiter = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "lock_waiter_app", ""});
   auto ddl_sess = db->CreateSession();
   auto obs = db->CreateSession();
 
@@ -1198,17 +1197,15 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
   ASSERT_TRUE(
       holder->Execute("CREATE TABLE t_b (id INT PRIMARY KEY, v INT NOT NULL)")
           .ok());
-  ASSERT_TRUE(
-      holder->Execute("CREATE TABLE t_ddl (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(holder->Execute("CREATE TABLE t_ddl (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(holder->Execute("INSERT INTO t_a VALUES (1, 10)").ok());
   ASSERT_TRUE(holder->Execute("INSERT INTO t_b VALUES (1, 20)").ok());
 
   // Empty before any lock is acquired.
-  EXPECT_EQ(
-      MustExecOne(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks")
-          .rows[0][0]
-          .GetInt8(),
-      0);
+  EXPECT_EQ(MustExecOne(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks")
+                .rows[0][0]
+                .GetInt8(),
+            0);
 
   // `holder` acquires `ExclusiveLock` on `t_a(1)` and `ShareLock` on `t_b(1)`.
   ASSERT_TRUE(holder->Execute("BEGIN").ok());
@@ -1221,8 +1218,7 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
   Result<std::vector<QueryResult>> waiter_res =
       Status::Error(SqlState::INTERNAL_ERROR, "not run");
   std::thread t_wait([&]() {
-    waiter_res =
-        waiter->Execute("SELECT v FROM t_a WHERE id = 1 FOR UPDATE");
+    waiter_res = waiter->Execute("SELECT v FROM t_a WHERE id = 1 FOR UPDATE");
   });
   ASSERT_TRUE(
       WaitForLockEntry(obs.get(), waiter->conn_id(), "ExclusiveLock", false));
@@ -1314,11 +1310,10 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
   t_ddl.join();
   ASSERT_TRUE(ddl_res.ok()) << ddl_res.status().message();
 
-  EXPECT_EQ(
-      MustExecOne(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks")
-          .rows[0][0]
-          .GetInt8(),
-      0);
+  EXPECT_EQ(MustExecOne(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks")
+                .rows[0][0]
+                .GetInt8(),
+            0);
 }
 
 // =============================================================================
@@ -1338,13 +1333,11 @@ TEST(RowLocksDeadlockTest, ReadCommittedEpqUniqueAndPkReuseAfterLockWait) {
   auto obs = db->CreateSession();
 
   ASSERT_TRUE(
-      s1->Execute(
-            "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT NOT NULL)")
+      s1->Execute("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT NOT NULL)")
           .ok());
   ASSERT_TRUE(
       s1->Execute("CREATE UNIQUE INDEX items_tag_uq ON items(tag)").ok());
-  ASSERT_TRUE(
-      s1->Execute("INSERT INTO items VALUES (1, 'a'), (2, 'z')").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO items VALUES (1, 'a'), (2, 'z')").ok());
 
   // 1. Reusing a newly vacated UNIQUE key after lock wait:
   //    `s1` updates `(1, 'a') -> (1, 'b')` while `s2` (`READ COMMITTED`) waits

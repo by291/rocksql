@@ -32,8 +32,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshAggModDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33a_agg_mod_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33a_agg_mod_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -44,7 +44,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -130,20 +131,19 @@ TEST_F(AggFilterDistinctTest, FilterAndDistinctSemanticsAllAggregates) {
   // Mix unfiltered, FILTER-only, DISTINCT-only, and FILTER+DISTINCT in one
   // grouped query so `BoundExprEquals` deduplication and per-agg isolation are
   // verified together.
-  QueryResult qr = ExecOne(
-      sess,
-      "SELECT dept,"
-      "       COUNT(*),"
-      "       COUNT(*) FILTER (WHERE flag),"
-      "       COUNT(val) FILTER (WHERE flag),"
-      "       COUNT(DISTINCT val),"
-      "       COUNT(DISTINCT val) FILTER (WHERE flag),"
-      "       SUM(val) FILTER (WHERE flag),"
-      "       SUM(DISTINCT val) FILTER (WHERE flag),"
-      "       AVG(DISTINCT val) FILTER (WHERE flag),"
-      "       BOOL_AND(flag) FILTER (WHERE val <= 20),"
-      "       BOOL_OR(flag) FILTER (WHERE val >= 30) "
-      "FROM sales GROUP BY dept ORDER BY dept;");
+  QueryResult qr = ExecOne(sess,
+                           "SELECT dept,"
+                           "       COUNT(*),"
+                           "       COUNT(*) FILTER (WHERE flag),"
+                           "       COUNT(val) FILTER (WHERE flag),"
+                           "       COUNT(DISTINCT val),"
+                           "       COUNT(DISTINCT val) FILTER (WHERE flag),"
+                           "       SUM(val) FILTER (WHERE flag),"
+                           "       SUM(DISTINCT val) FILTER (WHERE flag),"
+                           "       AVG(DISTINCT val) FILTER (WHERE flag),"
+                           "       BOOL_AND(flag) FILTER (WHERE val <= 20),"
+                           "       BOOL_OR(flag) FILTER (WHERE val >= 30) "
+                           "FROM sales GROUP BY dept ORDER BY dept;");
 
   ASSERT_EQ(qr.rows.size(), 2u);
 
@@ -186,10 +186,10 @@ TEST_F(AggFilterDistinctTest, FilterAndDistinctSemanticsAllAggregates) {
   EXPECT_TRUE(qr.rows[1][10].IsNull());
 
   // Multi-arg `STRING_AGG(DISTINCT ...)` + `FILTER`.
-  QueryResult sa = ExecOne(
-      sess,
-      "SELECT COUNT(DISTINCT tag), STRING_AGG(DISTINCT tag, ',') "
-      "FROM sales WHERE dept = 'A' AND flag = true;");
+  QueryResult sa =
+      ExecOne(sess,
+              "SELECT COUNT(DISTINCT tag), STRING_AGG(DISTINCT tag, ',') "
+              "FROM sales WHERE dept = 'A' AND flag = true;");
   ASSERT_EQ(sa.rows.size(), 1u);
   EXPECT_EQ(sa.rows[0][0].GetInt8(), 3);
   const std::string joined = sa.rows[0][1].GetText();
@@ -201,10 +201,10 @@ TEST_F(AggFilterDistinctTest, FilterAndDistinctSemanticsAllAggregates) {
   // Empty-table global aggregate with FILTER + DISTINCT returns 1 row:
   // COUNT -> 0, SUM -> NULL.
   ExecOne(sess, "CREATE TABLE empty_s (v INT, f BOOL);");
-  QueryResult empty_qr = ExecOne(
-      sess,
-      "SELECT COUNT(*) FILTER (WHERE f), COUNT(DISTINCT v), "
-      "       SUM(DISTINCT v) FILTER (WHERE f) FROM empty_s;");
+  QueryResult empty_qr =
+      ExecOne(sess,
+              "SELECT COUNT(*) FILTER (WHERE f), COUNT(DISTINCT v), "
+              "       SUM(DISTINCT v) FILTER (WHERE f) FROM empty_s;");
   ASSERT_EQ(empty_qr.rows.size(), 1u);
   EXPECT_EQ(empty_qr.rows[0][0].GetInt8(), 0);
   EXPECT_EQ(empty_qr.rows[0][1].GetInt8(), 0);
@@ -231,7 +231,8 @@ TEST_F(AggFilterDistinctTest, GlobalAndGroupedDistinctFilterSpillAndCleanup) {
   ExecOne(sess,
           "INSERT INTO big_dist "
           "SELECT g, g % 40, g % 300, "
-          "       'payload_' || CAST(g % 300 AS TEXT) || '_0123456789abcdef0123456789abcdef', "
+          "       'payload_' || CAST(g % 300 AS TEXT) || "
+          "'_0123456789abcdef0123456789abcdef', "
           "       (g % 2 = 0) "
           "FROM generate_series(1, 2400) AS g;");
 
@@ -287,7 +288,8 @@ TEST_F(AggFilterDistinctTest, GlobalAndGroupedDistinctFilterSpillAndCleanup) {
 TEST_F(AggFilterDistinctTest, ValidationErrorsAndViewFormatRoundTrip) {
   Session sess(db_.get());
   ExecOne(sess, "CREATE TABLE t (a INT, b INT, f BOOL);");
-  ExecOne(sess, "INSERT INTO t VALUES (1, 10, true), (1, 10, true), (1, 20, false);");
+  ExecOne(sess,
+          "INSERT INTO t VALUES (1, 10, true), (1, 10, true), (1, 20, false);");
 
   // 1. FILTER on scalar function -> 42809
   auto r1 = sess.Execute("SELECT abs(a) FILTER (WHERE f) FROM t;");
@@ -315,9 +317,10 @@ TEST_F(AggFilterDistinctTest, ValidationErrorsAndViewFormatRoundTrip) {
   EXPECT_EQ(r5.status().sql_state(), SqlState::GROUPING_ERROR);
 
   // 6. View round-trip preserves DISTINCT and FILTER via FormatExpr / SQL body
-  ExecOne(sess,
-          "CREATE VIEW v_agg AS "
-          "SELECT a, COUNT(DISTINCT b) FILTER (WHERE f) AS c FROM t GROUP BY a;");
+  ExecOne(
+      sess,
+      "CREATE VIEW v_agg AS "
+      "SELECT a, COUNT(DISTINCT b) FILTER (WHERE f) AS c FROM t GROUP BY a;");
   QueryResult vqr = ExecOne(sess, "SELECT a, c FROM v_agg;");
   ASSERT_EQ(vqr.rows.size(), 1u);
   EXPECT_EQ(vqr.rows[0][0].GetInt4(), 1);

@@ -91,9 +91,10 @@ std::vector<LogicalType> MakeSpillTypes(
 // Flushes all currently resident `(left_counts[id], left_tuples[id])` rows into
 // a 16-partition `PartitionedSpillWriter` using `seed`, freeing in-memory
 // state.
-Status SpillResidentLeftToPartitions(
-    SetOpState* state, PartitionedSpillWriter* dst_partitions,
-    uint64_t seed, std::string* jsonb_scratch, std::string* spill_buf) {
+Status SpillResidentLeftToPartitions(SetOpState* state,
+                                     PartitionedSpillWriter* dst_partitions,
+                                     uint64_t seed, std::string* jsonb_scratch,
+                                     std::string* spill_buf) {
   const uint64_t row_count =
       (state->left_tuples != nullptr) ? state->left_tuples->RowCount() : 0;
   if (row_count == 0) {
@@ -131,10 +132,10 @@ Status SpillResidentLeftToPartitions(
       const uint64_t id = cursor + r;
       spill_vecs[0].GetData<int64_t>()[0] = state->left_counts[id];
 
-      const uint64_t h = state->row_layout.HashVectorTuple(
-          batch.columns(), r, seed, jsonb_scratch);
-      if (Status st = state->spill_layout.SerializeVectorTuple(
-              spill_vecs, r, spill_buf);
+      const uint64_t h = state->row_layout.HashVectorTuple(batch.columns(), r,
+                                                           seed, jsonb_scratch);
+      if (Status st = state->spill_layout.SerializeVectorTuple(spill_vecs, r,
+                                                               spill_buf);
           !st.ok()) {
         return st;
       }
@@ -159,13 +160,13 @@ Status SpillResidentLeftToPartitions(
 // SetOpState
 // =============================================================================
 
-SetOpState::SetOpState(SetOpKind set_op,
-                       std::vector<LogicalType> out_types,
+SetOpState::SetOpState(SetOpKind set_op, std::vector<LogicalType> out_types,
                        const ExecContext* ctx,
                        detail::PipelineTelemetryTable* tel,
                        const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(
-          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ctx,
+          (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
       spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
@@ -181,13 +182,14 @@ SetOpState::SetOpState(SetOpKind set_op,
       left_tuples(std::make_unique<TupleDataCollection>(row_layout, &tracker)),
       ht(&tracker) {}
 
-SetOpState::~SetOpState() noexcept { Cleanup(); }
+SetOpState::~SetOpState() noexcept {
+  Cleanup();
+}
 
 void SetOpState::SyncCountVecTrackedBytes() noexcept {
-  const uint64_t desired =
-      (static_cast<uint64_t>(left_counts.capacity()) +
-       static_cast<uint64_t>(right_counts.capacity())) *
-      sizeof(int64_t);
+  const uint64_t desired = (static_cast<uint64_t>(left_counts.capacity()) +
+                            static_cast<uint64_t>(right_counts.capacity())) *
+                           sizeof(int64_t);
   if (desired > tracked_count_vec_bytes) {
     tracker.Reserve(desired - tracked_count_vec_bytes);
     tracked_count_vec_bytes = desired;
@@ -237,7 +239,8 @@ void SetOpState::Cleanup() noexcept {
 SetOpSink::SetOpSink(std::shared_ptr<SetOpState> state, bool is_right,
                      const ExecContext* exec_ctx)
     : state_(std::move(state)), is_right_(is_right), exec_ctx_(exec_ctx) {
-  if (state_ != nullptr && state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
+  if (state_ != nullptr && state_->exec_ctx == nullptr &&
+      exec_ctx_ != nullptr) {
     state_->exec_ctx = exec_ctx_;
   }
 }
@@ -276,12 +279,10 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
       for (size_t r = 0; r < row_count; ++r) {
         const uint64_t h = state_->row_layout.HashVectorTuple(
             chunk.columns(), r, seed0, &jsonb_scratch);
-        const uint64_t* found =
-            state_->ht.Find(h, [&](uint64_t existing_id) {
-              return state_->row_layout.EqualCompactRowRangeToVectors(
-                  state_->left_tuples->RowPtr(existing_id), 0, chunk.columns(),
-                  r);
-            });
+        const uint64_t* found = state_->ht.Find(h, [&](uint64_t existing_id) {
+          return state_->row_layout.EqualCompactRowRangeToVectors(
+              state_->left_tuples->RowPtr(existing_id), 0, chunk.columns(), r);
+        });
         if (found == nullptr) {
           continue;
         }
@@ -301,7 +302,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
     if (state_->right_partitions.NumPartitions() == 0) {
       if (state_->depth0_spill_file == nullptr) {
         state_->depth0_spill_file = std::make_shared<SpillBackingFile>(
-            state_->spill_dir, "setop_d0", SpillEngineForExec(state_->exec_ctx));
+            state_->spill_dir, "setop_d0",
+            SpillEngineForExec(state_->exec_ctx));
       }
       state_->right_partitions.Init(
           SetOpState::kNumPartitions, state_->spill_dir, "setop_r_d0",
@@ -324,8 +326,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
       if (state_->left_partitions.RecordCount(p) == 0) {
         continue;
       }
-      if (Status st = state_->spill_layout.SerializeVectorTuple(
-              spill_vecs, r, &spill_buf);
+      if (Status st = state_->spill_layout.SerializeVectorTuple(spill_vecs, r,
+                                                                &spill_buf);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -363,9 +365,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
         SpillEngineForExec(state_->exec_ctx), &state_->spill_scratch_pool,
         state_->depth0_spill_file);
     state_->spilled = true;
-    return SpillResidentLeftToPartitions(
-        state_.get(), &state_->left_partitions, seed0, &jsonb_scratch,
-        &spill_buf);
+    return SpillResidentLeftToPartitions(state_.get(), &state_->left_partitions,
+                                         seed0, &jsonb_scratch, &spill_buf);
   };
 
   for (size_t r = 0; r < row_count; ++r) {
@@ -374,8 +375,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
 
     if (state_->spilled) {
       ensure_spill_vecs();
-      if (Status st = state_->spill_layout.SerializeVectorTuple(
-              spill_vecs, r, &spill_buf);
+      if (Status st = state_->spill_layout.SerializeVectorTuple(spill_vecs, r,
+                                                                &spill_buf);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -413,8 +414,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
         return st;
       }
       ensure_spill_vecs();
-      if (Status st = state_->spill_layout.SerializeVectorTuple(
-              spill_vecs, r, &spill_buf);
+      if (Status st = state_->spill_layout.SerializeVectorTuple(spill_vecs, r,
+                                                                &spill_buf);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -598,8 +599,8 @@ Status SetOpSource::LoadNextPartition() {
                        fmt::format("setop_r_d{}", part.depth + 1), compress,
                        engine, &state_->spill_scratch_pool, child_backing);
       re_partitioned = true;
-      return SpillResidentLeftToPartitions(
-          state_.get(), &child_left, seed, &jsonb_scratch, &spill_buf);
+      return SpillResidentLeftToPartitions(state_.get(), &child_left, seed,
+                                           &jsonb_scratch, &spill_buf);
     };
 
     // 1. Load left partition handle into `left_tuples + ht + left_counts`
@@ -660,11 +661,10 @@ Status SetOpSource::LoadNextPartition() {
             continue;
           }
 
-          const uint64_t* found =
-              state_->ht.Find(h, [&](uint64_t existing_id) {
-                return state_->row_layout.EqualCompactRowRangeToVectors(
-                    state_->left_tuples->RowPtr(existing_id), 0, row_span, r);
-              });
+          const uint64_t* found = state_->ht.Find(h, [&](uint64_t existing_id) {
+            return state_->row_layout.EqualCompactRowRangeToVectors(
+                state_->left_tuples->RowPtr(existing_id), 0, row_span, r);
+          });
           if (found != nullptr) {
             if (is_all) {
               state_->left_counts[static_cast<size_t>(*found)] += mult;
@@ -782,8 +782,8 @@ Status SetOpSource::LoadNextPartition() {
           }
         }
         SpillPartitionHandle lh = child_left.TakePartition(p);
-        SpillPartitionHandle rh = has_right ? child_right.TakePartition(p)
-                                            : SpillPartitionHandle{};
+        SpillPartitionHandle rh =
+            has_right ? child_right.TakePartition(p) : SpillPartitionHandle{};
         state_->pending_partitions.push_back(SetOpState::PendingPartition{
             std::move(lh),
             std::move(rh),
@@ -834,11 +834,10 @@ Status SetOpSource::LoadNextPartition() {
           const int64_t mult = batch.data(0).GetInt8(r);
           const uint64_t h = state_->row_layout.HashVectorTuple(
               row_span, r, seed, &jsonb_scratch);
-          const uint64_t* found =
-              state_->ht.Find(h, [&](uint64_t existing_id) {
-                return state_->row_layout.EqualCompactRowRangeToVectors(
-                    state_->left_tuples->RowPtr(existing_id), 0, row_span, r);
-              });
+          const uint64_t* found = state_->ht.Find(h, [&](uint64_t existing_id) {
+            return state_->row_layout.EqualCompactRowRangeToVectors(
+                state_->left_tuples->RowPtr(existing_id), 0, row_span, r);
+          });
           if (found == nullptr) {
             continue;
           }
@@ -865,9 +864,8 @@ Status SetOpSource::LoadNextPartition() {
 
 Result<SourceResult> SetOpSource::GetData(DataChunk* chunk) {
   if (state_ == nullptr || !state_->finalized) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "SetOpSource::GetData called with unfinalized state");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SetOpSource::GetData called with unfinalized state");
   }
   if (chunk == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -910,9 +908,9 @@ Result<SourceResult> SetOpSource::GetData(DataChunk* chunk) {
 
     // Advance `emit_row_idx_` to the next surviving row in the current batch.
     while (emit_row_idx_ < resident) {
-      const int64_t copies = ComputeEmitCopies(
-          state_->op, state_->left_counts[emit_row_idx_],
-          state_->right_counts[emit_row_idx_]);
+      const int64_t copies =
+          ComputeEmitCopies(state_->op, state_->left_counts[emit_row_idx_],
+                            state_->right_counts[emit_row_idx_]);
       if (copies > 0) {
         emit_copies_remaining_ = copies;
         break;

@@ -184,8 +184,8 @@ struct ActiveTxnRegistry {
     const size_t excluded_idx = ShardIndex(exclude_txn_id);
     for (size_t i = 0; i < kNumShards; ++i) {
       if (i != excluded_idx) {
-        oldest = std::min(oldest,
-                          shards[i].min_read_ts.load(std::memory_order_seq_cst));
+        oldest = std::min(
+            oldest, shards[i].min_read_ts.load(std::memory_order_seq_cst));
         continue;
       }
 
@@ -193,7 +193,8 @@ struct ActiveTxnRegistry {
       std::lock_guard<std::mutex> lock(s.mu);
       const auto ex_it = s.active_read_ts.find(exclude_txn_id);
       if (ex_it == s.active_read_ts.end()) {
-        oldest = std::min(oldest, s.min_read_ts.load(std::memory_order_seq_cst));
+        oldest =
+            std::min(oldest, s.min_read_ts.load(std::memory_order_seq_cst));
         continue;
       }
 

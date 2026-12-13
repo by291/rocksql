@@ -33,8 +33,7 @@ namespace {
 // -----------------------------------------------------------------------------
 
 void CollectAstUnqualifiedRefsInSelect(
-    const ast::SelectStmt& sel,
-    const std::unordered_set<std::string>& shadowed,
+    const ast::SelectStmt& sel, const std::unordered_set<std::string>& shadowed,
     std::unordered_set<std::string>* out_refs);
 
 void CollectAstUnqualifiedRefsInExpr(
@@ -94,8 +93,7 @@ void CollectAstUnqualifiedRefsInTableExpr(
 }
 
 void CollectAstUnqualifiedRefsInSelect(
-    const ast::SelectStmt& sel,
-    const std::unordered_set<std::string>& shadowed,
+    const ast::SelectStmt& sel, const std::unordered_set<std::string>& shadowed,
     std::unordered_set<std::string>* out_refs) {
   // Inner `WITH` CTE definitions shadow identically named outer CTEs.
   std::unordered_set<std::string> inner_shadowed = shadowed;
@@ -135,7 +133,8 @@ void CollectAstUnqualifiedRefsInSelect(
   if (sel.from_expr != nullptr) {
     CollectAstUnqualifiedRefsInTableExpr(sel.from_expr.get(), inner_shadowed,
                                          out_refs);
-  } else if (sel.from_table.has_value() && sel.from_table->schema_name.empty() &&
+  } else if (sel.from_table.has_value() &&
+             sel.from_table->schema_name.empty() &&
              !sel.from_table->table_name.empty() &&
              !inner_shadowed.contains(sel.from_table->table_name)) {
     out_refs->insert(sel.from_table->table_name);
@@ -261,9 +260,9 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
   //    scope) to establish output column count, names, and anchor-driven types.
   CteScope anchor_scope = *cte_visible_scope;
   anchor_scope.entries.erase(cte.name);
-  auto anchor_res = BindSelectNode(*q.set_left, catalog, params, &anchor_scope,
-                                   parent_ctx, /*fallback_col_types=*/{},
-                                   view_state);
+  auto anchor_res =
+      BindSelectNode(*q.set_left, catalog, params, &anchor_scope, parent_ctx,
+                     /*fallback_col_types=*/{}, view_state);
   if (!anchor_res.ok()) {
     return anchor_res.status();
   }
@@ -339,10 +338,9 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
 
   // 6. Post-bind PostgreSQL `42P19` structural checks on the recursive term.
   if (CountWorkTableRefs(rec_bound->from_ref.get(), bound_cte->cte_id) > 1) {
-    return Status::Error(
-        SqlState::INVALID_RECURSION,
-        "recursive reference to query \"" + cte.name +
-            "\" must not appear more than once");
+    return Status::Error(SqlState::INVALID_RECURSION,
+                         "recursive reference to query \"" + cte.name +
+                             "\" must not appear more than once");
   }
   if (!rec_bound->aggregates.empty() || !rec_bound->group_by.empty() ||
       !rec_bound->grouping_sets.empty() || rec_bound->having_expr != nullptr) {
@@ -495,8 +493,8 @@ struct FromLockLeaf {
 // PostgreSQL rejects locking nullable-side rows because NULL-padded tuples have
 // no underlying storage row key to lock.
 void CollectFromLockLeaves(const BoundTableRef& ref,
-                         bool is_nullable_outer_side,
-                         std::vector<FromLockLeaf>* out) {
+                           bool is_nullable_outer_side,
+                           std::vector<FromLockLeaf>* out) {
   switch (ref.kind) {
     case BoundTableRefKind::BASE_TABLE: {
       const auto& b = static_cast<const BoundBaseTableRef&>(ref);
@@ -575,11 +573,11 @@ void CollectFromLockLeaves(const BoundTableRef& ref,
     case BoundTableRefKind::JOIN: {
       const auto& j = static_cast<const BoundJoinRef&>(ref);
       const bool left_nullable =
-          is_nullable_outer_side || (j.join_type == JoinType::RIGHT ||
-                                     j.join_type == JoinType::FULL);
+          is_nullable_outer_side ||
+          (j.join_type == JoinType::RIGHT || j.join_type == JoinType::FULL);
       const bool right_nullable =
-          is_nullable_outer_side || (j.join_type == JoinType::LEFT ||
-                                     j.join_type == JoinType::FULL);
+          is_nullable_outer_side ||
+          (j.join_type == JoinType::LEFT || j.join_type == JoinType::FULL);
       if (j.left != nullptr) {
         CollectFromLockLeaves(*j.left, left_nullable, out);
       }
@@ -610,9 +608,9 @@ CteScope ForbidWorkTablesInScope(const CteScope& scope,
   CteScope copy = scope;
   for (auto& [name, entry] : copy.entries) {
     if (entry.is_work_table && entry.work_table_forbid_msg.empty()) {
-      entry.work_table_forbid_msg =
-          "recursive reference to query \"" + name +
-          "\" must not appear within " + std::string(reason);
+      entry.work_table_forbid_msg = "recursive reference to query \"" + name +
+                                    "\" must not appear within " +
+                                    std::string(reason);
     }
   }
   return copy;
@@ -696,7 +694,8 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
       }
     }
 
-    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>>
+        ready;
     for (size_t i = 0; i < n; ++i) {
       if (indegree[i] == 0) {
         ready.push(i);
@@ -857,12 +856,10 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
   // (`table_index`): keep the stronger `RowLockMode` (`EXCLUSIVE > SHARE`) and
   // the strictest `LockWaitPolicy` (`NOWAIT > SKIP_LOCKED > BLOCK`).
   auto add_or_merge_target = [&](const BoundBaseTableRef& base_ref,
-                                 RowLockMode mode,
-                                 LockWaitPolicy wait_policy) {
+                                 RowLockMode mode, LockWaitPolicy wait_policy) {
     for (BoundRowLockTarget& existing : *out_targets) {
       if (existing.table_index == base_ref.table_index) {
-        if (static_cast<uint8_t>(mode) >
-            static_cast<uint8_t>(existing.mode)) {
+        if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(existing.mode)) {
           existing.mode = mode;
         }
         if (LockWaitPolicyRank(wait_policy) >
@@ -917,10 +914,9 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
                 "\" in FOR UPDATE/SHARE clause not found in FROM clause");
       }
       if (matches.size() > 1) {
-        return Status::Error(
-            SqlState::AMBIGUOUS_COLUMN,
-            "relation reference \"" + rel_name +
-                "\" in FOR UPDATE/SHARE clause is ambiguous");
+        return Status::Error(SqlState::AMBIGUOUS_COLUMN,
+                             "relation reference \"" + rel_name +
+                                 "\" in FOR UPDATE/SHARE clause is ambiguous");
       }
 
       const FromLockLeaf& leaf = *matches[0];
@@ -976,9 +972,9 @@ Result<std::unordered_map<std::string, ResolvedWindowSpec>> ResolveNamedWindows(
                            "window \"" + name + "\" does not exist");
     }
     if (!visiting.insert(name).second) {
-      return Status::Error(SqlState::WINDOWING_ERROR,
-                           "cyclic window definition for window \"" + name +
-                               "\"");
+      return Status::Error(
+          SqlState::WINDOWING_ERROR,
+          "cyclic window definition for window \"" + name + "\"");
     }
 
     const ast::WindowDef& raw = *raw_it->second;
@@ -992,9 +988,10 @@ Result<std::unordered_map<std::string, ResolvedWindowSpec>> ResolveNamedWindows(
       const ResolvedWindowSpec& parent = parent_res.value();
 
       if (!raw.partition_by.empty()) {
-        return Status::Error(SqlState::WINDOWING_ERROR,
-                             "cannot override PARTITION BY clause of window \"" +
-                                 raw.ref_name + "\"");
+        return Status::Error(
+            SqlState::WINDOWING_ERROR,
+            "cannot override PARTITION BY clause of window \"" + raw.ref_name +
+                "\"");
       }
       if (parent.order_by != nullptr && !parent.order_by->empty() &&
           !raw.order_by.empty()) {
@@ -1009,8 +1006,7 @@ Result<std::unordered_map<std::string, ResolvedWindowSpec>> ResolveNamedWindows(
       }
 
       flat.partition_by = parent.partition_by;
-      flat.order_by =
-          !raw.order_by.empty() ? &raw.order_by : parent.order_by;
+      flat.order_by = !raw.order_by.empty() ? &raw.order_by : parent.order_by;
       flat.frame = (raw.frame.has_value() && !raw.frame->is_default)
                        ? &(*raw.frame)
                        : parent.frame;

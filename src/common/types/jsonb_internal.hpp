@@ -41,12 +41,10 @@ struct BinaryNumberView {
   std::string_view raw;
 };
 
-
 [[nodiscard]] inline bool ReadBinaryStringView(std::string_view bin,
-                                        std::string_view* out) noexcept {
-  if (bin.size() < 5u ||
-      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
-          BinaryTag::kString) {
+                                               std::string_view* out) noexcept {
+  if (bin.size() < 5u || static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+                             BinaryTag::kString) {
     return false;
   }
 
@@ -60,16 +58,16 @@ struct BinaryNumberView {
 }
 
 [[nodiscard]] inline bool ReadBinaryNumberView(std::string_view bin,
-                                        BinaryNumberView* out) noexcept {
+                                               BinaryNumberView* out) noexcept {
   // Minimum header: tag(1) + flags(1) + exp10(4) + sig_len(4) = 10 bytes.
-  if (bin.size() < 10u ||
-      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
-          BinaryTag::kNumber) {
+  if (bin.size() < 10u || static_cast<BinaryTag>(static_cast<uint8_t>(
+                              bin[0])) != BinaryTag::kNumber) {
     return false;
   }
 
   const uint8_t flags = static_cast<uint8_t>(bin[1]);
-  const int32_t exp10 = static_cast<int32_t>(binary_codec::DecodeU32Le(bin.data() + 2));
+  const int32_t exp10 =
+      static_cast<int32_t>(binary_codec::DecodeU32Le(bin.data() + 2));
   const uint32_t sig_len = binary_codec::DecodeU32Le(bin.data() + 6);
   if (10u + static_cast<size_t>(sig_len) > bin.size()) {
     return false;
@@ -109,8 +107,7 @@ struct BinaryArrayView {
 
   // Bounds-checked element slice extraction; returns `false` on corrupt or
   // non-monotonic end offsets rather than throwing inside `noexcept` code.
-  [[nodiscard]] bool TryElem(uint32_t i,
-                             std::string_view* out) const noexcept {
+  [[nodiscard]] bool TryElem(uint32_t i, std::string_view* out) const noexcept {
     if (i >= count) {
       return false;
     }
@@ -128,12 +125,10 @@ struct BinaryArrayView {
   }
 };
 
-
 [[nodiscard]] inline bool ReadBinaryArrayView(std::string_view bin,
-                                       BinaryArrayView* out) noexcept {
-  if (bin.size() < 5u ||
-      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
-          BinaryTag::kArray) {
+                                              BinaryArrayView* out) noexcept {
+  if (bin.size() < 5u || static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+                             BinaryTag::kArray) {
     return false;
   }
 
@@ -144,9 +139,10 @@ struct BinaryArrayView {
 
   const size_t payload_start = 5u + static_cast<size_t>(count) * 4u;
   const size_t total_payload_bytes =
-      (count == 0) ? 0u
-                   : static_cast<size_t>(binary_codec::DecodeU32Le(
-                         bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
+      (count == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
   if (total_payload_bytes != bin.size() - payload_start) {
     return false;
   }
@@ -166,8 +162,7 @@ struct BinaryObjectView {
 
   // Bounds-checked key slice extraction constrained strictly to `[keys_start,
   // vals_start)` so corrupt offsets can never throw or bleed into values.
-  [[nodiscard]] bool TryKey(uint32_t i,
-                            std::string_view* out) const noexcept {
+  [[nodiscard]] bool TryKey(uint32_t i, std::string_view* out) const noexcept {
     if (i >= count) {
       return false;
     }
@@ -186,16 +181,15 @@ struct BinaryObjectView {
 
   // Bounds-checked value slice extraction constrained strictly to `[vals_start,
   // bin.size())`.
-  [[nodiscard]] bool TryVal(uint32_t i,
-                            std::string_view* out) const noexcept {
+  [[nodiscard]] bool TryVal(uint32_t i, std::string_view* out) const noexcept {
     if (i >= count) {
       return false;
     }
-    const size_t start =
-        (i == 0) ? 0u
-                 : static_cast<size_t>(binary_codec::DecodeU32Le(
-                       bin.data() + val_offs_pos +
-                       static_cast<size_t>(i - 1u) * 4u));
+    const size_t start = (i == 0)
+                             ? 0u
+                             : static_cast<size_t>(binary_codec::DecodeU32Le(
+                                   bin.data() + val_offs_pos +
+                                   static_cast<size_t>(i - 1u) * 4u));
     const size_t end = static_cast<size_t>(binary_codec::DecodeU32Le(
         bin.data() + val_offs_pos + static_cast<size_t>(i) * 4u));
     if (start > end || end > bin.size() - vals_start) {
@@ -206,12 +200,10 @@ struct BinaryObjectView {
   }
 };
 
-
 [[nodiscard]] inline bool ReadBinaryObjectView(std::string_view bin,
-                                        BinaryObjectView* out) noexcept {
-  if (bin.size() < 5u ||
-      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
-          BinaryTag::kObject) {
+                                               BinaryObjectView* out) noexcept {
+  if (bin.size() < 5u || static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+                             BinaryTag::kObject) {
     return false;
   }
 
@@ -224,9 +216,10 @@ struct BinaryObjectView {
   const size_t keys_start = val_offs_pos + static_cast<size_t>(count) * 4u;
 
   const size_t total_key_bytes =
-      (count == 0) ? 0u
-                   : static_cast<size_t>(binary_codec::DecodeU32Le(
-                         bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
+      (count == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
   if (total_key_bytes > bin.size() - keys_start) {
     return false;
   }
@@ -250,7 +243,7 @@ struct BinaryObjectView {
 }
 
 inline int CompareBinaryNumberViews(const BinaryNumberView& a,
-                             const BinaryNumberView& b) noexcept {
+                                    const BinaryNumberView& b) noexcept {
   const bool a_zero = a.sig_digits.empty();
   const bool b_zero = b.sig_digits.empty();
   if (a_zero && b_zero) {

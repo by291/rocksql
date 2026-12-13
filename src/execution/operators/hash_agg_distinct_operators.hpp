@@ -249,8 +249,7 @@ struct HashAggGroupState {
   HashAggGroupState& operator=(const HashAggGroupState&) = delete;
 
   HashAggGroupState(HashAggGroupState&& other) noexcept
-      : state_buf(other.state_buf),
-        initialized_count(other.initialized_count) {
+      : state_buf(other.state_buf), initialized_count(other.initialized_count) {
     other.state_buf = nullptr;
     other.initialized_count = 0;
   }

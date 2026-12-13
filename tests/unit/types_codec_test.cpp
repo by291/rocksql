@@ -27,8 +27,8 @@
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
-#include "optimizer/planner.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/planner.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -122,8 +122,9 @@ TEST(TypesCodecTest, SqlStatesAndLogicalTypeLattice) {
             LogicalType::Numeric(12, 2));
   EXPECT_EQ(CommonSuperType(LogicalType{TypeId::INT8}, n_10_2),
             LogicalType::Numeric(21, 2));
-  EXPECT_EQ(CommonSuperType(LogicalType::Numeric(35, 2), LogicalType::Numeric(35, 8)),
-            LogicalType::Numeric(38, 8));
+  EXPECT_EQ(
+      CommonSuperType(LogicalType::Numeric(35, 2), LogicalType::Numeric(35, 8)),
+      LogicalType::Numeric(38, 8));
   EXPECT_EQ(CommonSuperType(n_10_2, LogicalType{TypeId::FLOAT8}),
             LogicalType{TypeId::FLOAT8});
   EXPECT_EQ(CommonSuperType(dt, ts), ts);
@@ -167,10 +168,11 @@ TEST(TypesCodecTest, NumericParsingFormattingCastsAndMemComparableOrder) {
             SqlState::INVALID_TEXT_REPRESENTATION);
   EXPECT_EQ(Value::ParseFromText(t, "12.34.56").status().sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
-  EXPECT_EQ(Value::ParseFromText(t, "999999999999999999999999999999999999999abc")
-                .status()
-                .sql_state(),
-            SqlState::INVALID_TEXT_REPRESENTATION);
+  EXPECT_EQ(
+      Value::ParseFromText(t, "999999999999999999999999999999999999999abc")
+          .status()
+          .sql_state(),
+      SqlState::INVALID_TEXT_REPRESENTATION);
 
   // Max precision NUMERIC(38,0)
   auto n38 = Value::ParseFromText(LogicalType::Numeric(38, 0),
@@ -257,8 +259,7 @@ TEST(TypesCodecTest, NumericParsingFormattingCastsAndMemComparableOrder) {
   auto idx_key = KeyCodec::EncodeUniqueIndexKey(
       1, 2, std::vector<Value>{a.value()}, is_desc, std::vector<Value>{pk_val},
       &has_null);
-  auto idx_val =
-      KeyCodec::EncodeIndexValue(true, std::vector<Value>{pk_val});
+  auto idx_val = KeyCodec::EncodeIndexValue(true, std::vector<Value>{pk_val});
   auto dec_idx = KeyCodec::DecodeIndexEntry(idx_key, idx_val, true, idx_types,
                                             is_desc, pk_types);
   ASSERT_TRUE(dec_idx.ok()) << dec_idx.status().message();
@@ -268,8 +269,7 @@ TEST(TypesCodecTest, NumericParsingFormattingCastsAndMemComparableOrder) {
   EXPECT_EQ(dec_idx.value().pk_vals[0].ToPgText(), "123.4");
 
   // DecodeTablePkValues with LogicalType span preserves NUMERIC(p,s)
-  auto tbl_key =
-      KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{pk_val});
+  auto tbl_key = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{pk_val});
   auto dec_pk = KeyCodec::DecodeTablePkValues(tbl_key, pk_types);
   ASSERT_TRUE(dec_pk.ok()) << dec_pk.status().message();
   EXPECT_EQ(dec_pk.value()[0].Type(), pk_types[0]);
@@ -373,9 +373,8 @@ TEST(TypesCodecTest, DateAndTimestampCalendarValidationAndRowVectorRoundTrip) {
   }
 
   // RowCodec + Vector round-trip across all 3 new types
-  std::vector<LogicalType> schema = {LogicalType::Numeric(10, 2),
-                                     {TypeId::DATE},
-                                     {TypeId::TIMESTAMP}};
+  std::vector<LogicalType> schema = {
+      LogicalType::Numeric(10, 2), {TypeId::DATE}, {TypeId::TIMESTAMP}};
   auto num = Value::ParseFromText(schema[0], "12.34").value();
   std::vector<Value> row = {num, d_leap.value(), ts.value()};
   auto encoded = RowCodec::EncodeLiveRow(1, row);
@@ -498,7 +497,9 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
   qr.rows = {{
       Value::ParseFromText(LogicalType::Numeric(10, 2), "1.50").value(),
       Value::ParseFromText(LogicalType{TypeId::DATE}, "2026-11-27").value(),
-      Value::ParseFromText(LogicalType{TypeId::TIMESTAMP}, "2026-11-27 10:00:00").value(),
+      Value::ParseFromText(LogicalType{TypeId::TIMESTAMP},
+                           "2026-11-27 10:00:00")
+          .value(),
   }};
   ASSERT_TRUE(
       wire_test::RunOnFd(fds[1], [&](wire_async::BufferedAsyncStream& s) {
@@ -570,7 +571,8 @@ TEST(TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
       std::make_unique<PhysicalConstantExpr>(
           Value::ParseFromText(num_type, "99.95").value()));
   Vector out_const(num_type, 4);
-  ASSERT_TRUE(ExpressionExecutor::Evaluate(const_minus, chunk, &out_const).ok());
+  ASSERT_TRUE(
+      ExpressionExecutor::Evaluate(const_minus, chunk, &out_const).ok());
   EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
   EXPECT_EQ(out_const.GetValue(0).ToPgText(), "-99.95");
 
@@ -637,8 +639,7 @@ TEST(TypesCodecTest, DateToTimestampOverflowReturnsNumericOutOfRange) {
   EXPECT_FALSE(neg_ov.ok());
   EXPECT_EQ(neg_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-  auto extreme_pos =
-      Value::MakeDate(2'000'000'000).CastTo({TypeId::TIMESTAMP});
+  auto extreme_pos = Value::MakeDate(2'000'000'000).CastTo({TypeId::TIMESTAMP});
   EXPECT_FALSE(extreme_pos.ok());
   EXPECT_EQ(extreme_pos.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 

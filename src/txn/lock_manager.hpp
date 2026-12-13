@@ -387,8 +387,8 @@ class LockManager {
     LockManagerConfig config;
 
     // Isolate read-mostly strong-lock buckets from `config` and `wfg_mu`.
-    alignas(64) std::array<std::atomic<uint32_t>, kStrongLockBuckets>
-        strong_lock_counts_{};
+    alignas(64) std::array<std::atomic<uint32_t>,
+                           kStrongLockBuckets> strong_lock_counts_{};
 
     alignas(64) mutable std::mutex wfg_mu;
     ankerl::unordered_dense::map<uint64_t, TxnIdSet> wait_for;
@@ -522,8 +522,7 @@ class LockManager {
   // `*strong_decrements` so `strong_lock_counts_[bucket]` is decremented
   // strictly AFTER releasing `KeyShard::mu` and `TxnShard::mu`.
   static void RecordStrongBucketDecrementLocked(
-      TxnLockState& txn, size_t bucket,
-      std::vector<size_t>* strong_decrements);
+      TxnLockState& txn, size_t bucket, std::vector<size_t>* strong_decrements);
 
   static void ApplyStrongBucketDecrements(
       State& state, const std::vector<size_t>& strong_decrements) noexcept;

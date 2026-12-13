@@ -78,7 +78,8 @@ ValueDomain BuildDomainFromEcClass(const EquivalenceClass& cls,
 // encoded key strings for orderable scalar types (e.g., `-0.0 == +0.0`), while
 // falling back to `EncodeCanonicalAsc` for non-orderable types (`JSONB`, etc.).
 bool SameCanonicalConstant(const Value& a, const Value& b) {
-  if (IsOrderableDomainType(a.Type()) && SameExactLogicalType(a.Type(), b.Type())) {
+  if (IsOrderableDomainType(a.Type()) &&
+      SameExactLogicalType(a.Type(), b.Type())) {
     if (optimizer_detail::IsFloatNanValue(a) ||
         optimizer_detail::IsFloatNanValue(b)) {
       return optimizer_detail::IsFloatNanValue(a) &&
@@ -113,8 +114,8 @@ bool BoundImpliesTarget(const EcRangeBound& existing, bool is_lower,
   }
 
   dom.TightenUpper(existing.value, existing.inclusive);
-  return dom.ImpliesComparison(
-      target.inclusive ? BinaryOp::LTE : BinaryOp::LT, target.value);
+  return dom.ImpliesComparison(target.inclusive ? BinaryOp::LTE : BinaryOp::LT,
+                               target.value);
 }
 
 // Builds `BoundBinaryExpr(op, BoundColumnRefExpr(binding), BoundConstantExpr(val))`.
@@ -157,7 +158,8 @@ void CollectTopFilterConstraints(const LogicalPlanNode* node,
   }
 }
 
-using CteProducerMap = ankerl::unordered_dense::map<uint64_t, const LogicalPlanNode*>;
+using CteProducerMap =
+    ankerl::unordered_dense::map<uint64_t, const LogicalPlanNode*>;
 
 // Checks whether `node`'s top-level `LogicalFilter` chain already enforces an
 // equality or range bound that implies `(is_lower ? >= / > : <= / <) target`.
@@ -208,8 +210,7 @@ bool TopFiltersAlreadyGuaranteeColBound(const LogicalPlanNode* node,
           continue;
         }
 
-        if (is_lower &&
-            (eff_op == BinaryOp::GT || eff_op == BinaryOp::GTE)) {
+        if (is_lower && (eff_op == BinaryOp::GT || eff_op == BinaryOp::GTE)) {
           const EcRangeBound cur{const_expr->value, eff_op == BinaryOp::GTE};
           if (BoundImpliesTarget(cur, /*is_lower=*/true, target)) {
             return true;
@@ -361,7 +362,7 @@ ankerl::unordered_dense::set<size_t> CommonAggregateGroupByIndices(
   common.insert(agg.grouping_sets[0].begin(), agg.grouping_sets[0].end());
   for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
     ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
-                                   agg.grouping_sets[s].end());
+                                             agg.grouping_sets[s].end());
     for (auto it = common.begin(); it != common.end();) {
       if (!cur.contains(*it)) {
         it = common.erase(it);
@@ -626,8 +627,8 @@ bool SubtreeAlreadySatisfiesPredicate(
              i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
           proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
         }
-        auto folded = FoldConstantExpr(
-            optimizer_detail::SubstituteColumnBindings(
+        auto folded =
+            FoldConstantExpr(optimizer_detail::SubstituteColumnBindings(
                 query.target_expr->Clone(), proj_map));
         if (folded == nullptr) {
           return false;
@@ -709,8 +710,8 @@ bool SubtreeAlreadySatisfiesPredicate(
             return false;
           }
         }
-        auto remapped = FoldConstantExpr(
-            optimizer_detail::SubstituteColumnBindings(
+        auto remapped =
+            FoldConstantExpr(optimizer_detail::SubstituteColumnBindings(
                 query.target_expr->Clone(), gb_map));
         return remapped != nullptr &&
                SubtreeAlreadySatisfiesPredicate(
@@ -814,7 +815,8 @@ struct GuaranteedConstant {
   std::string name;
   Value value;
 };
-using ConstantBindingMap = ankerl::unordered_dense::map<ColumnBinding, GuaranteedConstant>;
+using ConstantBindingMap =
+    ankerl::unordered_dense::map<ColumnBinding, GuaranteedConstant>;
 
 void ExportConstantsFromEc(const EquivalenceClassSet& ec,
                            ConstantBindingMap* out) {
@@ -959,20 +961,18 @@ RangeBoundBindingMap FilterBoundsForBindings(
 
 // Appends any EC-derived constant or range-bound predicates targeting `node`'s
 // bindings that are not already guaranteed by `node` (or its CTE producer).
-void CollectDerivedPredicatesForNode(const LogicalPlanNode* node,
-                                     const ConstantBindingMap& consts,
-                                     const RangeBoundBindingMap& bounds,
-                                     const CteProducerMap* cte_producers,
-                                     std::vector<std::unique_ptr<BoundExpr>>* out) {
+void CollectDerivedPredicatesForNode(
+    const LogicalPlanNode* node, const ConstantBindingMap& consts,
+    const RangeBoundBindingMap& bounds, const CteProducerMap* cte_producers,
+    std::vector<std::unique_ptr<BoundExpr>>* out) {
   if (node == nullptr || out == nullptr) {
     return;
   }
 
   for (const ColumnBinding& b : node->bindings) {
     if (const auto cit = consts.find(b); cit != consts.end()) {
-      if (!SubtreeAlreadyGuaranteesColEqConst(node, b, cit->second.type,
-                                              cit->second.value,
-                                              cte_producers)) {
+      if (!SubtreeAlreadyGuaranteesColEqConst(
+              node, b, cit->second.type, cit->second.value, cte_producers)) {
         out->push_back(MakeColEqConstExpr(b, cit->second.type, cit->second.name,
                                           cit->second.value));
       }
@@ -1063,8 +1063,8 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
   }
 
   if (node->kind == LogicalPlanKind::JOIN) {
-    auto join = std::unique_ptr<LogicalJoin>(
-        static_cast<LogicalJoin*>(node.release()));
+    auto join =
+        std::unique_ptr<LogicalJoin>(static_cast<LogicalJoin*>(node.release()));
     if (join->join_type == JoinType::INNER ||
         join->join_type == JoinType::CROSS) {
       join->children[0] = ApplyConstraintsToInnerRegionLeaves(
@@ -1112,11 +1112,11 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
            child_kind == LogicalPlanKind::VIRTUAL_SCAN ||
            child_kind == LogicalPlanKind::CTE_SCAN ||
            child_kind == LogicalPlanKind::WORK_TABLE_SCAN);
-      cur->children[0] = ApplyEcRecursive(
-          std::move(cur->children[0]),
-          child_is_leaf ? ConstantBindingMap{} : leaf_consts,
-          child_is_leaf ? RangeBoundBindingMap{} : leaf_bounds, cte_producers,
-          changed);
+      cur->children[0] =
+          ApplyEcRecursive(std::move(cur->children[0]),
+                           child_is_leaf ? ConstantBindingMap{} : leaf_consts,
+                           child_is_leaf ? RangeBoundBindingMap{} : leaf_bounds,
+                           cte_producers, changed);
     }
     return node;
   }
@@ -1158,8 +1158,7 @@ std::unique_ptr<LogicalPlanNode> ProcessInnerRegion(
     // `schema` and `bindings` for parent operators (including ungrouped
     // `LogicalAggregate`, which must still synthesize 1 row with `COUNT(*) = 0`).
     return std::make_unique<LogicalValues>(
-        root->schema,
-        std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+        root->schema, std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
         AllocateTableIndex(), root->bindings);
   }
 
@@ -1187,9 +1186,8 @@ std::unique_ptr<LogicalPlanNode> ProcessInnerRegion(
     return root;
   }
 
-  return ApplyConstraintsToInnerRegionLeaves(std::move(root), region_consts,
-                                             region_bounds, cte_producers,
-                                             changed);
+  return ApplyConstraintsToInnerRegionLeaves(
+      std::move(root), region_consts, region_bounds, cte_producers, changed);
 }
 
 // Handles `LEFT`, `RIGHT`, `SEMI`, `ANTI`, and `FULL` joins with strict
@@ -1213,13 +1211,12 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
             : FilterConstantsForBindings(outer_constants,
                                          join->children[0]->bindings);
     const RangeBoundBindingMap left_bounds =
-        (jt == JoinType::FULL)
-            ? RangeBoundBindingMap{}
-            : FilterBoundsForBindings(outer_bounds,
-                                      join->children[0]->bindings);
-    join->children[0] = ApplyEcRecursive(std::move(join->children[0]),
-                                         left_consts, left_bounds,
-                                         cte_producers, changed);
+        (jt == JoinType::FULL) ? RangeBoundBindingMap{}
+                               : FilterBoundsForBindings(
+                                     outer_bounds, join->children[0]->bindings);
+    join->children[0] =
+        ApplyEcRecursive(std::move(join->children[0]), left_consts, left_bounds,
+                         cte_producers, changed);
     join->children[1] = ApplyEcRecursive(std::move(join->children[1]), {}, {},
                                          cte_producers, changed);
     return join;
@@ -1279,7 +1276,8 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
     // unsafe sibling predicates): NEVER replace the join itself with empty
     // `LogicalValues` — that would illegally drop unmatched preserved rows!
     // Setting `ON = FALSE` preserves exact SQL outer/anti/semi semantics.
-    join->condition = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
+    join->condition =
+        std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
     join->children[preserved_idx] = ApplyEcRecursive(
         std::move(join->children[preserved_idx]), preserved_outer_consts,
         preserved_outer_bounds, cte_producers, changed);
@@ -1301,14 +1299,14 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
                                   on_bounds, cte_producers, &derived_for_inner);
 
   if (!derived_for_inner.empty()) {
-    join->children[inner_idx] = AttachAndPushDerivedFilters(
-        std::move(join->children[inner_idx]), std::move(derived_for_inner),
-        changed);
+    join->children[inner_idx] =
+        AttachAndPushDerivedFilters(std::move(join->children[inner_idx]),
+                                    std::move(derived_for_inner), changed);
   }
 
   // 4. Recurse independently into both sides with isolated constraint scopes.
-  const ConstantBindingMap inner_scoped_consts =
-      FilterConstantsForBindings(on_consts, join->children[inner_idx]->bindings);
+  const ConstantBindingMap inner_scoped_consts = FilterConstantsForBindings(
+      on_consts, join->children[inner_idx]->bindings);
   const RangeBoundBindingMap inner_scoped_bounds =
       FilterBoundsForBindings(on_bounds, join->children[inner_idx]->bindings);
   join->children[preserved_idx] = ApplyEcRecursive(
@@ -1349,13 +1347,13 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
               outer_constants, node->children[0]->bindings);
           const RangeBoundBindingMap left_bounds = FilterBoundsForBindings(
               outer_bounds, node->children[0]->bindings);
-          node->children[0] = ApplyEcRecursive(
-              std::move(node->children[0]), left_consts, left_bounds,
-              cte_producers, changed);
+          node->children[0] =
+              ApplyEcRecursive(std::move(node->children[0]), left_consts,
+                               left_bounds, cte_producers, changed);
         }
         if (node->children[1] != nullptr) {
-          node->children[1] = ApplyEcRecursive(
-              std::move(node->children[1]), {}, {}, cte_producers, changed);
+          node->children[1] = ApplyEcRecursive(std::move(node->children[1]), {},
+                                               {}, cte_producers, changed);
         }
       }
       return node;
@@ -1627,8 +1625,8 @@ void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
 }
 
 bool EquivalenceClassSet::AddColumnEquality(ColumnBinding a, LogicalType type_a,
-                                            std::string name_a,
-                                            ColumnBinding b, LogicalType type_b,
+                                            std::string name_a, ColumnBinding b,
+                                            LogicalType type_b,
                                             std::string name_b) {
   if (!a.IsValid() || !b.IsValid() || !SameExactLogicalType(type_a, type_b)) {
     return false;

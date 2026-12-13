@@ -65,18 +65,22 @@ struct ExecutedJoinQuery {
 Result<ExecutedJoinQuery> RunJoinQuery(Database* db, const char* sql,
                                        bool collect_telemetry = true) {
   auto stmts = Parser::Parse(sql);
-  if (!stmts.ok()) return stmts.status();
+  if (!stmts.ok())
+    return stmts.status();
   if (stmts.value().empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR, "expected one statement");
   }
 
   auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
-  if (!bound.ok()) return bound.status();
+  if (!bound.ok())
+    return bound.status();
 
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog()->View());
+      Planner::CreateLogicalPlan(*bound.value()).value(),
+      db->catalog()->View());
   auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View());
-  if (!phys.ok()) return phys.status();
+  if (!phys.ok())
+    return phys.status();
 
   auto txn = db->txn_manager()->Begin();
   auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
@@ -96,8 +100,7 @@ Result<ExecutedJoinQuery> RunJoinQuery(Database* db, const char* sql,
   out.rows = exec.value()->TakeResultRows();
   out.telemetry = exec.value()->telemetry();
   if (collect_telemetry) {
-    out.explain_analyze =
-        Planner::FormatExplain(*phys.value(), &out.telemetry);
+    out.explain_analyze = Planner::FormatExplain(*phys.value(), &out.telemetry);
   }
   out.phys = std::move(phys.value());
 
@@ -143,10 +146,9 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
       s->Execute(
            "INSERT INTO a VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, NULL, 'a3')")
           .ok());
-  ASSERT_TRUE(
-      s->Execute("INSERT INTO b VALUES (1, 10, 'b1'), (2, 10, 'b1b'), "
-                 "(3, 30, 'b3'), (4, NULL, 'b4')")
-          .ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO b VALUES (1, 10, 'b1'), (2, 10, 'b1b'), "
+                         "(3, 30, 'b3'), (4, NULL, 'b4')")
+                  .ok());
   ASSERT_TRUE(
       s->Execute("INSERT INTO c VALUES (1, 1, 'c1'), (2, 3, 'c3')").ok());
 
@@ -158,7 +160,8 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
   };
 
   // INNER JOIN: k=10 matches 2 rows; NULL never matches NULL.
-  auto ij = q("SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k ORDER BY b.id");
+  auto ij =
+      q("SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k ORDER BY b.id");
   ASSERT_EQ(ij.size(), 2u);
   EXPECT_EQ(ij[0][0].GetInt4(), 1);
   EXPECT_EQ(ij[0][1].GetInt4(), 1);
@@ -166,8 +169,9 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
   EXPECT_EQ(ij[1][1].GetInt4(), 2);
 
   // LEFT JOIN: a1->b1, a1->b1b, a2->NULL, a3(NULL)->NULL => 4 rows.
-  auto lj = q(
-      "SELECT a.id, b.bval FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.id");
+  auto lj =
+      q("SELECT a.id, b.bval FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, "
+        "b.id");
   ASSERT_EQ(lj.size(), 4u);
   EXPECT_EQ(lj[0][0].GetInt4(), 1);
   EXPECT_EQ(lj[0][1].GetText(), "b1");
@@ -179,8 +183,8 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
   EXPECT_TRUE(lj[3][1].IsNull());
 
   // RIGHT JOIN: b1->a1, b1b->a1, b3->NULL, b4(NULL)->NULL => 4 rows.
-  auto rj = q(
-      "SELECT a.aval, b.id FROM a RIGHT JOIN b ON a.k = b.k ORDER BY b.id");
+  auto rj =
+      q("SELECT a.aval, b.id FROM a RIGHT JOIN b ON a.k = b.k ORDER BY b.id");
   ASSERT_EQ(rj.size(), 4u);
   EXPECT_EQ(rj[0][0].GetText(), "a1");
   EXPECT_EQ(rj[0][1].GetInt4(), 1);
@@ -192,9 +196,9 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
   EXPECT_EQ(rj[3][1].GetInt4(), 4);
 
   // FULL OUTER JOIN: 2 matched + 2 unmatched a + 2 unmatched b => 6 rows.
-  auto fj = q(
-      "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.k = b.k "
-      "ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST");
+  auto fj =
+      q("SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.k = b.k "
+        "ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST");
   ASSERT_EQ(fj.size(), 6u);
   EXPECT_EQ(fj[0][0].GetInt4(), 1);
   EXPECT_EQ(fj[0][1].GetInt4(), 1);
@@ -220,19 +224,19 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
   EXPECT_EQ(ne[1][1].GetInt4(), 3);
 
   // Multi-way joins: left-deep, right-deep outer, and self-join.
-  auto mw1 = q(
-      "SELECT a.id, b.id, c.cval "
-      "FROM a JOIN b ON a.k = b.k JOIN c ON b.id = c.bid "
-      "ORDER BY a.id, b.id, c.id");
+  auto mw1 =
+      q("SELECT a.id, b.id, c.cval "
+        "FROM a JOIN b ON a.k = b.k JOIN c ON b.id = c.bid "
+        "ORDER BY a.id, b.id, c.id");
   ASSERT_EQ(mw1.size(), 1u);
   EXPECT_EQ(mw1[0][0].GetInt4(), 1);
   EXPECT_EQ(mw1[0][1].GetInt4(), 1);
   EXPECT_EQ(mw1[0][2].GetText(), "c1");
 
-  auto mw2 = q(
-      "SELECT a.id, b.id, c.cval "
-      "FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.k = b.k "
-      "ORDER BY a.id, b.id");
+  auto mw2 =
+      q("SELECT a.id, b.id, c.cval "
+        "FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.k = b.k "
+        "ORDER BY a.id, b.id");
   ASSERT_EQ(mw2.size(), 3u);
   EXPECT_EQ(mw2[0][0].GetInt4(), 1);
   EXPECT_EQ(mw2[0][1].GetInt4(), 1);
@@ -298,12 +302,12 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
   //    - big_l(3,20) unmatched -> NULL-padded
   //    - big_l(4,NULL) unmatched -> NULL-padded
   {
-    auto res = RunJoinQuery(
-        db.get(),
-        "SELECT big_l.id, small_r.id "
-        "FROM big_l LEFT JOIN small_r "
-        "  ON big_l.k = small_r.k AND big_l.id < small_r.id "
-        "ORDER BY big_l.id ASC, small_r.id ASC NULLS LAST");
+    auto res =
+        RunJoinQuery(db.get(),
+                     "SELECT big_l.id, small_r.id "
+                     "FROM big_l LEFT JOIN small_r "
+                     "  ON big_l.k = small_r.k AND big_l.id < small_r.id "
+                     "ORDER BY big_l.id ASC, small_r.id ASC NULLS LAST");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto* hj = static_cast<const PhysicalHashJoinNode*>(
         FindPlanNode(res.value().phys.get(), PhysicalPlanKind::HASH_JOIN));
@@ -334,12 +338,12 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
   //    - big_l(1,10) vs small_r(2,10), (3,10): fails -> ALL small_r unmatched!
   //    So all 4 small_r rows emit NULL-padded on big_l!
   {
-    auto res = RunJoinQuery(
-        db.get(),
-        "SELECT big_l.id, small_r.id "
-        "FROM big_l RIGHT JOIN small_r "
-        "  ON big_l.k = small_r.k AND big_l.id > small_r.id "
-        "ORDER BY small_r.id ASC");
+    auto res =
+        RunJoinQuery(db.get(),
+                     "SELECT big_l.id, small_r.id "
+                     "FROM big_l RIGHT JOIN small_r "
+                     "  ON big_l.k = small_r.k AND big_l.id > small_r.id "
+                     "ORDER BY small_r.id ASC");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto* hj = static_cast<const PhysicalHashJoinNode*>(
         FindPlanNode(res.value().phys.get(), PhysicalPlanKind::HASH_JOIN));
@@ -383,57 +387,63 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
 
   // 4. Empty left / empty right / both empty across HashJoin and NestedLoopJoin.
   EXPECT_TRUE(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM empty_t INNER JOIN small_r ON empty_t.k = small_r.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM empty_t INNER JOIN small_r ON empty_t.k = small_r.k")
           .value()
           .rows.empty());
   EXPECT_TRUE(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM empty_t LEFT JOIN small_r ON empty_t.k = small_r.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM empty_t LEFT JOIN small_r ON empty_t.k = small_r.k")
           .value()
           .rows.empty());
   EXPECT_EQ(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM empty_t RIGHT JOIN small_r ON empty_t.k = small_r.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM empty_t RIGHT JOIN small_r ON empty_t.k = small_r.k")
           .value()
           .rows.size(),
       4u);
   EXPECT_EQ(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM empty_t FULL JOIN small_r ON empty_t.k = small_r.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM empty_t FULL JOIN small_r ON empty_t.k = small_r.k")
           .value()
           .rows.size(),
       4u);
   EXPECT_EQ(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM small_r LEFT JOIN empty_t ON small_r.k = empty_t.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM small_r LEFT JOIN empty_t ON small_r.k = empty_t.k")
           .value()
           .rows.size(),
       4u);
   EXPECT_TRUE(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM small_r RIGHT JOIN empty_t ON small_r.k = empty_t.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM small_r RIGHT JOIN empty_t ON small_r.k = empty_t.k")
           .value()
           .rows.empty());
   EXPECT_EQ(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM small_r FULL JOIN empty_t ON small_r.k = empty_t.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM small_r FULL JOIN empty_t ON small_r.k = empty_t.k")
           .value()
           .rows.size(),
       4u);
   EXPECT_TRUE(
-      RunJoinQuery(db.get(),
-                   "SELECT * FROM empty_t e1 FULL JOIN empty_t e2 ON e1.k = e2.k")
+      RunJoinQuery(
+          db.get(),
+          "SELECT * FROM empty_t e1 FULL JOIN empty_t e2 ON e1.k = e2.k")
           .value()
           .rows.empty());
-  EXPECT_TRUE(
-      RunJoinQuery(db.get(), "SELECT * FROM empty_t CROSS JOIN small_r")
-          .value()
-          .rows.empty());
-  EXPECT_TRUE(
-      RunJoinQuery(db.get(), "SELECT * FROM small_r CROSS JOIN empty_t")
-          .value()
-          .rows.empty());
+  EXPECT_TRUE(RunJoinQuery(db.get(), "SELECT * FROM empty_t CROSS JOIN small_r")
+                  .value()
+                  .rows.empty());
+  EXPECT_TRUE(RunJoinQuery(db.get(), "SELECT * FROM small_r CROSS JOIN empty_t")
+                  .value()
+                  .rows.empty());
 
   // Non-equi NestedLoopJoin OUTER joins with empty / unmatched cases.
   EXPECT_EQ(
@@ -484,10 +494,9 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
                  "(10, 10, NULL, 0.0), (20, 10, 20, '-NaN'::DOUBLE PRECISION)")
           .ok());
 
-  auto comp = RunJoinQuery(
-      db.get(),
-      "SELECT fk_l.id, fk_r.id FROM fk_l JOIN fk_r "
-      "ON fk_l.k1 = fk_r.k1 AND fk_l.k2 = fk_r.k2");
+  auto comp = RunJoinQuery(db.get(),
+                           "SELECT fk_l.id, fk_r.id FROM fk_l JOIN fk_r "
+                           "ON fk_l.k1 = fk_r.k1 AND fk_l.k2 = fk_r.k2");
   ASSERT_TRUE(comp.ok()) << comp.status().message();
   ASSERT_EQ(comp.value().rows.size(), 1u);
   EXPECT_EQ(comp.value().rows[0][0].GetInt4(), 2);
@@ -524,7 +533,8 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
   {
     std::string sql = "INSERT INTO lhs VALUES ";
     for (int i = 1; i <= 40; ++i) {
-      if (i > 1) sql += ",";
+      if (i > 1)
+        sql += ",";
       sql += "(" + std::to_string(i) + ", 1, " + std::to_string(i) + ")";
     }
     sql += ", (41, 2, 41), (42, 3, 42)";
@@ -535,7 +545,8 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
   {
     std::string sql = "INSERT INTO rhs VALUES ";
     for (int i = 1; i <= 40; ++i) {
-      if (i > 1) sql += ",";
+      if (i > 1)
+        sql += ",";
       sql += "(" + std::to_string(i) + ", 1, " + std::to_string(i) + ")";
     }
     sql += ", (41, 4, 41), (42, 5, 42), (43, 6, 43)";
@@ -563,10 +574,10 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     // Residual filter over > 1024 bucket candidates for a single probe row:
     // 40 * 40 = 1600 candidates where `lhs.v = rhs.v` -> 40 matches + 2
     // unmatched lhs + 3 unmatched rhs = 45 rows!
-    auto res_filt = RunJoinQuery(
-        db.get(),
-        "SELECT lhs.id, rhs.id FROM lhs FULL OUTER JOIN rhs "
-        "ON lhs.k = rhs.k AND lhs.v = rhs.v");
+    auto res_filt =
+        RunJoinQuery(db.get(),
+                     "SELECT lhs.id, rhs.id FROM lhs FULL OUTER JOIN rhs "
+                     "ON lhs.k = rhs.k AND lhs.v = rhs.v");
     ASSERT_TRUE(res_filt.ok()) << res_filt.status().message();
     EXPECT_EQ(res_filt.value().rows.size(), 45u);
   }
@@ -575,10 +586,10 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
   //    HashAgg, Sort, Limit, Distinct, and another parent Join!
   {
     // Unmatched rhs (build) rows filtered via `WHERE lhs.id IS NULL` -> 3 rows.
-    auto filt = RunJoinQuery(
-        db.get(),
-        "SELECT rhs.id FROM lhs RIGHT JOIN rhs ON lhs.k = rhs.k "
-        "WHERE lhs.id IS NULL ORDER BY rhs.id");
+    auto filt =
+        RunJoinQuery(db.get(),
+                     "SELECT rhs.id FROM lhs RIGHT JOIN rhs ON lhs.k = rhs.k "
+                     "WHERE lhs.id IS NULL ORDER BY rhs.id");
     ASSERT_TRUE(filt.ok()) << filt.status().message();
     ASSERT_EQ(filt.value().rows.size(), 3u);
     EXPECT_EQ(filt.value().rows[0][0].GetInt4(), 41);
@@ -586,12 +597,12 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     EXPECT_EQ(filt.value().rows[2][0].GetInt4(), 43);
 
     // HashAgg over FULL OUTER JOIN output (counting NULL vs non-NULL keys).
-    auto agg = RunJoinQuery(
-        db.get(),
-        "SELECT COALESCE(lhs.k, rhs.k) AS key_val, COUNT(*) "
-        "FROM lhs FULL OUTER JOIN rhs ON lhs.k = rhs.k "
-        "GROUP BY COALESCE(lhs.k, rhs.k) "
-        "ORDER BY key_val");
+    auto agg =
+        RunJoinQuery(db.get(),
+                     "SELECT COALESCE(lhs.k, rhs.k) AS key_val, COUNT(*) "
+                     "FROM lhs FULL OUTER JOIN rhs ON lhs.k = rhs.k "
+                     "GROUP BY COALESCE(lhs.k, rhs.k) "
+                     "ORDER BY key_val");
     ASSERT_TRUE(agg.ok()) << agg.status().message();
     ASSERT_EQ(agg.value().rows.size(), 6u);
     EXPECT_EQ(agg.value().rows[0][0].GetInt4(), 1);
@@ -613,12 +624,11 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
 
     // Outer join feeding directly into a parent HashJoin (both probe side
     // and build side) plus bushy 4-table join!
-    auto parent_j = RunJoinQuery(
-        db.get(),
-        "SELECT DISTINCT rhs.id, extra.tag "
-        "FROM (lhs RIGHT JOIN rhs ON lhs.k = rhs.k) "
-        "JOIN extra ON rhs.id = extra.id "
-        "ORDER BY rhs.id");
+    auto parent_j = RunJoinQuery(db.get(),
+                                 "SELECT DISTINCT rhs.id, extra.tag "
+                                 "FROM (lhs RIGHT JOIN rhs ON lhs.k = rhs.k) "
+                                 "JOIN extra ON rhs.id = extra.id "
+                                 "ORDER BY rhs.id");
     ASSERT_TRUE(parent_j.ok()) << parent_j.status().message();
     ASSERT_EQ(parent_j.value().rows.size(), 3u);
     EXPECT_EQ(parent_j.value().rows[0][0].GetInt4(), 1);
@@ -691,7 +701,8 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     const PhysicalPlanNode* top_join =
         find_top_equi_join(bushy.value().phys.get());
     ASSERT_NE(top_join, nullptr);
-    const PhysicalPlanNode* left_branch = unwrap_sort(top_join->children[0].get());
+    const PhysicalPlanNode* left_branch =
+        unwrap_sort(top_join->children[0].get());
     const PhysicalPlanNode* right_branch =
         unwrap_sort(top_join->children[1].get());
     ASSERT_NE(left_branch, nullptr);
@@ -723,7 +734,8 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     for (int base = 0; base < 1500; base += 250) {
       std::string sql = "INSERT INTO many_rows VALUES ";
       for (int i = 0; i < 250; ++i) {
-        if (i > 0) sql += ",";
+        if (i > 0)
+          sql += ",";
         sql += "(" + std::to_string(base + i) + ", 9)";
       }
       ASSERT_TRUE(s->Execute(sql).ok());

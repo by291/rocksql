@@ -70,19 +70,19 @@ TEST(LockManagerTest, CompatibilityReentrancyUpgradeNowaitSkipLocked) {
   const std::string k2 = MakeRowKey(10, 2);
 
   // Two transactions coexist in SHARE mode.
-  auto r1 = lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE,
-                       LockWaitPolicy::BLOCK);
+  auto r1 =
+      lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK);
   ASSERT_TRUE(r1.ok());
   EXPECT_EQ(r1.value(), LockAcquireOutcome::ACQUIRED);
 
-  auto r2 = lm.Acquire(2, 102, 10, k1, RowLockMode::SHARE,
-                       LockWaitPolicy::BLOCK);
+  auto r2 =
+      lm.Acquire(2, 102, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK);
   ASSERT_TRUE(r2.ok());
   EXPECT_EQ(r2.value(), LockAcquireOutcome::ACQUIRED);
 
   // Re-entrant SHARE and conflicting NOWAIT / SKIP_LOCKED checks.
-  auto r1_again = lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE,
-                             LockWaitPolicy::NOWAIT);
+  auto r1_again =
+      lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::NOWAIT);
   ASSERT_TRUE(r1_again.ok());
   EXPECT_EQ(r1_again.value(), LockAcquireOutcome::ACQUIRED);
 
@@ -116,14 +116,14 @@ TEST(LockManagerTest, CompatibilityReentrancyUpgradeNowaitSkipLocked) {
   EXPECT_EQ(solo_upg.value(), LockAcquireOutcome::ACQUIRED);
 
   // Re-entrant SHARE when holding EXCLUSIVE stays EXCLUSIVE and succeeds.
-  auto weaker = lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE,
-                           LockWaitPolicy::NOWAIT);
+  auto weaker =
+      lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::NOWAIT);
   ASSERT_TRUE(weaker.ok());
   EXPECT_EQ(weaker.value(), LockAcquireOutcome::ACQUIRED);
 
   // T3 requesting SHARE against T1's EXCLUSIVE fails NOWAIT and skips.
-  auto s_nowait = lm.Acquire(3, 103, 10, k1, RowLockMode::SHARE,
-                             LockWaitPolicy::NOWAIT);
+  auto s_nowait =
+      lm.Acquire(3, 103, 10, k1, RowLockMode::SHARE, LockWaitPolicy::NOWAIT);
   EXPECT_EQ(s_nowait.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 
   auto s_skip = lm.Acquire(3, 103, 10, k1, RowLockMode::SHARE,
@@ -191,8 +191,8 @@ TEST(LockManagerTest, ContendedUpgradeTakesPriorityOverQueuedNonHolders) {
 
   // Writer-fairness: incoming T4 requesting SHARE sees queued T3(X) / holder
   // T1(X) and skips under SKIP_LOCKED.
-  auto t4_skip = lm.Acquire(4, 14, 1, k1, RowLockMode::SHARE,
-                            LockWaitPolicy::SKIP_LOCKED);
+  auto t4_skip =
+      lm.Acquire(4, 14, 1, k1, RowLockMode::SHARE, LockWaitPolicy::SKIP_LOCKED);
   ASSERT_TRUE(t4_skip.ok());
   EXPECT_EQ(t4_skip.value(), LockAcquireOutcome::SKIPPED);
 
@@ -468,8 +468,8 @@ TEST(LockManagerTest,
     // Queue T3 as a SHARE waiter behind T2(EXCLUSIVE).
     std::atomic<bool> t3_acquired{false};
     std::thread share_waiter([&]() {
-      auto res = lm.Acquire(3, 206, 1, k1, RowLockMode::SHARE,
-                            LockWaitPolicy::BLOCK);
+      auto res =
+          lm.Acquire(3, 206, 1, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK);
       ASSERT_TRUE(res.ok());
       t3_acquired.store(true, std::memory_order_release);
     });
@@ -515,10 +515,11 @@ TEST(LockManagerTest, StatementSavepointsRollbackUncommittedAndSnapshot) {
       lm.Acquire(1, 301, 2, k2, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
           .ok());
   lm.RollbackUncommittedLock(1, k1);  // Mismatch with top (k2) -> no-op.
-  EXPECT_EQ(lm.Acquire(2, 302, 2, k2, RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
-                .status()
-                .sql_state(),
-            SqlState::LOCK_NOT_AVAILABLE);
+  EXPECT_EQ(
+      lm.Acquire(2, 302, 2, k2, RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
+          .status()
+          .sql_state(),
+      SqlState::LOCK_NOT_AVAILABLE);
 
   lm.RollbackUncommittedLock(1, k2);  // Matches top -> releases k2.
   auto k2_now_free =
@@ -703,7 +704,8 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   // Seed k1 = 100 at ts = 1.
   {
     auto init = mgr.Begin();
-    ASSERT_TRUE(init->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        init->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT).ok());
     ASSERT_TRUE(init->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(init.get()).ok());
   }
@@ -717,9 +719,9 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
     auto t2 = mgr.Begin(IsolationLevel::READ_COMMITTED);
 
-    ASSERT_TRUE(t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE,
-                                   LockWaitPolicy::BLOCK)
-                    .ok());
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
     EXPECT_FALSE(t1->HasLocalWrite(k1).value());
     ASSERT_TRUE(
         t1->BufferPut(k1, MakeRowValue(110), WriteIntent::UPDATE_OR_DELETE)
@@ -822,7 +824,8 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   {
     auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
     ASSERT_TRUE(t1->RecordReadCommittedConflictTs(k1, 999).ok());
-    ASSERT_TRUE(t1->CommitStatement().ok());  // write_set empty -> clears override.
+    ASSERT_TRUE(
+        t1->CommitStatement().ok());  // write_set empty -> clears override.
 
     // Concurrent writer commits k1 = 500 at commit_ts = 5.
     {
@@ -913,9 +916,10 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
 
     std::atomic<bool> t3_deadlocked{false};
     std::thread t3([&]() {
-      auto res =
-          lm.Acquire(3, 13, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK);
-      if (!res.ok() && res.status().sql_state() == SqlState::DEADLOCK_DETECTED) {
+      auto res = lm.Acquire(3, 13, 1, k1, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK);
+      if (!res.ok() &&
+          res.status().sql_state() == SqlState::DEADLOCK_DETECTED) {
         t3_deadlocked.store(true, std::memory_order_release);
       } else {
         EXPECT_TRUE(res.ok()) << res.status().message();
@@ -992,9 +996,9 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
             .status()
             .sql_state(),
         SqlState::LOCK_NOT_AVAILABLE);
-    EXPECT_TRUE(
-        t2->AcquireRowLock(k3, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
-            .ok());
+    EXPECT_TRUE(t2->AcquireRowLock(k3, 1, RowLockMode::EXCLUSIVE,
+                                   LockWaitPolicy::NOWAIT)
+                    .ok());
     mgr.Abort(t2.get());
     mgr.Abort(t1.get());
     EXPECT_TRUE(mgr.lock_manager()->Snapshot().empty());
@@ -1108,8 +1112,7 @@ TEST(LockManagerTest, HasWaiterForHolderDirectTransitiveAndCleanup) {
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(LockManagerTest,
-     CrossLockRowVsMdlDeadlockAndCatalogRebindSafety) {
+TEST(LockManagerTest, CrossLockRowVsMdlDeadlockAndCatalogRebindSafety) {
   auto tmp = FreshTestDir("rocksql_cross_lock_deadlock_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "t1");
@@ -1256,7 +1259,8 @@ TEST(LockManagerTest,
   std::filesystem::remove_all(tmp);
 }
 
-TEST(LockManagerTest, MdlKeysAreDisjointFromTupleKeysAndUpgradeTableIdInSnapshot) {
+TEST(LockManagerTest,
+     MdlKeysAreDisjointFromTupleKeysAndUpgradeTableIdInSnapshot) {
   LockManager lm;
 
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "t1");
@@ -1429,9 +1433,9 @@ TEST(LockManagerTest, MdlAbBaCrossTableAndDualUpgradeDeadlocks) {
                     .ok());
 
     std::thread t1([&]() {
-      auto res = lm.Acquire(1, 11, 2, k_t2, RowLockMode::SHARE,
-                            LockWaitPolicy::BLOCK, nullptr, 0,
-                            LockResourceKind::RELATION);
+      auto res =
+          lm.Acquire(1, 11, 2, k_t2, RowLockMode::SHARE, LockWaitPolicy::BLOCK,
+                     nullptr, 0, LockResourceKind::RELATION);
       EXPECT_TRUE(res.ok()) << res.status().message();
     });
 
@@ -1439,9 +1443,9 @@ TEST(LockManagerTest, MdlAbBaCrossTableAndDualUpgradeDeadlocks) {
       std::this_thread::yield();
     }
 
-    auto r2 = lm.Acquire(2, 12, 1, k_t1, RowLockMode::SHARE,
-                         LockWaitPolicy::BLOCK, nullptr, 0,
-                         LockResourceKind::RELATION);
+    auto r2 =
+        lm.Acquire(2, 12, 1, k_t1, RowLockMode::SHARE, LockWaitPolicy::BLOCK,
+                   nullptr, 0, LockResourceKind::RELATION);
     EXPECT_FALSE(r2.ok());
     EXPECT_EQ(r2.status().sql_state(), SqlState::DEADLOCK_DETECTED);
 
@@ -1574,8 +1578,9 @@ TEST(LockManagerTest, MdlAbBaCrossTableAndDualUpgradeDeadlocks) {
   }
 }
 
-TEST(LockManagerTest,
-     MdlSavepointRollbackReleasesPostSavepointMdlAndPgLocksRendersRelationModes) {
+TEST(
+    LockManagerTest,
+    MdlSavepointRollbackReleasesPostSavepointMdlAndPgLocksRendersRelationModes) {
   const std::string k_t1 = LockManager::EncodeTableMdlKey("public", "t1");
   const std::string k_t2 = LockManager::EncodeTableMdlKey("public", "t2");
   const std::string k_idx = LockManager::EncodeIndexMdlKey("public", "idx1");
@@ -1605,18 +1610,18 @@ TEST(LockManagerTest,
                     .ok());
     lm.CommitStatement(1);
 
-    EXPECT_EQ(lm.Acquire(2, 102, 1, k_t1, RowLockMode::SHARE,
-                         LockWaitPolicy::NOWAIT, nullptr, 0,
-                         LockResourceKind::RELATION)
-                  .status()
-                  .sql_state(),
-              SqlState::LOCK_NOT_AVAILABLE);
-    EXPECT_EQ(lm.Acquire(2, 102, 2, k_t2, RowLockMode::SHARE,
-                         LockWaitPolicy::NOWAIT, nullptr, 0,
-                         LockResourceKind::RELATION)
-                  .status()
-                  .sql_state(),
-              SqlState::LOCK_NOT_AVAILABLE);
+    EXPECT_EQ(
+        lm.Acquire(2, 102, 1, k_t1, RowLockMode::SHARE, LockWaitPolicy::NOWAIT,
+                   nullptr, 0, LockResourceKind::RELATION)
+            .status()
+            .sql_state(),
+        SqlState::LOCK_NOT_AVAILABLE);
+    EXPECT_EQ(
+        lm.Acquire(2, 102, 2, k_t2, RowLockMode::SHARE, LockWaitPolicy::NOWAIT,
+                   nullptr, 0, LockResourceKind::RELATION)
+            .status()
+            .sql_state(),
+        SqlState::LOCK_NOT_AVAILABLE);
 
     lm.RollbackToSavepoint(1, 0);
 
@@ -1760,14 +1765,12 @@ TEST(LockManagerTest, PerShardSnapshotConcurrentWithMultiThreadedLockChurn) {
         const uint64_t tid = base_txn + static_cast<uint64_t>(iter);
         const std::string k1 = MakeRowKey(1, w * 1000 + (iter % 128));
         const std::string k2 = MakeRowKey(2, w * 1000 + ((iter + 37) % 128));
-        ASSERT_TRUE(
-            lm.Acquire(tid, static_cast<uint32_t>(w + 1), 1, k1,
-                       RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
-                .ok());
-        ASSERT_TRUE(
-            lm.Acquire(tid, static_cast<uint32_t>(w + 1), 2, k2,
-                       RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
-                .ok());
+        ASSERT_TRUE(lm.Acquire(tid, static_cast<uint32_t>(w + 1), 1, k1,
+                               RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+                        .ok());
+        ASSERT_TRUE(lm.Acquire(tid, static_cast<uint32_t>(w + 1), 2, k2,
+                               RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
+                        .ok());
         lm.ReleaseAll(tid);
       }
     });
@@ -1971,9 +1974,9 @@ TEST(LockManagerTest,
                   .ok());
 
   std::thread t10([&]() {
-    auto res = lm.Acquire(10, 210, 1, row1, RowLockMode::EXCLUSIVE,
-                          LockWaitPolicy::BLOCK, nullptr, 0,
-                          LockResourceKind::TUPLE);
+    auto res =
+        lm.Acquire(10, 210, 1, row1, RowLockMode::EXCLUSIVE,
+                   LockWaitPolicy::BLOCK, nullptr, 0, LockResourceKind::TUPLE);
     EXPECT_TRUE(res.ok()) << res.status().message();
   });
 
@@ -1981,9 +1984,9 @@ TEST(LockManagerTest,
     std::this_thread::yield();
   }
 
-  auto dead = lm.Acquire(11, 211, 1, k_t1, RowLockMode::ACCESS_EXCLUSIVE,
-                         LockWaitPolicy::BLOCK, nullptr, 0,
-                         LockResourceKind::RELATION);
+  auto dead =
+      lm.Acquire(11, 211, 1, k_t1, RowLockMode::ACCESS_EXCLUSIVE,
+                 LockWaitPolicy::BLOCK, nullptr, 0, LockResourceKind::RELATION);
   EXPECT_FALSE(dead.ok());
   EXPECT_EQ(dead.status().sql_state(), SqlState::DEADLOCK_DETECTED);
 
@@ -2002,24 +2005,24 @@ TEST(LockManagerTest,
   const std::string k4 = MakeRowKey(10, 4);
 
   // Acquire k1 (SHARE), upgrade k1 (EXCLUSIVE) -> count stays 1!
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+          .ok());
   const auto s1 = lm.GetStats();
   EXPECT_EQ(s1.row_lock_count, 1u);
   EXPECT_GT(s1.row_lock_memory_bytes, 0u);
 
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k1, RowLockMode::EXCLUSIVE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
   EXPECT_EQ(lm.GetStats().row_lock_count, 1u);
   EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, s1.row_lock_memory_bytes);
   lm.CommitStatement(1);
 
   // RollbackStatement unwinds k2 cleanly.
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k2, RowLockMode::EXCLUSIVE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k2, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
   EXPECT_EQ(lm.GetStats().row_lock_count, 2u);
   lm.RollbackStatement(1);
   EXPECT_EQ(lm.GetStats().row_lock_count, 1u);
@@ -2027,13 +2030,13 @@ TEST(LockManagerTest,
 
   // Savepoint + RollbackToSavepoint unwinds k2 & k3 cleanly.
   lm.Savepoint(1);
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k2, RowLockMode::SHARE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k2, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+          .ok());
   lm.CommitStatement(1);
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k3, RowLockMode::EXCLUSIVE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k3, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
   EXPECT_EQ(lm.GetStats().row_lock_count, 3u);
   lm.RollbackToSavepoint(1, 0);
   EXPECT_EQ(lm.GetStats().row_lock_count, 1u);
@@ -2041,32 +2044,32 @@ TEST(LockManagerTest,
 
   // CaptureUndoMark + RollbackToUndoMark unwinds k3 & k4 cleanly.
   const size_t mark = lm.CaptureUndoMark(1);
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k3, RowLockMode::EXCLUSIVE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k4, RowLockMode::SHARE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k3, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k4, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+          .ok());
   EXPECT_EQ(lm.GetStats().row_lock_count, 3u);
   lm.RollbackToUndoMark(1, mark);
   EXPECT_EQ(lm.GetStats().row_lock_count, 1u);
   EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, s1.row_lock_memory_bytes);
 
   // RollbackUncommittedLock unwinds k4 cleanly.
-  ASSERT_TRUE(lm.Acquire(1, 101, 10, k4, RowLockMode::EXCLUSIVE,
-                         LockWaitPolicy::BLOCK)
-                  .ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 101, 10, k4, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
   EXPECT_EQ(lm.GetStats().row_lock_count, 2u);
   lm.RollbackUncommittedLock(1, k4);
   EXPECT_EQ(lm.GetStats().row_lock_count, 1u);
   EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, s1.row_lock_memory_bytes);
 
   // Contended NOWAIT & SKIP_LOCKED from T2 must not leak row_lock_count.
-  EXPECT_EQ(lm.Acquire(2, 102, 10, k1, RowLockMode::EXCLUSIVE,
-                       LockWaitPolicy::NOWAIT)
-                .status()
-                .sql_state(),
-            SqlState::LOCK_NOT_AVAILABLE);
+  EXPECT_EQ(
+      lm.Acquire(2, 102, 10, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+          .status()
+          .sql_state(),
+      SqlState::LOCK_NOT_AVAILABLE);
   EXPECT_EQ(lm.Acquire(2, 102, 10, k1, RowLockMode::EXCLUSIVE,
                        LockWaitPolicy::SKIP_LOCKED)
                 .value(),
@@ -2119,11 +2122,11 @@ TEST(LockManagerTest,
     // Subsequent 100 row locks (both EXCLUSIVE and SHARE) serve in O(1) with
     // zero additional tuple memory!
     for (int i = 9; i <= 108; ++i) {
-      ASSERT_TRUE(lm.Acquire(1, 101, 10, MakeRowKey(10, i),
-                             (i % 2 == 0) ? RowLockMode::EXCLUSIVE
-                                          : RowLockMode::SHARE,
-                             LockWaitPolicy::BLOCK)
-                      .ok());
+      ASSERT_TRUE(
+          lm.Acquire(1, 101, 10, MakeRowKey(10, i),
+                     (i % 2 == 0) ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE,
+                     LockWaitPolicy::BLOCK)
+              .ok());
     }
     EXPECT_EQ(lm.GetStats().row_lock_count, 0u);
     EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, 0u);
@@ -2323,8 +2326,9 @@ TEST(LockManagerTest,
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(LockManagerTest,
-     EscalationAndIntentRollbackSemanticsSavepointsStatementsAndUncommittedLocks) {
+TEST(
+    LockManagerTest,
+    EscalationAndIntentRollbackSemanticsSavepointsStatementsAndUncommittedLocks) {
   // 1. Failed NOWAIT / RollbackUncommittedLock / RollbackToSavepoint unwinds
   //    table data-lock intent cleanly so zero leaked ROW_EXCLUSIVE intent
   //    blocks a concurrent transaction's SHARE_LOCK escalation.
@@ -2335,21 +2339,21 @@ TEST(LockManagerTest,
     const std::string r3 = MakeRowKey(10, 3);
 
     // T2 holds SHARE on r1..r3 (3 rows; 1 away from SHARE_LOCK escalation).
-    ASSERT_TRUE(lm.Acquire(2, 102, 10, r1, RowLockMode::SHARE,
-                           LockWaitPolicy::BLOCK)
-                    .ok());
-    ASSERT_TRUE(lm.Acquire(2, 102, 10, r2, RowLockMode::SHARE,
-                           LockWaitPolicy::BLOCK)
-                    .ok());
-    ASSERT_TRUE(lm.Acquire(2, 102, 10, r3, RowLockMode::SHARE,
-                           LockWaitPolicy::BLOCK)
-                    .ok());
+    ASSERT_TRUE(
+        lm.Acquire(2, 102, 10, r1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+            .ok());
+    ASSERT_TRUE(
+        lm.Acquire(2, 102, 10, r2, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+            .ok());
+    ASSERT_TRUE(
+        lm.Acquire(2, 102, 10, r3, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+            .ok());
 
     // T1 holds SHARE on r1, tries EXCLUSIVE on r1 with NOWAIT -> fails!
     // Must unwind T1's ROW_EXCLUSIVE intent back to ACCESS_SHARE.
-    ASSERT_TRUE(lm.Acquire(1, 101, 10, r1, RowLockMode::SHARE,
-                           LockWaitPolicy::BLOCK)
-                    .ok());
+    ASSERT_TRUE(
+        lm.Acquire(1, 101, 10, r1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+            .ok());
     EXPECT_EQ(lm.Acquire(1, 101, 10, r1, RowLockMode::EXCLUSIVE,
                          LockWaitPolicy::NOWAIT)
                   .status()
@@ -2521,8 +2525,8 @@ TEST(LockManagerTest,
   // table lock MUST remain held until full `RollbackStatement()` runs.
   {
     constexpr int kThreshold = 4;
-    LockManager lm(LockManagerConfig{
-        .row_lock_escalation_threshold = static_cast<size_t>(kThreshold)});
+    LockManager lm(LockManagerConfig{.row_lock_escalation_threshold =
+                                         static_cast<size_t>(kThreshold)});
 
     for (int i = 1; i < kThreshold; ++i) {
       ASSERT_TRUE(lm.Acquire(1, 101, 10, MakeRowKey(10, i),
@@ -2580,8 +2584,8 @@ TEST(LockManagerTest,
   // 10's escalated lock IS released while `mdl_other` remains held.
   {
     constexpr int kThreshold = 4;
-    LockManager lm(LockManagerConfig{
-        .row_lock_escalation_threshold = static_cast<size_t>(kThreshold)});
+    LockManager lm(LockManagerConfig{.row_lock_escalation_threshold =
+                                         static_cast<size_t>(kThreshold)});
     const std::string mdl_other =
         LockManager::EncodeTableMdlKey("public", "other_tbl");
 
@@ -2714,9 +2718,9 @@ TEST(LockManagerTest, ObjectMdlWeakFastPathAndStrongTransfer) {
   // Strong `ACCESS_EXCLUSIVE` OBJECT lock (`NOWAIT`) transfers T1's fast-path
   // slot, returns 55P03, and restores `strong_lock_counts_` so T4 still hits
   // Phase 0 fast path.
-  auto nowait_excl = lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
-                                LockWaitPolicy::NOWAIT, nullptr, 0,
-                                LockResourceKind::OBJECT);
+  auto nowait_excl =
+      lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
+                 LockWaitPolicy::NOWAIT, nullptr, 0, LockResourceKind::OBJECT);
   EXPECT_FALSE(nowait_excl.ok());
   EXPECT_EQ(nowait_excl.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
   EXPECT_EQ(lm.GetStats().fast_path_transfers, 1u);
@@ -2731,9 +2735,9 @@ TEST(LockManagerTest, ObjectMdlWeakFastPathAndStrongTransfer) {
   // T1 and T4 in `KeyShard`, and grants immediately once both release.
   std::atomic<bool> t3_acquired{false};
   std::thread t3([&]() {
-    auto res = lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
-                          LockWaitPolicy::BLOCK, nullptr, 0,
-                          LockResourceKind::OBJECT);
+    auto res =
+        lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
+                   LockWaitPolicy::BLOCK, nullptr, 0, LockResourceKind::OBJECT);
     EXPECT_TRUE(res.ok()) << res.status().message();
     t3_acquired.store(res.ok(), std::memory_order_release);
   });
@@ -2777,9 +2781,9 @@ TEST(LockManagerTest, ObjectMdlWeakFastPathAndStrongTransfer) {
 
   // While T3 holds strong `ACCESS_EXCLUSIVE`, weak `OBJECT` `NOWAIT` skips
   // Phase 0 and observes 55P03.
-  auto t5_blocked = lm.Acquire(5, 105, 0, sch_key, RowLockMode::ACCESS_SHARE,
-                               LockWaitPolicy::NOWAIT, nullptr, 0,
-                               LockResourceKind::OBJECT);
+  auto t5_blocked =
+      lm.Acquire(5, 105, 0, sch_key, RowLockMode::ACCESS_SHARE,
+                 LockWaitPolicy::NOWAIT, nullptr, 0, LockResourceKind::OBJECT);
   EXPECT_FALSE(t5_blocked.ok());
   EXPECT_EQ(t5_blocked.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 
@@ -2826,8 +2830,8 @@ TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
       workers.emplace_back([&, w]() {
         const uint32_t pid = static_cast<uint32_t>(w + 1);
         for (int iter = 0; iter < kIters; ++iter) {
-          const uint64_t txn_id =
-              (static_cast<uint64_t>(iter) << 6u) | static_cast<uint64_t>(w + 1);
+          const uint64_t txn_id = (static_cast<uint64_t>(iter) << 6u) |
+                                  static_cast<uint64_t>(w + 1);
           ASSERT_TRUE(lm.Acquire(txn_id, pid, 0, sch_key,
                                  RowLockMode::ACCESS_SHARE,
                                  LockWaitPolicy::BLOCK, nullptr, 0,
@@ -2854,9 +2858,9 @@ TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
     reader.join();
 
     const LockManagerStats final_stats = lm.GetStats();
-    EXPECT_EQ(final_stats.fast_path_acquires,
-              static_cast<uint64_t>(kThreads) * static_cast<uint64_t>(kIters) *
-                  3u);
+    EXPECT_EQ(
+        final_stats.fast_path_acquires,
+        static_cast<uint64_t>(kThreads) * static_cast<uint64_t>(kIters) * 3u);
     EXPECT_EQ(final_stats.fast_path_transfers, 0u);
     EXPECT_EQ(final_stats.row_lock_count, 0u);
     EXPECT_EQ(final_stats.row_lock_memory_bytes, 0u);
@@ -2871,7 +2875,8 @@ TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
   //    `row_lock_memory_bytes == 0`).
   {
     constexpr int kThreshold = 4;
-    LockManager lm(LockManagerConfig{.row_lock_escalation_threshold = kThreshold});
+    LockManager lm(
+        LockManagerConfig{.row_lock_escalation_threshold = kThreshold});
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
     for (int w = 0; w < kThreads; ++w) {
@@ -2880,8 +2885,7 @@ TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
         const uint64_t txn_id = static_cast<uint64_t>(1000 + w);
         const uint32_t pid = static_cast<uint32_t>(w + 1);
         for (int i = 0; i < kThreshold; ++i) {
-          ASSERT_TRUE(lm.Acquire(txn_id, pid, table_id,
-                                 MakeRowKey(table_id, i),
+          ASSERT_TRUE(lm.Acquire(txn_id, pid, table_id, MakeRowKey(table_id, i),
                                  RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
                           .ok());
         }

@@ -54,8 +54,7 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 // Always checks `RowLayout::IsNull(row, col)` first so nullable key slots
 // (e.g., `IS NOT DISTINCT FROM` keys) never read uninitialized payload bytes.
 [[nodiscard]] inline Value ReadCompactBuildKey(const RowLayout& build_layout,
-                                               const uint8_t* row,
-                                               size_t col) {
+                                               const uint8_t* row, size_t col) {
   const LogicalType& t = build_layout.types()[col];
   if (RowLayout::IsNull(row, col)) {
     return Value::Null(t);
@@ -109,11 +108,11 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
     const RuntimeFilterBuildSpec& spec,
     const std::vector<LogicalType>& key_types, const ExecContext* exec_ctx,
     uint64_t work_mem_bytes) {
-  const bool use_qp =
-      exec_ctx != nullptr && exec_ctx->state.query_memory_pool != nullptr &&
-      (exec_ctx->services.memory_pool == nullptr ||
-       exec_ctx->state.query_memory_pool->root() ==
-           exec_ctx->services.memory_pool);
+  const bool use_qp = exec_ctx != nullptr &&
+                      exec_ctx->state.query_memory_pool != nullptr &&
+                      (exec_ctx->services.memory_pool == nullptr ||
+                       exec_ctx->state.query_memory_pool->root() ==
+                           exec_ctx->services.memory_pool);
   RootMemoryPool* root =
       (exec_ctx != nullptr) ? exec_ctx->services.memory_pool : nullptr;
   const MemoryClass mem_class = ExecMemoryClass(exec_ctx);
@@ -123,30 +122,30 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
     for (size_t kcol : spec.build_key_indices) {
       c_types.push_back(key_types[kcol]);
     }
-    return use_qp
-               ? std::make_shared<RuntimeFilterState>(
-                     spec.filter_id, std::move(c_types),
-                     exec_ctx->state.query_memory_pool, work_mem_bytes)
-               : std::make_shared<RuntimeFilterState>(
-                     spec.filter_id, std::move(c_types), root, work_mem_bytes,
-                     mem_class);
+    return use_qp ? std::make_shared<RuntimeFilterState>(
+                        spec.filter_id, std::move(c_types),
+                        exec_ctx->state.query_memory_pool, work_mem_bytes)
+                  : std::make_shared<RuntimeFilterState>(
+                        spec.filter_id, std::move(c_types), root,
+                        work_mem_bytes, mem_class);
   }
 
-  return use_qp
-             ? std::make_shared<RuntimeFilterState>(
-                   spec.filter_id, key_types[spec.build_key_idx],
-                   exec_ctx->state.query_memory_pool, work_mem_bytes)
-             : std::make_shared<RuntimeFilterState>(
-                   spec.filter_id, key_types[spec.build_key_idx], root,
-                   work_mem_bytes, mem_class);
+  return use_qp ? std::make_shared<RuntimeFilterState>(
+                      spec.filter_id, key_types[spec.build_key_idx],
+                      exec_ctx->state.query_memory_pool, work_mem_bytes)
+                : std::make_shared<RuntimeFilterState>(
+                      spec.filter_id, key_types[spec.build_key_idx], root,
+                      work_mem_bytes, mem_class);
 }
 
 // Feeds one compact build row into an incremental single-column or composite
 // `RuntimeFilterState` (gathering potentially non-contiguous `build_key_indices`).
-inline void FeedCompactRowToIncrementalRf(
-    RuntimeFilterState* rf, const RuntimeFilterBuildSpec& spec,
-    const RowLayout& build_layout, const uint8_t* ptr,
-    std::string* jsonb_scratch, std::string* composite_key_scratch) {
+inline void FeedCompactRowToIncrementalRf(RuntimeFilterState* rf,
+                                          const RuntimeFilterBuildSpec& spec,
+                                          const RowLayout& build_layout,
+                                          const uint8_t* ptr,
+                                          std::string* jsonb_scratch,
+                                          std::string* composite_key_scratch) {
   if (spec.IsComposite()) {
     for (size_t kcol : spec.build_key_indices) {
       if (RowLayout::IsNull(ptr, kcol)) {
@@ -177,10 +176,11 @@ inline void FeedCompactRowToIncrementalRf(
 
 // Feeds one vector-batch build row into an incremental single-column or
 // composite `RuntimeFilterState`.
-inline void FeedVectorRowToIncrementalRf(
-    RuntimeFilterState* rf, const RuntimeFilterBuildSpec& spec,
-    const std::vector<Vector>& key_vecs, size_t row, std::string* jsonb_scratch,
-    std::string* composite_key_scratch) {
+inline void FeedVectorRowToIncrementalRf(RuntimeFilterState* rf,
+                                         const RuntimeFilterBuildSpec& spec,
+                                         const std::vector<Vector>& key_vecs,
+                                         size_t row, std::string* jsonb_scratch,
+                                         std::string* composite_key_scratch) {
   if (spec.IsComposite()) {
     const size_t n = spec.build_key_indices.size();
     std::vector<Vector> gathered;
@@ -248,11 +248,10 @@ inline void InsertUniqueBuildKeyBucket(
     const std::vector<HashJoinState::KeyBucket>& key_buckets, uint64_t hash,
     std::span<const Vector> key_vecs, size_t row_idx) {
   return ht.Find(hash, [&](uint64_t b_idx) {
-           const uint64_t head_id =
-               key_buckets[static_cast<size_t>(b_idx)].head;
-           return build_layout.EqualCompactRowRangeToVectors(
-               tuples.RowPtr(head_id), 0, key_vecs, row_idx);
-         }) != nullptr;
+    const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+    return build_layout.EqualCompactRowRangeToVectors(tuples.RowPtr(head_id), 0,
+                                                      key_vecs, row_idx);
+  }) != nullptr;
 }
 
 // Returns true iff `(ht, key_buckets, tuples)` already contains a build row
@@ -263,11 +262,10 @@ inline void InsertUniqueBuildKeyBucket(
     const std::vector<HashJoinState::KeyBucket>& key_buckets, size_t num_keys,
     uint64_t hash, const uint8_t* row_ptr) {
   return ht.Find(hash, [&](uint64_t b_idx) {
-           const uint64_t head_id =
-               key_buckets[static_cast<size_t>(b_idx)].head;
-           return build_layout.EqualCompactRowRanges(
-               tuples.RowPtr(head_id), row_ptr, 0, num_keys);
-         }) != nullptr;
+    const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+    return build_layout.EqualCompactRowRanges(tuples.RowPtr(head_id), row_ptr,
+                                              0, num_keys);
+  }) != nullptr;
 }
 
 // Links `row_id` (already appended to `tuples` and `next_in_chain`) into `ht`
@@ -596,10 +594,9 @@ inline void EnsureBuildSpillWriters(HashJoinState* state,
     state->build_spill_file =
         std::make_shared<SpillBackingFile>(state->spill_dir, "hj_b_d0", engine);
   }
-  state->build_partitions.Init(HashJoinState::kNumPartitions, state->spill_dir,
-                               "hj_b_d0", compress, engine,
-                               &state->spill_scratch_pool,
-                               state->build_spill_file);
+  state->build_partitions.Init(
+      HashJoinState::kNumPartitions, state->spill_dir, "hj_b_d0", compress,
+      engine, &state->spill_scratch_pool, state->build_spill_file);
   if (state->PreservesUnmatchedBuild()) {
     state->null_key_build_writer.Init(
         /*num_partitions=*/1u, state->spill_dir, "hj_b_d0", compress, engine,

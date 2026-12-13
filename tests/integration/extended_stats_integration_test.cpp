@@ -112,8 +112,8 @@ PortalExecuteResult RunPrepared(
     const std::vector<std::optional<std::string>>& params = {},
     const std::string& portal_name = "") {
   Status bind_st = sess.BindText(portal_name, stmt_name, params);
-  EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
-                            << bind_st.message();
+  EXPECT_TRUE(bind_st.ok())
+      << "Bind failed for " << stmt_name << ": " << bind_st.message();
   if (!bind_st.ok()) {
     return PortalExecuteResult{};
   }
@@ -164,8 +164,9 @@ TEST(ExtendedStatsIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
   // `t_mid`: 250 rows (strictly between 160 independent estimate and 400 true
   // correlated row count).
   ExecOk(*sess, "CREATE TABLE t_mid (id INT PRIMARY KEY, k INT NOT NULL)");
-  ExecOk(*sess,
-         "INSERT INTO t_mid SELECT g, g % 50 FROM generate_series(1, 250) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO t_mid SELECT g, g % 50 FROM generate_series(1, 250) AS g");
 
   ExecOk(*sess, "ANALYZE t_big");
   ExecOk(*sess, "ANALYZE t_mid");
@@ -223,7 +224,8 @@ TEST(ExtendedStatsIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
 // 2. `pg_statistic_ext` & `pg_stats_ext` SQL Introspection & RYOW
 // =============================================================================
 
-TEST(ExtendedStatsIntegrationTest, PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
+TEST(ExtendedStatsIntegrationTest,
+     PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
   const auto dir = MakeFreshDir("pg_catalog_views");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -248,13 +250,12 @@ TEST(ExtendedStatsIntegrationTest, PgStatisticExtAndPgStatsExtIntrospectionAndRy
 
   // Create statistics WITHOUT running `ANALYZE` yet:
   // `pg_statistic_ext` has metadata; `pg_stats_ext` has NULL stats payloads.
-  ExecOk(*sess,
-         "CREATE STATISTICS ord_rc_stat ON region, country FROM orders");
+  ExecOk(*sess, "CREATE STATISTICS ord_rc_stat ON region, country FROM orders");
 
-  auto meta_res = ExecOk(
-      *sess,
-      "SELECT stxname, stxkind FROM pg_catalog.pg_statistic_ext "
-      "WHERE stxname = 'ord_rc_stat'");
+  auto meta_res =
+      ExecOk(*sess,
+             "SELECT stxname, stxkind FROM pg_catalog.pg_statistic_ext "
+             "WHERE stxname = 'ord_rc_stat'");
   ASSERT_EQ(meta_res.rows.size(), 1u);
   EXPECT_EQ(meta_res.rows[0][0].GetText(), "ord_rc_stat");
   EXPECT_NE(meta_res.rows[0][1].GetText().find("d"), std::string::npos);
@@ -351,7 +352,8 @@ TEST(ExtendedStatsIntegrationTest,
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
-  cfg.auto_analyze_interval_ms = 0;  // Drive synchronously via RunAutoAnalyzeOnce
+  cfg.auto_analyze_interval_ms =
+      0;  // Drive synchronously via RunAutoAnalyzeOnce
   cfg.auto_analyze_threshold = 50;
   cfg.auto_analyze_scale_factor = 0.2;
 
@@ -389,22 +391,21 @@ TEST(ExtendedStatsIntegrationTest,
   EXPECT_FALSE(tbl_stats->extended_stats[0].dependencies.empty());
   EXPECT_FALSE(tbl_stats->extended_stats[0].mcv.empty());
 
-  auto view_rows = ExecOk(
-      *sess,
-      "SELECT n_distinct, most_common_vals FROM pg_catalog.pg_stats_ext "
-      "WHERE statistics_name = 'ev_cp_stat'");
+  auto view_rows =
+      ExecOk(*sess,
+             "SELECT n_distinct, most_common_vals FROM pg_catalog.pg_stats_ext "
+             "WHERE statistics_name = 'ev_cp_stat'");
   ASSERT_EQ(view_rows.rows.size(), 1u);
   EXPECT_FALSE(view_rows.rows[0][0].IsNull());
   EXPECT_FALSE(view_rows.rows[0][1].IsNull());
 
   // Prepared Generic Plan Cache invalidation across DDL, ANALYZE, and GUCs.
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
-  ASSERT_TRUE(
-      sess->Parse("q_ev",
-                  "SELECT COUNT(*) FROM events "
-                  "WHERE city = $1 AND province = $2",
-                  {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("q_ev",
+                          "SELECT COUNT(*) FROM events "
+                          "WHERE city = $1 AND province = $2",
+                          {})
+                  .ok());
 
   // Initial execution caches Generic Plan (0 invalidations).
   auto r0 = RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"});
@@ -420,48 +421,43 @@ TEST(ExtendedStatsIntegrationTest,
   // (a) `CREATE STATISTICS` bumps `ddl_epoch_` -> invalidates cached plan.
   ExecOk(*sess,
          "CREATE STATISTICS ev_ic_stat (ndistinct) ON id, city FROM events");
-  EXPECT_EQ(RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"})
-                .rows[0][0]
-                .GetInt8(),
-            60);
+  EXPECT_EQ(
+      RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"}).rows[0][0].GetInt8(),
+      60);
   EXPECT_EQ(sess->GetPreparedStatementStats("q_ev")->cache_invalidations,
             ++expected_invs);
 
   // (b) `ANALYZE events` bumps `stats_versions_[ev_tid]` -> invalidates plan.
   ExecOk(*sess, "ANALYZE events");
-  EXPECT_EQ(RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"})
-                .rows[0][0]
-                .GetInt8(),
-            60);
+  EXPECT_EQ(
+      RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"}).rows[0][0].GetInt8(),
+      60);
   EXPECT_EQ(sess->GetPreparedStatementStats("q_ev")->cache_invalidations,
             ++expected_invs);
 
   // (c) `DROP STATISTICS` bumps `ddl_epoch_` -> invalidates plan.
   ExecOk(*sess, "DROP STATISTICS ev_ic_stat");
-  EXPECT_EQ(RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"})
-                .rows[0][0]
-                .GetInt8(),
-            60);
+  EXPECT_EQ(
+      RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"}).rows[0][0].GetInt8(),
+      60);
   EXPECT_EQ(sess->GetPreparedStatementStats("q_ev")->cache_invalidations,
             ++expected_invs);
 
   // (d) `SET enable_extended_stats = off` changes `OptimizerConfig` ->
   //     invalidates cached Generic Plan.
   ExecOk(*sess, "SET enable_extended_stats = off");
-  EXPECT_EQ(RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"})
-                .rows[0][0]
-                .GetInt8(),
-            60);
+  EXPECT_EQ(
+      RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"}).rows[0][0].GetInt8(),
+      60);
   EXPECT_EQ(sess->GetPreparedStatementStats("q_ev")->cache_invalidations,
             ++expected_invs);
 
   // (e) `SET enable_exponential_backoff = off` changes `OptimizerConfig` ->
   //     invalidates cached Generic Plan.
   ExecOk(*sess, "SET enable_exponential_backoff = off");
-  EXPECT_EQ(RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"})
-                .rows[0][0]
-                .GetInt8(),
-            60);
+  EXPECT_EQ(
+      RunPrepared(*sess, "q_ev", {"Shanghai", "Shanghai"}).rows[0][0].GetInt8(),
+      60);
   EXPECT_EQ(sess->GetPreparedStatementStats("q_ev")->cache_invalidations,
             ++expected_invs);
 }
@@ -470,7 +466,8 @@ TEST(ExtendedStatsIntegrationTest,
 // 4. Concurrent MDL Stress: CREATE/DROP STATISTICS + ANALYZE + SELECT
 // =============================================================================
 
-TEST(ExtendedStatsIntegrationTest, ConcurrentMdlStressNoDeadlockAndCleanSerialization) {
+TEST(ExtendedStatsIntegrationTest,
+     ConcurrentMdlStressNoDeadlockAndCleanSerialization) {
   const auto dir = MakeFreshDir("concurrent_mdl");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -517,7 +514,8 @@ TEST(ExtendedStatsIntegrationTest, ConcurrentMdlStressNoDeadlockAndCleanSerializ
   std::thread t_anon([&]() {
     auto s = db->CreateSession();
     for (int i = 0; i < kIters; ++i) {
-      auto r1 = s->Execute("CREATE STATISTICS (ndistinct) ON b, c FROM stress_t");
+      auto r1 =
+          s->Execute("CREATE STATISTICS (ndistinct) ON b, c FROM stress_t");
       if (!r1.ok()) {
         ++unexpected_errors;
       }
@@ -549,8 +547,8 @@ TEST(ExtendedStatsIntegrationTest, ConcurrentMdlStressNoDeadlockAndCleanSerializ
   std::thread t_reader([&]() {
     auto s = db->CreateSession();
     for (int i = 0; i < kIters * 2; ++i) {
-      auto r1 = s->Execute(
-          "SELECT COUNT(*) FROM stress_t WHERE a = 2 AND b = 1");
+      auto r1 =
+          s->Execute("SELECT COUNT(*) FROM stress_t WHERE a = 2 AND b = 1");
       if (!r1.ok() || r1.value().back().rows[0][0].GetInt8() != 20) {
         ++unexpected_errors;
       }

@@ -232,7 +232,8 @@ TEST(ResourceSchedulerTest,
   EXPECT_EQ(stopped_snap.scheduler_stats.live_os_threads, 0u);
 }
 
-TEST(ResourceSchedulerTest, ResourceSchedulerStopDrainsActiveAutoAnalyzeCleanly) {
+TEST(ResourceSchedulerTest,
+     ResourceSchedulerStopDrainsActiveAutoAnalyzeCleanly) {
   DbConfig cfg;
   cfg.worker_threads = 2;
   cfg.max_worker_threads = 8;
@@ -254,8 +255,8 @@ TEST(ResourceSchedulerTest, ResourceSchedulerStopDrainsActiveAutoAnalyzeCleanly)
   // let `Stop()` return with zero hang or deadlock.
   scheduler.StartMaintenance(nullptr, [&]() {
     analyze_entered.store(true, std::memory_order_release);
-    while (!scheduler.auto_analyze_stop_flag()->load(
-        std::memory_order_acquire)) {
+    while (
+        !scheduler.auto_analyze_stop_flag()->load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     analyze_saw_stop.store(true, std::memory_order_release);
@@ -277,7 +278,8 @@ TEST(ResourceSchedulerTest, ResourceSchedulerStopDrainsActiveAutoAnalyzeCleanly)
   EXPECT_EQ(snap.scheduler_stats.live_os_threads, 0u);
 }
 
-TEST(ResourceSchedulerTest, ShowOlapMaxCoresAndWorkerThreadsReflectResolvedPolicy) {
+TEST(ResourceSchedulerTest,
+     ShowOlapMaxCoresAndWorkerThreadsReflectResolvedPolicy) {
   ScopedTempDir tmp("show_gucs_policy");
 
   // 1. Explicit `worker_threads` and `olap_max_cores`.

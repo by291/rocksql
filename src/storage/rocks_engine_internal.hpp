@@ -167,10 +167,9 @@ struct RocksEngine::Impl {
         return Status::Error(SqlState::QUERY_CANCELED,
                              std::string("RocksDB ") + op_name + " canceled");
       }
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          std::string("RocksDB ") + op_name + "(" + cf_name +
-              ") failed: " + st.ToString());
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           std::string("RocksDB ") + op_name + "(" + cf_name +
+                               ") failed: " + st.ToString());
     }
     return Status::Ok();
   }

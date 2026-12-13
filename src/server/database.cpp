@@ -187,9 +187,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   bool enable_elastic_cache = false;
 
   if (normalized.total_memory_budget_bytes > 0) {
-    const uint64_t total = std::clamp(normalized.total_memory_budget_bytes,
-                                      kMinTotalMemoryBudgetBytes,
-                                      kMaxTotalMemoryBudgetBytes);
+    const uint64_t total =
+        std::clamp(normalized.total_memory_budget_bytes,
+                   kMinTotalMemoryBudgetBytes, kMaxTotalMemoryBudgetBytes);
     normalized.total_memory_budget_bytes = total;
 
     const uint64_t usable_budget = (total * 90u) / 100u;
@@ -197,26 +197,25 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         normalized.block_cache_bytes_explicit ||
         (normalized.block_cache_bytes != kDefaultBlockCacheBytes &&
          normalized.block_cache_bytes != 0);
-    const bool wbm_explicit =
-        normalized.rocksdb_write_buffer_bytes_explicit ||
-        (normalized.rocksdb_write_buffer_bytes !=
-             kDefaultRocksDbWriteBufferBytes &&
-         normalized.rocksdb_write_buffer_bytes != 0);
+    const bool wbm_explicit = normalized.rocksdb_write_buffer_bytes_explicit ||
+                              (normalized.rocksdb_write_buffer_bytes !=
+                                   kDefaultRocksDbWriteBufferBytes &&
+                               normalized.rocksdb_write_buffer_bytes != 0);
 
     if (!wbm_explicit) {
       normalized.rocksdb_write_buffer_bytes = std::clamp<uint64_t>(
           (total * 15u) / 100u, kMinRocksDbWriteBufferBytes,
           kMaxRocksDbWriteBufferBytes);
     } else {
-      normalized.rocksdb_write_buffer_bytes = std::clamp(
-          normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
-          kMaxRocksDbWriteBufferBytes);
+      normalized.rocksdb_write_buffer_bytes =
+          std::clamp(normalized.rocksdb_write_buffer_bytes,
+                     kMinRocksDbWriteBufferBytes, kMaxRocksDbWriteBufferBytes);
     }
 
     if (block_cache_explicit) {
-      normalized.block_cache_bytes = std::clamp(
-          normalized.block_cache_bytes, kMinBlockCacheBytes,
-          kMaxBlockCacheBytes);
+      normalized.block_cache_bytes =
+          std::clamp(normalized.block_cache_bytes, kMinBlockCacheBytes,
+                     kMaxBlockCacheBytes);
       block_cache_min_bytes = normalized.block_cache_bytes;
       block_cache_max_bytes = normalized.block_cache_bytes;
 
@@ -311,11 +310,12 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     if (!normalized.work_mem_bytes_explicit &&
         normalized.work_mem_bytes == kDefaultWorkMemBytes) {
       constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-      uint64_t auto_work_mem = std::clamp<uint64_t>(
-          normalized.max_query_memory_bytes / 16ULL, kDefaultWorkMemBytes,
-          kMaxAutoWorkMemBytes);
+      uint64_t auto_work_mem =
+          std::clamp<uint64_t>(normalized.max_query_memory_bytes / 16ULL,
+                               kDefaultWorkMemBytes, kMaxAutoWorkMemBytes);
       auto_work_mem = (auto_work_mem / kOneMiB) * kOneMiB;
-      auto_work_mem = std::min(auto_work_mem, normalized.max_query_memory_bytes);
+      auto_work_mem =
+          std::min(auto_work_mem, normalized.max_query_memory_bytes);
       normalized.work_mem_bytes =
           std::clamp(auto_work_mem, kMinWorkMemBytes, kMaxWorkMemBytes);
     }
@@ -323,17 +323,17 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     if (normalized.block_cache_bytes == 0) {
       normalized.block_cache_bytes = kDefaultBlockCacheBytes;
     } else {
-      normalized.block_cache_bytes = std::clamp(
-          normalized.block_cache_bytes, kMinBlockCacheBytes,
-          kMaxBlockCacheBytes);
+      normalized.block_cache_bytes =
+          std::clamp(normalized.block_cache_bytes, kMinBlockCacheBytes,
+                     kMaxBlockCacheBytes);
     }
 
     if (normalized.rocksdb_write_buffer_bytes == 0) {
       normalized.rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
     } else {
-      normalized.rocksdb_write_buffer_bytes = std::clamp(
-          normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
-          kMaxRocksDbWriteBufferBytes);
+      normalized.rocksdb_write_buffer_bytes =
+          std::clamp(normalized.rocksdb_write_buffer_bytes,
+                     kMinRocksDbWriteBufferBytes, kMaxRocksDbWriteBufferBytes);
     }
 
     block_cache_min_bytes = normalized.block_cache_bytes;
@@ -342,9 +342,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   normalized.rocksdb_max_background_jobs = std::min(
       normalized.rocksdb_max_background_jobs, kMaxRocksDbBackgroundJobs);
-  normalized.rocksdb_rate_limit_bytes_per_sec = std::min(
-      normalized.rocksdb_rate_limit_bytes_per_sec,
-      kMaxRocksDbRateLimitBytesPerSec);
+  normalized.rocksdb_rate_limit_bytes_per_sec =
+      std::min(normalized.rocksdb_rate_limit_bytes_per_sec,
+               kMaxRocksDbRateLimitBytesPerSec);
   normalized.olap_max_cores =
       std::min(normalized.olap_max_cores, kMaxOlapMaxCoresCeiling);
 
@@ -411,9 +411,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
                    kMaxTxnCommitChunkBytes);
   }
 
-  normalized.lock_escalation_threshold =
-      std::min(normalized.lock_escalation_threshold,
-               kMaxLockEscalationThreshold);
+  normalized.lock_escalation_threshold = std::min(
+      normalized.lock_escalation_threshold, kMaxLockEscalationThreshold);
 
   const TxnBufferConfig txn_buffer_config{
       .spill_bytes = normalized.txn_buffer_spill_bytes,
@@ -471,10 +470,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // columnar catch-up safely without counting rolled-back transactions.
   Catalog* raw_catalog = catalog.get();
   TxnManager* raw_txn_mgr = txn_manager.get();
-  catalog->SetColumnarDropCallback(
-      [raw_col_mgr](uint64_t replica_id) {
-        raw_col_mgr->ReclaimRetiredReplicaDir(replica_id);
-      });
+  catalog->SetColumnarDropCallback([raw_col_mgr](uint64_t replica_id) {
+    raw_col_mgr->ReclaimRetiredReplicaDir(replica_id);
+  });
   catalog->SetOldestActiveReadTsCallback(
       [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
         return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
@@ -588,46 +586,41 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::move(columnar_manager), std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
 
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
   // Emit the startup log strictly BEFORE spawning background worker threads so
   // RockSQL's logging runtime is initialized before `pthread_create` establishes
   // a happens-before edge with GC and auto-analyze threads (clean under TSan).
-  RecordFlightEvent(LogComp::OPS, FlightEvent::DB_OPEN,
-                    static_cast<int64_t>(table_count),
-                    static_cast<int64_t>(recovered_ts),
-                    static_cast<int64_t>(elapsed_ms));
-  RSQL_LOG(OPS, INFO, "database_opened", KV("data_dir", normalized.data_dir),
-           KV("tables", table_count), KV("global_ts", recovered_ts),
-           KV("sync_wal", normalized.sync_wal),
-           KV("gc_interval_ms", normalized.gc_interval_ms),
-           KV("group_commit_delay_us", normalized.group_commit_delay_us),
-           KV("group_commit_max_batch_size",
-              normalized.group_commit_max_batch_size),
-           KV("group_commit_max_batch_bytes",
-              normalized.group_commit_max_batch_bytes),
-           KV("total_memory_budget_bytes",
-              normalized.total_memory_budget_bytes),
-           KV("max_query_memory_bytes", normalized.max_query_memory_bytes),
-           KV("work_mem_bytes", normalized.work_mem_bytes),
-           KV("block_cache_bytes", normalized.block_cache_bytes),
-           KV("block_cache_min_bytes", block_cache_min_bytes),
-           KV("block_cache_max_bytes", block_cache_max_bytes),
-           KV("write_buffer_bytes", normalized.rocksdb_write_buffer_bytes),
-           KV("rocksdb_rate_limit_bps",
-              normalized.rocksdb_rate_limit_bytes_per_sec),
-           KV("rocksdb_background_jobs", normalized.rocksdb_max_background_jobs),
-           KV("temp_file_limit_bytes", normalized.temp_file_limit_bytes),
-           KV("spill_io_limit_bps", normalized.spill_io_limit_bytes_per_sec),
-           KV("compute_cores", concurrency_policy.compute_cores),
-           KV("olap_max_cores", concurrency_policy.olap_max_cores),
-           KV("interactive_max_cores",
-              concurrency_policy.interactive_max_cores),
-           KV("auto_analyze_interval_ms", normalized.auto_analyze_interval_ms),
-           KV("health_log_interval_ms", normalized.health_log_interval_ms),
-           KV("elapsed_ms", LogFixed2{elapsed_ms}));
+  RecordFlightEvent(
+      LogComp::OPS, FlightEvent::DB_OPEN, static_cast<int64_t>(table_count),
+      static_cast<int64_t>(recovered_ts), static_cast<int64_t>(elapsed_ms));
+  RSQL_LOG(
+      OPS, INFO, "database_opened", KV("data_dir", normalized.data_dir),
+      KV("tables", table_count), KV("global_ts", recovered_ts),
+      KV("sync_wal", normalized.sync_wal),
+      KV("gc_interval_ms", normalized.gc_interval_ms),
+      KV("group_commit_delay_us", normalized.group_commit_delay_us),
+      KV("group_commit_max_batch_size", normalized.group_commit_max_batch_size),
+      KV("group_commit_max_batch_bytes",
+         normalized.group_commit_max_batch_bytes),
+      KV("total_memory_budget_bytes", normalized.total_memory_budget_bytes),
+      KV("max_query_memory_bytes", normalized.max_query_memory_bytes),
+      KV("work_mem_bytes", normalized.work_mem_bytes),
+      KV("block_cache_bytes", normalized.block_cache_bytes),
+      KV("block_cache_min_bytes", block_cache_min_bytes),
+      KV("block_cache_max_bytes", block_cache_max_bytes),
+      KV("write_buffer_bytes", normalized.rocksdb_write_buffer_bytes),
+      KV("rocksdb_rate_limit_bps", normalized.rocksdb_rate_limit_bytes_per_sec),
+      KV("rocksdb_background_jobs", normalized.rocksdb_max_background_jobs),
+      KV("temp_file_limit_bytes", normalized.temp_file_limit_bytes),
+      KV("spill_io_limit_bps", normalized.spill_io_limit_bytes_per_sec),
+      KV("compute_cores", concurrency_policy.compute_cores),
+      KV("olap_max_cores", concurrency_policy.olap_max_cores),
+      KV("interactive_max_cores", concurrency_policy.interactive_max_cores),
+      KV("auto_analyze_interval_ms", normalized.auto_analyze_interval_ms),
+      KV("health_log_interval_ms", normalized.health_log_interval_ms),
+      KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   // Seed health heartbeat baseline from recovered state so an idle node skips
   // its first tick silently when no connections, writes, or backlogs exist.
@@ -714,11 +707,10 @@ std::vector<MemoryPoolSnapshotRow> Database::SnapshotMemoryPools() const {
     row.used_bytes = tier.used_bytes;
     row.peak_bytes = tier.peak_bytes;
     row.limit_bytes = tier.limit_bytes;
-    row.active_spillable_groups =
-        (tier.kind == MemoryPoolKind::ROOT ||
-         tier.kind == MemoryPoolKind::OLAP_SPILLABLE)
-            ? active_groups
-            : 0u;
+    row.active_spillable_groups = (tier.kind == MemoryPoolKind::ROOT ||
+                                   tier.kind == MemoryPoolKind::OLAP_SPILLABLE)
+                                      ? active_groups
+                                      : 0u;
     row.elastic_block_cache_bytes =
         (tier.kind == MemoryPoolKind::ROOT) ? elastic_cache : 0u;
     rows.push_back(std::move(row));
@@ -852,7 +844,8 @@ bool Database::EmitHealthSummaryNow(bool force) {
   {
     std::lock_guard<std::mutex> lock(health_mu_);
     const bool has_activity =
-        active_conns > 0 || storage.current_ts != last_health_state_.current_ts ||
+        active_conns > 0 ||
+        storage.current_ts != last_health_state_.current_ts ||
         spill.total_spilled_bytes_raw != last_health_state_.spilled_bytes_raw ||
         dropped_logs != last_health_state_.dropped_logs ||
         sched.cooperative_yields != last_health_state_.cooperative_yields ||
@@ -1017,9 +1010,8 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
                                 : 0u;
     constexpr uint64_t kGcPinnedLagWarnThreshold = 10'000u;
     constexpr size_t kGcPinnedDropsWarnThreshold = 16u;
-    if (ts_lag > 0 &&
-        (ts_lag >= kGcPinnedLagWarnThreshold ||
-         pending_drops >= kGcPinnedDropsWarnThreshold)) {
+    if (ts_lag > 0 && (ts_lag >= kGcPinnedLagWarnThreshold ||
+                       pending_drops >= kGcPinnedDropsWarnThreshold)) {
       RSQL_LOG_EVERY_N_MS(TXN, WARN, 30000, "mvcc_gc_pinned",
                           KV("oldest_active_read_ts", oldest_active_read_ts),
                           KV("current_ts", current_global_ts),
@@ -1042,13 +1034,11 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // compacting so newly emitted `DeleteRange` tombstones are purged in the
   // same sweep and retired columnar replica directories reclaim strictly from
   // `oldest_active_read_ts`.
-  auto drop_reclaim_res =
-      catalog_->ReclaimDeferredDrops(oldest_active_read_ts);
+  auto drop_reclaim_res = catalog_->ReclaimDeferredDrops(oldest_active_read_ts);
   if (!drop_reclaim_res.ok()) {
-    const double fail_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    const double fail_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
     RSQL_LOG(TXN, WARN, "deferred_drop_reclaim_failed", KV("trigger", trigger),
              KV("safe_gc_ts", oldest_active_read_ts),
              KV("elapsed_ms", LogFixed2{fail_ms}),
@@ -1069,10 +1059,10 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // `safe_gc_ts` so tombstones and deferred-drop `DeleteRange`s written at
   // `ts == safe_gc_ts` are eligible for reclamation immediately. Clamp to
   // `max_columnar_gc_ts_low` so concurrent commits never outrun `applied_ts + 1`.
-  const uint64_t gc_ts_low = std::min(
-      txn_manager_->TryAdvanceIdleWatermarkForGc(
-          safe_gc_ts, /*force_bump=*/!reclaim.ranges.empty()),
-      max_columnar_gc_ts_low);
+  const uint64_t gc_ts_low =
+      std::min(txn_manager_->TryAdvanceIdleWatermarkForGc(
+                   safe_gc_ts, /*force_bump=*/!reclaim.ranges.empty()),
+               max_columnar_gc_ts_low);
 
   // Two-mode smart GC:
   //   - `"background"`: advance `full_history_ts_low` ONLY (organic rate-
@@ -1081,9 +1071,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   //     ranges were reclaimed. Never run full-DB `CompactData()` here.
   //   - `"vacuum"`: explicit SQL `VACUUM` advances `full_history_ts_low` and
   //     runs non-exclusive `CompactData(nullptr)` across all UDT CFs.
-  std::atomic<bool>* cancel_flag =
-      (trigger == "background") ? resource_scheduler_->gc_cancel_flag()
-                                : nullptr;
+  std::atomic<bool>* cancel_flag = (trigger == "background")
+                                       ? resource_scheduler_->gc_cancel_flag()
+                                       : nullptr;
   Result<GcStats> res = Status::Ok();
   if (trigger == "background") {
     res = MvccGc::AdvanceWatermark(engine_.get(), gc_ts_low);
@@ -1097,10 +1087,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   } else {
     res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
   }
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
 
   if (!res.ok()) {
     if (trigger == "background" && cancel_flag != nullptr &&
@@ -1215,8 +1204,7 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     // `AUTO-ANALYZE` runs concurrently with OLTP `SELECT` and DML while
     // skipping tables locked by DDL or peer `ANALYZE`.
     if (lock_mgr != nullptr) {
-      const std::string sch_key =
-          LockManager::EncodeSchemaMdlKey(schema_name);
+      const std::string sch_key = LockManager::EncodeSchemaMdlKey(schema_name);
       auto sch_lock = lock_mgr->Acquire(
           owner_id, /*session_pid=*/0, /*table_id=*/0, sch_key,
           RowLockMode::ACCESS_SHARE, LockWaitPolicy::NOWAIT,
@@ -1268,9 +1256,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     ExecContext auto_analyze_ctx;
     auto_analyze_ctx.services.catalog = catalog_.get();
     auto_analyze_ctx.services.memory_pool = memory_pool_.get();
-    auto_analyze_ctx.services.scheduler =
-        (resource_scheduler_ != nullptr) ? resource_scheduler_->scheduler()
-                                         : nullptr;
+    auto_analyze_ctx.services.scheduler = (resource_scheduler_ != nullptr)
+                                              ? resource_scheduler_->scheduler()
+                                              : nullptr;
     auto_analyze_ctx.config.work_mem_bytes = config_.work_mem_bytes;
     auto_analyze_ctx.config.analyze_sampling_threshold_bytes =
         config_.analyze_sampling_threshold_bytes;
@@ -1293,7 +1281,8 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     opts.force_bump_version = false;
     opts.sampling_threshold_bytes = config_.analyze_sampling_threshold_bytes;
 
-    auto stats_res = RunTableAnalyzePass(*catalog_, *txn_manager_, *table, opts);
+    auto stats_res =
+        RunTableAnalyzePass(*catalog_, *txn_manager_, *table, opts);
     if (!stats_res.ok()) {
       if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
         break;
@@ -1316,10 +1305,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
   }
 
   if (summary.tables_analyzed > 0 || summary.tables_skipped_locked > 0) {
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0)
-            .count();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
     RSQL_LOG(GOVERNANCE, INFO, "auto_analyze", KV("trigger", trigger),
              KV("checked", summary.tables_checked),
              KV("analyzed", summary.tables_analyzed),

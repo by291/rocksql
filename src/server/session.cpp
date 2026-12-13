@@ -12,8 +12,8 @@
 //   - `src/server/session_extended.cpp`      (PostgreSQL v3 Extended Query)
 // =============================================================================
 
-#include "server/guc_registry.hpp"
 #include "server/session.hpp"
+#include "server/guc_registry.hpp"
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>
@@ -119,8 +119,7 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::CREATE_TABLE ||
          kind == ast::StmtKind::CREATE_TABLE_AS ||
          kind == ast::StmtKind::ALTER_TABLE ||
-         kind == ast::StmtKind::DROP_TABLE ||
-         kind == ast::StmtKind::TRUNCATE ||
+         kind == ast::StmtKind::DROP_TABLE || kind == ast::StmtKind::TRUNCATE ||
          kind == ast::StmtKind::CREATE_INDEX ||
          kind == ast::StmtKind::DROP_INDEX ||
          kind == ast::StmtKind::CREATE_SEQUENCE ||
@@ -156,8 +155,9 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
 //   3. CTE bodies are validated BEFORE inserting `cte.name` into `ctes` so
 //      lexical scoping matches PostgreSQL and unreferenced CTEs referencing
 //      user tables are also caught.
-bool IsLockFreeSelectNode(const ast::SelectStmt& sel,
-                          const std::unordered_set<std::string_view>& outer_ctes);
+bool IsLockFreeSelectNode(
+    const ast::SelectStmt& sel,
+    const std::unordered_set<std::string_view>& outer_ctes);
 
 bool IsLockFreeExpr(const ast::Expr* expr,
                     const std::unordered_set<std::string_view>& ctes) {
@@ -225,8 +225,8 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te,
 
   switch (te->kind) {
     case ast::TableExprKind::TABLE_REF:
-      return IsLockFreeTableRef(
-          static_cast<const ast::TableRefExpr&>(*te).ref, ctes);
+      return IsLockFreeTableRef(static_cast<const ast::TableRefExpr&>(*te).ref,
+                                ctes);
 
     case ast::TableExprKind::SUBQUERY: {
       const auto& sub = static_cast<const ast::SubqueryTableExpr&>(*te);
@@ -332,10 +332,12 @@ bool IsLockFreeSelectNode(
   std::function<bool(const ast::GroupingSetItem&)> is_lock_free_gs =
       [&](const ast::GroupingSetItem& item) -> bool {
     for (const auto& e : item.exprs) {
-      if (!IsLockFreeExpr(e.get(), ctes)) return false;
+      if (!IsLockFreeExpr(e.get(), ctes))
+        return false;
     }
     for (const auto& c : item.children) {
-      if (!is_lock_free_gs(c)) return false;
+      if (!is_lock_free_gs(c))
+        return false;
     }
     return true;
   };
@@ -347,10 +349,12 @@ bool IsLockFreeSelectNode(
 
   for (const auto& wd : sel.window_clause) {
     for (const auto& p : wd.partition_by) {
-      if (!IsLockFreeExpr(p.get(), ctes)) return false;
+      if (!IsLockFreeExpr(p.get(), ctes))
+        return false;
     }
     for (const auto& ob : wd.order_by) {
-      if (!IsLockFreeExpr(ob.expr.get(), ctes)) return false;
+      if (!IsLockFreeExpr(ob.expr.get(), ctes))
+        return false;
     }
     if (wd.frame.has_value()) {
       if (!IsLockFreeExpr(wd.frame->start.offset.get(), ctes) ||
@@ -382,8 +386,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
 
 Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
-    bool collect_telemetry, const ExecContext* exec_ctx,
-    double* out_elapsed_ms, bool discard_results) {
+    bool collect_telemetry, const ExecContext* exec_ctx, double* out_elapsed_ms,
+    bool discard_results) {
   ExecContext run_ctx;
   if (exec_ctx != nullptr) {
     run_ctx = *exec_ctx;
@@ -397,9 +401,9 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     run_ctx.config.stmt_start_pg_usecs = now_usecs;
   }
 
-  auto exec_res = PipelineBuilder::BuildExecutor(
-      physical_plan, txn, catalog, collect_telemetry, &run_ctx,
-      discard_results);
+  auto exec_res = PipelineBuilder::BuildExecutor(physical_plan, txn, catalog,
+                                                 collect_telemetry, &run_ctx,
+                                                 discard_results);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -470,11 +474,10 @@ Session::Session(Database* db, uint32_t conn_id)
 Session::Session(Database* db, SessionInitInfo init)
     : db_(db),
       conn_id_(init.conn_id),
-      mdl_planner_(
-          (db != nullptr) ? db->catalog() : nullptr,
-          (db != nullptr && db->txn_manager() != nullptr)
-              ? db->txn_manager()->lock_manager()
-              : nullptr) {
+      mdl_planner_((db != nullptr) ? db->catalog() : nullptr,
+                   (db != nullptr && db->txn_manager() != nullptr)
+                       ? db->txn_manager()->lock_manager()
+                       : nullptr) {
   if (db_ != nullptr && conn_id_ == 0 && db_->session_registry() != nullptr) {
     conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
   }
@@ -483,9 +486,8 @@ Session::Session(Database* db, SessionInitInfo init)
                      init.application_name, init.timezone);
 
   activity_ = std::make_shared<SessionActivity>(
-      conn_id_, init.secret_key, std::move(init.user),
-      std::move(init.database), std::move(init.application_name),
-      std::move(init.client_addr));
+      conn_id_, init.secret_key, std::move(init.user), std::move(init.database),
+      std::move(init.application_name), std::move(init.client_addr));
   if (db_ != nullptr && db_->session_registry() != nullptr) {
     db_->session_registry()->Register(activity_);
   }
@@ -567,8 +569,7 @@ const PhysicalPlanNode* UnwrapCteAnchorPlan(
   const PhysicalPlanNode* effective = plan;
   while (effective != nullptr &&
          effective->kind == PhysicalPlanKind::CTE_ANCHOR &&
-         effective->children.size() >= 2 &&
-         effective->children[1] != nullptr) {
+         effective->children.size() >= 2 && effective->children[1] != nullptr) {
     effective = effective->children[1].get();
   }
   return effective;
@@ -649,10 +650,9 @@ Result<PreparedExecutionPlan> Session::PreparePlanForExecution(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
-  return PlanCacheManager::PreparePlan(db_->catalog(), mdl_planner_,
-                                       BuildMdlExecContext(txn), config_, stmt,
-                                       txn, param_type_hints, exec_ctx,
-                                       plan_cache);
+  return PlanCacheManager::PreparePlan(
+      db_->catalog(), mdl_planner_, BuildMdlExecContext(txn), config_, stmt,
+      txn, param_type_hints, exec_ctx, plan_cache);
 }
 
 void Session::SyncApplicationName() noexcept {
@@ -848,17 +848,14 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
       return Status::Ok();
     }
     case ast::StmtKind::INSERT:
-      return Status::Error(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute INSERT in a read-only transaction");
+      return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                           "cannot execute INSERT in a read-only transaction");
     case ast::StmtKind::UPDATE:
-      return Status::Error(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute UPDATE in a read-only transaction");
+      return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                           "cannot execute UPDATE in a read-only transaction");
     case ast::StmtKind::DELETE:
-      return Status::Error(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute DELETE in a read-only transaction");
+      return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                           "cannot execute DELETE in a read-only transaction");
     case ast::StmtKind::CREATE_SCHEMA:
     case ast::StmtKind::DROP_SCHEMA:
     case ast::StmtKind::ALTER_SCHEMA:
@@ -879,10 +876,9 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::DROP_SEQUENCE:
     case ast::StmtKind::CREATE_STATISTICS:
     case ast::StmtKind::DROP_STATISTICS:
-      return Status::Errorf(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute {} in a read-only transaction",
-          StmtBlockRejectionName(stmt.kind));
+      return Status::Errorf(SqlState::READ_ONLY_SQL_TRANSACTION,
+                            "cannot execute {} in a read-only transaction",
+                            StmtBlockRejectionName(stmt.kind));
     case ast::StmtKind::EXPLAIN: {
       // Plain `EXPLAIN <DML>` only builds and prints the physical plan without
       // mutating storage, so PostgreSQL permits it even in `READ ONLY`.
@@ -986,8 +982,7 @@ std::string_view Session::IdleStateName() const noexcept {
 }
 
 void Session::RefreshIdleInTxnTimer() noexcept {
-  idle_in_txn_since_ns_ =
-      (txn_state_ != TxnState::IDLE) ? NowSteadyNs() : 0;
+  idle_in_txn_since_ns_ = (txn_state_ != TxnState::IDLE) ? NowSteadyNs() : 0;
 }
 
 void Session::OnNonQueryProtocolStepEnd() noexcept {
@@ -1024,9 +1019,8 @@ void Session::AbortForTermination() {
 Status Session::CheckSessionAliveAndIdleTimeout() {
   if (activity_ && activity_->IsTerminated()) {
     AbortForTermination();
-    return Status::Error(
-        SqlState::ADMIN_SHUTDOWN,
-        "terminating connection due to administrator command");
+    return Status::Error(SqlState::ADMIN_SHUTDOWN,
+                         "terminating connection due to administrator command");
   }
 
   if (txn_state_ != TxnState::IDLE &&
@@ -1126,9 +1120,8 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
 
   // Lazy per-statement MDL: chained transactions start with ZERO MDL locks so
   // unrelated tables never contend across transaction boundaries.
-  std::unique_ptr<Transaction> txn =
-      txn_mgr->Begin(chars.isolation_level, chars.access_mode,
-                     chars.deferrable, conn_id_);
+  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
+      chars.isolation_level, chars.access_mode, chars.deferrable, conn_id_);
   if (!txn) {
     txn_state_ = TxnState::IDLE;
     idle_in_txn_since_ns_ = 0;
@@ -1143,14 +1136,14 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
   last_txn_id_ = active_txn_->txn_id();
   SyncActivityTxnState();
 
-  RSQL_LOG(
-      TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
-      KV("txn_id", active_txn_->txn_id()), KV("read_ts", active_txn_->read_ts()),
-      KV("isolation",
-         session_detail::IsolationLevelName(active_txn_->isolation_level())),
-      KV("access_mode",
-         session_detail::AccessModeName(active_txn_->access_mode())),
-      KV("deferrable", active_txn_->is_deferrable()), KV("chained", true));
+  RSQL_LOG(TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
+           KV("txn_id", active_txn_->txn_id()),
+           KV("read_ts", active_txn_->read_ts()),
+           KV("isolation", session_detail::IsolationLevelName(
+                               active_txn_->isolation_level())),
+           KV("access_mode",
+              session_detail::AccessModeName(active_txn_->access_mode())),
+           KV("deferrable", active_txn_->is_deferrable()), KV("chained", true));
   return Status::Ok();
 }
 
@@ -1168,9 +1161,8 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
   const std::optional<size_t> target_idx =
       active_txn_->FindSavepointIndex(name);
   if (!target_idx.has_value()) {
-    return FailInTxn(Status::Errorf(
-        SqlState::INVALID_SAVEPOINT_SPECIFICATION,
-        "savepoint \"{}\" does not exist", name));
+    return FailInTxn(Status::Errorf(SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+                                    "savepoint \"{}\" does not exist", name));
   }
 
   // Enforce `active_iterators_ == 0` strictly BEFORE `RollbackToSavepoint`:
@@ -1240,9 +1232,9 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
 
 Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
                                                     std::string_view reason) {
-  const TxnCharacteristics prev_chars =
-      active_txn_ ? active_txn_->characteristics()
-                  : config_.default_txn_chars();
+  const TxnCharacteristics prev_chars = active_txn_
+                                            ? active_txn_->characteristics()
+                                            : config_.default_txn_chars();
 
   AbortAndResetExplicitTxn(reason);
 
@@ -1257,8 +1249,8 @@ Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
 
 Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
   active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(
-      MakeLogContext(active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
+  ScopedLogContext log_ctx_guard(MakeLogContext(
+      active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
 
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
@@ -1304,9 +1296,9 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
   for (const auto& stmt : stmts) {
     if (activity_ && activity_->IsTerminated()) {
       AbortForTermination();
-      Status err = Status::Error(
-          SqlState::ADMIN_SHUTDOWN,
-          "terminating connection due to administrator command");
+      Status err =
+          Status::Error(SqlState::ADMIN_SHUTDOWN,
+                        "terminating connection due to administrator command");
       LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
@@ -1317,9 +1309,9 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
     ScopedStatementActivity stmt_guard(this, sql);
 
     if (stmt == nullptr) {
-      Status err = FailInTxn(Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session::Execute encountered null parsed statement"));
+      Status err = FailInTxn(
+          Status::Error(SqlState::INTERNAL_ERROR,
+                        "Session::Execute encountered null parsed statement"));
       LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
@@ -1399,10 +1391,9 @@ Result<QueryResult> Session::ExecuteInFailedTxnState(
   // begin a replacement transaction inheriting the ended block's isolation
   // level and access mode.
   if (IsTxnEndStatement(stmt)) {
-    const bool chain =
-        (stmt.kind == ast::StmtKind::COMMIT)
-            ? static_cast<const ast::CommitStmt&>(stmt).chain
-            : static_cast<const ast::RollbackStmt&>(stmt).chain;
+    const bool chain = (stmt.kind == ast::StmtKind::COMMIT)
+                           ? static_cast<const ast::CommitStmt&>(stmt).chain
+                           : static_cast<const ast::RollbackStmt&>(stmt).chain;
     return ExecuteAbortOrRollback(chain, chain ? "abort_chain" : "rollback");
   }
 
@@ -1474,15 +1465,14 @@ Result<QueryResult> Session::ExecuteInIdleState(
     last_txn_id_ = active_txn_->txn_id();
     SyncActivityTxnState();
 
-    RSQL_LOG(
-        TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
-        KV("txn_id", active_txn_->txn_id()),
-        KV("read_ts", active_txn_->read_ts()),
-        KV("isolation",
-           session_detail::IsolationLevelName(active_txn_->isolation_level())),
-        KV("access_mode",
-           session_detail::AccessModeName(active_txn_->access_mode())),
-        KV("deferrable", active_txn_->is_deferrable()));
+    RSQL_LOG(TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
+             KV("txn_id", active_txn_->txn_id()),
+             KV("read_ts", active_txn_->read_ts()),
+             KV("isolation", session_detail::IsolationLevelName(
+                                 active_txn_->isolation_level())),
+             KV("access_mode",
+                session_detail::AccessModeName(active_txn_->access_mode())),
+             KV("deferrable", active_txn_->is_deferrable()));
     return QueryResult{.command_tag = "BEGIN"};
   }
 
@@ -1526,8 +1516,9 @@ Result<QueryResult> Session::ExecuteInIdleState(
   }
 
   if (stmt.kind == ast::StmtKind::SET_TRANSACTION) {
-    RSQL_LOG(TXN, WARN, "set_transaction_outside_txn", KV("conn_id", conn_id_),
-             KV("msg", "SET TRANSACTION can only be used in transaction blocks"));
+    RSQL_LOG(
+        TXN, WARN, "set_transaction_outside_txn", KV("conn_id", conn_id_),
+        KV("msg", "SET TRANSACTION can only be used in transaction blocks"));
     return QueryResult{.command_tag = "SET"};
   }
 
@@ -1548,8 +1539,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
-    if (Status ro_st = CheckReadOnlyReject(
-            stmt, config_.default_txn_chars().access_mode);
+    if (Status ro_st =
+            CheckReadOnlyReject(stmt, config_.default_txn_chars().access_mode);
         !ro_st.ok()) {
       return ro_st;
     }
@@ -1597,9 +1588,9 @@ Result<QueryResult> Session::ExecuteInIdleState(
       ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
 
       std::vector<MdlLockTarget> locked_targets;
-      if (Status mdl_st = AcquireStatementMdl(owner_id, stmt,
-                                              /*force_share=*/false,
-                                              &locked_targets);
+      if (Status mdl_st =
+              AcquireStatementMdl(owner_id, stmt,
+                                  /*force_share=*/false, &locked_targets);
           !mdl_st.ok()) {
         return mdl_st;
       }
@@ -1618,8 +1609,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // `EXPLAIN [ANALYZE]` (Plan Formatting & Optional Telemetry Execution)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
-    if (Status ro_st = CheckReadOnlyReject(
-            stmt, config_.default_txn_chars().access_mode);
+    if (Status ro_st =
+            CheckReadOnlyReject(stmt, config_.default_txn_chars().access_mode);
         !ro_st.ok()) {
       return ro_st;
     }
@@ -1631,14 +1622,14 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // Auto-Commit DML / `SELECT`
   // ---------------------------------------------------------------------------
-  auto scope_res = TxnStatementScope::BeginForStatement(
-      this, stmt,
-      TxnScopeOptions{
-          .is_ddl = false,
-          .allow_lock_free_admin = true,
-          .check_read_only = true,
-          .plan_cache = plan_cache,
-      });
+  auto scope_res =
+      TxnStatementScope::BeginForStatement(this, stmt,
+                                           TxnScopeOptions{
+                                               .is_ddl = false,
+                                               .allow_lock_free_admin = true,
+                                               .check_read_only = true,
+                                               .plan_cache = plan_cache,
+                                           });
   if (!scope_res.ok()) {
     return scope_res.status();
   }
@@ -1754,9 +1745,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   if (stmt.kind == ast::StmtKind::SAVEPOINT) {
     if (!active_txn_) {
-      return FailInTxn(Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session missing active transaction on SAVEPOINT"));
+      return FailInTxn(
+          Status::Error(SqlState::INTERNAL_ERROR,
+                        "Session missing active transaction on SAVEPOINT"));
     }
 
     const auto& sp_stmt = static_cast<const ast::SavepointStmt&>(stmt);
@@ -1785,9 +1776,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     const std::optional<size_t> target_idx =
         active_txn_->FindSavepointIndex(rel_sp.name);
     if (!target_idx.has_value()) {
-      return FailInTxn(Status::Errorf(
-          SqlState::INVALID_SAVEPOINT_SPECIFICATION,
-          "savepoint \"{}\" does not exist", rel_sp.name));
+      return FailInTxn(Status::Errorf(SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+                                      "savepoint \"{}\" does not exist",
+                                      rel_sp.name));
     }
 
     if (Status st = active_txn_->ReleaseSavepoint(rel_sp.name); !st.ok()) {
@@ -1871,13 +1862,13 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // `IN_TXN` (Per-Object `AccessExclusiveLock` MDL)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
-    auto scope_res = TxnStatementScope::BeginForStatement(
-        this, stmt,
-        TxnScopeOptions{
-            .is_ddl = true,
-            .allow_lock_free_admin = false,
-            .check_read_only = true,
-        });
+    auto scope_res =
+        TxnStatementScope::BeginForStatement(this, stmt,
+                                             TxnScopeOptions{
+                                                 .is_ddl = true,
+                                                 .allow_lock_free_admin = false,
+                                                 .check_read_only = true,
+                                             });
     if (!scope_res.ok()) {
       return scope_res.status();
     }
@@ -1930,14 +1921,14 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // ---------------------------------------------------------------------------
   // DML & `SELECT` Inside `IN_TXN` (Lazy Per-Statement `SHARE` MDL)
   // ---------------------------------------------------------------------------
-  auto scope_res = TxnStatementScope::BeginForStatement(
-      this, stmt,
-      TxnScopeOptions{
-          .is_ddl = false,
-          .allow_lock_free_admin = false,
-          .check_read_only = true,
-          .plan_cache = plan_cache,
-      });
+  auto scope_res =
+      TxnStatementScope::BeginForStatement(this, stmt,
+                                           TxnScopeOptions{
+                                               .is_ddl = false,
+                                               .allow_lock_free_admin = false,
+                                               .check_read_only = true,
+                                               .plan_cache = plan_cache,
+                                           });
   if (!scope_res.ok()) {
     return scope_res.status();
   }
@@ -1960,8 +1951,8 @@ Result<QueryResult> Session::ExecutePlanInTxn(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
-  auto prepared_res =
-      PreparePlanForExecution(stmt, txn, param_type_hints, exec_ctx, plan_cache);
+  auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
+                                              exec_ctx, plan_cache);
   if (!prepared_res.ok()) {
     return prepared_res.status();
   }
@@ -2024,8 +2015,8 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   if (is_non_returning_dml) {
     result.rows_affected = exec->rows_affected();
     result.command_tag = session_detail::FormatPlanCommandTag(
-        prepared.physical_plan.get(), prepared.bound_kind,
-        result.rows_affected, /*row_count=*/0);
+        prepared.physical_plan.get(), prepared.bound_kind, result.rows_affected,
+        /*row_count=*/0);
     return result;
   }
 

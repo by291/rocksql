@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <ankerl/unordered_dense.h>
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -19,7 +20,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <ankerl/unordered_dense.h>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -35,10 +35,10 @@
 #include "execution/expression_executor.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_expr_visitor.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
@@ -63,32 +63,32 @@ struct ColumnBindingTestEnv {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
-    EXPECT_TRUE(test_helpers::TestCreateTable(
-                    catalog.get(), engine.get(),
-                    {"public",
-                     "t",
-                     {{0, "id", {TypeId::INT4}, false},
-                      {1, "val", {TypeId::TEXT}, true}},
-                     {"id"},
-                     false})
-                    .ok());
-    EXPECT_TRUE(test_helpers::TestCreateTable(
-                    catalog.get(), engine.get(),
-                    {"public",
-                     "u",
-                     {{0, "id", {TypeId::INT4}, false},
-                      {1, "v", {TypeId::INT4}, true}},
-                     {"id"},
-                     false})
-                    .ok());
-    EXPECT_TRUE(test_helpers::TestCreateTable(
-                    catalog.get(), engine.get(),
-                    {"public",
-                     "keyless_t",
-                     {{0, "val", {TypeId::INT4}, true}},
-                     {},
-                     false})
-                    .ok());
+    EXPECT_TRUE(
+        test_helpers::TestCreateTable(catalog.get(), engine.get(),
+                                      {"public",
+                                       "t",
+                                       {{0, "id", {TypeId::INT4}, false},
+                                        {1, "val", {TypeId::TEXT}, true}},
+                                       {"id"},
+                                       false})
+            .ok());
+    EXPECT_TRUE(
+        test_helpers::TestCreateTable(
+            catalog.get(), engine.get(),
+            {"public",
+             "u",
+             {{0, "id", {TypeId::INT4}, false}, {1, "v", {TypeId::INT4}, true}},
+             {"id"},
+             false})
+            .ok());
+    EXPECT_TRUE(
+        test_helpers::TestCreateTable(catalog.get(), engine.get(),
+                                      {"public",
+                                       "keyless_t",
+                                       {{0, "val", {TypeId::INT4}, true}},
+                                       {},
+                                       false})
+            .ok());
   }
 
   ~ColumnBindingTestEnv() {
@@ -138,8 +138,8 @@ TEST(ColumnBindingTest, AllocatorAndHash) {
 TEST(ColumnBindingTest, LogicalRefFailsFastInExpressionExecutor) {
   // Construct a purely logical column reference with valid `ColumnBinding` and
   // no physical slot resolved yet (`kInvalidSlot`).
-  const BoundColumnRefExpr logical_ref(
-      ColumnBinding{10, 0}, LogicalType{TypeId::INT4}, "a");
+  const BoundColumnRefExpr logical_ref(ColumnBinding{10, 0},
+                                       LogicalType{TypeId::INT4}, "a");
 
   EXPECT_TRUE(logical_ref.binding.IsValid());
   EXPECT_EQ(logical_ref.col_idx, BoundColumnRefExpr::kInvalidSlot);
@@ -147,8 +147,8 @@ TEST(ColumnBindingTest, LogicalRefFailsFastInExpressionExecutor) {
   // Build a valid 1-column DataChunk and evaluate a `PhysicalColumnRefExpr`
   // carrying `kInvalidSlot` so only the sentinel/out-of-bounds slot guard
   // rejects evaluation (never silently reading physical slot 0).
-  const PhysicalColumnRefExpr invalid_phys_ref(
-      BoundColumnRefExpr::kInvalidSlot, LogicalType{TypeId::INT4});
+  const PhysicalColumnRefExpr invalid_phys_ref(BoundColumnRefExpr::kInvalidSlot,
+                                               LogicalType{TypeId::INT4});
   DataChunk chunk;
   const std::vector<LogicalType> types{LogicalType{TypeId::INT4}};
   chunk.Initialize(types, /*capacity=*/1);
@@ -214,7 +214,8 @@ TEST(ColumnBindingTest, BoundExprEqualsBindingAndAlphaEquivalence) {
 TEST(ColumnBindingTest, BinderAssignsUniqueTableIndicesAndBindings) {
   ColumnBindingTestEnv env("binder_join");
 
-  auto bound_res = env.BindSql("SELECT a.id, b.val FROM t a JOIN t b ON a.id = b.id");
+  auto bound_res =
+      env.BindSql("SELECT a.id, b.val FROM t a JOIN t b ON a.id = b.id");
   ASSERT_TRUE(bound_res.ok()) << bound_res.status().message();
 
   const auto& sel = static_cast<const BoundSelect&>(*bound_res.value());
@@ -225,15 +226,19 @@ TEST(ColumnBindingTest, BinderAssignsUniqueTableIndicesAndBindings) {
   ASSERT_EQ(join.left->kind, BoundTableRefKind::BASE_TABLE);
   ASSERT_EQ(join.right->kind, BoundTableRefKind::BASE_TABLE);
 
-  const uint64_t a_idx = static_cast<const BoundBaseTableRef&>(*join.left).table_index;
-  const uint64_t b_idx = static_cast<const BoundBaseTableRef&>(*join.right).table_index;
+  const uint64_t a_idx =
+      static_cast<const BoundBaseTableRef&>(*join.left).table_index;
+  const uint64_t b_idx =
+      static_cast<const BoundBaseTableRef&>(*join.right).table_index;
   EXPECT_GE(a_idx, 1u);
   EXPECT_GE(b_idx, 1u);
   EXPECT_NE(a_idx, b_idx);
 
   ASSERT_EQ(sel.select_list.size(), 2u);
-  const auto& item0 = static_cast<const BoundColumnRefExpr&>(*sel.select_list[0].expr);
-  const auto& item1 = static_cast<const BoundColumnRefExpr&>(*sel.select_list[1].expr);
+  const auto& item0 =
+      static_cast<const BoundColumnRefExpr&>(*sel.select_list[0].expr);
+  const auto& item1 =
+      static_cast<const BoundColumnRefExpr&>(*sel.select_list[1].expr);
   EXPECT_EQ(item0.binding, (ColumnBinding{a_idx, 0}));
   EXPECT_EQ(item1.binding, (ColumnBinding{b_idx, 1}));
 
@@ -307,13 +312,17 @@ TEST(ColumnBindingTest, BinderUnionValuesAndDmlAssignTableIndices) {
   ColumnBindingTestEnv env("binder_union_dml");
 
   // UNION with ORDER BY output column.
-  auto union_res = env.BindSql("SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY 1");
+  auto union_res =
+      env.BindSql("SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY 1");
   ASSERT_TRUE(union_res.ok()) << union_res.status().message();
   const auto& union_sel = static_cast<const BoundSelect&>(*union_res.value());
   EXPECT_NE(union_sel.output_table_index, ColumnBinding::kInvalidTableIndex);
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*union_sel.select_list[0].expr).binding,
-            (ColumnBinding{union_sel.output_table_index, 0}));
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*union_sel.order_by[0].expr).binding,
+  EXPECT_EQ(
+      static_cast<const BoundColumnRefExpr&>(*union_sel.select_list[0].expr)
+          .binding,
+      (ColumnBinding{union_sel.output_table_index, 0}));
+  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*union_sel.order_by[0].expr)
+                .binding,
             (ColumnBinding{union_sel.output_table_index, 0}));
 
   // Standalone VALUES with ORDER BY.
@@ -321,7 +330,8 @@ TEST(ColumnBindingTest, BinderUnionValuesAndDmlAssignTableIndices) {
   ASSERT_TRUE(values_res.ok()) << values_res.status().message();
   const auto& values_sel = static_cast<const BoundSelect&>(*values_res.value());
   EXPECT_NE(values_sel.output_table_index, ColumnBinding::kInvalidTableIndex);
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*values_sel.order_by[0].expr).binding,
+  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*values_sel.order_by[0].expr)
+                .binding,
             (ColumnBinding{values_sel.output_table_index, 0}));
 
   // UPDATE / DELETE / SELECT FOR UPDATE.
@@ -357,7 +367,8 @@ TEST(ColumnBindingTest, BinderCorrelatedSubqueryOuterBindings) {
       "SELECT t.id FROM t "
       "WHERE EXISTS ("
       "  SELECT 1 FROM u "
-      "  WHERE EXISTS (SELECT 1 FROM keyless_t k WHERE k.val = t.id AND u.v = k.val)"
+      "  WHERE EXISTS (SELECT 1 FROM keyless_t k WHERE k.val = t.id AND u.v = "
+      "k.val)"
       ")");
   ASSERT_TRUE(bound_res.ok()) << bound_res.status().message();
 
@@ -365,13 +376,15 @@ TEST(ColumnBindingTest, BinderCorrelatedSubqueryOuterBindings) {
   const uint64_t t_idx =
       static_cast<const BoundBaseTableRef&>(*outer_sel.from_ref).table_index;
 
-  const auto& sub1 = static_cast<const BoundSubqueryExpr&>(*outer_sel.where_expr);
+  const auto& sub1 =
+      static_cast<const BoundSubqueryExpr&>(*outer_sel.where_expr);
   EXPECT_TRUE(sub1.is_correlated);
   ASSERT_EQ(sub1.outer_col_bindings.size(), 1u);
   EXPECT_EQ(sub1.outer_col_bindings[0], (ColumnBinding{t_idx, 0}));
 
   const uint64_t u_idx =
-      static_cast<const BoundBaseTableRef&>(*sub1.subquery->from_ref).table_index;
+      static_cast<const BoundBaseTableRef&>(*sub1.subquery->from_ref)
+          .table_index;
   const auto& sub2 =
       static_cast<const BoundSubqueryExpr&>(*sub1.subquery->where_expr);
   EXPECT_TRUE(sub2.is_correlated);
@@ -440,21 +453,21 @@ void AssertLogicalPlanBindingsInvariant(const LogicalPlanNode& node) {
     return ankerl::unordered_dense::set<ColumnBinding>(vec.begin(), vec.end());
   };
 
-  auto check_expr = [&](const BoundExpr* expr,
-                        const ankerl::unordered_dense::set<ColumnBinding>&
-                            available) {
-    if (expr == nullptr) {
-      return;
-    }
-    ankerl::unordered_dense::set<ColumnBinding> refs;
-    CollectReferencedBindings(expr, &refs);
-    for (const ColumnBinding& b : refs) {
-      EXPECT_TRUE(b.IsValid());
-      EXPECT_TRUE(available.contains(b))
-          << "missing binding (" << b.table_index << ", " << b.column_index
-          << ")";
-    }
-  };
+  auto check_expr =
+      [&](const BoundExpr* expr,
+          const ankerl::unordered_dense::set<ColumnBinding>& available) {
+        if (expr == nullptr) {
+          return;
+        }
+        ankerl::unordered_dense::set<ColumnBinding> refs;
+        CollectReferencedBindings(expr, &refs);
+        for (const ColumnBinding& b : refs) {
+          EXPECT_TRUE(b.IsValid());
+          EXPECT_TRUE(available.contains(b))
+              << "missing binding (" << b.table_index << ", " << b.column_index
+              << ")";
+        }
+      };
 
   switch (node.kind) {
     case LogicalPlanKind::FILTER: {
@@ -568,10 +581,10 @@ TEST(ColumnBindingTest, CostModelLogicalBindingSelectivity) {
   TableStats stats;
   stats.table_id = tbl->table_id;
   stats.row_count = 1000;
-  stats.column_stats.push_back(ColumnStats{
-      0, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)});
-  stats.column_stats.push_back(ColumnStats{
-      1, 0.0, 10, Value::MakeInt4(0), Value::MakeInt4(100)});
+  stats.column_stats.push_back(
+      ColumnStats{0, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)});
+  stats.column_stats.push_back(
+      ColumnStats{1, 0.0, 10, Value::MakeInt4(0), Value::MakeInt4(100)});
   ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
 
   auto bound_res = env.BindSql("SELECT u.id FROM u WHERE u.v = 50");
@@ -595,13 +608,13 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnUnresolvedBinding) {
   ColumnBindingTestEnv env("phys_unresolved");
 
   auto tbl = env.catalog->GetTable("public", "t").value();
-  auto get = std::make_unique<LogicalGet>(
-      tbl, std::vector<uint32_t>{0, 1},
-      std::vector<ColumnSchema>{
-          {"id", LogicalType{TypeId::INT4}},
-          {"val", LogicalType{TypeId::TEXT}},
-      },
-      AllocateTableIndex());
+  auto get =
+      std::make_unique<LogicalGet>(tbl, std::vector<uint32_t>{0, 1},
+                                   std::vector<ColumnSchema>{
+                                       {"id", LogicalType{TypeId::INT4}},
+                                       {"val", LogicalType{TypeId::TEXT}},
+                                   },
+                                   AllocateTableIndex());
 
   // Deliberately reference an unproduced `ColumnBinding{999999, 0}` inside a
   // `LogicalFilter` above `LogicalGet(t)`. Physical lowering MUST reject it
@@ -640,8 +653,8 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnDuplicateOutputBinding) {
 }
 
 TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_cb_test_where_false";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_cb_test_where_false";
   std::filesystem::remove_all(tmp);
 
   DbConfig cfg;
@@ -675,7 +688,8 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     bool found_get = false;
     std::function<void(const LogicalPlanNode*)> inspect =
         [&](const LogicalPlanNode* node) {
-          if (node == nullptr) return;
+          if (node == nullptr)
+            return;
           if (node->kind == LogicalPlanKind::VALUES &&
               static_cast<const LogicalValues*>(node)->rows.empty()) {
             found_empty_values = true;
@@ -719,10 +733,12 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE big (id INT PRIMARY KEY, pad1 INT, k INT, tag INT)")
+      s->Execute(
+           "CREATE TABLE big (id INT PRIMARY KEY, pad1 INT, k INT, tag INT)")
           .ok());
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE med (id INT PRIMARY KEY, pad2 INT, bk INT, k INT)")
+      s->Execute(
+           "CREATE TABLE med (id INT PRIMARY KEY, pad2 INT, bk INT, k INT)")
           .ok());
   ASSERT_TRUE(
       s->Execute(
@@ -763,25 +779,26 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
                 {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
                 {3, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
           .ok());
-  ASSERT_TRUE(
-      db->catalog()
-          ->UpdateTableStats(
-              {small_t->table_id,
-               10,
-               {{0, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                {1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                {2, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                {3, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)}}})
-          .ok());
+  ASSERT_TRUE(db->catalog()
+                  ->UpdateTableStats(
+                      {small_t->table_id,
+                       10,
+                       {{0, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                        {1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                        {2, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                        {3, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)}}})
+                  .ok());
 
   ASSERT_TRUE(
       s->Execute("INSERT INTO big VALUES (1, 901, 10, 7), (2, 902, 20, 8)")
           .ok());
   ASSERT_TRUE(
-      s->Execute("INSERT INTO med VALUES (10, 801, 10, 100), (20, 802, 20, 200)")
+      s->Execute(
+           "INSERT INTO med VALUES (10, 801, 10, 100), (20, 802, 20, 200)")
           .ok());
   ASSERT_TRUE(
-      s->Execute("INSERT INTO small VALUES (100, 701, 100, 7), (200, 702, 200, 9)")
+      s->Execute(
+           "INSERT INTO small VALUES (100, 701, 100, 7), (200, 702, 200, 9)")
           .ok());
   ASSERT_TRUE(
       s->Execute("INSERT INTO inner1 VALUES (1, 7, 42), (2, 8, 99)").ok());
@@ -797,7 +814,8 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   // matches `inner2(7, 42)`), and its scalar subquery returns `MAX(i1_val) = 50`.
   constexpr std::string_view kSql =
       "SELECT big.id, small.id, "
-      "       (SELECT MAX(inner2.i1_val) FROM inner2 WHERE inner2.s_v = small.v) "
+      "       (SELECT MAX(inner2.i1_val) FROM inner2 WHERE inner2.s_v = "
+      "small.v) "
       "FROM big, med, small "
       "WHERE big.k = med.bk "
       "  AND med.k = small.mk "
@@ -832,7 +850,8 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   bool saw_reordered_hash_join = false;
   std::function<void(const PhysicalPlanNode*)> inspect_phys =
       [&](const PhysicalPlanNode* node) {
-        if (node == nullptr) return;
+        if (node == nullptr)
+          return;
         if (node->kind == PhysicalPlanKind::SEQ_SCAN) {
           const auto& sc = static_cast<const PhysicalSeqScanNode&>(*node);
           const auto& cols = sc.projected_col_indices;
@@ -890,8 +909,8 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
 }
 
 TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_cb_test_keyless_lock";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_cb_test_keyless_lock";
   std::filesystem::remove_all(tmp);
 
   DbConfig cfg;
@@ -921,7 +940,8 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   const LogicalGet* scan = nullptr;
   std::function<void(const LogicalPlanNode*)> find_nodes =
       [&](const LogicalPlanNode* node) {
-        if (node == nullptr) return;
+        if (node == nullptr)
+          return;
         if (node->kind == LogicalPlanKind::LOCK_ROWS) {
           lock_rows = static_cast<const LogicalLockRows*>(node);
         } else if (node->kind == LogicalPlanKind::GET) {
@@ -944,13 +964,15 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   // `_rowid(2)`.
   EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1, 2}));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
+  auto phys_res =
+      Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
   ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
 
   const PhysicalLockRowsNode* phys_lock = nullptr;
   std::function<void(const PhysicalPlanNode*)> find_phys_lock =
       [&](const PhysicalPlanNode* node) {
-        if (node == nullptr) return;
+        if (node == nullptr)
+          return;
         if (node->kind == PhysicalPlanKind::LOCK_ROWS) {
           phys_lock = static_cast<const PhysicalLockRowsNode*>(node);
           return;
@@ -964,8 +986,7 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   ASSERT_NE(phys_lock, nullptr);
   ASSERT_EQ(phys_lock->targets.size(), 1u);
   // After pruning `pad(0)`, child outputs `[val(0), _rowid(1)]`.
-  EXPECT_EQ(phys_lock->targets[0].pk_col_positions,
-            (std::vector<uint32_t>{1}));
+  EXPECT_EQ(phys_lock->targets[0].pk_col_positions, (std::vector<uint32_t>{1}));
   EXPECT_EQ(phys_lock->epq_base_col_map,
             (std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}}));
   // `epq_filter_predicate` (`val > 1`) must be lowered against the full base
@@ -992,9 +1013,8 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
 void AssertExprSlotsUnsetRecursive(const BoundExpr* expr);
 
 void AssertSelectSlotsUnsetRecursive(const BoundSelect& sel) {
-  VisitBoundSelectExprs(sel, [](const BoundExpr& expr) {
-    AssertExprSlotsUnsetRecursive(&expr);
-  });
+  VisitBoundSelectExprs(
+      sel, [](const BoundExpr& expr) { AssertExprSlotsUnsetRecursive(&expr); });
 }
 
 void AssertExprSlotsUnsetRecursive(const BoundExpr* expr) {
@@ -1043,8 +1063,10 @@ void AssertLogicalPlanSlotsUnset(const LogicalPlanNode& node) {
       break;
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(node);
-      for (const auto& gb : agg.group_by) AssertExprSlotsUnsetRecursive(gb.get());
-      for (const auto& a : agg.aggregates) AssertExprSlotsUnsetRecursive(a.get());
+      for (const auto& gb : agg.group_by)
+        AssertExprSlotsUnsetRecursive(gb.get());
+      for (const auto& a : agg.aggregates)
+        AssertExprSlotsUnsetRecursive(a.get());
       break;
     }
     case LogicalPlanKind::SORT:
@@ -1058,7 +1080,8 @@ void AssertLogicalPlanSlotsUnset(const LogicalPlanNode& node) {
       break;
     case LogicalPlanKind::UPDATE: {
       const auto& u = static_cast<const LogicalUpdate&>(node);
-      for (const auto& a : u.assignments) AssertExprSlotsUnsetRecursive(a.value.get());
+      for (const auto& a : u.assignments)
+        AssertExprSlotsUnsetRecursive(a.value.get());
       AssertExprSlotsUnsetRecursive(u.where_predicate.get());
       break;
     }
@@ -1068,7 +1091,8 @@ void AssertLogicalPlanSlotsUnset(const LogicalPlanNode& node) {
       break;
     case LogicalPlanKind::VALUES:
       for (const auto& row : static_cast<const LogicalValues&>(node).rows) {
-        for (const auto& cell : row) AssertExprSlotsUnsetRecursive(cell.get());
+        for (const auto& cell : row)
+          AssertExprSlotsUnsetRecursive(cell.get());
       }
       break;
     case LogicalPlanKind::TABLE_FUNC:
@@ -1123,15 +1147,19 @@ void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
       break;
     case PhysicalPlanKind::HASH_JOIN: {
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
-      for (const auto& k : hj.build_keys) AssertPhysicalExprSlotsResolved(k.get());
-      for (const auto& k : hj.probe_keys) AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : hj.build_keys)
+        AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : hj.probe_keys)
+        AssertPhysicalExprSlotsResolved(k.get());
       AssertPhysicalExprSlotsResolved(hj.residual_condition.get());
       break;
     }
     case PhysicalPlanKind::MERGE_JOIN: {
       const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
-      for (const auto& k : mj.left_keys) AssertPhysicalExprSlotsResolved(k.get());
-      for (const auto& k : mj.right_keys) AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : mj.left_keys)
+        AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : mj.right_keys)
+        AssertPhysicalExprSlotsResolved(k.get());
       AssertPhysicalExprSlotsResolved(mj.residual_condition.get());
       break;
     }
@@ -1141,15 +1169,18 @@ void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
       break;
     case PhysicalPlanKind::HASH_AGG: {
       const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
-      for (const auto& gb : agg.group_by) AssertPhysicalExprSlotsResolved(gb.get());
+      for (const auto& gb : agg.group_by)
+        AssertPhysicalExprSlotsResolved(gb.get());
       for (const auto& a : agg.aggregates) {
-        for (const auto& arg : a.args) AssertPhysicalExprSlotsResolved(arg.get());
+        for (const auto& arg : a.args)
+          AssertPhysicalExprSlotsResolved(arg.get());
         AssertPhysicalExprSlotsResolved(a.filter_expr.get());
       }
       break;
     }
     case PhysicalPlanKind::SORT:
-      for (const auto& ob : static_cast<const PhysicalSortNode&>(node).order_by) {
+      for (const auto& ob :
+           static_cast<const PhysicalSortNode&>(node).order_by) {
         AssertPhysicalExprSlotsResolved(ob.expr.get());
       }
       break;
@@ -1191,7 +1222,8 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
     AssertSelectSlotsUnsetRecursive(sel);
 
     auto logical_res = Planner::CreateLogicalPlan(sel);
-    ASSERT_TRUE(logical_res.ok()) << sql << ": " << logical_res.status().message();
+    ASSERT_TRUE(logical_res.ok())
+        << sql << ": " << logical_res.status().message();
     AssertLogicalPlanSlotsUnset(*logical_res.value());
 
     auto opt_plan = Planner::OptimizeLogicalPlan(std::move(logical_res.value()),
@@ -1205,8 +1237,8 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
 }
 
 TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_cb_test_proj_pruning";
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_cb_test_proj_pruning";
   std::filesystem::remove_all(tmp);
 
   DbConfig cfg;
@@ -1218,40 +1250,38 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   // 1. TPC-H Q17-shaped correlated subquery on a 16-column `lineitem` table:
   //    inner `l2` scan must project only `[l_partkey, l_quantity]` (2 cols),
   //    and every `lineitem` scan must project `<= 3` columns.
-  ASSERT_TRUE(
-      s->Execute("CREATE TABLE part ("
-                 "  p_partkey     BIGINT PRIMARY KEY,"
-                 "  p_name        TEXT NOT NULL,"
-                 "  p_mfgr        TEXT NOT NULL,"
-                 "  p_brand       TEXT NOT NULL,"
-                 "  p_type        TEXT NOT NULL,"
-                 "  p_size        INT NOT NULL,"
-                 "  p_container   TEXT NOT NULL,"
-                 "  p_retailprice NUMERIC(12, 2) NOT NULL,"
-                 "  p_comment     TEXT NOT NULL"
-                 ")")
-          .ok());
-  ASSERT_TRUE(
-      s->Execute("CREATE TABLE lineitem ("
-                 "  l_orderkey      BIGINT NOT NULL,"
-                 "  l_partkey       BIGINT NOT NULL,"
-                 "  l_suppkey       BIGINT NOT NULL,"
-                 "  l_linenumber    INT NOT NULL,"
-                 "  l_quantity      NUMERIC(10, 2) NOT NULL,"
-                 "  l_extendedprice NUMERIC(12, 2) NOT NULL,"
-                 "  l_discount      NUMERIC(4, 2) NOT NULL,"
-                 "  l_tax           NUMERIC(4, 2) NOT NULL,"
-                 "  l_returnflag    TEXT NOT NULL,"
-                 "  l_linestatus    TEXT NOT NULL,"
-                 "  l_shipdate      DATE NOT NULL,"
-                 "  l_commitdate    DATE NOT NULL,"
-                 "  l_receiptdate   DATE NOT NULL,"
-                 "  l_shipinstruct  TEXT NOT NULL,"
-                 "  l_shipmode      TEXT NOT NULL,"
-                 "  l_comment       TEXT NOT NULL,"
-                 "  PRIMARY KEY (l_orderkey, l_linenumber)"
-                 ")")
-          .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE part ("
+                         "  p_partkey     BIGINT PRIMARY KEY,"
+                         "  p_name        TEXT NOT NULL,"
+                         "  p_mfgr        TEXT NOT NULL,"
+                         "  p_brand       TEXT NOT NULL,"
+                         "  p_type        TEXT NOT NULL,"
+                         "  p_size        INT NOT NULL,"
+                         "  p_container   TEXT NOT NULL,"
+                         "  p_retailprice NUMERIC(12, 2) NOT NULL,"
+                         "  p_comment     TEXT NOT NULL"
+                         ")")
+                  .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE lineitem ("
+                         "  l_orderkey      BIGINT NOT NULL,"
+                         "  l_partkey       BIGINT NOT NULL,"
+                         "  l_suppkey       BIGINT NOT NULL,"
+                         "  l_linenumber    INT NOT NULL,"
+                         "  l_quantity      NUMERIC(10, 2) NOT NULL,"
+                         "  l_extendedprice NUMERIC(12, 2) NOT NULL,"
+                         "  l_discount      NUMERIC(4, 2) NOT NULL,"
+                         "  l_tax           NUMERIC(4, 2) NOT NULL,"
+                         "  l_returnflag    TEXT NOT NULL,"
+                         "  l_linestatus    TEXT NOT NULL,"
+                         "  l_shipdate      DATE NOT NULL,"
+                         "  l_commitdate    DATE NOT NULL,"
+                         "  l_receiptdate   DATE NOT NULL,"
+                         "  l_shipinstruct  TEXT NOT NULL,"
+                         "  l_shipmode      TEXT NOT NULL,"
+                         "  l_comment       TEXT NOT NULL,"
+                         "  PRIMARY KEY (l_orderkey, l_linenumber)"
+                         ")")
+                  .ok());
   ASSERT_TRUE(
       s->Execute("INSERT INTO part VALUES "
                  "(1, 'Part_1', 'Manufacturer#1', 'Brand#23', 'STANDARD', 10, "
@@ -1325,7 +1355,8 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   // 2. Intermediate `LogicalProjection` with safe-to-prune and unsafe unused
   //    expressions below a 1-column root `LogicalProjection`.
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE prune_t (c0 INT PRIMARY KEY, c1 INT, c2 INT, c3 INT)")
+      s->Execute(
+           "CREATE TABLE prune_t (c0 INT PRIMARY KEY, c1 INT, c2 INT, c3 INT)")
           .ok());
   auto prune_tbl = db->catalog()->GetTable("public", "prune_t").value();
   const LogicalType int4{TypeId::INT4};
@@ -1333,15 +1364,15 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   const LogicalType float8{TypeId::FLOAT8};
 
   const uint64_t get_tbl = AllocateTableIndex();
-  auto get = std::make_unique<LogicalGet>(
-      prune_tbl, std::vector<uint32_t>{0u, 1u, 2u, 3u},
-      std::vector<ColumnSchema>{
-          {"c0", int4},
-          {"c1", int4},
-          {"c2", int4},
-          {"c3", int4},
-      },
-      get_tbl);
+  auto get = std::make_unique<LogicalGet>(prune_tbl,
+                                          std::vector<uint32_t>{0u, 1u, 2u, 3u},
+                                          std::vector<ColumnSchema>{
+                                              {"c0", int4},
+                                              {"c1", int4},
+                                              {"c2", int4},
+                                              {"c3", int4},
+                                          },
+                                          get_tbl);
   LogicalGet* get_ptr = get.get();
 
   const ScalarFunction* random_fn =
@@ -1356,14 +1387,14 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   mid_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
       ColumnBinding{get_tbl, 1}, int4, "c1"));
   // [2] unused CONSTANT (true) -> pruned
-  mid_exprs.push_back(std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+  mid_exprs.push_back(
+      std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
   // [3] unused PARAM ($1) -> pruned
   mid_exprs.push_back(std::make_unique<BoundParamExpr>(1u, int4));
   // [4] unused pure NULL_TEST (c2 IS NULL) -> pruned
   mid_exprs.push_back(std::make_unique<BoundNullTestExpr>(
-      NullTestOp::IS_NULL,
-      std::make_unique<BoundColumnRefExpr>(ColumnBinding{get_tbl, 2}, int4,
-                                           "c2")));
+      NullTestOp::IS_NULL, std::make_unique<BoundColumnRefExpr>(
+                               ColumnBinding{get_tbl, 2}, int4, "c2")));
   // [5] unused pure comparison/boolean (c2 = 1 AND true) -> pruned
   mid_exprs.push_back(std::make_unique<BoundBoolExpr>(
       BoolOp::AND,
@@ -1389,9 +1420,9 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
       std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
 
   std::vector<ColumnSchema> mid_schema{
-      {"c0", int4},     {"c1", int4},     {"k_true", bool_t},
-      {"p1", int4},     {"is_null", bool_t}, {"cmp_and", bool_t},
-      {"rnd", float8},  {"div0", int4},   {"add1", int4},
+      {"c0", int4},    {"c1", int4},        {"k_true", bool_t},
+      {"p1", int4},    {"is_null", bool_t}, {"cmp_and", bool_t},
+      {"rnd", float8}, {"div0", int4},      {"add1", int4},
   };
   const uint64_t mid_tbl = AllocateTableIndex();
   auto mid_proj = std::make_unique<LogicalProjection>(
@@ -1443,9 +1474,8 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   zero_exprs.push_back(
       std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
   zero_exprs.push_back(std::make_unique<BoundNullTestExpr>(
-      NullTestOp::IS_NULL,
-      std::make_unique<BoundColumnRefExpr>(ColumnBinding{get2_tbl, 1}, int4,
-                                           "c1")));
+      NullTestOp::IS_NULL, std::make_unique<BoundColumnRefExpr>(
+                               ColumnBinding{get2_tbl, 1}, int4, "c1")));
   auto zero_proj = std::make_unique<LogicalProjection>(
       std::move(zero_exprs),
       std::vector<ColumnSchema>{

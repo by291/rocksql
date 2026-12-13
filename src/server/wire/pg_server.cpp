@@ -23,6 +23,13 @@
 
 #include "server/wire/pg_server.hpp"
 
+#include <fcntl.h>
+#include <fmt/format.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <asio/as_tuple.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/co_spawn.hpp>
@@ -34,14 +41,7 @@
 #include <asio/local/stream_protocol.hpp>
 #include <asio/post.hpp>
 #include <asio/use_awaitable.hpp>
-#include <fcntl.h>
-#include <fmt/format.h>
-#include <pthread.h>
 #include "common/logging.hpp"
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -233,8 +233,8 @@ struct PgServer::Impl {
     const std::string bind_host = host_.empty() ? "127.0.0.1" : host_;
     const std::string service = std::to_string(port_);
 
-    auto endpoints = resolver.resolve(
-        bind_host, service, asio::ip::tcp::resolver::passive, ec);
+    auto endpoints = resolver.resolve(bind_host, service,
+                                      asio::ip::tcp::resolver::passive, ec);
     if (ec) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
                             "resolve({}:{}) failed: {}", bind_host, service,
@@ -333,12 +333,11 @@ struct PgServer::Impl {
           SqlState::INTERNAL_ERROR,
           "unix socket path '{}' ({} bytes) exceeds OS sun_path limit ({} "
           "bytes)",
-          socket_path, socket_path.size(),
-          sizeof(sockaddr_un::sun_path) - 1);
+          socket_path, socket_path.size(), sizeof(sockaddr_un::sun_path) - 1);
     }
 
     // Use `lstat()` so symlinks are never followed or misclassified as sockets.
-    struct stat st {};
+    struct stat st{};
     if (::lstat(socket_path.c_str(), &st) == 0) {
       if (!S_ISSOCK(st.st_mode)) {
         return Status::Errorf(
@@ -383,8 +382,8 @@ struct PgServer::Impl {
 
       if (rc == 0) {
         return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "unix socket '{}' is already in use ({})", socket_path,
+            SqlState::INTERNAL_ERROR, "unix socket '{}' is already in use ({})",
+            socket_path,
             asio::error_code(asio::error::address_in_use).message());
       }
 
@@ -393,34 +392,31 @@ struct PgServer::Impl {
           connect_err == EINPROGRESS || connect_err == EALREADY ||
           connect_err == EISCONN) {
         return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "unix socket '{}' is already in use ({})", socket_path,
+            SqlState::INTERNAL_ERROR, "unix socket '{}' is already in use ({})",
+            socket_path,
             asio::error_code(asio::error::address_in_use).message());
       }
 
       if (connect_err != ECONNREFUSED) {
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "failed to probe existing unix socket '{}': {}", socket_path,
-            std::strerror(connect_err));
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "failed to probe existing unix socket '{}': {}",
+                              socket_path, std::strerror(connect_err));
       }
 
       // `ECONNREFUSED` proves no live process is listening on this socket;
       // safe to unlink the stale inode before rebinding.
       if (::unlink(socket_path.c_str()) != 0) {
         const int unlink_err = errno;
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "failed to unlink stale unix socket '{}': {}", socket_path,
-            std::strerror(unlink_err));
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "failed to unlink stale unix socket '{}': {}",
+                              socket_path, std::strerror(unlink_err));
       }
     } else {
       const int lstat_err = errno;
       if (lstat_err != ENOENT) {
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "failed to stat unix socket path '{}': {}", socket_path,
-            std::strerror(lstat_err));
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "failed to stat unix socket path '{}': {}",
+                              socket_path, std::strerror(lstat_err));
       }
     }
 
@@ -454,10 +450,9 @@ struct PgServer::Impl {
     // local users on shared hosts from connecting via `/tmp/.s.PGSQL.<port>`.
     if (::chmod(socket_path.c_str(), 0700) != 0) {
       const int chmod_err = errno;
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "failed to chmod(0700) unix socket '{}': {}", socket_path,
-          std::strerror(chmod_err));
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to chmod(0700) unix socket '{}': {}",
+                            socket_path, std::strerror(chmod_err));
     }
 
     candidate.listen(asio::socket_base::max_listen_connections, step_ec);
@@ -566,7 +561,8 @@ struct PgServer::Impl {
   }
 
   ReactorShard& NextTargetShard() noexcept {
-    return *reactors_[next_reactor_idx_.fetch_add(1, std::memory_order_relaxed) %
+    return *reactors_[next_reactor_idx_.fetch_add(1,
+                                                  std::memory_order_relaxed) %
                       reactors_.size()];
   }
 
@@ -580,11 +576,10 @@ struct PgServer::Impl {
     (void)PgWire::DisableSigpipe(sock.native_handle());
 
     if (!TryReserveConnectionSlot()) {
-      RSQL_LOG(AUDIT, WARN, "connection_rejected_max_limit",
-               KV("peer", peer_addr),
-               KV("active",
-                  active_connections_.load(std::memory_order_relaxed)),
-               KV("max", max_connections_));
+      RSQL_LOG(
+          AUDIT, WARN, "connection_rejected_max_limit", KV("peer", peer_addr),
+          KV("active", active_connections_.load(std::memory_order_relaxed)),
+          KV("max", max_connections_));
       (void)ShutdownAndCloseSocket(sock);
       return;
     }
@@ -606,61 +601,60 @@ struct PgServer::Impl {
     const uint32_t secret_key = NextSecretKey();
 
     try {
-      asio::post(
-          *shard.io_ctx,
-          [this, &shard, stream = std::move(stream), backend_pid, secret_key,
-           peer_addr = std::move(peer_addr)]() mutable {
-            // Re-check shutdown on the target reactor thread so a socket that
-            // crossed paths with `Stop()` drops cleanly without spawning an
-            // uninterruptible coroutine.
-            if (stop_requested_.load(std::memory_order_acquire) ||
-                shard.shutdown_posted_) {
-              if (stream) {
-                (void)ShutdownAndCloseSocket(*stream);
-              }
-              ReleaseConnectionSlot();
-              shard.MaybeReleaseWorkGuard();
-              return;
-            }
+      asio::post(*shard.io_ctx, [this, &shard, stream = std::move(stream),
+                                 backend_pid, secret_key,
+                                 peer_addr = std::move(peer_addr)]() mutable {
+        // Re-check shutdown on the target reactor thread so a socket that
+        // crossed paths with `Stop()` drops cleanly without spawning an
+        // uninterruptible coroutine.
+        if (stop_requested_.load(std::memory_order_acquire) ||
+            shard.shutdown_posted_) {
+          if (stream) {
+            (void)ShutdownAndCloseSocket(*stream);
+          }
+          ReleaseConnectionSlot();
+          shard.MaybeReleaseWorkGuard();
+          return;
+        }
 
-            shard.active_sockets_.emplace(backend_pid, stream);
+        shard.active_sockets_.emplace(backend_pid, stream);
 
-            try {
-              asio::co_spawn(
-                  *shard.io_ctx,
-                  [this, &shard, stream, backend_pid, secret_key,
-                   peer_addr = std::move(peer_addr)]() mutable
-                      -> asio::awaitable<void> {
-                    ScopeExit on_conn_exit(
-                        [this, &shard, stream, backend_pid]() noexcept {
-                          shard.active_sockets_.erase(backend_pid);
-                          // Release slot BEFORE closing socket so a client
-                          // observing EOF immediately sees the freed capacity.
-                          ReleaseConnectionSlot();
-                          if (stream && stream->is_open()) {
-                            asio::error_code close_ec;
-                            stream->close(close_ec);
-                          }
-                          shard.MaybeReleaseWorkGuard();
-                        });
+        try {
+          asio::co_spawn(
+              *shard.io_ctx,
+              [this, &shard, stream, backend_pid, secret_key,
+               peer_addr =
+                   std::move(peer_addr)]() mutable -> asio::awaitable<void> {
+                ScopeExit on_conn_exit(
+                    [this, &shard, stream, backend_pid]() noexcept {
+                      shard.active_sockets_.erase(backend_pid);
+                      // Release slot BEFORE closing socket so a client
+                      // observing EOF immediately sees the freed capacity.
+                      ReleaseConnectionSlot();
+                      if (stream && stream->is_open()) {
+                        asio::error_code close_ec;
+                        stream->close(close_ec);
+                      }
+                      shard.MaybeReleaseWorkGuard();
+                    });
 
-                    co_await PgConnection::Serve(
-                        stream, backend_pid, secret_key, std::move(peer_addr),
-                        db_, *scheduler_, stop_requested_,
-                        shard.inflight_tracker, shard.io_counters);
-                  },
-                  asio::detached);
-            } catch (const std::exception& ex) {
-              RSQL_LOG(OPS, ERROR, "connection_spawn_failed",
-                       KV("conn_id", backend_pid), KV("msg", ex.what()));
-              shard.active_sockets_.erase(backend_pid);
-              ReleaseConnectionSlot();
-              if (stream) {
-                (void)ShutdownAndCloseSocket(*stream);
-              }
-              shard.MaybeReleaseWorkGuard();
-            }
-          });
+                co_await PgConnection::Serve(
+                    stream, backend_pid, secret_key, std::move(peer_addr), db_,
+                    *scheduler_, stop_requested_, shard.inflight_tracker,
+                    shard.io_counters);
+              },
+              asio::detached);
+        } catch (const std::exception& ex) {
+          RSQL_LOG(OPS, ERROR, "connection_spawn_failed",
+                   KV("conn_id", backend_pid), KV("msg", ex.what()));
+          shard.active_sockets_.erase(backend_pid);
+          ReleaseConnectionSlot();
+          if (stream) {
+            (void)ShutdownAndCloseSocket(*stream);
+          }
+          shard.MaybeReleaseWorkGuard();
+        }
+      });
     } catch (const std::exception& ex) {
       RSQL_LOG(OPS, ERROR, "connection_dispatch_failed",
                KV("conn_id", backend_pid), KV("msg", ex.what()));
@@ -820,7 +814,9 @@ PgServer::PgServer(Database* db, std::string host, uint16_t port,
                                    max_connections, max_worker_threads,
                                    io_threads, std::move(unix_socket_dir))) {}
 
-PgServer::~PgServer() { Stop(); }
+PgServer::~PgServer() {
+  Stop();
+}
 
 Status PgServer::Start() {
   std::lock_guard<std::mutex> lock(impl_->lifecycle_mu_);
@@ -879,8 +875,8 @@ Status PgServer::Start() {
   if (impl_->requested_worker_threads_ > 0 ||
       impl_->requested_max_worker_threads_ > 0) {
     const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
-        impl_->db_->config(), /*hw_threads=*/0, impl_->requested_worker_threads_,
-        impl_->requested_max_worker_threads_);
+        impl_->db_->config(), /*hw_threads=*/0,
+        impl_->requested_worker_threads_, impl_->requested_max_worker_threads_);
     impl_->db_->resource_scheduler()->ReconfigureLimits(resolved);
     impl_->worker_threads_ = resolved.compute_cores;
     impl_->max_worker_threads_ = resolved.max_threads;
@@ -1083,9 +1079,9 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
     return;
   }
 
-  const uint32_t secret_key =
-      (backend_pid ^ 0x524f434bU) != 0 ? (backend_pid ^ 0x524f434bU)
-                                       : 0x12345678u;
+  const uint32_t secret_key = (backend_pid ^ 0x524f434bU) != 0
+                                  ? (backend_pid ^ 0x524f434bU)
+                                  : 0x12345678u;
 
   auto work_guard = asio::make_work_guard(test_io);
   asio::co_spawn(
@@ -1102,10 +1098,9 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
           work_guard.reset();
         });
 
-        co_await PgConnection::Serve(stream, backend_pid, secret_key,
-                                     "socketpair", impl_->db_, *sched,
-                                     test_stop, tracker,
-                                     impl_->test_io_counters_);
+        co_await PgConnection::Serve(
+            stream, backend_pid, secret_key, "socketpair", impl_->db_, *sched,
+            test_stop, tracker, impl_->test_io_counters_);
       },
       asio::detached);
 
@@ -1113,7 +1108,9 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
   tracker->WaitDrained();
 }
 
-uint16_t PgServer::bound_port() const noexcept { return impl_->bound_port_; }
+uint16_t PgServer::bound_port() const noexcept {
+  return impl_->bound_port_;
+}
 
 uint32_t PgServer::worker_threads() const noexcept {
   return impl_->worker_threads_;
@@ -1127,7 +1124,9 @@ uint32_t PgServer::max_connections() const noexcept {
   return impl_->max_connections_;
 }
 
-uint32_t PgServer::io_threads() const noexcept { return impl_->io_threads_; }
+uint32_t PgServer::io_threads() const noexcept {
+  return impl_->io_threads_;
+}
 
 std::string PgServer::unix_socket_path() const {
   std::lock_guard<std::mutex> path_lock(impl_->unix_socket_path_mu_);

@@ -91,10 +91,10 @@ struct DmlReturningState {
   uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
 
-  explicit DmlReturningState(
-      std::vector<LogicalType> types = {}, const ExecContext* ctx = nullptr,
-      detail::PipelineTelemetryTable* tel = nullptr,
-      const PhysicalPlanNode* node = nullptr);
+  explicit DmlReturningState(std::vector<LogicalType> types = {},
+                             const ExecContext* ctx = nullptr,
+                             detail::PipelineTelemetryTable* tel = nullptr,
+                             const PhysicalPlanNode* node = nullptr);
   ~DmlReturningState() noexcept;
 
   DmlReturningState(const DmlReturningState&) = delete;
@@ -160,14 +160,14 @@ class DmlReturningSource final : public PhysicalSource {
 // only inserted/updated rows to `returning_state_` (if requested).
 class PhysicalInsert final : public PhysicalSink {
  public:
-  PhysicalInsert(
-      std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
-      Catalog* catalog,
-      std::shared_ptr<DmlReturningState> returning_state = nullptr,
-      std::optional<PhysicalOnConflict> on_conflict = std::nullopt,
-      const ExecContext* exec_ctx = nullptr,
-      std::vector<PhysicalCheckConstraint> check_constraints = {},
-      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs = nullptr);
+  PhysicalInsert(std::shared_ptr<const TableCatalogEntry> table,
+                 Transaction* txn, Catalog* catalog,
+                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
+                 std::optional<PhysicalOnConflict> on_conflict = std::nullopt,
+                 const ExecContext* exec_ctx = nullptr,
+                 std::vector<PhysicalCheckConstraint> check_constraints = {},
+                 std::shared_ptr<const PhysicalFkCascadeExprMap>
+                     fk_cascade_exprs = nullptr);
   ~PhysicalInsert() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -241,15 +241,14 @@ class PhysicalUpdate final : public PhysicalSink {
       std::vector<uint32_t> extra_returning_col_slots = {},
       std::vector<PhysicalCheckConstraint> check_constraints = {},
       Catalog* catalog = nullptr,
-      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs = nullptr);
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
+          nullptr);
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] uint64_t rows_updated() const noexcept {
-    return rows_updated_;
-  }
+  [[nodiscard]] uint64_t rows_updated() const noexcept { return rows_updated_; }
 
  private:
   struct UpdatePlanBuffer;
@@ -258,8 +257,7 @@ class PhysicalUpdate final : public PhysicalSink {
                                            std::vector<Vector>* out_vecs);
   [[nodiscard]] Status ApplyStreamingUpdateRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
-      std::vector<Value>* pk_vals,
-      std::span<const Value> extra_returning_vals,
+      std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals,
       std::string_view cached_old_pk_key = {});
   [[nodiscard]] Status EmitOrBufferRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
@@ -335,15 +333,14 @@ class PhysicalDelete final : public PhysicalSink {
       bool has_from_clause = false, std::vector<uint32_t> target_col_slots = {},
       std::vector<uint32_t> extra_returning_col_slots = {},
       Catalog* catalog = nullptr,
-      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs = nullptr);
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
+          nullptr);
   ~PhysicalDelete() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] uint64_t rows_deleted() const noexcept {
-    return rows_deleted_;
-  }
+  [[nodiscard]] uint64_t rows_deleted() const noexcept { return rows_deleted_; }
 
  private:
   std::shared_ptr<const TableCatalogEntry> table_;

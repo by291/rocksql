@@ -82,7 +82,9 @@ PhysicalValues::PhysicalValues(
   one_row_dummy_.SetCardinality(1);
 }
 
-PhysicalValues::~PhysicalValues() noexcept { Close(); }
+PhysicalValues::~PhysicalValues() noexcept {
+  Close();
+}
 
 void PhysicalValues::Close() noexcept {
   eval_vecs_.clear();
@@ -203,7 +205,8 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
       }
 
       if (cell->kind == PhysicalExprKind::CONSTANT) {
-        const Value& val = static_cast<const PhysicalConstantExpr&>(*cell).value;
+        const Value& val =
+            static_cast<const PhysicalConstantExpr&>(*cell).value;
         chunk->data(c).SetValue(out_row, val);
       } else {
         // Lazily initialize reusable 1-row evaluation vectors on the first
@@ -216,8 +219,8 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
         }
 
         eval_vecs_[c].Reset(1);
-        if (Status st = ExpressionExecutor::Evaluate(
-                *cell, one_row_dummy_, &eval_vecs_[c], exec_ctx_);
+        if (Status st = ExpressionExecutor::Evaluate(*cell, one_row_dummy_,
+                                                     &eval_vecs_[c], exec_ctx_);
             !st.ok()) {
           Close();
           return st;

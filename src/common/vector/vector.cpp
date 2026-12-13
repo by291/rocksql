@@ -13,14 +13,16 @@ namespace rocksql {
 namespace {
 
 VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
-  return VisitType(type.id, [capacity]<TypeId T>(TypeTag<T>) -> VectorBuffer::PayloadStorage {
-    using StorageT = typename TypeTraits<T>::VectorStorageType;
-    if constexpr (std::is_void_v<StorageT>) {
-      return std::monostate{};
-    } else {
-      return std::vector<StorageT>(capacity);
-    }
-  });
+  return VisitType(
+      type.id,
+      [capacity]<TypeId T>(TypeTag<T>) -> VectorBuffer::PayloadStorage {
+        using StorageT = typename TypeTraits<T>::VectorStorageType;
+        if constexpr (std::is_void_v<StorageT>) {
+          return std::monostate{};
+        } else {
+          return std::vector<StorageT>(capacity);
+        }
+      });
 }
 
 }  // namespace
@@ -151,9 +153,9 @@ void VectorBuffer::Reset(size_t new_capacity) {
 
   if (type.id == TypeId::ARRAY) {
     list_child_size = 0;
-    const size_t retain_cap =
-        (list_child_capacity > kStandardVectorSize * 4) ? 0
-                                                        : list_child_capacity;
+    const size_t retain_cap = (list_child_capacity > kStandardVectorSize * 4)
+                                  ? 0
+                                  : list_child_capacity;
     if (!list_child || list_child.use_count() > 1 ||
         list_child->HasSharedBuffer() || retain_cap == 0) {
       list_child = std::make_shared<Vector>(type.ArrayElemType(), retain_cap);
@@ -204,7 +206,8 @@ void VectorBuffer::EnsureCapacity(size_t required_capacity) {
     const auto& fields = type.StructFields();
     for (size_t i = 0; i < struct_children.size(); ++i) {
       if (struct_children[i].use_count() > 1) {
-        auto fresh = std::make_shared<Vector>(fields[i].type, required_capacity);
+        auto fresh =
+            std::make_shared<Vector>(fields[i].type, required_capacity);
         const size_t copy_n = struct_children[i]->capacity();
         for (size_t r = 0; r < copy_n; ++r) {
           fresh->CopySlotFrom(r, *struct_children[i], r);
@@ -316,8 +319,7 @@ void Vector::ToUnifiedFormat(size_t count, UnifiedVectorFormat* out) const {
   if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID) {
     out->all_valid = false;
   } else if (vector_type_ == VectorType::CONSTANT) {
-    out->all_valid =
-        (buffer_->capacity > 0) && buffer_->validity.RowIsValid(0);
+    out->all_valid = (buffer_->capacity > 0) && buffer_->validity.RowIsValid(0);
   } else {
     out->all_valid = buffer_->validity.AllValid();
   }
@@ -527,7 +529,8 @@ Value Vector::GetValue(size_t idx) const {
       return Traits::MakeValue(
           type_, std::get<std::vector<StorageT>>(buffer_->data)[phys]);
     } else if constexpr (T == TypeId::ARRAY) {
-      const ListEntry le = std::get<std::vector<ListEntry>>(buffer_->data)[phys];
+      const ListEntry le =
+          std::get<std::vector<ListEntry>>(buffer_->data)[phys];
       std::vector<Value> elems;
       elems.reserve(le.length);
       for (uint32_t k = 0; k < le.length; ++k) {
@@ -586,8 +589,7 @@ void Vector::SetValue(size_t idx, const Value& v) {
 
 bool Vector::GetBool(size_t idx) const noexcept {
   assert(type_.id == TypeId::BOOLEAN);
-  return std::get<std::vector<uint8_t>>(
-             buffer_->data)[PhysicalIndex(idx)] != 0;
+  return std::get<std::vector<uint8_t>>(buffer_->data)[PhysicalIndex(idx)] != 0;
 }
 
 int32_t Vector::GetInt4(size_t idx) const noexcept {

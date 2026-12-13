@@ -163,9 +163,8 @@ std::optional<InljExtractedPred> TryExtractInljPredicate(
   };
 
   if (const auto* lc = is_inner_col_ref(bin.left.get());
-      lc != nullptr &&
-      IsValidInljBoundExpr(*bin.right, outer_bindings, inner.table_index,
-                           &uses_outer)) {
+      lc != nullptr && IsValidInljBoundExpr(*bin.right, outer_bindings,
+                                            inner.table_index, &uses_outer)) {
     inner_col = lc;
     bound_expr = bin.right.get();
   } else if (const auto* rc = is_inner_col_ref(bin.right.get());
@@ -249,7 +248,8 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   std::vector<std::optional<InljExtractedPred>> inlj_preds;
   inlj_preds.reserve(tagged.size());
   for (const TaggedConjunct& tc : tagged) {
-    inlj_preds.push_back(TryExtractInljPredicate(*tc.expr, inner, outer_bindings));
+    inlj_preds.push_back(
+        TryExtractInljPredicate(*tc.expr, inner, outer_bindings));
   }
 
   std::optional<InljCandidateResult> best;
@@ -257,7 +257,8 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
     std::vector<uint32_t> key_cols;
     if (!idx_opt.has_value()) {
-      if (inner.table->has_hidden_rowid || inner.table->pk_col_indices.empty()) {
+      if (inner.table->has_hidden_rowid ||
+          inner.table->pk_col_indices.empty()) {
         return;
       }
       key_cols = inner.table->pk_col_indices;
@@ -389,9 +390,9 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     } else {
       double matched = outer_est.rows * per_probe_rows;
       if (!inner_res_list.empty() || !join_res_list.empty()) {
-        matched *= std::pow(CostModel::kDefaultOtherSelectivity,
-                            static_cast<double>(inner_res_list.size() +
-                                                join_res_list.size()));
+        matched *= std::pow(
+            CostModel::kDefaultOtherSelectivity,
+            static_cast<double>(inner_res_list.size() + join_res_list.size()));
       }
       if (effective_jt == JoinType::LEFT) {
         out_rows = std::max(outer_est.rows, matched);

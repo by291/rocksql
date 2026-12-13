@@ -267,14 +267,14 @@ TEST(StorageExecBkaIntegrationTest,
     ExecOk(sess, "UPDATE inner_t SET body = 'ryow_42' WHERE id = 42");
     ExecOk(sess, "DELETE FROM inner_t WHERE id = 25");
 
-    QueryResult ryow_res = ExecQuery(
-        sess,
-        "SELECT o.oid, i.body FROM outer_t o LEFT JOIN inner_t i "
-        "ON o.fk_id = i.id WHERE o.oid IN (5, 6, 7) ORDER BY o.oid");
+    QueryResult ryow_res =
+        ExecQuery(sess,
+                  "SELECT o.oid, i.body FROM outer_t o LEFT JOIN inner_t i "
+                  "ON o.fk_id = i.id WHERE o.oid IN (5, 6, 7) ORDER BY o.oid");
     ASSERT_EQ(ryow_res.rows.size(), 3u);
-    EXPECT_TRUE(ryow_res.rows[0][1].IsNull());           // oid=5 -> id=25 del
-    EXPECT_EQ(ryow_res.rows[1][1].GetText(), "ryow_42"); // oid=6 -> id=42 upd
-    EXPECT_EQ(ryow_res.rows[2][1].GetText(), "ryow_42"); // oid=7 -> dup key
+    EXPECT_TRUE(ryow_res.rows[0][1].IsNull());            // oid=5 -> id=25 del
+    EXPECT_EQ(ryow_res.rows[1][1].GetText(), "ryow_42");  // oid=6 -> id=42 upd
+    EXPECT_EQ(ryow_res.rows[2][1].GetText(), "ryow_42");  // oid=7 -> dup key
 
     ExecOk(sess, "ROLLBACK");
     ExecOk(sess, "RESET enable_hashjoin");
@@ -289,10 +289,10 @@ TEST(StorageExecBkaIntegrationTest,
     ExecOk(s1, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     ExecOk(s2, "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-    QueryResult r1 = ExecQuery(
-        s1, "SELECT id, body FROM inner_t WHERE id IN (10, 20)");
-    QueryResult r2 = ExecQuery(
-        s2, "SELECT id, body FROM inner_t WHERE id IN (30, 40)");
+    QueryResult r1 =
+        ExecQuery(s1, "SELECT id, body FROM inner_t WHERE id IN (10, 20)");
+    QueryResult r2 =
+        ExecQuery(s2, "SELECT id, body FROM inner_t WHERE id IN (30, 40)");
     ASSERT_EQ(r1.rows.size(), 2u);
     ASSERT_EQ(r2.rows.size(), 2u);
 
@@ -327,13 +327,14 @@ TEST(StorageExecBkaIntegrationTest,
          "  meta JSONB NOT NULL,"
          "  raw_blob BYTEA NOT NULL"
          ")");
-  ExecOk(sess,
-         "INSERT INTO wide_docs "
-         "SELECT g, g % 50, "
-         "  'doc_' || g::TEXT || '_' || repeat('x', 120), "
-         "  ('{\"id\":' || g::TEXT || ',\"b\":' || (g % 50)::TEXT || '}')::JSONB, "
-         "  ('blob_' || g::TEXT)::BYTEA "
-         "FROM generate_series(1, 4500) AS g");
+  ExecOk(
+      sess,
+      "INSERT INTO wide_docs "
+      "SELECT g, g % 50, "
+      "  'doc_' || g::TEXT || '_' || repeat('x', 120), "
+      "  ('{\"id\":' || g::TEXT || ',\"b\":' || (g % 50)::TEXT || '}')::JSONB, "
+      "  ('blob_' || g::TEXT)::BYTEA "
+      "FROM generate_series(1, 4500) AS g");
 
   ExecOk(sess, "CREATE TABLE small_buckets (b INT PRIMARY KEY, label TEXT)");
   ExecOk(sess,
@@ -390,8 +391,8 @@ TEST(StorageExecBkaIntegrationTest,
 
   // 2c. Zero-column fused filter (`WHERE 1 = 0`, `early_targets.empty()`).
   {
-    QueryResult empty = ExecQuery(
-        sess, "SELECT id, big_text, meta FROM wide_docs WHERE 1 = 0");
+    QueryResult empty =
+        ExecQuery(sess, "SELECT id, big_text, meta FROM wide_docs WHERE 1 = 0");
     EXPECT_TRUE(empty.rows.empty());
   }
 
@@ -453,7 +454,8 @@ TEST(StorageExecBkaIntegrationTest,
 // 3. PK-Prefix Min/Max RF Range Narrowing Across Flushed Multi-SST Tables
 // =============================================================================
 
-TEST(StorageExecBkaIntegrationTest, PkPrefixRuntimeFilterRangeNarrowingAcrossFlushedSsts) {
+TEST(StorageExecBkaIntegrationTest,
+     PkPrefixRuntimeFilterRangeNarrowingAcrossFlushedSsts) {
   ScopedDbDir dir("rocksql_p5_1b_int_pk_rf_narrow");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);

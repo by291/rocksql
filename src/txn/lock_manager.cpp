@@ -759,10 +759,11 @@ void LockManager::RefreshWfgAndNotifyContended(
   }
 }
 
-void LockManager::UndoEntryLocked(
-    State& state, TxnShard& txn_shard, TxnLockState& txn, uint64_t txn_id,
-    const LockUndoEntry& entry, std::vector<ContendedKeyRef>* contended_keys,
-    std::vector<size_t>* strong_decrements) {
+void LockManager::UndoEntryLocked(State& state, TxnShard& txn_shard,
+                                  TxnLockState& txn, uint64_t txn_id,
+                                  const LockUndoEntry& entry,
+                                  std::vector<ContendedKeyRef>* contended_keys,
+                                  std::vector<size_t>* strong_decrements) {
   // Tuple undo entries superseded by a row-to-table escalation are marked
   // `skipped = true` in-place so all raw undo marks remain exact.
   if (entry.skipped) {
@@ -1163,9 +1164,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     if ((prev_intent_mask & LockDominatedByMask(intent_mode)) == 0) {
       table_data_key = EncodeTableDataLockKey(table_id);
       const size_t strong_bucket = StrongLockBucketIndex(table_data_key);
-      const bool strong_idle =
-          (state_->strong_lock_counts_[strong_bucket].load(
-               std::memory_order_seq_cst) == 0);
+      const bool strong_idle = (state_->strong_lock_counts_[strong_bucket].load(
+                                    std::memory_order_seq_cst) == 0);
 
       if (strong_idle) {
         TxnLockState& txn = (txn_it != txn_shard.txns.end())
@@ -1178,17 +1178,16 @@ Result<LockAcquireOutcome> LockManager::Acquire(
         if (!txn.held_locks.contains(table_data_key)) {
           if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
               fp_idx.has_value()) {
-            txn.fp_slots_[*fp_idx].mode_mask =
-                static_cast<uint8_t>(txn.fp_slots_[*fp_idx].mode_mask |
-                                     intent_bit);
+            txn.fp_slots_[*fp_idx].mode_mask = static_cast<uint8_t>(
+                txn.fp_slots_[*fp_idx].mode_mask | intent_bit);
             txn.row_locks_by_table[table_id].intent_mask =
                 static_cast<uint8_t>(prev_intent_mask | intent_bit);
             AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
             intent_acquired_here = true;
           } else if (txn.fp_count_ < kFastPathSlots) {
-            txn.fp_slots_[txn.fp_count_++] = FastPathSlot{
-                table_data_key, table_id, LockResourceKind::RELATION,
-                intent_bit};
+            txn.fp_slots_[txn.fp_count_++] =
+                FastPathSlot{table_data_key, table_id,
+                             LockResourceKind::RELATION, intent_bit};
             txn.row_locks_by_table[table_id].intent_mask =
                 static_cast<uint8_t>(prev_intent_mask | intent_bit);
             AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
@@ -1421,10 +1420,9 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     }
 
     if (CanGrantLocked(bucket_it->second, txn_id, mode)) {
-      hot_upgrade_with_waiters =
-          GrantLockLocked(*state_, txn_shard, bucket_it->second, txn_id,
-                          session_pid, table_id, kind, logical_key, mode,
-                          grant_ctx);
+      hot_upgrade_with_waiters = GrantLockLocked(
+          *state_, txn_shard, bucket_it->second, txn_id, session_pid, table_id,
+          kind, logical_key, mode, grant_ctx);
       if (!hot_upgrade_with_waiters) {
         return LockAcquireOutcome::ACQUIRED;
       }
@@ -1466,9 +1464,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       activity, [weak = std::weak_ptr<State>(state_), key_shard_idx]() {
         if (auto s = weak.lock()) {
           KeyShard& shard = s->key_shards[key_shard_idx];
-          {
-            std::lock_guard<std::mutex> g(shard.mu);
-          }
+          { std::lock_guard<std::mutex> g(shard.mu); }
           shard.cv.notify_all();
         }
       });
@@ -1508,10 +1504,9 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   }
 
   if (CanGrantLocked(initial_it->second, txn_id, mode)) {
-    const bool expanded =
-        GrantLockLocked(*state_, txn_shard, initial_it->second, txn_id,
-                        session_pid, table_id, kind, logical_key, mode,
-                        grant_ctx);
+    const bool expanded = GrantLockLocked(
+        *state_, txn_shard, initial_it->second, txn_id, session_pid, table_id,
+        kind, logical_key, mode, grant_ctx);
     if (expanded) {
       RefreshBucketWaitersWfgLocked(*state_, initial_it->second);
     }
@@ -1556,11 +1551,10 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
                       static_cast<int64_t>(table_id),
                       static_cast<int64_t>(lock_timeout_ms),
                       static_cast<int64_t>(first_blocker));
-    RSQL_LOG(TXN, WARN, "lock_timeout", KV("txn_id", txn_id),
-             KV("pid", session_pid), KV("table_id", table_id),
-             KV("mode", RowLockModeName(mode)),
-             KV("timeout_ms", lock_timeout_ms),
-             KV("blocker_txn_id", first_blocker));
+    RSQL_LOG(
+        TXN, WARN, "lock_timeout", KV("txn_id", txn_id), KV("pid", session_pid),
+        KV("table_id", table_id), KV("mode", RowLockModeName(mode)),
+        KV("timeout_ms", lock_timeout_ms), KV("blocker_txn_id", first_blocker));
     return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
                          "canceling statement due to lock timeout");
   }

@@ -59,7 +59,8 @@ TEST(CommitWatermarkTrackerTest, InitialStateAndSequentialAllocation) {
   EXPECT_EQ(seeded.VisibleTs(), 45u);
 }
 
-TEST(CommitWatermarkTrackerTest, OutOfOrderCompletionHoldsWatermarkUntilGapCloses) {
+TEST(CommitWatermarkTrackerTest,
+     OutOfOrderCompletionHoldsWatermarkUntilGapCloses) {
   CommitWatermarkTracker tracker(0);
 
   const Result<uint64_t> s1 = tracker.AllocateBatch(1);  // [1, 1]
@@ -86,7 +87,8 @@ TEST(CommitWatermarkTrackerTest, OutOfOrderCompletionHoldsWatermarkUntilGapClose
   EXPECT_EQ(tracker.AllocatedTs(), 4u);
 }
 
-TEST(CommitWatermarkTrackerTest, RollbackOrSettleRewindsTailWithoutAdvancingVisibleTs) {
+TEST(CommitWatermarkTrackerTest,
+     RollbackOrSettleRewindsTailWithoutAdvancingVisibleTs) {
   CommitWatermarkTracker tracker(10);
 
   const Result<uint64_t> tail = tracker.AllocateBatch(3);  // [11, 13]
@@ -109,9 +111,9 @@ TEST(CommitWatermarkTrackerTest, RollbackOrSettleRewindsTailWithoutAdvancingVisi
   EXPECT_EQ(tracker.VisibleTs(), 11u);
 
   // Tail rewind also preserves earlier out-of-order watermark blocks.
-  const Result<uint64_t> blocker = tracker.AllocateBatch(1);  // [12, 12]
-  const Result<uint64_t> middle = tracker.AllocateBatch(2);   // [13, 14]
-  const Result<uint64_t> new_tail = tracker.AllocateBatch(2); // [15, 16]
+  const Result<uint64_t> blocker = tracker.AllocateBatch(1);   // [12, 12]
+  const Result<uint64_t> middle = tracker.AllocateBatch(2);    // [13, 14]
+  const Result<uint64_t> new_tail = tracker.AllocateBatch(2);  // [15, 16]
   ASSERT_TRUE(blocker.ok() && middle.ok() && new_tail.ok());
 
   EXPECT_EQ(tracker.Complete(middle.value(), 2), 11u);
@@ -264,7 +266,8 @@ TEST(CommitWatermarkTrackerTest, MultiThreadedOutOfOrderStress) {
   EXPECT_EQ(tracker.VisibleTs(), expected);
 }
 
-TEST(CommitWatermarkTrackerTest, CompleteContiguousAdvancesAtomicallyOverBothSpans) {
+TEST(CommitWatermarkTrackerTest,
+     CompleteContiguousAdvancesAtomicallyOverBothSpans) {
   CommitWatermarkTracker tracker(10);
 
   // Allocate adjacent spans [11, 11] (aborted commit_ts) and [12, 12]

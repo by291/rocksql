@@ -254,10 +254,9 @@ Result<std::unique_ptr<BoundExpr>> BindTextBinaryOp(
   const bool rhs_ok =
       rhs_type.id == TypeId::TEXT || rhs_type.id == TypeId::SQL_NULL;
   if (!lhs_ok || !rhs_ok) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + lhs_type.Name() + " " +
-            BinaryOpSymbol(op) + " " + rhs_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + lhs_type.Name() + " " +
+                             BinaryOpSymbol(op) + " " + rhs_type.Name());
   }
 
   lhs = EnsureCast(std::move(lhs), text_type);
@@ -307,16 +306,15 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
         rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
       } else if (rhs->return_type.id != TypeId::TEXT &&
                  rhs->return_type.id != TypeId::INT4) {
-        return Status::Error(
-            SqlState::UNDEFINED_FUNCTION,
-            "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
-                rhs->return_type.Name());
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator does not exist: JSONB " +
+                                 BinaryOpSymbol(bin.op) + " " +
+                                 rhs->return_type.Name());
       }
-      const LogicalType res_t = (bin.op == ast::BinaryOp::JSON_GET)
-                                    ? jsonb_t
-                                    : text_t;
-      return std::make_unique<BoundBinaryExpr>(
-          TranslateBinaryOp(bin.op), res_t, std::move(lhs), std::move(rhs));
+      const LogicalType res_t =
+          (bin.op == ast::BinaryOp::JSON_GET) ? jsonb_t : text_t;
+      return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op), res_t,
+                                               std::move(lhs), std::move(rhs));
     }
 
     case ast::BinaryOp::JSON_CONTAINS:
@@ -324,9 +322,9 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
       if (Status st = coerce_jsonb_side(rhs, *bin.right); !st.ok()) {
         return st;
       }
-      return std::make_unique<BoundBinaryExpr>(
-          TranslateBinaryOp(bin.op), LogicalType{TypeId::BOOLEAN},
-          std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
+                                               LogicalType{TypeId::BOOLEAN},
+                                               std::move(lhs), std::move(rhs));
     }
 
     case ast::BinaryOp::JSON_PATH:
@@ -345,22 +343,22 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
       if (takes_text_array && rhs->return_type.id == TypeId::ARRAY) {
         const LogicalType& elem = rhs->return_type.ArrayElemType();
         if (elem.id != TypeId::TEXT && elem.id != TypeId::SQL_NULL) {
-          return Status::Error(
-              SqlState::UNDEFINED_FUNCTION,
-              "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
-                  rhs->return_type.Name());
+          return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                               "operator does not exist: JSONB " +
+                                   BinaryOpSymbol(bin.op) + " " +
+                                   rhs->return_type.Name());
         }
         rhs = EnsureCast(std::move(rhs), text_arr_t);
       } else if (rhs->return_type.id == TypeId::TEXT) {
         // Legacy `TEXT` PG array literal (`'{a,b}'`) or `JSON_EXISTS` key.
       } else if (rhs->return_type.id == TypeId::SQL_NULL) {
-        rhs = EnsureCast(std::move(rhs),
-                         takes_text_array ? text_arr_t : text_t);
+        rhs =
+            EnsureCast(std::move(rhs), takes_text_array ? text_arr_t : text_t);
       } else {
-        return Status::Error(
-            SqlState::UNDEFINED_FUNCTION,
-            "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
-                rhs->return_type.Name());
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator does not exist: JSONB " +
+                                 BinaryOpSymbol(bin.op) + " " +
+                                 rhs->return_type.Name());
       }
 
       LogicalType res_t = LogicalType{TypeId::BOOLEAN};
@@ -370,8 +368,8 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
       } else if (bin.op == ast::BinaryOp::JSON_PATH_TEXT) {
         res_t = text_t;
       }
-      return std::make_unique<BoundBinaryExpr>(
-          TranslateBinaryOp(bin.op), res_t, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op), res_t,
+                                               std::move(lhs), std::move(rhs));
     }
 
     default:
@@ -483,9 +481,9 @@ Result<std::unique_ptr<BoundExpr>> BindTemporalBinaryOp(
   // 1. INTERVAL +/- INTERVAL -> INTERVAL.
   if ((bin.op == ast::BinaryOp::ADD || bin.op == ast::BinaryOp::SUB) &&
       l_cur.id == TypeId::INTERVAL && r_cur.id == TypeId::INTERVAL) {
-    return std::make_unique<BoundBinaryExpr>(
-        TranslateBinaryOp(bin.op), LogicalType{TypeId::INTERVAL},
-        std::move(lhs), std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
+                                             LogicalType{TypeId::INTERVAL},
+                                             std::move(lhs), std::move(rhs));
   }
 
   // 2. INTERVAL * numeric, numeric * INTERVAL, INTERVAL / numeric -> INTERVAL.
@@ -493,66 +491,66 @@ Result<std::unique_ptr<BoundExpr>> BindTemporalBinaryOp(
     if (l_cur.id == TypeId::INTERVAL &&
         (r_cur.IsNumeric() || r_cur.id == TypeId::SQL_NULL)) {
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::FLOAT8});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::MUL, LogicalType{TypeId::INTERVAL}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::MUL,
+                                               LogicalType{TypeId::INTERVAL},
+                                               std::move(lhs), std::move(rhs));
     }
     if ((l_cur.IsNumeric() || l_cur.id == TypeId::SQL_NULL) &&
         r_cur.id == TypeId::INTERVAL) {
       lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::FLOAT8});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::MUL, LogicalType{TypeId::INTERVAL}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::MUL,
+                                               LogicalType{TypeId::INTERVAL},
+                                               std::move(lhs), std::move(rhs));
     }
   }
   if (bin.op == ast::BinaryOp::DIV && l_cur.id == TypeId::INTERVAL &&
       (r_cur.IsNumeric() || r_cur.id == TypeId::SQL_NULL)) {
     rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::FLOAT8});
-    return std::make_unique<BoundBinaryExpr>(
-        BinaryOp::DIV, LogicalType{TypeId::INTERVAL}, std::move(lhs),
-        std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(BinaryOp::DIV,
+                                             LogicalType{TypeId::INTERVAL},
+                                             std::move(lhs), std::move(rhs));
   }
 
   // 3. Point +/- INTERVAL and INTERVAL + Point.
   if (bin.op == ast::BinaryOp::ADD) {
     if (l_cur.id == TypeId::DATE && r_cur.id == TypeId::INTERVAL) {
       lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::TIMESTAMP});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, LogicalType{TypeId::TIMESTAMP}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD,
+                                               LogicalType{TypeId::TIMESTAMP},
+                                               std::move(lhs), std::move(rhs));
     }
     if (l_cur.id == TypeId::INTERVAL && r_cur.id == TypeId::DATE) {
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::TIMESTAMP});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, LogicalType{TypeId::TIMESTAMP}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD,
+                                               LogicalType{TypeId::TIMESTAMP},
+                                               std::move(lhs), std::move(rhs));
     }
     if ((l_cur.id == TypeId::TIMESTAMP || l_cur.id == TypeId::TIMESTAMPTZ) &&
         r_cur.id == TypeId::INTERVAL) {
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, l_cur, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD, l_cur,
+                                               std::move(lhs), std::move(rhs));
     }
     if (l_cur.id == TypeId::INTERVAL &&
         (r_cur.id == TypeId::TIMESTAMP || r_cur.id == TypeId::TIMESTAMPTZ)) {
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, r_cur, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD, r_cur,
+                                               std::move(lhs), std::move(rhs));
     }
     // DATE + INT4/INT8 and INT4/INT8 + DATE.
     if (l_cur.id == TypeId::DATE &&
         (r_cur.id == TypeId::INT4 || r_cur.id == TypeId::INT8 ||
          r_cur.id == TypeId::SQL_NULL)) {
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, LogicalType{TypeId::DATE}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD,
+                                               LogicalType{TypeId::DATE},
+                                               std::move(lhs), std::move(rhs));
     }
     if ((l_cur.id == TypeId::INT4 || l_cur.id == TypeId::INT8 ||
          l_cur.id == TypeId::SQL_NULL) &&
         r_cur.id == TypeId::DATE) {
       lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::INT4});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::ADD, LogicalType{TypeId::DATE}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::ADD,
+                                               LogicalType{TypeId::DATE},
+                                               std::move(lhs), std::move(rhs));
     }
   }
 
@@ -562,29 +560,29 @@ Result<std::unique_ptr<BoundExpr>> BindTemporalBinaryOp(
         (r_cur.id == TypeId::INT4 || r_cur.id == TypeId::INT8 ||
          r_cur.id == TypeId::SQL_NULL)) {
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::SUB, LogicalType{TypeId::DATE}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::SUB,
+                                               LogicalType{TypeId::DATE},
+                                               std::move(lhs), std::move(rhs));
     }
     // DATE - DATE -> INT4.
     if ((l_cur.id == TypeId::DATE || l_cur.id == TypeId::SQL_NULL) &&
         r_cur.id == TypeId::DATE) {
       lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::DATE});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::SUB, LogicalType{TypeId::INT4}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::SUB,
+                                               LogicalType{TypeId::INT4},
+                                               std::move(lhs), std::move(rhs));
     }
     // Point - INTERVAL -> TIMESTAMP / TIMESTAMPTZ.
     if (l_cur.id == TypeId::DATE && r_cur.id == TypeId::INTERVAL) {
       lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::TIMESTAMP});
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::SUB, LogicalType{TypeId::TIMESTAMP}, std::move(lhs),
-          std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::SUB,
+                                               LogicalType{TypeId::TIMESTAMP},
+                                               std::move(lhs), std::move(rhs));
     }
     if ((l_cur.id == TypeId::TIMESTAMP || l_cur.id == TypeId::TIMESTAMPTZ) &&
         r_cur.id == TypeId::INTERVAL) {
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::SUB, l_cur, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::SUB, l_cur,
+                                               std::move(lhs), std::move(rhs));
     }
     // TIMESTAMP / TIMESTAMPTZ - TIMESTAMP / TIMESTAMPTZ -> INTERVAL.
     if (is_temporal_point(l_cur.id) && is_temporal_point(r_cur.id)) {
@@ -599,10 +597,9 @@ Result<std::unique_ptr<BoundExpr>> BindTemporalBinaryOp(
     }
   }
 
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "operator does not exist: " + l_cur.Name() + " " +
-          BinaryOpSymbol(bin.op) + " " + r_cur.Name());
+  return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                       "operator does not exist: " + l_cur.Name() + " " +
+                           BinaryOpSymbol(bin.op) + " " + r_cur.Name());
 }
 
 // Binds arithmetic binary operators (`+`, `-`, `*`, `/`, `%`), propagating
@@ -610,8 +607,7 @@ Result<std::unique_ptr<BoundExpr>> BindTemporalBinaryOp(
 Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
     ast::BinaryOp op, std::unique_ptr<BoundExpr> lhs,
     std::unique_ptr<BoundExpr> rhs, ParamBindState* params) {
-  if (lhs->return_type.id == TypeId::SQL_NULL &&
-      rhs->return_type.IsNumeric()) {
+  if (lhs->return_type.id == TypeId::SQL_NULL && rhs->return_type.IsNumeric()) {
     PropagateParamType(lhs.get(), rhs->return_type, params,
                        /*allow_widen=*/false);
   } else if (rhs->return_type.id == TypeId::SQL_NULL &&
@@ -636,18 +632,16 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
   const bool lhs_ok = lhs_type.IsNumeric() || lhs_type.id == TypeId::SQL_NULL;
   const bool rhs_ok = rhs_type.IsNumeric() || rhs_type.id == TypeId::SQL_NULL;
   if (!lhs_ok || !rhs_ok) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + lhs_type.Name() + " " +
-            BinaryOpSymbol(op) + " " + rhs_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + lhs_type.Name() + " " +
+                             BinaryOpSymbol(op) + " " + rhs_type.Name());
   }
 
   const LogicalType common = CommonSuperType(lhs_type, rhs_type);
   if (common.id == TypeId::INVALID) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + lhs_type.Name() + " " +
-            BinaryOpSymbol(op) + " " + rhs_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + lhs_type.Name() + " " +
+                             BinaryOpSymbol(op) + " " + rhs_type.Name());
   }
 
   // PostgreSQL defines `%` (modulo) only on integral and numeric types,
@@ -700,25 +694,25 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
 
     LogicalType out_type;
     if (op == ast::BinaryOp::MUL) {
-      const uint8_t out_p = static_cast<uint8_t>(std::min<int>(
-          LogicalType::kMaxNumericPrecision,
-          static_cast<int>(p1) + static_cast<int>(p2)));
-      const uint8_t out_s = static_cast<uint8_t>(std::min<int>(
-          LogicalType::kMaxNumericPrecision,
-          static_cast<int>(s1) + static_cast<int>(s2)));
+      const uint8_t out_p = static_cast<uint8_t>(
+          std::min<int>(LogicalType::kMaxNumericPrecision,
+                        static_cast<int>(p1) + static_cast<int>(p2)));
+      const uint8_t out_s = static_cast<uint8_t>(
+          std::min<int>(LogicalType::kMaxNumericPrecision,
+                        static_cast<int>(s1) + static_cast<int>(s2)));
       out_type = LogicalType::Numeric(out_p, out_s);
     } else {
-      const uint8_t out_s = std::max<uint8_t>(
-          LogicalType::kDefaultNumericScale, std::max(s1, s2));
+      const uint8_t out_s = std::max<uint8_t>(LogicalType::kDefaultNumericScale,
+                                              std::max(s1, s2));
       const int int_digits = static_cast<int>(p1 - s1) + static_cast<int>(s2);
-      const uint8_t out_p = static_cast<uint8_t>(std::min<int>(
-          LogicalType::kMaxNumericPrecision,
-          int_digits + static_cast<int>(out_s)));
+      const uint8_t out_p = static_cast<uint8_t>(
+          std::min<int>(LogicalType::kMaxNumericPrecision,
+                        int_digits + static_cast<int>(out_s)));
       out_type = LogicalType::Numeric(out_p, out_s);
     }
 
-    return std::make_unique<BoundBinaryExpr>(
-        TranslateBinaryOp(op), out_type, std::move(lhs), std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(op), out_type,
+                                             std::move(lhs), std::move(rhs));
   }
 
   if (common.id != TypeId::SQL_NULL) {
@@ -726,8 +720,8 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
     rhs = EnsureCast(std::move(rhs), common);
   }
 
-  return std::make_unique<BoundBinaryExpr>(
-      TranslateBinaryOp(op), common, std::move(lhs), std::move(rhs));
+  return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(op), common,
+                                           std::move(lhs), std::move(rhs));
 }
 
 // Returns non-null `ast::FuncCallExpr*` iff `e` is a parser-synthesized
@@ -759,17 +753,20 @@ Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
     return std::make_unique<BoundConstantExpr>(Value::MakeBool(res));
   }
 
-  auto bind_pair = [&](ast::BinaryOp pair_op, const ast::Expr& a,
-                       const ast::Expr& b) -> Result<std::unique_ptr<BoundExpr>> {
+  auto bind_pair =
+      [&](ast::BinaryOp pair_op, const ast::Expr& a,
+          const ast::Expr& b) -> Result<std::unique_ptr<BoundExpr>> {
     if (const auto* ar = AsSyntacticRowExpr(&a); ar != nullptr) {
       if (const auto* br = AsSyntacticRowExpr(&b); br != nullptr) {
         return BindSyntacticRowComparison(pair_op, *ar, *br, ctx);
       }
     }
     auto bl = BindExpr(a, ctx);
-    if (!bl.ok()) return bl.status();
+    if (!bl.ok())
+      return bl.status();
     auto br = BindExpr(b, ctx);
-    if (!br.ok()) return br.status();
+    if (!br.ok())
+      return br.status();
     return BindComparisonPair(TranslateBinaryOp(pair_op),
                               BinaryOpSymbol(pair_op), std::move(bl.value()),
                               std::move(br.value()), &a, &b, ctx.params);
@@ -780,7 +777,8 @@ Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
     terms.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       auto t = bind_pair(op, *l_row.args[i], *r_row.args[i]);
-      if (!t.ok()) return t.status();
+      if (!t.ok())
+        return t.status();
       terms.push_back(std::move(t.value()));
     }
     if (terms.size() == 1) {
@@ -796,14 +794,17 @@ Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
       (op == ast::BinaryOp::LT || op == ast::BinaryOp::LE) ? ast::BinaryOp::LT
                                                            : ast::BinaryOp::GT;
   auto acc_res = bind_pair(op, *l_row.args[n - 1], *r_row.args[n - 1]);
-  if (!acc_res.ok()) return acc_res.status();
+  if (!acc_res.ok())
+    return acc_res.status();
   std::unique_ptr<BoundExpr> acc = std::move(acc_res.value());
 
   for (size_t i = n - 1; i-- > 0;) {
     auto strict_cmp = bind_pair(strict_op, *l_row.args[i], *r_row.args[i]);
-    if (!strict_cmp.ok()) return strict_cmp.status();
+    if (!strict_cmp.ok())
+      return strict_cmp.status();
     auto eq_cmp = bind_pair(ast::BinaryOp::EQ, *l_row.args[i], *r_row.args[i]);
-    if (!eq_cmp.ok()) return eq_cmp.status();
+    if (!eq_cmp.ok())
+      return eq_cmp.status();
 
     std::vector<std::unique_ptr<BoundExpr>> and_args;
     and_args.reserve(2);
@@ -880,32 +881,38 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
   if (IsComparisonOp(bin.op) && is_subscript_call(bin.right.get()) &&
       !is_subscript_call(bin.left.get())) {
     auto bound_lhs = BindExpr(*bin.left, ctx);
-    if (!bound_lhs.ok()) return bound_lhs.status();
+    if (!bound_lhs.ok())
+      return bound_lhs.status();
     lhs = std::move(bound_lhs.value());
     auto bound_rhs = BindExpr(*bin.right, ctx, lhs->return_type);
-    if (!bound_rhs.ok()) return bound_rhs.status();
+    if (!bound_rhs.ok())
+      return bound_rhs.status();
     rhs = std::move(bound_rhs.value());
   } else if (IsComparisonOp(bin.op) && is_subscript_call(bin.left.get()) &&
              !is_subscript_call(bin.right.get())) {
     auto bound_rhs = BindExpr(*bin.right, ctx);
-    if (!bound_rhs.ok()) return bound_rhs.status();
+    if (!bound_rhs.ok())
+      return bound_rhs.status();
     rhs = std::move(bound_rhs.value());
     auto bound_lhs = BindExpr(*bin.left, ctx, rhs->return_type);
-    if (!bound_lhs.ok()) return bound_lhs.status();
+    if (!bound_lhs.ok())
+      return bound_lhs.status();
     lhs = std::move(bound_lhs.value());
   } else {
     auto bound_lhs = BindExpr(*bin.left, ctx);
-    if (!bound_lhs.ok()) return bound_lhs.status();
+    if (!bound_lhs.ok())
+      return bound_lhs.status();
     auto bound_rhs = BindExpr(*bin.right, ctx);
-    if (!bound_rhs.ok()) return bound_rhs.status();
+    if (!bound_rhs.ok())
+      return bound_rhs.status();
     lhs = std::move(bound_lhs.value());
     rhs = std::move(bound_rhs.value());
   }
 
   if (IsComparisonOp(bin.op)) {
-    return BindComparisonPair(
-        TranslateBinaryOp(bin.op), BinaryOpSymbol(bin.op), std::move(lhs),
-        std::move(rhs), bin.left.get(), bin.right.get(), ctx.params);
+    return BindComparisonPair(TranslateBinaryOp(bin.op), BinaryOpSymbol(bin.op),
+                              std::move(lhs), std::move(rhs), bin.left.get(),
+                              bin.right.get(), ctx.params);
   }
 
   if ((bin.op == ast::BinaryOp::JSON_CONTAINS ||
@@ -926,17 +933,16 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     const LogicalType common =
         CommonSuperType(lhs->return_type, rhs->return_type);
     if (common.id != TypeId::ARRAY) {
-      return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                           "operator does not exist: " +
-                               lhs->return_type.Name() + " " +
-                               BinaryOpSymbol(bin.op) + " " +
-                               rhs->return_type.Name());
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + lhs->return_type.Name() + " " +
+              BinaryOpSymbol(bin.op) + " " + rhs->return_type.Name());
     }
     lhs = EnsureCast(std::move(lhs), common);
     rhs = EnsureCast(std::move(rhs), common);
-    return std::make_unique<BoundBinaryExpr>(
-        TranslateBinaryOp(bin.op), LogicalType{TypeId::BOOLEAN},
-        std::move(lhs), std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
+                                             LogicalType{TypeId::BOOLEAN},
+                                             std::move(lhs), std::move(rhs));
   }
 
   if (IsJsonbDedicatedOp(bin.op)) {
@@ -956,9 +962,9 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
         const ScalarFunction* fn =
             FunctionRegistry::Instance().LookupScalar(fn_name);
         if (fn == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "missing scalar function: " +
-                                   std::string(fn_name));
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "missing scalar function: " + std::string(fn_name));
         }
         std::vector<std::unique_ptr<BoundExpr>> args;
         args.reserve(2);
@@ -1020,10 +1026,10 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
           return make_arr_call("array_prepend", arr_t, std::move(lhs),
                                std::move(rhs));
         }
-        return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                             "operator does not exist: " +
-                                 lhs->return_type.Name() + " || " +
-                                 rhs->return_type.Name());
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + lhs->return_type.Name() + " || " +
+                rhs->return_type.Name());
       }
       if (lt == TypeId::ARRAY) {
         const LogicalType elem_t = lhs->return_type.ArrayElemType();
@@ -1034,10 +1040,10 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
         const LogicalType common_elem =
             CommonSuperType(elem_t, rhs->return_type);
         if (common_elem.id == TypeId::INVALID) {
-          return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                               "operator does not exist: " +
-                                   lhs->return_type.Name() + " || " +
-                                   rhs->return_type.Name());
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "operator does not exist: " + lhs->return_type.Name() + " || " +
+                  rhs->return_type.Name());
         }
         const LogicalType arr_t = LogicalType::Array(common_elem);
         lhs = EnsureCast(std::move(lhs), arr_t);
@@ -1051,13 +1057,12 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
           elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
         lhs = EnsureCast(std::move(lhs), elem_t);
       }
-      const LogicalType common_elem =
-          CommonSuperType(lhs->return_type, elem_t);
+      const LogicalType common_elem = CommonSuperType(lhs->return_type, elem_t);
       if (common_elem.id == TypeId::INVALID) {
-        return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                             "operator does not exist: " +
-                                 lhs->return_type.Name() + " || " +
-                                 rhs->return_type.Name());
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + lhs->return_type.Name() + " || " +
+                rhs->return_type.Name());
       }
       const LogicalType arr_t = LogicalType::Array(common_elem);
       lhs = EnsureCast(std::move(lhs), common_elem);
@@ -1087,15 +1092,15 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
            lhs->return_type.id != TypeId::SQL_NULL) ||
           (rhs->return_type.id != TypeId::JSONB &&
            rhs->return_type.id != TypeId::SQL_NULL)) {
-        return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                             "operator does not exist: " +
-                                 lhs->return_type.Name() + " || " +
-                                 rhs->return_type.Name());
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + lhs->return_type.Name() + " || " +
+                rhs->return_type.Name());
       }
       lhs = EnsureCast(std::move(lhs), jsonb_t);
       rhs = EnsureCast(std::move(rhs), jsonb_t);
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::CONCAT, jsonb_t, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::CONCAT, jsonb_t,
+                                               std::move(lhs), std::move(rhs));
     }
 
     if (lt == TypeId::BYTEA || rt == TypeId::BYTEA) {
@@ -1116,15 +1121,15 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
            lhs->return_type.id != TypeId::SQL_NULL) ||
           (rhs->return_type.id != TypeId::BYTEA &&
            rhs->return_type.id != TypeId::SQL_NULL)) {
-        return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                             "operator does not exist: " +
-                                 lhs->return_type.Name() + " || " +
-                                 rhs->return_type.Name());
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + lhs->return_type.Name() + " || " +
+                rhs->return_type.Name());
       }
       lhs = EnsureCast(std::move(lhs), bytea_t);
       rhs = EnsureCast(std::move(rhs), bytea_t);
-      return std::make_unique<BoundBinaryExpr>(
-          BinaryOp::CONCAT, bytea_t, std::move(lhs), std::move(rhs));
+      return std::make_unique<BoundBinaryExpr>(BinaryOp::CONCAT, bytea_t,
+                                               std::move(lhs), std::move(rhs));
     }
 
     return BindTextBinaryOp(bin.op, LogicalType{TypeId::TEXT}, std::move(lhs),
@@ -1142,13 +1147,13 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
     } else if (rhs->return_type.id != TypeId::TEXT &&
                rhs->return_type.id != TypeId::INT4) {
-      return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                           "operator does not exist: JSONB - " +
-                               rhs->return_type.Name());
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: JSONB - " + rhs->return_type.Name());
     }
-    return std::make_unique<BoundBinaryExpr>(
-        BinaryOp::SUB, LogicalType{TypeId::JSONB}, std::move(lhs),
-        std::move(rhs));
+    return std::make_unique<BoundBinaryExpr>(BinaryOp::SUB,
+                                             LogicalType{TypeId::JSONB},
+                                             std::move(lhs), std::move(rhs));
   }
 
   if (bin.op == ast::BinaryOp::LIKE || bin.op == ast::BinaryOp::ILIKE ||
@@ -1196,10 +1201,10 @@ Result<std::unique_ptr<BoundExpr>> BindBoolOpExpr(
     std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
     const TypeId tid = arg->return_type.id;
     if (tid != TypeId::BOOLEAN && tid != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "argument of " + op_name + " must be type BOOLEAN, not type " +
-              arg->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "argument of " + op_name +
+                               " must be type BOOLEAN, not type " +
+                               arg->return_type.Name());
     }
     if (tid == TypeId::SQL_NULL) {
       arg = EnsureCast(std::move(arg), LogicalType{TypeId::BOOLEAN});

@@ -17,13 +17,13 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
-#include "optimizer/optimizer.hpp"
 #include "optimizer/analysis/value_domain.hpp"
+#include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_plan.hpp"
-#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -39,8 +39,8 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 QueryResult ExecOk(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
   if (!res.ok() || res.value().empty()) {
     return QueryResult{};
   }
@@ -105,11 +105,9 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
   //    as a top-level AND conjunct (`AND(a = 1, OR(b = 2, c = 3))`).
   {
     auto folded = FoldConstantsAndSimplifyPlan(BuildLogicalSql(
-        *db,
-        "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3)"));
-    const auto* filt =
-        static_cast<const LogicalFilter*>(FindFirstNode(folded.get(),
-                                                        LogicalPlanKind::FILTER));
+        *db, "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3)"));
+    const auto* filt = static_cast<const LogicalFilter*>(
+        FindFirstNode(folded.get(), LogicalPlanKind::FILTER));
     ASSERT_NE(filt, nullptr);
     ASSERT_NE(filt->predicate, nullptr);
 
@@ -120,10 +118,10 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
     EXPECT_EQ(conjs[1]->kind, BoundExprKind::BOOL);
     EXPECT_EQ(static_cast<const BoundBoolExpr&>(*conjs[1]).op, BoolOp::OR);
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3) "
-        "ORDER BY id");
+    auto res =
+        ExecOk(*sess,
+               "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3) "
+               "ORDER BY id");
     ASSERT_EQ(res.rows.size(), 2u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
@@ -136,9 +134,8 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
         *db,
         "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3) "
         "OR (a = 1 AND d = 4)"));
-    const auto* filt =
-        static_cast<const LogicalFilter*>(FindFirstNode(folded.get(),
-                                                        LogicalPlanKind::FILTER));
+    const auto* filt = static_cast<const LogicalFilter*>(
+        FindFirstNode(folded.get(), LogicalPlanKind::FILTER));
     ASSERT_NE(filt, nullptr);
 
     std::vector<const BoundExpr*> conjs;
@@ -147,10 +144,10 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
     EXPECT_EQ(conjs[0]->kind, BoundExprKind::BINARY);
     EXPECT_EQ(conjs[1]->kind, BoundExprKind::BOOL);
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3) "
-        "OR (a = 1 AND d = 4) ORDER BY id");
+    auto res =
+        ExecOk(*sess,
+               "SELECT id FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3) "
+               "OR (a = 1 AND d = 4) ORDER BY id");
     ASSERT_EQ(res.rows.size(), 3u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
@@ -162,16 +159,14 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
   {
     auto folded = FoldConstantsAndSimplifyPlan(BuildLogicalSql(
         *db, "SELECT id FROM t WHERE (a = 1 AND b = 2) OR a = 1"));
-    const auto* filt =
-        static_cast<const LogicalFilter*>(FindFirstNode(folded.get(),
-                                                        LogicalPlanKind::FILTER));
+    const auto* filt = static_cast<const LogicalFilter*>(
+        FindFirstNode(folded.get(), LogicalPlanKind::FILTER));
     ASSERT_NE(filt, nullptr);
     ASSERT_NE(filt->predicate, nullptr);
     EXPECT_EQ(filt->predicate->kind, BoundExprKind::BINARY);
 
     auto res = ExecOk(
-        *sess,
-        "SELECT id FROM t WHERE (a = 1 AND b = 2) OR a = 1 ORDER BY id");
+        *sess, "SELECT id FROM t WHERE (a = 1 AND b = 2) OR a = 1 ORDER BY id");
     ASSERT_EQ(res.rows.size(), 4u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
@@ -214,20 +209,20 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
     ExecOk(*sess, "CREATE TABLE tv3 (v INT)");
     ExecOk(*sess, "INSERT INTO tv3 VALUES (NULL), (0), (1)");
 
-    auto factored = ExecOk(
-        *sess,
-        "SELECT a.v, b.v, c.v, "
-        "  ((a.v = 1 AND b.v = 1) OR (a.v = 1 AND c.v = 1)) AS r "
-        "FROM tv3 a, tv3 b, tv3 c "
-        "ORDER BY a.v NULLS FIRST, b.v NULLS FIRST, c.v NULLS FIRST");
+    auto factored =
+        ExecOk(*sess,
+               "SELECT a.v, b.v, c.v, "
+               "  ((a.v = 1 AND b.v = 1) OR (a.v = 1 AND c.v = 1)) AS r "
+               "FROM tv3 a, tv3 b, tv3 c "
+               "ORDER BY a.v NULLS FIRST, b.v NULLS FIRST, c.v NULLS FIRST");
     ASSERT_EQ(factored.rows.size(), 27u);
 
-    auto manual = ExecOk(
-        *sess,
-        "SELECT a.v, b.v, c.v, "
-        "  (a.v = 1 AND (b.v = 1 OR c.v = 1)) AS r "
-        "FROM tv3 a, tv3 b, tv3 c "
-        "ORDER BY a.v NULLS FIRST, b.v NULLS FIRST, c.v NULLS FIRST");
+    auto manual =
+        ExecOk(*sess,
+               "SELECT a.v, b.v, c.v, "
+               "  (a.v = 1 AND (b.v = 1 OR c.v = 1)) AS r "
+               "FROM tv3 a, tv3 b, tv3 c "
+               "ORDER BY a.v NULLS FIRST, b.v NULLS FIRST, c.v NULLS FIRST");
     ASSERT_EQ(manual.rows.size(), 27u);
 
     for (size_t i = 0; i < 27; ++i) {
@@ -257,7 +252,8 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
          "INSERT INTO t VALUES "
          "(1, 1, 10, 100, 5), (2, 1, 10, 200, 7), "
          "(3, 2, 20, 100, 9), (4, 0, 30, 300, 1)");
-  ExecOk(*sess, "CREATE TABLE fp (id INT PRIMARY KEY, f DOUBLE PRECISION, v INT)");
+  ExecOk(*sess,
+         "CREATE TABLE fp (id INT PRIMARY KEY, f DOUBLE PRECISION, v INT)");
   ExecOk(*sess, "INSERT INTO fp VALUES (1, -0.0, 1), (2, 0.0, 2), (3, 1.5, 4)");
 
   // 1. Plain `GROUP BY a HAVING a = 1` pushes `a = 1` below `LogicalAggregate`.
@@ -288,10 +284,10 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
     EXPECT_NE(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
               nullptr);
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT a, s FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
-        "WHERE sub.a = 1 AND sub.s > 10");
+    auto res =
+        ExecOk(*sess,
+               "SELECT a, s FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
+               "WHERE sub.a = 1 AND sub.s > 10");
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][1].GetInt8(), 12);
   }
@@ -324,8 +320,7 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   //    push below `LogicalAggregate`!
   {
     auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING a = 1"));
+        *db, "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING a = 1"));
     const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg, nullptr);
     EXPECT_EQ(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
@@ -342,9 +337,9 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   // 6. Faulting `HAVING COUNT(*) > 5 AND 10 / a > 1`: `a = 0` has count 1 so
   //    `10 / a > 1` MUST stay above `Aggregate` and never raise `22012`.
   {
-    auto res = ExecOk(
-        *sess,
-        "SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > 5 AND 10 / a > 1");
+    auto res = ExecOk(*sess,
+                      "SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > "
+                      "5 AND 10 / a > 1");
     EXPECT_TRUE(res.rows.empty());
   }
 
@@ -357,8 +352,9 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
     const auto* agg_txt =
         FindFirstNode(pushed_txt.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg_txt, nullptr);
-    EXPECT_EQ(FindFirstNode(agg_txt->children[0].get(), LogicalPlanKind::FILTER),
-              nullptr);
+    EXPECT_EQ(
+        FindFirstNode(agg_txt->children[0].get(), LogicalPlanKind::FILTER),
+        nullptr);
 
     auto pushed_gt = PushDownPredicatesInPlan(BuildLogicalSql(
         *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f > 0.0"));
@@ -422,11 +418,10 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
     EXPECT_NE(FindFirstNode(un->children[1].get(), LogicalPlanKind::FILTER),
               nullptr);
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT id, v FROM ("
-        "  SELECT id, v FROM t1 UNION ALL SELECT id, v FROM t2"
-        ") u WHERE u.id = 2");
+    auto res = ExecOk(*sess,
+                      "SELECT id, v FROM ("
+                      "  SELECT id, v FROM t1 UNION ALL SELECT id, v FROM t2"
+                      ") u WHERE u.id = 2");
     ASSERT_EQ(res.rows.size(), 2u);
   }
 
@@ -465,11 +460,11 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
     ASSERT_EQ(res_exc.rows.size(), 1u);
     EXPECT_EQ(res_exc.rows[0][0].GetInt4(), 2);
 
-    auto res_fp_exc = ExecOk(
-        *sess,
-        "SELECT f FROM ("
-        "  VALUES (-0.0::DOUBLE PRECISION) EXCEPT VALUES (0.0::DOUBLE PRECISION)"
-        ") s(f) WHERE f::TEXT = '-0'");
+    auto res_fp_exc = ExecOk(*sess,
+                             "SELECT f FROM ("
+                             "  VALUES (-0.0::DOUBLE PRECISION) EXCEPT VALUES "
+                             "(0.0::DOUBLE PRECISION)"
+                             ") s(f) WHERE f::TEXT = '-0'");
     EXPECT_TRUE(res_fp_exc.rows.empty());
   }
 
@@ -478,11 +473,10 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   {
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
-    auto opt = OptimizeSql(
-        *db,
-        "WITH c AS MATERIALIZED (SELECT id, v FROM t1) "
-        "SELECT v FROM c WHERE id = 2",
-        ctx);
+    auto opt = OptimizeSql(*db,
+                           "WITH c AS MATERIALIZED (SELECT id, v FROM t1) "
+                           "SELECT v FROM c WHERE id = 2",
+                           ctx);
     const auto* anc = static_cast<const LogicalCteAnchor*>(
         FindFirstNode(opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc, nullptr);
@@ -506,13 +500,12 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
 
     // (a) Two-ref DEFAULT CTE where second branch folds to empty via FALSE ->
     //     only one live `LogicalCteScan(c)` survives, so `id = 2` hoists!
-    auto single_opt = OptimizeSql(
-        *db,
-        "WITH c AS (SELECT id, v FROM t1) "
-        "SELECT id, v FROM c WHERE id = 2 "
-        "UNION ALL "
-        "SELECT id, v FROM c WHERE FALSE",
-        ctx);
+    auto single_opt = OptimizeSql(*db,
+                                  "WITH c AS (SELECT id, v FROM t1) "
+                                  "SELECT id, v FROM c WHERE id = 2 "
+                                  "UNION ALL "
+                                  "SELECT id, v FROM c WHERE FALSE",
+                                  ctx);
     const auto* anc1 = static_cast<const LogicalCteAnchor*>(
         FindFirstNode(single_opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc1, nullptr);
@@ -522,23 +515,23 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
               nullptr);
 
     // (b) Multi-consumer common filter hoists `v > 10` into producer.
-    auto multi_opt = OptimizeSql(
-        *db,
-        "WITH c AS (SELECT id, v FROM t1) "
-        "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
-        "WHERE c1.v > 10 AND c2.v > 10",
-        ctx);
+    auto multi_opt =
+        OptimizeSql(*db,
+                    "WITH c AS (SELECT id, v FROM t1) "
+                    "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
+                    "WHERE c1.v > 10 AND c2.v > 10",
+                    ctx);
     const auto* anc2 = static_cast<const LogicalCteAnchor*>(
         FindFirstNode(multi_opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc2, nullptr);
     EXPECT_NE(FindFirstNode(anc2->children[0].get(), LogicalPlanKind::FILTER),
               nullptr);
 
-    auto multi_res = ExecOk(
-        *sess,
-        "WITH c AS (SELECT id, v FROM t1) "
-        "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
-        "WHERE c1.v > 10 AND c2.v > 10 ORDER BY c1.id");
+    auto multi_res =
+        ExecOk(*sess,
+               "WITH c AS (SELECT id, v FROM t1) "
+               "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
+               "WHERE c1.v > 10 AND c2.v > 10 ORDER BY c1.id");
     ASSERT_EQ(multi_res.rows.size(), 2u);
     EXPECT_EQ(multi_res.rows[0][0].GetInt4(), 2);
     EXPECT_EQ(multi_res.rows[1][0].GetInt4(), 3);
@@ -604,7 +597,8 @@ TEST(OptimizerRewritesTest,
 
     EquivalenceClassSet ec;
     EXPECT_TRUE(ec.AddColumnEquality(a, i4, "a", b, i4, "b"));
-    EXPECT_TRUE(ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(10)));
+    EXPECT_TRUE(
+        ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(10)));
     const EquivalenceClass* cls = ec.GetClass(*ec.FindClassId(b));
     ASSERT_NE(cls, nullptr);
     ASSERT_TRUE(cls->lower_bound.has_value());
@@ -613,14 +607,17 @@ TEST(OptimizerRewritesTest,
     EXPECT_FALSE(ec.HasAnyContradiction());
 
     // Tighten `>= 10` -> `> 10` -> `>= 20`.
-    EXPECT_TRUE(ec.AddRangeBound(b, i4, "b", BinaryOp::GT, Value::MakeInt4(10)));
+    EXPECT_TRUE(
+        ec.AddRangeBound(b, i4, "b", BinaryOp::GT, Value::MakeInt4(10)));
     EXPECT_FALSE(cls->lower_bound->inclusive);
-    EXPECT_TRUE(ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(20)));
+    EXPECT_TRUE(
+        ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(20)));
     EXPECT_EQ(cls->lower_bound->value.GetInt4(), 20);
     EXPECT_TRUE(cls->lower_bound->inclusive);
 
     // Contradiction: `>= 20` and `<= 19`.
-    EXPECT_TRUE(ec.AddRangeBound(b, i4, "b", BinaryOp::LTE, Value::MakeInt4(19)));
+    EXPECT_TRUE(
+        ec.AddRangeBound(b, i4, "b", BinaryOp::LTE, Value::MakeInt4(19)));
     EXPECT_TRUE(ec.HasAnyContradiction());
 
     // Strict-boundary contradiction: `a > 5 AND b <= 5`.
@@ -637,8 +634,8 @@ TEST(OptimizerRewritesTest,
     EXPECT_TRUE(ec_const_bad.AddColumnEquality(a, i4, "a", b, i4, "b"));
     EXPECT_TRUE(
         ec_const_bad.AddConstantEquality(a, i4, "a", Value::MakeInt4(5)));
-    EXPECT_TRUE(
-        ec_const_bad.AddRangeBound(b, i4, "b", BinaryOp::GT, Value::MakeInt4(5)));
+    EXPECT_TRUE(ec_const_bad.AddRangeBound(b, i4, "b", BinaryOp::GT,
+                                           Value::MakeInt4(5)));
     EXPECT_TRUE(ec_const_bad.HasAnyContradiction());
 
     // Tight point: `a >= 5 AND b <= 5` pins constant `5` without contradiction.
@@ -656,8 +653,9 @@ TEST(OptimizerRewritesTest,
 
     // Non-orderable types (`BOOLEAN`, `JSONB`) are rejected cleanly.
     EquivalenceClassSet ec_nonord;
-    EXPECT_FALSE(ec_nonord.AddRangeBound(a, LogicalType{TypeId::BOOLEAN}, "flag",
-                                         BinaryOp::GT, Value::MakeBool(false)));
+    EXPECT_FALSE(ec_nonord.AddRangeBound(a, LogicalType{TypeId::BOOLEAN},
+                                         "flag", BinaryOp::GT,
+                                         Value::MakeBool(false)));
   }
 
   // 2. Plan-level `INNER JOIN` range propagation: `a.k >= 290 AND a.k <= 295`
@@ -668,28 +666,29 @@ TEST(OptimizerRewritesTest,
     ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
 
-    auto opt = OptimizeSql(
-        *db,
-        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
-        "WHERE a.k >= 290 AND a.k <= 295",
-        ctx);
+    auto opt = OptimizeSql(*db,
+                           "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+                           "WHERE a.k >= 290 AND a.k <= 295",
+                           ctx);
     EXPECT_TRUE(stats.rewrite_converged);
 
     auto phys = Planner::CreatePhysicalPlan(*opt, ctx).value();
     size_t idx_scans = 0;
     std::function<void(const PhysicalPlanNode*)> count_idx =
         [&](const PhysicalPlanNode* n) {
-          if (n == nullptr) return;
-          if (n->kind == PhysicalPlanKind::INDEX_SCAN) ++idx_scans;
-          for (const auto& ch : n->children) count_idx(ch.get());
+          if (n == nullptr)
+            return;
+          if (n->kind == PhysicalPlanKind::INDEX_SCAN)
+            ++idx_scans;
+          for (const auto& ch : n->children)
+            count_idx(ch.get());
         };
     count_idx(phys.get());
     EXPECT_EQ(idx_scans, 2u);
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
-        "WHERE a.k >= 290 AND a.k <= 295 ORDER BY a.id");
+    auto res = ExecOk(*sess,
+                      "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+                      "WHERE a.k >= 290 AND a.k <= 295 ORDER BY a.id");
     ASSERT_EQ(res.rows.size(), 6u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 290);
     EXPECT_EQ(res.rows[5][0].GetInt4(), 295);
@@ -699,11 +698,10 @@ TEST(OptimizerRewritesTest,
   {
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
-    auto opt = OptimizeSql(
-        *db,
-        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
-        "WHERE a.k > 50 AND b.k <= 50",
-        ctx);
+    auto opt = OptimizeSql(*db,
+                           "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+                           "WHERE a.k > 50 AND b.k <= 50",
+                           ctx);
     const auto* vals = static_cast<const LogicalValues*>(
         FindFirstNode(opt.get(), LogicalPlanKind::VALUES));
     ASSERT_NE(vals, nullptr);
@@ -719,11 +717,11 @@ TEST(OptimizerRewritesTest,
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
 
-    auto opt_left = OptimizeSql(
-        *db,
-        "SELECT a.id, b.id FROM t1 a LEFT JOIN t2 b ON a.k = b.k "
-        "WHERE a.k >= 295",
-        ctx);
+    auto opt_left =
+        OptimizeSql(*db,
+                    "SELECT a.id, b.id FROM t1 a LEFT JOIN t2 b ON a.k = b.k "
+                    "WHERE a.k >= 295",
+                    ctx);
     const auto* lj = FindFirstNode(opt_left.get(), LogicalPlanKind::JOIN);
     ASSERT_NE(lj, nullptr);
     EXPECT_NE(FindFirstNode(lj->children[1].get(), LogicalPlanKind::FILTER),
@@ -732,24 +730,26 @@ TEST(OptimizerRewritesTest,
     size_t left_idx_scans = 0;
     std::function<void(const PhysicalPlanNode*)> count_left_idx =
         [&](const PhysicalPlanNode* n) {
-          if (n == nullptr) return;
-          if (n->kind == PhysicalPlanKind::INDEX_SCAN) ++left_idx_scans;
-          for (const auto& ch : n->children) count_left_idx(ch.get());
+          if (n == nullptr)
+            return;
+          if (n->kind == PhysicalPlanKind::INDEX_SCAN)
+            ++left_idx_scans;
+          for (const auto& ch : n->children)
+            count_left_idx(ch.get());
         };
     count_left_idx(phys_left.get());
     EXPECT_EQ(left_idx_scans, 2u);
 
-    auto res_on_only = ExecOk(
-        *sess,
-        "SELECT COUNT(*) FROM t1 a LEFT JOIN t2 b "
-        "ON a.k = b.k AND b.k >= 295");
+    auto res_on_only = ExecOk(*sess,
+                              "SELECT COUNT(*) FROM t1 a LEFT JOIN t2 b "
+                              "ON a.k = b.k AND b.k >= 295");
     ASSERT_EQ(res_on_only.rows.size(), 1u);
     EXPECT_EQ(res_on_only.rows[0][0].GetInt8(), 300);
 
-    auto res_contra = ExecOk(
-        *sess,
-        "SELECT COUNT(*), COUNT(b.id) FROM t1 a LEFT JOIN t2 b "
-        "ON a.k = b.k AND a.k > 10 AND b.k < 5");
+    auto res_contra =
+        ExecOk(*sess,
+               "SELECT COUNT(*), COUNT(b.id) FROM t1 a LEFT JOIN t2 b "
+               "ON a.k = b.k AND a.k > 10 AND b.k < 5");
     ASSERT_EQ(res_contra.rows.size(), 1u);
     EXPECT_EQ(res_contra.rows[0][0].GetInt8(), 300);
     EXPECT_EQ(res_contra.rows[0][1].GetInt8(), 0);
@@ -769,15 +769,15 @@ TEST(OptimizerRewritesTest,
     // idempotency (prior to CBO inlining of 1-ref anchors).
     ctx.config.toggles.enable_cost_based_cte = false;
 
-    auto opt = OptimizeSql(
-        *db,
-        "WITH c AS (SELECT id, k FROM t2) "
-        "SELECT a.id, c1.id FROM t1 a JOIN c c1 ON a.k = c1.k "
-        "WHERE a.k >= 290 "
-        "UNION ALL "
-        "SELECT a.id, c2.id FROM t1 a JOIN c c2 ON a.k = c2.k "
-        "WHERE FALSE",
-        ctx);
+    auto opt =
+        OptimizeSql(*db,
+                    "WITH c AS (SELECT id, k FROM t2) "
+                    "SELECT a.id, c1.id FROM t1 a JOIN c c1 ON a.k = c1.k "
+                    "WHERE a.k >= 290 "
+                    "UNION ALL "
+                    "SELECT a.id, c2.id FROM t1 a JOIN c c2 ON a.k = c2.k "
+                    "WHERE FALSE",
+                    ctx);
     EXPECT_TRUE(stats.rewrite_converged);
 
     const auto* anc = static_cast<const LogicalCteAnchor*>(
@@ -791,13 +791,15 @@ TEST(OptimizerRewritesTest,
     bool filter_directly_on_cte_scan = false;
     std::function<void(const LogicalPlanNode*)> check_dup =
         [&](const LogicalPlanNode* n) {
-          if (n == nullptr) return;
+          if (n == nullptr)
+            return;
           if (n->kind == LogicalPlanKind::FILTER && !n->children.empty() &&
               n->children[0] != nullptr &&
               n->children[0]->kind == LogicalPlanKind::CTE_SCAN) {
             filter_directly_on_cte_scan = true;
           }
-          for (const auto& ch : n->children) check_dup(ch.get());
+          for (const auto& ch : n->children)
+            check_dup(ch.get());
         };
     check_dup(anc->children[1].get());
     EXPECT_FALSE(filter_directly_on_cte_scan);
@@ -824,7 +826,8 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   auto make_int_list = [](int start, int end, bool add_null = false) {
     std::string s;
     for (int i = start; i <= end; ++i) {
-      if (!s.empty()) s += ", ";
+      if (!s.empty())
+        s += ", ";
       s += std::to_string(i);
     }
     if (add_null) {
@@ -837,13 +840,15 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     bool found = false;
     std::function<void(const LogicalPlanNode*)> walk =
         [&](const LogicalPlanNode* n) {
-          if (n == nullptr || found) return;
+          if (n == nullptr || found)
+            return;
           if (n->kind == LogicalPlanKind::JOIN &&
               static_cast<const LogicalJoin&>(*n).join_type == target) {
             found = true;
             return;
           }
-          for (const auto& ch : n->children) walk(ch.get());
+          for (const auto& ch : n->children)
+            walk(ch.get());
         };
     walk(root);
     return found;
@@ -899,13 +904,14 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   {
     std::string dups;
     for (int i = 0; i < 100; ++i) {
-      if (i > 0) dups += ", ";
+      if (i > 0)
+        dups += ", ";
       dups += "1";
     }
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
-    auto opt = OptimizeSql(*db, "SELECT id FROM t WHERE u IN (" + dups + ")",
-                           ctx);
+    auto opt =
+        OptimizeSql(*db, "SELECT id FROM t WHERE u IN (" + dups + ")", ctx);
     EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
   }
 
@@ -923,9 +929,8 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   // 6. `IN` with `NULL`: `u IN (1..80, NULL)` rewrites to `SEMI` over 80
   //    non-NULL values; `u IS NULL` rows are rejected (50 is NULL -> 79 rows).
   {
-    const std::string sql =
-        "SELECT COUNT(*) FROM t WHERE u IN (" +
-        make_int_list(1, 80, /*add_null=*/true) + ")";
+    const std::string sql = "SELECT COUNT(*) FROM t WHERE u IN (" +
+                            make_int_list(1, 80, /*add_null=*/true) + ")";
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
@@ -957,9 +962,8 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   //    (b) With unsafe sibling `u NOT IN (1, NULL) AND 10 / v > 1` on `(u=2,v=0)`
   //        MUST NOT fold to `FALSE` (still raises `22012`!).
   {
-    const std::string sql =
-        "SELECT id FROM t WHERE u NOT IN (" +
-        make_int_list(1, 80, /*add_null=*/true) + ")";
+    const std::string sql = "SELECT id FROM t WHERE u NOT IN (" +
+                            make_int_list(1, 80, /*add_null=*/true) + ")";
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
@@ -990,9 +994,8 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
 
     const std::string list80 = make_int_list(1, 80);
     auto ok_res = ExecOk(
-        *sess,
-        "SELECT id FROM lhs_guard WHERE x <> 0 AND (10 / x) IN (" + list80 +
-            ")");
+        *sess, "SELECT id FROM lhs_guard WHERE x <> 0 AND (10 / x) IN (" +
+                   list80 + ")");
     ASSERT_EQ(ok_res.rows.size(), 1u);
     EXPECT_EQ(ok_res.rows[0][0].GetInt4(), 2);
 
@@ -1006,9 +1009,8 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   //     `SELECT id, u FROM t WHERE u IN (1..80) ORDER BY id LIMIT 5` keeps
   //     PK-ordered streaming `Limit` (NO `TopN` or `Sort` in `EXPLAIN`!).
   {
-    const std::string sql =
-        "SELECT id, u FROM t WHERE u IN (" + make_int_list(1, 80) +
-        ") ORDER BY id LIMIT 5";
+    const std::string sql = "SELECT id, u FROM t WHERE u IN (" +
+                            make_int_list(1, 80) + ") ORDER BY id LIMIT 5";
     auto exp_res = ExecOk(*sess, "EXPLAIN " + sql);
     std::string explain;
     for (const auto& r : exp_res.rows) {
@@ -1035,9 +1037,11 @@ TEST(OptimizerRewritesTest,
   auto db = Database::Open(cfg).value();
   auto sess = db->CreateSession();
 
-  ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, f DOUBLE PRECISION)");
+  ExecOk(*sess,
+         "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, f DOUBLE PRECISION)");
   ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, k INT)");
-  ExecOk(*sess, "INSERT INTO t1 VALUES (0, 0, 0.0), (1, 10, -0.0), (2, 20, 1.5)");
+  ExecOk(*sess,
+         "INSERT INTO t1 VALUES (0, 0, 0.0), (1, 10, -0.0), (2, 20, 1.5)");
   ExecOk(*sess, "INSERT INTO t2 VALUES (1, 10), (2, 20), (3, 30)");
   ExecOk(*sess, "CREATE SEQUENCE rev_seq START 1");
 
@@ -1045,16 +1049,15 @@ TEST(OptimizerRewritesTest,
   //    (`OFFSET 0` -> `LogicalDependentJoin`) MUST NOT hoist `OUTER_COLUMN_REF`
   //    predicates (`x.id = t2.id`) out of `DependentJoin` into `CTE_ANCHOR`!
   {
-    auto res = ExecOk(
-        *sess,
-        "WITH c AS (SELECT id, k FROM t1) "
-        "SELECT t2.id, lat.id FROM t2 "
-        "CROSS JOIN LATERAL ("
-        "  SELECT x.id FROM c x WHERE x.id = t2.id "
-        "  UNION ALL "
-        "  SELECT y.id FROM c y WHERE y.id = t2.id "
-        "  OFFSET 0"
-        ") lat ORDER BY t2.id");
+    auto res = ExecOk(*sess,
+                      "WITH c AS (SELECT id, k FROM t1) "
+                      "SELECT t2.id, lat.id FROM t2 "
+                      "CROSS JOIN LATERAL ("
+                      "  SELECT x.id FROM c x WHERE x.id = t2.id "
+                      "  UNION ALL "
+                      "  SELECT y.id FROM c y WHERE y.id = t2.id "
+                      "  OFFSET 0"
+                      ") lat ORDER BY t2.id");
     ASSERT_EQ(res.rows.size(), 4u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[0][1].GetInt4(), 1);
@@ -1150,7 +1153,8 @@ TEST(OptimizerRewritesTest,
     bool filter_on_cte_scan = false;
     std::function<void(const LogicalPlanNode*)> check_plan =
         [&](const LogicalPlanNode* n) {
-          if (n == nullptr) return;
+          if (n == nullptr)
+            return;
           if (n->kind == LogicalPlanKind::FILTER && !n->children.empty() &&
               n->children[0] != nullptr) {
             if (n->children[0]->kind == LogicalPlanKind::FILTER) {
@@ -1160,7 +1164,8 @@ TEST(OptimizerRewritesTest,
               filter_on_cte_scan = true;
             }
           }
-          for (const auto& ch : n->children) check_plan(ch.get());
+          for (const auto& ch : n->children)
+            check_plan(ch.get());
         };
     check_plan(opt.get());
     EXPECT_FALSE(stacked_filter);
@@ -1177,16 +1182,16 @@ TEST(OptimizerRewritesTest,
 
     std::string list64;
     for (int i = 1; i <= 64; ++i) {
-      if (i > 1) list64 += ", ";
+      if (i > 1)
+        list64 += ", ";
       list64 += std::to_string(i);
     }
 
-    auto res = ExecOk(
-        *sess,
-        "SELECT id, nv FROM ("
-        "  SELECT id, u, nextval('rf_vol_seq') AS nv FROM rf_t"
-        ") sub WHERE sub.u IN (" +
-            list64 + ")");
+    auto res = ExecOk(*sess,
+                      "SELECT id, nv FROM ("
+                      "  SELECT id, u, nextval('rf_vol_seq') AS nv FROM rf_t"
+                      ") sub WHERE sub.u IN (" +
+                          list64 + ")");
     EXPECT_EQ(res.rows.size(), 64u);
     // `nextval` MUST have fired for ALL 100 rows of `rf_t`, not only 64!
     auto seq_next = ExecOk(*sess, "SELECT nextval('rf_vol_seq')");
@@ -1199,7 +1204,8 @@ TEST(OptimizerRewritesTest,
     ExecOk(*sess, "CREATE SEQUENCE ord_vol_seq START 1");
     std::string list64;
     for (int i = 1; i <= 64; ++i) {
-      if (i > 1) list64 += ", ";
+      if (i > 1)
+        list64 += ", ";
       list64 += std::to_string(i);
     }
     const std::string sql =
@@ -1258,8 +1264,8 @@ TEST(OptimizerRewritesTest,
       numlist += ", " + std::to_string(i) + ".00::NUMERIC(10, 2)";
     }
 
-    auto rf = ExecOk(*sess,
-                     "SELECT id FROM rep_t WHERE f IN (" + flist + ") ORDER BY id");
+    auto rf = ExecOk(
+        *sess, "SELECT id FROM rep_t WHERE f IN (" + flist + ") ORDER BY id");
     ASSERT_EQ(rf.rows.size(), 2u);
     EXPECT_EQ(rf.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(rf.rows[1][0].GetInt4(), 2);
@@ -1269,9 +1275,8 @@ TEST(OptimizerRewritesTest,
     ASSERT_EQ(riv.rows.size(), 1u);
     EXPECT_EQ(riv.rows[0][0].GetInt4(), 1);
 
-    auto rnum = ExecOk(
-        *sess,
-        "SELECT id FROM rep_t WHERE num IN (" + numlist + ") ORDER BY id");
+    auto rnum = ExecOk(*sess, "SELECT id FROM rep_t WHERE num IN (" + numlist +
+                                  ") ORDER BY id");
     ASSERT_EQ(rnum.rows.size(), 1u);
     EXPECT_EQ(rnum.rows[0][0].GetInt4(), 1);
   }
@@ -1286,7 +1291,8 @@ TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
   EXPECT_EQ(ComputeExprProperties(static_cast<const PhysicalExpr*>(nullptr)),
             kExprPropNone);
   EXPECT_FALSE(ExprMayRaiseError(static_cast<const BoundExpr*>(nullptr)));
-  EXPECT_FALSE(ExprHasVolatileOrSubquery(static_cast<const PhysicalExpr*>(nullptr)));
+  EXPECT_FALSE(
+      ExprHasVolatileOrSubquery(static_cast<const PhysicalExpr*>(nullptr)));
 
   // 2. BoundExpr: VOLATILE vs IMMUTABLE vs unresolved func == nullptr.
   ScalarFunction volatile_fn;
@@ -1372,7 +1378,8 @@ TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
   // 5. `CollectOrDisjunctViews` flattens nested ORs left-to-right.
   auto c1 = std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
   auto c2 = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
-  auto c3 = std::make_unique<BoundConstantExpr>(Value::Null(LogicalType{TypeId::BOOLEAN}));
+  auto c3 = std::make_unique<BoundConstantExpr>(
+      Value::Null(LogicalType{TypeId::BOOLEAN}));
   const BoundExpr* raw1 = c1.get();
   const BoundExpr* raw2 = c2.get();
   const BoundExpr* raw3 = c3.get();
@@ -1455,8 +1462,8 @@ TEST(OptimizerRewritesTest, UnifiedValueDomainBoundsPinningAndContradictions) {
   {
     ValueDomain dom;
     dom.MarkKnownNotNull();
-    dom.IntersectInSet({Value::MakeInt4(1), Value::MakeInt4(2),
-                        Value::MakeInt4(3)});
+    dom.IntersectInSet(
+        {Value::MakeInt4(1), Value::MakeInt4(2), Value::MakeInt4(3)});
     dom.AddNotEqual(Value::MakeInt4(1));
     dom.TightenLower(Value::MakeInt4(2), /*inclusive=*/true);
     EXPECT_FALSE(dom.IsContradicted());
@@ -1496,7 +1503,8 @@ TEST(OptimizerRewritesTest, UnifiedValueDomainBoundsPinningAndContradictions) {
                     /*inclusive=*/false);
     b1.MergeFrom(b2, /*pin_singleton=*/false);
     EXPECT_FALSE(b1.IsContradicted());
-    EXPECT_TRUE(b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x03", 2))));
+    EXPECT_TRUE(
+        b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x03", 2))));
     EXPECT_FALSE(
         b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x05", 2))));
   }

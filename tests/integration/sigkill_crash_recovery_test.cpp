@@ -210,7 +210,7 @@ PipeReadStatus ReadExactWithTimeout(int fd, void* data, size_t len,
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
             .count());
 
-    struct pollfd pfd {};
+    struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
     const int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
@@ -411,8 +411,7 @@ class SpawnedChild {
       }
       if (std::chrono::steady_clock::now() >= deadline) {
         (void)::kill(pid_, SIGKILL);
-        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-        }
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
         reaped_ = true;
         FAIL() << "Timed out waiting for child pid=" << pid_ << " to terminate";
       }
@@ -439,8 +438,7 @@ class SpawnedChild {
     if (pid_ > 0 && !reaped_) {
       (void)::kill(pid_, SIGKILL);
       int st = 0;
-      while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {
-      }
+      while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {}
       reaped_ = true;
     }
     pid_ = -1;
@@ -569,19 +567,19 @@ bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
 
   if (step == 0 || step == 4) {
     if (tbl_meta.ok()) {
-      *mismatch_reason = tbl + " still present in catalog for step " +
-                         std::to_string(step);
+      *mismatch_reason =
+          tbl + " still present in catalog for step " + std::to_string(step);
       return false;
     }
     if (idx_meta.ok()) {
-      *mismatch_reason = idx + " still present in catalog for step " +
-                         std::to_string(step);
+      *mismatch_reason =
+          idx + " still present in catalog for step " + std::to_string(step);
       return false;
     }
     auto q = sess->Execute("SELECT COUNT(*) FROM " + tbl);
     if (q.ok() || q.status().sql_state() != SqlState::UNDEFINED_TABLE) {
-      *mismatch_reason =
-          "expected UNDEFINED_TABLE for " + tbl + ", got " + q.status().message();
+      *mismatch_reason = "expected UNDEFINED_TABLE for " + tbl + ", got " +
+                         q.status().message();
       return false;
     }
     return true;
@@ -608,10 +606,10 @@ bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
       *mismatch_reason = tbl + " step 1 row count != 3";
       return false;
     }
-    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") !=
-            2 ||
-        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 20") !=
-            1) {
+    if (QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") != 2 ||
+        QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 20") != 1) {
       *mismatch_reason = tbl + " step 1 index count mismatch";
       return false;
     }
@@ -636,12 +634,12 @@ bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
       *mismatch_reason = tbl + " step 2 row count != 2";
       return false;
     }
-    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") !=
-            1 ||
-        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") !=
-            1 ||
-        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") !=
-            0) {
+    if (QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") != 1 ||
+        QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") != 1 ||
+        QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") != 0) {
       *mismatch_reason = tbl + " step 2 index parity mismatch after TRUNCATE";
       return false;
     }
@@ -655,7 +653,8 @@ bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
 
   if (step == 3) {
     if (entry.columns.size() != 4u) {
-      *mismatch_reason = tbl + " step 3 expected 4 columns after ALTER ADD COLUMN";
+      *mismatch_reason =
+          tbl + " step 3 expected 4 columns after ALTER ADD COLUMN";
       return false;
     }
     if (entry.storage_id == 0 || entry.storage_id == entry.table_id) {
@@ -673,12 +672,12 @@ bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
       *mismatch_reason = tbl + " step 3 altered column values mismatch";
       return false;
     }
-    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 11") !=
-            1 ||
-        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") !=
-            1 ||
-        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") !=
-            0) {
+    if (QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 11") != 1 ||
+        QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") != 1 ||
+        QueryInt8Scalar(
+            sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") != 0) {
       *mismatch_reason = tbl + " step 3 index parity mismatch after UPDATE";
       return false;
     }
@@ -784,8 +783,9 @@ TEST(SigkillCrashRecoveryTest,
             continue;
           }
 
-          auto r2 = sess->Execute("UPDATE accounts SET bal = bal + 10 WHERE id = " +
-                                  std::to_string(b));
+          auto r2 =
+              sess->Execute("UPDATE accounts SET bal = bal + 10 WHERE id = " +
+                            std::to_string(b));
           if (!r2.ok()) {
             (void)sess->Execute("ROLLBACK");
             continue;
@@ -826,9 +826,8 @@ TEST(SigkillCrashRecoveryTest,
 
   ScopedTempDir tmp("rocksql_sigkill_s1_group_commit");
   SpawnedChild child;
-  ASSERT_TRUE(
-      child.Spawn("SigkillMidGroupCommitSyncWalDurabilityAndAtomicity",
-                  tmp.path, "run"));
+  ASSERT_TRUE(child.Spawn("SigkillMidGroupCommitSyncWalDurabilityAndAtomicity",
+                          tmp.path, "run"));
 
   std::vector<int32_t> acked_seqs;
   constexpr size_t kMinAcksBeforeKill = 40;
@@ -888,11 +887,12 @@ TEST(SigkillCrashRecoveryTest,
         << " was lost after SIGKILL!";
   }
 
-  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(bal) FROM accounts"), 20000);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(bal) FROM accounts"),
+            20000);
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM accounts"), 20);
-  EXPECT_EQ(
-      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM accounts WHERE grp >= 0"),
-      20);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(),
+                            "SELECT COUNT(*) FROM accounts WHERE grp >= 0"),
+            20);
 
   int64_t idx_group_total = 0;
   for (int g = 0; g < 5; ++g) {
@@ -942,9 +942,8 @@ TEST(SigkillCrashRecoveryTest,
           sess.get(),
           "UPDATE t SET grp = grp + 100, val = val || '_u' WHERE id <= 80");
       ChildMustExec(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
-      ChildMustExec(
-          sess.get(),
-          BuildBulkIdGrpValInsertSql("t", 201, 200, 10, 600, "ins"));
+      ChildMustExec(sess.get(),
+                    BuildBulkIdGrpValInsertSql("t", 201, 200, 10, 600, "ins"));
       (void)sess->Execute("COMMIT");
       ChildFail("S2 chunk_crash",
                 "COMMIT returned without triggering chunk_idx == 2 SIGKILL");
@@ -988,9 +987,9 @@ TEST(SigkillCrashRecoveryTest,
     auto db = std::move(db_res).value();
     auto sess = db->CreateSession();
 
-    MustExecOne(
-        sess.get(),
-        "CREATE TABLE t (id INT PRIMARY KEY, grp INT NOT NULL, val TEXT NOT NULL)");
+    MustExecOne(sess.get(),
+                "CREATE TABLE t (id INT PRIMARY KEY, grp INT NOT NULL, val "
+                "TEXT NOT NULL)");
     MustExecOne(sess.get(), "CREATE INDEX idx_t_grp ON t (grp)");
     MustExecOne(sess.get(),
                 BuildBulkIdGrpValInsertSql("t", 1, 200, 10, 600, "v0"));
@@ -1039,10 +1038,10 @@ TEST(SigkillCrashRecoveryTest,
     }
 
     for (int g = 0; g < 10; ++g) {
-      EXPECT_EQ(QueryInt8Scalar(
-                    sess.get(),
-                    "SELECT COUNT(*) FROM t WHERE grp = " + std::to_string(g)),
-                20);
+      EXPECT_EQ(
+          QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = " +
+                                          std::to_string(g)),
+          20);
     }
     EXPECT_EQ(
         QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
@@ -1051,9 +1050,8 @@ TEST(SigkillCrashRecoveryTest,
     // Subsequent writes commit cleanly after recovery.
     MustExecOne(sess.get(), "INSERT INTO t VALUES (999, 9, 'post_recovery')");
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 201);
-    EXPECT_EQ(
-        QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 999"),
-        "post_recovery");
+    EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 999"),
+              "post_recovery");
   }
 }
 
@@ -1061,7 +1059,8 @@ TEST(SigkillCrashRecoveryTest,
 // Scenario 3: Mid-Transactional DDL & O(1) `TRUNCATE` `SIGKILL` Consistency
 // =============================================================================
 
-TEST(SigkillCrashRecoveryTest, SigkillMidTransactionalDdlAndO1TruncateConsistency) {
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidTransactionalDdlAndO1TruncateConsistency) {
   struct DdlAck {
     int32_t cycle = 0;
     int32_t step = 0;
@@ -1091,14 +1090,12 @@ TEST(SigkillCrashRecoveryTest, SigkillMidTransactionalDdlAndO1TruncateConsistenc
 
       // Step 1: CREATE TABLE + INSERT + CREATE INDEX in one transaction.
       ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(sess.get(), "CREATE TABLE " + tbl +
+                                    " (id INT PRIMARY KEY, grp INT NOT NULL, "
+                                    "val TEXT NOT NULL)");
       ChildMustExec(sess.get(),
-                    "CREATE TABLE " + tbl +
-                        " (id INT PRIMARY KEY, grp INT NOT NULL, "
-                        "val TEXT NOT NULL)");
-      ChildMustExec(
-          sess.get(),
-          "INSERT INTO " + tbl +
-              " VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 10, 'a3')");
+                    "INSERT INTO " + tbl +
+                        " VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 10, 'a3')");
       ChildMustExec(sess.get(),
                     "CREATE INDEX " + idx + " ON " + tbl + " (grp)");
       ChildMustExec(sess.get(), "COMMIT");
@@ -1112,9 +1109,8 @@ TEST(SigkillCrashRecoveryTest, SigkillMidTransactionalDdlAndO1TruncateConsistenc
       // Step 2: O(1) `storage_id` swap TRUNCATE + re-INSERT.
       ChildMustExec(sess.get(), "BEGIN");
       ChildMustExec(sess.get(), "TRUNCATE TABLE " + tbl);
-      ChildMustExec(sess.get(),
-                    "INSERT INTO " + tbl +
-                        " VALUES (10, 1, 'b10'), (20, 2, 'b20')");
+      ChildMustExec(sess.get(), "INSERT INTO " + tbl +
+                                    " VALUES (10, 1, 'b10'), (20, 2, 'b20')");
       ChildMustExec(sess.get(), "COMMIT");
       {
         const DdlAck ack{cycle, 2};
@@ -1127,9 +1123,9 @@ TEST(SigkillCrashRecoveryTest, SigkillMidTransactionalDdlAndO1TruncateConsistenc
       ChildMustExec(sess.get(), "BEGIN");
       ChildMustExec(sess.get(),
                     "ALTER TABLE " + tbl + " ADD COLUMN tag TEXT DEFAULT 'v1'");
-      ChildMustExec(sess.get(),
-                    "UPDATE " + tbl +
-                        " SET tag = 'v2', grp = grp + 10 WHERE id = 10");
+      ChildMustExec(
+          sess.get(),
+          "UPDATE " + tbl + " SET tag = 'v2', grp = grp + 10 WHERE id = 10");
       ChildMustExec(sess.get(), "COMMIT");
       {
         const DdlAck ack{cycle, 3};
@@ -1385,8 +1381,8 @@ TEST(SigkillCrashRecoveryTest,
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 6);
   EXPECT_EQ(QueryInt4Scalar(sess.get(), "SELECT v FROM t WHERE id = 1"), 100);
   EXPECT_EQ(QueryInt4Scalar(sess.get(), "SELECT id FROM t WHERE v = 100"), 1);
-  EXPECT_EQ(
-      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE v >= 20"), 6);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE v >= 20"),
+            6);
 
   MustExecOne(sess.get(), "INSERT INTO t VALUES (7, 70)");
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 7);
@@ -1422,8 +1418,7 @@ TEST(SigkillCrashRecoveryTest,
     ChildMustExec(sess.get(), "CREATE SEQUENCE crash_seq");
     ChildMustExec(sess.get(), "CREATE TABLE crash_keyless (v INT NOT NULL)");
 
-    auto tbl_res =
-        db->catalog()->View().GetTable("public", "crash_keyless");
+    auto tbl_res = db->catalog()->View().GetTable("public", "crash_keyless");
     if (!tbl_res.ok()) {
       ChildFail("S5 GetTable", tbl_res.status().message());
     }
@@ -1434,12 +1429,12 @@ TEST(SigkillCrashRecoveryTest,
       // Advance user sequence by 4 and keyless `_rowid` by 17 per iteration so
       // we cross both the 256 user-sequence lease and 1,024 `_rowid` lease
       // rapidly under `sync_wal = true`.
-      auto seq_res =
-          sess->Execute("SELECT nextval('crash_seq') FROM generate_series(1, 4)");
+      auto seq_res = sess->Execute(
+          "SELECT nextval('crash_seq') FROM generate_series(1, 4)");
       if (!seq_res.ok() || seq_res.value().empty() ||
           seq_res.value()[0].rows.size() != 4u) {
-        ChildFail("S5 nextval", seq_res.ok() ? "bad row count"
-                                             : seq_res.status().message());
+        ChildFail("S5 nextval",
+                  seq_res.ok() ? "bad row count" : seq_res.status().message());
       }
       const int64_t seq_val = seq_res.value()[0].rows[3][0].GetInt8();
 
@@ -1550,15 +1545,14 @@ TEST(SigkillCrashRecoveryTest,
       QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM crash_keyless");
   EXPECT_GE(pre_insert_count, max_committed_rows);
 
-  MustExecOne(
-      sess.get(),
-      "INSERT INTO crash_keyless VALUES (900001), (900002), (900003)");
+  MustExecOne(sess.get(),
+              "INSERT INTO crash_keyless VALUES (900001), (900002), (900003)");
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM crash_keyless"),
             pre_insert_count + 3);
-  EXPECT_EQ(QueryInt8Scalar(
-                sess.get(),
-                "SELECT COUNT(*) FROM crash_keyless WHERE v >= 900001"),
-            3);
+  EXPECT_EQ(
+      QueryInt8Scalar(sess.get(),
+                      "SELECT COUNT(*) FROM crash_keyless WHERE v >= 900001"),
+      3);
 }
 
 // =============================================================================
@@ -1593,26 +1587,22 @@ TEST(SigkillCrashRecoveryTest, SigkillOrphanedSpillFilesCleanedUpOnReopen) {
     // undo spill) and `sess2` until >= 2 `.spill` files exist on disk in
     // `<data_dir>/tmp`.
     ChildMustExec(sess1.get(), "BEGIN");
-    ChildMustExec(
-        sess1.get(),
-        BuildBulkIdGrpValInsertSql("spill_t", 1, 60, 10, 400, "sp1"));
+    ChildMustExec(sess1.get(),
+                  BuildBulkIdGrpValInsertSql("spill_t", 1, 60, 10, 400, "sp1"));
     ChildMustExec(sess1.get(), "SAVEPOINT sp_undo");
-    ChildMustExec(
-        sess1.get(),
-        BuildBulkIdGrpValInsertSql("spill_t", 61, 60, 10, 400, "sp2"));
+    ChildMustExec(sess1.get(), BuildBulkIdGrpValInsertSql("spill_t", 61, 60, 10,
+                                                          400, "sp2"));
 
     auto sess2 = db->CreateSession();
     ChildMustExec(sess2.get(), "BEGIN");
-    ChildMustExec(
-        sess2.get(),
-        BuildBulkIdGrpValInsertSql("spill_t", 1001, 60, 10, 400, "sp3"));
+    ChildMustExec(sess2.get(), BuildBulkIdGrpValInsertSql("spill_t", 1001, 60,
+                                                          10, 400, "sp3"));
 
     const uint64_t spill_count =
         static_cast<uint64_t>(CountSpillFiles(tmp_dir));
     if (spill_count < 2u) {
-      ChildFail("S6 spill file count",
-                "expected >= 2 .spill files, got " +
-                    std::to_string(spill_count));
+      ChildFail("S6 spill file count", "expected >= 2 .spill files, got " +
+                                           std::to_string(spill_count));
     }
 
     if (!WriteAll(child_ctx.pipe_fd, &spill_count, sizeof(spill_count))) {
@@ -1758,14 +1748,13 @@ TEST(SigkillCrashRecoveryTest,
 
       // Seed Batch 1 (`id = 1..1200`, `val = id * 10`) and flush to immutable
       // `.pax` + `manifest.pb` via `VACUUM` to establish a durable checkpoint.
-      ChildMustExec(
-          admin.get(),
-          "INSERT INTO col_crash "
-          "SELECT g, g % 16, CAST(g AS BIGINT) * 10, "
-          "  repeat('a', 80), repeat('b', 80), repeat('c', 80), "
-          "  repeat('d', 80), repeat('e', 80), repeat('f', 80) "
-          "FROM generate_series(1, " +
-              std::to_string(kBatch1Rows) + ") AS g");
+      ChildMustExec(admin.get(),
+                    "INSERT INTO col_crash "
+                    "SELECT g, g % 16, CAST(g AS BIGINT) * 10, "
+                    "  repeat('a', 80), repeat('b', 80), repeat('c', 80), "
+                    "  repeat('d', 80), repeat('e', 80), repeat('f', 80) "
+                    "FROM generate_series(1, " +
+                        std::to_string(kBatch1Rows) + ") AS g");
       ChildMustExec(admin.get(), "ANALYZE col_crash");
       auto vac_st = db->RunVacuum();
       if (!vac_st.ok()) {
@@ -1831,9 +1820,9 @@ TEST(SigkillCrashRecoveryTest,
       for (int step = 0; !pipe_broken.load(std::memory_order_acquire); ++step) {
         const int id = 1 + (step % 200);
         const int64_t next_val = cur_vals[id] + 10;
-        auto res = sess->Execute("UPDATE col_crash SET val = " +
-                                 std::to_string(next_val) +
-                                 " WHERE id = " + std::to_string(id));
+        auto res = sess->Execute(
+            "UPDATE col_crash SET val = " + std::to_string(next_val) +
+            " WHERE id = " + std::to_string(id));
         if (!res.ok()) {
           ChildFail("S7 UPDATE", res.status().message());
         }
@@ -1852,8 +1841,8 @@ TEST(SigkillCrashRecoveryTest,
       auto sess = db->CreateSession();
       for (int id = 501;
            id <= 900 && !pipe_broken.load(std::memory_order_acquire); ++id) {
-        auto res =
-            sess->Execute("DELETE FROM col_crash WHERE id = " + std::to_string(id));
+        auto res = sess->Execute("DELETE FROM col_crash WHERE id = " +
+                                 std::to_string(id));
         if (!res.ok()) {
           ChildFail("S7 DELETE", res.status().message());
         }
@@ -1925,7 +1914,8 @@ TEST(SigkillCrashRecoveryTest,
       acked_inserts[op.target_id] = op.val;
       ++total_inserts;
     } else if (op.kind == 2) {
-      acked_updates[op.target_id] = std::max(acked_updates[op.target_id], op.val);
+      acked_updates[op.target_id] =
+          std::max(acked_updates[op.target_id], op.val);
       ++total_updates;
     } else if (op.kind == 3) {
       acked_deletes.insert(op.target_id);
@@ -1947,7 +1937,8 @@ TEST(SigkillCrashRecoveryTest,
     if (op.kind == 1) {
       acked_inserts[op.target_id] = op.val;
     } else if (op.kind == 2) {
-      acked_updates[op.target_id] = std::max(acked_updates[op.target_id], op.val);
+      acked_updates[op.target_id] =
+          std::max(acked_updates[op.target_id], op.val);
     } else if (op.kind == 3) {
       acked_deletes.insert(op.target_id);
     }
@@ -2010,14 +2001,15 @@ TEST(SigkillCrashRecoveryTest,
   EXPECT_EQ(tel.rows[0][1].GetInt8(), tel.rows[0][2].GetInt8());
   EXPECT_EQ(tel.rows[0][3].GetInt8(), 0);  // lag_ts == 0
   EXPECT_EQ(tel.rows[0][4].GetInt8(), row_count_rowstore);
-  EXPECT_EQ(tel.rows[0][5].GetInt8(), 0);  // delta_rows == 0 after recovery flush
+  EXPECT_EQ(tel.rows[0][5].GetInt8(),
+            0);  // delta_rows == 0 after recovery flush
 
   // 3. Verify `EXPLAIN` selects `ColumnarScan` and bit-for-bit identical SQL
   //    results between `enable_columnar_scan = on` and `off`!
-  QueryResult ex_qr = MustExecOne(
-      sess.get(),
-      "EXPLAIN SELECT grp, COUNT(*), SUM(val) FROM col_crash "
-      "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
+  QueryResult ex_qr =
+      MustExecOne(sess.get(),
+                  "EXPLAIN SELECT grp, COUNT(*), SUM(val) FROM col_crash "
+                  "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
   std::string ex_text;
   for (const auto& row : ex_qr.rows) {
     ex_text += row[0].ToPgText() + "\n";
@@ -2026,13 +2018,14 @@ TEST(SigkillCrashRecoveryTest,
             std::string::npos)
       << ex_text;
 
-  ExpectColVsRowParity(sess.get(), "SELECT id, grp, val FROM col_crash ORDER BY id");
-  ExpectColVsRowParity(
-      sess.get(), "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM col_crash");
+  ExpectColVsRowParity(sess.get(),
+                       "SELECT id, grp, val FROM col_crash ORDER BY id");
   ExpectColVsRowParity(
       sess.get(),
-      "SELECT grp, COUNT(*), SUM(val) FROM col_crash "
-      "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
+      "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM col_crash");
+  ExpectColVsRowParity(sess.get(),
+                       "SELECT grp, COUNT(*), SUM(val) FROM col_crash "
+                       "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
 
   // 4. Verify zero committed data loss across every acknowledged INSERT,
   //    UPDATE, DELETE, and untouched Batch-1 row!
@@ -2081,9 +2074,9 @@ TEST(SigkillCrashRecoveryTest,
               "repeat('p', 80), repeat('p', 80), repeat('p', 80))");
   MustExecOne(sess.get(), "UPDATE col_crash SET val = val + 7 WHERE id = 201");
   MustExecOne(sess.get(), "DELETE FROM col_crash WHERE id = 202");
-  ExpectColVsRowParity(
-      sess.get(),
-      "SELECT grp, COUNT(*), SUM(val) FROM col_crash GROUP BY grp ORDER BY grp");
+  ExpectColVsRowParity(sess.get(),
+                       "SELECT grp, COUNT(*), SUM(val) FROM col_crash GROUP BY "
+                       "grp ORDER BY grp");
   ExpectColVsRowParity(sess.get(),
                        "SELECT id, val FROM col_crash "
                        "WHERE id IN (201, 202, 999999) ORDER BY id");

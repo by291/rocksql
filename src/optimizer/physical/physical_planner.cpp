@@ -164,9 +164,9 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
         } else if (jt == JoinType::MARK) {
           node->estimated_row_width_bytes = (semi_uses_right ? w1 : w0) + 1.0;
         } else {
-          node->estimated_row_width_bytes = std::max(
-              CostModel::kTupleHeaderOverheadBytes,
-              w0 + w1 - CostModel::kTupleHeaderOverheadBytes);
+          node->estimated_row_width_bytes =
+              std::max(CostModel::kTupleHeaderOverheadBytes,
+                       w0 + w1 - CostModel::kTupleHeaderOverheadBytes);
         }
         return;
       }
@@ -177,7 +177,8 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
       break;
   }
 
-  const auto srcs = CostModel::ResolvePhysicalColumnSources(*node, lctx.opt_ctx);
+  const auto srcs =
+      CostModel::ResolvePhysicalColumnSources(*node, lctx.opt_ctx);
   node->estimated_row_width_bytes =
       CostModel::EstimateSchemaRowWidthBytes(node->schema, srcs);
 }
@@ -250,8 +251,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
 
 std::string Planner::FormatExplain(
     const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats,
-    double total_elapsed_ms, bool show_buffers) {
+    const std::vector<OperatorTelemetry>* actual_stats, double total_elapsed_ms,
+    bool show_buffers) {
   return FormatExplainTree(plan, actual_stats, total_elapsed_ms, show_buffers);
 }
 

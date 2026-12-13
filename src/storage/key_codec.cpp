@@ -100,9 +100,8 @@ Result<std::string> DecodeTextChunks(std::string_view* cursor) {
   std::string decoded;
   while (true) {
     if (cursor->size() < kTextChunkSize + 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "KeyCodec::DecodeValueAsc: truncated TEXT chunk");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::DecodeValueAsc: truncated TEXT chunk");
     }
 
     const std::string_view chunk = cursor->substr(0, kTextChunkSize);
@@ -731,8 +730,7 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
     }
 
     case TypeId::JSONB: {
-      auto span_res =
-          jsonb::ScanInvertedJsonbPayloadSpan(cursor->substr(1));
+      auto span_res = jsonb::ScanInvertedJsonbPayloadSpan(cursor->substr(1));
       if (!span_res.ok()) {
         return span_res.status();
       }
@@ -827,8 +825,7 @@ Result<std::vector<Value>> KeyCodec::DecodeTablePkValues(
   return DecodeTablePkValues(logical_key, logical_pk);
 }
 
-std::string KeyCodec::EncodeIndexPrefix(uint32_t table_id,
-                                        uint32_t index_id) {
+std::string KeyCodec::EncodeIndexPrefix(uint32_t table_id, uint32_t index_id) {
   std::string out;
   out.reserve(kIndexPrefixBytes);
   out.push_back(static_cast<char>(kIndexPrefix));
@@ -837,9 +834,11 @@ std::string KeyCodec::EncodeIndexPrefix(uint32_t table_id,
   return out;
 }
 
-std::string KeyCodec::EncodeNonUniqueIndexKey(
-    uint32_t table_id, uint32_t index_id, std::span<const Value> idx_vals,
-    std::span<const bool> is_desc, std::span<const Value> pk_vals) {
+std::string KeyCodec::EncodeNonUniqueIndexKey(uint32_t table_id,
+                                              uint32_t index_id,
+                                              std::span<const Value> idx_vals,
+                                              std::span<const bool> is_desc,
+                                              std::span<const Value> pk_vals) {
   assert(idx_vals.size() == is_desc.size());
 
   std::string out = EncodeIndexPrefix(table_id, index_id);
@@ -856,8 +855,7 @@ std::string KeyCodec::EncodeNonUniqueIndexKey(
   return out;
 }
 
-std::string KeyCodec::EncodeUniqueIndexKey(uint32_t table_id,
-                                           uint32_t index_id,
+std::string KeyCodec::EncodeUniqueIndexKey(uint32_t table_id, uint32_t index_id,
                                            std::span<const Value> idx_vals,
                                            std::span<const bool> is_desc,
                                            std::span<const Value> pk_vals,
@@ -1407,9 +1405,8 @@ namespace {
           "KeyCodec::DecodeKeyCellUnboxed: truncated TEXT/BYTEA chunk");
     }
 
-    const uint8_t marker =
-        static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^
-                             xor_mask);
+    const uint8_t marker = static_cast<uint8_t>(
+        static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^ xor_mask);
     const char* chunk_ptr = cursor->data();
     cursor->remove_prefix(kTextChunkSize + 1);
 
@@ -1462,14 +1459,12 @@ namespace {
 
   while (true) {
     if (cursor->size() < kTextChunkSize + 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "KeyCodec::SkipKeyCell: truncated TEXT/BYTEA chunk");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::SkipKeyCell: truncated TEXT/BYTEA chunk");
     }
 
-    const uint8_t marker =
-        static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^
-                             xor_mask);
+    const uint8_t marker = static_cast<uint8_t>(
+        static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^ xor_mask);
     const char* chunk_ptr = cursor->data();
     cursor->remove_prefix(kTextChunkSize + 1);
 
@@ -1702,7 +1697,8 @@ Result<std::string_view> KeyCodec::ExtractEncodedPkFromIndexEntry(
   bool any_null = false;
   for (size_t i = 0; i < idx_types.size(); ++i) {
     bool col_null = false;
-    if (Status st = SkipKeyCell(idx_types[i], is_desc[i], &key_cursor, &col_null);
+    if (Status st =
+            SkipKeyCell(idx_types[i], is_desc[i], &key_cursor, &col_null);
         !st.ok()) {
       return st;
     }
@@ -1814,8 +1810,8 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
   // Composite `ARRAY`/`STRUCT` cells delegate cleanly to the existing
   // recursive decoder into caller-owned `*composite_scratch`.
   if (type.id == TypeId::ARRAY || type.id == TypeId::STRUCT) {
-    auto res = is_desc ? DecodeValueDesc(type, cursor)
-                       : DecodeValueAsc(type, cursor);
+    auto res =
+        is_desc ? DecodeValueDesc(type, cursor) : DecodeValueAsc(type, cursor);
     if (!res.ok()) {
       return res.status();
     }
@@ -1859,8 +1855,9 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
   switch (type.id) {
     case TypeId::BOOLEAN: {
       if (cursor->empty()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "KeyCodec::DecodeKeyCellUnboxed: truncated BOOLEAN");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated BOOLEAN");
       }
       const uint8_t b =
           static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
@@ -1904,8 +1901,9 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
 
     case TypeId::FLOAT8: {
       if (cursor->size() < 8) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "KeyCodec::DecodeKeyCellUnboxed: truncated FLOAT8");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated FLOAT8");
       }
       const uint64_t encoded = read_u64_be_unmasked(cursor->data());
       cursor->remove_prefix(8);
@@ -1949,8 +1947,8 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
                              "KeyCodec::DecodeKeyCellUnboxed: truncated UUID");
       }
       for (size_t i = 0; i < 16; ++i) {
-        out_cell->uuid_val.bytes[i] = static_cast<uint8_t>(
-            static_cast<uint8_t>((*cursor)[i]) ^ xor_mask);
+        out_cell->uuid_val.bytes[i] =
+            static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[i]) ^ xor_mask);
       }
       cursor->remove_prefix(16);
       return Status::Ok();

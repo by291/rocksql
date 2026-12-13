@@ -94,8 +94,7 @@ enum ExprPropertyBits : uint32_t {
 
 [[nodiscard]] bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept;
 
-[[nodiscard]] bool ExprHasVolatileOrSubquery(
-    const PhysicalExpr* expr) noexcept;
+[[nodiscard]] bool ExprHasVolatileOrSubquery(const PhysicalExpr* expr) noexcept;
 
 [[nodiscard]] bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept;
 

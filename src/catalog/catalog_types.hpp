@@ -145,11 +145,12 @@ struct CheckConstraintDef {
 // parent table/column or dropping an unrelated parent column never requires
 // rewriting referencing child table metadata.
 struct ForeignKeyConstraintDef {
-  uint32_t fk_id = 0;                 // Monotonic per-table ID (>= 1)
-  std::string name;                   // Unified per-table constraint name
-  std::vector<uint32_t> col_ids;      // Child `ColumnDef::col_id`s
-  uint32_t ref_table_id = 0;          // Parent `table_id` (self-FK allowed)
-  std::vector<uint32_t> ref_col_ids;  // Parent `ColumnDef::col_id`s (same arity)
+  uint32_t fk_id = 0;             // Monotonic per-table ID (>= 1)
+  std::string name;               // Unified per-table constraint name
+  std::vector<uint32_t> col_ids;  // Child `ColumnDef::col_id`s
+  uint32_t ref_table_id = 0;      // Parent `table_id` (self-FK allowed)
+  std::vector<uint32_t>
+      ref_col_ids;  // Parent `ColumnDef::col_id`s (same arity)
   ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
   ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
 
@@ -259,8 +260,8 @@ struct IndexCatalogEntry {
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
                     std::string name, bool unique,
-                    std::vector<IndexColumnDef> keys,
-                    uint64_t created_ts = 0, bool constraint = false)
+                    std::vector<IndexColumnDef> keys, uint64_t created_ts = 0,
+                    bool constraint = false)
       : index_id(iid),
         table_id(tid),
         schema_name(std::move(schema)),
@@ -459,9 +460,12 @@ struct ColumnarReplicaSpec {
 // continue reading `storage_id` while `DeferredDropQueue` defers physical
 // reclamation until all older snapshots complete.
 struct StorageGenerationEntry {
-  uint32_t storage_id = 0;            // Physical prefix active before `replaced_commit_ts`
-  uint64_t replaced_commit_ts = 0;    // Commit timestamp of the replacing TRUNCATE
-  bool pending_commit_ts_stamp = false;  // Stamped to `effective_commit_ts` at COMMIT
+  uint32_t storage_id =
+      0;  // Physical prefix active before `replaced_commit_ts`
+  uint64_t replaced_commit_ts =
+      0;  // Commit timestamp of the replacing TRUNCATE
+  bool pending_commit_ts_stamp =
+      false;  // Stamped to `effective_commit_ts` at COMMIT
 
   bool operator==(const StorageGenerationEntry&) const = default;
 };

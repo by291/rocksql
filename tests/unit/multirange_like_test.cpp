@@ -266,8 +266,9 @@ TEST(MultiRangeLikeTest, MultiRangeInOrNotBetweenCoalescingAndNullSafety) {
     const std::string explain_sql =
         "SELECT id FROM items WHERE a NOT BETWEEN 20 AND 40";
     const std::string plan = env.MustExplain(explain_sql);
-    EXPECT_NE(plan.find("IndexScan on items using idx_a (multi-range, covering=true"),
-              std::string::npos)
+    EXPECT_NE(
+        plan.find("IndexScan on items using idx_a (multi-range, covering=true"),
+        std::string::npos)
         << plan;
     EXPECT_EQ(plan.find("Filter"), std::string::npos) << plan;
     EXPECT_EQ(env.MustQueryInt4Col0(explain_sql + " ORDER BY id"),
@@ -316,8 +317,10 @@ TEST(MultiRangeLikeTest, MultiRangeInOrNotBetweenCoalescingAndNullSafety) {
         "SELECT id FROM items "
         "WHERE (a = 10 AND b > 150) OR (a = 20 AND b < 150) ORDER BY id";
     const std::string plan1 = env.MustExplain(sql1);
-    EXPECT_NE(plan1.find("IndexScan on items using idx_ab (multi-range, covering=true"),
-              std::string::npos)
+    EXPECT_NE(
+        plan1.find(
+            "IndexScan on items using idx_ab (multi-range, covering=true"),
+        std::string::npos)
         << plan1;
     EXPECT_EQ(plan1.find("Filter"), std::string::npos) << plan1;
     EXPECT_EQ(env.MustQueryInt4Col0(sql1), (std::vector<int32_t>{7, 8}));
@@ -326,8 +329,10 @@ TEST(MultiRangeLikeTest, MultiRangeInOrNotBetweenCoalescingAndNullSafety) {
         "SELECT id FROM items WHERE a IN (10, 20) AND b IN (100, 200) "
         "ORDER BY id";
     const std::string plan2 = env.MustExplain(sql2);
-    EXPECT_NE(plan2.find("IndexScan on items using idx_ab (multi-range, covering=true"),
-              std::string::npos)
+    EXPECT_NE(
+        plan2.find(
+            "IndexScan on items using idx_ab (multi-range, covering=true"),
+        std::string::npos)
         << plan2;
     EXPECT_EQ(plan2.find("Filter"), std::string::npos) << plan2;
     EXPECT_EQ(env.MustQueryInt4Col0(sql2), (std::vector<int32_t>{1, 2, 7, 8}));
@@ -359,7 +364,8 @@ TEST(MultiRangeLikeTest, UniqueCompositePartitionsDescAndPrefixLike) {
     const std::string sql =
         "SELECT id FROM docs WHERE grp IN (1, 2) ORDER BY id";
     const std::string plan = env.MustExplain(sql);
-    EXPECT_NE(plan.find("IndexScan on docs using idx_u_grp_tag (multi-range, covering=true"),
+    EXPECT_NE(plan.find("IndexScan on docs using idx_u_grp_tag (multi-range, "
+                        "covering=true"),
               std::string::npos)
         << plan;
     EXPECT_EQ(env.MustQueryInt4Col0(sql), (std::vector<int32_t>{1, 2, 3, 4}));
@@ -371,8 +377,10 @@ TEST(MultiRangeLikeTest, UniqueCompositePartitionsDescAndPrefixLike) {
     const std::string sql =
         "SELECT id FROM docs WHERE title LIKE 'app%' ORDER BY id";
     const std::string plan = env.MustExplain(sql);
-    EXPECT_NE(plan.find("IndexScan on docs using idx_title_desc (range, covering=true"),
-              std::string::npos)
+    EXPECT_NE(
+        plan.find(
+            "IndexScan on docs using idx_title_desc (range, covering=true"),
+        std::string::npos)
         << plan;
     EXPECT_EQ(plan.find("Filter"), std::string::npos) << plan;
     EXPECT_EQ(env.MustQueryInt4Col0(sql), (std::vector<int32_t>{1, 2, 3}));
@@ -425,7 +433,8 @@ TEST(MultiRangeLikeTest, UniqueCompositePartitionsDescAndPrefixLike) {
               std::string::npos)
         << plan;
     EXPECT_EQ(plan.find("Filter"), std::string::npos) << plan;
-    EXPECT_EQ(env.MustQueryInt4Col0(sql), (std::vector<int32_t>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(env.MustQueryInt4Col0(sql),
+              (std::vector<int32_t>{1, 2, 3, 4, 5}));
   }
 
   // 7. `ILIKE` MUST NOT extract a binary prefix range (stays SeqScan).
@@ -441,7 +450,9 @@ TEST(MultiRangeLikeTest, UniqueCompositePartitionsDescAndPrefixLike) {
   //    IndexScan MUST retain residual LIKE filter and return 0 rows matching
   //    `MatchLike` / `SeqScan` identically.
   {
-    env.MustExec("INSERT INTO docs VALUES (9, 5, 'u', '\xC3\xA9" "clair')");
+    env.MustExec(
+        "INSERT INTO docs VALUES (9, 5, 'u', '\xC3\xA9"
+        "clair')");
     const std::string sql =
         "SELECT id FROM docs WHERE title LIKE '\xC3%' ORDER BY id";
     const std::string plan = env.MustExplain(sql);
@@ -468,8 +479,8 @@ TEST(MultiRangeLikeTest, CboCutoffFallsBackToSeqScanForBroadOr) {
 
   // Selective multi-point PK lookup -> IndexScan wins easily.
   {
-    const std::string plan = env.MustExplain(
-        "SELECT payload FROM nums WHERE id IN (5, 50, 150)");
+    const std::string plan =
+        env.MustExplain("SELECT payload FROM nums WHERE id IN (5, 50, 150)");
     EXPECT_NE(plan.find("IndexScan on nums using PRIMARY (multi-point"),
               std::string::npos)
         << plan;
@@ -477,8 +488,8 @@ TEST(MultiRangeLikeTest, CboCutoffFallsBackToSeqScanForBroadOr) {
 
   // Broad non-covering OR spanning ~90% of table -> CBO picks SeqScan!
   {
-    const std::string plan = env.MustExplain(
-        "SELECT payload FROM nums WHERE k < 90 OR k > 110");
+    const std::string plan =
+        env.MustExplain("SELECT payload FROM nums WHERE k < 90 OR k > 110");
     EXPECT_NE(plan.find("SeqScan on nums"), std::string::npos) << plan;
   }
 }

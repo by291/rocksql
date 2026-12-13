@@ -102,9 +102,9 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
       std::max<uint64_t>(1, group_commit_config_.max_batch_bytes);
 
   if (engine_ == nullptr) {
-    init_status_ = Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "TxnManager initialized with null RocksEngine");
+    init_status_ =
+        Status::Error(SqlState::INTERNAL_ERROR,
+                      "TxnManager initialized with null RocksEngine");
     assert(false && "TxnManager requires non-null RocksEngine");
     return;
   }
@@ -175,7 +175,9 @@ std::unique_ptr<Transaction> TxnManager::Begin(
   // `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
   // `SsiManager::graph_mu_ -> ActiveTxnRegistry::Shard::mu` serializes
   // snapshot selection against `FinalizeCommitBatch()`.
-  auto sample_visible = [&]() -> uint64_t { return watermark_->VisibleTs(); };
+  auto sample_visible = [&]() -> uint64_t {
+    return watermark_->VisibleTs();
+  };
   uint64_t read_ts = 0;
   if (iso == IsolationLevel::SERIALIZABLE && ssi_manager_) {
     ssi_manager_->RegisterTxnWithSnapshot(
@@ -348,7 +350,6 @@ void TxnManager::BeginStatement(Transaction* txn) {
       std::min(new_read_ts, txn->write_buffer_.MinWriteConflictTs()));
 }
 
-
 // =============================================================================
 // Fault-Injection Hooks, Commit Completion & Read-Only Fast Path
 // =============================================================================
@@ -423,11 +424,9 @@ Status TxnManager::InvokeRecoveryChunkHook(size_t chunk_idx) const {
 
 void TxnManager::UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept {
   uint64_t cur = stat_max_batch_size_.load(std::memory_order_relaxed);
-  while (batch_size > cur &&
-         !stat_max_batch_size_.compare_exchange_weak(
-             cur, batch_size, std::memory_order_relaxed,
-             std::memory_order_relaxed)) {
-  }
+  while (batch_size > cur && !stat_max_batch_size_.compare_exchange_weak(
+                                 cur, batch_size, std::memory_order_relaxed,
+                                 std::memory_order_relaxed)) {}
 }
 
 void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
@@ -446,8 +445,8 @@ void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
 Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn) {
   if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_) {
-    if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
-            txn->txn_id_, watermark_->VisibleTs());
+    if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(txn->txn_id_,
+                                                       watermark_->VisibleTs());
         !ssi_st.ok()) {
       return ssi_st;
     }
@@ -456,7 +455,6 @@ Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn) {
   CompleteCommittedTransaction(txn);
   return Status::Ok();
 }
-
 
 // =============================================================================
 // Public Commit / Abort Entrypoints, Watermark GC & Telemetry
@@ -492,9 +490,9 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
   // Defense-in-depth: refuse to persist writes or DDL side effects for a
   // `READ_ONLY` transaction even if a mutation bypassed Session checks.
   if (txn->is_read_only() && (!txn->write_buffer_.Empty() || has_ddl)) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute COMMIT with buffered writes in a read-only transaction");
+    return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
+                         "cannot execute COMMIT with buffered writes in a "
+                         "read-only transaction");
   }
 
   // Read-only / net-empty fast path: skip commit pipeline, timestamp
@@ -527,13 +525,12 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
       !has_ddl && (txn->write_buffer_.HasSpilledData() || is_large_chunked);
   req.estimated_bytes = has_ddl ? 0 : est_write_bytes;
 
-  const ScopedInFlightDmlGuard in_flight_dml_guard(
-      &in_flight_dml_commits_, !has_ddl && !req.force_solo);
+  const ScopedInFlightDmlGuard in_flight_dml_guard(&in_flight_dml_commits_,
+                                                   !has_ddl && !req.force_solo);
 
   const bool is_leader = AcquireLeadershipOrWait(&req);
   if (has_ddl) {
-    assert(is_leader &&
-           "Barrier DDL CommitRequest must always wake as Leader");
+    assert(is_leader && "Barrier DDL CommitRequest must always wake as Leader");
     (void)is_leader;
     return ExecuteBarrierDdlCommit(txn, participant, activity);
   }
@@ -606,7 +603,8 @@ uint64_t TxnManager::TryAdvanceIdleWatermarkForGc(uint64_t expected_ts,
     // idle watermark bump never races with an active Stage 1 Leader or
     // in-flight Stage 2/3 batch and keeps `next_publish_ts_` synchronized.
     std::lock_guard<std::mutex> q_lock(commit_queue_mu_);
-    if (!active_leader_ && (force_bump || expected_ts != last_idle_gc_bumped_ts_) &&
+    if (!active_leader_ &&
+        (force_bump || expected_ts != last_idle_gc_bumped_ts_) &&
         registry_->ActiveTxnCount() == 0) {
       std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
       assert(!wal_sync_in_progress_);

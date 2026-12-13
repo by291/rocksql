@@ -24,7 +24,6 @@ class RockSqlExecutionTestEnvironment final : public ::testing::Environment {
 
 // Registered via GoogleTest's global environment hook before `RUN_ALL_TESTS()`.
 const ::testing::Environment* const kRockSqlExecutionEnv =
-    ::testing::AddGlobalTestEnvironment(
-        new RockSqlExecutionTestEnvironment());
+    ::testing::AddGlobalTestEnvironment(new RockSqlExecutionTestEnvironment());
 
 }  // namespace

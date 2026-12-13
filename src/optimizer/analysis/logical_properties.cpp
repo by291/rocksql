@@ -52,8 +52,8 @@ using logical_props_detail::PopulateBaseTableConstraints;
 // single-scan multi-column MCV / dependency / backoff statistics.
 LogicalColumnStatMap BuildBaseScanStatMap(
     uint64_t table_index, const TableCatalogEntry& table,
-    const std::vector<uint32_t>& projected_col_indices, const CatalogView& catalog,
-    const IndexScanSpec* spec = nullptr) {
+    const std::vector<uint32_t>& projected_col_indices,
+    const CatalogView& catalog, const IndexScanSpec* spec = nullptr) {
   LogicalColumnStatMap out;
   auto sources = BuildScanColumnSources(table, projected_col_indices, catalog);
   if (spec != nullptr) {
@@ -245,12 +245,12 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
             all_non_null = false;
             ++null_count;
           } else {
-            const bool seen = std::any_of(
-                distinct_non_nulls.begin(), distinct_non_nulls.end(),
-                [&](const Value& prev) {
-                  return prev.Type() == v.Type() &&
-                         CompareNonNullPgValues(prev, v) == 0;
-                });
+            const bool seen =
+                std::any_of(distinct_non_nulls.begin(),
+                            distinct_non_nulls.end(), [&](const Value& prev) {
+                              return prev.Type() == v.Type() &&
+                                     CompareNonNullPgValues(prev, v) == 0;
+                            });
             if (!seen) {
               distinct_non_nulls.push_back(v);
             }
@@ -330,9 +330,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeCteNode(
       const auto& anc = static_cast<const LogicalCteAnchor&>(node);
       if (anc.children.size() < 2 || anc.children[0] == nullptr ||
           anc.children[1] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties prod_props = Derive(*anc.children[0]);
@@ -374,9 +373,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeCteNode(
       const auto& ru = static_cast<const LogicalRecursiveUnion&>(node);
       if (ru.children.size() < 2 || ru.children[0] == nullptr ||
           ru.children[1] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties anchor_props = Derive(*ru.children[0]);
@@ -392,10 +390,9 @@ LogicalProperties LogicalPropertyDeriver::ComputeCteNode(
 
       LogicalProperties rec_props;
       {
-        ScopedCteEntry guard(
-            &active_ctes_.work_table_producers, ru.cte_id,
-            CteProducerProperties{std::move(wt_props),
-                                  ru.children[0]->bindings});
+        ScopedCteEntry guard(&active_ctes_.work_table_producers, ru.cte_id,
+                             CteProducerProperties{std::move(wt_props),
+                                                   ru.children[0]->bindings});
         rec_props = Derive(*ru.children[1]);
       }
 
@@ -466,9 +463,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
       const auto& join = static_cast<const LogicalJoin&>(node);
       if (join.children.size() < 2 || join.children[0] == nullptr ||
           join.children[1] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties left = Derive(*join.children[0]);
@@ -643,11 +639,11 @@ LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
             if (lk.nulls_distinct || lk.columns.empty()) {
               continue;
             }
-            const bool l_has_nn = std::any_of(
-                lk.columns.begin(), lk.columns.end(),
-                [&](const ColumnBinding& b) {
-                  return left.non_null_bindings.contains(b);
-                });
+            const bool l_has_nn =
+                std::any_of(lk.columns.begin(), lk.columns.end(),
+                            [&](const ColumnBinding& b) {
+                              return left.non_null_bindings.contains(b);
+                            });
             if (!l_has_nn) {
               continue;
             }
@@ -655,11 +651,11 @@ LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
               if (rk.nulls_distinct || rk.columns.empty()) {
                 continue;
               }
-              const bool r_has_nn = std::any_of(
-                  rk.columns.begin(), rk.columns.end(),
-                  [&](const ColumnBinding& b) {
-                    return right.non_null_bindings.contains(b);
-                  });
+              const bool r_has_nn =
+                  std::any_of(rk.columns.begin(), rk.columns.end(),
+                              [&](const ColumnBinding& b) {
+                                return right.non_null_bindings.contains(b);
+                              });
               if (!r_has_nn) {
                 continue;
               }
@@ -706,9 +702,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
       const auto& dj = static_cast<const LogicalDependentJoin&>(node);
       if (dj.children.size() < 2 || dj.children[0] == nullptr ||
           dj.children[1] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties left = Derive(*dj.children[0]);
@@ -868,7 +863,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
                                  agg.grouping_sets[0].end());
         for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
           ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
-                                         agg.grouping_sets[s].end());
+                                                   agg.grouping_sets[s].end());
           for (auto it = common_gb_indices.begin();
                it != common_gb_indices.end();) {
             if (!cur.contains(*it)) {
@@ -944,9 +939,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(node);
       if (win.children.empty() || win.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       LogicalProperties out = Derive(*win.children[0]);
@@ -1011,9 +1005,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       const auto& ptn = static_cast<const LogicalPartitionedTopN&>(node);
       if (ptn.children.empty() || ptn.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       LogicalProperties out = Derive(*ptn.children[0]);
@@ -1032,7 +1025,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
         }
         const double est_cap =
             part_ndv * static_cast<double>(std::max<int64_t>(1, ptn.limit_k));
-        out.estimated_rows = std::min(out.estimated_rows, std::max(1.0, est_cap));
+        out.estimated_rows =
+            std::min(out.estimated_rows, std::max(1.0, est_cap));
         if (ptn.partition_by.empty() && ptn.limit_k <= 1 &&
             ptn.func_kind == PartitionedTopNFunc::ROW_NUMBER) {
           out.max_one_row = true;
@@ -1055,7 +1049,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
           }
           if (part_all_direct) {
             part_bindings.push_back(rank_b);
-            out.unique_keys.push_back(UniqueKey{std::move(part_bindings), false});
+            out.unique_keys.push_back(
+                UniqueKey{std::move(part_bindings), false});
           }
         }
       }
@@ -1065,9 +1060,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(node);
       if (dist.children.empty() || dist.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       LogicalProperties out = Derive(*dist.children[0]);
@@ -1173,10 +1167,9 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
           } else if (!first_pin.has_value()) {
             first_pin = src.pinned_constant;
           } else if (!(first_pin->Type() == src.pinned_constant->Type() &&
-                       !first_pin->IsNull() &&
-                       !src.pinned_constant->IsNull() &&
+                       !first_pin->IsNull() && !src.pinned_constant->IsNull() &&
                        CompareNonNullPgValues(*first_pin,
-                                               *src.pinned_constant) == 0)) {
+                                              *src.pinned_constant) == 0)) {
             all_same_pin = false;
           }
 
@@ -1202,12 +1195,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
           if (all_have_stats) {
             ColumnStats cs;
             cs.col_id = static_cast<uint32_t>(c);
-            cs.null_frac = (total_rows > 0.0)
-                               ? std::clamp(weighted_nulls / total_rows, 0.0, 1.0)
-                               : 0.0;
+            cs.null_frac =
+                (total_rows > 0.0)
+                    ? std::clamp(weighted_nulls / total_rows, 0.0, 1.0)
+                    : 0.0;
             const double row_cap_d = std::max(1.0, out.estimated_rows);
             const double sum_ndv_d = static_cast<double>(sum_ndv);
-            constexpr double kMaxU64Safe = 18446744073709549568.0;  // 2^64 - 2048
+            constexpr double kMaxU64Safe =
+                18446744073709549568.0;  // 2^64 - 2048
             const double capped_ndv =
                 std::min({sum_ndv_d, row_cap_d, kMaxU64Safe});
             cs.ndv = (capped_ndv >= kMaxU64Safe)
@@ -1230,9 +1225,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
       const auto& s = static_cast<const LogicalSetOp&>(node);
       if (s.children.size() < 2 || s.children[0] == nullptr ||
           s.children[1] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties left = Derive(*s.children[0]);
@@ -1240,8 +1234,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
 
       const bool is_intersect = (s.op == ast::SetOpKind::INTERSECT ||
                                  s.op == ast::SetOpKind::INTERSECT_ALL);
-      const bool is_dedup = (s.op == ast::SetOpKind::INTERSECT ||
-                             s.op == ast::SetOpKind::EXCEPT);
+      const bool is_dedup =
+          (s.op == ast::SetOpKind::INTERSECT || s.op == ast::SetOpKind::EXCEPT);
 
       LogicalProperties out = RemapLogicalPropertiesByPosition(
           left, s.children[0]->bindings, s.bindings);
@@ -1279,16 +1273,16 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
         left_srcs.reserve(s.children[0]->bindings.size());
         for (const ColumnBinding& b : s.children[0]->bindings) {
           const auto it = left.column_stats.find(b);
-          left_srcs.push_back(
-              (it != left.column_stats.end()) ? &it->second : nullptr);
+          left_srcs.push_back((it != left.column_stats.end()) ? &it->second
+                                                              : nullptr);
         }
 
         std::vector<const ColumnStatSource*> right_srcs;
         right_srcs.reserve(s.children[1]->bindings.size());
         for (const ColumnBinding& b : s.children[1]->bindings) {
           const auto it = right.column_stats.find(b);
-          right_srcs.push_back(
-              (it != right.column_stats.end()) ? &it->second : nullptr);
+          right_srcs.push_back((it != right.column_stats.end()) ? &it->second
+                                                                : nullptr);
         }
 
         out.estimated_rows = optimizer_detail::EstimateSetOpRows(
@@ -1305,9 +1299,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LOCK_ROWS: {
       if (node.children.empty() || node.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
       return Derive(*node.children[0]);
     }
@@ -1315,9 +1308,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
     case LogicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const LogicalLimit&>(node);
       if (lim.children.empty() || lim.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       LogicalProperties out = Derive(*lim.children[0]);

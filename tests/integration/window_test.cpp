@@ -39,8 +39,8 @@ namespace rocksql {
 namespace {
 
 std::filesystem::path FreshWindowDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p33a_window_" + tag);
+  auto dir =
+      std::filesystem::temp_directory_path() / ("rocksql_p33a_window_" + tag);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -51,7 +51,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -188,20 +189,23 @@ TEST_F(WindowTest, RankingValueNavigationAndWindowAggregates) {
   //    `LAST_VALUE`, `NTH_VALUE`) + Window Aggregates (`SUM` default RANGE
   //    prefix, whole-partition `SUM`, `FILTER (WHERE active)`) + WINDOW
   //    inheritance `WINDOW p AS (PARTITION BY dept), po AS (p ORDER BY id)`.
-  QueryResult nav = ExecOne(
-      sess,
-      "SELECT id,"
-      "       LAG(score, 1, -1) OVER po,"
-      "       LEAD(score, 1, -9) OVER po,"
-      "       LAG(score, -1, -9) OVER po,"
-      "       FIRST_VALUE(tag) OVER (po ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),"
-      "       LAST_VALUE(tag) OVER (po ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),"
-      "       NTH_VALUE(tag, 2) OVER (po ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),"
-      "       SUM(score) OVER p,"
-      "       SUM(score) FILTER (WHERE active) OVER po "
-      "FROM scores "
-      "WINDOW p AS (PARTITION BY dept), po AS (p ORDER BY id) "
-      "ORDER BY id;");
+  QueryResult nav =
+      ExecOne(sess,
+              "SELECT id,"
+              "       LAG(score, 1, -1) OVER po,"
+              "       LEAD(score, 1, -9) OVER po,"
+              "       LAG(score, -1, -9) OVER po,"
+              "       FIRST_VALUE(tag) OVER (po ROWS BETWEEN 1 PRECEDING AND 1 "
+              "FOLLOWING),"
+              "       LAST_VALUE(tag) OVER (po ROWS BETWEEN 1 PRECEDING AND 1 "
+              "FOLLOWING),"
+              "       NTH_VALUE(tag, 2) OVER (po ROWS BETWEEN 1 PRECEDING AND "
+              "1 FOLLOWING),"
+              "       SUM(score) OVER p,"
+              "       SUM(score) FILTER (WHERE active) OVER po "
+              "FROM scores "
+              "WINDOW p AS (PARTITION BY dept), po AS (p ORDER BY id) "
+              "ORDER BY id;");
   ASSERT_EQ(nav.rows.size(), 5u);
 
   // id=1 (A, 10, a1, true): lag=-1, lead=20, lag(-1)=20, first=a1, last=a2, nth(2)=a2, part_sum=80, run_active=10
@@ -250,14 +254,18 @@ TEST_F(WindowTest, RowsRangeGroupsExcludeSegmentTreeAndNullIsolation) {
 
   // 1. Left-to-right Segment Tree combine order on
   //    `STRING_AGG(s, ',')` with sliding `ROWS` + all 4 `EXCLUDE` modes!
-  QueryResult str_excl = ExecOne(
-      sess,
-      "SELECT id,"
-      "       STRING_AGG(s, ',') OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),"
-      "       STRING_AGG(s, ',') OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),"
-      "       STRING_AGG(s, ',') OVER (ORDER BY k NULLS LAST, id GROUPS BETWEEN 0 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP),"
-      "       STRING_AGG(s, ',') OVER (ORDER BY k NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) "
-      "FROM series ORDER BY id;");
+  QueryResult str_excl =
+      ExecOne(sess,
+              "SELECT id,"
+              "       STRING_AGG(s, ',') OVER (ORDER BY id ROWS BETWEEN 1 "
+              "PRECEDING AND 1 FOLLOWING),"
+              "       STRING_AGG(s, ',') OVER (ORDER BY id ROWS BETWEEN 1 "
+              "PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),"
+              "       STRING_AGG(s, ',') OVER (ORDER BY k NULLS LAST, id "
+              "GROUPS BETWEEN 0 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP),"
+              "       STRING_AGG(s, ',') OVER (ORDER BY k NULLS LAST RANGE "
+              "BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) "
+              "FROM series ORDER BY id;");
   ASSERT_EQ(str_excl.rows.size(), 6u);
   EXPECT_EQ(str_excl.rows[1][1].GetText(), "a,b,c");
   EXPECT_EQ(str_excl.rows[1][2].GetText(), "a,c");  // strict left-to-right!
@@ -271,13 +279,16 @@ TEST_F(WindowTest, RowsRangeGroupsExcludeSegmentTreeAndNullIsolation) {
   // 2. `RANGE` numeric & `DATE + INTERVAL` offsets + NULL isolation:
   //    For NULL `k`, `RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING` must include ONLY
   //    the two NULL peers (count = 2) and NEVER leak into non-NULL rows!
-  QueryResult rng = ExecOne(
-      sess,
-      "SELECT id,"
-      "       COUNT(*) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING),"
-      "       SUM(k) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING),"
-      "       COUNT(*) OVER (ORDER BY dt NULLS LAST RANGE BETWEEN INTERVAL '2 days' PRECEDING AND INTERVAL '1 day' FOLLOWING) "
-      "FROM series ORDER BY id;");
+  QueryResult rng =
+      ExecOne(sess,
+              "SELECT id,"
+              "       COUNT(*) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 2 "
+              "PRECEDING AND 2 FOLLOWING),"
+              "       SUM(k) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 2 "
+              "PRECEDING AND 2 FOLLOWING),"
+              "       COUNT(*) OVER (ORDER BY dt NULLS LAST RANGE BETWEEN "
+              "INTERVAL '2 days' PRECEDING AND INTERVAL '1 day' FOLLOWING) "
+              "FROM series ORDER BY id;");
   ASSERT_EQ(rng.rows.size(), 6u);
   // k=10 (id=1,2): [8..12] -> k in {10, 10, 12} -> count=3, sum=32
   EXPECT_EQ(rng.rows[0][1].GetInt8(), 3);
@@ -305,10 +316,10 @@ TEST_F(WindowTest, RowsRangeGroupsExcludeSegmentTreeAndNullIsolation) {
   // 3. `GROUPS` mode with numeric peer groups:
   //    Peer groups by `k`: G0={10,10}, G1={12}, G2={15}, G3={NULL,NULL}
   //    GROUPS BETWEEN 1 PRECEDING AND 0 FOLLOWING for G1(k=12) -> G0 U G1 -> count=3
-  QueryResult grp = ExecOne(
-      sess,
-      "SELECT id, COUNT(*) OVER (ORDER BY k NULLS LAST GROUPS BETWEEN 1 PRECEDING AND 0 FOLLOWING) "
-      "FROM series ORDER BY id;");
+  QueryResult grp = ExecOne(sess,
+                            "SELECT id, COUNT(*) OVER (ORDER BY k NULLS LAST "
+                            "GROUPS BETWEEN 1 PRECEDING AND 0 FOLLOWING) "
+                            "FROM series ORDER BY id;");
   ASSERT_EQ(grp.rows.size(), 6u);
   EXPECT_EQ(grp.rows[0][1].GetInt8(), 2);  // G0
   EXPECT_EQ(grp.rows[2][1].GetInt8(), 3);  // G0 U G1
@@ -329,7 +340,8 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
   ExecOne(sess,
           "INSERT INTO pk_tbl "
           "SELECT g / 20, g % 20, g, "
-          "       'win_payload_' || CAST(g AS TEXT) || '_0123456789abcdef0123456789abcdef' "
+          "       'win_payload_' || CAST(g AS TEXT) || "
+          "'_0123456789abcdef0123456789abcdef' "
           "FROM generate_series(0, 1999) AS g;");
 
   // 1. Zero Sorts when PK `(a, b)` already satisfies
@@ -363,12 +375,12 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
   ExecOne(sess,
           "INSERT INTO sales_w VALUES "
           "  ('eng', 100), ('eng', 50), ('ops', 200), ('hr', 80);");
-  QueryResult comp = ExecOne(
-      sess,
-      "SELECT dept, SUM(amt) AS s, GROUPING(dept) AS g, "
-      "       RANK() OVER (PARTITION BY GROUPING(dept) ORDER BY SUM(amt) DESC) AS r "
-      "FROM sales_w GROUP BY ROLLUP(dept) "
-      "ORDER BY g, r;");
+  QueryResult comp = ExecOne(sess,
+                             "SELECT dept, SUM(amt) AS s, GROUPING(dept) AS g, "
+                             "       RANK() OVER (PARTITION BY GROUPING(dept) "
+                             "ORDER BY SUM(amt) DESC) AS r "
+                             "FROM sales_w GROUP BY ROLLUP(dept) "
+                             "ORDER BY g, r;");
   ASSERT_EQ(comp.rows.size(), 4u);
   // g=0: ops(200, r=1), eng(150, r=2), hr(80, r=3); g=1: NULL(430, r=1)
   EXPECT_EQ(comp.rows[0][0].GetText(), "ops");
@@ -398,18 +410,20 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
   ASSERT_EQ(sqr.rows.size(), 10u);
   EXPECT_EQ(sqr.rows[0][3].GetInt8(), 1);
   EXPECT_EQ(sqr.rows[9][3].GetInt8(), 10);
-  EXPECT_EQ(sqr.rows[9][4].GetInt8(), 45);         // sum(0..9) = 45
-  EXPECT_EQ(sqr.rows[0][5].GetInt8(), 1999000);    // sum(0..1999) = 1999000
+  EXPECT_EQ(sqr.rows[9][4].GetInt8(), 45);       // sum(0..9) = 45
+  EXPECT_EQ(sqr.rows[0][5].GetInt8(), 1999000);  // sum(0..1999) = 1999000
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 
   // 5. Validation & runtime error SQLSTATEs
   //   - Window in WHERE -> 42P20
-  auto e1 = sess.Execute("SELECT a FROM pk_tbl WHERE ROW_NUMBER() OVER () = 1;");
+  auto e1 =
+      sess.Execute("SELECT a FROM pk_tbl WHERE ROW_NUMBER() OVER () = 1;");
   ASSERT_FALSE(e1.ok());
   EXPECT_EQ(e1.status().sql_state(), SqlState::WINDOWING_ERROR);
 
   //   - Nested window -> 42P20
-  auto e2 = sess.Execute("SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM pk_tbl;");
+  auto e2 =
+      sess.Execute("SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM pk_tbl;");
   ASSERT_FALSE(e2.ok());
   EXPECT_EQ(e2.status().sql_state(), SqlState::WINDOWING_ERROR);
 
@@ -419,7 +433,8 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
   EXPECT_EQ(e3.status().sql_state(), SqlState::UNDEFINED_OBJECT);
 
   //   - FILTER on non-aggregate window function -> 42809
-  auto e4 = sess.Execute("SELECT ROW_NUMBER() FILTER (WHERE a > 0) OVER () FROM pk_tbl;");
+  auto e4 = sess.Execute(
+      "SELECT ROW_NUMBER() FILTER (WHERE a > 0) OVER () FROM pk_tbl;");
   ASSERT_FALSE(e4.ok());
   EXPECT_EQ(e4.status().sql_state(), SqlState::WRONG_OBJECT_TYPE);
 
@@ -440,7 +455,8 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
 
   //   - Negative ROWS offset -> 22013
   auto e8 = sess.Execute(
-      "SELECT SUM(amt) OVER (ORDER BY amt ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) "
+      "SELECT SUM(amt) OVER (ORDER BY amt ROWS BETWEEN -1 PRECEDING AND "
+      "CURRENT ROW) "
       "FROM sales_w;");
   ASSERT_FALSE(e8.ok());
   EXPECT_EQ(e8.status().sql_state(),
@@ -448,7 +464,8 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
 
   //   - GROUPS without ORDER BY -> 42P20
   auto e9 = sess.Execute(
-      "SELECT COUNT(*) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales_w;");
+      "SELECT COUNT(*) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM "
+      "sales_w;");
   ASSERT_FALSE(e9.ok());
   EXPECT_EQ(e9.status().sql_state(), SqlState::WINDOWING_ERROR);
 
@@ -474,22 +491,25 @@ TEST_F(WindowTest, SpillBoundaryNumericRangeAndVolatilePushdown) {
   //    must return NULL on empty edge frames, and spilled default RANGE prefix
   //    with tied peer groups must compute exact peer-grouped totals in O(1) RAM.
   ExecOne(sess,
-          "CREATE TABLE spill_edge (id INT PRIMARY KEY, grp INT, v INT, pad TEXT);");
+          "CREATE TABLE spill_edge (id INT PRIMARY KEY, grp INT, v INT, pad "
+          "TEXT);");
   ExecOne(sess,
           "INSERT INTO spill_edge "
           "SELECT g, (g / 2), g, "
-          "       'payload_' || CAST(g AS TEXT) || '_0123456789abcdefghijklmnopqrstuvwxyz' "
+          "       'payload_' || CAST(g AS TEXT) || "
+          "'_0123456789abcdefghijklmnopqrstuvwxyz' "
           "FROM generate_series(0, 1499) AS g;");
   ExecOne(sess, "SET work_mem = '64kB';");
 
-  QueryResult fv = ExecOne(
-      sess,
-      "SELECT id, "
-      "       FIRST_VALUE(id) OVER ("
-      "           ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), "
-      "       LAST_VALUE(id) OVER ("
-      "           ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) "
-      "FROM spill_edge ORDER BY id;");
+  QueryResult fv = ExecOne(sess,
+                           "SELECT id, "
+                           "       FIRST_VALUE(id) OVER ("
+                           "           ORDER BY id ROWS BETWEEN UNBOUNDED "
+                           "PRECEDING AND 1 PRECEDING), "
+                           "       LAST_VALUE(id) OVER ("
+                           "           ORDER BY id ROWS BETWEEN 1 FOLLOWING "
+                           "AND UNBOUNDED FOLLOWING) "
+                           "FROM spill_edge ORDER BY id;");
   ASSERT_EQ(fv.rows.size(), 1500u);
   EXPECT_TRUE(fv.rows[0][1].IsNull());
   EXPECT_EQ(fv.rows[1][1].GetInt4(), 0);
@@ -499,10 +519,10 @@ TEST_F(WindowTest, SpillBoundaryNumericRangeAndVolatilePushdown) {
 
   // Spilled default RANGE monotonic prefix over tied peer groups `grp = g/2`
   // (`(0,1)->sum=1`, `(2,3)->sum=6`, ...):
-  QueryResult rng_spill = ExecOne(
-      sess,
-      "SELECT id, grp, SUM(v) OVER (ORDER BY grp) FROM spill_edge "
-      "ORDER BY id LIMIT 6;");
+  QueryResult rng_spill =
+      ExecOne(sess,
+              "SELECT id, grp, SUM(v) OVER (ORDER BY grp) FROM spill_edge "
+              "ORDER BY id LIMIT 6;");
   ASSERT_EQ(rng_spill.rows.size(), 6u);
   EXPECT_EQ(rng_spill.rows[0][2].GetInt8(), 1);   // 0 + 1
   EXPECT_EQ(rng_spill.rows[1][2].GetInt8(), 1);   // peer of 0
@@ -521,12 +541,12 @@ TEST_F(WindowTest, SpillBoundaryNumericRangeAndVolatilePushdown) {
           "INSERT INTO num_rng VALUES "
           "  (100000000000000000), "
           "  (100000000000000000000);");
-  QueryResult nr = ExecOne(
-      sess,
-      "SELECT k, COUNT(*) OVER ("
-      "  ORDER BY k RANGE BETWEEN 0.00000000000000000001::NUMERIC(38, 20) PRECEDING "
-      "  AND CURRENT ROW"
-      ") FROM num_rng ORDER BY k;");
+  QueryResult nr = ExecOne(sess,
+                           "SELECT k, COUNT(*) OVER ("
+                           "  ORDER BY k RANGE BETWEEN "
+                           "0.00000000000000000001::NUMERIC(38, 20) PRECEDING "
+                           "  AND CURRENT ROW"
+                           ") FROM num_rng ORDER BY k;");
   ASSERT_EQ(nr.rows.size(), 2u);
   EXPECT_EQ(nr.rows[0][1].GetInt8(), 1);
   EXPECT_EQ(nr.rows[1][1].GetInt8(), 1);

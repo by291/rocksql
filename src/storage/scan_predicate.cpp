@@ -313,10 +313,9 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
         return;
       }
 
-      FilterSelection(uf, in_out_sel, in_out_count,
-                      [&](uint32_t /*row*/, uint32_t phys) {
-                        return !uf.IsValid(phys);
-                      });
+      FilterSelection(
+          uf, in_out_sel, in_out_count,
+          [&](uint32_t /*row*/, uint32_t phys) { return !uf.IsValid(phys); });
       return;
     }
 
@@ -325,10 +324,9 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
         return;
       }
 
-      FilterSelection(uf, in_out_sel, in_out_count,
-                      [&](uint32_t /*row*/, uint32_t phys) {
-                        return uf.IsValid(phys);
-                      });
+      FilterSelection(
+          uf, in_out_sel, in_out_count,
+          [&](uint32_t /*row*/, uint32_t phys) { return uf.IsValid(phys); });
       return;
     }
 
@@ -345,15 +343,15 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
         return;
       }
 
-      FilterSelection(uf, in_out_sel, in_out_count,
-                      [&](uint32_t row, uint32_t phys) {
-                        if (!uf.IsValid(phys)) {
-                          return false;
-                        }
-                        const int cmp = CompareVectorCellToLiteral(
-                            uf, vec, row, phys, pred.literal);
-                        return EvalCmpOp(pred.op, cmp);
-                      });
+      FilterSelection(
+          uf, in_out_sel, in_out_count, [&](uint32_t row, uint32_t phys) {
+            if (!uf.IsValid(phys)) {
+              return false;
+            }
+            const int cmp =
+                CompareVectorCellToLiteral(uf, vec, row, phys, pred.literal);
+            return EvalCmpOp(pred.op, cmp);
+          });
       return;
     }
 
@@ -364,20 +362,20 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
         return;
       }
 
-      FilterSelection(uf, in_out_sel, in_out_count,
-                      [&](uint32_t row, uint32_t phys) {
-                        if (!uf.IsValid(phys)) {
-                          return false;
-                        }
-                        const int cmp_lo = CompareVectorCellToLiteral(
-                            uf, vec, row, phys, pred.literal);
-                        if (cmp_lo < 0) {
-                          return false;
-                        }
-                        const int cmp_hi = CompareVectorCellToLiteral(
-                            uf, vec, row, phys, pred.literal_hi);
-                        return cmp_hi <= 0;
-                      });
+      FilterSelection(
+          uf, in_out_sel, in_out_count, [&](uint32_t row, uint32_t phys) {
+            if (!uf.IsValid(phys)) {
+              return false;
+            }
+            const int cmp_lo =
+                CompareVectorCellToLiteral(uf, vec, row, phys, pred.literal);
+            if (cmp_lo < 0) {
+              return false;
+            }
+            const int cmp_hi =
+                CompareVectorCellToLiteral(uf, vec, row, phys, pred.literal_hi);
+            return cmp_hi <= 0;
+          });
       return;
     }
 
@@ -404,19 +402,18 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
         return;
       }
 
-      FilterSelection(uf, in_out_sel, in_out_count,
-                      [&](uint32_t row, uint32_t phys) {
-                        if (!uf.IsValid(phys)) {
-                          return false;
-                        }
-                        for (const Value* cand : non_null_vals) {
-                          if (CompareVectorCellToLiteral(uf, vec, row, phys,
-                                                         *cand) == 0) {
-                            return true;
-                          }
-                        }
-                        return false;
-                      });
+      FilterSelection(
+          uf, in_out_sel, in_out_count, [&](uint32_t row, uint32_t phys) {
+            if (!uf.IsValid(phys)) {
+              return false;
+            }
+            for (const Value* cand : non_null_vals) {
+              if (CompareVectorCellToLiteral(uf, vec, row, phys, *cand) == 0) {
+                return true;
+              }
+            }
+            return false;
+          });
       return;
     }
   }

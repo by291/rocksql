@@ -160,8 +160,9 @@ namespace pb = ::rocksql::columnar::pb;
 
 struct DictionaryCandidate {
   bool eligible = false;
-  std::vector<uint32_t> dict_local_indices;  // First occurrence per distinct val
-  std::vector<uint64_t> codes;               // Dense code per non-NULL value
+  std::vector<uint32_t>
+      dict_local_indices;       // First occurrence per distinct val
+  std::vector<uint64_t> codes;  // Dense code per non-NULL value
   uint8_t code_bit_width = 0;
   size_t encoded_bytes = 0;
 };
@@ -200,8 +201,8 @@ struct Raw16Hash {
 
     for (uint32_t row : non_null_rows) {
       const std::string_view sv = SliceVarlenAt(slice, row);
-      auto [it, inserted] =
-          seen.emplace(sv, static_cast<uint32_t>(cand.dict_local_indices.size()));
+      auto [it, inserted] = seen.emplace(
+          sv, static_cast<uint32_t>(cand.dict_local_indices.size()));
       if (inserted) {
         if (cand.dict_local_indices.size() >= max_distinct) {
           return cand;  // Exceeded cardinality ceiling -> ineligible.
@@ -292,11 +293,13 @@ struct Raw16Hash {
     dict_payload_bytes = cand.dict_local_indices.size() * elem_bytes;
   }
 
-  const uint32_t dict_size = static_cast<uint32_t>(cand.dict_local_indices.size());
+  const uint32_t dict_size =
+      static_cast<uint32_t>(cand.dict_local_indices.size());
   cand.code_bit_width =
-      (dict_size <= 1u) ? 0u : static_cast<uint8_t>(std::bit_width(dict_size - 1u));
-  cand.encoded_bytes =
-      4u + dict_payload_bytes + 1u + pax_detail::BitPackedBytes(n, cand.code_bit_width);
+      (dict_size <= 1u) ? 0u
+                        : static_cast<uint8_t>(std::bit_width(dict_size - 1u));
+  cand.encoded_bytes = 4u + dict_payload_bytes + 1u +
+                       pax_detail::BitPackedBytes(n, cand.code_bit_width);
   cand.eligible = true;
   return cand;
 }
@@ -544,7 +547,6 @@ ColumnZoneMap SynthesizeMissingColumnZoneMap(const ColumnDef& col_def,
   return zm;
 }
 
-
 }  // namespace
 
 // =============================================================================
@@ -636,9 +638,9 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
   }
 
   const size_t num_runs = rle_val_rows.size();
-  const size_t rle_val_bytes =
-      is_varlen ? ((num_runs + 1u) * 4u + rle_varlen_bytes)
-                : (num_runs * elem_bytes);
+  const size_t rle_val_bytes = is_varlen
+                                   ? ((num_runs + 1u) * 4u + rle_varlen_bytes)
+                                   : (num_runs * elem_bytes);
   const size_t rle_size = 4u + num_runs * 4u + rle_val_bytes;
 
   // Step 3: Analyze `DELTA_BITPACK` & `FOR_BITPACK` for integer-like types.
@@ -661,14 +663,17 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
       uint64_t max_v = prev;
       for (size_t i = 1; i < n; ++i) {
         const uint64_t cur = ReadIntAsU64(slice, non_null_rows[i]);
-        if (cur < min_v) min_v = cur;
-        if (cur > max_v) max_v = cur;
+        if (cur < min_v)
+          min_v = cur;
+        if (cur > max_v)
+          max_v = cur;
         if (is_monotonic) {
           if (cur < prev) {
             is_monotonic = false;
           } else {
             const uint64_t d = cur - prev;
-            if (d > max_delta) max_delta = d;
+            if (d > max_delta)
+              max_delta = d;
           }
         }
         prev = cur;
@@ -677,21 +682,25 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
       const uint64_t range = max_v - min_v;
       for_bw = (range == 0) ? 0u : static_cast<uint8_t>(std::bit_width(range));
     } else {
-      int64_t prev = static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[0]));
+      int64_t prev =
+          static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[0]));
       int64_t min_v = prev;
       int64_t max_v = prev;
       for (size_t i = 1; i < n; ++i) {
         const int64_t cur =
             static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[i]));
-        if (cur < min_v) min_v = cur;
-        if (cur > max_v) max_v = cur;
+        if (cur < min_v)
+          min_v = cur;
+        if (cur > max_v)
+          max_v = cur;
         if (is_monotonic) {
           if (cur < prev) {
             is_monotonic = false;
           } else {
             const uint64_t d =
                 static_cast<uint64_t>(cur) - static_cast<uint64_t>(prev);
-            if (d > max_delta) max_delta = d;
+            if (d > max_delta)
+              max_delta = d;
           }
         }
         prev = cur;
@@ -704,8 +713,9 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 
     for_size = 9u + pax_detail::BitPackedBytes(n, for_bw);
     if (is_monotonic) {
-      delta_bw =
-          (max_delta == 0) ? 0u : static_cast<uint8_t>(std::bit_width(max_delta));
+      delta_bw = (max_delta == 0)
+                     ? 0u
+                     : static_cast<uint8_t>(std::bit_width(max_delta));
       delta_size = 9u + pax_detail::BitPackedBytes(n - 1u, delta_bw);
     }
   }
@@ -728,8 +738,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
         break;
       case PaxEncoding::DICTIONARY:
         dict_cand = BuildDictionaryCandidate(slice, non_null_rows, n);
-        chosen = dict_cand.eligible ? PaxEncoding::DICTIONARY
-                                    : PaxEncoding::PLAIN;
+        chosen =
+            dict_cand.eligible ? PaxEncoding::DICTIONARY : PaxEncoding::PLAIN;
         break;
       case PaxEncoding::FOR_BITPACK:
         chosen = (int_bitpackable && n >= 2u) ? PaxEncoding::FOR_BITPACK
@@ -780,8 +790,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
     raw.resize(bitmap_bytes, '\0');
     for (uint32_t i = 0; i < slice.row_count; ++i) {
       if (IsRowValid(slice, i)) {
-        raw[i >> 3u] = static_cast<char>(
-            static_cast<uint8_t>(raw[i >> 3u]) | static_cast<uint8_t>(1u << (i & 7u)));
+        raw[i >> 3u] = static_cast<char>(static_cast<uint8_t>(raw[i >> 3u]) |
+                                         static_cast<uint8_t>(1u << (i & 7u)));
       }
     }
   }
@@ -807,8 +817,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
     case PaxEncoding::DICTIONARY: {
       binary_codec::AppendU32Le(
           &raw, static_cast<uint32_t>(dict_cand.dict_local_indices.size()));
-      if (Status st = EncodePlainValues(slice, dict_cand.dict_local_indices,
-                                        &raw);
+      if (Status st =
+              EncodePlainValues(slice, dict_cand.dict_local_indices, &raw);
           !st.ok()) {
         return st;
       }
@@ -852,8 +862,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 
   // Step 6: Conditional outer compression (< 95% threshold) and XXH3 checksum.
   ColumnarCompression actual_comp = ColumnarCompression::NONE;
-  pax_detail::ApplyOuterCompression(raw, compression, zstd_level, &result.payload,
-                        &actual_comp);
+  pax_detail::ApplyOuterCompression(raw, compression, zstd_level,
+                                    &result.payload, &actual_comp);
 
   if (result.payload.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::Error(SqlState::INTERNAL_ERROR,

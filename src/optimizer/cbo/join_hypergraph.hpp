@@ -255,8 +255,8 @@ struct JoinHypergraph {
   // one canonical equality per spanning `InnerEcGroup` equivalence class,
   // preferring surviving `visible_s1` / `visible_s2` bindings).
   [[nodiscard]] std::vector<std::unique_ptr<BoundExpr>> CollectSplitPredicates(
-      const ApplicableSplit& split, NodeSet s1, NodeSet s2,
-      NodeSet visible_s1, NodeSet visible_s2, bool* out_has_equi,
+      const ApplicableSplit& split, NodeSet s1, NodeSet s2, NodeSet visible_s1,
+      NodeSet visible_s2, bool* out_has_equi,
       bool* out_has_null_safe_equi) const;
 };
 

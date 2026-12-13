@@ -207,8 +207,7 @@ class SpillableRowStream {
     }
 
     out_pk_key->assign(rec.data() + 4u, pk_len);
-    out_encoded_row->assign(rec.data() + 4u + pk_len,
-                            rec.size() - 4u - pk_len);
+    out_encoded_row->assign(rec.data() + 4u + pk_len, rec.size() - 4u - pk_len);
     reader_.Next();
     if (!reader_.status().ok()) {
       return reader_.status();
@@ -417,8 +416,8 @@ Status StreamRewriteNonPkTable(
       }
       ++rows_rewritten;
 
-      auto dec =
-          DecodeTableRow(old_tbl, iter->Value(), old_full_types, old_full_indices);
+      auto dec = DecodeTableRow(old_tbl, iter->Value(), old_full_types,
+                                old_full_indices);
       if (!dec.ok()) {
         return dec.status();
       }
@@ -553,8 +552,8 @@ Status StreamRewritePkChangingTable(
         }
       }
 
-      auto dec =
-          DecodeTableRow(old_tbl, iter->Value(), old_full_types, old_full_indices);
+      auto dec = DecodeTableRow(old_tbl, iter->Value(), old_full_types,
+                                old_full_indices);
       if (!dec.ok()) {
         return dec.status();
       }
@@ -570,8 +569,8 @@ Status StreamRewritePkChangingTable(
       std::string new_encoded_row =
           RowCodec::EncodeLiveRow(new_tbl.schema_version, new_row);
 
-      if (Status st =
-              row_stream.Append(std::move(new_pk_key), std::move(new_encoded_row));
+      if (Status st = row_stream.Append(std::move(new_pk_key),
+                                        std::move(new_encoded_row));
           !st.ok()) {
         return st;
       }
@@ -633,8 +632,8 @@ Status StreamRewritePkChangingTable(
     }
 
     if (!new_tbl.indexes.empty()) {
-      auto dec =
-          RowCodec::DecodeRow(new_encoded_row, new_full_types, new_full_indices);
+      auto dec = RowCodec::DecodeRow(new_encoded_row, new_full_types,
+                                     new_full_indices);
       if (!dec.ok()) {
         return dec.status();
       }
@@ -642,8 +641,8 @@ Status StreamRewritePkChangingTable(
       (void)detail::EncodePkFromRowValues(new_tbl, row, &pk_vals);
 
       for (const IndexCatalogEntry& idx : new_tbl.indexes) {
-        detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-            write_sid, idx, row, pk_vals);
+        detail::EncodedIndexRecord rec =
+            detail::EncodeIndexRecordFromRow(write_sid, idx, row, pk_vals);
         if (rec.is_unique_non_null) {
           auto dup_res = txn->HasPendingStatementWrite(rec.key);
           if (!dup_res.ok()) {
@@ -664,9 +663,9 @@ Status StreamRewritePkChangingTable(
       }
     }
 
-    if (Status st = txn->BufferPut(std::move(new_pk_key),
-                                   std::move(new_encoded_row),
-                                   WriteIntent::INSERT);
+    if (Status st =
+            txn->BufferPut(std::move(new_pk_key), std::move(new_encoded_row),
+                           WriteIntent::INSERT);
         !st.ok()) {
       return st;
     }

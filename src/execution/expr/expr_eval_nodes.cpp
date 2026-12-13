@@ -39,17 +39,17 @@ Status EvalParam(const PhysicalParamExpr& param, const DataChunk& chunk,
             std::to_string(param.param_idx));
   }
   if (param.param_idx == 0 || param.param_idx > ctx->config.params->size()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "ExpressionExecutor: parameter $" + std::to_string(param.param_idx) +
-            " index out of bounds");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ExpressionExecutor: parameter $" +
+                             std::to_string(param.param_idx) +
+                             " index out of bounds");
   }
 
   const Value& val = (*ctx->config.params)[param.param_idx - 1];
   if (!val.IsNull() && val.Type() != param.return_type) {
     if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
-      auto rescaled = val.CastTo(
-          param.return_type, ctx != nullptr ? ctx->TimeZone() : nullptr);
+      auto rescaled = val.CastTo(param.return_type,
+                                 ctx != nullptr ? ctx->TimeZone() : nullptr);
       if (!rescaled.ok()) {
         return rescaled.status();
       }
@@ -60,10 +60,10 @@ Status EvalParam(const PhysicalParamExpr& param, const DataChunk& chunk,
       out->SetConstant(std::move(rescaled.value()));
       return Status::Ok();
     }
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "parameter $" + std::to_string(param.param_idx) + " expected type " +
-            param.return_type.Name() + ", got " + val.Type().Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "parameter $" + std::to_string(param.param_idx) +
+                             " expected type " + param.return_type.Name() +
+                             ", got " + val.Type().Name());
   }
 
   if (chunk.size() == 0) {
@@ -148,7 +148,8 @@ Status EvalTextLikeBinary(BinaryOp op, const Vector& left_vec,
   auto ensure_like = [&](std::string_view pat) {
     if (!state->has_like_cache || state->like_cache_icase != icase ||
         state->like_cache_pat != pat) {
-      state->compiled_like = text_utils::CompiledLikePattern::Compile(pat, icase);
+      state->compiled_like =
+          text_utils::CompiledLikePattern::Compile(pat, icase);
       state->like_cache_pat.assign(pat);
       state->like_cache_icase = icase;
       state->has_like_cache = true;
@@ -234,7 +235,8 @@ Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
     if (Status st = ensure_regex(right_vec.GetText(0)); !st.ok()) {
       return st;
     }
-    const bool matched = state->compiled_regex.PartialMatch(left_vec.GetText(0));
+    const bool matched =
+        state->compiled_regex.PartialMatch(left_vec.GetText(0));
     out->SetConstant(Value::MakeBool(negated ? !matched : matched));
     return Status::Ok();
   }
@@ -361,8 +363,8 @@ Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
     out->Reset(count);
     for (size_t i = 0; i < count; ++i) {
       bool distinct_res = false;
-      st = EvalDistinctRow(want_distinct, left_vec, right_vec, i,
-                           &distinct_res);
+      st =
+          EvalDistinctRow(want_distinct, left_vec, right_vec, i, &distinct_res);
       if (!st.ok()) {
         return st;
       }
@@ -386,9 +388,9 @@ Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
   // `NUMERIC` kernels.
   {
     bool handled = false;
-    st = expr_detail::TryEvalBinaryVectorized(
-        bin.op, left_vec, right_vec, count, &state->left_fmt,
-        &state->right_fmt, out, &handled);
+    st = expr_detail::TryEvalBinaryVectorized(bin.op, left_vec, right_vec,
+                                              count, &state->left_fmt,
+                                              &state->right_fmt, out, &handled);
     if (handled) {
       return st;
     }
@@ -559,8 +561,8 @@ Status EvalBool(const PhysicalBoolExpr& bool_expr, ExpressionState* state,
 }
 
 Status EvalNullTest(const PhysicalNullTestExpr& nt, ExpressionState* state,
-                    const DataChunk& chunk, Vector* out,
-                    const ExecContext* ctx, CsePlan* cse) {
+                    const DataChunk& chunk, Vector* out, const ExecContext* ctx,
+                    CsePlan* cse) {
   if (nt.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -839,8 +841,8 @@ Status EvalCoalesce(const PhysicalCoalesceExpr& co, ExpressionState* state,
 }
 
 Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
-                    const DataChunk& chunk, Vector* out,
-                    const ExecContext* ctx, CsePlan* cse) {
+                    const DataChunk& chunk, Vector* out, const ExecContext* ctx,
+                    CsePlan* cse) {
   if (out == nullptr || state == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ExpressionExecutor::Evaluate: null out or state");
@@ -952,12 +954,12 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
           static_cast<const PhysicalOuterColRefExpr&>(expr), chunk, out, ctx);
 
     case PhysicalExprKind::UNARY:
-      return EvalUnary(static_cast<const PhysicalUnaryExpr&>(expr), state, chunk,
-                       out, ctx, cse);
+      return EvalUnary(static_cast<const PhysicalUnaryExpr&>(expr), state,
+                       chunk, out, ctx, cse);
 
     case PhysicalExprKind::BINARY:
-      return EvalBinary(static_cast<const PhysicalBinaryExpr&>(expr), state, chunk,
-                        out, ctx, cse);
+      return EvalBinary(static_cast<const PhysicalBinaryExpr&>(expr), state,
+                        chunk, out, ctx, cse);
 
     case PhysicalExprKind::BOOL:
       // Hard CSE barrier: `EvalBool` never propagates `cse` into children.
@@ -1009,8 +1011,9 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
         const auto& arg_expr = sf.args[i];
         if (arg_expr == nullptr || i >= state->children.size() ||
             state->children[i] == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "PhysicalScalarFuncExpr encountered null argument");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalScalarFuncExpr encountered null argument");
         }
         Status st = EvaluateNode(*arg_expr, state->children[i].get(), chunk,
                                  &state->child_vecs[i], ctx, arg_cse);

@@ -54,10 +54,10 @@ TEST(StatsAnalyzeTest, AnalyzeComputesPersistsAndReloadsTableAndColumnStats) {
         s->Execute(
              "CREATE TABLE metrics (id INT PRIMARY KEY, grp INT, tag TEXT)")
             .ok());
-    ASSERT_TRUE(s->Execute(
-                     "INSERT INTO metrics VALUES "
-                     "(1, 10, 'a'), (2, 10, 'b'), (3, 20, NULL), (4, 20, 'a')")
-                    .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO metrics VALUES "
+                   "(1, 10, 'a'), (2, 10, 'b'), (3, 20, NULL), (4, 20, 'a')")
+            .ok());
 
     auto res = s->Execute("ANALYZE metrics");
     ASSERT_TRUE(res.ok()) << res.status().message();
@@ -137,9 +137,8 @@ TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
 
     // All-NULL second column, non-NULL first column.
     ASSERT_TRUE(
-        s->Execute(
-             "INSERT INTO events VALUES ('alpha', NULL), ('beta', NULL), "
-             "('alpha', NULL)")
+        s->Execute("INSERT INTO events VALUES ('alpha', NULL), ('beta', NULL), "
+                   "('alpha', NULL)")
             .ok());
     ASSERT_TRUE(s->Execute("ANALYZE events").ok());
 
@@ -172,17 +171,16 @@ TEST(StatsAnalyzeTest, AllEightTypesMinMaxNdvAndRestartRoundTrip) {
     auto db = Database::Open(cfg).value();
     auto s = db->CreateSession();
 
-    ASSERT_TRUE(s->Execute(
-                     "CREATE TABLE all_types ("
-                     "  id INT PRIMARY KEY,"
-                     "  flag BOOLEAN,"
-                     "  big BIGINT,"
-                     "  flt DOUBLE PRECISION,"
-                     "  txt TEXT,"
-                     "  num NUMERIC(12, 2),"
-                     "  dt DATE,"
-                     "  ts TIMESTAMP"
-                     ")")
+    ASSERT_TRUE(s->Execute("CREATE TABLE all_types ("
+                           "  id INT PRIMARY KEY,"
+                           "  flag BOOLEAN,"
+                           "  big BIGINT,"
+                           "  flt DOUBLE PRECISION,"
+                           "  txt TEXT,"
+                           "  num NUMERIC(12, 2),"
+                           "  dt DATE,"
+                           "  ts TIMESTAMP"
+                           ")")
                     .ok());
 
     // Include -0.0 / +0.0 / NaN for FLOAT8 (canonicalized by KeyCodec),
@@ -239,8 +237,7 @@ TEST(StatsAnalyzeTest, AllEightTypesMinMaxNdvAndRestartRoundTrip) {
     // col 5: num NUMERIC(12, 2) -> {-12.34, 0.00, 99.95}
     EXPECT_NEAR(st->column_stats[5].null_frac, 0.25, 1e-6);
     EXPECT_EQ(st->column_stats[5].ndv, 3u);
-    EXPECT_EQ(st->column_stats[5].min_val->Type(),
-              LogicalType::Numeric(12, 2));
+    EXPECT_EQ(st->column_stats[5].min_val->Type(), LogicalType::Numeric(12, 2));
     EXPECT_EQ(st->column_stats[5].min_val->ToPgText(), "-12.34");
     EXPECT_EQ(st->column_stats[5].max_val->ToPgText(), "99.95");
 
@@ -276,7 +273,8 @@ TEST(StatsAnalyzeTest, BareAnalyzeAllTablesRespectsMvccAndReanalyzeUpdates) {
     ASSERT_TRUE(empty_an.ok()) << empty_an.status().message();
     EXPECT_EQ(empty_an.value()[0].command_tag, "ANALYZE");
 
-    ASSERT_TRUE(s1->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(s1->Execute("CREATE TABLE t2 (k INT PRIMARY KEY)").ok());
     ASSERT_TRUE(s1->Execute("INSERT INTO t1 VALUES (1, 100), (2, 200)").ok());
     ASSERT_TRUE(s1->Execute("INSERT INTO t2 VALUES (10), (20), (30)").ok());
@@ -418,14 +416,16 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     s2.column_stats = {{0, 0.0, 3, Value::MakeInt4(10), Value::MakeInt4(30)}};
     ASSERT_TRUE(cat->UpdateTableStats(s2).ok());
 
-    ASSERT_TRUE(eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
+    ASSERT_TRUE(
+        eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
 
     // DropTable atomically deletes stats:<t1_id> from cf_sys and cache.
-    ASSERT_TRUE(
-        test_helpers::TestDropTable(cat.get(), eng.get(), "public", "b_tbl", false)
-            .ok());
+    ASSERT_TRUE(test_helpers::TestDropTable(cat.get(), eng.get(), "public",
+                                            "b_tbl", false)
+                    .ok());
     EXPECT_EQ(cat->GetTableStats(t1_id), nullptr);
-    EXPECT_FALSE(eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
+    EXPECT_FALSE(
+        eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
     EXPECT_NE(cat->GetTableStats(t2_id), nullptr);
 
     // Orphaned stats key for a non-existent table_id is safely ignored on Load.
@@ -639,8 +639,7 @@ TEST(StatsAnalyzeTest,
         const int32_t a_max = sta->column_stats[1].max_val->GetInt4();
         const int32_t b_min = stb->column_stats[1].min_val->GetInt4();
         const int32_t b_max = stb->column_stats[1].max_val->GetInt4();
-        if ((a_max - a_min) != (kRows - 1) ||
-            (b_max - b_min) != (kRows - 1) ||
+        if ((a_max - a_min) != (kRows - 1) || (b_max - b_min) != (kRows - 1) ||
             (iter % 2 == 0 && b_min < a_min)) {
           failures.fetch_add(1);
           stop.store(true);
@@ -798,25 +797,31 @@ TEST(StatsAnalyzeTest,
 
     ASSERT_TRUE(s->Execute("INSERT INTO keep_t VALUES (1, 10), (2, 20)").ok());
     ASSERT_TRUE(s->Execute("ANALYZE keep_t").ok());
-    ASSERT_TRUE(s->Execute("INSERT INTO keep_t VALUES (3, 30), (4, 40), (5, 50)")
-                    .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO keep_t VALUES (3, 30), (4, 40), (5, 50)").ok());
     ASSERT_TRUE(s->Execute("UPDATE keep_t SET v = 99 WHERE id = 1").ok());
 
     ASSERT_TRUE(s->Execute("INSERT INTO drop_t VALUES (1, 1), (2, 2)").ok());
     ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
-    ASSERT_TRUE(
-        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+    ASSERT_TRUE(db->engine()
+                    ->GetSys(StatsManager::StatsMutKey(drop_tid))
+                    .value()
+                    .has_value());
 
     // Dropping `drop_t` removes both `stats:<tid>` and `stats_mut:<tid>`.
     ASSERT_TRUE(s->Execute("DROP TABLE drop_t").ok());
-    EXPECT_FALSE(
-        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+    EXPECT_FALSE(db->engine()
+                     ->GetSys(StatsManager::StatsMutKey(drop_tid))
+                     .value()
+                     .has_value());
 
     // Inject orphaned and corrupt `stats_mut:*` keys to verify startup
     // tolerance.
+    ASSERT_TRUE(db->engine()
+                    ->PutSys("stats_mut:99999", std::string(24, '\0'), false)
+                    .ok());
     ASSERT_TRUE(
-        db->engine()->PutSys("stats_mut:99999", std::string(24, '\0'), false).ok());
-    ASSERT_TRUE(db->engine()->PutSys("stats_mut:bad_id", "corrupt", false).ok());
+        db->engine()->PutSys("stats_mut:bad_id", "corrupt", false).ok());
 
     // Destructor flushes remaining dirty counters unconditionally.
   }
@@ -1109,8 +1114,7 @@ TEST(StatsAnalyzeTest,
     auto s = db->CreateSession();
 
     ASSERT_TRUE(
-        s->Execute(
-             "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+        s->Execute("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
             .ok());
     ASSERT_TRUE(
         s->Execute(
@@ -1193,7 +1197,8 @@ TEST(StatsAnalyzeTest,
   cfg.auto_analyze_interval_ms = 0;
   cfg.analyze_sampling_threshold_bytes = 256ULL * 1024ULL;
 
-  auto make_incompressible_ascii = [](uint32_t seed, size_t len) -> std::string {
+  auto make_incompressible_ascii = [](uint32_t seed,
+                                      size_t len) -> std::string {
     std::string s(len, 'a');
     uint64_t x = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(seed);
     for (size_t i = 0; i < len; ++i) {
@@ -1215,23 +1220,19 @@ TEST(StatsAnalyzeTest,
                     .ok());
 
     auto s = db->CreateSession();
-    ASSERT_TRUE(
-        s->Execute(
-             "CREATE TABLE big_metrics ("
-             "  id INT PRIMARY KEY,"
-             "  low_card INT NOT NULL,"
-             "  zipf_col INT NOT NULL,"
-             "  region INT NOT NULL,"
-             "  city INT NOT NULL,"
-             "  nullable_tag TEXT,"
-             "  pad TEXT NOT NULL"
-             ")")
-            .ok());
-    ASSERT_TRUE(
-        s->Execute(
-             "CREATE STATISTICS big_metrics_ext (ndistinct) "
-             "ON region, city FROM big_metrics")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE big_metrics ("
+                           "  id INT PRIMARY KEY,"
+                           "  low_card INT NOT NULL,"
+                           "  zipf_col INT NOT NULL,"
+                           "  region INT NOT NULL,"
+                           "  city INT NOT NULL,"
+                           "  nullable_tag TEXT,"
+                           "  pad TEXT NOT NULL"
+                           ")")
+                    .ok());
+    ASSERT_TRUE(s->Execute("CREATE STATISTICS big_metrics_ext (ndistinct) "
+                           "ON region, city FROM big_metrics")
+                    .ok());
 
     auto tbl_res = db->catalog()->GetTable("public", "big_metrics");
     ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
@@ -1281,10 +1282,11 @@ TEST(StatsAnalyzeTest,
         std::string lk = KeyCodec::EncodeTableLogicalKey(
             tbl->effective_storage_id(),
             std::vector<Value>{Value::MakeInt4(id)});
-        std::string enc = RowCodec::EncodeLiveRow(tbl->schema_version, row_vals);
-        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
-                                   WriteIntent::INSERT)
-                        .ok());
+        std::string enc =
+            RowCodec::EncodeLiveRow(tbl->schema_version, row_vals);
+        ASSERT_TRUE(
+            txn->BufferPut(std::move(lk), std::move(enc), WriteIntent::INSERT)
+                .ok());
       }
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
@@ -1298,10 +1300,10 @@ TEST(StatsAnalyzeTest,
       auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                            AccessMode::READ_ONLY);
       ASSERT_NE(rtxn, nullptr);
-      auto sample_res = ScanAndSampleTable(*rtxn, *tbl, /*exec_ctx=*/nullptr,
-                                           /*stop_flag=*/nullptr,
-                                           /*workload_budget=*/nullptr,
-                                           cfg.analyze_sampling_threshold_bytes);
+      auto sample_res = ScanAndSampleTable(
+          *rtxn, *tbl, /*exec_ctx=*/nullptr,
+          /*stop_flag=*/nullptr,
+          /*workload_budget=*/nullptr, cfg.analyze_sampling_threshold_bytes);
       ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
       ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
 
@@ -1379,7 +1381,8 @@ TEST(StatsAnalyzeTest,
   cfg.auto_analyze_interval_ms = 0;
   cfg.analyze_sampling_threshold_bytes = 128ULL * 1024ULL;
 
-  auto make_incompressible_ascii = [](uint32_t seed, size_t len) -> std::string {
+  auto make_incompressible_ascii = [](uint32_t seed,
+                                      size_t len) -> std::string {
     std::string s(len, 'a');
     uint64_t x = 0x517cc1b727220a95ULL ^ static_cast<uint64_t>(seed);
     for (size_t i = 0; i < len; ++i) {
@@ -1418,9 +1421,9 @@ TEST(StatsAnalyzeTest,
             std::vector<Value>{
                 Value::MakeInt4(id), Value::MakeInt4(id % 12),
                 Value::MakeText(make_incompressible_ascii(id, 140))});
-        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
-                                   WriteIntent::INSERT)
-                        .ok());
+        ASSERT_TRUE(
+            txn->BufferPut(std::move(lk), std::move(enc), WriteIntent::INSERT)
+                .ok());
       }
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
@@ -1454,10 +1457,9 @@ TEST(StatsAnalyzeTest,
     // Part B: Heavily compressible table flushed + compacted to bottommost
     // ZSTD SST with tiny sampling threshold (exercises sub-block zero-size
     // defense so `scale_factor` stays finite and bounded with zero blowup).
-    ASSERT_TRUE(
-        s->Execute(
-             "CREATE TABLE compressed_t (id INT PRIMARY KEY, body TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE compressed_t (id INT PRIMARY KEY, "
+                           "body TEXT NOT NULL)")
+                    .ok());
     auto t2 = db->catalog()->GetTable("public", "compressed_t").value();
     const std::string rep_body(512, 'Z');
     {
@@ -1471,9 +1473,9 @@ TEST(StatsAnalyzeTest,
         std::string enc = RowCodec::EncodeLiveRow(
             t2->schema_version,
             std::vector<Value>{Value::MakeInt4(id), Value::MakeText(rep_body)});
-        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
-                                   WriteIntent::INSERT)
-                        .ok());
+        ASSERT_TRUE(
+            txn->BufferPut(std::move(lk), std::move(enc), WriteIntent::INSERT)
+                .ok());
       }
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
@@ -1520,14 +1522,18 @@ TEST(StatsAnalyzeTest,
     // 1. Dropped table: `OnTableDropped` clears slot, deletes `stats_mut:<tid>`,
     //    and blocks delayed mutations / `FlushDirtyMutationCounters` from
     //    resurrecting `cf_sys["stats_mut:<tid>"]`.
-    ASSERT_TRUE(s->Execute("CREATE TABLE drop_mut_t (id INT PRIMARY KEY)").ok());
-    drop_tid = db->catalog()->GetTable("public", "drop_mut_t").value()->table_id;
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE drop_mut_t (id INT PRIMARY KEY)").ok());
+    drop_tid =
+        db->catalog()->GetTable("public", "drop_mut_t").value()->table_id;
     ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (1), (2), (3)").ok());
     ASSERT_TRUE(s->Execute("ANALYZE drop_mut_t").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (4), (5)").ok());
     ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
-    EXPECT_TRUE(
-        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+    EXPECT_TRUE(db->engine()
+                    ->GetSys(StatsManager::StatsMutKey(drop_tid))
+                    .value()
+                    .has_value());
 
     ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (6)").ok());
     ASSERT_TRUE(s->Execute("DROP TABLE drop_mut_t").ok());
@@ -1539,14 +1545,19 @@ TEST(StatsAnalyzeTest,
     db->catalog()->RecordCommittedTableMutations(delayed);
     ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
 
-    EXPECT_FALSE(
-        db->engine()->GetSys(StatsManager::StatsKey(drop_tid)).value().has_value());
-    EXPECT_FALSE(
-        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+    EXPECT_FALSE(db->engine()
+                     ->GetSys(StatsManager::StatsKey(drop_tid))
+                     .value()
+                     .has_value());
+    EXPECT_FALSE(db->engine()
+                     ->GetSys(StatsManager::StatsMutKey(drop_tid))
+                     .value()
+                     .has_value());
 
     // 2. Truncated table (`OnStatsCleared`): `FlushDirtyMutationCounters` does
     //    not resurrect pre-`TRUNCATE` `live_row_delta` onto disk.
-    ASSERT_TRUE(s->Execute("CREATE TABLE trunc_mut_t (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE trunc_mut_t (id INT PRIMARY KEY)").ok());
     trunc_tid =
         db->catalog()->GetTable("public", "trunc_mut_t").value()->table_id;
     ASSERT_TRUE(
@@ -1565,15 +1576,20 @@ TEST(StatsAnalyzeTest,
 
     EXPECT_EQ(db->catalog()->GetTableStats(trunc_tid), nullptr);
     EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid).live_row_delta, 0);
-    EXPECT_FALSE(
-        db->engine()->GetSys(StatsManager::StatsKey(trunc_tid)).value().has_value());
-    EXPECT_FALSE(
-        db->engine()->GetSys(StatsManager::StatsMutKey(trunc_tid)).value().has_value());
+    EXPECT_FALSE(db->engine()
+                     ->GetSys(StatsManager::StatsKey(trunc_tid))
+                     .value()
+                     .has_value());
+    EXPECT_FALSE(db->engine()
+                     ->GetSys(StatsManager::StatsMutKey(trunc_tid))
+                     .value()
+                     .has_value());
 
     // 3. Concurrent `FlushDirtyMutationCounters` vs `ANALYZE` + `TRUNCATE`
     //    stress loop: never overwrites post-`ANALYZE` zeroed `live_row_delta`
     //    or resurrects pre-`TRUNCATE` deltas.
-    ASSERT_TRUE(s->Execute("CREATE TABLE race_mut_t (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE race_mut_t (id INT PRIMARY KEY)").ok());
     race_tid =
         db->catalog()->GetTable("public", "race_mut_t").value()->table_id;
 
@@ -1692,8 +1708,9 @@ TEST(StatsAnalyzeTest,
     // while unaffected tables remain visible.
     EXPECT_EQ(db->catalog()->GetTableStats(trunc_tid, s1->active_txn()),
               nullptr);
-    EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid, s1->active_txn()).base,
-              nullptr);
+    EXPECT_EQ(
+        db->catalog()->GetLiveTableStats(trunc_tid, s1->active_txn()).base,
+        nullptr);
     ASSERT_NE(db->catalog()->GetTableStats(other_tid, s1->active_txn()),
               nullptr);
     EXPECT_EQ(
@@ -1701,8 +1718,8 @@ TEST(StatsAnalyzeTest,
         10u);
 
     // Historical query executes cleanly and reads all 100 pre-`TRUNCATE` rows.
-    auto hist_trunc_res =
-        s1->Execute("SELECT COUNT(*), MIN(v), MAX(v) FROM rr_trunc WHERE v >= 1");
+    auto hist_trunc_res = s1->Execute(
+        "SELECT COUNT(*), MIN(v), MAX(v) FROM rr_trunc WHERE v >= 1");
     ASSERT_TRUE(hist_trunc_res.ok()) << hist_trunc_res.status().message();
     ASSERT_EQ(hist_trunc_res.value()[0].rows.size(), 1u);
     EXPECT_EQ(hist_trunc_res.value()[0].rows[0][0].GetInt8(), 100);
@@ -1713,7 +1730,8 @@ TEST(StatsAnalyzeTest,
     // Part B: `REPEATABLE READ` snapshot across `ALTER TABLE ALTER COLUMN TYPE`
     // + `ANALYZE`.
     ASSERT_TRUE(
-        s1->Execute("CREATE TABLE rr_alter (id INT PRIMARY KEY, val INT)").ok());
+        s1->Execute("CREATE TABLE rr_alter (id INT PRIMARY KEY, val INT)")
+            .ok());
     ASSERT_TRUE(
         s1->Execute(
               "INSERT INTO rr_alter SELECT g, g FROM generate_series(1, 50) g")
@@ -1743,8 +1761,9 @@ TEST(StatsAnalyzeTest,
     ASSERT_NE(db->catalog()->GetTableStats(alter_tid), nullptr);
     EXPECT_EQ(db->catalog()->GetTableStats(alter_tid, s1->active_txn()),
               nullptr);
-    EXPECT_EQ(db->catalog()->GetLiveTableStats(alter_tid, s1->active_txn()).base,
-              nullptr);
+    EXPECT_EQ(
+        db->catalog()->GetLiveTableStats(alter_tid, s1->active_txn()).base,
+        nullptr);
 
     // Executing a range predicate on `val` under the historical INT4 schema
     // succeeds cleanly without interpreting post-DDL TEXT histogram bytes.

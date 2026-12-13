@@ -121,8 +121,8 @@ std::unique_ptr<PhysicalPlanNode> WrapChildWithMergeSort(
         resolved_keys[i] ? resolved_keys[i]->Clone() : nullptr,
         key_order_specs[i].is_desc, key_order_specs[i].nulls_first});
   }
-  auto sort_node =
-      std::make_unique<PhysicalSortNode>(std::move(sort_items), std::move(child));
+  auto sort_node = std::make_unique<PhysicalSortNode>(std::move(sort_items),
+                                                      std::move(child));
   AnnotateNodeCost(sort_node.get(), lctx);
   return sort_node;
 }
@@ -270,7 +270,8 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
   // (`right_expr >=/> left_lo AND right_expr <=/< left_hi`), when not pinned.
   if (!right_build_pinned) {
     for (size_t i = 0; i < ineqs.size(); ++i) {
-      const BinaryOp r_lo_op = optimizer_detail::FlipComparisonOp(ineqs[i].op_l_to_r);
+      const BinaryOp r_lo_op =
+          optimizer_detail::FlipComparisonOp(ineqs[i].op_l_to_r);
       if (!IsLowerBoundOp(r_lo_op)) {
         continue;
       }
@@ -278,7 +279,8 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
         if (i == j) {
           continue;
         }
-        const BinaryOp r_hi_op = optimizer_detail::FlipComparisonOp(ineqs[j].op_l_to_r);
+        const BinaryOp r_hi_op =
+            optimizer_detail::FlipComparisonOp(ineqs[j].op_l_to_r);
         if (!IsUpperBoundOp(r_hi_op)) {
           continue;
         }
@@ -317,8 +319,8 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
     spec.build_lo_key = chosen.right_expr->Clone();
     spec.lo_op = chosen.op_l_to_r;
   }
-  spec.remaining_residual =
-      build_residual_except(chosen.conjunct_idx, std::numeric_limits<size_t>::max());
+  spec.remaining_residual = build_residual_except(
+      chosen.conjunct_idx, std::numeric_limits<size_t>::max());
   return spec;
 }
 
@@ -333,24 +335,25 @@ Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
     std::unique_ptr<PhysicalPlanNode> right_phys, const LowerContext& lctx) {
   const bool is_right_build_pinned =
       (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
-  const bool build_is_left =
-      is_right_build_pinned ? false : spec.build_is_left;
+  const bool build_is_left = is_right_build_pinned ? false : spec.build_is_left;
 
   const SlotMap& build_slots = build_is_left ? left_slots : right_slots;
   const SlotMap& probe_slots = build_is_left ? right_slots : left_slots;
 
   auto build_equi_res = LowerBoundExprListToPhysical(
-      build_is_left ? logical_left_keys : logical_right_keys, build_slots, lctx);
+      build_is_left ? logical_left_keys : logical_right_keys, build_slots,
+      lctx);
   if (!build_equi_res.ok()) {
     return build_equi_res.status();
   }
   auto probe_equi_res = LowerBoundExprListToPhysical(
-      build_is_left ? logical_right_keys : logical_left_keys, probe_slots, lctx);
+      build_is_left ? logical_right_keys : logical_left_keys, probe_slots,
+      lctx);
   if (!probe_equi_res.ok()) {
     return probe_equi_res.status();
   }
-  auto probe_range_res = LowerBoundExprToPhysical(spec.probe_range_key.get(),
-                                                  probe_slots, lctx);
+  auto probe_range_res =
+      LowerBoundExprToPhysical(spec.probe_range_key.get(), probe_slots, lctx);
   if (!probe_range_res.ok()) {
     return probe_range_res.status();
   }
@@ -412,8 +415,7 @@ bool IsFailedOrderProbeCached(const LogicalPlanNode* node, const OrderSpec& req,
   if (lctx.failed_order_probes == nullptr || node == nullptr || req.Empty()) {
     return false;
   }
-  const planner_detail::OrderProbeKey key{node, req,
-                                          limit_rows.value_or(-1.0)};
+  const planner_detail::OrderProbeKey key{node, req, limit_rows.value_or(-1.0)};
   return lctx.failed_order_probes->contains(key);
 }
 
@@ -423,8 +425,8 @@ void RecordFailedOrderProbe(const LogicalPlanNode* node, const OrderSpec& req,
   if (lctx.failed_order_probes == nullptr || node == nullptr || req.Empty()) {
     return;
   }
-  lctx.failed_order_probes->emplace(planner_detail::OrderProbeKey{
-      node, req, limit_rows.value_or(-1.0)});
+  lctx.failed_order_probes->emplace(
+      planner_detail::OrderProbeKey{node, req, limit_rows.value_or(-1.0)});
 }
 
 // -----------------------------------------------------------------------------
@@ -453,11 +455,10 @@ Result<std::optional<InljCandidateState>> EvaluateBestInljForJoin(
     const CanProbeFn& can_probe_ordered_child) {
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
   const JoinType jt = join.join_type;
-  const bool inlj_allowed =
-      toggles.enable_inlj && toggles.enable_nestloop &&
-      toggles.enable_indexscan && jt != JoinType::CROSS &&
-      jt != JoinType::FULL && jt != JoinType::MARK && jt != JoinType::SINGLE &&
-      join.condition != nullptr;
+  const bool inlj_allowed = toggles.enable_inlj && toggles.enable_nestloop &&
+                            toggles.enable_indexscan && jt != JoinType::CROSS &&
+                            jt != JoinType::FULL && jt != JoinType::MARK &&
+                            jt != JoinType::SINGLE && join.condition != nullptr;
   if (!inlj_allowed) {
     return std::optional<InljCandidateState>{std::nullopt};
   }
@@ -468,16 +469,16 @@ Result<std::optional<InljCandidateState>> EvaluateBestInljForJoin(
 
   std::optional<InljCandidateState> best;
 
-  auto consider_orientation =
-      [&](bool outer_is_left, JoinType eff_jt,
-          bool output_outer_first) -> Status {
+  auto consider_orientation = [&](bool outer_is_left, JoinType eff_jt,
+                                  bool output_outer_first) -> Status {
     const LogicalPlanNode* outer_logical =
         outer_is_left ? join.children[0].get() : join.children[1].get();
     const LogicalPlanNode* inner_logical =
         outer_is_left ? join.children[1].get() : join.children[0].get();
     const LoweredPlan& outer_base = outer_is_left ? left_base : right_base;
 
-    auto snap_opt = index_selection_detail::TrySnapshotInljInner(*inner_logical);
+    auto snap_opt =
+        index_selection_detail::TrySnapshotInljInner(*inner_logical);
     if (!snap_opt.has_value()) {
       return Status::Ok();
     }
@@ -683,9 +684,9 @@ Result<LoweredPlan> MaterializeInljWinner(
     if (!combined_inlj_slots_res.ok()) {
       return combined_inlj_slots_res.status();
     }
-    auto res_cond = LowerBoundExprToPhysical(
-        state.cand.residual_condition.get(), combined_inlj_slots_res.value(),
-        lctx);
+    auto res_cond =
+        LowerBoundExprToPhysical(state.cand.residual_condition.get(),
+                                 combined_inlj_slots_res.value(), lctx);
     if (!res_cond.ok()) {
       return res_cond.status();
     }
@@ -879,9 +880,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       (left_base.node->estimated_row_width_bytes > 0.0)
           ? left_base.node->estimated_row_width_bytes
           : CostModel::EstimateSchemaRowWidthBytes(
-                left_base.node->schema,
-                CostModel::ResolvePhysicalColumnSources(*left_base.node,
-                                                        lctx.opt_ctx));
+                left_base.node->schema, CostModel::ResolvePhysicalColumnSources(
+                                            *left_base.node, lctx.opt_ctx));
   const double right_row_width =
       (right_base.node->estimated_row_width_bytes > 0.0)
           ? right_base.node->estimated_row_width_bytes
@@ -896,8 +896,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       CostModel::ExprHasUnsafeParallel(join.condition.get()) ||
       CostModel::ExprHasUnsafeParallel(join.mark_test_expr.get());
   const bool left_par_eligible =
-      !unsafe_join_expr &&
-      CostModel::PhysicalSubtreeHasParallelSource(*left_base.node, &lctx.opt_ctx);
+      !unsafe_join_expr && CostModel::PhysicalSubtreeHasParallelSource(
+                               *left_base.node, &lctx.opt_ctx);
   const bool right_par_eligible =
       !unsafe_join_expr && CostModel::PhysicalSubtreeHasParallelSource(
                                *right_base.node, &lctx.opt_ctx);
@@ -939,9 +939,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     return static_cast<double>(CountPhysicalSeqScans(node)) *
            cost_params.disable_cost;
   };
-  const double base_seqscan_penalty =
-      seqscan_penalty(left_base.node.get()) +
-      seqscan_penalty(right_base.node.get());
+  const double base_seqscan_penalty = seqscan_penalty(left_base.node.get()) +
+                                      seqscan_penalty(right_base.node.get());
 
   // Leaf-only children (no nested `LogicalJoin`) are O(1) to probe; nested
   // join children use `lctx.merge_explore_budget` to bound total work to O(N).
@@ -949,7 +948,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     if (!SubtreeContainsJoin(&child)) {
       return true;
     }
-    if (lctx.merge_explore_budget != nullptr && *lctx.merge_explore_budget > 0) {
+    if (lctx.merge_explore_budget != nullptr &&
+        *lctx.merge_explore_budget > 0) {
       --(*lctx.merge_explore_budget);
       return true;
     }
@@ -988,11 +988,10 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
           join.join_type, left_slots, right_slots, all_conjuncts,
           left_base.node->estimated_rows, right_base.node->estimated_rows);
       if (non_equi_range_spec.has_value()) {
-        const bool rj_build_left =
-            (join.join_type == JoinType::SEMI ||
-             join.join_type == JoinType::ANTI)
-                ? false
-                : non_equi_range_spec->build_is_left;
+        const bool rj_build_left = (join.join_type == JoinType::SEMI ||
+                                    join.join_type == JoinType::ANTI)
+                                       ? false
+                                       : non_equi_range_spec->build_is_left;
         const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
         const CostEstimate& rj_p_est = rj_build_left ? r_base_est : l_base_est;
         const double rj_b_w = rj_build_left ? left_row_width : right_row_width;
@@ -1004,8 +1003,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         const bool rj_probe_par_cand =
             rj_build_left ? right_par_eligible : left_par_eligible;
         bool rj_spilled = false;
-        const double rj_out_rows =
-            join_override_rows.value_or(nlj_est.rows);
+        const double rj_out_rows = join_override_rows.value_or(nlj_est.rows);
         const CostEstimate rj_est = CostModel::EstimateRangeJoinCost(
             rj_build_outer, non_equi_range_spec->mode, rj_b_est, rj_p_est,
             rj_out_rows, /*equi_sel=*/1.0, cost_params, rj_b_w, rj_p_w,
@@ -1163,17 +1161,17 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
     if (const auto* l_ref =
             AsOrderPreservingColRef(aligned_left_logical.back().get())) {
-      left_merge_req.keys.push_back(OrderKey{
-          l_ref->binding, aligned_order_specs[k].is_desc,
-          aligned_order_specs[k].nulls_first});
+      left_merge_req.keys.push_back(
+          OrderKey{l_ref->binding, aligned_order_specs[k].is_desc,
+                   aligned_order_specs[k].nulls_first});
     } else {
       left_all_direct_cols = false;
     }
     if (const auto* r_ref =
             AsOrderPreservingColRef(aligned_right_logical.back().get())) {
-      right_merge_req.keys.push_back(OrderKey{
-          r_ref->binding, aligned_order_specs[k].is_desc,
-          aligned_order_specs[k].nulls_first});
+      right_merge_req.keys.push_back(
+          OrderKey{r_ref->binding, aligned_order_specs[k].is_desc,
+                   aligned_order_specs[k].nulls_first});
     } else {
       right_all_direct_cols = false;
     }
@@ -1297,21 +1295,21 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
           join.join_type == JoinType::ANTI) &&
          actual_build_is_left);
     const double raw_rf_savings = EstimatePhysicalHashJoinRfSavings(
-        cand_phys_jt, /*output_build_first=*/actual_build_is_left,
-        cand_spilled, cand_build_node, cand_probe_node, cand_build_keys,
-        cand_probe_keys, cand_probe_slots, logical_null_safe_keys,
-        cand_build_stats, cand_probe_stats, lctx.opt_ctx);
+        cand_phys_jt, /*output_build_first=*/actual_build_is_left, cand_spilled,
+        cand_build_node, cand_probe_node, cand_build_keys, cand_probe_keys,
+        cand_probe_slots, logical_null_safe_keys, cand_build_stats,
+        cand_probe_stats, lctx.opt_ctx);
     const double min_total_cost =
-        (cand_build_drain
-             ? cand_build_node.estimated_cost
-             : std::max(cand_step_est.startup_cost,
-                        cand_build_node.estimated_cost)) +
+        (cand_build_drain ? cand_build_node.estimated_cost
+                          : std::max(cand_step_est.startup_cost,
+                                     cand_build_node.estimated_cost)) +
         0.01;
     const double max_deductible =
         std::max(0.0, cand_step_est.cost - min_total_cost);
     const double applied_rf = std::min(raw_rf_savings, max_deductible);
     CostEstimate rf_step_est = cand_step_est;
-    rf_step_est.cost = std::max(min_total_cost, cand_step_est.cost - applied_rf);
+    rf_step_est.cost =
+        std::max(min_total_cost, cand_step_est.cost - applied_rf);
     if (cand_build_drain) {
       rf_step_est.startup_cost = rf_step_est.cost;
     }
@@ -1340,7 +1338,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   const bool left_base_ordered =
       left_all_direct_cols && OrderSatisfies(left_base.props, left_merge_req);
   const bool right_base_ordered =
-      right_all_direct_cols && OrderSatisfies(right_base.props, right_merge_req);
+      right_all_direct_cols &&
+      OrderSatisfies(right_base.props, right_merge_req);
 
   bool has_null_safe_key = false;
   for (bool ns : logical_null_safe_keys) {
@@ -1459,27 +1458,27 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     const bool r_ref_par =
         CostModel::PhysicalSubtreeHasParallelSource(r_ref_node, &lctx.opt_ctx);
     const CostEstimate l_mj_est =
-        l_needs_sort ? CostModel::EstimateSortCost(
-                           CostEstimate{l_ref_node.estimated_rows,
-                                        l_ref_node.estimated_cost,
-                                        l_ref_node.estimated_startup_cost},
-                           cost_params, left_row_width,
-                           lctx.opt_ctx.config.work_mem_bytes,
-                           lctx.opt_ctx.config.max_parallel_workers, l_ref_par)
-                     : CostEstimate{l_ref_node.estimated_rows,
-                                    l_ref_node.estimated_cost,
-                                    l_ref_node.estimated_startup_cost};
+        l_needs_sort
+            ? CostModel::EstimateSortCost(
+                  CostEstimate{l_ref_node.estimated_rows,
+                               l_ref_node.estimated_cost,
+                               l_ref_node.estimated_startup_cost},
+                  cost_params, left_row_width,
+                  lctx.opt_ctx.config.work_mem_bytes,
+                  lctx.opt_ctx.config.max_parallel_workers, l_ref_par)
+            : CostEstimate{l_ref_node.estimated_rows, l_ref_node.estimated_cost,
+                           l_ref_node.estimated_startup_cost};
     const CostEstimate r_mj_est =
-        r_needs_sort ? CostModel::EstimateSortCost(
-                           CostEstimate{r_ref_node.estimated_rows,
-                                        r_ref_node.estimated_cost,
-                                        r_ref_node.estimated_startup_cost},
-                           cost_params, right_row_width,
-                           lctx.opt_ctx.config.work_mem_bytes,
-                           lctx.opt_ctx.config.max_parallel_workers, r_ref_par)
-                     : CostEstimate{r_ref_node.estimated_rows,
-                                    r_ref_node.estimated_cost,
-                                    r_ref_node.estimated_startup_cost};
+        r_needs_sort
+            ? CostModel::EstimateSortCost(
+                  CostEstimate{r_ref_node.estimated_rows,
+                               r_ref_node.estimated_cost,
+                               r_ref_node.estimated_startup_cost},
+                  cost_params, right_row_width,
+                  lctx.opt_ctx.config.work_mem_bytes,
+                  lctx.opt_ctx.config.max_parallel_workers, r_ref_par)
+            : CostEstimate{r_ref_node.estimated_rows, r_ref_node.estimated_cost,
+                           r_ref_node.estimated_startup_cost};
 
     const CostEstimate mj_est = CostModel::EstimateMergeJoinCost(
         l_mj_est, r_mj_est, hash_est.rows, cost_params);
@@ -1511,11 +1510,10 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         join.join_type, l_base_est, r_base_est, join.condition.get(),
         combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg,
         &join_ctx);
-    nlj_eff_cost =
-        effective_join_cost(nlj_est, /*satisfies=*/false,
-                            /*output_parallel_eligible=*/false) +
-        base_seqscan_penalty +
-        (toggles.enable_nestloop ? 0.0 : cost_params.disable_cost);
+    nlj_eff_cost = effective_join_cost(nlj_est, /*satisfies=*/false,
+                                       /*output_parallel_eligible=*/false) +
+                   base_seqscan_penalty +
+                   (toggles.enable_nestloop ? 0.0 : cost_params.disable_cost);
   }
 
   // ---------------------------------------------------------------------------
@@ -1555,8 +1553,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
           JoinType::INNER, l_base_est, r_base_est, equi_only_expr.get(),
           combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
           &join_ctx);
-      const double denom =
-          std::max(1.0, l_base_est.rows * r_base_est.rows);
+      const double denom = std::max(1.0, l_base_est.rows * r_base_est.rows);
       const double equi_sel = std::clamp(equi_only_est.rows / denom, 0.0, 1.0);
 
       const double hj_build_rows =
@@ -1575,8 +1572,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       // `CostModel::EstimateRangeJoinCost` formula shared with
       // `EstimatePhysicalNode(RANGE_JOIN)`.
       const bool rj_build_left =
-          (join.join_type == JoinType::SEMI ||
-           join.join_type == JoinType::ANTI)
+          (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI)
               ? false
               : equi_band_spec->build_is_left;
       const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
@@ -1634,8 +1630,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     if (equi_band_spec.has_value() &&
         range_eff_cost < hash_eff_cost + hash_band_collision_extra &&
         (!merge_state.has_value() ||
-         range_eff_cost <
-             merge_state->eff_cost + hash_band_collision_extra) &&
+         range_eff_cost < merge_state->eff_cost + hash_band_collision_extra) &&
         (!inlj_state.has_value() || range_eff_cost < inlj_state->eff_cost)) {
       winner = JoinWinner::RANGE;
     }
@@ -1650,8 +1645,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       winner = JoinWinner::RANGE;
     }
     if (merge_state.has_value() &&
-        merge_state->eff_cost +
-                (winner == JoinWinner::RANGE ? hash_band_collision_extra : 0.0) <=
+        merge_state->eff_cost + (winner == JoinWinner::RANGE
+                                     ? hash_band_collision_extra
+                                     : 0.0) <=
             best_eff) {
       best_eff = merge_state->eff_cost;
       winner = JoinWinner::MERGE;
@@ -1688,16 +1684,16 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
             : std::move(right_base.node);
 
     if (merge_state->l_needs_sort) {
-      final_left = WrapChildWithMergeSort(
-          std::move(final_left), merge_state->left_keys, aligned_order_specs,
-          lctx);
+      final_left =
+          WrapChildWithMergeSort(std::move(final_left), merge_state->left_keys,
+                                 aligned_order_specs, lctx);
     } else {
       MarkSubtreePreserveOrder(final_left.get());
     }
     if (merge_state->r_needs_sort) {
-      final_right = WrapChildWithMergeSort(
-          std::move(final_right), merge_state->right_keys, aligned_order_specs,
-          lctx);
+      final_right = WrapChildWithMergeSort(std::move(final_right),
+                                           merge_state->right_keys,
+                                           aligned_order_specs, lctx);
     } else {
       MarkSubtreePreserveOrder(final_right.get());
     }

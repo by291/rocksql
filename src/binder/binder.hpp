@@ -82,7 +82,8 @@ class Binder {
   // DEFAULT` / `ALTER COLUMN TYPE`, rejecting column refs, aggregates,
   // subqueries, and parameters, and coercing to `target_type`.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
-      const ast::Expr& expr, LogicalType target_type, const CatalogView& catalog);
+      const ast::Expr& expr, LogicalType target_type,
+      const CatalogView& catalog);
 
   // Extracts static sequence references (`nextval('s')`, `currval('s')`,
   // `setval('s', ...)`, including `'s'::regclass`) from a column `DEFAULT`

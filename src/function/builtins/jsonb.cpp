@@ -189,9 +189,9 @@ Result<FunctionBindResult> ResolveJsonbSet(const ScalarFunction& /*self*/,
   } else if (path_t.id == TypeId::ARRAY) {
     const LogicalType& elem_t = path_t.ArrayElemType();
     if (elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
-      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                            "function jsonb_set(jsonb, {}, jsonb) does not exist",
-                            path_t.Name());
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function jsonb_set(jsonb, {}, jsonb) does not exist", path_t.Name());
     }
     path_action = BoundArgAction::Cast(text_arr_t);
   } else if (path_t.id != TypeId::TEXT) {
@@ -297,7 +297,8 @@ Status EvalJsonbPrettyRow(LogicalType /*return_type*/,
     return Status::Ok();
   }
 
-  dst->SetText(out_idx, jsonb::FormatBinaryPretty(arg_vecs[0].GetJsonb(in_idx)));
+  dst->SetText(out_idx,
+               jsonb::FormatBinaryPretty(arg_vecs[0].GetJsonb(in_idx)));
   return Status::Ok();
 }
 

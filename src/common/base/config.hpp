@@ -99,8 +99,7 @@ struct GroupCommitConfig {
 inline constexpr uint64_t kMinTxnCommitChunkBytes = 64ULL * 1024ULL;
 inline constexpr uint64_t kDefaultTxnCommitChunkBytes =
     16ULL * 1024ULL * 1024ULL;
-inline constexpr uint64_t kMaxTxnCommitChunkBytes =
-    1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxTxnCommitChunkBytes = 1024ULL * 1024ULL * 1024ULL;
 
 struct TxnBufferConfig {
   // Soft in-memory resident-byte threshold per transaction before spilling

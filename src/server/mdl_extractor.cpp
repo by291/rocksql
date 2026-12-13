@@ -210,8 +210,7 @@ class MdlCollector {
         // `ShareUpdateExclusiveLock` allows concurrent `SELECT` and DML while
         // serializing peer `ANALYZE` / stats DDL / `CREATE INDEX` / schema DDL.
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  tbl_schema, s.table_name,
-                  RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                  tbl_schema, s.table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
         if (!s.stat_name.empty()) {
@@ -459,8 +458,7 @@ class MdlCollector {
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         ResolveLookupSchema(act.fk_spec.ref_schema,
                                             act.fk_spec.ref_table),
-                        act.fk_spec.ref_table,
-                        RowLockMode::SHARE_ROW_EXCLUSIVE,
+                        act.fk_spec.ref_table, RowLockMode::SHARE_ROW_EXCLUSIVE,
                         /*check_virtual_unqualified=*/false);
               break;
             default:
@@ -491,7 +489,8 @@ class MdlCollector {
                     tbl, RowLockMode::EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
 
-          if (static_cast<bool>(catalog_) && sch != "pg_catalog" && !tbl.empty()) {
+          if (static_cast<bool>(catalog_) && sch != "pg_catalog" &&
+              !tbl.empty()) {
             const std::string_view norm_schema =
                 sch.empty() ? std::string_view{Catalog::kDefaultSchema}
                             : std::string_view{sch};
@@ -550,8 +549,7 @@ class MdlCollector {
             !s.index_name.empty()) {
           if (auto idx_res = catalog_.GetIndex(s.schema_name, s.index_name);
               idx_res.ok()) {
-            if (auto tbl_res =
-                    catalog_.GetTableById(idx_res.value().table_id);
+            if (auto tbl_res = catalog_.GetTableById(idx_res.value().table_id);
                 tbl_res.ok()) {
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         tbl_res.value()->schema_name,
@@ -659,7 +657,8 @@ class MdlCollector {
         CteNameSet insert_ctes;
         if (s.with_recursive) {
           for (const ast::CteDef& cte : s.ctes) {
-            if (!cte.name.empty()) insert_ctes.insert(cte.name);
+            if (!cte.name.empty())
+              insert_ctes.insert(cte.name);
           }
         }
         for (const ast::CteDef& cte : s.ctes) {
@@ -709,7 +708,8 @@ class MdlCollector {
         CteNameSet update_ctes;
         if (s.with_recursive) {
           for (const ast::CteDef& cte : s.ctes) {
-            if (!cte.name.empty()) update_ctes.insert(cte.name);
+            if (!cte.name.empty())
+              update_ctes.insert(cte.name);
           }
         }
         for (const ast::CteDef& cte : s.ctes) {
@@ -743,7 +743,8 @@ class MdlCollector {
         CteNameSet delete_ctes;
         if (s.with_recursive) {
           for (const ast::CteDef& cte : s.ctes) {
-            if (!cte.name.empty()) delete_ctes.insert(cte.name);
+            if (!cte.name.empty())
+              delete_ctes.insert(cte.name);
           }
         }
         for (const ast::CteDef& cte : s.ctes) {
@@ -880,7 +881,8 @@ class MdlCollector {
     }
     if (t.id == TypeId::STRUCT) {
       const auto* si = t.GetStructInfo();
-      if (si == nullptr) return;
+      if (si == nullptr)
+        return;
       if (si->type_oid != 0 && static_cast<bool>(catalog_)) {
         auto res = catalog_.GetCompositeTypeByOid(si->type_oid);
         if (res.ok() && res.value() != nullptr) {
@@ -906,8 +908,8 @@ class MdlCollector {
     AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE, sch,
               tref.type_name, mode, /*check_virtual_unqualified=*/false);
     if (static_cast<bool>(catalog_)) {
-      auto t_res = catalog_.ResolveCompositeType(tref.schema_name,
-                                                  tref.type_name);
+      auto t_res =
+          catalog_.ResolveCompositeType(tref.schema_name, tref.type_name);
       if (t_res.ok() && t_res.value() != nullptr) {
         for (const StructField& f : t_res.value()->fields) {
           AddNestedTypeTargets(f.type, RowLockMode::SHARE);

@@ -22,9 +22,9 @@
 #include "catalog/catalog.hpp"
 #include "catalog_test_helpers.hpp"
 #include "execution/pipeline.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/planner.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -80,8 +80,7 @@ struct TempPlanEnv {
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
-    auto optimized =
-        Planner::OptimizeLogicalPlan(std::move(logical).value());
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value());
     auto physical = Planner::CreatePhysicalPlan(*optimized);
     EXPECT_TRUE(physical.ok()) << sql << ": " << physical.status().message();
     return std::move(physical).value();
@@ -97,7 +96,8 @@ const PhysicalPlanNode* FindLeaf(const PhysicalPlanNode* node) {
 
 }  // namespace
 
-TEST(PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExplain) {
+TEST(PlannerExplainTest,
+     SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExplain) {
   TempPlanEnv env("rocksql_m2_plan_test");
 
   CreateTableRequest treq;
@@ -138,7 +138,8 @@ TEST(PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExp
   EXPECT_NE(e1.find("point"), std::string::npos) << e1;
 
   // 2. Secondary covering index scan (projecting only `id` and `age` -> no table lookup!)
-  auto p2 = env.PlanSql("SELECT id, age FROM users WHERE age >= 20 AND age < 30");
+  auto p2 =
+      env.PlanSql("SELECT id, age FROM users WHERE age >= 20 AND age < 30");
   ASSERT_EQ(p2->kind, PhysicalPlanKind::PROJECTION);
   ASSERT_EQ(p2->children.size(), 1u);
   ASSERT_EQ(p2->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
@@ -167,7 +168,8 @@ TEST(PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExp
   EXPECT_NE(Planner::FormatExplain(*p3).find("SeqScan"), std::string::npos);
 }
 
-TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAndCovering) {
+TEST(PlannerExplainTest,
+     RanksCandidatesHandlesCompositePrefixesFlippedBoundsAndCovering) {
   TempPlanEnv env("rocksql_m2_plan_rank_test");
 
   CreateTableRequest treq;
@@ -183,20 +185,24 @@ TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAnd
       test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
           .ok());
 
-  ASSERT_TRUE(test_helpers::TestCreateIndex(
-                  env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_email_uniq", "orders", true, false,
-                   {{2, false}}})
-                  .ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(
-                  env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_status", "orders", false, false,
-                   {{3, false}}})
-                  .ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(
-                  env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_status_score_desc", "orders", false, false,
-                   {{3, false}, {4, true}}})
+  ASSERT_TRUE(
+      test_helpers::TestCreateIndex(
+          env.catalog.get(), env.txn_mgr.get(),
+          {"public", "idx_email_uniq", "orders", true, false, {{2, false}}})
+          .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateIndex(
+          env.catalog.get(), env.txn_mgr.get(),
+          {"public", "idx_status", "orders", false, false, {{3, false}}})
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(env.catalog.get(),
+                                            env.txn_mgr.get(),
+                                            {"public",
+                                             "idx_status_score_desc",
+                                             "orders",
+                                             false,
+                                             false,
+                                             {{3, false}, {4, true}}})
                   .ok());
 
   // 1. Full PK point lookup beats full unique index point lookup
@@ -249,10 +255,12 @@ TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAnd
   {
     auto p = env.PlanSql(
         "SELECT note FROM orders "
-        "WHERE status = 2 AND 10 <= score AND score > 20 AND 50 >= score AND score < 40");
+        "WHERE status = 2 AND 10 <= score AND score > 20 AND 50 >= score AND "
+        "score < 40");
     // All conjuncts were consumed into `idx_status_score_desc` -> Filter removed!
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_status_score_desc");
     ASSERT_EQ(scan->spec.ranges.size(), 1u);
@@ -273,7 +281,8 @@ TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAnd
   {
     auto p = env.PlanSql("SELECT score FROM orders WHERE status = 3");
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_status_score_desc");
     EXPECT_TRUE(scan->spec.is_covering);
@@ -283,13 +292,15 @@ TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAnd
   {
     auto p = env.PlanSql("SELECT 1 FROM orders WHERE status = 4");
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     EXPECT_TRUE(scan->projected_col_indices.empty());
     EXPECT_TRUE(scan->spec.is_covering);
   }
 }
 
-TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflicts) {
+TEST(PlannerExplainTest,
+     PreservesResidualFiltersForNullsNeqNonLeadingAndConflicts) {
   TempPlanEnv env("rocksql_m2_plan_sound_test");
 
   CreateTableRequest treq;
@@ -302,11 +313,11 @@ TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflic
   ASSERT_TRUE(
       test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
           .ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(
-                  env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_ab", "items", false, false,
-                   {{1, false}, {2, false}}})
-                  .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateIndex(
+          env.catalog.get(), env.txn_mgr.get(),
+          {"public", "idx_ab", "items", false, false, {{1, false}, {2, false}}})
+          .ok());
 
   // 1. NULL comparison MUST NEVER use an index bound or be dropped
   for (const char* null_sql : {
@@ -327,13 +338,15 @@ TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflic
   //    Classes, while an extra non-consumed predicate on the same key column
   //    (`id = 1 AND id > 0`) stays in a residual Filter above IndexScan.
   {
-    auto p_empty = env.PlanSql("SELECT note FROM items WHERE id = 1 AND id = 2");
+    auto p_empty =
+        env.PlanSql("SELECT note FROM items WHERE id = 1 AND id = 2");
     ASSERT_EQ(p_empty->children[0]->kind, PhysicalPlanKind::VALUES);
     const auto* vals =
         static_cast<const PhysicalValuesNode*>(p_empty->children[0].get());
     EXPECT_TRUE(vals->rows.empty());
 
-    auto p_extra = env.PlanSql("SELECT note FROM items WHERE id = 1 AND id > 0");
+    auto p_extra =
+        env.PlanSql("SELECT note FROM items WHERE id = 1 AND id > 0");
     ASSERT_EQ(p_extra->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* leaf = FindLeaf(p_extra.get());
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
@@ -372,7 +385,8 @@ TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflic
   }
 }
 
-TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) {
+TEST(PlannerExplainTest,
+     PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) {
   TempPlanEnv env("rocksql_m2_plan_dml_test");
 
   // Explicit PK table
@@ -392,17 +406,21 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
 
   // UPDATE with PK point lookup preserves ALL columns and folds SET RHS
   {
-    auto p = env.PlanSql("UPDATE users SET age = 20 + 1, bio = 'hi' WHERE id = 42");
+    auto p =
+        env.PlanSql("UPDATE users SET age = 20 + 1, bio = 'hi' WHERE id = 42");
     ASSERT_EQ(p->kind, PhysicalPlanKind::UPDATE);
     auto* upd = static_cast<const PhysicalUpdateNode*>(p.get());
     ASSERT_EQ(upd->assignments.size(), 2u);
     EXPECT_EQ(upd->assignments[0].col_idx, 1u);
     ASSERT_EQ(upd->assignments[0].value->kind, PhysicalExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(upd->assignments[0].value.get())->value,
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(
+                  upd->assignments[0].value.get())
+                  ->value,
               Value::MakeInt4(21));
 
     ASSERT_EQ(upd->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(upd->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(upd->children[0].get());
     EXPECT_FALSE(scan->spec.index.has_value());
     EXPECT_TRUE(scan->spec.AllPointLookups());
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
@@ -418,7 +436,8 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
     auto p = env.PlanSql("DELETE FROM users WHERE age >= 20 AND age < 30");
     ASSERT_EQ(p->kind, PhysicalPlanKind::DELETE);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_age");
     EXPECT_FALSE(scan->spec.is_covering);
@@ -447,7 +466,8 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
     auto p = env.PlanSql("UPDATE logs SET msg = 'ok' WHERE tag = 'err'");
     ASSERT_EQ(p->kind, PhysicalPlanKind::UPDATE);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_tag");
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
@@ -482,18 +502,18 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
   {
     auto txn = env.txn_mgr->Begin();
     auto p_idx = env.PlanSql("SELECT bio FROM users WHERE id = 42");
-    auto pipe_idx = PipelineBuilder::BuildExecutor(
-        *p_idx, txn.get(), env.catalog.get());
+    auto pipe_idx =
+        PipelineBuilder::BuildExecutor(*p_idx, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_idx.ok()) << pipe_idx.status().message();
 
     auto p_upd = env.PlanSql("UPDATE users SET bio = 'x' WHERE id = 42");
-    auto pipe_upd = PipelineBuilder::BuildExecutor(
-        *p_upd, txn.get(), env.catalog.get());
+    auto pipe_upd =
+        PipelineBuilder::BuildExecutor(*p_upd, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_upd.ok()) << pipe_upd.status().message();
 
     auto p_del = env.PlanSql("DELETE FROM users WHERE id = 42");
-    auto pipe_del = PipelineBuilder::BuildExecutor(
-        *p_del, txn.get(), env.catalog.get());
+    auto pipe_del =
+        PipelineBuilder::BuildExecutor(*p_del, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_del.ok()) << pipe_del.status().message();
     env.txn_mgr->Abort(txn.get());
 
@@ -553,9 +573,11 @@ TEST(PlannerExplainTest,
         "UPDATE");
     ASSERT_EQ(p->kind, PhysicalPlanKind::LIMIT);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::PROJECTION);
-    auto* proj = static_cast<const PhysicalProjectionNode*>(p->children[0].get());
+    auto* proj =
+        static_cast<const PhysicalProjectionNode*>(p->children[0].get());
     ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
-    auto* lr = static_cast<const PhysicalLockRowsNode*>(proj->children[0].get());
+    auto* lr =
+        static_cast<const PhysicalLockRowsNode*>(proj->children[0].get());
     EXPECT_TRUE(lr->single_row_streaming);
     EXPECT_TRUE(lr->single_base_table_epq);
     ASSERT_TRUE(lr->epq_filter_predicate != nullptr);
@@ -573,9 +595,8 @@ TEST(PlannerExplainTest,
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
     EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{0}));
-    EXPECT_EQ(lr->epq_base_col_map,
-              (std::vector<std::pair<uint32_t, uint32_t>>{
-                  {0, 0}, {1, 1}, {2, 2}}));
+    EXPECT_EQ(lr->epq_base_col_map, (std::vector<std::pair<uint32_t, uint32_t>>{
+                                        {0, 0}, {1, 1}, {2, 2}}));
 
     std::string exp = Planner::FormatExplain(*p);
     EXPECT_NE(exp.find("LockRows (mode=FOR UPDATE)"), std::string::npos) << exp;
@@ -606,7 +627,8 @@ TEST(PlannerExplainTest,
 
     // Task 4 pipeline builder lowers LOCK_ROWS cleanly into PhysicalLockRows.
     auto txn = env.txn_mgr->Begin();
-    auto pipe = PipelineBuilder::BuildExecutor(*p, txn.get(), env.catalog.get());
+    auto pipe =
+        PipelineBuilder::BuildExecutor(*p, txn.get(), env.catalog.get());
     ASSERT_TRUE(pipe.ok()) << pipe.status().message();
     EXPECT_TRUE(pipe.value()->Execute().ok());
     env.txn_mgr->Abort(txn.get());
@@ -624,7 +646,8 @@ TEST(PlannerExplainTest,
     EXPECT_EQ(lr->targets[0].mode, RowLockMode::SHARE);
     EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::SKIP_LOCKED);
     ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
-    auto* scan = static_cast<const PhysicalIndexScanNode*>(lr->children[0].get());
+    auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(lr->children[0].get());
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1}));
     EXPECT_TRUE(scan->spec.is_covering);
 
@@ -659,8 +682,8 @@ TEST(PlannerExplainTest,
         "FOR UPDATE OF a1");
     ASSERT_EQ(p_single_of->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(p_single_of->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
-    auto* lr_single_of =
-        static_cast<const PhysicalLockRowsNode*>(p_single_of->children[0].get());
+    auto* lr_single_of = static_cast<const PhysicalLockRowsNode*>(
+        p_single_of->children[0].get());
     EXPECT_FALSE(lr_single_of->single_base_table_epq);
     EXPECT_EQ(lr_single_of->targets.size(), 1u);
   }
@@ -812,7 +835,8 @@ TEST(PlannerExplainTest, CostDrivenRightSemiRightAntiAndExplainResidual) {
     return std::move(physical).value();
   };
 
-  auto find_hj = [](const PhysicalPlanNode* node) -> const PhysicalHashJoinNode* {
+  auto find_hj =
+      [](const PhysicalPlanNode* node) -> const PhysicalHashJoinNode* {
     std::vector<const PhysicalPlanNode*> stack = {node};
     while (!stack.empty()) {
       const PhysicalPlanNode* cur = stack.back();

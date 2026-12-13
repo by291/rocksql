@@ -206,7 +206,7 @@ class KeyCodec {
 
   // Builds the 9-byte secondary index prefix `[0x02][table_id BE][index_id BE]`.
   [[nodiscard]] static std::string EncodeIndexPrefix(uint32_t table_id,
-                                                       uint32_t index_id);
+                                                     uint32_t index_id);
 
   // Builds a non-unique secondary index logical key:
   // `[0x02][table_id BE][index_id BE][idx_vals (ASC/DESC)...][pk_vals (ASC)...]`.
@@ -300,8 +300,8 @@ class KeyCodec {
   template <std::same_as<std::vector<bool>> VecBool>
   [[nodiscard]] static Result<DecodedIndexEntry> DecodeIndexEntry(
       std::string_view logical_key, std::string_view encoded_val,
-      bool is_unique, std::span<const TypeId> idx_types,
-      const VecBool& is_desc, std::span<const TypeId> pk_types) {
+      bool is_unique, std::span<const TypeId> idx_types, const VecBool& is_desc,
+      std::span<const TypeId> pk_types) {
     return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
       return DecodeIndexEntry(logical_key, encoded_val, is_unique, idx_types,
                               desc_span, pk_types);
@@ -353,27 +353,29 @@ class KeyCodec {
       std::span<const LogicalType> idx_types, const VecBool& is_desc,
       std::span<const LogicalType> pk_types, std::string* out_table_key) {
     return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
-      return BuildTableLogicalKeyFromIndexEntry(table_id, logical_key,
-                                                encoded_val, is_unique,
-                                                idx_types, desc_span, pk_types,
-                                                out_table_key);
+      return BuildTableLogicalKeyFromIndexEntry(
+          table_id, logical_key, encoded_val, is_unique, idx_types, desc_span,
+          pk_types, out_table_key);
     });
   }
 
   // Decodes one MemComparable cell into `*out_cell`, reusing `*bytes_scratch`
   // for `TEXT`/`BYTEA`/`JSONB` and `*composite_scratch` for `ARRAY`/`STRUCT`.
-  [[nodiscard]] static Status DecodeKeyCellUnboxed(
-      const LogicalType& type, bool is_desc, std::string_view* cursor,
-      UnboxedKeyCell* out_cell, std::string* bytes_scratch,
-      Value* composite_scratch);
+  [[nodiscard]] static Status DecodeKeyCellUnboxed(const LogicalType& type,
+                                                   bool is_desc,
+                                                   std::string_view* cursor,
+                                                   UnboxedKeyCell* out_cell,
+                                                   std::string* bytes_scratch,
+                                                   Value* composite_scratch);
 
   // Iterates a sequence of MemComparable cells starting at `*cursor`, invoking
   // `fn(size_t col_idx, const UnboxedKeyCell& cell)` with zero `Value` boxing
   // for all 13 scalar types. `is_desc` may be empty (all-ASC).
   template <typename Fn>
-  [[nodiscard]] static Status ForEachKeyCell(
-      std::string_view* cursor, std::span<const LogicalType> types,
-      std::span<const bool> is_desc, Fn&& fn) {
+  [[nodiscard]] static Status ForEachKeyCell(std::string_view* cursor,
+                                             std::span<const LogicalType> types,
+                                             std::span<const bool> is_desc,
+                                             Fn&& fn) {
     if (!is_desc.empty() && is_desc.size() != types.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -406,9 +408,9 @@ class KeyCodec {
   }
 
   template <std::same_as<std::vector<bool>> VecBool, typename Fn>
-  [[nodiscard]] static Status ForEachKeyCell(
-      std::string_view* cursor, std::span<const LogicalType> types,
-      const VecBool& is_desc, Fn&& fn) {
+  [[nodiscard]] static Status ForEachKeyCell(std::string_view* cursor,
+                                             std::span<const LogicalType> types,
+                                             const VecBool& is_desc, Fn&& fn) {
     return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
       return ForEachKeyCell(cursor, types, desc_span, std::forward<Fn>(fn));
     });

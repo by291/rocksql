@@ -114,8 +114,7 @@ class TableWriteTsTracker {
     return (it != last_write_ts_.end()) ? it->second : 0;
   }
 
-  [[nodiscard]] bool HasWritesAfter(uint32_t table_id,
-                                    uint64_t read_ts) const {
+  [[nodiscard]] bool HasWritesAfter(uint32_t table_id, uint64_t read_ts) const {
     if (table_id == 0) {
       return false;
     }
@@ -217,7 +216,8 @@ class Transaction {
   }
 
   [[nodiscard]] Status ForEachMetaWriteIncludingStatement(
-      const std::function<bool(std::string_view, const WriteEntry&)>& fn) const {
+      const std::function<bool(std::string_view, const WriteEntry&)>& fn)
+      const {
     return write_buffer_.ForEachMetaWriteIncludingStatement(fn);
   }
 
@@ -290,11 +290,9 @@ class Transaction {
   // `TableWriteTsTracker`, `AUTO-ANALYZE`, and `ChangeStream` always key by
   // logical `table_id`. Zero-overhead no-op when `storage_id == table_id` and
   // thread-safe for parallel workers sharing one `Transaction*`.
-  void RecordStorageTableMapping(uint32_t storage_id,
-                                 uint32_t table_id) const;
+  void RecordStorageTableMapping(uint32_t storage_id, uint32_t table_id) const;
 
-  [[nodiscard]] uint32_t ResolveLogicalTableId(
-      uint32_t raw_id) const noexcept;
+  [[nodiscard]] uint32_t ResolveLogicalTableId(uint32_t raw_id) const noexcept;
 
   [[nodiscard]] size_t write_buffer_estimated_bytes() const noexcept {
     return write_buffer_.EstimatedWriteBytes();
@@ -435,8 +433,7 @@ class Transaction {
   // write_buffer_` for all logical keys beginning with `prefix`, delegating
   // to `ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix))`.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanPrefix(
-      std::string_view prefix,
-      ScanReadOptions read_opts = kOltpScanReadOptions,
+      std::string_view prefix, ScanReadOptions read_opts = kOltpScanReadOptions,
       const SessionActivity* activity = nullptr) const;
 
   // --- Foreign-Key Enforcement Reads (Statement-Inclusive / Latest MVCC) ---
@@ -484,8 +481,7 @@ class Transaction {
   Transaction(
       uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
       AccessMode access_mode, bool deferrable, uint32_t session_pid,
-      RocksEngine* engine,
-      std::shared_ptr<CommitWatermarkTracker> watermark,
+      RocksEngine* engine, std::shared_ptr<CommitWatermarkTracker> watermark,
       std::shared_ptr<detail::ActiveTxnRegistry> registry,
       std::shared_ptr<LockManager> lock_manager,
       std::shared_ptr<SsiManager> ssi_manager,
@@ -522,8 +518,7 @@ class Transaction {
   // `has_storage_table_mappings_` with a single acquire load.
   mutable std::atomic<bool> has_storage_table_mappings_{false};
   mutable std::shared_mutex storage_table_map_mu_;
-  mutable ankerl::unordered_dense::map<uint32_t, uint32_t>
-      storage_to_table_id_;
+  mutable ankerl::unordered_dense::map<uint32_t, uint32_t> storage_to_table_id_;
 };
 
 }  // namespace rocksql

@@ -56,7 +56,8 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
   if (!std::filesystem::exists(root)) {
     return 0;
   }
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
     if (entry.is_regular_file() && entry.path().extension() == ".spill") {
       ++count;
     }
@@ -117,14 +118,14 @@ class ArrayStructTest : public ::testing::Test {
 
   void ExecOk(Session& s, std::string_view sql) {
     auto res = s.Execute(sql);
-    ASSERT_TRUE(res.ok()) << "SQL: " << sql << "\nError: "
-                          << res.status().message();
+    ASSERT_TRUE(res.ok()) << "SQL: " << sql
+                          << "\nError: " << res.status().message();
   }
 
   QueryResult QueryOne(Session& s, std::string_view sql) {
     auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL: " << sql << "\nError: "
-                          << res.status().message();
+    EXPECT_TRUE(res.ok()) << "SQL: " << sql
+                          << "\nError: " << res.status().message();
     if (!res.ok() || res.value().empty()) {
       return QueryResult{};
     }
@@ -157,11 +158,11 @@ TEST_F(ArrayStructTest, CreateDropCompositeTypeTransactionalDdlAndCatalog) {
   EXPECT_EQ(ExecError(*s, "CREATE TYPE bad_dup AS (a INT, a TEXT)"),
             SqlState::DUPLICATE_COLUMN);
 
-  auto pg_type_res = QueryOne(
-      *s,
-      "SELECT typname, typtype, typcategory, format_type(oid, -1) "
-      "FROM pg_catalog.pg_type WHERE typname IN ('point', 'segment') "
-      "ORDER BY typname");
+  auto pg_type_res =
+      QueryOne(*s,
+               "SELECT typname, typtype, typcategory, format_type(oid, -1) "
+               "FROM pg_catalog.pg_type WHERE typname IN ('point', 'segment') "
+               "ORDER BY typname");
   ASSERT_EQ(pg_type_res.rows.size(), 2u);
   EXPECT_EQ(FormatRows(pg_type_res)[0],
             (std::vector<std::string>{"point", "c", "C", "point"}));
@@ -202,8 +203,9 @@ TEST_F(ArrayStructTest, CreateDropCompositeTypeTransactionalDdlAndCatalog) {
   ReopenDb();
   s = MakeSession();
 
-  EXPECT_EQ(FormatRows(QueryOne(*s, "SELECT id, (start_pt).x, (start_pt).y "
-                                    "FROM v_segs")),
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT id, (start_pt).x, (start_pt).y "
+                                "FROM v_segs")),
             (std::vector<std::vector<std::string>>{{"1", "1", "2"}}));
 
   // After dropping the table, CASCADE drops dependent view & parent type.
@@ -253,50 +255,54 @@ TEST_F(ArrayStructTest, TableStorageDmlIndexesConstraintsAndTimezone) {
   ExecOk(*s, "CREATE INDEX idx_items_nums ON items (nums)");
   ExecOk(*s, "CREATE INDEX idx_items_p ON items (p)");
 
-  EXPECT_EQ(ExecError(*s, "INSERT INTO items (id, p) "
-                          "VALUES (99, ROW(1, 'x')::other_pair)"),
+  EXPECT_EQ(ExecError(*s,
+                      "INSERT INTO items (id, p) "
+                      "VALUES (99, ROW(1, 'x')::other_pair)"),
             SqlState::DATATYPE_MISMATCH);
-  EXPECT_EQ(ExecError(*s, "INSERT INTO items (id, p) VALUES (99, ROW(-1, 'x'))"),
-            SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(
+      ExecError(*s, "INSERT INTO items (id, p) VALUES (99, ROW(-1, 'x'))"),
+      SqlState::CHECK_VIOLATION);
 
-  ExecOk(*s,
-         "INSERT INTO items (id, mat, prices, p, plist) VALUES "
-         "(1, ARRAY[ARRAY['a','b'], ARRAY['c','d']], "
-         "    ARRAY[1.5, 2.25], ROW(10, 'ten'), ARRAY[ROW(1,'a')::pair, ROW(2,'b')::pair]), "
-         "(2, ARRAY[ARRAY['x']], ARRAY[9.99], ROW(5, 'five'), ARRAY[]::pair[]), "
-         "(3, NULL, ARRAY[NULL, 3.00], ROW(20, 'twenty'), NULL)");
+  ExecOk(
+      *s,
+      "INSERT INTO items (id, mat, prices, p, plist) VALUES "
+      "(1, ARRAY[ARRAY['a','b'], ARRAY['c','d']], "
+      "    ARRAY[1.5, 2.25], ROW(10, 'ten'), ARRAY[ROW(1,'a')::pair, "
+      "ROW(2,'b')::pair]), "
+      "(2, ARRAY[ARRAY['x']], ARRAY[9.99], ROW(5, 'five'), ARRAY[]::pair[]), "
+      "(3, NULL, ARRAY[NULL, 3.00], ROW(20, 'twenty'), NULL)");
   ExecOk(*s, "UPDATE items SET nums = ARRAY[10, 20] WHERE id = 2");
   ExecOk(*s, "UPDATE items SET nums = ARRAY[5, 6] WHERE id = 3");
 
   // Verify DEFAULT applied to row 1, NUMERIC(10,2)[] scale preserved, and
   // Forward + Backward Index Scan ordering on `ARRAY` & `STRUCT` keys.
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT id, nums, prices FROM items ORDER BY nums")),
-      (std::vector<std::vector<std::string>>{
-          {"1", "{0,1}", "{1.50,2.25}"},
-          {"3", "{5,6}", "{NULL,3.00}"},
-          {"2", "{10,20}", "{9.99}"},
-      }));
+  EXPECT_EQ(FormatRows(QueryOne(
+                *s, "SELECT id, nums, prices FROM items ORDER BY nums")),
+            (std::vector<std::vector<std::string>>{
+                {"1", "{0,1}", "{1.50,2.25}"},
+                {"3", "{5,6}", "{NULL,3.00}"},
+                {"2", "{10,20}", "{9.99}"},
+            }));
 
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT id, (p).k, (p).v FROM items ORDER BY p DESC")),
-      (std::vector<std::vector<std::string>>{
-          {"3", "20", "twenty"},
-          {"1", "10", "ten"},
-          {"2", "5", "five"},
-      }));
+  EXPECT_EQ(FormatRows(QueryOne(
+                *s, "SELECT id, (p).k, (p).v FROM items ORDER BY p DESC")),
+            (std::vector<std::vector<std::string>>{
+                {"3", "20", "twenty"},
+                {"1", "10", "ten"},
+                {"2", "5", "five"},
+            }));
 
   // Index equality lookup on composite key.
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT id FROM items WHERE p = ROW(10, 'ten')::pair")),
-      (std::vector<std::vector<std::string>>{{"1"}}));
+  EXPECT_EQ(FormatRows(QueryOne(
+                *s, "SELECT id FROM items WHERE p = ROW(10, 'ten')::pair")),
+            (std::vector<std::vector<std::string>>{{"1"}}));
 
   // ALTER TABLE ADD COLUMN with composite & array types.
   ExecOk(*s, "ALTER TABLE items ADD COLUMN extra pair");
   ExecOk(*s, "UPDATE items SET extra = ROW(7, 'seven') WHERE id = 1");
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT (extra).k, (extra).v FROM items WHERE id = 1")),
-      (std::vector<std::vector<std::string>>{{"7", "seven"}}));
+  EXPECT_EQ(FormatRows(QueryOne(
+                *s, "SELECT (extra).k, (extra).v FROM items WHERE id = 1")),
+            (std::vector<std::vector<std::string>>{{"7", "seven"}}));
 
   // TIMESTAMPTZ[] casting must respect `SET TIME ZONE`
   // even across prepared/cached generic plans (never constant-folded in RBO!).
@@ -326,7 +332,8 @@ TEST_F(ArrayStructTest, ConstructorsAccessorsRowCompareAndStarExpansion) {
             (std::vector<std::vector<std::string>>{{"{}"}}));
 
   // Contextual element type propagation into string literals (`ARRAY['2025-01-01']::date[]`).
-  auto date_arr = QueryOne(*s, "SELECT ARRAY['2025-01-01', '2025-12-31']::date[]");
+  auto date_arr =
+      QueryOne(*s, "SELECT ARRAY['2025-01-01', '2025-12-31']::date[]");
   ASSERT_EQ(date_arr.rows.size(), 1u);
   EXPECT_EQ(date_arr.rows[0][0].Type(),
             LogicalType::Array(LogicalType{TypeId::DATE}));
@@ -338,56 +345,53 @@ TEST_F(ArrayStructTest, ConstructorsAccessorsRowCompareAndStarExpansion) {
   //   (1, NULL) <> (2, 2)   -> TRUE
   //   (1, NULL) < (2, 0)    -> TRUE
   //   (1, NULL) < (1, 5)    -> NULL
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s,
-                          "SELECT "
-                          "  (1, NULL) = (1, NULL), "
-                          "  (1, NULL) = (2, 2), "
-                          "  (1, NULL) <> (2, 2), "
-                          "  (1, NULL) < (2, 0), "
-                          "  (1, NULL) < (1, 5), "
-                          "  (1, 2) <= (1, 2)")),
-      (std::vector<std::vector<std::string>>{
-          {"<NULL>", "f", "t", "t", "<NULL>", "t"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT "
+                                "  (1, NULL) = (1, NULL), "
+                                "  (1, NULL) = (2, 2), "
+                                "  (1, NULL) <> (2, 2), "
+                                "  (1, NULL) < (2, 0), "
+                                "  (1, NULL) < (1, 5), "
+                                "  (1, 2) <= (1, 2)")),
+            (std::vector<std::vector<std::string>>{
+                {"<NULL>", "f", "t", "t", "<NULL>", "t"}}));
 
   // `struct_pack(k := v)` + named field access + `(s).*` expansion.
   EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s, "SELECT (struct_pack(a := 10, b := 'hi')).*")),
+      FormatRows(QueryOne(*s, "SELECT (struct_pack(a := 10, b := 'hi')).*")),
       (std::vector<std::vector<std::string>>{{"10", "hi"}}));
   EXPECT_EQ(ExecError(*s, "SELECT struct_pack(a := 1, a := 2)"),
             SqlState::DUPLICATE_COLUMN);
 
   // Subscripts (incl. INT32_MIN overflow guard) & slices (`[l:u]`, `[:u]`, `[l:]`, `[:]`).
-  EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  (ARRAY[10,20,30,40])[2], "
-          "  (ARRAY[10,20,30,40])[-2147483648], "
-          "  (ARRAY[10,20,30,40])[2:3], "
-          "  (ARRAY[10,20,30,40])[:2], "
-          "  (ARRAY[10,20,30,40])[3:], "
-          "  (ARRAY[10,20,30,40])[:], "
-          "  (ARRAY[10,20,30,40])[4:2]")),
-      (std::vector<std::vector<std::string>>{
-          {"20", "<NULL>", "{20,30}", "{10,20}", "{30,40}", "{10,20,30,40}", "{}"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT "
+                                "  (ARRAY[10,20,30,40])[2], "
+                                "  (ARRAY[10,20,30,40])[-2147483648], "
+                                "  (ARRAY[10,20,30,40])[2:3], "
+                                "  (ARRAY[10,20,30,40])[:2], "
+                                "  (ARRAY[10,20,30,40])[3:], "
+                                "  (ARRAY[10,20,30,40])[:], "
+                                "  (ARRAY[10,20,30,40])[4:2]")),
+            (std::vector<std::vector<std::string>>{{"20", "<NULL>", "{20,30}",
+                                                    "{10,20}", "{30,40}",
+                                                    "{10,20,30,40}", "{}"}}));
 
   // Chained indirection `a[1].b[2]`, 4-part `schema.table.col.field`, NULL
   // composite field projection, and `(col).*` in BOTH `SELECT` and `RETURNING`.
   ExecOk(*s, "CREATE TYPE inner_t AS (nums INT[], name TEXT)");
-  ExecOk(*s, "CREATE TABLE box (id INT PRIMARY KEY, it inner_t, arr inner_t[])");
-  auto ret_res = QueryOne(
-      *s,
-      "INSERT INTO box VALUES "
-      "(1, ROW(ARRAY[7, 8], 'ok'), ARRAY[ROW(ARRAY[100, 200], 'first')::inner_t]), "
-      "(2, NULL, NULL) "
-      "RETURNING id, (it).*");
-  EXPECT_EQ(FormatRows(ret_res),
-            (std::vector<std::vector<std::string>>{
-                {"1", "{7,8}", "ok"},
-                {"2", "<NULL>", "<NULL>"},
-            }));
+  ExecOk(*s,
+         "CREATE TABLE box (id INT PRIMARY KEY, it inner_t, arr inner_t[])");
+  auto ret_res = QueryOne(*s,
+                          "INSERT INTO box VALUES "
+                          "(1, ROW(ARRAY[7, 8], 'ok'), ARRAY[ROW(ARRAY[100, "
+                          "200], 'first')::inner_t]), "
+                          "(2, NULL, NULL) "
+                          "RETURNING id, (it).*");
+  EXPECT_EQ(FormatRows(ret_res), (std::vector<std::vector<std::string>>{
+                                     {"1", "{7,8}", "ok"},
+                                     {"2", "<NULL>", "<NULL>"},
+                                 }));
 
   EXPECT_EQ(
       FormatRows(QueryOne(
@@ -408,49 +412,45 @@ TEST_F(ArrayStructTest, ArrayFunctionsOperatorsJsonbAndUnnest) {
   auto s = MakeSession();
 
   // Introspection & string conversion functions.
-  EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  array_length(ARRAY[10,20,30], 1), "
-          "  array_length('{}'::int[], 1), "
-          "  cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]), "
-          "  cardinality('{}'::int[]), "
-          "  array_lower(ARRAY[5,6], 1), "
-          "  array_upper(ARRAY[5,6], 1), "
-          "  array_ndims(ARRAY[ARRAY[1,2], ARRAY[3,4]]), "
-          "  array_dims(ARRAY[ARRAY[1,2], ARRAY[3,4]])")),
-      (std::vector<std::vector<std::string>>{
-          {"3", "<NULL>", "4", "0", "1", "2", "2", "[1:2][1:2]"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT "
+                                "  array_length(ARRAY[10,20,30], 1), "
+                                "  array_length('{}'::int[], 1), "
+                                "  cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]), "
+                                "  cardinality('{}'::int[]), "
+                                "  array_lower(ARRAY[5,6], 1), "
+                                "  array_upper(ARRAY[5,6], 1), "
+                                "  array_ndims(ARRAY[ARRAY[1,2], ARRAY[3,4]]), "
+                                "  array_dims(ARRAY[ARRAY[1,2], ARRAY[3,4]])")),
+            (std::vector<std::vector<std::string>>{
+                {"3", "<NULL>", "4", "0", "1", "2", "2", "[1:2][1:2]"}}));
 
   EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  array_to_string(ARRAY[1, NULL, 3], '-', 'NA'), "
-          "  array_to_string(ARRAY[1, NULL, 3], '-'), "
-          "  string_to_array('a,,b,NULL', ',', 'NULL')")),
+      FormatRows(QueryOne(*s,
+                          "SELECT "
+                          "  array_to_string(ARRAY[1, NULL, 3], '-', 'NA'), "
+                          "  array_to_string(ARRAY[1, NULL, 3], '-'), "
+                          "  string_to_array('a,,b,NULL', ',', 'NULL')")),
       (std::vector<std::vector<std::string>>{
           {"1-NA-3", "1-3", "{a,\"\",b,NULL}"}}));
 
   // Concatenation (`||` incl. non-strict `ARRAY || NULL` vs `ARRAY || NULL::int[]`),
   // mutation & search functions.
   EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  ARRAY[1,2] || 3, "
-          "  0 || ARRAY[1,2], "
-          "  ARRAY[1,2] || ARRAY[3,4], "
-          "  ARRAY[1,2] || NULL, "
-          "  ARRAY[1,2] || NULL::int[], "
-          "  array_position(ARRAY[10, NULL, 20, 10], 10, 2), "
-          "  array_position(ARRAY[10, NULL, 20], NULL), "
-          "  array_positions(ARRAY[1,2,1,3,1], 1), "
-          "  array_remove(ARRAY[1,NULL,2,NULL], NULL), "
-          "  array_replace(ARRAY[1,2,1], 1, 9), "
-          "  array_fill('x', ARRAY[3]), "
-          "  trim_array(ARRAY[1,2,3,4], 2)")),
+      FormatRows(QueryOne(*s,
+                          "SELECT "
+                          "  ARRAY[1,2] || 3, "
+                          "  0 || ARRAY[1,2], "
+                          "  ARRAY[1,2] || ARRAY[3,4], "
+                          "  ARRAY[1,2] || NULL, "
+                          "  ARRAY[1,2] || NULL::int[], "
+                          "  array_position(ARRAY[10, NULL, 20, 10], 10, 2), "
+                          "  array_position(ARRAY[10, NULL, 20], NULL), "
+                          "  array_positions(ARRAY[1,2,1,3,1], 1), "
+                          "  array_remove(ARRAY[1,NULL,2,NULL], NULL), "
+                          "  array_replace(ARRAY[1,2,1], 1, 9), "
+                          "  array_fill('x', ARRAY[3]), "
+                          "  trim_array(ARRAY[1,2,3,4], 2)")),
       (std::vector<std::vector<std::string>>{{
           "{1,2,3}",
           "{0,1,2}",
@@ -467,33 +467,31 @@ TEST_F(ArrayStructTest, ArrayFunctionsOperatorsJsonbAndUnnest) {
       }}));
 
   // Set predicates `@>`, `<@`, `&&` and quantified `ANY`/`ALL`.
-  EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  ARRAY[1,2,3] @> ARRAY[3,1], "
-          "  ARRAY[1,NULL] @> ARRAY[NULL::int], "
-          "  ARRAY[1,2] <@ ARRAY[2,1,5], "
-          "  ARRAY[1,2] && ARRAY[2,9], "
-          "  ARRAY[1,NULL] && ARRAY[NULL::int], "
-          "  2 = ANY(ARRAY[1,2,3]), "
-          "  2 = ANY(ARRAY[1,NULL]), "
-          "  2 <> ALL(ARRAY[1,3,4]), "
-          "  NULL = ALL('{}'::int[])")),
-      (std::vector<std::vector<std::string>>{
-          {"t", "f", "t", "t", "f", "t", "<NULL>", "t", "t"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT "
+                                "  ARRAY[1,2,3] @> ARRAY[3,1], "
+                                "  ARRAY[1,NULL] @> ARRAY[NULL::int], "
+                                "  ARRAY[1,2] <@ ARRAY[2,1,5], "
+                                "  ARRAY[1,2] && ARRAY[2,9], "
+                                "  ARRAY[1,NULL] && ARRAY[NULL::int], "
+                                "  2 = ANY(ARRAY[1,2,3]), "
+                                "  2 = ANY(ARRAY[1,NULL]), "
+                                "  2 <> ALL(ARRAY[1,3,4]), "
+                                "  NULL = ALL('{}'::int[])")),
+            (std::vector<std::vector<std::string>>{
+                {"t", "f", "t", "t", "f", "t", "<NULL>", "t", "t"}}));
 
   // JSONB interop: `to_jsonb` on ARRAY/STRUCT + `#>`/`#>>`/`?|`/`?&`/`#-`/`jsonb_set`
   // with native `ARRAY<TEXT>`.
   EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT "
-          "  to_jsonb(ARRAY[1, NULL, 3]), "
-          "  to_jsonb(struct_pack(a := 1, b := 'hi')), "
-          "  '{\"a\":{\"b\":42}}'::jsonb #>> ARRAY['a','b'], "
-          "  '{\"a\":1,\"b\":2}'::jsonb ?& ARRAY['a','b'], "
-          "  jsonb_set('{\"a\":{\"b\":1}}'::jsonb, ARRAY['a','b'], '99'::jsonb)")),
+      FormatRows(QueryOne(*s,
+                          "SELECT "
+                          "  to_jsonb(ARRAY[1, NULL, 3]), "
+                          "  to_jsonb(struct_pack(a := 1, b := 'hi')), "
+                          "  '{\"a\":{\"b\":42}}'::jsonb #>> ARRAY['a','b'], "
+                          "  '{\"a\":1,\"b\":2}'::jsonb ?& ARRAY['a','b'], "
+                          "  jsonb_set('{\"a\":{\"b\":1}}'::jsonb, "
+                          "ARRAY['a','b'], '99'::jsonb)")),
       (std::vector<std::vector<std::string>>{{
           "[1, null, 3]",
           "{\"a\": 1, \"b\": \"hi\"}",
@@ -507,7 +505,8 @@ TEST_F(ArrayStructTest, ArrayFunctionsOperatorsJsonbAndUnnest) {
             SqlState::FEATURE_NOT_SUPPORTED);
 
   EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT u FROM unnest(ARRAY[10, NULL, 30]) AS u")),
+      FormatRows(
+          QueryOne(*s, "SELECT u FROM unnest(ARRAY[10, NULL, 30]) AS u")),
       (std::vector<std::vector<std::string>>{{"10"}, {"<NULL>"}, {"30"}}));
 
   ExecOk(*s, "CREATE TABLE docs (id INT PRIMARY KEY, tags TEXT[])");
@@ -517,18 +516,16 @@ TEST_F(ArrayStructTest, ArrayFunctionsOperatorsJsonbAndUnnest) {
          "(2, ARRAY[]::text[]), "
          "(3, NULL)");
 
-  EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT d.id, t FROM docs d "
-          "LEFT JOIN LATERAL unnest(d.tags) AS t ON true "
-          "ORDER BY d.id, t NULLS LAST")),
-      (std::vector<std::vector<std::string>>{
-          {"1", "db"},
-          {"1", "sql"},
-          {"2", "<NULL>"},
-          {"3", "<NULL>"},
-      }));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT d.id, t FROM docs d "
+                                "LEFT JOIN LATERAL unnest(d.tags) AS t ON true "
+                                "ORDER BY d.id, t NULLS LAST")),
+            (std::vector<std::vector<std::string>>{
+                {"1", "db"},
+                {"1", "sql"},
+                {"2", "<NULL>"},
+                {"3", "<NULL>"},
+            }));
 }
 
 // -----------------------------------------------------------------------------
@@ -566,25 +563,23 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
          "FROM generate_series(1, 1200) AS g");
 
   // 1. `array_agg` with NULL preservation, FILTER, DISTINCT, ROLLUP, and OVER.
-  EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT array_agg(v) FILTER (WHERE v IS NULL OR v < 2) "
-          "FROM (VALUES (1), (NULL), (5), (0)) AS t(v)")),
-      (std::vector<std::vector<std::string>>{{"{1,NULL,0}"}}));
+  EXPECT_EQ(FormatRows(QueryOne(
+                *s,
+                "SELECT array_agg(v) FILTER (WHERE v IS NULL OR v < 2) "
+                "FROM (VALUES (1), (NULL), (5), (0)) AS t(v)")),
+            (std::vector<std::vector<std::string>>{{"{1,NULL,0}"}}));
 
   EXPECT_EQ(
       FormatRows(QueryOne(
-          *s,
-          "SELECT array_length(array_agg(DISTINCT val), 1) FROM agg_t")),
+          *s, "SELECT array_length(array_agg(DISTINCT val), 1) FROM agg_t")),
       (std::vector<std::vector<std::string>>{{"14"}}));
 
   // Window `array_agg` over sliding frame.
   EXPECT_EQ(
-      FormatRows(QueryOne(
-          *s,
-          "SELECT id, array_agg(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
-          "FROM (VALUES (1), (2), (3)) AS t(id) ORDER BY id")),
+      FormatRows(QueryOne(*s,
+                          "SELECT id, array_agg(id) OVER (ORDER BY id ROWS "
+                          "BETWEEN 1 PRECEDING AND CURRENT ROW) "
+                          "FROM (VALUES (1), (2), (3)) AS t(id) ORDER BY id")),
       (std::vector<std::vector<std::string>>{
           {"1", "{1}"},
           {"2", "{1,2}"},
@@ -597,7 +592,8 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
   ExecOk(*s, "SET work_mem = '64kB'");
 
   const std::string ungrouped_sql =
-      "SELECT cardinality(array_agg(txt)), MIN(arr), MAX(arr), MIN(rec), MAX(rec) "
+      "SELECT cardinality(array_agg(txt)), MIN(arr), MAX(arr), MIN(rec), "
+      "MAX(rec) "
       "FROM agg_t";
   ExecOk(*s, "SET max_parallel_workers_per_gather = 0");
   auto seq_ungrouped = FormatRows(QueryOne(*s, ungrouped_sql));
@@ -639,10 +635,10 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
          "SELECT DISTINCT arr, rec, 'm_' || (grp)::text FROM agg_t");
 
   // GROUP BY + ORDER BY + TopN on composite keys.
-  auto topn_res = FormatRows(QueryOne(
-      *s,
-      "SELECT arr, rec, COUNT(*) FROM agg_t "
-      "GROUP BY arr, rec ORDER BY arr DESC, rec ASC LIMIT 5"));
+  auto topn_res = FormatRows(
+      QueryOne(*s,
+               "SELECT arr, rec, COUNT(*) FROM agg_t "
+               "GROUP BY arr, rec ORDER BY arr DESC, rec ASC LIMIT 5"));
   ASSERT_EQ(topn_res.size(), 5u);
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 
@@ -688,7 +684,8 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
   // Recursive `CollectViewExprDeps` / `CollectViewSelectDeps` must
   // track nested cast/subquery/CTE composite type OIDs on views.
   ExecOk(*s, "CREATE TYPE rf_addr AS (city TEXT, zip INT)");
-  ExecOk(*s, "CREATE VIEW v_rf_zip AS SELECT (ROW('NYC', 100)::rf_addr).zip AS z");
+  ExecOk(*s,
+         "CREATE VIEW v_rf_zip AS SELECT (ROW('NYC', 100)::rf_addr).zip AS z");
   ExecOk(*s,
          "CREATE VIEW v_rf_sub AS SELECT 1 AS ok "
          "FROM (SELECT ROW('NYC', 100)::rf_addr AS a) sub");
@@ -707,8 +704,9 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
   // (`42804`), never silently drop `.field`.
   ExecOk(*s, "CREATE TABLE rf_scalar (x INT)");
   ExecOk(*s, "INSERT INTO rf_scalar VALUES (42)");
-  EXPECT_EQ(ExecError(*s, "SELECT public.rf_scalar.x.nonexistent FROM rf_scalar"),
-            SqlState::DATATYPE_MISMATCH);
+  EXPECT_EQ(
+      ExecError(*s, "SELECT public.rf_scalar.x.nonexistent FROM rf_scalar"),
+      SqlState::DATATYPE_MISMATCH);
 
   // Findings #3 & #4: `ALTER SCHEMA RENAME` rejects while external view depends
   // on a type inside it; `DROP SCHEMA CASCADE` cleans external dependent types
@@ -783,8 +781,7 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
     const std::string stmt_name = "rf_p";
     ASSERT_TRUE(s->Parse(stmt_name, sql, {0}).ok()) << sql;
     ASSERT_TRUE(
-        s->BindText("rf_portal", stmt_name, {std::string(param_text)})
-            .ok())
+        s->BindText("rf_portal", stmt_name, {std::string(param_text)}).ok())
         << sql;
     auto exec_res = s->ExecutePortal("rf_portal", 0);
     ASSERT_TRUE(exec_res.ok()) << sql << " -> " << exec_res.status().message();
@@ -804,9 +801,9 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
 
   // Reverse-order element hinting for `array_prepend(elem, arr)` matches
   // `array_append(arr, elem)` for empty nested arrays and untyped `$1`.
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s, "SELECT array_prepend(ARRAY[], ARRAY[ARRAY[1]])")),
-      (std::vector<std::vector<std::string>>{{"{{},{1}}"}}));
+  EXPECT_EQ(FormatRows(
+                QueryOne(*s, "SELECT array_prepend(ARRAY[], ARRAY[ARRAY[1]])")),
+            (std::vector<std::vector<std::string>>{{"{{},{1}}"}}));
   check_untyped_param_query("SELECT array_prepend(ARRAY[$1], ARRAY[ARRAY[1]])",
                             "7", "{{7},{1}}");
 
@@ -815,9 +812,10 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
   ExecOk(*s, "CREATE TYPE rf_sp_rec AS (a INT, b INT[])");
   ExecOk(*s, "CREATE TABLE rf_sp_t (s rf_sp_rec)");
   ASSERT_TRUE(
-      s->Parse("rf_sp_ins",
-               "INSERT INTO rf_sp_t VALUES (struct_pack(a := $1, b := ARRAY[]))",
-               {0})
+      s->Parse(
+           "rf_sp_ins",
+           "INSERT INTO rf_sp_t VALUES (struct_pack(a := $1, b := ARRAY[]))",
+           {0})
           .ok());
   ASSERT_TRUE(s->BindText("rf_sp_portal", "rf_sp_ins", {"42"}).ok());
   ASSERT_TRUE(s->ExecutePortal("rf_sp_portal", 0).ok());
@@ -838,11 +836,10 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
       FormatRows(QueryOne(
           *s, "SELECT ('{a\\ ,b  }'::text[])[1], ('{a\\ ,b  }'::text[])[2]")),
       (std::vector<std::vector<std::string>>{{"a ", "b"}}));
-  EXPECT_EQ(
-      FormatRows(QueryOne(*s,
-                          "SELECT ('{{a\\}b}}'::text[][])[1][1], "
-                          "('{{a\\\"b}}'::text[][])[1][1]")),
-      (std::vector<std::vector<std::string>>{{"a}b", "a\"b"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s,
+                                "SELECT ('{{a\\}b}}'::text[][])[1][1], "
+                                "('{{a\\\"b}}'::text[][])[1][1]")),
+            (std::vector<std::vector<std::string>>{{"a}b", "a\"b"}}));
 }
 
 }  // namespace

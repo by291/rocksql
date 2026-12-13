@@ -72,7 +72,8 @@ constexpr int DaysInMonthImpl(int64_t year, int month) noexcept {
 }
 
 // Returns days since Unix epoch `1970-01-01` for validated civil `(y, m, d)`.
-constexpr int64_t UnixDaysFromCivil(int64_t y, unsigned m, unsigned d) noexcept {
+constexpr int64_t UnixDaysFromCivil(int64_t y, unsigned m,
+                                    unsigned d) noexcept {
   y -= (m <= 2) ? 1 : 0;
   const int64_t era = (y >= 0 ? y : y - 399) / 400;
   const unsigned yoe = static_cast<unsigned>(y - era * 400);
@@ -130,10 +131,10 @@ Result<int32_t> ParseIsoDateSlice(std::string_view date_sv,
                                   std::string_view raw_input,
                                   std::string_view type_name) {
   if (date_sv.size() != 10 || date_sv[4] != '-' || date_sv[7] != '-') {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "invalid input syntax for type " + std::string(type_name) + ": \"" +
-            std::string(raw_input) + "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type " +
+                             std::string(type_name) + ": \"" +
+                             std::string(raw_input) + "\"");
   }
 
   int year = 0;
@@ -142,25 +143,23 @@ Result<int32_t> ParseIsoDateSlice(std::string_view date_sv,
   if (!ParseFixedDigits(date_sv.substr(0, 4), &year) ||
       !ParseFixedDigits(date_sv.substr(5, 2), &month) ||
       !ParseFixedDigits(date_sv.substr(8, 2), &day)) {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "invalid input syntax for type " + std::string(type_name) + ": \"" +
-            std::string(raw_input) + "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type " +
+                             std::string(type_name) + ": \"" +
+                             std::string(raw_input) + "\"");
   }
 
   // Require valid ISO CE years `0001..9999` and exact leap-year calendar day.
   if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 ||
       day > DaysInMonthImpl(year, month)) {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "date/time field value out of range: \"" + std::string(raw_input) +
-            "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "date/time field value out of range: \"" +
+                             std::string(raw_input) + "\"");
   }
 
-  const int64_t pg_days =
-      UnixDaysFromCivil(year, static_cast<unsigned>(month),
-                        static_cast<unsigned>(day)) -
-      kPgUnixEpochDayOffset;
+  const int64_t pg_days = UnixDaysFromCivil(year, static_cast<unsigned>(month),
+                                            static_cast<unsigned>(day)) -
+                          kPgUnixEpochDayOffset;
   return static_cast<int32_t>(pg_days);
 }
 
@@ -344,15 +343,15 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
     s.remove_prefix(1);
   }
   if (s.empty() || (s.front() != 'P' && s.front() != 'p')) {
-    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                         "invalid input syntax for type interval: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type interval: \"" + std::string(raw) + "\"");
   }
   s.remove_prefix(1);
   if (s.empty()) {
-    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                         "invalid input syntax for type interval: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type interval: \"" + std::string(raw) + "\"");
   }
 
   int64_t months = 0;
@@ -455,9 +454,9 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
   }
 
   if (!parsed_any) {
-    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                         "invalid input syntax for type interval: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type interval: \"" + std::string(raw) + "\"");
   }
 
   if (global_neg) {
@@ -476,9 +475,8 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
                          "interval out of range");
   }
 
-  return Value::MakeInterval(
-      PgInterval{static_cast<int32_t>(months), static_cast<int32_t>(days),
-                 usecs});
+  return Value::MakeInterval(PgInterval{static_cast<int32_t>(months),
+                                        static_cast<int32_t>(days), usecs});
 }
 
 }  // namespace
@@ -535,9 +533,8 @@ std::string FormatPgInterval(const PgInterval& iv) {
     const bool neg = (iv.usecs < 0);
 
     // Use unsigned 64-bit magnitude to avoid UB on `INT64_MIN`.
-    const uint64_t mag =
-        neg ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
-            : static_cast<uint64_t>(iv.usecs);
+    const uint64_t mag = neg ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
+                             : static_cast<uint64_t>(iv.usecs);
     const uint64_t total_secs = mag / static_cast<uint64_t>(kUsecsPerSec);
     const uint64_t frac_usec = mag % static_cast<uint64_t>(kUsecsPerSec);
     const uint64_t hh = total_secs / 3600ULL;
@@ -572,9 +569,9 @@ std::string FormatPgInterval(const PgInterval& iv) {
 Result<Value> ParseIntervalText(std::string_view raw) {
   const std::string_view s = TrimAsciiWhitespace(raw);
   if (s.empty()) {
-    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                         "invalid input syntax for type interval: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type interval: \"" + std::string(raw) + "\"");
   }
 
   if (s.front() == 'P' || s.front() == 'p' ||
@@ -607,9 +604,9 @@ Result<Value> ParseIntervalText(std::string_view raw) {
   }
 
   if (tokens.empty()) {
-    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                         "invalid input syntax for type interval: \"" +
-                             std::string(raw) + "\"");
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type interval: \"" + std::string(raw) + "\"");
   }
 
   bool has_ago = false;
@@ -669,11 +666,11 @@ Result<Value> ParseIntervalText(std::string_view raw) {
                u == "seconds") {
       ok_arith = CheckedAddScaledDouble(&usecs, val,
                                         static_cast<double>(kUsecsPerSec));
-    } else if (u == "ms" || u == "msec" || u == "msecs" ||
-               u == "millisecond" || u == "milliseconds") {
+    } else if (u == "ms" || u == "msec" || u == "msecs" || u == "millisecond" ||
+               u == "milliseconds") {
       ok_arith = CheckedAddScaledDouble(&usecs, val, 1000.0);
-    } else if (u == "us" || u == "usec" || u == "usecs" ||
-               u == "microsecond" || u == "microseconds") {
+    } else if (u == "us" || u == "usec" || u == "usecs" || u == "microsecond" ||
+               u == "microseconds") {
       ok_arith = CheckedAddScaledDouble(&usecs, val, 1.0);
     } else {
       recognized = false;
@@ -785,9 +782,8 @@ Result<Value> ParseIntervalText(std::string_view raw) {
                          "interval out of range");
   }
 
-  return Value::MakeInterval(
-      PgInterval{static_cast<int32_t>(months), static_cast<int32_t>(days),
-                 usecs});
+  return Value::MakeInterval(PgInterval{static_cast<int32_t>(months),
+                                        static_cast<int32_t>(days), usecs});
 }
 
 }  // namespace value_detail
@@ -817,8 +813,7 @@ void CivilFromPgDays(int64_t pg_days, int64_t* year, unsigned* month,
 }
 
 unsigned DaysInMonth(int64_t year, unsigned month) noexcept {
-  return static_cast<unsigned>(
-      DaysInMonthImpl(year, static_cast<int>(month)));
+  return static_cast<unsigned>(DaysInMonthImpl(year, static_cast<int>(month)));
 }
 
 std::pair<int64_t, int64_t> FloorDivTimestamp(int64_t pg_usecs) noexcept {
@@ -1035,10 +1030,9 @@ Result<int32_t> ParseDateRaw(std::string_view raw) {
 Result<int64_t> ParseTimestampRaw(std::string_view raw) {
   const std::string_view s = TrimAsciiWhitespace(raw);
   if (s.size() < 10) {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "invalid input syntax for type timestamp: \"" + std::string(raw) +
-            "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type timestamp: \"" +
+                             std::string(raw) + "\"");
   }
 
   auto pg_days = ParseIsoDateSlice(s.substr(0, 10), raw, "timestamp");
@@ -1054,10 +1048,9 @@ Result<int64_t> ParseTimestampRaw(std::string_view raw) {
   const char sep = s[10];
   if (s.size() < 19 || (sep != ' ' && sep != 'T' && sep != 't') ||
       s[13] != ':' || s[16] != ':') {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "invalid input syntax for type timestamp: \"" + std::string(raw) +
-            "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type timestamp: \"" +
+                             std::string(raw) + "\"");
   }
 
   int hh = 0;
@@ -1066,10 +1059,9 @@ Result<int64_t> ParseTimestampRaw(std::string_view raw) {
   if (!ParseFixedDigits(s.substr(11, 2), &hh) ||
       !ParseFixedDigits(s.substr(14, 2), &mm) ||
       !ParseFixedDigits(s.substr(17, 2), &ss)) {
-    return Status::Error(
-        SqlState::INVALID_DATETIME_FORMAT,
-        "invalid input syntax for type timestamp: \"" + std::string(raw) +
-            "\"");
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type timestamp: \"" +
+                             std::string(raw) + "\"");
   }
 
   if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
@@ -1081,20 +1073,18 @@ Result<int64_t> ParseTimestampRaw(std::string_view raw) {
   int64_t frac_usec = 0;
   if (s.size() > 19) {
     if (s[19] != '.' || s.size() == 20) {
-      return Status::Error(
-          SqlState::INVALID_DATETIME_FORMAT,
-          "invalid input syntax for type timestamp: \"" + std::string(raw) +
-              "\"");
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type timestamp: \"" +
+                               std::string(raw) + "\"");
     }
 
     const std::string_view frac = s.substr(20);
     int64_t weight = 100'000LL;
     for (char ch : frac) {
       if (!IsAsciiDigit(ch)) {
-        return Status::Error(
-            SqlState::INVALID_DATETIME_FORMAT,
-            "invalid input syntax for type timestamp: \"" + std::string(raw) +
-                "\"");
+        return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                             "invalid input syntax for type timestamp: \"" +
+                                 std::string(raw) + "\"");
       }
 
       // Pad shorter fractional strings on the right and truncate beyond 6
@@ -1124,8 +1114,8 @@ Result<int64_t> ParseTimestampTzRaw(std::string_view raw,
             std::string(raw) + "\"");
   }
 
-  auto pg_days = ParseIsoDateSlice(s.substr(0, 10), raw,
-                                   "timestamp with time zone");
+  auto pg_days =
+      ParseIsoDateSlice(s.substr(0, 10), raw, "timestamp with time zone");
   if (!pg_days.ok()) {
     return pg_days.status();
   }

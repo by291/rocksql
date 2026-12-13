@@ -30,6 +30,7 @@
 
 #include "server/wire/pg_connection.hpp"
 
+#include <fmt/format.h>
 #include <asio/async_result.hpp>
 #include <asio/disposition.hpp>
 #include <asio/executor_work_guard.hpp>
@@ -37,7 +38,6 @@
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
-#include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
@@ -119,8 +119,8 @@ bool IsExplicitTxnControlSql(std::string_view sql) noexcept {
   size_t len = 0;
   while (pos < n) {
     const unsigned char c = static_cast<unsigned char>(sql[pos]);
-    const bool is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                          c == '_';
+    const bool is_alpha =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     if (!is_alpha) {
       break;
     }
@@ -147,9 +147,8 @@ template <typename T>
 constexpr bool kIsResultV = IsResult<T>::value;
 
 Status SchedulerQueueFullStatus() {
-  return Status::Error(
-      SqlState::TOO_MANY_CONNECTIONS,
-      "server worker queue is full; please retry later");
+  return Status::Error(SqlState::TOO_MANY_CONNECTIONS,
+                       "server worker queue is full; please retry later");
 }
 
 // Posts a completed `TaskState` or `CleanupState` back onto its captured
@@ -221,34 +220,33 @@ void ArmLazyIdleTimer(
   state->timer.expires_at(desired);
 
   std::weak_ptr<IdleTimerState> weak_state = state;
-  state->timer.async_wait(
-      [weak_state, weak_stream, gen](const asio::error_code& ec) {
-        if (ec) {
-          return;
-        }
-        auto s = weak_state.lock();
-        if (!s || s->closed || s->timer_gen != gen) {
-          return;
-        }
-        s->timer_armed = false;
-        s->armed_deadline = std::chrono::steady_clock::time_point::max();
+  state->timer.async_wait([weak_state, weak_stream,
+                           gen](const asio::error_code& ec) {
+    if (ec) {
+      return;
+    }
+    auto s = weak_state.lock();
+    if (!s || s->closed || s->timer_gen != gen) {
+      return;
+    }
+    s->timer_armed = false;
+    s->armed_deadline = std::chrono::steady_clock::time_point::max();
 
-        const auto now = std::chrono::steady_clock::now();
-        if (s->waiting_for_read &&
-            s->desired_deadline !=
-                std::chrono::steady_clock::time_point::max() &&
-            now >= s->desired_deadline) {
-          s->timed_out = true;
-          if (auto stream = weak_stream.lock()) {
-            stream->CancelSocket();
-          }
-        } else if (s->desired_deadline !=
-                   std::chrono::steady_clock::time_point::max()) {
-          // Connection slid its deadline forward while the prior timer was in
-          // flight; re-arm for the latest `desired_deadline`.
-          ArmLazyIdleTimer(s, weak_stream);
-        }
-      });
+    const auto now = std::chrono::steady_clock::now();
+    if (s->waiting_for_read &&
+        s->desired_deadline != std::chrono::steady_clock::time_point::max() &&
+        now >= s->desired_deadline) {
+      s->timed_out = true;
+      if (auto stream = weak_stream.lock()) {
+        stream->CancelSocket();
+      }
+    } else if (s->desired_deadline !=
+               std::chrono::steady_clock::time_point::max()) {
+      // Connection slid its deadline forward while the prior timer was in
+      // flight; re-arm for the latest `desired_deadline`.
+      ArmLazyIdleTimer(s, weak_stream);
+    }
+  });
 }
 
 // Offloads synchronous compute/storage work `fn()` onto `scheduler` at `tier`
@@ -276,9 +274,8 @@ template <typename Fn>
 auto RunOnScheduler(CooperativeScheduler& scheduler,
                     const std::shared_ptr<InflightWireTaskTracker>& tracker,
                     const std::shared_ptr<wire_async::WireIoCounters>& counters,
-                    WorkloadTier tier, uint64_t fair_key,
-                    bool bypass_queue_cap, Fn fn)
-    -> asio::awaitable<std::invoke_result_t<Fn>> {
+                    WorkloadTier tier, uint64_t fair_key, bool bypass_queue_cap,
+                    Fn fn) -> asio::awaitable<std::invoke_result_t<Fn>> {
   using Ret = std::invoke_result_t<Fn>;
   static_assert(!std::is_void_v<Ret>,
                 "RunOnScheduler expects a non-void return type");
@@ -386,7 +383,8 @@ asio::awaitable<void> RunControlCleanupOnScheduler(
   const auto io_exec = co_await asio::this_coro::executor;
 
   co_await asio::async_initiate<decltype(asio::use_awaitable), void()>(
-      [&scheduler, tracker, io_exec, work = std::move(fn)](auto handler) mutable {
+      [&scheduler, tracker, io_exec,
+       work = std::move(fn)](auto handler) mutable {
         using Exec = std::decay_t<decltype(io_exec)>;
         using Handler = std::decay_t<decltype(handler)>;
         using WorkGuard = asio::executor_work_guard<Exec>;
@@ -423,8 +421,7 @@ asio::awaitable<void> RunControlCleanupOnScheduler(
 
                   try {
                     (*state->work)();
-                  } catch (...) {
-                  }
+                  } catch (...) {}
                   state->work.reset();
 
                   PostTaskCompletion(std::move(state));
@@ -436,8 +433,7 @@ asio::awaitable<void> RunControlCleanupOnScheduler(
           // once `CooperativeScheduler::Stop()` has begun draining.
           try {
             (*state->work)();
-          } catch (...) {
-          }
+          } catch (...) {}
           state->work.reset();
 
           PostTaskCompletion(std::move(state));
@@ -529,11 +525,10 @@ asio::awaitable<void> PgConnection::Serve(
       // secret_key)` silently, interrupt any active query on that backend, and
       // close the cancel connection immediately with ZERO bytes written.
       const auto& cancel = std::get<CancelRequestPacket>(startup_res.value());
-      const bool matched =
-          (db->session_registry() != nullptr)
-              ? db->session_registry()->CancelBySecret(cancel.backend_pid,
-                                                       cancel.secret_key)
-              : false;
+      const bool matched = (db->session_registry() != nullptr)
+                               ? db->session_registry()->CancelBySecret(
+                                     cancel.backend_pid, cancel.secret_key)
+                               : false;
       RSQL_LOG(AUDIT, INFO, "cancel_request", KV("conn_id", backend_pid),
                KV("peer", peer_addr), KV("target_pid", cancel.backend_pid),
                KV("matched", matched));
@@ -562,9 +557,9 @@ asio::awaitable<void> PgConnection::Serve(
     // Register `Session` in `SessionRegistry` BEFORE sending `BackendKeyData`
     // + `ReadyForQuery` so an immediate post-handshake `CancelRequest` or
     // `pg_stat_activity` query on another connection never races registration.
-    auto session = db->CreateSession(SessionInitInfo{
-        backend_pid, secret_key, user, database, app_name, peer_addr,
-        startup_tz});
+    auto session = db->CreateSession(SessionInitInfo{backend_pid, secret_key,
+                                                     user, database, app_name,
+                                                     peer_addr, startup_tz});
 
     const std::string active_tz = session->effective_timezone_name();
     if (Status st = co_await wire_async::SendStartupOk(
@@ -619,8 +614,7 @@ asio::awaitable<void> PgConnection::Serve(
         idle_state->closed = true;
         try {
           idle_state->timer.cancel();
-        } catch (...) {
-        }
+        } catch (...) {}
         if (conn.session_ && conn.session_->activity()) {
           conn.session_->activity()->ClearTerminateCallback();
         }
@@ -681,9 +675,8 @@ asio::awaitable<void> PgConnection::Serve(
         if (idle_timeout_ms > 0) {
           const uint64_t clamped_ms =
               std::min(idle_timeout_ms, kMaxPgTimeoutMs);
-          idle_state->desired_deadline =
-              std::chrono::steady_clock::now() +
-              std::chrono::milliseconds(clamped_ms);
+          idle_state->desired_deadline = std::chrono::steady_clock::now() +
+                                         std::chrono::milliseconds(clamped_ms);
           idle_state->waiting_for_read = true;
           ArmLazyIdleTimer(idle_state, weak_stream);
         } else {
@@ -724,10 +717,9 @@ asio::awaitable<void> PgConnection::Serve(
           co_await conn.OnIdleInTransactionTimeoutAsync();
           (void)co_await wire_async::SendFatalErrorResponse(
               *conn.stream_,
-              Status::Error(
-                  SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
-                  "terminating connection due to idle-in-transaction "
-                  "timeout"));
+              Status::Error(SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+                            "terminating connection due to idle-in-transaction "
+                            "timeout"));
           conn.disconnect_reason_ = "idle_in_transaction_timeout";
           break;
         }
@@ -880,7 +872,8 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
 
     if (!batch_res.ok()) {
       co_await abort_simple_on_io_error();
-      const bool write_ok = co_await EmitSimpleErrorAndReady(batch_res.status());
+      const bool write_ok =
+          co_await EmitSimpleErrorAndReady(batch_res.status());
       co_return write_ok ? SimpleStmtOutcome::HANDLED_ERROR
                          : SimpleStmtOutcome::DISCONNECT;
     }
@@ -1162,7 +1155,8 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     wire_async::AppendErrorResponse(*stream_, hop_res.status());
     session_->Sync();
     in_extended_error_ = false;
-    wire_async::AppendReadyForQuery(*stream_, session_->TransactionStatusChar());
+    wire_async::AppendReadyForQuery(*stream_,
+                                    session_->TransactionStatusChar());
     co_return (co_await stream_->FlushIfAboveThreshold()).ok();
   }
 
@@ -1231,9 +1225,9 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
   const std::string first_wire_bytes = first_sink.TakeWireBytes();
   wire_async::AppendRawBytes(*stream_, first_wire_bytes);
   if (!(co_await stream_->Flush()).ok()) {
-    co_await RunControlCleanupOnScheduler(
-        scheduler_, inflight_tracker_,
-        [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
+    co_await RunControlCleanupOnScheduler(scheduler_, inflight_tracker_, [&]() {
+      session_->AbortActivePortalExecute(msg.portal_name);
+    });
     co_return false;
   }
 
@@ -1246,9 +1240,9 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     auto batch_res = co_await RunOnScheduler(
         scheduler_, inflight_tracker_, io_counters_, portal_tier,
         portal_fair_key, /*bypass_queue_cap=*/true, [&]() {
-          return session_->ExecutePortalBatch(
-              msg.portal_name, /*max_rows=*/0, /*is_first_batch=*/false,
-              &rows_fetched, sink);
+          return session_->ExecutePortalBatch(msg.portal_name, /*max_rows=*/0,
+                                              /*is_first_batch=*/false,
+                                              &rows_fetched, sink);
         });
 
     if (co_await TerminateIfFatal(batch_res.status())) {
@@ -1391,10 +1385,9 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
   }
 
   const StatementDescription& desc = desc_res.value();
-  if (msg.target == 'S' &&
-      !(co_await wire_async::SendParameterDescription(*stream_,
-                                                      desc.param_types))
-           .ok()) {
+  if (msg.target == 'S' && !(co_await wire_async::SendParameterDescription(
+                                 *stream_, desc.param_types))
+                                .ok()) {
     co_return false;
   }
 
@@ -1440,13 +1433,13 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       fair_key = portal_fair_key;
     }
 
-    auto batch_res = co_await RunOnScheduler(
-        scheduler_, inflight_tracker_, io_counters_, dispatch_tier, fair_key,
-        bypass_cap, [&]() {
-          return session_->ExecutePortalBatch(msg.portal_name, msg.max_rows,
-                                              batch_is_first, &rows_fetched,
-                                              sink);
-        });
+    auto batch_res =
+        co_await RunOnScheduler(scheduler_, inflight_tracker_, io_counters_,
+                                dispatch_tier, fair_key, bypass_cap, [&]() {
+                                  return session_->ExecutePortalBatch(
+                                      msg.portal_name, msg.max_rows,
+                                      batch_is_first, &rows_fetched, sink);
+                                });
     is_first_batch = false;
 
     if (co_await TerminateIfFatal(batch_res.status())) {

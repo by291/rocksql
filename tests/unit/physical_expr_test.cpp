@@ -43,7 +43,8 @@ namespace rocksql {
 namespace {
 
 TEST(PhysicalExprTest, All13KindsCloneEqualsAndExhaustiveVisit) {
-  const ScalarFunction* abs_fn = FunctionRegistry::Instance().LookupScalar("abs");
+  const ScalarFunction* abs_fn =
+      FunctionRegistry::Instance().LookupScalar("abs");
   ASSERT_NE(abs_fn, nullptr);
 
   auto dummy_plan = std::make_shared<PhysicalValuesNode>(
@@ -52,7 +53,8 @@ TEST(PhysicalExprTest, All13KindsCloneEqualsAndExhaustiveVisit) {
 
   // Build one composite expression tree exercising all 13 `PhysicalExprKind`s.
   std::vector<std::unique_ptr<PhysicalExpr>> coal_args;
-  coal_args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(7)));
+  coal_args.push_back(
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(7)));
   coal_args.push_back(
       std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::INT4}));
   coal_args.push_back(std::make_unique<PhysicalColumnRefExpr>(
@@ -93,7 +95,8 @@ TEST(PhysicalExprTest, All13KindsCloneEqualsAndExhaustiveVisit) {
 
   auto root = std::make_unique<PhysicalCaseExpr>(
       LogicalType{TypeId::INT4}, std::move(whens),
-      std::make_unique<PhysicalConstantExpr>(Value::Null(LogicalType{TypeId::INT4})));
+      std::make_unique<PhysicalConstantExpr>(
+          Value::Null(LogicalType{TypeId::INT4})));
 
   // Verify every single one of the 13 `PhysicalExprKind`s is visited.
   std::set<PhysicalExprKind> visited_kinds;
@@ -140,9 +143,9 @@ TEST(PhysicalExprTest, SimpleLoweringSucceedsAndRejectsNonExecutableKinds) {
   // Valid simple expression with pre-resolved `col_idx` lowers cleanly.
   auto ok_bound = std::make_unique<BoundBinaryExpr>(
       BinaryOp::ADD, LogicalType{TypeId::INT4},
-      std::make_unique<BoundColumnRefExpr>(
-          ColumnBinding{1, 0}, /*physical_col_idx=*/2,
-          LogicalType{TypeId::INT4}, "x"),
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{1, 0},
+                                           /*physical_col_idx=*/2,
+                                           LogicalType{TypeId::INT4}, "x"),
       std::make_unique<BoundConstantExpr>(Value::MakeInt4(5)));
 
   auto ok_res = LowerSimpleBoundExprToPhysical(*ok_bound);
@@ -163,9 +166,8 @@ TEST(PhysicalExprTest, SimpleLoweringSucceedsAndRejectsNonExecutableKinds) {
   EXPECT_FALSE(LowerSimpleBoundExprToPhysical(outer_ref).ok());
 
   // `SUBQUERY` must be rejected by simple lowering.
-  BoundSubqueryExpr sub_expr(SubqueryKind::EXISTS,
-                             LogicalType{TypeId::BOOLEAN}, nullptr,
-                             std::make_unique<BoundSelect>());
+  BoundSubqueryExpr sub_expr(SubqueryKind::EXISTS, LogicalType{TypeId::BOOLEAN},
+                             nullptr, std::make_unique<BoundSelect>());
   EXPECT_FALSE(LowerSimpleBoundExprToPhysical(sub_expr).ok());
 
   // `AGGREGATE`, `GROUPING_FUNC`, and `WINDOW` must all be rejected.
@@ -203,8 +205,8 @@ TEST(PhysicalExprTest, CorrelatedSubqueryLoweringClonesWithoutMutatingSource) {
   observed_outer_slots.clear();
 
   planner_detail::LowerContext lctx;
-  lctx.compile_subquery =
-      [](const BoundSelect& compiled_sel, const OptimizerContext& /*ctx*/)
+  lctx.compile_subquery = [](const BoundSelect& compiled_sel,
+                             const OptimizerContext& /*ctx*/)
       -> Result<std::shared_ptr<const PhysicalPlanNode>> {
     if (compiled_sel.select_list.empty() ||
         compiled_sel.select_list[0].expr == nullptr ||
@@ -257,8 +259,8 @@ TEST(PhysicalExprTest, WindowSpecLoweringDropsRedundantPartitionAndOrderBy) {
   s_compile_calls = &compile_calls;
 
   std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(
-      std::make_unique<BoundColumnRefExpr>(b_arg, LogicalType{TypeId::INT4}, "v"));
+  args.push_back(std::make_unique<BoundColumnRefExpr>(
+      b_arg, LogicalType{TypeId::INT4}, "v"));
 
   std::vector<std::unique_ptr<BoundExpr>> part_by;
   part_by.push_back(std::make_unique<BoundSubqueryExpr>(
@@ -266,9 +268,9 @@ TEST(PhysicalExprTest, WindowSpecLoweringDropsRedundantPartitionAndOrderBy) {
       std::make_unique<BoundSelect>()));
 
   std::vector<BoundOrderByItem> ord_by;
-  ord_by.push_back(BoundOrderByItem{
-      std::make_unique<BoundColumnRefExpr>(b_part, LogicalType{TypeId::INT4}, "p"),
-      false, false});
+  ord_by.push_back(BoundOrderByItem{std::make_unique<BoundColumnRefExpr>(
+                                        b_part, LogicalType{TypeId::INT4}, "p"),
+                                    false, false});
 
   BoundWindowFrame frame;
   frame.mode = WindowFrameMode::ROWS;
@@ -288,8 +290,8 @@ TEST(PhysicalExprTest, WindowSpecLoweringDropsRedundantPartitionAndOrderBy) {
 
   planner_detail::SlotMap slots{{b_part, 0u}, {b_arg, 1u}};
   planner_detail::LowerContext lctx;
-  lctx.compile_subquery =
-      [](const BoundSelect& /*sel*/, const OptimizerContext& /*ctx*/)
+  lctx.compile_subquery = [](const BoundSelect& /*sel*/,
+                             const OptimizerContext& /*ctx*/)
       -> Result<std::shared_ptr<const PhysicalPlanNode>> {
     ++(*s_compile_calls);
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -300,9 +302,9 @@ TEST(PhysicalExprTest, WindowSpecLoweringDropsRedundantPartitionAndOrderBy) {
   ASSERT_TRUE(win_res.ok()) << win_res.status().message();
   EXPECT_EQ(compile_calls, 0);
   ASSERT_EQ(win_res.value().args.size(), 1u);
-  EXPECT_EQ(
-      static_cast<const PhysicalColumnRefExpr&>(*win_res.value().args[0]).col_idx,
-      1u);
+  EXPECT_EQ(static_cast<const PhysicalColumnRefExpr&>(*win_res.value().args[0])
+                .col_idx,
+            1u);
   ASSERT_NE(win_res.value().frame.start.offset, nullptr);
   EXPECT_EQ(win_res.value().frame.start.offset->kind,
             PhysicalExprKind::CONSTANT);
@@ -341,9 +343,9 @@ TEST(PhysicalExprTest, ForEachPhysicalNodeExprVisitsAggAndWindowSpecs) {
     auto plan = std::make_shared<PhysicalValuesNode>(
         std::vector<ColumnSchema>{{"v", LogicalType{tid}}},
         std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
-    return std::make_unique<PhysicalSubqueryExpr>(
-        SubqueryKind::SCALAR, LogicalType{tid}, nullptr, false, id,
-        std::move(plan));
+    return std::make_unique<PhysicalSubqueryExpr>(SubqueryKind::SCALAR,
+                                                  LogicalType{tid}, nullptr,
+                                                  false, id, std::move(plan));
   };
 
   auto collect_sub_ids = [](const PhysicalPlanNode& node) {
@@ -439,19 +441,22 @@ TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
   auto db = std::move(db_res).value();
   auto session = db->CreateSession();
 
-  ASSERT_TRUE(session->Execute("CREATE TABLE small_t (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      session->Execute("CREATE TABLE small_t (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
       session->Execute("CREATE TABLE big_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(session->Execute("INSERT INTO small_t VALUES (1), (2)").ok());
   ASSERT_TRUE(
       session
-          ->Execute("INSERT INTO big_t SELECT g, g FROM generate_series(1, 500) g")
+          ->Execute(
+              "INSERT INTO big_t SELECT g, g FROM generate_series(1, 500) g")
           .ok());
   ASSERT_TRUE(session->Execute("ANALYZE small_t").ok());
   ASSERT_TRUE(session->Execute("ANALYZE big_t").ok());
 
   auto parsed = Parser::Parse(
-      "SELECT small_t.id, big_t.v FROM small_t JOIN big_t ON small_t.id = big_t.id");
+      "SELECT small_t.id, big_t.v FROM small_t JOIN big_t ON small_t.id = "
+      "big_t.id");
   ASSERT_TRUE(parsed.ok());
   auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
   ASSERT_TRUE(bound.ok());
@@ -468,20 +473,22 @@ TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
   opt_ctx.config.cost.hash_probe_row_cost = 0.04;
   opt_ctx.config.cost.spill_io_penalty = 0.22;
 
-  auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                                opt_ctx);
+  auto optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
   auto physical = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
   ASSERT_TRUE(physical.ok()) << physical.status().message();
 
   std::function<const PhysicalIndexNestedLoopJoinNode*(const PhysicalPlanNode*)>
       find_inlj = [&](const PhysicalPlanNode* n)
       -> const PhysicalIndexNestedLoopJoinNode* {
-    if (n == nullptr) return nullptr;
+    if (n == nullptr)
+      return nullptr;
     if (n->kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN) {
       return static_cast<const PhysicalIndexNestedLoopJoinNode*>(n);
     }
     for (const auto& ch : n->children) {
-      if (const auto* f = find_inlj(ch.get())) return f;
+      if (const auto* f = find_inlj(ch.get()))
+        return f;
     }
     return nullptr;
   };
@@ -522,18 +529,17 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
 
   // Multi-hop FK cascade with non-trivial DEFAULT expression (`90 + 9 = 99`)
   // and a CHECK constraint on the cascaded child table.
-  ASSERT_TRUE(session->Execute("CREATE TABLE parent (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
-      session
-          ->Execute(
-              "CREATE TABLE child ("
-              "  id INT PRIMARY KEY,"
-              "  pid INT DEFAULT (90 + 9) REFERENCES parent(id) ON DELETE SET DEFAULT,"
-              "  CHECK (pid > 0)"
-              ")")
-          .ok());
-  ASSERT_TRUE(
-      session->Execute("INSERT INTO parent VALUES (1), (99)").ok());
+      session->Execute("CREATE TABLE parent (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(session
+                  ->Execute("CREATE TABLE child ("
+                            "  id INT PRIMARY KEY,"
+                            "  pid INT DEFAULT (90 + 9) REFERENCES parent(id) "
+                            "ON DELETE SET DEFAULT,"
+                            "  CHECK (pid > 0)"
+                            ")")
+                  .ok());
+  ASSERT_TRUE(session->Execute("INSERT INTO parent VALUES (1), (99)").ok());
   ASSERT_TRUE(session->Execute("INSERT INTO child VALUES (10, 1)").ok());
 
   // Deleting parent(1) triggers `ON DELETE SET DEFAULT` -> `child.pid = 99`,
@@ -548,8 +554,7 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
 
   // Now verify CHECK rejection when `ON DELETE SET DEFAULT` produces a value
   // that violates `CHECK (pid > 0)`:
-  ASSERT_TRUE(
-      session->Execute("CREATE TABLE p2 (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(session->Execute("CREATE TABLE p2 (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
       session
           ->Execute(

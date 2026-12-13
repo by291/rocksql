@@ -26,8 +26,8 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "execution/pipeline.hpp"
-#include "plan/explain.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "plan/explain.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -78,7 +78,8 @@ std::unique_ptr<Database> OpenDecorrelateDb(const ScopedTempDir& dir) {
   auto s = db->CreateSession();
 
   EXPECT_TRUE(
-      s->Execute("CREATE TABLE accounts (id INT, name TEXT, tier TEXT, bonus INT)")
+      s->Execute(
+           "CREATE TABLE accounts (id INT, name TEXT, tier TEXT, bonus INT)")
           .ok());
   EXPECT_TRUE(
       s->Execute("CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, "
@@ -93,38 +94,36 @@ std::unique_ptr<Database> OpenDecorrelateDb(const ScopedTempDir& dir) {
           .ok());
 
   // Accounts include NULL id to verify SEMI rejects NULL while ANTI emits NULL.
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO accounts VALUES "
-                 "(1, 'alice', 'gold', 100), "
-                 "(2, 'bob', 'silver', 50), "
-                 "(3, 'carol', 'bronze', 10), "
-                 "(4, 'dave', 'gold', 60), "
-                 "(NULL, 'nobody', 'none', 0)")
-          .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO accounts VALUES "
+                         "(1, 'alice', 'gold', 100), "
+                         "(2, 'bob', 'silver', 50), "
+                         "(3, 'carol', 'bronze', 10), "
+                         "(4, 'dave', 'gold', 60), "
+                         "(NULL, 'nobody', 'none', 0)")
+                  .ok());
 
   // Orders include duplicate cust_id=1 and a NULL cust_id row.
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO orders VALUES "
-                 "(10, 1, 150, 'paid'), "
-                 "(11, 1, 80, 'paid'), "
-                 "(12, 2, 200, 'pending'), "
-                 "(13, 4, 40, 'paid'), "
-                 "(14, NULL, 500, 'paid')")
-          .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO orders VALUES "
+                         "(10, 1, 150, 'paid'), "
+                         "(11, 1, 80, 'paid'), "
+                         "(12, 2, 200, 'pending'), "
+                         "(13, 4, 40, 'paid'), "
+                         "(14, NULL, 500, 'paid')")
+                  .ok());
 
-  EXPECT_TRUE(
-      s->Execute("INSERT INTO items VALUES "
-                 "(100, 10, 'gold'), "
-                 "(101, 12, 'silver'), "
-                 "(102, 13, 'gold')")
-          .ok());
+  EXPECT_TRUE(s->Execute("INSERT INTO items VALUES "
+                         "(100, 10, 'gold'), "
+                         "(101, 12, 'silver'), "
+                         "(102, 13, 'gold')")
+                  .ok());
 
   return db;
 }
 
 }  // namespace
 
-TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlansAndResults) {
+TEST(SubqueryDecorrelateBasicTest,
+     UncorrelatedInAndCorrelatedExistsSemiAntiPlansAndResults) {
   ScopedTempDir tmp("rocksql_m4_decorrelate_basic_test");
   auto db = OpenDecorrelateDb(tmp);
   auto s = db->CreateSession();
@@ -237,7 +236,8 @@ TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlan
   {
     const std::string sql =
         "SELECT c.name FROM accounts c "
-        "WHERE NOT EXISTS (SELECT 1 FROM empty_orders e WHERE e.cust_id = c.id) "
+        "WHERE NOT EXISTS (SELECT 1 FROM empty_orders e WHERE e.cust_id = "
+        "c.id) "
         "ORDER BY c.name";
     const std::string plan = ExplainText(s.get(), sql);
     EXPECT_NE(plan.find("HashJoin [ANTI]"), std::string::npos) << plan;
@@ -251,14 +251,15 @@ TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlan
   {
     const std::string chained_sql =
         "SELECT c.name FROM accounts c "
-        "WHERE EXISTS (SELECT 1 FROM orders o JOIN items i ON i.order_id = o.id "
+        "WHERE EXISTS (SELECT 1 FROM orders o JOIN items i ON i.order_id = "
+        "o.id "
         "              WHERE o.cust_id = c.id AND i.tag = c.tier) "
-        "  AND NOT EXISTS (SELECT 1 FROM empty_orders e WHERE e.cust_id = c.id) "
+        "  AND NOT EXISTS (SELECT 1 FROM empty_orders e WHERE e.cust_id = "
+        "c.id) "
         "ORDER BY c.id";
     const std::string chained_plan = ExplainText(s.get(), chained_sql);
     EXPECT_TRUE(chained_plan.find("HashJoin [SEMI]") != std::string::npos ||
-                chained_plan.find("HashJoin [RIGHT_SEMI]") !=
-                    std::string::npos)
+                chained_plan.find("HashJoin [RIGHT_SEMI]") != std::string::npos)
         << chained_plan;
     EXPECT_NE(chained_plan.find("HashJoin [ANTI]"), std::string::npos)
         << chained_plan;
@@ -292,9 +293,9 @@ TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlan
                  "ORDER BY c.id",
                  {})
             .ok());
-    ASSERT_TRUE(
-        s->BindText("dec_param_p", "dec_param_q", {std::string("100"), std::string("60")})
-            .ok());
+    ASSERT_TRUE(s->BindText("dec_param_p", "dec_param_q",
+                            {std::string("100"), std::string("60")})
+                    .ok());
     auto param_res = s->ExecutePortal("dec_param_p", 0);
     ASSERT_TRUE(param_res.ok()) << param_res.status().message();
     // alice: 150 >= 100 and 150 > 160 (no); bob: 200 >= 100 and 200 > 110 (yes).
@@ -416,7 +417,8 @@ TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
         "WHERE EXISTS (SELECT 1 FROM orders o "
         "              WHERE o.cust_id = c.id "
         "                AND EXISTS (SELECT 1 FROM items i "
-        "                            WHERE i.order_id = o.id AND i.tag = c.tier)) "
+        "                            WHERE i.order_id = o.id AND i.tag = "
+        "c.tier)) "
         "ORDER BY c.id";
     const std::string plan = ExplainText(s.get(), sql);
     EXPECT_NE(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
@@ -436,14 +438,14 @@ TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
         "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = accounts.id)");
     EXPECT_EQ(upd.rows_affected, 3u);
 
-    QueryResult del = MustExecOne(
-        s.get(),
-        "DELETE FROM accounts "
-        "WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = accounts.id)");
+    QueryResult del = MustExecOne(s.get(),
+                                  "DELETE FROM accounts "
+                                  "WHERE NOT EXISTS (SELECT 1 FROM orders o "
+                                  "WHERE o.cust_id = accounts.id)");
     EXPECT_EQ(del.rows_affected, 2u);
 
-    QueryResult check = MustExecOne(
-        s.get(), "SELECT id, bonus FROM accounts ORDER BY id");
+    QueryResult check =
+        MustExecOne(s.get(), "SELECT id, bonus FROM accounts ORDER BY id");
     ASSERT_EQ(check.rows.size(), 3u);
     EXPECT_EQ(check.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(check.rows[0][1].GetInt4(), 101);
@@ -454,7 +456,8 @@ TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
   }
 }
 
-TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopFallback) {
+TEST(SubqueryDecorrelateBasicTest,
+     MultiBatchSemiAntiDuplicateKeysAndNestedLoopFallback) {
   ScopedTempDir tmp("rocksql_m4_decorrelate_multibatch_test");
   auto db = Database::Open(DbConfig{tmp.path.string(), 0}).value();
   auto s = db->CreateSession();
@@ -469,7 +472,8 @@ TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopF
     std::ostringstream oss;
     oss << "INSERT INTO big_outer VALUES ";
     for (int i = 1; i <= 1400; ++i) {
-      if (i > 1) oss << ", ";
+      if (i > 1)
+        oss << ", ";
       oss << "(" << i << ", " << ((i % 2 == 0) ? 10 : 100) << ")";
     }
     for (int i = 0; i < 100; ++i) {
@@ -488,7 +492,8 @@ TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopF
     oss << "INSERT INTO big_inner VALUES ";
     bool first = true;
     auto append = [&](const std::string& tup) {
-      if (!first) oss << ", ";
+      if (!first)
+        oss << ", ";
       first = false;
       oss << tup;
     };
@@ -580,8 +585,9 @@ TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopF
       auto nlj = std::make_unique<PhysicalNestedLoopJoinNode>(
           jt, std::move(cond), std::move(left), std::move(right));
       EXPECT_EQ(nlj->schema.size(), 2u);
-      auto exec = PipelineBuilder::BuildExecutor(
-          *nlj, txn.get(), catalog, false, nullptr).value();
+      auto exec = PipelineBuilder::BuildExecutor(*nlj, txn.get(), catalog,
+                                                 false, nullptr)
+                      .value();
       EXPECT_TRUE(exec->Execute().ok());
       return exec->TakeResultRows();
     };

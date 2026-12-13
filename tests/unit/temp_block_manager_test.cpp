@@ -286,14 +286,12 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
   ASSERT_TRUE(sess->Execute("SET spill_compression = 'zstd'").ok());
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   ASSERT_TRUE(
-      sess->Execute(
-              "CREATE TABLE t_spill (id INT PRIMARY KEY, payload TEXT)")
+      sess->Execute("CREATE TABLE t_spill (id INT PRIMARY KEY, payload TEXT)")
           .ok());
   ASSERT_TRUE(
-      sess->Execute(
-              "INSERT INTO t_spill "
-              "SELECT g, repeat('rocksql_zstd_spill_payload_', 20) "
-              "FROM generate_series(1, 500) AS g")
+      sess->Execute("INSERT INTO t_spill "
+                    "SELECT g, repeat('rocksql_zstd_spill_payload_', 20) "
+                    "FROM generate_series(1, 500) AS g")
           .ok());
 
   const uint64_t disk_before =
@@ -382,8 +380,8 @@ TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
 
   // Concurrent `EvictBlock` race on a fresh resident block must never leak
   // duplicate `.spill` files on disk.
-  auto race_id_res = mgr.CreateBlock(payload, /*pool=*/nullptr,
-                                     SpillCompressionCodec::ZSTD);
+  auto race_id_res =
+      mgr.CreateBlock(payload, /*pool=*/nullptr, SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(race_id_res.ok());
   const SpillBlockId race_bid = race_id_res.value();
   {

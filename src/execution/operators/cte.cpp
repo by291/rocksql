@@ -41,7 +41,8 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(
-          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ctx,
+          (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
       spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
@@ -54,7 +55,9 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
   in_mem_tuples = std::make_unique<TupleDataCollection>(layout, &tracker);
 }
 
-CteMaterializeState::~CteMaterializeState() noexcept { Cleanup(); }
+CteMaterializeState::~CteMaterializeState() noexcept {
+  Cleanup();
+}
 
 Status CteMaterializeState::SpillResidentToDisk() {
   if (spilled) {
@@ -134,7 +137,8 @@ void CteMaterializeState::Cleanup() noexcept {
 CteMaterializeSink::CteMaterializeSink(
     std::shared_ptr<CteMaterializeState> state, const ExecContext* exec_ctx)
     : state_(std::move(state)), exec_ctx_(exec_ctx) {
-  if (state_ != nullptr && state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
+  if (state_ != nullptr && state_->exec_ctx == nullptr &&
+      exec_ctx_ != nullptr) {
     state_->exec_ctx = exec_ctx_;
   }
 }
@@ -406,7 +410,9 @@ CteScanSource::CteScanSource(uint64_t cte_id,
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx) {}
 
-CteScanSource::~CteScanSource() { Close(); }
+CteScanSource::~CteScanSource() {
+  Close();
+}
 
 Result<SourceResult> CteScanSource::GetData(DataChunk* output) {
   if (output == nullptr) {
@@ -539,7 +545,9 @@ std::optional<uint64_t> CteScanSource::ActualMaterializedRows() const noexcept {
 // Parallel CteScan (`CteScanGlobalState` & `CteScanWorkerSource`)
 // =============================================================================
 
-CteScanGlobalState::~CteScanGlobalState() noexcept { Close(); }
+CteScanGlobalState::~CteScanGlobalState() noexcept {
+  Close();
+}
 
 void CteScanGlobalState::Close() noexcept {
   std::lock_guard<std::mutex> lk(reader_mu);
@@ -635,8 +643,8 @@ class CteScanWorkerSource final : public PhysicalSource {
 
     const size_t ncols = global_->output_types.size();
     for (size_t i = 0; i < raw_records_.size(); ++i) {
-      if (Status st = st_ref.layout.DeserializeRowToChunk(
-              raw_records_[i], 0, ncols, output, i);
+      if (Status st = st_ref.layout.DeserializeRowToChunk(raw_records_[i], 0,
+                                                          ncols, output, i);
           !st.ok()) {
         return st;
       }
@@ -692,8 +700,8 @@ CteScanSource::CreateGlobalSourceState(const ParallelSourceRequest& /*req*/) {
 std::unique_ptr<PhysicalSource> CteScanSource::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
     uint32_t /*worker_id*/) const {
-  auto typed = std::static_pointer_cast<CteScanGlobalState>(
-      std::move(global_state));
+  auto typed =
+      std::static_pointer_cast<CteScanGlobalState>(std::move(global_state));
   return CreateWorkerSource(std::move(typed));
 }
 
@@ -709,12 +717,12 @@ std::unique_ptr<PhysicalSource> CteScanSource::CreateWorkerSource(
 namespace {
 
 [[nodiscard]] OperatorMemoryPool MakeWorkingTableScratchPool(
-    const ExecContext* ctx, const OperatorMemoryPool* external_tracker) noexcept {
+    const ExecContext* ctx,
+    const OperatorMemoryPool* external_tracker) noexcept {
   if (ctx != nullptr) {
     return MakeOperatorPool(ctx, /*work_mem_bytes=*/0, /*is_spillable=*/false);
   }
-  if (external_tracker != nullptr &&
-      external_tracker->QueryPool() != nullptr) {
+  if (external_tracker != nullptr && external_tracker->QueryPool() != nullptr) {
     return OperatorMemoryPool(external_tracker->QueryPool(),
                               /*work_mem_bytes=*/0, /*is_spillable=*/false);
   }
@@ -761,7 +769,9 @@ WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
   in_mem_tuples = std::make_unique<TupleDataCollection>(layout, tracker);
 }
 
-WorkingTableState::~WorkingTableState() noexcept { Cleanup(); }
+WorkingTableState::~WorkingTableState() noexcept {
+  Cleanup();
+}
 
 Status WorkingTableState::SpillResidentToDisk() {
   if (spilled) {
@@ -929,7 +939,9 @@ WorkTableScanSource::WorkTableScanSource(uint64_t cte_id,
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx) {}
 
-WorkTableScanSource::~WorkTableScanSource() { Close(); }
+WorkTableScanSource::~WorkTableScanSource() {
+  Close();
+}
 
 Result<SourceResult> WorkTableScanSource::GetData(DataChunk* output) {
   if (output == nullptr) {
@@ -950,14 +962,16 @@ Result<SourceResult> WorkTableScanSource::GetData(DataChunk* output) {
   }
 
   if (!initialized_) {
-    if (exec_ctx_ == nullptr || exec_ctx_->state.work_table_registry == nullptr) {
+    if (exec_ctx_ == nullptr ||
+        exec_ctx_->state.work_table_registry == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "WorkTableScanSource: missing ExecContext work_table_registry");
     }
 
     const auto it = exec_ctx_->state.work_table_registry->find(cte_id_);
-    if (it == exec_ctx_->state.work_table_registry->end() || it->second == nullptr) {
+    if (it == exec_ctx_->state.work_table_registry->end() ||
+        it->second == nullptr) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
           "WorkTableScanSource: working table for CTE id {} not found",
@@ -1052,7 +1066,8 @@ namespace {
   return SpillHashSeedForDepth(depth);
 }
 
-[[nodiscard]] constexpr size_t RecursivePartitionOfHash(uint64_t hash) noexcept {
+[[nodiscard]] constexpr size_t RecursivePartitionOfHash(
+    uint64_t hash) noexcept {
   return SpillPartitionOfHash(hash, RecursiveUnionSource::kNumPartitions);
 }
 
@@ -1082,14 +1097,17 @@ RecursiveUnionSource::RecursiveUnionSource(
       catalog_(catalog),
       telemetry_(tel),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
+                                       : std::string{}),
       seen_ht_(&tracker_) {
   if (!union_all_) {
     in_mem_seen_ = std::make_unique<TupleDataCollection>(layout_, &tracker_);
   }
 }
 
-RecursiveUnionSource::~RecursiveUnionSource() { Close(); }
+RecursiveUnionSource::~RecursiveUnionSource() {
+  Close();
+}
 
 Status RecursiveUnionSource::StartAnchorExecutor() {
   if (anchor_plan_ == nullptr) {
@@ -1232,8 +1250,7 @@ Status RecursiveUnionSource::ProcessChunkUnionDistinct(
   newly_inserted_seen_ids.reserve(n);
 
   for (size_t r = 0; r < n; ++r) {
-    if (!seen_spilled_ && !spill_dir_.empty() &&
-        in_mem_seen_->RowCount() > 0 &&
+    if (!seen_spilled_ && !spill_dir_.empty() && in_mem_seen_->RowCount() > 0 &&
         tracker_.ShouldSpill(seen_ht_.NextGrowthBytes())) {
       // Flush any rows accepted earlier in THIS chunk into `out_chunk` before
       // dropping `in_mem_seen_`, then spill `in_mem_seen_` to disk and route
@@ -1460,9 +1477,9 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
       if (sub_cand_handles[s].Empty()) {
         continue;
       }
-      if (Status st = DedupPartitionRecursive(
-              &sub_seen_handles[s], sub_cand_handles[s], root_seen_part_idx,
-              next_depth);
+      if (Status st =
+              DedupPartitionRecursive(&sub_seen_handles[s], sub_cand_handles[s],
+                                      root_seen_part_idx, next_depth);
           !st.ok()) {
         return st;
       }
@@ -1707,8 +1724,9 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
       }
 
       if (!next_working_table_->spilled) {
-        const size_t take = static_cast<size_t>(std::min<uint64_t>(
-            kStandardVectorSize, next_working_table_->total_rows - emit_cursor_));
+        const size_t take = static_cast<size_t>(
+            std::min<uint64_t>(kStandardVectorSize,
+                               next_working_table_->total_rows - emit_cursor_));
         next_working_table_->in_mem_tuples->GatherRangeToChunk(
             emit_cursor_, take, 0, layout_.column_count(), output);
         emit_cursor_ += take;
@@ -1734,7 +1752,8 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
         ++emit_cursor_;
         emit_spill_reader_->Next();
       }
-      if (emit_spill_reader_.has_value() && !emit_spill_reader_->status().ok()) {
+      if (emit_spill_reader_.has_value() &&
+          !emit_spill_reader_->status().ok()) {
         Status err = emit_spill_reader_->status();
         Close();
         return err;

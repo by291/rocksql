@@ -51,8 +51,7 @@ struct PipelineTelemetryTable;
 struct SortState {
   static constexpr size_t kMaxMergeFanIn = 32;
   static constexpr uint32_t kChunkIdShift = 48;
-  static constexpr uint64_t kChunkRowMask =
-      (uint64_t{1} << kChunkIdShift) - 1;
+  static constexpr uint64_t kChunkRowMask = (uint64_t{1} << kChunkIdShift) - 1;
 
   [[nodiscard]] static constexpr uint64_t PackChunkRowId(
       size_t chunk_idx, uint64_t local_row_id) noexcept {
@@ -332,8 +331,8 @@ struct TopNState {
     }
     uint64_t rem = total - off;
     if (limit_opt.has_value()) {
-      const uint64_t lim = (*limit_opt > 0) ? static_cast<uint64_t>(*limit_opt)
-                                            : uint64_t{0};
+      const uint64_t lim =
+          (*limit_opt > 0) ? static_cast<uint64_t>(*limit_opt) : uint64_t{0};
       rem = std::min(rem, lim);
     }
     return rem;
@@ -401,7 +400,8 @@ class TopNSink final : public ParallelSinkBase<TopNSink, SinkKind::TOP_N> {
       std::span<TopNSink*> worker_sinks) override;
 
  private:
-  [[nodiscard]] std::vector<PhysicalOrderByItem> CloneOrderByForFallback() const;
+  [[nodiscard]] std::vector<PhysicalOrderByItem> CloneOrderByForFallback()
+      const;
   [[nodiscard]] Status FlushHeapToSortRun(SortState* dst_sort,
                                           TopNState* src_topn);
   [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
@@ -472,8 +472,7 @@ struct PartitionedTopNState {
     size_t part_key_count = 0;
     const std::vector<SortOrderSpec>* order_specs = nullptr;
 
-    [[nodiscard]] bool operator()(const uint8_t* lhs,
-                                  const uint8_t* rhs) const;
+    [[nodiscard]] bool operator()(const uint8_t* lhs, const uint8_t* rhs) const;
   };
 
   struct PartitionBucket {
@@ -485,7 +484,8 @@ struct PartitionedTopNState {
 
     // Used for `RANK` and `DENSE_RANK` when `O > 0`: ordered map of peer groups
     // from best key (`begin()`) to worst key (`rbegin()`).
-    std::map<const uint8_t*, std::vector<std::unique_ptr<RowEntry>>, PeerKeyLess>
+    std::map<const uint8_t*, std::vector<std::unique_ptr<RowEntry>>,
+             PeerKeyLess>
         peer_groups;
     uint64_t total_rows = 0;
 

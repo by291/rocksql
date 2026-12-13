@@ -111,17 +111,20 @@ Status EvalCheckedIntAddSubMul(const Vector& left_vec, const Vector& right_vec,
     uint8_t overflow = 0;
     if (l_flat && r_flat) {
       for (size_t i = 0; i < count; ++i) {
-        overflow |= static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(l[i], r[i], &dst[i]));
+        overflow |=
+            static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(l[i], r[i], &dst[i]));
       }
     } else if (l_flat && r_const) {
       const IntT rv = r[0];
       for (size_t i = 0; i < count; ++i) {
-        overflow |= static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(l[i], rv, &dst[i]));
+        overflow |=
+            static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(l[i], rv, &dst[i]));
       }
     } else if (l_const && r_flat) {
       const IntT lv = l[0];
       for (size_t i = 0; i < count; ++i) {
-        overflow |= static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(lv, r[i], &dst[i]));
+        overflow |=
+            static_cast<uint8_t>(CheckedIntOp<IntT, Tag>(lv, r[i], &dst[i]));
       }
     } else {
       const uint32_t* l_sel = l_fmt.sel;
@@ -568,28 +571,32 @@ Status DispatchOrderedCompare(BinaryOp op, const Vector& left_vec,
                               const UnifiedVectorFormat& r_fmt, Vector* out) {
   switch (op) {
     case BinaryOp::EQ:
-      EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
-                         [](const T& a, const T& b) noexcept { return a == b; });
+      EvalCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, out,
+          [](const T& a, const T& b) noexcept { return a == b; });
       return Status::Ok();
     case BinaryOp::NEQ:
-      EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
-                         [](const T& a, const T& b) noexcept { return a != b; });
+      EvalCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, out,
+          [](const T& a, const T& b) noexcept { return a != b; });
       return Status::Ok();
     case BinaryOp::LT:
       EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
                          [](const T& a, const T& b) noexcept { return a < b; });
       return Status::Ok();
     case BinaryOp::LTE:
-      EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
-                         [](const T& a, const T& b) noexcept { return a <= b; });
+      EvalCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, out,
+          [](const T& a, const T& b) noexcept { return a <= b; });
       return Status::Ok();
     case BinaryOp::GT:
       EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
                          [](const T& a, const T& b) noexcept { return a > b; });
       return Status::Ok();
     case BinaryOp::GTE:
-      EvalCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, out,
-                         [](const T& a, const T& b) noexcept { return a >= b; });
+      EvalCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, out,
+          [](const T& a, const T& b) noexcept { return a >= b; });
       return Status::Ok();
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -651,9 +658,10 @@ inline Status EvalFloat8Compare(BinaryOp op, const Vector& left_vec,
     }
   }
 
-  EvalCompareLoop<double>(
-      left_vec, right_vec, count, l_fmt, r_fmt, out,
-      [op](double a, double b) noexcept { return ApplyFloat8Comparison(op, a, b); });
+  EvalCompareLoop<double>(left_vec, right_vec, count, l_fmt, r_fmt, out,
+                          [op](double a, double b) noexcept {
+                            return ApplyFloat8Comparison(op, a, b);
+                          });
   return Status::Ok();
 }
 
@@ -738,7 +746,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
     if (l_flat && r_flat) {
       for (size_t i = 0; i < count; ++i) {
         const bool is_distinct = !eq(l[i], r[i]);
-        dst[i] = static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
+        dst[i] =
+            static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
       }
       return;
     }
@@ -746,7 +755,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       const T rv = r[0];
       for (size_t i = 0; i < count; ++i) {
         const bool is_distinct = !eq(l[i], rv);
-        dst[i] = static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
+        dst[i] =
+            static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
       }
       return;
     }
@@ -754,7 +764,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       const T lv = l[0];
       for (size_t i = 0; i < count; ++i) {
         const bool is_distinct = !eq(lv, r[i]);
-        dst[i] = static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
+        dst[i] =
+            static_cast<uint8_t>(want_distinct ? is_distinct : !is_distinct);
       }
       return;
     }
@@ -1025,18 +1036,18 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       left_vec.ToUnifiedFormat(count, left_fmt);
       right_vec.ToUnifiedFormat(count, right_fmt);
       return kernel_detail::EvalCheckedIntAddSubMul<
-          int32_t, kernel_detail::ArithTag::ADD>(
-          left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-          "date out of range");
+          int32_t, kernel_detail::ArithTag::ADD>(left_vec, right_vec, count,
+                                                 *left_fmt, *right_fmt, out,
+                                                 "date out of range");
     }
     if (op == BinaryOp::SUB && l_tid == TypeId::DATE) {
       *handled = true;
       left_vec.ToUnifiedFormat(count, left_fmt);
       right_vec.ToUnifiedFormat(count, right_fmt);
       return kernel_detail::EvalCheckedIntAddSubMul<
-          int32_t, kernel_detail::ArithTag::SUB>(
-          left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-          "date out of range");
+          int32_t, kernel_detail::ArithTag::SUB>(left_vec, right_vec, count,
+                                                 *left_fmt, *right_fmt, out,
+                                                 "date out of range");
     }
     return Status::Ok();
   }
@@ -1065,25 +1076,25 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int32_t, kernel_detail::ArithTag::ADD>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "integer out of range");
+              int32_t, kernel_detail::ArithTag::ADD>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "integer out of range");
         case BinaryOp::SUB:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int32_t, kernel_detail::ArithTag::SUB>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "integer out of range");
+              int32_t, kernel_detail::ArithTag::SUB>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "integer out of range");
         case BinaryOp::MUL:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int32_t, kernel_detail::ArithTag::MUL>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "integer out of range");
+              int32_t, kernel_detail::ArithTag::MUL>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "integer out of range");
         case BinaryOp::DIV:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
@@ -1115,25 +1126,25 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int64_t, kernel_detail::ArithTag::ADD>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "bigint out of range");
+              int64_t, kernel_detail::ArithTag::ADD>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "bigint out of range");
         case BinaryOp::SUB:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int64_t, kernel_detail::ArithTag::SUB>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "bigint out of range");
+              int64_t, kernel_detail::ArithTag::SUB>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "bigint out of range");
         case BinaryOp::MUL:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
           right_vec.ToUnifiedFormat(count, right_fmt);
           return kernel_detail::EvalCheckedIntAddSubMul<
-              int64_t, kernel_detail::ArithTag::MUL>(
-              left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-              "bigint out of range");
+              int64_t, kernel_detail::ArithTag::MUL>(left_vec, right_vec, count,
+                                                     *left_fmt, *right_fmt, out,
+                                                     "bigint out of range");
         case BinaryOp::DIV:
           *handled = true;
           left_vec.ToUnifiedFormat(count, left_fmt);
@@ -1156,8 +1167,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
         *handled = true;
         left_vec.ToUnifiedFormat(count, left_fmt);
         right_vec.ToUnifiedFormat(count, right_fmt);
-        return kernel_detail::EvalFloat8Compare(
-            op, left_vec, right_vec, count, *left_fmt, *right_fmt, out);
+        return kernel_detail::EvalFloat8Compare(op, left_vec, right_vec, count,
+                                                *left_fmt, *right_fmt, out);
       }
       switch (op) {
         case BinaryOp::ADD:
@@ -1223,9 +1234,9 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
         left_vec.ToUnifiedFormat(count, left_fmt);
         right_vec.ToUnifiedFormat(count, right_fmt);
         return kernel_detail::EvalCheckedIntAddSubMul<
-            int32_t, kernel_detail::ArithTag::SUB>(
-            left_vec, right_vec, count, *left_fmt, *right_fmt, out,
-            "integer out of range");
+            int32_t, kernel_detail::ArithTag::SUB>(left_vec, right_vec, count,
+                                                   *left_fmt, *right_fmt, out,
+                                                   "integer out of range");
       }
       if (!IsComparisonOp(op)) {
         return Status::Ok();
@@ -1357,7 +1368,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
     const uint32_t* sel = other_fmt->sel;
     for (size_t i = 0; i < count; ++i) {
       const bool other_null = !other_fmt->IsValid(sel[i]);
-      dst[i] = static_cast<uint8_t>(other_null ? !want_distinct : want_distinct);
+      dst[i] =
+          static_cast<uint8_t>(other_null ? !want_distinct : want_distinct);
     }
     return Status::Ok();
   }
@@ -1584,28 +1596,34 @@ Status DispatchOrderedSelect(BinaryOp op, const Vector& left_vec,
                              SelectionVector* sel) {
   switch (op) {
     case BinaryOp::EQ:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a == b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a == b; });
       return Status::Ok();
     case BinaryOp::NEQ:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a != b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a != b; });
       return Status::Ok();
     case BinaryOp::LT:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a < b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a < b; });
       return Status::Ok();
     case BinaryOp::LTE:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a <= b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a <= b; });
       return Status::Ok();
     case BinaryOp::GT:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a > b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a > b; });
       return Status::Ok();
     case BinaryOp::GTE:
-      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
-                           [](const T& a, const T& b) noexcept { return a >= b; });
+      SelectCompareLoop<T>(
+          left_vec, right_vec, count, l_fmt, r_fmt, sel,
+          [](const T& a, const T& b) noexcept { return a >= b; });
       return Status::Ok();
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1663,9 +1681,10 @@ inline Status SelectFloat8Compare(BinaryOp op, const Vector& left_vec,
     }
   }
 
-  SelectCompareLoop<double>(
-      left_vec, right_vec, count, l_fmt, r_fmt, sel,
-      [op](double a, double b) noexcept { return ApplyFloat8Comparison(op, a, b); });
+  SelectCompareLoop<double>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                            [op](double a, double b) noexcept {
+                              return ApplyFloat8Comparison(op, a, b);
+                            });
   return Status::Ok();
 }
 
@@ -1831,8 +1850,8 @@ void SelectDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       *handled = true;
       left_vec.ToUnifiedFormat(count, left_fmt);
       right_vec.ToUnifiedFormat(count, right_fmt);
-      return kernel_detail::SelectFloat8Compare(
-          op, left_vec, right_vec, count, *left_fmt, *right_fmt, sel);
+      return kernel_detail::SelectFloat8Compare(op, left_vec, right_vec, count,
+                                                *left_fmt, *right_fmt, sel);
 
     case TypeId::NUMERIC:
       *handled = true;

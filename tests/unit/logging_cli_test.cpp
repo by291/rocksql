@@ -138,7 +138,8 @@ class ScopedClearRocksqlEnv {
         bg_jobs_("ROCKSQL_ROCKSDB_BACKGROUND_JOBS", nullptr),
         rate_limit_("ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC", nullptr),
         olap_max_cores_("ROCKSQL_OLAP_MAX_CORES", nullptr),
-        max_parallel_workers_("ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER", nullptr),
+        max_parallel_workers_("ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER",
+                              nullptr),
         enable_rf_("ROCKSQL_ENABLE_RUNTIME_FILTER", nullptr),
         spill_comp_("ROCKSQL_SPILL_COMPRESSION", nullptr),
         temp_file_limit_("ROCKSQL_TEMP_FILE_LIMIT", nullptr),
@@ -341,22 +342,22 @@ TEST(CliConfigTest, RejectsInvalidPortLogLevelBoolAndUnknownFlags) {
             CliParseStatus::ERROR);
   EXPECT_EQ(RunCli({"rocksql-server", "--bogus-flag"}, &cfg).status,
             CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--statement-timeout-ms", "2147483648"},
-                   &cfg)
-                .status,
-            CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--statement-timeout-ms", "-1"}, &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--statement-timeout-ms", "2147483648"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--statement-timeout-ms", "-1"}, &cfg).status,
+      CliParseStatus::ERROR);
   EXPECT_EQ(RunCli({"rocksql-server", "--idle-in-transaction-timeout-ms",
                     "2147483648"},
                    &cfg)
                 .status,
             CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--idle-in-transaction-timeout-ms", "-5"},
-                   &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--idle-in-transaction-timeout-ms", "-5"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
   EXPECT_EQ(RunCli({"rocksql-server", "--lock-timeout-ms", "2147483648"}, &cfg)
                 .status,
             CliParseStatus::ERROR);
@@ -416,10 +417,9 @@ TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
   }
 
   DbConfig cfg;
-  const CliParseResult res =
-      RunCli({"rocksql-server", "--config", good_cfg.string(), "--port",
-              "27432"},
-             &cfg);
+  const CliParseResult res = RunCli(
+      {"rocksql-server", "--config", good_cfg.string(), "--port", "27432"},
+      &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
   EXPECT_EQ(cfg.port, 27432);
   EXPECT_FALSE(cfg.sync_wal);
@@ -524,7 +524,8 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   cfg.data_dir = (tmp.path() / "db").string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
-  cfg.slow_query_ms = 1;  // 1 ms threshold to exercise slow_query deterministically.
+  cfg.slow_query_ms =
+      1;  // 1 ms threshold to exercise slow_query deterministically.
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -533,7 +534,8 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   auto s1 = db->CreateSession(/*conn_id=*/42);
   auto s2 = db->CreateSession(/*conn_id=*/43);
 
-  ASSERT_TRUE(s1->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(s1->Execute("INSERT INTO items VALUES (1, 10), (2, 20)").ok());
   ASSERT_TRUE(s1->Execute("ANALYZE items").ok());
   ASSERT_TRUE(s1->Execute("VACUUM").ok());
@@ -557,7 +559,8 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
 
   // Exercise Extended Query protocol logging (success + 08P01 bind error).
-  ASSERT_TRUE(s1->Parse("st1", "SELECT id, v FROM items WHERE id = $1", {23}).ok());
+  ASSERT_TRUE(
+      s1->Parse("st1", "SELECT id, v FROM items WHERE id = $1", {23}).ok());
   const Status bad_bind = s1->BindText("p_bad", "st1", {});
   EXPECT_FALSE(bad_bind.ok());
   EXPECT_EQ(bad_bind.sql_state(), SqlState::PROTOCOL_VIOLATION);
@@ -573,15 +576,15 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   {
     std::string insert_sql = "INSERT INTO nums VALUES ";
     for (int i = 1; i <= 120; ++i) {
-      if (i > 1) insert_sql += ", ";
+      if (i > 1)
+        insert_sql += ", ";
       insert_sql += "(" + std::to_string(i) + ")";
     }
     ASSERT_TRUE(s1->Execute(insert_sql).ok());
   }
-  ASSERT_TRUE(
-      s1->Execute("SELECT COUNT(*) FROM nums a CROSS JOIN nums b "
-                  "CROSS JOIN (SELECT n FROM nums WHERE n <= 40) c")
-          .ok());
+  ASSERT_TRUE(s1->Execute("SELECT COUNT(*) FROM nums a CROSS JOIN nums b "
+                          "CROSS JOIN (SELECT n FROM nums WHERE n <= 40) c")
+                  .ok());
 
   const std::string logs = capture.Joined();
   EXPECT_NE(logs.find("[info] [ops] database_opened"), std::string::npos);
@@ -623,7 +626,8 @@ TEST(LoggingTest, EmitsValidNdjsonAcrossLiveEngineLifecycle) {
   auto db = std::move(db_res).value();
 
   auto s1 = db->CreateSession(/*conn_id=*/99);
-  ASSERT_TRUE(s1->Execute("CREATE TABLE t (id INT PRIMARY KEY, note TEXT)").ok());
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE t (id INT PRIMARY KEY, note TEXT)").ok());
   ASSERT_TRUE(
       s1->Execute("INSERT INTO t VALUES (1, 'hello \"quoted\"\nworld')").ok());
   ASSERT_TRUE(s1->Execute("ANALYZE t").ok());
@@ -652,10 +656,14 @@ TEST(LoggingTest, EmitsValidNdjsonAcrossLiveEngineLifecycle) {
     ASSERT_TRUE(ev_field.has_value());
 
     const std::string ev = jsonb::FormatBinaryToText(*ev_field);
-    if (ev == "\"database_opened\"") saw_db_open = true;
-    if (ev == "\"ddl_create_table\"") saw_ddl = true;
-    if (ev == "\"analyze_complete\"") saw_analyze = true;
-    if (ev == "\"mvcc_gc\"") saw_gc = true;
+    if (ev == "\"database_opened\"")
+      saw_db_open = true;
+    if (ev == "\"ddl_create_table\"")
+      saw_ddl = true;
+    if (ev == "\"analyze_complete\"")
+      saw_analyze = true;
+    if (ev == "\"mvcc_gc\"")
+      saw_gc = true;
   }
 
   EXPECT_TRUE(saw_db_open);
@@ -688,7 +696,8 @@ TEST(LoggingCliTest, GroupCommitCliFlagsHelpAndBounds) {
   ScopedClearRocksqlEnv clear_env;
 
   DbConfig help_cfg;
-  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  const CliParseResult help_res =
+      RunCli({"rocksql-server", "--help"}, &help_cfg);
   EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
   EXPECT_NE(help_res.message.find("--group-commit-delay-us"),
             std::string::npos);
@@ -751,13 +760,13 @@ TEST(LoggingCliTest, GroupCommitRejectsOutOfRangeValues) {
   DbConfig cfg;
 
   // delay_us must be in [0, 1000000].
-  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "1000001"},
-                   &cfg)
-                .status,
-            CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "-1"}, &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-delay-us", "1000001"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-delay-us", "-1"}, &cfg).status,
+      CliParseStatus::ERROR);
 
   // max_batch_size must be in [1, 10000].
   EXPECT_EQ(
@@ -778,11 +787,11 @@ TEST(LoggingCliTest, GroupCommitRejectsOutOfRangeValues) {
       RunCli({"rocksql-server", "--group-commit-max-batch-bytes", "0"}, &cfg)
           .status,
       CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-max-batch-bytes",
-                    "1073741825"},
-                   &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-bytes", "1073741825"},
+             &cfg)
+          .status,
+      CliParseStatus::ERROR);
   EXPECT_EQ(
       RunCli({"rocksql-server", "--group-commit-max-batch-bytes", "-1"}, &cfg)
           .status,
@@ -819,7 +828,8 @@ TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
 
   // 2. `--help` advertises `--max-worker-threads`.
   DbConfig help_cfg;
-  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  const CliParseResult help_res =
+      RunCli({"rocksql-server", "--help"}, &help_cfg);
   EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
   EXPECT_NE(help_res.message.find("--max-worker-threads"), std::string::npos);
 
@@ -827,16 +837,14 @@ TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
   DbConfig zero_cfg;
   zero_cfg.max_worker_threads = 99;
   ASSERT_EQ(
-      RunCli({"rocksql-server", "--max-worker-threads", "0"}, &zero_cfg)
-          .status,
+      RunCli({"rocksql-server", "--max-worker-threads", "0"}, &zero_cfg).status,
       CliParseStatus::OK);
   EXPECT_EQ(zero_cfg.max_worker_threads, 0u);
 
   DbConfig cli_cfg;
-  ASSERT_EQ(
-      RunCli({"rocksql-server", "--max-worker-threads", "128"}, &cli_cfg)
-          .status,
-      CliParseStatus::OK);
+  ASSERT_EQ(RunCli({"rocksql-server", "--max-worker-threads", "128"}, &cli_cfg)
+                .status,
+            CliParseStatus::OK);
   EXPECT_EQ(cli_cfg.max_worker_threads, 128u);
 
   DbConfig max_cfg;
@@ -863,10 +871,9 @@ TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
 
   // 5. Out-of-range rejection (`4097`, `-1`) via both CLI and environment var.
   DbConfig bad_cfg;
-  EXPECT_EQ(
-      RunCli({"rocksql-server", "--max-worker-threads", "4097"}, &bad_cfg)
-          .status,
-      CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--max-worker-threads", "4097"}, &bad_cfg)
+                .status,
+            CliParseStatus::ERROR);
   EXPECT_EQ(
       RunCli({"rocksql-server", "--max-worker-threads", "-1"}, &bad_cfg).status,
       CliParseStatus::ERROR);
@@ -906,7 +913,8 @@ TEST(LoggingCliTest, TxnBufferConfigDefaultsHelpAndBounds) {
   EXPECT_EQ(cfg.txn_commit_chunk_bytes, 16ULL * 1024ULL * 1024ULL);
 
   DbConfig help_cfg;
-  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  const CliParseResult help_res =
+      RunCli({"rocksql-server", "--help"}, &help_cfg);
   EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
   EXPECT_NE(help_res.message.find("--txn-buffer-spill-bytes"),
             std::string::npos);
@@ -917,12 +925,12 @@ TEST(LoggingCliTest, TxnBufferConfigDefaultsHelpAndBounds) {
   // Lower bounds (0 disables spilling / hard cap; 64 KiB min commit chunk).
   constexpr uint64_t kSixtyFourKiB = 64ULL * 1024ULL;
   DbConfig lower_bounds;
-  ASSERT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "0",
-                    "--txn-max-write-bytes=0",
-                    "--txn-commit-chunk-bytes=65536"},
-                   &lower_bounds)
-                .status,
-            CliParseStatus::OK);
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "0",
+              "--txn-max-write-bytes=0", "--txn-commit-chunk-bytes=65536"},
+             &lower_bounds)
+          .status,
+      CliParseStatus::OK);
   EXPECT_EQ(lower_bounds.txn_buffer_spill_bytes, 0u);
   EXPECT_EQ(lower_bounds.txn_max_write_bytes, 0u);
   EXPECT_EQ(lower_bounds.txn_commit_chunk_bytes, kSixtyFourKiB);
@@ -971,10 +979,10 @@ TEST(LoggingCliTest, TxnBufferConfigRejectsOutOfRangeValues) {
   DbConfig cfg;
 
   // spill_bytes must be in [0, 1 GiB].
-  EXPECT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "1073741825"},
-                   &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "1073741825"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
   EXPECT_EQ(
       RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "-1"}, &cfg).status,
       CliParseStatus::ERROR);
@@ -997,9 +1005,9 @@ TEST(LoggingCliTest, TxnBufferConfigRejectsOutOfRangeValues) {
       RunCli({"rocksql-server", "--txn-commit-chunk-bytes", "1073741825"}, &cfg)
           .status,
       CliParseStatus::ERROR);
-  EXPECT_EQ(RunCli({"rocksql-server", "--txn-commit-chunk-bytes", "-1"}, &cfg)
-                .status,
-            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--txn-commit-chunk-bytes", "-1"}, &cfg).status,
+      CliParseStatus::ERROR);
 
   // Out-of-range environment variables must also be rejected cleanly.
   {
@@ -1032,10 +1040,10 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
 
   // Explicit `--work-mem 4194304` matching the default still marks explicit.
   DbConfig explicit_default_wm;
-  ASSERT_EQ(RunCli({"rocksql-server", "--work-mem", "4194304"},
-                   &explicit_default_wm)
-                .status,
-            CliParseStatus::OK);
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--work-mem", "4194304"}, &explicit_default_wm)
+          .status,
+      CliParseStatus::OK);
   EXPECT_EQ(explicit_default_wm.work_mem_bytes, 4ULL * 1024ULL * 1024ULL);
   EXPECT_TRUE(explicit_default_wm.work_mem_bytes_explicit);
 
@@ -1088,9 +1096,8 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
       RunCli({"rocksql-server", "--max-query-memory", "68719476737"}, &bad)
           .status,
       CliParseStatus::ERROR);
-  EXPECT_EQ(
-      RunCli({"rocksql-server", "--max-query-memory", "-1"}, &bad).status,
-      CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--max-query-memory", "-1"}, &bad).status,
+            CliParseStatus::ERROR);
 
   {
     ScopedEnvVar bad_wm("ROCKSQL_WORK_MEM", "1024");
@@ -1176,7 +1183,8 @@ TEST(LoggingCliTest, AutoAnalyzeCliEnvAndRangeValidation) {
 // Out-of-the-Box HTAP CLI Governance, Precedence & Validator Coverage
 // -----------------------------------------------------------------------------
 
-TEST(CliConfigHtapDefaults, BareCliEnablesSafeMemoryTimeoutRateAndSpillDefaults) {
+TEST(CliConfigHtapDefaults,
+     BareCliEnablesSafeMemoryTimeoutRateAndSpillDefaults) {
   ScopedClearRocksqlEnv clear_env;
 
   constexpr uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
@@ -1224,18 +1232,17 @@ TEST(CliConfigHtapDefaults,
   EXPECT_TRUE(cfg_wbm.rocksdb_write_buffer_bytes_explicit);
 }
 
-TEST(CliConfigHtapDefaults,
-     ExplicitTotalBudgetRetainsExplicitMaxQueryMemory) {
+TEST(CliConfigHtapDefaults, ExplicitTotalBudgetRetainsExplicitMaxQueryMemory) {
   ScopedClearRocksqlEnv clear_env;
 
   constexpr uint64_t k1GiB = 1024ULL * 1024ULL * 1024ULL;
   constexpr uint64_t k64MiB = 64ULL * 1024ULL * 1024ULL;
 
   DbConfig cfg;
-  const CliParseResult res = RunCli(
-      {"rocksql-server", "--total-memory-budget=1GiB",
-       "--max-query-memory=64MiB"},
-      &cfg);
+  const CliParseResult res =
+      RunCli({"rocksql-server", "--total-memory-budget=1GiB",
+              "--max-query-memory=64MiB"},
+             &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
   EXPECT_EQ(cfg.total_memory_budget_bytes, k1GiB);
   EXPECT_EQ(cfg.max_query_memory_bytes, k64MiB);
@@ -1291,8 +1298,7 @@ TEST(CliConfigHtapDefaults, NewParallelAndSpillFlagsParseCleanly) {
       RunCli({"rocksql-server", "--olap-max-cores=6",
               "--max-parallel-workers-per-gather=4",
               "--enable-runtime-filter=false", "--spill-compression=zstd",
-              "--temp-file-limit=2GiB",
-              "--spill-io-limit-bytes-per-sec=50MiB",
+              "--temp-file-limit=2GiB", "--spill-io-limit-bytes-per-sec=50MiB",
               "--rocksdb-rate-limit-bytes-per-sec=200MiB"},
              &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
@@ -1397,11 +1403,11 @@ TEST(LoggingCliTest, LockEscalationThresholdDefaultsEnvAndBounds) {
 
   {
     DbConfig cfg;
-    ASSERT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold",
-                      "10000000"},
-                     &cfg)
-                  .status,
-              CliParseStatus::OK);
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--lock-escalation-threshold", "10000000"},
+               &cfg)
+            .status,
+        CliParseStatus::OK);
     EXPECT_EQ(cfg.lock_escalation_threshold, 10000000u);
   }
 
@@ -1423,11 +1429,11 @@ TEST(LoggingCliTest, LockEscalationThresholdDefaultsEnvAndBounds) {
   // Out-of-range CLI and env values fail startup.
   {
     DbConfig cfg;
-    EXPECT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold",
-                      "10000001"},
-                     &cfg)
-                  .status,
-              CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--lock-escalation-threshold", "10000001"},
+               &cfg)
+            .status,
+        CliParseStatus::ERROR);
     EXPECT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold=-1"}, &cfg)
                   .status,
               CliParseStatus::ERROR);
@@ -1470,10 +1476,9 @@ TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
   // Explicit CLI flags override defaults.
   {
     DbConfig cfg;
-    const CliParseResult res =
-        RunCli({"rocksql-server", "--io-threads", "4", "--unix-socket-dir",
-                "/var/run/rsql"},
-               &cfg);
+    const CliParseResult res = RunCli({"rocksql-server", "--io-threads", "4",
+                                       "--unix-socket-dir", "/var/run/rsql"},
+                                      &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
     EXPECT_EQ(cfg.io_threads, 4u);
     EXPECT_EQ(cfg.unix_socket_dir, "/var/run/rsql");
@@ -1482,14 +1487,12 @@ TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
   // Upper bound `kMaxIoThreads` (64) is accepted; `0` is accepted.
   {
     DbConfig cfg;
-    ASSERT_EQ(
-        RunCli({"rocksql-server", "--io-threads=64"}, &cfg).status,
-        CliParseStatus::OK);
+    ASSERT_EQ(RunCli({"rocksql-server", "--io-threads=64"}, &cfg).status,
+              CliParseStatus::OK);
     EXPECT_EQ(cfg.io_threads, 64u);
 
-    ASSERT_EQ(
-        RunCli({"rocksql-server", "--io-threads", "0"}, &cfg).status,
-        CliParseStatus::OK);
+    ASSERT_EQ(RunCli({"rocksql-server", "--io-threads", "0"}, &cfg).status,
+              CliParseStatus::OK);
     EXPECT_EQ(cfg.io_threads, 0u);
   }
 
@@ -1505,12 +1508,10 @@ TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
   // Out-of-range `--io-threads` fails with ERROR.
   {
     DbConfig cfg;
-    EXPECT_EQ(
-        RunCli({"rocksql-server", "--io-threads", "65"}, &cfg).status,
-        CliParseStatus::ERROR);
-    EXPECT_EQ(
-        RunCli({"rocksql-server", "--io-threads", "-1"}, &cfg).status,
-        CliParseStatus::ERROR);
+    EXPECT_EQ(RunCli({"rocksql-server", "--io-threads", "65"}, &cfg).status,
+              CliParseStatus::ERROR);
+    EXPECT_EQ(RunCli({"rocksql-server", "--io-threads", "-1"}, &cfg).status,
+              CliParseStatus::ERROR);
   }
 
   // Environment variable `ROCKSQL_IO_THREADS` bounds and CLI override.
@@ -1668,8 +1669,7 @@ TEST(LoggingV2Test, StructuredTextAndJsonSerializationEscapesAndValidatesJson) {
              KV("inf_v", inf_val), KV("ninf_v", neg_inf_val),
              KV("opt_ok", opt_present), KV("opt_nil", opt_empty),
              KV("nil_str", null_cstr),
-             KV("sqlstate", SqlState::SERIALIZATION_FAILURE),
-             KV("msg", tricky),
+             KV("sqlstate", SqlState::SERIALIZATION_FAILURE), KV("msg", tricky),
              KV("sql", LogSql{"SELECT '你好世界测试'", 10}));
 
     const std::vector<std::string> lines = cap.Lines();
@@ -1708,9 +1708,8 @@ TEST(LoggingV2Test, StructuredTextAndJsonSerializationEscapesAndValidatesJson) {
     EXPECT_EQ(json_line.find('\n'), std::string::npos);
 
     auto bin_res = jsonb::ParseTextToBinary(json_line);
-    ASSERT_TRUE(bin_res.ok())
-        << "invalid JSON line: " << json_line
-        << " err: " << bin_res.status().message();
+    ASSERT_TRUE(bin_res.ok()) << "invalid JSON line: " << json_line
+                              << " err: " << bin_res.status().message();
     const std::string& bin = bin_res.value();
 
     auto get_text = [&](std::string_view key) -> std::string {
@@ -1774,9 +1773,9 @@ TEST(LoggingV2Test, ScopedLogContextAttachesAndDeduplicatesKeys) {
   // Verify line 0 carries all 4 correlation fields.
   auto bin0 = jsonb::ParseTextToBinary(lines[0]);
   ASSERT_TRUE(bin0.ok()) << lines[0];
-  EXPECT_EQ(
-      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin0.value(), "conn_id")),
-      "1001");
+  EXPECT_EQ(jsonb::FormatBinaryToText(
+                *jsonb::BinaryGetField(bin0.value(), "conn_id")),
+            "1001");
   EXPECT_EQ(
       jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin0.value(), "txn_id")),
       "55");
@@ -1800,9 +1799,9 @@ TEST(LoggingV2Test, ScopedLogContextAttachesAndDeduplicatesKeys) {
   EXPECT_EQ(lines[2].find("\"conn_id\":", first_pos + 1), std::string::npos);
   auto bin2 = jsonb::ParseTextToBinary(lines[2]);
   ASSERT_TRUE(bin2.ok()) << lines[2];
-  EXPECT_EQ(
-      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin2.value(), "conn_id")),
-      "2002");
+  EXPECT_EQ(jsonb::FormatBinaryToText(
+                *jsonb::BinaryGetField(bin2.value(), "conn_id")),
+            "2002");
 }
 
 TEST(LoggingV2Test, RateLimiterLogOnceAndLogIfErrorWorkDeterministically) {
@@ -1813,9 +1812,8 @@ TEST(LoggingV2Test, RateLimiterLogOnceAndLogIfErrorWorkDeterministically) {
   EXPECT_EQ(suppressed, 0u);
 
   for (int i = 0; i < 5; ++i) {
-    EXPECT_FALSE(
-        rl.TryAcquireAt(1'000'000'000LL + (i + 1) * 100'000'000LL, 1000,
-                        &suppressed));
+    EXPECT_FALSE(rl.TryAcquireAt(1'000'000'000LL + (i + 1) * 100'000'000LL,
+                                 1000, &suppressed));
   }
 
   EXPECT_TRUE(rl.TryAcquireAt(2'100'000'000LL, 1000, &suppressed));
@@ -1904,9 +1902,8 @@ TEST(LoggingV2Test, DualTrackAsyncJsonPipelineEmergencyFlushAndShutdown) {
   ASSERT_EQ(file_lines.size(), 3u);
   for (const std::string& json_line : file_lines) {
     auto bin_res = jsonb::ParseTextToBinary(json_line);
-    ASSERT_TRUE(bin_res.ok())
-        << "invalid NDJSON in log file: " << json_line
-        << " err: " << bin_res.status().message();
+    ASSERT_TRUE(bin_res.ok()) << "invalid NDJSON in log file: " << json_line
+                              << " err: " << bin_res.status().message();
   }
 
   const std::string joined =
@@ -1943,10 +1940,10 @@ TEST(LoggingCliTest, LogFormatLogComponentsAndStandaloneAsyncDefaults) {
   // `--log-level=critical`.
   {
     DbConfig cfg;
-    const CliParseResult res = RunCli(
-        {"rocksql-server", "--log-level", "CRITICAL", "--log-format", "JSON",
-         "--log-components", "columnar=debug,txn=trace"},
-        &cfg);
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--log-level", "CRITICAL", "--log-format",
+                "JSON", "--log-components", "columnar=debug,txn=trace"},
+               &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
     EXPECT_EQ(cfg.log_level, "critical");
     EXPECT_EQ(cfg.log_format, "json");
@@ -2000,7 +1997,8 @@ TEST(LoggingCliTest, LogFormatLogComponentsAndStandaloneAsyncDefaults) {
   }
 }
 
-TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync) {
+TEST(LoggingV2Test,
+     PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync) {
   CooperativeSchedulerConfig sched_cfg;
   sched_cfg.compute_cores = 4;
   sched_cfg.olap_max_cores = 4;
@@ -2030,12 +2028,11 @@ TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync
     // 2. `SubmitAsync` propagates parent `LogContext` to the async helper.
     std::promise<void> async_done;
     auto fut = async_done.get_future();
-    ASSERT_TRUE(sched.SubmitAsync(
-        WorkloadTier::L1_INTERACTIVE, sched.NextFairKey(),
-        [&async_done]() {
-          RSQL_LOG(EXEC, DEBUG, "submit_async_tick");
-          async_done.set_value();
-        }));
+    ASSERT_TRUE(sched.SubmitAsync(WorkloadTier::L1_INTERACTIVE,
+                                  sched.NextFairKey(), [&async_done]() {
+                                    RSQL_LOG(EXEC, DEBUG, "submit_async_tick");
+                                    async_done.set_value();
+                                  }));
     fut.wait();
   }
 
@@ -2046,13 +2043,13 @@ TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync
   for (const std::string& line : lines) {
     auto bin = jsonb::ParseTextToBinary(line);
     ASSERT_TRUE(bin.ok()) << line;
-    EXPECT_EQ(
-        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "conn_id")),
-        "707")
+    EXPECT_EQ(jsonb::FormatBinaryToText(
+                  *jsonb::BinaryGetField(bin.value(), "conn_id")),
+              "707")
         << line;
-    EXPECT_EQ(
-        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "txn_id")),
-        "888")
+    EXPECT_EQ(jsonb::FormatBinaryToText(
+                  *jsonb::BinaryGetField(bin.value(), "txn_id")),
+              "888")
         << line;
     EXPECT_EQ(
         jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "qid")),
@@ -2069,7 +2066,8 @@ TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync
 // Milestone 2: Unified SqlStateLogLevel & Operational Query Error Elevation
 // -----------------------------------------------------------------------------
 
-TEST(LoggingV2Test, SqlStateLogLevelClassifiesOperationalInternalAndClientErrors) {
+TEST(LoggingV2Test,
+     SqlStateLogLevelClassifiesOperationalInternalAndClientErrors) {
   // Internal invariant failures always map to ERROR.
   EXPECT_EQ(SqlStateLogLevel(SqlState::INTERNAL_ERROR), LogLevel::ERROR);
 
@@ -2132,11 +2130,10 @@ TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
 
   ASSERT_TRUE(
       s1->Execute("CREATE TABLE ops_err (id INT PRIMARY KEY, pad TEXT)").ok());
-  ASSERT_TRUE(
-      s1->Execute("INSERT INTO ops_err "
-                  "SELECT g, repeat('X', 2000) || g::TEXT "
-                  "FROM generate_series(1, 250) AS g")
-          .ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO ops_err "
+                          "SELECT g, repeat('X', 2000) || g::TEXT "
+                          "FROM generate_series(1, 250) AS g")
+                  .ok());
 
   // Capture at default production INFO verbosity (DEBUG client errors filtered).
   ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
@@ -2155,7 +2152,8 @@ TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
 
   // 3. Row lock contention NOWAIT (55P03) must surface at WARN under default INFO.
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
-  ASSERT_TRUE(s1->Execute("SELECT id FROM ops_err WHERE id = 1 FOR UPDATE").ok());
+  ASSERT_TRUE(
+      s1->Execute("SELECT id FROM ops_err WHERE id = 1 FOR UPDATE").ok());
   auto lock_res =
       s2->Execute("SELECT id FROM ops_err WHERE id = 1 FOR UPDATE NOWAIT");
   ASSERT_FALSE(lock_res.ok());
@@ -2193,7 +2191,8 @@ TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
 // Milestone 2: RocksDB Tee Logger & EventListener Bridge
 // -----------------------------------------------------------------------------
 
-TEST(LoggingV2Test, RocksDbTeeLoggerPreservesNativeLogAndEventListenerEmitsFlushLogs) {
+TEST(LoggingV2Test,
+     RocksDbTeeLoggerPreservesNativeLogAndEventListenerEmitsFlushLogs) {
   ScopedTempDir tmp("m2_rocksdb_bridge");
   ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "storage=debug");
 
@@ -2299,7 +2298,8 @@ TEST(LoggingV2Test, TxnManagerLogsWriteBatchFailureAndWalSyncPoisonedCritical) {
   EXPECT_EQ(poison_crit_count, 1u) << capture.Joined();
 }
 
-TEST(LoggingV2Test, SchedulerLogsUncaughtTaskExceptionOnGeneralAndControlLanes) {
+TEST(LoggingV2Test,
+     SchedulerLogsUncaughtTaskExceptionOnGeneralAndControlLanes) {
   CooperativeSchedulerConfig sched_cfg;
   sched_cfg.compute_cores = 1;
   sched_cfg.olap_max_cores = 1;
@@ -2317,22 +2317,21 @@ TEST(LoggingV2Test, SchedulerLogsUncaughtTaskExceptionOnGeneralAndControlLanes) 
   std::promise<void> control_started;
   auto release_fut = release_general.get_future();
 
-  ASSERT_TRUE(sched.SubmitAsync(
-      WorkloadTier::L1_INTERACTIVE, sched.NextFairKey(),
-      [&general_started, &release_fut]() {
-        general_started.set_value();
-        release_fut.wait();
-        throw std::runtime_error("boom general lane");
-      }));
+  ASSERT_TRUE(sched.SubmitAsync(WorkloadTier::L1_INTERACTIVE,
+                                sched.NextFairKey(),
+                                [&general_started, &release_fut]() {
+                                  general_started.set_value();
+                                  release_fut.wait();
+                                  throw std::runtime_error("boom general lane");
+                                }));
 
   general_started.get_future().wait();
 
-  ASSERT_TRUE(sched.SubmitAsync(
-      WorkloadTier::L0_TXN_CONTROL, sched.NextFairKey(),
-      [&control_started]() {
-        control_started.set_value();
-        throw std::runtime_error("boom control lane");
-      }));
+  ASSERT_TRUE(sched.SubmitAsync(WorkloadTier::L0_TXN_CONTROL,
+                                sched.NextFairKey(), [&control_started]() {
+                                  control_started.set_value();
+                                  throw std::runtime_error("boom control lane");
+                                }));
 
   control_started.get_future().wait();
   release_general.set_value();
@@ -2422,10 +2421,9 @@ TEST(LoggingV2Test, ColumnarRecoverOnOpenLogsCorruptPaxErrorBeforeFullRebuild) {
         sess->Execute("CREATE TABLE pax_corrupt_t (id INT PRIMARY KEY, v TEXT) "
                       "WITH (columnar_replica = on)")
             .ok());
-    ASSERT_TRUE(
-        sess->Execute("INSERT INTO pax_corrupt_t VALUES "
-                      "(1, 'alpha'), (2, 'beta'), (3, 'gamma')")
-            .ok());
+    ASSERT_TRUE(sess->Execute("INSERT INTO pax_corrupt_t VALUES "
+                              "(1, 'alpha'), (2, 'beta'), (3, 'gamma')")
+                    .ok());
     ASSERT_TRUE(db->FlushColumnarReplicas().ok());
   }
 
@@ -2583,8 +2581,9 @@ TEST(LoggingV2Test, LockManagerLogsDeadlockTimeoutAndEscalationOutsideLocks) {
   EXPECT_NE(logs.find("[info] [txn] lock_escalated txn_id=10 table_id=7"),
             std::string::npos)
       << logs;
-  EXPECT_NE(logs.find("[warn] [txn] lock_timeout txn_id=21 pid=2002 table_id=8"),
-            std::string::npos)
+  EXPECT_NE(
+      logs.find("[warn] [txn] lock_timeout txn_id=21 pid=2002 table_id=8"),
+      std::string::npos)
       << logs;
   EXPECT_NE(logs.find("[warn] [txn] deadlock_detected victim_txn_id=20"),
             std::string::npos)
@@ -2629,7 +2628,8 @@ TEST(LoggingV2Test, ChangeStreamLogsOversizedResetAndResyncRequired) {
 // Milestone 3: MemoryPool, SpillEngine & CooperativeScheduler Governance Logs
 // -----------------------------------------------------------------------------
 
-TEST(LoggingV2Test, GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) {
+TEST(LoggingV2Test,
+     GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) {
   constexpr uint64_t kMiB = 1ULL << 20;
   ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
 
@@ -2643,7 +2643,8 @@ TEST(LoggingV2Test, GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) 
     ecfg.min_cache_bytes = 16u * kMiB;
     ecfg.max_cache_bytes = 64u * kMiB;
     ecfg.shared_budget_bytes = 64u * kMiB;
-    ecfg.resize_fn = [](size_t) {};
+    ecfg.resize_fn = [](size_t) {
+    };
     pool.SetElasticCacheHook(std::move(ecfg));
 
     ASSERT_TRUE(pool.TryReserve(32u * kMiB, MemoryClass::STANDARD,
@@ -2686,20 +2687,21 @@ TEST(LoggingV2Test, GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) 
     std::promise<void> running;
     std::promise<void> release;
     auto release_fut = release.get_future();
-    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE,
-                              [&running, &release_fut]() {
-                                running.set_value();
-                                release_fut.wait();
-                              },
-                              sched.NextFairKey()),
+    ASSERT_EQ(sched.TrySubmit(
+                  WorkloadTier::L1_INTERACTIVE,
+                  [&running, &release_fut]() {
+                    running.set_value();
+                    release_fut.wait();
+                  },
+                  sched.NextFairKey()),
               CooperativeScheduler::SubmitStatus::ACCEPTED);
     running.get_future().wait();
 
-    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE, []() {},
-                              sched.NextFairKey()),
+    ASSERT_EQ(sched.TrySubmit(
+                  WorkloadTier::L1_INTERACTIVE, []() {}, sched.NextFairKey()),
               CooperativeScheduler::SubmitStatus::ACCEPTED);
-    EXPECT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE, []() {},
-                              sched.NextFairKey()),
+    EXPECT_EQ(sched.TrySubmit(
+                  WorkloadTier::L1_INTERACTIVE, []() {}, sched.NextFairKey()),
               CooperativeScheduler::SubmitStatus::QUEUE_FULL);
 
     ccfg.max_queued_tasks = 8;
@@ -2803,7 +2805,8 @@ TEST(LoggingV2Test, DdlAlterTableViewsSchemasTruncateAndAdminBackendAuditLogs) {
   ASSERT_TRUE(
       sess->Execute("CREATE TYPE audit_s2.pair_t AS (a INT, b TEXT)").ok());
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE audit_s2.t (id INT PRIMARY KEY, v INT)").ok());
+      sess->Execute("CREATE TABLE audit_s2.t (id INT PRIMARY KEY, v INT)")
+          .ok());
   ASSERT_TRUE(
       sess->Execute("INSERT INTO audit_s2.t VALUES (1, 10), (2, 20)").ok());
 
@@ -2827,8 +2830,7 @@ TEST(LoggingV2Test, DdlAlterTableViewsSchemasTruncateAndAdminBackendAuditLogs) {
   ASSERT_TRUE(
       sess->Execute("CREATE VIEW audit_s2.v1 AS SELECT id, v FROM audit_s2.t")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("ALTER VIEW audit_s2.v1 RENAME TO v2").ok());
+  ASSERT_TRUE(sess->Execute("ALTER VIEW audit_s2.v1 RENAME TO v2").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE STATISTICS audit_s2.st1 ON id, v FROM audit_s2.t")
           .ok());
@@ -2894,7 +2896,8 @@ TEST(LoggingCliTest, HealthLogIntervalDefaultsCliEnvAndBounds) {
 
   // CLI override and env fallback.
   {
-    const char* argv[] = {"rocksql-server", "--health-log-interval-ms", "15000"};
+    const char* argv[] = {"rocksql-server", "--health-log-interval-ms",
+                          "15000"};
     DbConfig cfg;
     const CliParseResult res = ParseServerConfig(3, argv, &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
@@ -3111,7 +3114,8 @@ TEST(LoggingV2Test, HealthSummarySkipsIdleAndEmitsWhenActiveOrForced) {
 // Milestone 4: Lock-Free Sharded Flight Recorder, CRITICAL Dump & SQL Export
 // -----------------------------------------------------------------------------
 
-TEST(LoggingV2Test, FlightRecorderConcurrentStressWrapAroundAndCriticalAutoDump) {
+TEST(LoggingV2Test,
+     FlightRecorderConcurrentStressWrapAroundAndCriticalAutoDump) {
   ClearFlightRecorderForTest();
 
   constexpr int kWriters = 8;
@@ -3226,9 +3230,9 @@ TEST(LoggingV2Test, FlightRecorderSqlDumpDiagnosticsAndVirtualViewLockFree) {
   // 2. Bounded 1-arg `rocksql_dump_diagnostics(1)`.
   auto dump1 = sess->Execute("SELECT rocksql_dump_diagnostics(1)");
   ASSERT_TRUE(dump1.ok()) << dump1.status().message();
-  EXPECT_NE(dump1.value()[0].rows[0][0].GetText().find(
-                "flight_recorder_events=1"),
-            std::string::npos);
+  EXPECT_NE(
+      dump1.value()[0].rows[0][0].GetText().find("flight_recorder_events=1"),
+      std::string::npos);
 
   // 3. Explicit NULL returns NULL; non-positive returns 22023.
   auto dump_null = sess->Execute("SELECT rocksql_dump_diagnostics(NULL)");
@@ -3272,17 +3276,14 @@ TEST(LoggingV2Test, ExecutionDiagnosticsLogsAqeEmptyBuildAndOperatorSpills) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession(/*conn_id=*/920);
 
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE exec_big (k INT, pad TEXT)").ok());
-  ASSERT_TRUE(
-      sess->Execute("CREATE TABLE exec_empty (k INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE exec_big (k INT, pad TEXT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE exec_empty (k INT)").ok());
   // Insert ~1200 rows with wide payload so 64kB work_mem triggers spill
   // deterministically in < 20ms.
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO exec_big "
-                    "SELECT g % 50, repeat('x', 200) "
-                    "FROM generate_series(1, 1200) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO exec_big "
+                            "SELECT g % 50, repeat('x', 200) "
+                            "FROM generate_series(1, 1200) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE exec_big").ok());
   ASSERT_TRUE(sess->Execute("ANALYZE exec_empty").ok());
 
@@ -3295,31 +3296,29 @@ TEST(LoggingV2Test, ExecutionDiagnosticsLogsAqeEmptyBuildAndOperatorSpills) {
   ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "exec=debug");
 
   // 1. AQE-1 empty build skip (`INNER JOIN` against 0-row build table).
-  ASSERT_TRUE(
-      sess->Execute("SELECT count(*) FROM exec_big b "
-                    "JOIN exec_empty e ON b.k = e.k")
-          .ok());
+  ASSERT_TRUE(sess->Execute("SELECT count(*) FROM exec_big b "
+                            "JOIN exec_empty e ON b.k = e.k")
+                  .ok());
 
   // 2. External sort spill (no LIMIT so planner uses full Sort, not TopN).
   ASSERT_TRUE(
       sess->Execute("SELECT k, pad FROM exec_big ORDER BY pad, k").ok());
 
   // 3. HashAgg spill (wide group keys exceeding 64kB).
-  ASSERT_TRUE(
-      sess->Execute("SELECT pad || CAST(k AS TEXT), count(*) "
-                    "FROM exec_big GROUP BY pad || CAST(k AS TEXT)")
-          .ok());
+  ASSERT_TRUE(sess->Execute("SELECT pad || CAST(k AS TEXT), count(*) "
+                            "FROM exec_big GROUP BY pad || CAST(k AS TEXT)")
+                  .ok());
 
   // 4. Window spill (carry wide `pad` column into the partition store).
-  ASSERT_TRUE(
-      sess->Execute("SELECT k, pad, count(*) OVER (ORDER BY k) "
-                    "FROM exec_big")
-          .ok());
+  ASSERT_TRUE(sess->Execute("SELECT k, pad, count(*) OVER (ORDER BY k) "
+                            "FROM exec_big")
+                  .ok());
 
   // 5. HashJoin spill (build carries wide `pad` exceeding 64kB).
   ASSERT_TRUE(
-      sess->Execute("SELECT count(*) FROM exec_big a "
-                    "JOIN exec_big b ON a.k = b.k WHERE a.pad <> '' AND b.pad <> ''")
+      sess->Execute(
+              "SELECT count(*) FROM exec_big a "
+              "JOIN exec_big b ON a.k = b.k WHERE a.pad <> '' AND b.pad <> ''")
           .ok());
 
   const std::string logs = capture.Joined();
@@ -3364,14 +3363,14 @@ TEST(LoggingV2Test,
   auto sess = db->CreateSession(/*conn_id=*/925);
 
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE opt_nostats (k INT PRIMARY KEY, v INT)").ok());
+      sess->Execute("CREATE TABLE opt_nostats (k INT PRIMARY KEY, v INT)")
+          .ok());
   ASSERT_TRUE(sess->Execute("CREATE TABLE opt_j (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE opt_pc (k INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO opt_pc "
-                    "SELECT g, g FROM generate_series(1, 20) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO opt_pc "
+                            "SELECT g, g FROM generate_series(1, 20) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE opt_pc").ok());
 
   ASSERT_TRUE(
@@ -3380,11 +3379,10 @@ TEST(LoggingV2Test,
   ASSERT_TRUE(
       sess->Execute("CREATE INDEX idx_opt_psp_skew ON opt_psp (skew_col)")
           .ok());
-  ASSERT_TRUE(
-      sess->Execute("INSERT INTO opt_psp "
-                    "SELECT g, CASE WHEN g <= 90 THEN 1 ELSE g END "
-                    "FROM generate_series(1, 100) AS g")
-          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO opt_psp "
+                            "SELECT g, CASE WHEN g <= 90 THEN 1 ELSE g END "
+                            "FROM generate_series(1, 100) AS g")
+                  .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE opt_psp").ok());
 
   ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "optimizer=debug");
@@ -3416,10 +3414,10 @@ TEST(LoggingV2Test,
   sess->Sync();
 
   // 4. PSP bucket classification, miss, and hit on skewed indexed column.
-  ASSERT_TRUE(
-      sess->Parse("q_psp", "SELECT count(*) FROM opt_psp WHERE skew_col = $1",
-                  {})
-          .ok());
+  ASSERT_TRUE(sess->Parse("q_psp",
+                          "SELECT count(*) FROM opt_psp WHERE skew_col = $1",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->BindText("p_psp", "q_psp", {"1"}).ok());
   ASSERT_TRUE(sess->ExecutePortal("p_psp", 0).ok());
   sess->Sync();

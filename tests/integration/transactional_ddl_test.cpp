@@ -247,26 +247,27 @@ bool WaitForDeferrableWaiters(SsiManager* ssi_mgr, size_t min_waiters) {
 // Area 1: Atomic Commit & Restart Durability
 // =============================================================================
 
-TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) {
+TEST(TransactionalDdlTest,
+     Area1AtomicCommitInTxnIndexScanAndRestartDurability) {
   ScopedTempDir tmp("rocksql_p23_area1_commit_restart_test");
 
   {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
-    const auto baseline_meta =
-        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
+    const auto baseline_meta = SnapshotColumnFamily(
+        db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
     auto s = db->CreateSession();
 
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     EXPECT_EQ(s->TransactionStatusChar(), 'T');
 
-    EXPECT_EQ(MustExecOne(
-                  s.get(),
-                  "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, name TEXT)")
-                  .command_tag,
-              "CREATE TABLE");
     EXPECT_EQ(
-        MustExecOne(s.get(),
-                    "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b')")
+        MustExecOne(
+            s.get(),
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, name TEXT)")
+            .command_tag,
+        "CREATE TABLE");
+    EXPECT_EQ(
+        MustExecOne(s.get(), "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b')")
             .command_tag,
         "INSERT 0 2");
     EXPECT_EQ(
@@ -275,9 +276,12 @@ TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) 
 
     // Zero RocksDB metadata or data writes may hit disk before `COMMIT` so a
     // crash mid-transaction leaves zero partial DDL state.
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(),
+                                   RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_TRUE(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())).empty());
+    EXPECT_TRUE(SnapshotColumnFamily(
+                    db->engine(), RocksEngineTestAccess::CfData(db->engine()))
+                    .empty());
 
     // Inside the SAME uncommitted transaction, the planner sees `idx_t_k` via
     // `Catalog::active_txn_overlay_` and queries read uncommitted backfilled
@@ -350,10 +354,10 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
     ASSERT_TRUE(s->Execute("INSERT INTO base_tbl VALUES (1, 100)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_base_v ON base_tbl(v)").ok());
 
-    baseline_meta =
-        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
-    baseline_data =
-        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine()));
+    baseline_meta = SnapshotColumnFamily(
+        db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
+    baseline_data = SnapshotColumnFamily(
+        db->engine(), RocksEngineTestAccess::CfData(db->engine()));
     ASSERT_FALSE(baseline_meta.empty());
     ASSERT_FALSE(baseline_data.empty());
 
@@ -367,9 +371,11 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
 
     // While staged in `Catalog`'s overlay, `cf_meta` and `cf_data` must stay
     // byte-for-byte identical to the committed baseline.
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(),
+                                   RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(),
+                                   RocksEngineTestAccess::CfData(db->engine())),
               baseline_data);
 
     EXPECT_EQ(MustExecOne(s.get(), "ROLLBACK").command_tag, "ROLLBACK");
@@ -396,9 +402,11 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
     auto s = db->CreateSession();
 
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(),
+                                   RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(),
+                                   RocksEngineTestAccess::CfData(db->engine())),
               baseline_data);
     EXPECT_EQ(s->Execute("SELECT * FROM temp_t").status().sql_state(),
               SqlState::UNDEFINED_TABLE);
@@ -484,14 +492,16 @@ TEST(TransactionalDdlTest, Area3NestedShadowedAndPreDdlSavepoints) {
         ExplainText(s.get(), "SELECT id FROM sp_t WHERE v = 20");
     EXPECT_NE(idx_plan.find("IndexScan"), std::string::npos) << idx_plan;
     EXPECT_NE(idx_plan.find("idx_dup"), std::string::npos) << idx_plan;
-    EXPECT_EQ(s->Execute("INSERT INTO sp_t VALUES (3, 20)").status().sql_state(),
-              SqlState::UNIQUE_VIOLATION);
+    EXPECT_EQ(
+        s->Execute("INSERT INTO sp_t VALUES (3, 20)").status().sql_state(),
+        SqlState::UNIQUE_VIOLATION);
 
     // 3. Shadowed savepoint names across mixed DDL + DML (`SAVEPOINT a` ->
     //    `INSERT` + `CREATE INDEX` -> `SAVEPOINT a` -> `DROP INDEX` + `DROP
     //    TABLE` -> unwind inner `a`, release inner `a`, unwind outer `a`).
     ASSERT_TRUE(s->Execute("BEGIN").ok());
-    ASSERT_TRUE(s->Execute("CREATE TABLE sh_t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE sh_t (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT a").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO sh_t VALUES (1, 10)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_sh ON sh_t(v)").ok());
@@ -520,8 +530,7 @@ TEST(TransactionalDdlTest, Area3NestedShadowedAndPreDdlSavepoints) {
     //    DDL created strictly after `sp0`.
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp0").ok());
-    ASSERT_TRUE(
-        s->Execute("CREATE TABLE pre_ddl (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE pre_ddl (id INT PRIMARY KEY)").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO pre_ddl VALUES (1)").ok());
     ASSERT_TRUE(s->Execute("ROLLBACK TO sp0").ok());
     ASSERT_TRUE(s->Execute("COMMIT").ok());
@@ -591,7 +600,8 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(s->Execute("DROP TABLE t").ok());
     ASSERT_TRUE(
-        s->Execute("CREATE TABLE t (id INT PRIMARY KEY, b TEXT NOT NULL)").ok());
+        s->Execute("CREATE TABLE t (id INT PRIMARY KEY, b TEXT NOT NULL)")
+            .ok());
     ASSERT_TRUE(s->Execute("INSERT INTO t VALUES (1, 'new')").ok());
     ASSERT_TRUE(s->Execute("COMMIT").ok());
 
@@ -604,8 +614,8 @@ TEST(TransactionalDdlTest,
     EXPECT_EQ(CountDataKeysInPrefix(db->engine(),
                                     KeyCodec::EncodeTablePrefix(old_t_tid)),
               0);
-    EXPECT_EQ(CountDataKeysInPrefix(
-                  db->engine(), KeyCodec::EncodeIndexPrefix(old_t_tid, old_t_iid)),
+    EXPECT_EQ(CountDataKeysInPrefix(db->engine(), KeyCodec::EncodeIndexPrefix(
+                                                      old_t_tid, old_t_iid)),
               0);
     EXPECT_EQ(s->Execute("DROP INDEX idx_same").status().sql_state(),
               SqlState::UNDEFINED_OBJECT);
@@ -626,22 +636,21 @@ TEST(TransactionalDdlTest,
     EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
     ASSERT_TRUE(db->RunVacuum().ok());
     EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
-    EXPECT_EQ(CountDataKeysInPrefix(
-                  db->engine(), KeyCodec::EncodeIndexPrefix(src_tid, old_src_iid)),
+    EXPECT_EQ(CountDataKeysInPrefix(db->engine(), KeyCodec::EncodeIndexPrefix(
+                                                      src_tid, old_src_iid)),
               0);
     EXPECT_TRUE(db->catalog()->GetTableById(src_tid).value()->indexes.empty());
     const std::string reuse_plan =
         ExplainText(s.get(), "SELECT id FROM other_tbl WHERE x = 22");
     EXPECT_NE(reuse_plan.find("IndexScan"), std::string::npos) << reuse_plan;
     EXPECT_NE(reuse_plan.find("idx_reuse"), std::string::npos) << reuse_plan;
-    EXPECT_EQ(
-        QueryInt4Scalar(s.get(), "SELECT id FROM other_tbl WHERE x = 22"), 1);
+    EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT id FROM other_tbl WHERE x = 22"),
+              1);
 
     // 3. Same-txn create-then-drop (`ephemeral`) AND
     //    insert-then-drop (`victim`) must leave ZERO orphan `cf_data` keys!
     ASSERT_TRUE(s->Execute("BEGIN").ok());
-    ASSERT_TRUE(
-        s->Execute("CREATE TABLE ephemeral (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE ephemeral (id INT PRIMARY KEY)").ok());
     ephem_tid = db->catalog()
                     ->View(s->active_txn())
                     .GetTable("public", "ephemeral")
@@ -736,8 +745,8 @@ TEST(TransactionalDdlTest,
     auto s = db->CreateSession();
 
     EXPECT_EQ(QueryTextScalar(s.get(), "SELECT b FROM t WHERE id = 1"), "new");
-    EXPECT_EQ(
-        QueryInt4Scalar(s.get(), "SELECT id FROM other_tbl WHERE x = 22"), 1);
+    EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT id FROM other_tbl WHERE x = 22"),
+              1);
 
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (50)").ok());
     EXPECT_EQ(CollectCommittedKeylessRowIds(db->engine(), keyless_tid),
@@ -765,16 +774,15 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
   ASSERT_TRUE(s->Execute("BEGIN").ok());
   ASSERT_TRUE(
       s->Execute("CREATE TABLE vis_t (id INT PRIMARY KEY, score INT)").ok());
-  ASSERT_TRUE(
-      s->Execute("CREATE INDEX idx_vis_score ON vis_t(score)").ok());
+  ASSERT_TRUE(s->Execute("CREATE INDEX idx_vis_score ON vis_t(score)").ok());
 
   // 1. `pg_class` exposes uncommitted `vis_t`, `vis_t_pkey`, and `idx_vis_score`.
-  QueryResult cls = MustExecOne(
-      s.get(),
-      "SELECT relname, relkind, relhasindex, relnatts "
-      "FROM pg_catalog.pg_class "
-      "WHERE relname IN ('vis_t', 'vis_t_pkey', 'idx_vis_score') "
-      "ORDER BY relname");
+  QueryResult cls =
+      MustExecOne(s.get(),
+                  "SELECT relname, relkind, relhasindex, relnatts "
+                  "FROM pg_catalog.pg_class "
+                  "WHERE relname IN ('vis_t', 'vis_t_pkey', 'idx_vis_score') "
+                  "ORDER BY relname");
   ASSERT_EQ(cls.rows.size(), 3u);
   EXPECT_EQ(cls.rows[0][0].GetText(), "idx_vis_score");
   EXPECT_EQ(cls.rows[0][1].GetText(), "i");
@@ -787,16 +795,15 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
 
   // 2. `'vis_t'::regclass` & `'idx_vis_score'::regclass` resolve uncommitted OIDs
   //    and match `pg_attribute`, `pg_index`, and `pg_get_indexdef`.
-  const int64_t vis_oid =
-      QueryInt8Scalar(s.get(), "SELECT 'vis_t'::regclass");
+  const int64_t vis_oid = QueryInt8Scalar(s.get(), "SELECT 'vis_t'::regclass");
   EXPECT_GT(vis_oid, 16384);
 
-  QueryResult attrs = MustExecOne(
-      s.get(),
-      "SELECT attnum, attname, atttypid "
-      "FROM pg_catalog.pg_attribute "
-      "WHERE attrelid = 'vis_t'::regclass AND attnum > 0 "
-      "ORDER BY attnum");
+  QueryResult attrs =
+      MustExecOne(s.get(),
+                  "SELECT attnum, attname, atttypid "
+                  "FROM pg_catalog.pg_attribute "
+                  "WHERE attrelid = 'vis_t'::regclass AND attnum > 0 "
+                  "ORDER BY attnum");
   ASSERT_EQ(attrs.rows.size(), 2u);
   EXPECT_EQ(attrs.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(attrs.rows[0][1].GetText(), "id");
@@ -805,14 +812,14 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
   EXPECT_EQ(attrs.rows[1][1].GetText(), "score");
   EXPECT_EQ(attrs.rows[1][2].GetInt8(), 23);
 
-  QueryResult idxs = MustExecOne(
-      s.get(),
-      "SELECT c.relname, i.indisprimary, i.indisunique, "
-      "       pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) "
-      "FROM pg_catalog.pg_index i "
-      "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
-      "WHERE i.indrelid = 'vis_t'::regclass "
-      "ORDER BY i.indisprimary DESC, c.relname");
+  QueryResult idxs =
+      MustExecOne(s.get(),
+                  "SELECT c.relname, i.indisprimary, i.indisunique, "
+                  "       pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) "
+                  "FROM pg_catalog.pg_index i "
+                  "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
+                  "WHERE i.indrelid = 'vis_t'::regclass "
+                  "ORDER BY i.indisprimary DESC, c.relname");
   ASSERT_EQ(idxs.rows.size(), 2u);
   EXPECT_EQ(idxs.rows[0][0].GetText(), "vis_t_pkey");
   EXPECT_TRUE(idxs.rows[0][1].GetBool());
@@ -820,14 +827,13 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
             "CREATE UNIQUE INDEX vis_t_pkey ON public.vis_t USING btree (id)");
   EXPECT_EQ(idxs.rows[1][0].GetText(), "idx_vis_score");
   EXPECT_FALSE(idxs.rows[1][1].GetBool());
-  EXPECT_EQ(
-      idxs.rows[1][3].GetText(),
-      "CREATE INDEX idx_vis_score ON public.vis_t USING btree (score)");
-  EXPECT_EQ(
-      QueryTextScalar(
-          s.get(),
-          "SELECT pg_catalog.pg_get_indexdef('idx_vis_score'::regclass, 0, true)"),
-      "CREATE INDEX idx_vis_score ON public.vis_t USING btree (score)");
+  EXPECT_EQ(idxs.rows[1][3].GetText(),
+            "CREATE INDEX idx_vis_score ON public.vis_t USING btree (score)");
+  EXPECT_EQ(QueryTextScalar(
+                s.get(),
+                "SELECT pg_catalog.pg_get_indexdef('idx_vis_score'::regclass, "
+                "0, true)"),
+            "CREATE INDEX idx_vis_score ON public.vis_t USING btree (score)");
 
   // 3. `SAVEPOINT` -> `CREATE TABLE vis_t2` -> `ROLLBACK TO` removes `vis_t2`
   //    from `pg_class` while preserving `vis_t` and `idx_vis_score`.
@@ -858,17 +864,15 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
                 "SELECT COUNT(*) FROM pg_catalog.pg_class "
                 "WHERE relname IN ('vis_t', 'vis_t_pkey', 'idx_vis_score')"),
             0);
-  EXPECT_EQ(QueryInt8Scalar(
-                s.get(),
-                "SELECT COUNT(*) FROM pg_catalog.pg_attribute "
-                "WHERE attrelid = " +
-                    std::to_string(vis_oid)),
+  EXPECT_EQ(QueryInt8Scalar(s.get(),
+                            "SELECT COUNT(*) FROM pg_catalog.pg_attribute "
+                            "WHERE attrelid = " +
+                                std::to_string(vis_oid)),
             0);
-  EXPECT_EQ(QueryInt8Scalar(
-                s.get(),
-                "SELECT COUNT(*) FROM pg_catalog.pg_index "
-                "WHERE indrelid = " +
-                    std::to_string(vis_oid)),
+  EXPECT_EQ(QueryInt8Scalar(s.get(),
+                            "SELECT COUNT(*) FROM pg_catalog.pg_index "
+                            "WHERE indrelid = " +
+                                std::to_string(vis_oid)),
             0);
   EXPECT_EQ(s->Execute("SELECT 'vis_t'::regclass").status().sql_state(),
             SqlState::UNDEFINED_TABLE);
@@ -882,14 +886,14 @@ TEST(TransactionalDdlTest,
      Area6LockUpgradeAdminViewsDeadlocksTimeoutAndCancel) {
   ScopedTempDir tmp("rocksql_p23_area6_concurrency_deadlocks_test");
   auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
-  auto s1 = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "ddl_s1", ""});
-  auto s2 = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "ddl_s2", ""});
-  auto s3 = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "ddl_s3", ""});
-  auto obs = db->CreateSession(SessionInitInfo{
-      0, 0, "rocksql", "rocksql", "ddl_obs", ""});
+  auto s1 = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "ddl_s1", ""});
+  auto s2 = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "ddl_s2", ""});
+  auto s3 = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "ddl_s3", ""});
+  auto obs = db->CreateSession(
+      SessionInitInfo{0, 0, "rocksql", "rocksql", "ddl_obs", ""});
 
   ASSERT_TRUE(
       s1->Execute("CREATE TABLE upg_base (id INT PRIMARY KEY, v INT NOT NULL)")
@@ -1039,8 +1043,7 @@ TEST(TransactionalDdlTest,
 
     const char* win_idx = (first_done == 1) ? "dual_idx_2" : "dual_idx_1";
     const char* lose_idx = (first_done == 1) ? "dual_idx_1" : "dual_idx_2";
-    ASSERT_TRUE(
-        obs->Execute(std::string("DROP INDEX ") + win_idx).ok());
+    ASSERT_TRUE(obs->Execute(std::string("DROP INDEX ") + win_idx).ok());
     EXPECT_EQ(obs->Execute(std::string("DROP INDEX ") + lose_idx)
                   .status()
                   .sql_state(),
@@ -1152,8 +1155,7 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
-    ASSERT_TRUE(
-        s2->Execute("CREATE INDEX lt_ddl_idx ON upg_base (v)").ok());
+    ASSERT_TRUE(s2->Execute("CREATE INDEX lt_ddl_idx ON upg_base (v)").ok());
     ASSERT_TRUE(s2->Execute("COMMIT").ok());
     ASSERT_TRUE(obs->Execute("DROP INDEX lt_ddl_idx").ok());
   }
@@ -1245,7 +1247,8 @@ TEST(TransactionalDdlTest,
       ASSERT_TRUE(s1->Execute("BEGIN").ok());
       ASSERT_TRUE(
           s1->Execute("CREATE TABLE after_ddl (id INT PRIMARY KEY)").ok());
-      auto st_res = s1->Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      auto st_res =
+          s1->Execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
       EXPECT_FALSE(st_res.ok());
       EXPECT_EQ(st_res.status().sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
       EXPECT_EQ(s1->TransactionStatusChar(), 'E');
@@ -1264,8 +1267,7 @@ TEST(TransactionalDdlTest,
               .ok());
       ASSERT_TRUE(s1->Execute("INSERT INTO rr_t VALUES (1, 100)").ok());
 
-      ASSERT_TRUE(
-          s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+      ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
       EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM rr_t WHERE id = 1"),
                 100);
       ASSERT_TRUE(s2->Execute("INSERT INTO rr_t VALUES (2, 200)").ok());
@@ -1299,11 +1301,9 @@ TEST(TransactionalDdlTest,
       EXPECT_NE(rc_plan.find("IndexScan"), std::string::npos) << rc_plan;
       EXPECT_NE(rc_plan.find("idx_rc"), std::string::npos) << rc_plan;
       for (int i = 1; i <= 4; ++i) {
-        EXPECT_EQ(
-            QueryInt4Scalar(obs.get(),
-                            "SELECT id FROM rr_t WHERE v = " +
-                                std::to_string(i * 100)),
-            i);
+        EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT id FROM rr_t WHERE v = " +
+                                                 std::to_string(i * 100)),
+                  i);
       }
     }
 
@@ -1380,8 +1380,7 @@ TEST(TransactionalDdlTest,
       // `SsiManager::State::cv`, so `s1`'s DDL upgrades immediately!
       const auto t0 = std::chrono::steady_clock::now();
       ASSERT_TRUE(
-          s1->Execute("CREATE TABLE ser_ddl (id INT PRIMARY KEY, x INT)")
-              .ok());
+          s1->Execute("CREATE TABLE ser_ddl (id INT PRIMARY KEY, x INT)").ok());
       ASSERT_TRUE(s1->Execute("INSERT INTO ser_ddl VALUES (1, 42)").ok());
       ASSERT_TRUE(s1->Execute("COMMIT").ok());
       EXPECT_LT(std::chrono::steady_clock::now() - t0,
@@ -1482,9 +1481,9 @@ TEST(TransactionalDdlTest,
       EXPECT_EQ(s1->TransactionStatusChar(), 'I');
       std::string raw_meta_val;
       EXPECT_FALSE(db->engine()
-                       ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(doomed_tid),
-                                        std::numeric_limits<uint64_t>::max(),
-                                        &raw_meta_val)
+                       ->GetAtTimestamp(
+                           KeyCodec::EncodeMetaTableKey(doomed_tid),
+                           std::numeric_limits<uint64_t>::max(), &raw_meta_val)
                        .value());
     }
 
@@ -1510,8 +1509,8 @@ TEST(TransactionalDdlTest,
               .ok());
       ASSERT_TRUE(s1->Execute("DROP INDEX IF EXISTS nonexistent_idx").ok());
 
-      ASSERT_TRUE(s1->Execute("INSERT INTO ro_base VALUES (1, 10), (2, 20)")
-                      .ok());
+      ASSERT_TRUE(
+          s1->Execute("INSERT INTO ro_base VALUES (1, 10), (2, 20)").ok());
       ASSERT_TRUE(s1->Execute("DROP INDEX idx_ro_v").ok());
       ASSERT_TRUE(
           s1->Execute("CREATE UNIQUE INDEX idx_ro_v ON ro_base(v)").ok());
@@ -1545,8 +1544,8 @@ TEST(TransactionalDdlTest,
       // 9c. Cancelled `DEFERRABLE` safe-snapshot wait + `ROLLBACK TO SAVEPOINT`
       //     recovery re-acquiring shared `txn_schema_lock_`.
       ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
-      EXPECT_EQ(
-          QueryInt4Scalar(s1.get(), "SELECT v FROM def_t WHERE id = 1"), 10);
+      EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM def_t WHERE id = 1"),
+                10);
 
       ASSERT_TRUE(
           s_ro->Execute(
@@ -1576,8 +1575,8 @@ TEST(TransactionalDdlTest,
       ASSERT_TRUE(s_ro->Execute("ROLLBACK TO SAVEPOINT sp_def_recover").ok());
       EXPECT_EQ(s_ro->TransactionStatusChar(), 'T');
       ASSERT_TRUE(s1->Execute("COMMIT").ok());
-      EXPECT_EQ(
-          QueryInt4Scalar(s_ro.get(), "SELECT v FROM def_t WHERE id = 1"), 10);
+      EXPECT_EQ(QueryInt4Scalar(s_ro.get(), "SELECT v FROM def_t WHERE id = 1"),
+                10);
       ASSERT_TRUE(s_ro->Execute("COMMIT").ok());
 
       // 9d. Abrupt `~Session()` disconnect while holding exclusive
@@ -1587,8 +1586,7 @@ TEST(TransactionalDdlTest,
         auto ephemeral_sess = db->CreateSession();
         ASSERT_TRUE(ephemeral_sess->Execute("BEGIN").ok());
         ASSERT_TRUE(
-            ephemeral_sess
-                ->Execute("CREATE TABLE disc_t (id INT PRIMARY KEY)")
+            ephemeral_sess->Execute("CREATE TABLE disc_t (id INT PRIMARY KEY)")
                 .ok());
         ASSERT_TRUE(
             ephemeral_sess->Execute("INSERT INTO disc_t VALUES (1)").ok());
@@ -1622,8 +1620,7 @@ TEST(TransactionalDdlTest,
 
   ASSERT_TRUE(
       s_ddl->Execute("CREATE TABLE t_alt (id INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(
-      s_ddl->Execute("INSERT INTO t_alt VALUES (1, 10), (2, 20)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO t_alt VALUES (1, 10), (2, 20)").ok());
 
   ASSERT_TRUE(
       s_ddl->Execute("CREATE TABLE t_drop (id INT PRIMARY KEY, v INT)").ok());
@@ -1654,8 +1651,7 @@ TEST(TransactionalDdlTest,
 
   // Pin `s_rr` under `REPEATABLE READ` via unrelated `anchor` (no MDL on the
   // target tables).
-  ASSERT_TRUE(
-      s_rr->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  ASSERT_TRUE(s_rr->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
   EXPECT_EQ(QueryInt8Scalar(s_rr.get(), "SELECT COUNT(*) FROM anchor"), 1);
 
   // Execute all 5 concurrent DDLs on `s_ddl` strictly after `s_rr.read_ts()`.
@@ -1803,9 +1799,8 @@ TEST(TransactionalDdlTest,
 
   std::promise<Result<std::vector<QueryResult>>> drop_promise;
   auto drop_future = drop_promise.get_future();
-  std::thread drop_thread([&]() {
-    drop_promise.set_value(s_ddl->Execute("DROP TABLE moved_t"));
-  });
+  std::thread drop_thread(
+      [&]() { drop_promise.set_value(s_ddl->Execute("DROP TABLE moved_t")); });
 
   // `s_ddl`'s `DROP TABLE moved_t` MUST block on `AccessExclusiveLock` because
   // `s_rr` dual-locked `moved_t` with `AccessShareLock`.
@@ -1833,25 +1828,30 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(
         s_ddl->Execute("ALTER TABLE cap_t ADD COLUMN " + col + " INT DEFAULT 1")
             .ok());
-    ASSERT_TRUE(
-        s_ddl->Execute("ALTER TABLE cap_t DROP COLUMN " + col).ok());
+    ASSERT_TRUE(s_ddl->Execute("ALTER TABLE cap_t DROP COLUMN " + col).ok());
     auto tbl_now = db->catalog()->GetTable("public", "cap_t").value();
     EXPECT_LE(tbl_now->schema_history.size(), kMaxSchemaHistoryVersions);
   }
   // 129 ADD + 129 DROP = 258 evolutions: 257th triggered forced rewrite, so
   // `schema_history` holds at most 1 entry (`258 - 257 = 1`) and row `(1, 9)`
   // survived intact.
-  EXPECT_LE(db->catalog()->GetTable("public", "cap_t").value()->schema_history.size(),
-            1u);
-  EXPECT_EQ(QueryInt4Scalar(s_ddl.get(), "SELECT v FROM cap_t WHERE id = 1"), 9);
+  EXPECT_LE(
+      db->catalog()->GetTable("public", "cap_t").value()->schema_history.size(),
+      1u);
+  EXPECT_EQ(QueryInt4Scalar(s_ddl.get(), "SELECT v FROM cap_t WHERE id = 1"),
+            9);
 
   ASSERT_TRUE(
       s_ddl->Execute("ALTER TABLE cap_t ADD COLUMN extra INT DEFAULT 3").ok());
-  EXPECT_FALSE(
-      db->catalog()->GetTable("public", "cap_t").value()->schema_history.empty());
+  EXPECT_FALSE(db->catalog()
+                   ->GetTable("public", "cap_t")
+                   .value()
+                   ->schema_history.empty());
   ASSERT_TRUE(s_ddl->Execute("TRUNCATE TABLE cap_t").ok());
-  EXPECT_TRUE(
-      db->catalog()->GetTable("public", "cap_t").value()->schema_history.empty());
+  EXPECT_TRUE(db->catalog()
+                  ->GetTable("public", "cap_t")
+                  .value()
+                  ->schema_history.empty());
 
   // 4. Concurrent `REPEATABLE READ` prepared queries running alongside a
   //    concurrent DDL thread creating/dropping unrelated tables and adding an
@@ -1862,13 +1862,14 @@ TEST(TransactionalDdlTest,
       s_ddl->Execute("CREATE TABLE pc_t (id INT PRIMARY KEY, k INT NOT NULL)")
           .ok());
   ASSERT_TRUE(
-      s_ddl->Execute("INSERT INTO pc_t SELECT g, g FROM generate_series(1, 500) AS g")
+      s_ddl
+          ->Execute(
+              "INSERT INTO pc_t SELECT g, g FROM generate_series(1, 500) AS g")
           .ok());
   ASSERT_TRUE(s_ddl->Execute("ANALYZE pc_t").ok());
 
   auto s_q = db->CreateSession();
-  ASSERT_TRUE(
-      s_q->Parse("q_pc", "SELECT id FROM pc_t WHERE k = $1", {}).ok());
+  ASSERT_TRUE(s_q->Parse("q_pc", "SELECT id FROM pc_t WHERE k = $1", {}).ok());
 
   std::atomic<bool> ddl_done{false};
   std::thread ddl_worker([&]() {
@@ -1891,8 +1892,7 @@ TEST(TransactionalDdlTest,
        ++iter) {
     ASSERT_TRUE(s_q->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
     const int target_k = (iter % 500) + 1;
-    ASSERT_TRUE(
-        s_q->BindText("", "q_pc", {std::to_string(target_k)}).ok());
+    ASSERT_TRUE(s_q->BindText("", "q_pc", {std::to_string(target_k)}).ok());
     auto qr = s_q->ExecutePortal("", 0);
     ASSERT_TRUE(qr.ok()) << qr.status().message();
     ASSERT_EQ(qr.value().rows.size(), 1u);

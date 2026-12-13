@@ -217,11 +217,10 @@ Result<int64_t> BuildLocalTimestampFromParts(int32_t year, int32_t month,
                          "timestamp out of range");
   }
 
-  const int64_t tod_usecs =
-      (static_cast<int64_t>(hour) * 3600LL +
-       static_cast<int64_t>(minute) * 60LL) *
-          kUsecsPerSec +
-      sec_usecs;
+  const int64_t tod_usecs = (static_cast<int64_t>(hour) * 3600LL +
+                             static_cast<int64_t>(minute) * 60LL) *
+                                kUsecsPerSec +
+                            sec_usecs;
 
   int64_t total = 0;
   if (__builtin_add_overflow(day_usecs, tod_usecs, &total)) {
@@ -410,16 +409,16 @@ constexpr std::array<const char*, 12> kMonthNames = {
     "January", "February", "March",     "April",   "May",      "June",
     "July",    "August",   "September", "October", "November", "December"};
 
-constexpr std::array<const char*, 12> kMonthAbbr = {
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+constexpr std::array<const char*, 12> kMonthAbbr = {"Jan", "Feb", "Mar", "Apr",
+                                                    "May", "Jun", "Jul", "Aug",
+                                                    "Sep", "Oct", "Nov", "Dec"};
 
 constexpr std::array<const char*, 7> kDayNames = {
     "Sunday",   "Monday", "Tuesday", "Wednesday",
     "Thursday", "Friday", "Saturday"};
 
-constexpr std::array<const char*, 7> kDayAbbr = {
-    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+constexpr std::array<const char*, 7> kDayAbbr = {"Sun", "Mon", "Tue", "Wed",
+                                                 "Thu", "Fri", "Sat"};
 
 std::string ApplyCaseAndPad(std::string_view src, bool upper, bool lower,
                             size_t pad_width, bool fill_mode) {
@@ -657,9 +656,9 @@ std::string FormatTemporalToChar(std::string_view pattern,
 std::string FormatIntervalToChar(std::string_view pattern,
                                  const PgInterval& iv) {
   const bool neg_time = (iv.usecs < 0);
-  const uint64_t abs_u =
-      neg_time ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
-               : static_cast<uint64_t>(iv.usecs);
+  const uint64_t abs_u = neg_time
+                             ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
+                             : static_cast<uint64_t>(iv.usecs);
   constexpr uint64_t kHourUs = 3600ULL * static_cast<uint64_t>(kUsecsPerSec);
   constexpr uint64_t kMinUs = 60ULL * static_cast<uint64_t>(kUsecsPerSec);
   constexpr uint64_t kSecUs = static_cast<uint64_t>(kUsecsPerSec);

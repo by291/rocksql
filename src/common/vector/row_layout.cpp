@@ -177,8 +177,9 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
 
   if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
         using StorageT = typename TypeTraits<T>::VectorStorageType;
-        cmp = tuple_data_detail::CompareNonNullFixed<T>(tuple_data_detail::ReadPod<StorageT>(lhs_cell),
-                                     tuple_data_detail::ReadPod<StorageT>(rhs_cell));
+        cmp = tuple_data_detail::CompareNonNullFixed<T>(
+            tuple_data_detail::ReadPod<StorageT>(lhs_cell),
+            tuple_data_detail::ReadPod<StorageT>(rhs_cell));
       })) {
     return is_desc ? -cmp : cmp;
   }
@@ -197,8 +198,9 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
       }
     }
 
-    cmp = tuple_data_detail::CompareUnsignedBytes(CompactStringSlot::ReadView(lhs_cell),
-                               CompactStringSlot::ReadView(rhs_cell));
+    cmp = tuple_data_detail::CompareUnsignedBytes(
+        CompactStringSlot::ReadView(lhs_cell),
+        CompactStringSlot::ReadView(rhs_cell));
   } else if (tid == TypeId::JSONB) {
     // Never short-circuit JSONB on raw byte length or prefix because `1` and
     // `1.0` have distinct raw bytes/lengths yet compare equal.
@@ -208,8 +210,10 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
     const std::string_view lhs_sv = CompactStringSlot::ReadView(lhs_cell);
     const std::string_view rhs_sv = CompactStringSlot::ReadView(rhs_cell);
     if (lhs_sv != rhs_sv) {
-      const Value a = tuple_data_detail::DecodeCompactComposite(types_[col], lhs_sv);
-      const Value b = tuple_data_detail::DecodeCompactComposite(types_[col], rhs_sv);
+      const Value a =
+          tuple_data_detail::DecodeCompactComposite(types_[col], lhs_sv);
+      const Value b =
+          tuple_data_detail::DecodeCompactComposite(types_[col], rhs_sv);
       cmp = CompareNonNullPgValues(a, b);
     }
   }
@@ -227,15 +231,17 @@ int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
   int cmp = 0;
   if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
         using StorageT = typename TypeTraits<T>::VectorStorageType;
-        cmp = tuple_data_detail::CompareNonNullFixed<T>(tuple_data_detail::ReadPod<StorageT>(lhs_cell),
-                                     tuple_data_detail::ReadPod<StorageT>(rhs_cell));
+        cmp = tuple_data_detail::CompareNonNullFixed<T>(
+            tuple_data_detail::ReadPod<StorageT>(lhs_cell),
+            tuple_data_detail::ReadPod<StorageT>(rhs_cell));
       })) {
     return cmp;
   }
 
   if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
-    return tuple_data_detail::CompareUnsignedBytes(CompactStringSlot::ReadView(lhs_cell),
-                                CompactStringSlot::ReadView(rhs_cell));
+    return tuple_data_detail::CompareUnsignedBytes(
+        CompactStringSlot::ReadView(lhs_cell),
+        CompactStringSlot::ReadView(rhs_cell));
   }
   if (tid == TypeId::JSONB) {
     return jsonb::CompareBinary(CompactStringSlot::ReadView(lhs_cell),
@@ -247,9 +253,10 @@ int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
     if (lhs_sv == rhs_sv) {
       return 0;
     }
-    const Value a = tuple_data_detail::DecodeCompactComposite(types_[lhs_col], lhs_sv);
-    const Value b =
-        tuple_data_detail::DecodeCompactComposite(rhs_layout.types_[rhs_col], rhs_sv);
+    const Value a =
+        tuple_data_detail::DecodeCompactComposite(types_[lhs_col], lhs_sv);
+    const Value b = tuple_data_detail::DecodeCompactComposite(
+        rhs_layout.types_[rhs_col], rhs_sv);
     return CompareNonNullPgValues(a, b);
   }
   return 0;
@@ -587,12 +594,13 @@ void RowLayout::EncodeSortPrefix16(
 
 int RowLayout::CompareVectorsToCompactRow(
     std::span<const Vector> key_vecs, size_t row_idx,
-    const uint8_t* compact_row,
-    std::span<const SortOrderSpec> order_specs, size_t col_offset) const {
+    const uint8_t* compact_row, std::span<const SortOrderSpec> order_specs,
+    size_t col_offset) const {
   for (size_t c = 0; c < order_specs.size(); ++c) {
     const size_t col = col_offset + c;
     const TypeId tid = types_[col].id;
-    const bool lhs_null = (tid == TypeId::SQL_NULL) || key_vecs[c].IsNull(row_idx);
+    const bool lhs_null =
+        (tid == TypeId::SQL_NULL) || key_vecs[c].IsNull(row_idx);
     const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, col);
     if (lhs_null && rhs_null) {
       continue;
@@ -610,20 +618,22 @@ int RowLayout::CompareVectorsToCompactRow(
 
     if (!VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
           using StorageT = typename TypeTraits<T>::VectorStorageType;
-          cmp = tuple_data_detail::CompareNonNullFixed<T>(tuple_data_detail::ReadVectorFixed<T>(v, row_idx),
-                                       tuple_data_detail::ReadPod<StorageT>(rhs_cell));
+          cmp = tuple_data_detail::CompareNonNullFixed<T>(
+              tuple_data_detail::ReadVectorFixed<T>(v, row_idx),
+              tuple_data_detail::ReadPod<StorageT>(rhs_cell));
         })) {
       if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
-        cmp = tuple_data_detail::CompareUnsignedBytes(tuple_data_detail::ReadVectorVarLen(v, row_idx),
-                                   CompactStringSlot::ReadView(rhs_cell));
+        cmp = tuple_data_detail::CompareUnsignedBytes(
+            tuple_data_detail::ReadVectorVarLen(v, row_idx),
+            CompactStringSlot::ReadView(rhs_cell));
       } else if (tid == TypeId::JSONB) {
-        cmp = jsonb::CompareBinary(tuple_data_detail::ReadVectorVarLen(v, row_idx),
-                                   CompactStringSlot::ReadView(rhs_cell));
+        cmp = jsonb::CompareBinary(
+            tuple_data_detail::ReadVectorVarLen(v, row_idx),
+            CompactStringSlot::ReadView(rhs_cell));
       } else if (types_[col].IsComposite()) {
         const Value a = v.GetValue(row_idx);
-        const Value b =
-            tuple_data_detail::DecodeCompactComposite(types_[col],
-                                   CompactStringSlot::ReadView(rhs_cell));
+        const Value b = tuple_data_detail::DecodeCompactComposite(
+            types_[col], CompactStringSlot::ReadView(rhs_cell));
         cmp = CompareNonNullPgValues(a, b);
       }
     }
@@ -640,7 +650,8 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
                                     bool is_desc, bool nulls_first) {
   const TypeId tid = lhs.type().id;
   const bool lhs_null = (tid == TypeId::SQL_NULL) || lhs.IsNull(lhs_row);
-  const bool rhs_null = (rhs.type().id == TypeId::SQL_NULL) || rhs.IsNull(rhs_row);
+  const bool rhs_null =
+      (rhs.type().id == TypeId::SQL_NULL) || rhs.IsNull(rhs_row);
   if (lhs_null && rhs_null) {
     return 0;
   }
@@ -653,24 +664,26 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
 
   int cmp = 0;
   if (!VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
-        cmp = tuple_data_detail::CompareNonNullFixed<T>(tuple_data_detail::ReadVectorFixed<T>(lhs, lhs_row),
-                                     tuple_data_detail::ReadVectorFixed<T>(rhs, rhs_row));
+        cmp = tuple_data_detail::CompareNonNullFixed<T>(
+            tuple_data_detail::ReadVectorFixed<T>(lhs, lhs_row),
+            tuple_data_detail::ReadVectorFixed<T>(rhs, rhs_row));
       })) {
     if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
-      cmp = tuple_data_detail::CompareUnsignedBytes(tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
-                                 tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
+      cmp = tuple_data_detail::CompareUnsignedBytes(
+          tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
+          tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::JSONB) {
-      cmp = jsonb::CompareBinary(tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
-                                 tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
+      cmp = jsonb::CompareBinary(
+          tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
+          tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::ARRAY || tid == TypeId::STRUCT) {
-      cmp = CompareNonNullPgValues(lhs.GetValue(lhs_row),
-                                   rhs.GetValue(rhs_row));
+      cmp =
+          CompareNonNullPgValues(lhs.GetValue(lhs_row), rhs.GetValue(rhs_row));
     }
   }
 
   return is_desc ? -cmp : cmp;
 }
-
 
 // =============================================================================
 // RowLayout Equality (Vector-to-Compact & Compact-to-Compact)
@@ -707,8 +720,9 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
     bool eq = true;
     if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
           using StorageT = typename TypeTraits<T>::VectorStorageType;
-          eq = tuple_data_detail::EqualNonNullFixed<T>(tuple_data_detail::ReadPod<StorageT>(slot),
-                                    tuple_data_detail::ReadVectorFixed<T>(vec, vec_row));
+          eq = tuple_data_detail::EqualNonNullFixed<T>(
+              tuple_data_detail::ReadPod<StorageT>(slot),
+              tuple_data_detail::ReadVectorFixed<T>(vec, vec_row));
         })) {
       if (!eq) {
         return false;
@@ -717,7 +731,8 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
     }
 
     if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
-      const std::string_view rhs_sv = tuple_data_detail::ReadVectorVarLen(vec, vec_row);
+      const std::string_view rhs_sv =
+          tuple_data_detail::ReadVectorVarLen(vec, vec_row);
       const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
       if (lhs_len != rhs_sv.size()) {
         return false;
@@ -734,13 +749,14 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
         return false;
       }
     } else if (tid == TypeId::JSONB) {
-      if (jsonb::CompareBinary(CompactStringSlot::ReadView(slot),
-                               tuple_data_detail::ReadVectorVarLen(vec, vec_row)) != 0) {
+      if (jsonb::CompareBinary(
+              CompactStringSlot::ReadView(slot),
+              tuple_data_detail::ReadVectorVarLen(vec, vec_row)) != 0) {
         return false;
       }
     } else if (types_[c].IsComposite()) {
-      const Value a =
-          tuple_data_detail::DecodeCompactComposite(types_[c], CompactStringSlot::ReadView(slot));
+      const Value a = tuple_data_detail::DecodeCompactComposite(
+          types_[c], CompactStringSlot::ReadView(slot));
       const Value b = vec.GetValue(vec_row);
       if (CompareNonNullPgValues(a, b) != 0) {
         return false;
@@ -777,8 +793,9 @@ bool RowLayout::EqualCompactRowRangeToUnified(
     bool eq = true;
     if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
           using StorageT = typename TypeTraits<T>::VectorStorageType;
-          eq = tuple_data_detail::EqualNonNullFixed<T>(tuple_data_detail::ReadPod<StorageT>(slot),
-                                    fmt.GetData<StorageT>()[phys]);
+          eq = tuple_data_detail::EqualNonNullFixed<T>(
+              tuple_data_detail::ReadPod<StorageT>(slot),
+              fmt.GetData<StorageT>()[phys]);
         })) {
       if (!eq) {
         return false;
@@ -809,8 +826,8 @@ bool RowLayout::EqualCompactRowRangeToUnified(
         return false;
       }
     } else if (types_[c].IsComposite()) {
-      const Value a =
-          tuple_data_detail::DecodeCompactComposite(types_[c], CompactStringSlot::ReadView(slot));
+      const Value a = tuple_data_detail::DecodeCompactComposite(
+          types_[c], CompactStringSlot::ReadView(slot));
       // `Vector::GetValue` expects the *logical* row index `vec_row` (not
       // `phys`) so `DICTIONARY`-sliced `ARRAY`/`STRUCT` vectors apply `sel_`
       // exactly once.
@@ -851,8 +868,9 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
     bool eq = true;
     if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
           using StorageT = typename TypeTraits<T>::VectorStorageType;
-          eq = tuple_data_detail::EqualNonNullFixed<T>(tuple_data_detail::ReadPod<StorageT>(lhs_slot),
-                                    tuple_data_detail::ReadPod<StorageT>(rhs_slot));
+          eq = tuple_data_detail::EqualNonNullFixed<T>(
+              tuple_data_detail::ReadPod<StorageT>(lhs_slot),
+              tuple_data_detail::ReadPod<StorageT>(rhs_slot));
         })) {
       if (!eq) {
         return false;
@@ -892,8 +910,10 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
       const std::string_view lhs_sv = CompactStringSlot::ReadView(lhs_slot);
       const std::string_view rhs_sv = CompactStringSlot::ReadView(rhs_slot);
       if (lhs_sv != rhs_sv) {
-        const Value a = tuple_data_detail::DecodeCompactComposite(types_[c], lhs_sv);
-        const Value b = tuple_data_detail::DecodeCompactComposite(types_[c], rhs_sv);
+        const Value a =
+            tuple_data_detail::DecodeCompactComposite(types_[c], lhs_sv);
+        const Value b =
+            tuple_data_detail::DecodeCompactComposite(types_[c], rhs_sv);
         if (CompareNonNullPgValues(a, b) != 0) {
           return false;
         }

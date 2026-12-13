@@ -55,14 +55,15 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
     std::vector<LogicalType> outer_types, std::vector<LogicalType> inner_types,
     std::vector<LogicalType> output_types,
     std::shared_ptr<const TableCatalogEntry> inner_table,
-    PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+    PhysicalIndexScanSpec inner_spec,
+    std::vector<uint32_t> inner_projected_cols,
     std::unique_ptr<PhysicalExpr> inner_residual_filter,
-    std::unique_ptr<PhysicalExpr> residual_condition, double estimated_outer_rows,
-    MaterializedRowCountFn outer_row_count_fn, Transaction* txn,
-    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+    std::unique_ptr<PhysicalExpr> residual_condition,
+    double estimated_outer_rows, MaterializedRowCountFn outer_row_count_fn,
+    Transaction* txn, const ExecContext* exec_ctx,
+    detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* inlj_plan_node,
-    const PhysicalPlanNode* inner_plan_node,
-    AdaptiveJoinCostSpec cost_spec,
+    const PhysicalPlanNode* inner_plan_node, AdaptiveJoinCostSpec cost_spec,
     std::vector<RuntimeFilterProbeSpec> inner_rf_probes)
     : join_type_(join_type),
       output_outer_first_(output_outer_first),
@@ -84,7 +85,9 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
       cost_spec_(cost_spec),
       inner_rf_probes_(std::move(inner_rf_probes)) {}
 
-AdaptiveInljProbeOp::~AdaptiveInljProbeOp() { Close(); }
+AdaptiveInljProbeOp::~AdaptiveInljProbeOp() {
+  Close();
+}
 
 void AdaptiveInljProbeOp::Close() noexcept {
   if (closed_) {
@@ -135,9 +138,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
                 ? std::max(1.0,
                            static_cast<double>(inner_live.EffectiveRowCount()))
                 : cost_spec_.default_table_rows;
-        const double inner_row_width =
-            ::rocksql::EstimateTableRowWidthBytes(*inner_table_,
-                                                  inner_live.base);
+        const double inner_row_width = ::rocksql::EstimateTableRowWidthBytes(
+            *inner_table_, inner_live.base);
 
         const AdaptiveJoinCostSpec& cp = cost_spec_;
         const PhysicalIndexScanRange& rng = inner_spec_.ranges[0];
@@ -181,9 +183,9 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
                                       : cp.inlj_range_probe_setup_cost;
         const double inlj_cost = actual_outer * (setup_cost + inner_rows_cost);
 
-        const uint64_t work_mem_bytes =
-            (exec_ctx_ != nullptr) ? exec_ctx_->config.work_mem_bytes
-                                   : kDefaultWorkMemBytes;
+        const uint64_t work_mem_bytes = (exec_ctx_ != nullptr)
+                                            ? exec_ctx_->config.work_mem_bytes
+                                            : kDefaultWorkMemBytes;
         const double est_build_bytes = inner_rows * inner_row_width;
         const double spill_extra =
             (est_build_bytes > static_cast<double>(work_mem_bytes))
@@ -196,16 +198,17 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
 
         if (hj_cost < inlj_cost * kAqeInljCostSavingsRatio) {
           should_switch = true;
-          RSQL_LOG(EXEC, INFO, "aqe_inlj_to_hashjoin",
-                   KV("table_id", inner_table_->table_id),
-                   KV("table", inner_table_->table_name),
-                   KV("actual_outer", *actual_outer_opt),
-                   KV("est_outer", LogFixed2{estimated_outer_rows_}),
-                   KV("inner_rows", LogFixed2{inner_rows}),
-                   KV("inlj_cost", LogFixed2{inlj_cost}),
-                   KV("hj_cost", LogFixed2{hj_cost}),
-                   KV("est_build_bytes", static_cast<uint64_t>(est_build_bytes)),
-                   KV("work_mem_bytes", work_mem_bytes));
+          RSQL_LOG(
+              EXEC, INFO, "aqe_inlj_to_hashjoin",
+              KV("table_id", inner_table_->table_id),
+              KV("table", inner_table_->table_name),
+              KV("actual_outer", *actual_outer_opt),
+              KV("est_outer", LogFixed2{estimated_outer_rows_}),
+              KV("inner_rows", LogFixed2{inner_rows}),
+              KV("inlj_cost", LogFixed2{inlj_cost}),
+              KV("hj_cost", LogFixed2{hj_cost}),
+              KV("est_build_bytes", static_cast<uint64_t>(est_build_bytes)),
+              KV("work_mem_bytes", work_mem_bytes));
           RecordFlightEvent(LogComp::EXEC, FlightEvent::AQE_INLJ_TO_HJ,
                             static_cast<int64_t>(inner_table_->table_id),
                             static_cast<int64_t>(*actual_outer_opt),
@@ -413,8 +416,9 @@ void AdaptiveInljProbeOp::RemapHashJoinOutput(const DataChunk& hj_chunk,
 Result<OperatorResult> AdaptiveInljProbeOp::Execute(const DataChunk& input,
                                                     DataChunk* output) {
   if (output == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "AdaptiveInljProbeOp::Execute called with null output");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "AdaptiveInljProbeOp::Execute called with null output");
   }
   if (!decided_) {
     if (Status st = EnsureModeDecided(); !st.ok()) {

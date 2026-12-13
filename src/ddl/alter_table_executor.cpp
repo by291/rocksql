@@ -231,14 +231,15 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
     if (!cur.columns[*col_idx].nullable) {
       return Status::Ok();
     }
-    if (Status st =
-            GuardPostSnapshotWrites(*catalog, cur.table_id, *txn, "SET NOT NULL");
+    if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
+                                            "SET NOT NULL");
         !st.ok()) {
       return st;
     }
 
     if (Status st = StreamValidateTableRows(
-            cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+            cur, *txn, exec_ctx,
+            [&](std::span<const Value> row) -> Status {
               if (row[*col_idx].IsNull()) {
                 return Status::Errorf(
                     SqlState::NOT_NULL_VIOLATION,
@@ -315,9 +316,9 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
                             cname, cur.table_name);
     }
   } else {
-    cname = PickAutoName(used, cur.table_name + "_check",
-                         /*check_relation_ns=*/false, cat_view,
-                         cur.schema_name);
+    cname =
+        PickAutoName(used, cur.table_name + "_check",
+                     /*check_relation_ns=*/false, cat_view, cur.schema_name);
   }
 
   auto bound_chk_res =
@@ -342,10 +343,12 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
   BuildTableTypes(cur, &full_types, &full_indices, &user_types);
 
   if (Status st = StreamValidateTableRows(
-          cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+          cur, *txn, exec_ctx,
+          [&](std::span<const Value> row) -> Status {
             auto eval_res = EvalSingleRowExpr(
                 *phys_chk_res.value(), user_types,
-                std::span<const Value>(row.data(), user_types.size()), exec_ctx);
+                std::span<const Value>(row.data(), user_types.size()),
+                exec_ctx);
             if (!eval_res.ok()) {
               return eval_res.status();
             }
@@ -480,8 +483,8 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
       const std::vector<Value>& row = dec.value();
 
       (void)detail::EncodePkFromRowValues(cur, row, &pk_vals);
-      detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          write_sid, new_idx, row, pk_vals);
+      detail::EncodedIndexRecord rec =
+          detail::EncodeIndexRecordFromRow(write_sid, new_idx, row, pk_vals);
       if (rec.is_unique_non_null) {
         auto dup_res = txn->HasPendingStatementWrite(rec.key);
         if (!dup_res.ok()) {
@@ -558,7 +561,8 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
   }
 
   if (Status st = StreamValidateTableRows(
-          cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+          cur, *txn, exec_ctx,
+          [&](std::span<const Value> row) -> Status {
             return VerifyChildRowMatchesParentFk(cur, fk, *parent_ptr, row,
                                                  *txn, exec_ctx);
           });
@@ -630,9 +634,9 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                             "relation \"{}\" already exists", pk_name);
     }
   } else {
-    pk_name = PickAutoName(used, cur.table_name + "_pkey",
-                           /*check_relation_ns=*/true, cat_view,
-                           cur.schema_name);
+    pk_name =
+        PickAutoName(used, cur.table_name + "_pkey",
+                     /*check_relation_ns=*/true, cat_view, cur.schema_name);
   }
 
   if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
@@ -652,8 +656,8 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
     updated.columns[pk_idx].nullable = false;
   }
 
-  auto transform = [&](std::span<const Value> old_row)
-      -> Result<std::vector<Value>> {
+  auto transform =
+      [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
     for (uint32_t pk_idx : new_pk_indices) {
       if (old_row[pk_idx].IsNull()) {
         return Status::Errorf(
@@ -662,9 +666,9 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
             cur.columns[pk_idx].name, cur.table_name);
       }
     }
-    return std::vector<Value>(old_row.begin(),
-                              old_row.begin() +
-                                  static_cast<std::ptrdiff_t>(user_cnt));
+    return std::vector<Value>(
+        old_row.begin(),
+        old_row.begin() + static_cast<std::ptrdiff_t>(user_cnt));
   };
 
   return StreamRewritePkChangingTable(cur, std::move(updated), transform,
@@ -681,8 +685,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
   for (size_t i = 0; i < cur.check_constraints.size(); ++i) {
     if (cur.check_constraints[i].name == target) {
       TableCatalogEntry updated = cur;
-      updated.check_constraints.erase(
-          updated.check_constraints.begin() + static_cast<std::ptrdiff_t>(i));
+      updated.check_constraints.erase(updated.check_constraints.begin() +
+                                      static_cast<std::ptrdiff_t>(i));
       return catalog->StageTableMutationInTxn(
           txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
           {});
@@ -693,8 +697,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
   for (size_t i = 0; i < cur.foreign_keys.size(); ++i) {
     if (cur.foreign_keys[i].name == target) {
       TableCatalogEntry updated = cur;
-      updated.foreign_keys.erase(
-          updated.foreign_keys.begin() + static_cast<std::ptrdiff_t>(i));
+      updated.foreign_keys.erase(updated.foreign_keys.begin() +
+                                 static_cast<std::ptrdiff_t>(i));
       return catalog->StageTableMutationInTxn(
           txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
           {});
@@ -709,15 +713,15 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       const uint32_t dropped_iid = idx.index_id;
 
       auto dep_pred = [&](const ForeignKeyConstraintDef& fk) {
-        return !Catalog::HasCoveringUniqueKey(
-            cur, fk.ref_col_ids, /*excluded_index_id=*/dropped_iid,
-            /*exclude_pk=*/false);
+        return !Catalog::HasCoveringUniqueKey(cur, fk.ref_col_ids,
+                                              /*excluded_index_id=*/dropped_iid,
+                                              /*exclude_pk=*/false);
       };
-      if (Status st = AuditOrCascadeIncomingFks(
-              cur, dep_pred, act.cascade,
-              "constraint \"" + target + "\" on table \"" + cur.table_name +
-                  "\"",
-              catalog, txn, &updated);
+      if (Status st = AuditOrCascadeIncomingFks(cur, dep_pred, act.cascade,
+                                                "constraint \"" + target +
+                                                    "\" on table \"" +
+                                                    cur.table_name + "\"",
+                                                catalog, txn, &updated);
           !st.ok()) {
         return st;
       }
@@ -759,8 +763,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
     AppendHiddenRowIdMetadata(&updated);
     const uint32_t tid = updated.table_id;
 
-    auto transform = [&](std::span<const Value> old_row)
-        -> Result<std::vector<Value>> {
+    auto transform =
+        [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
       auto rid_res = catalog->AllocateRowId(tid, txn);
       if (!rid_res.ok()) {
         return rid_res.status();
@@ -815,8 +819,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 //         (clean no-op if already disabled).
 Status HandleSetOrResetRelOptions(
     const TableCatalogEntry& cur, const ast::AlterTableAction& act,
-    const ddl::DdlContext& ctx, bool pure_reloptions_stmt,
-    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx,
+    const ddl::DdlContext& ctx, bool pure_reloptions_stmt, Catalog* catalog,
+    Transaction* txn, const ExecContext* exec_ctx,
     std::optional<ddl::PrebuiltColumnarBackfill>* out_prebuilt) {
   const bool is_reset =
       (act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS);
@@ -897,13 +901,11 @@ Status HandleSetOrResetRelOptions(
 
   // Case 2: Enable or Re-Configure.
   const ColumnarCompression target_compression =
-      opts.columnar_compression.value_or(
-          currently_enabled ? cur.columnar_replica->compression
-                            : ColumnarCompression::ZSTD);
-  const uint32_t target_rg_rows =
-      opts.columnar_row_group_rows.value_or(
-          currently_enabled ? cur.columnar_replica->row_group_target_rows
-                            : 65536u);
+      opts.columnar_compression.value_or(currently_enabled
+                                             ? cur.columnar_replica->compression
+                                             : ColumnarCompression::ZSTD);
+  const uint32_t target_rg_rows = opts.columnar_row_group_rows.value_or(
+      currently_enabled ? cur.columnar_replica->row_group_target_rows : 65536u);
 
   if (currently_enabled &&
       cur.columnar_replica->compression == target_compression &&
@@ -972,10 +974,13 @@ Status HandleSetOrResetRelOptions(
 
     // 3. Stream committed rows at `backfill_read_ts` into immutable `.pax`
     //    segments + atomic `manifest.pb` under `<data_dir>/columnar/r_<new_rid>/`.
-    auto table_for_backfill = std::make_shared<const TableCatalogEntry>(updated);
+    auto table_for_backfill =
+        std::make_shared<const TableCatalogEntry>(updated);
     std::function<Status()> cancel_check;
     if (exec_ctx != nullptr) {
-      cancel_check = [exec_ctx]() { return exec_ctx->CheckCancelled(); };
+      cancel_check = [exec_ctx]() {
+        return exec_ctx->CheckCancelled();
+      };
     }
 
     if (Status build_st = ctx.columnar_manager->PrebuildReplicaSnapshotToDir(
@@ -1093,8 +1098,8 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
   if (rel.kind == ResolvedRelationKind::VIEW ||
       rel.kind == ResolvedRelationKind::SEQUENCE ||
       rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
-    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
-                          "\"{}\" is not a table", stmt.table_name);
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE, "\"{}\" is not a table",
+                          stmt.table_name);
   }
   if (rel.kind == ResolvedRelationKind::NONE || rel.table == nullptr) {
     if (stmt.if_exists) {
@@ -1118,8 +1123,8 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     return st;
   }
 
-  ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false,
-                                                  txn->start_pg_usecs());
+  ExecContext effective_ctx =
+      BuildDdlExecContext(ctx, /*allow_parallel=*/false, txn->start_pg_usecs());
   effective_ctx.config.txn = txn;
   effective_ctx.services.catalog = catalog;
 
@@ -1170,8 +1175,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
       case ast::AlterTableActionKind::SET_NOT_NULL:
       case ast::AlterTableActionKind::DROP_NOT_NULL:
-        act_st =
-            HandleSetOrDropNotNull(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleSetOrDropNotNull(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_CHECK:
@@ -1187,8 +1191,8 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         break;
 
       case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
-        act_st = HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx,
-                                     &stats);
+        act_st =
+            HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx, &stats);
         break;
 
       case ast::AlterTableActionKind::DROP_CONSTRAINT:
@@ -1197,13 +1201,13 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         break;
 
       case ast::AlterTableActionKind::ADD_COLUMN:
-        act_st = HandleAddColumn(cur, act, catalog, txn, &effective_ctx,
-                                 &stats);
+        act_st =
+            HandleAddColumn(cur, act, catalog, txn, &effective_ctx, &stats);
         break;
 
       case ast::AlterTableActionKind::DROP_COLUMN:
-        act_st = HandleDropColumn(cur, act, catalog, txn, &effective_ctx,
-                                  &stats);
+        act_st =
+            HandleDropColumn(cur, act, catalog, txn, &effective_ctx, &stats);
         break;
 
       case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
@@ -1224,10 +1228,9 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     }
   }
 
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - start_tp)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start_tp)
+                                .count();
   RSQL_LOG(AUDIT, INFO, "ddl_alter_table", KV("conn_id", ctx.conn_id),
            KV("txn_id", txn->txn_id()), KV("in_txn", ctx.in_explicit_txn),
            KV("table_id", initial_tbl->table_id),

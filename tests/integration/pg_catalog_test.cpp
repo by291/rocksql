@@ -73,29 +73,29 @@ std::string ExplainText(Session* s, std::string_view sql) {
   return out;
 }
 
-TEST(PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes) {
+TEST(PgCatalogTest,
+     VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes) {
   ScopedTempDir dir("rocksql_m4_pg_catalog_tables_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
-  ASSERT_TRUE(s->Execute(
-                   "CREATE TABLE users ("
-                   "  id INT PRIMARY KEY,"
-                   "  name TEXT NOT NULL,"
-                   "  balance NUMERIC(10, 2),"
-                   "  created_on DATE,"
-                   "  active BOOLEAN"
-                   ");"
-                   "CREATE TABLE logs (msg TEXT);"
-                   "CREATE TABLE plain (x INT);"
-                   "CREATE UNIQUE INDEX idx_users_name ON users (name);"
-                   "CREATE INDEX idx_logs_msg_desc ON logs (msg DESC);")
+  ASSERT_TRUE(s->Execute("CREATE TABLE users ("
+                         "  id INT PRIMARY KEY,"
+                         "  name TEXT NOT NULL,"
+                         "  balance NUMERIC(10, 2),"
+                         "  created_on DATE,"
+                         "  active BOOLEAN"
+                         ");"
+                         "CREATE TABLE logs (msg TEXT);"
+                         "CREATE TABLE plain (x INT);"
+                         "CREATE UNIQUE INDEX idx_users_name ON users (name);"
+                         "CREATE INDEX idx_logs_msg_desc ON logs (msg DESC);")
                   .ok());
 
   // 1. pg_namespace contains pg_catalog (11) and public (2200).
-  QueryResult ns = MustExecOne(
-      s.get(),
-      "SELECT oid, nspname, nspowner FROM pg_catalog.pg_namespace ORDER BY oid");
+  QueryResult ns = MustExecOne(s.get(),
+                               "SELECT oid, nspname, nspowner FROM "
+                               "pg_catalog.pg_namespace ORDER BY oid");
   ASSERT_EQ(ns.rows.size(), 2u);
   EXPECT_EQ(ns.rows[0][0].GetInt8(), 11);
   EXPECT_EQ(ns.rows[0][1].GetText(), "pg_catalog");
@@ -106,8 +106,7 @@ TEST(PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes)
 
   // 2. pg_am contains heap (2) and btree (403).
   QueryResult am = MustExecOne(
-      s.get(),
-      "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid");
+      s.get(), "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid");
   ASSERT_EQ(am.rows.size(), 2u);
   EXPECT_EQ(am.rows[0][0].GetInt8(), 2);
   EXPECT_EQ(am.rows[0][1].GetText(), "heap");
@@ -129,11 +128,11 @@ TEST(PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes)
   EXPECT_TRUE(coll.rows[0][4].GetBool());
 
   // 4. pg_type exposes all 8 RockSQL data types with exact PostgreSQL OIDs.
-  QueryResult types = MustExecOne(
-      s.get(),
-      "SELECT oid, typname FROM pg_catalog.pg_type "
-      "WHERE oid IN (16, 20, 23, 25, 701, 1082, 1114, 1700) "
-      "ORDER BY oid");
+  QueryResult types =
+      MustExecOne(s.get(),
+                  "SELECT oid, typname FROM pg_catalog.pg_type "
+                  "WHERE oid IN (16, 20, 23, 25, 701, 1082, 1114, 1700) "
+                  "ORDER BY oid");
   ASSERT_EQ(types.rows.size(), 8u);
   EXPECT_EQ(types.rows[0][0].GetInt8(), 16);
   EXPECT_EQ(types.rows[0][1].GetText(), "bool");
@@ -153,10 +152,10 @@ TEST(PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes)
   EXPECT_EQ(types.rows[7][1].GetText(), "numeric");
 
   // 5. pg_class exposes user tables (relkind='r') and indexes (relkind='i').
-  QueryResult cls = MustExecOne(
-      s.get(),
-      "SELECT oid, relname, relkind, relam, relnatts, relhasindex, relnamespace "
-      "FROM pg_catalog.pg_class ORDER BY oid");
+  QueryResult cls = MustExecOne(s.get(),
+                                "SELECT oid, relname, relkind, relam, "
+                                "relnatts, relhasindex, relnamespace "
+                                "FROM pg_catalog.pg_class ORDER BY oid");
   // Expected:
   //   16385:      users (r, am=2, natts=5, hasindex=true)
   //   16386:      logs  (r, am=2, natts=1, hasindex=true)
@@ -223,19 +222,19 @@ TEST(PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes)
   EXPECT_EQ(u_attrs.rows[2][3].GetInt4(), ((10 << 16) | 2) + 4);
   EXPECT_FALSE(u_attrs.rows[2][4].GetBool());
 
-  QueryResult logs_attrs = MustExecOne(
-      s.get(),
-      "SELECT attnum, attname FROM pg_catalog.pg_attribute "
-      "WHERE attrelid = 16386 ORDER BY attnum");
+  QueryResult logs_attrs =
+      MustExecOne(s.get(),
+                  "SELECT attnum, attname FROM pg_catalog.pg_attribute "
+                  "WHERE attrelid = 16386 ORDER BY attnum");
   ASSERT_EQ(logs_attrs.rows.size(), 1u);
   EXPECT_EQ(logs_attrs.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(logs_attrs.rows[0][1].GetText(), "msg");
 
   // 7. pg_index exposes explicit PK + secondary indexes accurately.
-  QueryResult idx = MustExecOne(
-      s.get(),
-      "SELECT indexrelid, indrelid, indnatts, indisunique, indisprimary, indkey "
-      "FROM pg_catalog.pg_index ORDER BY indexrelid");
+  QueryResult idx = MustExecOne(s.get(),
+                                "SELECT indexrelid, indrelid, indnatts, "
+                                "indisunique, indisprimary, indkey "
+                                "FROM pg_catalog.pg_index ORDER BY indexrelid");
   ASSERT_EQ(idx.rows.size(), 3u);
   EXPECT_EQ(idx.rows[0][0].GetInt8(), 100000001);
   EXPECT_EQ(idx.rows[0][1].GetInt8(), 16385);
@@ -283,21 +282,22 @@ TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
-  ASSERT_TRUE(s->Execute(
-                   "CREATE TABLE users ("
-                   "  id INT PRIMARY KEY,"
-                   "  name TEXT NOT NULL,"
-                   "  balance NUMERIC(10, 2)"
-                   ");"
-                   "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT);"
-                   "CREATE UNIQUE INDEX idx_users_name ON users (name);")
-                  .ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE users ("
+                 "  id INT PRIMARY KEY,"
+                 "  name TEXT NOT NULL,"
+                 "  balance NUMERIC(10, 2)"
+                 ");"
+                 "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT);"
+                 "CREATE UNIQUE INDEX idx_users_name ON users (name);")
+          .ok());
 
   // 1. Exact PG 18 psql `\dt` query shape.
   QueryResult dt = MustExecOne(
       s.get(),
       "SELECT n.nspname as \"Schema\", c.relname as \"Name\", "
-      "  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' "
+      "  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned "
+      "table' "
       "       ELSE c.relkind END as \"Type\", "
       "  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\" "
       "FROM pg_catalog.pg_class c "
@@ -326,7 +326,8 @@ TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
       "SELECT c.oid, n.nspname, c.relname "
       "FROM pg_catalog.pg_class c "
       "     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-      "WHERE c.relname OPERATOR(pg_catalog.~) '^(users)$' COLLATE pg_catalog.default "
+      "WHERE c.relname OPERATOR(pg_catalog.~) '^(users)$' COLLATE "
+      "pg_catalog.default "
       "  AND pg_catalog.pg_table_is_visible(c.oid) "
       "ORDER BY 2, 3");
   ASSERT_EQ(lookup.rows.size(), 1u);
@@ -342,9 +343,11 @@ TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
       "  pg_catalog.format_type(a.atttypid, a.atttypmod), "
       "  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) "
       "   FROM pg_catalog.pg_attrdef d "
-      "   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), "
+      "   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND "
+      "a.atthasdef), "
       "  a.attnotnull, "
-      "  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t "
+      "  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type "
+      "t "
       "   WHERE c.oid = a.attcollation AND t.oid = a.atttypid "
       "     AND a.attcollation <> t.typcollation) AS attcollation, "
       "  a.attidentity, "
@@ -379,7 +382,8 @@ TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
       "SELECT c2.relname, i.indisprimary, i.indisunique, "
       "  pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), "
       "  pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) "
-      "FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i "
+      "FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index "
+      "i "
       "WHERE c.oid = '16385' AND c.oid = i.indrelid AND i.indexrelid = c2.oid "
       "ORDER BY i.indisprimary DESC, c2.relname");
   ASSERT_EQ(idxs.rows.size(), 2u);
@@ -405,22 +409,22 @@ TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT); "
-                 "INSERT INTO items VALUES (1, 'Alpha'), (2, 'beta-2'), (3, NULL);")
+      s->Execute(
+           "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT); "
+           "INSERT INTO items VALUES (1, 'Alpha'), (2, 'beta-2'), (3, NULL);")
           .ok());
 
   // Regex operators ~, !~, ~*, !~*, NULL handling, and OPERATOR(pg_catalog.~).
-  QueryResult rx = MustExecOne(
-      s.get(),
-      "SELECT "
-      "  'hello world' ~ 'wor', "
-      "  'hello' ~ '^H', "
-      "  'hello' ~* '^H', "
-      "  'hello' !~ '^H', "
-      "  'hello' !~* '^H', "
-      "  'abc' OPERATOR(pg_catalog.~) '^a', "
-      "  NULL ~ 'a', "
-      "  'a' ~ NULL");
+  QueryResult rx = MustExecOne(s.get(),
+                               "SELECT "
+                               "  'hello world' ~ 'wor', "
+                               "  'hello' ~ '^H', "
+                               "  'hello' ~* '^H', "
+                               "  'hello' !~ '^H', "
+                               "  'hello' !~* '^H', "
+                               "  'abc' OPERATOR(pg_catalog.~) '^a', "
+                               "  NULL ~ 'a', "
+                               "  'a' ~ NULL");
   ASSERT_EQ(rx.rows.size(), 1u);
   EXPECT_TRUE(rx.rows[0][0].GetBool());
   EXPECT_FALSE(rx.rows[0][1].GetBool());
@@ -532,39 +536,38 @@ TEST(PgCatalogTest,
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
-  ASSERT_TRUE(
-      s->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT);"
-                 "CREATE TABLE t2 (id INT PRIMARY KEY);")
-          .ok());
+  ASSERT_TRUE(s->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT);"
+                         "CREATE TABLE t2 (id INT PRIMARY KEY);")
+                  .ok());
 
   // Unqualified lookup works cleanly.
-  QueryResult ns_unqual = MustExecOne(
-      s.get(), "SELECT nspname FROM pg_namespace ORDER BY oid");
+  QueryResult ns_unqual =
+      MustExecOne(s.get(), "SELECT nspname FROM pg_namespace ORDER BY oid");
   ASSERT_EQ(ns_unqual.rows.size(), 2u);
   EXPECT_EQ(ns_unqual.rows[0][0].GetText(), "pg_catalog");
   EXPECT_EQ(ns_unqual.rows[1][0].GetText(), "public");
 
   // CTE shadows unqualified virtual table name while pg_catalog.* stays intact.
-  QueryResult cte_shadow = MustExecOne(
-      s.get(),
-      "WITH pg_namespace AS (SELECT 'cte_ns' AS nspname) "
-      "SELECT nspname FROM pg_namespace");
+  QueryResult cte_shadow =
+      MustExecOne(s.get(),
+                  "WITH pg_namespace AS (SELECT 'cte_ns' AS nspname) "
+                  "SELECT nspname FROM pg_namespace");
   ASSERT_EQ(cte_shadow.rows.size(), 1u);
   EXPECT_EQ(cte_shadow.rows[0][0].GetText(), "cte_ns");
 
-  EXPECT_EQ(
-      MustExecOne(s.get(), "SELECT COUNT(*) FROM pg_catalog.pg_namespace")
-          .rows[0][0]
-          .GetInt8(),
-      2);
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT COUNT(*) FROM pg_catalog.pg_namespace")
+                .rows[0][0]
+                .GetInt8(),
+            2);
 
   // User table in public shadows unqualified pg_catalog table name.
   ASSERT_TRUE(
-      s->Execute("CREATE TABLE pg_tablespace (id INT PRIMARY KEY, spcname TEXT);"
-                 "INSERT INTO pg_tablespace VALUES (1, 'user_ts');")
+      s->Execute(
+           "CREATE TABLE pg_tablespace (id INT PRIMARY KEY, spcname TEXT);"
+           "INSERT INTO pg_tablespace VALUES (1, 'user_ts');")
           .ok());
-  QueryResult pub_shadow = MustExecOne(
-      s.get(), "SELECT spcname FROM pg_tablespace");
+  QueryResult pub_shadow =
+      MustExecOne(s.get(), "SELECT spcname FROM pg_tablespace");
   ASSERT_EQ(pub_shadow.rows.size(), 1u);
   EXPECT_EQ(pub_shadow.rows[0][0].GetText(), "user_ts");
   EXPECT_EQ(
@@ -592,11 +595,12 @@ TEST(PgCatalogTest,
                 .rows[0][0]
                 .GetInt8(),
             7);
-  QueryResult idx_def = MustExecOne(
-      s.get(),
-      "SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) "
-      "FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
-      "WHERE c.relname = 'idx_t1_v'");
+  QueryResult idx_def =
+      MustExecOne(s.get(),
+                  "SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) "
+                  "FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON "
+                  "c.oid = i.indexrelid "
+                  "WHERE c.relname = 'idx_t1_v'");
   ASSERT_EQ(idx_def.rows.size(), 1u);
   EXPECT_EQ(idx_def.rows[0][0].GetText(),
             "CREATE INDEX idx_t1_v ON public.t1 USING btree (v)");
@@ -653,10 +657,10 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
 
   // 1. Custom PK constraint name + table rename preserving implicit `<old>_pkey`.
   ASSERT_TRUE(
-      s->Execute(
-           "CREATE TABLE custom_pk_t (a INT, b INT, CONSTRAINT my_custom_pk PRIMARY KEY (a, b));"
-           "CREATE TABLE orig_tbl (id INT PRIMARY KEY, code INT UNIQUE);"
-           "ALTER TABLE orig_tbl RENAME TO renamed_tbl;")
+      s->Execute("CREATE TABLE custom_pk_t (a INT, b INT, CONSTRAINT "
+                 "my_custom_pk PRIMARY KEY (a, b));"
+                 "CREATE TABLE orig_tbl (id INT PRIMARY KEY, code INT UNIQUE);"
+                 "ALTER TABLE orig_tbl RENAME TO renamed_tbl;")
           .ok());
 
   QueryResult pk_class = MustExecOne(
@@ -666,13 +670,13 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
       "ORDER BY relname");
   ASSERT_EQ(pk_class.rows.size(), 2u);
   EXPECT_EQ(pk_class.rows[0][0].GetText(), "my_custom_pk");
-  EXPECT_EQ(
-      pk_class.rows[0][1].GetText(),
-      "CREATE UNIQUE INDEX my_custom_pk ON public.custom_pk_t USING btree (a, b)");
+  EXPECT_EQ(pk_class.rows[0][1].GetText(),
+            "CREATE UNIQUE INDEX my_custom_pk ON public.custom_pk_t USING "
+            "btree (a, b)");
   EXPECT_EQ(pk_class.rows[1][0].GetText(), "orig_tbl_pkey");
-  EXPECT_EQ(
-      pk_class.rows[1][1].GetText(),
-      "CREATE UNIQUE INDEX orig_tbl_pkey ON public.renamed_tbl USING btree (id)");
+  EXPECT_EQ(pk_class.rows[1][1].GetText(),
+            "CREATE UNIQUE INDEX orig_tbl_pkey ON public.renamed_tbl USING "
+            "btree (id)");
 
   QueryResult pk_con = MustExecOne(
       s.get(),
@@ -692,9 +696,11 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
            "  pa INT, pb INT, "
            "  rcode INT, "
            "  rid1 INT, rid2 INT, rid3 INT, "
-           "  CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES custom_pk_t (a, b) "
+           "  CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES custom_pk_t "
+           "(a, b) "
            "    ON UPDATE CASCADE ON DELETE RESTRICT, "
-           "  CONSTRAINT fk_uq FOREIGN KEY (rcode) REFERENCES renamed_tbl (code) "
+           "  CONSTRAINT fk_uq FOREIGN KEY (rcode) REFERENCES renamed_tbl "
+           "(code) "
            "    ON UPDATE SET NULL ON DELETE SET DEFAULT, "
            "  CONSTRAINT fk_na FOREIGN KEY (rid1) REFERENCES renamed_tbl (id)"
            ");")
@@ -703,7 +709,8 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
   QueryResult fks = MustExecOne(
       s.get(),
       "SELECT c.conname, c.contype, c.conrelid, c.confrelid, c.conindid, "
-      "       c.confupdtype, c.confdeltype, c.confmatchtype, c.conkey, c.confkey, "
+      "       c.confupdtype, c.confdeltype, c.confmatchtype, c.conkey, "
+      "c.confkey, "
       "       pg_get_constraintdef(c.oid), p.relname "
       "FROM pg_constraint c "
       "JOIN pg_class p ON p.oid = c.confrelid "
@@ -754,19 +761,18 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
-  ASSERT_TRUE(s->Execute(
-                   "CREATE SCHEMA s1;"
-                   "CREATE SCHEMA s2;"
-                   "CREATE TABLE public.t (id INT PRIMARY KEY, val TEXT);"
-                   "CREATE TABLE s1.t (id INT PRIMARY KEY, val TEXT);"
-                   "CREATE VIEW s1.v_t (vid, vval) AS SELECT id, val FROM s1.t;"
-                   "CREATE VIEW s2.v_only AS SELECT 42 AS answer;")
-                  .ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE SCHEMA s1;"
+                 "CREATE SCHEMA s2;"
+                 "CREATE TABLE public.t (id INT PRIMARY KEY, val TEXT);"
+                 "CREATE TABLE s1.t (id INT PRIMARY KEY, val TEXT);"
+                 "CREATE VIEW s1.v_t (vid, vval) AS SELECT id, val FROM s1.t;"
+                 "CREATE VIEW s2.v_only AS SELECT 42 AS answer;")
+          .ok());
 
   // 1. Live `pg_namespace` reflects pg_catalog (11), public (2200), s1, s2.
   QueryResult ns = MustExecOne(
-      s.get(),
-      "SELECT nspname, oid FROM pg_catalog.pg_namespace ORDER BY oid");
+      s.get(), "SELECT nspname, oid FROM pg_catalog.pg_namespace ORDER BY oid");
   ASSERT_EQ(ns.rows.size(), 4u);
   EXPECT_EQ(ns.rows[0][0].GetText(), "pg_catalog");
   EXPECT_EQ(ns.rows[0][1].GetInt8(), 11);
@@ -779,12 +785,12 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
 
   // 2. `pg_class` exposes views (`relkind = 'v'`) with accurate `relnamespace`
   //    joining cleanly with `pg_namespace`, and `pg_attribute` lists view cols.
-  QueryResult vcls = MustExecOne(
-      s.get(),
-      "SELECT n.nspname, c.relname, c.relkind, c.relnatts, c.oid "
-      "FROM pg_catalog.pg_class c "
-      "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-      "WHERE c.relkind = 'v' ORDER BY n.nspname, c.relname");
+  QueryResult vcls =
+      MustExecOne(s.get(),
+                  "SELECT n.nspname, c.relname, c.relkind, c.relnatts, c.oid "
+                  "FROM pg_catalog.pg_class c "
+                  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                  "WHERE c.relkind = 'v' ORDER BY n.nspname, c.relname");
   ASSERT_EQ(vcls.rows.size(), 2u);
   EXPECT_EQ(vcls.rows[0][0].GetText(), "s1");
   EXPECT_EQ(vcls.rows[0][1].GetText(), "v_t");
@@ -807,18 +813,18 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
 
   // 3. `pg_views` and `pg_get_viewdef(oid)` / `pg_get_viewdef(text)` reflect
   //    persisted canonical SQL definitions.
-  QueryResult pvs = MustExecOne(
-      s.get(),
-      "SELECT schemaname, viewname, viewowner, definition "
-      "FROM pg_catalog.pg_views ORDER BY schemaname, viewname");
+  QueryResult pvs =
+      MustExecOne(s.get(),
+                  "SELECT schemaname, viewname, viewowner, definition "
+                  "FROM pg_catalog.pg_views ORDER BY schemaname, viewname");
   ASSERT_EQ(pvs.rows.size(), 2u);
   EXPECT_EQ(pvs.rows[0][0].GetText(), "s1");
   EXPECT_EQ(pvs.rows[0][1].GetText(), "v_t");
   EXPECT_EQ(pvs.rows[0][2].GetText(), "rocksql");
   EXPECT_NE(pvs.rows[0][3].GetText().find("SELECT"), std::string::npos);
 
-  QueryResult vdef_oid = MustExecOne(
-      s.get(), "SELECT pg_get_viewdef('s1.v_t'::regclass)");
+  QueryResult vdef_oid =
+      MustExecOne(s.get(), "SELECT pg_get_viewdef('s1.v_t'::regclass)");
   EXPECT_EQ(vdef_oid.rows[0][0].GetText(), pvs.rows[0][3].GetText());
 
   QueryResult vdef_txt =
@@ -828,8 +834,9 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
   // 4. `current_schema()`, `current_schemas(bool)`, and `pg_table_is_visible`
   //    dynamically track `SET search_path` (never stale constant-folded!) and
   //    enforce schema shadowing.
-  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
-            "public");
+  EXPECT_EQ(
+      MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
+      "public");
   const Value cs_false_1 =
       MustExecOne(s.get(), "SELECT current_schemas(false)").rows[0][0];
   EXPECT_EQ(cs_false_1.Type(), LogicalType::Array(LogicalType{TypeId::TEXT}));
@@ -840,20 +847,24 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
   EXPECT_EQ(cs_true_1.ToPgText(), "{pg_catalog,public}");
 
   // Under default `search_path`: `public.t` is visible; `s1.t` & `s1.v_t` are not.
-  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
-                  .rows[0][0]
-                  .GetBool());
-  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
-                   .rows[0][0]
-                   .GetBool());
-  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
-                   .rows[0][0]
-                   .GetBool());
+  EXPECT_TRUE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  EXPECT_FALSE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  EXPECT_FALSE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
+          .rows[0][0]
+          .GetBool());
 
   // Switch `search_path = s1, public`: `s1.t` shadows `public.t`!
   ASSERT_TRUE(s->Execute("SET search_path = s1, public").ok());
-  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
-            "s1");
+  EXPECT_EQ(
+      MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
+      "s1");
   EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
                 .rows[0][0]
                 .ToPgText(),
@@ -862,15 +873,18 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
                 .rows[0][0]
                 .ToPgText(),
             "{pg_catalog,s1,public}");
-  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
-                  .rows[0][0]
-                  .GetBool());
-  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
-                  .rows[0][0]
-                  .GetBool());
-  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
-                   .rows[0][0]
-                   .GetBool());
+  EXPECT_TRUE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  EXPECT_TRUE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  EXPECT_FALSE(
+      MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
+          .rows[0][0]
+          .GetBool());
 
   // Empty effective search path (non-existent schema) -> `current_schema()` is NULL.
   ASSERT_TRUE(s->Execute("SET search_path = ghost_schema").ok());

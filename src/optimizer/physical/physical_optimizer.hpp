@@ -32,9 +32,8 @@ class PhysicalOptimizer {
   // Callback injected by `Planner::CreatePhysicalPlan` to pre-compile nested
   // `BoundSubqueryExpr::subquery` trees without introducing a circular
   // dependency from `src/optimizer/` back to `src/planner/planner.hpp`.
-  using SubqueryCompileFn =
-      Result<std::shared_ptr<const PhysicalPlanNode>> (*)(
-          const BoundSelect& subquery, const OptimizerContext& ctx);
+  using SubqueryCompileFn = Result<std::shared_ptr<const PhysicalPlanNode>> (*)(
+      const BoundSelect& subquery, const OptimizerContext& ctx);
 
   // Optimizes and lowers an already-optimized `LogicalPlanNode` tree into an
   // executable `PhysicalPlanNode` tree annotated with CBO `(rows, cost,

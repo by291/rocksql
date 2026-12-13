@@ -113,8 +113,8 @@ struct SpinTimer {
       return;
     }
 #endif
-    deadline_ = std::chrono::steady_clock::now() +
-                std::chrono::microseconds(spin_us_);
+    deadline_ =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us_);
   }
 
   [[nodiscard]] bool Expired() const noexcept {
@@ -437,8 +437,8 @@ void CooperativeScheduler::SyncSlowPathHintsLocked() noexcept {
   slow_hints_.yielded_total.store(
       yielded_general_threads_ + yielded_control_threads_,
       std::memory_order_seq_cst);
-  slow_hints_.exited_workers_pending.store(
-      exited_worker_ids_.empty() ? 0u : 1u, std::memory_order_seq_cst);
+  slow_hints_.exited_workers_pending.store(exited_worker_ids_.empty() ? 0u : 1u,
+                                           std::memory_order_seq_cst);
 }
 
 void CooperativeScheduler::IncrementTierCounterLocked(
@@ -517,10 +517,10 @@ size_t CooperativeScheduler::TierRunnableDemandLocked() const noexcept {
 
   const uint32_t l1_l2_claimed =
       active_l1_ + active_l2_ + yielded_l1_threads_ + yielded_l2_threads_;
-  const size_t l1_headroom = (l1_l2_claimed < interactive_max_cores_)
-                                 ? static_cast<size_t>(interactive_max_cores_ -
-                                                       l1_l2_claimed)
-                                 : 0;
+  const size_t l1_headroom =
+      (l1_l2_claimed < interactive_max_cores_)
+          ? static_cast<size_t>(interactive_max_cores_ - l1_l2_claimed)
+          : 0;
   const size_t l1_runnable = std::min(l1_headroom, l1_ring_.queued_count);
 
   const uint32_t l2_claimed = active_l2_ + yielded_l2_threads_;
@@ -957,10 +957,10 @@ bool CooperativeScheduler::FinishSpawnWorker(
   // `threads_mu_`, rate-limited so transient `EAGAIN`/`ENOMEM` storms cannot
   // flood the emergency sink.
   if (!spawn_ok) {
-    RSQL_LOG_EVERY_N_MS(GOVERNANCE, ERROR, 1000, "scheduler_thread_spawn_failed",
-                        KV("is_control", ticket.is_control),
-                        KV("is_core", ticket.is_core),
-                        KV("msg", static_cast<const char*>(spawn_err_buf)));
+    RSQL_LOG_EVERY_N_MS(
+        GOVERNANCE, ERROR, 1000, "scheduler_thread_spawn_failed",
+        KV("is_control", ticket.is_control), KV("is_core", ticket.is_core),
+        KV("msg", static_cast<const char*>(spawn_err_buf)));
   }
   return spawn_ok;
 }
@@ -1127,8 +1127,7 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
         ReleaseHandoffSlotLocked(handoff_slot_idx);
         ++idle_retirements_;
         exited_worker_ids_.push_back(worker_id);
-        slow_hints_.exited_workers_pending.store(1u,
-                                                 std::memory_order_seq_cst);
+        slow_hints_.exited_workers_pending.store(1u, std::memory_order_seq_cst);
         return;
       }
 
@@ -1192,16 +1191,18 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
           local_task();
         }
       } catch (const std::exception& ex) {
-        RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
-                 KV("worker_id", worker_id), KV("lane", "general"),
-                 KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+        RSQL_LOG(
+            GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
+            KV("worker_id", worker_id), KV("lane", "general"),
+            KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
       } catch (...) {
         RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
                  KV("worker_id", worker_id), KV("lane", "general"),
                  KV("msg", "unknown exception"));
       }
 
-      const WorkloadTier finish_tier = scheduler_detail::TlsState().current_tier;
+      const WorkloadTier finish_tier =
+          scheduler_detail::TlsState().current_tier;
       // Only `L0_OLTP` tasks arm the 1-shot direct-handoff spin; `L1`, `L2`,
       // `L0_TXN_CONTROL`, and mid-flight demoted tasks park immediately at 0%
       // CPU once their work drains.
@@ -1217,8 +1218,8 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
           (slow_hints_.slow_tier_runnable_count.load(
                std::memory_order_acquire) == 0u) &&
           (slow_hints_.yielded_total.load(std::memory_order_acquire) == 0u) &&
-          (slow_hints_.exited_workers_pending.load(
-               std::memory_order_acquire) == 0u);
+          (slow_hints_.exited_workers_pending.load(std::memory_order_acquire) ==
+           0u);
 
       bool need_slow_token_release = true;
       if (can_fast_finish) {

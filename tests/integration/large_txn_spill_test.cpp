@@ -65,9 +65,9 @@
 #include "common/vector/data_chunk.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -241,8 +241,8 @@ Status RunDmlSqlOnTxn(Database* db, Transaction* txn, std::string_view sql) {
   if (!log.ok()) {
     return log.status();
   }
-  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog()->View(),
-                                          txn->read_ts());
+  auto opt = Planner::OptimizeLogicalPlan(
+      std::move(log).value(), db->catalog()->View(), txn->read_ts());
   auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
   if (!phys.ok()) {
     return phys.status();
@@ -284,8 +284,8 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
     out.consume_status = log.status();
     return out;
   }
-  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog()->View(),
-                                          txn->read_ts());
+  auto opt = Planner::OptimizeLogicalPlan(
+      std::move(log).value(), db->catalog()->View(), txn->read_ts());
   auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
   if (!phys.ok()) {
     out.consume_status = phys.status();
@@ -372,19 +372,17 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
 
     {
       auto setup = db->CreateSession();
-      ASSERT_TRUE(
-          setup
-              ->Execute("CREATE TABLE t ("
-                        "id INT PRIMARY KEY, "
-                        "grp INT NOT NULL, "
-                        "val TEXT NOT NULL)")
-              .ok());
-      ASSERT_TRUE(
-          setup
-              ->Execute(BuildBulkIdGrpValInsertSql(
-                  "t", /*start_id=*/1, /*count=*/120, /*grp_mod=*/10,
-                  /*pad_len=*/160, "seed"))
-              .ok());
+      ASSERT_TRUE(setup
+                      ->Execute("CREATE TABLE t ("
+                                "id INT PRIMARY KEY, "
+                                "grp INT NOT NULL, "
+                                "val TEXT NOT NULL)")
+                      .ok());
+      ASSERT_TRUE(setup
+                      ->Execute(BuildBulkIdGrpValInsertSql(
+                          "t", /*start_id=*/1, /*count=*/120, /*grp_mod=*/10,
+                          /*pad_len=*/160, "seed"))
+                      .ok());
       EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
     }
 
@@ -399,16 +397,17 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     // contains spilled runs BEFORE the self-insert scan starts.
     ASSERT_TRUE(
         RunDmlSqlOnTxn(db.get(), txn.get(),
-                       BuildBulkIdGrpValInsertSql(
-                           "t", /*start_id=*/121, /*count=*/120, /*grp_mod=*/10,
-                           /*pad_len=*/160, "staged"))
+                       BuildBulkIdGrpValInsertSql("t", /*start_id=*/121,
+                                                  /*count=*/120, /*grp_mod=*/10,
+                                                  /*pad_len=*/160, "staged"))
             .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
 
     const TxnBufferStats after_committed_spill = txn->write_buffer_stats();
     EXPECT_TRUE(after_committed_spill.has_spilled);
     EXPECT_GE(after_committed_spill.spill_count, 1u);
-    EXPECT_LE(after_committed_spill.resident_mem_bytes, cfg.txn_buffer_spill_bytes);
+    EXPECT_LE(after_committed_spill.resident_mem_bytes,
+              cfg.txn_buffer_spill_bytes);
     EXPECT_GE(CountSpillFilesWithPrefix(spill_dir, "txn_"), 1u);
 
     // Construct `INSERT INTO t SELECT id + 1000, grp, val FROM t` physical plan.
@@ -419,8 +418,8 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
       scan_schema.push_back(ColumnSchema{table->columns[col_idx].name,
                                          table->columns[col_idx].type});
     }
-    auto seq_scan = std::make_unique<PhysicalSeqScanNode>(table, col_indices,
-                                                          scan_schema);
+    auto seq_scan =
+        std::make_unique<PhysicalSeqScanNode>(table, col_indices, scan_schema);
 
     std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
     proj_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
@@ -459,11 +458,12 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
       auto stmts = Parser::Parse("SELECT COUNT(*) FROM t");
       auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
       auto log = Planner::OptimizeLogicalPlan(
-          Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog()->View(),
-          txn->read_ts());
-      auto phys = Planner::CreatePhysicalPlan(*log.get(), db->catalog()->View());
-      auto exec =
-          PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), db->catalog());
+          Planner::CreateLogicalPlan(*bound.value()).value(),
+          db->catalog()->View(), txn->read_ts());
+      auto phys =
+          Planner::CreatePhysicalPlan(*log.get(), db->catalog()->View());
+      auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
+                                                 db->catalog());
       if (!exec.ok()) {
         return exec.status();
       }
@@ -485,9 +485,9 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     auto s = db->CreateSession();
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(
-        s->Execute(BuildBulkIdGrpValInsertSql(
-                       "t", /*start_id=*/2001, /*count=*/160, /*grp_mod=*/10,
-                       /*pad_len=*/160, "pre_idx"))
+        s->Execute(BuildBulkIdGrpValInsertSql("t", /*start_id=*/2001,
+                                              /*count=*/160, /*grp_mod=*/10,
+                                              /*pad_len=*/160, "pre_idx"))
             .ok());
     EXPECT_GE(CountSpillFilesWithPrefix(spill_dir, "txn_"), 1u);
 
@@ -530,10 +530,8 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
               64);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT MIN(id) FROM t"), 1);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT MAX(id) FROM t"), 2160);
-    EXPECT_EQ(
-        QueryInt4Scalar(s.get(), "SELECT grp FROM t WHERE id = 1125"), 5);
-    EXPECT_EQ(
-        QueryInt4Scalar(s.get(), "SELECT grp FROM t WHERE id = 2155"), 5);
+    EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT grp FROM t WHERE id = 1125"), 5);
+    EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT grp FROM t WHERE id = 2155"), 5);
   }
 }
 
@@ -541,7 +539,8 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
 // 2. PhysicalUpdate Streaming Fast Path & Spilled PK / UNIQUE Shift Slow Path
 // =============================================================================
 
-TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) {
+TEST(LargeTxnSpillTest,
+     PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) {
   ScopedTempDir tmp("rocksql_p34_physical_update_spill");
   const std::filesystem::path spill_dir = tmp.path / "tmp";
   const DbConfig cfg =
@@ -555,22 +554,20 @@ TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) 
     auto db = std::move(db_res).value();
     auto s = db->CreateSession();
 
-    ASSERT_TRUE(
-        s->Execute("CREATE TABLE t ("
-                   "id INT PRIMARY KEY, "
-                   "u INT NOT NULL, "
-                   "v INT NOT NULL, "
-                   "pad TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE t ("
+                           "id INT PRIMARY KEY, "
+                           "u INT NOT NULL, "
+                           "v INT NOT NULL, "
+                           "pad TEXT NOT NULL)")
+                    .ok());
     ASSERT_TRUE(s->Execute("CREATE UNIQUE INDEX idx_t_u ON t (u)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_t_v ON t (v)").ok());
 
     // Seed 600 rows across batches of 150 rows.
     for (int start = 1; start <= kRowCount; start += 150) {
-      ASSERT_TRUE(
-          s->Execute(BuildBulkFourColInsertSql("t", start, 150, /*pad_len=*/150,
-                                               "upd"))
-              .ok());
+      ASSERT_TRUE(s->Execute(BuildBulkFourColInsertSql("t", start, 150,
+                                                       /*pad_len=*/150, "upd"))
+                      .ok());
     }
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
 
@@ -591,7 +588,8 @@ TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) 
       EXPECT_EQ(CountSpillFilesWithPrefix(spill_dir, "upd_"), 0u);
 
       ASSERT_TRUE(fast_run.sink->Finalize().ok());
-      EXPECT_EQ(fast_run.sink->rows_updated(), static_cast<uint64_t>(kRowCount));
+      EXPECT_EQ(fast_run.sink->rows_updated(),
+                static_cast<uint64_t>(kRowCount));
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
       EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
@@ -606,8 +604,8 @@ TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) 
     EXPECT_EQ(QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t WHERE v = 2500"),
               0);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT id FROM t WHERE u = 250"), 250);
-    EXPECT_EQ(QueryInt8Scalar(
-                  s.get(), "SELECT COUNT(*) FROM t WHERE v = id * 10 + 1"),
+    EXPECT_EQ(QueryInt8Scalar(s.get(),
+                              "SELECT COUNT(*) FROM t WHERE v = id * 10 + 1"),
               kRowCount);
 
     // -------------------------------------------------------------------------
@@ -660,7 +658,8 @@ TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) 
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT MIN(u) FROM t"), 101);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT MAX(u) FROM t"), 700);
-    EXPECT_EQ(QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t WHERE u = 1"), 0);
+    EXPECT_EQ(QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t WHERE u = 1"),
+              0);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT id FROM t WHERE u = 700"), 601);
 
     // -------------------------------------------------------------------------
@@ -748,12 +747,11 @@ TEST(LargeTxnSpillTest,
     auto db = std::move(db_res).value();
     auto s = db->CreateSession();
 
-    ASSERT_TRUE(
-        s->Execute("CREATE TABLE t ("
-                   "id INT PRIMARY KEY, "
-                   "v INT NOT NULL, "
-                   "note TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE t ("
+                           "id INT PRIMARY KEY, "
+                           "v INT NOT NULL, "
+                           "note TEXT NOT NULL)")
+                    .ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_t_v ON t (v)").ok());
 
     // Seed 200 committed baseline rows (`v = id`).
@@ -773,8 +771,7 @@ TEST(LargeTxnSpillTest,
 
     // Pre-savepoint mutations: update 1..20 (`v = id + 1000`) and insert
     // 201..260 so pre-savepoint `committed_` already spills to disk.
-    ASSERT_TRUE(
-        s->Execute("UPDATE t SET v = v + 1000 WHERE id <= 20").ok());
+    ASSERT_TRUE(s->Execute("UPDATE t SET v = v + 1000 WHERE id <= 20").ok());
     {
       std::string sql = "INSERT INTO t VALUES ";
       for (int i = 201; i <= 260; ++i) {
@@ -794,14 +791,11 @@ TEST(LargeTxnSpillTest,
     // rows (UPDATE 21..180, DELETE 181..200), pre-sp rows (DELETE 221..260),
     // and brand-new rows (INSERT 301..420), spilling both `committed_` and
     // `undo_spill_`.
-    ASSERT_TRUE(
-        s->Execute("UPDATE t SET v = v + 5000, note = '" + post_sp_note +
-                   "' WHERE id >= 21 AND id <= 180")
-            .ok());
-    ASSERT_TRUE(
-        s->Execute("DELETE FROM t WHERE id >= 181 AND id <= 200").ok());
-    ASSERT_TRUE(
-        s->Execute("DELETE FROM t WHERE id >= 221 AND id <= 260").ok());
+    ASSERT_TRUE(s->Execute("UPDATE t SET v = v + 5000, note = '" +
+                           post_sp_note + "' WHERE id >= 21 AND id <= 180")
+                    .ok());
+    ASSERT_TRUE(s->Execute("DELETE FROM t WHERE id >= 181 AND id <= 200").ok());
+    ASSERT_TRUE(s->Execute("DELETE FROM t WHERE id >= 221 AND id <= 260").ok());
     {
       std::string sql = "INSERT INTO t VALUES ";
       for (int i = 301; i <= 420; ++i) {
@@ -862,7 +856,8 @@ TEST(LargeTxnSpillTest,
     EXPECT_EQ(
         QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t WHERE v >= 5000"), 0);
     EXPECT_EQ(
-        QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t WHERE id >= 301 AND id < 999"),
+        QueryInt8Scalar(s.get(),
+                        "SELECT COUNT(*) FROM t WHERE id >= 301 AND id < 999"),
         0);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT v FROM t WHERE id = 15"), 1015);
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT v FROM t WHERE id = 100"), 100);
@@ -892,23 +887,21 @@ TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
     auto db = std::move(db_res).value();
     auto s = db->CreateSession();
 
-    ASSERT_TRUE(
-        s->Execute("CREATE TABLE t ("
-                   "id INT PRIMARY KEY, "
-                   "u INT NOT NULL, "
-                   "v INT NOT NULL, "
-                   "pad TEXT NOT NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE t ("
+                           "id INT PRIMARY KEY, "
+                           "u INT NOT NULL, "
+                           "v INT NOT NULL, "
+                           "pad TEXT NOT NULL)")
+                    .ok());
     ASSERT_TRUE(s->Execute("CREATE UNIQUE INDEX idx_t_u ON t (u)").ok());
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_t_v ON t (v)").ok());
 
     // Seed 300 rows in small committed batches (50 rows ~13 KiB < 32 KiB each)
     // so committed data exceeds 32768 bytes across full-table updates.
     for (int start = 1; start <= 300; start += 50) {
-      ASSERT_TRUE(
-          s->Execute(BuildBulkFourColInsertSql("t", start, 50, /*pad_len=*/160,
-                                               "cap"))
-              .ok());
+      ASSERT_TRUE(s->Execute(BuildBulkFourColInsertSql("t", start, 50,
+                                                       /*pad_len=*/160, "cap"))
+                      .ok());
     }
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
 
@@ -942,15 +935,13 @@ TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
     //    after each via `ROLLBACK TO SAVEPOINT sp_small` and finally
     //    committing earlier smaller writes.
     ASSERT_TRUE(s->Execute("BEGIN").ok());
-    ASSERT_TRUE(
-        s->Execute(BuildBulkFourColInsertSql("t", 1001, 20, /*pad_len=*/160,
-                                             "pre_sp"))
-            .ok());
+    ASSERT_TRUE(s->Execute(BuildBulkFourColInsertSql("t", 1001, 20,
+                                                     /*pad_len=*/160, "pre_sp"))
+                    .ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_small").ok());
-    ASSERT_TRUE(
-        s->Execute(BuildBulkFourColInsertSql("t", 1021, 20, /*pad_len=*/160,
-                                             "post_sp"))
-            .ok());
+    ASSERT_TRUE(s->Execute(BuildBulkFourColInsertSql(
+                               "t", 1021, 20, /*pad_len=*/160, "post_sp"))
+                    .ok());
     EXPECT_GE(CountSpillFiles(spill_dir), 1u);
 
     // 3a. Bulk INSERT -> 53400
@@ -965,8 +956,8 @@ TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
 
     // 3b. Streaming UPDATE (non-PK, non-UNIQUE) -> 53400
     const std::string big_pad(180, 'Q');
-    auto stream_cap = s->Execute(
-        "UPDATE t SET v = v + 1, pad = '" + big_pad + "' WHERE id <= 300");
+    auto stream_cap = s->Execute("UPDATE t SET v = v + 1, pad = '" + big_pad +
+                                 "' WHERE id <= 300");
     ASSERT_FALSE(stream_cap.ok());
     EXPECT_EQ(stream_cap.status().sql_state(),
               SqlState::CONFIGURATION_LIMIT_EXCEEDED);
@@ -994,8 +985,8 @@ TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
 
     EXPECT_EQ(QueryInt8Scalar(s.get(), "SELECT COUNT(*) FROM t"), 321);
     EXPECT_EQ(
-        QueryInt8Scalar(s.get(),
-                        "SELECT COUNT(*) FROM t WHERE id >= 1021 AND id < 1099"),
+        QueryInt8Scalar(
+            s.get(), "SELECT COUNT(*) FROM t WHERE id >= 1021 AND id < 1099"),
         0);
     EXPECT_EQ(QueryTextScalar(s.get(), "SELECT pad FROM t WHERE id = 1099"),
               "recovered");
@@ -1061,20 +1052,18 @@ TEST(LargeTxnSpillTest,
 
     {
       auto admin = db->CreateSession();
-      ASSERT_TRUE(
-          admin
-              ->Execute("CREATE TABLE large_t ("
-                        "id INT PRIMARY KEY, "
-                        "v INT NOT NULL, "
-                        "pad TEXT NOT NULL)")
-              .ok());
-      ASSERT_TRUE(
-          admin
-              ->Execute("CREATE TABLE small_t ("
-                        "id INT PRIMARY KEY, "
-                        "worker INT NOT NULL, "
-                        "v INT NOT NULL)")
-              .ok());
+      ASSERT_TRUE(admin
+                      ->Execute("CREATE TABLE large_t ("
+                                "id INT PRIMARY KEY, "
+                                "v INT NOT NULL, "
+                                "pad TEXT NOT NULL)")
+                      .ok());
+      ASSERT_TRUE(admin
+                      ->Execute("CREATE TABLE small_t ("
+                                "id INT PRIMARY KEY, "
+                                "worker INT NOT NULL, "
+                                "v INT NOT NULL)")
+                      .ok());
     }
 
     // Part A: 3 concurrent spilled transactions (each ~22 KiB << 4 MiB
@@ -1088,12 +1077,11 @@ TEST(LargeTxnSpillTest,
       for (int w = 0; w < kSoloLargeWorkers; ++w) {
         auto sess = db->CreateSession();
         ASSERT_TRUE(sess->Execute("BEGIN").ok());
-        ASSERT_TRUE(
-            sess->Execute(BuildBulkIdGrpValInsertSql(
-                              "large_t", /*start_id=*/w * 1000 + 1,
-                              kRowsPerSoloLarge, /*grp_mod=*/100,
-                              /*pad_len=*/160, "solo"))
-                .ok());
+        ASSERT_TRUE(sess->Execute(BuildBulkIdGrpValInsertSql(
+                                      "large_t", /*start_id=*/w * 1000 + 1,
+                                      kRowsPerSoloLarge, /*grp_mod=*/100,
+                                      /*pad_len=*/160, "solo"))
+                        .ok());
         solo_sessions.push_back(std::move(sess));
       }
       ASSERT_GE(CountSpillFiles(spill_dir),
@@ -1283,8 +1271,8 @@ TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
     EXPECT_GE(dml_chunks, 3u);
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM chunk_t"), 320);
-    EXPECT_EQ(QueryInt8Scalar(
-                  sess.get(), "SELECT COUNT(*) FROM chunk_t WHERE grp = 5"),
+    EXPECT_EQ(QueryInt8Scalar(sess.get(),
+                              "SELECT COUNT(*) FROM chunk_t WHERE grp = 5"),
               20);
 
     // 2. Multi-chunk DDL commit: CTAS exceeding `commit_chunk_bytes`.
@@ -1310,10 +1298,10 @@ TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
     EXPECT_GE(idx_chunks, 3u);
 
     const std::string target_val = MakePaddedTag(123, 650, "dml");
-    EXPECT_EQ(QueryInt4Scalar(
-                  sess.get(),
-                  "SELECT id FROM ctas_t WHERE val = '" + target_val + "'"),
-              123);
+    EXPECT_EQ(
+        QueryInt4Scalar(sess.get(), "SELECT id FROM ctas_t WHERE val = '" +
+                                        target_val + "'"),
+        123);
 
     // 4. Mid-chunk failure on large DDL (`CTAS`): rolls back pre-written data
     //    chunks cleanly and leaves catalog completely untouched!
@@ -1348,10 +1336,10 @@ TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM chunk_t"), 320);
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM ctas_t"), 320);
     const std::string target_val = MakePaddedTag(250, 650, "dml");
-    EXPECT_EQ(QueryInt4Scalar(
-                  sess.get(),
-                  "SELECT id FROM ctas_t WHERE val = '" + target_val + "'"),
-              250);
+    EXPECT_EQ(
+        QueryInt4Scalar(sess.get(), "SELECT id FROM ctas_t WHERE val = '" +
+                                        target_val + "'"),
+        250);
     auto missing_tbl = sess->Execute("SELECT COUNT(*) FROM ctas_aborted");
     EXPECT_FALSE(missing_tbl.ok());
     EXPECT_EQ(missing_tbl.status().sql_state(), SqlState::UNDEFINED_TABLE);
@@ -1393,8 +1381,9 @@ TEST(LargeTxnSpillTest,
     });
 
     MustExecOne(sess.get(), "BEGIN");
-    MustExecOne(sess.get(),
-                "UPDATE t SET grp = grp + 100, val = val || '_u' WHERE id <= 80");
+    MustExecOne(
+        sess.get(),
+        "UPDATE t SET grp = grp + 100, val = val || '_u' WHERE id <= 80");
     MustExecOne(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
     MustExecOne(sess.get(),
                 BuildBulkIdGrpValInsertSql("t", 201, 200, 10, 600, "ins"));
@@ -1405,10 +1394,12 @@ TEST(LargeTxnSpillTest,
 
     db->txn_manager()->SetLargeTxnChunkHook(nullptr);
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
-    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
-              20);
-    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
-              0);
+    EXPECT_EQ(
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
+        20);
+    EXPECT_EQ(
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
+        0);
     EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 1"),
               MakePaddedTag(1, 600, "v0"));
     EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 100"),
@@ -1427,8 +1418,9 @@ TEST(LargeTxnSpillTest,
     });
 
     MustExecOne(sess.get(), "BEGIN");
-    MustExecOne(sess.get(),
-                "UPDATE t SET grp = grp + 200, val = val || '_c' WHERE id <= 80");
+    MustExecOne(
+        sess.get(),
+        "UPDATE t SET grp = grp + 200, val = val || '_c' WHERE id <= 80");
     MustExecOne(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
     MustExecOne(sess.get(),
                 BuildBulkIdGrpValInsertSql("t", 501, 200, 10, 600, "crash"));
@@ -1437,13 +1429,14 @@ TEST(LargeTxnSpillTest,
 
   // Phase 2: Reopen #2 fails mid-recovery (recovery chunk 1) after recovery
   // chunk 0 already wrote partial restorations -> `Database::Open()` fails!
-  TxnManager::SetStartupRecoveryChunkHookForTest([](size_t chunk_idx) -> Status {
-    if (chunk_idx == 1) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "simulated double crash in recovery");
-    }
-    return Status::Ok();
-  });
+  TxnManager::SetStartupRecoveryChunkHookForTest(
+      [](size_t chunk_idx) -> Status {
+        if (chunk_idx == 1) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "simulated double crash in recovery");
+        }
+        return Status::Ok();
+      });
   {
     auto db_res = Database::Open(cfg);
     EXPECT_FALSE(db_res.ok());
@@ -1460,10 +1453,12 @@ TEST(LargeTxnSpillTest,
     auto sess = db->CreateSession();
 
     EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
-    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
-              20);
-    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
-              0);
+    EXPECT_EQ(
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
+        20);
+    EXPECT_EQ(
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
+        0);
     EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 1"),
               MakePaddedTag(1, 600, "v0"));
     EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 100"),

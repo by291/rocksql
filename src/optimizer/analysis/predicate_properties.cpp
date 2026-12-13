@@ -145,9 +145,8 @@ void NormalizeFunctionalDeps(
     std::vector<ColumnBinding> deps;
     deps.reserve(fd.dependents.size());
     for (const ColumnBinding& b : fd.dependents) {
-      if (allowed.contains(b) &&
-          !std::binary_search(fd.determinant.begin(), fd.determinant.end(),
-                              b)) {
+      if (allowed.contains(b) && !std::binary_search(fd.determinant.begin(),
+                                                     fd.determinant.end(), b)) {
         deps.push_back(b);
       }
     }
@@ -193,8 +192,9 @@ void NormalizeFunctionalDeps(
 //      constants ONLY for `nulls_distinct` keys). An emptied strict key sets
 //      `props->max_one_row = true` and is NOT stored as an empty key.
 //   4. Removes subsumed keys and caps at `kMaxUniqueKeys`.
-void NormalizeUniqueKeys(LogicalProperties* props,
-                         const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
+void NormalizeUniqueKeys(
+    LogicalProperties* props,
+    const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
   const ankerl::unordered_dense::set<ColumnBinding> const_bindings =
       CollectConstantBindings(props->functional_dependencies);
 
@@ -314,9 +314,9 @@ bool IsConstFalseOrNull(const BoundExpr* expr) noexcept {
 // Returns `true` iff `expr` is guaranteed to evaluate to a non-NULL value
 // given `child_non_null`. `CAST` in RockSQL never converts a non-NULL input
 // into SQL `NULL` (it either succeeds non-NULL or raises an error).
-bool IsNonNullExpr(
-    const BoundExpr* expr,
-    const ankerl::unordered_dense::set<ColumnBinding>& child_non_null) noexcept {
+bool IsNonNullExpr(const BoundExpr* expr,
+                   const ankerl::unordered_dense::set<ColumnBinding>&
+                       child_non_null) noexcept {
   if (expr == nullptr) {
     return false;
   }
@@ -347,8 +347,8 @@ const BoundColumnRefExpr* AsDirectColRef(const BoundExpr* expr) noexcept {
 // Enforces all global output-scope & emptiness invariants on `props`.
 void FinalizeProperties(LogicalProperties* props,
                         const std::vector<ColumnBinding>& output_bindings) {
-  const ankerl::unordered_dense::set<ColumnBinding> allowed(output_bindings.begin(),
-                                                  output_bindings.end());
+  const ankerl::unordered_dense::set<ColumnBinding> allowed(
+      output_bindings.begin(), output_bindings.end());
 
   // Enforce output-scope invariant on `column_stats` and `non_null_bindings`.
   for (auto it = props->column_stats.begin();
@@ -385,7 +385,8 @@ void FinalizeProperties(LogicalProperties* props,
 // -----------------------------------------------------------------------------
 
 void ExtractNonNullsFromPredicate(
-    const BoundExpr* pred, ankerl::unordered_dense::set<ColumnBinding>* non_nulls) {
+    const BoundExpr* pred,
+    ankerl::unordered_dense::set<ColumnBinding>* non_nulls) {
   if (pred == nullptr) {
     return;
   }
@@ -625,8 +626,8 @@ void PopulateBaseTableConstraints(
     uint64_t table_index, const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
     uint64_t snapshot_read_ts, LogicalProperties* props) {
-  ankerl::unordered_dense::set<uint32_t> projected_set(projected_col_indices.begin(),
-                                             projected_col_indices.end());
+  ankerl::unordered_dense::set<uint32_t> projected_set(
+      projected_col_indices.begin(), projected_col_indices.end());
 
   for (uint32_t col_idx : projected_col_indices) {
     if (col_idx < table.columns.size() && !table.columns[col_idx].nullable &&
@@ -776,9 +777,9 @@ bool LogicalProperties::HasUniqueKeySubsetOf(
     if (key.columns.empty()) {
       continue;
     }
-    const bool all_in = std::all_of(
-        key.columns.begin(), key.columns.end(),
-        [&](const ColumnBinding& b) { return cols.contains(b); });
+    const bool all_in =
+        std::all_of(key.columns.begin(), key.columns.end(),
+                    [&](const ColumnBinding& b) { return cols.contains(b); });
     if (all_in) {
       return true;
     }
@@ -922,9 +923,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(node);
       if (filter.children.empty() || filter.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       LogicalProperties props = Derive(*filter.children[0]);
@@ -968,9 +968,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
     case LogicalPlanKind::PROJECTION: {
       const auto& proj = static_cast<const LogicalProjection&>(node);
       if (proj.children.empty() || proj.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
 
       const LogicalProperties& child = Derive(*proj.children[0]);
@@ -985,7 +984,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
       ankerl::unordered_dense::map<ColumnBinding, ColumnBinding> direct_map;
       ankerl::unordered_dense::map<ColumnBinding, std::vector<ColumnBinding>>
           all_injective;
-      ankerl::unordered_dense::map<ColumnBinding, std::vector<ColumnBinding>> all_direct;
+      ankerl::unordered_dense::map<ColumnBinding, std::vector<ColumnBinding>>
+          all_direct;
 
       for (size_t i = 0; i < n; ++i) {
         const BoundExpr* e = proj.expressions[i].get();
@@ -1050,8 +1050,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
         std::vector<std::vector<ColumnBinding>> variants(1);
         for (const auto* aliases : col_aliases) {
           std::vector<std::vector<ColumnBinding>> next;
-          next.reserve(
-              std::min(kMaxAliasVariantsPerKey, variants.size() * aliases->size()));
+          next.reserve(std::min(kMaxAliasVariantsPerKey,
+                                variants.size() * aliases->size()));
           for (const auto& prefix : variants) {
             for (const ColumnBinding& alias_b : *aliases) {
               if (next.size() >= kMaxAliasVariantsPerKey) {
@@ -1174,13 +1174,12 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
 
     case LogicalPlanKind::SUBQUERY: {
       if (node.children.empty() || node.children[0] == nullptr) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
       }
       const LogicalProperties& child = Derive(*node.children[0]);
-      return RemapLogicalPropertiesByPosition(
-          child, node.children[0]->bindings, node.bindings);
+      return RemapLogicalPropertiesByPosition(child, node.children[0]->bindings,
+                                              node.bindings);
     }
 
     default:

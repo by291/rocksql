@@ -81,8 +81,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   CreateSequenceRequest bad_inc;
   bad_inc.seq_name = "bad_inc";
   bad_inc.increment = 0;
-  auto r_bad_inc = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), bad_inc);
+  auto r_bad_inc = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                    env.txn_mgr.get(), bad_inc);
   EXPECT_FALSE(r_bad_inc.ok());
   EXPECT_EQ(r_bad_inc.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
@@ -116,8 +116,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   max_req.max_value = std::numeric_limits<int64_t>::max();
   max_req.start_value = std::numeric_limits<int64_t>::max() - 3;
   max_req.cycle = false;
-  auto s_max = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), max_req);
+  auto s_max = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), max_req);
   ASSERT_TRUE(s_max.ok()) << s_max.status().message();
 
   auto v1 = env.catalog->NextVal(s_max.value().seq_id);
@@ -138,8 +138,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   min_req.max_value = std::numeric_limits<int64_t>::min() + 10;
   min_req.start_value = std::numeric_limits<int64_t>::min() + 2;
   min_req.cycle = true;
-  auto s_min = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), min_req);
+  auto s_min = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), min_req);
   ASSERT_TRUE(s_min.ok()) << s_min.status().message();
 
   EXPECT_EQ(env.catalog->NextVal(s_min.value().seq_id).value(),
@@ -150,8 +150,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   // 3. `SetVal(..., false)` vs `SetVal(..., true)` and restart durability.
   CreateSequenceRequest std_req;
   std_req.seq_name = "s_persist";
-  auto s_per = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), std_req);
+  auto s_per = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), std_req);
   ASSERT_TRUE(s_per.ok());
   const uint32_t per_id = s_per.value().seq_id;
 
@@ -180,8 +180,8 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   CreateSequenceRequest sreq;
   sreq.seq_name = "s_tx";
   sreq.max_value = 100;
-  auto s_res = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), sreq);
+  auto s_res = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), sreq);
   ASSERT_TRUE(s_res.ok());
   const uint32_t sid = s_res.value().seq_id;
   EXPECT_EQ(env.catalog->NextVal(sid).value(), 1);
@@ -233,17 +233,16 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
                 IdentityKind::NONE, 0},
   };
   treq.pk_column_names = {"id"};
-  treq.check_constraints = {CheckConstraintDef{"orders_qty_check", "(qty > 0)"}};
+  treq.check_constraints = {
+      CheckConstraintDef{"orders_qty_check", "(qty > 0)"}};
   treq.unique_constraints = {CreateTableUniqueSpec{"", {"code"}}};
   treq.auto_sequences = {
-      CreateTableAutoSeqSpec{0, /*is_identity=*/true,
-                             CreateSequenceRequest{}},
-      CreateTableAutoSeqSpec{1, /*is_identity=*/false,
-                             CreateSequenceRequest{}},
+      CreateTableAutoSeqSpec{0, /*is_identity=*/true, CreateSequenceRequest{}},
+      CreateTableAutoSeqSpec{1, /*is_identity=*/false, CreateSequenceRequest{}},
   };
 
-  auto tbl_res = test_helpers::TestCreateTable(
-      env.catalog.get(), env.txn_mgr.get(), treq);
+  auto tbl_res =
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq);
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   const auto& tbl = *tbl_res.value();
 
@@ -271,9 +270,9 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   EXPECT_FALSE(drop_id_seq.ok());
   EXPECT_EQ(drop_id_seq.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
-  Status drop_ser_seq = test_helpers::TestDropSequence(
-      env.catalog.get(), env.txn_mgr.get(), "public", "orders_seq_no_seq",
-      false);
+  Status drop_ser_seq =
+      test_helpers::TestDropSequence(env.catalog.get(), env.txn_mgr.get(),
+                                     "public", "orders_seq_no_seq", false);
   EXPECT_FALSE(drop_ser_seq.ok());
   EXPECT_EQ(drop_ser_seq.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
@@ -281,8 +280,8 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   bad_own.seq_name = "orders_id_seq";
   bad_own.has_owned_by = true;
   bad_own.owned_by_none = true;
-  Status own_st = test_helpers::TestAlterSequence(
-      env.catalog.get(), env.txn_mgr.get(), bad_own);
+  Status own_st = test_helpers::TestAlterSequence(env.catalog.get(),
+                                                  env.txn_mgr.get(), bad_own);
   EXPECT_FALSE(own_st.ok());
   EXPECT_EQ(own_st.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
@@ -297,8 +296,9 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   ASSERT_EQ(tbl_reloaded.value()->check_constraints.size(), 1u);
   ASSERT_EQ(tbl_reloaded.value()->indexes.size(), 1u);
   EXPECT_TRUE(tbl_reloaded.value()->indexes[0].is_constraint);
-  EXPECT_EQ(env.catalog->ListOwnedSequences(tbl_reloaded.value()->table_id).size(),
-            2u);
+  EXPECT_EQ(
+      env.catalog->ListOwnedSequences(tbl_reloaded.value()->table_id).size(),
+      2u);
 
   // 6. `DropTable` cascades owned sequences cleanly.
   ASSERT_TRUE(test_helpers::TestDropTable(env.catalog.get(), env.txn_mgr.get(),
@@ -314,16 +314,16 @@ TEST(CatalogSequenceTest,
 
   CreateSequenceRequest sreq;
   sreq.seq_name = "s_hot";
-  auto s_res = test_helpers::TestCreateSequence(
-      env.catalog.get(), env.txn_mgr.get(), sreq);
+  auto s_res = test_helpers::TestCreateSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), sreq);
   ASSERT_TRUE(s_res.ok()) << s_res.status().message();
   const uint32_t sid = s_res.value().seq_id;
 
   CreateTableRequest treq;
   treq.table_name = "keyless_hot";
   treq.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
-  auto t_res = test_helpers::TestCreateTable(
-      env.catalog.get(), env.txn_mgr.get(), treq);
+  auto t_res =
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq);
   ASSERT_TRUE(t_res.ok()) << t_res.status().message();
   const uint32_t tid = t_res.value()->table_id;
 
@@ -395,14 +395,16 @@ TEST(CatalogSequenceTest,
   EXPECT_TRUE(live_called);
 
   // Subsequent allocation continues seamlessly from `kTotal + 1`.
-  EXPECT_EQ(env.catalog->NextVal(sid).value(), static_cast<int64_t>(kTotal + 1));
+  EXPECT_EQ(env.catalog->NextVal(sid).value(),
+            static_cast<int64_t>(kTotal + 1));
   EXPECT_EQ(env.catalog->AllocateRowId(tid).value(),
             static_cast<int64_t>(kTotal + 1));
 
   // After restart, persisted lease HWMs guarantee strict monotonicity (zero
   // duplicate IDs ever).
   env.Reopen();
-  EXPECT_GT(env.catalog->NextVal(sid).value(), static_cast<int64_t>(kTotal + 1));
+  EXPECT_GT(env.catalog->NextVal(sid).value(),
+            static_cast<int64_t>(kTotal + 1));
   EXPECT_GT(env.catalog->AllocateRowId(tid).value(),
             static_cast<int64_t>(kTotal + 1));
 }
@@ -479,8 +481,8 @@ TEST(CatalogSequenceTest,
     AlterSequenceRequest inc_req;
     inc_req.seq_name = "s_alt";
     inc_req.increment = 5;
-    ASSERT_TRUE(test_helpers::TestAlterSequence(
-                    env.catalog.get(), env.txn_mgr.get(), inc_req)
+    ASSERT_TRUE(test_helpers::TestAlterSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), inc_req)
                     .ok());
 
     // Restart at 100000: once committed, every subsequent NextVal must observe
@@ -489,8 +491,8 @@ TEST(CatalogSequenceTest,
     rst_req.seq_name = "s_alt";
     rst_req.has_restart = true;
     rst_req.restart_value = 100000;
-    ASSERT_TRUE(test_helpers::TestAlterSequence(
-                    env.catalog.get(), env.txn_mgr.get(), rst_req)
+    ASSERT_TRUE(test_helpers::TestAlterSequence(env.catalog.get(),
+                                                env.txn_mgr.get(), rst_req)
                     .ok());
     restart_committed.store(true, std::memory_order_release);
 
@@ -562,13 +564,13 @@ TEST(CatalogSequenceTest,
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_TRUE(test_helpers::TestDropSequence(
-                    env.catalog.get(), env.txn_mgr.get(), "public", "s_drop",
-                    false)
+    ASSERT_TRUE(test_helpers::TestDropSequence(env.catalog.get(),
+                                               env.txn_mgr.get(), "public",
+                                               "s_drop", false)
                     .ok());
-    ASSERT_TRUE(test_helpers::TestDropTable(
-                    env.catalog.get(), env.txn_mgr.get(), "public", "t_drop_kl",
-                    false)
+    ASSERT_TRUE(test_helpers::TestDropTable(env.catalog.get(),
+                                            env.txn_mgr.get(), "public",
+                                            "t_drop_kl", false)
                     .ok());
     dropped.store(true, std::memory_order_release);
 
@@ -607,8 +609,8 @@ TEST(CatalogSequenceTest,
     CreateTableRequest req;
     req.table_name = tname;
     req.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
-    auto tbl_res = test_helpers::TestCreateTable(
-        env.catalog.get(), env.txn_mgr.get(), req);
+    auto tbl_res = test_helpers::TestCreateTable(env.catalog.get(),
+                                                 env.txn_mgr.get(), req);
     ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
     const uint32_t tid = tbl_res.value()->table_id;
 
@@ -646,9 +648,9 @@ TEST(CatalogSequenceTest,
     }
 
     start.store(true, std::memory_order_release);
-    ASSERT_TRUE(test_helpers::TestDropTable(
-                    env.catalog.get(), env.txn_mgr.get(), "public", tname,
-                    false)
+    ASSERT_TRUE(test_helpers::TestDropTable(env.catalog.get(),
+                                            env.txn_mgr.get(), "public", tname,
+                                            false)
                     .ok());
     drop_committed.store(true, std::memory_order_release);
 

@@ -124,15 +124,19 @@ double ParseExplainBytes(const std::string& token) {
   }
   const double num = std::stod(m[1].str());
   const std::string unit = m[2].str();
-  if (unit == "B") return num;
-  if (unit == "kB") return num * 1024.0;
-  if (unit == "MB") return num * 1024.0 * 1024.0;
+  if (unit == "B")
+    return num;
+  if (unit == "kB")
+    return num * 1024.0;
+  if (unit == "MB")
+    return num * 1024.0 * 1024.0;
   return num * 1024.0 * 1024.0 * 1024.0;
 }
 
 // Extracts the first `spill=<token>` byte size from an `EXPLAIN ANALYZE` plan.
 double ExtractFirstSpillBytes(const std::string& explain) {
-  static const std::regex kSpillRe(R"(spill=([0-9]+(?:\.[0-9]+)?(?:B|kB|MB|GB)))");
+  static const std::regex kSpillRe(
+      R"(spill=([0-9]+(?:\.[0-9]+)?(?:B|kB|MB|GB)))");
   std::smatch m;
   if (!std::regex_search(explain, m, kSpillRe)) {
     return -1.0;
@@ -144,7 +148,8 @@ double ExtractFirstSpillBytes(const std::string& explain) {
 // 1. Streaming `LEFT` / `FULL` HashJoin: Parity, Parallel, Portal & Spill
 // =============================================================================
 
-TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill) {
+TEST(ExecHardeningIntegrationTest,
+     StreamingOuterHashJoinParityParallelPortalAndSpill) {
   ScopedDbDir tmp("rocksql_p5_1a_int_outer_hj");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -156,8 +161,9 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   ExecOk(sess, "SET enable_inlj = off");
   ExecOk(sess, "SET enable_nestloop = off");
 
-  ExecOk(sess,
-         "CREATE TABLE hj_build (id INT PRIMARY KEY, k INT, pad TEXT NOT NULL)");
+  ExecOk(
+      sess,
+      "CREATE TABLE hj_build (id INT PRIMARY KEY, k INT, pad TEXT NOT NULL)");
   ExecOk(sess,
          "CREATE TABLE hj_probe (id INT PRIMARY KEY, k INT, val INT NOT NULL)");
 
@@ -290,7 +296,8 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
 //    RF Short-Circuit Drain & `LEFT`/`FULL JOIN ... LIMIT`
 // =============================================================================
 
-TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyStop) {
+TEST(ExecHardeningIntegrationTest,
+     ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyStop) {
   ScopedDbDir tmp("rocksql_p5_1a_int_chained_hj");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -306,10 +313,8 @@ TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyS
   ExecOk(sess, "CREATE TABLE t_null_build (id INT PRIMARY KEY, k INT)");
   ExecOk(sess, "CREATE TABLE t_empty_build (id INT PRIMARY KEY, k INT)");
 
-  ExecOk(sess,
-         "INSERT INTO t_a SELECT g, g FROM generate_series(1, 120) AS g");
-  ExecOk(sess,
-         "INSERT INTO t_b SELECT g, g FROM generate_series(1, 100) AS g");
+  ExecOk(sess, "INSERT INTO t_a SELECT g, g FROM generate_series(1, 120) AS g");
+  ExecOk(sess, "INSERT INTO t_b SELECT g, g FROM generate_series(1, 100) AS g");
   ExecOk(sess,
          "INSERT INTO t_c "
          "SELECT g, (g % 50) * 2, 1 FROM generate_series(1, 5000) AS g");
@@ -330,13 +335,14 @@ TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyS
 
   ExecOk(sess, "SET enable_aqe = off");
   ExecOk(sess, "SET max_parallel_workers_per_gather = 1");
-  const auto ref_chained = NormalizeRows(ExecQuery(sess, chained_left_sql).rows);
+  const auto ref_chained =
+      NormalizeRows(ExecQuery(sess, chained_left_sql).rows);
 
   for (const char* aqe_val : {"off", "on"}) {
     for (int dop : {1, 4}) {
       ExecOk(sess, std::string("SET enable_aqe = ") + aqe_val);
-      ExecOk(sess, "SET max_parallel_workers_per_gather = " +
-                       std::to_string(dop));
+      ExecOk(sess,
+             "SET max_parallel_workers_per_gather = " + std::to_string(dop));
       EXPECT_EQ(NormalizeRows(ExecQuery(sess, chained_left_sql).rows),
                 ref_chained)
           << "aqe=" << aqe_val << " dop=" << dop;
@@ -359,7 +365,8 @@ TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyS
 
   for (int dop : {1, 4}) {
     ExecOk(sess, "SET enable_aqe = on");
-    ExecOk(sess, "SET max_parallel_workers_per_gather = " + std::to_string(dop));
+    ExecOk(sess,
+           "SET max_parallel_workers_per_gather = " + std::to_string(dop));
     EXPECT_EQ(NormalizeRows(ExecQuery(sess, left_over_empty_inner_sql).rows),
               ref_left_empty_inner)
         << "dop=" << dop;
@@ -408,7 +415,8 @@ TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyS
 // 3. `enable_spill_compression` GUC & Compressed Spill Telemetry (`raw=...`)
 // =============================================================================
 
-TEST(ExecHardeningIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemetry) {
+TEST(ExecHardeningIntegrationTest,
+     SpillCompressionGucLifecycleAndExplainTelemetry) {
   ScopedDbDir tmp("rocksql_p5_1a_int_spill_lz4");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/1);
   ASSERT_NE(db, nullptr);
@@ -416,29 +424,35 @@ TEST(ExecHardeningIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemet
 
   // 3a. GUC default, `SET`, transactional `SET LOCAL` + `ROLLBACK`, `RESET`,
   //     and `RESET ALL`.
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "on");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "on");
 
   ExecOk(sess, "SET enable_spill_compression = off");
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "off");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "off");
 
   ExecOk(sess, "BEGIN");
   ExecOk(sess, "SET LOCAL enable_spill_compression = on");
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "on");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "on");
   ExecOk(sess, "ROLLBACK");
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "off");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "off");
 
   ExecOk(sess, "RESET enable_spill_compression");
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "on");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "on");
 
   ExecOk(sess, "SET enable_spill_compression = off");
   ExecOk(sess, "RESET ALL");
-  EXPECT_EQ(ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-            "on");
+  EXPECT_EQ(
+      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
+      "on");
 
   // 3b. Populate a table with highly repetitive text payloads so spilled
   //     `Sort`, `HashAgg`, `HashJoin`, and `Distinct` exhibit strong LZ4
@@ -492,8 +506,8 @@ TEST(ExecHardeningIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemet
 
     // LZ4 compressed spill must be dramatically smaller than raw spill.
     EXPECT_LT(comp_spill_bytes, raw_spill_bytes * 0.5)
-        << label << " comp=" << comp_spill_bytes
-        << " raw=" << raw_spill_bytes << "\ncomp:\n"
+        << label << " comp=" << comp_spill_bytes << " raw=" << raw_spill_bytes
+        << "\ncomp:\n"
         << comp_explain << "\nraw:\n"
         << raw_explain;
   }

@@ -32,7 +32,9 @@ SortedSpillFile::SortedSpillFile(std::string spill_dir, std::string file_prefix,
       engine_(engine),
       mem_pool_(mem_pool) {}
 
-SortedSpillFile::~SortedSpillFile() noexcept { Reset(); }
+SortedSpillFile::~SortedSpillFile() noexcept {
+  Reset();
+}
 
 SortedSpillFile::SortedSpillFile(SortedSpillFile&& other) noexcept
     : spill_dir_(std::move(other.spill_dir_)),
@@ -123,8 +125,7 @@ Status SortedSpillFile::AppendSortedRun(
                    "spill_rollback_truncate_failed",
                    io_detail::FtruncateAll(fd_, run.start_offset),
                    KV("offset", run.start_offset));
-      } catch (...) {
-      }
+      } catch (...) {}
     }
   };
 
@@ -160,8 +161,9 @@ Status SortedSpillFile::AppendSortedRun(
     if (key.size() > std::numeric_limits<uint32_t>::max() ||
         val.size() > std::numeric_limits<uint32_t>::max()) {
       rollback_partial_run();
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "SortedSpillFile record exceeds uint32 length limit");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "SortedSpillFile record exceeds uint32 length limit");
     }
 
     if (run.entry_count > 0 && key < prev_key) {
@@ -195,8 +197,8 @@ Status SortedSpillFile::AppendSortedRun(
         rollback_partial_run();
         return qst;
       }
-      if (const Status st = io_detail::PwriteAll(fd_, header, sizeof(header),
-                                                 flushed_offset);
+      if (const Status st =
+              io_detail::PwriteAll(fd_, header, sizeof(header), flushed_offset);
           !st.ok()) {
         rollback_partial_run();
         return st;
@@ -475,14 +477,12 @@ SortedSpillFile::RunCursor SortedSpillFile::NewRunCursor(
       if (!cur.back_records_.empty()) {
         cur.back_rec_idx_ = cur.back_records_.size() - 1;
         const auto& rec = cur.back_records_[cur.back_rec_idx_];
-        cur.cur_key_.assign(
-            reinterpret_cast<const char*>(cur.back_block_buf_.data() +
-                                          rec.key_offset),
-            rec.key_len);
-        cur.cur_val_.assign(
-            reinterpret_cast<const char*>(cur.back_block_buf_.data() +
-                                          rec.val_offset),
-            rec.val_len);
+        cur.cur_key_.assign(reinterpret_cast<const char*>(
+                                cur.back_block_buf_.data() + rec.key_offset),
+                            rec.key_len);
+        cur.cur_val_.assign(reinterpret_cast<const char*>(
+                                cur.back_block_buf_.data() + rec.val_offset),
+                            rec.val_len);
         cur.valid_ = true;
         return cur;
       }
@@ -573,22 +573,21 @@ bool SortedSpillFile::RunCursor::LoadBackwardBlock(size_t block_idx) {
   }
 
   const uint64_t block_start = back_run_->index[block_idx].file_offset;
-  const uint64_t block_end =
-      (block_idx + 1 < back_run_->index.size())
-          ? back_run_->index[block_idx + 1].file_offset
-          : back_run_->end_offset;
+  const uint64_t block_end = (block_idx + 1 < back_run_->index.size())
+                                 ? back_run_->index[block_idx + 1].file_offset
+                                 : back_run_->end_offset;
   if (block_end < block_start) {
-    status_ = Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "SortedSpillFile: invalid sparse block offset range");
+    status_ =
+        Status::Error(SqlState::INTERNAL_ERROR,
+                      "SortedSpillFile: invalid sparse block offset range");
     return false;
   }
 
   const size_t block_bytes = static_cast<size_t>(block_end - block_start);
   back_block_buf_.resize(block_bytes);
   if (block_bytes > 0) {
-    const Status read_st = io_detail::PreadAll(
-        back_fd_, back_block_buf_.data(), block_bytes, block_start);
+    const Status read_st = io_detail::PreadAll(back_fd_, back_block_buf_.data(),
+                                               block_bytes, block_start);
     if (!read_st.ok()) {
       status_ = read_st;
       return false;
@@ -670,14 +669,12 @@ void SortedSpillFile::RunCursor::AdvanceBackward() {
     if (!back_records_.empty()) {
       back_rec_idx_ = back_records_.size() - 1;
       const auto& rec = back_records_[back_rec_idx_];
-      cur_key_.assign(
-          reinterpret_cast<const char*>(back_block_buf_.data() +
-                                        rec.key_offset),
-          rec.key_len);
-      cur_val_.assign(
-          reinterpret_cast<const char*>(back_block_buf_.data() +
-                                        rec.val_offset),
-          rec.val_len);
+      cur_key_.assign(reinterpret_cast<const char*>(back_block_buf_.data() +
+                                                    rec.key_offset),
+                      rec.key_len);
+      cur_val_.assign(reinterpret_cast<const char*>(back_block_buf_.data() +
+                                                    rec.val_offset),
+                      rec.val_len);
       valid_ = true;
       return;
     }
@@ -702,9 +699,8 @@ void SortedSpillFile::RunCursor::Advance() {
   }
 
   uint8_t header[8];
-  const Status hdr_st = io_detail::PreadBufReadExact(&reader_, header,
-                                                   sizeof(header),
-                                                   kIoBufferBytes);
+  const Status hdr_st = io_detail::PreadBufReadExact(
+      &reader_, header, sizeof(header), kIoBufferBytes);
   if (!hdr_st.ok()) {
     status_ = hdr_st;
     valid_ = false;
@@ -715,8 +711,8 @@ void SortedSpillFile::RunCursor::Advance() {
   const uint32_t val_len = binary_codec::DecodeU32Le(header + 4);
 
   cur_key_.resize(key_len);
-  const Status key_st = io_detail::PreadBufReadExact(
-      &reader_, cur_key_.data(), key_len, kIoBufferBytes);
+  const Status key_st = io_detail::PreadBufReadExact(&reader_, cur_key_.data(),
+                                                     key_len, kIoBufferBytes);
   if (!key_st.ok()) {
     status_ = key_st;
     valid_ = false;
@@ -729,8 +725,8 @@ void SortedSpillFile::RunCursor::Advance() {
   }
 
   cur_val_.resize(val_len);
-  const Status val_st = io_detail::PreadBufReadExact(
-      &reader_, cur_val_.data(), val_len, kIoBufferBytes);
+  const Status val_st = io_detail::PreadBufReadExact(&reader_, cur_val_.data(),
+                                                     val_len, kIoBufferBytes);
   if (!val_st.ok()) {
     status_ = val_st;
     valid_ = false;
@@ -941,7 +937,9 @@ UndoSpillLog::UndoSpillLog(std::string spill_dir, std::string file_prefix,
       file_prefix_(std::move(file_prefix)),
       engine_(engine) {}
 
-UndoSpillLog::~UndoSpillLog() noexcept { Reset(); }
+UndoSpillLog::~UndoSpillLog() noexcept {
+  Reset();
+}
 
 UndoSpillLog::UndoSpillLog(UndoSpillLog&& other) noexcept
     : spill_dir_(std::move(other.spill_dir_)),
@@ -1011,8 +1009,9 @@ Status UndoSpillLog::PushChunk(std::string_view serialized_chunk,
   // `PopChunk()` shrinks the file via `ftruncate()`, which on POSIX leaves the
   // kernel file-descriptor offset unchanged.
   if (!serialized_chunk.empty()) {
-    const Status write_st = io_detail::PwriteAll(
-        fd_, serialized_chunk.data(), serialized_chunk.size(), total_disk_bytes_);
+    const Status write_st =
+        io_detail::PwriteAll(fd_, serialized_chunk.data(),
+                             serialized_chunk.size(), total_disk_bytes_);
     if (!write_st.ok()) {
       if (engine_ != nullptr) {
         engine_->ReleaseDiskBytes(serialized_chunk.size());
@@ -1057,8 +1056,8 @@ Status UndoSpillLog::PopChunk(std::string* out_chunk,
   const ChunkMeta meta = chunks_.back();
   out_chunk->resize(meta.byte_len);
   if (meta.byte_len > 0) {
-    const Status read_st = io_detail::PreadAll(fd_, out_chunk->data(),
-                                               meta.byte_len, meta.offset);
+    const Status read_st =
+        io_detail::PreadAll(fd_, out_chunk->data(), meta.byte_len, meta.offset);
     if (!read_st.ok()) {
       return read_st;
     }
