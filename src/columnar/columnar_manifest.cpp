@@ -10,141 +10,16 @@
 
 #include "columnar/columnar_manifest.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
-#include <atomic>
-#include <cerrno>
-#include <cstring>
 #include <filesystem>
 #include <string>
-#include <string_view>
 
 #include "columnar/proto/columnar.pb.h"
+#include "common/base/atomic_file.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::atomic<uint64_t> g_manifest_tmp_seq{0};
-
-[[nodiscard]] Status WriteAllFd(int fd, const void* data, size_t len,
-                                std::string_view label) {
-  const auto* ptr = static_cast<const uint8_t*>(data);
-  size_t written = 0;
-
-  while (written < len) {
-    const ssize_t n = ::write(fd, ptr + written, len - written);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ColumnarManifest: write failed for {}: {}", label,
-                            std::strerror(errno));
-    }
-    if (n == 0) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ColumnarManifest: short write for {}", label);
-    }
-    written += static_cast<size_t>(n);
-  }
-
-  return Status::Ok();
-}
-
-[[nodiscard]] Status ReadAllFile(const std::string& path, std::string* out) {
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: failed to open {}: {}", path,
-                          std::strerror(errno));
-  }
-
-  const off_t sz = ::lseek(fd, 0, SEEK_END);
-  if (sz < 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: lseek failed for {}: {}", path,
-                          std::strerror(err));
-  }
-  if (::lseek(fd, 0, SEEK_SET) < 0) {
-    const int err = errno;
-    ::close(fd);
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: rewind failed for {}: {}", path,
-                          std::strerror(err));
-  }
-
-  out->assign(static_cast<size_t>(sz), '\0');
-  size_t total_read = 0;
-  while (total_read < out->size()) {
-    const ssize_t n =
-        ::read(fd, out->data() + total_read, out->size() - total_read);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int err = errno;
-      ::close(fd);
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ColumnarManifest: read failed for {}: {}", path,
-                            std::strerror(err));
-    }
-    if (n == 0) {
-      break;
-    }
-    total_read += static_cast<size_t>(n);
-  }
-
-  ::close(fd);
-  if (total_read != out->size()) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: truncated read for {}", path);
-  }
-
-  return Status::Ok();
-}
-
-[[nodiscard]] Status FsyncFd(int fd, std::string_view label) {
-  while (::fsync(fd) != 0) {
-    if (errno == EINTR) {
-      continue;
-    }
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: fsync failed for {}: {}", label,
-                          std::strerror(errno));
-  }
-  return Status::Ok();
-}
-
-[[nodiscard]] Status FsyncDir(const std::string& dir_path) {
-  const int dir_fd = ::open(dir_path.c_str(), O_RDONLY);
-  if (dir_fd < 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest: open dir {} failed: {}", dir_path,
-                          std::strerror(errno));
-  }
-
-  Status st = Status::Ok();
-  while (::fsync(dir_fd) != 0) {
-    if (errno == EINTR) {
-      continue;
-    }
-    if (errno == EINVAL) {
-      break;
-    }
-    st = Status::Errorf(SqlState::INTERNAL_ERROR,
-                        "ColumnarManifest: fsync dir {} failed: {}", dir_path,
-                        std::strerror(errno));
-    break;
-  }
-
-  ::close(dir_fd);
-  return st;
-}
 
 }  // namespace
 
@@ -200,46 +75,8 @@ Status ColumnarManifest::SaveAtomic(const std::string& replica_dir,
                          "failed");
   }
 
-  const std::string final_path =
-      (fs::path(replica_dir) / kColumnarManifestFilename).string();
-  const uint64_t seq =
-      g_manifest_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string tmp_path =
-      final_path + ".tmp." + std::to_string(static_cast<uint64_t>(::getpid())) +
-      "." + std::to_string(seq);
-
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ColumnarManifest::SaveAtomic: failed to open {}: {}",
-                          tmp_path, std::strerror(errno));
-  }
-
-  Status st = WriteAllFd(fd, serialized.data(), serialized.size(), tmp_path);
-  if (st.ok()) {
-    st = FsyncFd(fd, tmp_path);
-  }
-  ::close(fd);
-
-  if (!st.ok()) {
-    fs::remove(tmp_path, ec);
-    return st;
-  }
-
-  if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-    const int err = errno;
-    fs::remove(tmp_path, ec);
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "ColumnarManifest::SaveAtomic: atomic rename {} -> {} failed: {}",
-        tmp_path, final_path, std::strerror(err));
-  }
-
-  if (Status dir_st = FsyncDir(replica_dir); !dir_st.ok()) {
-    return dir_st;
-  }
-
-  return Status::Ok();
+  const fs::path final_path = fs::path(replica_dir) / kColumnarManifestFilename;
+  return atomic_file::WriteFileAtomically(final_path, serialized);
 }
 
 Status ColumnarManifest::Load(const std::string& replica_dir,
@@ -249,38 +86,38 @@ Status ColumnarManifest::Load(const std::string& replica_dir,
                          "ColumnarManifest::Load: null output pointer");
   }
 
-  const std::string final_path =
-      (fs::path(replica_dir) / kColumnarManifestFilename).string();
+  const fs::path final_path = fs::path(replica_dir) / kColumnarManifestFilename;
+  const std::string final_path_str = final_path.string();
 
   std::string raw;
-  if (Status st = ReadAllFile(final_path, &raw); !st.ok()) {
+  if (Status st = atomic_file::ReadEntireFile(final_path, &raw); !st.ok()) {
     return st;
   }
   if (raw.empty()) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "ColumnarManifest::Load: empty manifest file {}",
-                          final_path);
+                          final_path_str);
   }
 
   columnar::pb::ColumnarManifestPb pb;
   if (!pb.ParseFromArray(raw.data(), static_cast<int>(raw.size()))) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "ColumnarManifest::Load: corrupt protobuf in {}",
-                          final_path);
+                          final_path_str);
   }
 
   if (pb.format_version() != kColumnarManifestVersion) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
         "ColumnarManifest::Load: unsupported format version {} in {}",
-        pb.format_version(), final_path);
+        pb.format_version(), final_path_str);
   }
   if (pb.replica_id() == 0 || pb.table_id() == 0) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
         "ColumnarManifest::Load: invalid identity (replica_id={}, table_id={}) "
         "in {}",
-        pb.replica_id(), pb.table_id(), final_path);
+        pb.replica_id(), pb.table_id(), final_path_str);
   }
 
   ColumnarManifest decoded;
@@ -298,7 +135,8 @@ Status ColumnarManifest::Load(const std::string& replica_dir,
     if (entry.segment_id() == 0 || entry.pax_filename().empty()) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "ColumnarManifest::Load: invalid segment entry in {}", final_path);
+          "ColumnarManifest::Load: invalid segment entry in {}",
+          final_path_str);
     }
 
     ManifestSegmentEntry seg;

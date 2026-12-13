@@ -531,6 +531,14 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
       meta.attalign = "i";
       meta.attstorage = "x";
       break;
+    case TypeId::VECTOR:
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "i";
+      meta.attstorage = "x";
+      meta.atttypmod =
+          (type.vector_dim > 0) ? static_cast<int32_t>(type.vector_dim) : -1;
+      break;
     case TypeId::TEXT:
       meta.attlen = -1;
       meta.attbyval = false;

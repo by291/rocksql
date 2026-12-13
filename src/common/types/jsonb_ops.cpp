@@ -801,6 +801,7 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val, const TimeZoneSpec* tz) {
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
+    case TypeId::VECTOR:
       return JsonbNode::MakeString(val.ToPgText(tz));
 
     case TypeId::ARRAY: {

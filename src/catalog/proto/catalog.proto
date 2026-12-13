@@ -82,6 +82,7 @@ message LogicalTypePb {
   string struct_type_name = 5;
   uint32 struct_type_oid = 6;
   repeated StructFieldPb struct_fields = 7;
+  uint32 vector_dim = 8;
 }
 
 // Timezone-independent binary SQL value container used by both optimizer

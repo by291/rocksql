@@ -111,7 +111,8 @@ enum class TypeId : uint8_t {
   BYTEA,
   JSONB,
   ARRAY,
-  STRUCT
+  STRUCT,
+  VECTOR
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
@@ -161,10 +162,17 @@ struct LogicalType {
   static constexpr uint8_t kDefaultNumericPrecision = 18;
   static constexpr uint8_t kDefaultNumericScale = 6;
   static constexpr uint8_t kMaxNestingDepth = 16;
+  static constexpr uint16_t kMaxVectorDim = 16000;
+  static constexpr uint32_t kVectorPgOid = 6000;
+  static constexpr uint32_t kVectorArrayPgOid = 6001;
 
   TypeId id = TypeId::INVALID;
   uint8_t precision = 0;
   uint8_t scale = 0;
+  // Dimension modifier for `TypeId::VECTOR` (`0` = unconstrained `vector`,
+  // `1..kMaxVectorDim` = fixed-dimension `vector(dim)`). Packed inside
+  // existing struct padding so `sizeof(LogicalType)` remains 24 bytes.
+  uint16_t vector_dim = 0;
   std::shared_ptr<const ExtraTypeInfo> extra_info = nullptr;
 
   // Factory for parameterized fixed-point `NUMERIC(p, s)`. Bare `NUMERIC` in
@@ -172,7 +180,17 @@ struct LogicalType {
   [[nodiscard]] static LogicalType Numeric(
       uint8_t p = kDefaultNumericPrecision,
       uint8_t s = kDefaultNumericScale) noexcept {
-    return LogicalType{TypeId::NUMERIC, p, s, nullptr};
+    return LogicalType{TypeId::NUMERIC, p, s, 0, nullptr};
+  }
+
+  // Factory for `VECTOR` (`dim == 0`) or fixed-dimension `VECTOR(dim)`.
+  [[nodiscard]] static LogicalType Vector(uint16_t dim = 0) noexcept {
+    return LogicalType{TypeId::VECTOR, 0, 0, dim, nullptr};
+  }
+
+  // Validates fixed vector dimension bounds: `1 <= dim <= kMaxVectorDim`.
+  [[nodiscard]] static constexpr bool IsValidVectorDim(uint32_t dim) noexcept {
+    return dim >= 1 && dim <= kMaxVectorDim;
   }
 
   // Factory for first-class recursive `ARRAY<elem_type>`.
@@ -229,9 +247,10 @@ struct LogicalType {
   }
 
   // True strictly for `StringHeap`-backed variable-length byte/text types
-  // (`TEXT`, `BYTEA`, `JSONB`). NEVER includes `ARRAY` or `STRUCT`.
+  // (`TEXT`, `BYTEA`, `JSONB`, `VECTOR`). NEVER includes `ARRAY` or `STRUCT`.
   [[nodiscard]] bool IsVarLenBytes() const noexcept {
-    return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB;
+    return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
+           id == TypeId::VECTOR;
   }
 
   // True for recursive composite types (`ARRAY` or `STRUCT`).
@@ -343,6 +362,9 @@ struct StructTypeInfo final : ExtraTypeInfo {
     case TypeId::BYTEA:
     case TypeId::JSONB:
       return 32;
+    case TypeId::VECTOR:
+      return (type.vector_dim > 0) ? static_cast<int32_t>(type.vector_dim) * 4
+                                   : 512;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return 64;

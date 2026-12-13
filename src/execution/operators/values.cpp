@@ -47,6 +47,9 @@ uint64_t EstimateValuePayloadBytes(const Value& val) noexcept {
     case TypeId::JSONB:
       bytes += static_cast<uint64_t>(val.GetJsonb().size());
       break;
+    case TypeId::VECTOR:
+      bytes += static_cast<uint64_t>(val.GetVectorBytes().size());
+      break;
     case TypeId::ARRAY:
       for (const Value& elem : val.GetArray()) {
         bytes += EstimateValuePayloadBytes(elem);

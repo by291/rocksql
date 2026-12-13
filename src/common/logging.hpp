@@ -213,6 +213,7 @@ struct ComponentLevelOverride {
     case SqlState::INVALID_RECURSION:
     case SqlState::INVALID_SCHEMA_NAME:
     case SqlState::CARDINALITY_VIOLATION:
+    case SqlState::DATA_EXCEPTION:
     case SqlState::NOT_NULL_VIOLATION:
     case SqlState::FOREIGN_KEY_VIOLATION:
     case SqlState::UNIQUE_VIOLATION:

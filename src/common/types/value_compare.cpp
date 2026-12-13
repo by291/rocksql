@@ -16,6 +16,7 @@
 #include <string>
 
 #include "common/types/jsonb_utils.hpp"
+#include "common/types/vector_codec.hpp"
 
 namespace rocksql {
 
@@ -89,6 +90,10 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
 
     case TypeId::JSONB:
       return jsonb::CompareBinary(a.GetJsonb(), b.GetJsonb());
+
+    case TypeId::VECTOR:
+      return vector_codec::CompareVectorBytes(a.GetVectorBytes(),
+                                              b.GetVectorBytes());
 
     case TypeId::ARRAY: {
       const auto& la = a.GetArray();

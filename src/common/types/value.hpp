@@ -131,6 +131,14 @@ class Value {
     return Value(LogicalType{TypeId::JSONB}, std::move(binary_jsonb));
   }
 
+  // Constructs a non-null `VECTOR(dim)` value from packed little-endian
+  // `float32` bytes (`4 * dim` bytes). When `dim == 0`, preserves the
+  // unconstrained `VECTOR` type.
+  [[nodiscard]] static Value MakeVector(std::string packed_f32_bytes,
+                                        uint16_t dim = 0) {
+    return Value(LogicalType::Vector(dim), std::move(packed_f32_bytes));
+  }
+
   // Constructs a non-null `ARRAY<T>` value, normalizing untyped `SQL_NULL`
   // elements to typed `Value::Null(array_type.ArrayElemType())`.
   [[nodiscard]] static Value MakeArray(LogicalType array_type,
@@ -195,6 +203,10 @@ class Value {
 
   [[nodiscard]] const std::string& GetJsonb() const {
     return Expect<std::string>(TypeId::JSONB);
+  }
+
+  [[nodiscard]] const std::string& GetVectorBytes() const {
+    return Expect<std::string>(TypeId::VECTOR);
   }
 
   [[nodiscard]] const std::vector<Value>& GetArray() const;

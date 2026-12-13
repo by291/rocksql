@@ -40,14 +40,14 @@ bool StructTypeInfo::Equals(const ExtraTypeInfo& other) const noexcept {
 
 LogicalType LogicalType::Array(LogicalType elem_type) {
   auto info = std::make_shared<ArrayTypeInfo>(std::move(elem_type));
-  return LogicalType{TypeId::ARRAY, 0, 0, std::move(info)};
+  return LogicalType{TypeId::ARRAY, 0, 0, 0, std::move(info)};
 }
 
 LogicalType LogicalType::Struct(std::vector<StructField> fields,
                                 std::string type_name, uint32_t type_oid) {
   auto info = std::make_shared<StructTypeInfo>(std::move(fields),
                                                std::move(type_name), type_oid);
-  return LogicalType{TypeId::STRUCT, 0, 0, std::move(info)};
+  return LogicalType{TypeId::STRUCT, 0, 0, 0, std::move(info)};
 }
 
 const LogicalType& LogicalType::ArrayElemType() const {
@@ -129,6 +129,8 @@ uint32_t LogicalType::PgOid() const noexcept {
       return 2950;
     case TypeId::JSONB:
       return 3802;
+    case TypeId::VECTOR:
+      return kVectorPgOid;
     case TypeId::ARRAY: {
       if (extra_info == nullptr ||
           extra_info->kind != ExtraTypeInfoKind::ARRAY) {
@@ -170,6 +172,8 @@ uint32_t LogicalType::PgOid() const noexcept {
           return 2951;  // _uuid
         case TypeId::JSONB:
           return 3807;  // _jsonb
+        case TypeId::VECTOR:
+          return kVectorArrayPgOid;  // _vector
         case TypeId::STRUCT:
           return 2287;  // _record
         case TypeId::SQL_NULL:
@@ -230,6 +234,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
       return Numeric();
     case 2950:
       return LogicalType{TypeId::UUID};
+    case kVectorPgOid:
+      return LogicalType::Vector();
 
     // Standard PostgreSQL built-in array OIDs.
     case 1000:
@@ -266,6 +272,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
     case 199:   // _json
     case 3807:  // _jsonb
       return Array(LogicalType{TypeId::JSONB});
+    case kVectorArrayPgOid:
+      return Array(LogicalType::Vector());
     default:
       return LogicalType{TypeId::INVALID};
   }
@@ -307,6 +315,11 @@ std::string LogicalType::Name() const {
       return "BYTEA";
     case TypeId::JSONB:
       return "JSONB";
+    case TypeId::VECTOR:
+      if (vector_dim == 0) {
+        return "VECTOR";
+      }
+      return "VECTOR(" + std::to_string(vector_dim) + ")";
     case TypeId::ARRAY: {
       if (extra_info == nullptr ||
           extra_info->kind != ExtraTypeInfoKind::ARRAY) {
@@ -363,7 +376,8 @@ bool LogicalType::TypeContains(TypeId target) const noexcept {
 }
 
 bool LogicalType::operator==(const LogicalType& other) const noexcept {
-  if (id != other.id || precision != other.precision || scale != other.scale) {
+  if (id != other.id || precision != other.precision || scale != other.scale ||
+      vector_dim != other.vector_dim) {
     return false;
   }
   if (!IsComposite()) {
@@ -392,6 +406,13 @@ LogicalType CommonSuperType(LogicalType a, LogicalType b) {
 
   if (a == b) {
     return a;
+  }
+
+  // VECTOR unification: distinct or unconstrained vector dimensions widen to
+  // unconstrained `VECTOR` (matching PostgreSQL typmod stripping in `CASE`/
+  // `UNION`).
+  if (a.id == TypeId::VECTOR && b.id == TypeId::VECTOR) {
+    return LogicalType::Vector(0);
   }
 
   // Recursive ARRAY unification: `ARRAY<A> + ARRAY<B> -> ARRAY<Common(A, B)>`.
@@ -551,6 +572,10 @@ bool IsAssignmentCoercible(const LogicalType& src,
   }
 
   if (dst.id == TypeId::TEXT) {
+    return true;
+  }
+
+  if (src.id == TypeId::VECTOR && dst.id == TypeId::VECTOR) {
     return true;
   }
 

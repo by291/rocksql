@@ -11,8 +11,10 @@
 #include <cstring>
 #include <limits>
 
+#include "common/base/binary_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/timezone.hpp"
+#include "common/types/vector_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -28,6 +30,52 @@ void AppendUint32BE(uint32_t value, std::string* out) {
   for (int shift = 24; shift >= 0; shift -= 8) {
     out->push_back(static_cast<char>((value >> shift) & 0xFFu));
   }
+}
+
+uint32_t FloatToSortableU32(float f) noexcept {
+  if (f == 0.0f) {
+    f = 0.0f;
+  }
+  const uint32_t bits = std::bit_cast<uint32_t>(f);
+  return ((bits & 0x80000000u) != 0) ? ~bits : (bits ^ 0x80000000u);
+}
+
+float SortableU32ToFloat(uint32_t enc) noexcept {
+  const uint32_t bits = ((enc & 0x80000000u) != 0) ? (enc ^ 0x80000000u) : ~enc;
+  return std::bit_cast<float>(bits);
+}
+
+std::string EncodeVectorSortableBytes(std::string_view raw) {
+  const size_t dim = vector_codec::VectorDim(raw);
+  std::string sortable;
+  sortable.reserve(dim * sizeof(float));
+  for (size_t i = 0; i < dim; ++i) {
+    AppendUint32BE(FloatToSortableU32(vector_codec::ReadFloatAt(raw, i)),
+                   &sortable);
+  }
+  return sortable;
+}
+
+Result<std::string> DecodeVectorSortableBytes(std::string_view sortable) {
+  if ((sortable.size() % sizeof(float)) != 0 || sortable.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec: corrupt encoded VECTOR payload length");
+  }
+  const size_t dim = sortable.size() / sizeof(float);
+  std::string raw;
+  raw.reserve(sortable.size());
+  for (size_t i = 0; i < dim; ++i) {
+    const uint32_t enc =
+        (static_cast<uint32_t>(static_cast<uint8_t>(sortable[i * 4])) << 24) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(sortable[i * 4 + 1]))
+         << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(sortable[i * 4 + 2]))
+         << 8) |
+        static_cast<uint32_t>(static_cast<uint8_t>(sortable[i * 4 + 3]));
+    const float f = SortableU32ToFloat(enc);
+    binary_codec::AppendU32Le(&raw, std::bit_cast<uint32_t>(f));
+  }
+  return raw;
 }
 
 void AppendUint64BE(uint64_t value, std::string* out) {
@@ -309,6 +357,10 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       jsonb::EncodeJsonbAsc(val.GetJsonb(), out);
       return;
 
+    case TypeId::VECTOR:
+      EncodeTextChunks(EncodeVectorSortableBytes(val.GetVectorBytes()), out);
+      return;
+
     case TypeId::ARRAY: {
       // MemComparable prefix-free array encoding:
       //   for each elem: `[0x01][EncodeValueAsc(elem)]`, terminated by `[0x00]`.
@@ -524,6 +576,18 @@ Result<Value> KeyCodec::DecodeValueAsc(const LogicalType& type,
       return Value::MakeJsonb(std::move(canon).value());
     }
 
+    case TypeId::VECTOR: {
+      auto sortable = DecodeTextChunks(cursor);
+      if (!sortable.ok()) {
+        return sortable.status();
+      }
+      auto raw = DecodeVectorSortableBytes(sortable.value());
+      if (!raw.ok()) {
+        return raw.status();
+      }
+      return Value::MakeVector(std::move(raw).value(), type.vector_dim);
+    }
+
     case TypeId::ARRAY: {
       if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
         return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -705,7 +769,8 @@ Result<Value> KeyCodec::DecodeValueDesc(const LogicalType& type,
       break;
 
     case TypeId::TEXT:
-    case TypeId::BYTEA: {
+    case TypeId::BYTEA:
+    case TypeId::VECTOR: {
       // Under ASC chunk encoding, full 8-byte blocks end with `0xFF` and the
       // final block ends with `0xF7..0xFE`. Under DESC bitwise inversion, full
       // blocks end with `~0xFF == 0x00` and the final block ends with a
@@ -1572,6 +1637,7 @@ Status KeyCodec::SkipKeyCell(const LogicalType& type, bool is_desc,
 
     case TypeId::TEXT:
     case TypeId::BYTEA:
+    case TypeId::VECTOR:
       return SkipTextChunks(cursor, is_desc);
 
     case TypeId::JSONB: {
@@ -1960,6 +2026,21 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
           !st.ok()) {
         return st;
       }
+      out_cell->bytes_val = *bytes_scratch;
+      return Status::Ok();
+    }
+
+    case TypeId::VECTOR: {
+      std::string sortable;
+      if (Status st = DecodeTextChunksInto(cursor, is_desc, &sortable);
+          !st.ok()) {
+        return st;
+      }
+      auto raw = DecodeVectorSortableBytes(sortable);
+      if (!raw.ok()) {
+        return raw.status();
+      }
+      *bytes_scratch = std::move(raw).value();
       out_cell->bytes_val = *bytes_scratch;
       return Status::Ok();
     }

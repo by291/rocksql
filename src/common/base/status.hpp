@@ -57,6 +57,7 @@ enum class SqlState {
   FOREIGN_KEY_VIOLATION,              // 23503: foreign_key_violation
   UNIQUE_VIOLATION,                   // 23505: unique_violation
   CHECK_VIOLATION,                    // 23514: check_violation
+  DATA_EXCEPTION,                     // 22000: data_exception (vector dims)
   NUMERIC_OUT_OF_RANGE,               // 22003: numeric_value_out_of_range
   NULL_VALUE_NOT_ALLOWED,             // 22004: null_value_not_allowed
   INVALID_DATETIME_FORMAT,            // 22007: invalid_datetime_format
@@ -166,6 +167,8 @@ enum class SqlState {
       return "23505";
     case SqlState::CHECK_VIOLATION:
       return "23514";
+    case SqlState::DATA_EXCEPTION:
+      return "22000";
     case SqlState::NUMERIC_OUT_OF_RANGE:
       return "22003";
     case SqlState::NULL_VALUE_NOT_ALLOWED:

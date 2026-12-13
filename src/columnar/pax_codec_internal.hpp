@@ -62,6 +62,7 @@ constexpr size_t kMaxMiniBlockUncompressedBytes = 256u * 1024u * 1024u;
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
@@ -73,7 +74,7 @@ constexpr size_t kMaxMiniBlockUncompressedBytes = 256u * 1024u * 1024u;
 
 [[nodiscard]] constexpr bool IsVarLenPaxType(TypeId id) noexcept {
   return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
-         id == TypeId::ARRAY || id == TypeId::STRUCT;
+         id == TypeId::VECTOR || id == TypeId::ARRAY || id == TypeId::STRUCT;
 }
 
 [[nodiscard]] constexpr bool IsBitpackableIntType(TypeId id) noexcept {

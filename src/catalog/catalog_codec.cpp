@@ -98,6 +98,7 @@ bool IsValidPersistedTypeId(uint32_t raw_id) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return true;
@@ -114,6 +115,8 @@ void WriteLogicalTypePb(const LogicalType& type, pb::LogicalTypePb* out) {
   if (type.id == TypeId::NUMERIC) {
     out->set_precision(type.precision);
     out->set_scale(type.scale);
+  } else if (type.id == TypeId::VECTOR) {
+    out->set_vector_dim(type.vector_dim);
   } else if (type.id == TypeId::ARRAY) {
     WriteLogicalTypePb(type.ArrayElemType(), out->mutable_elem_type());
   } else if (type.id == TypeId::STRUCT) {
@@ -162,6 +165,15 @@ Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
           "Catalog: invalid NUMERIC precision/scale in persisted metadata");
     }
     return LogicalType::Numeric(precision, scale);
+  }
+
+  if (id == TypeId::VECTOR) {
+    if (in.vector_dim() > LogicalType::kMaxVectorDim) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: VECTOR dimension out of range in persisted metadata");
+    }
+    return LogicalType::Vector(static_cast<uint16_t>(in.vector_dim()));
   }
 
   if (id == TypeId::ARRAY) {
@@ -291,6 +303,7 @@ void WriteStatValuePb(const Value& val, pb::StatValuePb* out) {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::UUID:
     case TypeId::NUMERIC:
     case TypeId::INTERVAL:
@@ -380,6 +393,7 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::UUID:
     case TypeId::NUMERIC:
     case TypeId::INTERVAL:

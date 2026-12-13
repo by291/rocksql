@@ -108,6 +108,7 @@ namespace pb = ::rocksql::columnar::pb;
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return SliceVarlenAt(slice, local_a) == SliceVarlenAt(slice, local_b);
@@ -386,6 +387,7 @@ bool IsValidPaxTypeId(uint32_t raw_id) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return true;

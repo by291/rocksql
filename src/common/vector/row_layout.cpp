@@ -27,6 +27,7 @@
 #include "common/types/composite_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/value_compare.hpp"
+#include "common/types/vector_codec.hpp"
 #include "common/vector/tuple_data_internal.hpp"
 #include "common/vector/type_traits.hpp"
 
@@ -206,6 +207,10 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
     // `1.0` have distinct raw bytes/lengths yet compare equal.
     cmp = jsonb::CompareBinary(CompactStringSlot::ReadView(lhs_cell),
                                CompactStringSlot::ReadView(rhs_cell));
+  } else if (tid == TypeId::VECTOR) {
+    cmp =
+        vector_codec::CompareVectorBytes(CompactStringSlot::ReadView(lhs_cell),
+                                         CompactStringSlot::ReadView(rhs_cell));
   } else if (types_[col].IsComposite()) {
     const std::string_view lhs_sv = CompactStringSlot::ReadView(lhs_cell);
     const std::string_view rhs_sv = CompactStringSlot::ReadView(rhs_cell);
@@ -246,6 +251,11 @@ int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
   if (tid == TypeId::JSONB) {
     return jsonb::CompareBinary(CompactStringSlot::ReadView(lhs_cell),
                                 CompactStringSlot::ReadView(rhs_cell));
+  }
+  if (tid == TypeId::VECTOR) {
+    return vector_codec::CompareVectorBytes(
+        CompactStringSlot::ReadView(lhs_cell),
+        CompactStringSlot::ReadView(rhs_cell));
   }
   if (types_[lhs_col].IsComposite()) {
     const std::string_view lhs_sv = CompactStringSlot::ReadView(lhs_cell);
@@ -374,6 +384,7 @@ SortPrefixPlan RowLayout::BuildSortPrefixPlan(
       }
 
       case TypeId::JSONB:
+      case TypeId::VECTOR:
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
         // Semantic ordering cannot be inferred from raw bytes; encode only the
@@ -583,6 +594,7 @@ void RowLayout::EncodeSortPrefix16(
       }
 
       case TypeId::JSONB:
+      case TypeId::VECTOR:
       case TypeId::ARRAY:
       case TypeId::STRUCT:
       case TypeId::SQL_NULL:
@@ -630,6 +642,10 @@ int RowLayout::CompareVectorsToCompactRow(
         cmp = jsonb::CompareBinary(
             tuple_data_detail::ReadVectorVarLen(v, row_idx),
             CompactStringSlot::ReadView(rhs_cell));
+      } else if (tid == TypeId::VECTOR) {
+        cmp = vector_codec::CompareVectorBytes(
+            tuple_data_detail::ReadVectorVarLen(v, row_idx),
+            CompactStringSlot::ReadView(rhs_cell));
       } else if (types_[col].IsComposite()) {
         const Value a = v.GetValue(row_idx);
         const Value b = tuple_data_detail::DecodeCompactComposite(
@@ -674,6 +690,10 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
           tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::JSONB) {
       cmp = jsonb::CompareBinary(
+          tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
+          tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
+    } else if (tid == TypeId::VECTOR) {
+      cmp = vector_codec::CompareVectorBytes(
           tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
           tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::ARRAY || tid == TypeId::STRUCT) {
@@ -730,7 +750,7 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
       const std::string_view rhs_sv =
           tuple_data_detail::ReadVectorVarLen(vec, vec_row);
       const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
@@ -803,7 +823,7 @@ bool RowLayout::EqualCompactRowRangeToUnified(
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
       const std::string_view rhs_sv = fmt.GetData<std::string_view>()[phys];
       const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
       if (lhs_len != rhs_sv.size()) {
@@ -878,7 +898,7 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
       const uint32_t lhs_len = CompactStringSlot::ReadLength(lhs_slot);
       const uint32_t rhs_len = CompactStringSlot::ReadLength(rhs_slot);
       if (lhs_len != rhs_len) {

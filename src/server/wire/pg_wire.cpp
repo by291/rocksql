@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "common/types/jsonb_utils.hpp"
+#include "common/types/vector_codec.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "server/wire/wire_codec.hpp"
 
@@ -78,6 +79,7 @@ int16_t PgTypeSize(const LogicalType& type) noexcept {
     case TypeId::NUMERIC:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
@@ -677,6 +679,16 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
           // vector's `StringHeap`; format directly to canonical PostgreSQL
           // text without constructing an intermediate `Value` or DOM.
           const std::string text = jsonb::FormatBinaryToText(vec.GetJsonb(r));
+          buf->AppendInt32(static_cast<int32_t>(text.size()));
+          buf->AppendBytes(text);
+          break;
+        }
+
+        case TypeId::VECTOR: {
+          // Format packed little-endian `float32` vectors directly to
+          // `pgvector` text without constructing an intermediate `Value`.
+          const std::string text =
+              vector_codec::FormatVectorText(vec.GetVectorBytes(r));
           buf->AppendInt32(static_cast<int32_t>(text.size()));
           buf->AppendBytes(text);
           break;

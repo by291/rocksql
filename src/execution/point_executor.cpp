@@ -270,6 +270,7 @@ template <typename IntT>
     case TypeId::UUID:
     case TypeId::INTERVAL:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
     case TypeId::NUMERIC:
       return true;
     case TypeId::ARRAY:

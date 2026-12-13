@@ -27,6 +27,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
+#include "common/types/vector_codec.hpp"
 #include "common/vector/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/builtins/agg_internal.hpp"
@@ -375,6 +376,16 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           [](std::string_view sv) {
             return Value::MakeJsonb(std::string(sv));
           });
+
+    case TypeId::VECTOR: {
+      const uint16_t dim = arg_vecs[0]->type().vector_dim;
+      return minmax_primitive.template operator()<std::string_view, true>(
+          vector_codec::CompareVectorBytes,
+          [](const Value& v) -> std::string_view { return v.GetVectorBytes(); },
+          [dim](std::string_view sv) {
+            return Value::MakeVector(std::string(sv), dim);
+          });
+    }
 
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
@@ -966,6 +977,13 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
       return any_varlen([](std::string_view sv) {
         return Value::MakeJsonb(std::string(sv));
       });
+
+    case TypeId::VECTOR: {
+      const uint16_t dim = arg_vecs[0]->type().vector_dim;
+      return any_varlen([dim](std::string_view sv) {
+        return Value::MakeVector(std::string(sv), dim);
+      });
+    }
 
     case TypeId::ARRAY:
     case TypeId::STRUCT: {

@@ -14,6 +14,7 @@
 #include "common/types/value_internal.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -24,6 +25,7 @@
 
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/timezone.hpp"
+#include "common/types/vector_codec.hpp"
 
 namespace rocksql {
 
@@ -141,6 +143,9 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
     case TypeId::JSONB:
       return jsonb::FormatBinaryToText(GetJsonb());
 
+    case TypeId::VECTOR:
+      return vector_codec::FormatVectorText(GetVectorBytes());
+
     case TypeId::ARRAY:
       return value_detail::FormatArrayPgText(GetArray(), tz);
 
@@ -249,6 +254,14 @@ Result<Value> Value::ParseFromText(const LogicalType& type,
       return Value::MakeJsonb(std::move(bin).value());
     }
 
+    case TypeId::VECTOR: {
+      auto packed = vector_codec::ParseVectorText(text, type.vector_dim);
+      if (!packed.ok()) {
+        return packed.status();
+      }
+      return Value::MakeVector(std::move(packed).value(), type.vector_dim);
+    }
+
     case TypeId::ARRAY:
       return value_detail::ParseArrayTextRec(type, text, /*depth=*/0, tz);
 
@@ -300,6 +313,15 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
       return rescaled.status();
     }
     return Value::MakeNumeric(rescaled.value(), target.precision, target.scale);
+  }
+
+  if (type_.id == TypeId::VECTOR && target.id == TypeId::VECTOR) {
+    const std::string& raw = GetVectorBytes();
+    if (Status st = vector_codec::ValidateVectorBytes(raw, target.vector_dim);
+        !st.ok()) {
+      return st;
+    }
+    return Value::MakeVector(raw, target.vector_dim);
   }
 
   if (target.id == TypeId::TEXT) {
@@ -531,6 +553,57 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
           return node.status();
         }
         return Value::MakeJsonb(jsonb::EncodeNodeToBinary(node.value()));
+      }
+      if (target.id == TypeId::VECTOR) {
+        const auto& src_elems = GetArray();
+        std::vector<float> floats;
+        floats.reserve(src_elems.size());
+        for (const Value& e : src_elems) {
+          if (e.IsNull()) {
+            return Status::Error(SqlState::NULL_VALUE_NOT_ALLOWED,
+                                 "array must not contain nulls");
+          }
+          auto f8 = e.CastTo(LogicalType{TypeId::FLOAT8}, active_tz);
+          if (!f8.ok()) {
+            return f8.status();
+          }
+          const double d = f8.value().GetFloat8();
+          if (std::isnan(d)) {
+            return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                                 "NaN not allowed in vector");
+          }
+          if (!std::isfinite(d) || !std::isfinite(static_cast<float>(d))) {
+            return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                                 "infinite value not allowed in vector");
+          }
+          floats.push_back(static_cast<float>(d));
+        }
+        auto packed = vector_codec::EncodeFloats(floats, target.vector_dim);
+        if (!packed.ok()) {
+          return packed.status();
+        }
+        return Value::MakeVector(std::move(packed).value(), target.vector_dim);
+      }
+      break;
+    }
+
+    case TypeId::VECTOR: {
+      if (target.id == TypeId::ARRAY && target.ArrayElemType().IsNumeric()) {
+        const std::string& raw = GetVectorBytes();
+        const size_t dim = vector_codec::VectorDim(raw);
+        const LogicalType& dst_elem = target.ArrayElemType();
+        std::vector<Value> out_elems;
+        out_elems.reserve(dim);
+        for (size_t i = 0; i < dim; ++i) {
+          Value fval = Value::MakeFloat8(
+              static_cast<double>(vector_codec::ReadFloatAt(raw, i)));
+          auto casted = fval.CastTo(dst_elem, active_tz);
+          if (!casted.ok()) {
+            return casted.status();
+          }
+          out_elems.push_back(std::move(casted).value());
+        }
+        return Value::MakeArray(target, std::move(out_elems));
       }
       break;
     }

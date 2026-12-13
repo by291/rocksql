@@ -94,6 +94,9 @@ void WriteUnboxedKeyCellToVector(const KeyCodec::UnboxedKeyCell& cell,
     case TypeId::JSONB:
       dst->SetJsonb(dst_row, cell.bytes_val);
       return;
+    case TypeId::VECTOR:
+      dst->SetVectorBytes(dst_row, cell.bytes_val);
+      return;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       dst->SetValue(dst_row, *cell.composite_val);

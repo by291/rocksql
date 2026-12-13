@@ -23,6 +23,7 @@
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value_compare.hpp"
+#include "common/types/vector_codec.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -144,6 +145,11 @@ Status ValidateLiteralType(const LogicalType& col_type, const Value& val) {
     case TypeId::JSONB: {
       const std::string_view lhs = uf.GetData<std::string_view>()[phys_idx];
       return jsonb::CompareBinary(lhs, lit.GetJsonb());
+    }
+
+    case TypeId::VECTOR: {
+      const std::string_view lhs = uf.GetData<std::string_view>()[phys_idx];
+      return vector_codec::CompareVectorBytes(lhs, lit.GetVectorBytes());
     }
 
     case TypeId::ARRAY:

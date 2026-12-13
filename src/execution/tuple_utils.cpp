@@ -86,6 +86,9 @@ void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
     case TypeId::JSONB:
       builder.AppendJsonb(vec.GetJsonb(row_idx));
       return;
+    case TypeId::VECTOR:
+      builder.AppendValue(vec.GetValue(row_idx));
+      return;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       builder.AppendValue(vec.GetValue(row_idx));
@@ -342,6 +345,10 @@ namespace {
       vec->SetJsonb(dst_row, cell);
       return Status::Ok();
 
+    case TypeId::VECTOR:
+      vec->SetVectorBytes(dst_row, cell);
+      return Status::Ok();
+
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
       auto decoded = DecodeCompositeCell(col_type, cell);
@@ -493,7 +500,8 @@ namespace {
 
     case TypeId::TEXT:
     case TypeId::BYTEA:
-    case TypeId::JSONB: {
+    case TypeId::JSONB:
+    case TypeId::VECTOR: {
       bytes += static_cast<uint64_t>(cap) * sizeof(std::string_view);
 
       // Sum variable-length string arena payloads across valid rows. For a
@@ -510,8 +518,10 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetText(r).size());
         } else if (vec.type().id == TypeId::BYTEA) {
           bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
-        } else {
+        } else if (vec.type().id == TypeId::JSONB) {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
         }
       }
       break;
@@ -571,6 +581,7 @@ namespace {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
       return sizeof(std::string_view);
     case TypeId::ARRAY:
       return sizeof(ListEntry);
@@ -610,6 +621,7 @@ namespace {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::VECTOR:
       // `CopySlotFrom` deep-copies every logical row into the destination
       // `StringHeap`, even when `vec` is `CONSTANT` or `DICTIONARY`.
       for (size_t i = 0; i < count; ++i) {
@@ -621,8 +633,10 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetText(r).size());
         } else if (vec.type().id == TypeId::BYTEA) {
           bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
-        } else {
+        } else if (vec.type().id == TypeId::JSONB) {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
         }
       }
       break;
@@ -722,6 +736,9 @@ uint64_t EstimateValueMemoryBytes(const Value& val) noexcept {
       break;
     case TypeId::JSONB:
       bytes += static_cast<uint64_t>(val.GetJsonb().size());
+      break;
+    case TypeId::VECTOR:
+      bytes += static_cast<uint64_t>(val.GetVectorBytes().size());
       break;
     case TypeId::ARRAY: {
       const auto& elems = val.GetArray();

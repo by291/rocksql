@@ -644,11 +644,17 @@ bool IsExplicitCastSupported(const LogicalType& src,
     case TypeId::JSONB:
       return dst.id == TypeId::BOOLEAN || dst.IsNumeric();
 
+    case TypeId::VECTOR:
+      return dst.id == TypeId::VECTOR ||
+             (dst.id == TypeId::ARRAY && dst.ArrayElemType().IsNumeric());
+
+    case TypeId::ARRAY:
+      return dst.id == TypeId::VECTOR && src.ArrayElemType().IsNumeric();
+
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::TEXT:
-    case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

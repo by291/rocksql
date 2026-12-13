@@ -124,6 +124,7 @@ add_custom_target(rocksql_protos DEPENDS
 # 1. `rocksql_common`: Shared engine foundation — stateless base/types,
 #    vectorized containers, observability, memory/scheduler governance & spill.
 add_library(rocksql_common STATIC
+  src/common/base/atomic_file.cpp
   src/common/base/text_utils.cpp
   src/common/blocking_wait_scope.cpp
   src/common/cooperative_scheduler.cpp
@@ -147,6 +148,8 @@ add_library(rocksql_common STATIC
   src/common/types/value_composite.cpp
   src/common/types/value_datetime.cpp
   src/common/types/value_numeric_cast.cpp
+  src/common/types/vector_codec.cpp
+  src/common/types/vector_ops.cpp
   src/common/vector/chunk_utils.cpp
   src/common/vector/data_chunk.cpp
   src/common/vector/row_layout.cpp
@@ -565,6 +568,7 @@ if(BUILD_TESTING)
     tests/unit/execution_test_env_init.cpp
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
+    tests/unit/vector_type_test.cpp
     tests/unit/extended_types_functions_test.cpp
     tests/unit/memory_sort_distinct_test.cpp
     tests/unit/session_activity_test.cpp

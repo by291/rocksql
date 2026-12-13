@@ -118,7 +118,8 @@ void MixCompositeValue(uint64_t* h, const Value& val,
       using Traits = TypeTraits<T>;
       if constexpr (Traits::kIsFixedWidth) {
         MixNonNullFixed<T>(h, Traits::ReadFromValue(elem));
-      } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
+      } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA ||
+                           T == TypeId::VECTOR) {
         MixBytes(h, Traits::ReadFromValue(elem));
       } else if constexpr (T == TypeId::JSONB) {
         MixJsonb(h, elem.GetJsonb(), jsonb_scratch);
@@ -137,7 +138,8 @@ void MixVectorCell(uint64_t* h, const LogicalType& type, const Vector& vec,
     if constexpr (Traits::kIsFixedWidth) {
       MixNonNullFixed<T>(h,
                          tuple_data_detail::ReadVectorFixed<T>(vec, row_idx));
-    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
+    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA ||
+                         T == TypeId::VECTOR) {
       MixBytes(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx));
     } else if constexpr (T == TypeId::JSONB) {
       MixJsonb(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx),
@@ -158,7 +160,8 @@ void MixCompactCell(uint64_t* h, const RowLayout& layout, const uint8_t* row,
     if constexpr (Traits::kIsFixedWidth) {
       using StorageT = typename Traits::VectorStorageType;
       MixNonNullFixed<T>(h, tuple_data_detail::ReadPod<StorageT>(cell));
-    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
+    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA ||
+                         T == TypeId::VECTOR) {
       MixBytes(h, CompactStringSlot::ReadView(cell));
     } else if constexpr (T == TypeId::JSONB) {
       MixJsonb(h, CompactStringSlot::ReadView(cell), jsonb_scratch);
@@ -266,7 +269,8 @@ void HashColumnIntoBatch(size_t col, TypeId tid, const Vector& vec,
           [](uint64_t* h, const StorageT& v) noexcept {
             MixNonNullFixed<T>(h, v);
           });
-    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
+    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA ||
+                         T == TypeId::VECTOR) {
       hash_typed_column.template operator()<std::string_view>(
           [](uint64_t* h, std::string_view sv) noexcept { MixBytes(h, sv); });
     } else if constexpr (T == TypeId::JSONB) {
@@ -937,6 +941,8 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
           dst->data(out_c).SetBytea(dst_row, sv);
         } else if (tid == TypeId::JSONB) {
           dst->data(out_c).SetJsonb(dst_row, sv);
+        } else if (tid == TypeId::VECTOR) {
+          dst->data(out_c).SetVectorBytes(dst_row, sv);
         } else {
           auto decoded = DecodeCompositeCell(types_[c], sv);
           if (!decoded.ok()) {
