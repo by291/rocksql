@@ -49,27 +49,25 @@ cmake --preset tsan && cmake --build build-tsan -j
 
 > **Protobuf & vcpkg ASan ABI Note**: Prebuilt vcpkg `libprotobuf.a` and `librocksdb.a` are compiled without `-fsanitize=address`. Because Protobuf v36's `port_def.inc` enables `PROTOBUF_MESSAGE_GLOBALS` whenever `ABSL_HAVE_ADDRESS_SANITIZER` is active — mismatching `libprotobuf.a`'s `TcParser` table layout — `CMakeLists.txt` sets `PRIVATE PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` on `rocksql_catalog` and `rocksql_columnar`. When running `build-asan` binaries directly outside `ctest --preset asan-ubsan`, pass `ASAN_OPTIONS=detect_container_overflow=0` to avoid false container-overflow reports across the uninstrumented vcpkg STL boundary.
 
-### 1.3 Acyclic 15-Library Static Build DAG (`CMakeLists.txt`)
+### 1.3 Acyclic 13-Library Static Build DAG (`CMakeLists.txt`)
 
 Every engine module compiles into a strictly acyclic static library (0 strongly connected components):
 
 ```text
 rocksql_common          (PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
-  ├── rocksql_runtime
   ├── rocksql_function
   ├── rocksql_parser    (PRIVATE: libpg-query)
   └── rocksql_storage   (PRIVATE: RocksDB)
         └── rocksql_txn (PUBLIC: unordered_dense)
               └── rocksql_catalog (PRIVATE: protobuf)
-                    ├── rocksql_columnar (+ rocksql_runtime; PRIVATE: protobuf, lz4, zstd)
-                    ├── rocksql_physical_plan (+ rocksql_function)
-                    │     └── rocksql_execution (+ rocksql_runtime, rocksql_columnar)
+                    ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
+                    ├── rocksql_plan (+ rocksql_function; pure binder-free IR)
+                    │     └── rocksql_execution (+ rocksql_columnar)
                     └── rocksql_binder (+ rocksql_parser, rocksql_function)
-                          └── rocksql_planner (+ rocksql_physical_plan)
-                                └── rocksql_optimizer
-                                      └── rocksql_ddl (+ rocksql_execution)
-                                            └── rocksql_server (PRIVATE: CLI11, asio)
-                                                  └── rocksql-server (executable)
+                          └── rocksql_optimizer (+ rocksql_plan)
+                                └── rocksql_ddl (+ rocksql_execution)
+                                      └── rocksql_server (PRIVATE: CLI11, asio)
+                                            └── rocksql-server (executable)
 ```
 
 ---
@@ -306,8 +304,8 @@ RockSQL uses a 3-stage split-registration architecture (`FunctionRegistry` in `s
 
 ### 6.4 Adding a Physical Execution Operator
 
-1. **Physical IR & EXPLAIN (`rocksql_physical_plan`)**: Add a `PhysicalPlanKind` enumerator and `Physical*Node` struct in `src/planner/physical_plan.hpp` (keep strictly binder-free; update `ForEachPhysicalNodeExpr` if it holds `PhysicalExpr`s), and add its formatting case in `src/planner/explain.cpp`.
-2. **Optimizer Cost & Lowering (`rocksql_optimizer`)**: Add cost estimation in `src/optimizer/cost_model_physical.cpp` and lowering logic in `src/optimizer/physical_optimizer.cpp` / `physical_planner.cpp` (preserving `PhysicalProperties` ordering/uniqueness propagation).
+1. **Physical IR & EXPLAIN (`rocksql_plan`)**: Add a `PhysicalPlanKind` enumerator and `Physical*Node` struct in `src/plan/physical_plan.hpp` (keep strictly binder-free; update `ForEachPhysicalNodeExpr` if it holds `PhysicalExpr`s), and add its formatting case in `src/plan/explain.cpp`.
+2. **Optimizer Cost & Lowering (`rocksql_optimizer`)**: Add cost estimation in `src/optimizer/cbo/cost_model_physical.cpp` and lowering logic in `src/optimizer/physical/physical_optimizer.cpp` / `physical_scan_candidates.cpp` / `physical_dml_lowering.cpp` / `physical_planner.cpp` (preserving `PhysicalProperties` ordering/uniqueness propagation).
 3. **Operator Implementation (`rocksql_execution`)**:
    - Create `src/execution/operators/<name>.hpp` and `.cpp` implementing `PhysicalSource`, `PhysicalOperator`, or `PhysicalSink` (`src/execution/operator_base.hpp`).
    - Declare `OperatorMemoryPool` **first** in any state struct owning tracked buffers; use `SpillEngine` for disk spilling; check `exec_ctx->CheckCancelled()` and `CooperativeScheduler` yield hooks in loops.

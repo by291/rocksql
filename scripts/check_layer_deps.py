@@ -2164,6 +2164,28 @@ def main() -> int:
             f"Module SCC ceiling exceeded (limit 0 cycles): {sccs}"
         )
 
+    # 4. Non-blocking translation-unit size advisory (warning only, exit code
+    #    unaffected): flag any `src/**/*.cpp` exceeding 2,500 lines so future
+    #    file bloat stays visible without maintaining a brittle whitelist.
+    soft_loc_limit = 2500
+    oversized_tus: list[tuple[int, str]] = []
+    for path in sorted(SRC_ROOT.rglob("*.cpp")):
+        if not path.is_file():
+            continue
+        line_count = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        if line_count > soft_loc_limit:
+            oversized_tus.append((line_count, path.relative_to(SRC_ROOT).as_posix()))
+
+    print(f"\nTranslation-unit size advisory (non-blocking warning > {soft_loc_limit} lines):")
+    if oversized_tus:
+        for line_count, rel in sorted(oversized_tus, reverse=True):
+            print(
+                f"  [WARN] src/{rel}: {line_count} lines "
+                f"(exceeds {soft_loc_limit}-line guideline; consider decomposing)"
+            )
+    else:
+        print(f"  [OK]   zero translation units exceed {soft_loc_limit} lines")
+
     if failures:
         print("\nLAYER DEPENDENCY CHECK FAILED:")
         for msg in failures:

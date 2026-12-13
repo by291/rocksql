@@ -26,7 +26,7 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
   - Core-aligned 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) with dynamic `QueryExecutionBudget` demotion, DRR fairness, and `ScopedBlockingWait` elastic thread compensation.
 - **PostgreSQL 16 Compatibility**
   - Powered by `libpg-query` and a Multi-Reactor async Asio C++20 coroutine PostgreSQL v3 wire server (TCP + Unix Domain Socket `/tmp/.s.PGSQL.<port>`, `psql` and `psycopg3` compatible), supporting all 15 SQL types including `NUMERIC(p,s)`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSONB`, recursive `ARRAY<T>`, and `STRUCT` / composite types.
-  - Clean 15-library strictly acyclic CMake DAG (`0` SCCs) enforced automatically by `scripts/check_layer_deps.py`.
+  - Clean 13-library strictly acyclic CMake DAG (`0` SCCs) enforced automatically by `scripts/check_layer_deps.py`.
 
 ---
 
@@ -120,7 +120,7 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
   - C++ unit, integration, `SIGKILL` crash-recovery, and SQL Logic Tests (`ctest --test-dir build -LE e2e`)
   - Live TCP & UDS `psycopg3` / `psql` / raw wire E2E tests (`.venv/bin/pytest tests/e2e/`)
   - Clean `ASan + UBSan` (`build-asan`) and `TSan` (`build-tsan`) suites with `0` warnings and `0` leaks/races
-  - `0` SCCs across `15` CMake libraries (`python3 scripts/check_layer_deps.py`)
+  - `0` SCCs across `13` CMake libraries (`python3 scripts/check_layer_deps.py`)
 
 ---
 
@@ -130,7 +130,7 @@ Detailed engineering documentation is organized into 13 focused reference guides
 
 | Document | Topics Covered |
 | :--- | :--- |
-| [System Architecture](docs/architecture.md) | Dual-engine HTAP dataflow, 15-library acyclic CMake DAG (`0` SCCs), compile-firewall rules (`check_layer_deps.py`), request & recovery lifecycles, dependency stack |
+| [System Architecture](docs/architecture.md) | Dual-engine HTAP dataflow, 13-library acyclic CMake DAG (`0` SCCs), compile-firewall rules (`check_layer_deps.py`), request & recovery lifecycles, dependency stack |
 | [Storage Engine (RocksDB Row Store)](docs/storage-engine.md) | 4-CF UDT layout (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`), Pimpl `StorageAccess` / `StorageWriteBatch`, MemComparable `KeyCodec`, `RowCodec` v2 & O(1) schema evolution, binary JSONB, `RowStoreScanSession` |
 | [Native PAX Columnar Replica Engine](docs/columnar-engine.md) | Manual DDL opt-in & online non-blocking backfill, `TableScanSession`, `.pax` binary format (64K RowGroups / 4K Mini-Blocks), 5 adaptive encodings, 128B ZoneMaps, Late Materialization, `.del` & `DeltaStore`, `ReplicaSyncWorker`, 3-step lock-free Compactor, atomic `manifest.pb` & Zero-WAL recovery |
 | [Transactions, Concurrency & Crash Recovery](docs/transactions-and-concurrency.md) | MVCC & `CommitWatermarkTracker`, `TxnWriteBuffer` & bounded-RAM chunked pre-write, 3-stage pipelined Group Commit & `ChangeStream`, 64-shard `LockManager` (fast-path MDL, row locks, escalation, deadlock DFS), table-sharded `SsiManager` (`SERIALIZABLE`, `RO_SAFE`, `DEFERRABLE`), `MvccGc` & `SIGKILL` recovery |
@@ -155,7 +155,7 @@ cmake --build build -j
 # Run all C++ unit, integration, and SQL Logic Tests (sandbox-safe)
 ctest --test-dir build --output-on-failure -LE e2e -j
 
-# Verify 15-library DAG and compile-firewall invariants
+# Verify 13-library DAG and compile-firewall invariants
 python3 scripts/check_layer_deps.py
 
 # Provision Python venv and run live TCP PostgreSQL wire E2E tests

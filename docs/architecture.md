@@ -20,11 +20,9 @@ RockSQL serves low-latency OLTP transactions and high-throughput vectorized OLAP
                                                ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │  SQL Frontend & Optimizer                                                              │
-│   rocksql_parser (libpg-query) ──► rocksql_binder ──► rocksql_planner (LogicalPlan)    │
-│                                                               │                        │
-│                                                               ▼                        │
-│   rocksql_optimizer (RBO + DPhyp CBO + Selectivity/Cost Model + Physical Lowering)     │
-│     • Access-Path Selection: ROW_ROCKSDB (Point / Index / SeqScan) vs COLUMNAR_PAX     │
+│   rocksql_parser (libpg-query) ──► rocksql_binder ──► rocksql_optimizer                │
+│     • LogicalPlanner + RBO Rewrites + DPhyp CBO + Selectivity/Cost + Physical Lowering │
+│     • Emits binder-free rocksql_plan IR (ROW_ROCKSDB Point/Index/Seq vs COLUMNAR_PAX)  │
 └───────────────────────────────┬───────────────────────────────┬────────────────────────┘
                                 │ Simple OLTP PK Point/DML      │ General Vectorized DAG
                                 ▼                               ▼
@@ -64,58 +62,54 @@ RockSQL serves low-latency OLTP transactions and high-throughput vectorized OLAP
 ### Core Architectural Principles
 
 1. **Authoritative Row Store, Asynchronous Columnar Replicas**: RocksDB (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`) is the single source of transactional truth. Optional per-table PAX columnar replicas (`rocksql_columnar`) synchronize asynchronously over an in-memory `ChangeStream`, never blocking OLTP commits, and transparently fall back to `RowStoreScanSession` whenever catch-up exceeds `catchup_timeout_ms` (default `100 ms`), a replica is resyncing or dropping, or a transaction's uncommitted write set exceeds `65,536` rows.
-2. **Format-Agnostic Scan Contract**: `PhysicalSeqScan` (`src/execution/operators/seq_scan.cpp`) interacts with both engines exclusively through `TableScanSession` (`src/columnar/table_scan_session.hpp`), keeping `rocksql_columnar` completely free of `execution/`, `optimizer/`, `server/`, and RocksDB headers.
+2. **Format-Agnostic Scan Contract**: `PhysicalSeqScan` (`src/execution/operators/seq_scan.cpp`) interacts with both engines exclusively through `TableScanSession` (`src/common/vector/table_scan_session.hpp` / `src/execution/scan/`), keeping `rocksql_columnar` completely free of `execution/`, `optimizer/`, `server/`, and RocksDB headers.
 3. **Unified Memory & Compute Governance**: `RootMemoryPool` (`src/common/memory_pool.hpp`) enforces a single atomic RAM ceiling across 5 tiers (`OLTP_SHIELDED`, `OLAP_SPILLABLE`, `NON_SPILLABLE`, `TXN_WRITE`, `COLUMNAR_CACHE`) with hysteresis-guarded elastic RocksDB BlockCache resizing. `CooperativeScheduler` (`src/common/cooperative_scheduler.hpp`) multiplexes latency-critical `L0_OLTP`, `L1_INTERACTIVE` (including `ReplicaSyncWorker`), and `L2_OLAP` (analytical pipelines, columnar backfill, and compaction) tasks across a shared worker pool with blocking-wait compensation threads (`ScopedBlockingWait`).
-4. **Compile-Time Architectural Firewalls**: The codebase is structured as an acyclic 15-library CMake DAG with **0 strongly connected components (SCCs)**, enforced continuously by `scripts/check_layer_deps.py`.
+4. **Compile-Time Architectural Firewalls**: The codebase is structured as an acyclic 13-library CMake DAG with **0 strongly connected components (SCCs)**, enforced continuously by `scripts/check_layer_deps.py` (which also emits a non-blocking `[WARN]` advisory for any `src/**/*.cpp` exceeding 2,500 lines).
 
 ---
 
-## 2. 15-Library Acyclic CMake Static Library DAG
+## 2. 13-Library Acyclic CMake Static Library DAG
 
-RockSQL decomposes its C++20 source tree (`src/`) into **15 strictly acyclic static libraries** (`CMakeLists.txt`) linked into the `rocksql-server` executable (`src/main.cpp`):
+RockSQL decomposes its C++20 source tree (`src/`) into **13 strictly acyclic static libraries** (`CMakeLists.txt`) linked into the `rocksql-server` executable (`src/main.cpp`):
 
 ```
-rocksql_common
- ├── rocksql_runtime
- ├── rocksql_function
- ├── rocksql_parser          (PRIVATE: libpg-query)
- └── rocksql_storage         (PRIVATE: RocksDB)
+rocksql_common             (base + types + observability + resource/spill/scheduler + vector)
+ ├── rocksql_function      (self-contained metadata, binders & vectorized kernels)
+ ├── rocksql_parser        (PRIVATE: libpg-query)
+ └── rocksql_storage       (PRIVATE: RocksDB)
        └── rocksql_txn
              └── rocksql_catalog                 (PRIVATE: protobuf)
-                   ├── rocksql_columnar          (+ rocksql_runtime; PRIVATE: protobuf, lz4, zstd)
-                   ├── rocksql_physical_plan     (+ rocksql_function)
-                   │     └── rocksql_execution   (+ rocksql_runtime, rocksql_columnar)
+                   ├── rocksql_columnar          (PRIVATE: protobuf, lz4, zstd)
+                   ├── rocksql_plan              (+ rocksql_function; pure binder-free IR)
+                   │     └── rocksql_execution   (+ rocksql_columnar)
                    └── rocksql_binder            (+ rocksql_parser, rocksql_function)
-                         └── rocksql_planner     (+ rocksql_physical_plan)
-                               └── rocksql_optimizer
-                                     └── rocksql_ddl       (+ rocksql_execution)
-                                           └── rocksql_server  (PRIVATE: CLI11, asio)
-                                                 └── rocksql-server (executable)
+                         └── rocksql_optimizer   (+ rocksql_plan; LogicalPlanner + RBO + CBO + Physical)
+                               └── rocksql_ddl       (+ rocksql_execution)
+                                     └── rocksql_server  (PRIVATE: CLI11, asio)
+                                           └── rocksql-server (executable)
 ```
 
 ### Library Catalog & Dependency Matrix
 
 | # | Target | `PUBLIC` Engine Deps | `PUBLIC` Third-Party | `PRIVATE` Third-Party | Primary Components & Source Directory |
 |---|---|---|---|---|---|
-| 1 | `rocksql_common` | *(none)* | `fmt`, `spdlog`, `xxHash`, `unordered_dense` | `simdjson`, `re2`, `lz4`, `zstd` | `src/common/`: `Value`, `LogicalType`, `Status`/`SqlState`, `BinaryCodec`, `CompositeCodec`, binary JSONB, timezone, `RootMemoryPool`, `SpillEngine`, `SpillBackingFile`, `PartitionedSpillWriter`, `SpillPartitionHandle`, `SortedSpillFile`, `CooperativeScheduler`, `WorkloadBudget`, `SessionActivity`, `DbConfig` |
-| 2 | `rocksql_storage` | `rocksql_common` | *(inherited)* | `RocksDB::rocksdb` | `src/storage/`: `RocksEngine` (Pimpl), `StorageAccess`, `StorageIterator`, `StorageWriteBatch`, `KeyCodec`, `RowCodec`, `ScanReadOptions`, `storage_perf` |
-| 3 | `rocksql_txn` | `rocksql_storage` | `unordered_dense` | *(none)* | `src/txn/`: `Transaction`, `TxnManager` (group commit, large-txn chunked pre-write), `TxnWriteBuffer`, `TxnIterator`, `LockManager` (row + MDL + deadlock), `SsiManager`, `CommitWatermarkTracker`, `ChangeStream`, `MvccGc` |
-| 4 | `rocksql_catalog` | `rocksql_txn` | *(inherited)* | `protobuf::libprotobuf` | `src/catalog/`: MVCC UDT `cf_meta` catalog (`Catalog`, `CatalogStore`, `catalog_codec`), `SequenceManager`, `StatsManager`, `DeferredDropQueue`, virtual `pg_catalog` views |
+| 1 | `rocksql_common` | *(none)* | `fmt`, `spdlog`, `xxHash`, `unordered_dense` | `simdjson`, `re2`, `lz4`, `zstd` | `src/common/`: 5-tier acyclic foundation (`base/`, `types/` incl. `Value`/`LogicalType`/JSONB/codecs, observability `logging`/`flight_recorder`/`session_activity`, resource `RootMemoryPool`/`SpillEngine`/`CooperativeScheduler`/`WorkloadBudget`, `vector/` incl. `Vector`/`DataChunk`/`TupleDataCollection`/`TableScanSession`) |
+| 2 | `rocksql_storage` | `rocksql_common` | *(inherited)* | `RocksDB::rocksdb` | `src/storage/`: `RocksEngine` (Pimpl across `rocks_engine*`), `StorageAccess`, `StorageIterator`, `StorageWriteBatch`, `KeyCodec`, `RowCodec`, `ScanReadOptions`, `storage_perf` |
+| 3 | `rocksql_txn` | `rocksql_storage` | `unordered_dense` | *(none)* | `src/txn/`: `Transaction`, `TxnManager` (`txn_manager`, `txn_commit_pipeline`, `txn_commit_barrier`), `TxnWriteBuffer`, `TxnIterator`, `LockManager` (row + MDL + deadlock), `SsiManager`, `CommitWatermarkTracker`, `ChangeStream`, `MvccGc` |
+| 4 | `rocksql_catalog` | `rocksql_txn` | *(inherited)* | `protobuf::libprotobuf` | `src/catalog/`: MVCC UDT `cf_meta` catalog (`Catalog`, `CatalogStore` split across snapshot/DDL/commit units, `catalog_codec`), `SequenceManager`, `StatsManager`, `DeferredDropQueue`, virtual `pg_catalog` views |
 | 5 | `rocksql_parser` | `rocksql_common` | *(inherited)* | `unofficial::libpg-query` | `src/parser/`: PostgreSQL SQL parser Pimpl (`parse_stmt`, `parse_ddl`, `parse_expr`), unbound AST, AST formatter |
-| 6 | `rocksql_runtime` | `rocksql_common` | *(inherited)* | *(none)* | `src/runtime/`: Columnar `Vector`, `DataChunk`, `SelectionVector`, `TupleDataCollection`, chunk utilities |
-| 7 | `rocksql_columnar` | `rocksql_catalog`, `rocksql_runtime` | *(inherited)* | `protobuf::libprotobuf`, `lz4`, `zstd` | `src/columnar/`: `TableScanSession`, `PaxSegmentWriter`, `PaxSegmentReader`, `pax_codec`, `SegmentDeleteMap`, `DeltaStore`, `ColumnarManifest`, `ColumnarReplica`, `ColumnarManager`, `ColumnarScanSession` |
-| 8 | `rocksql_function` | `rocksql_common` | *(inherited)* | *(none)* | `src/function/`: Built-in function metadata descriptors and `FunctionRegistry` singleton |
-| 9 | `rocksql_binder` | `rocksql_catalog`, `rocksql_parser`, `rocksql_function` | *(inherited)* | *(none)* | `src/binder/`: SQL name/type resolver, `BoundStmt`/`BoundExpr`, `ParsedExprCache`, built-in function binders (`src/binder/functions/`) |
-| 10 | `rocksql_physical_plan` | `rocksql_catalog`, `rocksql_function` | *(inherited)* | *(none)* | `src/planner/{plan_types,physical_expr,physical_plan,const_eval,explain}`: Binder-free physical IR, `StorageAccessPath`, `EXPLAIN` formatter |
-| 11 | `rocksql_execution` | `rocksql_physical_plan`, `rocksql_runtime`, `rocksql_columnar` | *(inherited)* | *(none)* | `src/execution/`: Vectorized `ExpressionExecutor`, built-in kernels, physical operators, `RowStoreScanSession`, `PointExecutor`, `PipelineBuilder`, `DagScheduler`, `ParallelGather`, `RuntimeFilter`, `FkEnforcer`, `StatsAnalyzer`, `PerfProfiler` |
-| 12 | `rocksql_planner` | `rocksql_binder`, `rocksql_physical_plan` | *(inherited)* | *(none)* | `src/planner/logical_planner.cpp`: `LogicalPlanner` (`BoundStmt` -> `LogicalPlanNode`) |
-| 13 | `rocksql_optimizer` | `rocksql_planner` | *(inherited)* | *(none)* | `src/optimizer/`: RBO rewrites, `ValueDomain`, `EquivalenceClass`, DPhyp join ordering, selectivity & cost models, `PhysicalOptimizer`, `PhysicalPlanner`, `PointPlanner`, `PspDispatcher`, `RuntimeFilterPushdown`, `SubqueryDecorrelator` |
-| 14 | `rocksql_ddl` | `rocksql_optimizer`, `rocksql_execution` | *(inherited)* | *(none)* | `src/ddl/`: Transactional DDL executor (`ddl_executor.cpp`) and online `ALTER TABLE` engine (`alter_table_executor.cpp`) |
-| 15 | `rocksql_server` | `rocksql_ddl` | *(inherited)* | `CLI11`, `asio` | `src/server/`: `Database`, `Session`, `PlanCacheManager`, `MdlExtractor`, `MetadataLockPlanner`, `GucRegistry`, `ResourceScheduler`, `CliConfig`, PostgreSQL v3 wire stack (`src/server/wire/`) |
+| 6 | `rocksql_columnar` | `rocksql_catalog` | *(inherited)* | `protobuf::libprotobuf`, `lz4`, `zstd` | `src/columnar/`: `PaxSegmentWriter`, `PaxSegmentReader`, `pax_bitpack`/`pax_encoder`/`pax_decoder`, `SegmentDeleteMap`, `DeltaStore`, `ColumnarManifest`, `ColumnarReplica`, `ColumnarManager`, `ColumnarScanSession` |
+| 7 | `rocksql_function` | `rocksql_common` | *(inherited)* | *(none)* | `src/function/`: Immutable `FunctionRegistry` singleton, `FunctionContext`, `eval/` helpers, and unified self-contained built-ins (`builtins/` metadata + binder + vectorized scalar/aggregate/table kernels) |
+| 8 | `rocksql_binder` | `rocksql_catalog`, `rocksql_parser`, `rocksql_function` | *(inherited)* | *(none)* | `src/binder/`: SQL name/type resolver (`bind_select`, `bind_from_join`, `bind_cte`, `bind_expr`, `bind_expr_ops`, `bind_functions`, `bind_dml`, `bind_ddl`), `BoundStmt`/`BoundExpr`, `ParsedExprCache` |
+| 9 | `rocksql_plan` | `rocksql_catalog`, `rocksql_function` | *(inherited)* | *(none)* | `src/plan/`: Pure binder-free physical IR (`plan_types`, `physical_expr`, `physical_plan`, `const_eval`, `explain`), `StorageAccessPath`, `EXPLAIN` formatter |
+| 10 | `rocksql_execution` | `rocksql_plan`, `rocksql_columnar` | *(inherited)* | *(none)* | `src/execution/`: Vectorized `ExpressionExecutor` (`expr/`), physical operators (`operators/`), `scan/` (`RowStoreScanSession`), `PointExecutor`, `PipelineBuilder`, `DagScheduler`, `ParallelGather`, `RuntimeFilter`, `FkEnforcer`, `StatsAnalyzer`, `PerfProfiler` |
+| 11 | `rocksql_optimizer` | `rocksql_binder`, `rocksql_plan` | *(inherited)* | *(none)* | `src/optimizer/`: `LogicalPlanner`, `analysis/` (`logical_properties`, `predicate_properties`, `physical_properties`, `correl_analysis`), `rewrites/` (RBO, `subquery_extract`/`dependent_join_unnest`/`dependent_join_pushdown`, `runtime_filter_pushdown`), `cbo/` (`join_order_pricing`/`join_order_dphyp`, selectivity & cost models), `physical/` (`PhysicalOptimizer`, `physical_scan_candidates`, `physical_dml_lowering`, `physical_join_lowering`, `physical_ordered_agg`, `PhysicalPlanner`, `PointPlanner`, `PspDispatcher`) |
+| 12 | `rocksql_ddl` | `rocksql_optimizer`, `rocksql_execution` | *(inherited)* | *(none)* | `src/ddl/`: Transactional DDL executor (`ddl_executor.cpp`) and online `ALTER TABLE` engine (`alter_table_helpers`, `alter_table_rewrite`, `alter_table_columns`, `alter_table_executor`) |
+| 13 | `rocksql_server` | `rocksql_ddl` | *(inherited)* | `CLI11`, `asio` | `src/server/`: `Database`, `Session`, `PlanCacheManager`, `MdlExtractor`, `MetadataLockPlanner`, `GucRegistry`, `ResourceScheduler`, `CliConfig`, PostgreSQL v3 wire stack (`src/server/wire/`) |
 
 ### Build & Protobuf Generation Details (`CMakeLists.txt`)
 
-- **Language & Warnings**: C++20 (`CMAKE_CXX_STANDARD 20`, `CMAKE_CXX_EXTENSIONS OFF`) with `-Wall -Wextra -Wpedantic` across all 15 libraries, `rocksql-server`, and all test binaries.
+- **Language & Warnings**: C++20 (`CMAKE_CXX_STANDARD 20`, `CMAKE_CXX_EXTENSIONS OFF`) with `-Wall -Wextra -Wpedantic` across all 13 libraries, `rocksql-server`, and all test binaries.
 - **Isolated Protobuf Codegen**: `src/catalog/proto/catalog.proto` and `src/columnar/proto/columnar.proto` generate `.pb.cc`/`.pb.h` into `${CMAKE_CURRENT_BINARY_DIR}/generated` (added as `SYSTEM PRIVATE` include directories on `rocksql_catalog` and `rocksql_columnar` respectively). Generated `.pb.cc` files compile with `-w`, and both libraries define `PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` (`PRIVATE`) so ASan builds remain ABI-compatible with prebuilt vcpkg `libprotobuf.a`.
 
 ---
