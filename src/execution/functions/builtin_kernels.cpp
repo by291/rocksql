@@ -16,9 +16,6 @@ void EnsureBuiltinFunctionKernelsRegistered() {
   std::call_once(kKernelsOnce, []() {
     FunctionRegistry& reg = FunctionRegistry::MutableInstance();
 
-    exec_function_detail::AttachMathKernels(reg);
-    exec_function_detail::AttachStringKernels(reg);
-    exec_function_detail::AttachDateTimeKernels(reg);
     exec_function_detail::AttachArrayKernels(reg);
     exec_function_detail::AttachAggregateKernels(reg);
 

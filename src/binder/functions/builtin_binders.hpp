@@ -24,9 +24,6 @@ void EnsureBuiltinFunctionBindersRegistered();
 
 namespace binder_function_detail {
 
-void AttachMathBinders(FunctionRegistry& registry);
-void AttachStringBinders(FunctionRegistry& registry);
-void AttachDateTimeBinders(FunctionRegistry& registry);
 void AttachArrayBinders(FunctionRegistry& registry);
 void AttachAggregateBinders(FunctionRegistry& registry);
 

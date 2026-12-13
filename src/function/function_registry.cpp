@@ -40,6 +40,11 @@ FunctionRegistry& FunctionRegistry::MutableInstance() {
   static const std::unique_ptr<FunctionRegistry> kInstance = []() {
     auto reg = std::make_unique<FunctionRegistry>();
     function_detail::RegisterBuiltinFunctionMetadata(*reg);
+    function_detail::RegisterMathBuiltins(*reg);
+    function_detail::RegisterStringBuiltins(*reg);
+    function_detail::RegisterByteaUuidBuiltins(*reg);
+    function_detail::RegisterDateTimeBuiltins(*reg);
+    function_detail::RegisterDateTimeConstructBuiltins(*reg);
     function_detail::RegisterJsonbBuiltins(*reg);
     function_detail::RegisterPgCatalogBuiltins(*reg);
     function_detail::RegisterSequenceBuiltins(*reg);

@@ -233,7 +233,7 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
     fn.aliases = std::move(aliases);
     fn.min_args = 1;
     fn.max_args = 1;
-    fn.bind = abs_fn->bind;
+    fn.resolve = abs_fn->resolve;
     fn.eval = abs_fn->eval;
     return fn;
   };
@@ -252,6 +252,7 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
   EXPECT_FALSE(reg.TryRegisterScalar(std::move(bad_arity)).ok());
 
   ScalarFunction null_bind = make_valid("f3");
+  null_bind.resolve = nullptr;
   null_bind.bind = nullptr;
   EXPECT_FALSE(reg.TryRegisterScalar(std::move(null_bind)).ok());
 
@@ -406,6 +407,12 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
   const FunctionRegistry& builtins = FunctionRegistry::Instance();
   const ScalarFunction* abs_fn = builtins.LookupScalar("abs");
   ASSERT_NE(abs_fn, nullptr);
+  const ScalarFuncBindFn dummy_bind =
+      [](const ScalarFunction&, const ast::FuncCallExpr&,
+         const binder_detail::BindContext&,
+         LogicalType) -> Result<std::unique_ptr<BoundExpr>> {
+    return Status::Error(SqlState::INTERNAL_ERROR, "dummy bind");
+  };
 
   ASSERT_TRUE(isolated
                   .TryRegisterScalarMetadata(ScalarFunction{
@@ -418,11 +425,11 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
                   .ok());
 
   EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", nullptr).ok());
-  EXPECT_FALSE(isolated.TryAttachScalarBinder("missing_fn", abs_fn->bind).ok());
+  EXPECT_FALSE(isolated.TryAttachScalarBinder("missing_fn", dummy_bind).ok());
   EXPECT_FALSE(
-      isolated.TryAttachScalarBinder("custom_alias", abs_fn->bind).ok());
-  ASSERT_TRUE(isolated.TryAttachScalarBinder("custom_fn", abs_fn->bind).ok());
-  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", abs_fn->bind).ok());
+      isolated.TryAttachScalarBinder("custom_alias", dummy_bind).ok());
+  ASSERT_TRUE(isolated.TryAttachScalarBinder("custom_fn", dummy_bind).ok());
+  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", dummy_bind).ok());
 
   EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", nullptr).ok());
   EXPECT_FALSE(
@@ -445,9 +452,9 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
                     })
                     .ok());
     std::thread binder_th([&]() {
-      EXPECT_TRUE(cold_reg.TryAttachScalarBinder("cold_fn", abs_fn->bind).ok());
+      EXPECT_TRUE(cold_reg.TryAttachScalarBinder("cold_fn", dummy_bind).ok());
       cold_reg.VerifyAllBindersAttached();
-      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, abs_fn->bind);
+      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, dummy_bind);
     });
     std::thread kernel_th([&]() {
       EXPECT_TRUE(cold_reg.TryAttachScalarKernel("cold_fn", abs_fn->eval).ok());
@@ -456,7 +463,7 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
     });
     binder_th.join();
     kernel_th.join();
-    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, abs_fn->bind);
+    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, dummy_bind);
     EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->eval, abs_fn->eval);
   }
 
@@ -471,7 +478,7 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
         const auto& reg = FunctionRegistry::Instance();
         if ((t & 1) == 0) {
           binder::EnsureBuiltinFunctionBindersRegistered();
-          EXPECT_NE(reg.LookupScalar("abs")->bind, nullptr);
+          EXPECT_NE(reg.LookupScalar("abs")->resolve, nullptr);
           EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
           EXPECT_TRUE(reg.LookupTable("generate_series")->bind != nullptr ||
                       reg.LookupTable("generate_series")->resolve != nullptr);
@@ -487,7 +494,7 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
   for (auto& th : threads) {
     th.join();
   }
-  EXPECT_NE(builtins.LookupScalar("abs")->bind, nullptr);
+  EXPECT_NE(builtins.LookupScalar("abs")->resolve, nullptr);
   EXPECT_NE(builtins.LookupScalar("abs")->eval, nullptr);
 }
 

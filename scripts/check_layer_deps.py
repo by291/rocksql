@@ -686,8 +686,8 @@ def main() -> int:
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
         "common/logging.cpp",
-        "execution/functions/math_kernels.cpp",
-        "execution/functions/string_kernels.cpp",
+        "function/builtins/bytea_uuid.cpp",
+        "function/builtins/math.cpp",
     }
     forbidden_tls_hits: list[str] = []
     unexpected_tls_files: set[str] = set()

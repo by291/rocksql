@@ -26,9 +26,6 @@ void EnsureBuiltinFunctionKernelsRegistered();
 
 namespace exec_function_detail {
 
-void AttachMathKernels(FunctionRegistry& registry);
-void AttachStringKernels(FunctionRegistry& registry);
-void AttachDateTimeKernels(FunctionRegistry& registry);
 void AttachArrayKernels(FunctionRegistry& registry);
 void AttachAggregateKernels(FunctionRegistry& registry);
 

@@ -15,9 +15,6 @@ void EnsureBuiltinFunctionBindersRegistered() {
   std::call_once(kBindersOnce, []() {
     FunctionRegistry& reg = FunctionRegistry::MutableInstance();
 
-    binder_function_detail::AttachMathBinders(reg);
-    binder_function_detail::AttachStringBinders(reg);
-    binder_function_detail::AttachDateTimeBinders(reg);
     binder_function_detail::AttachArrayBinders(reg);
     binder_function_detail::AttachAggregateBinders(reg);
 
