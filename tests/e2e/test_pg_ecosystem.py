@@ -1932,4 +1932,85 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
         cleanup.execute("DROP TABLE IF EXISTS e2e_copy_roundtrip")
 
 
+def test_native_trigram_index_like_regex_similarity_psql_and_psycopg(
+    server: RockSqlServer,
+) -> None:
+    """Verify native USING trigram LIKE/ILIKE/regex/similarity via psycopg3 and psql demo."""
+    from pathlib import Path
+
+    with server.connect(autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS e2e_trgm_logs")
+        conn.execute(
+            "CREATE TABLE e2e_trgm_logs (id INT PRIMARY KEY, body TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO e2e_trgm_logs "
+            "SELECT g, 'bg_worker_line_' || g::TEXT "
+            "FROM generate_series(1, 300) AS g"
+        )
+        conn.execute(
+            "INSERT INTO e2e_trgm_logs VALUES "
+            "(1001, 'RockSQL Native Trigram Engine'), "
+            "(1002, '配送中心：北京市海淀区中关村'), "
+            "(1003, 'order_paid_2026 kernel_hook.c')"
+        )
+        conn.execute("ANALYZE e2e_trgm_logs")
+        conn.execute(
+            "CREATE INDEX idx_e2e_trgm ON e2e_trgm_logs USING trigram (body)"
+        )
+
+        # 1. Parameterized Extended Query (`%s` -> `$1`) across LIKE, CJK, and regex.
+        like_rows = conn.execute(
+            "SELECT id FROM e2e_trgm_logs WHERE body ILIKE %s ORDER BY id",
+            ("%trigram%",),
+        ).fetchall()
+        assert like_rows == [(1001,)]
+
+        cjk_rows = conn.execute(
+            "SELECT id FROM e2e_trgm_logs WHERE body LIKE %s ORDER BY id",
+            ("%北京%",),
+        ).fetchall()
+        assert cjk_rows == [(1002,)]
+
+        rx_rows = conn.execute(
+            "SELECT id FROM e2e_trgm_logs WHERE body ~ %s ORDER BY id",
+            ("order_(paid|shipped)_[0-9]{4}",),
+        ).fetchall()
+        assert rx_rows == [(1003,)]
+
+        # 2. Similarity filter + Top-K + `show_trgm`.
+        sim_rows = conn.execute(
+            "SELECT id FROM e2e_trgm_logs "
+            "WHERE similarity(body, %s) >= 0.25 "
+            "ORDER BY similarity(body, %s) DESC LIMIT 3",
+            ("RockSQL Native Trigram", "RockSQL Native Trigram"),
+        ).fetchall()
+        assert len(sim_rows) >= 1 and sim_rows[0][0] == 1001
+
+        trgms = conn.execute("SELECT show_trgm('RockSQL')").fetchone()
+        assert trgms is not None and len(trgms[0]) > 0
+
+        # 3. Verify `pg_catalog.rocksql_text_indexes.access_method` & `pg_am`.
+        meta = conn.execute(
+            "SELECT access_method, state FROM pg_catalog.rocksql_text_indexes "
+            "WHERE index_name = 'idx_e2e_trgm'"
+        ).fetchone()
+        assert meta == ("trigram", "READY")
+
+        # 4. Run the full `examples/13_trigram_like_regex_similarity.sql` demo
+        #    live via `psql` with `ON_ERROR_STOP`.
+        ex_path = (
+            Path(__file__).resolve().parents[2]
+            / "examples"
+            / "13_trigram_like_regex_similarity.sql"
+        )
+        ex_sql = "\\set ON_ERROR_STOP on\n" + ex_path.read_text(encoding="utf-8")
+        rc_ex, out_ex = server.run_psql(ex_sql, aligned=True, timeout=30.0)
+        assert rc_ex == 0, out_ex
+        assert "TrigramIndexScan on service_logs using idx_logs_msg_trgm" in out_ex, out_ex
+
+        conn.execute("DROP TABLE e2e_trgm_logs")
+
+
+
 

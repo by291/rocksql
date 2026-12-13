@@ -844,6 +844,7 @@ if(BUILD_TESTING)
     tests/integration/vector_sql_test.cpp
     tests/integration/vector_search_integration_test.cpp
     tests/integration/bm25_hybrid_search_integration_test.cpp
+    tests/integration/trigram_index_integration_test.cpp
     tests/integration/listen_notify_integration_test.cpp
     tests/integration/copy_integration_test.cpp
   )
