@@ -1782,6 +1782,12 @@ def main() -> int:
             "common/scheduler_internal.hpp",
             re.compile(r"common/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
         ),
+        (
+            "ddl/alter_table_internal.hpp",
+            re.compile(
+                r"ddl/alter_table_(?:helpers|rewrite|columns|executor)\.cpp"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:

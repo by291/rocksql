@@ -470,8 +470,11 @@ target_link_libraries(rocksql_optimizer
 
 # 12. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
 add_library(rocksql_ddl STATIC
-  src/ddl/ddl_executor.cpp
+  src/ddl/alter_table_columns.cpp
   src/ddl/alter_table_executor.cpp
+  src/ddl/alter_table_helpers.cpp
+  src/ddl/alter_table_rewrite.cpp
+  src/ddl/ddl_executor.cpp
 )
 target_compile_options(rocksql_ddl PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_ddl
