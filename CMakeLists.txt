@@ -266,6 +266,8 @@ target_link_libraries(rocksql_columnar
 #    `rocksql_common`, zero parser/binder/planner/optimizer/execution deps).
 add_library(rocksql_function STATIC
   src/function/builtin_function_metadata.cpp
+  src/function/builtins/array_funcs.cpp
+  src/function/builtins/array_ops.cpp
   src/function/builtins/bytea_uuid.cpp
   src/function/builtins/datetime.cpp
   src/function/builtins/datetime_construct.cpp
@@ -274,6 +276,7 @@ add_library(rocksql_function STATIC
   src/function/builtins/pg_catalog.cpp
   src/function/builtins/sequence.cpp
   src/function/builtins/string.cpp
+  src/function/builtins/struct.cpp
   src/function/builtins/table.cpp
   src/function/eval_helpers.cpp
   src/function/function_bind.cpp
@@ -297,7 +300,6 @@ add_library(rocksql_binder STATIC
   src/binder/bound_expr_utils.cpp
   src/binder/parsed_expr_cache.cpp
   src/binder/functions/aggregate_bind.cpp
-  src/binder/functions/array_bind.cpp
   src/binder/functions/builtin_binders.cpp
   src/binder/functions/function_bind_helpers.cpp
 )
@@ -336,7 +338,6 @@ add_library(rocksql_execution STATIC
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
   src/execution/functions/aggregate_kernels.cpp
-  src/execution/functions/array_kernels.cpp
   src/execution/functions/builtin_kernels.cpp
   src/execution/functions/function_eval_helpers.cpp
   src/execution/fk_enforcer.cpp

@@ -15,7 +15,6 @@ void EnsureBuiltinFunctionBindersRegistered() {
   std::call_once(kBindersOnce, []() {
     FunctionRegistry& reg = FunctionRegistry::MutableInstance();
 
-    binder_function_detail::AttachArrayBinders(reg);
     binder_function_detail::AttachAggregateBinders(reg);
 
     // Abort immediately if any registered metadata entry lacks a binder.

@@ -26,7 +26,6 @@ void EnsureBuiltinFunctionKernelsRegistered();
 
 namespace exec_function_detail {
 
-void AttachArrayKernels(FunctionRegistry& registry);
 void AttachAggregateKernels(FunctionRegistry& registry);
 
 }  // namespace exec_function_detail

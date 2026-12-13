@@ -24,7 +24,6 @@ void EnsureBuiltinFunctionBindersRegistered();
 
 namespace binder_function_detail {
 
-void AttachArrayBinders(FunctionRegistry& registry);
 void AttachAggregateBinders(FunctionRegistry& registry);
 
 }  // namespace binder_function_detail
