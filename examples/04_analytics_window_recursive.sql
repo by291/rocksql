@@ -1,17 +1,18 @@
 -- =============================================================================
--- 04_analytics_window_recursive.sql — 复杂分析 SQL：递归 CTE、多维汇总与滑动窗口
+-- 04_analytics_window_recursive.sql — Recursive CTEs, ROLLUP & Sliding Windows
 -- =============================================================================
--- 看点：
---   1. WITH RECURSIVE：组织架构层级遍历与汇报路径拼接
---   2. ROLLUP + FILTER (WHERE ...)：单次扫描完成多维小计/总计与条件聚合
---   3. 窗口函数与滑动帧：3 日移动平均、组内累计占比、同比/环比（LAG / LEAD）
+-- What to watch:
+--   1. WITH RECURSIVE: org-chart hierarchy traversal & reporting-chain paths
+--   2. ROLLUP + FILTER (WHERE ...): multi-dimensional subtotals & conditional
+--      aggregation in a single pass
+--   3. Sliding window frames: running totals, 3-day moving averages, and LAG
 -- =============================================================================
 
 DROP TABLE IF EXISTS ex_org;
 DROP TABLE IF EXISTS ex_daily_revenue;
 
 -- -----------------------------------------------------------------------------
--- 1. WITH RECURSIVE：组织架构层级树展开
+-- 1. WITH RECURSIVE: traverse an organization hierarchy
 -- -----------------------------------------------------------------------------
 CREATE TABLE ex_org (
     emp_id     INT PRIMARY KEY,
@@ -21,13 +22,13 @@ CREATE TABLE ex_org (
 );
 
 INSERT INTO ex_org VALUES
-    (1, 'Alice (CEO)',   NULL, 'Exec'),
-    (2, 'Bob (VP Eng)',  1,    'Engineering'),
-    (3, 'Carol (VP Ops)',1,    'Operations'),
-    (4, 'Dave (Lead)',   2,    'Engineering'),
-    (5, 'Eve (Eng)',     4,    'Engineering'),
-    (6, 'Frank (Eng)',   4,    'Engineering'),
-    (7, 'Grace (SRE)',   3,    'Operations');
+    (1, 'Alice (CEO)',    NULL, 'Exec'),
+    (2, 'Bob (VP Eng)',   1,    'Engineering'),
+    (3, 'Carol (VP Ops)', 1,    'Operations'),
+    (4, 'Dave (Lead)',    2,    'Engineering'),
+    (5, 'Eve (Eng)',      4,    'Engineering'),
+    (6, 'Frank (Eng)',    4,    'Engineering'),
+    (7, 'Grace (SRE)',    3,    'Operations');
 
 WITH RECURSIVE hierarchy AS (
     SELECT emp_id,
@@ -53,7 +54,7 @@ FROM hierarchy
 ORDER BY depth, emp_id;
 
 -- -----------------------------------------------------------------------------
--- 2. ROLLUP + FILTER (WHERE ...)：一次扫描出多维汇总与高价值订单占比
+-- 2. ROLLUP + FILTER (WHERE ...): regional/channel rollups with high-value split
 -- -----------------------------------------------------------------------------
 CREATE TABLE ex_daily_revenue (
     day_no  INT NOT NULL,
@@ -87,7 +88,7 @@ GROUP BY ROLLUP (region, channel)
 ORDER BY region, channel;
 
 -- -----------------------------------------------------------------------------
--- 3. 窗口函数与滑动帧：按区域计算日营收累计、3 日移动平均与前一日差值
+-- 3. Sliding window frames: running total, 3-day moving average, and day-over-day delta
 -- -----------------------------------------------------------------------------
 WITH regional_daily AS (
     SELECT region,
@@ -119,6 +120,6 @@ SELECT region,
 FROM regional_daily
 ORDER BY region, day_no;
 
--- 清理示例表
+-- Cleanup
 DROP TABLE ex_org;
 DROP TABLE ex_daily_revenue;

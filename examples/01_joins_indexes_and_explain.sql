@@ -1,10 +1,11 @@
 -- =============================================================================
--- 01_joins_indexes_and_explain.sql — 关联查询、二级索引与 EXPLAIN ANALYZE 对比
+-- 01_joins_indexes_and_explain.sql — Joins, Composite Indexes & EXPLAIN ANALYZE
 -- =============================================================================
--- 演示内容：
---   1. 经典电商「用户 + 订单」两表建模与数据生成（generate_series）
---   2. 建索引前：观察 SeqScan 全表扫描 + Sort
---   3. 建组合二级索引后：观察 IndexScan、Covering Index 与免排序 ORDER BY LIMIT
+-- What to watch:
+--   1. Classic users + orders schema populated with generate_series
+--   2. Before indexing: SeqScan + TopN heap sort across 20,000 rows
+--   3. After indexing: IndexScan with sort elimination (Limit only) and a
+--      covering index scan (covering=true, zero base-table lookups)
 -- =============================================================================
 
 DROP TABLE IF EXISTS ex_orders_basic;
@@ -24,7 +25,7 @@ CREATE TABLE ex_orders_basic (
     created_at INT NOT NULL
 );
 
--- 灌入 2,000 个用户和 20,000 条订单
+-- Load 2,000 users and 20,000 orders
 INSERT INTO ex_users_basic (user_id, name, tier)
 SELECT g, 'user_' || g::TEXT,
        CASE WHEN g % 10 = 0 THEN 'vip' ELSE 'standard' END
@@ -42,7 +43,7 @@ ANALYZE ex_users_basic;
 ANALYZE ex_orders_basic;
 
 -- -----------------------------------------------------------------------------
--- 对比 1：按 user_id 查某用户最近 5 笔订单（建索引前 -> SeqScan + TopN）
+-- 1. Before index: fetch a user's 5 most recent orders (SeqScan + TopN)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, status, amount, created_at
@@ -51,14 +52,14 @@ WHERE user_id = 42
 ORDER BY created_at DESC
 LIMIT 5;
 
--- 建立 (user_id, created_at DESC) 组合二级索引
+-- Create a composite secondary index matching the filter + DESC sort order
 CREATE INDEX idx_ex_orders_user_time
     ON ex_orders_basic (user_id, created_at DESC);
 
 ANALYZE ex_orders_basic;
 
 -- -----------------------------------------------------------------------------
--- 对比 2：完全相同的 SQL（建索引后 -> IndexScan 直接有序产出，Sort 被消除！）
+-- 2. After index: identical SQL now uses IndexScan + Limit (Sort eliminated!)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, status, amount, created_at
@@ -68,7 +69,8 @@ ORDER BY created_at DESC
 LIMIT 5;
 
 -- -----------------------------------------------------------------------------
--- 对比 3：覆盖索引（仅查索引列 + 主键列，0 次回表读取！）
+-- 3. Covering index scan: only key + PK columns requested (covering=true,
+--    zero base-table MultiGet lookups)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, created_at
@@ -78,7 +80,7 @@ ORDER BY created_at DESC
 LIMIT 5;
 
 -- -----------------------------------------------------------------------------
--- 4. 两表关联聚合：统计 VIP 用户的已支付订单总额 Top 5
+-- 4. Two-table join + aggregation: Top 5 VIP spenders on paid orders
 -- -----------------------------------------------------------------------------
 SELECT u.user_id,
        u.name,
@@ -91,6 +93,6 @@ GROUP BY u.user_id, u.name
 ORDER BY total_spent DESC, u.user_id ASC
 LIMIT 5;
 
--- 清理示例表
+-- Cleanup
 DROP TABLE ex_orders_basic;
 DROP TABLE ex_users_basic;

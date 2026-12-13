@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """
-08_concurrency_ssi_and_skip_locked.py — 双连接实机并发演示（零第三方依赖）
+08_concurrency_ssi_and_skip_locked.py — Dual-Connection Concurrency Showcase
 
-使用纯 Python 3 标准库实现的极简 PostgreSQL v3 协议客户端，同时开启两个独立
-数据库连接，现场演示 RockSQL 两项硬核并发能力：
+Uses a tiny zero-dependency PostgreSQL v3 Simple Query client built purely on
+the Python 3 standard library to open two concurrent sessions against
+`rocksql-server` and demonstrate two core concurrency capabilities:
 
-  Demo A — 真 SERIALIZABLE (SSI) 写偏斜检测（经典「值班医生」问题）：
-    两位医生同时在岗，事务 A 和事务 B 同时检查「目前有 2 人在岗」后各自请假。
-    在普通 Snapshot Isolation 下两人都会请假成功（导致 0 人在岗，破坏业务不变式）；
-    RockSQL 的 SsiManager 会精准捕获 rw-antidependency 环并回滚后者（SQLSTATE 40001）！
+  Demo A — True SERIALIZABLE (SSI) Write-Skew Detection (On-Call Doctors):
+    Two doctors are on call (`on_call = true`). Session A and Session B both
+    verify `COUNT(*) >= 2` and independently mark themselves off duty (updating
+    disjoint rows, so there is no write-write conflict). Plain Snapshot
+    Isolation allows both commits, leaving 0 doctors on call; RockSQL's
+    `SsiManager` detects the rw-antidependency cycle and aborts Session B with
+    SQLSTATE `40001`.
 
-  Demo B — FOR UPDATE SKIP LOCKED 无阻塞任务队列：
-    Worker A 锁定任务 #1 处理期间，Worker B 并发拉取任务直接跳过被锁的 #1，
-    零等待立刻领取任务 #2！
+  Demo B — Non-Blocking Job Queue (`FOR UPDATE SKIP LOCKED`):
+    While Worker A holds a row lock on job #1, Worker B concurrently claims
+    the next available pending job (#2) immediately with zero blocking.
 
-运行方式：
+Usage:
   python3 examples/08_concurrency_ssi_and_skip_locked.py --host 127.0.0.1 --port 7654
 """
 
@@ -35,7 +39,7 @@ class PgError(RuntimeError):
 
 
 class MiniPgClient:
-    """Zero-dependency PostgreSQL v3 Simple Query client over TCP or UDS."""
+    """Zero-dependency PostgreSQL v3 Simple Query client over TCP."""
 
     def __init__(self, host: str, port: int, user: str = "postgres") -> None:
         self._sock = socket.create_connection((host, port), timeout=10.0)
@@ -121,7 +125,7 @@ class MiniPgClient:
 
 
 def run_demo_ssi(host: str, port: int) -> None:
-    print("\n=== Demo A: 真 SERIALIZABLE (SSI) 写偏斜检测（值班医生问题） ===")
+    print("\n=== Demo A: True SERIALIZABLE (SSI) Write-Skew Detection ===")
     setup = MiniPgClient(host, port)
     setup.query("DROP TABLE IF EXISTS ex_oncall_doctors")
     setup.query(
@@ -143,26 +147,26 @@ def run_demo_ssi(host: str, port: int) -> None:
 
         cnt_a = tx_a.query("SELECT COUNT(*) FROM ex_oncall_doctors WHERE on_call = true")[0][0]
         cnt_b = tx_b.query("SELECT COUNT(*) FROM ex_oncall_doctors WHERE on_call = true")[0][0]
-        print(f"  [Session A] 查到当前在岗人数 = {cnt_a}（>= 2，认为自己可以请假）")
-        print(f"  [Session B] 查到当前在岗人数 = {cnt_b}（>= 2，认为自己也可以请假）")
+        print(f"  [Session A] Observed on-call count = {cnt_a} (>= 2, safe to go off duty)")
+        print(f"  [Session B] Observed on-call count = {cnt_b} (>= 2, safe to go off duty)")
 
         tx_a.query("UPDATE ex_oncall_doctors SET on_call = false WHERE doc_id = 1")
         tx_b.query("UPDATE ex_oncall_doctors SET on_call = false WHERE doc_id = 2")
-        print("  [Session A] 将 Dr. Alice 设为离岗；[Session B] 将 Dr. Bob 设为离岗（修改不同行，无写写冲突）")
+        print("  [Session A] Marks Dr. Alice off duty; [Session B] Marks Dr. Bob off duty (disjoint rows)")
 
         tx_a.query("COMMIT")
-        print("  [Session A] COMMIT 成功！")
+        print("  [Session A] COMMIT succeeded.")
 
         try:
             tx_b.query("COMMIT")
             raise AssertionError("Expected SSI serialization failure 40001!")
         except PgError as e:
-            print(f"  [Session B] COMMIT 被 SSI 精准拦截 -> {e}")
+            print(f"  [Session B] COMMIT aborted by SSI -> {e}")
             assert e.sqlstate == "40001", f"Expected 40001, got {e.sqlstate}"
 
         check = MiniPgClient(host, port)
         remaining = check.query("SELECT doc_id, name, on_call FROM ex_oncall_doctors ORDER BY doc_id")
-        print(f"  [结果校验] 最终值班表（至少保留 1 人在岗）：{remaining}")
+        print(f"  [Verified] Final schedule (at least 1 doctor remains on call): {remaining}")
         check.query("DROP TABLE ex_oncall_doctors")
         check.close()
     finally:
@@ -171,7 +175,7 @@ def run_demo_ssi(host: str, port: int) -> None:
 
 
 def run_demo_skip_locked(host: str, port: int) -> None:
-    print("\n=== Demo B: FOR UPDATE SKIP LOCKED 无阻塞任务队列 ===")
+    print("\n=== Demo B: Non-Blocking Job Queue (FOR UPDATE SKIP LOCKED) ===")
     setup = MiniPgClient(host, port)
     setup.query("DROP TABLE IF EXISTS ex_job_queue")
     setup.query(
@@ -195,14 +199,14 @@ def run_demo_skip_locked(host: str, port: int) -> None:
             "SELECT job_id, payload FROM ex_job_queue "
             "WHERE state = 'pending' ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED"
         )
-        print(f"  [Worker A] 抢占并锁定任务 -> {job_a}")
+        print(f"  [Worker A] Claimed and locked job -> {job_a}")
 
         worker_b.query("BEGIN")
         job_b = worker_b.query(
             "SELECT job_id, payload FROM ex_job_queue "
             "WHERE state = 'pending' ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED"
         )
-        print(f"  [Worker B] 零等待跳过已锁任务，直接抢占 -> {job_b}")
+        print(f"  [Worker B] Skipped locked row without blocking, claimed -> {job_b}")
         assert job_a[0][0] == "1" and job_b[0][0] == "2"
 
         worker_a.query("UPDATE ex_job_queue SET state = 'done' WHERE job_id = 1")
@@ -212,7 +216,7 @@ def run_demo_skip_locked(host: str, port: int) -> None:
 
         check = MiniPgClient(host, port)
         final_rows = check.query("SELECT job_id, payload, state FROM ex_job_queue ORDER BY job_id")
-        print(f"  [结果校验] 队列最终状态：{final_rows}")
+        print(f"  [Verified] Final job queue state: {final_rows}")
         check.query("DROP TABLE ex_job_queue")
         check.close()
     finally:

@@ -1,12 +1,12 @@
 -- =============================================================================
--- 03_optimizer_cbo_magic.sql — CBO 优化器黑科技一览
+-- 03_optimizer_cbo_magic.sql — Cost-Based Optimizer & Physical Lowering Showcase
 -- =============================================================================
--- 看点（每条都可以直接从 EXPLAIN ANALYZE 看到对应的物理算子）：
---   1. 星型连接 DPhyp 重排 + HashJoin Runtime Filter（Bloom/MinMax 实时下推裁剪）
---   2. 关联子查询（EXISTS / NOT EXISTS）自动去相关为 SemiJoin / AntiJoin
---   3. LATERAL + ASOF Join（金融交易匹配最近一笔行情报价）
---   4. PartitionedTopN（每组取前 3 名，直接有界堆过滤而无需全量排序）
---   5. Index-Only MIN/MAX（单次 Seek O(log N) 秒出极值）
+-- What to watch in EXPLAIN (ANALYZE, BUFFERS):
+--   1. Star-schema DPhyp join ordering + HashJoin Runtime Filter pushdown
+--   2. Correlated EXISTS subquery automatic unnesting (Neumann-Kemper -> SEMI)
+--   3. PartitionedTopN (bounded per-group Top-K heap without full sorting)
+--   4. Index-Only MIN/MAX (single O(log N) backward seek)
+--   5. LATERAL nearest-timestamp financial lookup lowered to native AsOfJoin
 -- =============================================================================
 
 DROP TABLE IF EXISTS ex_cbo_sales;
@@ -15,7 +15,7 @@ DROP TABLE IF EXISTS ex_cbo_stores;
 DROP TABLE IF EXISTS ex_asof_trades;
 DROP TABLE IF EXISTS ex_asof_quotes;
 
--- 构建小型星型模型（商品维表 + 门店维表 + 50,000 行销售事实表）
+-- Build a compact star schema (products + stores + 50,000 sales rows)
 CREATE TABLE ex_cbo_products (
     product_id BIGINT PRIMARY KEY,
     brand      TEXT NOT NULL,
@@ -54,8 +54,9 @@ ANALYZE ex_cbo_stores;
 ANALYZE ex_cbo_sales;
 
 -- -----------------------------------------------------------------------------
--- 亮点 1：星型连接 DPhyp + Runtime Filter 裁剪
---   观察 EXPLAIN 中的 HashJoin build 侧自动选小表，并向大表扫描下推 Runtime Filter！
+-- 1. Star-schema join: DPhyp chooses small build sides and pushes Runtime
+--    Filters (`rf_build=[rf#0/rf#1]`) directly into the fact-table SeqScan
+--    (`rf_filtered=...`), eliminating ~99.6% of rows before probing!
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT st.city,
@@ -70,7 +71,7 @@ WHERE p.brand = 'brand_1'
 GROUP BY st.city, p.brand;
 
 -- -----------------------------------------------------------------------------
--- 亮点 2：关联子查询自动去相关（Neumann-Kemper Unnesting -> Hash SemiJoin）
+-- 2. Correlated EXISTS subquery automatically decorrelated into a SEMI join
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT p.product_id, p.brand
@@ -86,8 +87,8 @@ ORDER BY p.product_id
 LIMIT 10;
 
 -- -----------------------------------------------------------------------------
--- 亮点 3：PartitionedTopN — 每家门店销量最高的 2 笔订单（免全排序！）
---   观察 EXPLAIN 中出现 `PartitionedTopN` 算子而非全表 Sort + Window！
+-- 3. PartitionedTopN: top 2 highest-quantity sales per store without a full
+--    sort over all 50,000 rows (`PartitionedTopN [ROW_NUMBER, k=2, ...]`)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT store_id, sale_id, qty, rn
@@ -106,15 +107,15 @@ ORDER BY store_id, rn
 LIMIT 10;
 
 -- -----------------------------------------------------------------------------
--- 亮点 4：Index-Only MIN/MAX（单次索引 Seek，无需扫 50,000 行）
+-- 4. Index-Only MIN/MAX: single backward covering seek (`Limit(1)`)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT MAX(sale_ts) AS latest_sale_ts
 FROM ex_cbo_sales;
 
 -- -----------------------------------------------------------------------------
--- 亮点 5：LATERAL + ASOF Join（金融行情就近时间戳匹配）
---   为每笔成交找到「同股票、时间戳 <= 成交时间」的最近一笔报价！
+-- 5. LATERAL nearest-timestamp match automatically lowered to native AsOfJoin:
+--    Match each trade to the latest quote for the same symbol at or before t_ts
 -- -----------------------------------------------------------------------------
 CREATE TABLE ex_asof_quotes (
     quote_id BIGINT PRIMARY KEY,
@@ -158,7 +159,7 @@ LEFT JOIN LATERAL (
 ) q ON true
 ORDER BY t.trade_id;
 
--- 清理示例表
+-- Cleanup
 DROP TABLE ex_cbo_sales;
 DROP TABLE ex_cbo_products;
 DROP TABLE ex_cbo_stores;

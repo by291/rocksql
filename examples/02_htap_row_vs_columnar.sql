@@ -1,17 +1,21 @@
 -- =============================================================================
--- 02_htap_row_vs_columnar.sql — 双引擎 HTAP：行存 OLTP 与 PAX 列存 OLAP 自动路由
+-- 02_htap_row_vs_columnar.sql — Dual-Engine HTAP: RowStore OLTP vs. PAX Columnar
 -- =============================================================================
--- 看点：
---   1. 一张表同时拥有 RocksDB 行存（强一致事务主库）+ 原生 PAX 列存副本（Zstd 压缩）
---   2. OLTP 主键点查自动走零管线 RowStore 快路径（亚毫秒级）
---   3. 宽表分析聚合自动路由到 COLUMNAR_PAX，享受 ZoneMap 裁剪与延迟物化
---   4. 现场关闭 enable_columnar_scan 对比同一条分析 SQL 在行存 vs 列存的耗时与扫描量
---   5. 事务内未提交修改（RYOW）在列存扫描上依然 100% 强一致可见！
+-- What to watch:
+--   1. One table backed by both RocksDB RowStore (authoritative MVCC primary)
+--      and an asynchronous native PAX columnar replica (Zstd compressed).
+--   2. OLTP primary-key point lookups stay on the sub-millisecond RowStore path.
+--   3. Selective wide-table aggregations automatically route to ColumnarScan
+--      with ZoneMap RowGroup pruning and Mini-Block late materialization.
+--   4. Toggle `enable_columnar_scan` off/on to compare RowStore vs. Columnar
+--      execution time and storage bytes read side by side.
+--   5. Uncommitted transaction writes (RYOW) remain 100% strongly consistent
+--      on columnar scans and vanish cleanly on ROLLBACK.
 -- =============================================================================
 
 DROP TABLE IF EXISTS ex_htap_events;
 
--- 1. 建一张 12 列的宽表并开启异步原生 PAX 列存副本
+-- 1. Create a 12-column wide table with an opt-in native PAX columnar replica
 CREATE TABLE ex_htap_events (
     event_id   BIGINT PRIMARY KEY,
     tenant_id  INT NOT NULL,
@@ -31,7 +35,7 @@ CREATE TABLE ex_htap_events (
     columnar_row_group_rows = 32768
 );
 
--- 2. 灌入 100,000 行宽表数据（后台异步刷盘成 Zstd 压缩的 .pax 段）
+-- 2. Populate 100,000 wide rows
 INSERT INTO ex_htap_events
 SELECT g,
        (g % 200) + 1,
@@ -54,10 +58,11 @@ FROM generate_series(1, 100000) AS g;
 
 ANALYZE ex_htap_events;
 
--- 触发一次全局 VACUUM 将内存 DeltaStore 刷成磁盘 Zstd 压缩 .pax 段，方便直接观察压缩比与 ZoneMap 裁剪
+-- Flush in-memory DeltaStore into immutable Zstd-compressed .pax segments so
+-- we can immediately inspect compression ratio and ZoneMap RowGroup pruning.
 VACUUM;
 
--- 3. 查看列存副本实时状态与 Zstd 压缩比（uncompressed_bytes vs compressed_bytes）
+-- 3. Inspect live PAX replica health and compression ratio
 SELECT table_name,
        state,
        compression,
@@ -71,7 +76,7 @@ FROM pg_catalog.rocksql_columnar_replicas
 WHERE table_name = 'ex_htap_events';
 
 -- -----------------------------------------------------------------------------
--- 4. OLTP 主键点查：自动走 RowStore 零管线快路径，不碰列存
+-- 4. OLTP primary-key point lookup: stays on RowStore (sub-millisecond)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT event_id, tenant_id, region, amount
@@ -79,8 +84,9 @@ FROM ex_htap_events
 WHERE event_id = 54321;
 
 -- -----------------------------------------------------------------------------
--- 5. OLAP 宽表选择性聚合（默认开启列存）：
---    注意观察 EXPLAIN 中的 `storage=COLUMNAR_PAX` 与极低的执行耗时！
+-- 5. OLAP selective wide-table aggregation (columnar enabled by default):
+--    Watch for `ColumnarScan [columnar_replica]`, ZoneMap `row_groups=...`,
+--    `mini_blocks_skipped=...`, and tiny `pax_bytes`!
 -- -----------------------------------------------------------------------------
 SET enable_columnar_scan = on;
 
@@ -96,7 +102,7 @@ GROUP BY region
 ORDER BY total_amount DESC;
 
 -- -----------------------------------------------------------------------------
--- 6. 同一条分析 SQL 强制切回行存对比（storage=ROW_ROCKSDB）
+-- 6. Identical analytical query forced onto RowStore (`SeqScan`) for comparison
 -- -----------------------------------------------------------------------------
 SET enable_columnar_scan = off;
 
@@ -114,8 +120,8 @@ ORDER BY total_amount DESC;
 SET enable_columnar_scan = on;
 
 -- -----------------------------------------------------------------------------
--- 7. Read-Your-Own-Writes（RYOW）强一致验证：
---    在未提交事务内写入一条新行，列存查询立刻准确看到该增量，回滚后立刻消失！
+-- 7. Read-Your-Own-Writes (RYOW) consistency on columnar scans:
+--    Uncommitted writes appear immediately and disappear cleanly on ROLLBACK.
 -- -----------------------------------------------------------------------------
 BEGIN;
     INSERT INTO ex_htap_events VALUES (
@@ -132,5 +138,5 @@ SELECT COUNT(*) AS moon_base_after_rollback
 FROM ex_htap_events
 WHERE region = 'moon-base';
 
--- 清理示例表
+-- Cleanup
 DROP TABLE ex_htap_events;
