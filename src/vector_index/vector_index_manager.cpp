@@ -67,7 +67,7 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
       break;
     }
     const std::string fname = entry.path().filename().string();
-    if (fname.find(".tmp.") != std::string::npos) {
+    if (fname.find(".tmp.") != std::string::npos || fname.ends_with(".tmp")) {
       std::filesystem::remove(entry.path(), ec);
     }
   }

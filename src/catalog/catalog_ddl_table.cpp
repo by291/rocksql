@@ -643,6 +643,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   if (committed_sid != 0 && committed_sid != target_sid) {
     txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
   }
+  const bool had_deferred_vector_ids = !deferred_vector_ids.empty();
   if (dropped_committed_tid != 0) {
     txn->ddl_journal().RecordDeferredDrop(
         std::move(deferred_ranges), dropped_committed_tid,
@@ -660,7 +661,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
       cit->second->columnar_replica.has_value()) {
     committed_rid = cit->second->columnar_replica->replica_id;
   }
-  if (!deferred_vector_ids.empty()) {
+  if (had_deferred_vector_ids) {
     txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
                                            /*is_drop_table=*/true);
   }
@@ -1035,8 +1036,9 @@ Status CatalogStore::StageTableMutationInTxn(
       retired_vector_ids.push_back(aid);
     }
   }
+  const bool had_retired_vector_artifacts = !retired_vector_ids.empty();
   if (!deferred_ranges.empty() || !retired_columnar_ids.empty() ||
-      !retired_vector_ids.empty()) {
+      had_retired_vector_artifacts) {
     txn->ddl_journal().RecordDeferredDrop(
         std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
         std::move(retired_columnar_ids), std::move(retired_vector_ids));
@@ -1056,30 +1058,19 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
-  if (!retired_vector_ids.empty() || !flags.row_layout_rewritten) {
-    bool has_hnsw = !retired_vector_ids.empty();
-    if (!has_hnsw) {
-      for (const IndexCatalogEntry& idx : updated->indexes) {
-        if (idx.IsHnsw()) {
-          has_hnsw = true;
-          break;
-        }
-      }
-    }
-    if (has_hnsw) {
-      txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
-                                             /*is_drop_table=*/false,
-                                             /*refresh_table_indexes=*/true);
-    }
-  } else {
+  bool touches_hnsw = had_retired_vector_artifacts;
+  if (!touches_hnsw) {
     for (const IndexCatalogEntry& idx : updated->indexes) {
       if (idx.IsHnsw()) {
-        txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
-                                               /*is_drop_table=*/false,
-                                               /*refresh_table_indexes=*/true);
+        touches_hnsw = true;
         break;
       }
     }
+  }
+  if (touches_hnsw) {
+    txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
+                                           /*is_drop_table=*/false,
+                                           /*refresh_table_indexes=*/true);
   }
 
   const uint64_t old_replica_id = cur->columnar_replica.has_value()
