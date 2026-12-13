@@ -74,16 +74,18 @@ class TextDeltaStore {
   // Summarizes all visible delta versions at `read_ts` (live doc count,
   // weighted length sum, per-query-term DF additions, and `superseded_pks`).
   [[nodiscard]] TextDeltaStatsSummary SummarizeVisibleAt(
-      uint64_t read_ts,
-      const std::vector<std::string>& unique_positive_terms) const;
+      uint64_t read_ts, const std::vector<std::string>& unique_positive_terms,
+      const TextDeltaPkSet* exclude_pks = nullptr) const;
 
   // Evaluates `query` against all visible non-deleted delta documents at
   // `read_ts`, scoring matches with `stats` (`k1`, `b`) and appending sorted
   // descending-score candidates into `out_matches`.
-  void CollectVisibleMatches(
-      uint64_t read_ts, const text_query::ParsedBm25Query& query,
-      const EffectiveBm25Stats& stats, float k1, float b, bool ordered_by_score,
-      std::vector<TextDeltaCandidate>* out_matches) const;
+  void CollectVisibleMatches(uint64_t read_ts,
+                             const text_query::ParsedBm25Query& query,
+                             const EffectiveBm25Stats& stats, float k1, float b,
+                             bool ordered_by_score,
+                             std::vector<TextDeltaCandidate>* out_matches,
+                             const TextDeltaPkSet* exclude_pks = nullptr) const;
 
   // Prunes all versions with `commit_ts <= compact_ts` after compaction has
   // durably folded them into the new `Bm25Segment`.

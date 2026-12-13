@@ -47,6 +47,7 @@
 #include "parser/ast.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "text_index/text_index_manager.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -90,6 +91,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.columnar_manager = (db_ != nullptr) ? db_->columnar_manager() : nullptr;
   ctx.vector_index_manager =
       (db_ != nullptr) ? db_->vector_index_manager() : nullptr;
+  ctx.text_index_manager =
+      (db_ != nullptr) ? db_->text_index_manager() : nullptr;
   ctx.txn_mgr = (db_ != nullptr) ? db_->txn_manager() : nullptr;
   ctx.txn = txn;
   ctx.base_exec_ctx = exec_ctx;
@@ -202,6 +205,37 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
                       tbl_res.value());
                   !fb_st.ok()) {
                 RSQL_LOG(OPS, WARN, "vector_index_fallback_build_failed",
+                         KV("table_id", pb.table_id),
+                         KV("index_id", pb.index_id),
+                         KV("artifact_id", pb.new_replica_id),
+                         KV("msg", fb_st.message()));
+              }
+            }
+            break;
+          }
+        }
+      }
+    } else if (pb.kind == ddl::SidecarBackfillKind::TEXT_INDEX &&
+               db_->text_index_manager() != nullptr) {
+      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
+      if (tbl_res.ok() && tbl_res.value() != nullptr) {
+        for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
+          if (idx.index_id == pb.index_id && idx.IsBm25() &&
+              idx.bm25_spec->artifact_id == pb.new_replica_id) {
+            const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
+            Status act_st = db_->text_index_manager()->ActivatePrebuiltIndex(
+                tbl_res.value(), idx, std::move(pb.pre_backfill_sub),
+                pb.backfill_read_ts, commit_ts);
+            if (!act_st.ok()) {
+              RSQL_LOG(OPS, WARN, "text_index_activate_prebuilt_failed",
+                       KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                       KV("artifact_id", pb.new_replica_id),
+                       KV("msg", act_st.message()),
+                       KV("falling_back_to_post_commit_build", true));
+              if (Status fb_st = db_->text_index_manager()->OnTableCommitted(
+                      tbl_res.value());
+                  !fb_st.ok()) {
+                RSQL_LOG(OPS, WARN, "text_index_fallback_build_failed",
                          KV("table_id", pb.table_id),
                          KV("index_id", pb.index_id),
                          KV("artifact_id", pb.new_replica_id),

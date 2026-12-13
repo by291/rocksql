@@ -312,6 +312,8 @@ add_library(rocksql_execution STATIC
   src/text_index/bm25_format.cpp
   src/text_index/bm25_segment.cpp
   src/text_index/text_delta_store.cpp
+  src/text_index/text_index.cpp
+  src/text_index/text_index_manager.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp

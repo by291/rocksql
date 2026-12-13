@@ -2146,9 +2146,9 @@ def main() -> int:
     # 3d. Vector Index Engine Firewall (`src/vector_index/`):
     #     - `src/vector_index/` must have ZERO transitive includes from
     #       `{parser, binder, function, plan, optimizer, execution, columnar,
-    #       ddl, server}`, `storage/rocks_engine.hpp`, `<rocksdb/...>`, or
-    #       `<asio/...>`.
-    vec_forbidden_mods = columnar_forbidden_mods | {"columnar"}
+    #       text_index, ddl, server}`, `storage/rocks_engine.hpp`,
+    #       `<rocksdb/...>`, or `<asio/...>`.
+    vec_forbidden_mods = columnar_forbidden_mods | {"columnar", "text_index"}
     vec_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2178,7 +2178,45 @@ def main() -> int:
     else:
         print(
             "  [OK]   Vector index engine firewall (Rule 3d) enforced "
-            "(src/vector_index/ isolated from upper/columnar/rocksdb/asio layers)"
+            "(src/vector_index/ isolated from upper/columnar/text_index/rocksdb/asio layers)"
+        )
+
+    # 3e. Text Index Engine Firewall (`src/text_index/`):
+    #     - `src/text_index/` must have ZERO transitive includes from
+    #       `{parser, binder, function, plan, optimizer, execution, columnar,
+    #       vector_index, ddl, server}`, `storage/rocks_engine.hpp`,
+    #       `<rocksdb/...>`, or `<asio/...>`.
+    text_forbidden_mods = columnar_forbidden_mods | {"columnar", "vector_index"}
+    text_mod_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("text_index/")
+        for inc in incs
+        if module_of(inc) in text_forbidden_mods
+        or inc == "storage/rocks_engine.hpp"
+    )
+    text_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, sys_incs in memo_sys.items()
+        if rel.startswith("text_index/")
+        for inc in sys_incs
+        if inc.startswith("rocksdb/")
+        or inc == "asio.hpp"
+        or inc.startswith("asio/")
+    )
+    if text_mod_leaks or text_sys_leaks:
+        failures.append(
+            "Text index firewall (Rule 3e) violations: "
+            f"mod_leaks={text_mod_leaks}, sys_leaks={text_sys_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3e text index firewall violations: "
+            f"mod_leaks={text_mod_leaks}, sys_leaks={text_sys_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Text index engine firewall (Rule 3e) enforced "
+            "(src/text_index/ isolated from upper/columnar/vector_index/rocksdb/asio layers)"
         )
 
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).

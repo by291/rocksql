@@ -520,6 +520,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
       db_ != nullptr) {
     effective_ctx.services.vector_index_manager = db_->vector_index_manager();
   }
+  if (effective_ctx.services.text_index_manager == nullptr && db_ != nullptr) {
+    effective_ctx.services.text_index_manager = db_->text_index_manager();
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
   }

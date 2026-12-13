@@ -91,13 +91,16 @@ const TextDeltaVersion* TextDeltaStore::ResolveVisible(
 }
 
 TextDeltaStatsSummary TextDeltaStore::SummarizeVisibleAt(
-    uint64_t read_ts,
-    const std::vector<std::string>& unique_positive_terms) const {
+    uint64_t read_ts, const std::vector<std::string>& unique_positive_terms,
+    const TextDeltaPkSet* exclude_pks) const {
   TextDeltaStatsSummary out;
   out.term_dfs.assign(unique_positive_terms.size(), 0u);
   out.superseded_pks.reserve(chains_.size());
 
   for (const auto& [pk, chain] : chains_) {
+    if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
+      continue;
+    }
     const TextDeltaVersion* vis = nullptr;
     for (const TextDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {
@@ -129,13 +132,17 @@ TextDeltaStatsSummary TextDeltaStore::SummarizeVisibleAt(
 void TextDeltaStore::CollectVisibleMatches(
     uint64_t read_ts, const text_query::ParsedBm25Query& query,
     const EffectiveBm25Stats& stats, float k1, float b, bool ordered_by_score,
-    std::vector<TextDeltaCandidate>* out_matches) const {
+    std::vector<TextDeltaCandidate>* out_matches,
+    const TextDeltaPkSet* exclude_pks) const {
   out_matches->clear();
   if (!query.has_positive_clause) {
     return;
   }
 
   for (const auto& [pk, chain] : chains_) {
+    if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
+      continue;
+    }
     const TextDeltaVersion* vis = nullptr;
     for (const TextDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {

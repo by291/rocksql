@@ -40,6 +40,7 @@
 #include "parser/ast.hpp"
 #include "plan/physical_plan.hpp"
 #include "storage/key_codec.hpp"
+#include "text_index/text_index_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -380,8 +381,61 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       create_idx.request.bm25_spec->artifact_id = artifact_id;
 
       std::optional<PrebuiltSidecarBackfill> prebuilt_out;
-      (void)
-          table;  // Wired to `TextIndexManager::PrebuildIndexSnapshotToDir` in Milestone 4.
+      if (ctx.text_index_manager != nullptr && ctx.txn_mgr != nullptr) {
+        ChangeStream* cs = ctx.txn_mgr->change_stream();
+        ChangeStream::Subscription pre_sub =
+            (cs != nullptr) ? cs->Subscribe({table->table_id})
+                            : ChangeStream::Subscription{};
+
+        // Pin `backfill_read_ts` strictly AFTER subscribing to `ChangeStream`
+        // (Dekker fence) using a read-only transaction so MVCC GC retains
+        // snapshot history across the online segment build.
+        auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                               AccessMode::READ_ONLY);
+        struct BackfillTxnGuard {
+          TxnManager* mgr = nullptr;
+          std::unique_ptr<Transaction> t;
+          void CloseNow() noexcept {
+            if (mgr != nullptr && t != nullptr) {
+              mgr->Abort(t.get());
+              t.reset();
+            }
+          }
+          ~BackfillTxnGuard() noexcept { CloseNow(); }
+        } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
+
+        const uint64_t backfill_read_ts = backfill_guard.t->read_ts();
+
+        IndexCatalogEntry prebuild_entry(
+            /*iid=*/0, table->table_id, table->schema_name,
+            create_idx.request.index_name, /*unique=*/false,
+            create_idx.request.key_columns, /*created_ts=*/0,
+            /*constraint=*/false, IndexAccessMethod::BM25,
+            /*hnsw=*/std::nullopt, create_idx.request.bm25_spec);
+
+        auto cancel_check = [&ctx]() -> Status {
+          return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
+                                           : Status::Ok();
+        };
+
+        if (Status pre_st = ctx.text_index_manager->PrebuildIndexSnapshotToDir(
+                table, prebuild_entry, backfill_read_ts, cancel_check);
+            !pre_st.ok()) {
+          return pre_st;
+        }
+        backfill_guard.CloseNow();
+
+        PrebuiltSidecarBackfill pb;
+        pb.kind = SidecarBackfillKind::TEXT_INDEX;
+        pb.table_id = table->table_id;
+        pb.new_replica_id = artifact_id;
+        pb.backfill_read_ts = backfill_read_ts;
+        pb.staging_dir =
+            ctx.text_index_manager->ArtifactDirPath(artifact_id).string();
+        pb.pre_backfill_sub = std::move(pre_sub);
+        pb.cleanup_on_destroy = true;
+        prebuilt_out = std::move(pb);
+      }
 
       auto idx_res =
           catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
