@@ -52,6 +52,7 @@ ORDER BY oid
 ----
 2	heap	t
 403	btree	i
+600	hnsw	i
 
 query ITITT nosort
 SELECT oid, collname, collnamespace, collprovider, collisdeterministic
@@ -102,6 +103,8 @@ ORDER BY oid
 2951	_uuid
 3802	jsonb
 3807	_jsonb
+6000	vector
+6001	_vector
 
 query IIII nosort
 SELECT

@@ -809,6 +809,7 @@ if(BUILD_TESTING)
     tests/integration/htap_columnar_benchmark_test.cpp
     tests/integration/sigkill_crash_recovery_test.cpp
     tests/integration/vector_sql_test.cpp
+  tests/integration/vector_search_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE
@@ -905,6 +906,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
       benchmark::benchmark_main
   )
   target_compile_options(rocksql_bench_txn_engine PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Native Vector Search (SIMD, HNSW, 3-Way Hybrid SQL)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_vector_hnsw
+    benchmarks/micro/bench_vector_hnsw.cpp
+  )
+  target_link_libraries(rocksql_bench_vector_hnsw
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_vector_hnsw PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner

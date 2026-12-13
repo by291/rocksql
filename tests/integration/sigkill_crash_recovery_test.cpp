@@ -107,6 +107,8 @@ extern char** environ;
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "txn/txn_manager.hpp"
+#include "vector_index/hnsw_format.hpp"
+#include "vector_index/vector_index_manager.hpp"
 
 using namespace rocksql;
 
@@ -2080,4 +2082,334 @@ TEST(SigkillCrashRecoveryTest,
   ExpectColVsRowParity(sess.get(),
                        "SELECT id, val FROM col_crash "
                        "WHERE id IN (201, 202, 999999) ORDER BY id");
+}
+
+// =============================================================================
+// Scenario 8: Mid-flight SIGKILL during live HNSW vector DML + compaction ->
+// Zero-WAL recovery (manifest.bin + graph_<gen>.hnsw + delta tail replay).
+// =============================================================================
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidVectorHnswWritesAndCompactionZeroWalRecovery) {
+  struct CommittedVecOp {
+    int32_t kind = 0;       // 0 = READY, 1 = INSERT, 2 = UPDATE, 3 = DELETE
+    int32_t target_id = 0;  // Primary key id
+  };
+
+  auto format_vec = [](int32_t seed) -> std::string {
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::array<float, 8> v{};
+    float norm_sq = 0.0f;
+    for (float& x : v) {
+      x = dist(rng);
+      norm_sq += x * x;
+    }
+    const float inv = 1.0f / std::sqrt(std::max(norm_sq, 1e-6f));
+    std::string s = "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+      if (i > 0) {
+        s.push_back(',');
+      }
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.5f", static_cast<double>(v[i] * inv));
+      s += buf;
+    }
+    s.push_back(']');
+    return s;
+  };
+
+  constexpr int32_t kInitialRows = 240;
+  constexpr int32_t kExactTargetId = 5000;
+
+  // --- Child Process ---------------------------------------------------------
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S8 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+
+    auto init_sess = db->CreateSession();
+    ChildMustExec(init_sess.get(),
+                  "CREATE TABLE vec_crash ("
+                  "  id INT PRIMARY KEY,"
+                  "  emb VECTOR(8) NOT NULL"
+                  ")");
+
+    std::string batch = "INSERT INTO vec_crash VALUES ";
+    for (int32_t id = 1; id <= kInitialRows; ++id) {
+      if (id > 1) {
+        batch += ",";
+      }
+      batch +=
+          "(" + std::to_string(id) + ", '" + format_vec(id * 17 + 3) + "')";
+    }
+    ChildMustExec(init_sess.get(), batch);
+
+    ChildMustExec(
+        init_sess.get(),
+        "CREATE INDEX idx_vec_crash ON vec_crash USING hnsw "
+        "(emb vector_cosine_ops) WITH (m = 12, ef_construction = 48)");
+    ChildMustExec(init_sess.get(), "ANALYZE vec_crash");
+
+    // Stage a synthetic stray `.tmp` file under `vector_index/` to verify
+    // `RecoverOnOpen()` cleans up interrupted staging files after `SIGKILL`.
+    {
+      std::filesystem::path stray =
+          child_ctx.data_dir / "vector_index" / "v_1" / "graph_999.hnsw.tmp";
+      std::ofstream out(stray, std::ios::binary | std::ios::trunc);
+      out << "partial_hnsw_staging_bytes";
+      out.flush();
+    }
+
+    CommittedVecOp ready{0, kInitialRows};
+    if (!WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready))) {
+      ChildFail("S8 ready pipe write", "failed sending ready marker");
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+    auto emit = [&](const CommittedVecOp& op) {
+      std::lock_guard<std::mutex> lk(pipe_mu);
+      if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+        pipe_broken.store(true, std::memory_order_release);
+      }
+    };
+
+    // Commit exact-match target row `kExactTargetId` post-checkpoint!
+    {
+      ChildMustExec(init_sess.get(), "INSERT INTO vec_crash VALUES (" +
+                                         std::to_string(kExactTargetId) +
+                                         ", '[1,0,0,0,0,0,0,0]')");
+      emit(CommittedVecOp{1, kExactTargetId});
+    }
+
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = kExactTargetId + 1;
+           !pipe_broken.load(std::memory_order_acquire) && id < 8000; ++id) {
+        auto r = sess->Execute("INSERT INTO vec_crash VALUES (" +
+                               std::to_string(id) + ", '" +
+                               format_vec(id * 31 + 7) + "')");
+        if (r.ok()) {
+          emit(CommittedVecOp{1, id});
+        }
+      }
+    });
+
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t iter = 0;
+           !pipe_broken.load(std::memory_order_acquire) && iter < 500; ++iter) {
+        const int32_t id = 1 + (iter % 60);
+        auto r = sess->Execute("UPDATE vec_crash SET emb = '" +
+                               format_vec(90000 + iter * 13) +
+                               "' WHERE id = " + std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedVecOp{2, id});
+        }
+      }
+    });
+
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 150;
+           !pipe_broken.load(std::memory_order_acquire) && id <= 220; ++id) {
+        auto r = sess->Execute("DELETE FROM vec_crash WHERE id = " +
+                               std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedVecOp{3, id});
+        }
+      }
+    });
+
+    std::thread vacuum_flusher([&]() {
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        (void)db->RunVacuum();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    vacuum_flusher.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s8_vector_hnsw_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(
+      child.Spawn("SigkillMidVectorHnswWritesAndCompactionZeroWalRecovery",
+                  tmp.path, "run"));
+
+  CommittedVecOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_EQ(ready.target_id, kInitialRows);
+
+  std::set<int32_t> acked_inserts;
+  std::set<int32_t> acked_deletes;
+  size_t total_updates = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (acked_inserts.size() < 12u || total_updates < 12u ||
+         acked_deletes.size() < 12u ||
+         !acked_inserts.contains(kExactTargetId)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent vector DML ops: ins="
+        << acked_inserts.size() << " upd=" << total_updates
+        << " del=" << acked_deletes.size();
+
+    CommittedVecOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts.insert(op.target_id);
+    } else if (op.kind == 2) {
+      ++total_updates;
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight!
+  child.SendSigkill();
+
+  for (;;) {
+    CommittedVecOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts.insert(op.target_id);
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+    }
+  }
+  child.ExpectDiedFromSigkill();
+
+  // Verify `.tmp` file exists immediately post-crash and `manifest.bin`
+  // survived intact.
+  const std::filesystem::path vec_dir = tmp.path / "vector_index";
+  ASSERT_GE(CountTmpFilesRecursive(vec_dir), 1u);
+
+  auto pre_manifest_res = hnsw_format::LoadManifest(vec_dir / "v_1");
+  ASSERT_TRUE(pre_manifest_res.ok()) << pre_manifest_res.status().message();
+  ASSERT_GT(pre_manifest_res.value().applied_ts, 0u);
+
+  // --- Restart Database on Same `data_dir` (Zero-WAL Vector Recovery) --------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // 1. Zero `.tmp` leftovers after `RecoverOnOpen()`.
+  EXPECT_EQ(CountTmpFilesRecursive(vec_dir), 0u);
+
+  auto sess = db->CreateSession();
+
+  // 2. Verify `pg_catalog.rocksql_vector_indexes` reports `READY` with
+  //    `lag_ts == 0`.
+  QueryResult tel =
+      MustExecOne(sess.get(),
+                  "SELECT state, lag_ts FROM pg_catalog.rocksql_vector_indexes "
+                  "WHERE index_name = 'idx_vec_crash'");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "READY");
+  EXPECT_EQ(tel.rows[0][1].GetInt8(), 0);
+
+  // 3. Verify `EXPLAIN` uses `VectorIndexScan` and exact-match row
+  //    `kExactTargetId` (inserted post-checkpoint before `SIGKILL`) is Top-1!
+  QueryResult ex_qr =
+      MustExecOne(sess.get(),
+                  "EXPLAIN SELECT id FROM vec_crash "
+                  "ORDER BY emb <=> '[1,0,0,0,0,0,0,0]' LIMIT 5");
+  std::string ex_text;
+  for (const auto& row : ex_qr.rows) {
+    ex_text += row[0].ToPgText() + "\n";
+  }
+  EXPECT_NE(ex_text.find("VectorIndexScan on vec_crash using idx_vec_crash"),
+            std::string::npos)
+      << ex_text;
+
+  QueryResult top1 = MustExecOne(
+      sess.get(),
+      "SELECT id FROM vec_crash ORDER BY emb <=> '[1,0,0,0,0,0,0,0]' LIMIT 1");
+  ASSERT_EQ(top1.rows.size(), 1u);
+  EXPECT_EQ(top1.rows[0][0].GetInt4(), kExactTargetId);
+
+  // 4. Verify zero lost INSERTs and zero resurrected DELETEs in base table.
+  QueryResult all_ids_qr = MustExecOne(sess.get(), "SELECT id FROM vec_crash");
+  std::set<int32_t> live_ids;
+  for (const auto& r : all_ids_qr.rows) {
+    live_ids.insert(r[0].GetInt4());
+  }
+  for (int32_t id : acked_inserts) {
+    EXPECT_TRUE(live_ids.contains(id)) << "Lost acknowledged INSERT id=" << id;
+  }
+  for (int32_t id : acked_deletes) {
+    EXPECT_FALSE(live_ids.contains(id))
+        << "Resurrected acknowledged DELETE id=" << id;
+  }
+
+  // 5. Verify Recall@10 >= 0.95 after recovery across 10 random queries.
+  MustExecOne(sess.get(), "SET hnsw.ef_search = 64");
+  int hits = 0;
+  constexpr int kQueries = 10;
+  constexpr int kTopK = 10;
+  for (int q = 0; q < kQueries; ++q) {
+    const std::string qv = format_vec(77777 + q * 19);
+    const std::string sql =
+        "SELECT id FROM vec_crash ORDER BY emb <=> '" + qv + "' LIMIT 10";
+
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+    QueryResult hnsw_qr = MustExecOne(sess.get(), sql);
+    MustExecOne(sess.get(), "SET enable_indexscan = off");
+    QueryResult exact_qr = MustExecOne(sess.get(), sql);
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+
+    std::set<int32_t> exact_set;
+    for (const auto& r : exact_qr.rows) {
+      exact_set.insert(r[0].GetInt4());
+    }
+    for (const auto& r : hnsw_qr.rows) {
+      const int32_t id = r[0].GetInt4();
+      EXPECT_FALSE(acked_deletes.contains(id));
+      if (exact_set.contains(id)) {
+        ++hits;
+      }
+    }
+  }
+  const double recall =
+      static_cast<double>(hits) / static_cast<double>(kQueries * kTopK);
+  EXPECT_GE(recall, 0.95) << "Post-SIGKILL Recall@10 too low: " << recall;
+
+  // 6. Verify live post-recovery DML continues syncing cleanly into HNSW!
+  MustExecOne(sess.get(),
+              "INSERT INTO vec_crash VALUES (99999, '[0,1,0,0,0,0,0,0]')");
+  QueryResult post_top1 = MustExecOne(
+      sess.get(),
+      "SELECT id FROM vec_crash ORDER BY emb <=> '[0,1,0,0,0,0,0,0]' LIMIT 1");
+  ASSERT_EQ(post_top1.rows.size(), 1u);
+  EXPECT_EQ(post_top1.rows[0][0].GetInt4(), 99999);
 }

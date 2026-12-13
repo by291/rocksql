@@ -1337,4 +1337,88 @@ def test_views_multi_schema_search_path_and_pg_catalog(
         assert conn.execute("SHOW search_path").fetchone() == ('"$user", public',)
 
 
+def test_native_vector_hnsw_psql_and_psycopg(server: RockSqlServer) -> None:
+    """Verify live psql (\\d+, \\di+) and psycopg3 parameterized HNSW vector search over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE vec_docs ("
+            "  id INT PRIMARY KEY,"
+            "  title TEXT NOT NULL,"
+            "  emb VECTOR(8) NOT NULL"
+            ")"
+        )
+
+        # Insert 200 deterministic unit vectors spanning the 8D sphere + 1 exact
+        # target row (`id = 42`).
+        import math
+
+        rows_sql = []
+        for i in range(1, 201):
+            if i == 42:
+                vec = "[1,0,0,0,0,0,0,0]"
+            else:
+                raw = [math.sin(i * (d + 1) * 1.37 + d * 0.73) for d in range(8)]
+                norm = math.sqrt(sum(x * x for x in raw)) or 1.0
+                vec = "[" + ",".join(f"{x / norm:.5f}" for x in raw) + "]"
+            rows_sql.append(f"({i}, 'doc_{i}', '{vec}')")
+        conn.execute("INSERT INTO vec_docs VALUES " + ", ".join(rows_sql))
+
+        conn.execute(
+            "CREATE INDEX idx_vec_docs_hnsw ON vec_docs USING hnsw "
+            "(emb vector_cosine_ops) WITH (m = 12, ef_construction = 48)"
+        )
+        conn.execute("ANALYZE vec_docs")
+
+        # 1. Verify `psql` `\d+ vec_docs` and `\di+` display `vector(8)` & `hnsw`.
+        rc_d, out_d = server.run_psql("\\d+ vec_docs", aligned=True)
+        assert rc_d == 0, out_d
+        assert "vector(8)" in out_d, out_d
+        assert "idx_vec_docs_hnsw" in out_d, out_d
+        assert "hnsw" in out_d, out_d
+
+        rc_di, out_di = server.run_psql("\\di+", aligned=True)
+        assert rc_di == 0, out_di
+        assert "idx_vec_docs_hnsw" in out_di, out_di
+
+        # 2. Verify `hnsw.*` GUC updates and `pg_catalog.rocksql_vector_indexes`.
+        conn.execute("SET hnsw.ef_search = 64")
+        assert conn.execute("SHOW hnsw.ef_search").fetchone() == ("64",)
+
+        tel = conn.execute(
+            "SELECT index_name, metric, dim, state, lag_ts "
+            "FROM pg_catalog.rocksql_vector_indexes "
+            "WHERE index_name = 'idx_vec_docs_hnsw'"
+        ).fetchall()
+        assert tel == [("idx_vec_docs_hnsw", "cosine", 8, "READY", 0)]
+
+        # 3. Verify `EXPLAIN (ANALYZE, BUFFERS)` chooses `VectorIndexScan`.
+        ea = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN (ANALYZE, BUFFERS) "
+                "SELECT id, title, emb <=> '[1,0,0,0,0,0,0,0]' AS dist "
+                "FROM vec_docs ORDER BY dist LIMIT 5"
+            ).fetchall()
+        )
+        assert "VectorIndexScan on vec_docs using idx_vec_docs_hnsw" in ea, ea
+        assert "(vector: hnsw_visited=" in ea, ea
+        assert "fallback=exact" not in ea, ea
+
+        # 4. Verify Extended Query parameterized vector search (`%t`).
+        top = conn.execute(
+            "SELECT id, title, emb <=> %t::vector AS dist "
+            "FROM vec_docs ORDER BY dist LIMIT 3",
+            ("[1,0,0,0,0,0,0,0]",),
+        ).fetchall()
+        assert len(top) == 3
+        assert top[0][0] == 42
+        assert top[0][1] == "doc_42"
+        assert abs(top[0][2]) < 1e-6
+
+        # 5. Cleanup.
+        conn.execute("DROP INDEX idx_vec_docs_hnsw")
+        conn.execute("DROP TABLE vec_docs")
+
+
+
 

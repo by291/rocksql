@@ -113,18 +113,18 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
   const auto& reg = FunctionRegistry::Instance();
 
   // Verify `NONE` fixed-size aggregates and `BOUNDED_PER_GROUP` aggregates
-  // (`min`, `max`, `any_value`) expose non-null `update_batch` and
-  // `combine_batch`, while `UNBOUNDED_PER_ROW` aggregates (`string_agg`,
-  // `array_agg`) leave them `nullptr` for per-row hot-group spill fallback.
-  for (std::string_view name :
-       {"count", "sum", "avg", "bool_and", "every", "bool_or"}) {
+  // (`sum`, `avg` for `VECTOR(dim)`, `min`, `max`, `any_value`) expose non-null
+  // `update_batch` and `combine_batch`, while `UNBOUNDED_PER_ROW` aggregates
+  // (`string_agg`, `array_agg`) leave them `nullptr` for per-row hot-group
+  // spill fallback.
+  for (std::string_view name : {"count", "bool_and", "every", "bool_or"}) {
     const AggregateFunction* fn = reg.LookupAggregate(name);
     ASSERT_NE(fn, nullptr) << "Missing aggregate: " << name;
     EXPECT_EQ(fn->dynamic_growth, AggDynamicGrowthKind::NONE) << name;
     EXPECT_NE(fn->update_batch, nullptr) << "Missing update_batch: " << name;
     EXPECT_NE(fn->combine_batch, nullptr) << "Missing combine_batch: " << name;
   }
-  for (std::string_view name : {"min", "max", "any_value"}) {
+  for (std::string_view name : {"sum", "avg", "min", "max", "any_value"}) {
     const AggregateFunction* fn = reg.LookupAggregate(name);
     ASSERT_NE(fn, nullptr) << "Missing aggregate: " << name;
     EXPECT_EQ(fn->dynamic_growth, AggDynamicGrowthKind::BOUNDED_PER_GROUP)
