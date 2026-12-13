@@ -93,6 +93,11 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
       return BinaryOp::JSON_EXISTS_ALL;
     case ast::BinaryOp::JSON_DELETE_PATH:
       return BinaryOp::JSON_DELETE_PATH;
+    case ast::BinaryOp::VEC_L2_DIST:
+    case ast::BinaryOp::VEC_COSINE_DIST:
+    case ast::BinaryOp::VEC_NEG_IP:
+      // Lowered directly into canonical `BoundScalarFuncExpr` distance calls.
+      return BinaryOp::EQ;
   }
   return BinaryOp::EQ;
 }
@@ -148,6 +153,9 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::JSON_EXISTS_ANY:
     case ast::BinaryOp::JSON_EXISTS_ALL:
     case ast::BinaryOp::JSON_DELETE_PATH:
+    case ast::BinaryOp::VEC_L2_DIST:
+    case ast::BinaryOp::VEC_COSINE_DIST:
+    case ast::BinaryOp::VEC_NEG_IP:
       return false;
   }
   return false;
@@ -215,6 +223,12 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return "?&";
     case ast::BinaryOp::JSON_DELETE_PATH:
       return "#-";
+    case ast::BinaryOp::VEC_L2_DIST:
+      return "<->";
+    case ast::BinaryOp::VEC_COSINE_DIST:
+      return "<=>";
+    case ast::BinaryOp::VEC_NEG_IP:
+      return "<#>";
   }
   return "?";
 }
@@ -950,6 +964,78 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     return BindJsonbBinaryOp(bin, std::move(lhs), std::move(rhs), ctx.params);
   }
 
+  // Vector distance operators (`<->`, `<=>`, `<#>`) lower directly into
+  // canonical `BoundScalarFuncExpr` calls (`l2_distance`, `cosine_distance`,
+  // `neg_inner_product`) so both operator and function syntax share identical
+  // constant folding, execution, EXPLAIN, and CBO HNSW pattern matching.
+  if (bin.op == ast::BinaryOp::VEC_L2_DIST ||
+      bin.op == ast::BinaryOp::VEC_COSINE_DIST ||
+      bin.op == ast::BinaryOp::VEC_NEG_IP) {
+    LogicalType target_vec = LogicalType::Vector();
+    if (lhs->return_type.id == TypeId::VECTOR &&
+        lhs->return_type.vector_dim > 0) {
+      target_vec = lhs->return_type;
+    } else if (rhs->return_type.id == TypeId::VECTOR &&
+               rhs->return_type.vector_dim > 0) {
+      target_vec = rhs->return_type;
+    }
+
+    auto coerce_vec_side = [&](std::unique_ptr<BoundExpr>& side,
+                               const ast::Expr& ast_side) -> Status {
+      if (side->return_type.id == TypeId::SQL_NULL) {
+        PropagateParamType(side.get(), target_vec, ctx.params,
+                           /*allow_widen=*/false);
+      }
+      if (side->return_type.id == TypeId::TEXT && IsStringLiteral(ast_side)) {
+        side = EnsureCast(std::move(side), target_vec);
+      }
+      if (side->return_type.id != TypeId::VECTOR &&
+          side->return_type.id != TypeId::SQL_NULL) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + lhs->return_type.Name() + " " +
+                BinaryOpSymbol(bin.op) + " " + rhs->return_type.Name());
+      }
+      if (side->return_type.id == TypeId::SQL_NULL) {
+        side = EnsureCast(std::move(side), target_vec);
+      }
+      return Status::Ok();
+    };
+
+    if (Status st = coerce_vec_side(lhs, *bin.left); !st.ok()) {
+      return st;
+    }
+    if (Status st = coerce_vec_side(rhs, *bin.right); !st.ok()) {
+      return st;
+    }
+    if (lhs->return_type.vector_dim > 0 && rhs->return_type.vector_dim > 0 &&
+        lhs->return_type.vector_dim != rhs->return_type.vector_dim) {
+      return Status::Errorf(
+          SqlState::DATA_EXCEPTION, "different vector dimensions {} and {}",
+          lhs->return_type.vector_dim, rhs->return_type.vector_dim);
+    }
+
+    const std::string_view fn_name =
+        (bin.op == ast::BinaryOp::VEC_L2_DIST)
+            ? std::string_view("l2_distance")
+            : ((bin.op == ast::BinaryOp::VEC_COSINE_DIST)
+                   ? std::string_view("cosine_distance")
+                   : std::string_view("neg_inner_product"));
+    const ScalarFunction* fn =
+        FunctionRegistry::Instance().LookupScalar(fn_name);
+    if (fn == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "missing scalar function: " + std::string(fn_name));
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.reserve(2);
+    args.push_back(std::move(lhs));
+    args.push_back(std::move(rhs));
+    return std::make_unique<BoundScalarFuncExpr>(
+        fn, LogicalType{TypeId::FLOAT8}, std::move(args));
+  }
+
   if (bin.op == ast::BinaryOp::CONCAT) {
     // Handle `ARRAY || ARRAY` -> `array_cat`, `ARRAY || elem` -> `array_append`,
     // `elem || ARRAY` -> `array_prepend` (including non-strict `ARRAY || NULL`).
@@ -1176,6 +1262,54 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
       is_temporal_type(rhs->return_type.id)) {
     return BindTemporalBinaryOp(bin, std::move(lhs), std::move(rhs),
                                 ctx.params);
+  }
+
+  // Element-wise vector arithmetic (`vector + vector`, `vector - vector`,
+  // `vector * vector`).
+  if ((lhs->return_type.id == TypeId::VECTOR ||
+       rhs->return_type.id == TypeId::VECTOR) &&
+      (bin.op == ast::BinaryOp::ADD || bin.op == ast::BinaryOp::SUB ||
+       bin.op == ast::BinaryOp::MUL)) {
+    LogicalType target_vec = LogicalType::Vector();
+    if (lhs->return_type.id == TypeId::VECTOR &&
+        lhs->return_type.vector_dim > 0) {
+      target_vec = lhs->return_type;
+    } else if (rhs->return_type.id == TypeId::VECTOR &&
+               rhs->return_type.vector_dim > 0) {
+      target_vec = rhs->return_type;
+    }
+
+    if (lhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(lhs.get(), target_vec, ctx.params, false);
+    }
+    if (rhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(rhs.get(), target_vec, ctx.params, false);
+    }
+    if (lhs->return_type.id == TypeId::TEXT && IsStringLiteral(*bin.left)) {
+      lhs = EnsureCast(std::move(lhs), target_vec);
+    }
+    if (rhs->return_type.id == TypeId::TEXT && IsStringLiteral(*bin.right)) {
+      rhs = EnsureCast(std::move(rhs), target_vec);
+    }
+    if ((lhs->return_type.id != TypeId::VECTOR &&
+         lhs->return_type.id != TypeId::SQL_NULL) ||
+        (rhs->return_type.id != TypeId::VECTOR &&
+         rhs->return_type.id != TypeId::SQL_NULL)) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + lhs->return_type.Name() + " " +
+              BinaryOpSymbol(bin.op) + " " + rhs->return_type.Name());
+    }
+    if (lhs->return_type.vector_dim > 0 && rhs->return_type.vector_dim > 0 &&
+        lhs->return_type.vector_dim != rhs->return_type.vector_dim) {
+      return Status::Errorf(
+          SqlState::DATA_EXCEPTION, "different vector dimensions {} and {}",
+          lhs->return_type.vector_dim, rhs->return_type.vector_dim);
+    }
+    lhs = EnsureCast(std::move(lhs), target_vec);
+    rhs = EnsureCast(std::move(rhs), target_vec);
+    return std::make_unique<BoundBinaryExpr>(
+        TranslateBinaryOp(bin.op), target_vec, std::move(lhs), std::move(rhs));
   }
 
   return BindNumericBinaryOp(bin.op, std::move(lhs), std::move(rhs),

@@ -50,6 +50,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterStructBuiltins(*reg);
     function_detail::RegisterArrayOpsBuiltins(*reg);
     function_detail::RegisterArrayFuncsBuiltins(*reg);
+    function_detail::RegisterVectorBuiltins(*reg);
     function_detail::RegisterTableBuiltins(*reg);
     function_detail::RegisterAggNumericBuiltins(*reg);
     function_detail::RegisterAggOrderedBuiltins(*reg);

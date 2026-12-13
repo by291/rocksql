@@ -183,7 +183,9 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
     {1700, "numeric", -1, false, "b", "N", false, 0, 1231, 0},
     {2950, "uuid", 16, false, "b", "U", false, 0, 2951, 0},
     {3802, "jsonb", -1, false, "b", "U", false, 0, 3807, 0},
-    // 13 built-in array types.
+    {LogicalType::kVectorPgOid, "vector", -1, false, "b", "U", false, 0,
+     LogicalType::kVectorArrayPgOid, 0},
+    // 14 built-in array types.
     {1000, "_bool", -1, false, "b", "A", false, 16, 0, 0},
     {1001, "_bytea", -1, false, "b", "A", false, 17, 0, 0},
     {1007, "_int4", -1, false, "b", "A", false, 23, 0, 0},
@@ -197,6 +199,8 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
     {1231, "_numeric", -1, false, "b", "A", false, 1700, 0, 0},
     {2951, "_uuid", -1, false, "b", "A", false, 2950, 0, 0},
     {3807, "_jsonb", -1, false, "b", "A", false, 3802, 0, 0},
+    {LogicalType::kVectorArrayPgOid, "_vector", -1, false, "b", "A", false,
+     LogicalType::kVectorPgOid, 0, 0},
     // 2 built-in record pseudo-types.
     {2249, "record", -1, false, "p", "P", false, 0, 2287, 0},
     {2287, "_record", -1, false, "p", "P", false, 2249, 0, 0},

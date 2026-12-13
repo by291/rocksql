@@ -145,7 +145,10 @@ enum class BinaryOp {
   JSON_EXISTS,
   JSON_EXISTS_ANY,
   JSON_EXISTS_ALL,
-  JSON_DELETE_PATH
+  JSON_DELETE_PATH,
+  VEC_L2_DIST,
+  VEC_COSINE_DIST,
+  VEC_NEG_IP
 };
 
 // SQL three-valued boolean connectives.
@@ -1153,16 +1156,20 @@ struct ShowGucStmt : Statement {
 struct IndexColumnSpec {
   std::string col_name;
   bool is_desc = false;
+  std::string opclass;
 };
 
-// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] index_name ON [schema.]table (cols)`.
+// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] index_name ON [schema.]table
+//  [USING btree | hnsw] (cols) [WITH (k = v, ...)]`.
 struct CreateIndexStmt : Statement {
   std::string schema_name;
   std::string index_name;
   std::string table_name;
+  std::string access_method;  // "" or "btree" or "hnsw"
   bool is_unique = false;
   bool if_not_exists = false;
   std::vector<IndexColumnSpec> columns;
+  std::vector<std::pair<std::string, std::string>> with_options;
 
   CreateIndexStmt() noexcept : Statement(StmtKind::CREATE_INDEX) {}
 };

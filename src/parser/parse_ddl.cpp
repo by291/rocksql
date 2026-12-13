@@ -1946,10 +1946,12 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     return Unsupported("unnamed index (explicit index name required)");
   }
 
-  const std::string_view access_method = PbStr(stmt.access_method);
-  if (!access_method.empty() && access_method != "btree") {
+  const std::string access_method = ToLowerAscii(PbStr(stmt.access_method));
+  if (!access_method.empty() && access_method != "btree" &&
+      access_method != "hnsw") {
     return Unsupported(fmt::format("index access method '{}'", access_method));
   }
+  const bool is_hnsw = (access_method == "hnsw");
 
   if (!PbStr(stmt.table_space).empty()) {
     return Unsupported("TABLESPACE in CREATE INDEX");
@@ -1958,9 +1960,12 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
            .empty()) {
     return Unsupported("INCLUDE columns in CREATE INDEX");
   }
-  if (!PbNodes(stmt.options, stmt.n_options).empty()) {
+
+  const auto with_nodes = PbNodes(stmt.options, stmt.n_options);
+  if (!with_nodes.empty() && !is_hnsw) {
     return Unsupported("WITH storage options in CREATE INDEX");
   }
+
   if (stmt.where_clause != nullptr) {
     return Unsupported("partial index (WHERE) in CREATE INDEX");
   }
@@ -1998,9 +2003,37 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   out->schema_name = std::move(rel.value().schema_name);
   out->table_name = std::move(rel.value().table_name);
   out->index_name = std::string(idxname);
+  out->access_method = is_hnsw ? "hnsw" : "btree";
   out->is_unique = (stmt.unique != 0);
   out->if_not_exists = (stmt.if_not_exists != 0);
   out->columns.reserve(params.size());
+
+  for (const PgQuery__Node* opt_node : with_nodes) {
+    if (opt_node == nullptr ||
+        opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
+        opt_node->def_elem == nullptr) {
+      return Unsupported("unexpected WITH option node in CREATE INDEX");
+    }
+    const PgQuery__DefElem& de = *opt_node->def_elem;
+    const std::string key = ToLowerAscii(PbStr(de.defname));
+    std::string val;
+    if (de.arg != nullptr) {
+      if (de.arg->node_case == PG_QUERY__NODE__NODE_INTEGER &&
+          de.arg->integer != nullptr) {
+        val = std::to_string(de.arg->integer->ival);
+      } else if (de.arg->node_case == PG_QUERY__NODE__NODE_STRING &&
+                 de.arg->string != nullptr) {
+        val = PbStr(de.arg->string->sval);
+      } else if (de.arg->node_case == PG_QUERY__NODE__NODE_FLOAT &&
+                 de.arg->float_ != nullptr) {
+        val = PbStr(de.arg->float_->fval);
+      } else {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "invalid value for index option \"{}\"", key);
+      }
+    }
+    out->with_options.emplace_back(key, std::move(val));
+  }
 
   for (const PgQuery__Node* param_node : params) {
     if (param_node == nullptr ||
@@ -2016,9 +2049,35 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     if (!PbNodes(elem.collation, elem.n_collation).empty()) {
       return Unsupported("COLLATE in CREATE INDEX");
     }
-    if (!PbNodes(elem.opclass, elem.n_opclass).empty() ||
-        !PbNodes(elem.opclassopts, elem.n_opclassopts).empty()) {
-      return Unsupported("custom operator class in CREATE INDEX");
+    if (!PbNodes(elem.opclassopts, elem.n_opclassopts).empty()) {
+      return Unsupported("operator class options in CREATE INDEX");
+    }
+
+    const auto opclass_nodes = PbNodes(elem.opclass, elem.n_opclass);
+    std::string opclass_name;
+    if (!opclass_nodes.empty()) {
+      if (!is_hnsw) {
+        return Unsupported("custom operator class in CREATE INDEX");
+      }
+      if (opclass_nodes.size() > 2) {
+        return Unsupported("invalid operator class in CREATE INDEX");
+      }
+      if (opclass_nodes.size() == 2) {
+        const auto* sch_node = opclass_nodes[0];
+        if (sch_node == nullptr ||
+            sch_node->node_case != PG_QUERY__NODE__NODE_STRING ||
+            sch_node->string == nullptr ||
+            ToLowerAscii(PbStr(sch_node->string->sval)) != "pg_catalog") {
+          return Unsupported("custom schema-qualified operator class");
+        }
+      }
+      const auto* name_node = opclass_nodes.back();
+      if (name_node == nullptr ||
+          name_node->node_case != PG_QUERY__NODE__NODE_STRING ||
+          name_node->string == nullptr) {
+        return Unsupported("invalid operator class name in CREATE INDEX");
+      }
+      opclass_name = ToLowerAscii(PbStr(name_node->string->sval));
     }
 
     const std::string_view col_name = PbStr(elem.name);
@@ -2046,8 +2105,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
       return Unsupported("explicit NULLS FIRST/LAST ordering in CREATE INDEX");
     }
 
-    out->columns.push_back(
-        ast::IndexColumnSpec{std::string(col_name), is_desc});
+    out->columns.push_back(ast::IndexColumnSpec{std::string(col_name), is_desc,
+                                                std::move(opclass_name)});
   }
 
   return out;

@@ -265,6 +265,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/string.cpp
   src/function/builtins/struct.cpp
   src/function/builtins/table.cpp
+  src/function/builtins/vector.cpp
   src/function/eval_helpers.cpp
   src/function/function_bind.cpp
   src/function/function_registry.cpp
@@ -798,6 +799,7 @@ if(BUILD_TESTING)
     tests/integration/columnar_replica_integration_test.cpp
     tests/integration/htap_columnar_benchmark_test.cpp
     tests/integration/sigkill_crash_recovery_test.cpp
+    tests/integration/vector_sql_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

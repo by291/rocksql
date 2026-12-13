@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <string>
@@ -26,6 +27,7 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/types/vector_codec.hpp"
 #include "common/vector/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/builtins/agg_internal.hpp"
@@ -114,6 +116,125 @@ Status CheckedAddFloat8(double cur, double delta, double* out) {
       __builtin_add_overflow(*dst, static_cast<int64_t>(delta), dst)) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bigint out of range");
   }
+  return Status::Ok();
+}
+
+// Element-wise `double` accumulator helpers shared by `SUM(VECTOR)` and
+// `AVG(VECTOR)`. Allocates heap storage strictly for `TypeId::VECTOR` states so
+// scalar numeric/interval aggregates incur zero heap overhead.
+Status AccumulateVectorBytes(std::vector<double>** vec_sum,
+                             std::string_view raw,
+                             int64_t* out_dynamic_bytes_delta = nullptr) {
+  const size_t dim = vector_codec::VectorDim(raw);
+  if (dim == 0) {
+    return Status::Error(SqlState::DATA_EXCEPTION,
+                         "vector must have at least 1 dimension");
+  }
+  if (*vec_sum == nullptr) {
+    auto* buf = new std::vector<double>(dim, 0.0);
+    for (size_t i = 0; i < dim; ++i) {
+      (*buf)[i] = static_cast<double>(vector_codec::ReadFloatAt(raw, i));
+    }
+    *vec_sum = buf;
+    if (out_dynamic_bytes_delta != nullptr) {
+      *out_dynamic_bytes_delta += static_cast<int64_t>(
+          sizeof(std::vector<double>) + buf->capacity() * sizeof(double));
+    }
+    return Status::Ok();
+  }
+
+  std::vector<double>& acc = **vec_sum;
+  if (acc.size() != dim) {
+    return Status::Errorf(SqlState::DATA_EXCEPTION,
+                          "different vector dimensions {} and {}", acc.size(),
+                          dim);
+  }
+  for (size_t i = 0; i < dim; ++i) {
+    acc[i] += static_cast<double>(vector_codec::ReadFloatAt(raw, i));
+  }
+  return Status::Ok();
+}
+
+Status CombineVectorSums(const std::vector<double>* src,
+                         std::vector<double>** dst,
+                         int64_t* out_dynamic_bytes_delta = nullptr) {
+  if (src == nullptr) {
+    return Status::Ok();
+  }
+  if (*dst == nullptr) {
+    auto* copy = new std::vector<double>(*src);
+    *dst = copy;
+    if (out_dynamic_bytes_delta != nullptr) {
+      *out_dynamic_bytes_delta += static_cast<int64_t>(
+          sizeof(std::vector<double>) + copy->capacity() * sizeof(double));
+    }
+    return Status::Ok();
+  }
+  if ((*dst)->size() != src->size()) {
+    return Status::Errorf(SqlState::DATA_EXCEPTION,
+                          "different vector dimensions {} and {}",
+                          (*dst)->size(), src->size());
+  }
+  for (size_t i = 0; i < src->size(); ++i) {
+    (**dst)[i] += (*src)[i];
+  }
+  return Status::Ok();
+}
+
+Result<Value> FinalizeVectorAccumulator(const std::vector<double>* vec_sum,
+                                        double divisor, uint16_t ret_dim) {
+  if (vec_sum == nullptr || vec_sum->empty()) {
+    return Value::Null(LogicalType::Vector(ret_dim));
+  }
+  std::vector<float> floats(vec_sum->size());
+  for (size_t i = 0; i < vec_sum->size(); ++i) {
+    const double v = (*vec_sum)[i] / divisor;
+    const float f = static_cast<float>(v);
+    if (!std::isfinite(f)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "value out of range: overflow");
+    }
+    floats[i] = f;
+  }
+  auto packed = vector_codec::EncodeFloats(floats, ret_dim);
+  if (!packed.ok()) {
+    return packed.status();
+  }
+  return Value::MakeVector(std::move(packed).value(), ret_dim);
+}
+
+void SerializeVectorSum(const std::vector<double>* vec_sum, std::string* out) {
+  const uint32_t dim =
+      (vec_sum != nullptr) ? static_cast<uint32_t>(vec_sum->size()) : 0u;
+  AppendPod(out, dim);
+  if (dim > 0) {
+    out->append(reinterpret_cast<const char*>(vec_sum->data()),
+                static_cast<size_t>(dim) * sizeof(double));
+  }
+}
+
+Status DeserializeVectorSum(std::string_view* data,
+                            std::vector<double>** vec_sum) {
+  uint32_t dim = 0;
+  if (!ReadPod(data, &dim)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeVectorSum: truncated dim");
+  }
+  if (dim == 0) {
+    delete *vec_sum;
+    *vec_sum = nullptr;
+    return Status::Ok();
+  }
+  const size_t nbytes = static_cast<size_t>(dim) * sizeof(double);
+  if (dim > LogicalType::kMaxVectorDim || data->size() < nbytes) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeVectorSum: corrupt payload");
+  }
+  delete *vec_sum;
+  auto* buf = new std::vector<double>(dim);
+  std::memcpy(buf->data(), data->data(), nbytes);
+  data->remove_prefix(nbytes);
+  *vec_sum = buf;
   return Status::Ok();
 }
 
@@ -345,6 +466,8 @@ Result<FunctionBindResult> ResolveSumAgg(const AggregateFunction& /*self*/,
     ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, s);
   } else if (arg_type.id == TypeId::INTERVAL) {
     ret_type = LogicalType{TypeId::INTERVAL};
+  } else if (arg_type.id == TypeId::VECTOR) {
+    ret_type = arg_type;
   } else {
     return Status::Error(
         SqlState::UNDEFINED_FUNCTION,
@@ -360,12 +483,30 @@ struct SumState {
   double float_sum = 0.0;
   Int128 num_sum = 0;
   PgInterval iv_sum{};
+  std::vector<double>* vec_sum = nullptr;
 };
 static_assert(alignof(SumState) == 16,
               "SumState must preserve 16-byte Int128 alignment");
 
 void InitSumState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) SumState{};
+}
+
+void DestroySumState(const AggregateExecSpec& /*spec*/,
+                     uint8_t* state) noexcept {
+  auto* st = reinterpret_cast<SumState*>(state);
+  delete st->vec_sum;
+  st->vec_sum = nullptr;
+}
+
+uint64_t DynamicBytesSumState(const AggregateExecSpec& /*spec*/,
+                              const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const SumState*>(state);
+  if (st->vec_sum == nullptr) {
+    return 0;
+  }
+  return static_cast<uint64_t>(sizeof(std::vector<double>) +
+                               st->vec_sum->capacity() * sizeof(double));
 }
 
 // Inline two's-complement `NUMERIC` accumulator update for `SumState`.
@@ -443,6 +584,16 @@ Status UpdateSumState(const AggregateExecSpec& spec,
       return Status::Ok();
     }
 
+    case TypeId::VECTOR: {
+      Status err = AccumulateVectorBytes(&st->vec_sum,
+                                         arg_vecs[0]->GetVectorBytes(row_idx));
+      if (!err.ok()) {
+        return err;
+      }
+      st->has_value = true;
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "SUM unsupported for type " + arg_type.Name());
@@ -454,6 +605,14 @@ Status CombineSumState(const AggregateExecSpec& spec, const uint8_t* src_state,
   const auto* src = reinterpret_cast<const SumState*>(src_state);
   auto* dst = reinterpret_cast<SumState*>(dst_state);
   if (!src->has_value) {
+    return Status::Ok();
+  }
+  if (spec.return_type.id == TypeId::VECTOR) {
+    Status err = CombineVectorSums(src->vec_sum, &dst->vec_sum);
+    if (!err.ok()) {
+      return err;
+    }
+    dst->has_value = true;
     return Status::Ok();
   }
   if (!dst->has_value) {
@@ -514,6 +673,10 @@ Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
   if (spec.return_type.id == TypeId::INTERVAL) {
     return Value::MakeInterval(st->iv_sum);
   }
+  if (spec.return_type.id == TypeId::VECTOR) {
+    return FinalizeVectorAccumulator(st->vec_sum, 1.0,
+                                     spec.return_type.vector_dim);
+  }
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "SUM::Finalize unexpected return type");
 }
@@ -527,6 +690,7 @@ Status SerializeSumState(const AggregateExecSpec& /*spec*/,
   AppendPod(out, st->float_sum);
   AppendPod(out, st->num_sum);
   AppendPod(out, st->iv_sum);
+  SerializeVectorSum(st->vec_sum, out);
   return Status::Ok();
 }
 
@@ -539,6 +703,9 @@ Status DeserializeSumState(const AggregateExecSpec& /*spec*/,
       !ReadPod(&data, &st->iv_sum)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeserializeSumState: truncated payload");
+  }
+  if (Status err = DeserializeVectorSum(&data, &st->vec_sum); !err.ok()) {
+    return err;
   }
   st->has_value = (has_val != 0);
   return Status::Ok();
@@ -748,6 +915,23 @@ Status UpdateSumBatch(const AggregateExecSpec& spec,
           });
     }
 
+    case TypeId::VECTOR: {
+      const auto* data = fmt.GetData<std::string_view>();
+      return ForEachValidBatchRow(
+          count, row_indices, fmt, [&](size_t i, uint32_t phys) -> Status {
+            auto* st = reinterpret_cast<SumState*>(
+                ((group_states != nullptr) ? group_states[i] : single_state) +
+                state_offset);
+            Status err = AccumulateVectorBytes(&st->vec_sum, data[phys],
+                                               out_dynamic_bytes_delta);
+            if (!err.ok()) {
+              return err;
+            }
+            st->has_value = true;
+            return Status::Ok();
+          });
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "SUM unsupported for type " + arg_type.Name());
@@ -758,8 +942,25 @@ Status CombineSumBatch(const AggregateExecSpec& spec,
                        const uint8_t* const* src_group_states,
                        uint8_t* const* dst_group_states, size_t count,
                        size_t state_offset, int64_t* out_dynamic_bytes_delta) {
-  (void)out_dynamic_bytes_delta;
   if (count == 0) {
+    return Status::Ok();
+  }
+  if (spec.return_type.id == TypeId::VECTOR) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto* src =
+          reinterpret_cast<const SumState*>(src_group_states[i] + state_offset);
+      if (!src->has_value) {
+        continue;
+      }
+      auto* dst =
+          reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
+      Status err = CombineVectorSums(src->vec_sum, &dst->vec_sum,
+                                     out_dynamic_bytes_delta);
+      if (!err.ok()) {
+        return err;
+      }
+      dst->has_value = true;
+    }
     return Status::Ok();
   }
 
@@ -856,6 +1057,8 @@ Result<FunctionBindResult> ResolveAvgAgg(const AggregateFunction& /*self*/,
     ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, out_s);
   } else if (arg_type.id == TypeId::INTERVAL) {
     ret_type = LogicalType{TypeId::INTERVAL};
+  } else if (arg_type.id == TypeId::VECTOR) {
+    ret_type = arg_type;
   } else {
     return Status::Error(
         SqlState::UNDEFINED_FUNCTION,
@@ -874,12 +1077,30 @@ struct AvgState {
   Int128 num_sum_hi = 0;
   UInt128 num_sum_lo = 0;
   PgInterval iv_sum{};
+  std::vector<double>* vec_sum = nullptr;
 };
 static_assert(alignof(AvgState) == 16,
               "AvgState must preserve 16-byte Int128 alignment");
 
 void InitAvgState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) AvgState{};
+}
+
+void DestroyAvgState(const AggregateExecSpec& /*spec*/,
+                     uint8_t* state) noexcept {
+  auto* st = reinterpret_cast<AvgState*>(state);
+  delete st->vec_sum;
+  st->vec_sum = nullptr;
+}
+
+uint64_t DynamicBytesAvgState(const AggregateExecSpec& /*spec*/,
+                              const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const AvgState*>(state);
+  if (st->vec_sum == nullptr) {
+    return 0;
+  }
+  return static_cast<uint64_t>(sizeof(std::vector<double>) +
+                               st->vec_sum->capacity() * sizeof(double));
 }
 
 Status UpdateAvgState(const AggregateExecSpec& spec,
@@ -945,6 +1166,19 @@ Status UpdateAvgState(const AggregateExecSpec& spec,
       return Status::Ok();
     }
 
+    case TypeId::VECTOR: {
+      Status err = AccumulateVectorBytes(&st->vec_sum,
+                                         arg_vecs[0]->GetVectorBytes(row_idx));
+      if (!err.ok()) {
+        return err;
+      }
+      if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "AVG unsupported for type " + arg_type.Name());
@@ -957,6 +1191,13 @@ Status CombineAvgState(const AggregateExecSpec& spec, const uint8_t* src_state,
   auto* dst = reinterpret_cast<AvgState*>(dst_state);
   if (src->count == 0) {
     return Status::Ok();
+  }
+  if (!spec.arg_types.empty() && spec.arg_types[0].id == TypeId::VECTOR) {
+    if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "bigint out of range");
+    }
+    return CombineVectorSums(src->vec_sum, &dst->vec_sum);
   }
   if (dst->count == 0) {
     *dst = *src;
@@ -1112,6 +1353,11 @@ Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
     }
     return Value::MakeInterval(avg_iv.value());
   }
+  if (arg_type.id == TypeId::VECTOR) {
+    return FinalizeVectorAccumulator(st->vec_sum,
+                                     static_cast<double>(st->count),
+                                     spec.return_type.vector_dim);
+  }
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "AVG::Finalize unexpected argument type");
 }
@@ -1127,6 +1373,7 @@ Status SerializeAvgState(const AggregateExecSpec& /*spec*/,
   AppendPod(out, st->num_sum_hi);
   AppendPod(out, st->num_sum_lo);
   AppendPod(out, st->iv_sum);
+  SerializeVectorSum(st->vec_sum, out);
   return Status::Ok();
 }
 
@@ -1140,6 +1387,9 @@ Status DeserializeAvgState(const AggregateExecSpec& /*spec*/,
       !ReadPod(&data, &st->iv_sum)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeserializeAvgState: truncated payload");
+  }
+  if (Status err = DeserializeVectorSum(&data, &st->vec_sum); !err.ok()) {
+    return err;
   }
   st->has_value = (flags & 1u) != 0;
   return Status::Ok();
@@ -1345,6 +1595,26 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
           });
     }
 
+    case TypeId::VECTOR: {
+      const auto* data = fmt.GetData<std::string_view>();
+      return ForEachValidBatchRow(
+          count, row_indices, fmt, [&](size_t i, uint32_t phys) -> Status {
+            auto* st = reinterpret_cast<AvgState*>(
+                ((group_states != nullptr) ? group_states[i] : single_state) +
+                state_offset);
+            Status err = AccumulateVectorBytes(&st->vec_sum, data[phys],
+                                               out_dynamic_bytes_delta);
+            if (!err.ok()) {
+              return err;
+            }
+            if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+              return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                   "bigint out of range");
+            }
+            return Status::Ok();
+          });
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "AVG unsupported for type " + arg_type.Name());
@@ -1355,13 +1625,33 @@ Status CombineAvgBatch(const AggregateExecSpec& spec,
                        const uint8_t* const* src_group_states,
                        uint8_t* const* dst_group_states, size_t count,
                        size_t state_offset, int64_t* out_dynamic_bytes_delta) {
-  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
   if (spec.arg_types.empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "AVG::CombineBatch missing argument type");
+  }
+  if (spec.arg_types[0].id == TypeId::VECTOR) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto* src =
+          reinterpret_cast<const AvgState*>(src_group_states[i] + state_offset);
+      if (src->count == 0) {
+        continue;
+      }
+      auto* dst =
+          reinterpret_cast<AvgState*>(dst_group_states[i] + state_offset);
+      if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      Status err = CombineVectorSums(src->vec_sum, &dst->vec_sum,
+                                     out_dynamic_bytes_delta);
+      if (!err.ok()) {
+        return err;
+      }
+    }
+    return Status::Ok();
   }
 
   auto combine_loop = [&]<typename MergeFn>(MergeFn merge_fn) -> Status {
@@ -1463,10 +1753,11 @@ void RegisterAggNumericBuiltins(FunctionRegistry& registry) {
       .update = &UpdateSumState,
       .combine = &CombineSumState,
       .finalize = &FinalizeSumState,
-      .destroy = nullptr,
+      .destroy = &DestroySumState,
       .serialize = &SerializeSumState,
       .deserialize = &DeserializeSumState,
-      .dynamic_growth = AggDynamicGrowthKind::NONE,
+      .dynamic_bytes = &DynamicBytesSumState,
+      .dynamic_growth = AggDynamicGrowthKind::BOUNDED_PER_GROUP,
       .update_batch = &UpdateSumBatch,
       .combine_batch = &CombineSumBatch,
   });
@@ -1485,10 +1776,11 @@ void RegisterAggNumericBuiltins(FunctionRegistry& registry) {
       .update = &UpdateAvgState,
       .combine = &CombineAvgState,
       .finalize = &FinalizeAvgState,
-      .destroy = nullptr,
+      .destroy = &DestroyAvgState,
       .serialize = &SerializeAvgState,
       .deserialize = &DeserializeAvgState,
-      .dynamic_growth = AggDynamicGrowthKind::NONE,
+      .dynamic_bytes = &DynamicBytesAvgState,
+      .dynamic_growth = AggDynamicGrowthKind::BOUNDED_PER_GROUP,
       .update_batch = &UpdateAvgBatch,
       .combine_batch = &CombineAvgBatch,
   });

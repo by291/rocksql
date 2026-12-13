@@ -31,6 +31,7 @@ void RegisterSequenceBuiltins(FunctionRegistry& registry);
 void RegisterStringBuiltins(FunctionRegistry& registry);
 void RegisterStructBuiltins(FunctionRegistry& registry);
 void RegisterTableBuiltins(FunctionRegistry& registry);
+void RegisterVectorBuiltins(FunctionRegistry& registry);
 
 }  // namespace function_detail
 }  // namespace rocksql

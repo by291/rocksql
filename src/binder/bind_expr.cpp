@@ -590,7 +590,8 @@ bool IsExplicitCastSupported(const LogicalType& src,
     if (dst.id == TypeId::ARRAY) {
       return IsExplicitCastSupported(src.ArrayElemType(), dst.ArrayElemType());
     }
-    return dst.id == TypeId::JSONB;
+    return dst.id == TypeId::JSONB ||
+           (dst.id == TypeId::VECTOR && src.ArrayElemType().IsNumeric());
   }
 
   if (src.id == TypeId::STRUCT) {

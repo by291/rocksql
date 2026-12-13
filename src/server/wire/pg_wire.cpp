@@ -105,8 +105,12 @@ void AppendRowDescriptionToBuffer(PacketBuffer* buf,
     buf->AppendInt16(0);                     // column attribute number
     buf->AppendUInt32(col.type.PgOid());     // pg_type OID
     buf->AppendInt16(PgTypeSize(col.type));  // typlen (1 / 4 / 8 / -1)
-    buf->AppendInt32(-1);                    // atttypmod (-1 = none)
-    buf->AppendInt16(0);                     // format code (0 = text)
+    const int32_t type_mod =
+        (col.type.id == TypeId::VECTOR && col.type.vector_dim > 0)
+            ? static_cast<int32_t>(col.type.vector_dim)
+            : -1;
+    buf->AppendInt32(type_mod);  // atttypmod (-1 = none)
+    buf->AppendInt16(0);         // format code (0 = text)
   }
   buf->FinishFrame(rd_frame);
 }

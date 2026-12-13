@@ -595,6 +595,9 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
       {"?|", ast::BinaryOp::JSON_EXISTS_ANY},
       {"?&", ast::BinaryOp::JSON_EXISTS_ALL},
       {"#-", ast::BinaryOp::JSON_DELETE_PATH},
+      {"<->", ast::BinaryOp::VEC_L2_DIST},
+      {"<=>", ast::BinaryOp::VEC_COSINE_DIST},
+      {"<#>", ast::BinaryOp::VEC_NEG_IP},
   };
   return kOps;
 }
@@ -1753,6 +1756,32 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
       }
       return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Numeric(
           static_cast<uint8_t>(p_val), static_cast<uint8_t>(s_val))));
+    }
+
+    if (raw_name == "vector") {
+      if (!has_typmods) {
+        return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Vector(0)));
+      }
+      if (typmods.size() != 1) {
+        return Status::Errorf(SqlState::SYNTAX_ERROR,
+                              "invalid type modifier for type vector");
+      }
+      auto dim_res = ParseTypeModInt(typmods[0]);
+      if (!dim_res.ok()) {
+        return dim_res.status();
+      }
+      const int32_t dim = dim_res.value();
+      if (dim < 1) {
+        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                             "dimensions for type vector must be at least 1");
+      }
+      if (dim > static_cast<int32_t>(LogicalType::kMaxVectorDim)) {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "dimensions for type vector cannot exceed {}",
+                              LogicalType::kMaxVectorDim);
+      }
+      return ast::TypeRef::FromResolved(
+          wrap_arrays(LogicalType::Vector(static_cast<uint16_t>(dim))));
     }
 
     if (raw_name == "timestamp" || raw_name == "timestamptz") {
