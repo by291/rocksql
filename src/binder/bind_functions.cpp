@@ -19,12 +19,15 @@
 
 #include "binder/binder_internal.hpp"
 
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "function/function_bind.hpp"
 #include "function/function_registry.hpp"
 #include "function/window_function.hpp"
 
@@ -68,6 +71,283 @@ bool IsUnresolvedParamAggregate(const BoundAggExpr& agg) {
     }
   }
   return false;
+}
+
+// -----------------------------------------------------------------------------
+// Generic AST-Free Function Resolution Bridge
+// -----------------------------------------------------------------------------
+
+// Builds the inner `BindContext` used while binding aggregate argument
+// expressions (preventing nested aggregates/windows while preserving outer
+// window-aggregate rules).
+BindContext MakeAggArgContext(const BindContext& ctx) noexcept {
+  BindContext arg_ctx = ctx;
+  if (ctx.binding_window_agg) {
+    arg_ctx.binding_window_agg = false;
+    arg_ctx.inside_aggregate = false;
+    arg_ctx.inside_window = true;
+    arg_ctx.allow_windows = false;
+  } else {
+    arg_ctx.inside_aggregate = true;
+    arg_ctx.collected_aggs = nullptr;
+    arg_ctx.allow_windows = false;
+  }
+  return arg_ctx;
+}
+
+// Extracts a compile-time constant `Value` from a bound expression (unwrapping
+// casts and unary `+`/`-` around integer literals) so functions like
+// `round(v, -2)` and `__struct_field_by_name(s, 'f')` can inspect constant
+// arguments without depending on `ast::Expr` or `BoundExpr`.
+std::optional<Value> TryExtractConstFromBound(const BoundExpr& expr) {
+  if (expr.kind == BoundExprKind::CONSTANT) {
+    const auto& c = static_cast<const BoundConstantExpr&>(expr);
+    if (!c.value.IsNull()) {
+      return c.value;
+    }
+    return std::nullopt;
+  }
+
+  if (expr.kind == BoundExprKind::CAST) {
+    return TryExtractConstFromBound(*static_cast<const BoundCastExpr&>(expr).arg);
+  }
+
+  if (expr.kind == BoundExprKind::UNARY) {
+    const auto& u = static_cast<const BoundUnaryExpr&>(expr);
+    auto inner = TryExtractConstFromBound(*u.arg);
+    if (!inner.has_value()) {
+      return std::nullopt;
+    }
+
+    if (u.op == UnaryOp::PLUS) {
+      return inner;
+    }
+
+    if (u.op == UnaryOp::MINUS) {
+      if (inner->Type().id == TypeId::INT4 &&
+          inner->GetInt4() != std::numeric_limits<int32_t>::min()) {
+        return Value::MakeInt4(-inner->GetInt4());
+      }
+      if (inner->Type().id == TypeId::INT8 &&
+          inner->GetInt8() != std::numeric_limits<int64_t>::min()) {
+        return Value::MakeInt8(-inner->GetInt8());
+      }
+    }
+  }
+
+  return std::nullopt;
+}
+
+// Applies per-argument coercion, `$n` parameter propagation, and constant
+// replacement directives returned by a function's `resolve` callback.
+Status ApplyBoundArgActions(
+    std::vector<std::unique_ptr<BoundExpr>>* bound_args,
+    const std::vector<BoundArgAction>& actions, ParamBindState* params) {
+  if (actions.empty()) {
+    return Status::Ok();
+  }
+
+  if (actions.size() != bound_args->size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "FunctionBindResult::arg_actions size mismatch with bound arguments");
+  }
+
+  for (size_t i = 0; i < actions.size(); ++i) {
+    const BoundArgAction& act = actions[i];
+    if (act.replace_const.has_value()) {
+      (*bound_args)[i] =
+          std::make_unique<BoundConstantExpr>(*act.replace_const);
+      continue;
+    }
+
+    if (act.target_type.id != TypeId::INVALID &&
+        act.target_type.id != TypeId::SQL_NULL) {
+      if (act.propagate_param) {
+        PropagateParamType((*bound_args)[i].get(), act.target_type, params,
+                           act.allow_param_widen);
+      }
+      (*bound_args)[i] = EnsureCast(std::move((*bound_args)[i]), act.target_type);
+    }
+  }
+
+  return Status::Ok();
+}
+
+// Generic binder driver for any `ScalarFunction` with an AST-free `resolve`
+// callback (`src/function/builtins/`).
+Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
+    const ScalarFunction& fn, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType expected_type) {
+  // Reject out-of-range non-empty argument lists BEFORE binding arguments so
+  // arity errors surface ahead of bogus argument binding errors. Empty `()`
+  // falls through to `resolve` with zero bound arguments so specialized forms
+  // (`ROW()`, `struct_pack()`) retain their exact PostgreSQL diagnostics.
+  const size_t nargs = fc.args.size();
+  if (nargs > 0 && (nargs < fn.min_args || nargs > fn.max_args)) {
+    std::string expected_str =
+        (fn.min_args == fn.max_args)
+            ? std::to_string(fn.min_args)
+            : (std::to_string(fn.min_args) + " to " +
+               std::to_string(fn.max_args));
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {} expects {} argument(s), got {}",
+                          fc.func_name, expected_str, nargs);
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bound_args.reserve(nargs);
+
+  FunctionBindInput input;
+  input.func_name = fc.func_name;
+  input.expected_type = expected_type;
+  input.args.reserve(nargs);
+
+  for (size_t i = 0; i < nargs; ++i) {
+    const LogicalType hint =
+        (fn.arg_hint != nullptr)
+            ? fn.arg_hint(i, nargs, input.args, expected_type)
+            : LogicalType{TypeId::INVALID};
+
+    auto arg_res = BindExpr(*fc.args[i], ctx, hint);
+    if (!arg_res.ok()) {
+      return arg_res.status();
+    }
+
+    std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
+    BoundArgInfo info;
+    info.type = bound->return_type;
+    info.is_string_literal = IsStringLiteral(*fc.args[i]);
+    info.has_unresolved_param = ContainsUnresolvedParam(*bound);
+
+    if (fc.args[i]->kind == ast::ExprKind::LITERAL) {
+      const auto& lit = static_cast<const ast::LiteralExpr&>(*fc.args[i]);
+      if (!lit.value.IsNull()) {
+        info.const_value = lit.value;
+      }
+    } else {
+      info.const_value = TryExtractConstFromBound(*bound);
+    }
+
+    if (i < fc.arg_names.size()) {
+      info.arg_name = fc.arg_names[i];
+    }
+
+    input.args.push_back(std::move(info));
+    bound_args.push_back(std::move(bound));
+  }
+
+  auto resolved_res = fn.resolve(fn, input);
+  if (!resolved_res.ok()) {
+    return resolved_res.status();
+  }
+  FunctionBindResult resolved = std::move(resolved_res.value());
+
+  if (Status st = ApplyBoundArgActions(&bound_args, resolved.arg_actions,
+                                       ctx.params);
+      !st.ok()) {
+    return st;
+  }
+
+  const ScalarFunction* target_fn = &fn;
+  if (resolved.redirect_scalar.has_value()) {
+    target_fn =
+        FunctionRegistry::Instance().LookupScalar(*resolved.redirect_scalar);
+    if (target_fn == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "ScalarFunction '{}' redirected to unknown function '{}'", fn.name,
+          *resolved.redirect_scalar);
+    }
+  }
+
+  return std::make_unique<BoundScalarFuncExpr>(target_fn, resolved.return_type,
+                                               std::move(bound_args));
+}
+
+// Generic binder driver for any `AggregateFunction` with an AST-free `resolve`
+// callback (shared by both regular aggregates and window aggregates).
+Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
+    const AggregateFunction& agg_fn, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType expected_type) {
+  if (fc.agg_star) {
+    if (!fc.args.empty()) {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function {}(*) does not exist", fc.func_name);
+    }
+
+    FunctionBindInput input;
+    input.func_name = fc.func_name;
+    input.expected_type = expected_type;
+    input.is_star = true;
+
+    auto resolved_res = agg_fn.resolve(agg_fn, input);
+    if (!resolved_res.ok()) {
+      return resolved_res.status();
+    }
+    return std::make_unique<BoundAggExpr>(&agg_fn,
+                                          resolved_res.value().return_type,
+                                          std::vector<std::unique_ptr<BoundExpr>>{},
+                                          /*is_star=*/true);
+  }
+
+  const size_t nargs = fc.args.size();
+  if (nargs < agg_fn.min_args || nargs > agg_fn.max_args) {
+    std::string expected_str =
+        (agg_fn.min_args == agg_fn.max_args)
+            ? std::to_string(agg_fn.min_args)
+            : (std::to_string(agg_fn.min_args) + " to " +
+               std::to_string(agg_fn.max_args));
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {} expects {} argument(s), got {}",
+                          fc.func_name, expected_str, nargs);
+  }
+
+  BindContext arg_ctx = MakeAggArgContext(ctx);
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bound_args.reserve(nargs);
+
+  FunctionBindInput input;
+  input.func_name = fc.func_name;
+  input.expected_type = expected_type;
+  input.args.reserve(nargs);
+
+  for (size_t i = 0; i < nargs; ++i) {
+    const LogicalType hint =
+        (agg_fn.arg_hint != nullptr)
+            ? agg_fn.arg_hint(i, nargs, input.args, expected_type)
+            : LogicalType{TypeId::INVALID};
+
+    auto arg_res = BindExpr(*fc.args[i], arg_ctx, hint);
+    if (!arg_res.ok()) {
+      return arg_res.status();
+    }
+
+    std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
+    BoundArgInfo info;
+    info.type = bound->return_type;
+    info.is_string_literal = IsStringLiteral(*fc.args[i]);
+    info.has_unresolved_param = ContainsUnresolvedParam(*bound);
+
+    input.args.push_back(std::move(info));
+    bound_args.push_back(std::move(bound));
+  }
+
+  auto resolved_res = agg_fn.resolve(agg_fn, input);
+  if (!resolved_res.ok()) {
+    return resolved_res.status();
+  }
+  FunctionBindResult resolved = std::move(resolved_res.value());
+
+  if (Status st = ApplyBoundArgActions(&bound_args, resolved.arg_actions,
+                                       ctx.params);
+      !st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundAggExpr>(&agg_fn, resolved.return_type,
+                                        std::move(bound_args),
+                                        /*is_star=*/false);
 }
 
 // -----------------------------------------------------------------------------
@@ -325,14 +605,17 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   bool is_star = fc.agg_star;
 
   if (win_kind == WindowFuncKind::AGGREGATE) {
-    if (agg_fn->bind == nullptr) {
+    if (agg_fn->resolve == nullptr && agg_fn->bind == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "AggregateFunction '" + std::string(agg_fn->name) +
-                               "' missing bind handler");
+                               "' missing bind/resolve handler");
     }
     BindContext win_agg_ctx = win_ctx;
     win_agg_ctx.binding_window_agg = true;
-    auto agg_res = agg_fn->bind(*agg_fn, fc, win_agg_ctx, expected_type);
+    auto agg_res =
+        (agg_fn->resolve != nullptr)
+            ? BindAndResolveAggregate(*agg_fn, fc, win_agg_ctx, expected_type)
+            : agg_fn->bind(*agg_fn, fc, win_agg_ctx, expected_type);
     if (!agg_res.ok()) {
       return agg_res.status();
     }
@@ -627,13 +910,16 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "cannot use DISTINCT with '*' in aggregate");
     }
-    if (agg_fn->bind == nullptr) {
+    if (agg_fn->resolve == nullptr && agg_fn->bind == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "AggregateFunction '" + std::string(agg_fn->name) +
-                               "' missing bind handler");
+                               "' missing bind/resolve handler");
     }
 
-    auto bound_res = agg_fn->bind(*agg_fn, fc, ctx, expected_type);
+    auto bound_res =
+        (agg_fn->resolve != nullptr)
+            ? BindAndResolveAggregate(*agg_fn, fc, ctx, expected_type)
+            : agg_fn->bind(*agg_fn, fc, ctx, expected_type);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -704,6 +990,9 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
       return Status::Error(
           SqlState::UNDEFINED_FUNCTION,
           "function " + fc.func_name + "() does not exist");
+    }
+    if (fn->resolve != nullptr) {
+      return BindAndResolveScalar(*fn, fc, ctx, expected_type);
     }
     if (fn->bind == nullptr) {
       return Status::Error(

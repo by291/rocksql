@@ -621,11 +621,84 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
         SqlState::FEATURE_NOT_SUPPORTED,
         "feature not supported: table function '" + tf.func_name + "'");
   }
-  if (fn->bind == nullptr) {
+  if (fn->resolve == nullptr && fn->bind == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TableFunction '" + std::string(fn->name) +
-                             "' missing bind handler");
+                             "' missing bind/resolve handler");
   }
+
+  // Helper that binds `tf.args` and resolves `TableFunction` via either the
+  // unified AST-free `resolve` callback or the transitional legacy `bind`.
+  auto invoke_table_bind =
+      [fn, &tf](const BindContext& target_ctx) -> Result<TableFuncBindResult> {
+    if (fn->resolve == nullptr) {
+      return fn->bind(*fn, tf, target_ctx);
+    }
+
+    const size_t nargs = tf.args.size();
+    std::vector<std::unique_ptr<BoundExpr>> bound_args;
+    bound_args.reserve(nargs);
+
+    FunctionBindInput input;
+    input.func_name = tf.func_name;
+    input.args.reserve(nargs);
+
+    for (size_t i = 0; i < nargs; ++i) {
+      const LogicalType hint =
+          (fn->arg_hint != nullptr)
+              ? fn->arg_hint(i, nargs, input.args, LogicalType{TypeId::INVALID})
+              : LogicalType{TypeId::INVALID};
+
+      auto arg_res = BindExpr(*tf.args[i], target_ctx, hint);
+      if (!arg_res.ok()) {
+        return arg_res.status();
+      }
+
+      std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
+      BoundArgInfo info;
+      info.type = bound->return_type;
+      info.is_string_literal = IsStringLiteral(*tf.args[i]);
+      info.has_unresolved_param = ContainsUnresolvedParam(*bound);
+
+      input.args.push_back(std::move(info));
+      bound_args.push_back(std::move(bound));
+    }
+
+    auto resolved_res = fn->resolve(*fn, input);
+    if (!resolved_res.ok()) {
+      return resolved_res.status();
+    }
+    TableFuncResolveResult resolved = std::move(resolved_res.value());
+
+    if (!resolved.arg_actions.empty()) {
+      if (resolved.arg_actions.size() != bound_args.size()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "TableFuncResolveResult::arg_actions size mismatch");
+      }
+      for (size_t i = 0; i < resolved.arg_actions.size(); ++i) {
+        const BoundArgAction& act = resolved.arg_actions[i];
+        if (act.replace_const.has_value()) {
+          bound_args[i] =
+              std::make_unique<BoundConstantExpr>(*act.replace_const);
+          continue;
+        }
+        if (act.target_type.id != TypeId::INVALID &&
+            act.target_type.id != TypeId::SQL_NULL) {
+          if (act.propagate_param) {
+            PropagateParamType(bound_args[i].get(), act.target_type,
+                               target_ctx.params, act.allow_param_widen);
+          }
+          bound_args[i] = EnsureCast(std::move(bound_args[i]), act.target_type);
+        }
+      }
+    }
+
+    TableFuncBindResult out;
+    out.bound_args = std::move(bound_args);
+    out.columns = std::move(resolved.columns);
+    out.bind_data = std::move(resolved.bind_data);
+    return out;
+  };
 
   // Enforce declared argument count bounds centrally before invoking the
   // function-specific binder so custom TVFs cannot accidentally accept invalid
@@ -653,7 +726,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   arg_ctx.catalog = catalog;
   arg_ctx.view_expand_state = view_state;
 
-  auto bind_res = fn->bind(*fn, tf, arg_ctx);
+  auto bind_res = invoke_table_bind(arg_ctx);
   if (!bind_res.ok()) {
     if (forbidden_lateral_ctx != nullptr &&
         !forbidden_lateral_ctx->tables.empty() &&
@@ -677,7 +750,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
       probe_arg_ctx.view_expand_state = view_state;
       probe_arg_ctx.cte_scope = cte_scope;
       probe_arg_ctx.catalog = catalog;
-      if (fn->bind(*fn, tf, probe_arg_ctx).ok()) {
+      if (invoke_table_bind(probe_arg_ctx).ok()) {
         return MakeForbiddenLateralJoinError();
       }
     }
