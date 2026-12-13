@@ -1,0 +1,501 @@
+// =============================================================================
+// tests/unit/bm25_segment_test.cpp — BM25F Segment, WAND, Format & Delta Tests
+// =============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "common/types/text_query.hpp"
+#include "common/types/text_tokenizer.hpp"
+#include "text_index/bm25_format.hpp"
+#include "text_index/bm25_segment.hpp"
+#include "text_index/text_delta_store.hpp"
+
+namespace rocksql {
+namespace {
+
+using text_query::ComputeOkapiIdf;
+using text_query::ComputeOkapiTermScore;
+using text_query::MatchesBm25Query;
+using text_query::ParseBm25Query;
+using text_query::ParsedBm25Query;
+using text_query::TokenizedDocument;
+using text_query::TokenizeDocumentFields;
+
+// Reference brute-force BM25/BM25F ranker used to validate exact score parity
+// and deterministic PK tie-breaks against Block-Max WAND.
+struct BruteForceDoc {
+  std::string pk;
+  TokenizedDocument doc;
+};
+
+std::vector<std::pair<std::string, double>> BruteForceRank(
+    const std::vector<BruteForceDoc>& docs, const ParsedBm25Query& query,
+    float k1, float b) {
+  uint64_t live_docs = 0;
+  double total_len = 0.0;
+  std::vector<uint64_t> dfs(query.unique_positive_terms.size(), 0);
+
+  for (const auto& d : docs) {
+    if (d.doc.is_all_null) {
+      continue;
+    }
+    ++live_docs;
+    total_len += d.doc.weighted_doc_len;
+    for (size_t i = 0; i < query.unique_positive_terms.size(); ++i) {
+      if (d.doc.postings.contains(query.unique_positive_terms[i])) {
+        ++dfs[i];
+      }
+    }
+  }
+
+  const uint64_t n = std::max<uint64_t>(1, live_docs);
+  const double avgdl = (live_docs > 0 && total_len > 0.0)
+                           ? (total_len / static_cast<double>(live_docs))
+                           : 1.0;
+
+  std::vector<double> idfs(query.unique_positive_terms.size(), 0.0);
+  for (size_t i = 0; i < dfs.size(); ++i) {
+    idfs[i] = ComputeOkapiIdf(n, dfs[i]);
+  }
+
+  std::vector<std::pair<std::string, double>> out;
+  for (const auto& d : docs) {
+    if (d.doc.is_all_null || !MatchesBm25Query(d.doc, query)) {
+      continue;
+    }
+    double score = 0.0;
+    for (size_t i = 0; i < query.unique_positive_terms.size(); ++i) {
+      const auto it = d.doc.postings.find(query.unique_positive_terms[i]);
+      if (it == d.doc.postings.end()) {
+        continue;
+      }
+      // Match segment fixed-point `tf_x16` quantization (`round(tf * 16) / 16`).
+      const double quantized_tf =
+          std::round(static_cast<double>(it->second.weighted_tf) *
+                     kBm25TfScale) /
+          static_cast<double>(kBm25TfScale);
+      score += ComputeOkapiTermScore(quantized_tf, d.doc.weighted_doc_len,
+                                     avgdl, idfs[i], k1, b);
+    }
+    out.emplace_back(d.pk, score);
+  }
+
+  std::sort(out.begin(), out.end(), [](const auto& lhs, const auto& rhs) {
+    if (lhs.second != rhs.second) {
+      return lhs.second > rhs.second;
+    }
+    return lhs.first < rhs.first;
+  });
+  return out;
+}
+
+TEST(Bm25SegmentTest, MultiColumnBm25FScoreParityAndPhrases) {
+  const std::vector<float> weights = {2.0f, 1.0f};
+  const float k1 = 1.2f;
+  const float b = 0.75f;
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, k1, b, weights);
+
+  struct RawRow {
+    std::string pk;
+    std::optional<std::string> title;
+    std::optional<std::string> body;
+  };
+  const std::vector<RawRow> rows = {
+      {"pk_01", "vector database engine", "fast hnsw search and hybrid rag"},
+      {"pk_02", "cooking recipes", "vector database engine mentioned in body"},
+      {"pk_03", "database systems", "acid transactions and mvcc snapshots"},
+      {"pk_04", "vector vector", "repeat repeat phrase"},
+      {"pk_05", std::nullopt, std::nullopt},
+      {"pk_06", "分布式向量数据库", "支持混合检索与全文索引"},
+  };
+
+  std::vector<BruteForceDoc> ref_docs;
+  for (const auto& r : rows) {
+    std::vector<std::optional<std::string_view>> fields;
+    fields.push_back(r.title ? std::optional<std::string_view>(*r.title)
+                             : std::nullopt);
+    fields.push_back(r.body ? std::optional<std::string_view>(*r.body)
+                            : std::nullopt);
+    TokenizedDocument doc =
+        TokenizeDocumentFields(fields, weights, TextTokenizerKind::STANDARD);
+    if (!doc.is_all_null) {
+      builder.AddDocument(r.pk, doc, /*insert_ts=*/10);
+      ref_docs.push_back({r.pk, std::move(doc)});
+    }
+  }
+
+  const Bm25Segment seg = builder.Build();
+  EXPECT_EQ(seg.live_docs(), 5u);
+  EXPECT_GT(seg.num_terms(), 10u);
+
+  const std::vector<std::string> queries = {
+      "vector database",
+      "\"vector database\"",
+      "\"vector vector\"",
+      "vector -recipes",
+      "database AND mvcc",
+      "向量数据库",
+      "\"database engine\" -cooking",
+  };
+
+  const TextDeltaPkSet empty_superseded;
+  for (const auto& q_str : queries) {
+    const ParsedBm25Query q =
+        ParseBm25Query(q_str, TextTokenizerKind::STANDARD);
+    const std::vector<uint64_t> zero_extra(q.unique_positive_terms.size(), 0);
+    const EffectiveBm25Stats stats = seg.ComputeEffectiveStats(
+        /*read_ts=*/100, /*seg_applied_ts=*/10, q.unique_positive_terms,
+        empty_superseded, 0, 0.0, zero_extra);
+
+    Bm25SearchCursor cursor;
+    ASSERT_TRUE(cursor
+                    .Init(&seg, &q, &stats, /*read_ts=*/100,
+                          /*ordered_by_score=*/true)
+                    .ok());
+
+    std::vector<Bm25Candidate> got;
+    std::vector<Bm25Candidate> batch;
+    while (cursor.NextBatch(32, &batch)) {
+      got.insert(got.end(), batch.begin(), batch.end());
+    }
+    std::sort(got.begin(), got.end(), [](const auto& lhs, const auto& rhs) {
+      if (lhs.score != rhs.score) {
+        return lhs.score > rhs.score;
+      }
+      return lhs.logical_pk < rhs.logical_pk;
+    });
+
+    const auto expected = BruteForceRank(ref_docs, q, k1, b);
+    ASSERT_EQ(got.size(), expected.size()) << "query: " << q_str;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(got[i].logical_pk, expected[i].first) << "query: " << q_str;
+      EXPECT_NEAR(got[i].score, expected[i].second, 1e-6)
+          << "query: " << q_str << " pk: " << expected[i].first;
+    }
+  }
+
+  // Verify title weight (2.0) boosts `pk_01` above `pk_02` for "vector database".
+  {
+    const ParsedBm25Query q =
+        ParseBm25Query("vector database", TextTokenizerKind::STANDARD);
+    const auto expected = BruteForceRank(ref_docs, q, k1, b);
+    ASSERT_GE(expected.size(), 2u);
+    EXPECT_EQ(expected[0].first, "pk_01");
+    EXPECT_GT(expected[0].second, expected[1].second);
+  }
+}
+
+TEST(Bm25SegmentTest, BlockMaxWandSkipsBlocksAndPreservesExactTopKAndTies) {
+  const std::vector<float> weights = {1.0f};
+  const float k1 = 1.2f;
+  const float b = 0.75f;
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, k1, b, weights);
+
+  std::vector<BruteForceDoc> ref_docs;
+  constexpr uint32_t kNumDocs = 700;  // Spans 6 x 128-doc blocks.
+
+  for (uint32_t i = 0; i < kNumDocs; ++i) {
+    char pk_buf[16];
+    std::snprintf(pk_buf, sizeof(pk_buf), "pk_%04u", i);
+    std::string body;
+
+    if (i < 12) {
+      // High-scoring docs in block 0, including deliberate identical-score ties.
+      body = "rocksql rocksql rocksql wand search engine";
+    } else if (i % 7 == 0) {
+      // Medium-scoring long documents spread across blocks 1..5.
+      body =
+          "rocksql filler0 filler1 filler2 filler3 filler4 filler5 filler6 "
+          "filler7 filler8 filler9 filler10 filler11 filler12 filler13 "
+          "filler14 filler15 filler16 filler17 filler18 filler19 search";
+    } else if (i == 680 || i == 681) {
+      // Two tied high-scoring docs deep in the final block to verify WAND never
+      // skips a block that can tie or beat the top-K threshold.
+      body = "rocksql rocksql rocksql wand search engine";
+    } else {
+      // Low-scoring long docs containing only one common term.
+      body =
+          "rocksql alpha beta gamma delta epsilon zeta eta theta iota kappa "
+          "lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+    }
+
+    std::vector<std::optional<std::string_view>> fields = {body};
+    TokenizedDocument doc =
+        TokenizeDocumentFields(fields, weights, TextTokenizerKind::STANDARD);
+    builder.AddDocument(pk_buf, doc, /*insert_ts=*/1);
+    ref_docs.push_back({pk_buf, std::move(doc)});
+  }
+
+  const Bm25Segment seg = builder.Build();
+  const ParsedBm25Query q =
+      ParseBm25Query("rocksql wand search", TextTokenizerKind::STANDARD);
+  const TextDeltaPkSet empty_superseded;
+  const std::vector<uint64_t> zero_extra(q.unique_positive_terms.size(), 0);
+  const EffectiveBm25Stats stats = seg.ComputeEffectiveStats(
+      /*read_ts=*/10, /*seg_applied_ts=*/1, q.unique_positive_terms,
+      empty_superseded, 0, 0.0, zero_extra);
+
+  Bm25SearchCursor cursor;
+  ASSERT_TRUE(cursor
+                  .Init(&seg, &q, &stats, /*read_ts=*/10,
+                        /*ordered_by_score=*/true)
+                  .ok());
+
+  constexpr size_t kTopK = 10;
+  std::vector<std::pair<std::string, double>> top_k;
+  std::vector<Bm25Candidate> batch;
+  while (cursor.NextBatch(8, &batch)) {
+    for (const auto& c : batch) {
+      top_k.emplace_back(std::string(c.logical_pk), c.score);
+    }
+    std::sort(top_k.begin(), top_k.end(), [](const auto& lhs, const auto& rhs) {
+      if (lhs.second != rhs.second) {
+        return lhs.second > rhs.second;
+      }
+      return lhs.first < rhs.first;
+    });
+    if (top_k.size() > kTopK) {
+      top_k.resize(kTopK);
+    }
+    if (top_k.size() == kTopK) {
+      cursor.UpdateMinScoreThreshold(top_k.back().second);
+    }
+  }
+
+  // Block-Max WAND must skip intermediate low-upper-bound blocks.
+  EXPECT_GT(cursor.blocks_skipped(), 0u);
+
+  const auto expected = BruteForceRank(ref_docs, q, k1, b);
+  ASSERT_GE(expected.size(), kTopK);
+  ASSERT_EQ(top_k.size(), kTopK);
+  for (size_t i = 0; i < kTopK; ++i) {
+    EXPECT_EQ(top_k[i].first, expected[i].first) << "rank " << i;
+    EXPECT_NEAR(top_k[i].second, expected[i].second, 1e-6) << "rank " << i;
+  }
+
+  // Also test unordered filter streaming (must visit every matching document).
+  Bm25SearchCursor filter_cursor;
+  ASSERT_TRUE(filter_cursor
+                  .Init(&seg, &q, &stats, /*read_ts=*/10,
+                        /*ordered_by_score=*/false)
+                  .ok());
+  size_t filter_count = 0;
+  while (filter_cursor.NextBatch(64, &batch)) {
+    filter_count += batch.size();
+  }
+  EXPECT_EQ(filter_count, expected.size());
+}
+
+TEST(Bm25SegmentTest, MvccRepeatableReadAndZeroRetokenizationCompact) {
+  const std::vector<float> weights = {1.0f};
+  Bm25SegmentBuilder builder(TextTokenizerKind::ENGLISH, 1.2f, 0.75f, weights);
+
+  auto tok = [&](std::string_view s) {
+    std::vector<std::optional<std::string_view>> fields = {s};
+    return TokenizeDocumentFields(fields, weights, TextTokenizerKind::ENGLISH);
+  };
+
+  // Initial committed segment at applied_ts = 10.
+  builder.AddDocument("k1", tok("running databases fast"), /*insert_ts=*/5);
+  builder.AddDocument("k2", tok("storage engine compaction"), /*insert_ts=*/5);
+  // Update k1 at ts = 10 inside segment (old doc gets delete_ts = 10).
+  builder.AddDocument("k1", tok("vector quantization engine"),
+                      /*insert_ts=*/10);
+
+  const Bm25Segment seg = builder.Build();
+  EXPECT_EQ(seg.num_docs(), 3u);
+  EXPECT_EQ(seg.live_docs(), 2u);
+  EXPECT_EQ(seg.deleted_docs(), 1u);
+
+  // At read_ts = 7 (REPEATABLE READ), k1 must match "run" (stemmed from
+  // "running") and NOT match "vector".
+  {
+    const ParsedBm25Query q_run =
+        ParseBm25Query("running", TextTokenizerKind::ENGLISH);
+    const TextDeltaPkSet empty_superseded;
+    const std::vector<uint64_t> zero_extra(q_run.unique_positive_terms.size(),
+                                           0);
+    const EffectiveBm25Stats stats = seg.ComputeEffectiveStats(
+        /*read_ts=*/7, /*seg_applied_ts=*/10, q_run.unique_positive_terms,
+        empty_superseded, 0, 0.0, zero_extra);
+    EXPECT_EQ(stats.live_docs, 2u);
+
+    Bm25SearchCursor cursor;
+    ASSERT_TRUE(cursor.Init(&seg, &q_run, &stats, /*read_ts=*/7, true).ok());
+    std::vector<Bm25Candidate> batch;
+    ASSERT_TRUE(cursor.NextBatch(16, &batch));
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].logical_pk, "k1");
+  }
+
+  // Add post-checkpoint mutations into TextDeltaStore at ts = 20 and ts = 30.
+  TextDeltaStore delta;
+  delta.ApplyPut("k2", /*commit_ts=*/20, tok("distributed fulltext search"));
+  delta.ApplyPut("k3", /*commit_ts=*/25, tok("hybrid rrf ranking engine"));
+  delta.ApplyDelete("k1", /*commit_ts=*/30);
+
+  // Verify TextDeltaStore ResolveVisible and SummarizeVisibleAt.
+  EXPECT_NE(delta.ResolveVisible("k2", 20), nullptr);
+  EXPECT_EQ(delta.ResolveVisible("k2", 19), nullptr);
+  ASSERT_NE(delta.ResolveVisible("k1", 30), nullptr);
+  EXPECT_TRUE(delta.ResolveVisible("k1", 30)->is_delete);
+
+  const ParsedBm25Query q_engine =
+      ParseBm25Query("engine", TextTokenizerKind::ENGLISH);
+  const TextDeltaStatsSummary summary =
+      delta.SummarizeVisibleAt(/*read_ts=*/30, q_engine.unique_positive_terms);
+  EXPECT_EQ(summary.live_docs, 2u);  // k2 and k3 are live in delta; k1 deleted.
+  EXPECT_EQ(summary.superseded_pks.size(), 3u);
+  EXPECT_EQ(summary.term_dfs[0], 1u);  // only k3 has "engine".
+
+  // Compact with safe_gc_ts = 15, compact_ts = 30:
+  //   - old k1 (delete_ts = 10 <= 15) is GC'd;
+  //   - k1 (ts = 10 -> deleted at 30 > 15) is RETAINED for snapshots in [15, 30);
+  //   - k2 (ts = 5 -> updated at 20 > 15) retains old version + new version;
+  //   - k3 (ts = 25) is folded as live.
+  auto compacted_res =
+      seg.Compact(/*safe_gc_ts=*/15, &delta, /*compact_ts=*/30);
+  ASSERT_TRUE(compacted_res.ok()) << compacted_res.status().message();
+  const Bm25Segment compacted = std::move(compacted_res).value();
+  EXPECT_EQ(compacted.live_docs(), 2u);  // k2 (v20) and k3 (v25)
+
+  // Snapshot at read_ts = 18 sees pre-update k2 ("compaction") and pre-delete k1 ("vector").
+  {
+    const ParsedBm25Query q_comp =
+        ParseBm25Query("compaction", TextTokenizerKind::ENGLISH);
+    const TextDeltaPkSet empty_superseded;
+    const std::vector<uint64_t> zero_extra(q_comp.unique_positive_terms.size(),
+                                           0);
+    const EffectiveBm25Stats stats = compacted.ComputeEffectiveStats(
+        /*read_ts=*/18, /*seg_applied_ts=*/30, q_comp.unique_positive_terms,
+        empty_superseded, 0, 0.0, zero_extra);
+    Bm25SearchCursor cursor;
+    ASSERT_TRUE(
+        cursor.Init(&compacted, &q_comp, &stats, /*read_ts=*/18, true).ok());
+    std::vector<Bm25Candidate> batch;
+    ASSERT_TRUE(cursor.NextBatch(16, &batch));
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].logical_pk, "k2");
+  }
+
+  // Snapshot at read_ts = 30 sees k3 ("hybrid") and updated k2 ("fulltext"), NOT k1.
+  {
+    const ParsedBm25Query q_vec =
+        ParseBm25Query("vector", TextTokenizerKind::ENGLISH);
+    const TextDeltaPkSet empty_superseded;
+    const std::vector<uint64_t> zero_extra(q_vec.unique_positive_terms.size(),
+                                           0);
+    const EffectiveBm25Stats stats = compacted.ComputeEffectiveStats(
+        /*read_ts=*/30, /*seg_applied_ts=*/30, q_vec.unique_positive_terms,
+        empty_superseded, 0, 0.0, zero_extra);
+    Bm25SearchCursor cursor;
+    ASSERT_TRUE(
+        cursor.Init(&compacted, &q_vec, &stats, /*read_ts=*/30, true).ok());
+    std::vector<Bm25Candidate> batch;
+    EXPECT_FALSE(cursor.NextBatch(16, &batch));
+  }
+
+  // Pruning delta at compact_ts = 30 empties it cleanly.
+  delta.PruneAtOrBelow(30);
+  EXPECT_TRUE(delta.Empty());
+  EXPECT_EQ(delta.VersionCount(), 0u);
+  EXPECT_EQ(delta.EstimatedMemoryBytes(), 0u);
+}
+
+TEST(Bm25SegmentTest, FormatPersistenceRoundTripAndCorruptionDetection) {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "rocksql_bm25_format_unit_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  const std::vector<float> weights = {2.5f, 1.0f};
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, 1.5f, 0.6f, weights);
+  for (int i = 0; i < 40; ++i) {
+    const std::string title = "title " + std::to_string(i);
+    const std::string body =
+        "rocksql bm25 persistence roundtrip document " + std::to_string(i % 5);
+    std::vector<std::optional<std::string_view>> fields = {title, body};
+    builder.AddDocument(
+        "doc_" + std::to_string(i),
+        TokenizeDocumentFields(fields, weights, TextTokenizerKind::STANDARD),
+        /*insert_ts=*/100 + static_cast<uint64_t>(i));
+  }
+  const Bm25Segment orig = builder.Build();
+
+  const std::filesystem::path seg_path =
+      bm25_format::SegmentFilePath(tmp_dir, 7);
+  ASSERT_TRUE(bm25_format::SaveSegmentToFile(seg_path, orig, /*artifact_id=*/42,
+                                             /*applied_ts=*/999)
+                  .ok());
+
+  TextIndexManifest manifest;
+  manifest.artifact_id = 42;
+  manifest.active_gen = 7;
+  manifest.applied_ts = 999;
+  manifest.min_visible_snapshot_ts = 50;
+  manifest.tokenizer = TextTokenizerKind::STANDARD;
+  manifest.num_fields = 2;
+  manifest.k1 = 1.5f;
+  manifest.b = 0.6f;
+  ASSERT_TRUE(bm25_format::SaveManifest(tmp_dir, manifest).ok());
+
+  auto loaded_manifest = bm25_format::LoadManifest(tmp_dir);
+  ASSERT_TRUE(loaded_manifest.ok()) << loaded_manifest.status().message();
+  EXPECT_EQ(loaded_manifest.value(), manifest);
+
+  auto loaded_seg = bm25_format::LoadSegmentFromFile(seg_path);
+  ASSERT_TRUE(loaded_seg.ok()) << loaded_seg.status().message();
+  EXPECT_EQ(loaded_seg.value().artifact_id, 42u);
+  EXPECT_EQ(loaded_seg.value().applied_ts, 999u);
+  EXPECT_EQ(loaded_seg.value().segment.live_docs(), orig.live_docs());
+  EXPECT_EQ(loaded_seg.value().segment.num_terms(), orig.num_terms());
+  EXPECT_EQ(loaded_seg.value().segment.field_weights(), weights);
+
+  // Flip 1 bit in payload and assert XXH3-64 checksum rejection.
+  {
+    std::fstream f(seg_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    f.seekg(static_cast<std::streamoff>(bm25_format::kSegmentHeaderBytes + 8));
+    char byte = 0;
+    f.read(&byte, 1);
+    byte ^= 0x01;
+    f.seekp(static_cast<std::streamoff>(bm25_format::kSegmentHeaderBytes + 8));
+    f.write(&byte, 1);
+    f.flush();
+  }
+  auto corrupt_seg = bm25_format::LoadSegmentFromFile(seg_path);
+  EXPECT_FALSE(corrupt_seg.ok());
+
+  // Flip 1 bit in manifest and assert rejection.
+  {
+    const auto mpath = bm25_format::ManifestFilePath(tmp_dir);
+    std::fstream f(mpath, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    f.seekg(16);
+    char byte = 0;
+    f.read(&byte, 1);
+    byte ^= 0x80;
+    f.seekp(16);
+    f.write(&byte, 1);
+    f.flush();
+  }
+  auto corrupt_manifest = bm25_format::LoadManifest(tmp_dir);
+  EXPECT_FALSE(corrupt_manifest.ok());
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+}  // namespace
+}  // namespace rocksql

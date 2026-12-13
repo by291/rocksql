@@ -308,6 +308,10 @@ add_library(rocksql_execution STATIC
   src/vector_index/vector_delta_store.cpp
   src/vector_index/vector_index.cpp
   src/vector_index/vector_index_manager.cpp
+  # text_index
+  src/text_index/bm25_format.cpp
+  src/text_index/bm25_segment.cpp
+  src/text_index/text_delta_store.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
@@ -583,6 +587,7 @@ if(BUILD_TESTING)
     tests/unit/vector_type_test.cpp
     tests/unit/vector_quant_test.cpp
     tests/unit/text_tokenizer_query_test.cpp
+    tests/unit/bm25_segment_test.cpp
     tests/unit/hnsw_graph_test.cpp
     tests/unit/extended_types_functions_test.cpp
     tests/unit/memory_sort_distinct_test.cpp
