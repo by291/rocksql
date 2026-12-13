@@ -344,7 +344,7 @@ TEST(AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
     EXPECT_LE(fn->min_args, fn->max_args);
     EXPECT_GT(fn->state_size, 0u);
     EXPECT_EQ(fn->state_align & (fn->state_align - 1), 0u) << fn->name;
-    EXPECT_NE(fn->bind, nullptr) << fn->name;
+    EXPECT_TRUE(fn->bind != nullptr || fn->resolve != nullptr) << fn->name;
     EXPECT_NE(fn->init, nullptr) << fn->name;
     EXPECT_NE(fn->update, nullptr) << fn->name;
     EXPECT_NE(fn->combine, nullptr) << fn->name;

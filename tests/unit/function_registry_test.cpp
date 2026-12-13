@@ -61,7 +61,7 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
     EXPECT_FALSE(fn->name.empty());
     EXPECT_FALSE(fn->explain_name.empty());
     EXPECT_LE(fn->min_args, fn->max_args);
-    EXPECT_NE(fn->bind, nullptr) << fn->name;
+    EXPECT_TRUE(fn->bind != nullptr || fn->resolve != nullptr) << fn->name;
     EXPECT_NE(fn->eval, nullptr) << fn->name;
 
     // Canonical name and every alias must resolve back to this exact object.
@@ -473,7 +473,8 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
           binder::EnsureBuiltinFunctionBindersRegistered();
           EXPECT_NE(reg.LookupScalar("abs")->bind, nullptr);
           EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
-          EXPECT_NE(reg.LookupTable("generate_series")->bind, nullptr);
+          EXPECT_TRUE(reg.LookupTable("generate_series")->bind != nullptr ||
+                      reg.LookupTable("generate_series")->resolve != nullptr);
         } else {
           execution::EnsureBuiltinFunctionKernelsRegistered();
           EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);

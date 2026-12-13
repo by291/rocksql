@@ -19,12 +19,8 @@ void EnsureBuiltinFunctionKernelsRegistered() {
     exec_function_detail::AttachMathKernels(reg);
     exec_function_detail::AttachStringKernels(reg);
     exec_function_detail::AttachDateTimeKernels(reg);
-    exec_function_detail::AttachJsonbKernels(reg);
     exec_function_detail::AttachArrayKernels(reg);
-    exec_function_detail::AttachPgCatalogKernels(reg);
-    exec_function_detail::AttachSequenceKernels(reg);
     exec_function_detail::AttachAggregateKernels(reg);
-    exec_function_detail::AttachTableKernels(reg);
 
     // Abort immediately if any registered metadata entry lacks a kernel.
     // Reads strictly metadata + kernel fields (disjoint from `.bind`).

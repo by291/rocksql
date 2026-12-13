@@ -1,14 +1,24 @@
 // =============================================================================
-// execution/functions/sequence_kernels.cpp — Built-In Sequence Kernels
+// function/builtins/sequence.cpp — Built-In PostgreSQL Sequence Functions
+// =============================================================================
+//
+// Self-contained metadata, type resolution, and vectorized evaluation for
+// PostgreSQL sequence functions:
+//   - `nextval(regclass | text) -> bigint`
+//   - `currval(regclass | text) -> bigint`
+//   - `setval(regclass | text, bigint [, boolean]) -> bigint`
+//   - `lastval() -> bigint`
+//   - `pg_get_serial_sequence(text, text) -> text`
 // =============================================================================
 
-#include "execution/functions/builtin_kernels.hpp"
+#include "function/builtins/builtin_registration.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "catalog/catalog.hpp"
@@ -17,16 +27,152 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/vector.hpp"
+#include "function/eval_helpers.hpp"
+#include "function/function_bind.hpp"
 #include "function/function_context.hpp"
-#include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "txn/txn.hpp"
 
-namespace rocksql::exec_function_detail {
+namespace rocksql::function_detail {
 namespace {
 
-using function_detail::RunScalarRowLoop;
+// -----------------------------------------------------------------------------
+// Shared Sequence Argument Resolution & Runtime Lookup Helpers
+// -----------------------------------------------------------------------------
+
+// Hints `TEXT` for arg 0 (sequence name), `INT8` for arg 1 (setval value), and
+// `BOOLEAN` for arg 2 (setval `is_called`).
+LogicalType HintSetValArgs(size_t arg_idx, size_t /*total_args*/,
+                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
+                           LogicalType /*expected_type*/) noexcept {
+  if (arg_idx == 0) {
+    return LogicalType{TypeId::TEXT};
+  }
+  if (arg_idx == 1) {
+    return LogicalType{TypeId::INT8};
+  }
+  if (arg_idx == 2) {
+    return LogicalType{TypeId::BOOLEAN};
+  }
+  return LogicalType{TypeId::INVALID};
+}
+
+// Validates the sequence identifier argument of `nextval`/`currval`/`setval`,
+// accepting `TEXT`, `INT8` (including `'seq'::regclass`), `INT4` (widened to
+// `INT8`), or untyped `SQL_NULL` (cast to `TEXT`).
+Result<BoundArgAction> CheckSeqRefArg(std::string_view func_name,
+                                      const BoundArgInfo& arg) {
+  const TypeId tid = arg.type.id;
+  if (tid == TypeId::TEXT || tid == TypeId::INT8) {
+    return BoundArgAction::Keep();
+  }
+  if (tid == TypeId::INT4) {
+    return BoundArgAction::Cast(LogicalType{TypeId::INT8});
+  }
+  if (tid == TypeId::SQL_NULL) {
+    return BoundArgAction::Cast(LogicalType{TypeId::TEXT});
+  }
+
+  return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                        "function {}({}) does not exist", func_name,
+                        arg.type.Name());
+}
+
+Result<FunctionBindResult> ResolveUnarySeqFunc(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 1) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {} expects 1 argument, got {}",
+                          input.func_name, input.args.size());
+  }
+
+  auto seq_res = CheckSeqRefArg(input.func_name, input.args[0]);
+  if (!seq_res.ok()) {
+    return seq_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::INT8},
+      .arg_actions = {std::move(seq_res.value())},
+  };
+}
+
+Result<FunctionBindResult> ResolveSetValFunc(const ScalarFunction& /*self*/,
+                                             const FunctionBindInput& input) {
+  if (input.args.size() < 2 || input.args.size() > 3) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function setval expects 2 or 3 arguments, got {}",
+                          input.args.size());
+  }
+
+  auto seq_res = CheckSeqRefArg(input.func_name, input.args[0]);
+  if (!seq_res.ok()) {
+    return seq_res.status();
+  }
+
+  auto val_res =
+      CheckIntArg(input.func_name, input.args[1], LogicalType{TypeId::INT8});
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(input.args.size());
+  actions.push_back(std::move(seq_res.value()));
+  actions.push_back(std::move(val_res.value()));
+
+  if (input.args.size() == 3) {
+    auto called_res = CheckBoolArg(input.func_name, input.args[2]);
+    if (!called_res.ok()) {
+      return called_res.status();
+    }
+    actions.push_back(std::move(called_res.value()));
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::INT8},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Result<FunctionBindResult> ResolveLastValFunc(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (!input.args.empty()) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function lastval() expects 0 arguments, got {}",
+                          input.args.size());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::INT8},
+  };
+}
+
+Result<FunctionBindResult> ResolvePgGetSerialSequence(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_get_serial_sequence expects 2 arguments, got {}",
+        input.args.size());
+  }
+
+  auto tbl_res = CheckTextArg(input.func_name, input.args[0]);
+  if (!tbl_res.ok()) {
+    return tbl_res.status();
+  }
+
+  auto col_res = CheckTextArg(input.func_name, input.args[1]);
+  if (!col_res.ok()) {
+    return col_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::TEXT},
+      .arg_actions = {std::move(tbl_res.value()), std::move(col_res.value())},
+  };
+}
 
 // Formats a PostgreSQL identifier for `pg_get_serial_sequence` output
 // (double-quoting only when required by non-lowercase / special characters).
@@ -105,6 +251,10 @@ Status RunVolatileSequenceLoop(LogicalType return_type,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// Vectorized Row Evaluators
+// -----------------------------------------------------------------------------
+
 Status EvalNextValRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
@@ -115,7 +265,7 @@ Status EvalNextValRow(LogicalType /*return_type*/,
 
   if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "nextval() requires ExecContext::catalog");
+                         "nextval() requires FunctionContext::catalog");
   }
   if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
     return Status::Error(
@@ -154,7 +304,7 @@ Status EvalCurrValRow(LogicalType /*return_type*/,
 
   if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "currval() requires ExecContext::catalog");
+                         "currval() requires FunctionContext::catalog");
   }
 
   auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());
@@ -188,7 +338,7 @@ Status EvalSetValRow(LogicalType /*return_type*/,
 
   if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "setval() requires ExecContext::catalog");
+                         "setval() requires FunctionContext::catalog");
   }
   if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
     return Status::Error(
@@ -206,8 +356,7 @@ Status EvalSetValRow(LogicalType /*return_type*/,
   const bool is_called =
       (arg_vecs.size() == 3) ? arg_vecs[2].GetBool(in_idx) : true;
 
-  Status st =
-      ctx->catalog->SetVal(seq_id, val, is_called, ctx->txn);
+  Status st = ctx->catalog->SetVal(seq_id, val, is_called, ctx->txn);
   if (!st.ok()) {
     return st;
   }
@@ -247,7 +396,7 @@ Status EvalPgGetSerialSequenceRow(LogicalType /*return_type*/,
   if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "pg_get_serial_sequence() requires ExecContext::catalog");
+        "pg_get_serial_sequence() requires FunctionContext::catalog");
   }
 
   std::string schema;
@@ -296,18 +445,65 @@ Status EvalPgGetSerialSequenceRow(LogicalType /*return_type*/,
 
 }  // namespace
 
-void AttachSequenceKernels(FunctionRegistry& registry) {
-  registry.AttachScalarKernel("nextval",
-                              &RunVolatileSequenceLoop<&EvalNextValRow>);
-  registry.AttachScalarKernel("currval",
-                              &RunVolatileSequenceLoop<&EvalCurrValRow>);
-  registry.AttachScalarKernel("setval",
-                              &RunVolatileSequenceLoop<&EvalSetValRow>);
-  registry.AttachScalarKernel("lastval",
-                              &RunVolatileSequenceLoop<&EvalLastValRow>);
-  registry.AttachScalarKernel(
-      "pg_get_serial_sequence",
-      &RunScalarRowLoop<&EvalPgGetSerialSequenceRow>);
+void RegisterSequenceBuiltins(FunctionRegistry& registry) {
+  registry.RegisterScalar(ScalarFunction{
+      .name = "nextval",
+      .explain_name = "nextval",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolveUnarySeqFunc,
+      .eval = &RunVolatileSequenceLoop<&EvalNextValRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "currval",
+      .explain_name = "currval",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolveUnarySeqFunc,
+      .eval = &RunVolatileSequenceLoop<&EvalCurrValRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "setval",
+      .explain_name = "setval",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 3,
+      .volatility = FunctionVolatility::VOLATILE,
+      .arg_hint = &HintSetValArgs,
+      .resolve = &ResolveSetValFunc,
+      .eval = &RunVolatileSequenceLoop<&EvalSetValRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "lastval",
+      .explain_name = "lastval",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 0,
+      .volatility = FunctionVolatility::VOLATILE,
+      .resolve = &ResolveLastValFunc,
+      .eval = &RunVolatileSequenceLoop<&EvalLastValRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_get_serial_sequence",
+      .explain_name = "pg_get_serial_sequence",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolvePgGetSerialSequence,
+      .eval = &RunScalarRowLoop<&EvalPgGetSerialSequenceRow>,
+  });
 }
 
-}  // namespace rocksql::exec_function_detail
+}  // namespace rocksql::function_detail

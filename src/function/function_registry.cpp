@@ -10,14 +10,15 @@
 
 #include "function/function_registry.hpp"
 
-#include "common/logging.hpp"
-
 #include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+
+#include "common/logging.hpp"
+#include "function/builtins/builtin_registration.hpp"
 
 namespace rocksql {
 namespace {
@@ -39,6 +40,10 @@ FunctionRegistry& FunctionRegistry::MutableInstance() {
   static const std::unique_ptr<FunctionRegistry> kInstance = []() {
     auto reg = std::make_unique<FunctionRegistry>();
     function_detail::RegisterBuiltinFunctionMetadata(*reg);
+    function_detail::RegisterJsonbBuiltins(*reg);
+    function_detail::RegisterPgCatalogBuiltins(*reg);
+    function_detail::RegisterSequenceBuiltins(*reg);
+    function_detail::RegisterTableBuiltins(*reg);
     return reg;
   }();
   return *kInstance;
@@ -614,26 +619,26 @@ const TableFunction* FunctionRegistry::LookupTable(
 
 void FunctionRegistry::VerifyAllBindersAttached() const {
   for (const auto& fn : scalars_) {
-    if (fn->bind == nullptr) {
+    if (fn->bind == nullptr && fn->resolve == nullptr) {
       AbortOnRegistryError(Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "Built-in scalar function '{}' is missing its binder callback",
+          "Built-in scalar function '{}' is missing its binder/resolve callback",
           fn->name));
     }
   }
   for (const auto& fn : aggregates_) {
-    if (fn->bind == nullptr) {
+    if (fn->bind == nullptr && fn->resolve == nullptr) {
       AbortOnRegistryError(Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "Built-in aggregate function '{}' is missing its binder callback",
+          "Built-in aggregate function '{}' is missing its binder/resolve callback",
           fn->name));
     }
   }
   for (const auto& fn : tables_) {
-    if (fn->bind == nullptr) {
+    if (fn->bind == nullptr && fn->resolve == nullptr) {
       AbortOnRegistryError(Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "Built-in table function '{}' is missing its binder callback",
+          "Built-in table function '{}' is missing its binder/resolve callback",
           fn->name));
     }
   }

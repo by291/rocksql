@@ -27,12 +27,8 @@ namespace binder_function_detail {
 void AttachMathBinders(FunctionRegistry& registry);
 void AttachStringBinders(FunctionRegistry& registry);
 void AttachDateTimeBinders(FunctionRegistry& registry);
-void AttachJsonbBinders(FunctionRegistry& registry);
 void AttachArrayBinders(FunctionRegistry& registry);
-void AttachPgCatalogBinders(FunctionRegistry& registry);
-void AttachSequenceBinders(FunctionRegistry& registry);
 void AttachAggregateBinders(FunctionRegistry& registry);
-void AttachTableBinders(FunctionRegistry& registry);
 
 }  // namespace binder_function_detail
 

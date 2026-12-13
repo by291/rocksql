@@ -1,28 +1,71 @@
 // =============================================================================
-// execution/functions/table_kernels.cpp — Built-In Table Function Kernels
+// function/builtins/table.cpp — Built-In Table-Valued Functions
+// =============================================================================
+//
+// Self-contained metadata, type/schema resolution, and streaming execution for
+// built-in SQL table-valued functions (`FROM fn(args...)`):
+//   - `generate_series(start, stop[, step])`
+//   - `unnest(array_expr)`
 // =============================================================================
 
-#include "execution/functions/builtin_kernels.hpp"
+#include "function/builtins/builtin_registration.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
+#include "function/function_bind.hpp"
+#include "function/function_context.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"
 
-namespace rocksql::exec_function_detail {
+namespace rocksql::function_detail {
 namespace {
+
+constexpr size_t kUnlimitedArgs = std::numeric_limits<size_t>::max();
 
 // -----------------------------------------------------------------------------
 // 1. generate_series(start, stop[, step])
 // -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolveGenerateSeries(
+    const TableFunction& self, const FunctionBindInput& input) {
+  if (input.args.size() < self.min_args || input.args.size() > self.max_args) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function generate_series expects 2 or 3 arguments, got {}",
+        input.args.size());
+  }
+
+  bool any_int8 = false;
+  for (const BoundArgInfo& arg : input.args) {
+    if (arg.type.id == TypeId::INT8) {
+      any_int8 = true;
+    } else if (arg.type.id != TypeId::INT4 && arg.type.id != TypeId::SQL_NULL) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function generate_series expects integer arguments, got {}",
+          arg.type.Name());
+    }
+  }
+
+  const LogicalType col_type =
+      any_int8 ? LogicalType{TypeId::INT8} : LogicalType{TypeId::INT4};
+
+  TableFuncResolveResult res;
+  res.arg_actions.assign(input.args.size(), BoundArgAction::Cast(col_type));
+  res.columns.push_back(TableFuncColumn{std::string(self.name), col_type});
+  return res;
+}
 
 struct GenerateSeriesState final : TableFuncState {
   int64_t current = 0;
@@ -106,8 +149,39 @@ Result<bool> ScanGenerateSeries(TableFuncState* base_state, DataChunk* chunk) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. unnest(array_expr)
+// 2. unnest(array_expr) -> 1 column (unnest: elem_type)
 // -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolveUnnest(const TableFunction& self,
+                                             const FunctionBindInput& input) {
+  if (input.args.size() > 1) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "multi-argument unnest is not supported");
+  }
+  if (input.args.empty()) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function unnest() does not exist");
+  }
+
+  const LogicalType& arg_t = input.args[0].type;
+  if (arg_t.id != TypeId::ARRAY && arg_t.id != TypeId::SQL_NULL) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function unnest({}) does not exist", arg_t.Name());
+  }
+
+  const LogicalType elem_t = (arg_t.id == TypeId::ARRAY)
+                                 ? arg_t.ArrayElemType()
+                                 : LogicalType{TypeId::TEXT};
+
+  TableFuncResolveResult res;
+  if (arg_t.id == TypeId::SQL_NULL) {
+    res.arg_actions.push_back(BoundArgAction::Cast(LogicalType::Array(elem_t)));
+  } else {
+    res.arg_actions.push_back(BoundArgAction::Keep());
+  }
+  res.columns.push_back(TableFuncColumn{std::string(self.name), elem_t});
+  return res;
+}
 
 struct UnnestState final : TableFuncState {
   std::vector<Value> elems;
@@ -154,10 +228,27 @@ Result<bool> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
 
 }  // namespace
 
-void AttachTableKernels(FunctionRegistry& registry) {
-  registry.AttachTableKernel("generate_series", &InitGenerateSeries,
-                             &ScanGenerateSeries);
-  registry.AttachTableKernel("unnest", &InitUnnest, &ScanUnnest);
+void RegisterTableBuiltins(FunctionRegistry& registry) {
+  registry.RegisterTable(TableFunction{
+      .name = "generate_series",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 3,
+      .arg_hint = &HintAllInt4,
+      .resolve = &ResolveGenerateSeries,
+      .init = &InitGenerateSeries,
+      .scan = &ScanGenerateSeries,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "unnest",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = kUnlimitedArgs,
+      .resolve = &ResolveUnnest,
+      .init = &InitUnnest,
+      .scan = &ScanUnnest,
+  });
 }
 
-}  // namespace rocksql::exec_function_detail
+}  // namespace rocksql::function_detail

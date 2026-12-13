@@ -16,7 +16,10 @@ class FunctionRegistry;
 
 namespace function_detail {
 
-// Populated incrementally as built-in categories unify into `src/function/builtins/`.
+void RegisterJsonbBuiltins(FunctionRegistry& registry);
+void RegisterPgCatalogBuiltins(FunctionRegistry& registry);
+void RegisterSequenceBuiltins(FunctionRegistry& registry);
+void RegisterTableBuiltins(FunctionRegistry& registry);
 
 }  // namespace function_detail
 }  // namespace rocksql

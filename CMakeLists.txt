@@ -266,6 +266,10 @@ target_link_libraries(rocksql_columnar
 #    `rocksql_common`, zero parser/binder/planner/optimizer/execution deps).
 add_library(rocksql_function STATIC
   src/function/builtin_function_metadata.cpp
+  src/function/builtins/jsonb.cpp
+  src/function/builtins/pg_catalog.cpp
+  src/function/builtins/sequence.cpp
+  src/function/builtins/table.cpp
   src/function/eval_helpers.cpp
   src/function/function_bind.cpp
   src/function/function_registry.cpp
@@ -292,12 +296,8 @@ add_library(rocksql_binder STATIC
   src/binder/functions/builtin_binders.cpp
   src/binder/functions/datetime_bind.cpp
   src/binder/functions/function_bind_helpers.cpp
-  src/binder/functions/jsonb_bind.cpp
   src/binder/functions/math_bind.cpp
-  src/binder/functions/pg_catalog_bind.cpp
-  src/binder/functions/sequence_bind.cpp
   src/binder/functions/string_bind.cpp
-  src/binder/functions/table_bind.cpp
 )
 target_compile_options(rocksql_binder PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_binder
@@ -338,12 +338,8 @@ add_library(rocksql_execution STATIC
   src/execution/functions/builtin_kernels.cpp
   src/execution/functions/datetime_kernels.cpp
   src/execution/functions/function_eval_helpers.cpp
-  src/execution/functions/jsonb_kernels.cpp
   src/execution/functions/math_kernels.cpp
-  src/execution/functions/pg_catalog_kernels.cpp
-  src/execution/functions/sequence_kernels.cpp
   src/execution/functions/string_kernels.cpp
-  src/execution/functions/table_kernels.cpp
   src/execution/fk_enforcer.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp

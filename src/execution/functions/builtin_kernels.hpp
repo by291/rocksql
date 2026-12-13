@@ -29,12 +29,8 @@ namespace exec_function_detail {
 void AttachMathKernels(FunctionRegistry& registry);
 void AttachStringKernels(FunctionRegistry& registry);
 void AttachDateTimeKernels(FunctionRegistry& registry);
-void AttachJsonbKernels(FunctionRegistry& registry);
 void AttachArrayKernels(FunctionRegistry& registry);
-void AttachPgCatalogKernels(FunctionRegistry& registry);
-void AttachSequenceKernels(FunctionRegistry& registry);
 void AttachAggregateKernels(FunctionRegistry& registry);
-void AttachTableKernels(FunctionRegistry& registry);
 
 }  // namespace exec_function_detail
 

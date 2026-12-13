@@ -18,12 +18,8 @@ void EnsureBuiltinFunctionBindersRegistered() {
     binder_function_detail::AttachMathBinders(reg);
     binder_function_detail::AttachStringBinders(reg);
     binder_function_detail::AttachDateTimeBinders(reg);
-    binder_function_detail::AttachJsonbBinders(reg);
     binder_function_detail::AttachArrayBinders(reg);
-    binder_function_detail::AttachPgCatalogBinders(reg);
-    binder_function_detail::AttachSequenceBinders(reg);
     binder_function_detail::AttachAggregateBinders(reg);
-    binder_function_detail::AttachTableBinders(reg);
 
     // Abort immediately if any registered metadata entry lacks a binder.
     // Reads strictly metadata + `.bind` (disjoint from execution kernel fields).
