@@ -1812,6 +1812,10 @@ def main() -> int:
                 r"execution/operators/index_scan(?:|_bounds|_parallel)\.cpp"
             ),
         ),
+        (
+            "optimizer/cbo/join_order_internal.hpp",
+            re.compile(r"optimizer/cbo/join_order_(?:pricing|dphyp)\.cpp"),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:

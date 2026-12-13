@@ -458,7 +458,8 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/cbo/cost_model_logical.cpp
   src/optimizer/cbo/cost_model_physical.cpp
   src/optimizer/cbo/join_hypergraph.cpp
-  src/optimizer/cbo/join_order.cpp
+  src/optimizer/cbo/join_order_dphyp.cpp
+  src/optimizer/cbo/join_order_pricing.cpp
   src/optimizer/cbo/selectivity_extended.cpp
   src/optimizer/cbo/selectivity_join_index.cpp
   src/optimizer/cbo/selectivity_scalar.cpp
