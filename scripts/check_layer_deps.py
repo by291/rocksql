@@ -1788,6 +1788,13 @@ def main() -> int:
                 r"ddl/alter_table_(?:helpers|rewrite|columns|executor)\.cpp"
             ),
         ),
+        (
+            "execution/expr/expr_internal.hpp",
+            re.compile(
+                r"execution/(?:expression_executor\.cpp|"
+                r"expr/[^/]+\.(?:cpp|hpp))"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
@@ -1801,6 +1808,12 @@ def main() -> int:
                 if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
                     continue
                 rel = path.relative_to(REPO_ROOT).as_posix()
+                # White-box kernel unit test intentionally tests `expr_internal.hpp`.
+                if (
+                    hdr == "execution/expr/expr_internal.hpp"
+                    and rel == "tests/unit/vector_kernels_test.cpp"
+                ):
+                    continue
                 local_incs, sys_incs = parse_includes(path)
                 if hdr in local_incs or hdr in sys_incs:
                     core_private_leaks.append(f"{rel} -> {hdr}")

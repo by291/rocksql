@@ -351,6 +351,8 @@ target_link_libraries(rocksql_plan
 #     or `optimizer/`).
 add_library(rocksql_execution STATIC
   src/execution/expression_executor.cpp
+  src/execution/expr/expr_eval_nodes.cpp
+  src/execution/expr/expr_scalar_helpers.cpp
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp

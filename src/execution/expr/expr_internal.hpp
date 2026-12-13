@@ -6,9 +6,11 @@
 //
 // Declares internal scalar helpers and cross-translation-unit entry points
 // shared strictly among the expression evaluation files in `src/execution/`:
-//   - `expression_executor.cpp`      (core `Evaluate` / `Select` dispatch,
-//                                     unary/binary/bool/null/cast/CASE/COALESCE
-//                                     and `ScalarFunction` dispatch)
+//   - `expression_executor.cpp`      (state init, DAG CSE, fused `Select`,
+//                                     and public `ExpressionExecutor` API)
+//   - `expr/expr_scalar_helpers.cpp` (row-level scalar arithmetic, distinct,
+//                                     and unary helpers)
+//   - `expr/expr_eval_nodes.cpp`     (per-node stateful expression evaluators)
 //   - `expr/vector_kernels.hpp`      (SIMD-friendly templated unary/binary/
 //                                     distinct & fused selection kernels)
 //   - `expr/vector_cast.cpp`         (unboxed vectorized `CAST` engine)
@@ -17,15 +19,22 @@
 //                                     `PhysicalSubqueryExpr` execution/caching)
 //
 // Visibility Invariant:
-//   This header MUST NEVER be included by `src/execution/expression_executor.hpp`
-//   or any file outside `src/execution/`. External consumers depend solely on
-//   `execution/expression_executor.hpp`.
+//   Strictly private to `src/execution/expression_executor.cpp` and
+//   `src/execution/expr/*` (enforced by `scripts/check_layer_deps.py` Rule 2ac).
+//   External consumers depend solely on `execution/expression_executor.hpp`.
 // =============================================================================
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/base/status.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
@@ -34,7 +43,68 @@
 #include "execution/exec_context.hpp"
 #include "plan/physical_expr.hpp"
 
-namespace rocksql::expr_detail {
+namespace rocksql {
+
+// Mutable per-worker evaluation state mirroring one `PhysicalExpr` node.
+// Pre-allocates reusable intermediate `Vector`s, control-flow `SelectionVector`
+// and `DataChunk` scratch, `UnifiedVectorFormat` unpack slots, and lazy 1-slot
+// `CompiledLikePattern` / Google `RE2` (`CompiledPosixRegex`) pattern caches.
+struct ExpressionState {
+  const PhysicalExpr* expr = nullptr;
+  // Non-negative index into `CsePlan::slots` when this node references a shared
+  // common subexpression slot (`-1` for normal inline evaluation).
+  int32_t cse_slot_id = -1;
+  std::vector<std::unique_ptr<ExpressionState>> children;
+  std::vector<Vector> child_vecs;
+  std::optional<Vector> const_scratch;
+
+  // Reusable layout-unification views (`<= 1024` rows allocate zero memory).
+  UnifiedVectorFormat left_fmt;
+  UnifiedVectorFormat right_fmt;
+
+  // Reusable control-flow scratch for `BOOL`, `CASE`, and `COALESCE`.
+  // Always cleared via RAII `DataChunk::Clear()` before returning so shallow
+  // column references never pin upstream `VectorBuffer`s across chunks.
+  SelectionVector active_sel;
+  SelectionVector match_sel;
+  std::vector<uint32_t> next_active;
+  std::vector<uint32_t> matched_orig;
+  DataChunk working_chunk;
+  DataChunk match_chunk;
+
+  // Reusable boolean predicate buffer owned by root states for `Select()`.
+  std::optional<Vector> select_pred_vec;
+
+  // Lazy NULL-safe 1-slot pattern caches for `LIKE`/`ILIKE` and POSIX regex.
+  bool has_like_cache = false;
+  bool like_cache_icase = false;
+  std::string like_cache_pat;
+  text_utils::CompiledLikePattern compiled_like;
+
+  bool has_regex_cache = false;
+  bool regex_cache_icase = false;
+  std::string regex_cache_pat;
+  text_utils::CompiledPosixRegex compiled_regex;
+};
+
+// Materialized common subexpression slot owned by `CsePlan` (opaque pimpl).
+struct CseSlot {
+  const PhysicalExpr* expr = nullptr;
+  std::unique_ptr<ExpressionState> state;
+  Vector value{LogicalType{TypeId::INVALID}, 0u};
+  uint64_t eval_epoch = 0;
+  bool borrowed_from_input = false;
+};
+
+// Opaque per-`ExpressionExecutor` DAG CSE plan shared across all registered
+// expressions in one epoch-scoped batch.
+struct CsePlan {
+  std::vector<CseSlot> slots;
+  uint64_t current_epoch = 0;
+  const DataChunk* batch_chunk = nullptr;
+};
+
+namespace expr_detail {
 
 // -----------------------------------------------------------------------------
 // Inline Comparison & Constant Vector Helpers
@@ -249,4 +319,92 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
                                         Vector* out,
                                         const TimeZoneSpec* tz = nullptr);
 
-}  // namespace rocksql::expr_detail
+// -----------------------------------------------------------------------------
+// Shared Stateful Guard & Predicate Helpers
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] inline bool IsRegexBinaryOp(BinaryOp op) noexcept {
+  return op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
+         op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH;
+}
+
+// Ensures `state->const_scratch` is ready as a 1-row flat buffer of `type`.
+inline Vector& GetConstScratch(ExpressionState* state, LogicalType type) {
+  if (!state->const_scratch.has_value() ||
+      state->const_scratch->type() != type) {
+    state->const_scratch.emplace(type, 1);
+  } else {
+    state->const_scratch->Reset(1);
+  }
+  return *state->const_scratch;
+}
+
+// RAII guard releasing shared-reference `VectorBuffer` aliases on
+// `state->child_vecs` on exit so `COLUMN_REF` / identity `CAST` children never
+// pin upstream `DataChunk` buffers across batches.
+struct ChildVecReleaseGuard {
+  std::vector<Vector>* vecs = nullptr;
+  ~ChildVecReleaseGuard() noexcept {
+    if (vecs == nullptr) {
+      return;
+    }
+    for (Vector& v : *vecs) {
+      v.ReleaseSharedRef();
+    }
+  }
+};
+
+// RAII guard clearing `working_chunk` and `match_chunk` on every return path
+// (including errors) so shallow column slices never pin upstream chunk buffers.
+struct WorkingChunkClearGuard {
+  ExpressionState* state = nullptr;
+  ~WorkingChunkClearGuard() noexcept {
+    if (state != nullptr) {
+      state->working_chunk.Clear();
+      state->match_chunk.Clear();
+    }
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Row-Level Scalar Helpers (`src/execution/expr/expr_scalar_helpers.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] bool NeedsRecursiveNumericRescale(
+    const LogicalType& src, const LogicalType& dst) noexcept;
+
+[[nodiscard]] Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
+                                          const Vector& right_vec,
+                                          size_t row_idx, Vector* out,
+                                          size_t out_idx,
+                                          const TimeZoneSpec* tz);
+
+[[nodiscard]] Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
+                                     const Vector& right_vec, size_t row_idx,
+                                     bool* out_bool);
+
+[[nodiscard]] Status EvalUnaryRow(UnaryOp op, LogicalType return_type,
+                                  const Vector& arg_vec, size_t in_idx,
+                                  Vector* dst, size_t out_idx);
+
+// -----------------------------------------------------------------------------
+// Per-Node Core Evaluators (`src/execution/expr/expr_eval_nodes.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Status EvaluateNode(const PhysicalExpr& expr,
+                                  ExpressionState* state,
+                                  const DataChunk& chunk, Vector* out,
+                                  const ExecContext* ctx,
+                                  CsePlan* cse = nullptr);
+
+[[nodiscard]] Status EvalBinary(const PhysicalBinaryExpr& bin,
+                                ExpressionState* state, const DataChunk& chunk,
+                                Vector* out, const ExecContext* ctx,
+                                CsePlan* cse);
+
+[[nodiscard]] Status EvalBool(const PhysicalBoolExpr& bool_expr,
+                              ExpressionState* state, const DataChunk& chunk,
+                              Vector* out, const ExecContext* ctx);
+
+}  // namespace expr_detail
+}  // namespace rocksql
