@@ -270,9 +270,11 @@ Status ColumnarManager::RecoverOnOpen() {
       continue;
     }
 
-    if (valid_manifest &&
-        loaded_res.value().manifest.applied_ts < recovered_ts &&
-        loaded_res.value().manifest.applied_ts + 1 >= full_history_ts_low) {
+    const uint64_t loaded_applied_ts =
+        valid_manifest ? loaded_res.value().manifest.applied_ts : 0;
+
+    if (valid_manifest && loaded_applied_ts < recovered_ts &&
+        loaded_applied_ts + 1 >= full_history_ts_low) {
       // Branch 2: Zero-WAL incremental tail replay `(applied_ts, recovered_ts]`
       // directly from RocksDB UDT `cf_data` via `ForEachRawDataDeltaInRange`.
       OpenedReplicaState state = std::move(loaded_res).value();
@@ -312,6 +314,8 @@ Status ColumnarManager::RecoverOnOpen() {
       replica->StopAndDetach();
       if (change_stream != nullptr) {
         sub = change_stream->Subscribe({table->table_id});
+      } else {
+        sub = {};
       }
     }
 
@@ -319,13 +323,12 @@ Status ColumnarManager::RecoverOnOpen() {
     // versions past `applied_ts + 1`, record the GC-gap cause at WARN before
     // running a full snapshot rebuild.
     if (!logged_rebuild_cause && valid_manifest) {
-      const ColumnarManifest& m = loaded_res.value().manifest;
-      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
-               KV("table_id", table->table_id),
-               KV("replica_id", spec.replica_id),
-               KV("reason", "gc_history_gap"), KV("applied_ts", m.applied_ts),
-               KV("full_history_ts_low", full_history_ts_low),
-               KV("recovered_ts", recovered_ts));
+      RSQL_LOG(
+          COLUMNAR, WARN, "columnar_recovery_rebuild_required",
+          KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
+          KV("reason", "gc_history_gap"), KV("applied_ts", loaded_applied_ts),
+          KV("full_history_ts_low", full_history_ts_low),
+          KV("recovered_ts", recovered_ts));
     }
 
     // Branch 3: Missing/corrupt manifest, segment checksum failure, storage_id

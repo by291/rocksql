@@ -946,7 +946,7 @@ asio::awaitable<Status> BufferedAsyncStream::FlushIfAboveThreshold() {
 void BufferedAsyncStream::CancelSocket() noexcept {
   if (stream_) {
     asio::error_code ec;
-    stream_->cancel(ec);
+    (void)stream_->cancel(ec);
   }
 }
 

@@ -446,7 +446,7 @@ LoweredChain EmitBreaker(LowerChainContext& ctx, LoweredChain child,
   }
 
   const size_t stage_idx = AppendPipelineStage(
-      ctx, std::move(p), std::move(child.direct_deps),
+      ctx, std::move(p), child.direct_deps,
       child.must_run_serial || extra_must_serial, is_hash_join_build);
 
   LoweredChain out;
@@ -682,8 +682,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
                                     g.guarded_op_idx);
     }
     pipeline_builder_detail::AppendPipelineStage(
-        lctx, std::move(root_pipe), std::move(root.root_deps),
-        root.root_must_serial, /*is_hash_join_build=*/false);
+        lctx, std::move(root_pipe), root.root_deps, root.root_must_serial,
+        /*is_hash_join_build=*/false);
   }
 
   std::vector<PipelineExecutor::PipelineStage> stages;

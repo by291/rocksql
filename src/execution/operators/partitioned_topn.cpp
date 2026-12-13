@@ -390,7 +390,13 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
   }
 
   const FallbackRun0Less comp{&state_->layout, state_->combined_specs};
-  std::stable_sort(all_entries.begin(), all_entries.end(), comp);
+  std::vector<size_t> entry_order(all_entries.size());
+  for (size_t i = 0; i < all_entries.size(); ++i) {
+    entry_order[i] = i;
+  }
+  std::stable_sort(
+      entry_order.begin(), entry_order.end(),
+      [&](size_t a, size_t b) { return comp(all_entries[a], all_entries[b]); });
 
   SpillStream& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
@@ -398,14 +404,14 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
   std::string rec_buf;
   rec_buf.reserve(state_->layout.row_width() + 64);
 
-  for (size_t i = 0; i < all_entries.size(); ++i) {
+  for (size_t i = 0; i < entry_order.size(); ++i) {
     if ((i % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
         return st;
       }
     }
-    if (Status st =
-            state_->layout.SerializeRow(all_entries[i]->row.Data(), &rec_buf);
+    if (Status st = state_->layout.SerializeRow(
+            all_entries[entry_order[i]]->row.Data(), &rec_buf);
         !st.ok()) {
       return st;
     }

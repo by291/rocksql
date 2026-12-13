@@ -98,7 +98,7 @@ struct DmlTargetPkSet::Impl {
 
     const uint64_t bytes_before = spill_store->TotalDiskBytes();
     size_t idx = 0;
-    const Status app_st = spill_store->AppendSortedRun(
+    Status app_st = spill_store->AppendSortedRun(
         [&](std::string_view* out_key, std::string_view* out_val) -> bool {
           if (idx >= sorted_keys.size()) {
             return false;

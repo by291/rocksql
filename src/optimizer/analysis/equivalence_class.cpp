@@ -131,11 +131,10 @@ std::unique_ptr<BoundExpr> MakeColCmpConstExpr(ColumnBinding binding,
 }
 
 std::unique_ptr<BoundExpr> MakeColEqConstExpr(ColumnBinding binding,
-                                              LogicalType type,
+                                              const LogicalType& type,
                                               const std::string& name,
                                               const Value& constant) {
-  return MakeColCmpConstExpr(binding, std::move(type), name, BinaryOp::EQ,
-                             constant);
+  return MakeColCmpConstExpr(binding, type, name, BinaryOp::EQ, constant);
 }
 
 // Collects all direct `col = <non-null constant>`, `col_a = col_b`, and

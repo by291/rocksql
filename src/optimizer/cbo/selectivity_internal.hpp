@@ -267,10 +267,9 @@ struct LogicalColLookup {
 [[nodiscard]] double InferTableRows(const ColumnStatSource& src) noexcept;
 [[nodiscard]] double SumMcvFrequencies(const ColumnStats& cs) noexcept;
 
-[[nodiscard]] double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
-                                                       LogicalType col_type,
-                                                       const Value& constant,
-                                                       double table_rows);
+[[nodiscard]] double EstimateColumnEqualitySelectivity(
+    const ColumnStats& cs, const LogicalType& col_type, const Value& constant,
+    double table_rows);
 
 using rocksql::LiveColumnRangeContext;
 

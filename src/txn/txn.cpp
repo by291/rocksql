@@ -140,7 +140,7 @@ Status Transaction::BufferDelete(std::string logical_key) {
   return write_buffer_.BufferDelete(std::move(logical_key));
 }
 
-Status Transaction::ApplyMetaPut(std::string logical_key,
+Status Transaction::ApplyMetaPut(const std::string& logical_key,
                                  std::string encoded_value) {
   assert(!is_read_only() &&
          "Transaction::ApplyMetaPut called on READ_ONLY txn");
@@ -150,11 +150,10 @@ Status Transaction::ApplyMetaPut(std::string logical_key,
         "cannot execute DDL metadata mutation in a read-only transaction");
   }
 
-  return write_buffer_.ApplyMetaPut(std::move(logical_key),
-                                    std::move(encoded_value));
+  return write_buffer_.ApplyMetaPut(logical_key, std::move(encoded_value));
 }
 
-Status Transaction::ApplyMetaDelete(std::string logical_key) {
+Status Transaction::ApplyMetaDelete(const std::string& logical_key) {
   assert(!is_read_only() &&
          "Transaction::ApplyMetaDelete called on READ_ONLY txn");
   if (is_read_only()) {
@@ -163,7 +162,7 @@ Status Transaction::ApplyMetaDelete(std::string logical_key) {
         "cannot execute DDL metadata deletion in a read-only transaction");
   }
 
-  return write_buffer_.ApplyMetaDelete(std::move(logical_key));
+  return write_buffer_.ApplyMetaDelete(logical_key);
 }
 
 Status Transaction::CommitStatement() {

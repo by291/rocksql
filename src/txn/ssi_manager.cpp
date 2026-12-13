@@ -641,8 +641,7 @@ void SsiManager::EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id) {
   // RW transaction AFTER releasing all `TableSsiShard` locks so promotion can
   // cleanly acquire the dependent's shards inside `ReleasePredLocksForTxnLocked`.
   if (!ro_dependents_to_notify.empty()) {
-    NotifyRoDependentsHarmlessLocked(state, txn_id,
-                                     std::move(ro_dependents_to_notify));
+    NotifyRoDependentsHarmlessLocked(state, txn_id, ro_dependents_to_notify);
   }
 }
 
@@ -769,8 +768,7 @@ void SsiManager::UpdateTxnModes(
         std::vector<uint64_t> deps(txn.ro_dependents.begin(),
                                    txn.ro_dependents.end());
         txn.ro_dependents.clear();
-        if (NotifyRoDependentsHarmlessLocked(*state_, txn_id,
-                                             std::move(deps))) {
+        if (NotifyRoDependentsHarmlessLocked(*state_, txn_id, deps)) {
           should_cleanup = true;
         }
       }
@@ -1402,8 +1400,7 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
       CleanupHeapEntry{txn.finished_at_global_ts, txn_id});
 
   if (!ro_dependents_to_notify.empty()) {
-    NotifyRoDependentsHarmlessLocked(*state_, txn_id,
-                                     std::move(ro_dependents_to_notify));
+    NotifyRoDependentsHarmlessLocked(*state_, txn_id, ro_dependents_to_notify);
   }
 
   CleanupCommittedLocked(*state_);
@@ -1953,15 +1950,14 @@ void SsiManager::FinalizeCommitLocked(
 
 void SsiManager::FinalizeCommit(
     uint64_t txn_id, uint64_t commit_ts,
-    std::unordered_map<uint32_t, std::vector<std::string>>
+    const std::unordered_map<uint32_t, std::vector<std::string>>&
         written_keys_by_table,
     const SsiPreparedCommit& prepared,
     const std::unordered_set<uint32_t>& dropped_table_ids,
     const std::unordered_set<uint32_t>& escalated_write_tables) {
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
-  FinalizeCommitLocked(*state_, txn_id, commit_ts,
-                       std::move(written_keys_by_table), prepared,
-                       dropped_table_ids, escalated_write_tables);
+  FinalizeCommitLocked(*state_, txn_id, commit_ts, written_keys_by_table,
+                       prepared, dropped_table_ids, escalated_write_tables);
   CleanupCommittedLocked(*state_);
 
   lk.unlock();
@@ -1982,7 +1978,7 @@ void SsiManager::FinalizeCommitBatch(std::vector<SsiBatchCommitItem> items) {
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
   for (auto& item : items) {
     FinalizeCommitLocked(*state_, item.txn_id, item.commit_ts,
-                         std::move(item.written_keys_by_table), item.prepared,
+                         item.written_keys_by_table, item.prepared,
                          item.dropped_table_ids, item.escalated_write_tables);
   }
   CleanupCommittedLocked(*state_);

@@ -593,7 +593,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushVacated() {
   }
 
   auto it = vacated_mem_.begin();
-  const Status append_st = vacated_spill_.AppendSortedRun(
+  Status append_st = vacated_spill_.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         if (it == vacated_mem_.end()) {
           return false;
@@ -627,7 +627,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushTargets() {
 
   auto it = target_mem_.begin();
   std::string tag_val;
-  const Status append_st = target_spill_.AppendSortedRun(
+  Status append_st = target_spill_.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         if (it == target_mem_.end()) {
           return false;
@@ -651,7 +651,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushTargets() {
     // compaction proves two distinct rows in this statement targeted the same
     // PK or non-NULL unique index key. Never silently deduplicate!
     Status dup_err = Status::Ok();
-    const Status compact_st = target_spill_.CompactRuns(
+    Status compact_st = target_spill_.CompactRuns(
         [&](std::string_view existing_val,
             std::string_view /*newer_val*/) -> std::string {
           if (dup_err.ok()) {

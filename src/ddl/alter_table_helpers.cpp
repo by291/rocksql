@@ -783,7 +783,7 @@ void PopulateNewConstraintFlags(const TableCatalogEntry& old_tbl,
 
 void AppendHiddenRowIdMetadata(TableCatalogEntry* updated) {
   ColumnDef rowid_col(updated->next_col_id++, Catalog::kHiddenRowIdColumnName,
-                      LogicalType{TypeId::INT8}, /*nullable=*/false);
+                      LogicalType{TypeId::INT8}, /*is_nullable=*/false);
   const uint32_t rowid_idx = static_cast<uint32_t>(updated->columns.size());
   updated->columns.push_back(std::move(rowid_col));
   updated->has_hidden_rowid = true;

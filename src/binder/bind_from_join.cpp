@@ -365,7 +365,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
           catalog.WithSearchPath(view->created_search_path);
       ScopedViewRecursionGuard rec_guard(vs, view->view_id);
       auto sub_res = BindSelectNode(inner_sel, view_catalog, /*params=*/nullptr,
-                                    /*cte_scope=*/nullptr,
+                                    /*outer_cte_scope=*/nullptr,
                                     /*parent_ctx=*/nullptr,
                                     /*fallback_col_types=*/{}, vs);
       if (!sub_res.ok()) {

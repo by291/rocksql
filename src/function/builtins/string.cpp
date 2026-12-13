@@ -407,8 +407,8 @@ Status EvalSubstringVec(const LogicalType& return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
                         size_t count, Vector* out, const FunctionContext* ctx) {
   if (arg_vecs.size() != 2 || arg_vecs[1].type().id != TypeId::TEXT) {
-    return RunScalarRowLoop<&EvalSubstrRow<true>>(
-        std::move(return_type), arg_vecs, all_const, count, out, ctx);
+    return RunScalarRowLoop<&EvalSubstrRow<true>>(return_type, arg_vecs,
+                                                  all_const, count, out, ctx);
   }
 
   if (count == 0) {

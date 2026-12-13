@@ -215,9 +215,9 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(const ast::TypeCastExpr& tc,
                                          target_type);
 }
 
-Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
-                                                const BindContext& ctx,
-                                                LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindCaseExpr(
+    const ast::CaseExpr& cs, const BindContext& ctx,
+    const LogicalType& expected_type) {
   std::unique_ptr<BoundExpr> simple_arg;
   if (cs.arg != nullptr) {
     auto arg_res = BindExpr(*cs.arg, ctx);
@@ -285,8 +285,8 @@ Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
     branch_asts.push_back(cs.else_expr.get());
   }
 
-  auto common_res = ResolveCommonBranchType(
-      &branches, branch_asts, "CASE", ctx.params, std::move(expected_type));
+  auto common_res = ResolveCommonBranchType(&branches, branch_asts, "CASE",
+                                            ctx.params, expected_type);
   if (!common_res.ok()) {
     return common_res.status();
   }
@@ -310,9 +310,9 @@ Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
                                          std::move(bound_else));
 }
 
-Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(const ast::CoalesceExpr& co,
-                                                    const BindContext& ctx,
-                                                    LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(
+    const ast::CoalesceExpr& co, const BindContext& ctx,
+    const LogicalType& expected_type) {
   if (co.args.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "COALESCE requires at least one argument");
@@ -332,8 +332,8 @@ Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(const ast::CoalesceExpr& co,
     arg_asts.push_back(ast_arg.get());
   }
 
-  auto common_res = ResolveCommonBranchType(
-      &bound_args, arg_asts, "COALESCE", ctx.params, std::move(expected_type));
+  auto common_res = ResolveCommonBranchType(&bound_args, arg_asts, "COALESCE",
+                                            ctx.params, expected_type);
   if (!common_res.ok()) {
     return common_res.status();
   }
@@ -690,7 +690,7 @@ void PropagateParamType(BoundExpr* expr, const LogicalType& target,
       PropagateParamType(arg.get(), target, params, allow_widen);
     }
     if (c.return_type.id == TypeId::SQL_NULL) {
-      c.return_type = std::move(target);
+      c.return_type = target;
     }
     return;
   }
@@ -702,7 +702,7 @@ void PropagateParamType(BoundExpr* expr, const LogicalType& target,
     }
     PropagateParamType(c.else_expr.get(), target, params, allow_widen);
     if (c.return_type.id == TypeId::SQL_NULL) {
-      c.return_type = std::move(target);
+      c.return_type = target;
     }
   }
 }
@@ -957,19 +957,32 @@ Result<bool> TryExpandStarTarget(const ast::TargetEntry& target,
           "composite type",
           base->return_type.Name());
     }
-    const auto& fields = base->return_type.StructFields();
-    for (uint32_t i = 0; i < static_cast<uint32_t>(fields.size()); ++i) {
-      auto field_expr = MakeStructFieldExpr(
-          (i + 1 == fields.size()) ? std::move(base) : base->Clone(), i,
-          fields[i].type);
-      if (!field_expr.ok())
+    const auto fields = base->return_type.StructFields();
+    const uint32_t field_count = static_cast<uint32_t>(fields.size());
+    auto emit_field = [&](uint32_t idx,
+                          std::unique_ptr<BoundExpr> arg) -> Status {
+      auto field_expr =
+          MakeStructFieldExpr(std::move(arg), idx, fields[idx].type);
+      if (!field_expr.ok()) {
         return field_expr.status();
+      }
       out_items->push_back(BoundSelectItem{
-          fields[i].name,
+          fields[idx].name,
           std::move(field_expr.value()),
       });
       if (out_explicit_aliases != nullptr) {
         out_explicit_aliases->push_back(false);
+      }
+      return Status::Ok();
+    };
+    for (uint32_t i = 0; i + 1 < field_count; ++i) {
+      if (Status st = emit_field(i, base->Clone()); !st.ok()) {
+        return st;
+      }
+    }
+    if (field_count > 0) {
+      if (Status st = emit_field(field_count - 1, std::move(base)); !st.ok()) {
+        return st;
       }
     }
     return Status::Ok();

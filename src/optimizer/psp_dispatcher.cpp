@@ -370,18 +370,28 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
       BinaryOp norm_op = bin.op;
       LogicalType cmp_type{TypeId::INVALID};
 
-      if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
-          (param_expr = UnwrapCastParamExpr(bin.right.get())) != nullptr) {
+      const BoundColumnRefExpr* left_col = UnwrapCastColumnRef(bin.left.get());
+      const BoundParamExpr* right_param =
+          left_col != nullptr ? UnwrapCastParamExpr(bin.right.get()) : nullptr;
+      if (left_col != nullptr && right_param != nullptr) {
+        col_ref = left_col;
+        param_expr = right_param;
         col_side = bin.left.get();
         cmp_type = bin.right->return_type;
-      } else if ((param_expr = UnwrapCastParamExpr(bin.left.get())) !=
-                     nullptr &&
-                 (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
-        col_side = bin.right.get();
-        norm_op = FlipComparisonOp(bin.op);
-        cmp_type = bin.left->return_type;
       } else {
-        continue;
+        const BoundParamExpr* left_param = UnwrapCastParamExpr(bin.left.get());
+        const BoundColumnRefExpr* right_col =
+            left_param != nullptr ? UnwrapCastColumnRef(bin.right.get())
+                                  : nullptr;
+        if (left_param != nullptr && right_col != nullptr) {
+          param_expr = left_param;
+          col_ref = right_col;
+          col_side = bin.right.get();
+          norm_op = FlipComparisonOp(bin.op);
+          cmp_type = bin.left->return_type;
+        } else {
+          continue;
+        }
       }
 
       try_emit_candidate(col_ref, col_side, param_expr->param_idx, norm_op,
@@ -417,19 +427,21 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
           break;
         }
 
-        const BoundColumnRefExpr* col_ref = nullptr;
+        const BoundColumnRefExpr* col_ref = UnwrapCastColumnRef(bin.left.get());
         const BoundExpr* col_side = nullptr;
         const BoundExpr* val_side = nullptr;
-        if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr) {
+        if (col_ref != nullptr) {
           col_side = bin.left.get();
           val_side = bin.right.get();
-        } else if ((col_ref = UnwrapCastColumnRef(bin.right.get())) !=
-                   nullptr) {
-          col_side = bin.right.get();
-          val_side = bin.left.get();
         } else {
-          valid_in_list = false;
-          break;
+          col_ref = UnwrapCastColumnRef(bin.right.get());
+          if (col_ref != nullptr) {
+            col_side = bin.right.get();
+            val_side = bin.left.get();
+          } else {
+            valid_in_list = false;
+            break;
+          }
         }
 
         if (!col_ref->binding.IsValid()) {

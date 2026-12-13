@@ -76,7 +76,7 @@ char* StringHeap::AllocateBytes(size_t len) {
 
 std::string_view StringHeap::AddString(std::string_view sv) {
   if (sv.empty()) {
-    return std::string_view("", 0);
+    return std::string_view{""};
   }
   char* dst = AllocateBytes(sv.size());
   std::memcpy(dst, sv.data(), sv.size());

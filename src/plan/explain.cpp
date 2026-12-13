@@ -220,18 +220,18 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
       return fmt::format(
           "{}{}", prefix,
           FormatPhysicalExpr(u.arg.get(), input_schema,
-                             /*parenthesize=*/true, subplan_labels));
+                             /*parenthesize_compound=*/true, subplan_labels));
     }
 
     case PhysicalExprKind::BINARY: {
       const auto& b = static_cast<const PhysicalBinaryExpr&>(*expr);
       std::string out = fmt::format(
           "{} {} {}",
-          FormatPhysicalExpr(b.left.get(), input_schema, /*parenthesize=*/true,
-                             subplan_labels),
+          FormatPhysicalExpr(b.left.get(), input_schema,
+                             /*parenthesize_compound=*/true, subplan_labels),
           BinaryOpSymbol(b.op),
-          FormatPhysicalExpr(b.right.get(), input_schema, /*parenthesize=*/true,
-                             subplan_labels));
+          FormatPhysicalExpr(b.right.get(), input_schema,
+                             /*parenthesize_compound=*/true, subplan_labels));
       return parenthesize_compound ? fmt::format("({})", out) : out;
     }
 

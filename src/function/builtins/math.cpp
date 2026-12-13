@@ -826,7 +826,7 @@ Status EvalGreatestOrLeastRow(const LogicalType& /*return_type*/,
   if (!best.has_value()) {
     dst->SetNull(out_idx);
   } else {
-    dst->SetValue(out_idx, std::move(*best));
+    dst->SetValue(out_idx, *best);
   }
   return Status::Ok();
 }

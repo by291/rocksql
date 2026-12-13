@@ -173,9 +173,9 @@ Result<uint16_t> RowCodec::ReadSchemaVersion(std::string_view raw_val) {
   return binary_codec::DecodeU16Le(raw_val.data());
 }
 
-Result<Value> RowCodec::DecodeCellValue(LogicalType type,
+Result<Value> RowCodec::DecodeCellValue(const LogicalType& type,
                                         std::string_view cell) {
-  return DecodeCellPayload(std::move(type), cell);
+  return DecodeCellPayload(type, cell);
 }
 
 Result<std::vector<Value>> RowCodec::DecodeRow(
@@ -186,14 +186,14 @@ Result<std::vector<Value>> RowCodec::DecodeRow(
 
   const Status st = ForEachProjectedCell(
       raw_val, schema, projected_col_indices,
-      [&result](size_t /*out_c*/, LogicalType col_type, bool is_null,
+      [&result](size_t /*out_c*/, const LogicalType& col_type, bool is_null,
                 std::string_view cell) -> Status {
         if (is_null) {
-          result.push_back(Value::Null(std::move(col_type)));
+          result.push_back(Value::Null(col_type));
           return Status::Ok();
         }
 
-        auto decoded = DecodeCellPayload(std::move(col_type), cell);
+        auto decoded = DecodeCellPayload(col_type, cell);
         if (!decoded.ok()) {
           return decoded.status();
         }

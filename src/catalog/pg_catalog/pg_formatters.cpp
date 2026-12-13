@@ -511,8 +511,8 @@ bool IsPgRelationVisible(const CatalogView& catalog, int64_t rel_oid) {
   //    `pg_catalog` entry in `search_path` shadows user schemas after it).
   //    Shadowing checks stay strictly within the matching namespace:
   //    table/view/sequence vs index.
-  const std::vector<std::string> path =
-      catalog.ResolveEffectiveSearchPath(/*include_implicit_pg_catalog=*/false);
+  const std::vector<std::string> path = catalog.ResolveEffectiveSearchPath(
+      /*prepend_implicit_pg_catalog=*/false);
   for (const std::string& sch : path) {
     if (sch == target_schema) {
       return true;

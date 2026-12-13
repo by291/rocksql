@@ -106,19 +106,26 @@ std::optional<ColComparisonT<Traits>> ExtractColConstComparisonT(
   std::optional<Value> const_val;
   BinaryOp op = bin.op;
 
-  if ((col_ref = UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get())) !=
-          nullptr &&
-      (const_val = ResolveConstantOrSampleParam(bin.right.get(), sample_params))
-          .has_value()) {
+  const auto* left_col =
+      UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get());
+  if (left_col != nullptr) {
+    const_val = ResolveConstantOrSampleParam(bin.right.get(), sample_params);
+  }
+  if (left_col != nullptr && const_val.has_value()) {
+    col_ref = left_col;
     // `col <op> const_or_param`
-  } else if ((const_val =
-                  ResolveConstantOrSampleParam(bin.left.get(), sample_params))
-                 .has_value() &&
-             (col_ref = UnwrapCastColumnRefT<typename ET::Expr>(
-                  bin.right.get())) != nullptr) {
-    op = FlipComparisonOp(bin.op);
   } else {
-    return std::nullopt;
+    const_val = ResolveConstantOrSampleParam(bin.left.get(), sample_params);
+    const auto* right_col =
+        const_val.has_value()
+            ? UnwrapCastColumnRefT<typename ET::Expr>(bin.right.get())
+            : nullptr;
+    if (right_col != nullptr) {
+      col_ref = right_col;
+      op = FlipComparisonOp(bin.op);
+    } else {
+      return std::nullopt;
+    }
   }
 
   typename Traits::Key key{};
@@ -160,16 +167,18 @@ double EstimateSingleComparisonSelectivityT(
   if (!cmp_opt.has_value()) {
     const typename ET::ColumnRef* dyn_col = nullptr;
     BinaryOp dyn_op = bin.op;
-    if ((dyn_col = UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get())) !=
-            nullptr &&
-        !HasLocalColumnRef(bin.right.get())) {
+    const auto* left_dyn_col =
+        UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get());
+    if (left_dyn_col != nullptr && !HasLocalColumnRef(bin.right.get())) {
+      dyn_col = left_dyn_col;
       // `col <op> dynamic_expr`
-    } else if ((dyn_col = UnwrapCastColumnRefT<typename ET::Expr>(
-                    bin.right.get())) != nullptr &&
-               !HasLocalColumnRef(bin.left.get())) {
-      dyn_op = FlipComparisonOp(bin.op);
     } else {
-      dyn_col = nullptr;
+      const auto* right_dyn_col =
+          UnwrapCastColumnRefT<typename ET::Expr>(bin.right.get());
+      if (right_dyn_col != nullptr && !HasLocalColumnRef(bin.left.get())) {
+        dyn_col = right_dyn_col;
+        dyn_op = FlipComparisonOp(bin.op);
+      }
     }
 
     const ColumnStats* dyn_cs = nullptr;

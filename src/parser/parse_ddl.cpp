@@ -670,7 +670,8 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
     }
 
     case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
-      auto fk_res = ParseForeignKeyConstraint(constraint, /*inline_col=*/"");
+      auto fk_res =
+          ParseForeignKeyConstraint(constraint, /*inline_col_name=*/"");
       if (!fk_res.ok())
         return fk_res.status();
       out->foreign_keys.push_back(std::move(fk_res.value()));
@@ -1558,7 +1559,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
           }
 
           case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
-            auto fk_res = ParseForeignKeyConstraint(con, /*inline_col=*/"");
+            auto fk_res =
+                ParseForeignKeyConstraint(con, /*inline_col_name=*/"");
             if (!fk_res.ok())
               return fk_res.status();
             action.kind = ast::AlterTableActionKind::ADD_FOREIGN_KEY;

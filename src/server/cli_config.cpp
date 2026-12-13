@@ -513,7 +513,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
     };
   }
 
-  const CliParseResult env_check =
+  CliParseResult env_check =
       ValidateUnconsumedEnvVars({opt_port,
                                  opt_io_threads,
                                  opt_log_level,

@@ -113,7 +113,7 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
     }
 
     build_stage_idx = AppendPipelineStage(
-        ctx, std::move(build_pipe), std::move(build_chain.direct_deps),
+        ctx, std::move(build_pipe), build_chain.direct_deps,
         build_chain.must_run_serial || PlanNodeExprsNeedSerial(&node),
         /*is_hash_join_build=*/true);
 
@@ -257,7 +257,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
                                          g.guarded_op_idx);
         }
         build_stage_idx = AppendPipelineStage(
-            ctx, std::move(build_pipe), std::move(bc.direct_deps),
+            ctx, std::move(build_pipe), bc.direct_deps,
             bc.must_run_serial || PlanNodeExprsNeedSerial(&node),
             /*is_hash_join_build=*/false);
       }
@@ -431,9 +431,9 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
         build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
                                        g.guarded_op_idx);
       }
-      const size_t build_idx = AppendPipelineStage(
-          ctx, std::move(build_pipe), std::move(rc.direct_deps),
-          rc.must_run_serial, /*is_hash_join_build=*/false);
+      const size_t build_idx =
+          AppendPipelineStage(ctx, std::move(build_pipe), rc.direct_deps,
+                              rc.must_run_serial, /*is_hash_join_build=*/false);
 
       std::unique_ptr<PhysicalExpr> cond =
           nlj.condition ? nlj.condition->Clone() : nullptr;

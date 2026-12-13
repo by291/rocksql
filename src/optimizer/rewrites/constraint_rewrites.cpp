@@ -650,8 +650,7 @@ std::unique_ptr<LogicalPlanNode> TryEliminateFkInnerJoin(
 
   // Try both orientations: `(child=left, parent=right)` and
   // `(child=right, parent=left)`.
-  for (size_t parent_idx = 1; parent_idx < 2 || parent_idx == 0;
-       parent_idx = (parent_idx == 1) ? 0 : 2) {
+  for (size_t parent_idx : {size_t{1}, size_t{0}}) {
     const size_t child_idx = 1 - parent_idx;
     const LogicalPlanNode* child_side = join.children[child_idx].get();
     const LogicalPlanNode* parent_side = join.children[parent_idx].get();

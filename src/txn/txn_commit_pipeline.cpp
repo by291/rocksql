@@ -630,7 +630,7 @@ Status TxnManager::StageAndValidateTxnWrites(
     stage_status = flush_chunk();
   }
 
-  Status final_st = !stage_status.ok() ? std::move(stage_status) : scan_st;
+  Status final_st = !stage_status.ok() ? stage_status : scan_st;
   if (!final_st.ok()) {
     if (batch != nullptr) {
       (void)batch->RollbackToSavePoint();

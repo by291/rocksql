@@ -183,6 +183,7 @@ Status CollectProbeOperatorChunks(PhysicalOperator* probe_op,
     if (out_chunk.size() > 0) {
       out_chunks->push_back(std::move(out_chunk));
       if (res.value() == OperatorResult::HAVE_MORE_OUTPUT) {
+        out_chunk = DataChunk();
         out_chunk.Initialize(output_types, kStandardVectorSize);
       }
     }
@@ -377,10 +378,10 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
 
   return ForEachTableRowCell(
       table, raw_val, full_schema, projected_col_indices,
-      [&](size_t out_c, LogicalType col_type, bool is_null,
+      [&](size_t out_c, const LogicalType& col_type, bool is_null,
           std::string_view cell) -> Status {
-        return DecodeRowCellToVector(&dst->data(out_c), dst_row,
-                                     std::move(col_type), is_null, cell);
+        return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
+                                     is_null, cell);
       },
       [&](size_t out_c, const Value& default_val) -> Status {
         dst->data(out_c).SetValue(dst_row, default_val);
@@ -431,11 +432,10 @@ Status DecodeLiveRowColumnsToChunk(
 
   return ForEachTableRowCell(
       table, raw_val, full_schema, table_cols,
-      [&](size_t pos, LogicalType col_type, bool is_null,
+      [&](size_t pos, const LogicalType& col_type, bool is_null,
           std::string_view cell) -> Status {
         return DecodeRowCellToVector(&dst->data(targets[pos].out_col_idx),
-                                     dst_row, std::move(col_type), is_null,
-                                     cell);
+                                     dst_row, col_type, is_null, cell);
       },
       [&](size_t pos, const Value& default_val) -> Status {
         dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);

@@ -42,7 +42,7 @@ inline Result<LogicalType> UnifyArrayElementType(
     return arr_elem_type;
   }
 
-  const LogicalType common = CommonSuperType(arr_elem_type, elem_type);
+  LogicalType common = CommonSuperType(arr_elem_type, elem_type);
   if (common.id == TypeId::INVALID) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + std::string(func_name) +

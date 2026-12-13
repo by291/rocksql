@@ -291,8 +291,7 @@ Status EvalMakeStruct(const LogicalType& return_type,
     for (size_t f = 0; f < n_fields; ++f) {
       fields.push_back(arg_vecs[f].GetValue(0));
     }
-    out->SetConstant(
-        Value::MakeStruct(std::move(return_type), std::move(fields)));
+    out->SetConstant(Value::MakeStruct(return_type, std::move(fields)));
     return Status::Ok();
   }
 

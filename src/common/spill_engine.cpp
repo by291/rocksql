@@ -502,7 +502,7 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
   std::string new_disk_path;
   uint8_t stored_flag = SpillStream::kFrameFlagRaw;
   uint64_t disk_bytes = 0;
-  const Status spill_st =
+  Status spill_st =
       SpillBufferToDisk(payload.data(), raw_len, codec, &new_disk_path,
                         &stored_flag, &disk_bytes);
 

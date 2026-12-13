@@ -1343,8 +1343,9 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     // 2. `BITMAP_AND`: Multi-index intersection (distinct selective single-range
     //    candidates with `sel < 0.50`, top-2 / top-3 whose combined `AND`
     //    selectivity beats `best_single_sel * 0.50`).
-    std::vector<const IndexCandidateEval*> and_pool;
-    for (const auto& c : distinct_single_range_cands) {
+    std::vector<size_t> and_pool;
+    for (size_t idx = 0; idx < distinct_single_range_cands.size(); ++idx) {
+      const auto& c = distinct_single_range_cands[idx];
       bool all_consumed_safe = true;
       for (size_t ci = 0; ci < c.consumed.size(); ++ci) {
         if (c.consumed[ci] && ci >= first_unsafe_conjunct_idx) {
@@ -1357,14 +1358,15 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
       }
       const double sel = c.est_scan_rows / table_rows;
       if (c.consumed_count >= 1 && sel < 0.50) {
-        and_pool.push_back(&c);
+        and_pool.push_back(idx);
       }
     }
     if (and_pool.size() >= 2) {
-      std::sort(and_pool.begin(), and_pool.end(),
-                [](const IndexCandidateEval* a, const IndexCandidateEval* b) {
-                  return a->est_scan_rows < b->est_scan_rows;
-                });
+      std::sort(and_pool.begin(), and_pool.end(), [&](size_t a, size_t b) {
+        const double ra = distinct_single_range_cands[a].est_scan_rows;
+        const double rb = distinct_single_range_cands[b].est_scan_rows;
+        return ra != rb ? (ra < rb) : (a < b);
+      });
       if (and_pool.size() > 6) {
         and_pool.resize(6);
       }
@@ -1373,7 +1375,8 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
         std::vector<bool> combined_cons(conjuncts.size(), false);
         double best_single_sel = 1.0;
         for (size_t pi : idxs) {
-          const IndexCandidateEval& c = *and_pool[pi];
+          const IndexCandidateEval& c =
+              distinct_single_range_cands[and_pool[pi]];
           bool adds_new = false;
           for (size_t j = 0; j < conjuncts.size(); ++j) {
             if (j < c.consumed.size() && c.consumed[j] && !combined_cons[j]) {
@@ -1441,11 +1444,13 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
         branch_rows.reserve(idxs.size());
         branch_range_counts.reserve(idxs.size());
         for (size_t pi : idxs) {
-          IndexScanSpec sp = and_pool[pi]->spec.Clone();
+          const IndexCandidateEval& cand =
+              distinct_single_range_cands[and_pool[pi]];
+          IndexScanSpec sp = cand.spec.Clone();
           sp.is_covering = false;
           branch_range_counts.push_back(sp.ranges.size());
           branches.push_back(std::move(sp));
-          branch_rows.push_back(and_pool[pi]->est_scan_rows);
+          branch_rows.push_back(cand.est_scan_rows);
         }
 
         double est_cost = CostModel::EstimateMultiIndexScanCost(

@@ -194,7 +194,7 @@ Status TxnManager::CommitChunkedWriteStream(
   size_t flushed_intermediate = 0;
   Status stream_status = Status::Ok();
 
-  const Status scan_st = txn.write_buffer_.ForEachCommittedWrite(
+  Status scan_st = txn.write_buffer_.ForEachCommittedWrite(
       [&](std::string_view logical_key, const WriteEntry& entry,
           std::optional<uint64_t> /*recorded_conflict_ts*/) -> bool {
         // `0x03` metadata writes are staged exclusively into
@@ -699,8 +699,8 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   watermark_->Complete(commit_ts, 1);
   if (track_ssi) {
     ssi_manager_->FinalizeCommit(
-        txn->txn_id_, commit_ts, std::move(staged.written_keys_by_table),
-        ssi_prepared, /*dropped_table_ids=*/{}, staged.escalated_write_tables);
+        txn->txn_id_, commit_ts, staged.written_keys_by_table, ssi_prepared,
+        /*dropped_table_ids=*/{}, staged.escalated_write_tables);
   }
 
   if (change_stream_ != nullptr) {
@@ -1153,10 +1153,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
     watermark_->Complete(commit_ts, 1);
     if (track_ssi) {
-      ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
-                                   std::move(staged.written_keys_by_table),
-                                   ssi_prepared, ssi_whole_table_write_ids,
-                                   staged.escalated_write_tables);
+      ssi_manager_->FinalizeCommit(
+          txn->txn_id_, commit_ts, staged.written_keys_by_table, ssi_prepared,
+          ssi_whole_table_write_ids, staged.escalated_write_tables);
     }
 
     if (change_stream_ != nullptr) {

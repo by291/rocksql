@@ -158,7 +158,8 @@ struct RuntimeFilterState {
 
   // Returns true iff `type` supports exact `IN`-list deduplication via
   // `CompareNonNullPgValues`.
-  [[nodiscard]] static bool SupportsExactInList(LogicalType type) noexcept;
+  [[nodiscard]] static bool SupportsExactInList(
+      const LogicalType& type) noexcept;
 
   // Updates Min/Max bounds and exact `IN`-list (when `<= kMaxExactRfKeys`) for
   // a non-NULL single-column build key value (disables Min/Max & exact on

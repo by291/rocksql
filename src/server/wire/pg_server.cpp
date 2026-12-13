@@ -251,21 +251,23 @@ struct PgServer::Impl {
 
         asio::ip::tcp::acceptor candidate(*reactors_[0]->io_ctx);
         asio::error_code step_ec;
-        candidate.open(ep.protocol(), step_ec);
+        (void)candidate.open(ep.protocol(), step_ec);
         if (step_ec) {
           last_ec = step_ec;
           continue;
         }
 
         BestEffortSetCloexec(candidate.native_handle());
-        candidate.set_option(asio::socket_base::reuse_address(true), step_ec);
-        candidate.bind(ep, step_ec);
+        (void)candidate.set_option(asio::socket_base::reuse_address(true),
+                                   step_ec);
+        (void)candidate.bind(ep, step_ec);
         if (step_ec) {
           last_ec = step_ec;
           continue;
         }
 
-        candidate.listen(asio::socket_base::max_listen_connections, step_ec);
+        (void)candidate.listen(asio::socket_base::max_listen_connections,
+                               step_ec);
         if (step_ec) {
           last_ec = step_ec;
           continue;
@@ -422,7 +424,7 @@ struct PgServer::Impl {
 
     asio::local::stream_protocol::acceptor candidate(*reactors_[0]->io_ctx);
     asio::error_code step_ec;
-    candidate.open(asio::local::stream_protocol(), step_ec);
+    (void)candidate.open(asio::local::stream_protocol(), step_ec);
     if (step_ec) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
                             "failed to open unix socket acceptor: {}",
@@ -430,8 +432,8 @@ struct PgServer::Impl {
     }
     BestEffortSetCloexec(candidate.native_handle());
 
-    candidate.bind(asio::local::stream_protocol::endpoint(socket_path),
-                   step_ec);
+    (void)candidate.bind(asio::local::stream_protocol::endpoint(socket_path),
+                         step_ec);
     if (step_ec) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
                             "failed to bind unix socket '{}': {}", socket_path,
@@ -455,7 +457,7 @@ struct PgServer::Impl {
                             socket_path, std::strerror(chmod_err));
     }
 
-    candidate.listen(asio::socket_base::max_listen_connections, step_ec);
+    (void)candidate.listen(asio::socket_base::max_listen_connections, step_ec);
     if (step_ec) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
                             "failed to listen on unix socket '{}': {}",
@@ -551,11 +553,11 @@ struct PgServer::Impl {
   void InitiateAcceptShutdownOnReactor0() {
     if (tcp_acceptor_.has_value() && tcp_acceptor_->is_open()) {
       asio::error_code ec;
-      tcp_acceptor_->close(ec);
+      (void)tcp_acceptor_->close(ec);
     }
     if (unix_acceptor_.has_value() && unix_acceptor_->is_open()) {
       asio::error_code ec;
-      unix_acceptor_->close(ec);
+      (void)unix_acceptor_->close(ec);
     }
     MaybeDispatchClientShutdownFromReactor0();
   }
@@ -633,7 +635,7 @@ struct PgServer::Impl {
                       ReleaseConnectionSlot();
                       if (stream && stream->is_open()) {
                         asio::error_code close_ec;
-                        stream->close(close_ec);
+                        (void)stream->close(close_ec);
                       }
                       shard.MaybeReleaseWorkGuard();
                     });
@@ -696,7 +698,7 @@ struct PgServer::Impl {
       }
 
       asio::error_code opt_ec;
-      tcp_sock.set_option(asio::ip::tcp::no_delay(true), opt_ec);
+      (void)tcp_sock.set_option(asio::ip::tcp::no_delay(true), opt_ec);
 
       asio::error_code ep_ec;
       const auto remote_ep = tcp_sock.remote_endpoint(ep_ec);
@@ -1072,8 +1074,8 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
 
   auto stream = std::make_shared<wire_async::AsyncStream>(test_io);
   asio::error_code ec;
-  stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd,
-                 ec);
+  (void)stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM),
+                       dup_fd, ec);
   if (ec) {
     ::close(dup_fd);
     return;

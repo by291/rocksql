@@ -624,20 +624,21 @@ inline Status EvalFloat8Compare(BinaryOp op, const Vector& left_vec,
     uint8_t has_nan = 0;
     if (l_flat && r_flat) {
       for (size_t i = 0; i < count; ++i) {
-        has_nan |= static_cast<uint8_t>((l[i] != l[i]) | (r[i] != r[i]));
+        has_nan |= static_cast<uint8_t>(std::isnan(l[i])) |
+                   static_cast<uint8_t>(std::isnan(r[i]));
       }
     } else if (l_flat && r_const) {
       has_nan = static_cast<uint8_t>(std::isnan(r[0]));
       if (has_nan == 0) {
         for (size_t i = 0; i < count; ++i) {
-          has_nan |= static_cast<uint8_t>(l[i] != l[i]);
+          has_nan |= static_cast<uint8_t>(std::isnan(l[i]));
         }
       }
     } else if (l_const && r_flat) {
       has_nan = static_cast<uint8_t>(std::isnan(l[0]));
       if (has_nan == 0) {
         for (size_t i = 0; i < count; ++i) {
-          has_nan |= static_cast<uint8_t>(r[i] != r[i]);
+          has_nan |= static_cast<uint8_t>(std::isnan(r[i]));
         }
       }
     } else {
@@ -646,7 +647,8 @@ inline Status EvalFloat8Compare(BinaryOp op, const Vector& left_vec,
       for (size_t i = 0; i < count; ++i) {
         const double lv = l[l_sel[i]];
         const double rv = r[r_sel[i]];
-        has_nan |= static_cast<uint8_t>((lv != lv) | (rv != rv));
+        has_nan |= static_cast<uint8_t>(std::isnan(lv)) |
+                   static_cast<uint8_t>(std::isnan(rv));
       }
     }
 
@@ -1649,20 +1651,21 @@ inline Status SelectFloat8Compare(BinaryOp op, const Vector& left_vec,
     uint8_t has_nan = 0;
     if (l_flat && r_flat) {
       for (size_t i = 0; i < count; ++i) {
-        has_nan |= static_cast<uint8_t>((l[i] != l[i]) | (r[i] != r[i]));
+        has_nan |= static_cast<uint8_t>(std::isnan(l[i])) |
+                   static_cast<uint8_t>(std::isnan(r[i]));
       }
     } else if (l_flat && r_const) {
       has_nan = static_cast<uint8_t>(std::isnan(r[0]));
       if (has_nan == 0) {
         for (size_t i = 0; i < count; ++i) {
-          has_nan |= static_cast<uint8_t>(l[i] != l[i]);
+          has_nan |= static_cast<uint8_t>(std::isnan(l[i]));
         }
       }
     } else if (l_const && r_flat) {
       has_nan = static_cast<uint8_t>(std::isnan(l[0]));
       if (has_nan == 0) {
         for (size_t i = 0; i < count; ++i) {
-          has_nan |= static_cast<uint8_t>(r[i] != r[i]);
+          has_nan |= static_cast<uint8_t>(std::isnan(r[i]));
         }
       }
     } else {
@@ -1671,7 +1674,8 @@ inline Status SelectFloat8Compare(BinaryOp op, const Vector& left_vec,
       for (size_t i = 0; i < count; ++i) {
         const double lv = l[l_sel[i]];
         const double rv = r[r_sel[i]];
-        has_nan |= static_cast<uint8_t>((lv != lv) | (rv != rv));
+        has_nan |= static_cast<uint8_t>(std::isnan(lv)) |
+                   static_cast<uint8_t>(std::isnan(rv));
       }
     }
 

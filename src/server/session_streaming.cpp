@@ -298,7 +298,7 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   state->stream_exhausted = true;
   state->executor.reset();
 
-  const std::string command_tag = session_detail::FormatPlanCommandTag(
+  std::string command_tag = session_detail::FormatPlanCommandTag(
       /*root=*/nullptr, state->bound_kind, dml_affected,
       state->total_rows_emitted);
 

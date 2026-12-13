@@ -134,10 +134,11 @@ namespace pb = ::rocksql::columnar::pb;
   uint64_t running = 0;
   binary_codec::AppendU32Le(out, 0);
 
+  static_assert(pax_detail::kMaxMiniBlockUncompressedBytes <=
+                std::numeric_limits<uint32_t>::max());
   for (uint32_t i = 0; i < n; ++i) {
     running += SliceVarlenAt(slice, local_indices[i]).size();
-    if (running > pax_detail::kMaxMiniBlockUncompressedBytes ||
-        running > std::numeric_limits<uint32_t>::max()) {
+    if (running > pax_detail::kMaxMiniBlockUncompressedBytes) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
           "PAX encode: varlen Mini-Block payload {} bytes exceeds ceiling {}",

@@ -148,7 +148,7 @@ Status MaterializeCteAnchorProducer(const PhysicalCteAnchorNode& anchor,
   }
 
   const size_t prod_idx = AppendPipelineStage(
-      ctx, std::move(prod_pipe), std::move(pc.direct_deps), pc.must_run_serial,
+      ctx, std::move(prod_pipe), pc.direct_deps, pc.must_run_serial,
       /*is_hash_join_build=*/false);
   if (ctx.dag != nullptr) {
     ctx.dag->cte_producer_stage[anchor.cte_id] = prod_idx;
@@ -200,8 +200,8 @@ Result<LoweredChain> LowerSetOpOrCteOrDmlNode(const PhysicalPlanNode& node,
                                           g.guarded_op_idx);
         }
         const size_t b_idx = AppendPipelineStage(
-            ctx, std::move(branch_pipe), std::move(bc.direct_deps),
-            bc.must_run_serial, /*is_hash_join_build=*/false);
+            ctx, std::move(branch_pipe), bc.direct_deps, bc.must_run_serial,
+            /*is_hash_join_build=*/false);
         AddUniqueDep(&out.direct_deps, b_idx);
       }
 
@@ -254,8 +254,8 @@ Result<LoweredChain> LowerSetOpOrCteOrDmlNode(const PhysicalPlanNode& node,
                                           g.guarded_op_idx);
         }
         const size_t b_idx = AppendPipelineStage(
-            ctx, std::move(branch_pipe), std::move(bc.direct_deps),
-            bc.must_run_serial, /*is_hash_join_build=*/false);
+            ctx, std::move(branch_pipe), bc.direct_deps, bc.must_run_serial,
+            /*is_hash_join_build=*/false);
         if (branch == 0) {
           left_stage_idx = b_idx;
         } else {

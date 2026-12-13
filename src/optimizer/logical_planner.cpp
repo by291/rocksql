@@ -1483,15 +1483,16 @@ void BuildWindowStage(PostAggStageResult* stage) {
     if (w == nullptr) {
       continue;
     }
-    bool placed = false;
+    WindowGroup* matched = nullptr;
     for (WindowGroup& g : groups) {
       if (WindowSpecMatches(*g.windows[0], *w)) {
-        g.windows.push_back(std::move(w));
-        placed = true;
+        matched = &g;
         break;
       }
     }
-    if (!placed) {
+    if (matched != nullptr) {
+      matched->windows.push_back(std::move(w));
+    } else {
       WindowGroup g;
       g.part_size = w->partition_by.size();
       g.order_size = w->order_by.size();

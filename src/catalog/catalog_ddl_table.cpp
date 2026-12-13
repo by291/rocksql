@@ -312,11 +312,11 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     }
 
     IndexCatalogEntry idx_entry{
-        iid_res.value(),         new_entry.table_id,
-        new_entry.schema_name,   std::move(idx_name),
-        /*is_unique=*/true,      std::move(key_cols),
-        /*created_commit_ts=*/0,
-        /*is_constraint=*/true,
+        iid_res.value(),       new_entry.table_id,
+        new_entry.schema_name, std::move(idx_name),
+        /*unique=*/true,       std::move(key_cols),
+        /*created_ts=*/0,
+        /*constraint=*/true,
     };
     idx_entry.pending_commit_ts_stamp = true;
     new_entry.indexes.push_back(std::move(idx_entry));
@@ -503,8 +503,8 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   }
 
   for (size_t i = 0; i < owned_sequences.size(); ++i) {
-    if (Status st = txn->ApplyMetaPut(std::move(seq_pbs[i].first),
-                                      std::move(seq_pbs[i].second));
+    if (Status st =
+            txn->ApplyMetaPut(seq_pbs[i].first, std::move(seq_pbs[i].second));
         !st.ok()) {
       return st;
     }

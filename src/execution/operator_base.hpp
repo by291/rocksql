@@ -213,7 +213,8 @@ class PhysicalSource {
   }
 
   [[nodiscard]] virtual std::unique_ptr<PhysicalSource> CreateWorkerSource(
-      std::shared_ptr<GlobalSourceState> /*global_state*/,
+      std::shared_ptr<GlobalSourceState> /*global_state*/
+      ,  // NOLINT(performance-unnecessary-value-param)
       uint32_t /*worker_id*/) const {
     return nullptr;
   }
@@ -396,6 +397,10 @@ class PhysicalSink {
 // `DISTINCT`, `TopNSink` with `LIMIT 0`).
 template <typename Derived, SinkKind K>
 class ParallelSinkBase : public PhysicalSink {
+ private:
+  friend Derived;
+  ParallelSinkBase() = default;
+
  public:
   [[nodiscard]] SinkKind Kind() const noexcept final { return K; }
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }

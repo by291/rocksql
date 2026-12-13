@@ -189,7 +189,8 @@ void AppendCellPayload(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> DecodeCellPayload(LogicalType type, std::string_view cell) {
+Result<Value> DecodeCellPayload(const LogicalType& type,
+                                std::string_view cell) {
   switch (type.id) {
     case TypeId::BOOLEAN: {
       if (cell.size() != 1) {
@@ -302,7 +303,7 @@ Result<Value> DecodeCellPayload(LogicalType type, std::string_view cell) {
 
     case TypeId::ARRAY:
     case TypeId::STRUCT:
-      return DecodeCompositeCell(std::move(type), cell);
+      return DecodeCompositeCell(type, cell);
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

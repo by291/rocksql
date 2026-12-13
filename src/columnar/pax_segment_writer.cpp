@@ -138,7 +138,7 @@ PaxSegmentWriter::PaxSegmentWriter(
     : table_(std::move(table)),
       segment_id_(segment_id),
       output_path_(std::move(output_path)),
-      options_(std::move(options)),
+      options_(options),
       memory_pool_(memory_pool) {
   if (options_.row_group_target_rows == 0) {
     options_.row_group_target_rows = kDefaultRowGroupRows;

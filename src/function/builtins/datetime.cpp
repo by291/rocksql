@@ -379,19 +379,23 @@ Result<double> ExtractFromInterval(std::string_view field,
   const int64_t seconds = rem_after_h % 60;
 
   if (field == "millennium" || field == "millennia" || field == "mils") {
-    return static_cast<double>(years / 1000);
+    const int64_t millennium = years / 1000;
+    return static_cast<double>(millennium);
   }
   if (field == "century" || field == "centuries" || field == "c") {
-    return static_cast<double>(years / 100);
+    const int64_t century = years / 100;
+    return static_cast<double>(century);
   }
   if (field == "decade" || field == "decades" || field == "dec") {
-    return static_cast<double>(years / 10);
+    const int64_t decade = years / 10;
+    return static_cast<double>(decade);
   }
   if (field == "year" || field == "years" || field == "y") {
     return static_cast<double>(years);
   }
   if (field == "quarter") {
-    return static_cast<double>(rem_months / 3 + 1);
+    const int64_t quarter = rem_months / 3 + 1;
+    return static_cast<double>(quarter);
   }
   if (field == "month" || field == "months" || field == "mon" ||
       field == "mons") {
@@ -443,7 +447,8 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
     return static_cast<double>(PgCentury(d.year));
   }
   if (field == "decade" || field == "decades" || field == "dec") {
-    return static_cast<double>(pg_year / 10);
+    const int64_t decade = pg_year / 10;
+    return static_cast<double>(decade);
   }
   if (field == "year" || field == "years" || field == "y") {
     return static_cast<double>(pg_year);
@@ -453,7 +458,8 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
     return static_cast<double>((iso_y <= 0) ? (iso_y - 1) : iso_y);
   }
   if (field == "quarter") {
-    return static_cast<double>((d.month - 1) / 3 + 1);
+    const int32_t quarter = (d.month - 1) / 3 + 1;
+    return static_cast<double>(quarter);
   }
   if (field == "month" || field == "months" || field == "mon" ||
       field == "mons") {
@@ -509,7 +515,8 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
           SqlState::INVALID_PARAMETER_VALUE,
           "timestamp units \"timezone_hour\" not supported without time zone");
     }
-    return static_cast<double>(utc_offset_sec / 3600);
+    const int32_t tz_hour = utc_offset_sec / 3600;
+    return static_cast<double>(tz_hour);
   }
   if (field == "timezone_minute") {
     if (!has_tz) {
@@ -518,7 +525,8 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
           "timestamp units \"timezone_minute\" not supported without time "
           "zone");
     }
-    return static_cast<double>((utc_offset_sec % 3600) / 60);
+    const int32_t tz_min = (utc_offset_sec % 3600) / 60;
+    return static_cast<double>(tz_min);
   }
 
   return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,

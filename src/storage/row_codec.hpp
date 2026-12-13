@@ -381,14 +381,14 @@ class RowCodec {
     const Status st = ForEachProjectedCellWithEvolution(
         raw_val, current_schema_version, current_schema,
         std::forward<VersionLookupFn>(version_lookup_fn), projected_col_indices,
-        [&result](size_t /*out_c*/, LogicalType col_type, bool is_null,
+        [&result](size_t /*out_c*/, const LogicalType& col_type, bool is_null,
                   std::string_view cell) -> Status {
           if (is_null) {
-            result.push_back(Value::Null(std::move(col_type)));
+            result.push_back(Value::Null(col_type));
             return Status::Ok();
           }
 
-          auto decoded = DecodeCellValue(std::move(col_type), cell);
+          auto decoded = DecodeCellValue(col_type, cell);
           if (!decoded.ok()) {
             return decoded.status();
           }
@@ -410,7 +410,7 @@ class RowCodec {
  private:
   // Out-of-line bridge to `common/types/composite_codec.hpp` so `row_codec.hpp` stays
   // lightweight without pulling composite decoder headers into every caller.
-  [[nodiscard]] static Result<Value> DecodeCellValue(LogicalType type,
+  [[nodiscard]] static Result<Value> DecodeCellValue(const LogicalType& type,
                                                      std::string_view cell);
 };
 

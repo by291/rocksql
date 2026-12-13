@@ -188,13 +188,9 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   const uint32_t assigned_index_id = iid_res.value();
 
   IndexCatalogEntry new_index{
-      assigned_index_id,
-      old_table_ptr->table_id,
-      old_table_ptr->schema_name,
-      req.index_name,
-      req.is_unique,
-      req.key_columns,
-      /*created_commit_ts=*/0,
+      assigned_index_id, old_table_ptr->table_id, old_table_ptr->schema_name,
+      req.index_name,    req.is_unique,           req.key_columns,
+      /*created_ts=*/0,
   };
   new_index.pending_commit_ts_stamp = true;
 

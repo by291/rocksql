@@ -199,7 +199,7 @@ class SsiManager {
   // succeeds and `visible_ts_` is published.
   void FinalizeCommit(
       uint64_t txn_id, uint64_t commit_ts,
-      std::unordered_map<uint32_t, std::vector<std::string>>
+      const std::unordered_map<uint32_t, std::vector<std::string>>&
           written_keys_by_table,
       const SsiPreparedCommit& prepared,
       const std::unordered_set<uint32_t>& dropped_table_ids = {},

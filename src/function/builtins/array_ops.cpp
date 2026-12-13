@@ -243,8 +243,7 @@ Status EvalMakeArray(const LogicalType& return_type,
     for (size_t k = 0; k < n_elems; ++k) {
       elems.push_back(arg_vecs[k].GetValue(0));
     }
-    out->SetConstant(
-        Value::MakeArray(std::move(return_type), std::move(elems)));
+    out->SetConstant(Value::MakeArray(return_type, std::move(elems)));
     return Status::Ok();
   }
 

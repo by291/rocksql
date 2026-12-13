@@ -885,10 +885,11 @@ Status HashJoinBuildSink::Finalize() {
                                       exec_ctx_,
                                       state_->tracker.EffectiveWorkMemBytes());
         }
+        const uint32_t filter_id = rf->filter_id;
         rf->total_build_rows = state_->total_build_rows;
         rf->FinalizeExactOrBitset();
         rf->published = true;
-        exec_ctx_->state.runtime_filters->Publish(rf->filter_id, std::move(rf));
+        exec_ctx_->state.runtime_filters->Publish(filter_id, std::move(rf));
       }
     } else if (state_->build_tuples != nullptr) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();

@@ -1008,8 +1008,8 @@ Status HandleSetOrResetRelOptions(
       flags.retired_columnar_replica_ids.push_back(old_rid);
     }
 
-    if (Status st = catalog->StageTableMutationInTxn(
-            txn, std::move(table_for_backfill), flags);
+    if (Status st =
+            catalog->StageTableMutationInTxn(txn, table_for_backfill, flags);
         !st.ok()) {
       return st;
     }

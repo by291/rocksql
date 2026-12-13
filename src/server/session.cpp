@@ -182,8 +182,8 @@ bool IsLockFreeExpr(const ast::Expr* expr,
       // can never silently bypass `DEFERRABLE` checks.
       const ScalarFunction* fn =
           FunctionRegistry::Instance().LookupScalar(fc.func_name);
-      return !(fn != nullptr &&
-               fn->volatility == FunctionVolatility::CATALOG_DEPENDENT);
+      return fn == nullptr ||
+             fn->volatility != FunctionVolatility::CATALOG_DEPENDENT;
     }
 
     if (node.kind == ast::ExprKind::SUBQUERY) {

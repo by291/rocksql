@@ -148,7 +148,7 @@ Result<LogicalType> ResolveCommonType(std::span<const BoundArgInfo> args,
   }
 
   if (common.id == TypeId::SQL_NULL && has_fallback) {
-    common = std::move(fallback_expected);
+    common = fallback_expected;
   }
 
   return common;

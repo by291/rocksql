@@ -241,7 +241,7 @@ class Catalog final : public TxnCommitParticipant {
                                          bool if_exists, Transaction* txn);
 
   [[nodiscard]] Status StageTableMutationInTxn(
-      Transaction* txn, std::shared_ptr<const TableCatalogEntry> updated,
+      Transaction* txn, const std::shared_ptr<const TableCatalogEntry>& updated,
       const TableOverlayMutationFlags& flags);
 
   [[nodiscard]] Result<uint32_t> AllocateIndexId();

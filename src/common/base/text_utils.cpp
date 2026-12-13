@@ -524,13 +524,12 @@ std::optional<std::string_view> CompiledPosixRegex::ExtractSubstring(
   // `RE2::Match`: per `re2/re2.h`, passing `absl::string_view(nullptr, 0)`
   // makes RE2 set `submatch[i].data() = nullptr` even for valid zero-length
   // matches on `""`, making them indistinguishable from unmatched capturing
-  // groups. With a non-null zero-length slice, matched empty substrings yield
-  // `selected.data() == &kEmptyTextAnchor` (returning `""`), whereas
-  // non-participating capturing groups still yield `selected.data() == nullptr`
-  // (returning `std::nullopt` / SQL NULL).
-  static constexpr char kEmptyTextAnchor = '\0';
+  // groups. With a non-null zero-length slice (`absl::string_view{""}`),
+  // matched empty substrings yield a non-null `selected.data()` (returning
+  // `""`), whereas non-participating capturing groups still yield
+  // `selected.data() == nullptr` (returning `std::nullopt` / SQL NULL).
   const absl::string_view sv =
-      text.empty() ? absl::string_view(&kEmptyTextAnchor, 0)
+      text.empty() ? absl::string_view{""}
                    : absl::string_view(text.data(), text.size());
   const bool has_group = (impl_->re.NumberOfCapturingGroups() >= 1);
   absl::string_view groups[2];
@@ -548,7 +547,7 @@ std::optional<std::string_view> CompiledPosixRegex::ExtractSubstring(
   if (selected.data() == nullptr) {
     return std::nullopt;
   }
-  return selected.empty() ? std::string_view("", 0)
+  return selected.empty() ? std::string_view{""}
                           : std::string_view(selected.data(), selected.size());
 }
 

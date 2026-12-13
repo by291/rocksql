@@ -562,8 +562,8 @@ bool RuntimeFilterState::SupportsMinMax(const LogicalType& type) noexcept {
   return false;
 }
 
-bool RuntimeFilterState::SupportsExactInList(LogicalType type) noexcept {
-  return SupportsMinMax(std::move(type));
+bool RuntimeFilterState::SupportsExactInList(const LogicalType& type) noexcept {
+  return SupportsMinMax(type);
 }
 
 void RuntimeFilterState::RecordNonNullValue(const Value& val) {

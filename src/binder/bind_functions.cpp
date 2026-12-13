@@ -295,7 +295,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
 
     FunctionBindInput input;
     input.func_name = fc.func_name;
-    input.expected_type = std::move(expected_type);
+    input.expected_type = expected_type;
     input.is_star = true;
 
     auto resolved_res = agg_fn.resolve(agg_fn, input);

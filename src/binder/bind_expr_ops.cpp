@@ -662,7 +662,7 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
   if (common.id == TypeId::NUMERIC &&
       (op == ast::BinaryOp::MUL || op == ast::BinaryOp::DIV)) {
     auto to_numeric_operand = [](std::unique_ptr<BoundExpr> operand,
-                                 LogicalType fallback) {
+                                 const LogicalType& fallback) {
       const LogicalType t = operand->return_type;
       if (t.id == TypeId::NUMERIC) {
         if (t.precision == 0 && t.scale == 0) {
@@ -676,7 +676,7 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
       if (t.id == TypeId::INT8) {
         return EnsureCast(std::move(operand), LogicalType::Numeric(19, 0));
       }
-      return EnsureCast(std::move(operand), std::move(fallback));
+      return EnsureCast(std::move(operand), fallback);
     };
 
     const LogicalType peer_num =
@@ -976,27 +976,29 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
       };
 
       if (lt == TypeId::ARRAY && rt == TypeId::SQL_NULL) {
+        const LogicalType arr_type = lhs->return_type;
         if (bin.right->kind == ast::ExprKind::PARAM) {
-          PropagateParamType(rhs.get(), lhs->return_type, ctx.params, false);
-          rhs = EnsureCast(std::move(rhs), lhs->return_type);
-          return make_arr_call("array_cat", lhs->return_type, std::move(lhs),
+          PropagateParamType(rhs.get(), arr_type, ctx.params, false);
+          rhs = EnsureCast(std::move(rhs), arr_type);
+          return make_arr_call("array_cat", arr_type, std::move(lhs),
                                std::move(rhs));
         }
-        const LogicalType elem_t = lhs->return_type.ArrayElemType();
+        const LogicalType& elem_t = arr_type.ArrayElemType();
         rhs = EnsureCast(std::move(rhs), elem_t);
-        return make_arr_call("array_append", lhs->return_type, std::move(lhs),
+        return make_arr_call("array_append", arr_type, std::move(lhs),
                              std::move(rhs));
       }
       if (lt == TypeId::SQL_NULL && rt == TypeId::ARRAY) {
+        const LogicalType arr_type = rhs->return_type;
         if (bin.left->kind == ast::ExprKind::PARAM) {
-          PropagateParamType(lhs.get(), rhs->return_type, ctx.params, false);
-          lhs = EnsureCast(std::move(lhs), rhs->return_type);
-          return make_arr_call("array_cat", rhs->return_type, std::move(lhs),
+          PropagateParamType(lhs.get(), arr_type, ctx.params, false);
+          lhs = EnsureCast(std::move(lhs), arr_type);
+          return make_arr_call("array_cat", arr_type, std::move(lhs),
                                std::move(rhs));
         }
-        const LogicalType elem_t = rhs->return_type.ArrayElemType();
+        const LogicalType& elem_t = arr_type.ArrayElemType();
         lhs = EnsureCast(std::move(lhs), elem_t);
-        return make_arr_call("array_prepend", rhs->return_type, std::move(lhs),
+        return make_arr_call("array_prepend", arr_type, std::move(lhs),
                              std::move(rhs));
       }
       if (lt == TypeId::ARRAY && rt == TypeId::ARRAY) {

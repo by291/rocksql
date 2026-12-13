@@ -250,16 +250,17 @@ Status SortedSpillFile::AppendSortedRun(
     return st;
   }
 
+  const uint64_t run_start_offset = run.start_offset;
   run.max_key = std::move(prev_key);
   run.end_offset = cur_offset;
   total_disk_bytes_ = cur_offset;
   runs_.push_back(std::move(run));
 
-  if (engine_ != nullptr && cur_offset > run.start_offset) {
-    const uint64_t written = cur_offset - run.start_offset;
+  if (engine_ != nullptr && cur_offset > run_start_offset) {
+    const uint64_t written = cur_offset - run_start_offset;
     engine_->RecordSpillWrite(written, written);
   }
-  if (mem_pool_ != nullptr && cur_offset > run.start_offset) {
+  if (mem_pool_ != nullptr && cur_offset > run_start_offset) {
     if (const auto& qpool = mem_pool_->QueryPool(); qpool != nullptr) {
       qpool->MarkSpilled();
     }
@@ -373,7 +374,7 @@ Status SortedSpillFile::CompactRuns(
   std::string merged_key;
   std::string merged_val;
 
-  const Status append_st = compacted.AppendSortedRun(
+  Status append_st = compacted.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         while (cursor.Valid()) {
           merged_key.assign(cursor.Key());
@@ -1063,7 +1064,7 @@ Status UndoSpillLog::PopChunk(std::string* out_chunk,
     }
   }
 
-  const Status trunc_st = io_detail::FtruncateAll(fd_, meta.offset);
+  Status trunc_st = io_detail::FtruncateAll(fd_, meta.offset);
   if (!trunc_st.ok()) {
     return trunc_st;
   }

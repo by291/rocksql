@@ -371,10 +371,10 @@ TxnWriteBuffer::Iterator::~Iterator() noexcept {
 TxnWriteBuffer::Iterator::Iterator(Iterator&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       dir_(other.dir_),
-      cur_(std::move(other.cur_)),
-      end_(std::move(other.end_)),
-      rcur_(std::move(other.rcur_)),
-      rend_(std::move(other.rend_)),
+      cur_(other.cur_),
+      end_(other.end_),
+      rcur_(other.rcur_),
+      rend_(other.rend_),
       end_key_(std::move(other.end_key_)),
       merge_(std::move(other.merge_)),
       valid_(std::exchange(other.valid_, false)),
@@ -390,10 +390,10 @@ TxnWriteBuffer::Iterator& TxnWriteBuffer::Iterator::operator=(
   }
   owner_ = std::exchange(other.owner_, nullptr);
   dir_ = other.dir_;
-  cur_ = std::move(other.cur_);
-  end_ = std::move(other.end_);
-  rcur_ = std::move(other.rcur_);
-  rend_ = std::move(other.rend_);
+  cur_ = other.cur_;
+  end_ = other.end_;
+  rcur_ = other.rcur_;
+  rend_ = other.rend_;
   end_key_ = std::move(other.end_key_);
   merge_ = std::move(other.merge_);
   valid_ = std::exchange(other.valid_, false);
@@ -770,7 +770,7 @@ Status TxnWriteBuffer::FlushStmt() {
 
   auto it = stmt_mem_.begin();
   std::string encoded_val;
-  const Status append_st = stmt_spill_.AppendSortedRun(
+  Status append_st = stmt_spill_.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         if (it == stmt_mem_.end()) {
           return false;
@@ -792,7 +792,7 @@ Status TxnWriteBuffer::FlushStmt() {
 
   if (stmt_spill_.RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
     Status compact_err = Status::Ok();
-    const Status compact_st =
+    Status compact_st =
         stmt_spill_.CompactRuns([&](std::string_view existing_val,
                                     std::string_view newer_val) -> std::string {
           WriteEntry existing;
@@ -831,7 +831,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
 
   auto it = stmt_conflict_ts_overrides_.begin();
   std::string encoded_val;
-  const Status append_st = stmt_override_spill_.AppendSortedRun(
+  Status append_st = stmt_override_spill_.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         if (it == stmt_conflict_ts_overrides_.end()) {
           return false;
@@ -854,7 +854,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
   if (stmt_override_spill_.RunCount() >=
       SortedSpillFile::kMaxRunsBeforeCompaction) {
     Status compact_err = Status::Ok();
-    const Status compact_st = stmt_override_spill_.CompactRuns(
+    Status compact_st = stmt_override_spill_.CompactRuns(
         [&](std::string_view existing_val,
             std::string_view newer_val) -> std::string {
           if (existing_val.size() != sizeof(uint64_t) ||
@@ -889,7 +889,7 @@ Status TxnWriteBuffer::FlushCommitted() {
 
   auto it = committed_mem_.begin();
   std::string encoded_val;
-  const Status append_st = committed_spill_.AppendSortedRun(
+  Status append_st = committed_spill_.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
         if (it == committed_mem_.end()) {
           return false;
@@ -915,7 +915,7 @@ Status TxnWriteBuffer::FlushCommitted() {
     // runs and `CompactRuns` merges ALL runs into one, newest wins (`merge_fn =
     // nullptr`) and `ERASED` markers can be stripped completely (`drop_fn`).
     Status compact_err = Status::Ok();
-    const Status compact_st = committed_spill_.CompactRuns(
+    Status compact_st = committed_spill_.CompactRuns(
         /*merge_fn=*/nullptr,
         /*drop_fn=*/[&](std::string_view val) -> bool {
           CommittedEntryKind kind{};

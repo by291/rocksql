@@ -203,9 +203,9 @@ class Transaction {
   // Applies a `KeyCodec::kMetaPrefix (0x03)` catalog Put or Delete directly
   // into `write_buffer_`'s committed tier (with automatic savepoint undo
   // recording). Rejects `READ_ONLY` transactions with SQLSTATE 25006.
-  [[nodiscard]] Status ApplyMetaPut(std::string logical_key,
+  [[nodiscard]] Status ApplyMetaPut(const std::string& logical_key,
                                     std::string encoded_value);
-  [[nodiscard]] Status ApplyMetaDelete(std::string logical_key);
+  [[nodiscard]] Status ApplyMetaDelete(const std::string& logical_key);
 
   [[nodiscard]] bool HasMetaWrites() const noexcept {
     return write_buffer_.HasMetaWrites();

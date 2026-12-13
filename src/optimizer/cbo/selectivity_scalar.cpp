@@ -621,7 +621,7 @@ double HistCdf(std::span<const Value> bounds,
 // Unified MCV-aware equality selectivity `col = constant` shared across
 // physical filters, logical filters, and `EstimateSingleRangeSelectivity`.
 double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
-                                         LogicalType col_type,
+                                         const LogicalType& col_type,
                                          const Value& constant,
                                          double table_rows) {
   if (constant.IsNull()) {
@@ -633,8 +633,8 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
     return 0.0;
   }
 
-  const CoercedStatComparison coerced = CoerceConstantToColumnTypeForStats(
-      constant, std::move(col_type), BinaryOp::EQ);
+  const CoercedStatComparison coerced =
+      CoerceConstantToColumnTypeForStats(constant, col_type, BinaryOp::EQ);
   if (coerced.kind == CoercedStatComparison::Kind::ALWAYS_FALSE) {
     return 0.0;
   }

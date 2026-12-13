@@ -57,7 +57,7 @@ Status EvalParam(const PhysicalParamExpr& param, const DataChunk& chunk,
         out->Reset(0);
         return Status::Ok();
       }
-      out->SetConstant(std::move(rescaled.value()));
+      out->SetConstant(rescaled.value());
       return Status::Ok();
     }
     return Status::Error(SqlState::UNDEFINED_FUNCTION,

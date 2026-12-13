@@ -460,7 +460,7 @@ void DecodePlainVarlenBytes(const pax_detail::ParsedVarlenPlain& parsed,
             : pax_detail::LoadU32Le(parsed.offsets_ptr +
                                     static_cast<size_t>(out_n) * 4u);
     if (copy_bytes == 0) {
-      std::fill_n(str_dst, out_n, std::string_view("", 0));
+      std::fill_n(str_dst, out_n, std::string_view{""});
       return;
     }
 

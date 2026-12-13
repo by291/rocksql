@@ -572,18 +572,19 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         KeyCodec::EncodeTableLogicalKey(write_sid, proposed_pk_vals);
   }
 
-  std::vector<const IndexCatalogEntry*> sorted_unique_indexes;
-  for (const IndexCatalogEntry& idx : table_->indexes) {
-    if (idx.is_unique) {
-      sorted_unique_indexes.push_back(&idx);
+  std::vector<size_t> sorted_unique_index_positions;
+  for (size_t i = 0; i < table_->indexes.size(); ++i) {
+    if (table_->indexes[i].is_unique) {
+      sorted_unique_index_positions.push_back(i);
     }
   }
-  std::sort(sorted_unique_indexes.begin(), sorted_unique_indexes.end(),
-            [](const IndexCatalogEntry* a, const IndexCatalogEntry* b) {
-              return a->index_id < b->index_id;
+  std::sort(sorted_unique_index_positions.begin(),
+            sorted_unique_index_positions.end(), [this](size_t a, size_t b) {
+              return table_->indexes[a].index_id < table_->indexes[b].index_id;
             });
 
-  for (const IndexCatalogEntry* idx : sorted_unique_indexes) {
+  for (size_t idx_pos : sorted_unique_index_positions) {
+    const IndexCatalogEntry* idx = &table_->indexes[idx_pos];
     std::vector<Value> idx_vals;
     std::vector<bool> idx_desc;
     idx_vals.reserve(idx->key_columns.size());
@@ -1030,18 +1031,19 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       std::vector<StagedIndexMutation> idx_muts;
       idx_muts.reserve(table_->indexes.size());
 
-      std::vector<const IndexCatalogEntry*> sorted_all_indexes;
-      sorted_all_indexes.reserve(table_->indexes.size());
-      for (const IndexCatalogEntry& idx : table_->indexes) {
-        sorted_all_indexes.push_back(&idx);
+      std::vector<size_t> sorted_all_index_positions;
+      sorted_all_index_positions.reserve(table_->indexes.size());
+      for (size_t i = 0; i < table_->indexes.size(); ++i) {
+        sorted_all_index_positions.push_back(i);
       }
-      std::sort(sorted_all_indexes.begin(), sorted_all_indexes.end(),
-                [](const IndexCatalogEntry* a, const IndexCatalogEntry* b) {
-                  return a->index_id < b->index_id;
+      std::sort(sorted_all_index_positions.begin(),
+                sorted_all_index_positions.end(), [this](size_t a, size_t b) {
+                  return table_->indexes[a].index_id <
+                         table_->indexes[b].index_id;
                 });
 
-      for (const IndexCatalogEntry* idx_ptr : sorted_all_indexes) {
-        const IndexCatalogEntry& idx = *idx_ptr;
+      for (size_t idx_pos : sorted_all_index_positions) {
+        const IndexCatalogEntry& idx = table_->indexes[idx_pos];
         detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
             write_sid, idx, existing_full_row, old_pk_vals);
         detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(

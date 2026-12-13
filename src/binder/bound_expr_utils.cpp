@@ -521,10 +521,10 @@ bool BoundCteDefEqualsImpl(const BoundCteDef& a, const BoundCteDef& b,
       return false;
     }
   }
-  return !(!NullableBoundExprEqualsImpl(a.recursive_limit.get(),
-                                        b.recursive_limit.get(), rec_env) ||
-           !NullableBoundExprEqualsImpl(a.recursive_offset.get(),
-                                        b.recursive_offset.get(), rec_env));
+  return NullableBoundExprEqualsImpl(a.recursive_limit.get(),
+                                     b.recursive_limit.get(), rec_env) &&
+         NullableBoundExprEqualsImpl(a.recursive_offset.get(),
+                                     b.recursive_offset.get(), rec_env);
 }
 
 bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
@@ -645,8 +645,8 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
     }
   }
 
-  return !(!NullableBoundExprEqualsImpl(a.limit.get(), b.limit.get(), env) ||
-           !NullableBoundExprEqualsImpl(a.offset.get(), b.offset.get(), env));
+  return NullableBoundExprEqualsImpl(a.limit.get(), b.limit.get(), env) &&
+         NullableBoundExprEqualsImpl(a.offset.get(), b.offset.get(), env);
 }
 
 bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,

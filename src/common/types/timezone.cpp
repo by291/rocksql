@@ -595,10 +595,10 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
 }
 
 bool IsSafeZoneName(std::string_view name) noexcept {
-  return !(name.empty() || name.size() > 128 || name.front() == '/' ||
-           name.front() == '\\' || name.find('\0') != std::string_view::npos ||
-           name.find("..") != std::string_view::npos ||
-           name.find('\\') != std::string_view::npos);
+  return !name.empty() && name.size() <= 128 && name.front() != '/' &&
+         name.front() != '\\' && name.find('\0') == std::string_view::npos &&
+         name.find("..") == std::string_view::npos &&
+         name.find('\\') == std::string_view::npos;
 }
 
 std::shared_ptr<const TimeZoneSpec> TryLoadSystemTzif(

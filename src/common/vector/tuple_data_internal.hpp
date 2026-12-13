@@ -38,13 +38,13 @@ namespace rocksql::tuple_data_detail {
 template <typename T>
 [[nodiscard]] inline T ReadPod(const uint8_t* ptr) noexcept {
   T value;
-  std::memcpy(&value, ptr, sizeof(T));
+  std::memcpy(static_cast<void*>(&value), ptr, sizeof(T));
   return value;
 }
 
 template <typename T>
 inline void WritePod(uint8_t* ptr, const T& value) noexcept {
-  std::memcpy(ptr, &value, sizeof(T));
+  std::memcpy(ptr, static_cast<const void*>(&value), sizeof(T));
 }
 
 // Encodes/decodes little-endian `uint32_t` for binary spill serialization.

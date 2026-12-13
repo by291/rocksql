@@ -66,7 +66,7 @@ void PropagateInsertSelectParamType(BoundSelect* sel, size_t col_idx,
     // the propagated target type so downstream validation and planning match.
     if ((!sel->values_rows.empty() || sel->set_op != ast::SetOpKind::NONE) &&
         sel->select_list[col_idx].expr->return_type.id == TypeId::SQL_NULL) {
-      sel->select_list[col_idx].expr->return_type = std::move(target_type);
+      sel->select_list[col_idx].expr->return_type = target_type;
     }
   }
 }

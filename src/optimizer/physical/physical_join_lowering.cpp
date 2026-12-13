@@ -1233,7 +1233,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   bool default_spilled = false;
   (void)CostModel::EstimateHashJoinStepCost(
       join.join_type, l_base_est, r_base_est, hash_est.rows, cost_params,
-      &join_ctx, /*forced_build_is_left=*/std::nullopt, &default_build_is_left,
+      &join_ctx, /*forced_left_is_build=*/std::nullopt, &default_build_is_left,
       &default_spilled);
 
   std::vector<bool> legal_hash_orientations;

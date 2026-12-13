@@ -1166,7 +1166,7 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   // cleanly transitions to `WriteIntent::UPDATE_OR_DELETE`.
   // Note: copy keys instead of moving out of `plan` so in-memory `plans_mem_`
   // retains intact `old_pk_key` / `old_idx` comparisons during Step C2.
-  const Status c1_st = slow_path_buffer_->ForEachPlan(
+  Status c1_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         if (plan.old_pk_key != plan.new_pk_key) {
           if (Status st = txn_->BufferDelete(plan.old_pk_key); !st.ok()) {
@@ -1194,7 +1194,7 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   // succeed. Because Step C2 runs strictly after all intra-statement and
   // external uniqueness checks (Steps B0–B2) pass, a `23505` abort never leaks
   // rows.
-  const Status c2_st = slow_path_buffer_->ForEachPlan(
+  Status c2_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         std::vector<Value> decoded_user_row;
         if (returning_state_ != nullptr) {

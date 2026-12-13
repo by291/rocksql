@@ -162,8 +162,8 @@ ScopedAggState::ScopedAggState(AggregateExecSpec spec)
   buf_.resize(spec_.func->state_size + align);
 
   const uintptr_t addr = reinterpret_cast<uintptr_t>(buf_.data());
-  const uintptr_t aligned = (addr + align - 1) & ~(align - 1);
-  ptr_ = reinterpret_cast<uint8_t*>(aligned);
+  const size_t offset = ((addr + align - 1) & ~(align - 1)) - addr;
+  ptr_ = buf_.data() + offset;
   spec_.func->init(spec_, ptr_);
 }
 

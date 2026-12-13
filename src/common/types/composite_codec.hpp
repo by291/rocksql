@@ -38,7 +38,7 @@ void AppendCellPayload(const Value& val, std::string* out);
 
 // Decodes a non-NULL raw binary cell payload back into a typed `Value`
 // matching `type` (dispatches recursively for `ARRAY` and `STRUCT`).
-[[nodiscard]] Result<Value> DecodeCellPayload(LogicalType type,
+[[nodiscard]] Result<Value> DecodeCellPayload(const LogicalType& type,
                                               std::string_view cell);
 
 // Encodes a non-NULL `ARRAY` or `STRUCT` `Value` into RockSQL's self-contained

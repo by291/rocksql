@@ -245,9 +245,9 @@ Status Catalog::DropSequenceInTxn(std::string_view schema,
 }
 
 Status Catalog::StageTableMutationInTxn(
-    Transaction* txn, std::shared_ptr<const TableCatalogEntry> updated,
+    Transaction* txn, const std::shared_ptr<const TableCatalogEntry>& updated,
     const TableOverlayMutationFlags& flags) {
-  return store_->StageTableMutationInTxn(txn, std::move(updated), flags);
+  return store_->StageTableMutationInTxn(txn, updated, flags);
 }
 
 Result<uint32_t> Catalog::AllocateIndexId() {
