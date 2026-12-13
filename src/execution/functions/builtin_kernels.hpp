@@ -24,10 +24,4 @@ void EnsureBuiltinFunctionKernelsRegistered();
 
 }  // namespace execution
 
-namespace exec_function_detail {
-
-void AttachAggregateKernels(FunctionRegistry& registry);
-
-}  // namespace exec_function_detail
-
 }  // namespace rocksql

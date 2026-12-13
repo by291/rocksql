@@ -265,7 +265,9 @@ target_link_libraries(rocksql_columnar
 #    vectorized evaluators (strictly acyclic over `rocksql_catalog` and
 #    `rocksql_common`, zero parser/binder/planner/optimizer/execution deps).
 add_library(rocksql_function STATIC
-  src/function/builtin_function_metadata.cpp
+  src/function/builtins/agg_collection.cpp
+  src/function/builtins/agg_numeric.cpp
+  src/function/builtins/agg_ordered.cpp
   src/function/builtins/array_funcs.cpp
   src/function/builtins/array_ops.cpp
   src/function/builtins/bytea_uuid.cpp
@@ -299,7 +301,6 @@ add_library(rocksql_binder STATIC
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
   src/binder/parsed_expr_cache.cpp
-  src/binder/functions/aggregate_bind.cpp
   src/binder/functions/builtin_binders.cpp
   src/binder/functions/function_bind_helpers.cpp
 )
@@ -337,7 +338,6 @@ add_library(rocksql_execution STATIC
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
-  src/execution/functions/aggregate_kernels.cpp
   src/execution/functions/builtin_kernels.cpp
   src/execution/functions/function_eval_helpers.cpp
   src/execution/fk_enforcer.cpp

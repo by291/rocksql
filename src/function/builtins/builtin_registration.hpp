@@ -16,6 +16,9 @@ class FunctionRegistry;
 
 namespace function_detail {
 
+void RegisterAggCollectionBuiltins(FunctionRegistry& registry);
+void RegisterAggNumericBuiltins(FunctionRegistry& registry);
+void RegisterAggOrderedBuiltins(FunctionRegistry& registry);
 void RegisterArrayFuncsBuiltins(FunctionRegistry& registry);
 void RegisterArrayOpsBuiltins(FunctionRegistry& registry);
 void RegisterByteaUuidBuiltins(FunctionRegistry& registry);

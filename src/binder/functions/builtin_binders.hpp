@@ -22,10 +22,4 @@ void EnsureBuiltinFunctionBindersRegistered();
 
 }  // namespace binder
 
-namespace binder_function_detail {
-
-void AttachAggregateBinders(FunctionRegistry& registry);
-
-}  // namespace binder_function_detail
-
 }  // namespace rocksql

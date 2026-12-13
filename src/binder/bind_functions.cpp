@@ -271,7 +271,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     const AggregateFunction& agg_fn, const ast::FuncCallExpr& fc,
     const BindContext& ctx, LogicalType expected_type) {
   if (fc.agg_star) {
-    if (!fc.args.empty()) {
+    if (!agg_fn.allow_star || !fc.args.empty()) {
       return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                             "function {}(*) does not exist", fc.func_name);
     }

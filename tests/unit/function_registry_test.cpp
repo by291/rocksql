@@ -479,7 +479,7 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
         if ((t & 1) == 0) {
           binder::EnsureBuiltinFunctionBindersRegistered();
           EXPECT_NE(reg.LookupScalar("abs")->resolve, nullptr);
-          EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
+          EXPECT_NE(reg.LookupAggregate("sum")->resolve, nullptr);
           EXPECT_TRUE(reg.LookupTable("generate_series")->bind != nullptr ||
                       reg.LookupTable("generate_series")->resolve != nullptr);
         } else {

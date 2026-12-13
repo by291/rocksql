@@ -39,7 +39,6 @@ FunctionRegistry& FunctionRegistry::MutableInstance() {
   // process lifetime.
   static const std::unique_ptr<FunctionRegistry> kInstance = []() {
     auto reg = std::make_unique<FunctionRegistry>();
-    function_detail::RegisterBuiltinFunctionMetadata(*reg);
     function_detail::RegisterMathBuiltins(*reg);
     function_detail::RegisterStringBuiltins(*reg);
     function_detail::RegisterByteaUuidBuiltins(*reg);
@@ -52,6 +51,9 @@ FunctionRegistry& FunctionRegistry::MutableInstance() {
     function_detail::RegisterArrayOpsBuiltins(*reg);
     function_detail::RegisterArrayFuncsBuiltins(*reg);
     function_detail::RegisterTableBuiltins(*reg);
+    function_detail::RegisterAggNumericBuiltins(*reg);
+    function_detail::RegisterAggOrderedBuiltins(*reg);
+    function_detail::RegisterAggCollectionBuiltins(*reg);
     return reg;
   }();
   return *kInstance;

@@ -15,15 +15,7 @@ void EnsureBuiltinFunctionKernelsRegistered() {
   static std::once_flag kKernelsOnce;
   std::call_once(kKernelsOnce, []() {
     FunctionRegistry& reg = FunctionRegistry::MutableInstance();
-
-    exec_function_detail::AttachAggregateKernels(reg);
-
-    // Abort immediately if any registered metadata entry lacks a kernel.
-    // Reads strictly metadata + kernel fields (disjoint from `.bind`).
     reg.VerifyAllKernelsAttached();
-
-    // Publish the constant-folding evaluator via atomic release store only
-    // after all scalar kernels are attached so folding never sees null `.eval`.
     EnsureConstEvalRegistered();
   });
 }
