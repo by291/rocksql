@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/cost_model_physical.cpp — Physical Plan Cost & Stat Resolution
+// optimizer/cbo/cost_model_physical.cpp — Physical Plan Cost & Stat Resolution
 // =============================================================================
 //
 // Implements bottom-up physical column-statistic resolution
@@ -21,8 +21,8 @@
 #include <ankerl/unordered_dense.h>
 
 #include "optimizer/analysis/logical_properties.hpp"
-#include "optimizer/optimizer.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/optimizer.hpp"
 
 namespace rocksql {
 namespace {

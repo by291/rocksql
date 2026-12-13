@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/constraint_rewrites.cpp — Constraint-Driven Rewrites
+// optimizer/rewrites/constraint_rewrites.cpp — Constraint-Driven Rewrites
 // =============================================================================
 //
 // Stage 2 semantic optimization pass driven by MVCC-aware
@@ -40,9 +40,9 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/value_domain.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/analysis/value_domain.hpp"
 
 namespace rocksql {
 namespace {

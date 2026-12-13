@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/physical_lowering_helpers.hpp — Shared Physical Slot-Resolution Utils
+// optimizer/physical/physical_lowering_helpers.hpp — Shared Physical Slot-Resolution Utils
 // =============================================================================
 //
 // Declares the pure logical-to-physical lowering utilities (`SlotMap`,
@@ -23,10 +23,10 @@
 #include "binder/bound_expr.hpp"
 #include "common/base/status.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
-#include "optimizer/optimizer_context.hpp"
-#include "optimizer/physical/physical_optimizer.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
+#include "optimizer/physical/physical_optimizer.hpp"
 #include "plan/physical_plan.hpp"
 
 namespace rocksql::planner_detail {

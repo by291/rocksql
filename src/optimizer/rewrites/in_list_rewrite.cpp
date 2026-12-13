@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/in_list_rewrite.cpp — Large `IN` / `NOT IN` -> Hash Semi/Anti Join
+// optimizer/rewrites/in_list_rewrite.cpp — Large `IN` / `NOT IN` -> Hash Semi/Anti Join
 // =============================================================================
 //
 // Stage 3 pre-join-order rewrite (`RewriteLargeInListsInPlan`) running

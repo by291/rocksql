@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/value_domain.cpp — Unified Constant-Interval & Contradiction Solver
+// optimizer/analysis/value_domain.cpp — Unified Constant-Interval & Contradiction Solver
 // =============================================================================
 
 #include "optimizer/analysis/value_domain.hpp"

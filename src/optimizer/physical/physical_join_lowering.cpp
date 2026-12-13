@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/physical_join_lowering.cpp — Physical Join Algorithm Selection
+// optimizer/physical/physical_join_lowering.cpp — Physical Join Algorithm Selection
 // =============================================================================
 //
 // Competes `PhysicalHashJoinNode`, streaming `PhysicalMergeJoinNode`,
@@ -25,18 +25,18 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/cbo/cost_model.hpp"
-#include "optimizer/physical/index_selection_internal.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/physical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/physical/physical_optimizer_internal.hpp"
-#include "optimizer/analysis/physical_properties.hpp"
-#include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/physical/index_selection_internal.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "optimizer/physical/physical_lowering_helpers.hpp"
-#include "plan/physical_expr.hpp"
+#include "optimizer/physical/physical_optimizer_internal.hpp"
 #include "optimizer/planner_internal.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql::physical_opt_detail {
 namespace {

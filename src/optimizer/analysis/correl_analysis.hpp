@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/correl_analysis.hpp — Subquery Correlation Analysis & Rewrite Utils
+// optimizer/analysis/correl_analysis.hpp — Subquery Correlation Analysis & Rewrite Utils
 // =============================================================================
 //
 // Private to `src/optimizer/`. Houses depth-aware outer-reference inspection,

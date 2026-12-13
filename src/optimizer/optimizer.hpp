@@ -26,8 +26,8 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/types/value_compare.hpp"
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql {
 

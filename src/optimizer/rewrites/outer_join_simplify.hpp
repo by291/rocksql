@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/outer_join_simplify.hpp — 3VL Null-Rejection & Outer Join Reduction
+// optimizer/rewrites/outer_join_simplify.hpp — 3VL Null-Rejection & Outer Join Reduction
 // =============================================================================
 //
 // Implements PostgreSQL-style sound three-valued-logic (3VL) null-rejection

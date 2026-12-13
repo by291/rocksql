@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/cost_model_internal.hpp — Internal Cost Model TU Declarations
+// optimizer/cbo/cost_model_internal.hpp — Internal Cost Model TU Declarations
 // =============================================================================
 //
 // Private to `src/optimizer/cost_model_{logical,physical}.cpp`. Declares the

@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/index_selection.cpp — Stats-Aware Access-Path Costing & Selection
+// optimizer/physical/index_selection.cpp — Stats-Aware Access-Path Costing & Selection
 // =============================================================================
 //
 // Implements read-only filter & ordered index candidate evaluation
@@ -24,9 +24,9 @@
 //     any unconsumed residual filter columns.
 // =============================================================================
 
-#include "optimizer/physical/index_selection_internal.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/physical/index_selection_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -43,10 +43,10 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "common/base/text_utils.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
-#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/analysis/value_domain.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

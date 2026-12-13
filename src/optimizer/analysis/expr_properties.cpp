@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/expr_properties.cpp — Unified Single-Pass Expression Property Analysis
+// optimizer/analysis/expr_properties.cpp — Unified Single-Pass Expression Property Analysis
 // =============================================================================
 
 #include "optimizer/analysis/expr_properties.hpp"

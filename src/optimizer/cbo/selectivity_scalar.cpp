@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/selectivity_scalar.cpp — Single-Column Scalar & Range Selectivity
+// optimizer/cbo/selectivity_scalar.cpp — Single-Column Scalar & Range Selectivity
 // =============================================================================
 //
 // Implements canonical value encoding, cross-type statistics coercion, MCV

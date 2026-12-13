@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/predicate_pushdown.cpp — Conjunct Utilities & Predicate Pushdown
+// optimizer/rewrites/predicate_pushdown.cpp — Conjunct Utilities & Predicate Pushdown
 // =============================================================================
 //
 // Implements Pass 3 (`PushDownPredicatesInPlan`) along with the shared
@@ -32,9 +32,9 @@
 // =============================================================================
 
 #include "optimizer/analysis/expr_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/analysis/logical_properties.hpp"
 
 #include <cstddef>
 #include <cstdint>

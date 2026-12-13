@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/partitioned_topn.hpp — Partitioned Top-N Window Rewrite Pass
+// optimizer/rewrites/partitioned_topn.hpp — Partitioned Top-N Window Rewrite Pass
 // =============================================================================
 //
 // Stage 2 rewrite pass detecting top-K ranking filters (`<= K`,
@@ -14,8 +14,8 @@
 
 #include <memory>
 
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql {
 

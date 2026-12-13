@@ -12,8 +12,8 @@
 //   - `src/server/session_extended.cpp`      (PostgreSQL v3 Extended Query)
 // =============================================================================
 
-#include "server/session.hpp"
 #include "server/guc_registry.hpp"
+#include "server/session.hpp"
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>

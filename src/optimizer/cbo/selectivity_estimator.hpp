@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/selectivity_estimator.hpp — Unified Selectivity & Column Stat Utils
+// optimizer/cbo/selectivity_estimator.hpp — Unified Selectivity & Column Stat Utils
 // =============================================================================
 //
 // Private to `src/optimizer/`. Houses RockSQL's statistics-backed selectivity
@@ -22,8 +22,8 @@
 #include "common/base/expr_enums.hpp"
 #include "function/table_function.hpp"
 #include "optimizer/cbo/cost_model.hpp"
-#include "optimizer/optimizer_internal.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_internal.hpp"
 #include "plan/physical_expr.hpp"
 
 namespace rocksql::optimizer_detail {

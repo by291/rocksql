@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/index_selection_internal.hpp — Internal Index/INLJ Declarations
+// optimizer/physical/index_selection_internal.hpp — Internal Index/INLJ Declarations
 // =============================================================================
 //
 // Private to `src/optimizer/index_selection.cpp` and
@@ -20,8 +20,8 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/cbo/cost_model.hpp"
-#include "optimizer/optimizer.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer.hpp"
 
 namespace rocksql::index_selection_detail {
 

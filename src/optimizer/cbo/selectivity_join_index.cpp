@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/selectivity_join_index.cpp — Join, Scan, Distinct & SetOp Stats
+// optimizer/cbo/selectivity_join_index.cpp — Join, Scan, Distinct & SetOp Stats
 // =============================================================================
 //
 // Implements equi-join selectivity (`eqjoinsel` MCV overlap & FK-PK referential

@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/join_hypergraph.cpp — Join Hypergraph & Moerkotte–Neumann CD-C
+// optimizer/cbo/join_hypergraph.cpp — Join Hypergraph & Moerkotte–Neumann CD-C
 // =============================================================================
 
 #include "optimizer/cbo/join_hypergraph.hpp"

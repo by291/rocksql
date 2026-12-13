@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/inlj_selection.cpp — Index Nested Loop Join Candidate Selection
+// optimizer/physical/inlj_selection.cpp — Index Nested Loop Join Candidate Selection
 // =============================================================================
 //
 // Implements INLJ inner-subtree snapshotting, correlated-predicate extraction,
@@ -7,9 +7,9 @@
 // INLJ cost probe (`optimizer_detail::EstimateBestInljJoinCost`).
 // =============================================================================
 
-#include "optimizer/physical/index_selection_internal.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/physical/index_selection_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,8 +25,8 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
 
 namespace rocksql {

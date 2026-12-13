@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/outer_join_simplify.cpp — 3VL Null-Rejection & Outer Join Reduction
+// optimizer/rewrites/outer_join_simplify.cpp — 3VL Null-Rejection & Outer Join Reduction
 // =============================================================================
 //
 // Walks a logical plan tree top-down maintaining a read-only set of cloned
@@ -21,8 +21,8 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/optimizer.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
+#include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {

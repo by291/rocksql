@@ -18,8 +18,8 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "plan/physical_plan.hpp"
 
 namespace rocksql {

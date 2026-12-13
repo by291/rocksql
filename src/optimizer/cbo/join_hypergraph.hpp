@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/join_hypergraph.hpp — Join Hypergraph & Moerkotte–Neumann CD-C
+// optimizer/cbo/join_hypergraph.hpp — Join Hypergraph & Moerkotte–Neumann CD-C
 // =============================================================================
 //
 // Builds a sound join hypergraph over maximal contiguous subtrees of
@@ -33,10 +33,10 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
-#include "optimizer/optimizer_context.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql::optimizer_detail {
 

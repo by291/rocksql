@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/eager_aggregation.hpp — Cost-Based Eager Aggregation Pass
+// optimizer/rewrites/eager_aggregation.hpp — Cost-Based Eager Aggregation Pass
 // =============================================================================
 //
 // Stage 2.5 CBO pass pushing algebraic partial aggregation
@@ -13,8 +13,8 @@
 
 #include <memory>
 
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql {
 

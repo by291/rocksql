@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/physical_expr_lowering.hpp — BoundExpr -> PhysicalExpr Lowering
+// optimizer/physical/physical_expr_lowering.hpp — BoundExpr -> PhysicalExpr Lowering
 // =============================================================================
 //
 // Single authoritative lowering boundary translating logical `BoundExpr` trees
@@ -27,8 +27,8 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "common/base/status.hpp"
-#include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "plan/physical_expr.hpp"
 
 namespace rocksql {

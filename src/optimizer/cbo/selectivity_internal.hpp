@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/selectivity_internal.hpp — Internal Selectivity TU Declarations
+// optimizer/cbo/selectivity_internal.hpp — Internal Selectivity TU Declarations
 // =============================================================================
 //
 // Private to `src/optimizer/selectivity_*.cpp`. Declares the scalar statistics
@@ -20,8 +20,8 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
-#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/analysis/value_domain.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/physical_expr_visitor.hpp"
 

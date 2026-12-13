@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/physical_optimizer.hpp — Dedicated Physical Plan Optimization Pass
+// optimizer/physical/physical_optimizer.hpp — Dedicated Physical Plan Optimization Pass
 // =============================================================================
 //
 // Decouples physical search, access-path ordering enumeration, join algorithm
@@ -19,8 +19,8 @@
 #include <memory>
 
 #include "common/base/status.hpp"
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "plan/physical_plan.hpp"
 
 namespace rocksql {

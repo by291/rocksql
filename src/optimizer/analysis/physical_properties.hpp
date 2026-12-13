@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/physical_properties.hpp — OrderSpec, Interesting Orders & Properties
+// optimizer/analysis/physical_properties.hpp — OrderSpec, Interesting Orders & Properties
 // =============================================================================
 //
 // Models physical ordering guarantees (`OrderSpec`) and supporting logical

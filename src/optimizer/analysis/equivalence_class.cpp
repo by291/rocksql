@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/equivalence_class.cpp — Column Equivalence Classes & Closure Pass
+// optimizer/analysis/equivalence_class.cpp — Column Equivalence Classes & Closure Pass
 // =============================================================================
 //
 // Implements `EquivalenceClassSet` and Pass 5 (`ApplyEquivalenceClassesInPlan`).
@@ -30,9 +30,9 @@
 #include <ankerl/unordered_dense.h>
 
 #include "optimizer/analysis/expr_properties.hpp"
+#include "optimizer/analysis/value_domain.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/analysis/value_domain.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

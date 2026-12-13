@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/param_substitution.cpp — Custom-Plan Parameter Substitution &
+// optimizer/rewrites/param_substitution.cpp — Custom-Plan Parameter Substitution &
 //                                    Bound Statement Table Dependency Collector
 // =============================================================================
 //

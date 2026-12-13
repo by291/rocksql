@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/equivalence_class.hpp — Column Equivalence Classes & Closure Pass
+// optimizer/analysis/equivalence_class.hpp — Column Equivalence Classes & Closure Pass
 // =============================================================================
 //
 // Provides two pieces shared across logical optimization (join ordering &

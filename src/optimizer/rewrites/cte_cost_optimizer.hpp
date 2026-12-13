@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/cte_cost_optimizer.hpp — Cost-Based CTE Materialization vs Inlining
+// optimizer/rewrites/cte_cost_optimizer.hpp — Cost-Based CTE Materialization vs Inlining
 // =============================================================================
 //
 // Stage 2.5 CBO pass upgrading multi-ref non-recursive CTEs from
@@ -12,8 +12,8 @@
 
 #include <memory>
 
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql {
 

@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/correl_analysis.cpp — Subquery Correlation Analysis & Rewrite Utils
+// optimizer/analysis/correl_analysis.cpp — Subquery Correlation Analysis & Rewrite Utils
 // =============================================================================
 //
 // Implements depth-aware outer-reference inspection, outer/local binding

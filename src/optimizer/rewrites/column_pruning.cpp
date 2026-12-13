@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/column_pruning.cpp — Multi-Table Column Pruning
+// optimizer/rewrites/column_pruning.cpp — Multi-Table Column Pruning
 // =============================================================================
 //
 // Implements Stage 4 (`PruneColumnsInPlan`):

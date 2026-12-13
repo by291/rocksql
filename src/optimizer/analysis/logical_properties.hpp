@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/logical_properties.hpp — Logical Properties & Memoized Deriver
+// optimizer/analysis/logical_properties.hpp — Logical Properties & Memoized Deriver
 // =============================================================================
 //
 // First-class, purely logical property derivation and scoped O(N) memoization

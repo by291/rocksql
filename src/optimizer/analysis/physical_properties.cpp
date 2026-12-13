@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/physical_properties.cpp — OrderSpec & PhysicalProperties Engine
+// optimizer/analysis/physical_properties.cpp — OrderSpec & PhysicalProperties Engine
 // =============================================================================
 //
 // Implements sound ordering satisfaction (`OrderSatisfies`), top-down required

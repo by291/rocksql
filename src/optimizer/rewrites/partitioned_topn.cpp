@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/partitioned_topn.cpp — Partitioned Top-N Window Rewrite Pass
+// optimizer/rewrites/partitioned_topn.cpp — Partitioned Top-N Window Rewrite Pass
 // =============================================================================
 //
 // Stage 2 rewrite pass recognizing:

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/constraint_rewrites.hpp — Constraint-Driven Rewrites
+// optimizer/rewrites/constraint_rewrites.hpp — Constraint-Driven Rewrites
 // =============================================================================
 //
 // Declares Stage 2's constraint-driven semantic optimization pass
@@ -18,8 +18,8 @@
 
 #include <memory>
 
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 
 namespace rocksql {
 

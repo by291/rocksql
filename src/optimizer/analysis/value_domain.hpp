@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/value_domain.hpp — Unified Constant-Interval & Contradiction Solver
+// optimizer/analysis/value_domain.hpp — Unified Constant-Interval & Contradiction Solver
 // =============================================================================
 //
 // Consolidates constant scalar interval tightening, point-pinning, exclusion

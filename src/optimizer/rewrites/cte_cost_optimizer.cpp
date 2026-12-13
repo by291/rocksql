@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/cte_cost_optimizer.cpp — Cost-Based CTE Materialization vs Inlining
+// optimizer/rewrites/cte_cost_optimizer.cpp — Cost-Based CTE Materialization vs Inlining
 // =============================================================================
 //
 // Stage 2.5 CBO pass deciding whether each non-recursive, non-explicitly-
@@ -45,9 +45,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/physical/physical_optimizer.hpp"

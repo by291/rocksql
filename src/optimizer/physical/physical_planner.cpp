@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/physical_planner.cpp — Physical Slot Lowering & Planner Facade
+// optimizer/physical/physical_planner.cpp — Physical Slot Lowering & Planner Facade
 // =============================================================================
 //
 // Implements the pure logical-to-physical boundary helpers in
@@ -20,13 +20,13 @@
 #include <utility>
 #include <vector>
 
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/logical_planner.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "optimizer/physical/physical_optimizer.hpp"
 #include "plan/explain.hpp"
-#include "optimizer/logical_planner.hpp"
 
 namespace rocksql {
 namespace planner_detail {

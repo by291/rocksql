@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/runtime_filter_pushdown.cpp — HashJoin Runtime Filter Pushdown
+// optimizer/rewrites/runtime_filter_pushdown.cpp — HashJoin Runtime Filter Pushdown
 // =============================================================================
 //
 // Post-lowering pass that traces HashJoin equi-join probe keys down to

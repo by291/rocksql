@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/cost_model.hpp — Selectivity, Cardinality & Operator Cost Model
+// optimizer/cbo/cost_model.hpp — Selectivity, Cardinality & Operator Cost Model
 // =============================================================================
 //
 // Provides lightweight stats-backed cardinality and cost estimation using
@@ -24,8 +24,8 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "optimizer/optimizer_context.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/physical_plan.hpp"
 

@@ -50,10 +50,10 @@
 
 #include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
-#include "optimizer/rewrites/constraint_rewrites.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/rewrites/constraint_rewrites.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"
 #include "optimizer/rewrites/partitioned_topn.hpp"
 

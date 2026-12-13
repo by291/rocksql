@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/eager_aggregation.cpp — Cost-Based Eager Aggregation Pass
+// optimizer/rewrites/eager_aggregation.cpp — Cost-Based Eager Aggregation Pass
 // =============================================================================
 //
 // Stage 2.5 CBO pass pushing algebraic partial aggregation below
@@ -57,9 +57,9 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
-#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {

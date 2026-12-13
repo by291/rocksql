@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/constant_folding.cpp — Shared Expr Helpers & Constant Folding Pass
+// optimizer/rewrites/constant_folding.cpp — Shared Expr Helpers & Constant Folding Pass
 // =============================================================================
 //
 // Houses two closely related responsibilities:

@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/cost_model_logical.cpp — Logical Plan & Shared Operator Cost Model
+// optimizer/cbo/cost_model_logical.cpp — Logical Plan & Shared Operator Cost Model
 // =============================================================================
 //
 // Implements shared operator cost primitives (SeqScan, IndexScan, MultiIndex,
@@ -25,8 +25,8 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
-#include "optimizer/optimizer.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/optimizer.hpp"
 #include "plan/physical_expr_visitor.hpp"
 
 namespace rocksql {

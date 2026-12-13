@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/selectivity_extended.cpp — Multi-Column & Predicate Selectivity
+// optimizer/cbo/selectivity_extended.cpp — Multi-Column & Predicate Selectivity
 // =============================================================================
 //
 // Implements multi-column extended statistics (`MCV -> Dependencies

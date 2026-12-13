@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// optimizer/expr_properties.hpp — Unified Single-Pass Expression Property Analysis
+// optimizer/analysis/expr_properties.hpp — Unified Single-Pass Expression Property Analysis
 // =============================================================================
 //
 // Centralizes expression-level safety, purity, volatility, correlation, and

@@ -1,5 +1,5 @@
 // =============================================================================
-// optimizer/physical_expr_lowering.cpp — BoundExpr -> PhysicalExpr Lowering
+// optimizer/physical/physical_expr_lowering.cpp — BoundExpr -> PhysicalExpr Lowering
 // =============================================================================
 //
 // Translates validated logical `BoundExpr` trees and bound operator specs into
