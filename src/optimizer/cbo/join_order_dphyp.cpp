@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -311,7 +310,6 @@ InterestingOrderCatalog BuildInterestingOrderCatalog(
 
   return cat;
 }
-
 
 // ---------------------------------------------------------------------------
 // Exact DPhyp Enumeration (Moerkotte & Neumann 2008)

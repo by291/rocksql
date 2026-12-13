@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -94,7 +93,6 @@ double ComputeEffectiveOrderedCost(
              lctx.opt_ctx.config.max_parallel_workers, child_par)
       .cost;
 }
-
 
 // Validates that a unary logical operator has exactly 1 non-null child and
 // recursively lowers that child into a physical node + properties.

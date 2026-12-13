@@ -960,7 +960,6 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
 }  // namespace
 
-
 // -----------------------------------------------------------------------------
 // Public ExpressionExecutor Lifecycle & Entry Points
 // -----------------------------------------------------------------------------

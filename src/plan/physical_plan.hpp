@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/physical_plan.hpp — Physical Execution Plan Tree & Telemetry
+// plan/physical_plan.hpp — Physical Execution Plan Tree & Telemetry
 // =============================================================================
 //
 // Lowered 1:1 from an optimized `LogicalPlanNode` tree by

@@ -55,19 +55,19 @@ Every engine module compiles into a strictly acyclic static library (0 strongly 
 
 ```text
 rocksql_common          (PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
-  ├── rocksql_function
   ├── rocksql_parser    (PRIVATE: libpg-query)
   └── rocksql_storage   (PRIVATE: RocksDB)
-        └── rocksql_txn (PUBLIC: unordered_dense)
+        └── rocksql_txn
               └── rocksql_catalog (PRIVATE: protobuf)
                     ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
-                    ├── rocksql_plan (+ rocksql_function; pure binder-free IR)
-                    │     └── rocksql_execution (+ rocksql_columnar)
-                    └── rocksql_binder (+ rocksql_parser, rocksql_function)
-                          └── rocksql_optimizer (+ rocksql_plan)
-                                └── rocksql_ddl (+ rocksql_execution)
-                                      └── rocksql_server (PRIVATE: CLI11, asio)
-                                            └── rocksql-server (executable)
+                    └── rocksql_function (self-contained metadata, binders & kernels)
+                          ├── rocksql_plan (pure binder-free IR)
+                          │     └── rocksql_execution (+ rocksql_columnar)
+                          └── rocksql_binder (+ rocksql_parser)
+                                └── rocksql_optimizer (+ rocksql_plan)
+                                      └── rocksql_ddl (+ rocksql_execution)
+                                            └── rocksql_server (PRIVATE: CLI11, asio)
+                                                  └── rocksql-server (executable)
 ```
 
 ---
@@ -241,20 +241,20 @@ flowchart TD
 1. **`OperatorMemoryPool` Member Declaration Order (CRITICAL)**:
    `OperatorMemoryPool` is non-copyable and non-movable so child containers (`TupleDataCollection`, `TrackedByteBuffer`, `TrackedReservation`, `WindowPartitionStore`, spill sets) safely retain raw `OperatorMemoryPool*` pointers. **Always declare `OperatorMemoryPool` BEFORE every container or buffer that references it** in any state struct/class so C++ reverse-order destruction releases tracked bytes while the pool is still alive.
 2. **Zero-Exception Module Boundaries (`Status` / `Result<T>`)**:
-   Engine modules never throw C++ exceptions across boundaries. Every fallible function returns `[[nodiscard]] Status` or `[[nodiscard]] Result<T>` carrying a standard `SqlState` (`src/common/status.hpp`). `Status::Error` guards against accidental `SqlState::OK`; third-party exceptions (`CLI11`, `std::bad_alloc`) are caught at narrow boundary wrappers.
+   Engine modules never throw C++ exceptions across boundaries. Every fallible function returns `[[nodiscard]] Status` or `[[nodiscard]] Result<T>` carrying a standard `SqlState` (`src/common/base/status.hpp`). `Status::Error` guards against accidental `SqlState::OK`; third-party exceptions (`CLI11`, `std::bad_alloc`) are caught at narrow boundary wrappers.
 3. **Zero Session/Query `thread_local` Globals**:
-   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `check_layer_deps.py` to 5 mechanical files: `common/blocking_wait_scope.cpp`, `common/cooperative_scheduler.cpp`, `common/jsonb_utils.cpp`, `execution/functions/math_kernels.cpp`, and `execution/functions/string_kernels.cpp`.
+   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `check_layer_deps.py` to 6 mechanical files: `common/blocking_wait_scope.cpp`, `common/cooperative_scheduler.cpp`, `common/logging.cpp`, `common/types/jsonb_codec.cpp`, `function/builtins/bytea_uuid.cpp`, and `function/builtins/math.cpp`.
 4. **Zero RTTI `dynamic_cast<...>`**:
    `dynamic_cast` is forbidden across `src/`. Use explicit `kind` enum switches (`PhysicalPlanKind`, `PhysicalExprKind`, `ExtraTypeInfoKind`), virtual hooks, or CRTP (`ParallelSinkBase<Derived, SinkKind>`).
 5. **Strict Third-Party Pimpl Isolation & Pure Logical IR**:
-   - `<rocksdb/...>` is confined strictly to `storage/rocks_engine.cpp`, `storage/storage_perf.cpp`, and test-only `storage/rocks_engine_test_access.hpp` (`<= 2.5%` `.cpp` fan-in; zero `src/execution/` includes of `storage/rocks_engine.hpp`).
-   - `.pb.h` / `<google/protobuf/...>` is confined strictly to `catalog/catalog_codec.cpp`, `columnar/pax_codec.cpp`, and `columnar/columnar_manifest.cpp`.
+   - `<rocksdb/...>` is confined strictly to `storage/rocks_engine{,_io,_range}.cpp`, `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and test-only `storage/rocks_engine_test_access.hpp` (`<= 2.5%` `.cpp` fan-in; zero `src/execution/` includes of `storage/rocks_engine.hpp`).
+   - `.pb.h` / `<google/protobuf/...>` is confined strictly to `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`.
    - `<asio/...>` is confined strictly to 5 async wire files under `src/server/wire/` (`pg_wire_async.hpp`, `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_server.cpp`).
    - `src/ddl/` and `src/execution/` must never invoke raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` (all spill I/O routes through `SpillEngine`).
-   - `src/columnar/` has zero upward includes into `parser`/`binder`/`function`/`planner`/`optimizer`/`execution`/`ddl`/`server`, `<rocksdb/...>`, or `<asio/...>`; `seq_scan.cpp` has zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` calls (delegates to `TableScanSession`).
+   - `src/columnar/` has zero upward includes into `parser`/`binder`/`function`/`plan`/`optimizer`/`execution`/`ddl`/`server`, `<rocksdb/...>`, or `<asio/...>`; `seq_scan.cpp` has zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` calls (delegates to `TableScanSession`).
    - `nlohmann-json` is completely removed (use `simdjson` / Protobuf).
 6. **ISO C++20 `-Wpedantic` 128-bit Integers**:
-   Always use `rocksql::Int128` and `rocksql::UInt128` (`__extension__` typedefs in `src/common/type.hpp`), never bare `__int128`.
+   Always use `rocksql::Int128` and `rocksql::UInt128` (`__extension__` typedefs in `src/common/types/type.hpp`), never bare `__int128`.
 7. **Hash Containers (`ankerl::unordered_dense`)**:
    Prefer `ankerl::unordered_dense::{map,set}` with transparent hash/equality (`is_transparent`, `is_avalanching`) for hot lookup tables. Because `unordered_dense` is flat/vector-backed, store `std::unique_ptr<T>` values whenever callers require pointer stability across rehashes (as in `SsiManager::State::active_txns`).
 8. **Automated Compile-Firewall Verification (`scripts/check_layer_deps.py`)**:
@@ -268,13 +268,14 @@ flowchart TD
    | :--- | :--- |
    | Module DAG | `0` strongly connected components across all 13 domain modules. |
    | Heavy header fan-in | `<= 20.0%` `.cpp` fan-in for `txn/txn.hpp`, `txn/lock_manager.hpp`, and `txn/ssi_manager.hpp`; `<= 2.5%` for `<rocksdb/...>`. |
-   | RocksDB isolation | `<rocksdb/...>` allowed only in `storage/rocks_engine.cpp`, `storage/storage_perf.cpp`, and test-only `storage/rocks_engine_test_access.hpp`; zero `execution/` includes of `storage/rocks_engine.hpp`. |
-   | Protobuf isolation | `.pb.h` / `<google/protobuf/...>` allowed only in `catalog/catalog_codec.cpp`, `columnar/pax_codec.cpp`, and `columnar/columnar_manifest.cpp`. |
+   | RocksDB isolation | `<rocksdb/...>` allowed only in `storage/rocks_engine{,_io,_range}.cpp`, `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and test-only `storage/rocks_engine_test_access.hpp`; zero `execution/` includes of `storage/rocks_engine.hpp`. |
+   | Protobuf isolation | `.pb.h` / `<google/protobuf/...>` allowed only in `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`. |
    | Asio & Wire isolation | `server/wire/*` confined to `src/server/wire/` and `src/main.cpp`; `<asio/...>` confined to the 5 async wire files; `server/session_internal.hpp` private to non-wire `src/server/`. |
-   | Lower-layer boundaries | `common/` has zero upward includes; `storage/` -> `common/`; `txn/` -> `common/, storage/`; `catalog/` -> `common/, storage/, txn/`; `columnar/` isolated from upper/RocksDB/Asio layers. |
-   | Execution & DDL isolation | Zero `parser/parser.hpp`, `binder/binder.hpp`, or raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `execution/`/`ddl/`; zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` in `seq_scan.cpp`. |
-   | Internal header privacy | `pipeline_builder_internal.hpp`, `window_internal.hpp`, `hash_join_internal.hpp`, and `hash_agg_internal.hpp` private to their respective `.cpp` files; `pipeline.hpp`/`pipeline_driver.hpp` never include `operator.hpp` or `operators/*`. |
-   | Zero TLS / RTTI / Legacy | Zero session/query `thread_local` outside the 5-file mechanical allowlist; zero `dynamic_cast<...>` across `src/`; zero `nlohmann-json`; zero retired physical-in-logical IR nodes or legacy memory/scheduler headers. |
+   | Lower-layer boundaries | `common/` has zero upward includes (5-tier internal boundary); `storage/` -> `common/`; `txn/` -> `common/, storage/`; `catalog/` -> `common/, storage/, txn/`; `columnar/` isolated from upper/RocksDB/Asio layers. |
+   | Plan, Execution & DDL isolation | `plan/` (`rocksql_plan`) & `execution/` have zero `parser/`, `binder/`, or `optimizer/` includes; zero raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `execution/`/`ddl/`; zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` in `seq_scan.cpp`. |
+   | Internal header privacy (Rule 2ac) | All module-private `*_internal.hpp` headers (`catalog_store`, `txn_manager`, `rocks_engine`, `pax_codec`, `tuple_data`, `spill`, `jsonb`, `scheduler`, `alter_table`, `expr`, `binder`, `decorrelate`, `index_scan`, `join_order`, `physical_optimizer`, `logical_properties`, `pipeline_builder`, `window`, `hash_join`, `hash_agg`) are strictly confined to their sibling `.cpp` TUs; `pipeline.hpp`/`pipeline_driver.hpp` never include `operator.hpp` or `operators/*`. |
+   | Zero TLS / RTTI / Legacy | Zero session/query `thread_local` outside the 6-file mechanical allowlist; zero `dynamic_cast<...>` across `src/`; zero `nlohmann-json`; zero retired physical-in-logical IR nodes or legacy memory/scheduler headers. |
+   | Non-blocking TU size advisory | Emits `[WARN]` for any `src/**/*.cpp` exceeding 2,500 lines (exit code unaffected; baseline 0 warnings). |
 
 ---
 
@@ -282,16 +283,15 @@ flowchart TD
 
 ### 6.1 Adding a Built-In SQL Function
 
-RockSQL uses a 3-stage split-registration architecture (`FunctionRegistry` in `src/function/function_registry.hpp`) so `rocksql_function`, `rocksql_binder`, and `rocksql_execution` remain strictly acyclic:
+RockSQL uses a **self-contained single-site registration architecture** inside `rocksql_function` (`src/function/function_registry.hpp`, `src/function/builtins/`), so every built-in defines its metadata, AST-free binder (`FunctionBindInput` -> `FunctionBindResult`), and vectorized kernel (`FunctionContext`) together in one domain file with zero `parser/`, `binder/`, or `execution/` dependencies:
 
-1. **Metadata (`rocksql_function`)**: Register the descriptor (`name`, `explain_name`, `aliases`, `min_args`, `max_args`, `volatility`, `is_strict`) in `src/function/builtin_function_metadata.cpp` via `RegisterScalarMetadata` / `RegisterAggregateMetadata` / `RegisterTableMetadata`.
-2. **Type Binder (`rocksql_binder`)**: Implement argument validation, coercion, and return-type inference in the matching category file under `src/binder/functions/` (`math_bind.cpp`, `string_bind.cpp`, `datetime_bind.cpp`, `jsonb_bind.cpp`, `array_bind.cpp`, `aggregate_bind.cpp`, `table_bind.cpp`, `pg_catalog_bind.cpp`, `sequence_bind.cpp`), and attach via `registry.AttachScalarBinder(...)` (or `AttachAggregateBinder` / `AttachTableBinder`).
-3. **Vectorized Kernel (`rocksql_execution`)**: Implement the vectorized evaluation kernel (operating on `DataChunk`/`Vector` + `SelectionVector` + `ValidityMask`) in the matching file under `src/execution/functions/`, and attach via `registry.AttachScalarKernel(...)` (or `AttachAggregateKernel` / `AttachTableKernel`).
-4. **Verify**: Startup calls `VerifyAllBindersAttached()` and `VerifyAllKernelsAttached()`, aborting immediately if any stage was missed. Add unit tests in `tests/unit/extended_types_functions_test.cpp` and `tests/unit/function_registry_test.cpp`, plus SQL coverage in `tests/sqllogictest/suites/`.
+1. **Choose or create the domain module under `src/function/builtins/`**: Open the matching file (`math.cpp`, `string.cpp`, `bytea_uuid.cpp`, `datetime.cpp`, `jsonb.cpp`, `array.cpp`, `agg_numeric.cpp`, `agg_ordered.cpp`, `agg_collection.cpp`, `table.cpp`, `pg_catalog.cpp`, `sequence.cpp`).
+2. **Define metadata, binder, and kernel together**: Implement the type binder (using `FunctionBindInput` / `FunctionBindResult` + `FuncArgHintFn` from `src/function/function_bind.hpp`) and vectorized evaluation kernel (using `FunctionContext` + `eval_helpers.hpp`), then register the complete descriptor in that module's `Register*Builtins(FunctionRegistry&)` entrypoint (invoked once during immutable `FunctionRegistry::Instance()` bootstrap).
+3. **Verify**: `FunctionRegistry::Instance()` validates every descriptor, binder, and kernel atomically at bootstrap and locks the registry immutable. Add unit tests in `tests/unit/extended_types_functions_test.cpp` and `tests/unit/function_registry_test.cpp`, plus SQL coverage in `tests/sqllogictest/suites/`.
 
 ### 6.2 Adding a GUC Parameter
 
-1. **State storage**: Add the field (with default) to `SessionGucs` (`src/server/session_config.hpp`) or `OptimizerToggles`/`OptimizerConfig`/`CostParameters` (`src/optimizer/optimizer_context.hpp`) for writable `USERSET` GUCs, or to `DbConfig` (`src/common/config.hpp`) for `POSTMASTER_RO` / CLI-seeded defaults. Update `SessionConfig::Initialize()` and `SessionGucs::operator==` (ensuring `PreparedStatement` plan-cache invalidation tracks optimizer-affecting GUCs).
+1. **State storage**: Add the field (with default) to `SessionGucs` (`src/server/session_config.hpp`) or `OptimizerToggles`/`OptimizerConfig`/`CostParameters` (`src/optimizer/optimizer_context.hpp`) for writable `USERSET` GUCs, or to `DbConfig` (`src/common/base/config.hpp`) for `POSTMASTER_RO` / CLI-seeded defaults. Update `SessionConfig::Initialize()` and `SessionGucs::operator==` (ensuring `PreparedStatement` plan-cache invalidation tracks optimizer-affecting GUCs).
 2. **Descriptor registration**: Add a `GucDescriptor` entry (or use `MakeTimeoutGuc`, `MakeOptToggleBoolGuc`, `MakeOptConfigBoolGuc`, `MakeSessionBoolGuc`, `MakeCostParamGuc`) in `GucRegistry::GucRegistry()` (`src/server/guc_registry.cpp`).
 3. **Optional CLI / Env / TOML flag**: Add the CLI11 option + `ROCKSQL_*` env name + range validator + `ValidateUnconsumedEnvVars` entry in `src/server/cli_config.cpp`.
 4. **Verify**: Add unit/integration tests in `tests/unit/logging_cli_test.cpp` and `tests/integration/optimizer_guc_test.cpp`.

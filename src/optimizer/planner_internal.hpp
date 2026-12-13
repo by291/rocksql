@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/planner_internal.hpp — Private Planner Clone Helpers
+// optimizer/planner_internal.hpp — Private Planner Clone Helpers
 // =============================================================================
 //
 // Shared cloning utilities used strictly inside `src/planner/` by both

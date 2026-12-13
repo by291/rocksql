@@ -1,10 +1,10 @@
 // =============================================================================
-// planner/physical_expr.cpp — PhysicalExpr Lifecycle, Cloning & Equality
+// plan/physical_expr.cpp — PhysicalExpr Lifecycle, Cloning & Equality
 // =============================================================================
 //
 // Implements `AllocatePhysicalSubqueryId`, `PhysicalSubqueryExpr` lifecycle
 // methods, deep-cloning helpers for physical specs, and structural equality
-// (`PhysicalExprEquals`) inside `rocksql_physical_plan`.
+// (`PhysicalExprEquals`) inside `rocksql_plan`.
 // =============================================================================
 
 #include "plan/physical_expr.hpp"

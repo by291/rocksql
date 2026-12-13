@@ -1,5 +1,5 @@
 // =============================================================================
-// planner/explain.cpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Tree Formatter
+// plan/explain.cpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Tree Formatter
 // =============================================================================
 
 #include "plan/explain.hpp"

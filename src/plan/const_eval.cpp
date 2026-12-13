@@ -1,5 +1,5 @@
 // =============================================================================
-// planner/const_eval.cpp — Atomic Default Constant Evaluator Storage
+// plan/const_eval.cpp — Atomic Default Constant Evaluator Storage
 // =============================================================================
 
 #include "plan/const_eval.hpp"

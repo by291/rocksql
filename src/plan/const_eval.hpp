@@ -1,12 +1,12 @@
 #pragma once
 
 // =============================================================================
-// planner/const_eval.hpp — Execution-Free Physical Constant Evaluator Callback
+// plan/const_eval.hpp — Execution-Free Physical Constant Evaluator Callback
 // =============================================================================
 //
 // Decouples `src/optimizer/` from `src/execution/` (`ExpressionExecutor`) by
 // routing compile-time scalar constant folding through a lightweight function
-// pointer in `rocksql_physical_plan` installed once by
+// pointer in `rocksql_plan` installed once by
 // `execution::EnsureConstEvalRegistered`.
 //
 // Concurrency & Safety Invariants:

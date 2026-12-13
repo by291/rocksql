@@ -47,8 +47,7 @@ struct IndexDecodeContext {
 
 // Only track `point_keys_` + `batch_pk_keys_` when combined capacity exceeds
 // 64 KiB so small OLTP index scans pay zero `OperatorMemoryPool` overhead.
-constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
-
+inline constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
 
 // Decodes a covering index `(logical_key, encoded_val)` directly into `chunk`
 // at `dst_row` using `KeyCodec::ForEachKeyCell` without boxing `idx_vals` or

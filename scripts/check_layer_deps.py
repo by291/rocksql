@@ -1522,6 +1522,9 @@ def main() -> int:
         "optimizer/physical/physical_dml_lowering.cpp",
         "optimizer/physical/physical_join_lowering.cpp",
         "optimizer/physical/physical_ordered_agg.cpp",
+        "optimizer/physical/index_selection.cpp",
+        "optimizer/physical/inlj_selection.cpp",
+        "optimizer/physical/physical_expr_lowering.cpp",
     }
 
     for path in sorted(SRC_ROOT.rglob("*")):
@@ -1856,7 +1859,10 @@ def main() -> int:
                 ):
                     continue
                 local_incs, sys_incs = parse_includes(path)
-                if hdr in local_incs or hdr in sys_incs:
+                trans_incs: set[str] = set(local_incs)
+                for inc in local_incs:
+                    trans_incs.update(memo_local.get(inc, ()))
+                if hdr in trans_incs or hdr in sys_incs:
                     core_private_leaks.append(f"{rel} -> {hdr}")
     core_private_leaks.sort()
 

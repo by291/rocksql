@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/logical_planner.hpp — Optimizer-Free Logical Plan Builder
+// optimizer/logical_planner.hpp — Optimizer-Free Logical Plan Builder
 // =============================================================================
 //
 // Translates a validated `BoundStatement` (`SELECT`, `INSERT`, `UPDATE`, or

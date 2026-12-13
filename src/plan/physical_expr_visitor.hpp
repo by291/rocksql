@@ -1,11 +1,11 @@
 #pragma once
 
 // =============================================================================
-// planner/physical_expr_visitor.hpp — Exhaustive PhysicalExpr Visitors
+// plan/physical_expr_visitor.hpp — Exhaustive PhysicalExpr Visitors
 // =============================================================================
 //
 // Centralizes exhaustive 13-arm structural traversal over `PhysicalExpr` trees
-// in `rocksql_physical_plan` (zero `binder/` or `parser/` includes).
+// in `rocksql_plan` (zero `binder/` or `parser/` includes).
 //
 // Exhaustiveness Guarantee:
 //   `ForEachPhysicalChildExpr` and `ForEachPhysicalChildExprMut` intentionally

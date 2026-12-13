@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/logical_plan.hpp — Relational Logical Plan IR
+// optimizer/logical_plan.hpp — Relational Logical Plan IR
 // =============================================================================
 //
 // Represents high-level relational algebra trees produced from `BoundStatement`

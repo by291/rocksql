@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/logical_plan_visitor.hpp — LogicalPlanNode Visitors & Transformers
+// optimizer/logical_plan_visitor.hpp — LogicalPlanNode Visitors & Transformers
 // =============================================================================
 //
 // Centralizes exhaustive traversal over `LogicalPlanNode` trees and their owned

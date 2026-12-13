@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1210,6 +1209,5 @@ Result<std::unique_ptr<BoundExpr>> BindBoolOpExpr(
 
   return std::make_unique<BoundBoolExpr>(bound_op, std::move(bound_args));
 }
-
 
 }  // namespace rocksql::binder_detail

@@ -1,5 +1,5 @@
 // =============================================================================
-// planner/logical_planner.cpp — BoundStatement to LogicalPlanNode Builder
+// optimizer/logical_planner.cpp — BoundStatement to LogicalPlanNode Builder
 // =============================================================================
 //
 // Implements `LogicalPlanner::CreateLogicalPlan`, translating validated bound

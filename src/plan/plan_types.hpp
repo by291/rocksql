@@ -1,15 +1,15 @@
 #pragma once
 
 // =============================================================================
-// planner/plan_types.hpp — Shared Binder-Free Plan Metadata & Index Scan Specs
+// plan/plan_types.hpp — Shared Binder-Free Plan Metadata & Index Scan Specs
 // =============================================================================
 //
 // Houses plan-level value types, schema helpers, and parameterized index-scan
 // range templates shared across `LogicalPlanNode` (`rocksql_planner`),
-// `PhysicalPlanNode` (`rocksql_physical_plan`), `Optimizer`, and `Execution`.
+// `PhysicalPlanNode` (`rocksql_plan`), `Optimizer`, and `Execution`.
 //
 // Layer Isolation:
-//   - Lives in `rocksql_physical_plan` (`PUBLIC rocksql_catalog rocksql_function`).
+//   - Lives in `rocksql_plan` (`PUBLIC rocksql_catalog rocksql_function`).
 //   - Strictly FREE of `binder/`, `parser/`, `optimizer/`, `execution/`, and
 //     `planner/logical_plan.hpp`.
 // =============================================================================

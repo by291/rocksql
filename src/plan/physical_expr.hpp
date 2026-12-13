@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/physical_expr.hpp — Slot-Indexed Physical Expression & Operator Specs
+// plan/physical_expr.hpp — Slot-Indexed Physical Expression & Operator Specs
 // =============================================================================
 //
 // Execution-ready expression IR produced once during physical lowering

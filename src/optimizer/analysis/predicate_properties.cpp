@@ -17,8 +17,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -693,7 +691,6 @@ void PopulateBaseTableConstraints(
   }
 }
 
-
 }  // namespace logical_props_detail
 
 using logical_props_detail::AsDirectColRef;
@@ -918,7 +915,6 @@ LogicalProperties RemapLogicalPropertiesByPosition(
   FinalizeProperties(&out, target_bindings);
   return out;
 }
-
 
 LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
     const LogicalPlanNode& node) {
@@ -1191,6 +1187,5 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
       return LogicalProperties{};
   }
 }
-
 
 }  // namespace rocksql

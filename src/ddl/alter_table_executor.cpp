@@ -17,8 +17,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <filesystem>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -672,7 +670,6 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
   return StreamRewritePkChangingTable(cur, std::move(updated), transform,
                                       catalog, txn, exec_ctx, stats);
 }
-
 
 Status HandleDropConstraint(const TableCatalogEntry& cur,
                             const ast::AlterTableAction& act, Catalog* catalog,

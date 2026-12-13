@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -680,7 +679,6 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
       /*producer=*/std::move(dj->children[0]),
       /*consumer=*/std::move(consumer));
 }
-
 
 }  // namespace optimizer_detail::decorr
 

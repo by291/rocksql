@@ -825,7 +825,6 @@ void ApplyRuntimeFiltersToRangesShared(
   *resolved_ranges = std::move(surviving);
 }
 
-
 }  // namespace index_scan_detail
 
 Status PhysicalIndexScan::EvaluateSpecRanges(const PhysicalIndexScanSpec& spec,

@@ -120,7 +120,6 @@ struct DpPlanEntry {
   ankerl::unordered_dense::map<size_t, double> rf_traceable_leaves;
 };
 
-
 // -----------------------------------------------------------------------------
 // Component Solver: Property-Aware Pareto DPhyp + GOO & Linearized DP Fallback
 // -----------------------------------------------------------------------------

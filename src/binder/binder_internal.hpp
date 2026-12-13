@@ -6,14 +6,18 @@
 //
 // Declares internal state structures and cross-translation-unit entry points
 // shared strictly among the binder implementation files in `src/binder/`:
-//   - `binder.cpp`         (DDL/DML/utility statements, `BindContext` scope,
+//   - `binder.cpp`         (utility statements, `BindContext` scope,
 //                           `Binder::Bind` / `Binder::BindWithParams`)
-//   - `bind_expr.cpp`      (Scalar expressions, column refs, casts, `CASE`,
+//   - `bind_expr.cpp`      (expression dispatch, column refs, casts, `CASE`,
 //                           `COALESCE`, subqueries, and coercion helpers)
-//   - `bind_functions.cpp` (Declarative SQL/aggregate/`pg_catalog` function
-//                           binding registry and individual function handlers)
-//   - `bind_select.cpp`    (CTEs, `FROM`/`JOIN`, `UNION`, `VALUES`, `SELECT`
-//                           projection/`*` expansion, grouping, and `ORDER BY`)
+//   - `bind_expr_ops.cpp`  (unary, binary, boolean & syntactic row operators)
+//   - `bind_functions.cpp` (scalar, aggregate, window & table function binding)
+//   - `bind_select.cpp`    (`SELECT` phases, projection/`*`, grouping, window,
+//                           `ORDER BY`, `LIMIT`, and `UNION`/set-op binding)
+//   - `bind_from_join.cpp` (`FROM` relations, views, table funcs & joins)
+//   - `bind_cte.cpp`       (`WITH` / `WITH RECURSIVE` CTEs & `FOR UPDATE/SHARE`)
+//   - `bind_dml.cpp`       (`INSERT`, `UPDATE`, `DELETE` & `RETURNING`)
+//   - `bind_ddl.cpp`       (DDL statement binding)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/binder/binder.hpp` or any file

@@ -1,11 +1,11 @@
 #pragma once
 
 // =============================================================================
-// planner/explain.hpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Formatter
+// plan/explain.hpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Formatter
 // =============================================================================
 //
 // Exposes physical execution plan formatting (`FormatExplainTree`) so
-// `rocksql_physical_plan`, `optimizer/planner.hpp`, `server`, and tests can
+// `rocksql_plan`, `optimizer/planner.hpp`, `server`, and tests can
 // format `PhysicalPlanNode` trees with CBO `(cost=.. rows=..)` estimates and
 // optional `OperatorTelemetry` runtime stats.
 // =============================================================================

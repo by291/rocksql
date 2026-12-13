@@ -551,7 +551,6 @@ Result<std::unique_ptr<BoundExpr>> BindParamExpr(const ast::ParamExpr& param,
       param.param_idx, ctx.params->CurrentType(param.param_idx));
 }
 
-
 bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
   if (src.id == TypeId::INVALID || dst.id == TypeId::INVALID ||
       dst.id == TypeId::SQL_NULL) {

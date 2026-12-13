@@ -11,7 +11,6 @@
 #include "optimizer/analysis/logical_properties.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -106,7 +105,6 @@ class ScopedCteEntry {
 };
 
 }  // namespace
-
 
 // =============================================================================
 // `LogicalPropertyDeriver` Implementation
@@ -460,7 +458,6 @@ LogicalProperties LogicalPropertyDeriver::ComputeCteNode(
       return LogicalProperties{};
   }
 }
-
 
 LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
     const LogicalPlanNode& node) {

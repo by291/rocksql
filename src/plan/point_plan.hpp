@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/point_plan.hpp — Zero-Pipeline Single-Row Point SELECT Plan IR
+// plan/point_plan.hpp — Zero-Pipeline Single-Row Point SELECT Plan IR
 // =============================================================================
 //
 // Binder-free physical IR produced by `PointPlanner::TryBuildPointSelectPlan`
@@ -10,7 +10,7 @@
 // `DataChunk`, or `QueryMemoryPool` overhead.
 //
 // Layer Isolation:
-//   - Lives in `rocksql_physical_plan` (`PUBLIC rocksql_catalog rocksql_function`).
+//   - Lives in `rocksql_plan` (`PUBLIC rocksql_catalog rocksql_function`).
 //   - Strictly FREE of `binder/`, `parser/`, `optimizer/`, `execution/`, and
 //     `server/` includes.
 // =============================================================================

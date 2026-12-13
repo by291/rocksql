@@ -385,7 +385,6 @@ LogicalColumnStatMap CollectVisibleStats(const JoinHypergraph& hg,
   return stats;
 }
 
-
 // Inserts `cand` into `dp[cand.mask]` enforcing exact Pareto dominance and
 // cross-order sort pruning (`<= kMaxParetoPlansPerSubset`).
 void HypergraphDpSolver::InsertParetoPlan(DpPlanEntry cand) {

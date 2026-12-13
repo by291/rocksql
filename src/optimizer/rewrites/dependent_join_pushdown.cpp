@@ -292,7 +292,6 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                       std::move(d.schema)};
   }
 
-
   switch (node->kind) {
     case LogicalPlanKind::FILTER:
     case LogicalPlanKind::PROJECTION:

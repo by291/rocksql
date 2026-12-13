@@ -1,9 +1,9 @@
 // =============================================================================
-// planner/physical_plan.cpp — Shared Plan Schema & Row-Width Helpers
+// plan/physical_plan.cpp — Shared Plan Schema & Row-Width Helpers
 // =============================================================================
 //
 // Implements binder-free plan helpers (`JoinOutputSchema`,
-// `EstimateTableRowWidthBytes`) inside `rocksql_physical_plan` so `Planner`,
+// `EstimateTableRowWidthBytes`) inside `rocksql_plan` so `Planner`,
 // `Optimizer`, and `Execution` share one authoritative definition without any
 // upward dependency on `src/optimizer/`.
 // =============================================================================
