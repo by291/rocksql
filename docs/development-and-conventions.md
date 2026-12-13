@@ -142,13 +142,13 @@ clangd --check=src/plan/physical_plan.cpp
 - **Stage 1 (parallel on trigger)**:
   1. `firewall` (`ubuntu-26.04`): runs `python3 scripts/check_layer_deps.py`.
   2. `format` (`macos-26`): runs `clang-format --dry-run --Werror` across `src/`, `tests/`, and `benchmarks/`.
-  3. `tidy` (`macos-26`): restores the macOS `vcpkg` binary cache, generates protobuf headers via `rocksql_protos` (no C++ object compilation), and runs `cmake --build build --target tidy` with `-DROCKSQL_CLANG_TIDY_WERROR=ON`.
-  4. `build` (`ubuntu-26.04` default GCC and `macos-26` default Apple Clang in parallel): builds `all` + `rocksql_benchmarks` and uploads lean per-suite artifacts (`unit-core`, `unit-engine`, `integration`, `slt`, `server`).
-- **Stage 2 (parallel fan-out across 6 dedicated runners per OS after `build`; each runner executes its suite serially with zero cross-test CPU contention)**:
-  1. `test-unit`: 2 balanced shards (`core`: `storage_txn` + `execution` + `frontend_opt`; `engine`: `server_wire` + `engine_unit`).
-  2. `test-integration`: 2 GoogleTest shards (`GTEST_TOTAL_SHARDS=2`).
-  3. `test-slt`: `sqllogictest_suite`.
-  4. `test-e2e`: `rocksql-server` + `psql` + `pytest -v tests/e2e/`.
+  3. `build` (`ubuntu-26.04` default GCC and `macos-26` default Apple Clang in parallel): restores `vcpkg` binary cache, immediately saves it after CMake configure (`if: always()`), builds `all` + `rocksql_benchmarks` with `ccache`, and uploads lean per-suite artifacts (`unit-core`, `unit-engine`, `integration`, `slt`, `server`).
+- **Stage 2 (parallel fan-out after `build` across `tidy` + 6 dedicated test runners per OS; each test runner executes serially with zero cross-test CPU contention)**:
+  1. `tidy` (`macos-26`): restores the warm macOS `vcpkg` binary cache populated by `build` (zero duplicate vcpkg builds), generates protobuf headers via `rocksql_protos`, and runs `cmake --build build --target tidy` with `-DROCKSQL_CLANG_TIDY_WERROR=ON`.
+  2. `test-unit`: 2 balanced shards (`core`: `storage_txn` + `execution` + `frontend_opt`; `engine`: `server_wire` + `engine_unit`).
+  3. `test-integration`: 2 GoogleTest shards (`GTEST_TOTAL_SHARDS=2`).
+  4. `test-slt`: `sqllogictest_suite`.
+  5. `test-e2e`: `rocksql-server` + `psql` + `pytest -v tests/e2e/`.
 
 ---
 
