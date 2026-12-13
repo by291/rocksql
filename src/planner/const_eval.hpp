@@ -7,7 +7,7 @@
 // Decouples `src/optimizer/` from `src/execution/` (`ExpressionExecutor`) by
 // routing compile-time scalar constant folding through a lightweight function
 // pointer in `rocksql_physical_plan` installed once by
-// `execution::EnsureBuiltinFunctionKernelsRegistered`.
+// `execution::EnsureConstEvalRegistered`.
 //
 // Concurrency & Safety Invariants:
 //   - The process-wide default callback is stored in a `std::atomic` with

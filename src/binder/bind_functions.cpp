@@ -605,17 +605,15 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
   bool is_star = fc.agg_star;
 
   if (win_kind == WindowFuncKind::AGGREGATE) {
-    if (agg_fn->resolve == nullptr && agg_fn->bind == nullptr) {
+    if (agg_fn->resolve == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "AggregateFunction '" + std::string(agg_fn->name) +
-                               "' missing bind/resolve handler");
+                               "' missing resolve handler");
     }
     BindContext win_agg_ctx = win_ctx;
     win_agg_ctx.binding_window_agg = true;
     auto agg_res =
-        (agg_fn->resolve != nullptr)
-            ? BindAndResolveAggregate(*agg_fn, fc, win_agg_ctx, expected_type)
-            : agg_fn->bind(*agg_fn, fc, win_agg_ctx, expected_type);
+        BindAndResolveAggregate(*agg_fn, fc, win_agg_ctx, expected_type);
     if (!agg_res.ok()) {
       return agg_res.status();
     }
@@ -910,16 +908,13 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "cannot use DISTINCT with '*' in aggregate");
     }
-    if (agg_fn->resolve == nullptr && agg_fn->bind == nullptr) {
+    if (agg_fn->resolve == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "AggregateFunction '" + std::string(agg_fn->name) +
-                               "' missing bind/resolve handler");
+                               "' missing resolve handler");
     }
 
-    auto bound_res =
-        (agg_fn->resolve != nullptr)
-            ? BindAndResolveAggregate(*agg_fn, fc, ctx, expected_type)
-            : agg_fn->bind(*agg_fn, fc, ctx, expected_type);
+    auto bound_res = BindAndResolveAggregate(*agg_fn, fc, ctx, expected_type);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -991,15 +986,12 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
           SqlState::UNDEFINED_FUNCTION,
           "function " + fc.func_name + "() does not exist");
     }
-    if (fn->resolve != nullptr) {
-      return BindAndResolveScalar(*fn, fc, ctx, expected_type);
+    if (fn->resolve == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ScalarFunction '" + std::string(fn->name) +
+                               "' missing resolve handler");
     }
-    if (fn->bind == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "ScalarFunction '" + std::string(fn->name) + "' missing bind handler");
-    }
-    return fn->bind(*fn, fc, ctx, expected_type);
+    return BindAndResolveScalar(*fn, fc, ctx, expected_type);
   }
 
   // Unknown function: preserve historical error diagnostics (bind single arg

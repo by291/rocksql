@@ -53,10 +53,9 @@ namespace {
 
 // Minimal dummy callbacks used to test `FunctionRegistry` validation invariants
 // on isolated registry instances without touching process-wide built-ins.
-Result<std::unique_ptr<BoundExpr>> DummyScalarBind(
-    const ScalarFunction& /*self*/, const ast::FuncCallExpr& /*fc*/,
-    const binder_detail::BindContext& /*ctx*/, LogicalType /*expected_type*/) {
-  return std::make_unique<BoundConstantExpr>(Value::MakeInt4(0));
+Result<FunctionBindResult> DummyScalarResolve(
+    const ScalarFunction& /*self*/, const FunctionBindInput& /*input*/) {
+  return FunctionBindResult{.return_type = LogicalType{TypeId::INT4}};
 }
 
 Status DummyScalarEval(LogicalType /*return_type*/,
@@ -66,10 +65,9 @@ Status DummyScalarEval(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Result<std::unique_ptr<BoundExpr>> DummyAggBind(
-    const AggregateFunction& /*self*/, const ast::FuncCallExpr& /*fc*/,
-    const binder_detail::BindContext& /*ctx*/, LogicalType /*expected_type*/) {
-  return std::make_unique<BoundConstantExpr>(Value::MakeInt8(0));
+Result<FunctionBindResult> DummyAggResolve(
+    const AggregateFunction& /*self*/, const FunctionBindInput& /*input*/) {
+  return FunctionBindResult{.return_type = LogicalType{TypeId::INT8}};
 }
 
 void DummyAggInit(const AggregateExecSpec& /*spec*/, uint8_t* state) {
@@ -95,10 +93,9 @@ Result<Value> DummyAggFinalize(const AggregateExecSpec& /*spec*/,
   return Value::MakeInt8(*reinterpret_cast<const int64_t*>(state));
 }
 
-Result<TableFuncBindResult> DummyTableBind(
-    const TableFunction& /*self*/, const ast::TableFuncExpr& /*tf*/,
-    const binder_detail::BindContext& /*ctx*/) {
-  TableFuncBindResult res;
+Result<TableFuncResolveResult> DummyTableResolve(
+    const TableFunction& /*self*/, const FunctionBindInput& /*input*/) {
+  TableFuncResolveResult res;
   res.columns.push_back(TableFuncColumn{"v", LogicalType{TypeId::INT4}});
   return res;
 }
@@ -124,7 +121,7 @@ ScalarFunction MakeValidScalar(std::string_view name,
       .min_args = 0,
       .max_args = 1,
       .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &DummyScalarBind,
+      .resolve = &DummyScalarResolve,
       .eval = &DummyScalarEval,
   };
 }
@@ -140,7 +137,7 @@ AggregateFunction MakeValidAgg(std::string_view name,
       .allow_star = false,
       .state_size = sizeof(int64_t),
       .state_align = alignof(int64_t),
-      .bind = &DummyAggBind,
+      .resolve = &DummyAggResolve,
       .init = &DummyAggInit,
       .update = &DummyAggUpdate,
       .combine = &DummyAggCombine,
@@ -156,7 +153,7 @@ TableFunction MakeValidTable(std::string_view name,
       .aliases = std::move(aliases),
       .min_args = 0,
       .max_args = 2,
-      .bind = &DummyTableBind,
+      .resolve = &DummyTableResolve,
       .init = &DummyTableInit,
       .scan = &DummyTableScan,
   };
@@ -344,7 +341,7 @@ TEST(AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
     EXPECT_LE(fn->min_args, fn->max_args);
     EXPECT_GT(fn->state_size, 0u);
     EXPECT_EQ(fn->state_align & (fn->state_align - 1), 0u) << fn->name;
-    EXPECT_TRUE(fn->bind != nullptr || fn->resolve != nullptr) << fn->name;
+    EXPECT_NE(fn->resolve, nullptr) << fn->name;
     EXPECT_NE(fn->init, nullptr) << fn->name;
     EXPECT_NE(fn->update, nullptr) << fn->name;
     EXPECT_NE(fn->combine, nullptr) << fn->name;
@@ -801,7 +798,7 @@ TEST(AggTableRegistryTest,
       .aliases = {},
       .min_args = 1,
       .max_args = 1,
-      .bind = &DummyTableBind,
+      .resolve = &DummyTableResolve,
       .init = init_fn,
       .scan = scan_fn,
   };
@@ -929,7 +926,7 @@ TEST(AggTableRegistryTest,
       .aliases = {},
       .min_args = 0,
       .max_args = 0,
-      .bind = &DummyTableBind,
+      .resolve = &DummyTableResolve,
       .init = fail_init,
       .scan = counting_scan,
   };
@@ -949,7 +946,7 @@ TEST(AggTableRegistryTest,
       .aliases = {},
       .min_args = 0,
       .max_args = 0,
-      .bind = &DummyTableBind,
+      .resolve = &DummyTableResolve,
       .init = null_init,
       .scan = counting_scan,
   };
@@ -1139,7 +1136,7 @@ TEST(AggTableRegistryTest,
         .allow_star = true,
         .state_size = 8,
         .state_align = 3,
-        .bind = &DummyAggBind,
+        .resolve = &DummyAggResolve,
         .init = &DummyAggInit,
         .update = &DummyAggUpdate,
         .combine = &DummyAggCombine,

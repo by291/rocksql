@@ -1,18 +1,16 @@
 // =============================================================================
-// function/function_registry.cpp — Central Built-In Function Registry Setup
+// function/function_registry.cpp — Immutable Built-In Function Registry
 // =============================================================================
 //
-// Populates `FunctionRegistry::Instance()` deterministically with pure built-in
-// function metadata (names, aliases, arities, volatility, strictness, and
-// internal flags) and implements always-active (release-safe) validation for
-// both full registration and split binder/kernel attachment.
+// Constructs and validates `FunctionRegistry::Instance()` in a single atomic
+// pass across every self-contained built-in category under
+// `src/function/builtins/`, leaving the singleton 100% immutable thereafter.
 // =============================================================================
 
 #include "function/function_registry.hpp"
 
 #include <cstdlib>
 #include <memory>
-#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -32,11 +30,11 @@ bool IsPowerOfTwo(size_t n) noexcept { return n > 0 && (n & (n - 1)) == 0; }
 
 }  // namespace
 
-FunctionRegistry& FunctionRegistry::MutableInstance() {
+const FunctionRegistry& FunctionRegistry::Instance() {
   // Static local initialization in C++20 is guaranteed thread-safe and runs
-  // exactly once. All descriptors and map entries are created before any caller
-  // obtains a pointer, making lookup map topology immutable for the rest of the
-  // process lifetime.
+  // exactly once. Every built-in descriptor is registered and validated before
+  // any caller obtains a reference, so the registry is 100% immutable for the
+  // rest of the process lifetime.
   static const std::unique_ptr<FunctionRegistry> kInstance = []() {
     auto reg = std::make_unique<FunctionRegistry>();
     function_detail::RegisterMathBuiltins(*reg);
@@ -59,19 +57,14 @@ FunctionRegistry& FunctionRegistry::MutableInstance() {
   return *kInstance;
 }
 
-const FunctionRegistry& FunctionRegistry::Instance() {
-  return MutableInstance();
-}
-
 // -----------------------------------------------------------------------------
-// Scalar Function Registration, Split Attachment & Lookup
+// Scalar Function Registration & Lookup
 // -----------------------------------------------------------------------------
 
-Status FunctionRegistry::TryRegisterScalarImpl(ScalarFunction fn,
-                                               bool require_callbacks) {
-  // Phase 1: Validate all descriptor invariants and cross-category expression
-  // uniqueness (`scalar_by_name_` U `aggregate_by_name_`) BEFORE mutating any
-  // container so failures are strictly atomic in all build modes.
+Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
+  // Validate all descriptor invariants and cross-category uniqueness
+  // (`scalar_by_name_` U `aggregate_by_name_`) BEFORE mutating any container
+  // so failures are strictly atomic in all build modes.
   if (fn.name.empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ScalarFunction::name must not be empty");
@@ -86,12 +79,12 @@ Status FunctionRegistry::TryRegisterScalarImpl(ScalarFunction fn,
                           "ScalarFunction arity range invalid for '{}'",
                           fn.name);
   }
-  if (require_callbacks && fn.bind == nullptr && fn.resolve == nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "ScalarFunction::resolve/bind must not both be null for '{}'", fn.name);
+  if (fn.resolve == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "ScalarFunction::resolve must not be null for '{}'",
+                          fn.name);
   }
-  if (require_callbacks && fn.eval == nullptr) {
+  if (fn.eval == nullptr) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "ScalarFunction::eval must not be null for '{}'",
                           fn.name);
@@ -129,7 +122,6 @@ Status FunctionRegistry::TryRegisterScalarImpl(ScalarFunction fn,
     }
   }
 
-  // Phase 2: Commit ownership and index canonical name + all aliases.
   auto owned = std::make_unique<ScalarFunction>(std::move(fn));
   ScalarFunction* ptr = owned.get();
 
@@ -141,84 +133,8 @@ Status FunctionRegistry::TryRegisterScalarImpl(ScalarFunction fn,
   return Status::Ok();
 }
 
-Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
-  return TryRegisterScalarImpl(std::move(fn), /*require_callbacks=*/true);
-}
-
 void FunctionRegistry::RegisterScalar(ScalarFunction fn) {
   if (Status st = TryRegisterScalar(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryRegisterScalarMetadata(ScalarFunction fn) {
-  return TryRegisterScalarImpl(std::move(fn), /*require_callbacks=*/false);
-}
-
-void FunctionRegistry::RegisterScalarMetadata(ScalarFunction fn) {
-  if (Status st = TryRegisterScalarMetadata(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachScalarBinder(std::string_view name,
-                                               ScalarFuncBindFn bind) {
-  if (bind == nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "AttachScalarBinder: bind must not be null for '{}'",
-                          name);
-  }
-
-  const auto it = scalar_by_name_.find(name);
-  if (it == scalar_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachScalarBinder: unknown canonical scalar function '{}'", name);
-  }
-  if (it->second->bind != nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachScalarBinder: binder already attached for '{}'", name);
-  }
-
-  it->second->bind = bind;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachScalarBinder(std::string_view name,
-                                          ScalarFuncBindFn bind) {
-  if (Status st = TryAttachScalarBinder(name, bind); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachScalarKernel(std::string_view name,
-                                               ScalarFuncEvalFn eval) {
-  if (eval == nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "AttachScalarKernel: eval must not be null for '{}'",
-                          name);
-  }
-
-  const auto it = scalar_by_name_.find(name);
-  if (it == scalar_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachScalarKernel: unknown canonical scalar function '{}'", name);
-  }
-  if (it->second->eval != nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachScalarKernel: kernel already attached for '{}'", name);
-  }
-
-  it->second->eval = eval;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachScalarKernel(std::string_view name,
-                                          ScalarFuncEvalFn eval) {
-  if (Status st = TryAttachScalarKernel(name, eval); !st.ok()) {
     AbortOnRegistryError(st);
   }
 }
@@ -230,13 +146,10 @@ const ScalarFunction* FunctionRegistry::LookupScalar(
 }
 
 // -----------------------------------------------------------------------------
-// Aggregate Function Registration, Split Attachment & Lookup
+// Aggregate Function Registration & Lookup
 // -----------------------------------------------------------------------------
 
-Status FunctionRegistry::TryRegisterAggregateImpl(AggregateFunction fn,
-                                                  bool require_callbacks) {
-  // Phase 1: Validate all descriptor invariants, state layout, lifecycle
-  // callbacks, and cross-category uniqueness atomically before mutation.
+Status FunctionRegistry::TryRegisterAggregate(AggregateFunction fn) {
   if (fn.name.empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "AggregateFunction::name must not be empty");
@@ -251,45 +164,41 @@ Status FunctionRegistry::TryRegisterAggregateImpl(AggregateFunction fn,
                           "AggregateFunction arity range invalid for '{}'",
                           fn.name);
   }
-
-  if (require_callbacks) {
-    if (fn.state_size == 0) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::state_size must be > 0 for '{}'", fn.name);
-    }
-    if (!IsPowerOfTwo(fn.state_align)) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::state_align must be a power of two for '{}'",
-          fn.name);
-    }
-    if (fn.bind == nullptr && fn.resolve == nullptr) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::resolve/bind must not both be null for '{}'",
-          fn.name);
-    }
-    if (fn.init == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "AggregateFunction::init must not be null for '{}'",
-                            fn.name);
-    }
-    if (fn.update == nullptr) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::update must not be null for '{}'", fn.name);
-    }
-    if (fn.combine == nullptr) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::combine must not be null for '{}'", fn.name);
-    }
-    if (fn.finalize == nullptr) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "AggregateFunction::finalize must not be null for '{}'", fn.name);
-    }
+  if (fn.state_size == 0) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "AggregateFunction::state_size must be > 0 for '{}'", fn.name);
+  }
+  if (!IsPowerOfTwo(fn.state_align)) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "AggregateFunction::state_align must be a power of two for '{}'",
+        fn.name);
+  }
+  if (fn.resolve == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "AggregateFunction::resolve must not be null for '{}'", fn.name);
+  }
+  if (fn.init == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "AggregateFunction::init must not be null for '{}'",
+                          fn.name);
+  }
+  if (fn.update == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "AggregateFunction::update must not be null for '{}'",
+                          fn.name);
+  }
+  if (fn.combine == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "AggregateFunction::combine must not be null for '{}'", fn.name);
+  }
+  if (fn.finalize == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "AggregateFunction::finalize must not be null for '{}'", fn.name);
   }
 
   if (aggregate_by_name_.contains(fn.name)) {
@@ -326,7 +235,6 @@ Status FunctionRegistry::TryRegisterAggregateImpl(AggregateFunction fn,
     }
   }
 
-  // Phase 2: Commit ownership and index canonical name + all aliases.
   auto owned = std::make_unique<AggregateFunction>(std::move(fn));
   AggregateFunction* ptr = owned.get();
 
@@ -338,113 +246,8 @@ Status FunctionRegistry::TryRegisterAggregateImpl(AggregateFunction fn,
   return Status::Ok();
 }
 
-Status FunctionRegistry::TryRegisterAggregate(AggregateFunction fn) {
-  return TryRegisterAggregateImpl(std::move(fn), /*require_callbacks=*/true);
-}
-
 void FunctionRegistry::RegisterAggregate(AggregateFunction fn) {
   if (Status st = TryRegisterAggregate(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryRegisterAggregateMetadata(AggregateFunction fn) {
-  return TryRegisterAggregateImpl(std::move(fn), /*require_callbacks=*/false);
-}
-
-void FunctionRegistry::RegisterAggregateMetadata(AggregateFunction fn) {
-  if (Status st = TryRegisterAggregateMetadata(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachAggregateBinder(std::string_view name,
-                                                  AggFuncBindFn bind) {
-  if (bind == nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateBinder: bind must not be null for '{}'", name);
-  }
-
-  const auto it = aggregate_by_name_.find(name);
-  if (it == aggregate_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateBinder: unknown canonical aggregate function '{}'",
-        name);
-  }
-  if (it->second->bind != nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateBinder: binder already attached for '{}'", name);
-  }
-
-  it->second->bind = bind;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachAggregateBinder(std::string_view name,
-                                             AggFuncBindFn bind) {
-  if (Status st = TryAttachAggregateBinder(name, bind); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachAggregateKernel(
-    std::string_view name, const AggregateKernelSpec& kernel) {
-  if (kernel.state_size == 0) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateKernel: state_size must be > 0 for '{}'", name);
-  }
-  if (!IsPowerOfTwo(kernel.state_align)) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateKernel: state_align must be a power of two for '{}'",
-        name);
-  }
-  if (kernel.init == nullptr || kernel.update == nullptr ||
-      kernel.combine == nullptr || kernel.finalize == nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateKernel: required lifecycle callback is null for '{}'",
-        name);
-  }
-
-  const auto it = aggregate_by_name_.find(name);
-  if (it == aggregate_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateKernel: unknown canonical aggregate function '{}'",
-        name);
-  }
-  if (it->second->init != nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachAggregateKernel: kernel already attached for '{}'", name);
-  }
-
-  // Mutate strictly the execution kernel fields — never `.bind` or metadata.
-  AggregateFunction* dst = it->second;
-  dst->state_size = kernel.state_size;
-  dst->state_align = kernel.state_align;
-  dst->init = kernel.init;
-  dst->update = kernel.update;
-  dst->combine = kernel.combine;
-  dst->finalize = kernel.finalize;
-  dst->destroy = kernel.destroy;
-  dst->serialize = kernel.serialize;
-  dst->deserialize = kernel.deserialize;
-  dst->dynamic_bytes = kernel.dynamic_bytes;
-  dst->dynamic_growth = kernel.dynamic_growth;
-  dst->update_batch = kernel.update_batch;
-  dst->combine_batch = kernel.combine_batch;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachAggregateKernel(
-    std::string_view name, const AggregateKernelSpec& kernel) {
-  if (Status st = TryAttachAggregateKernel(name, kernel); !st.ok()) {
     AbortOnRegistryError(st);
   }
 }
@@ -456,13 +259,10 @@ const AggregateFunction* FunctionRegistry::LookupAggregate(
 }
 
 // -----------------------------------------------------------------------------
-// Table-Valued Function Registration, Split Attachment & Lookup
+// Table-Valued Function Registration & Lookup
 // -----------------------------------------------------------------------------
 
-Status FunctionRegistry::TryRegisterTableImpl(TableFunction fn,
-                                              bool require_callbacks) {
-  // Phase 1: Validate descriptor invariants and name/alias uniqueness before
-  // mutating `table_by_name_` or `tables_`.
+Status FunctionRegistry::TryRegisterTable(TableFunction fn) {
   if (fn.name.empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TableFunction::name must not be empty");
@@ -472,24 +272,20 @@ Status FunctionRegistry::TryRegisterTableImpl(TableFunction fn,
                           "TableFunction arity range invalid for '{}'",
                           fn.name);
   }
-
-  if (require_callbacks) {
-    if (fn.bind == nullptr && fn.resolve == nullptr) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "TableFunction::resolve/bind must not both be null for '{}'",
-          fn.name);
-    }
-    if (fn.init == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "TableFunction::init must not be null for '{}'",
-                            fn.name);
-    }
-    if (fn.scan == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "TableFunction::scan must not be null for '{}'",
-                            fn.name);
-    }
+  if (fn.resolve == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "TableFunction::resolve must not be null for '{}'",
+                          fn.name);
+  }
+  if (fn.init == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "TableFunction::init must not be null for '{}'",
+                          fn.name);
+  }
+  if (fn.scan == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "TableFunction::scan must not be null for '{}'",
+                          fn.name);
   }
 
   if (table_by_name_.contains(fn.name)) {
@@ -519,7 +315,6 @@ Status FunctionRegistry::TryRegisterTableImpl(TableFunction fn,
     }
   }
 
-  // Phase 2: Commit ownership and index canonical name + all aliases.
   auto owned = std::make_unique<TableFunction>(std::move(fn));
   TableFunction* ptr = owned.get();
 
@@ -531,88 +326,8 @@ Status FunctionRegistry::TryRegisterTableImpl(TableFunction fn,
   return Status::Ok();
 }
 
-Status FunctionRegistry::TryRegisterTable(TableFunction fn) {
-  return TryRegisterTableImpl(std::move(fn), /*require_callbacks=*/true);
-}
-
 void FunctionRegistry::RegisterTable(TableFunction fn) {
   if (Status st = TryRegisterTable(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryRegisterTableMetadata(TableFunction fn) {
-  return TryRegisterTableImpl(std::move(fn), /*require_callbacks=*/false);
-}
-
-void FunctionRegistry::RegisterTableMetadata(TableFunction fn) {
-  if (Status st = TryRegisterTableMetadata(std::move(fn)); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachTableBinder(std::string_view name,
-                                              TableFuncBindFn bind) {
-  if (bind == nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "AttachTableBinder: bind must not be null for '{}'",
-                          name);
-  }
-
-  const auto it = table_by_name_.find(name);
-  if (it == table_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachTableBinder: unknown canonical table function '{}'", name);
-  }
-  if (it->second->bind != nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "AttachTableBinder: binder already attached for '{}'",
-                          name);
-  }
-
-  it->second->bind = bind;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachTableBinder(std::string_view name,
-                                         TableFuncBindFn bind) {
-  if (Status st = TryAttachTableBinder(name, bind); !st.ok()) {
-    AbortOnRegistryError(st);
-  }
-}
-
-Status FunctionRegistry::TryAttachTableKernel(std::string_view name,
-                                              TableFuncInitFn init,
-                                              TableFuncScanFn scan) {
-  if (init == nullptr || scan == nullptr) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachTableKernel: init and scan must not be null for '{}'", name);
-  }
-
-  const auto it = table_by_name_.find(name);
-  if (it == table_by_name_.end() || it->second->name != name) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "AttachTableKernel: unknown canonical table function '{}'", name);
-  }
-  if (it->second->init != nullptr || it->second->scan != nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "AttachTableKernel: kernel already attached for '{}'",
-                          name);
-  }
-
-  // Mutate strictly `.init` and `.scan` — never `.bind` or metadata.
-  it->second->init = init;
-  it->second->scan = scan;
-  return Status::Ok();
-}
-
-void FunctionRegistry::AttachTableKernel(std::string_view name,
-                                         TableFuncInitFn init,
-                                         TableFuncScanFn scan) {
-  if (Status st = TryAttachTableKernel(name, init, scan); !st.ok()) {
     AbortOnRegistryError(st);
   }
 }
@@ -621,66 +336,6 @@ const TableFunction* FunctionRegistry::LookupTable(
     std::string_view name) const noexcept {
   const auto it = table_by_name_.find(name);
   return (it == table_by_name_.end()) ? nullptr : it->second;
-}
-
-// -----------------------------------------------------------------------------
-// Post-Attachment Completeness Verification (Disjoint Fields Only)
-// -----------------------------------------------------------------------------
-
-void FunctionRegistry::VerifyAllBindersAttached() const {
-  for (const auto& fn : scalars_) {
-    if (fn->bind == nullptr && fn->resolve == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in scalar function '{}' is missing its binder/resolve callback",
-          fn->name));
-    }
-  }
-  for (const auto& fn : aggregates_) {
-    if (fn->bind == nullptr && fn->resolve == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in aggregate function '{}' is missing its binder/resolve callback",
-          fn->name));
-    }
-  }
-  for (const auto& fn : tables_) {
-    if (fn->bind == nullptr && fn->resolve == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in table function '{}' is missing its binder/resolve callback",
-          fn->name));
-    }
-  }
-}
-
-void FunctionRegistry::VerifyAllKernelsAttached() const {
-  for (const auto& fn : scalars_) {
-    if (fn->eval == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in scalar function '{}' is missing its execution kernel",
-          fn->name));
-    }
-  }
-  for (const auto& fn : aggregates_) {
-    if (fn->state_size == 0 || !IsPowerOfTwo(fn->state_align) ||
-        fn->init == nullptr || fn->update == nullptr ||
-        fn->combine == nullptr || fn->finalize == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in aggregate function '{}' is missing its execution kernel",
-          fn->name));
-    }
-  }
-  for (const auto& fn : tables_) {
-    if (fn->init == nullptr || fn->scan == nullptr) {
-      AbortOnRegistryError(Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "Built-in table function '{}' is missing its execution kernel",
-          fn->name));
-    }
-  }
 }
 
 }  // namespace rocksql

@@ -19,7 +19,6 @@
 // =============================================================================
 
 #include "execution/operators/stream_agg_distinct_operators.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>
@@ -87,7 +86,6 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       output_types_(std::move(output_types)),
       gb_exec_(exec_ctx),
       unfiltered_arg_exec_(exec_ctx) {
-  execution::EnsureBuiltinFunctionKernelsRegistered();
 
   std::vector<LogicalType> group_types;
   group_types.reserve(group_by_.size());

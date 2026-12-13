@@ -621,20 +621,22 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
         SqlState::FEATURE_NOT_SUPPORTED,
         "feature not supported: table function '" + tf.func_name + "'");
   }
-  if (fn->resolve == nullptr && fn->bind == nullptr) {
+  if (fn->resolve == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TableFunction '" + std::string(fn->name) +
-                             "' missing bind/resolve handler");
+                             "' missing resolve handler");
   }
 
-  // Helper that binds `tf.args` and resolves `TableFunction` via either the
-  // unified AST-free `resolve` callback or the transitional legacy `bind`.
-  auto invoke_table_bind =
-      [fn, &tf](const BindContext& target_ctx) -> Result<TableFuncBindResult> {
-    if (fn->resolve == nullptr) {
-      return fn->bind(*fn, tf, target_ctx);
-    }
+  struct BoundTableFuncOutcome {
+    std::vector<std::unique_ptr<BoundExpr>> bound_args;
+    std::vector<TableFuncColumn> columns;
+    std::shared_ptr<const TableFuncBindData> bind_data;
+  };
 
+  // Binds `tf.args` and resolves `TableFunction` via its AST-free `resolve`
+  // callback.
+  auto invoke_table_bind =
+      [fn, &tf](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
     std::vector<std::unique_ptr<BoundExpr>> bound_args;
     bound_args.reserve(nargs);
@@ -693,7 +695,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
       }
     }
 
-    TableFuncBindResult out;
+    BoundTableFuncOutcome out;
     out.bound_args = std::move(bound_args);
     out.columns = std::move(resolved.columns);
     out.bind_data = std::move(resolved.bind_data);
@@ -756,7 +758,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     }
     return bind_res.status();
   }
-  TableFuncBindResult bound = std::move(bind_res.value());
+  BoundTableFuncOutcome bound = std::move(bind_res.value());
   if (bound.columns.empty()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

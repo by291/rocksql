@@ -19,7 +19,6 @@
 // =============================================================================
 
 #include "execution/operators/scan_operators.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -80,7 +79,6 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
       bind_data_(std::move(bind_data)),
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx) {
-  execution::EnsureBuiltinFunctionKernelsRegistered();
 
   // Prepare a 1-row, 0-column dummy chunk used to evaluate scan-invariant
   // argument expressions (constants, `$n` parameters, pure scalar expressions)

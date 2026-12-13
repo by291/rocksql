@@ -9,7 +9,6 @@
 // =============================================================================
 
 #include "binder/binder_internal.hpp"
-#include "binder/functions/builtin_binders.hpp"
 
 #include <fmt/format.h>
 
@@ -1664,7 +1663,6 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
     const ast::Expr& expr, LogicalType target_type, const CatalogView& catalog) {
-  binder::EnsureBuiltinFunctionBindersRegistered();
 
   BindContext empty_ctx;
   empty_ctx.allow_aggregates = false;
@@ -1852,7 +1850,6 @@ std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
 Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
     const TableCatalogEntry& table, const ast::Expr& expr,
     const CatalogView& catalog) {
-  binder::EnsureBuiltinFunctionBindersRegistered();
 
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
@@ -1921,7 +1918,6 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
     const TableCatalogEntry& table, uint32_t target_col_idx,
     LogicalType new_type, const ast::Expr* using_expr,
     const CatalogView& catalog) {
-  binder::EnsureBuiltinFunctionBindersRegistered();
 
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())

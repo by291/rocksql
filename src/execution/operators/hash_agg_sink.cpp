@@ -22,7 +22,6 @@
 #include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 
 namespace rocksql {
 
@@ -67,7 +66,6 @@ HashAggSink::HashAggSink(
       estimated_groups_(estimated_groups),
       gb_exec_(exec_ctx),
       unfiltered_arg_exec_(exec_ctx) {
-  execution::EnsureBuiltinFunctionKernelsRegistered();
 
   // Initialize persistent stateful executors for `group_by_` and every
   // aggregate's optional `FILTER` and argument expressions.

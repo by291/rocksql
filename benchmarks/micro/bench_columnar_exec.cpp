@@ -52,7 +52,6 @@
 #include "common/vector/validity_mask.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "planner/physical_expr.hpp"
 
 namespace rocksql {
@@ -71,9 +70,7 @@ constexpr size_t kSegmentTotalCols = 4 + kSegmentWideTextCols;  // 50 columns
 
 void EnsureKernelsRegisteredOnce() {
   static std::once_flag once;
-  std::call_once(once, []() {
-    execution::EnsureBuiltinFunctionKernelsRegistered();
-  });
+  std::call_once(once, []() { execution::EnsureConstEvalRegistered(); });
 }
 
 // -----------------------------------------------------------------------------

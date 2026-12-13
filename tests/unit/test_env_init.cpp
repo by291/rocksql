@@ -1,27 +1,23 @@
 // =============================================================================
-// tests/unit/test_env_init.cpp — Shared GTest Function Registry Environment
+// tests/unit/test_env_init.cpp — Shared GTest Constant-Eval Environment
 // =============================================================================
 //
 // Registers a lightweight process-wide `::testing::Environment` in the unit
 // and integration test binaries so standalone `ctest -R <SingleTest>` runs
-// inspecting `FunctionRegistry::Instance()` or invoking `Optimizer` directly
-// always have built-in binders, execution kernels, and `DefaultConstEvalFn()`
-// attached before test execution begins.
+// invoking `Optimizer` directly always have `DefaultConstEvalFn()` installed
+// before test execution begins (`FunctionRegistry::Instance()` itself is
+// single-shot self-initializing and immutable).
 // =============================================================================
 
 #include <gtest/gtest.h>
 
-#include "binder/functions/builtin_binders.hpp"
-#include "execution/functions/builtin_kernels.hpp"
+#include "execution/expression_executor.hpp"
 
 namespace {
 
 class RockSqlFunctionTestEnvironment final : public ::testing::Environment {
  public:
-  void SetUp() override {
-    rocksql::binder::EnsureBuiltinFunctionBindersRegistered();
-    rocksql::execution::EnsureBuiltinFunctionKernelsRegistered();
-  }
+  void SetUp() override { rocksql::execution::EnsureConstEvalRegistered(); }
 };
 
 // Registered via GoogleTest's global environment hook before `RUN_ALL_TESTS()`.

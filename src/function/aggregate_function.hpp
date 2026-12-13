@@ -8,22 +8,18 @@
 // (`AggregateFunction`) describing every built-in SQL aggregate in RockSQL.
 //
 // Architecture:
-//   - `BoundAggExpr` holds a non-owning `const AggregateFunction*` into the
-//     immutable process-wide `FunctionRegistry`, eliminating the old monolithic
-//     `AggFuncKind` enum and all downstream switch statements in Binder,
+//   - `BoundAggExpr` and `PhysicalAggExpr` hold a non-owning
+//     `const AggregateFunction*` into the immutable process-wide
+//     `FunctionRegistry`, eliminating monolithic enum switches in Binder,
 //     Planner, Explain, and HashAgg.
 //   - Each aggregate declares its exact per-group state `state_size` and
-//     `state_align` together with `Init / Update / Combine / Finalize / Destroy`
-//     callbacks. `HashAgg` packs all aggregates for a group into a single
-//     strictly over-aligned byte buffer and invokes `Destroy` via RAII on
-//     teardown or error.
-//   - Forward-declares AST, Binder, and Execution types so core IR headers
-//     (`binder/bound_expr.hpp`) incur zero transitive include bloat.
+//     `state_align` together with AST-free `resolve` and `Init / Update /
+//     Combine / Finalize / Destroy / Serialize / Deserialize` callbacks in one
+//     self-contained file under `src/function/builtins/agg_*.cpp`.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,16 +30,7 @@
 
 namespace rocksql {
 
-namespace ast {
-struct FuncCallExpr;
-}  // namespace ast
-
-namespace binder_detail {
-struct BindContext;
-}  // namespace binder_detail
-
 struct AggregateFunction;
-struct BoundExpr;
 class Value;
 class Vector;
 
@@ -79,14 +66,8 @@ struct AggregateExecSpec {
 };
 
 // -----------------------------------------------------------------------------
-// Bind & Aggregate State Lifecycle Callback Signatures
+// Aggregate State Lifecycle Callback Signatures
 // -----------------------------------------------------------------------------
-
-// Validates arguments, inserts any implicit casts, resolves return type, and
-// constructs a `BoundAggExpr` referencing `self`.
-using AggFuncBindFn = Result<std::unique_ptr<BoundExpr>> (*)(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType expected_type);
 
 // Placement-initializes an aggregate's typed state inside `[state, state +
 // state_size)`. The caller guarantees `state` is aligned to `self.state_align`.
@@ -105,56 +86,32 @@ using AggStateUpdateFn = Status (*)(const AggregateExecSpec& spec,
                                     size_t row_idx, uint8_t* state);
 
 // Vectorized batch counterpart of `AggStateUpdateFn`: updates `count` logical
-// rows into aggregate state slot(s) at byte offset `state_offset`:
-//   - Grouped scatter mode (`group_states != nullptr`): entry `i in [0..count)`
-//     updates `group_states[i] + state_offset`.
-//   - Single-target mode (`group_states == nullptr`, `single_state != nullptr`):
-//     all `count` rows update `single_state + state_offset` (enabling
-//     register-accumulated tight loops in ungrouped `HashAgg` and
-//     `PhysicalStreamAgg` contiguous group runs).
-//
-// `input_row_count` is the logical cardinality of `arg_vecs` so
-// `Vector::ToUnifiedFormat(input_row_count, &fmt)` safely covers any sparse
-// index in `row_indices[0..count)`. When `row_indices == nullptr`, logical row
-// indices are contiguous `[0 .. count)`. When `out_dynamic_bytes_delta !=
-// nullptr`, accumulates the exact signed net change in `dynamic_bytes` across
-// all mutated states into `*out_dynamic_bytes_delta` (caller initializes
-// `*out_dynamic_bytes_delta` before calling; fixed-size aggregates ignore it).
-// When `count == 0`, returns `Ok()` immediately without touching any pointer.
-// May be `nullptr` for scalar fallback.
+// rows into aggregate state slot(s) at byte offset `state_offset`. May be
+// `nullptr` for scalar fallback.
 using AggStateUpdateBatchFn = Status (*)(
     const AggregateExecSpec& spec, const std::vector<const Vector*>& arg_vecs,
     size_t input_row_count, const uint32_t* row_indices, size_t count,
     uint8_t* const* group_states, uint8_t* single_state, size_t state_offset,
     int64_t* out_dynamic_bytes_delta);
 
-// Merges a partial source aggregate state `src_state` into `dst_state`
-// (supporting future parallel / partitioned aggregation and verified by unit
-// tests for every built-in aggregate).
+// Merges a partial source aggregate state `src_state` into `dst_state`.
 using AggStateCombineFn = Status (*)(const AggregateExecSpec& spec,
                                      const uint8_t* src_state,
                                      uint8_t* dst_state);
 
-// Vectorized batch counterpart of `AggStateCombineFn`: merges `count` partial
-// aggregate states from `src_group_states[i] + state_offset` into
-// `dst_group_states[i] + state_offset`. When `out_dynamic_bytes_delta !=
-// nullptr`, accumulates the exact signed net change in `dynamic_bytes` across
-// all mutated destination states into `*out_dynamic_bytes_delta`. When `count ==
-// 0`, returns `Ok()` immediately. May be `nullptr` for scalar fallback.
+// Vectorized batch counterpart of `AggStateCombineFn`. May be `nullptr` for
+// scalar fallback.
 using AggStateCombineBatchFn = Status (*)(
     const AggregateExecSpec& spec, const uint8_t* const* src_group_states,
     uint8_t* const* dst_group_states, size_t count, size_t state_offset,
     int64_t* out_dynamic_bytes_delta);
 
-// Extracts the final SQL `Value` from `state` without mutating it (empty-group
-// state yields `0` for `COUNT` and `Value::Null(spec.return_type)` for all
-// other standard SQL aggregates).
+// Extracts the final SQL `Value` from `state` without mutating it.
 using AggStateFinalizeFn = Result<Value> (*)(const AggregateExecSpec& spec,
                                              const uint8_t* state);
 
 // Appends a self-contained binary representation of an initialized aggregate
-// accumulator state `state` into `*out` (used by spilled parallel `HashAgg`
-// partial-state partitioning).
+// accumulator state `state` into `*out` (for spilled parallel `HashAgg`).
 using AggStateSerializeFn = Status (*)(const AggregateExecSpec& spec,
                                        const uint8_t* state, std::string* out);
 
@@ -164,8 +121,7 @@ using AggStateDeserializeFn = Status (*)(const AggregateExecSpec& spec,
                                          std::string_view data, uint8_t* state);
 
 // Returns estimated dynamic heap bytes currently owned by `state` outside its
-// fixed `state_size` slot (e.g. `ArrayAggState::elems` or `StringAggState`).
-// May be `nullptr` for fixed-size aggregate states.
+// fixed `state_size` slot. May be `nullptr` for fixed-size aggregate states.
 using AggStateDynamicBytesFn = uint64_t (*)(const AggregateExecSpec& spec,
                                             const uint8_t* state) noexcept;
 
@@ -174,12 +130,8 @@ using AggStateDynamicBytesFn = uint64_t (*)(const AggregateExecSpec& spec,
 // -----------------------------------------------------------------------------
 
 // Immutable descriptor pairing a built-in aggregate function's identity,
-// EXPLAIN label, aliases, arity/star rules, state layout, binder callback, and
-// execution lifecycle callbacks in one self-contained record.
-//
-// Lifetime requirement: `name`, `explain_name`, and every entry in `aliases`
-// are non-owning `std::string_view`s and must refer to static / process-
-// lifetime lowercase ASCII strings (uppercase for `explain_name`).
+// EXPLAIN label, aliases, arity/star rules, state layout, AST-free resolver,
+// and execution lifecycle callbacks in one self-contained record.
 struct AggregateFunction {
   // Canonical lowercase SQL name registered in `FunctionRegistry` (e.g. "sum").
   std::string_view name;
@@ -204,9 +156,8 @@ struct AggregateFunction {
   size_t state_size = 0;
   size_t state_align = 1;
 
-  // Transitional legacy bind callback (removed once aggregates migrate to
-  // `resolve`), plus optional AST-free pre-bind hint and resolver callbacks.
-  AggFuncBindFn bind = nullptr;
+  // Optional pre-bind argument hint callback and non-null AST-free type
+  // resolution callback invoked by `Binder`.
   FuncArgHintFn arg_hint = nullptr;
   AggFuncResolveFn resolve = nullptr;
 
@@ -229,28 +180,7 @@ struct AggregateFunction {
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
   AggDynamicGrowthKind dynamic_growth = AggDynamicGrowthKind::NONE;
 
-  // Optional vectorized batch update & combine callbacks. When
-  // `nullptr`, `HashAgg` and `PhysicalStreamAgg` automatically fall back to
-  // per-row `update` / `combine`.
-  AggStateUpdateBatchFn update_batch = nullptr;
-  AggStateCombineBatchFn combine_batch = nullptr;
-};
-
-// Execution-side kernel bundle attached to a metadata-only `AggregateFunction`
-// entry by `src/execution/functions/` via `FunctionRegistry::AttachAggregateKernel`.
-struct AggregateKernelSpec {
-  size_t state_size = 0;
-  size_t state_align = 1;
-
-  AggStateInitFn init = nullptr;
-  AggStateUpdateFn update = nullptr;
-  AggStateCombineFn combine = nullptr;
-  AggStateFinalizeFn finalize = nullptr;
-  AggStateDestroyFn destroy = nullptr;
-  AggStateSerializeFn serialize = nullptr;
-  AggStateDeserializeFn deserialize = nullptr;
-  AggStateDynamicBytesFn dynamic_bytes = nullptr;
-  AggDynamicGrowthKind dynamic_growth = AggDynamicGrowthKind::NONE;
+  // Optional vectorized batch update & combine callbacks.
   AggStateUpdateBatchFn update_batch = nullptr;
   AggStateCombineBatchFn combine_batch = nullptr;
 };

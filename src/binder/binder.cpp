@@ -20,7 +20,6 @@
 
 #include "binder/binder.hpp"
 #include "binder/binder_internal.hpp"
-#include "binder/functions/builtin_binders.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -917,7 +916,6 @@ Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
 
 Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
                                                      const CatalogView& catalog) {
-  binder::EnsureBuiltinFunctionBindersRegistered();
 
   std::vector<LogicalType> inferred_params;
   auto res = BindWithParams(stmt, catalog, {}, &inferred_params);
@@ -935,7 +933,6 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
     const ast::Statement& stmt, const CatalogView& catalog,
     const std::vector<LogicalType>& param_type_hints,
     std::vector<LogicalType>* out_param_types) {
-  binder::EnsureBuiltinFunctionBindersRegistered();
 
   ParamBindState state;
   state.param_types.reserve(param_type_hints.size());

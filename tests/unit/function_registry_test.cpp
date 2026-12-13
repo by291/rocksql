@@ -21,12 +21,10 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
-#include "binder/functions/builtin_binders.hpp"
 #include "catalog/catalog.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
@@ -61,7 +59,7 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
     EXPECT_FALSE(fn->name.empty());
     EXPECT_FALSE(fn->explain_name.empty());
     EXPECT_LE(fn->min_args, fn->max_args);
-    EXPECT_TRUE(fn->bind != nullptr || fn->resolve != nullptr) << fn->name;
+    EXPECT_NE(fn->resolve, nullptr) << fn->name;
     EXPECT_NE(fn->eval, nullptr) << fn->name;
 
     // Canonical name and every alias must resolve back to this exact object.
@@ -251,10 +249,9 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
   bad_arity.max_args = 1;
   EXPECT_FALSE(reg.TryRegisterScalar(std::move(bad_arity)).ok());
 
-  ScalarFunction null_bind = make_valid("f3");
-  null_bind.resolve = nullptr;
-  null_bind.bind = nullptr;
-  EXPECT_FALSE(reg.TryRegisterScalar(std::move(null_bind)).ok());
+  ScalarFunction null_resolve = make_valid("f3");
+  null_resolve.resolve = nullptr;
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(null_resolve)).ok());
 
   ScalarFunction null_eval = make_valid("f4");
   null_eval.eval = nullptr;
@@ -399,95 +396,29 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
-  // 1. Isolated registry validates metadata registration + single-shot split
-  //    attachment (rejecting null callbacks, unknown names, alias names, and
-  //    double attachment).
-  FunctionRegistry isolated;
+TEST(FunctionRegistryTest, ImmutableSingleShotBootstrapAndConcurrentLookup) {
+  // Every built-in scalar, aggregate, and table function is completely
+  // populated and frozen in a single pass by `FunctionRegistry::Instance()`
+  // with zero separate binder or kernel registration calls required.
   const FunctionRegistry& builtins = FunctionRegistry::Instance();
-  const ScalarFunction* abs_fn = builtins.LookupScalar("abs");
-  ASSERT_NE(abs_fn, nullptr);
-  const ScalarFuncBindFn dummy_bind =
-      [](const ScalarFunction&, const ast::FuncCallExpr&,
-         const binder_detail::BindContext&,
-         LogicalType) -> Result<std::unique_ptr<BoundExpr>> {
-    return Status::Error(SqlState::INTERNAL_ERROR, "dummy bind");
-  };
+  ASSERT_NE(builtins.LookupScalar("abs"), nullptr);
+  ASSERT_NE(builtins.LookupAggregate("sum"), nullptr);
+  ASSERT_NE(builtins.LookupTable("generate_series"), nullptr);
 
-  ASSERT_TRUE(isolated
-                  .TryRegisterScalarMetadata(ScalarFunction{
-                      .name = "custom_fn",
-                      .explain_name = "CUSTOM_FN",
-                      .aliases = {"custom_alias"},
-                      .min_args = 1,
-                      .max_args = 1,
-                  })
-                  .ok());
-
-  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", nullptr).ok());
-  EXPECT_FALSE(isolated.TryAttachScalarBinder("missing_fn", dummy_bind).ok());
-  EXPECT_FALSE(
-      isolated.TryAttachScalarBinder("custom_alias", dummy_bind).ok());
-  ASSERT_TRUE(isolated.TryAttachScalarBinder("custom_fn", dummy_bind).ok());
-  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", dummy_bind).ok());
-
-  EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", nullptr).ok());
-  EXPECT_FALSE(
-      isolated.TryAttachScalarKernel("custom_alias", abs_fn->eval).ok());
-  ASSERT_TRUE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
-  EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
-
-  // 2. Cold concurrent split-attachment on an isolated registry verifies under
-  //    TSan that attaching `.bind` (Thread A) and attaching `.eval` (Thread B)
-  //    on disjoint fields of the same frozen metadata descriptor is race-free.
-  {
-    FunctionRegistry cold_reg;
-    ASSERT_TRUE(cold_reg
-                    .TryRegisterScalarMetadata(ScalarFunction{
-                        .name = "cold_fn",
-                        .explain_name = "COLD_FN",
-                        .aliases = {},
-                        .min_args = 1,
-                        .max_args = 1,
-                    })
-                    .ok());
-    std::thread binder_th([&]() {
-      EXPECT_TRUE(cold_reg.TryAttachScalarBinder("cold_fn", dummy_bind).ok());
-      cold_reg.VerifyAllBindersAttached();
-      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, dummy_bind);
-    });
-    std::thread kernel_th([&]() {
-      EXPECT_TRUE(cold_reg.TryAttachScalarKernel("cold_fn", abs_fn->eval).ok());
-      cold_reg.VerifyAllKernelsAttached();
-      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->eval, abs_fn->eval);
-    });
-    binder_th.join();
-    kernel_th.join();
-    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, dummy_bind);
-    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->eval, abs_fn->eval);
-  }
-
-  // 3. Multi-threaded process-wide bootstrap + disjoint-half lookup stress
-  //    (each thread synchronizes on its own `once_flag` and reads only its
-  //    corresponding half + immutable metadata).
+  // Multi-threaded concurrent read stress across all three namespaces verifies
+  // lock-free read-only stability under ThreadSanitizer.
   std::vector<std::thread> threads;
   threads.reserve(8);
   for (int t = 0; t < 8; ++t) {
-    threads.emplace_back([t]() {
+    threads.emplace_back([]() {
       for (int i = 0; i < 64; ++i) {
         const auto& reg = FunctionRegistry::Instance();
-        if ((t & 1) == 0) {
-          binder::EnsureBuiltinFunctionBindersRegistered();
-          EXPECT_NE(reg.LookupScalar("abs")->resolve, nullptr);
-          EXPECT_NE(reg.LookupAggregate("sum")->resolve, nullptr);
-          EXPECT_TRUE(reg.LookupTable("generate_series")->bind != nullptr ||
-                      reg.LookupTable("generate_series")->resolve != nullptr);
-        } else {
-          execution::EnsureBuiltinFunctionKernelsRegistered();
-          EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);
-          EXPECT_NE(reg.LookupAggregate("sum")->init, nullptr);
-          EXPECT_NE(reg.LookupTable("generate_series")->scan, nullptr);
-        }
+        EXPECT_NE(reg.LookupScalar("abs")->resolve, nullptr);
+        EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);
+        EXPECT_NE(reg.LookupAggregate("sum")->resolve, nullptr);
+        EXPECT_NE(reg.LookupAggregate("sum")->init, nullptr);
+        EXPECT_NE(reg.LookupTable("generate_series")->resolve, nullptr);
+        EXPECT_NE(reg.LookupTable("generate_series")->scan, nullptr);
       }
     });
   }

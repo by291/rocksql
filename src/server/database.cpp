@@ -4,9 +4,6 @@
 
 #include "server/database.hpp"
 
-#include "binder/functions/builtin_binders.hpp"
-#include "execution/functions/builtin_kernels.hpp"
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,6 +17,7 @@
 #include "common/logging.hpp"
 #include "common/memory_pool.hpp"
 #include "common/spill_engine.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"
@@ -132,10 +130,9 @@ Database::~Database() {
 }
 
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
-  // Ensure built-in function binders, execution kernels, and the optimizer
-  // constant-folding callback are attached once before any query runs.
-  binder::EnsureBuiltinFunctionBindersRegistered();
-  execution::EnsureBuiltinFunctionKernelsRegistered();
+  // Ensure the optimizer constant-folding evaluator callback is installed once
+  // before any query runs (`FunctionRegistry::Instance()` self-initializes).
+  execution::EnsureConstEvalRegistered();
 
   const auto t0 = std::chrono::steady_clock::now();
 

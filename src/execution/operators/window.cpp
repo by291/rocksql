@@ -21,7 +21,6 @@
 // =============================================================================
 
 #include "common/logging.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "execution/operators/window_operator.hpp"
 
 #include <algorithm>
@@ -138,7 +137,6 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       child_layout_(child_types_),
       part_layout_(ExtractExprTypes(partition_by_)),
       order_layout_(ExtractOrderTypes(order_by_)) {
-  execution::EnsureBuiltinFunctionKernelsRegistered();
 
   // Detect whether any window requires sliding-frame segment-tree evaluation so
   // in-memory sliding partitions cut crisp 256-row pages for fast O(log P)

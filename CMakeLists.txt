@@ -301,8 +301,6 @@ add_library(rocksql_binder STATIC
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
   src/binder/parsed_expr_cache.cpp
-  src/binder/functions/builtin_binders.cpp
-  src/binder/functions/function_bind_helpers.cpp
 )
 target_compile_options(rocksql_binder PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_binder
@@ -338,8 +336,6 @@ add_library(rocksql_execution STATIC
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
-  src/execution/functions/builtin_kernels.cpp
-  src/execution/functions/function_eval_helpers.cpp
   src/execution/fk_enforcer.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp

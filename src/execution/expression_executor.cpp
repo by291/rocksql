@@ -36,7 +36,6 @@
 #include "common/types/jsonb_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "execution/tuple_utils.hpp"
 #include "planner/const_eval.hpp"
 
@@ -3222,14 +3221,12 @@ ExpressionExecutor::BatchScope& ExpressionExecutor::BatchScope::operator=(
 
 ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {
   execution::EnsureConstEvalRegistered();
-  execution::EnsureBuiltinFunctionKernelsRegistered();
 }
 
 ExpressionExecutor::ExpressionExecutor(const PhysicalExpr& expr,
                                        const ExecContext* ctx)
     : ctx_(ctx) {
   execution::EnsureConstEvalRegistered();
-  execution::EnsureBuiltinFunctionKernelsRegistered();
   AddExpression(expr);
 }
 

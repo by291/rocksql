@@ -4,18 +4,16 @@
 // function/table_function.hpp — Self-Contained Table-Valued Function Contract
 // =============================================================================
 //
-// Defines the metadata, bind-data/state base classes, and streaming execution
-// callbacks (`TableFunction`) describing every built-in SQL table-valued
-// function in RockSQL (`FROM fn(args...) [AS alias[(c1, c2, ...)]]`).
+// Defines the metadata, bind-data/state base classes, AST-free schema resolver,
+// and streaming execution callbacks (`TableFunction`) describing every built-in
+// SQL table-valued function in RockSQL (`FROM fn(args...) [AS alias[(c1, ...)]]`).
 //
 // Architecture:
 //   - `BoundTableFuncRef`, `LogicalTableFunc`, and `PhysicalTableFuncNode`
-//     store a non-owning `const TableFunction*` into `FunctionRegistry`,
-//     eliminating hardcoded `"generate_series"` checks across Parser, Binder,
-//     Planner, Explain, and `PhysicalTableFuncSource`.
-//   - Multi-column output schemas (`std::vector<TableFuncColumn>`) are first-
-//     class from day one so future table functions (`unnest`, `pg_stat_*`,
-//     etc.) plug in with zero core engine changes.
+//     store a non-owning `const TableFunction*` into the immutable
+//     `FunctionRegistry`, eliminating hardcoded table-function name checks
+//     across Parser, Binder, Planner, Explain, and `PhysicalTableFuncSource`.
+//   - Zero `parser/`, `binder/`, or `execution/` dependencies.
 // =============================================================================
 
 #include <cstddef>
@@ -30,15 +28,6 @@
 
 namespace rocksql {
 
-namespace ast {
-struct TableFuncExpr;
-}  // namespace ast
-
-namespace binder_detail {
-struct BindContext;
-}  // namespace binder_detail
-
-struct BoundExpr;
 struct FunctionContext;
 struct TableFunction;
 class DataChunk;
@@ -48,7 +37,7 @@ class Value;
 // Function-Specific Bind Metadata & Per-Scan Streaming State
 // -----------------------------------------------------------------------------
 
-// Optional immutable function-specific metadata produced during `bind` and
+// Optional immutable function-specific metadata produced during `resolve` and
 // threaded cleanly from `BoundTableFuncRef` -> `LogicalTableFunc` ->
 // `PhysicalTableFuncNode` -> `PhysicalTableFuncSource::GetData()`.
 struct TableFuncBindData {
@@ -69,14 +58,6 @@ struct TableFuncColumn {
   bool operator==(const TableFuncColumn&) const = default;
 };
 
-// Result returned by `TableFunction::bind`: coerced argument expressions,
-// resolved output column definitions, and optional immutable `bind_data`.
-struct TableFuncBindResult {
-  std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  std::vector<TableFuncColumn> columns;
-  std::shared_ptr<const TableFuncBindData> bind_data;
-};
-
 // AST-free resolution output returned by `TableFunction::resolve`.
 struct TableFuncResolveResult {
   std::vector<TableFuncColumn> columns;
@@ -85,14 +66,8 @@ struct TableFuncResolveResult {
 };
 
 // -----------------------------------------------------------------------------
-// Bind, Resolve, Init & Batch-Scan Callback Signatures
+// Resolve, Init & Batch-Scan Callback Signatures
 // -----------------------------------------------------------------------------
-
-// Transitional legacy bind callback (removed once table functions migrate to
-// `resolve`).
-using TableFuncBindFn = Result<TableFuncBindResult> (*)(
-    const TableFunction& self, const ast::TableFuncExpr& tf,
-    const binder_detail::BindContext& ctx);
 
 // AST-free table function signature & output-schema resolver invoked by
 // `Binder`.
@@ -119,12 +94,8 @@ using TableFuncScanFn = Result<bool> (*)(TableFuncState* state,
 // -----------------------------------------------------------------------------
 
 // Immutable descriptor pairing a built-in table-valued function's identity,
-// aliases, arity bounds, binder/resolver callback, and streaming execution
+// aliases, arity bounds, AST-free schema resolver, and streaming execution
 // callbacks.
-//
-// Lifetime requirement: `name` and every entry in `aliases` are non-owning
-// `std::string_view`s and must refer to static / process-lifetime lowercase
-// ASCII strings.
 struct TableFunction {
   // Canonical lowercase SQL name registered in `FunctionRegistry`
   // (e.g. "generate_series").
@@ -137,11 +108,8 @@ struct TableFunction {
   size_t min_args = 0;
   size_t max_args = 0;
 
-  // Transitional legacy bind callback (removed once table functions migrate to
-  // `resolve`).
-  TableFuncBindFn bind = nullptr;
-
-  // Optional pre-bind argument hint callback and AST-free schema resolver.
+  // Optional pre-bind argument hint callback and non-null AST-free schema
+  // resolver.
   FuncArgHintFn arg_hint = nullptr;
   TableFuncResolveFn resolve = nullptr;
 

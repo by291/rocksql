@@ -184,6 +184,8 @@ struct CteScope {
 [[nodiscard]] CteScope ForbidWorkTablesInScope(const CteScope& scope,
                                                std::string_view reason);
 
+struct BindContext;
+
 // Counts the expression-subquery nesting depth (`parent_ctx` chain length).
 [[nodiscard]] uint32_t SubqueryNestingDepth(
     const BindContext* parent_ctx) noexcept;

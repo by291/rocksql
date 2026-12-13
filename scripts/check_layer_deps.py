@@ -504,10 +504,14 @@ def main() -> int:
     # 2h. Removed dead headers must not reappear in includes (across src/,
     #     tests/, and benchmarks/) or on disk.
     dead_headers = {
+        "binder/functions/builtin_binders.hpp",
+        "binder/functions/function_bind_helpers.hpp",
         "catalog/ddl_types.hpp",
         "columnar/columnar_scan_session.hpp",
         "columnar/table_scan_session.hpp",
         "common/shared_gate.hpp",
+        "execution/functions/builtin_kernels.hpp",
+        "execution/functions/function_eval_helpers.hpp",
         "execution/memory_manager.hpp",
         "execution/range_split_utils.hpp",
         "execution/row_store_scan_session.hpp",
@@ -993,6 +997,46 @@ def main() -> int:
         if module_of(inc) in DOMAIN_MODULES
         and module_of(inc) not in function_allowed_mods
     )
+    function_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, incs in memo_sys.items()
+        if rel.startswith("function/")
+        for inc in incs
+        if inc.startswith("rocksdb/") or inc.startswith("asio/")
+    )
+    retired_func_paths = sorted(
+        p
+        for p in (
+            "binder/functions",
+            "execution/functions",
+            "function/builtin_function_metadata.cpp",
+        )
+        if (SRC_ROOT / p).exists()
+    )
+    fn_private_rules = [
+        (
+            "function/builtins/builtin_registration.hpp",
+            re.compile(r"(function/function_registry\.cpp|function/builtins/[^/]+\.cpp)"),
+        ),
+        (
+            "function/builtins/datetime_internal.hpp",
+            re.compile(r"function/builtins/datetime[^/]*\.cpp"),
+        ),
+        (
+            "function/builtins/array_internal.hpp",
+            re.compile(r"function/builtins/array_[^/]+\.cpp"),
+        ),
+        (
+            "function/builtins/agg_internal.hpp",
+            re.compile(r"function/builtins/agg_[^/]+\.cpp"),
+        ),
+    ]
+    function_private_leaks = sorted(
+        f"{rel} -> {hdr}"
+        for hdr, owner_re in fn_private_rules
+        for rel, incs in memo_local.items()
+        if hdr in incs and rel != hdr and not owner_re.fullmatch(rel)
+    )
     parser_forbidden = {
         "common/observability",
         "common/resource",
@@ -1055,6 +1099,9 @@ def main() -> int:
 
     if (
         function_leaks
+        or function_sys_leaks
+        or retired_func_paths
+        or function_private_leaks
         or parser_leaks
         or pg_query_leaks
         or binder_leaks
@@ -1064,7 +1111,9 @@ def main() -> int:
     ):
         failures.append(
             "Modular isolation (Rule 2u) violations: "
-            f"function={function_leaks}, "
+            f"function={function_leaks}, function_sys={function_sys_leaks}, "
+            f"retired_func_paths={retired_func_paths}, "
+            f"function_private={function_private_leaks}, "
             f"parser={parser_leaks}, pg_query={pg_query_leaks}, "
             f"binder={binder_leaks}, optimizer_exec={optimizer_exec_leaks}, "
             f"value_internal={val_internal_leaks}, "
@@ -1072,7 +1121,9 @@ def main() -> int:
         )
         print(
             "  [FAIL] Rule 2u modular isolation violations: "
-            f"function={function_leaks}, "
+            f"function={function_leaks}, function_sys={function_sys_leaks}, "
+            f"retired_func_paths={retired_func_paths}, "
+            f"function_private={function_private_leaks}, "
             f"parser={parser_leaks}, pg_query={pg_query_leaks}, "
             f"binder={binder_leaks}, optimizer_exec={optimizer_exec_leaks}, "
             f"value_internal={val_internal_leaks}, "
@@ -1080,8 +1131,9 @@ def main() -> int:
         )
     else:
         print(
-            "  [OK]   function/, parser/ (<pg_query.h>), binder/, and "
-            "optimizer/ (zero execution/) isolation + value_internal.hpp privacy enforced"
+            "  [OK]   function/ (self-contained, private headers & retired split dirs), "
+            "parser/ (<pg_query.h>), binder/, and optimizer/ (zero execution/) "
+            "isolation + value_internal.hpp privacy enforced"
         )
 
     # 2v. Physical-plan & execution compile firewall:

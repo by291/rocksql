@@ -35,7 +35,6 @@
 #include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
@@ -1500,7 +1499,7 @@ TEST(ExpressionExecutorTest, MultiOutputCowSafetyAndZeroUpstreamBufferPinning) {
 }
 
 TEST(ExpressionExecutorTest, HashAggAndStreamAggShareUnfilteredArgsWithFilter) {
-  execution::EnsureBuiltinFunctionKernelsRegistered();
+  execution::EnsureConstEvalRegistered();
   const AggregateFunction* sum_fn =
       FunctionRegistry::Instance().LookupAggregate("sum");
   ASSERT_NE(sum_fn, nullptr);
