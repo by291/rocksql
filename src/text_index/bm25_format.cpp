@@ -256,7 +256,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   const uint64_t payload_bytes = ReadU64Le(hdr + 64);
   const uint64_t expected_checksum = ReadU64Le(hdr + 72);
 
-  if (raw.size() != kSegmentHeaderBytes + payload_bytes) {
+  if (payload_bytes != raw.size() - kSegmentHeaderBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "BM25 load: payload size mismatch in '{}'",
                           path.string());

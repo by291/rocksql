@@ -404,15 +404,11 @@ class Bm25Segment {
   std::vector<uint8_t> postings_blob_;
   std::vector<uint8_t> positions_blob_;
 
-  // Rebuilt on construct/load:
-  //   - `live_pk_to_doc_id_`: O(1) lookup for subtracting superseded segment
-  //     docs when delta/RYOW overrides them.
-  //   - `versioned_doc_ids_`: small list of docs with `delete_ts != UINT64_MAX`
-  //     for exact `REPEATABLE READ` corpus stats adjustment.
+  // Rebuilt on construct/load for O(1) lookup when subtracting superseded
+  // live segment docs overridden by delta/RYOW writes.
   ankerl::unordered_dense::map<std::string_view, uint32_t,
                                text_query::TransparentTermHash, std::equal_to<>>
       live_pk_to_doc_id_;
-  std::vector<uint32_t> versioned_doc_ids_;
 };
 
 }  // namespace rocksql

@@ -378,7 +378,9 @@ TEST_F(Bm25HybridIntegrationTest,
   }
 
   // 2c. Unfiltered Top-K (`require_match = false`) when only 2 rows match
-  //     `LIMIT 6`: must zero-pad the remaining 4 rows cleanly!
+  //     `LIMIT 6` (including a row whose `body IS NULL`): must zero-pad with
+  //     non-NULL `0.0` matching `SeqScan + TopN`!
+  ExecOk(*sess, "INSERT INTO articles VALUES (9999, 777, 'NullDoc', NULL)");
   QueryResult unfilt =
       ExecOk(*sess,
              "SELECT id, bm25_score(body, 'running') AS s "
@@ -387,8 +389,32 @@ TEST_F(Bm25HybridIntegrationTest,
   EXPECT_GT(unfilt.rows[0][1].GetFloat8(), 0.0);
   EXPECT_GT(unfilt.rows[1][1].GetFloat8(), 0.0);
   for (size_t i = 2; i < 6; ++i) {
+    ASSERT_FALSE(unfilt.rows[i][1].IsNull());
     EXPECT_DOUBLE_EQ(unfilt.rows[i][1].GetFloat8(), 0.0);
   }
+
+  // Exact fallback on a row with `body IS NULL` must also emit `0.0`, NOT NULL.
+  QueryResult null_body_score =
+      ExecOk(*sess,
+             "SELECT id, bm25_score(body, 'running') AS s "
+             "FROM articles WHERE tenant_id = 777 "
+             "ORDER BY bm25_score(body, 'running') DESC LIMIT 5");
+  ASSERT_EQ(null_body_score.rows.size(), 1u);
+  EXPECT_EQ(null_body_score.rows[0][0].GetInt4(), 9999);
+  ASSERT_FALSE(null_body_score.rows[0][1].IsNull());
+  EXPECT_DOUBLE_EQ(null_body_score.rows[0][1].GetFloat8(), 0.0);
+
+  // 2e. English stopword phrase (`"state of art"`) and CJK+ASCII phrase
+  //     (`"向量检索 engine"`) match end-to-end via `Bm25IndexScan`.
+  ExecOk(*sess,
+         "INSERT INTO articles VALUES "
+         "(9998, 778, 'Phrase', 'state of art and 向量检索 engine')");
+  QueryResult sw_phrase = ExecOk(
+      *sess, "SELECT id FROM articles WHERE body @@@ '\"state of art\"'");
+  EXPECT_EQ(CollectInt4Col(sw_phrase), (std::vector<int32_t>{9998}));
+  QueryResult cjk_phrase = ExecOk(
+      *sess, "SELECT id FROM articles WHERE body @@@ '\"向量检索 engine\"'");
+  EXPECT_EQ(CollectInt4Col(cjk_phrase), (std::vector<int32_t>{9998}));
 
   // 2d. NULL query & stopword-only query semantics:
   //     - `WHERE body @@@ NULL` -> 0 rows
@@ -579,6 +605,27 @@ TEST_F(Bm25HybridIntegrationTest,
       "CREATE INDEX idx_cd_body_en_conflict ON catalog_docs USING bm25 (body) "
       "WITH (tokenizer = 'english')");
   EXPECT_FALSE(tok_conflict.ok());
+
+  // Out-of-range and float-underflow/overflow `weights` must be rejected with
+  // `22023` (`INVALID_PARAMETER_VALUE`) before touching catalog metadata.
+  EXPECT_EQ(
+      ExecErr(*sess,
+              "CREATE INDEX idx_bad_w1 ON catalog_docs USING bm25 (title) "
+              "WITH (weights = '1e100')")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              "CREATE INDEX idx_bad_w2 ON catalog_docs USING bm25 (title) "
+              "WITH (weights = '1e-46')")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              "CREATE INDEX idx_bad_w3 ON catalog_docs USING bm25 (title) "
+              "WITH (weights = '100.1')")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
 
   // `pg_catalog.rocksql_text_indexes`, `pg_get_indexdef`, and GUC roundtrip.
   ExecOk(*sess, "SET bm25.catchup_timeout_ms = 2500");

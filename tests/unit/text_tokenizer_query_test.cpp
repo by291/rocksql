@@ -151,6 +151,38 @@ TEST(TextTokenizerQueryTest, MultiColumnFieldGapBooleanAndRepeatedPhrase) {
   const auto q_dup = text_query::ParseBm25Query("foo \"foo bar\" foo",
                                                 TextTokenizerKind::STANDARD);
   ASSERT_EQ(q_dup.unique_positive_terms.size(), 2u);
+
+  // Stopword gap in English phrase: `"state of art"` must match `"state of
+  // art"` (pos 0, 2) and must NOT match `"state art"` (pos 0, 1).
+  {
+    const std::array<std::optional<std::string_view>, 1> f_with_sw = {
+        "the state of art engine"};
+    const std::array<std::optional<std::string_view>, 1> f_without_sw = {
+        "the state art engine"};
+    const auto d_with_sw = text_query::TokenizeDocumentFields(
+        f_with_sw, {}, TextTokenizerKind::ENGLISH);
+    const auto d_without_sw = text_query::TokenizeDocumentFields(
+        f_without_sw, {}, TextTokenizerKind::ENGLISH);
+    const auto q_sw = text_query::ParseBm25Query("\"state of art\"",
+                                                 TextTokenizerKind::ENGLISH);
+    EXPECT_TRUE(text_query::MatchesBm25Query(d_with_sw, q_sw));
+    EXPECT_FALSE(text_query::MatchesBm25Query(d_without_sw, q_sw));
+  }
+
+  // CJK bigram phrase followed by another CJK or ASCII token (`"中文 测试"` and
+  // `"向量检索 engine"`) must match its own literal text identically.
+  {
+    const std::array<std::optional<std::string_view>, 1> f_cjk = {
+        "中文 测试 和 向量检索 engine 架构"};
+    const auto d_cjk = text_query::TokenizeDocumentFields(
+        f_cjk, {}, TextTokenizerKind::STANDARD);
+    EXPECT_TRUE(text_query::MatchesBm25Query(
+        d_cjk, text_query::ParseBm25Query("\"中文 测试\"",
+                                          TextTokenizerKind::STANDARD)));
+    EXPECT_TRUE(text_query::MatchesBm25Query(
+        d_cjk, text_query::ParseBm25Query("\"向量检索 engine\"",
+                                          TextTokenizerKind::STANDARD)));
+  }
 }
 
 TEST(TextTokenizerQueryTest, SnippetUtf8BoundariesAndBuiltinRrfEvaluation) {

@@ -329,14 +329,11 @@ Bm25Segment Bm25SegmentBuilder::Build() {
 
 void Bm25Segment::RebuildAuxiliaryMaps() {
   live_pk_to_doc_id_.clear();
-  versioned_doc_ids_.clear();
   live_pk_to_doc_id_.reserve(static_cast<size_t>(live_docs_));
 
   for (uint32_t i = 0; i < doc_mvcc_.size(); ++i) {
     if (doc_mvcc_[i].delete_ts == std::numeric_limits<uint64_t>::max()) {
       live_pk_to_doc_id_[pk_keys_[i]] = i;
-    } else {
-      versioned_doc_ids_.push_back(i);
     }
   }
 }
@@ -358,7 +355,6 @@ uint64_t Bm25Segment::EstimatedMemoryBytes() const noexcept {
   bytes += postings_blob_.capacity();
   bytes += positions_blob_.capacity();
   bytes += live_pk_to_doc_id_.bucket_count() * 24u;
-  bytes += versioned_doc_ids_.capacity() * sizeof(uint32_t);
   return bytes;
 }
 
@@ -425,16 +421,20 @@ EffectiveBm25Stats Bm25Segment::ComputeEffectiveStats(
       static_cast<int64_t>(live_docs_) + static_cast<int64_t>(extra_live_docs);
   double eff_len = total_weighted_len_ + extra_weighted_len;
 
-  // 1. Adjust for historical MVCC versions when querying an older snapshot
-  //    (`read_ts < seg_applied_ts`).
+  // 1. Adjust for historical MVCC versions AND superseded PKs when querying an
+  //    older snapshot (`read_ts < seg_applied_ts`). Checking `superseded_pks`
+  //    directly on every visible version guarantees a historical version (not
+  //    present in `live_pk_to_doc_id_`) is never double-counted alongside a
+  //    `REPEATABLE READ` transaction's uncommitted RYOW override.
   if (read_ts < seg_applied_ts) {
-    // Subtract live docs that were inserted strictly after `read_ts`.
     for (uint32_t id = 0; id < doc_mvcc_.size(); ++id) {
       const Bm25DocMvcc& mvcc = doc_mvcc_[id];
       const bool is_live =
           (mvcc.delete_ts == std::numeric_limits<uint64_t>::max());
       const bool vis_at_read = mvcc.VisibleAt(read_ts);
-      if (is_live && !vis_at_read) {
+      const bool is_superseded =
+          vis_at_read && superseded_pks.contains(pk_keys_[id]);
+      if (is_live && (!vis_at_read || is_superseded)) {
         --eff_n;
         eff_len -= static_cast<double>(doc_lens_[id]);
         for (size_t qi = 0; qi < num_q; ++qi) {
@@ -442,8 +442,9 @@ EffectiveBm25Stats Bm25Segment::ComputeEffectiveStats(
             --eff_dfs[qi];
           }
         }
-      } else if (!is_live && vis_at_read) {
-        // Historical version was still alive at `read_ts`: add it back!
+      } else if (!is_live && vis_at_read && !is_superseded) {
+        // Historical version was alive at `read_ts` and NOT superseded by
+        // delta/RYOW: add it back!
         ++eff_n;
         eff_len += static_cast<double>(doc_lens_[id]);
         for (size_t qi = 0; qi < num_q; ++qi) {
@@ -453,24 +454,25 @@ EffectiveBm25Stats Bm25Segment::ComputeEffectiveStats(
         }
       }
     }
-  }
-
-  // 2. Subtract segment docs superseded by delta/RYOW updates or deletes at
-  //    `read_ts` so `avgdl` and `IDF(t)` never double-count updated/deleted PKs.
-  for (const std::string& pk : superseded_pks) {
-    const auto it = live_pk_to_doc_id_.find(pk);
-    if (it == live_pk_to_doc_id_.end()) {
-      continue;
-    }
-    const uint32_t doc_id = it->second;
-    if (!doc_mvcc_[doc_id].VisibleAt(read_ts)) {
-      continue;
-    }
-    --eff_n;
-    eff_len -= static_cast<double>(doc_lens_[doc_id]);
-    for (size_t qi = 0; qi < num_q; ++qi) {
-      if (q_entries[qi] != nullptr && DocHasTerm(doc_id, *q_entries[qi])) {
-        --eff_dfs[qi];
+  } else {
+    // 2. Fast O(|superseded|) subtraction when `read_ts >= seg_applied_ts`
+    //    (every doc visible at `read_ts` in the segment is live in
+    //    `live_pk_to_doc_id_`).
+    for (const std::string& pk : superseded_pks) {
+      const auto it = live_pk_to_doc_id_.find(pk);
+      if (it == live_pk_to_doc_id_.end()) {
+        continue;
+      }
+      const uint32_t doc_id = it->second;
+      if (!doc_mvcc_[doc_id].VisibleAt(read_ts)) {
+        continue;
+      }
+      --eff_n;
+      eff_len -= static_cast<double>(doc_lens_[doc_id]);
+      for (size_t qi = 0; qi < num_q; ++qi) {
+        if (q_entries[qi] != nullptr && DocHasTerm(doc_id, *q_entries[qi])) {
+          --eff_dfs[qi];
+        }
       }
     }
   }
@@ -1005,7 +1007,7 @@ bool Bm25SearchCursor::VerifyMatchedDocClauses(uint32_t doc_id) {
       }
       if (all_present) {
         const bool matched = text_query::PhrasePositionsMatch(
-            pc.terms, [&](const std::string& t) -> std::span<const uint32_t> {
+            pc, [&](const std::string& t) -> std::span<const uint32_t> {
               TermPostingCursor* c = neg_aligned(t);
               return (c != nullptr) ? c->CurrentPositions()
                                     : std::span<const uint32_t>{};
@@ -1027,7 +1029,7 @@ bool Bm25SearchCursor::VerifyMatchedDocClauses(uint32_t doc_id) {
     const bool matched =
         all_present &&
         text_query::PhrasePositionsMatch(
-            pc.terms, [&](const std::string& t) -> std::span<const uint32_t> {
+            pc, [&](const std::string& t) -> std::span<const uint32_t> {
               TermPostingCursor* c = pos_aligned(t);
               return (c != nullptr) ? c->CurrentPositions()
                                     : std::span<const uint32_t>{};

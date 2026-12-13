@@ -177,8 +177,14 @@ class TextIndex {
   // releases tracked memory.
   void MarkDroppingAndClose() noexcept;
 
-  // Transitions `READY -> RESYNCING` and wakes waiters.
-  void MarkResyncing() noexcept;
+  // Single-flight atomic `READY -> RESYNCING` transition. Returns `true` strictly
+  // to the one winning caller authorized to rebuild the segment.
+  [[nodiscard]] bool TryBeginResync() noexcept;
+
+  // Transitions a failed `RESYNCING` attempt cleanly to `EVICTED` (never
+  // overwriting `DROPPING`), releasing in-memory buffers and closing `sub_`
+  // so future queries recover via `ReloadOneIndex`.
+  void AbortResyncToEvicted() noexcept;
 
   // Single-flight atomic `EVICTED -> RELOADING` transition with anti-thrash
   // backoff enforcement.

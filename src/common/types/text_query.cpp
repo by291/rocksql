@@ -183,7 +183,10 @@ ParsedBm25Query ParseBm25Query(std::string_view query_text,
       phrase.required = required;
       phrase.negated = negated;
       phrase.terms.reserve(toks.size());
+      phrase.pos_offsets.reserve(toks.size());
+      const uint32_t base_pos = toks[0].position;
       for (auto& t : toks) {
+        phrase.pos_offsets.push_back(t.position - base_pos);
         phrase.terms.push_back(std::move(t.term));
       }
       if (!negated) {
@@ -201,7 +204,10 @@ ParsedBm25Query ParseBm25Query(std::string_view query_text,
       Bm25PhraseClause neg_phrase;
       neg_phrase.negated = true;
       neg_phrase.terms.reserve(toks.size());
+      neg_phrase.pos_offsets.reserve(toks.size());
+      const uint32_t base_pos = toks[0].position;
       for (auto& t : toks) {
+        neg_phrase.pos_offsets.push_back(t.position - base_pos);
         neg_phrase.terms.push_back(std::move(t.term));
       }
       out.phrases.push_back(std::move(neg_phrase));
@@ -325,7 +331,7 @@ bool MatchesBm25Query(const TokenizedDocument& doc,
   }
 
   for (const Bm25PhraseClause& pc : query.phrases) {
-    const bool present = PhrasePositionsMatch(pc.terms, lookup_pos);
+    const bool present = PhrasePositionsMatch(pc, lookup_pos);
     if (pc.negated) {
       if (present) {
         return false;
@@ -449,10 +455,13 @@ std::string ExtractBm25Snippet(std::string_view text,
   size_t win_end_cp = std::min(total_cps, max_chars);
 
   if (total_cps > max_chars && !merged.empty()) {
-    // Pick the highlight span window maximizing distinct matched spans inside
-    // `max_chars` codepoints, centering slightly around the best match.
+    // Pick the highlight window maximizing distinct matched spans inside
+    // `max_chars` codepoints using an O(M) two-pointer sweep over `merged`.
     size_t best_hits = 0;
     size_t best_start_cp = 0;
+    size_t first_cand_start_cp = 0;
+    size_t lo = 0;
+    size_t hi = 0;
     for (size_t i = 0; i < merged.size(); ++i) {
       const size_t match_cp = static_cast<size_t>(
           std::lower_bound(cp_offsets.begin(), cp_offsets.end(),
@@ -461,21 +470,28 @@ std::string ExtractBm25Snippet(std::string_view text,
       const size_t cand_start =
           (match_cp > max_chars / 4u) ? (match_cp - max_chars / 4u) : 0u;
       const size_t clamped_start = std::min(cand_start, total_cps - max_chars);
-      const size_t cand_end_byte = cp_offsets[clamped_start + max_chars];
-      const size_t cand_start_byte = cp_offsets[clamped_start];
-
-      size_t hits = 0;
-      for (const auto& sp : merged) {
-        if (sp.first >= cand_start_byte && sp.second <= cand_end_byte) {
-          ++hits;
-        }
+      if (i == 0) {
+        first_cand_start_cp = clamped_start;
       }
+      const size_t cand_start_byte = cp_offsets[clamped_start];
+      const size_t cand_end_byte = cp_offsets[clamped_start + max_chars];
+
+      while (lo < merged.size() && merged[lo].first < cand_start_byte) {
+        ++lo;
+      }
+      if (hi < lo) {
+        hi = lo;
+      }
+      while (hi < merged.size() && merged[hi].second <= cand_end_byte) {
+        ++hi;
+      }
+      const size_t hits = (hi > lo) ? (hi - lo) : 0u;
       if (hits > best_hits) {
         best_hits = hits;
         best_start_cp = clamped_start;
       }
     }
-    win_start_cp = best_start_cp;
+    win_start_cp = (best_hits > 0) ? best_start_cp : first_cand_start_cp;
     win_end_cp = std::min(total_cps, win_start_cp + max_chars);
   }
 

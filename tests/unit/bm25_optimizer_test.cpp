@@ -366,6 +366,18 @@ TEST(Bm25OptimizerTest, UnorderedFilterZeroColCountAndThreeWayCboAndTokenizer) {
               nullptr)
         << FormatExplainTree(*plan);
   }
+
+  // 6. Residual `WHERE bm25_score(...) > 0.5` declines `Bm25IndexScan` so
+  //    filtering and projection never mix standalone and corpus-IDF scores.
+  {
+    auto plan = env.PlanSql(
+        "SELECT id, bm25_score(body, 'running') AS s FROM docs_en "
+        "WHERE bm25_score(body, 'running') > 0.5 "
+        "ORDER BY bm25_score(body, 'running') DESC LIMIT 5");
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::BM25_INDEX_SCAN),
+              nullptr)
+        << FormatExplainTree(*plan);
+  }
 }
 
 }  // namespace

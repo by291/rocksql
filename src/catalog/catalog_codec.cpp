@@ -963,12 +963,19 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       spec.field_weights.reserve(
           static_cast<size_t>(b_pb.field_weights_size()));
       for (float w : b_pb.field_weights()) {
-        if (!std::isfinite(w) || w <= 0.0f) {
+        if (!std::isfinite(w) || !(w > 0.0f) || w > 100.0f) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
-              "Catalog: non-positive BM25 field weight in Protobuf metadata");
+              "Catalog: invalid BM25 field weight in Protobuf metadata");
         }
         spec.field_weights.push_back(w);
+      }
+      if (!spec.field_weights.empty() &&
+          spec.field_weights.size() !=
+              static_cast<size_t>(i_pb.key_columns_size())) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: BM25 field_weights count mismatch in Protobuf metadata");
       }
       idx.bm25_spec = std::move(spec);
     }

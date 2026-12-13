@@ -228,7 +228,9 @@ void EmitCjkRun(std::string_view input, const std::vector<CjkCharSpan>& run,
         .end_byte = run[i + 1u].end_byte,
     });
   }
-  *next_pos = base + static_cast<uint32_t>(len - 1u);
+  // Advance by `len` (matching `INDEX` mode) so tokens following a CJK bigram
+  // run carry the exact same relative position offset during phrase matching.
+  *next_pos = base + static_cast<uint32_t>(len);
 }
 
 }  // namespace

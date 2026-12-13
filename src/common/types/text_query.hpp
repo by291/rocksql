@@ -43,8 +43,13 @@ struct Bm25TermClause {
 };
 
 // Multi-term ordered phrase clause (`"t0 t1 ..."` with `terms.size() >= 2`).
+// `pos_offsets` stores exact relative token position deltas from `terms[0]`
+// (`tok.position - toks[0].position`) so English stopwords (`"state of art"` ->
+// `{0, 2}`) and CJK bigram runs followed by another token (`"中文 测试"` ->
+// `{0, 2}`) match their indexed positions identically.
 struct Bm25PhraseClause {
   std::vector<std::string> terms;
+  std::vector<uint32_t> pos_offsets;
   bool required = false;
   bool negated = false;
 };
@@ -101,12 +106,13 @@ struct TokenizedDocument {
     std::span<const std::optional<std::string_view>> fields,
     std::span<const float> weights, TextTokenizerKind kind);
 
-// Verifies whether `phrase_terms` occur at consecutive positions `(p, p+1, ...)`
+// Verifies whether `phrase.terms` occur at relative positions matching
+// `phrase.pos_offsets` (falling back to consecutive `0, 1, 2, ...` if empty)
 // using `lookup_positions(term)` returning a sorted `std::span<const uint32_t>`.
 template <typename PosLookupFn>
-[[nodiscard]] bool PhrasePositionsMatch(
-    const std::vector<std::string>& phrase_terms,
-    PosLookupFn&& lookup_positions) {
+[[nodiscard]] bool PhrasePositionsMatch(const Bm25PhraseClause& phrase,
+                                        PosLookupFn&& lookup_positions) {
+  const auto& phrase_terms = phrase.terms;
   if (phrase_terms.empty()) {
     return false;
   }
@@ -121,7 +127,10 @@ template <typename PosLookupFn>
   for (uint32_t start_p : first_pos) {
     bool all_found = true;
     for (size_t offset = 1u; offset < phrase_terms.size(); ++offset) {
-      const uint32_t need_p = start_p + static_cast<uint32_t>(offset);
+      const uint32_t delta = (offset < phrase.pos_offsets.size())
+                                 ? phrase.pos_offsets[offset]
+                                 : static_cast<uint32_t>(offset);
+      const uint32_t need_p = start_p + delta;
       const std::span<const uint32_t> next_pos =
           lookup_positions(phrase_terms[offset]);
       auto it = std::lower_bound(next_pos.begin(), next_pos.end(), need_p);

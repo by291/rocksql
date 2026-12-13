@@ -497,13 +497,12 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
     return st;
   }
 
-  // Phase 4: Account for the new segment under `TEXT_INDEX` sub-cap. If adding
-  // the net delta exceeds budget, the durable checkpoint is already on disk —
-  // transition cleanly to `EVICTED` rather than overshooting.
+  // Phase 4: Prune the already-checkpointed delta entries (`<= compact_ts`)
+  // BEFORE checking net memory delta so compactions that fold a large delta
+  // into a smaller combined total NEVER spuriously evict under a tight budget.
   const uint64_t new_seg_bytes = new_seg.EstimatedMemoryBytes();
   auto new_seg_ptr = std::make_shared<const Bm25Segment>(std::move(new_seg));
 
-  uint64_t bytes_to_release = 0;
   bool evicted_for_budget = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
@@ -511,27 +510,23 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
       return Status::Ok();
     }
 
-    if (new_seg_bytes > tracked_segment_bytes_ && memory_pool_ != nullptr) {
-      const uint64_t extra = new_seg_bytes - tracked_segment_bytes_;
-      if (!memory_pool_->ReserveTextIndex(extra)) {
+    delta_.PruneAtOrBelow(compact_ts);
+    const uint64_t remaining_delta_bytes = delta_.EstimatedMemoryBytes();
+    const uint64_t old_total = tracked_segment_bytes_ + tracked_delta_bytes_;
+    const uint64_t new_total = new_seg_bytes + remaining_delta_bytes;
+
+    if (new_total > old_total && memory_pool_ != nullptr) {
+      if (!memory_pool_->ReserveTextIndex(new_total - old_total)) {
         evicted_for_budget = true;
-      } else {
-        tracked_segment_bytes_ = new_seg_bytes;
       }
-    } else if (new_seg_bytes < tracked_segment_bytes_) {
-      bytes_to_release += (tracked_segment_bytes_ - new_seg_bytes);
-      tracked_segment_bytes_ = new_seg_bytes;
+    } else if (new_total < old_total) {
+      ReleaseTrackedBytesLocked(old_total - new_total);
     }
 
     if (!evicted_for_budget) {
       segment_ = std::move(new_seg_ptr);
-      delta_.PruneAtOrBelow(compact_ts);
-      const uint64_t remaining_delta_bytes = delta_.EstimatedMemoryBytes();
-      if (remaining_delta_bytes < tracked_delta_bytes_) {
-        bytes_to_release += (tracked_delta_bytes_ - remaining_delta_bytes);
-        tracked_delta_bytes_ = remaining_delta_bytes;
-      }
-      ReleaseTrackedBytesLocked(bytes_to_release);
+      tracked_segment_bytes_ = new_seg_bytes;
+      tracked_delta_bytes_ = remaining_delta_bytes;
       applied_ts_.store(compact_ts, std::memory_order_release);
       active_gen_.store(next_gen, std::memory_order_release);
       compaction_count_.fetch_add(1u, std::memory_order_relaxed);
@@ -699,10 +694,35 @@ void TextIndex::MarkDroppingAndClose() noexcept {
   NotifyWaiters();
 }
 
-void TextIndex::MarkResyncing() noexcept {
+bool TextIndex::TryBeginResync() noexcept {
   TextIndexState expected = TextIndexState::READY;
-  state_.compare_exchange_strong(expected, TextIndexState::RESYNCING,
-                                 std::memory_order_acq_rel);
+  if (!state_.compare_exchange_strong(expected, TextIndexState::RESYNCING,
+                                      std::memory_order_acq_rel,
+                                      std::memory_order_acquire)) {
+    return false;
+  }
+  NotifyWaiters();
+  return true;
+}
+
+void TextIndex::AbortResyncToEvicted() noexcept {
+  std::lock_guard<std::mutex> slk(sync_mu_);
+  {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    TextIndexState expected = TextIndexState::RESYNCING;
+    if (!state_.compare_exchange_strong(expected, TextIndexState::EVICTED,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+      return;
+    }
+    sub_.Close();
+    const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
+    segment_.reset();
+    delta_.Clear();
+    tracked_segment_bytes_ = 0;
+    tracked_delta_bytes_ = 0;
+    ReleaseTrackedBytesLocked(total);
+  }
   NotifyWaiters();
 }
 

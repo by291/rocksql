@@ -776,12 +776,13 @@ void CollectAndConjuncts(const BoundExpr* expr,
 // `get`'s base table statistics (returns `1.0` when empty).
 [[nodiscard]] double EstimateRemainingConjunctSelectivity(
     const LogicalGet& get,
+    const ankerl::unordered_dense::map<ColumnBinding, uint32_t>&
+        get_binding_to_col,
     const std::vector<const BoundExpr*>& remaining_conjuncts,
     const LowerContext& lctx) {
   if (remaining_conjuncts.empty() || get.table == nullptr) {
     return 1.0;
   }
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx);
   auto tbl_stats = lctx.opt_ctx.catalog.GetTableStats(get.table->table_id);
 
   double sel = 1.0;
@@ -789,27 +790,7 @@ void CollectAndConjuncts(const BoundExpr* expr,
     if (conj == nullptr) {
       continue;
     }
-    // Build lightweight per-binding column sources for `get`.
-    std::vector<ColumnStatSource> srcs;
-    srcs.reserve(get.table->columns.size());
-    for (uint32_t c = 0; c < static_cast<uint32_t>(get.table->columns.size());
-         ++c) {
-      ColumnStatSource s;
-      s.col_type = get.table->columns[c].type;
-      s.table_stats = tbl_stats;
-      s.table_id = get.table->table_id;
-      s.col_id = get.table->columns[c].col_id;
-      if (tbl_stats != nullptr) {
-        if (const ColumnStats* cs = tbl_stats->FindColumnStats(s.col_id);
-            cs != nullptr) {
-          s.col_stats = std::make_shared<ColumnStats>(*cs);
-        }
-      }
-      srcs.push_back(std::move(s));
-    }
 
-    // Use default heuristic selectivity for non-B-Tree expressions when no
-    // direct binding-level estimator matches.
     double c_sel = 0.25;
     if (conj->kind == BoundExprKind::BINARY) {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*conj);
@@ -829,13 +810,17 @@ void CollectAndConjuncts(const BoundExpr* expr,
                     bin.left->kind == BoundExprKind::PARAM)) {
           col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
         }
-        if (col_ref != nullptr && col_ref->binding.column_index < srcs.size() &&
-            srcs[col_ref->binding.column_index].col_stats != nullptr) {
-          const ColumnStats& cs =
-              *srcs[col_ref->binding.column_index].col_stats;
-          if (cs.ndv > 0) {
-            c_sel = std::clamp(
-                (1.0 - cs.null_frac) / static_cast<double>(cs.ndv), 1e-4, 1.0);
+        if (col_ref != nullptr && tbl_stats != nullptr) {
+          const auto bit = get_binding_to_col.find(col_ref->binding);
+          if (bit != get_binding_to_col.end() &&
+              bit->second < get.table->columns.size()) {
+            const ColumnStats* cs = tbl_stats->FindColumnStats(
+                get.table->columns[bit->second].col_id);
+            if (cs != nullptr && cs->ndv > 0) {
+              c_sel = std::clamp(
+                  (1.0 - cs->null_frac) / static_cast<double>(cs->ndv), 1e-4,
+                  1.0);
+            }
           }
         }
       } else if (bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
@@ -848,10 +833,25 @@ void CollectAndConjuncts(const BoundExpr* expr,
       const auto& nt = static_cast<const BoundNullTestExpr&>(*conj);
       c_sel = (nt.op == NullTestOp::IS_NOT_NULL) ? 0.95 : 0.05;
     }
-    (void)sel_cfg;
     sel = std::clamp(sel * c_sel, 1e-4, 1.0);
   }
   return sel;
+}
+
+// Returns `true` iff `expr` (or any descendant) calls `bm25_score(...)`.
+[[nodiscard]] bool BoundExprContainsBm25Score(const BoundExpr& expr) noexcept {
+  bool found = false;
+  VisitBoundExpr(expr, [&](const BoundExpr& sub) {
+    if (sub.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& fn = static_cast<const BoundScalarFuncExpr&>(sub);
+      if (fn.func != nullptr && fn.func->name == "bm25_score") {
+        found = true;
+        return VisitControl::STOP;
+      }
+    }
+    return VisitControl::CONTINUE;
+  });
+  return found;
 }
 
 // Attempts to match a Top-K BM25/BM25F ranked search pattern rooted at
@@ -951,6 +951,12 @@ void CollectAndConjuncts(const BoundExpr* expr,
           BoundExprEquals(*m_match->query_expr, *matched->query_expr)) {
         require_match = true;
         continue;
+      }
+      // Decline `Bm25IndexScan` when a residual `WHERE` conjunct invokes
+      // `bm25_score(...)` (e.g. `WHERE bm25_score(...) > 0.5`) so filtering
+      // and projection never mix standalone single-doc and corpus-IDF scores.
+      if (c != nullptr && BoundExprContainsBm25Score(*c)) {
+        return std::optional<LoweredPlan>{std::nullopt};
       }
       remaining_conjuncts.push_back(c);
     }
@@ -1075,8 +1081,8 @@ void CollectAndConjuncts(const BoundExpr* expr,
 
   // Lower remaining residual filters against full base-table slots.
   std::unique_ptr<PhysicalExpr> phys_residual_filter;
-  const double filter_selectivity =
-      EstimateRemainingConjunctSelectivity(*get, remaining_conjuncts, lctx);
+  const double filter_selectivity = EstimateRemainingConjunctSelectivity(
+      *get, get_binding_to_col, remaining_conjuncts, lctx);
   if (!remaining_conjuncts.empty()) {
     SlotMap base_slots;
     base_slots.reserve(get->bindings.size());
@@ -1192,8 +1198,10 @@ void CollectAndConjuncts(const BoundExpr* expr,
     const LogicalGet& get, const LogicalFilter& enclosing_filter,
     const OrderSpec& required_order, const LowerContext& lctx,
     bool zero_output_cols) {
-  if (get.table == nullptr || enclosing_filter.predicate == nullptr ||
-      get.bindings.size() != get.projected_col_indices.size()) {
+  if (!lctx.opt_ctx.config.toggles.enable_indexscan || get.table == nullptr ||
+      enclosing_filter.predicate == nullptr ||
+      get.bindings.size() != get.projected_col_indices.size() ||
+      BoundExprHasVolatileOrSubquery(*enclosing_filter.predicate)) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
 
@@ -1252,8 +1260,8 @@ void CollectAndConjuncts(const BoundExpr* expr,
   }
 
   std::unique_ptr<PhysicalExpr> phys_residual_filter;
-  const double filter_selectivity =
-      EstimateRemainingConjunctSelectivity(get, remaining_conjuncts, lctx);
+  const double filter_selectivity = EstimateRemainingConjunctSelectivity(
+      get, get_binding_to_col, remaining_conjuncts, lctx);
   if (!remaining_conjuncts.empty()) {
     SlotMap base_slots;
     base_slots.reserve(get.bindings.size());
@@ -1812,7 +1820,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   }
 
   // Candidate 2c: Unordered BM25 full-text filter scan (`@@@` / `bm25_match`).
-  if (enclosing_filter != nullptr && !winner_is_always_prefer_pk) {
+  if (toggles.enable_indexscan && enclosing_filter != nullptr &&
+      !winner_is_always_prefer_pk) {
     auto bm25_filt_res = TryBuildBm25FilterCandidate(
         get, *enclosing_filter, required_order, lctx, zero_output_cols);
     if (!bm25_filt_res.ok()) {

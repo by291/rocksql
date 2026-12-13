@@ -210,6 +210,7 @@ class TextIndexManager {
 
   std::atomic<bool> stopped_{false};
   std::atomic<bool> sync_scheduled_{false};
+  std::atomic<bool> sync_requested_{false};
   std::atomic<bool> compaction_scheduled_{false};
   uint64_t sync_fair_key_ = 0x54585453594E4301ULL;     // "TXTSYNC1"
   uint64_t compact_fair_key_ = 0x545854434D504301ULL;  // "TXTCMPC1"

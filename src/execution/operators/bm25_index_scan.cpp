@@ -363,7 +363,9 @@ Status PhysicalBm25IndexScan::ExecuteExactFallback(
 
     ResultRow r;
     r.logical_pk = std::move(pk);
-    r.score_is_null = query_is_null || tok_doc.is_all_null;
+    // `bm25_score` is NULL strictly when the query itself is NULL; rows with
+    // all-NULL text columns score `0.0` matching `EvalBm25Score`.
+    r.score_is_null = query_is_null;
     r.score = 0.0;
     r.projected_vals.reserve(projected_col_indices_.size());
     for (uint32_t col_idx : projected_col_indices_) {
@@ -641,6 +643,10 @@ Status PhysicalBm25IndexScan::ExecuteSearch() {
     std::nth_element(accepted.begin(),
                      accepted.begin() + static_cast<ptrdiff_t>(need - 1u),
                      accepted.end(), ResultRowBetter);
+    // `ResultRowBetter` defines a strict total order including the `logical_pk`
+    // tie-breaker, so rows past index `need - 1` can never enter the final
+    // Top-K — trim `accepted` to cap memory at O(K) and keep `nth_element` O(K).
+    accepted.resize(static_cast<size_t>(need));
     cursor.UpdateMinScoreThreshold(
         accepted[static_cast<size_t>(need - 1u)].score);
   };

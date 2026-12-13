@@ -580,6 +580,7 @@ Status TextIndexManager::RecoverOnOpen() {
         reserved ? seg_bytes : 0u, std::move(sub), min_vis_snap_ts);
 
     if (!reserved) {
+      tidx->subscription().Close();
       tidx->EvictFromMemory();
     } else if (loaded_from_disk && applied_ts < recovered_ts) {
       if (Status st = ReplayDeltaTailIntoIndex(tidx, item.table,
@@ -652,6 +653,7 @@ Status TextIndexManager::PrebuildIndexSnapshotToDir(
   man.artifact_id = spec.artifact_id;
   man.active_gen = 1;
   man.applied_ts = snapshot_ts;
+  man.min_visible_snapshot_ts = snapshot_ts;
   man.tokenizer = spec.tokenizer;
   man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
   man.k1 = spec.k1;
@@ -691,9 +693,10 @@ Status TextIndexManager::ActivatePrebuiltIndex(
   auto tidx = std::make_shared<TextIndex>(
       table, index_entry, dir, memory_pool_, reserved ? seg_ptr : nullptr,
       backfill_read_ts, /*initial_gen=*/1u, reserved ? seg_bytes : 0u,
-      std::move(pre_backfill_sub), /*initial_min_visible_snapshot_ts=*/0u);
+      std::move(pre_backfill_sub), backfill_read_ts);
 
   if (!reserved) {
+    tidx->subscription().Close();
     tidx->EvictFromMemory();
     RegisterIndex(std::move(tidx));
     return Status::Ok();
@@ -866,6 +869,7 @@ Status TextIndexManager::OnTableCommitted(
         table, idx, dir, memory_pool_, reserved ? seg_ptr : nullptr, snap_ts,
         /*initial_gen=*/1u, reserved ? seg_bytes : 0u, std::move(sub), snap_ts);
     if (!reserved) {
+      tidx->subscription().Close();
       tidx->EvictFromMemory();
     }
     RegisterIndex(std::move(tidx));
@@ -925,6 +929,10 @@ void TextIndexManager::WakeSync() noexcept {
   if (scheduler_ == nullptr || scheduler_->IsStopping()) {
     return;
   }
+  // Set `sync_requested_` BEFORE checking `sync_scheduled_` so a wakeup that
+  // arrives mid-pass is guaranteed to trigger another `SyncAllNow()` iteration
+  // without a lost-wakeup stall.
+  sync_requested_.store(true, std::memory_order_seq_cst);
   if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
     if (!TryEnterBackgroundTask()) {
       sync_scheduled_.store(false, std::memory_order_seq_cst);
@@ -941,15 +949,22 @@ void TextIndexManager::WakeSync() noexcept {
 }
 
 void TextIndexManager::RunCooperativeSyncPass() {
-  struct Guard {
-    TextIndexManager* self;
-    ~Guard() noexcept {
-      self->sync_scheduled_.store(false, std::memory_order_seq_cst);
-      self->ExitBackgroundTask();
+  for (;;) {
+    while (sync_requested_.exchange(false, std::memory_order_seq_cst) &&
+           !stopped_.load(std::memory_order_acquire)) {
+      (void)SyncAllNow();
     }
-  } guard{this};
-
-  (void)SyncAllNow();
+    sync_scheduled_.store(false, std::memory_order_seq_cst);
+    // Dekker re-check: if a producer set `sync_requested_` right before we
+    // cleared `sync_scheduled_`, re-claim `sync_scheduled_` and continue.
+    if (sync_requested_.load(std::memory_order_seq_cst) &&
+        !stopped_.load(std::memory_order_acquire) &&
+        !sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
+      continue;
+    }
+    break;
+  }
+  ExitBackgroundTask();
 }
 
 Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
@@ -959,7 +974,22 @@ Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
     return Status::Ok();
   }
 
-  idx->MarkResyncing();
+  // Single-flight `READY -> RESYNCING` claim prevents concurrent rebuild races
+  // and ensures any failure path transitions `RESYNCING -> EVICTED` (never
+  // wedging the index permanently in `RESYNCING`).
+  if (!idx->TryBeginResync()) {
+    return Status::Ok();
+  }
+  struct ResyncGuard {
+    std::shared_ptr<TextIndex> target;
+    bool committed = false;
+    ~ResyncGuard() noexcept {
+      if (!committed && target != nullptr) {
+        target->AbortResyncToEvicted();
+      }
+    }
+  } resync_guard{idx, false};
+
   auto table_res = catalog_->GetTableById(idx->table_id());
   if (!table_res.ok() || table_res.value() == nullptr) {
     return Status::Ok();
@@ -1030,10 +1060,16 @@ Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
   const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
   if (!TryReserveWithLruEviction(seg_bytes, idx->index_id())) {
     new_sub.Close();
-    idx->EvictFromMemory();
+    // `resync_guard` transitions `RESYNCING -> EVICTED` and closes `sub_`.
+    if (old_gen > 0 && old_gen != new_gen) {
+      std::error_code rm_ec;
+      std::filesystem::remove(
+          bm25_format::SegmentFilePath(idx->artifact_dir(), old_gen), rm_ec);
+    }
     return Status::Ok();
   }
 
+  resync_guard.committed = true;
   const bool installed = idx->InstallResyncedSegment(
       std::move(seg_ptr), snap_ts, new_gen, seg_bytes, std::move(new_sub),
       new_min_vis_ts);
@@ -1098,15 +1134,29 @@ Status TextIndexManager::SyncOneIndex(const std::shared_ptr<TextIndex>& idx) {
             if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
               return ev_st;
             }
+            if (idx->state() == TextIndexState::EVICTED) {
+              idx->subscription().Close();
+              break;
+            }
           }
         }
+        if (idx->state() != TextIndexState::READY) {
+          break;
+        }
         idx->AdvanceVisibleTs(batch.max_commit_ts);
+      }
+      if (idx->state() != TextIndexState::READY) {
+        break;
       }
     }
   }
 
   if (needs_resync) {
     return RebuildIndexFromCurrentSnapshot(idx);
+  }
+
+  if (idx->state() != TextIndexState::READY) {
+    return Status::Ok();
   }
 
   const uint64_t cur_vis = idx->visible_ts();
@@ -1470,7 +1520,11 @@ Status TextIndexManager::CompactIndex(uint32_t index_id, uint64_t safe_gc_ts,
     return Status::Ok();
   }
   std::lock_guard<std::mutex> slk(idx->sync_mutex());
-  return idx->CompactAndCheckpoint(safe_gc_ts, force);
+  Status st = idx->CompactAndCheckpoint(safe_gc_ts, force);
+  if (idx->state() == TextIndexState::EVICTED) {
+    idx->subscription().Close();
+  }
+  return st;
 }
 
 Status TextIndexManager::CompactEligibleIndexes(uint64_t safe_gc_ts,
@@ -1512,6 +1566,9 @@ Status TextIndexManager::CompactEligibleIndexes(uint64_t safe_gc_ts,
         !st.ok() && first_err.ok()) {
       first_err = std::move(st);
     }
+    if (idx->state() == TextIndexState::EVICTED) {
+      idx->subscription().Close();
+    }
   }
   return first_err;
 }
@@ -1544,6 +1601,9 @@ Status TextIndexManager::FlushAllIndexes() {
     if (Status st = idx->CompactAndCheckpoint(safe_gc_ts, /*force=*/true);
         !st.ok() && first_err.ok()) {
       first_err = std::move(st);
+    }
+    if (idx->state() == TextIndexState::EVICTED) {
+      idx->subscription().Close();
     }
   }
   return first_err;

@@ -1148,15 +1148,18 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
           double w = 0.0;
           const auto [ptr, ec] =
               std::from_chars(token.data(), token.data() + token.size(), w);
+          const float wf = static_cast<float>(w);
           if (token.empty() || ec != std::errc{} ||
               ptr != token.data() + token.size() || !std::isfinite(w) ||
-              w <= 0.0) {
+              w <= 0.0 || w > 100.0 || !std::isfinite(wf) || !(wf > 0.0f) ||
+              wf > 100.0f) {
             return Status::Errorf(
                 SqlState::INVALID_PARAMETER_VALUE,
-                "invalid positive weight \"{}\" in BM25 option \"weights\"",
+                "invalid weight \"{}\" in BM25 option \"weights\" "
+                "(must be in (0.0, 100.0])",
                 token);
           }
-          parsed_weights.push_back(static_cast<float>(w));
+          parsed_weights.push_back(wf);
           if (comma == std::string::npos) {
             break;
           }
