@@ -1190,6 +1190,10 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
 void Session::AbortActivePortalExecute(
     const std::string& portal_name) noexcept {
+  if (!active_copy_from_simple_stream_ &&
+      active_copy_portal_name_ == portal_name) {
+    AbortActiveCopy(/*fail_in_txn=*/false);
+  }
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     if (it->second.stream != nullptr) {
       std::unique_ptr<StreamingQueryState> owned_st =
@@ -1205,6 +1209,103 @@ void Session::AbortActivePortalExecute(
     EndStreamingStatementActivity();
     active_portal_exec_armed_ = false;
   }
+}
+
+bool Session::IsPreparedStatementCopy(std::string_view stmt_name) const {
+  auto it = prepared_statements_.find(std::string(stmt_name));
+  if (it == prepared_statements_.end()) {
+    return false;
+  }
+  return !it->second.is_empty && it->second.parsed_ast != nullptr &&
+         it->second.parsed_ast->kind == ast::StmtKind::COPY;
+}
+
+bool Session::IsPortalCopy(std::string_view portal_name) const {
+  auto it = portals_.find(std::string(portal_name));
+  if (it == portals_.end() || it->second.is_empty ||
+      it->second.parsed_ast == nullptr ||
+      it->second.parsed_ast->kind != ast::StmtKind::COPY) {
+    return false;
+  }
+  const auto& copy_stmt =
+      static_cast<const ast::CopyStmt&>(*it->second.parsed_ast);
+  return !copy_stmt.filename.has_value();
+}
+
+Result<copy::CopyStartInfo> Session::StartPortalCopy(
+    const std::string& portal_name) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    return alive_st;
+  }
+
+  auto it = portals_.find(portal_name);
+  if (it == portals_.end()) {
+    return FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                    "portal \"{}\" does not exist",
+                                    portal_name));
+  }
+
+  Portal& portal = it->second;
+  if (portal.is_empty || portal.parsed_ast == nullptr ||
+      portal.parsed_ast->kind != ast::StmtKind::COPY) {
+    return FailInTxn(Status::Error(SqlState::PROTOCOL_VIOLATION,
+                                   "portal is not a COPY statement"));
+  }
+
+  if (txn_state_ == TxnState::FAILED_TXN) {
+    return Status::Error(
+        SqlState::IN_FAILED_SQL_TRANSACTION,
+        "current transaction is aborted, commands ignored until end of "
+        "transaction block");
+  }
+
+  const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*portal.parsed_ast);
+  const std::string sql = portal.sql;
+  const auto started_at = std::chrono::steady_clock::now();
+
+  BeginStreamingStatementActivity(sql);
+  active_portal_exec_armed_ = true;
+
+  copy::CopyStartInfo info;
+  if (copy_stmt.is_from) {
+    auto open_res =
+        copy::CopyInSession::Open(this, copy_stmt, /*allow_wire_stdin=*/true);
+    if (!open_res.ok()) {
+      EndStreamingStatementActivity();
+      active_portal_exec_armed_ = false;
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - started_at)
+                            .count();
+      LogQueryError("extended", sql, last_txn_id_, open_res.status(), ms);
+      return open_res.status();
+    }
+    info = open_res.value()->StartInfo();
+    active_copy_in_ = std::move(open_res).value();
+  } else {
+    auto open_res =
+        copy::CopyOutSession::Open(this, copy_stmt, /*allow_wire_stdout=*/true);
+    if (!open_res.ok()) {
+      EndStreamingStatementActivity();
+      active_portal_exec_armed_ = false;
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - started_at)
+                            .count();
+      LogQueryError("extended", sql, last_txn_id_, open_res.status(), ms);
+      return open_res.status();
+    }
+    info = open_res.value()->StartInfo();
+    active_copy_out_ = std::move(open_res).value();
+  }
+
+  active_copy_from_simple_stream_ = false;
+  active_copy_sql_ = sql;
+  active_copy_portal_name_ = portal_name;
+  active_copy_started_at_ = started_at;
+  portal.executed = true;
+  return info;
 }
 
 Status Session::CloseStatement(const std::string& stmt_name) {

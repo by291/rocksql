@@ -776,8 +776,13 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   out.empty_query = start.empty_query;
   out.is_streaming = start.is_streaming;
   out.has_more_statements = start.has_more_statements;
+  out.copy_start = start.copy_start;
   out.columns = std::move(start.columns);
   out.non_streaming_result = std::move(start.non_streaming_result);
+
+  if (out.copy_start.mode != copy::CopyProtocolMode::NONE) {
+    return out;
+  }
 
   if (direct_point_status.finished) {
     out.first_batch = direct_point_status;
@@ -917,6 +922,46 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
     return fail_stmt(FailInTxn(Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::StartNextSimpleStatement encountered null AST")));
+  }
+
+  // Wire `COPY ... FROM STDIN` / `COPY ... TO STDOUT`: open a streaming
+  // `CopyInSession` or `CopyOutSession` and return `copy_start` so
+  // `PgConnection` enters the PostgreSQL v3 COPY sub-protocol loop without
+  // tearing down remaining multi-statement scripts in `simple_stream_`.
+  if (stmt_ptr->kind == ast::StmtKind::COPY) {
+    const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*stmt_ptr);
+    if (!copy_stmt.filename.has_value()) {
+      copy::CopyStartInfo copy_info;
+      if (copy_stmt.is_from) {
+        auto open_res = copy::CopyInSession::Open(this, copy_stmt,
+                                                  /*allow_wire_stdin=*/true);
+        if (!open_res.ok()) {
+          return fail_stmt(open_res.status());
+        }
+        copy_info = open_res.value()->StartInfo();
+        active_copy_in_ = std::move(open_res).value();
+      } else {
+        auto open_res = copy::CopyOutSession::Open(this, copy_stmt,
+                                                   /*allow_wire_stdout=*/true);
+        if (!open_res.ok()) {
+          return fail_stmt(open_res.status());
+        }
+        copy_info = open_res.value()->StartInfo();
+        active_copy_out_ = std::move(open_res).value();
+      }
+
+      active_copy_from_simple_stream_ = true;
+      active_copy_sql_ = sql;
+      active_copy_portal_name_.clear();
+      active_copy_started_at_ = stmt_started_at;
+
+      SimpleStatementStart out;
+      out.copy_start = copy_info;
+      out.has_more_statements =
+          (simple_stream_ != nullptr &&
+           simple_stream_->next_idx < simple_stream_->stmts.size());
+      return out;
+    }
   }
 
   bool is_streamable = false;
@@ -1125,6 +1170,9 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
 }
 
 void Session::AbortSimpleQueryStream() noexcept {
+  if (active_copy_from_simple_stream_) {
+    AbortActiveCopy(/*fail_in_txn=*/false);
+  }
   if (simple_stream_ == nullptr) {
     return;
   }

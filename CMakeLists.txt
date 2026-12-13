@@ -507,6 +507,7 @@ add_library(rocksql_server STATIC
   src/server/copy/copy_text_csv.cpp
   src/server/copy/copy_jsonl.cpp
   src/server/copy/copy_xlsx.cpp
+  src/server/copy/copy_executor.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp
@@ -840,6 +841,7 @@ if(BUILD_TESTING)
     tests/integration/vector_search_integration_test.cpp
     tests/integration/bm25_hybrid_search_integration_test.cpp
     tests/integration/listen_notify_integration_test.cpp
+    tests/integration/copy_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

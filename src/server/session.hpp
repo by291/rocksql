@@ -89,6 +89,7 @@
 #include "execution/exec_context.hpp"
 #include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "server/copy/copy_executor.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"
@@ -176,6 +177,7 @@ struct SimpleStatementStart {
   bool empty_query = false;
   bool is_streaming = false;
   bool has_more_statements = false;
+  copy::CopyStartInfo copy_start;
   std::vector<ColumnSchema> columns;
   QueryResult non_streaming_result;
 };
@@ -254,6 +256,7 @@ struct SimpleFirstStepResult {
   bool empty_query = false;
   bool is_streaming = false;
   bool has_more_statements = false;
+  copy::CopyStartInfo copy_start;
   std::vector<ColumnSchema> columns;
   QueryResult non_streaming_result;
   StreamBatchStatus first_batch;
@@ -342,6 +345,24 @@ class Session {
       const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
       uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
   void AbortActivePortalExecute(const std::string& portal_name) noexcept;
+
+  // Streaming PostgreSQL v3 Wire `COPY IN` / `COPY OUT` API (used by
+  // `PgConnection` for both Simple Query and Extended Query `STDIN`/`STDOUT`
+  // sub-protocols):
+  [[nodiscard]] bool IsPreparedStatementCopy(std::string_view stmt_name) const;
+  [[nodiscard]] bool IsPortalCopy(std::string_view portal_name) const;
+  [[nodiscard]] Result<copy::CopyStartInfo> StartPortalCopy(
+      const std::string& portal_name);
+  [[nodiscard]] Status FeedCopyInChunk(std::string_view bytes);
+  [[nodiscard]] Result<QueryResult> FinishCopyIn();
+  void AbortCopyIn(bool fail_in_txn,
+                   std::string_view reason = "copy_abort") noexcept;
+  [[nodiscard]] Result<bool> PullCopyOutChunk(std::string* out_bytes,
+                                              std::string* out_command_tag);
+  void AbortCopyOut(bool fail_in_txn) noexcept;
+  [[nodiscard]] bool HasActiveCopy() const noexcept {
+    return active_copy_in_ != nullptr || active_copy_out_ != nullptr;
+  }
 
   // Extended Query Protocol Operations (protocol-agnostic):
   // `tz` carries this session's effective timezone (never null) so wire and
@@ -484,6 +505,8 @@ class Session {
 
  private:
   friend class TxnStatementScope;
+  friend class copy::CopyInSession;
+  friend class copy::CopyOutSession;
 
   // Builds an effective `ExecContext` by layering this session's activity,
   // registry, sequence state, memory governance, cooperative scheduler, and
@@ -716,6 +739,8 @@ class Session {
       PlanCacheState* plan_cache = nullptr);
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
+  void AbortActiveCopy(bool fail_in_txn) noexcept;
+  void FinalizeActiveCopyLifecycle(bool reset_simple_stream) noexcept;
 
   [[nodiscard]] LogContext MakeLogContext(
       uint64_t query_id, const char* tier = nullptr) const noexcept;
@@ -768,6 +793,12 @@ class Session {
   uint64_t plan_cache_bytes_ = 0;
   ankerl::unordered_dense::map<std::string, Portal> portals_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
+  std::unique_ptr<copy::CopyInSession> active_copy_in_;
+  std::unique_ptr<copy::CopyOutSession> active_copy_out_;
+  bool active_copy_from_simple_stream_ = false;
+  std::string active_copy_sql_;
+  std::string active_copy_portal_name_;
+  std::chrono::steady_clock::time_point active_copy_started_at_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_;
   bool active_portal_exec_armed_ = false;
 };
