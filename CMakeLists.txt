@@ -7,6 +7,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
 
+# Optional compile-time static analysis (`cmake -DROCKSQL_ENABLE_CLANG_TIDY=ON`).
+# Off by default so regular incremental builds stay fast; use `--target tidy`
+# for parallel on-demand analysis across all `src/**/*.cpp` translation units.
+option(ROCKSQL_ENABLE_CLANG_TIDY "Run clang-tidy during C++ compilation" OFF)
+find_program(ROCKSQL_CLANG_TIDY
+  NAMES clang-tidy
+  HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin
+)
+find_program(ROCKSQL_RUN_CLANG_TIDY
+  NAMES run-clang-tidy run-clang-tidy.py
+  HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin
+)
+if(ROCKSQL_ENABLE_CLANG_TIDY)
+  if(NOT ROCKSQL_CLANG_TIDY)
+    message(FATAL_ERROR "ROCKSQL_ENABLE_CLANG_TIDY=ON but clang-tidy was not found")
+  endif()
+  set(CMAKE_CXX_CLANG_TIDY "${ROCKSQL_CLANG_TIDY}")
+endif()
+
 find_package(RocksDB CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
@@ -45,6 +64,7 @@ add_custom_command(
 # Silence third-party generated code warnings under `-Wall -Wextra -Wpedantic`.
 set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
   COMPILE_OPTIONS "-w"
+  SKIP_LINTING ON
 )
 
 # Generate Protobuf binary columnar bindings into build-tree directory so
@@ -70,6 +90,7 @@ add_custom_command(
 # Silence third-party generated code warnings under `-Wall -Wextra -Wpedantic`.
 set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
   COMPILE_OPTIONS "-w"
+  SKIP_LINTING ON
 )
 
 # =============================================================================
@@ -953,5 +974,47 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_columnar_exec
     rocksql_bench_txn_engine
     rocksql_bench_macro
+  )
+endif()
+
+# =============================================================================
+# Developer Tooling Targets (`format`, `format-check`, `tidy`)
+# =============================================================================
+find_program(ROCKSQL_CLANG_FORMAT
+  NAMES clang-format
+  HINTS /opt/homebrew/bin /opt/homebrew/opt/llvm/bin /usr/local/bin
+)
+if(ROCKSQL_CLANG_FORMAT)
+  file(GLOB_RECURSE ROCKSQL_FORMAT_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.cpp"
+  )
+  add_custom_target(format
+    COMMAND "${ROCKSQL_CLANG_FORMAT}" -i ${ROCKSQL_FORMAT_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Formatting all C++20 sources and headers with clang-format"
+    VERBATIM
+  )
+  add_custom_target(format-check
+    COMMAND "${ROCKSQL_CLANG_FORMAT}" --dry-run --Werror ${ROCKSQL_FORMAT_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Checking C++20 formatting with clang-format"
+    VERBATIM
+  )
+endif()
+
+if(ROCKSQL_RUN_CLANG_TIDY AND ROCKSQL_CLANG_TIDY)
+  add_custom_target(tidy
+    COMMAND "${ROCKSQL_RUN_CLANG_TIDY}"
+            -clang-tidy-binary "${ROCKSQL_CLANG_TIDY}"
+            -p "${CMAKE_BINARY_DIR}"
+            "^${CMAKE_CURRENT_SOURCE_DIR}/src/.*\\.cpp$"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Running parallel clang-tidy across all src/**/*.cpp translation units"
+    USES_TERMINAL
   )
 endif()
