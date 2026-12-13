@@ -8,20 +8,21 @@
 --   3. Sliding window frames: running totals, 3-day moving averages, and LAG
 -- =============================================================================
 
-DROP TABLE IF EXISTS ex_org;
-DROP TABLE IF EXISTS ex_daily_revenue;
+DROP SCHEMA IF EXISTS analytics CASCADE;
+CREATE SCHEMA analytics;
+SET search_path TO analytics;
 
 -- -----------------------------------------------------------------------------
 -- 1. WITH RECURSIVE: traverse an organization hierarchy
 -- -----------------------------------------------------------------------------
-CREATE TABLE ex_org (
+CREATE TABLE employees (
     emp_id     INT PRIMARY KEY,
     name       TEXT NOT NULL,
     manager_id INT,
     dept       TEXT NOT NULL
 );
 
-INSERT INTO ex_org VALUES
+INSERT INTO employees VALUES
     (1, 'Alice (CEO)',    NULL, 'Exec'),
     (2, 'Bob (VP Eng)',   1,    'Engineering'),
     (3, 'Carol (VP Ops)', 1,    'Operations'),
@@ -36,7 +37,7 @@ WITH RECURSIVE hierarchy AS (
            dept,
            0 AS depth,
            name AS path
-    FROM ex_org
+    FROM employees
     WHERE manager_id IS NULL
 
     UNION ALL
@@ -46,7 +47,7 @@ WITH RECURSIVE hierarchy AS (
            e.dept,
            h.depth + 1,
            h.path || ' -> ' || e.name
-    FROM ex_org e
+    FROM employees e
     JOIN hierarchy h ON e.manager_id = h.emp_id
 )
 SELECT depth, emp_id, dept, path
@@ -56,7 +57,7 @@ ORDER BY depth, emp_id;
 -- -----------------------------------------------------------------------------
 -- 2. ROLLUP + FILTER (WHERE ...): regional/channel rollups with high-value split
 -- -----------------------------------------------------------------------------
-CREATE TABLE ex_daily_revenue (
+CREATE TABLE daily_revenue (
     day_no  INT NOT NULL,
     region  TEXT NOT NULL,
     channel TEXT NOT NULL,
@@ -64,7 +65,7 @@ CREATE TABLE ex_daily_revenue (
     PRIMARY KEY (day_no, region, channel)
 );
 
-INSERT INTO ex_daily_revenue VALUES
+INSERT INTO daily_revenue VALUES
     (1, 'East', 'Web',    1200.00),
     (1, 'East', 'Mobile', 1800.00),
     (1, 'West', 'Web',     900.00),
@@ -83,7 +84,7 @@ SELECT COALESCE(region, 'ALL_REGIONS') AS region,
        COUNT(*) AS rows_cnt,
        SUM(revenue) AS total_rev,
        SUM(revenue) FILTER (WHERE revenue >= 2000.00) AS high_value_rev
-FROM ex_daily_revenue
+FROM daily_revenue
 GROUP BY ROLLUP (region, channel)
 ORDER BY region, channel;
 
@@ -94,7 +95,7 @@ WITH regional_daily AS (
     SELECT region,
            day_no,
            SUM(revenue) AS day_rev
-    FROM ex_daily_revenue
+    FROM daily_revenue
     GROUP BY region, day_no
 )
 SELECT region,
@@ -121,5 +122,5 @@ FROM regional_daily
 ORDER BY region, day_no;
 
 -- Cleanup
-DROP TABLE ex_org;
-DROP TABLE ex_daily_revenue;
+RESET search_path;
+DROP SCHEMA analytics CASCADE;

@@ -13,10 +13,12 @@
 --      on columnar scans and vanish cleanly on ROLLBACK.
 -- =============================================================================
 
-DROP TABLE IF EXISTS ex_htap_events;
+DROP SCHEMA IF EXISTS htap CASCADE;
+CREATE SCHEMA htap;
+SET search_path TO htap;
 
 -- 1. Create a 12-column wide table with an opt-in native PAX columnar replica
-CREATE TABLE ex_htap_events (
+CREATE TABLE events (
     event_id   BIGINT PRIMARY KEY,
     tenant_id  INT NOT NULL,
     region     TEXT NOT NULL,
@@ -36,7 +38,7 @@ CREATE TABLE ex_htap_events (
 );
 
 -- 2. Populate 100,000 wide rows
-INSERT INTO ex_htap_events
+INSERT INTO events
 SELECT g,
        (g % 200) + 1,
        CASE (g % 4)
@@ -56,14 +58,15 @@ SELECT g,
        jsonb_build_object('src', 'demo', 'seq', g % 100)
 FROM generate_series(1, 100000) AS g;
 
-ANALYZE ex_htap_events;
+ANALYZE events;
 
 -- Flush in-memory DeltaStore into immutable Zstd-compressed .pax segments so
 -- we can immediately inspect compression ratio and ZoneMap RowGroup pruning.
 VACUUM;
 
 -- 3. Inspect live PAX replica health and compression ratio
-SELECT table_name,
+SELECT schema_name,
+       table_name,
        state,
        compression,
        live_rows,
@@ -73,14 +76,15 @@ SELECT table_name,
        compressed_bytes,
        lag_ts
 FROM pg_catalog.rocksql_columnar_replicas
-WHERE table_name = 'ex_htap_events';
+WHERE schema_name = 'htap'
+  AND table_name = 'events';
 
 -- -----------------------------------------------------------------------------
 -- 4. OLTP primary-key point lookup: stays on RowStore (sub-millisecond)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT event_id, tenant_id, region, amount
-FROM ex_htap_events
+FROM events
 WHERE event_id = 54321;
 
 -- -----------------------------------------------------------------------------
@@ -95,7 +99,7 @@ SELECT region,
        COUNT(*) AS cnt,
        SUM(amount) AS total_amount,
        AVG(quantity) AS avg_qty
-FROM ex_htap_events
+FROM events
 WHERE event_day BETWEEN 80 AND 95
   AND tenant_id <= 20
 GROUP BY region
@@ -111,7 +115,7 @@ SELECT region,
        COUNT(*) AS cnt,
        SUM(amount) AS total_amount,
        AVG(quantity) AS avg_qty
-FROM ex_htap_events
+FROM events
 WHERE event_day BETWEEN 80 AND 95
   AND tenant_id <= 20
 GROUP BY region
@@ -124,19 +128,20 @@ SET enable_columnar_scan = on;
 --    Uncommitted writes appear immediately and disappear cleanly on ROLLBACK.
 -- -----------------------------------------------------------------------------
 BEGIN;
-    INSERT INTO ex_htap_events VALUES (
+    INSERT INTO events VALUES (
         999999, 1, 'moon-base', 'cat_1', 1000000.00, 1, 90,
         'p1', 'p2', 'p3', 'p4', '{"live": true}'::jsonb
     );
     SELECT region, COUNT(*) AS cnt, SUM(amount) AS sum_amt
-    FROM ex_htap_events
+    FROM events
     WHERE region = 'moon-base'
     GROUP BY region;
 ROLLBACK;
 
 SELECT COUNT(*) AS moon_base_after_rollback
-FROM ex_htap_events
+FROM events
 WHERE region = 'moon-base';
 
 -- Cleanup
-DROP TABLE ex_htap_events;
+RESET search_path;
+DROP SCHEMA htap CASCADE;

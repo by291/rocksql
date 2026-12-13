@@ -8,30 +8,31 @@
 --      covering index scan (covering=true, zero base-table lookups)
 -- =============================================================================
 
-DROP TABLE IF EXISTS ex_orders_basic;
-DROP TABLE IF EXISTS ex_users_basic;
+DROP SCHEMA IF EXISTS shop CASCADE;
+CREATE SCHEMA shop;
+SET search_path TO shop;
 
-CREATE TABLE ex_users_basic (
+CREATE TABLE users (
     user_id BIGINT PRIMARY KEY,
     name    TEXT NOT NULL,
     tier    TEXT NOT NULL
 );
 
-CREATE TABLE ex_orders_basic (
+CREATE TABLE orders (
     order_id   BIGINT PRIMARY KEY,
-    user_id    BIGINT NOT NULL REFERENCES ex_users_basic (user_id),
+    user_id    BIGINT NOT NULL REFERENCES users (user_id),
     status     TEXT NOT NULL,
     amount     NUMERIC(12, 2) NOT NULL,
     created_at INT NOT NULL
 );
 
 -- Load 2,000 users and 20,000 orders
-INSERT INTO ex_users_basic (user_id, name, tier)
+INSERT INTO users (user_id, name, tier)
 SELECT g, 'user_' || g::TEXT,
        CASE WHEN g % 10 = 0 THEN 'vip' ELSE 'standard' END
 FROM generate_series(1, 2000) AS g;
 
-INSERT INTO ex_orders_basic (order_id, user_id, status, amount, created_at)
+INSERT INTO orders (order_id, user_id, status, amount, created_at)
 SELECT g,
        ((g - 1) % 2000) + 1,
        CASE WHEN g % 7 = 0 THEN 'refunded' ELSE 'paid' END,
@@ -39,31 +40,31 @@ SELECT g,
        100000 + g
 FROM generate_series(1, 20000) AS g;
 
-ANALYZE ex_users_basic;
-ANALYZE ex_orders_basic;
+ANALYZE users;
+ANALYZE orders;
 
 -- -----------------------------------------------------------------------------
 -- 1. Before index: fetch a user's 5 most recent orders (SeqScan + TopN)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, status, amount, created_at
-FROM ex_orders_basic
+FROM orders
 WHERE user_id = 42
 ORDER BY created_at DESC
 LIMIT 5;
 
 -- Create a composite secondary index matching the filter + DESC sort order
-CREATE INDEX idx_ex_orders_user_time
-    ON ex_orders_basic (user_id, created_at DESC);
+CREATE INDEX idx_orders_user_time
+    ON orders (user_id, created_at DESC);
 
-ANALYZE ex_orders_basic;
+ANALYZE orders;
 
 -- -----------------------------------------------------------------------------
 -- 2. After index: identical SQL now uses IndexScan + Limit (Sort eliminated!)
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, status, amount, created_at
-FROM ex_orders_basic
+FROM orders
 WHERE user_id = 42
 ORDER BY created_at DESC
 LIMIT 5;
@@ -74,7 +75,7 @@ LIMIT 5;
 -- -----------------------------------------------------------------------------
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT order_id, created_at
-FROM ex_orders_basic
+FROM orders
 WHERE user_id = 42
 ORDER BY created_at DESC
 LIMIT 5;
@@ -86,13 +87,13 @@ SELECT u.user_id,
        u.name,
        COUNT(*) AS paid_orders,
        SUM(o.amount) AS total_spent
-FROM ex_users_basic u
-JOIN ex_orders_basic o ON o.user_id = u.user_id
+FROM users u
+JOIN orders o ON o.user_id = u.user_id
 WHERE u.tier = 'vip' AND o.status = 'paid'
 GROUP BY u.user_id, u.name
 ORDER BY total_spent DESC, u.user_id ASC
 LIMIT 5;
 
 -- Cleanup
-DROP TABLE ex_orders_basic;
-DROP TABLE ex_users_basic;
+RESET search_path;
+DROP SCHEMA shop CASCADE;

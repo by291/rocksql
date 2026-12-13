@@ -15,7 +15,7 @@ cmake --build build --target rocksql-server -j
 ./build/rocksql-server --host 127.0.0.1 --port 7654 --data-dir /tmp/rocksql_examples_data
 ```
 
-In a second terminal, run any SQL example with `psql` (every `.sql` script cleans up after itself and can be re-run safely):
+In a second terminal, run any SQL example with `psql` (each example isolates its objects in a dedicated schema via `CREATE SCHEMA` + `SET search_path` and cleans up with `DROP SCHEMA ... CASCADE`, so scripts can be re-run safely):
 
 ```bash
 # Option A: connect over TCP

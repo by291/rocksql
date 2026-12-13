@@ -127,14 +127,16 @@ class MiniPgClient:
 def run_demo_ssi(host: str, port: int) -> None:
     print("\n=== Demo A: True SERIALIZABLE (SSI) Write-Skew Detection ===")
     setup = MiniPgClient(host, port)
-    setup.query("DROP TABLE IF EXISTS ex_oncall_doctors")
+    setup.query("DROP SCHEMA IF EXISTS concurrency CASCADE")
+    setup.query("CREATE SCHEMA concurrency")
+    setup.query("SET search_path TO concurrency")
     setup.query(
-        "CREATE TABLE ex_oncall_doctors ("
+        "CREATE TABLE oncall_doctors ("
         "  doc_id INT PRIMARY KEY, name TEXT NOT NULL, on_call BOOLEAN NOT NULL"
         ")"
     )
     setup.query(
-        "INSERT INTO ex_oncall_doctors VALUES "
+        "INSERT INTO oncall_doctors VALUES "
         "(1, 'Dr. Alice', true), (2, 'Dr. Bob', true)"
     )
     setup.close()
@@ -142,16 +144,18 @@ def run_demo_ssi(host: str, port: int) -> None:
     tx_a = MiniPgClient(host, port)
     tx_b = MiniPgClient(host, port)
     try:
+        tx_a.query("SET search_path TO concurrency")
+        tx_b.query("SET search_path TO concurrency")
         tx_a.query("BEGIN ISOLATION LEVEL SERIALIZABLE")
         tx_b.query("BEGIN ISOLATION LEVEL SERIALIZABLE")
 
-        cnt_a = tx_a.query("SELECT COUNT(*) FROM ex_oncall_doctors WHERE on_call = true")[0][0]
-        cnt_b = tx_b.query("SELECT COUNT(*) FROM ex_oncall_doctors WHERE on_call = true")[0][0]
+        cnt_a = tx_a.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[0][0]
+        cnt_b = tx_b.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[0][0]
         print(f"  [Session A] Observed on-call count = {cnt_a} (>= 2, safe to go off duty)")
         print(f"  [Session B] Observed on-call count = {cnt_b} (>= 2, safe to go off duty)")
 
-        tx_a.query("UPDATE ex_oncall_doctors SET on_call = false WHERE doc_id = 1")
-        tx_b.query("UPDATE ex_oncall_doctors SET on_call = false WHERE doc_id = 2")
+        tx_a.query("UPDATE oncall_doctors SET on_call = false WHERE doc_id = 1")
+        tx_b.query("UPDATE oncall_doctors SET on_call = false WHERE doc_id = 2")
         print("  [Session A] Marks Dr. Alice off duty; [Session B] Marks Dr. Bob off duty (disjoint rows)")
 
         tx_a.query("COMMIT")
@@ -165,9 +169,9 @@ def run_demo_ssi(host: str, port: int) -> None:
             assert e.sqlstate == "40001", f"Expected 40001, got {e.sqlstate}"
 
         check = MiniPgClient(host, port)
-        remaining = check.query("SELECT doc_id, name, on_call FROM ex_oncall_doctors ORDER BY doc_id")
+        check.query("SET search_path TO concurrency")
+        remaining = check.query("SELECT doc_id, name, on_call FROM oncall_doctors ORDER BY doc_id")
         print(f"  [Verified] Final schedule (at least 1 doctor remains on call): {remaining}")
-        check.query("DROP TABLE ex_oncall_doctors")
         check.close()
     finally:
         tx_a.close()
@@ -177,14 +181,16 @@ def run_demo_ssi(host: str, port: int) -> None:
 def run_demo_skip_locked(host: str, port: int) -> None:
     print("\n=== Demo B: Non-Blocking Job Queue (FOR UPDATE SKIP LOCKED) ===")
     setup = MiniPgClient(host, port)
-    setup.query("DROP TABLE IF EXISTS ex_job_queue")
+    setup.query("CREATE SCHEMA IF NOT EXISTS concurrency")
+    setup.query("SET search_path TO concurrency")
+    setup.query("DROP TABLE IF EXISTS job_queue")
     setup.query(
-        "CREATE TABLE ex_job_queue ("
+        "CREATE TABLE job_queue ("
         "  job_id INT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL"
         ")"
     )
     setup.query(
-        "INSERT INTO ex_job_queue VALUES "
+        "INSERT INTO job_queue VALUES "
         "(1, 'send_email', 'pending'), "
         "(2, 'build_report', 'pending'), "
         "(3, 'sync_metrics', 'pending')"
@@ -194,30 +200,35 @@ def run_demo_skip_locked(host: str, port: int) -> None:
     worker_a = MiniPgClient(host, port)
     worker_b = MiniPgClient(host, port)
     try:
+        worker_a.query("SET search_path TO concurrency")
+        worker_b.query("SET search_path TO concurrency")
+
         worker_a.query("BEGIN")
         job_a = worker_a.query(
-            "SELECT job_id, payload FROM ex_job_queue "
+            "SELECT job_id, payload FROM job_queue "
             "WHERE state = 'pending' ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED"
         )
         print(f"  [Worker A] Claimed and locked job -> {job_a}")
 
         worker_b.query("BEGIN")
         job_b = worker_b.query(
-            "SELECT job_id, payload FROM ex_job_queue "
+            "SELECT job_id, payload FROM job_queue "
             "WHERE state = 'pending' ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED"
         )
         print(f"  [Worker B] Skipped locked row without blocking, claimed -> {job_b}")
         assert job_a[0][0] == "1" and job_b[0][0] == "2"
 
-        worker_a.query("UPDATE ex_job_queue SET state = 'done' WHERE job_id = 1")
-        worker_b.query("UPDATE ex_job_queue SET state = 'done' WHERE job_id = 2")
+        worker_a.query("UPDATE job_queue SET state = 'done' WHERE job_id = 1")
+        worker_b.query("UPDATE job_queue SET state = 'done' WHERE job_id = 2")
         worker_a.query("COMMIT")
         worker_b.query("COMMIT")
 
         check = MiniPgClient(host, port)
-        final_rows = check.query("SELECT job_id, payload, state FROM ex_job_queue ORDER BY job_id")
+        check.query("SET search_path TO concurrency")
+        final_rows = check.query("SELECT job_id, payload, state FROM job_queue ORDER BY job_id")
         print(f"  [Verified] Final job queue state: {final_rows}")
-        check.query("DROP TABLE ex_job_queue")
+        check.query("RESET search_path")
+        check.query("DROP SCHEMA concurrency CASCADE")
         check.close()
     finally:
         worker_a.close()

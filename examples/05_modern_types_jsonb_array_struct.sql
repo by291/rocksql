@@ -9,33 +9,34 @@
 --   4. Exact NUMERIC(18, 4) and IANA timezone conversion (`AT TIME ZONE`)
 -- =============================================================================
 
-DROP TABLE IF EXISTS ex_modern_profiles;
-DROP TYPE IF EXISTS ex_address_t;
+DROP SCHEMA IF EXISTS modern_types CASCADE;
+CREATE SCHEMA modern_types;
+SET search_path TO modern_types;
 
 -- 1. Define a composite STRUCT type
-CREATE TYPE ex_address_t AS (
+CREATE TYPE address_t AS (
     city TEXT,
     zip  TEXT
 );
 
 -- 2. Create a table combining JSONB, ARRAY, STRUCT, NUMERIC, and TIMESTAMPTZ
-CREATE TABLE ex_modern_profiles (
+CREATE TABLE profiles (
     user_id    BIGINT PRIMARY KEY,
     username   TEXT NOT NULL,
     balance    NUMERIC(18, 4) NOT NULL,
     tags       TEXT[] NOT NULL,
-    home_addr  ex_address_t NOT NULL,
+    home_addr  address_t NOT NULL,
     attrs      JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );
 
-INSERT INTO ex_modern_profiles VALUES
+INSERT INTO profiles VALUES
     (
         1,
         'alice',
         12345.6789,
         ARRAY['htap', 'cpp', 'database'],
-        ROW('Shanghai', '200000')::ex_address_t,
+        ROW('Shanghai', '200000')::address_t,
         '{"plan": "pro", "score": 98, "features": {"columnar": true, "ssi": true}}'::jsonb,
         '2026-06-01 08:00:00+00'::timestamptz
     ),
@@ -44,7 +45,7 @@ INSERT INTO ex_modern_profiles VALUES
         'bob',
         987.5000,
         ARRAY['sql', 'analytics'],
-        ROW('Tokyo', '100-0001')::ex_address_t,
+        ROW('Tokyo', '100-0001')::address_t,
         '{"plan": "free", "score": 82, "features": {"columnar": false, "ssi": true}}'::jsonb,
         '2026-06-01 08:00:00+00'::timestamptz
     ),
@@ -53,7 +54,7 @@ INSERT INTO ex_modern_profiles VALUES
         'carol',
         54321.1250,
         ARRAY['htap', 'analytics', 'oltp'],
-        ROW('San Francisco', '94105')::ex_address_t,
+        ROW('San Francisco', '94105')::address_t,
         '{"plan": "enterprise", "score": 95, "features": {"columnar": true, "ssi": true}}'::jsonb,
         '2026-06-01 08:00:00+00'::timestamptz
     );
@@ -66,7 +67,7 @@ SELECT username,
        (attrs -> 'features' ->> 'columnar') AS columnar_enabled,
        updated_at AT TIME ZONE 'Asia/Shanghai' AS shanghai_local_time,
        updated_at AT TIME ZONE 'America/Los_Angeles' AS sf_local_time
-FROM ex_modern_profiles
+FROM profiles
 WHERE attrs @> '{"features": {"columnar": true}}'::jsonb
   AND attrs ? 'score'
 ORDER BY user_id;
@@ -75,7 +76,7 @@ ORDER BY user_id;
 SELECT tag,
        COUNT(*) AS user_cnt,
        array_agg(username) AS members
-FROM ex_modern_profiles,
+FROM profiles,
      LATERAL unnest(tags) AS t(tag)
 GROUP BY tag
 ORDER BY user_cnt DESC, tag ASC;
@@ -88,9 +89,9 @@ SELECT user_id,
            'tier', attrs ->> 'plan',
            'has_htap_tag', (tags @> ARRAY['htap'])
        ) AS api_summary
-FROM ex_modern_profiles
+FROM profiles
 ORDER BY user_id;
 
 -- Cleanup
-DROP TABLE ex_modern_profiles;
-DROP TYPE ex_address_t;
+RESET search_path;
+DROP SCHEMA modern_types CASCADE;
