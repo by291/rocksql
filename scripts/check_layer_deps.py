@@ -133,6 +133,8 @@ COMMON_RES_FILES = {
     "cooperative_scheduler.cpp",
     "memory_pool.hpp",
     "memory_pool.cpp",
+    "scheduler_internal.hpp",
+    "scheduler_workers.cpp",
     "sorted_spill_file.hpp",
     "sorted_spill_file.cpp",
     "spill_engine.hpp",
@@ -1804,6 +1806,10 @@ def main() -> int:
         (
             "common/types/jsonb_internal.hpp",
             re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
+        ),
+        (
+            "common/scheduler_internal.hpp",
+            re.compile(r"common/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
         ),
     ]
     core_private_leaks: list[str] = []
