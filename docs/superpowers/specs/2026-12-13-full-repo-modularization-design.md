@@ -31,7 +31,7 @@ The goal of this project is to restore an **immediately intuitive module map and
 - **Strictly preserved & strengthened compile-time firewalls**: Maintain `0 SCCs` across the CMake static library DAG, preserve `execution` isolation from `binder`/`parser`/`optimizer`/`logical_plan`, preserve strict Pimpl/PRIVATE isolation of third-party dependencies (`RocksDB`, `Protobuf`, `libpg-query`, `asio`, `CLI11`, `simdjson`, `re2`), and eliminate `parser -> catalog/txn` upward header includes.
 - **Unified, symmetric table scan layer (`src/scan/`)**: Place the `TableScanSession` contract, the decoupled `RowStoreScanSession`, and `ColumnarScanSession` side by side under `src/scan/` with zero execution-layer dependencies and zero circular coupling with `src/columnar/`.
 - **Co-located built-in functions (`src/function/`)**: Gather `registry/`, `bind/`, and `kernels/` under `src/function/` while keeping strict compile-time separation between `bind` and `kernels`.
-- **Clean `common/` vs `runtime/` split**: Make `src/common/` strictly stateless primitives (types, values, codecs, status, shared enums) and elevate `src/runtime/` into the real engine runtime (`observability/`, `resource/`, `vector/`).
+- **Clean layered `common/` foundation**: Unify stateless primitives and shared runtime foundations under one top-level `src/common/` with five strictly acyclic subdirectories (`base/` → `types/` → `observability/` → `resource/` → `vector/`) compiled into 4 separate static libraries (`rocksql_common` → `rocksql_common_obs` → `rocksql_common_res` → `rocksql_common_vector`), retiring the separate `src/runtime/` top-level directory without losing any compile-time firewall.
 - **Clear `plan/` IR vs structured `optimizer/`, `execution/`, and `server/`**: Separate pure Plan IR (`src/plan/`) from planning/optimization passes (`src/optimizer/`), and add clean internal sub-layers to `optimizer/`, `execution/`, and `server/`.
 - **God-file decomposition + permanent anti-rot guardrails**: Split all 18 files ≥ 2,500 lines into cohesive translation units (target ≤ 1,200 lines, hard ceiling ≤ 1,500 lines), and add an automated per-file line-count ratchet in `scripts/check_layer_deps.py` covering the entire repository so code rot cannot creep back.
 
@@ -83,27 +83,24 @@ Leave `src/common/`, `src/planner/`, and `src/server/` top-level boundaries unto
 - **Pros**: Smallest path churn.
 - **Cons**: Leaves `src/common/` as a bloated dumping ground and `src/server/` mixing embedded engine and wire protocol, failing the "full-repo intuitive module boundaries" goal.
 
-### Naming Decision: `src/runtime/` vs `infra/` / `system/` / Separate Top-Level Modules
-Instead of introducing a vague catch-all top-level name (`infra/` or `system/`, which reads as OS-wrapping code) or adding two extra top-level directories (`observability/` + `resource/`), we elevate existing `src/runtime/` (currently only 11 vector-data-structure files) into the true engine runtime with three clear, strictly acyclic subdirectories: `runtime/observability/`, `runtime/resource/`, and `runtime/vector/`. This makes `src/common/` 100% stateless primitives while keeping the top-level directory count compact.
+### Naming Decision: Unified 5-Tier `src/common/` vs Separate `src/runtime/` / `infra/` / `system/`
+Instead of introducing a vague catch-all top-level name (`infra/` or `system/`) or splitting foundational services across two top-level directories (`common/` + `runtime/`), all shared engine foundations live under `src/common/` in five strictly acyclic subdirectories: `common/base/`, `common/types/`, `common/observability/`, `common/resource/`, and `common/vector/` (retiring `src/runtime/`). CMake keeps the exact same four strictly acyclic static libraries (`rocksql_common`, `rocksql_common_obs`, `rocksql_common_res`, `rocksql_common_vector`), preserving 100% compile-time isolation (`parser` sees only `base`/`types`; `storage` sees only up to `observability`; `txn`/`catalog` never see `vector`) while making every shared primitive immediately discoverable under one root.
 
 ---
 
 ## 5. Target Architecture & Module Blueprint
 
-### 5.1 Target `src/` Directory Tree (15 Top-Level Modules)
+### 5.1 Target `src/` Directory Tree (14 Top-Level Modules)
 
 ```text
 src/
 ├── main.cpp
-├── common/                        # Pure stateless primitives (0 threads, 0 disk I/O, 0 global runtime state)
+├── common/                        # Shared engine foundation (5 strictly acyclic tiers, 4 CMake libs)
 │   ├── base/                      #   status, config, scope_exit, hash_utils, text_utils, sql_ident,
 │   │                              #   binary_codec, expr_enums, scan_direction, sql_enums, table_stats_delta
-│   └── types/                     #   type, value*, timezone, composite_codec, jsonb_utils*
-│
-├── runtime/                       # Stateful engine runtime (strictly acyclic: observability -> resource -> vector)
-│   ├── observability/             #   logging, flight_recorder, engine_telemetry, session_activity
-│   ├── resource/                  #   blocking_wait_scope, memory_pool, workload_budget,
-│   │                              #   cooperative_scheduler*, spill_engine*, sorted_spill_file
+│   ├── types/                     #   type, value*, timezone, composite_codec, jsonb_utils*
+│   ├── observability/             #   blocking_wait_scope, logging, flight_recorder, engine_telemetry, session_activity
+│   ├── resource/                  #   memory_pool, workload_budget, cooperative_scheduler*, spill_engine*, sorted_spill_file
 │   └── vector/                    #   vector, data_chunk, chunk_utils, validity_mask, type_traits,
 │                                  #   hash_table, tuple_data_collection*
 │
@@ -181,30 +178,30 @@ src/
 ### 5.2 Target Acyclic CMake Static Library DAG (`0 SCCs`)
 
 ```text
-rocksql_common  (stateless primitives: base + types; PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: simdjson, re2)
-  └── rocksql_runtime_obs  (runtime/observability + blocking_wait_scope; PUBLIC: spdlog)
-        ├── rocksql_parser          (PRIVATE: libpg-query)
+rocksql_common  (common/{base,types}; PUBLIC: fmt, xxHash; PRIVATE: simdjson, re2)
+  ├── rocksql_parser          (PRIVATE: libpg-query)
+  └── rocksql_common_obs      (common/observability + blocking_wait_scope; PUBLIC: spdlog)
         ├── rocksql_function        (src/function/registry/)
-        └── rocksql_runtime_res     (runtime/resource; PRIVATE: lz4, zstd)
-              ├── rocksql_runtime   (runtime/vector; PUBLIC: rocksql_runtime_res)
-              └── rocksql_storage   (PRIVATE: RocksDB)
-                    └── rocksql_txn
-                          └── rocksql_catalog  (PRIVATE: protobuf)
-                                ├── rocksql_scan_api      (+ rocksql_runtime; table_scan_session contract)
-                                │     └── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
-                                │           └── rocksql_scan (row_store_scan_session, columnar_scan_session,
-                                │                             range_split, row_decoder)
-                                ├── rocksql_physical_plan (+ rocksql_function; src/plan/physical/)
-                                │     └── rocksql_execution (+ rocksql_runtime, rocksql_scan;
-                                │                            includes src/function/kernels/)
-                                └── rocksql_binder        (+ rocksql_parser, rocksql_function;
-                                      │                    includes src/function/bind/)
-                                      └── rocksql_logical_plan (+ rocksql_physical_plan; src/plan/logical/)
-                                            └── rocksql_optimizer (src/optimizer/*)
-                                                  └── rocksql_ddl (+ rocksql_execution)
-                                                        └── rocksql_engine (src/server/engine/*)
-                                                              └── rocksql_server (src/server/wire/*;
-                                                                                  PRIVATE: CLI11, asio)
+        ├── rocksql_storage         (PRIVATE: RocksDB)
+        └── rocksql_common_res      (common/resource; PUBLIC: unordered_dense; PRIVATE: lz4, zstd)
+              ├── rocksql_common_vector (common/vector; PUBLIC: rocksql_common_res)
+              └── rocksql_txn           (+ rocksql_storage)
+                    └── rocksql_catalog (PRIVATE: protobuf)
+                          ├── rocksql_scan_api      (+ rocksql_common_vector; table_scan_session contract)
+                          │     └── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
+                          │           └── rocksql_scan (row_store_scan_session, columnar_scan_session,
+                          │                             range_split, row_decoder)
+                          ├── rocksql_physical_plan (+ rocksql_function; src/plan/physical/)
+                          │     └── rocksql_execution (+ rocksql_common_vector, rocksql_scan;
+                          │                            includes src/function/kernels/)
+                          └── rocksql_binder        (+ rocksql_parser, rocksql_function;
+                                │                    includes src/function/bind/)
+                                └── rocksql_logical_plan (+ rocksql_physical_plan; src/plan/logical/)
+                                      └── rocksql_optimizer (src/optimizer/*)
+                                            └── rocksql_ddl (+ rocksql_execution)
+                                                  └── rocksql_engine (src/server/engine/*)
+                                                        └── rocksql_server (src/server/wire/*;
+                                                                            PRIVATE: CLI11, asio)
 ```
 
 **Key DAG Invariants Verified Against Current Codebase:**
