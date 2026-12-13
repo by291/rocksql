@@ -54,6 +54,7 @@ inline constexpr int64_t kDefaultOwnerOid = 10;
 inline constexpr int64_t kHeapAmOid = 2;
 inline constexpr int64_t kBtreeAmOid = 403;
 inline constexpr int64_t kHnswAmOid = 600;
+inline constexpr int64_t kBm25AmOid = 601;
 inline constexpr int64_t kDefaultCollationOid = 100;
 inline constexpr int64_t kPgClassRelOid = 1259;
 

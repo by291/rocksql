@@ -81,6 +81,10 @@ struct SessionGucs {
   uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
   uint32_t hnsw_rerank_factor = kDefaultHnswRerankFactor;
 
+  // Runtime BM25 full-text search GUC (`bm25.catchup_timeout_ms`), kept
+  // outside `OptimizerConfig` so tuning catch-up wait never invalidates plans.
+  uint64_t bm25_catchup_timeout_ms = kDefaultBm25CatchupTimeoutMs;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -95,7 +99,8 @@ struct SessionGucs {
            hnsw_iterative_scan == o.hnsw_iterative_scan &&
            hnsw_max_scan_tuples == o.hnsw_max_scan_tuples &&
            hnsw_catchup_timeout_ms == o.hnsw_catchup_timeout_ms &&
-           hnsw_rerank_factor == o.hnsw_rerank_factor;
+           hnsw_rerank_factor == o.hnsw_rerank_factor &&
+           bm25_catchup_timeout_ms == o.bm25_catchup_timeout_ms;
   }
 };
 

@@ -170,10 +170,12 @@ message IndexColumnDefPb {
   bool is_desc = 2;
 }
 
-// Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index).
+// Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index,
+// `2` = BM25 full-text inverted index).
 enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_BTREE = 0;
   INDEX_ACCESS_METHOD_HNSW = 1;
+  INDEX_ACCESS_METHOD_BM25 = 2;
 }
 
 // Distance metric for an HNSW vector index.
@@ -202,6 +204,22 @@ message HnswIndexSpecPb {
   VectorQuantizationPb quantization = 5;
 }
 
+// Built-in tokenizer kind for a native BM25/BM25F full-text index.
+enum TextTokenizerKindPb {
+  TEXT_TOKENIZER_STANDARD = 0;
+  TEXT_TOKENIZER_ENGLISH = 1;
+  TEXT_TOKENIZER_SIMPLE = 2;
+}
+
+// Persistent BM25/BM25F full-text index parameters and sidecar artifact binding.
+message Bm25IndexSpecPb {
+  TextTokenizerKindPb tokenizer = 1;
+  float k1 = 2;
+  float b = 3;
+  repeated float field_weights = 4;
+  uint64 artifact_id = 5;
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -215,6 +233,7 @@ message IndexCatalogEntryPb {
   bool pending_commit_ts_stamp = 9;
   IndexAccessMethodPb access_method = 10;
   HnswIndexSpecPb hnsw_spec = 11;
+  Bm25IndexSpecPb bm25_spec = 12;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -439,4 +458,5 @@ message DeferredDropEntryPb {
   repeated KeyRangePb ranges = 3;
   repeated uint64 columnar_replica_ids = 4;
   repeated uint64 vector_artifact_ids = 5;
+  repeated uint64 text_artifact_ids = 6;
 }

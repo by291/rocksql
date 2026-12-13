@@ -482,9 +482,17 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     i_pb->set_created_commit_ts(idx.created_commit_ts);
     i_pb->set_is_constraint(idx.is_constraint);
     i_pb->set_pending_commit_ts_stamp(idx.pending_commit_ts_stamp);
-    i_pb->set_access_method(idx.access_method == IndexAccessMethod::HNSW
-                                ? pb::INDEX_ACCESS_METHOD_HNSW
-                                : pb::INDEX_ACCESS_METHOD_BTREE);
+    switch (idx.access_method) {
+      case IndexAccessMethod::BTREE:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_BTREE);
+        break;
+      case IndexAccessMethod::HNSW:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_HNSW);
+        break;
+      case IndexAccessMethod::BM25:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_BM25);
+        break;
+    }
     if (idx.hnsw_spec.has_value()) {
       pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
       switch (idx.hnsw_spec->metric) {
@@ -514,6 +522,26 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         case VectorQuantization::BQ:
           h_pb->set_quantization(pb::VECTOR_QUANT_BQ);
           break;
+      }
+    }
+    if (idx.bm25_spec.has_value()) {
+      pb::Bm25IndexSpecPb* b_pb = i_pb->mutable_bm25_spec();
+      switch (idx.bm25_spec->tokenizer) {
+        case TextTokenizerKind::STANDARD:
+          b_pb->set_tokenizer(pb::TEXT_TOKENIZER_STANDARD);
+          break;
+        case TextTokenizerKind::ENGLISH:
+          b_pb->set_tokenizer(pb::TEXT_TOKENIZER_ENGLISH);
+          break;
+        case TextTokenizerKind::SIMPLE:
+          b_pb->set_tokenizer(pb::TEXT_TOKENIZER_SIMPLE);
+          break;
+      }
+      b_pb->set_k1(idx.bm25_spec->k1);
+      b_pb->set_b(idx.bm25_spec->b);
+      b_pb->set_artifact_id(idx.bm25_spec->artifact_id);
+      for (float w : idx.bm25_spec->field_weights) {
+        b_pb->add_field_weights(w);
       }
     }
     for (const IndexColumnDef& kc : idx.key_columns) {
@@ -832,9 +860,21 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     idx.created_commit_ts = i_pb.created_commit_ts();
     idx.is_constraint = i_pb.is_constraint();
     idx.pending_commit_ts_stamp = i_pb.pending_commit_ts_stamp();
-    idx.access_method = (i_pb.access_method() == pb::INDEX_ACCESS_METHOD_HNSW)
-                            ? IndexAccessMethod::HNSW
-                            : IndexAccessMethod::BTREE;
+    switch (i_pb.access_method()) {
+      case pb::INDEX_ACCESS_METHOD_BTREE:
+        idx.access_method = IndexAccessMethod::BTREE;
+        break;
+      case pb::INDEX_ACCESS_METHOD_HNSW:
+        idx.access_method = IndexAccessMethod::HNSW;
+        break;
+      case pb::INDEX_ACCESS_METHOD_BM25:
+        idx.access_method = IndexAccessMethod::BM25;
+        break;
+      default:
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: unknown index access_method in Protobuf metadata");
+    }
     if (idx.access_method == IndexAccessMethod::HNSW) {
       if (!i_pb.has_hnsw_spec()) {
         return Status::Error(
@@ -886,6 +926,51 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
               "Catalog: unknown HNSW quantization in Protobuf metadata");
       }
       idx.hnsw_spec = spec;
+    } else if (idx.access_method == IndexAccessMethod::BM25) {
+      if (!i_pb.has_bm25_spec()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: BM25 index missing bm25_spec in Protobuf metadata");
+      }
+      const pb::Bm25IndexSpecPb& b_pb = i_pb.bm25_spec();
+      Bm25IndexSpec spec;
+      switch (b_pb.tokenizer()) {
+        case pb::TEXT_TOKENIZER_STANDARD:
+          spec.tokenizer = TextTokenizerKind::STANDARD;
+          break;
+        case pb::TEXT_TOKENIZER_ENGLISH:
+          spec.tokenizer = TextTokenizerKind::ENGLISH;
+          break;
+        case pb::TEXT_TOKENIZER_SIMPLE:
+          spec.tokenizer = TextTokenizerKind::SIMPLE;
+          break;
+        default:
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: unknown BM25 tokenizer in Protobuf metadata");
+      }
+      if (!std::isfinite(b_pb.k1()) || b_pb.k1() < 0.0f || b_pb.k1() > 10.0f ||
+          !std::isfinite(b_pb.b()) || b_pb.b() < 0.0f || b_pb.b() > 1.0f ||
+          b_pb.field_weights_size() == 0 || b_pb.field_weights_size() > 8) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid BM25 parameters in Protobuf metadata");
+      }
+      spec.k1 = b_pb.k1();
+      spec.b = b_pb.b();
+      spec.artifact_id = b_pb.artifact_id();
+      spec.field_weights.clear();
+      spec.field_weights.reserve(
+          static_cast<size_t>(b_pb.field_weights_size()));
+      for (float w : b_pb.field_weights()) {
+        if (!std::isfinite(w) || w <= 0.0f) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: non-positive BM25 field weight in Protobuf metadata");
+        }
+        spec.field_weights.push_back(w);
+      }
+      idx.bm25_spec = std::move(spec);
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
@@ -1593,7 +1678,7 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
 Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
   if (entry.drop_id == 0 ||
       (entry.data_delete_ranges.empty() && entry.columnar_replica_ids.empty() &&
-       entry.vector_artifact_ids.empty())) {
+       entry.vector_artifact_ids.empty() && entry.text_artifact_ids.empty())) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: invalid DeferredDropEntry for Protobuf serialization");
@@ -1632,6 +1717,15 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
     doc.add_vector_artifact_ids(aid);
   }
 
+  for (uint64_t aid : entry.text_artifact_ids) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero text_artifact_id in DeferredDropEntry");
+    }
+    doc.add_text_artifact_ids(aid);
+  }
+
   return SerializeProtoStrict(doc, "DeferredDropEntry");
 }
 
@@ -1655,11 +1749,12 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
         "Catalog: drop_id mismatch in Protobuf DeferredDropEntry");
   }
   if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0 &&
-      doc.vector_artifact_ids_size() == 0) {
+      doc.vector_artifact_ids_size() == 0 &&
+      doc.text_artifact_ids_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: empty ranges, columnar_replica_ids, and vector_artifact_ids "
-        "in Protobuf DeferredDropEntry");
+        "Catalog: empty ranges, columnar_replica_ids, vector_artifact_ids, and "
+        "text_artifact_ids in Protobuf DeferredDropEntry");
   }
 
   DeferredDropEntry entry;
@@ -1670,6 +1765,8 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
       static_cast<size_t>(doc.columnar_replica_ids_size()));
   entry.vector_artifact_ids.reserve(
       static_cast<size_t>(doc.vector_artifact_ids_size()));
+  entry.text_artifact_ids.reserve(
+      static_cast<size_t>(doc.text_artifact_ids_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -1697,6 +1794,15 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
           "Catalog: zero vector_artifact_id in Protobuf DeferredDropEntry");
     }
     entry.vector_artifact_ids.push_back(aid);
+  }
+
+  for (uint64_t aid : doc.text_artifact_ids()) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero text_artifact_id in Protobuf DeferredDropEntry");
+    }
+    entry.text_artifact_ids.push_back(aid);
   }
 
   return entry;

@@ -532,7 +532,7 @@ class MdlCollector {
         std::transform(
             am_lower.begin(), am_lower.end(), am_lower.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        const RowLockMode tbl_mode = (am_lower == "hnsw")
+        const RowLockMode tbl_mode = (am_lower == "hnsw" || am_lower == "bm25")
                                          ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
                                          : RowLockMode::SHARE_ROW_EXCLUSIVE;
         const std::string tbl_schema =

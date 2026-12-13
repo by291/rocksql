@@ -561,6 +561,7 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.hnsw_max_scan_tuples = eff.hnsw_max_scan_tuples;
   effective_ctx.config.hnsw_catchup_timeout_ms = eff.hnsw_catchup_timeout_ms;
   effective_ctx.config.hnsw_rerank_factor = eff.hnsw_rerank_factor;
+  effective_ctx.config.bm25_catchup_timeout_ms = eff.bm25_catchup_timeout_ms;
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;

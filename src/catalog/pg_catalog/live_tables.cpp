@@ -425,7 +425,8 @@ std::vector<std::vector<Value>> MaterializePgClass(
 
     // Emit each secondary index (`relkind = 'i'`).
     for (const IndexCatalogEntry& idx : tbl->indexes) {
-      const int64_t am_oid = idx.IsHnsw() ? kHnswAmOid : kBtreeAmOid;
+      const int64_t am_oid =
+          idx.IsHnsw() ? kHnswAmOid : (idx.IsBm25() ? kBm25AmOid : kBtreeAmOid);
       std::optional<Value> idx_reloptions;
       if (idx.IsHnsw()) {
         std::vector<Value> opts;
@@ -439,6 +440,25 @@ std::vector<std::vector<Value>> MaterializePgClass(
                                          std::string(VectorQuantizationName(
                                              idx.hnsw_spec->quantization))));
         }
+        idx_reloptions = Value::MakeArray(
+            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
+      } else if (idx.IsBm25()) {
+        std::vector<Value> opts;
+        opts.push_back(Value::MakeText(
+            "tokenizer=" +
+            std::string(TextTokenizerName(idx.bm25_spec->tokenizer))));
+        opts.push_back(
+            Value::MakeText(fmt::format("k1={:g}", idx.bm25_spec->k1)));
+        opts.push_back(
+            Value::MakeText(fmt::format("b={:g}", idx.bm25_spec->b)));
+        std::string weights_str = "weights=";
+        for (size_t wi = 0; wi < idx.bm25_spec->field_weights.size(); ++wi) {
+          if (wi > 0) {
+            weights_str.push_back(',');
+          }
+          weights_str += fmt::format("{:g}", idx.bm25_spec->field_weights[wi]);
+        }
+        opts.push_back(Value::MakeText(std::move(weights_str)));
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       }
@@ -2149,6 +2169,92 @@ std::vector<std::vector<Value>> MaterializeRocksqlVectorIndexes(
 }
 
 // =============================================================================
+// 15c. rocksql_text_indexes (live per-index BM25/BM25F full-text telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlTextIndexesCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"index_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"index_name", LogicalType{TypeId::TEXT}},
+    {"artifact_id", LogicalType{TypeId::INT8}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"tokenizer", LogicalType{TypeId::TEXT}},
+    {"k1", LogicalType{TypeId::FLOAT8}},
+    {"b", LogicalType{TypeId::FLOAT8}},
+    {"weights", LogicalType{TypeId::TEXT}},
+    {"applied_ts", LogicalType{TypeId::INT8}},
+    {"visible_ts", LogicalType{TypeId::INT8}},
+    {"lag_ts", LogicalType{TypeId::INT8}},
+    {"live_docs", LogicalType{TypeId::INT8}},
+    {"deleted_docs", LogicalType{TypeId::INT8}},
+    {"delta_docs", LogicalType{TypeId::INT8}},
+    {"num_terms", LogicalType{TypeId::INT8}},
+    {"segment_bytes", LogicalType{TypeId::INT8}},
+    {"compaction_count", LogicalType{TypeId::INT8}},
+    {"reload_count", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlTextIndexesRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.IsBm25()) {
+        ++count;
+      }
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlTextIndexes(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<TextIndexTelemetryRow> stats =
+      catalog.telemetry_provider()->GetTextIndexStats();
+  rows.reserve(stats.size());
+  for (const TextIndexTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeInt4(ClampUint32ToInt4(r.index_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeText(r.index_name),
+        Value::MakeInt8(ClampUint64ToInt8(r.artifact_id)),
+        Value::MakeText(r.state),
+        Value::MakeText(r.tokenizer),
+        Value::MakeFloat8(static_cast<double>(r.k1)),
+        Value::MakeFloat8(static_cast<double>(r.b)),
+        Value::MakeText(r.weights),
+        Value::MakeInt8(ClampUint64ToInt8(r.applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.visible_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.lag_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.live_docs)),
+        Value::MakeInt8(ClampUint64ToInt8(r.deleted_docs)),
+        Value::MakeInt8(ClampUint64ToInt8(r.delta_docs)),
+        Value::MakeInt8(ClampUint64ToInt8(r.num_terms)),
+        Value::MakeInt8(ClampUint64ToInt8(r.segment_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.reload_count)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 16. rocksql_log_stats
 // =============================================================================
 
@@ -2392,6 +2498,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlVectorIndexesCols,
       .estimate_rows = &EstimateRocksqlVectorIndexesRows,
       .materialize = &MaterializeRocksqlVectorIndexes,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_text_indexes",
+      .columns = kRocksqlTextIndexesCols,
+      .estimate_rows = &EstimateRocksqlTextIndexesRows,
+      .materialize = &MaterializeRocksqlTextIndexes,
   });
 
   registry.RegisterTable(VirtualTable{

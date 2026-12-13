@@ -73,6 +73,7 @@ enum class MemoryPoolKind : uint8_t {
   QUERY = 6,
   OPERATOR = 7,
   VECTOR_INDEX = 8,
+  TEXT_INDEX = 9,
 };
 
 // Configuration for lazy, hysteresis-guarded elastic BlockCache coordination.
@@ -163,8 +164,9 @@ class RootMemoryPool {
 
   // Configures an explicit memory sub-cap for resident vector indexes
   // (`MemoryPoolKind::VECTOR_INDEX`). Passing `0` reverts to the default
-  // sub-cap (`50%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
-  // when `global_limit_ == 0`).
+  // sub-cap (`25%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
+  // when `global_limit_ == 0`). Together with `TEXT_INDEX` (`25%`), sidecar
+  // indexes share a 50% combined default ceiling of `OlapCapBytes()`.
   void SetVectorIndexMemoryBudget(uint64_t budget_bytes) noexcept {
     vector_index_limit_.store(budget_bytes, std::memory_order_release);
   }
@@ -181,6 +183,26 @@ class RootMemoryPool {
   // Releases `bytes` previously reserved in `MemoryPoolKind::VECTOR_INDEX`.
   void ReleaseVectorIndex(uint64_t bytes) noexcept {
     Release(bytes, MemoryPoolKind::VECTOR_INDEX);
+  }
+
+  // Configures an explicit memory sub-cap for resident BM25 full-text indexes
+  // (`MemoryPoolKind::TEXT_INDEX`). Passing `0` reverts to the default
+  // sub-cap (`25%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
+  // when `global_limit_ == 0`).
+  void SetTextIndexMemoryBudget(uint64_t budget_bytes) noexcept {
+    text_index_limit_.store(budget_bytes, std::memory_order_release);
+  }
+
+  // Effective ceiling for `MemoryPoolKind::TEXT_INDEX` (`0` = unlimited).
+  [[nodiscard]] uint64_t TextIndexLimitBytes() const noexcept;
+
+  // Attempts to atomically reserve `bytes` in `MemoryPoolKind::TEXT_INDEX`,
+  // enforcing BOTH `TextIndexLimitBytes()` and `OlapCapBytes()`.
+  [[nodiscard]] bool ReserveTextIndex(uint64_t bytes) noexcept;
+
+  // Releases `bytes` previously reserved in `MemoryPoolKind::TEXT_INDEX`.
+  void ReleaseTextIndex(uint64_t bytes) noexcept {
+    Release(bytes, MemoryPoolKind::TEXT_INDEX);
   }
 
   // Attempts to atomically reserve `bytes` under `cls` and `is_spillable`.
@@ -251,6 +273,10 @@ class RootMemoryPool {
 
   [[nodiscard]] uint64_t VectorIndexBytes() const noexcept {
     return vector_index_bytes_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] uint64_t TextIndexBytes() const noexcept {
+    return text_index_bytes_.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] uint64_t QueryPeakBytes() const noexcept {
@@ -334,6 +360,8 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> columnar_cache_bytes_{0};
   alignas(64) std::atomic<uint64_t> vector_index_bytes_{0};
   alignas(64) std::atomic<uint64_t> vector_index_limit_{0};
+  alignas(64) std::atomic<uint64_t> text_index_bytes_{0};
+  alignas(64) std::atomic<uint64_t> text_index_limit_{0};
 
   alignas(64) std::atomic<uint64_t> total_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> query_peak_bytes_{0};
@@ -343,6 +371,7 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> txn_write_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> vector_index_peak_bytes_{0};
+  alignas(64) std::atomic<uint64_t> text_index_peak_bytes_{0};
 
   alignas(64) std::atomic<uint32_t> active_spillable_groups_{0};
 
@@ -352,6 +381,10 @@ class RootMemoryPool {
   // Serializes `VECTOR_INDEX` sub-cap checks so concurrent builds/loads never
   // overshoot `VectorIndexLimitBytes()`.
   mutable std::mutex vector_reserve_mu_;
+
+  // Serializes `TEXT_INDEX` sub-cap checks so concurrent builds/loads never
+  // overshoot `TextIndexLimitBytes()`.
+  mutable std::mutex text_reserve_mu_;
 
   // Elastic BlockCache coordination state.
   std::atomic<bool> has_elastic_hook_{false};

@@ -113,7 +113,8 @@ Status DeferredDropQueue::StageDeferredDrop(
     uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
     StorageWriteBatch* batch, DeferredDropEntry* staged_out,
     std::vector<uint64_t> columnar_replica_ids,
-    std::vector<uint64_t> vector_artifact_ids) {
+    std::vector<uint64_t> vector_artifact_ids,
+    std::vector<uint64_t> text_artifact_ids) {
   if (batch == nullptr || staged_out == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeferredDropQueue::StageDeferredDrop null argument");
@@ -125,6 +126,7 @@ Status DeferredDropQueue::StageDeferredDrop(
   entry.data_delete_ranges = std::move(ranges);
   entry.columnar_replica_ids = std::move(columnar_replica_ids);
   entry.vector_artifact_ids = std::move(vector_artifact_ids);
+  entry.text_artifact_ids = std::move(text_artifact_ids);
 
   auto encoded = catalog_detail::SerializeDeferredDropProto(entry);
   if (!encoded.ok()) {
@@ -151,6 +153,12 @@ void DeferredDropQueue::SetVectorIndexDropCallback(
     std::function<void(uint64_t)> cb) {
   std::lock_guard<std::mutex> lock(callback_mu_);
   vector_drop_cb_ = std::move(cb);
+}
+
+void DeferredDropQueue::SetTextIndexDropCallback(
+    std::function<void(uint64_t)> cb) {
+  std::lock_guard<std::mutex> lock(callback_mu_);
+  text_drop_cb_ = std::move(cb);
 }
 
 Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
@@ -187,6 +195,7 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   std::vector<std::pair<std::string, std::string>> reclaimed_ranges;
   std::vector<uint64_t> reclaimed_columnar_ids;
   std::vector<uint64_t> reclaimed_vector_ids;
+  std::vector<uint64_t> reclaimed_text_ids;
   StorageWriteBatch batch = engine_->NewWriteBatch();
   for (DeferredDropEntry& entry : eligible) {
     for (auto& [start, end] : entry.data_delete_ranges) {
@@ -198,6 +207,9 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     }
     for (uint64_t aid : entry.vector_artifact_ids) {
       reclaimed_vector_ids.push_back(aid);
+    }
+    for (uint64_t aid : entry.text_artifact_ids) {
+      reclaimed_text_ids.push_back(aid);
     }
     batch.DeleteSys(GcDropKey(entry.drop_id));
   }
@@ -257,11 +269,29 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     }
   }
 
+  if (!reclaimed_text_ids.empty()) {
+    std::function<void(uint64_t)> cb;
+    {
+      std::lock_guard<std::mutex> lock(callback_mu_);
+      cb = text_drop_cb_;
+    }
+    if (cb) {
+      for (uint64_t aid : reclaimed_text_ids) {
+        cb(aid);
+      }
+    } else {
+      RSQL_LOG(OPS, WARN, "deferred_drop_text_callback_unset",
+               KV("count", reclaimed_text_ids.size()),
+               KV("safe_gc_ts", safe_gc_ts));
+    }
+  }
+
   ReclaimedDropResult result;
   result.reclaimed_entries = eligible.size();
   result.ranges = std::move(reclaimed_ranges);
   result.columnar_replica_ids = std::move(reclaimed_columnar_ids);
   result.vector_artifact_ids = std::move(reclaimed_vector_ids);
+  result.text_artifact_ids = std::move(reclaimed_text_ids);
   return result;
 }
 
@@ -283,6 +313,18 @@ uint64_t DeferredDropQueue::MaxVectorArtifactId() const {
   for (const auto& [drop_id, entry] : pending_drops_) {
     (void)drop_id;
     for (uint64_t aid : entry.vector_artifact_ids) {
+      max_aid = std::max(max_aid, aid);
+    }
+  }
+  return max_aid;
+}
+
+uint64_t DeferredDropQueue::MaxTextArtifactId() const {
+  std::shared_lock<std::shared_mutex> lock(mu_);
+  uint64_t max_aid = 0;
+  for (const auto& [drop_id, entry] : pending_drops_) {
+    (void)drop_id;
+    for (uint64_t aid : entry.text_artifact_ids) {
       max_aid = std::max(max_aid, aid);
     }
   }

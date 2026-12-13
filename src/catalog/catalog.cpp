@@ -190,6 +190,10 @@ void Catalog::SetVectorIndexDropCallback(std::function<void(uint64_t)> cb) {
   drop_queue_->SetVectorIndexDropCallback(std::move(cb));
 }
 
+void Catalog::SetTextIndexDropCallback(std::function<void(uint64_t)> cb) {
+  drop_queue_->SetTextIndexDropCallback(std::move(cb));
+}
+
 Result<ReclaimedDropResult> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   return drop_queue_->Reclaim(safe_gc_ts);
 }

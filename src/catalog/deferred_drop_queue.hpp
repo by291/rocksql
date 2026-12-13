@@ -75,7 +75,8 @@ class DeferredDropQueue {
       uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
       StorageWriteBatch* batch, DeferredDropEntry* staged_out,
       std::vector<uint64_t> columnar_replica_ids = {},
-      std::vector<uint64_t> vector_artifact_ids = {});
+      std::vector<uint64_t> vector_artifact_ids = {},
+      std::vector<uint64_t> text_artifact_ids = {});
 
   // Publishes a durably committed `DeferredDropEntry` into `pending_drops_`
   // strictly AFTER the commit `WriteBatch` succeeds.
@@ -90,6 +91,11 @@ class DeferredDropQueue {
   // `vector_artifact_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
   // `WriteBatch` commits (crash-safe sidecar directory reclamation).
   void SetVectorIndexDropCallback(std::function<void(uint64_t)> cb);
+
+  // Installs the post-commit callback invoked for each reclaimed BM25
+  // `text_artifact_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
+  // `WriteBatch` commits (crash-safe sidecar directory reclamation).
+  void SetTextIndexDropCallback(std::function<void(uint64_t)> cb);
 
   // Reclaims all queued deferred drops with `drop_ts <= safe_gc_ts`.
   // Snapshots eligible entries under shared `mu_`, releases `mu_` BEFORE
@@ -107,6 +113,10 @@ class DeferredDropQueue {
   // Returns the maximum `vector_artifact_id` across all currently queued
   // deferred drops (`0` if none).
   [[nodiscard]] uint64_t MaxVectorArtifactId() const;
+
+  // Returns the maximum `text_artifact_id` across all currently queued
+  // deferred drops (`0` if none).
+  [[nodiscard]] uint64_t MaxTextArtifactId() const;
 
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;
@@ -126,6 +136,7 @@ class DeferredDropQueue {
   mutable std::mutex callback_mu_;
   std::function<void(uint64_t)> columnar_drop_cb_;
   std::function<void(uint64_t)> vector_drop_cb_;
+  std::function<void(uint64_t)> text_drop_cb_;
 };
 
 }  // namespace rocksql

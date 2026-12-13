@@ -43,6 +43,11 @@ inline constexpr uint64_t kMaxHnswCatchupTimeoutMs = 60000;
 inline constexpr uint32_t kDefaultHnswRerankFactor = 0;
 inline constexpr uint32_t kMaxHnswRerankFactor = 64;
 
+// Catch-up wait timeout bounds for native BM25 full-text indexes
+// (`bm25.catchup_timeout_ms`).
+inline constexpr uint64_t kDefaultBm25CatchupTimeoutMs = 200;
+inline constexpr uint64_t kMaxBm25CatchupTimeoutMs = 60000;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -371,9 +376,14 @@ struct DbConfig {
   uint64_t max_plan_cache_bytes_per_session = 8ULL * 1024ULL * 1024ULL;
 
   // Optional explicit memory sub-cap for resident HNSW vector indexes
-  // (`MemoryPoolKind::VECTOR_INDEX`, `0` = auto `50%` of `OlapCapBytes()` when
+  // (`MemoryPoolKind::VECTOR_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
   // global query memory cap is enabled, or unlimited otherwise).
   uint64_t vector_index_memory_budget_bytes = 0;
+
+  // Optional explicit memory sub-cap for resident BM25 full-text indexes
+  // (`MemoryPoolKind::TEXT_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
+  // global query memory cap is enabled, or unlimited otherwise).
+  uint64_t text_index_memory_budget_bytes = 0;
 };
 
 }  // namespace rocksql

@@ -902,7 +902,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       am_lower.begin(), am_lower.end(), am_lower.begin(),
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const bool is_hnsw = (am_lower == "hnsw");
-  if (!am_lower.empty() && am_lower != "btree" && !is_hnsw) {
+  const bool is_bm25 = (am_lower == "bm25");
+  if (!am_lower.empty() && am_lower != "btree" && !is_hnsw && !is_bm25) {
     return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
                           "access method \"{}\" is not supported",
                           stmt.access_method);
@@ -915,7 +916,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   req.is_unique = stmt.is_unique;
   req.if_not_exists = stmt.if_not_exists;
   req.access_method =
-      is_hnsw ? IndexAccessMethod::HNSW : IndexAccessMethod::BTREE;
+      is_hnsw ? IndexAccessMethod::HNSW
+              : (is_bm25 ? IndexAccessMethod::BM25 : IndexAccessMethod::BTREE);
   req.key_columns.reserve(stmt.columns.size());
 
   std::unordered_set<uint32_t> seen_cols;
@@ -1043,6 +1045,162 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     }
 
     req.hnsw_spec = spec;
+  } else if (is_bm25) {
+    if (stmt.is_unique) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "BM25 indexes do not support UNIQUE");
+    }
+    if (stmt.columns.empty() || stmt.columns.size() > 8u) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "BM25 indexes support between 1 and 8 TEXT/VARCHAR "
+                           "columns");
+    }
+    for (size_t i = 0; i < stmt.columns.size(); ++i) {
+      if (stmt.columns[i].is_desc) {
+        return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                             "BM25 indexes do not support DESC column order");
+      }
+      if (!stmt.columns[i].opclass.empty()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "operator class \"{}\" does not exist for access method \"bm25\"",
+            stmt.columns[i].opclass);
+      }
+      const ColumnDef& target_col = table->columns[req.key_columns[i].col_idx];
+      if (target_col.type.id != TypeId::TEXT) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "BM25 index requires TEXT or VARCHAR columns (column \"{}\" has "
+            "type {})",
+            target_col.name, target_col.type.Name());
+      }
+    }
+
+    Bm25IndexSpec spec;
+    spec.field_weights.assign(stmt.columns.size(), 1.0f);
+    bool weights_specified = false;
+
+    for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+      std::string k = opt_key_raw;
+      std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+
+      if (k == "tokenizer") {
+        if (!ParseTextTokenizerKind(opt_val, &spec.tokenizer)) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for BM25 option \"tokenizer\" "
+              "(expected standard, english, or simple)",
+              opt_val);
+        }
+        continue;
+      }
+
+      if (k == "k1" || k == "b") {
+        double parsed = 0.0;
+        const auto [ptr, ec] = std::from_chars(
+            opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+        if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size() ||
+            !std::isfinite(parsed)) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid floating-point value \"{}\" for BM25 option \"{}\"",
+              opt_val, opt_key_raw);
+        }
+        if (k == "k1") {
+          if (parsed < 0.0 || parsed > 10.0) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "BM25 option \"k1\" must be between 0.0 and 10.0 (got {})",
+                opt_val);
+          }
+          spec.k1 = static_cast<float>(parsed);
+        } else {
+          if (parsed < 0.0 || parsed > 1.0) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "BM25 option \"b\" must be between 0.0 and 1.0 (got {})",
+                opt_val);
+          }
+          spec.b = static_cast<float>(parsed);
+        }
+        continue;
+      }
+
+      if (k == "weights") {
+        std::vector<float> parsed_weights;
+        size_t pos = 0;
+        while (pos <= opt_val.size()) {
+          const size_t comma = opt_val.find(',', pos);
+          std::string_view token =
+              (comma == std::string::npos)
+                  ? std::string_view(opt_val).substr(pos)
+                  : std::string_view(opt_val).substr(pos, comma - pos);
+          while (!token.empty() &&
+                 std::isspace(static_cast<unsigned char>(token.front())) != 0) {
+            token.remove_prefix(1);
+          }
+          while (!token.empty() &&
+                 std::isspace(static_cast<unsigned char>(token.back())) != 0) {
+            token.remove_suffix(1);
+          }
+          double w = 0.0;
+          const auto [ptr, ec] =
+              std::from_chars(token.data(), token.data() + token.size(), w);
+          if (token.empty() || ec != std::errc{} ||
+              ptr != token.data() + token.size() || !std::isfinite(w) ||
+              w <= 0.0) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid positive weight \"{}\" in BM25 option \"weights\"",
+                token);
+          }
+          parsed_weights.push_back(static_cast<float>(w));
+          if (comma == std::string::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+        if (parsed_weights.size() != stmt.columns.size()) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "BM25 option \"weights\" count ({}) must match indexed column "
+              "count ({})",
+              parsed_weights.size(), stmt.columns.size());
+        }
+        spec.field_weights = std::move(parsed_weights);
+        weights_specified = true;
+        continue;
+      }
+
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "unrecognized BM25 index option \"{}\"",
+                            opt_key_raw);
+    }
+    (void)weights_specified;
+
+    // Tokenizer plan invariance: forbid two BM25 indexes on the exact same
+    // ordered column list with conflicting tokenizers so non-BM25 fallback
+    // plans (`SeqScan`, `B-Tree + Filter`) always agree identically with
+    // `Bm25IndexScan`.
+    for (const IndexCatalogEntry& existing : table->indexes) {
+      if (!existing.IsBm25() || existing.key_columns != req.key_columns) {
+        continue;
+      }
+      if (existing.bm25_spec->tokenizer != spec.tokenizer) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot create BM25 index \"{}\" with tokenizer '{}' because "
+            "existing BM25 index \"{}\" on the same column list uses "
+            "tokenizer '{}'",
+            stmt.index_name, TextTokenizerName(spec.tokenizer),
+            existing.index_name,
+            TextTokenizerName(existing.bm25_spec->tokenizer));
+      }
+    }
+
+    req.bm25_spec = std::move(spec);
   } else if (!stmt.with_options.empty()) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "WITH options are not supported for B-Tree indexes");

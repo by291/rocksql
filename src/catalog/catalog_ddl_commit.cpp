@@ -913,10 +913,11 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Merge all deferred physical drop ranges and retired columnar replica /
-  // vector artifact IDs from `ddl_journal`.
+  // vector / text artifact IDs from `ddl_journal`.
   std::vector<std::pair<std::string, std::string>> merged_drop_ranges;
   std::vector<uint64_t> merged_columnar_replica_ids;
   std::vector<uint64_t> merged_vector_artifact_ids;
+  std::vector<uint64_t> merged_text_artifact_ids;
   for (const TxnDdlJournal::DeferredDropOp& drop :
        ddl_journal.deferred_drops()) {
     for (const auto& r : drop.ranges) {
@@ -932,14 +933,21 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         merged_vector_artifact_ids.push_back(aid);
       }
     }
+    for (uint64_t aid : drop.text_artifact_ids) {
+      if (aid != 0) {
+        merged_text_artifact_ids.push_back(aid);
+      }
+    }
   }
   catalog_detail::DeduplicateAndSort(merged_columnar_replica_ids);
   catalog_detail::DeduplicateAndSort(merged_vector_artifact_ids);
+  catalog_detail::DeduplicateAndSort(merged_text_artifact_ids);
 
   const bool has_surviving_ddl_writes =
       !final_meta_ops.empty() || !merged_drop_ranges.empty() ||
       !merged_columnar_replica_ids.empty() ||
-      !merged_vector_artifact_ids.empty() || !table_effects.empty() ||
+      !merged_vector_artifact_ids.empty() ||
+      !merged_text_artifact_ids.empty() || !table_effects.empty() ||
       !surviving_rowid_hwms.empty() || !seq_ops.empty();
   *has_surviving_ddl_writes_out = has_surviving_ddl_writes;
 
@@ -989,15 +997,18 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]` whenever
-  // KV key ranges, retired columnar replicas, or retired vector artifacts exist.
+  // KV key ranges, retired columnar replicas, vector artifacts, or text
+  // artifacts exist.
   std::optional<DeferredDropEntry> staged_drop;
   if (!merged_drop_ranges.empty() || !merged_columnar_replica_ids.empty() ||
-      !merged_vector_artifact_ids.empty()) {
+      !merged_vector_artifact_ids.empty() ||
+      !merged_text_artifact_ids.empty()) {
     DeferredDropEntry drop_entry;
     if (Status st = drop_queue_->StageDeferredDrop(
             effective_commit_ts, std::move(merged_drop_ranges), batch,
             &drop_entry, std::move(merged_columnar_replica_ids),
-            std::move(merged_vector_artifact_ids));
+            std::move(merged_vector_artifact_ids),
+            std::move(merged_text_artifact_ids));
         !st.ok()) {
       return st;
     }

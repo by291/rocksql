@@ -141,6 +141,32 @@ struct VectorIndexTelemetryRow {
   uint64_t reload_count = 0;
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_text_indexes` for each
+// active persistent BM25/BM25F full-text index.
+struct TextIndexTelemetryRow {
+  uint32_t table_id = 0;
+  uint32_t index_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::string index_name;
+  uint64_t artifact_id = 0;
+  std::string state;
+  std::string tokenizer;
+  float k1 = 1.2f;
+  float b = 0.75f;
+  std::string weights;
+  uint64_t applied_ts = 0;
+  uint64_t visible_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t live_docs = 0;
+  uint64_t deleted_docs = 0;
+  uint64_t delta_docs = 0;
+  uint64_t num_terms = 0;
+  uint64_t segment_bytes = 0;
+  uint64_t compaction_count = 0;
+  uint64_t reload_count = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -164,6 +190,11 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<VectorIndexTelemetryRow>
   GetVectorIndexStats() const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::vector<TextIndexTelemetryRow> GetTextIndexStats()
+      const {
     return {};
   }
 };

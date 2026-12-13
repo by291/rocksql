@@ -923,6 +923,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   std::vector<IndexCatalogEntry> surviving_indexes;
   std::vector<uint32_t> dropped_index_ids;
   std::vector<uint64_t> retired_vector_artifact_ids;
+  std::vector<uint64_t> retired_text_artifact_ids;
   for (IndexCatalogEntry idx : updated.indexes) {
     bool touches = false;
     for (IndexColumnDef& kc : idx.key_columns) {
@@ -938,6 +939,10 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
       if (idx.IsHnsw()) {
         if (idx.hnsw_spec->artifact_id != 0) {
           retired_vector_artifact_ids.push_back(idx.hnsw_spec->artifact_id);
+        }
+      } else if (idx.IsBm25()) {
+        if (idx.bm25_spec->artifact_id != 0) {
+          retired_text_artifact_ids.push_back(idx.bm25_spec->artifact_id);
         }
       } else {
         dropped_index_ids.push_back(idx.index_id);
@@ -1004,6 +1009,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     flags.clear_stats = true;
     flags.replaced_or_dropped_index_ids = std::move(dropped_index_ids);
     flags.retired_vector_artifact_ids = std::move(retired_vector_artifact_ids);
+    flags.retired_text_artifact_ids = std::move(retired_text_artifact_ids);
 
     if (Status st = catalog->StageTableMutationInTxn(
             txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
@@ -1126,21 +1132,31 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return Status::Ok();
   }
 
-  // HNSW vector indexes require a fixed-dimension `VECTOR(dim)` column; reject
-  // `ALTER COLUMN ... TYPE` to non-vector or unconstrained `VECTOR` types so
-  // no broken zombie HNSW index can be committed to the catalog.
+  // HNSW vector indexes require a fixed-dimension `VECTOR(dim)` column and
+  // BM25 full-text indexes require `TEXT` / `VARCHAR` columns; reject
+  // incompatible `ALTER COLUMN ... TYPE` changes so no broken zombie sidecar
+  // index can be committed to the catalog.
   for (const IndexCatalogEntry& idx : cur.indexes) {
-    if (!idx.IsHnsw()) {
-      continue;
-    }
-    for (const IndexColumnDef& kc : idx.key_columns) {
-      if (kc.col_idx == col_idx &&
-          (new_type.id != TypeId::VECTOR || new_type.vector_dim == 0)) {
-        return Status::Errorf(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "cannot alter type of column \"{}\" to \"{}\" because HNSW index "
-            "\"{}\" requires a fixed-dimension VECTOR column",
-            old_col.name, new_type.Name(), idx.index_name);
+    if (idx.IsHnsw()) {
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (kc.col_idx == col_idx &&
+            (new_type.id != TypeId::VECTOR || new_type.vector_dim == 0)) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot alter type of column \"{}\" to \"{}\" because HNSW index "
+              "\"{}\" requires a fixed-dimension VECTOR column",
+              old_col.name, new_type.Name(), idx.index_name);
+        }
+      }
+    } else if (idx.IsBm25()) {
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (kc.col_idx == col_idx && new_type.id != TypeId::TEXT) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot alter type of column \"{}\" to \"{}\" because BM25 index "
+              "\"{}\" requires TEXT or VARCHAR columns",
+              old_col.name, new_type.Name(), idx.index_name);
+        }
       }
     }
   }

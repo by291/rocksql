@@ -34,6 +34,7 @@ class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
 class SessionRegistry;
+class TextIndexManager;
 class Transaction;
 class TxnManager;
 class VectorIndexManager;
@@ -48,6 +49,7 @@ inline constexpr uint64_t kDdlCancelCheckStride = 256;
 enum class SidecarBackfillKind : uint8_t {
   COLUMNAR_REPLICA = 0,
   VECTOR_INDEX = 1,
+  TEXT_INDEX = 2,
 };
 
 // Prebuilt online sidecar staging state shared by autocommit
@@ -97,6 +99,7 @@ struct DdlContext {
   Catalog* catalog = nullptr;
   ColumnarManager* columnar_manager = nullptr;
   VectorIndexManager* vector_index_manager = nullptr;
+  TextIndexManager* text_index_manager = nullptr;
   TxnManager* txn_mgr = nullptr;
   Transaction* txn = nullptr;
   const ExecContext* base_exec_ctx = nullptr;
@@ -158,6 +161,9 @@ struct DdlContext {
   }
   if (effective_ctx.services.vector_index_manager == nullptr) {
     effective_ctx.services.vector_index_manager = ctx.vector_index_manager;
+  }
+  if (effective_ctx.services.text_index_manager == nullptr) {
+    effective_ctx.services.text_index_manager = ctx.text_index_manager;
   }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = ctx.activity;

@@ -322,6 +322,11 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
         flags->retired_vector_artifact_ids.push_back(
             old_idx.hnsw_spec->artifact_id);
       }
+    } else if (old_idx.IsBm25()) {
+      if (old_idx.bm25_spec->artifact_id != 0) {
+        flags->retired_text_artifact_ids.push_back(
+            old_idx.bm25_spec->artifact_id);
+      }
     } else {
       flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);
     }
@@ -342,6 +347,12 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
         return new_aid_res.status();
       }
       idx.hnsw_spec->artifact_id = new_aid_res.value();
+    } else if (idx.IsBm25()) {
+      auto new_aid_res = catalog->AllocateSidecarArtifactId();
+      if (!new_aid_res.ok()) {
+        return new_aid_res.status();
+      }
+      idx.bm25_spec->artifact_id = new_aid_res.value();
     }
     flags->newly_created_index_ids.push_back(idx.index_id);
   }

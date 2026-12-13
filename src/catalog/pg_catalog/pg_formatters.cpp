@@ -345,6 +345,29 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
             opclass, idx.hnsw_spec->m, idx.hnsw_spec->ef_construction);
       }
 
+      if (idx.IsBm25()) {
+        std::vector<std::string> col_parts;
+        col_parts.reserve(idx.key_columns.size());
+        for (const IndexColumnDef& kc : idx.key_columns) {
+          col_parts.push_back(
+              (kc.col_idx < tbl->columns.size())
+                  ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
+                  : std::string("?"));
+        }
+        std::vector<std::string> weight_parts;
+        weight_parts.reserve(idx.bm25_spec->field_weights.size());
+        for (float w : idx.bm25_spec->field_weights) {
+          weight_parts.push_back(fmt::format("{:g}", w));
+        }
+        return fmt::format(
+            "CREATE INDEX {} ON {}.{} USING bm25 ({}) "
+            "WITH (tokenizer='{}', k1={:g}, b={:g}, weights='{}')",
+            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
+            fmt::join(col_parts, ", "),
+            TextTokenizerName(idx.bm25_spec->tokenizer), idx.bm25_spec->k1,
+            idx.bm25_spec->b, fmt::join(weight_parts, ","));
+      }
+
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
       for (const IndexColumnDef& kc : idx.key_columns) {

@@ -207,6 +207,7 @@ class Catalog final : public TxnCommitParticipant {
 
   void SetColumnarDropCallback(std::function<void(uint64_t)> cb);
   void SetVectorIndexDropCallback(std::function<void(uint64_t)> cb);
+  void SetTextIndexDropCallback(std::function<void(uint64_t)> cb);
   [[nodiscard]] Result<ReclaimedDropResult> ReclaimDeferredDrops(
       uint64_t safe_gc_ts);
   [[nodiscard]] size_t PendingDeferredDropCount() const;

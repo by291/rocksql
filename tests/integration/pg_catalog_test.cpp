@@ -104,10 +104,10 @@ TEST(PgCatalogTest,
   EXPECT_EQ(ns.rows[1][1].GetText(), "public");
   EXPECT_EQ(ns.rows[1][2].GetInt8(), 10);
 
-  // 2. pg_am contains heap (2), btree (403), and hnsw (600).
+  // 2. pg_am contains heap (2), btree (403), hnsw (600), and bm25 (601).
   QueryResult am = MustExecOne(
       s.get(), "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid");
-  ASSERT_EQ(am.rows.size(), 3u);
+  ASSERT_EQ(am.rows.size(), 4u);
   EXPECT_EQ(am.rows[0][0].GetInt8(), 2);
   EXPECT_EQ(am.rows[0][1].GetText(), "heap");
   EXPECT_EQ(am.rows[0][2].GetText(), "t");
@@ -117,6 +117,9 @@ TEST(PgCatalogTest,
   EXPECT_EQ(am.rows[2][0].GetInt8(), 600);
   EXPECT_EQ(am.rows[2][1].GetText(), "hnsw");
   EXPECT_EQ(am.rows[2][2].GetText(), "i");
+  EXPECT_EQ(am.rows[3][0].GetInt8(), 601);
+  EXPECT_EQ(am.rows[3][1].GetText(), "bm25");
+  EXPECT_EQ(am.rows[3][2].GetText(), "i");
 
   // 3. pg_collation contains default (100).
   QueryResult coll = MustExecOne(

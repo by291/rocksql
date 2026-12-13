@@ -35,6 +35,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "common/base/sql_enums.hpp"
+#include "common/types/text_tokenizer.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
@@ -224,6 +225,11 @@ struct TableOverlayMutationFlags {
   // `DeferredDropQueue` at commit for snapshot-safe on-disk cleanup.
   std::vector<uint64_t> retired_vector_artifact_ids;
 
+  // Committed BM25 full-text index artifact IDs retired by this table mutation
+  // (e.g., `ALTER TABLE DROP COLUMN` or full-table rewrite), staged into
+  // `DeferredDropQueue` at commit for snapshot-safe on-disk cleanup.
+  std::vector<uint64_t> retired_text_artifact_ids;
+
   // True when an online non-blocking backfill (`ALTER TABLE SET
   // (columnar_replica = on)`) already pre-built the new replica directory and
   // will invoke `ColumnarManager::ActivatePrebuiltReplica` directly after the
@@ -244,6 +250,7 @@ struct IndexColumnDef {
 enum class IndexAccessMethod : uint8_t {
   BTREE = 0,
   HNSW = 1,
+  BM25 = 2,
 };
 
 // Distance metric associated with a vector index operator class.
@@ -307,6 +314,20 @@ struct HnswIndexSpec {
   bool operator==(const HnswIndexSpec&) const = default;
 };
 
+// Persistent configuration & artifact binding for a native BM25/BM25F full-text
+// inverted index covering 1..8 TEXT/VARCHAR columns.
+struct Bm25IndexSpec {
+  TextTokenizerKind tokenizer = TextTokenizerKind::STANDARD;
+  float k1 = 1.2f;
+  float b = 0.75f;
+  // Per-column BM25F weights aligned 1-to-1 with `IndexCatalogEntry::key_columns`
+  // (length 1..8, every weight finite and > 0.0f).
+  std::vector<float> field_weights = {1.0f};
+  uint64_t artifact_id = 0;
+
+  bool operator==(const Bm25IndexSpec&) const = default;
+};
+
 // Persistent catalog metadata for one secondary or unique index on a table.
 struct IndexCatalogEntry {
   uint32_t index_id = 0;
@@ -330,6 +351,7 @@ struct IndexCatalogEntry {
   bool pending_commit_ts_stamp = false;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
   std::optional<HnswIndexSpec> hnsw_spec;
+  std::optional<Bm25IndexSpec> bm25_spec;
 
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
@@ -337,7 +359,8 @@ struct IndexCatalogEntry {
                     std::vector<IndexColumnDef> keys, uint64_t created_ts = 0,
                     bool constraint = false,
                     IndexAccessMethod am = IndexAccessMethod::BTREE,
-                    std::optional<HnswIndexSpec> hnsw = std::nullopt)
+                    std::optional<HnswIndexSpec> hnsw = std::nullopt,
+                    std::optional<Bm25IndexSpec> bm25 = std::nullopt)
       : index_id(iid),
         table_id(tid),
         schema_name(std::move(schema)),
@@ -347,7 +370,8 @@ struct IndexCatalogEntry {
         created_commit_ts(created_ts),
         is_constraint(constraint),
         access_method(am),
-        hnsw_spec(hnsw) {}
+        hnsw_spec(hnsw),
+        bm25_spec(std::move(bm25)) {}
 
   [[nodiscard]] bool IsBtree() const noexcept {
     return access_method == IndexAccessMethod::BTREE;
@@ -355,6 +379,10 @@ struct IndexCatalogEntry {
 
   [[nodiscard]] bool IsHnsw() const noexcept {
     return access_method == IndexAccessMethod::HNSW && hnsw_spec.has_value();
+  }
+
+  [[nodiscard]] bool IsBm25() const noexcept {
+    return access_method == IndexAccessMethod::BM25 && bm25_spec.has_value();
   }
 
   bool operator==(const IndexCatalogEntry&) const = default;
@@ -849,6 +877,7 @@ struct CreateIndexRequest {
   std::vector<IndexColumnDef> key_columns;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
   std::optional<HnswIndexSpec> hnsw_spec;
+  std::optional<Bm25IndexSpec> bm25_spec;
 };
 
 // Maximum per-column sample rows retained via reservoir sampling during
@@ -1094,6 +1123,7 @@ struct DeferredDropEntry {
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
   std::vector<uint64_t> columnar_replica_ids;
   std::vector<uint64_t> vector_artifact_ids;
+  std::vector<uint64_t> text_artifact_ids;
 
   bool operator==(const DeferredDropEntry&) const = default;
 };
@@ -1101,13 +1131,14 @@ struct DeferredDropEntry {
 // Result returned by `DeferredDropQueue::Reclaim` and
 // `Catalog::ReclaimDeferredDrops`, capturing the count of reclaimed
 // deferred-drop records, all half-open `[start, end)` key ranges committed
-// via `DeleteRangeUdt`, and all reclaimed columnar replica & vector artifact
-// IDs whose directory cleanup callbacks ran post-commit.
+// via `DeleteRangeUdt`, and all reclaimed columnar replica, vector artifact,
+// and text artifact IDs whose directory cleanup callbacks ran post-commit.
 struct ReclaimedDropResult {
   size_t reclaimed_entries = 0;
   std::vector<std::pair<std::string, std::string>> ranges;
   std::vector<uint64_t> columnar_replica_ids;
   std::vector<uint64_t> vector_artifact_ids;
+  std::vector<uint64_t> text_artifact_ids;
 
   bool operator==(const ReclaimedDropResult&) const = default;
 };

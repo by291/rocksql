@@ -262,6 +262,9 @@ Status CatalogStore::LoadFromDisk() {
         if (idx.hnsw_spec.has_value()) {
           max_replica_id = std::max(max_replica_id, idx.hnsw_spec->artifact_id);
         }
+        if (idx.bm25_spec.has_value()) {
+          max_replica_id = std::max(max_replica_id, idx.bm25_spec->artifact_id);
+        }
       }
     }
   }
@@ -296,6 +299,7 @@ Status CatalogStore::LoadFromDisk() {
   max_replica_id =
       std::max(max_replica_id, drop_queue_->MaxColumnarReplicaId());
   max_replica_id = std::max(max_replica_id, drop_queue_->MaxVectorArtifactId());
+  max_replica_id = std::max(max_replica_id, drop_queue_->MaxTextArtifactId());
   uint64_t persisted_next_replica_id = 1;
   auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
   if (!rep_id_res.ok()) {

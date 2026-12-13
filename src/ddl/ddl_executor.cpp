@@ -340,6 +340,74 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       };
     }
 
+    // Online non-blocking `CREATE INDEX ... USING bm25` lifecycle (autocommit
+    // only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit transaction blocks
+    // with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP DML proceeds
+    // freely during segment pre-build and `ChangeStream` tail catch-up).
+    if (create_idx.request.access_method == IndexAccessMethod::BM25) {
+      if (ctx.in_explicit_txn) {
+        return Status::Error(
+            SqlState::ACTIVE_SQL_TRANSACTION,
+            "CREATE INDEX USING bm25 cannot run inside a transaction block");
+      }
+
+      auto tbl_res = cat_view.ResolveTable(create_idx.request.schema_name,
+                                           create_idx.request.table_name);
+      if (!tbl_res.ok()) {
+        return tbl_res.status();
+      }
+      const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
+
+      // Short-circuit `IF NOT EXISTS` or duplicate relation name BEFORE
+      // allocating a sidecar artifact ID or scanning the table.
+      if (auto existing_idx = catalog->GetIndex(create_idx.request.schema_name,
+                                                create_idx.request.index_name,
+                                                CatalogReadContext{txn});
+          existing_idx.ok()) {
+        if (create_idx.request.if_not_exists) {
+          return DdlResult{.command_tag = "CREATE INDEX"};
+        }
+        return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                              "relation \"{}\" already exists",
+                              create_idx.request.index_name);
+      }
+
+      auto aid_res = catalog->AllocateSidecarArtifactId();
+      if (!aid_res.ok()) {
+        return aid_res.status();
+      }
+      const uint64_t artifact_id = aid_res.value();
+      create_idx.request.bm25_spec->artifact_id = artifact_id;
+
+      std::optional<PrebuiltSidecarBackfill> prebuilt_out;
+      (void)
+          table;  // Wired to `TextIndexManager::PrebuildIndexSnapshotToDir` in Milestone 4.
+
+      auto idx_res =
+          catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      if (prebuilt_out.has_value()) {
+        prebuilt_out->index_id = idx_res.value().index_id;
+      }
+
+      RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index", KV("conn_id", ctx.conn_id),
+               KV("txn_id", txn_id),
+               KV("schema", create_idx.request.schema_name),
+               KV("index", create_idx.request.index_name),
+               KV("table", create_idx.request.table_name),
+               KV("artifact_id", artifact_id),
+               KV("tokenizer",
+                  TextTokenizerName(create_idx.request.bm25_spec->tokenizer)),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      return DdlResult{
+          .command_tag = "CREATE INDEX",
+          .rows_affected = 0,
+          .prebuilt_columnar_backfill = std::move(prebuilt_out),
+      };
+    }
+
     auto idx_res =
         catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
     if (!idx_res.ok()) {

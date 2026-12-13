@@ -53,6 +53,7 @@ ORDER BY oid
 2	heap	t
 403	btree	i
 600	hnsw	i
+601	bm25	i
 
 query ITITT nosort
 SELECT oid, collname, collnamespace, collprovider, collisdeterministic
