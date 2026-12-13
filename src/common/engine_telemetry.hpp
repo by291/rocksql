@@ -167,6 +167,18 @@ struct TextIndexTelemetryRow {
   uint64_t reload_count = 0;
 };
 
+// Point-in-time summary row exposed by `pg_catalog.rocksql_notify_stats`.
+struct NotifyStatsSnapshot {
+  uint64_t active_listeners = 0;
+  uint64_t active_channels = 0;
+  uint64_t total_subscriptions = 0;
+  uint64_t pending_notifications = 0;
+  uint64_t pending_bytes = 0;
+  uint64_t total_published = 0;
+  uint64_t total_delivered = 0;
+  uint64_t total_dropped = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -195,6 +207,10 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<TextIndexTelemetryRow> GetTextIndexStats()
       const {
+    return {};
+  }
+
+  [[nodiscard]] virtual NotifyStatsSnapshot GetNotifyStats() const {
     return {};
   }
 };

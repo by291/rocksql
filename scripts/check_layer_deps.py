@@ -125,6 +125,8 @@ COMMON_OBS_FILES = {
     "flight_recorder.cpp",
     "logging.hpp",
     "logging.cpp",
+    "notification_broker.hpp",
+    "notification_broker.cpp",
     "session_activity.hpp",
     "session_activity.cpp",
 }

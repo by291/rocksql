@@ -131,6 +131,7 @@ add_library(rocksql_common STATIC
   src/common/flight_recorder.cpp
   src/common/logging.cpp
   src/common/memory_pool.cpp
+  src/common/notification_broker.cpp
   src/common/scheduler_workers.cpp
   src/common/session_activity.cpp
   src/common/sorted_spill_file.cpp
@@ -594,6 +595,7 @@ if(BUILD_TESTING)
     tests/unit/hnsw_graph_test.cpp
     tests/unit/extended_types_functions_test.cpp
     tests/unit/memory_sort_distinct_test.cpp
+    tests/unit/notification_broker_test.cpp
     tests/unit/session_activity_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/storage_exec_bka_test.cpp

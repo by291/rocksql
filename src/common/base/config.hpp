@@ -83,6 +83,14 @@ inline constexpr uint32_t kMaxOlapMaxCoresCeiling = 64;
 // Maximum number of Asio network I/O reactor threads allowed for `PgServer`.
 inline constexpr uint32_t kMaxIoThreads = 64;
 
+// PostgreSQL-compatible `LISTEN / NOTIFY` channel/payload length bounds and
+// default per-session delivery mailbox ceilings (isolating slow listeners via
+// `drop-oldest` overflow without blocking healthy publishers).
+inline constexpr size_t kMaxNotifyChannelBytes = 63;
+inline constexpr size_t kMaxNotifyPayloadBytes = 8000;
+inline constexpr size_t kDefaultNotifyMailboxMaxMessages = 8192;
+inline constexpr size_t kDefaultNotifyMailboxMaxBytes = 8u * 1024u * 1024u;
+
 inline constexpr uint64_t kMinQueryMemoryBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxQueryMemoryBytes =
     64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -384,6 +392,12 @@ struct DbConfig {
   // (`MemoryPoolKind::TEXT_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
   // global query memory cap is enabled, or unlimited otherwise).
   uint64_t text_index_memory_budget_bytes = 0;
+
+  // Per-session bounded FIFO mailbox caps for asynchronous `LISTEN / NOTIFY`
+  // delivery (`drop-oldest` on overflow so one stalled listener never blocks
+  // healthy publishers or sibling listeners).
+  size_t notify_mailbox_max_messages = kDefaultNotifyMailboxMaxMessages;
+  size_t notify_mailbox_max_bytes = kDefaultNotifyMailboxMaxBytes;
 };
 
 }  // namespace rocksql
