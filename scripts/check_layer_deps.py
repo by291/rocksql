@@ -1760,6 +1760,42 @@ def main() -> int:
             "simdjson/re2 strictly confined)"
         )
 
+    # 2ac. Core engine private `*_internal.hpp` header confinement:
+    #      Every decomposed core-engine private internal header may only be
+    #      included by its exact sibling `.cpp` translation units — zero leaks
+    #      into public headers, other modules, or `tests/`.
+    core_private_header_rules = [
+        (
+            "catalog/catalog_store_internal.hpp",
+            re.compile(
+                r"catalog/catalog_(?:store|snapshot|ddl_table|ddl_index_seq|"
+                r"ddl_schema_view_type|ddl_commit)\.cpp"
+            ),
+        ),
+    ]
+    core_private_leaks: list[str] = []
+    for hdr, owner_re in core_private_header_rules:
+        for rel, incs in memo_local.items():
+            if hdr in incs and rel != hdr and not owner_re.fullmatch(rel):
+                core_private_leaks.append(f"src/{rel} -> {hdr}")
+        for path in test_paths:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            local_incs, _ = parse_includes(path)
+            if hdr in local_incs:
+                core_private_leaks.append(f"{rel} -> {hdr}")
+    core_private_leaks.sort()
+
+    if core_private_leaks:
+        failures.append(
+            f"Core engine private internal header (Rule 2ac) leaks: {core_private_leaks}"
+        )
+        print(f"  [FAIL] Rule 2ac core private header leaks: {core_private_leaks}")
+    else:
+        print(
+            "  [OK]   Core engine private *_internal.hpp headers (Rule 2ac) "
+            "strictly confined to their sibling implementation TUs"
+        )
+
     # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill
     #     firewall:
     #     - Zero `#include` of retired headers (`common/memory_manager.hpp`,
