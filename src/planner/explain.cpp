@@ -20,8 +20,8 @@
 
 #include "planner/physical_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql {
 namespace {

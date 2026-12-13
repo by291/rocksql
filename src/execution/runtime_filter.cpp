@@ -16,7 +16,7 @@
 #include <utility>
 
 #include "execution/tuple_utils.hpp"
-#include "common/composite_codec.hpp"
+#include "common/types/composite_codec.hpp"
 
 namespace rocksql {
 namespace {

@@ -15,9 +15,9 @@
 #include <limits>
 #include <utility>
 
-#include "common/binary_codec.hpp"
-#include "common/hash_utils.hpp"
-#include "common/type.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
+#include "common/types/type.hpp"
 
 namespace rocksql {
 namespace {

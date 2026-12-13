@@ -36,7 +36,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 

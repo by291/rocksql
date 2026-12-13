@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 #include "storage/scan_options.hpp"
 #include "txn/lock_mode.hpp"
 

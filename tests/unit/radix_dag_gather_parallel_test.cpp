@@ -26,7 +26,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "common/memory_pool.hpp"

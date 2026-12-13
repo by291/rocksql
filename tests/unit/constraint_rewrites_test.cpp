@@ -29,7 +29,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"

@@ -27,7 +27,7 @@
 #include "catalog/catalog.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "parser/ast.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"

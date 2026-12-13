@@ -26,7 +26,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/parsed_expr_cache.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 namespace binder_detail {

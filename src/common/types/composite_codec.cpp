@@ -2,7 +2,7 @@
 // common/composite_codec.cpp — Binary Scalar & Composite Cell Codec
 // =============================================================================
 
-#include "common/composite_codec.hpp"
+#include "common/types/composite_codec.hpp"
 
 #include <bit>
 #include <cassert>
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 
 namespace rocksql {
 namespace {

@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/value.hpp"
-#include "common/value_compare.hpp"
+#include "common/types/value.hpp"
+#include "common/types/value_compare.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 

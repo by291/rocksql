@@ -31,7 +31,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql::txn_write_buffer_detail {

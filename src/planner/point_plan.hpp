@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/plan_types.hpp"
 

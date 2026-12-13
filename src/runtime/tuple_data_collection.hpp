@@ -51,10 +51,10 @@
 #include <string_view>
 #include <vector>
 
-#include "common/hash_utils.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/type_traits.hpp"
 

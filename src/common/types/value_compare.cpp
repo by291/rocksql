@@ -7,7 +7,7 @@
 // ordering semantics without duplicating comparison switches.
 // =============================================================================
 
-#include "common/value_compare.hpp"
+#include "common/types/value_compare.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <string>
 
-#include "common/jsonb_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
 
 namespace rocksql {
 

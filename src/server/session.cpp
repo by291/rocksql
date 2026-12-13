@@ -38,7 +38,7 @@
 #include "catalog/catalog.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/point_executor.hpp"

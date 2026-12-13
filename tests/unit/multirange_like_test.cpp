@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

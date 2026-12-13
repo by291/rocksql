@@ -36,7 +36,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
 

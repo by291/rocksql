@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/flight_recorder.hpp"
 #include "common/logging.hpp"

@@ -18,7 +18,7 @@
 
 #include <memory>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"

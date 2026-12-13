@@ -19,12 +19,12 @@
 #include <utility>
 #include <vector>
 
-#include "common/composite_codec.hpp"
-#include "common/jsonb_utils.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
-#include "common/value_compare.hpp"
+#include "common/types/composite_codec.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
+#include "common/types/value_compare.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "runtime/vector.hpp"

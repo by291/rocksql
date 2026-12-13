@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "parser/ast.hpp"
 
 namespace rocksql {

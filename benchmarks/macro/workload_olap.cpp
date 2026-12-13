@@ -42,13 +42,13 @@
 #include <utility>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

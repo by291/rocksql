@@ -17,7 +17,7 @@
 
 #include "common/blocking_wait_scope.hpp"
 #include "common/logging.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 namespace {

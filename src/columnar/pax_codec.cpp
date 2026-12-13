@@ -32,9 +32,9 @@
 #include <ankerl/unordered_dense.h>
 
 #include "columnar/proto/columnar.pb.h"
-#include "common/binary_codec.hpp"
-#include "common/composite_codec.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/types/composite_codec.hpp"
+#include "common/base/hash_utils.hpp"
 #include "runtime/type_traits.hpp"
 #include "storage/key_codec.hpp"
 

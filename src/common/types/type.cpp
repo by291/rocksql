@@ -11,7 +11,7 @@
 //     lattices.
 // =============================================================================
 
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 
 #include <algorithm>
 #include <cassert>

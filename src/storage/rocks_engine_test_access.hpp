@@ -22,7 +22,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/write_buffer_manager.h>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

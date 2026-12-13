@@ -17,7 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "common/scan_direction.hpp"
+#include "common/base/scan_direction.hpp"
 
 namespace rocksql {
 

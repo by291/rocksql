@@ -11,9 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/jsonb_utils.hpp"
-#include "common/text_utils.hpp"
-#include "common/value.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/base/text_utils.hpp"
+#include "common/types/value.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 

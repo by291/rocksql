@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/composite_codec.hpp"
+#include "common/types/composite_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/spill_partition_set.hpp"

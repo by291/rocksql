@@ -24,7 +24,7 @@
 #include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"

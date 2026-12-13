@@ -31,8 +31,8 @@
 #include <vector>
 
 #include "common/io/spill_engine.hpp"
-#include "common/scan_direction.hpp"
-#include "common/status.hpp"
+#include "common/base/scan_direction.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 

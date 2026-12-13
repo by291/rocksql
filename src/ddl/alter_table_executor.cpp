@@ -56,7 +56,7 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 #include "common/io/spill_engine.hpp"
 #include <unordered_set>
 #include <utility>
@@ -71,9 +71,9 @@
 #include "columnar/columnar_manager.hpp"
 #include "common/logging.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"

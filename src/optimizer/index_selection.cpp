@@ -41,7 +41,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/expr_properties.hpp"

@@ -67,8 +67,8 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "function/scalar_function.hpp"
 #include "planner/logical_planner.hpp"
 

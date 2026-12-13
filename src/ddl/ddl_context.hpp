@@ -23,7 +23,7 @@
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "txn/change_stream.hpp"

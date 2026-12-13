@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 

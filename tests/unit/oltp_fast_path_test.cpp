@@ -31,7 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 #include "execution/aqe_safety_gates.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/epq_helpers.hpp"

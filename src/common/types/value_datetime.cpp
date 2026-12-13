@@ -8,7 +8,7 @@
 // arithmetic APIs and temporal `scalar_cast` entry points.
 // =============================================================================
 
-#include "common/value_internal.hpp"
+#include "common/types/value_internal.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/timezone.hpp"
+#include "common/types/timezone.hpp"
 
 namespace rocksql {
 namespace {

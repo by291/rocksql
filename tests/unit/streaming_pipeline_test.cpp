@@ -32,7 +32,7 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline_driver.hpp"
 #include "catalog_test_helpers.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"

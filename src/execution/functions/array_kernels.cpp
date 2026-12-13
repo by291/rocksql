@@ -14,10 +14,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/expr_enums.hpp"
-#include "common/text_utils.hpp"
-#include "common/value.hpp"
-#include "common/value_compare.hpp"
+#include "common/base/expr_enums.hpp"
+#include "common/base/text_utils.hpp"
+#include "common/types/value.hpp"
+#include "common/types/value_compare.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 

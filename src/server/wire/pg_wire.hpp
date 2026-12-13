@@ -37,7 +37,7 @@
 #include <variant>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {

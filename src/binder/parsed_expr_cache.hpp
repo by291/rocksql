@@ -26,7 +26,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "parser/ast.hpp"
 
 namespace rocksql {

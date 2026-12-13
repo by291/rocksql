@@ -37,7 +37,7 @@
 #include "common/io/sorted_spill_file.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 namespace {

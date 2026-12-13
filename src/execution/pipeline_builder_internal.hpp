@@ -29,7 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/physical_plan.hpp"
 

@@ -33,8 +33,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
 #include "common/memory_pool.hpp"

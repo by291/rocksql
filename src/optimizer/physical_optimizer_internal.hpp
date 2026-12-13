@@ -15,7 +15,7 @@
 #include <optional>
 #include <string_view>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "planner/logical_plan.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"

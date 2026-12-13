@@ -16,9 +16,9 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
 #include "runtime/data_chunk.hpp"

@@ -35,7 +35,7 @@
 #include <limits>
 #include <thread>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 
 namespace rocksql {
 

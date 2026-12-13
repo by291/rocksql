@@ -13,7 +13,7 @@
 #include "columnar/columnar_manager.hpp"
 #include "columnar/pax_codec.hpp"
 #include "common/logging.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/scope_exit.hpp"
 #include "common/session_activity.hpp"
 #include "runtime/type_traits.hpp"
 #include "storage/key_codec.hpp"

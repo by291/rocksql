@@ -21,7 +21,7 @@
 
 #include <cmath>
 
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql {
 

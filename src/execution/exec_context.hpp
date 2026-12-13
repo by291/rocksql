@@ -28,12 +28,12 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
-#include "common/timezone.hpp"
-#include "common/value.hpp"
+#include "common/types/timezone.hpp"
+#include "common/types/value.hpp"
 #include "common/workload_budget.hpp"
 
 namespace rocksql {

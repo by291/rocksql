@@ -15,8 +15,8 @@
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "parser/ast.hpp"
 
 namespace rocksql {

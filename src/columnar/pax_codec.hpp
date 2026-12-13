@@ -22,8 +22,8 @@
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
 #include "columnar/table_scan_session.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "runtime/vector.hpp"
 
 namespace rocksql {

@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/plan_cache_manager.hpp"

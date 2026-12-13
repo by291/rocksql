@@ -28,9 +28,9 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"

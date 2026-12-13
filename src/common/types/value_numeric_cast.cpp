@@ -8,7 +8,7 @@
 // and `Value::CastTo`.
 // =============================================================================
 
-#include "common/value_internal.hpp"
+#include "common/types/value_internal.hpp"
 
 #include <algorithm>
 #include <charconv>

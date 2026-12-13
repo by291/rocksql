@@ -12,8 +12,8 @@
 #include "binder/binder_internal.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/functions/function_bind_helpers.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 

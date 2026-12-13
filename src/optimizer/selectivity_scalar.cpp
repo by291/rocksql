@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"

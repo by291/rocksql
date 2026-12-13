@@ -10,9 +10,9 @@
 #include <memory>
 #include <vector>
 
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "execution/operator_base.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"

@@ -19,7 +19,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/expr_enums.hpp"
+#include "common/base/expr_enums.hpp"
 #include "function/table_function.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/plan_types.hpp"

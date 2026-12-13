@@ -45,7 +45,7 @@
 #include <rocksdb/write_batch.h>
 #include <rocksdb/write_buffer_manager.h>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "storage/key_codec.hpp"

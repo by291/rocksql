@@ -31,8 +31,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/jsonb_utils.hpp"
-#include "common/text_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/functions/builtin_kernels.hpp"

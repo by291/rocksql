@@ -49,7 +49,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"

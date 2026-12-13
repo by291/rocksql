@@ -26,8 +26,8 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "common/memory_pool.hpp"

@@ -22,7 +22,7 @@
 #include <atomic>
 #include <cstdint>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 

@@ -26,7 +26,7 @@
 #include <memory>
 
 #include "binder/bound_stmt.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/point_plan.hpp"

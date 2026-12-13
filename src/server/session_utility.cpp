@@ -36,7 +36,7 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "columnar/columnar_manager.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "ddl/ddl_context.hpp"
 #include "ddl/ddl_executor.hpp"
 #include "execution/exec_context.hpp"

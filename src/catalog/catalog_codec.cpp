@@ -36,9 +36,9 @@
 #include <vector>
 
 #include "catalog/proto/catalog.pb.h"
-#include "common/composite_codec.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/composite_codec.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql::catalog_detail {

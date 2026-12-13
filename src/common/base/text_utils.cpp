@@ -6,7 +6,7 @@
 // PostgreSQL text-array codecs declared in `common/text_utils.hpp`.
 // =============================================================================
 
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 #include <cstddef>
 #include <cstring>

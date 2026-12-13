@@ -37,7 +37,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
 #include "planner/physical_plan.hpp"

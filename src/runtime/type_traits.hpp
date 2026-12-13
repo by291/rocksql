@@ -34,8 +34,8 @@
 #include <variant>
 #include <vector>
 
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql {
 

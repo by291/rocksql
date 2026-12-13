@@ -9,8 +9,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "common/config.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/config.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/io/sorted_spill_file.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/exec_context.hpp"

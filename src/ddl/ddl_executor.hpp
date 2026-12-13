@@ -11,7 +11,7 @@
 // `Transaction` with MDL locks and `DdlContext::catalog_view()` active.
 // =============================================================================
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "ddl/ddl_context.hpp"
 
 namespace rocksql {

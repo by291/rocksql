@@ -27,10 +27,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/session_activity.hpp"
-#include "common/timezone.hpp"
+#include "common/types/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "common/base/sql_enums.hpp"
 

@@ -24,8 +24,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {

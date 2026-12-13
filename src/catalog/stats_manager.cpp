@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "catalog/catalog_codec.hpp"
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

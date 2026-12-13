@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 
 namespace rocksql {
 

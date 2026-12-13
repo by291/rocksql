@@ -40,7 +40,7 @@
 #include "columnar/segment_delete_map.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {

@@ -18,9 +18,9 @@
 #include <string>
 #include <string_view>
 
-#include "common/jsonb_utils.hpp"
-#include "common/type.hpp"
-#include "common/value_compare.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value_compare.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

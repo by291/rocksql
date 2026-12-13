@@ -15,9 +15,9 @@
 #include <csignal>
 #include <iostream>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/logging.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/scope_exit.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_server.hpp"

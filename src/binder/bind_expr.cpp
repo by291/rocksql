@@ -32,7 +32,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/sql_ident.hpp"
+#include "common/base/sql_ident.hpp"
 #include "function/function_registry.hpp"
 
 namespace rocksql::binder_detail {

@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_write_buffer.hpp"
 

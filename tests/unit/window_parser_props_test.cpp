@@ -20,8 +20,8 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"

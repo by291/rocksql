@@ -38,8 +38,8 @@
 #include "columnar/delta_store.hpp"
 #include "columnar/pax_codec.hpp"
 #include "columnar/table_scan_session.hpp"
-#include "common/hash_utils.hpp"
-#include "common/status.hpp"
+#include "common/base/hash_utils.hpp"
+#include "common/base/status.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 

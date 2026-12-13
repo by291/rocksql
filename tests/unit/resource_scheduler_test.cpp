@@ -27,7 +27,7 @@
 #include <string>
 #include <thread>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"

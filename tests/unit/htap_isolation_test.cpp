@@ -38,7 +38,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"

@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

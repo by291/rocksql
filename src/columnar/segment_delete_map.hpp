@@ -49,7 +49,7 @@
 
 #include "columnar/pax_segment_reader.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "runtime/vector.hpp"
 
 namespace rocksql {

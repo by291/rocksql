@@ -6,7 +6,7 @@
 // depth-guarded parsers for nested `ARRAY<T>` and `STRUCT<...>` values.
 // =============================================================================
 
-#include "common/value_internal.hpp"
+#include "common/types/value_internal.hpp"
 
 #include <cstddef>
 #include <cstdint>

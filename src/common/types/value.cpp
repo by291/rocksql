@@ -10,8 +10,8 @@
 //   - `common/value_composite.cpp`    (`ARRAY` & `STRUCT` recursive text I/O)
 // =============================================================================
 
-#include "common/value.hpp"
-#include "common/value_internal.hpp"
+#include "common/types/value.hpp"
+#include "common/types/value_internal.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -22,8 +22,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/jsonb_utils.hpp"
-#include "common/timezone.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/types/timezone.hpp"
 
 namespace rocksql {
 

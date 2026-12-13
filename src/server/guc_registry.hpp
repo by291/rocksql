@@ -19,7 +19,7 @@
 #include <string>
 #include <string_view>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "parser/ast.hpp"
 #include "server/session_config.hpp"
 

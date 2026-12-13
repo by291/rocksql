@@ -23,7 +23,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"

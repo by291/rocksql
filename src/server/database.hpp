@@ -26,11 +26,11 @@
 #include <string>
 #include <string_view>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {

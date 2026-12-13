@@ -29,11 +29,11 @@
 #include <utility>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
-#include "common/timezone.hpp"
+#include "common/base/status.hpp"
+#include "common/types/timezone.hpp"
 #include "server/concurrency_policy.hpp"
 #include "txn/txn.hpp"
 

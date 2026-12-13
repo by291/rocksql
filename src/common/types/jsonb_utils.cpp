@@ -20,7 +20,7 @@
 //      `ValueToJsonbNode`).
 // =============================================================================
 
-#include "common/jsonb_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
 
 #include <simdjson.h>
 
@@ -36,8 +36,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/binary_codec.hpp"
-#include "common/value.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql::jsonb {
 namespace {

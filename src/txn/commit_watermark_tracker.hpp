@@ -43,7 +43,7 @@
 #include <map>
 #include <mutex>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 

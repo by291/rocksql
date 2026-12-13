@@ -14,7 +14,7 @@
 //     two-stage `StreamRewritePkChangingTable`) for all remaining actions.
 // =============================================================================
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "ddl/ddl_context.hpp"
 
 namespace rocksql {

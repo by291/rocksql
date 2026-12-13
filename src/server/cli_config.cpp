@@ -25,7 +25,7 @@
 #include "common/io/spill_engine.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 namespace {

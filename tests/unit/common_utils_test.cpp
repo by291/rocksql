@@ -10,12 +10,12 @@
 #include <ankerl/unordered_dense.h>
 #include <gtest/gtest.h>
 
-#include "common/binary_codec.hpp"
-#include "common/hash_utils.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
+#include "common/base/scope_exit.hpp"
 #include "common/session_activity.hpp"
-#include "common/sql_ident.hpp"
-#include "common/timezone.hpp"
+#include "common/base/sql_ident.hpp"
+#include "common/types/timezone.hpp"
 
 namespace rocksql {
 namespace {

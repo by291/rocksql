@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 
 namespace rocksql {

@@ -31,7 +31,7 @@
 #include <memory>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
 #include "runtime/data_chunk.hpp"

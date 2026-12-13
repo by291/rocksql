@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 
 namespace rocksql {
 

@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 

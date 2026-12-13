@@ -20,8 +20,8 @@
 #include <utility>
 
 #include "columnar/pax_codec.hpp"
-#include "common/binary_codec.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
 
 namespace rocksql {
 namespace {

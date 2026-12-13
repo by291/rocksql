@@ -46,7 +46,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/spill_partition_set.hpp"

@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 
 namespace rocksql {
 

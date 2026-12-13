@@ -273,8 +273,10 @@ def main() -> int:
     else:
         print("  [OK]   execution/pipeline.hpp does not include umbrella execution/operator.hpp")
 
-    # 2d. `src/common/` headers must not depend on any higher domain module.
+    # 2d. `src/common/` headers must not depend on any higher domain module, and
+    #     `src/common/base/` must never include `common/types/` transitively.
     common_leaks: list[str] = []
+    common_base_type_leaks: list[str] = []
     for path in hpp_files:
         rel = path.relative_to(SRC_ROOT).as_posix()
         if not rel.startswith("common/"):
@@ -282,11 +284,26 @@ def main() -> int:
         for inc in direct_local[rel]:
             if module_of(inc) in DOMAIN_MODULES:
                 common_leaks.append(f"{rel} -> {inc}")
-    if common_leaks:
-        failures.append(f"src/common/ headers include domain modules: {common_leaks}")
-        print(f"  [FAIL] src/common/ domain leaks: {common_leaks}")
+    for rel, incs in memo_local.items():
+        if not rel.startswith("common/base/"):
+            continue
+        for inc in incs:
+            if inc.startswith("common/types/") or module_of(inc) in DOMAIN_MODULES:
+                common_base_type_leaks.append(f"{rel} -> {inc}")
+    if common_leaks or common_base_type_leaks:
+        failures.append(
+            f"src/common/ firewall violations: domain={common_leaks}, "
+            f"base_to_types={common_base_type_leaks}"
+        )
+        print(
+            f"  [FAIL] src/common/ leaks: domain={common_leaks}, "
+            f"base_to_types={common_base_type_leaks}"
+        )
     else:
-        print("  [OK]   src/common/ headers have zero upward domain module includes")
+        print(
+            "  [OK]   src/common/ headers have zero upward domain module includes "
+            "and common/base/ is isolated from common/types/"
+        )
 
     # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine.cpp`,
     #     `storage/storage_perf.cpp`, and test-only `storage/rocks_engine_test_access.hpp`,
@@ -553,7 +570,7 @@ def main() -> int:
     tls_allowlist = {
         "common/blocking_wait_scope.cpp",
         "common/cooperative_scheduler.cpp",
-        "common/jsonb_utils.cpp",
+        "common/types/jsonb_utils.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
         "common/logging.cpp",
@@ -903,11 +920,11 @@ def main() -> int:
         for inc in incs
         if inc.startswith("execution/")
     )
-    val_owner_re = re.compile(r"common/value[^/]*\.cpp")
+    val_owner_re = re.compile(r"common/types/value[^/]*\.cpp")
     val_internal_leaks = sorted(
         rel
         for rel, incs in memo_local.items()
-        if "common/value_internal.hpp" in incs and not val_owner_re.fullmatch(rel)
+        if "common/types/value_internal.hpp" in incs and not val_owner_re.fullmatch(rel)
     )
     mem_mgr_test_leaks = sorted(
         path.relative_to(REPO_ROOT).as_posix()

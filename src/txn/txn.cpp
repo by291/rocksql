@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "common/session_activity.hpp"
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/storage_access.hpp"

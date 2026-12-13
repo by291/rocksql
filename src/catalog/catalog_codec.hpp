@@ -23,7 +23,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql::catalog_detail {
 

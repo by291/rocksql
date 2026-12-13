@@ -16,8 +16,8 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "planner/logical_plan.hpp"
 

@@ -11,8 +11,8 @@
 #include <cstring>
 #include <limits>
 
-#include "common/jsonb_utils.hpp"
-#include "common/timezone.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/types/timezone.hpp"
 
 namespace rocksql {
 namespace {

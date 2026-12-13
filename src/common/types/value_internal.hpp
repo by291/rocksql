@@ -27,10 +27,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/status.hpp"
-#include "common/timezone.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/timezone.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql::value_detail {
 

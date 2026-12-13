@@ -21,7 +21,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/physical_optimizer.hpp"

@@ -30,10 +30,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/memory_pool.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/tuple_data_collection.hpp"
 

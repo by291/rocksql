@@ -25,9 +25,9 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"

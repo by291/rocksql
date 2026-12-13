@@ -19,7 +19,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "common/expr_enums.hpp"
+#include "common/base/expr_enums.hpp"
 #include "function/table_function.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"

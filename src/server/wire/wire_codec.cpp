@@ -15,8 +15,8 @@
 #include <string_view>
 #include <system_error>
 
-#include "common/binary_codec.hpp"
-#include "common/value.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql::wire_detail {
 namespace {

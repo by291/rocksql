@@ -15,7 +15,7 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"

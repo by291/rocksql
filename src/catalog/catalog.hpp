@@ -34,8 +34,8 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
-#include "common/table_stats_delta.hpp"
+#include "common/base/status.hpp"
+#include "common/base/table_stats_delta.hpp"
 #include "txn/txn_commit_participant.hpp"
 
 namespace rocksql {

@@ -23,9 +23,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/expr_enums.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/expr_enums.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
 #include "function/window_function.hpp"

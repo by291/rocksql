@@ -30,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

@@ -44,7 +44,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/scan_options.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_manager.hpp"

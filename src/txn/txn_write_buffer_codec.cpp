@@ -7,7 +7,7 @@
 #include <limits>
 #include <utility>
 
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 
 namespace rocksql::txn_write_buffer_detail {
 

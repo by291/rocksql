@@ -22,8 +22,8 @@
 #include <vector>
 
 #include "catalog/table_row_codec.hpp"
-#include "common/composite_codec.hpp"
-#include "common/jsonb_utils.hpp"
+#include "common/types/composite_codec.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"

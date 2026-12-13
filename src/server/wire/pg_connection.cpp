@@ -53,9 +53,9 @@
 #include <vector>
 
 #include "common/logging.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/scope_exit.hpp"
 #include "common/session_activity.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

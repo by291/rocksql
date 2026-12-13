@@ -88,10 +88,10 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/config.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/config.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "txn/lock_mode.hpp"
 
 namespace rocksql {

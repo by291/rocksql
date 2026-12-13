@@ -93,24 +93,24 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 
 # 1. `rocksql_common`: value/type primitives, codecs, logging, memory/activity.
 add_library(rocksql_common STATIC
+  src/common/base/text_utils.cpp
+  src/common/types/composite_codec.cpp
+  src/common/types/jsonb_utils.cpp
+  src/common/types/timezone.cpp
+  src/common/types/type.cpp
+  src/common/types/value.cpp
+  src/common/types/value_compare.cpp
+  src/common/types/value_composite.cpp
+  src/common/types/value_datetime.cpp
+  src/common/types/value_numeric_cast.cpp
   src/common/blocking_wait_scope.cpp
-  src/common/composite_codec.cpp
   src/common/cooperative_scheduler.cpp
   src/common/flight_recorder.cpp
   src/common/io/sorted_spill_file.cpp
   src/common/io/spill_engine.cpp
-  src/common/jsonb_utils.cpp
   src/common/logging.cpp
   src/common/memory_pool.cpp
   src/common/session_activity.cpp
-  src/common/text_utils.cpp
-  src/common/timezone.cpp
-  src/common/type.cpp
-  src/common/value.cpp
-  src/common/value_compare.cpp
-  src/common/value_composite.cpp
-  src/common/value_datetime.cpp
-  src/common/value_numeric_cast.cpp
   src/common/workload_budget.cpp
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly

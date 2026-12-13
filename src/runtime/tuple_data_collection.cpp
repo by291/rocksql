@@ -13,10 +13,10 @@
 #include <new>
 #include <utility>
 
-#include "common/composite_codec.hpp"
-#include "common/hash_utils.hpp"
-#include "common/jsonb_utils.hpp"
-#include "common/value_compare.hpp"
+#include "common/types/composite_codec.hpp"
+#include "common/base/hash_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/types/value_compare.hpp"
 #include "runtime/type_traits.hpp"
 
 namespace rocksql {

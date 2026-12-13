@@ -25,9 +25,9 @@
 #include <optional>
 #include <vector>
 
-#include "common/expr_enums.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/expr_enums.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql::optimizer_detail {
 

@@ -61,9 +61,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/scope_exit.hpp"
 #include "common/session_activity.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"

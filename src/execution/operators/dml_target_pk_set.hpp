@@ -26,7 +26,7 @@
 #include <string>
 #include <string_view>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 
 namespace rocksql {
 

@@ -6,7 +6,7 @@
 
 #include <cmath>
 
-#include "common/value_compare.hpp"
+#include "common/types/value_compare.hpp"
 
 namespace rocksql::optimizer_detail {
 

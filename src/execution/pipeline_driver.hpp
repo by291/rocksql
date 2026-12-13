@@ -21,7 +21,7 @@
 #include <span>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/pipeline.hpp"

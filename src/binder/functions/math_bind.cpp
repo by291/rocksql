@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "binder/functions/function_bind_helpers.hpp"
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 #include "function/function_registry.hpp"
 
 namespace rocksql::binder_function_detail {

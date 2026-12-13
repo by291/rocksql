@@ -11,11 +11,11 @@
 #include <string>
 #include <vector>
 
-#include "common/config.hpp"
-#include "common/status.hpp"
-#include "common/text_utils.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/base/config.hpp"
+#include "common/base/status.hpp"
+#include "common/base/text_utils.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 using namespace rocksql;
 

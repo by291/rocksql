@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "server/mdl_extractor.hpp"
 
 namespace rocksql {

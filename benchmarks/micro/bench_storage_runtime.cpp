@@ -29,11 +29,11 @@
 #include <string_view>
 #include <vector>
 
-#include "common/binary_codec.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/memory_pool.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"

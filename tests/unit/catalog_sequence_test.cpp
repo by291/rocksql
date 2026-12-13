@@ -34,8 +34,8 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog_test_helpers.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
 

@@ -48,10 +48,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "common/config.hpp"
-#include "common/table_stats_delta.hpp"
-#include "common/hash_utils.hpp"
-#include "common/status.hpp"
+#include "common/base/config.hpp"
+#include "common/base/table_stats_delta.hpp"
+#include "common/base/hash_utils.hpp"
+#include "common/base/status.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/txn.hpp"

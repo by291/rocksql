@@ -24,8 +24,8 @@
 #include <string_view>
 #include <vector>
 
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 
 namespace rocksql {
 

@@ -13,7 +13,7 @@
 //   Depends ONLY on `common/expr_enums.hpp`.
 // =============================================================================
 
-#include "common/expr_enums.hpp"
+#include "common/base/expr_enums.hpp"
 
 namespace rocksql::ast {
 

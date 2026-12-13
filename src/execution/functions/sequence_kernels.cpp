@@ -13,9 +13,9 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/sql_ident.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/sql_ident.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"

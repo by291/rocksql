@@ -31,15 +31,15 @@
 #include <string>
 #include <vector>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/flight_recorder.hpp"
 #include "common/io/spill_engine.hpp"
-#include "common/jsonb_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "common/logging.hpp"
-#include "common/scope_exit.hpp"
+#include "common/base/scope_exit.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

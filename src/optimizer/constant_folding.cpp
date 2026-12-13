@@ -33,7 +33,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
-#include "common/jsonb_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "common/logging.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/physical_expr_lowering.hpp"

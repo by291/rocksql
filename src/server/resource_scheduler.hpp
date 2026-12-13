@@ -47,7 +47,7 @@
 #include <thread>
 #include <utility>
 
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 

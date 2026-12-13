@@ -43,7 +43,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

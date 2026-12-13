@@ -25,7 +25,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "common/value_compare.hpp"
+#include "common/types/value_compare.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 

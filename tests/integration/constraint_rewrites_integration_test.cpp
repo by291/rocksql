@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/pipeline.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"

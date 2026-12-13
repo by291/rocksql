@@ -26,11 +26,11 @@
 #include <vector>
 
 #include "common/cooperative_scheduler.hpp"
-#include "common/hash_utils.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "execution/operator.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/pipeline.hpp"

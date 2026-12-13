@@ -25,10 +25,10 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/config.hpp"
+#include "common/base/config.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/operator_base.hpp"

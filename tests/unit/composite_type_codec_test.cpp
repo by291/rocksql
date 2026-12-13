@@ -27,8 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "common/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"

@@ -22,8 +22,8 @@
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
-#include "common/type.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/psp_dispatcher.hpp"
 #include "planner/physical_plan.hpp"

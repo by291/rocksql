@@ -15,7 +15,7 @@
 #include <limits>
 #include <utility>
 
-#include "common/binary_codec.hpp"
+#include "common/base/binary_codec.hpp"
 #include "common/logging.hpp"
 
 namespace rocksql {

@@ -35,7 +35,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
-#include "common/expr_enums.hpp"
+#include "common/base/expr_enums.hpp"
 
 namespace rocksql {
 

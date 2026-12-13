@@ -45,7 +45,7 @@
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "common/workload_budget.hpp"
 
 namespace {

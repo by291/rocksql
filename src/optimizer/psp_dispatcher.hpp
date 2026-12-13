@@ -18,7 +18,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "common/value.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql {
 

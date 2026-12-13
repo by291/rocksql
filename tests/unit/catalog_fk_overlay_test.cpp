@@ -15,7 +15,7 @@
 #include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

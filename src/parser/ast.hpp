@@ -67,8 +67,8 @@
 #include <vector>
 
 #include "common/base/sql_enums.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "parser/ast_enums.hpp"
 
 namespace rocksql::ast {

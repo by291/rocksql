@@ -21,7 +21,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
-#include "common/type.hpp"
+#include "common/types/type.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql::optimizer_detail {

@@ -41,8 +41,8 @@
 #include <variant>
 #include <vector>
 
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "runtime/type_traits.hpp"
 #include "runtime/validity_mask.hpp"
 

@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"

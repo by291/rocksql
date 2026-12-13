@@ -37,7 +37,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/status.hpp"
+#include "common/base/status.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
 #include "function/table_function.hpp"

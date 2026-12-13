@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/text_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 

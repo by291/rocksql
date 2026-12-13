@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "common/expr_enums.hpp"
+#include "common/base/expr_enums.hpp"
 #include "planner/physical_expr.hpp"
 
 namespace rocksql {

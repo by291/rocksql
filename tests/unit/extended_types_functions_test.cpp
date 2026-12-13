@@ -24,11 +24,11 @@
 #include <string>
 #include <vector>
 
-#include "common/jsonb_utils.hpp"
-#include "common/status.hpp"
-#include "common/timezone.hpp"
-#include "common/type.hpp"
-#include "common/value.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/base/status.hpp"
+#include "common/types/timezone.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
