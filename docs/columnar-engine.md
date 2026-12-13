@@ -2,7 +2,7 @@
 
 `rocksql_columnar` (`src/columnar/`) implements an opt-in, per-table native PAX (Partition Attributes Across) columnar replica engine designed for HTAP analytical acceleration. Columnar replicas lag asynchronously behind RockSQL's authoritative RocksDB UDT row store via `ChangeStream`, never block OLTP commits, guarantee full MVCC snapshot consistency (including `REPEATABLE READ`, `SERIALIZABLE` SSI, and same-transaction RYOW), and require zero dedicated WAL for crash recovery.
 
-`rocksql_columnar` is strictly acyclic over `rocksql_catalog` and `rocksql_runtime` (with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE`), maintaining zero transitive dependencies on `parser/`, `binder/`, `planner/`, `optimizer/`, `execution/`, `ddl/`, `server/`, `<rocksdb/...>`, or `<asio/...>`.
+`rocksql_columnar` is strictly acyclic over `rocksql_catalog` (with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE`), maintaining zero transitive dependencies on `parser/`, `binder/`, `function/`, `plan/`, `optimizer/`, `execution/`, `ddl/`, `server/`, `<rocksdb/...>`, or `<asio/...>`.
 
 See [architecture.md](architecture.md) for the module DAG, [storage-engine.md](storage-engine.md) for the authoritative RocksDB row store, and [query-optimizer.md](query-optimizer.md) for cost-based `ROW_ROCKSDB` vs. `COLUMNAR_PAX` access-path selection.
 
@@ -65,7 +65,7 @@ struct ColumnarReplicaSpec {
 
 ## 2. Format-Agnostic `TableScanSession` Contract
 
-`src/columnar/table_scan_session.hpp` defines the unified vectorized scan interface bridging `PhysicalSeqScan` (`rocksql_execution`) to both `ColumnarScanSession` (`rocksql_columnar`) and `RowStoreScanSession` (`rocksql_execution`):
+`src/execution/scan/table_scan_session.hpp` defines the unified vectorized scan interface bridging `PhysicalSeqScan` (`rocksql_execution`) to both `ColumnarScanSession` (`src/execution/scan/columnar_scan_session.cpp`) and `RowStoreScanSession` (`rocksql_execution`):
 
 - **`TableScanRequest`**: Carries `table`, `projected_col_indices` (empty for zero-column `SELECT COUNT(*)`), `txn`, `pushed_predicates` (`PushedColumnPredicate` supporting `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `IS_NULL`, `IS_NOT_NULL`, `IN_LIST`, `BETWEEN` with pre-encoded `KeyCodec::EncodeValueAsc` bounds), `pushed_rfs` (`PushedRuntimeFilter` with optional MemComparable `[encoded_min_key, encoded_max_key]` and `always_false` flag), `preserve_order`, `max_batch_rows` (`1,024`), `memory_pool`, `workload_budget`, `activity`, `cancel_flag`, and `catchup_timeout_ms` (default `100 ms`).
 - **Lifecycle**: `Open(req)` -> check `NeedsRowStoreFallback()` -> `RecommendedWorkers(max)` -> parallel `OpenWorker(id, n)` / `NextChunk(id, &out)` / `CloseWorker(id)` -> `Telemetry()` -> `Close()`.
@@ -142,7 +142,7 @@ Every persistent file (`.pax`, `.del`, `manifest.pb`) uses a strict POSIX atomic
 
 ## 5. Adaptive Encodings, Conditional Compression & Type Matrix
 
-`EncodePaxMiniBlock` (`src/columnar/pax_codec.cpp`) analyzes each Mini-Block's `n` non-NULL values in a single pass and selects the smallest eligible encoding in strict priority order:
+`EncodePaxMiniBlock` (`src/columnar/pax_encoder.cpp` / `src/columnar/pax_decoder.cpp`) analyzes each Mini-Block's `n` non-NULL values in a single pass and selects the smallest eligible encoding in strict priority order:
 
 | Priority | Encoding (`PaxEncoding`) | Selection Criteria | Uncompressed Payload Wire Layout (after optional validity bitmap) |
 |---|---|---|---|
@@ -159,10 +159,10 @@ Every persistent file (`.pax`, `.del`, `manifest.pb`) uses a strict POSIX atomic
   - 16-byte types (`NUMERIC`, `INTERVAL`, `UUID`) deduplicate via `Raw16Key` hashed with `HashRawBytes64`.
   - Variable-length types deduplicate on zero-copy `std::string_view` keys.
 - **Tight `0..64`-Bit Packing**: `BitPackU64` / `BitUnpackU64` pack codes, FOR offsets, and deltas tightly using word-level extraction (`bit_width = 0` emits 0 bytes for constant sequences). `DecodePaxMiniBlockToVector` hoists fixed-width type dispatch outside inner row loops.
-- **`PaxDecodeScratch` & `<zstd.h>` Header Isolation (`src/columnar/pax_codec.{hpp,cpp}`)**: `PaxSegmentReader` and `ColumnarScanSession` pass a caller-owned, move-only `PaxDecodeScratch` across Mini-Blocks (`raw_io_buf`, `decompressed_buf`, `slot_to_dense`, `row_to_dense`, `dense_to_run`, `u64_buf`, `dict_views_buf`, and `zstd_dctx`) for zero steady-state allocations and zero `thread_local` state:
-  - **Opaque `ZSTD_DCtx` ownership**: `pax_codec.hpp` keeps `<zstd.h>` strictly private to `pax_codec.cpp` by storing `std::unique_ptr<void, ZstdDCtxDeleter> zstd_dctx` whose custom deleter `ZstdDCtxDeleter::operator()(void*)` calls `ZSTD_freeDCtx` inside `pax_codec.cpp` (making `PaxDecodeScratch` default-constructible and move-only / non-copyable).
+- **`PaxDecodeScratch` & `<zstd.h>` Header Isolation (`src/columnar/pax_codec.hpp`, `src/columnar/pax_bitpack.cpp`, `src/columnar/pax_decoder.cpp`)**: `PaxSegmentReader` and `ColumnarScanSession` pass a caller-owned, move-only `PaxDecodeScratch` across Mini-Blocks (`raw_io_buf`, `decompressed_buf`, `slot_to_dense`, `row_to_dense`, `dense_to_run`, `u64_buf`, `dict_views_buf`, and `zstd_dctx`) for zero steady-state allocations and zero `thread_local` state:
+  - **Opaque `ZSTD_DCtx` ownership**: `pax_codec.hpp` keeps `<zstd.h>` strictly private to `pax_bitpack.cpp` by storing `std::unique_ptr<void, ZstdDCtxDeleter> zstd_dctx` whose custom deleter `ZstdDCtxDeleter::operator()(void*)` calls `ZSTD_freeDCtx` inside `pax_bitpack.cpp` (making `PaxDecodeScratch` default-constructible and move-only / non-copyable).
   - **Lazy reuse & error fallback**: On the first ZSTD-compressed Mini-Block, `VerifyAndDecompressMiniBlock` lazily initializes `scratch->zstd_dctx` via `ZSTD_createDCtx()` and decompresses with `ZSTD_decompressDCtx` (resetting the context via `ZSTD_DCtx_reset` on error). If `scratch == nullptr` or `ZSTD_createDCtx()` fails, it falls back cleanly to one-shot `ZSTD_decompress`.
-- **Zero-Churn Varlen Decode & `StringHeap` Reuse (`src/columnar/pax_codec.cpp`, `src/runtime/vector.{hpp,cpp}`)**:
+- **Zero-Churn Varlen Decode & `StringHeap` Reuse (`src/columnar/pax_encoder.cpp` / `src/columnar/pax_decoder.cpp`, `src/common/vector/vector.{hpp,cpp}`)**:
   - **Unaligned LE offset parsing**: `ParseVarlenPlain` and `ParsedVarlenPlain::At` read `[offsets: (n + 1) * u32 LE]` via `LoadU32Le` instead of byte-shift loops.
   - **`DICTIONARY` varlen interning (`dict_views_buf`)**: For byte-slice varlen columns (`TEXT`, `BYTEA`, `JSONB`), `DecodeDictVarlenBytesTyped` detaches `out_vec` once via `GetData<std::string_view>()` and obtains `StringHeap& heap = out_vec->GetStringHeapMutable()`. When `is_identity || dict_size <= out_n`, it eagerly interns all `dict_size` dictionary entries once into `ws->dict_views_buf` and scatters `std::string_view` handles per row; on sparse selections (`out_n < dict_size`), it fills `ws->dict_views_buf` with empty `std::string_view{}` (`data() == nullptr` sentinel) and interns each referenced dictionary code lazily on first hit. Composite `ARRAY` and `STRUCT` dictionary entries continue decoding through `DecodeCompositeCell` into `out_vec`.
   - **`PLAIN` varlen bulk slab copy**: On the identity fast path (`row_map.is_identity`), `TEXT`/`BYTEA`/`JSONB` decoding allocates a single contiguous slab via `heap.AllocateBytes(parsed.total_bytes)`, performs one bulk `std::memcpy` of `flat_bytes`, and populates `str_dst[k]` directly from `LoadU32Le` offsets; on non-identity (`optional_sel != nullptr`), it copies each selected cell directly via `heap.AddString(parsed.At(dense_idx))` with zero per-row `DetachForWrite()` calls.
@@ -293,7 +293,7 @@ Immutable `.pax` segments handle `UPDATE` and `DELETE` via a companion timestamp
 
 ## 8. `ColumnarScanSession`: Visibility, SSI, RYOW & Fallback Matrix
 
-`ColumnarScanSession::Open(req)` (`src/columnar/columnar_scan_session.cpp`) enforces a strict 4-step initialization order:
+`ColumnarScanSession::Open(req)` (`src/execution/scan/columnar_scan_session.cpp`) enforces a strict 4-step initialization order:
 
 1. **Mandatory `SERIALIZABLE` SSI Registration**: Unconditionally calls `txn->RecordStorageTableMapping(read_sid, table_id)` and `txn->RecordSsiReadRange(table_prefix, table_prefix_end)` **before** fallback checks or ZoneMap pruning, ensuring even empty or 100%-pruned columnar scans detect write-skew and phantom inserts.
 2. **Replica Lookup & Bounded Catch-Up**: Checks `replica->visible_ts() >= read_ts_`. If lagging, calls `ColumnarManager::WaitForVisibleTs(table_id, expected_replica_id, read_ts_, catchup_timeout_ms)` which wakes `ReplicaSyncWorker` and waits in bounded `5 ms` slices (under `ScopedBlockingWait` with `10 ms` cancellation checks for `statement_timeout` / `pg_cancel_backend`).

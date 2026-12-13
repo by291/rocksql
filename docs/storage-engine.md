@@ -185,7 +185,7 @@ Byte Offset
 └──────────┴──────────┴─────────────────┴───────────────────────────┴────────── off_i) ────────┘
 ```
 
-### Per-Column Cell Payload Representation (`src/common/composite_codec.hpp`)
+### Per-Column Cell Payload Representation (`src/common/types/composite_codec.hpp`)
 
 - **Fixed-width scalars (little-endian)**: `BOOLEAN` (1B `0x00`/`0x01`), `INT4`/`DATE` (4B), `INT8`/`TIMESTAMP`/`TIMESTAMPTZ` (8B), `FLOAT8` (8B `std::bit_cast<uint64_t>` preserving `-0.0`/NaN bits), `NUMERIC` (16B `UInt128` LE), `INTERVAL` (16B: `months: u32 LE | days: u32 LE | usecs: i64 LE`), `UUID` (16B raw bytes).
 - **Variable-length scalars**: Raw UTF-8 (`TEXT`), raw bytes (`BYTEA`), or self-contained Binary JSONB (`JSONB`) with no inner length prefix (bounds come directly from `[start_off, end_off)` in `col_offsets`, enabling **O(1) random projection** without decoding skipped columns).
@@ -272,7 +272,7 @@ Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`)
 
 ## 7. `RowStoreScanSession`: Parallel Execution, Pushdown & 3VL Fault Preservation
 
-`RowStoreScanSession` (`src/execution/row_store_scan_session.cpp`) implements `TableScanSession` over RocksDB MVCC `TxnIterator`s, coordinated by `PhysicalSeqScan` (`src/execution/operators/seq_scan.cpp`).
+`RowStoreScanSession` (`src/execution/scan/row_store_scan_session.cpp`) implements `TableScanSession` over RocksDB MVCC `TxnIterator`s, coordinated by `PhysicalSeqScan` (`src/execution/operators/seq_scan.cpp`).
 
 ### 7.1 Execution Modes & Leading-PK Range Narrowing
 

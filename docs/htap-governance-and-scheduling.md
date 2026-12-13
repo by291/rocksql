@@ -58,7 +58,7 @@ Memory accounting is organized as a strict 3-level tree (`src/common/memory_pool
   - Loads `cls = MemClass()` and `used = UsedBytes()` **once** at entry (avoiding duplicate reads across budget and floor checks).
   - Takes a zero-arbitration path (`eff_budget = work_mem_bytes_`, skipping `ComputeArbitratedBudget()`) whenever `root_ == nullptr || root_->MaxQueryMemoryBytes() == 0`.
   - Preserves bit-exact `member_floor_0` vs. `shortcut_floor` semantics on `OLTP_SHIELDED` with a single load of `root_->OltpShieldedBytes()` and `stage_group_->ActiveMemberCount()`: `member_floor_0` clamps `stage_budget / members` using `additional_bytes = 0` (`cur_oltp <= shield`), while `shortcut_floor` governs the protected-floor early exit using the caller's `additional_bytes` (`additional_bytes <= shield - cur_oltp`). On `STANDARD` queries both floors collapse to `base_floor = min(work_mem_bytes_, 64 KiB)` with zero extra atomic loads.
-- **Operator-Side Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` (`src/runtime/tuple_data_collection.hpp`) predicts exact impending `DataBlock` allocations at block boundaries and feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner build/grouping loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert `ShouldSpill()` calls on `UsedBytes() != used_before`, eliminating per-row polling overhead while catching every allocation boundary before RAM overshoot.
+- **Operator-Side Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` (`src/common/vector/tuple_data_collection.hpp`) predicts exact impending `DataBlock` allocations at block boundaries and feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner build/grouping loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert `ShouldSpill()` calls on `UsedBytes() != used_before`, eliminating per-row polling overhead while catching every allocation boundary before RAM overshoot.
 - **RAII Containers**: `TrackedByteBuffer` (`Reserve`/`Resize`/`ShrinkToFit`/`RebindPool`, returning SQLSTATE `53200` `OUT_OF_MEMORY` on failure with zero exceptions) and `TrackedReservation` guarantee deterministic leak-free releases. `OperatorMemoryPool` is non-copyable and non-movable and must always be declared before its child containers.
 
 ### 1.4 Unified `--total-memory-budget` Partitioning & Elastic `BlockCache`
@@ -337,7 +337,7 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
 
 `ConcurrencyPolicy::Resolve()` (`src/server/concurrency_policy.hpp`) is the single source of truth shared by `Database`, `ResourceScheduler`, `PgServer`, and read-only `SHOW` GUCs (`worker_threads`, `olap_max_cores`). All multiplications use 64-bit arithmetic to saturate cleanly without `uint32_t` overflow.
 
-| Parameter | Resolution Formula / Default | Valid Range (`src/common/config.hpp`) |
+| Parameter | Resolution Formula / Default | Valid Range (`src/common/base/config.hpp`) |
 |---|---|---|
 | `compute_cores` | explicit override > `worker_threads` > `max(4, hw_threads)` | `[0, 4096]` (`0` = auto) |
 | `max_threads` | `max(requested, compute_cores)` or `min(max(compute_cores * 8, 64), UINT32_MAX)` | `[0, 4096]` (`0` = auto) |

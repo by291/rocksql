@@ -16,7 +16,7 @@ Related documentation:
 
 ## 1. Data Types & Type System
 
-All 15 concrete SQL types (`TypeId` in `src/common/type.hpp`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX columnar replicas, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
+All 15 concrete SQL types (`TypeId` in `src/common/types/type.hpp`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX columnar replicas, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
 
 ### 1.1 Supported Types, Physical Layouts & PostgreSQL OIDs
 
@@ -50,7 +50,7 @@ Two internal sentinel tags also exist in `TypeId`: `INVALID` (PG OID `0`, unreso
 
 ### 1.2 Implicit Coercion Lattices (`CommonSuperType`)
 
-`CommonSuperType(LogicalType a, LogicalType b)` (`src/common/type.cpp`) is strictly commutative and governs binary operators, `CASE`, `COALESCE`, `UNION`/`INTERSECT`/`EXCEPT`, `ARRAY[...]` constructors, and foreign-key type compatibility:
+`CommonSuperType(LogicalType a, LogicalType b)` (`src/common/types/type.cpp`) is strictly commutative and governs binary operators, `CASE`, `COALESCE`, `UNION`/`INTERSECT`/`EXCEPT`, `ARRAY[...]` constructors, and foreign-key type compatibility:
 
 1. **Null identity**: `SQL_NULL + T -> T`.
 2. **Numeric lattice**: `INT4 -> INT8 -> NUMERIC(p, s) -> FLOAT8`.
@@ -319,7 +319,7 @@ RockSQL implements all **11 dedicated window functions** (`src/function/window_f
 
 ## 5. Operators & Built-In Function Catalog
 
-RockSQL registers **132 built-in functions** in `src/function/builtin_function_metadata.cpp`: **111 public scalar functions** (plus 9 internal syntax-desugaring functions), **10 aggregate functions**, and **2 table-valued functions**.
+RockSQL registers **132 built-in functions** in `src/function/builtins/`: **111 public scalar functions** (plus 9 internal syntax-desugaring functions), **10 aggregate functions**, and **2 table-valued functions**.
 
 ### 5.1 Built-In Operators
 
@@ -476,7 +476,7 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 
 ## 6. `EXPLAIN` & `EXPLAIN (ANALYZE, BUFFERS)` Guide
 
-RockSQL supports `EXPLAIN`, `EXPLAIN ANALYZE`, and `EXPLAIN (ANALYZE, BUFFERS)` on `SELECT`, `INSERT`, `UPDATE`, and `DELETE` (`src/planner/explain.cpp`). Specifying `BUFFERS` without `ANALYZE` or passing unsupported options (`VERBOSE`, `FORMAT JSON`) returns `0A000`.
+RockSQL supports `EXPLAIN`, `EXPLAIN ANALYZE`, and `EXPLAIN (ANALYZE, BUFFERS)` on `SELECT`, `INSERT`, `UPDATE`, and `DELETE` (`src/plan/explain.cpp`). Specifying `BUFFERS` without `ANALYZE` or passing unsupported options (`VERBOSE`, `FORMAT JSON`) returns `0A000`.
 
 ### 6.1 Reading `EXPLAIN` Output
 
@@ -530,7 +530,7 @@ Execution Time: 0.92 ms
 
 ## 7. Common `SQLSTATE` Error Codes
 
-RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common/status.hpp`) across embedded C++ `Status`/`Result<T>` APIs and PostgreSQL v3 `ErrorResponse ('E')` packets:
+RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common/base/status.hpp`) across embedded C++ `Status`/`Result<T>` APIs and PostgreSQL v3 `ErrorResponse ('E')` packets:
 
 | `SQLSTATE` | Enum (`SqlState`) | Typical Cause in RockSQL |
 | :--- | :--- | :--- |

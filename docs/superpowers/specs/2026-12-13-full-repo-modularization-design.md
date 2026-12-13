@@ -307,9 +307,10 @@ Each phase is executed sequentially so the repository stays green and reviewable
 5. **God-File Decomposition (Batch 1: All 18 Files ≥ 2,500 LOC) & Soft 2,500-LOC Warning *(Completed)***:
    - Decomposed all 18 files ≥ 2,500 LOC across core engine (Part A, 8 files), function subsystem (`aggregate_kernels.cpp`, 1 file), and query/DDL/optimizer/execution (Part B, 9 files), with every resulting `.cpp` ≤ 1,500 lines and every private `*_internal.hpp` locked in Rule 2ac.
    - Added a non-blocking `[WARN]` advisory in `scripts/check_layer_deps.py` for any `src/**/*.cpp` exceeding 2,500 lines (zero whitelist, exit code unaffected; baseline 0 warnings).
-6. **Phase 6 — Full-Stack Verification, Docs Sync & Hygiene**:
-   - Sync `docs/architecture.md`, `README.md`, and affected subsystem docs (`execution-engine.md`, `query-optimizer.md`, `columnar-engine.md`, `catalog-and-ddl.md`, `server-and-wire-protocol.md`, `development-and-conventions.md`, `operations-and-observability.md`) with the new module map and DAG.
-   - Full verification: `check_layer_deps.py`, Debug + ASan + TSan builds, full `ctest -LE e2e`, live `e2e_pytest`, and `benchmarks/bench.py` smoke comparison against baseline to verify zero hot-path regression.
+6. **Full-Stack Verification, Subsystem Docs Sync & Hygiene *(Completed)***:
+   - Synced `docs/architecture.md`, `README.md`, `docs/development-and-conventions.md`, and all remaining subsystem docs (`benchmarking-and-profiling.md`, `columnar-engine.md`, `execution-engine.md`, `htap-governance-and-scheduling.md`, `operations-and-observability.md`, `query-optimizer.md`, `sql-reference.md`, `storage-engine.md`, `transactions-and-concurrency.md`) with the 13-library DAG and final file paths (0 broken `src/` paths).
+   - Refreshed 48 moved `src/optimizer/{analysis,rewrites,cbo,physical}/` file-header banners and sorted disturbed `#include "..."` blocks across `src/`.
+   - Full verification passed: `check_layer_deps.py` (0 failures, 0 SCCs, 0 >2,500-LOC warnings), default full build + benchmarks (0 warnings), non-E2E CTest (`1,212/1,212`), `AsioServerTest` (`23/23`), live `e2e_pytest` (`100%`), `build-asan` (`548/548` ASan+UBSan tests), and `build-tsan` (`53/53` TSan concurrency/parallel tests).
 
 ---
 

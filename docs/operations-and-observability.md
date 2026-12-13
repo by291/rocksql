@@ -16,7 +16,7 @@ Related documentation:
 
 ## 1. Standalone Server vs. Embedded `DbConfig{}` Defaults
 
-Standalone `rocksql-server` (`ParseServerConfig` in `src/server/cli_config.cpp`) enables safe out-of-the-box HTAP governance automatically before applying config-file, environment, and CLI overrides. By contrast, programmatic embedded `DbConfig{}` (`src/common/config.hpp`) leaves background/throttling knobs at `0` so C++ tests remain deterministic:
+Standalone `rocksql-server` (`ParseServerConfig` in `src/server/cli_config.cpp`) enables safe out-of-the-box HTAP governance automatically before applying config-file, environment, and CLI overrides. By contrast, programmatic embedded `DbConfig{}` (`src/common/base/config.hpp`) leaves background/throttling knobs at `0` so C++ tests remain deterministic:
 
 | Parameter | Standalone `rocksql-server` Default | Embedded `DbConfig{}` Default | Rationale |
 | :--- | :--- | :--- | :--- |

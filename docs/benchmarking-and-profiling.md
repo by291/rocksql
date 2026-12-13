@@ -95,7 +95,7 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 
 | Target | Source(s) | Link Boundary | Extra Definitions / Notes |
 | :--- | :--- | :--- | :--- |
-| `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `rocksql_runtime`, `benchmark::benchmark_main` | Fast leaf rebuilds; `-Wall -Wextra -Wpedantic` |
+| `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Fast leaf rebuilds; `-Wall -Wextra -Wpedantic` |
 | `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `rocksql_columnar` + vectorized exprs |
 | `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Embedded engine, lock/txn/cache hot paths |
 | `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Defines `ROCKSQL_BENCH_SQL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro/sql"` |
@@ -107,7 +107,7 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 
 ## 3. Layer 1: Microbenchmarks (Google Benchmark)
 
-Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across three binaries aligned to RockSQL's 15-library acyclic DAG so optimizing a leaf codec does not require relinking `rocksql_server`.
+Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across three binaries aligned to RockSQL's 13-library acyclic DAG so optimizing a leaf codec does not require relinking `rocksql_server`.
 
 ### Curated Microbenchmark Matrix
 

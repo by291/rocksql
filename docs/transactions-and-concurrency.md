@@ -54,7 +54,7 @@ In both cases `oldest <= read_ts` holds unconditionally.
 
 ## 2. Isolation Levels, Snapshots & Statement Lifecycle
 
-`TxnCharacteristics` (`src/txn/txn_types.hpp`) bundles `IsolationLevel` (`REPEATABLE_READ` default, `READ_COMMITTED`, `SERIALIZABLE`), `AccessMode` (`READ_WRITE`, `READ_ONLY`), and `bool deferrable`. Changing transaction characteristics via `SET TRANSACTION` (`TxnManager::SetTransactionCharacteristics`) is permitted only when `!txn->query_executed()` and `txn->savepoint_depth() == 0`; otherwise it raises SQLSTATE `25001` (`ACTIVE_SQL_TRANSACTION`). Any write or DDL side effect in `READ_ONLY` mode is rejected with SQLSTATE `25006` (`READ_ONLY_SQL_TRANSACTION`).
+`TxnCharacteristics` (`src/common/base/sql_enums.hpp`) bundles `IsolationLevel` (`REPEATABLE_READ` default, `READ_COMMITTED`, `SERIALIZABLE`), `AccessMode` (`READ_WRITE`, `READ_ONLY`), and `bool deferrable`. Changing transaction characteristics via `SET TRANSACTION` (`TxnManager::SetTransactionCharacteristics`) is permitted only when `!txn->query_executed()` and `txn->savepoint_depth() == 0`; otherwise it raises SQLSTATE `25001` (`ACTIVE_SQL_TRANSACTION`). Any write or DDL side effect in `READ_ONLY` mode is rejected with SQLSTATE `25006` (`READ_ONLY_SQL_TRANSACTION`).
 
 | Isolation Level | Snapshot Selection | Write Conflict Enforcement | Phantom / Write-Skew Protection |
 |---|---|---|---|

@@ -23,7 +23,7 @@ See also: [System Architecture](architecture.md), [Execution Engine](execution-e
                     │ SELECT or Point DML (INSERT/UPDATE/DELETE) │
                     ▼                                            ▼
      ┌────────────────────────────┐         ┌────────────────────────────────────────┐
-     │ PointPlanner               │         │ LogicalPlanner (src/planner/)          │
+     │ PointPlanner               │         │ LogicalPlanner (src/optimizer/)          │
      │ • PointPlan (zero-pipeline │         │ • BoundStatement -> LogicalPlanNode    │
      │   SELECT fast path)        │         └───────────────────┬────────────────────┘
      │ • Minimal PhysicalPlanNode │                             ▼
@@ -39,7 +39,7 @@ See also: [System Architecture](architecture.md), [Execution Engine](execution-e
                     │                                           ▼
                     │                       ┌────────────────────────────────────────┐
                     │                       │ PhysicalOptimizer                      │
-                    │                       │ (src/optimizer/physical_optimizer.cpp) │
+                    │                       │ (src/optimizer/physical/physical_optimizer.cpp) │
                     │                       │ • Order/Grouping/Parallelism enforcers │
                     │                       │ • RowStore vs COLUMNAR_PAX competition │
                     │                       │ • Index / MultiIndex / 5-Way Join CBO  │
@@ -50,7 +50,7 @@ See also: [System Architecture](architecture.md), [Execution Engine](execution-e
      PointExecutor / DML Operators              Binder-Free PhysicalPlanNode Tree
 ```
 
-All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](architecture.md): `LogicalPlanner` lives in `rocksql_planner` with zero optimizer or execution dependencies, and `PhysicalOptimizer` emits a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`rocksql_physical_plan`).
+All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](architecture.md): `LogicalPlanner` and `PhysicalOptimizer` live together in `rocksql_optimizer` (zero `execution/` dependencies) and emit a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`rocksql_plan`).
 
 ---
 
@@ -73,7 +73,7 @@ Persisted catalog metadata stores `DEFAULT` and `CHECK` expressions as canonical
 - Hard-capped at `kMaxEntries = 4096` entries to bound resident memory.
 - Internal mutex `mu_` is never held across `Parser::ParseExpr()` invocations.
 
-### `LogicalPlanner` (`src/planner/logical_planner.hpp`, `src/planner/logical_planner.cpp`)
+### `LogicalPlanner` (`src/optimizer/logical_planner.hpp`, `src/optimizer/logical_planner.cpp`)
 
 `LogicalPlanner::CreateLogicalPlan` lowers validated `SELECT`, `INSERT`, `UPDATE`, and `DELETE` `BoundStatement`s into a pure logical algebra (`LogicalPlanNode` with stable position-independent `ColumnBinding{table_index, col_index}` identifiers). Complex constructs—including `WITH [RECURSIVE]` (`LogicalCteAnchor`, `LogicalRecursiveUnion`, `LogicalCteScan`), `LATERAL` (`LogicalDependentJoin`), window functions (`LogicalWindow`), `GROUPING SETS`/`ROLLUP`/`CUBE`, and `FOR UPDATE`/`FOR SHARE` (`LogicalLockRows`)—are lowered cleanly before any optimization pass inspects the tree.
 
@@ -97,7 +97,7 @@ Optimizer accuracy depends on four tightly integrated components: immutable pers
 
 ### Online `TableCommitStatsDelta` & `AnalyzeStatsScope` Linearization
 
-Every committing transaction in `TxnManager` produces a lightweight `TableCommitStatsDelta` (`src/common/table_stats_delta.hpp`) per mutated table—coalesced across group-commit batches via `MergeFrom()`—carrying `commit_ts`, `total_modifications`, signed `net_row_delta`, and ascending primary-key suffix watermarks (`min_pk_prefix`, `max_pk_prefix`).
+Every committing transaction in `TxnManager` produces a lightweight `TableCommitStatsDelta` (`src/common/base/table_stats_delta.hpp`) per mutated table—coalesced across group-commit batches via `MergeFrom()`—carrying `commit_ts`, `total_modifications`, signed `net_row_delta`, and ascending primary-key suffix watermarks (`min_pk_prefix`, `max_pk_prefix`).
 
 To prevent lost updates or double-counting when DML commits concurrently with `ANALYZE`:
 
@@ -156,26 +156,26 @@ A single templated selectivity engine serves both logical (`LogicalColumnStatMap
 
 | Stage | Pass | Source File | Gate / Trigger | Key Responsibilities |
 | :--- | :--- | :--- | :--- | :--- |
-| **1a** | Constant Folding | `src/optimizer/constant_folding.cpp` | Always | Bottom-up constant eval, 3VL boolean simplification, `WHERE FALSE` pruning |
-| **1b** | Subquery Decorrelation | `src/optimizer/subquery_decorrelate.cpp` | `has_subquery_expr \|\| has_dependent_join` | Neumann-Kemper general unnesting for `EXISTS`, `IN`, scalar subqueries, and `LATERAL` joins |
-| **2.1** | Outer Join Simplification | `src/optimizer/outer_join_simplify.cpp` | `has_outer_join` | Null-rejecting `LEFT`/`RIGHT`/`FULL` → `INNER`/`LEFT` conversion |
-| **2.2** | Predicate Pushdown | `src/optimizer/predicate_pushdown.cpp` | `has_join \|\| (has_filter && has_non_get_filter)` | Push filters across joins, projections, subqueries, and CTE consumers |
-| **2.3** | Equivalence Classes | `src/optimizer/equivalence_class.cpp` | `has_join \|\| has_filter` | Transitive closure (`a = b AND b = c`), `ValueDomain` bound propagation & contradiction folding |
-| **2.4** | Constraint Rewrites | `src/optimizer/constraint_rewrites.cpp` | `enable_constraint_rewrites && (filter\|join\|distinct\|agg)` | Redundant outer/FK-inner join elimination, `DISTINCT` elimination, `GROUP BY` FD pruning (`any_value`), 3VL `CHECK` pruning |
-| **2.5** | Partitioned Top-N | `src/optimizer/partitioned_topn.cpp` | `enable_partitioned_topn && has_window && has_filter` | Rewrites `ROW_NUMBER`/`RANK`/`DENSE_RANK` + `rn <= K` filter into `LogicalPartitionedTopN` |
-| **2.6** | Constant Folding | `src/optimizer/constant_folding.cpp` | `iter_changed \|\| force_fold` | Collapses newly exposed constants/contradictions from Passes 2.1–2.5 |
-| **2.5a** | CTE Cost Optimizer | `src/optimizer/cte_cost_optimizer.cpp` | `has_cte` | Symmetric post-lowering cost comparison of CTE materialization vs consumer inlining |
-| **2.5b** | Eager Aggregation | `src/optimizer/eager_aggregation.cpp` | `has_aggregate && has_join` | Pushes algebraic partial aggregation below `INNER`/`LEFT` joins onto high-fan-in inputs |
-| **3.1** | Large `IN` Rewrite | `src/optimizer/in_list_rewrite.cpp` | `has_in_or_neq` | Rewrites non-index-absorbable `IN`/`NOT IN` (`>= 64` constants) to `HashJoin(SEMI/ANTI, Values)` |
-| **3.2** | Pre-DP Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Prunes unused columns & side-effect-free intermediate projection expressions before DPhyp so `COLUMNAR_PAX` leaves price exact projected widths |
-| **3.3** | DPhyp Join Reordering | `src/optimizer/join_order.cpp` | `has_join` | Hypergraph CD-C + Pareto DPhyp join enumeration (with GOO + Linearized DP fallback) |
-| **4** | Final Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Idempotent top-down dead-column & pure intermediate-projection expression elimination across the final logical plan (via `ComputeExprProperties`, preserving volatile/fault-prone/subquery/window/aggregate expressions and `LogicalSubquery` contracts) |
+| **1a** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | Always | Bottom-up constant eval, 3VL boolean simplification, `WHERE FALSE` pruning |
+| **1b** | Subquery Decorrelation | `src/optimizer/rewrites/subquery_extract.cpp` / `src/optimizer/rewrites/dependent_join_unnest.cpp` / `src/optimizer/rewrites/dependent_join_pushdown.cpp` | `has_subquery_expr \|\| has_dependent_join` | Neumann-Kemper general unnesting for `EXISTS`, `IN`, scalar subqueries, and `LATERAL` joins |
+| **2.1** | Outer Join Simplification | `src/optimizer/rewrites/outer_join_simplify.cpp` | `has_outer_join` | Null-rejecting `LEFT`/`RIGHT`/`FULL` → `INNER`/`LEFT` conversion |
+| **2.2** | Predicate Pushdown | `src/optimizer/rewrites/predicate_pushdown.cpp` | `has_join \|\| (has_filter && has_non_get_filter)` | Push filters across joins, projections, subqueries, and CTE consumers |
+| **2.3** | Equivalence Classes | `src/optimizer/analysis/equivalence_class.cpp` | `has_join \|\| has_filter` | Transitive closure (`a = b AND b = c`), `ValueDomain` bound propagation & contradiction folding |
+| **2.4** | Constraint Rewrites | `src/optimizer/rewrites/constraint_rewrites.cpp` | `enable_constraint_rewrites && (filter\|join\|distinct\|agg)` | Redundant outer/FK-inner join elimination, `DISTINCT` elimination, `GROUP BY` FD pruning (`any_value`), 3VL `CHECK` pruning |
+| **2.5** | Partitioned Top-N | `src/optimizer/rewrites/partitioned_topn.cpp` | `enable_partitioned_topn && has_window && has_filter` | Rewrites `ROW_NUMBER`/`RANK`/`DENSE_RANK` + `rn <= K` filter into `LogicalPartitionedTopN` |
+| **2.6** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | `iter_changed \|\| force_fold` | Collapses newly exposed constants/contradictions from Passes 2.1–2.5 |
+| **2.5a** | CTE Cost Optimizer | `src/optimizer/rewrites/cte_cost_optimizer.cpp` | `has_cte` | Symmetric post-lowering cost comparison of CTE materialization vs consumer inlining |
+| **2.5b** | Eager Aggregation | `src/optimizer/rewrites/eager_aggregation.cpp` | `has_aggregate && has_join` | Pushes algebraic partial aggregation below `INNER`/`LEFT` joins onto high-fan-in inputs |
+| **3.1** | Large `IN` Rewrite | `src/optimizer/rewrites/in_list_rewrite.cpp` | `has_in_or_neq` | Rewrites non-index-absorbable `IN`/`NOT IN` (`>= 64` constants) to `HashJoin(SEMI/ANTI, Values)` |
+| **3.2** | Pre-DP Column Pruning | `src/optimizer/rewrites/column_pruning.cpp` | Always | Prunes unused columns & side-effect-free intermediate projection expressions before DPhyp so `COLUMNAR_PAX` leaves price exact projected widths |
+| **3.3** | DPhyp Join Reordering | `src/optimizer/cbo/join_order_pricing.cpp` / `src/optimizer/cbo/join_order_dphyp.cpp` | `has_join` | Hypergraph CD-C + Pareto DPhyp join enumeration (with GOO + Linearized DP fallback) |
+| **4** | Final Column Pruning | `src/optimizer/rewrites/column_pruning.cpp` | Always | Idempotent top-down dead-column & pure intermediate-projection expression elimination across the final logical plan (via `ComputeExprProperties`, preserving volatile/fault-prone/subquery/window/aggregate expressions and `LogicalSubquery` contracts) |
 
 ### Stage 2 Fixed-Point Loop & `ValueDomain`
 
 Stage 2 iterates `RunStage2RewriteIteration()` up to `clamp(max_rewrite_iterations, 1, 16)` rounds (default `4`), stopping immediately when every gated pass reports `changed == false`.
 
-`ValueDomain` (`src/optimizer/value_domain.{hpp,cpp}`) is the shared constant-interval and contradiction solver powering both `equivalence_class.cpp` and `constraint_rewrites.cpp`. Using direct `CompareNonNullPgValues` (zero `KeyCodec` allocations), it tracks:
+`ValueDomain` (`src/optimizer/analysis/value_domain.{hpp,cpp}`) is the shared constant-interval and contradiction solver powering both `equivalence_class.cpp` and `constraint_rewrites.cpp`. Using direct `CompareNonNullPgValues` (zero `KeyCodec` allocations), it tracks:
 - Lower/upper `ScalarBound`s with optional singleton pinning (`a >= 5 AND a <= 5` → `a = 5`),
 - Exact equality pin (`eq_const_`), exclusion list (`<>`), and finite `IN`-set intersection (`IntersectInSet`),
 - 3VL nullability (`is_known_null_`, `is_known_not_null_`),
@@ -186,7 +186,7 @@ Stage 2 iterates `RunStage2RewriteIteration()` up to `clamp(max_rewrite_iteratio
 - **`cte_cost_optimizer`**: For non-recursive `LogicalCteAnchor`s without `AS MATERIALIZED`, clones the producer with fresh bindings (`CloneLogicalPlanWithFreshBindings`), runs Stage 2 normalization on the inlined consumers, and compares full `PhysicalOptimizer` costs; commits inlining iff `cost_inline < cost_mat * 0.95`.
 - **`eager_aggregation`**: Rewrites `LogicalAggregate -> [Projection] -> LogicalJoin` into `FinalAgg -> Join(PartialAgg(F), D)` for decomposable aggregates (`SUM`, `COUNT`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `AVG` on `INT4`/`INT8`/`FLOAT8`, and pure `GROUP BY` deduplication) when `partial_rows <= 0.5 * F_rows` and `rewritten_cost < 0.95 * original_cost`. Running before Stage 3 allows DPhyp to order joins using the reduced `PartialAgg(F)` cardinality.
 
-### Stage 3 DPhyp Hypergraph Join Ordering (`src/optimizer/join_hypergraph.{hpp,cpp}`, `src/optimizer/join_order.cpp`)
+### Stage 3 DPhyp Hypergraph Join Ordering (`src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_pricing.cpp` / `src/optimizer/cbo/join_order_dphyp.cpp`)
 
 Join reordering operates over maximal contiguous subtrees of `{INNER, CROSS, LEFT, RIGHT, FULL, SEMI, ANTI}` joins (`RIGHT` is normalized to flipped `LEFT` with `originally_right_join` tracked for lossless reconstruction):
 
@@ -197,14 +197,14 @@ Join reordering operates over maximal contiguous subtrees of `{INNER, CROSS, LEF
 5. **Pareto DP & Fallback**: For `n <= kMaxDphypNodes (20)` and within the `max_dphyp_csg_cmp_pairs = 10000` enumeration budget, enumerates connected subgraph-complement pairs (`EmitCsgCmp`), competing `HashJoin`, `MergeJoin`, `INLJ`, and `NestedLoopJoin`. Each subset `dp[mask]` retains a Pareto frontier of at most `kMaxParetoPlansPerSubset = 6` plans: the globally cheapest plan at index `0` plus up to 5 non-dominated ordered plans pruned against `CostModel::EstimateSortCost`. Dense cliques exceeding `n > 20` or the pair budget fall back cleanly to **GOO (Greedy Operator Ordering) + Linearized DP ($O(n^3)$)** reusing the identical CD-C validator and Pareto frontier.
 6. **Pure Logical Output**: Emits strictly logical `LogicalGet` / `LogicalFilter` / `LogicalJoin` trees with no physical annotations; all final physical algorithm choices belong to `PhysicalOptimizer`.
 
-### Stage 3.2 & Stage 4: Side-Effect-Safe Column Pruning (`src/optimizer/column_pruning.cpp`)
+### Stage 3.2 & Stage 4: Side-Effect-Safe Column Pruning (`src/optimizer/rewrites/column_pruning.cpp`)
 
 Column pruning executes twice in the logical pipeline: once in **Stage 3.2 (Pre-DP)** so `COLUMNAR_PAX` leaf candidates in DPhyp price exact projected column widths rather than full-table schemas, and again as an idempotent **Stage 4 (Final)** pass over the chosen join tree.
 
 For any non-root (`!preserve_all`) `LogicalProjection` node whose `expressions`, `bindings`, and `schema` vectors are aligned, pruning evaluates each output column `i` independently rather than requiring every expression to be a plain `COLUMN_REF`:
 
 - **Retention Rule**: Output column `i` is kept iff `needed_bindings.contains(proj.bindings[i])` **or** `!IsSafeToPruneUnusedExpr(proj.expressions[i].get())`.
-- **`IsSafeToPruneUnusedExpr(const BoundExpr* expr)`**: Returns `false` if `expr == nullptr` or if `optimizer_detail::ComputeExprProperties(expr)` (`src/optimizer/expr_properties.hpp`) intersects the unsafe-drop bitmask:
+- **`IsSafeToPruneUnusedExpr(const BoundExpr* expr)`**: Returns `false` if `expr == nullptr` or if `optimizer_detail::ComputeExprProperties(expr)` (`src/optimizer/analysis/expr_properties.hpp`) intersects the unsafe-drop bitmask:
   ```cpp
   kExprPropVolatile | kExprPropSubquery | kExprPropWindow |
   kExprPropAggregate | kExprPropMayFaultCore
@@ -234,23 +234,23 @@ For each `LogicalGet` (with optional fused `LogicalFilter`), `LowerGetLeaf` comp
 
 1. **Single-key PK point-get short-circuit**: Unconditional single-range PK equality lookups (`est_scan_rows <= 1.0`) bypass `SeqScan` construction directly.
 2. **Candidate 1a vs 1b — `PhysicalSeqScanNode` (`ROW_ROCKSDB` vs `COLUMNAR_PAX`)**: When `HasReadyColumnarReplica() && enable_columnar_scan && !lctx.force_row_store`, both formats compete explicitly. For `COLUMNAR_PAX` over tables with `>= 2 * row_group_target_rows` and ZoneMap-eligible predicates, `estimated_zonemap_skip_ratio = clamp((1 - sel) * 0.35, 0, 0.85)` discounts columnar I/O cost. When `preserve_order = true` is set on `ROW_ROCKSDB`, parallel speedup is disabled to maintain PK stream order.
-3. **Candidate 2a — Filter-driven `PhysicalIndexScanNode` (`src/optimizer/index_selection.cpp`)**: Evaluates single-range, single-OR multi-range, and 2-OR cross-product specs across PK and MVCC-visible secondary indexes (`created_commit_ts <= snapshot_read_ts`), probing `FORWARD`/`BACKWARD` directions and single-column unique NULL-partition flags (`unique_nulls_first`) to satisfy `required_order`, and computing `spec.is_covering` (plus zero-column projection shrinking for `COUNT(*)`).
+3. **Candidate 2a — Filter-driven `PhysicalIndexScanNode` (`src/optimizer/physical/index_selection.cpp`)**: Evaluates single-range, single-OR multi-range, and 2-OR cross-product specs across PK and MVCC-visible secondary indexes (`created_commit_ts <= snapshot_read_ts`), probing `FORWARD`/`BACKWARD` directions and single-column unique NULL-partition flags (`unique_nulls_first`) to satisfy `required_order`, and computing `spec.is_covering` (plus zero-column projection shrinking for `COUNT(*)`).
 4. **Candidate 2b — `PhysicalMultiIndexScanNode`**: Evaluates `BITMAP_OR` and `BITMAP_AND` index merges (`enable_multi_index_scan`), exposing PK `ASC NULLS LAST` order via `DeriveMultiIndexScanProperties`.
 5. **Candidate 3 — Order-driven `PhysicalIndexScanNode`**: When `!required_order.Empty()` and the current winner requires sorting, probes full PK and secondary index scans in `FORWARD`/`BACKWARD` direction to eliminate `Sort` or enable `LIMIT` early stop.
 
 ### 5-Way Join, Ordered Aggregation, & Presorted `PartitionedTopN`
 
-- **5-Way Join Competition (`src/optimizer/physical_join_lowering.cpp`)**:
+- **5-Way Join Competition (`src/optimizer/physical/physical_join_lowering.cpp`)**:
   1. `PhysicalHashJoinNode` (width-aware build-side orientation including cost-driven `RIGHT_SEMI`/`RIGHT_ANTI` flips when building the left side avoids large-side spills, `work_mem` spill-cliff penalty, parallel DOP modeling).
   2. `PhysicalMergeJoinNode` (pushes required join-key orders to children; wraps unsorted children in `PhysicalSortNode` only if still cheaper; propagates merged order properties via `PropagateMergeJoinProperties`).
-  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`, priced via the 3-regime LSM cost model below).
+  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/physical/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`, priced via the 3-regime LSM cost model below).
   4. `PhysicalRangeJoinNode` / `PhysicalAsOfJoinNode` (interval `p >= b_lo AND p <= b_hi` and single-inequality `p <op> b_lo` joins over ordered scalar types, avoiding $O(N \cdot M)$ NLJ).
   5. `PhysicalNestedLoopJoinNode` (universal fallback for non-equi/volatile/cross joins).
-- **Ordered Aggregation & Distinct (`src/optimizer/physical_ordered_agg.cpp`)**: Competes `PhysicalHashAggNode` against `PhysicalStreamAggNode` (`GroupByOrderSatisfied`, pushing `BuildGroupByRequiredOrder` top-down) and `PhysicalDistinctNode` against `PhysicalSortedDistinctNode` (`DistinctOrderSatisfied`), plus index min/max single-row rewrites.
+- **Ordered Aggregation & Distinct (`src/optimizer/physical/physical_ordered_agg.cpp`)**: Competes `PhysicalHashAggNode` against `PhysicalStreamAggNode` (`GroupByOrderSatisfied`, pushing `BuildGroupByRequiredOrder` top-down) and `PhysicalDistinctNode` against `PhysicalSortedDistinctNode` (`DistinctOrderSatisfied`), plus index min/max single-row rewrites.
 - **Presorted `PartitionedTopN`**: `LogicalPartitionedTopN` competes its default hash-partitioned $O(N \log K)$ breaker (`input_presorted = false`) against a streaming $O(1)$-RAM presorted mode (`input_presorted = true`) by pushing `(partition_by, order_by)` down to the child.
 - **Small-`LIMIT` batch cap**: `PropagateSmallLimitBatchCap` stamps `max_batch_rows = limit + offset` (for caps `<= 16`) onto unfiltered leaf scans below pass-through `{PROJECTION, LIMIT}` chains so small-`LIMIT` OLTP probes read compact batches.
 
-#### 3-Regime LSM INLJ Cost Model & AQE-2 Parity (`src/optimizer/cost_model_logical.cpp`, `src/planner/plan_types.hpp`)
+#### 3-Regime LSM INLJ Cost Model & AQE-2 Parity (`src/optimizer/cbo/cost_model_logical.cpp`, `src/plan/plan_types.hpp`)
 
 RocksDB LSM point lookups and range seeks exhibit fundamentally different I/O costs: full-key unique probes execute as sorted Batched Key Access (BKA) `MultiGet` batches accelerated by SST Bloom filters, whereas composite-PK prefix or range probes cannot use Bloom filters or `MultiGet` and instead allocate an unsorted per-outer-row `TxnIterator` seeking across overlapping LSM levels.
 
@@ -271,10 +271,10 @@ RocksDB LSM point lookups and range seeks exhibit fundamentally different I/O co
 
   $$C_{\text{INLJ}} = C_{\text{outer}} + N_{\text{outer}} \cdot \bigl(\text{inner\_rows\_cost} + C_{\text{setup}} \cdot S\bigr) + N_{\text{out}} \cdot \text{join\_output\_row\_cost}$$
 
-  Both `BuildBestInljCandidate` (`src/optimizer/inlj_selection.cpp`) and `PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN` (`src/optimizer/cost_model_physical.cpp`) compute `is_bka_point_lookup = CostModel::IsInljBkaPointLookup(*table, spec)` explicitly, keeping full-key OLTP/BKA point probes fast while preventing medium/large-outer composite-PK prefix joins from outbidding parallel `HashJoin + SeqScan + RuntimeFilter`.
-- **Runtime AQE-2 Parity (`AdaptiveJoinCostSpec` in `src/planner/plan_types.hpp`)**: Physical lowering snapshots `CostParameters` (`default_table_rows`, `seq_page_cost`, `random_page_cost`, `index_covering_row_cost = 1.2`, `inlj_probe_setup_cost = 10.0`, `inlj_range_probe_setup_cost = 30.0`, `hash_build_row_cost = 1.5`, `hash_probe_row_cost = 1.0`, `spill_io_penalty = 3.0`) onto `PhysicalIndexNestedLoopJoinNode::adaptive_cost_spec` so `AdaptiveInljProbeOp` (`src/execution/operators/adaptive_join.cpp`) honors session cost parameters without depending on `src/optimizer/`. At runtime, `AdaptiveInljProbeOp` evaluates full key-column arity for `is_unique_point` (both PK and unique secondary indexes) and sets `no_extra_lookup = !inner_spec_.index.has_value() || inner_spec_.is_covering`, mirroring the exact 3-regime cost model when deciding mid-execution INLJ-to-HashJoin switches.
+  Both `BuildBestInljCandidate` (`src/optimizer/physical/inlj_selection.cpp`) and `PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN` (`src/optimizer/cbo/cost_model_physical.cpp`) compute `is_bka_point_lookup = CostModel::IsInljBkaPointLookup(*table, spec)` explicitly, keeping full-key OLTP/BKA point probes fast while preventing medium/large-outer composite-PK prefix joins from outbidding parallel `HashJoin + SeqScan + RuntimeFilter`.
+- **Runtime AQE-2 Parity (`AdaptiveJoinCostSpec` in `src/plan/plan_types.hpp`)**: Physical lowering snapshots `CostParameters` (`default_table_rows`, `seq_page_cost`, `random_page_cost`, `index_covering_row_cost = 1.2`, `inlj_probe_setup_cost = 10.0`, `inlj_range_probe_setup_cost = 30.0`, `hash_build_row_cost = 1.5`, `hash_probe_row_cost = 1.0`, `spill_io_penalty = 3.0`) onto `PhysicalIndexNestedLoopJoinNode::adaptive_cost_spec` so `AdaptiveInljProbeOp` (`src/execution/operators/adaptive_join.cpp`) honors session cost parameters without depending on `src/optimizer/`. At runtime, `AdaptiveInljProbeOp` evaluates full key-column arity for `is_unique_point` (both PK and unique secondary indexes) and sets `no_extra_lookup = !inner_spec_.index.has_value() || inner_spec_.is_covering`, mirroring the exact 3-regime cost model when deciding mid-execution INLJ-to-HashJoin switches.
 
-### Runtime Filter Pushdown (`src/optimizer/runtime_filter_pushdown.cpp`)
+### Runtime Filter Pushdown (`src/optimizer/rewrites/runtime_filter_pushdown.cpp`)
 
 After physical lowering, a dedicated pass traces non-null-safe equi-join probe keys from probe-filtering `PhysicalHashJoinNode`s (`INNER`, `SEMI`, Build-outer `LEFT`) strictly downward to Probe-side `PhysicalSeqScanNode`, `PhysicalIndexScanNode`, and `PhysicalMultiIndexScanNode` leaves. Traversal passes through `Filter`, `Projection`, `Sort`, `Distinct`, `SortedDistinct`, `HashAgg`, `StreamAgg`, `Window`, `PartitionedTopN`, `MergeJoin`, and transitive `INNER`/`SEMI` `HashJoin`s while strictly enforcing nullability safety, volatility/subquery side-effect barriers, and `MARK`/`SINGLE`/`FULL` join stops. Eligible leaves receive `RuntimeFilterProbeSpec` descriptors for Bloom + Min/Max pruning at execution time (see [Execution Engine](execution-engine.md)).
 
@@ -366,10 +366,10 @@ When a parameterized prepared statement's optimal plan depends on runtime parame
 | Subsystem | Source Files |
 | :--- | :--- |
 | **Binder & Constraint AST Cache** | `src/binder/binder.{hpp,cpp}`, `src/binder/bind_{select,dml,ddl,expr,functions}.cpp`, `src/binder/parsed_expr_cache.{hpp,cpp}` |
-| **Logical Planner & Physical IR** | `src/planner/logical_planner.{hpp,cpp}`, `src/planner/logical_plan.hpp`, `src/planner/physical_plan.{hpp,cpp}`, `src/planner/physical_expr.{hpp,cpp}`, `src/planner/point_plan.hpp`, `src/planner/explain.{hpp,cpp}` |
-| **Statistics & Sampling** | `src/catalog/stats_manager.{hpp,cpp}`, `src/common/table_stats_delta.hpp`, `src/execution/stats/stats_analyzer.{hpp,cpp}` |
-| **Selectivity & Cost Model** | `src/optimizer/selectivity_estimator.hpp`, `src/optimizer/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cost_model.hpp`, `src/optimizer/cost_model_{logical,physical}.cpp`, `src/optimizer/logical_properties.{hpp,cpp}` |
-| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/constant_folding.cpp`, `src/optimizer/subquery_decorrelate.cpp`, `src/optimizer/outer_join_simplify.{hpp,cpp}`, `src/optimizer/predicate_pushdown.cpp`, `src/optimizer/equivalence_class.{hpp,cpp}`, `src/optimizer/value_domain.{hpp,cpp}`, `src/optimizer/constraint_rewrites.{hpp,cpp}`, `src/optimizer/partitioned_topn.{hpp,cpp}`, `src/optimizer/cte_cost_optimizer.{hpp,cpp}`, `src/optimizer/eager_aggregation.{hpp,cpp}`, `src/optimizer/in_list_rewrite.cpp`, `src/optimizer/column_pruning.cpp` |
-| **DPhyp Hypergraph Join Order** | `src/optimizer/join_hypergraph.{hpp,cpp}`, `src/optimizer/join_order.cpp` |
-| **Physical Optimizer & Lowering** | `src/optimizer/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical_properties.{hpp,cpp}`, `src/optimizer/index_selection.cpp`, `src/optimizer/inlj_selection.cpp`, `src/optimizer/physical_join_lowering.cpp`, `src/optimizer/physical_ordered_agg.cpp`, `src/optimizer/runtime_filter_pushdown.cpp`, `src/optimizer/physical_expr_lowering.{hpp,cpp}` |
+| **Logical Planner & Physical IR** | `src/optimizer/logical_planner.{hpp,cpp}`, `src/optimizer/logical_plan.hpp`, `src/plan/physical_plan.{hpp,cpp}`, `src/plan/physical_expr.{hpp,cpp}`, `src/plan/point_plan.hpp`, `src/plan/explain.{hpp,cpp}` |
+| **Statistics & Sampling** | `src/catalog/stats_manager.{hpp,cpp}`, `src/common/base/table_stats_delta.hpp`, `src/execution/stats/stats_analyzer.{hpp,cpp}` |
+| **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cost_model_{logical,physical}.cpp`, `src/optimizer/logical_properties.{hpp,cpp}` |
+| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/subquery_extract.cpp` / `src/optimizer/rewrites/dependent_join_unnest.cpp` / `src/optimizer/rewrites/dependent_join_pushdown.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/predicate_pushdown.cpp`, `src/optimizer/analysis/equivalence_class.{hpp,cpp}`, `src/optimizer/analysis/value_domain.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites.{hpp,cpp}`, `src/optimizer/rewrites/partitioned_topn.{hpp,cpp}`, `src/optimizer/rewrites/cte_cost_optimizer.{hpp,cpp}`, `src/optimizer/rewrites/eager_aggregation.{hpp,cpp}`, `src/optimizer/rewrites/in_list_rewrite.cpp`, `src/optimizer/rewrites/column_pruning.cpp` |
+| **DPhyp Hypergraph Join Order** | `src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_pricing.cpp` / `src/optimizer/cbo/join_order_dphyp.cpp` |
+| **Physical Optimizer & Lowering** | `src/optimizer/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical_properties.{hpp,cpp}`, `src/optimizer/physical/index_selection.cpp`, `src/optimizer/physical/inlj_selection.cpp`, `src/optimizer/physical/physical_join_lowering.cpp`, `src/optimizer/physical/physical_ordered_agg.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical_expr_lowering.{hpp,cpp}` |
 | **Plan Cache, PSP & Point Planner** | `src/server/plan_cache_manager.{hpp,cpp}`, `src/optimizer/psp_dispatcher.{hpp,cpp}`, `src/optimizer/point_planner.{hpp,cpp}` |
