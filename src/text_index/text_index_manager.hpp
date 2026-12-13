@@ -129,10 +129,14 @@ class TextIndexManager {
       ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
       uint64_t commit_ts);
 
-  // Refreshes or re-initializes BM25 indexes attached to `table` after
-  // `TRUNCATE TABLE`, O(1) `DROP COLUMN`, or full-table rewrite commits.
+  // Refreshes or re-initializes BM25/trigram indexes attached to `table` after
+  // `TRUNCATE TABLE`, O(1) `DROP COLUMN`, or full-table rewrite commits. When
+  // `commit_ts > 0`, surviving metadata-only DDL indexes also advance
+  // `visible_ts` past `commit_ts` once same-txn DML is synced so immediate
+  // queries never stall on the DDL's `TableWriteTsTracker` timestamp.
   [[nodiscard]] Status OnTableCommitted(
-      const std::shared_ptr<const TableCatalogEntry>& table);
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint64_t commit_ts = 0);
 
   void OnIndexDropped(uint32_t index_id);
   void OnTableDropped(uint32_t table_id);

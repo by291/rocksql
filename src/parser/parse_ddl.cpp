@@ -1948,11 +1948,13 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
 
   const std::string access_method = ToLowerAscii(PbStr(stmt.access_method));
   if (!access_method.empty() && access_method != "btree" &&
-      access_method != "hnsw" && access_method != "bm25") {
+      access_method != "hnsw" && access_method != "bm25" &&
+      access_method != "trigram") {
     return Unsupported(fmt::format("index access method '{}'", access_method));
   }
   const bool is_hnsw = (access_method == "hnsw");
   const bool is_bm25 = (access_method == "bm25");
+  const bool is_trigram = (access_method == "trigram");
 
   if (!PbStr(stmt.table_space).empty()) {
     return Unsupported("TABLESPACE in CREATE INDEX");
@@ -1963,7 +1965,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   }
 
   const auto with_nodes = PbNodes(stmt.options, stmt.n_options);
-  if (!with_nodes.empty() && !is_hnsw && !is_bm25) {
+  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram) {
     return Unsupported("WITH storage options in CREATE INDEX");
   }
 
@@ -2004,7 +2006,9 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   out->schema_name = std::move(rel.value().schema_name);
   out->table_name = std::move(rel.value().table_name);
   out->index_name = std::string(idxname);
-  out->access_method = is_hnsw ? "hnsw" : (is_bm25 ? "bm25" : "btree");
+  out->access_method =
+      is_hnsw ? "hnsw"
+              : (is_bm25 ? "bm25" : (is_trigram ? "trigram" : "btree"));
   out->is_unique = (stmt.unique != 0);
   out->if_not_exists = (stmt.if_not_exists != 0);
   out->columns.reserve(params.size());
@@ -2039,6 +2043,9 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
           return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                                 "invalid value for index option \"{}\"", key);
         }
+      } else if (de.arg->node_case == PG_QUERY__NODE__NODE_BOOLEAN &&
+                 de.arg->boolean != nullptr) {
+        val = de.arg->boolean->boolval ? "true" : "false";
       } else if (de.arg->node_case == PG_QUERY__NODE__NODE_FLOAT &&
                  de.arg->float_ != nullptr) {
         val = PbStr(de.arg->float_->fval);

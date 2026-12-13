@@ -642,7 +642,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   txn_manager->SetPostCommitTextDdlCallback(
       [raw_catalog, raw_text_mgr](
           const std::vector<TxnDdlJournal::TextIndexDdlOp>& ops,
-          uint64_t /*commit_ts*/) {
+          uint64_t commit_ts) {
         if (raw_text_mgr == nullptr || raw_catalog == nullptr || ops.empty()) {
           return;
         }
@@ -654,10 +654,11 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           } else if (op.refresh_table_indexes && op.table_id != 0) {
             auto tbl_res = raw_catalog->GetTableById(op.table_id);
             if (tbl_res.ok() && tbl_res.value() != nullptr) {
-              LogIfError(LogComp::OPS, LogLevel::WARN,
-                         "text_index_post_commit_refresh_failed",
-                         raw_text_mgr->OnTableCommitted(tbl_res.value()),
-                         KV("table_id", op.table_id));
+              LogIfError(
+                  LogComp::OPS, LogLevel::WARN,
+                  "text_index_post_commit_refresh_failed",
+                  raw_text_mgr->OnTableCommitted(tbl_res.value(), commit_ts),
+                  KV("table_id", op.table_id));
             }
           }
         }

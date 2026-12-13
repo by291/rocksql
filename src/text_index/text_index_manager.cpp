@@ -847,7 +847,7 @@ Status TextIndexManager::ActivatePrebuiltIndex(
 }
 
 Status TextIndexManager::OnTableCommitted(
-    const std::shared_ptr<const TableCatalogEntry>& table) {
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t commit_ts) {
   if (table == nullptr || storage_ == nullptr || txn_mgr_ == nullptr) {
     return Status::Ok();
   }
@@ -901,6 +901,11 @@ Status TextIndexManager::OnTableCommitted(
         existing != nullptr &&
         existing->artifact_id() == idx.TextArtifactId()) {
       existing->RefreshTable(table, ExtractKeyColIndices(idx));
+      (void)SyncOneIndex(existing);
+      if (commit_ts > 0 && txn_mgr_ != nullptr &&
+          !txn_mgr_->HasTableWritesAfter(table->table_id, commit_ts)) {
+        existing->AdvanceVisibleTs(commit_ts);
+      }
       continue;
     }
 
