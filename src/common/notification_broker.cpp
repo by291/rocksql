@@ -23,29 +23,6 @@
 namespace rocksql {
 namespace {
 
-// Saturating signed delta application onto an unsigned atomic counter so
-// concurrent enqueue/drain/unregister interleavings never underflow below 0.
-void AddSignedSaturating(std::atomic<uint64_t>& counter,
-                         int64_t delta) noexcept {
-  if (delta == 0) {
-    return;
-  }
-  if (delta > 0) {
-    counter.fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
-    return;
-  }
-
-  const uint64_t sub = static_cast<uint64_t>(-(delta + 1)) + 1u;
-  uint64_t cur = counter.load(std::memory_order_relaxed);
-  for (;;) {
-    const uint64_t next = (cur > sub) ? (cur - sub) : 0u;
-    if (counter.compare_exchange_weak(cur, next, std::memory_order_relaxed,
-                                      std::memory_order_relaxed)) {
-      return;
-    }
-  }
-}
-
 struct ChannelPayloadKey {
   std::string_view channel;
   std::string_view payload;
@@ -120,6 +97,21 @@ void NotifyMailbox::Enqueue(NotificationEvent ev, size_t max_messages,
 
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (closed_) {
+      // Session already unregistered while this publisher held a snapshot of
+      // `shared_ptr<NotifyMailbox>`. Ignore cleanly so dead mailboxes never
+      // leak global pending counters or emit spurious overflow logs.
+      if (out_dropped != nullptr) {
+        *out_dropped = 0;
+      }
+      if (out_delta_msgs != nullptr) {
+        *out_delta_msgs = 0;
+      }
+      if (out_delta_bytes != nullptr) {
+        *out_delta_bytes = 0;
+      }
+      return;
+    }
 
     // Evict oldest undelivered events strictly from THIS slow listener's
     // mailbox whenever either the message cap or byte cap would be exceeded.
@@ -190,9 +182,12 @@ uint64_t NotifyMailbox::DrainAll(std::vector<NotificationEvent>* out) {
   return drained_bytes;
 }
 
-void NotifyMailbox::ClearAndCount(uint64_t* out_cleared_msgs,
+void NotifyMailbox::CloseAndClear(uint64_t* out_cleared_msgs,
                                   uint64_t* out_cleared_bytes) {
   std::lock_guard<std::mutex> lk(mu_);
+  closed_ = true;
+  on_notify_ready_ = nullptr;
+  active_subscription_count_.store(0, std::memory_order_release);
   if (out_cleared_msgs != nullptr) {
     *out_cleared_msgs = static_cast<uint64_t>(queue_.size());
   }
@@ -206,6 +201,9 @@ void NotifyMailbox::ClearAndCount(uint64_t* out_cleared_msgs,
 
 void NotifyMailbox::SetWakeupCallback(std::function<void()> cb) {
   std::lock_guard<std::mutex> lk(mu_);
+  if (closed_) {
+    return;
+  }
   on_notify_ready_ = std::move(cb);
 }
 
@@ -224,8 +222,38 @@ NotificationBroker::NotificationBroker(NotificationBrokerConfig config) noexcept
 std::shared_ptr<NotifyMailbox> NotificationBroker::RegisterSession(
     uint32_t pid) {
   auto mailbox = std::make_shared<NotifyMailbox>(pid);
-  std::unique_lock<std::shared_mutex> lk(mu_);
-  sessions_.insert_or_assign(pid, SessionEntry{mailbox, {}});
+  std::shared_ptr<NotifyMailbox> replaced_mailbox;
+  {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    auto it = sessions_.find(pid);
+    if (it != sessions_.end()) {
+      // Detach any stale subscriptions belonging to a replaced duplicate PID
+      // so `channel_subscribers_` and pending counters never leak.
+      replaced_mailbox = std::move(it->second.mailbox);
+      for (const std::string& ch : it->second.channels) {
+        auto cit = channel_subscribers_.find(ch);
+        if (cit != channel_subscribers_.end()) {
+          cit->second.erase(pid);
+          if (cit->second.empty()) {
+            channel_subscribers_.erase(cit);
+          }
+        }
+      }
+      it->second = SessionEntry{mailbox, {}};
+    } else {
+      sessions_.emplace(pid, SessionEntry{mailbox, {}});
+    }
+  }
+
+  if (replaced_mailbox != nullptr) {
+    uint64_t cleared_msgs = 0;
+    uint64_t cleared_bytes = 0;
+    replaced_mailbox->CloseAndClear(&cleared_msgs, &cleared_bytes);
+    if (cleared_msgs > 0 || cleared_bytes > 0) {
+      AdjustPendingCounters(-static_cast<int64_t>(cleared_msgs),
+                            -static_cast<int64_t>(cleared_bytes));
+    }
+  }
   return mailbox;
 }
 
@@ -251,13 +279,12 @@ void NotificationBroker::UnregisterSession(uint32_t pid) {
     sessions_.erase(it);
   }
 
-  // Clear callback and reconcile undrained pending counters strictly outside
-  // `mu_` to uphold the zero-lock-nesting invariant.
+  // Atomically close the mailbox, clear any wakeup hook, and reconcile
+  // undrained pending counters strictly outside `mu_` (zero lock nesting).
   if (removed_mailbox != nullptr) {
-    removed_mailbox->ClearWakeupCallback();
     uint64_t cleared_msgs = 0;
     uint64_t cleared_bytes = 0;
-    removed_mailbox->ClearAndCount(&cleared_msgs, &cleared_bytes);
+    removed_mailbox->CloseAndClear(&cleared_msgs, &cleared_bytes);
     if (cleared_msgs > 0 || cleared_bytes > 0) {
       AdjustPendingCounters(-static_cast<int64_t>(cleared_msgs),
                             -static_cast<int64_t>(cleared_bytes));
@@ -312,6 +339,11 @@ void NotificationBroker::ApplyListenOps(uint32_t pid,
         break;
       }
     }
+  }
+
+  if (entry.mailbox != nullptr) {
+    entry.mailbox->SetSubscriptionCount(
+        static_cast<uint64_t>(entry.channels.size()));
   }
 }
 
@@ -422,9 +454,14 @@ NotifyBrokerStats NotificationBroker::SnapshotStats() const {
       }
     }
   }
-  stats.pending_notifications =
+  const int64_t raw_pending_msgs =
       pending_notifications_.load(std::memory_order_relaxed);
-  stats.pending_bytes = pending_bytes_.load(std::memory_order_relaxed);
+  const int64_t raw_pending_bytes =
+      pending_bytes_.load(std::memory_order_relaxed);
+  stats.pending_notifications =
+      static_cast<uint64_t>(std::max<int64_t>(0, raw_pending_msgs));
+  stats.pending_bytes =
+      static_cast<uint64_t>(std::max<int64_t>(0, raw_pending_bytes));
   stats.total_published = total_published_.load(std::memory_order_relaxed);
   stats.total_delivered = total_delivered_.load(std::memory_order_relaxed);
   stats.total_dropped = total_dropped_.load(std::memory_order_relaxed);
@@ -433,8 +470,12 @@ NotifyBrokerStats NotificationBroker::SnapshotStats() const {
 
 void NotificationBroker::AdjustPendingCounters(int64_t delta_msgs,
                                                int64_t delta_bytes) noexcept {
-  AddSignedSaturating(pending_notifications_, delta_msgs);
-  AddSignedSaturating(pending_bytes_, delta_bytes);
+  if (delta_msgs != 0) {
+    pending_notifications_.fetch_add(delta_msgs, std::memory_order_relaxed);
+  }
+  if (delta_bytes != 0) {
+    pending_bytes_.fetch_add(delta_bytes, std::memory_order_relaxed);
+  }
 }
 
 // =============================================================================

@@ -133,6 +133,13 @@ class BufferedAsyncStream {
   // Flushes `write_buf_` iff `write_buf_.size() >= kWriteFlushThresholdBytes`.
   [[nodiscard]] asio::awaitable<Status> FlushIfAboveThreshold();
 
+  // Non-blocking zero-byte probe returning true if `read_buf_` has unread bytes
+  // or the underlying socket already has inbound data / EOF queued in the
+  // kernel receive buffer. Used by `PgConnection::Serve()` so high-rate
+  // `LISTEN / NOTIFY` floods never starve inbound client commands (`UNLISTEN`,
+  // `Terminate`, queries).
+  [[nodiscard]] bool IsSocketReadableNow() const noexcept;
+
   // Waits without consuming any bytes until `read_buf_` is non-empty or the
   // underlying socket becomes readable (or is cancelled). Used strictly while
   // the session is `IDLE` so asynchronous `NotificationResponse` ('A') wakeups

@@ -1738,6 +1738,3 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
         cleanup.execute("DROP TABLE IF EXISTS e2e_notify_jobs")
 
 
-
-
-

@@ -273,5 +273,108 @@ TEST(NotificationBrokerTest, ConcurrentPublishSubscribeAndStageNotifyStress) {
   EXPECT_EQ(stats.pending_bytes, 0u);
 }
 
+TEST(NotificationBrokerTest,
+     ClosedMailboxRejectsLateEnqueueAndDuplicatePidReconcilesCounters) {
+  NotificationBroker broker;
+
+  // 1. Late enqueue into a mailbox snapshot already closed by
+  //    `UnregisterSession` must no-op with zero counter deltas or wakeups.
+  auto mb = broker.RegisterSession(701);
+  ASSERT_NE(mb, nullptr);
+  std::atomic<int> wakeups{0};
+  mb->SetWakeupCallback(
+      [&]() { wakeups.fetch_add(1, std::memory_order_relaxed); });
+
+  const ListenOp listen_op{ListenOpKind::LISTEN, "ch_close"};
+  broker.ApplyListenOps(701, std::span<const ListenOp>(&listen_op, 1));
+  EXPECT_TRUE(mb->HasActiveSubscriptions());
+
+  const PendingNotify pn{"ch_close", "before-close"};
+  broker.PublishBatch(702, std::span<const PendingNotify>(&pn, 1));
+  EXPECT_EQ(wakeups.load(), 1);
+  EXPECT_EQ(broker.SnapshotStats().pending_notifications, 1u);
+
+  broker.UnregisterSession(701);
+  EXPECT_FALSE(mb->HasActiveSubscriptions());
+  EXPECT_EQ(broker.SnapshotStats().pending_notifications, 0u);
+  EXPECT_EQ(broker.SnapshotStats().pending_bytes, 0u);
+
+  uint64_t dropped = 99;
+  int64_t d_msgs = 99;
+  int64_t d_bytes = 99;
+  mb->Enqueue(NotificationEvent{702, "ch_close", "late-after-close"}, 8192,
+              8u * 1024u * 1024u, &dropped, &d_msgs, &d_bytes);
+  EXPECT_EQ(dropped, 0u);
+  EXPECT_EQ(d_msgs, 0);
+  EXPECT_EQ(d_bytes, 0);
+  EXPECT_EQ(wakeups.load(), 1);
+  EXPECT_FALSE(mb->HasPending());
+
+  // 2. Re-registering an existing PID detaches its stale subscriptions and
+  //    reconciles its undrained pending counters cleanly.
+  auto first_mb = broker.RegisterSession(801);
+  broker.ApplyListenOps(801, std::span<const ListenOp>(&listen_op, 1));
+  broker.PublishBatch(802, std::span<const PendingNotify>(&pn, 1));
+  EXPECT_EQ(broker.SnapshotStats().active_channels, 1u);
+  EXPECT_EQ(broker.SnapshotStats().pending_notifications, 1u);
+
+  auto second_mb = broker.RegisterSession(801);
+  EXPECT_NE(first_mb, second_mb);
+  EXPECT_FALSE(first_mb->HasActiveSubscriptions());
+  EXPECT_FALSE(second_mb->HasActiveSubscriptions());
+
+  auto stats = broker.SnapshotStats();
+  EXPECT_EQ(stats.active_channels, 0u);
+  EXPECT_EQ(stats.active_listeners, 0u);
+  EXPECT_EQ(stats.pending_notifications, 0u);
+  EXPECT_EQ(stats.pending_bytes, 0u);
+
+  broker.UnregisterSession(801);
+}
+
+TEST(NotificationBrokerTest,
+     ConcurrentOutOfOrderDrainAndUnregisterKeepPendingCountersExact) {
+  NotificationBroker broker;
+  std::atomic<bool> stop{false};
+
+  std::thread pub([&]() {
+    int seq = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      const PendingNotify pn{"race_ch", "payload-" + std::to_string(++seq)};
+      broker.PublishBatch(900, std::span<const PendingNotify>(&pn, 1));
+    }
+  });
+
+  // Multiple listeners drain immediately from their wakeup callback (running
+  // BEFORE `PublishBatch` applies its `+delta` to `pending_notifications_`)
+  // and rapidly unregister to stress signed commutative counter accounting.
+  std::vector<std::thread> listeners;
+  for (int t = 0; t < 4; ++t) {
+    listeners.emplace_back([&, t]() {
+      for (int iter = 0; iter < 60; ++iter) {
+        const uint32_t pid = static_cast<uint32_t>(1000 + t * 100 + iter);
+        SessionNotifyState s(pid, &broker);
+        s.SetWakeupCallback([&]() { (void)s.DrainPendingNotifications(); });
+        s.StageOrApplyListen("race_ch");
+        std::this_thread::yield();
+        (void)s.DrainPendingNotifications();
+        s.Shutdown();
+      }
+    });
+  }
+
+  for (auto& l : listeners) {
+    l.join();
+  }
+  stop.store(true, std::memory_order_release);
+  pub.join();
+
+  const auto stats = broker.SnapshotStats();
+  EXPECT_EQ(stats.active_channels, 0u);
+  EXPECT_EQ(stats.active_listeners, 0u);
+  EXPECT_EQ(stats.pending_notifications, 0u);
+  EXPECT_EQ(stats.pending_bytes, 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

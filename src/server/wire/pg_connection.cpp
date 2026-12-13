@@ -200,6 +200,17 @@ struct IdleTimerState {
   bool closed = false;
 };
 
+// Lifetime gate protecting `asio::post(exec, ...)` inside external
+// `LISTEN / NOTIFY` wakeup callbacks invoked outside `NotifyMailbox::mu_`.
+// `PgConnection::Serve()` clears `exec` under `mu` strictly BEFORE exiting so
+// an in-flight publisher thread (e.g. an embedded `Database::CreateSession()`
+// not tracked by `InflightWireTaskTracker`) can never call `asio::post()` on a
+// destroyed `asio::io_context` during disconnect or `PgServer::Stop()`.
+struct NotifyWakeupGate {
+  std::mutex mu;
+  std::optional<asio::any_io_executor> exec;
+};
+
 void ArmLazyIdleTimer(
     const std::shared_ptr<IdleTimerState>& state,
     const std::weak_ptr<wire_async::BufferedAsyncStream>& weak_stream) {
@@ -605,16 +616,24 @@ asio::awaitable<void> PgConnection::Serve(
       });
     }
 
-    // Post an idle-only wakeup onto the connection's reactor executor so
-    // committed `NOTIFY` / `pg_notify` messages wake an `IDLE` listener parked
-    // in `WaitReadable()` and push `'A'` frames immediately without ever
-    // cancelling an in-flight multi-chunk `ReadMessage()`.
+    // Post an idle-only wakeup onto the connection's reactor executor through
+    // `notify_gate` so committed `NOTIFY` / `pg_notify` messages wake an
+    // `IDLE` listener parked in `WaitReadable()` and push `'A'` frames
+    // immediately without ever cancelling an in-flight multi-chunk
+    // `ReadMessage()` or posting onto a destroyed `io_context` after teardown.
+    auto notify_gate = std::make_shared<NotifyWakeupGate>();
+    notify_gate->exec = exec;
     if (auto* notify_state = conn.session_->notify_state();
         notify_state != nullptr) {
       auto mailbox = notify_state->mailbox();
-      notify_state->SetWakeupCallback(
-          [exec, weak_stream, idle_state, mailbox = std::move(mailbox)]() {
-            asio::post(exec, [weak_stream, idle_state, mailbox]() noexcept {
+      notify_state->SetWakeupCallback([notify_gate, weak_stream, idle_state,
+                                       mailbox = std::move(mailbox)]() {
+        std::lock_guard<std::mutex> lk(notify_gate->mu);
+        if (!notify_gate->exec.has_value()) {
+          return;
+        }
+        asio::post(
+            *notify_gate->exec, [weak_stream, idle_state, mailbox]() noexcept {
               if (idle_state->closed || !idle_state->waiting_for_notify ||
                   !mailbox || !mailbox->HasPending()) {
                 return;
@@ -624,19 +643,20 @@ asio::awaitable<void> PgConnection::Serve(
                 s->CancelSocket();
               }
             });
-          });
+      });
     }
 
-    // Clear the terminate and notify callbacks and cancel `idle_state->timer`
-    // BEFORE destroying `conn.session_` so no concurrent `TerminateByPid()` or
-    // `NotificationBroker::Publish()` can invoke a stale wakeup hook and no
-    // 300s idle timer keeps `io_ctx_` alive past connection exit. On normal
-    // exit we offload `session_.reset()` onto `scheduler` (`L0_TXN_CONTROL`)
-    // so `io_thread_` never blocks on RocksDB / `LockManager` / spill teardown;
-    // `cleanup_session` stays as a fallback backstop if an exception unwinds
-    // the coroutine early.
+    // Clear the terminate and notify callbacks, disarm `notify_gate`, and
+    // cancel `idle_state->timer` BEFORE destroying `conn.session_` or
+    // returning from `Serve()` so no concurrent `TerminateByPid()` or
+    // `NotificationBroker::Publish()` can invoke a stale wakeup hook on a
+    // destroyed `io_context`, and no 300s idle timer keeps `io_ctx_` alive
+    // past connection exit. On normal exit we offload `session_.reset()` onto
+    // `scheduler` (`L0_TXN_CONTROL`) so `io_thread_` never blocks on RocksDB /
+    // `LockManager` / spill teardown; `cleanup_session` stays as a fallback
+    // backstop if an exception unwinds the coroutine early.
     {
-      ScopeExit cleanup_session([&conn, idle_state]() noexcept {
+      ScopeExit cleanup_session([&conn, idle_state, notify_gate]() noexcept {
         idle_state->closed = true;
         idle_state->waiting_for_notify = false;
         try {
@@ -649,6 +669,10 @@ asio::awaitable<void> PgConnection::Serve(
           if (conn.session_->notify_state() != nullptr) {
             conn.session_->notify_state()->ClearWakeupCallback();
           }
+        }
+        {
+          std::lock_guard<std::mutex> lk(notify_gate->mu);
+          notify_gate->exec.reset();
         }
         conn.session_.reset();
       });
@@ -700,12 +724,18 @@ asio::awaitable<void> PgConnection::Serve(
         }
 
         // Idle async `LISTEN / NOTIFY` delivery: when the session is `IDLE`
-        // with no unread bytes buffered, park in a zero-byte `WaitReadable()`
-        // probe BEFORE entering `ReadMessage()`. A `NotificationBroker` wakeup
-        // cancels ONLY `WaitReadable()` (never `ReadMessage()`, avoiding any
-        // mid-frame TCP desynchronization on oversized `> 8 KiB` queries).
+        // with no unread bytes buffered AND holds at least one committed
+        // subscription (or already-queued notification), park in a zero-byte
+        // `WaitReadable()` probe BEFORE entering `ReadMessage()`. Non-listening
+        // OLTP connections skip `WaitReadable()` completely for zero overhead,
+        // and inbound client traffic (`IsSocketReadableNow()`) always takes
+        // priority over flushing additional `'A'` frames so sustained publisher
+        // floods never starve `UNLISTEN`, `Terminate`, or queries.
         if (conn.session_->txn_state() == Session::TxnState::IDLE &&
-            !conn.stream_->HasBufferedInput()) {
+            !conn.stream_->HasBufferedInput() &&
+            (conn.session_->HasActiveSubscriptions() ||
+             conn.session_->HasPendingNotifications()) &&
+            !conn.stream_->IsSocketReadableNow()) {
           if (conn.session_->HasPendingNotifications()) {
             if (!co_await conn.FlushPendingNotificationsIfIdle()) {
               conn.disconnect_reason_ =
@@ -722,31 +752,7 @@ asio::awaitable<void> PgConnection::Serve(
           // `HasPendingNotifications()` check and entering `WaitReadable()`.
           if (conn.session_->HasPendingNotifications()) {
             idle_state->waiting_for_notify = false;
-            if (!co_await conn.FlushPendingNotificationsIfIdle()) {
-              conn.disconnect_reason_ =
-                  stop_requested.load(std::memory_order_acquire) ? "shutdown"
-                                                                 : "io_error";
-              break;
-            }
-            continue;
-          }
-
-          const wire_async::WaitReadableStatus wait_st =
-              co_await conn.stream_->WaitReadable();
-          idle_state->waiting_for_notify = false;
-
-          if (stop_requested.load(std::memory_order_acquire)) {
-            conn.disconnect_reason_ = "shutdown";
-            break;
-          }
-          if (conn.session_->activity() &&
-              conn.session_->activity()->IsTerminated()) {
-            co_await conn.EmitTerminationFatalAndAbort();
-            break;
-          }
-          if (wait_st == wire_async::WaitReadableStatus::CANCELLED) {
-            if (idle_state->woken_for_notify) {
-              idle_state->woken_for_notify = false;
+            if (!conn.stream_->IsSocketReadableNow()) {
               if (!co_await conn.FlushPendingNotificationsIfIdle()) {
                 conn.disconnect_reason_ =
                     stop_requested.load(std::memory_order_acquire) ? "shutdown"
@@ -755,12 +761,41 @@ asio::awaitable<void> PgConnection::Serve(
               }
               continue;
             }
-            conn.disconnect_reason_ = "io_error";
-            break;
-          }
-          if (wait_st == wire_async::WaitReadableStatus::ERROR) {
-            conn.disconnect_reason_ = "io_error";
-            break;
+          } else {
+            const wire_async::WaitReadableStatus wait_st =
+                co_await conn.stream_->WaitReadable();
+            idle_state->waiting_for_notify = false;
+
+            if (stop_requested.load(std::memory_order_acquire)) {
+              conn.disconnect_reason_ = "shutdown";
+              break;
+            }
+            if (conn.session_->activity() &&
+                conn.session_->activity()->IsTerminated()) {
+              co_await conn.EmitTerminationFatalAndAbort();
+              break;
+            }
+            if (wait_st == wire_async::WaitReadableStatus::CANCELLED) {
+              if (idle_state->woken_for_notify) {
+                idle_state->woken_for_notify = false;
+                if (!conn.stream_->IsSocketReadableNow()) {
+                  if (!co_await conn.FlushPendingNotificationsIfIdle()) {
+                    conn.disconnect_reason_ =
+                        stop_requested.load(std::memory_order_acquire)
+                            ? "shutdown"
+                            : "io_error";
+                    break;
+                  }
+                  continue;
+                }
+              } else {
+                conn.disconnect_reason_ = "io_error";
+                break;
+              }
+            } else if (wait_st == wire_async::WaitReadableStatus::ERROR) {
+              conn.disconnect_reason_ = "io_error";
+              break;
+            }
           }
         }
 
@@ -845,6 +880,10 @@ asio::awaitable<void> PgConnection::Serve(
         }
         if (conn.session_->notify_state() != nullptr) {
           conn.session_->notify_state()->ClearWakeupCallback();
+        }
+        {
+          std::lock_guard<std::mutex> lk(notify_gate->mu);
+          notify_gate->exec.reset();
         }
         std::unique_ptr<Session> dying_session = std::move(conn.session_);
         co_await RunControlCleanupOnScheduler(

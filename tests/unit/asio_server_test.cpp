@@ -3654,5 +3654,82 @@ TEST(AsioServerTest, ListenNotifyConcurrentOversizedQueryNoWireDesync) {
   listener_srv.join();
 }
 
+TEST(AsioServerTest, ListenNotifyConcurrentPublishDuringDisconnectDoesNotUaf) {
+  ScopedTempDir tmp("listen_notify_disconnect_gate");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  // Continuous embedded publisher hammering `NOTIFY churn` while wire
+  // listeners connect, subscribe, and abruptly disconnect across destroyed
+  // per-connection `io_context` instances (`ServeClientFdForTest`), exercising
+  // `NotifyWakeupGate` teardown safety.
+  std::atomic<bool> stop_pub{false};
+  std::thread pub_thread([&]() {
+    auto pub = db->CreateSession(
+        SessionInitInfo{/*conn_id=*/9400, /*secret_key=*/0, "pub", "rocksql",
+                        "churn_pub", "127.0.0.1", "UTC"});
+    int seq = 0;
+    while (!stop_pub.load(std::memory_order_acquire)) {
+      (void)pub->Execute("NOTIFY churn, 'p" + std::to_string(++seq) + "'");
+    }
+  });
+
+  for (int i = 0; i < 16; ++i) {
+    SocketPairGuard sp;
+    const uint32_t pid = static_cast<uint32_t>(9401 + i);
+    std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], pid); });
+
+    SendStartupV3(sp.fds[0], "churn_listener");
+    DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+    SendSimpleQuery(sp.fds[0], "LISTEN churn");
+
+    // Drain until `ReadyForQuery` (tolerating any interleaved `'A'` frames).
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'Z') {
+        break;
+      }
+    }
+
+    // Half of the iterations exercise `UNLISTEN churn` under sustained
+    // publisher flood (proving inbound client traffic is never starved by `'A'`
+    // pushes); the other half abruptly disconnect with `Terminate` + socket
+    // close while `pub_thread` is actively invoking `wakeup_cb`.
+    if (i % 2 == 0) {
+      SendSimpleQuery(sp.fds[0], "UNLISTEN churn");
+      while (true) {
+        WirePacket pkt;
+        ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+        if (pkt.type == 'Z') {
+          break;
+        }
+      }
+      SendTerminate(sp.fds[0]);
+    } else {
+      SendTerminate(sp.fds[0]);
+      ::close(sp.fds[0]);
+      sp.fds[0] = -1;
+    }
+    srv.join();
+  }
+
+  stop_pub.store(true, std::memory_order_release);
+  pub_thread.join();
+
+  const NotifyStatsSnapshot stats = db->GetNotifyStats();
+  EXPECT_EQ(stats.active_channels, 0u);
+  EXPECT_EQ(stats.active_listeners, 0u);
+  EXPECT_EQ(stats.pending_notifications, 0u);
+  EXPECT_EQ(stats.pending_bytes, 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

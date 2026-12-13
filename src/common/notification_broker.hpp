@@ -136,8 +136,20 @@ class NotifyMailbox {
     return pending_count_.load(std::memory_order_acquire);
   }
 
+  // Lock-free fast-path check indicating whether the owning session holds at
+  // least one committed `LISTEN` subscription. Lets `PgConnection::Serve()`
+  // bypass `WaitReadable()` completely on non-listening `IDLE` OLTP sessions.
+  [[nodiscard]] bool HasActiveSubscriptions() const noexcept {
+    return active_subscription_count_.load(std::memory_order_acquire) > 0;
+  }
+
+  void SetSubscriptionCount(uint64_t count) noexcept {
+    active_subscription_count_.store(count, std::memory_order_release);
+  }
+
   // Appends `ev` to the bounded FIFO queue under `mu_`, dropping oldest
   // undelivered messages if `max_messages` or `max_bytes` would be exceeded.
+  // No-ops cleanly if the mailbox has already been closed by session teardown.
   // Populates delta counters for `NotificationBroker` global accounting and
   // invokes `on_notify_ready_` strictly AFTER releasing `mu_`.
   void Enqueue(NotificationEvent ev, size_t max_messages, size_t max_bytes,
@@ -148,10 +160,12 @@ class NotifyMailbox {
   // estimated bytes drained.
   uint64_t DrainAll(std::vector<NotificationEvent>* out);
 
-  // Discards all queued notifications without delivering them (called on
-  // session teardown) and reports the number of discarded messages and bytes
-  // so `NotificationBroker` pending counters stay exact.
-  void ClearAndCount(uint64_t* out_cleared_msgs, uint64_t* out_cleared_bytes);
+  // Atomically marks the mailbox closed, clears any registered wakeup hook,
+  // resets the subscription count to 0, and discards all queued notifications
+  // (called on session teardown or duplicate-PID replacement). Reports the
+  // discarded message/byte counts so `NotificationBroker` pending counters stay
+  // exact even when concurrent publishers still hold a `shared_ptr` snapshot.
+  void CloseAndClear(uint64_t* out_cleared_msgs, uint64_t* out_cleared_bytes);
 
   // Registers or clears the async connection wakeup hook (`PgConnection` posts
   // onto its `io_context` executor to cancel a zero-byte `WaitReadable()`).
@@ -161,8 +175,10 @@ class NotifyMailbox {
  private:
   uint32_t owner_pid_ = 0;
   std::atomic<size_t> pending_count_{0};
+  std::atomic<uint64_t> active_subscription_count_{0};
 
   mutable std::mutex mu_;
+  bool closed_ = false;
   std::deque<NotificationEvent> queue_;
   size_t queued_bytes_ = 0;
   std::function<void()> on_notify_ready_;
@@ -230,8 +246,11 @@ class NotificationBroker {
                                ankerl::unordered_dense::set<uint32_t>>
       channel_subscribers_;
 
-  std::atomic<uint64_t> pending_notifications_{0};
-  std::atomic<uint64_t> pending_bytes_{0};
+  // Signed atomics ensure commutative exact accounting under out-of-order
+  // concurrent publish/drain/unregister interleavings (`(0 - 1) + 1 == 0`);
+  // `SnapshotStats()` clamps transient negative observations to `0`.
+  std::atomic<int64_t> pending_notifications_{0};
+  std::atomic<int64_t> pending_bytes_{0};
   std::atomic<uint64_t> total_published_{0};
   std::atomic<uint64_t> total_delivered_{0};
   std::atomic<uint64_t> total_dropped_{0};
@@ -262,6 +281,10 @@ class SessionNotifyState {
 
   [[nodiscard]] bool HasPendingNotifications() const noexcept {
     return mailbox_ != nullptr && mailbox_->HasPending();
+  }
+
+  [[nodiscard]] bool HasActiveSubscriptions() const noexcept {
+    return mailbox_ != nullptr && mailbox_->HasActiveSubscriptions();
   }
 
   [[nodiscard]] std::vector<NotificationEvent> DrainPendingNotifications();

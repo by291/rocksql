@@ -19,6 +19,7 @@
 #include "server/wire/pg_wire_async.hpp"
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
@@ -959,6 +960,20 @@ asio::awaitable<Status> BufferedAsyncStream::FlushIfAboveThreshold() {
     co_return Status::Ok();
   }
   co_return co_await Flush();
+}
+
+bool BufferedAsyncStream::IsSocketReadableNow() const noexcept {
+  if (HasBufferedInput()) {
+    return true;
+  }
+  if (!stream_ || !stream_->is_open()) {
+    return false;
+  }
+  struct pollfd pfd{};
+  pfd.fd = stream_->native_handle();
+  pfd.events = POLLIN;
+  const int rc = ::poll(&pfd, 1, 0);
+  return rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
 asio::awaitable<WaitReadableStatus> BufferedAsyncStream::WaitReadable() {

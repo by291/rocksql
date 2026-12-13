@@ -310,6 +310,9 @@ class Session {
   [[nodiscard]] bool HasPendingNotifications() const noexcept {
     return notify_state_ != nullptr && notify_state_->HasPendingNotifications();
   }
+  [[nodiscard]] bool HasActiveSubscriptions() const noexcept {
+    return notify_state_ != nullptr && notify_state_->HasActiveSubscriptions();
+  }
   [[nodiscard]] std::vector<NotificationEvent> DrainPendingNotifications() {
     return (notify_state_ != nullptr)
                ? notify_state_->DrainPendingNotifications()
