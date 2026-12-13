@@ -442,6 +442,8 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/rewrites/constant_folding.cpp
   src/optimizer/rewrites/constraint_rewrites.cpp
   src/optimizer/rewrites/cte_cost_optimizer.cpp
+  src/optimizer/rewrites/dependent_join_pushdown.cpp
+  src/optimizer/rewrites/dependent_join_unnest.cpp
   src/optimizer/rewrites/eager_aggregation.cpp
   src/optimizer/rewrites/in_list_rewrite.cpp
   src/optimizer/rewrites/outer_join_simplify.cpp
@@ -449,7 +451,7 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/rewrites/partitioned_topn.cpp
   src/optimizer/rewrites/predicate_pushdown.cpp
   src/optimizer/rewrites/runtime_filter_pushdown.cpp
-  src/optimizer/rewrites/subquery_decorrelate.cpp
+  src/optimizer/rewrites/subquery_extract.cpp
   src/optimizer/cbo/cost_model_logical.cpp
   src/optimizer/cbo/cost_model_physical.cpp
   src/optimizer/cbo/join_hypergraph.cpp

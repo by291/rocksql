@@ -1799,6 +1799,13 @@ def main() -> int:
             "binder/binder_internal.hpp",
             re.compile(r"binder/[^/]+\.cpp"),
         ),
+        (
+            "optimizer/rewrites/decorrelate_internal.hpp",
+            re.compile(
+                r"optimizer/rewrites/(?:subquery_extract|"
+                r"dependent_join_unnest|dependent_join_pushdown)\.cpp"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
