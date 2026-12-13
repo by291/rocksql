@@ -24,8 +24,8 @@
 #include <string>
 #include <vector>
 
-#include "common/types/jsonb_utils.hpp"
 #include "common/base/status.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"

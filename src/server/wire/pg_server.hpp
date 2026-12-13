@@ -37,8 +37,8 @@
 #include <memory>
 #include <string>
 
-#include "runtime/resource/cooperative_scheduler.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 
 namespace rocksql {
 

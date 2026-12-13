@@ -47,8 +47,8 @@
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
 #include "common/base/hash_utils.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/memory_pool.hpp"
 
 namespace rocksql {
 

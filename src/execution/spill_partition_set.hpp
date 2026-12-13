@@ -19,9 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "runtime/resource/spill_engine.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/spill_telemetry.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

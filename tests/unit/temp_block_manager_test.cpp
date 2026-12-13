@@ -14,8 +14,8 @@
 #include <thread>
 #include <vector>
 
-#include "runtime/resource/spill_engine.hpp"
 #include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

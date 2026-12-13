@@ -29,7 +29,6 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
@@ -40,6 +39,7 @@
 #include "execution/tuple_utils.hpp"
 #include "function/function_registry.hpp"
 #include "planner/physical_expr.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

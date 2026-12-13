@@ -19,9 +19,9 @@
 #include "common/types/value.hpp"
 #include "optimizer/equivalence_class.hpp"
 #include "optimizer/outer_join_simplify.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
-#include "optimizer/planner.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

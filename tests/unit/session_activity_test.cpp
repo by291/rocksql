@@ -22,13 +22,13 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "runtime/observability/blocking_wait_scope.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"
 #include "planner/physical_plan.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"

@@ -28,8 +28,8 @@
 #include <string_view>
 #include <vector>
 
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

@@ -26,14 +26,14 @@
 #include <utility>
 #include <vector>
 
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "function/aggregate_function.hpp"
 #include "planner/physical_expr.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"
 

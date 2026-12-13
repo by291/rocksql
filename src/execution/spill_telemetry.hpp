@@ -12,9 +12,9 @@
 
 #include <cstdint>
 
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "execution/exec_context.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

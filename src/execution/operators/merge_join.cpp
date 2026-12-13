@@ -34,9 +34,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/types/composite_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
-#include "common/types/composite_codec.hpp"
 
 namespace rocksql {
 namespace {

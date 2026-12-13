@@ -15,10 +15,10 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "runtime/observability/logging.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/outer_join_simplify.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql::optimizer_detail {
 namespace {

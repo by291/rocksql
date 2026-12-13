@@ -31,9 +31,9 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"
 

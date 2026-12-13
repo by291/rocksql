@@ -26,8 +26,6 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"
@@ -44,6 +42,8 @@
 #include "function/function_registry.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"
 #include "server/cli_config.hpp"

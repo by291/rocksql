@@ -40,8 +40,8 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog_test_helpers.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/ssi_manager.hpp"

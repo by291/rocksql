@@ -12,9 +12,9 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"

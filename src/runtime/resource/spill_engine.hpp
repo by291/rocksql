@@ -67,8 +67,8 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/memory_pool.hpp"
 
 namespace rocksql {
 

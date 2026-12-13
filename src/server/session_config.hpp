@@ -28,11 +28,11 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/observability/session_activity.hpp"
+#include "common/base/sql_enums.hpp"
 #include "common/types/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "common/base/sql_enums.hpp"
+#include "runtime/observability/session_activity.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

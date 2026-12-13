@@ -31,11 +31,11 @@
 
 #include "binder/bound_stmt.hpp"
 #include "common/base/status.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/ast.hpp"
 #include "planner/physical_plan.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "server/session.hpp"
 #include "server/txn_statement_scope.hpp"
 #include "txn/txn.hpp"

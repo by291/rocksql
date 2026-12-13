@@ -52,10 +52,10 @@
 #include <variant>
 #include <vector>
 
-#include "runtime/observability/logging.hpp"
 #include "common/base/scope_exit.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/text_utils.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

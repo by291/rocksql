@@ -26,9 +26,9 @@
 
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql {

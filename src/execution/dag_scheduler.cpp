@@ -20,11 +20,11 @@
 #include <utility>
 #include <vector>
 
+#include "execution/operators/dml_operators.hpp"
 #include "runtime/observability/blocking_wait_scope.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
 #include "runtime/observability/flight_recorder.hpp"
 #include "runtime/observability/logging.hpp"
-#include "execution/operators/dml_operators.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 
 namespace rocksql {
 

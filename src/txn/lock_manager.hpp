@@ -90,8 +90,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/hash_utils.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "txn/lock_mode.hpp"
 
 namespace rocksql {

@@ -45,18 +45,18 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/resource/memory_pool.hpp"
+#include "common/base/sql_enums.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/lock_mode.hpp"
-#include "common/base/sql_enums.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {

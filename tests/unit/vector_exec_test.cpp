@@ -17,10 +17,10 @@
 #include <string_view>
 #include <vector>
 
-#include "planner/physical_expr.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/chunk_utils.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/type_traits.hpp"

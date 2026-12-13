@@ -25,8 +25,6 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "ddl/ddl_context.hpp"
@@ -34,6 +32,8 @@
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "parser/parser.hpp"
+#include "runtime/observability/session_activity.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"

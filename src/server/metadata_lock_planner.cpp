@@ -25,10 +25,10 @@
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "parser/ast.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 

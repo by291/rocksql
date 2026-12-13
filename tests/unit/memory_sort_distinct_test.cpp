@@ -33,16 +33,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "catalog/catalog_types.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "execution/tuple_utils.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/hash_table.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"
-#include "catalog/catalog_types.hpp"
-#include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
-#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 namespace {

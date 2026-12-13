@@ -24,9 +24,9 @@
 //     any unconsumed residual filter columns.
 // =============================================================================
 
+#include "optimizer/index_selection_internal.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/index_selection_internal.hpp"
 
 #include <algorithm>
 #include <cmath>

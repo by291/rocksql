@@ -15,9 +15,9 @@
 #include <system_error>
 #include <utility>
 
+#include "common/base/text_utils.hpp"
 #include "runtime/observability/blocking_wait_scope.hpp"
 #include "runtime/observability/logging.hpp"
-#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 namespace {

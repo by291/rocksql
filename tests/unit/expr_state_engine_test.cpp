@@ -26,11 +26,12 @@
 #include <utility>
 #include <vector>
 
-#include "planner/physical_expr.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/types/type.hpp"
+#include "common/types/value.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
@@ -39,10 +40,9 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
-#include "common/types/value.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/data_chunk.hpp"
-#include "execution/exec_context.hpp"
-#include "execution/expression_executor.hpp"
 #include "runtime/vector/vector.hpp"
 
 namespace rocksql {

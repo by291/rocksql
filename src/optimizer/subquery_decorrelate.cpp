@@ -50,10 +50,10 @@
 //         lower to streaming `PhysicalDependentJoinNode`.
 // =============================================================================
 
-#include "optimizer/optimizer.hpp"
-#include "optimizer/optimizer_internal.hpp"
 #include "optimizer/correl_analysis.hpp"
 #include "optimizer/expr_properties.hpp"
+#include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_internal.hpp"
 
 #include <algorithm>
 #include <cstdint>

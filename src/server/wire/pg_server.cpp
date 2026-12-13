@@ -62,9 +62,9 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
 #include "common/base/scope_exit.hpp"
 #include "runtime/observability/session_activity.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"

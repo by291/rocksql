@@ -22,8 +22,8 @@
 #include <thread>
 #include <vector>
 
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/memory_pool.hpp"
 
 namespace rocksql {
 namespace {

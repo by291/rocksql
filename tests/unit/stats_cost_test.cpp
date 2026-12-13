@@ -19,9 +19,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/cost_model.hpp"

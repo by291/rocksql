@@ -16,9 +16,9 @@
 #include <string_view>
 
 #include "common/base/status.hpp"
+#include "optimizer/physical_lowering_helpers.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "planner/logical_plan.hpp"
-#include "optimizer/physical_lowering_helpers.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql::physical_opt_detail {

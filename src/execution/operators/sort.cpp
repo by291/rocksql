@@ -42,10 +42,10 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
+#include "execution/pipeline.hpp"
 #include "runtime/observability/flight_recorder.hpp"
 #include "runtime/observability/logging.hpp"
-#include "execution/pipeline.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 
 namespace rocksql {
 namespace {

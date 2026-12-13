@@ -30,9 +30,9 @@
 #include <string_view>
 #include <vector>
 
-#include "runtime/resource/spill_engine.hpp"
 #include "common/base/scan_direction.hpp"
 #include "common/base/status.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

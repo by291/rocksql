@@ -30,10 +30,10 @@
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
 #include "columnar/table_scan_session.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/vector.hpp"
 
 namespace rocksql {

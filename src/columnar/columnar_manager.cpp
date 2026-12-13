@@ -17,9 +17,9 @@
 
 #include "catalog/catalog.hpp"
 #include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "runtime/resource/cooperative_scheduler.hpp"
 #include "runtime/resource/memory_pool.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn_manager.hpp"

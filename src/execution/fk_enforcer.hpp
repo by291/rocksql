@@ -49,11 +49,11 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "planner/physical_expr.hpp"
+#include "runtime/resource/memory_pool.hpp"
 
 namespace rocksql {
 

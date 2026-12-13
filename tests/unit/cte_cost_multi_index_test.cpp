@@ -26,18 +26,18 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "optimizer/cte_cost_optimizer.hpp"
-#include "txn/txn_manager.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
 #include "planner/logical_plan.hpp"
-#include "optimizer/planner.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {

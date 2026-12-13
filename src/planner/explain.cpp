@@ -18,10 +18,10 @@
 #include <utility>
 #include <vector>
 
-#include "planner/physical_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "planner/physical_expr_visitor.hpp"
 
 namespace rocksql {
 namespace {

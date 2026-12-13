@@ -20,9 +20,9 @@
 //     one `SpillableStageGroup` token across coordinator and workers.
 // =============================================================================
 
+#include "execution/functions/builtin_kernels.hpp"
 #include "execution/operators/window_operator.hpp"
 #include "runtime/observability/logging.hpp"
-#include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
 #include <cstddef>

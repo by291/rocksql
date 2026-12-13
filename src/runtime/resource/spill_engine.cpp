@@ -20,8 +20,6 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <lz4.h>
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
 #include <unistd.h>
 #include <zstd.h>
 
@@ -38,6 +36,8 @@
 #include <utility>
 
 #include "common/base/binary_codec.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 namespace {

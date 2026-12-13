@@ -78,16 +78,16 @@
 #include <string_view>
 #include <vector>
 
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "planner/logical_plan.hpp"
+#include "runtime/observability/session_activity.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"

@@ -29,9 +29,9 @@
 #include <memory>
 #include <mutex>
 
+#include "runtime/observability/session_activity.hpp"
 #include "runtime/resource/cooperative_scheduler.hpp"
 #include "runtime/resource/memory_pool.hpp"
-#include "runtime/observability/session_activity.hpp"
 
 namespace rocksql {
 

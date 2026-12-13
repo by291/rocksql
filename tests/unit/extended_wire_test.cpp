@@ -37,11 +37,11 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "server/database.hpp"
+#include "server/session.hpp"
 #include "server/wire/pg_server.hpp"
-#include "server/wire/wire_codec.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
-#include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "wire_test_utils.hpp"
 
 using namespace rocksql;

@@ -36,8 +36,8 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

@@ -27,12 +27,12 @@
 #include <tuple>
 #include <vector>
 
-#include "runtime/resource/cooperative_scheduler.hpp"
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "execution/operators/join_operators.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/hash_table.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"

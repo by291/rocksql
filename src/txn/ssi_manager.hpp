@@ -65,9 +65,9 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
+#include "runtime/observability/session_activity.hpp"
 
 namespace rocksql {
 

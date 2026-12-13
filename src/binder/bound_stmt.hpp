@@ -20,10 +20,10 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/base/sql_enums.hpp"
 #include "function/table_function.hpp"
 #include "parser/ast.hpp"
 #include "txn/lock_mode.hpp"
-#include "common/base/sql_enums.hpp"
 
 namespace rocksql {
 

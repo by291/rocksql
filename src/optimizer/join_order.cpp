@@ -47,14 +47,14 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/join_hypergraph.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 namespace {

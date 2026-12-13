@@ -36,9 +36,9 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "runtime/observability/logging.hpp"
 #include "common/types/value_compare.hpp"
 #include "execution/expression_executor.hpp"
+#include "runtime/observability/logging.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/vector.hpp"
 #include "storage/key_codec.hpp"

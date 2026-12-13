@@ -37,11 +37,11 @@
 #include <rocksdb/table_properties.h>
 
 #include "catalog/catalog.hpp"
-#include "runtime/observability/blocking_wait_scope.hpp"
 #include "common/base/config.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "runtime/resource/cooperative_scheduler.hpp"
 #include "runtime/resource/memory_pool.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "runtime/resource/workload_budget.hpp"
 #include "server/cli_config.hpp"
 #include "server/concurrency_policy.hpp"

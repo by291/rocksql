@@ -31,9 +31,9 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/vector/data_chunk.hpp"
 #include "runtime/vector/hash_table.hpp"
 #include "runtime/vector/tuple_data_collection.hpp"

@@ -30,10 +30,10 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "common/types/timezone.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "server/concurrency_policy.hpp"
 #include "txn/txn.hpp"
 
