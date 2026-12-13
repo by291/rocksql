@@ -138,13 +138,14 @@ target_link_libraries(rocksql_common
     zstd::libzstd
 )
 
-# 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, storage perf.
+# 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, scan predicates, storage perf.
 add_library(rocksql_storage STATIC
   src/storage/rocks_engine.cpp
   src/storage/storage_access.cpp
   src/storage/storage_perf.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+  src/storage/scan_predicate.cpp
 )
 target_compile_options(rocksql_storage PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_storage
@@ -240,7 +241,6 @@ add_library(rocksql_columnar STATIC
   src/columnar/pax_segment_reader.cpp
   src/columnar/pax_segment_writer.cpp
   src/columnar/segment_delete_map.cpp
-  src/columnar/table_scan_session.cpp
 )
 target_include_directories(rocksql_columnar
   SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"

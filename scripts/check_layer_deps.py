@@ -409,6 +409,7 @@ def main() -> int:
 
     # 2f. Lower-layer acyclic boundaries enforced at header level:
     #       storage/ -> common/{base,types,observability}/ only
+    #                   (+ common/vector/ strictly in storage/scan_predicate.*)
     #       txn/     -> common/{base,types,observability,resource}/, storage/ only
     #       catalog/ -> common/{base,types,observability,resource}/, storage/, txn/ only
     lower_layer_rules = [
@@ -440,13 +441,22 @@ def main() -> int:
             },
         ),
     ]
+    storage_vector_allowlist = {
+        "storage/scan_predicate.hpp",
+        "storage/scan_predicate.cpp",
+    }
     for layer, allowed_mods in lower_layer_rules:
         upward = sorted(
             f"{rel} -> {inc}"
             for rel, incs in memo_local.items()
             if rel.startswith(f"{layer}/")
             for inc in incs
-            if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in allowed_mods
+            if module_of(inc) in DOMAIN_MODULES
+            and module_of(inc) not in allowed_mods
+            and not (
+                rel in storage_vector_allowlist
+                and module_of(inc) in {"common/resource", "common/vector"}
+            )
         )
         if upward:
             failures.append(f"src/{layer}/ has upward includes: {upward}")

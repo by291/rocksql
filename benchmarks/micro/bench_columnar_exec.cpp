@@ -41,7 +41,7 @@
 #include "columnar/pax_format.hpp"
 #include "columnar/pax_segment_reader.hpp"
 #include "columnar/pax_segment_writer.hpp"
-#include "columnar/table_scan_session.hpp"
+#include "storage/scan_predicate.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/expr_enums.hpp"
 #include "common/base/status.hpp"

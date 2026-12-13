@@ -1,5 +1,5 @@
 // =============================================================================
-// columnar/table_scan_session.cpp — Pushed Predicate Encoding & Vector Filter
+// storage/scan_predicate.cpp — Pushed Predicate Encoding & Vector Filter
 // =============================================================================
 //
 // Implements:
@@ -7,9 +7,11 @@
 //     non-NULL MemComparable bound encoding via `KeyCodec::EncodeValueAsc`.
 //   - `EvalPushedPredicateOnVector`: fast native single-column predicate
 //     evaluation over RockSQL `Vector`s for Mini-Block Late Materialization.
+//   - `EvalPushedPredicateOnRow`: zero-allocation row-level predicate
+//     evaluation for RowStore Stage-1 inline filtering.
 // =============================================================================
 
-#include "columnar/table_scan_session.hpp"
+#include "storage/scan_predicate.hpp"
 
 #include <algorithm>
 #include <cassert>
