@@ -30,14 +30,14 @@ The goal of this project is to restore an **immediately intuitive module map and
 - **Intuitive 1-to-1 conceptual-to-directory mapping**: Every top-level directory under `src/` has one unambiguous purpose; opening a directory immediately shows its cohesive sub-layers.
 - **Strictly preserved & strengthened compile-time firewalls**: Maintain `0 SCCs` across the CMake static library DAG, preserve `execution` isolation from `binder`/`parser`/`optimizer`/`logical_plan`, preserve strict Pimpl/PRIVATE isolation of third-party dependencies (`RocksDB`, `Protobuf`, `libpg-query`, `asio`, `CLI11`, `simdjson`, `re2`), and eliminate `parser -> catalog/txn` upward header includes.
 - **Unified, symmetric table scan layer (`src/execution/scan/`) + pure `storage/scan_predicate`**: Extract format-agnostic `PushedColumnPredicate` and `PushedRuntimeFilter` into `src/storage/scan_predicate.{hpp,cpp}` (keeping `src/columnar/` 100% pure PAX storage + replication + compaction), and place `TableScanSession`, `RowStoreScanSession` (zero `columnar/` includes), `ColumnarScanSession`, and `range_split` symmetrically side-by-side under `src/execution/scan/` with zero extra micro-libraries.
-- **Co-located built-in functions (`src/function/`)**: Gather `registry/`, `bind/`, and `kernels/` under `src/function/` while keeping strict compile-time separation between `bind` and `kernels`.
+- **Self-contained built-in functions (`src/function/`)**: Unify metadata, AST-free signature resolution (`FunctionBindInput`/`FunctionBindResult` + `FuncArgHintFn`), and `FunctionContext`-decoupled vectorized evaluation directly inside `rocksql_function` (`src/function/builtins/*.cpp`), eliminating three-way split registration (`src/binder/functions/`, `src/execution/functions/`, `builtin_function_metadata.cpp`) and keeping `FunctionRegistry::Instance()` 100% immutable after single-shot initialization.
 - **Clean layered `common/` foundation**: Unify stateless primitives and shared runtime foundations under one top-level `src/common/` with three cohesive subdirectories (`base/`, `types/`, `vector/`) plus flat engine runtime services (`logging`, `flight_recorder`, `engine_telemetry`, `session_activity`, `blocking_wait_scope`, `memory_pool`, `workload_budget`, `cooperative_scheduler`, `spill_engine`, `sorted_spill_file`), compiled as one cohesive `rocksql_common` static library while `scripts/check_layer_deps.py` enforces 5-tier internal acyclicity and strict third-party header confinement.
 - **Clear `plan/` IR vs structured `optimizer/`, `execution/`, and `server/`**: Separate pure Plan IR (`src/plan/`) from planning/optimization passes (`src/optimizer/`), and add clean internal sub-layers to `optimizer/`, `execution/`, and `server/`.
 - **God-file decomposition + permanent anti-rot guardrails**: Split all 18 files ≥ 2,500 lines into cohesive translation units (target ≤ 1,200 lines, hard ceiling ≤ 1,500 lines), and add an automated per-file line-count ratchet in `scripts/check_layer_deps.py` covering the entire repository so code rot cannot creep back.
 
 ### Non-Goals
 - **No behavioral, SQL, wire-protocol, or on-disk format changes**: RocksDB CF layouts, Protobuf schemas (`catalog.proto`, `columnar.proto`), PAX file formats, SQL semantics, and GUC names remain byte-for-byte compatible.
-- **No relaxation of `binder` ↔ `execution` compile isolation**: Built-in functions intentionally keep their 3-part registration (`metadata`, `bind`, `kernels`) to preserve fast incremental builds and isolated execution unit tests.
+- **Strict `binder` ↔ `execution` compile isolation**: Built-in functions live in `rocksql_function` directly above `rocksql_catalog` with zero `parser/`, `binder/`, `planner/`, `optimizer/`, or `execution/` dependencies, preserving fast incremental builds and isolated execution unit tests without needing three-way split registration.
 - **No big-bang split of all 61 files ≥ 1,500 lines in Batch 1**: Batch 1 splits all 18 files ≥ 2,500 lines. The remaining 43 files between 1,500 and 2,499 lines are locked under a strict non-growth ratchet table in `check_layer_deps.py` for Batch 2 follow-ups.
 - **No rewrite of `benchmarks/` harness logic** beyond updating `#include` paths and CMake link targets where needed.
 
@@ -118,10 +118,15 @@ src/
 │                                  #   delta_store, manifest, replica, manager (NO scan session, NO execution)
 │   └── proto/                     #   columnar.proto
 │
-├── function/                      # All built-in SQL functions under one roof (compile-isolated sub-layers)
-│   ├── registry/                  #   FunctionRegistry, Scalar/Aggregate/Table/Window descriptors, metadata
-│   ├── bind/                      #   builtin_binders + *_bind.cpp (compiled with binder; 0 execution deps)
-│   └── kernels/                   #   builtin_kernels + *_kernels.cpp (compiled with execution; 0 binder deps)
+├── function/                      # Self-contained built-in SQL functions (100% immutable FunctionRegistry)
+│   ├── function_context.hpp       #   Execution-free runtime context (Catalog, Txn, TimeZone, SequenceState, hooks)
+│   ├── function_bind.{hpp,cpp}    #   AST-free bind contract (FunctionBindInput/Result, FuncArgHintFn, helpers)
+│   ├── eval_helpers.{hpp,cpp}     #   Reusable vectorized scalar row loops & constant-row evaluators
+│   ├── {scalar,aggregate,table}_function.hpp & function_registry.{hpp,cpp}
+│   └── builtins/                  #   Cohesive per-domain self-contained modules (metadata + resolve + eval, <= 1,500 LOC)
+│       ├── math.cpp, string.cpp, bytea_uuid.cpp, datetime.cpp, datetime_construct.cpp
+│       ├── jsonb.cpp, sequence.cpp, pg_catalog.cpp, struct.cpp, array_ops.cpp, array_funcs.cpp, table.cpp
+│       └── agg_numeric.cpp, agg_ordered.cpp, agg_collection.cpp (private *_internal.hpp + builtin_registration.hpp)
 │
 ├── parser/                        # Pure PostgreSQL SQL syntax parser (libpg-query Pimpl) + AST (0 catalog/txn deps)
 ├── binder/                        # Name/type resolution, BoundStmt/BoundExpr IR, parsed_expr_cache
@@ -178,25 +183,25 @@ src/
 ```text
 rocksql_common  (common/*; PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
   ├── rocksql_parser          (PRIVATE: libpg-query)
-  ├── rocksql_function        (src/function/registry/)
   └── rocksql_storage         (PRIVATE: RocksDB; includes storage/scan_predicate.cpp)
         └── rocksql_txn
               └── rocksql_catalog (PRIVATE: protobuf)
                     ├── rocksql_columnar      (PRIVATE: protobuf, lz4, zstd)
-                    ├── rocksql_physical_plan (+ rocksql_function; src/plan/physical/)
-                    │     └── rocksql_execution (+ rocksql_columnar; includes execution/scan/* + function/kernels/*)
-                    └── rocksql_binder        (+ rocksql_parser, rocksql_function; includes function/bind/*)
-                          └── rocksql_logical_plan (+ rocksql_physical_plan; src/plan/logical/)
-                                └── rocksql_optimizer (src/optimizer/*)
-                                      └── rocksql_ddl (+ rocksql_execution)
-                                            └── rocksql_engine (src/server/engine/*)
-                                                  └── rocksql_server (src/server/wire/*; PRIVATE: CLI11, asio)
+                    └── rocksql_function      (src/function/* + src/function/builtins/*; 0 parser/binder/execution deps)
+                          ├── rocksql_physical_plan (src/plan/physical/)
+                          │     └── rocksql_execution (+ rocksql_columnar; includes execution/scan/*)
+                          └── rocksql_binder        (+ rocksql_parser)
+                                └── rocksql_logical_plan (+ rocksql_physical_plan; src/plan/logical/)
+                                      └── rocksql_optimizer (src/optimizer/*)
+                                            └── rocksql_ddl (+ rocksql_execution)
+                                                  └── rocksql_engine (src/server/engine/*)
+                                                        └── rocksql_server (src/server/wire/*; PRIVATE: CLI11, asio)
 ```
 
 **Key DAG Invariants Verified Against Current Codebase:**
 1. **`blocking_wait_scope` placement**: `session_activity.cpp` includes `blocking_wait_scope.hpp`, and `blocking_wait_scope` has zero internal dependencies. Placing `blocking_wait_scope` in `rocksql_runtime_obs` (or `rocksql_common/base`) keeps `observability -> resource -> vector` 100% acyclic. **Builder call**: keep `blocking_wait_scope.{hpp,cpp}` in `runtime/observability/` (or `common/base/`), whichever reads cleanest, with zero upward includes.
 2. **`scan_api` → `columnar` → `scan` symmetry**: Nothing inside `src/columnar/` includes `columnar_scan_session.hpp`; only `pax_codec.hpp` and `pax_segment_reader.hpp` include `table_scan_session.hpp` (for `PushedColumnPredicate`). Splitting `rocksql_scan_api` (contract) below `rocksql_columnar` and `rocksql_scan` (both `RowStoreScanSession` and `ColumnarScanSession`) above `rocksql_columnar` gives 100% physical symmetry inside `src/scan/` with `0 SCCs`.
-3. **`function/` single directory, strict firewall (Builder-check call)**: `src/function/registry/` compiles as `rocksql_function`; `src/function/bind/` compiles inside `rocksql_binder` (zero `execution` / `plan` deps); `src/function/kernels/` compiles inside `rocksql_execution` (zero `binder` / `parser` / `optimizer` deps). In `scripts/check_layer_deps.py`, Tarjan SCC runs at the CMake static-library boundary (so `function/bind` is part of the `rocksql_binder` SCC node and `function/kernels` is part of the `rocksql_execution` SCC node, preserving lazy `EnsureBuiltinFunction{Binders,Kernels}Registered()` bootstrap calls with zero behavioral change), while separate directional firewall checks strictly enforce isolation across `function/registry`, `function/bind`, and `function/kernels`.
+3. **Self-contained `src/function/` (`rocksql_function`, completed)**: Every built-in SQL scalar (121), aggregate (10), and table-valued (2) function defines its metadata, optional pre-bind `arg_hint`, AST-free `resolve`, and `FunctionContext`-decoupled vectorized `eval`/lifecycle directly inside `src/function/builtins/*.cpp`, linked strictly above `rocksql_catalog` with zero `parser/`, `binder/`, `planner/`, `optimizer/`, `execution/`, `<rocksdb/...>`, or `<asio/...>` includes. `FunctionRegistry::Instance()` initializes and validates every built-in once and is 100% immutable thereafter; `src/binder/functions/`, `src/execution/functions/`, and `builtin_function_metadata.cpp` are permanently retired and enforced absent by `scripts/check_layer_deps.py` Rule 2u.
 4. **`rocksql_engine` vs `rocksql_server`**: Splitting `src/server/engine/` (`rocksql_engine`, zero `asio`/`CLI11`) from `src/server/wire/` (`rocksql_server`, private `asio`/`CLI11`) means embedded-DB tests and `rocksql_engine_unit_tests` never link `asio` or wire code.
 
 ---
@@ -266,7 +271,7 @@ Clean up misplaced tests across the 5 unit test binaries while keeping the same 
 | 4 | `binder/bind_select.cpp` | 3,493 | `bind_from_join.cpp` (FROM, table functions, joins), `bind_cte.cpp` (CTE & `WITH RECURSIVE` validation), `bind_select.cpp` (SELECT phases, grouping/having/window/limit, `FOR UPDATE/SHARE`, entrypoints) |
 | 5 | `txn/txn_manager.cpp` | 3,353 | `txn_manager.cpp` (lifecycle, timestamp oracle, watermark, txn start/abort), `txn_commit_pipeline.cpp` (Stage-1 queue drain/validate/encode, Stage-2 coalesced `SyncWAL`, Stage-3 ordered publication) + `txn_manager_internal.hpp` |
 | 6 | `optimizer/subquery_decorrelate.cpp` | 3,133 | `rewrites/subquery_extract.cpp` (Phase A: expression subquery extraction), `rewrites/dependent_join_unnest.cpp` (Phase B: Case 0/1/general unnesting & public pass) + `rewrites/decorrelate_internal.hpp` |
-| 7 | `execution/functions/aggregate_kernels.cpp` | 3,109 | `function/kernels/agg_numeric_kernels.cpp` (COUNT, SUM, AVG), `function/kernels/agg_ordered_kernels.cpp` (MIN, MAX, BOOL_AND/OR, ANY_VALUE), `function/kernels/agg_collection_kernels.cpp` (STRING_AGG, ARRAY_AGG, compact spill serialization) |
+| 7 | `execution/functions/aggregate_kernels.cpp` *(Resolved)* | 3,109 | `function/builtins/agg_numeric.cpp` (COUNT, SUM, AVG; 1,494 LOC), `function/builtins/agg_ordered.cpp` (MIN, MAX, BOOL_AND/OR, ANY_VALUE; 1,156 LOC), `function/builtins/agg_collection.cpp` (STRING_AGG, ARRAY_AGG, compact spill serialization; 646 LOC) + private `agg_internal.hpp` (94 LOC) |
 | 8 | `columnar/pax_codec.cpp` | 3,066 | `pax_bitpack.cpp` (endian, tight bit-packing, outer LZ4/ZSTD compression), `pax_encoder.cpp` (plain/RLE/dict encoding & mini-block encoder), `pax_decoder.cpp` (dense-index mapping, hoisted & general decoders, Protobuf enum mapping) + `pax_codec_internal.hpp` |
 | 9 | `runtime/tuple_data_collection.cpp` | 3,043 | `runtime/vector/row_layout.cpp` (row layout computation, scatter/gather encoding), `runtime/vector/tuple_data_collection.cpp` (block allocation, append, chunk/partition iteration, spill integration) |
 | 10 | `storage/rocks_engine.cpp` | 3,009 | `rocks_engine_lifecycle.cpp` (Pimpl `Impl`, logger/event bridge, open/close, compaction/telemetry), `rocks_engine_io.cpp` (plain CF, UDT point/batch/range reads, WriteBatch, SST split keys & range sizing) + `rocks_engine_internal.hpp` |
@@ -294,10 +299,10 @@ Each phase is executed sequentially so the repository stays green and reviewable
    - Create `src/scan/` with `rocksql_scan_api` (`table_scan_session`) and `rocksql_scan` (`row_store_scan_session`, `columnar_scan_session`, `range_split`, `row_decoder`).
    - Update `PhysicalSeqScan` and tests; tighten `check_layer_deps.py` (0 `execution/` deps in `scan/`, 0 `columnar/` includes in `row_store_scan_session`).
    - Gate: `check_layer_deps.py` + full build + `ctest -LE e2e` + ASan/TSan smoke on scan/columnar/HTAP tests.
-3. **Phase 3 — Co-Located `src/function/{registry,bind,kernels}`**:
-   - Move `src/function/*` → `src/function/registry/`, `src/binder/functions/*` → `src/function/bind/`, `src/execution/functions/*` → `src/function/kernels/`.
-   - Keep `bind/` compiled in `rocksql_binder` and `kernels/` compiled in `rocksql_execution`; update `check_layer_deps.py` with sub-module firewall rules for `function/{registry,bind,kernels}`.
-   - Gate: `check_layer_deps.py` + full build + `ctest -LE e2e`.
+3. **Self-Contained `src/function/` Subsystem *(Completed)***:
+   - Introduced `FunctionContext` (zero `execution/` deps), AST-free `FunctionBindInput` / `FunctionBindResult` + `FuncArgHintFn` (zero `parser/`/`binder/` deps), and `eval_helpers`.
+   - Unified all 133 built-in SQL functions into cohesive files under `src/function/builtins/` (each < 1,500 LOC), decomposing God File #7 (`aggregate_kernels.cpp`, 3,109 LOC) into `agg_numeric.cpp`, `agg_ordered.cpp`, and `agg_collection.cpp`.
+   - Locked `FunctionRegistry::Instance()` as 100% immutable after single-shot initialization, retired `src/binder/functions/`, `src/execution/functions/`, and `builtin_function_metadata.cpp`, and enforced isolation + private header confinement in `scripts/check_layer_deps.py`.
 4. **Phase 4 — `src/plan/` IR, Structured `src/optimizer/`, `src/execution/`, and `src/server/{engine,wire}`**:
    - Rename `src/planner/` → `src/plan/{physical,logical}/`; organize `src/optimizer/{analysis,rewrites,cbo,physical}/`, `src/execution/{pipeline,expr,operators/{scan,basic,join,agg,window,dml},fk,stats}/`, and `src/server/{engine,wire}/` (`rocksql_engine` + `rocksql_server`).
    - Clean up misplaced unit tests in `CMakeLists.txt` (remove needless `asio` dependencies).
