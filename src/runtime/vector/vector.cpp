@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/vector.cpp — Columnar Vector, StringHeap & Slice Implementation
+// runtime/vector/vector.cpp — Columnar Vector, StringHeap & Slice Implementation
 // =============================================================================
 
 #include "runtime/vector/vector.hpp"

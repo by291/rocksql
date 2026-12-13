@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/config.hpp — Engine & Server Configuration
+// common/base/config.hpp — Engine & Server Configuration
 // =============================================================================
 //
 // Centralizes the runtime knobs passed into `Database::Open`, `InitLogging`,

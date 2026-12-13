@@ -1306,7 +1306,7 @@ struct UpdateAssignment {
 // Unbound `ON CONFLICT [ (arbiter_columns...) | ON CONSTRAINT constraint_name ]
 //  DO { NOTHING | UPDATE SET assignments... [WHERE where_clause] }` clause.
 // (`OnConflictAction` is imported via `parser/ast_enums.hpp` from
-// `common/expr_enums.hpp`.)
+// `common/base/expr_enums.hpp`.)
 struct OnConflictClause {
   OnConflictAction action = OnConflictAction::NONE;
   std::vector<std::string> arbiter_columns;

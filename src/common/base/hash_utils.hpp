@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/hash_utils.hpp — SIMD XXH3 Byte Hashing & Transparent String Hash
+// common/base/hash_utils.hpp — SIMD XXH3 Byte Hashing & Transparent String Hash
 // =============================================================================
 //
 // Centralizes fast, high-avalanche 64-bit hashing (`XXH3_64bits_withSeed`) and

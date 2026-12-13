@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/table_stats_delta.hpp — Post-Commit Per-Table Stats Delta Payload
+// common/base/table_stats_delta.hpp — Post-Commit Per-Table Stats Delta Payload
 // =============================================================================
 //
 // Defines `TableCommitStatsDelta`, the lightweight per-table summary produced

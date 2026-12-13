@@ -1,5 +1,5 @@
 // =============================================================================
-// common/blocking_wait_scope.cpp — Thread-Local Blocking Wait Hook State
+// runtime/observability/blocking_wait_scope.cpp — Thread-Local Blocking Wait Hook State
 // =============================================================================
 //
 // Houses the per-thread `BlockingWaitHooks` table and re-entrant nesting depth

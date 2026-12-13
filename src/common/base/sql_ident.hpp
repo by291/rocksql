@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/sql_ident.hpp — PostgreSQL Qualified Identifier Parsing Helpers
+// common/base/sql_ident.hpp — PostgreSQL Qualified Identifier Parsing Helpers
 // =============================================================================
 //
 // Centralizes PostgreSQL `[schema.]name` identifier parsing (ASCII whitespace

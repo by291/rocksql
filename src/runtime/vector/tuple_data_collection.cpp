@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/tuple_data_collection.cpp — Compact Row Layout & Block Tuple Store
+// runtime/vector/tuple_data_collection.cpp — Compact Row Layout & Block Tuple Store
 // =============================================================================
 
 #include "runtime/vector/tuple_data_collection.hpp"

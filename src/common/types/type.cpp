@@ -1,5 +1,5 @@
 // =============================================================================
-// common/type.cpp — Recursive LogicalType, ExtraTypeInfo & CommonSuperType
+// common/types/type.cpp — Recursive LogicalType, ExtraTypeInfo & CommonSuperType
 // =============================================================================
 //
 // Implements non-trivial recursive operations on `LogicalType`:

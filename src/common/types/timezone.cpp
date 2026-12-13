@@ -1,5 +1,5 @@
 // =============================================================================
-// common/timezone.cpp — Thread-Safe Offset & RFC 8536 IANA TZif Timezone Engine
+// common/types/timezone.cpp — Thread-Safe Offset & RFC 8536 IANA TZif Timezone Engine
 // =============================================================================
 //
 // Implements PostgreSQL-compatible timezone resolution without external

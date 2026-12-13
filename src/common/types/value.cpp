@@ -1,13 +1,13 @@
 // =============================================================================
-// common/value.cpp — Core `Value` Dispatch (`ToPgText`, `ParseFromText`, `CastTo`)
+// common/types/value.cpp — Core `Value` Dispatch (`ToPgText`, `ParseFromText`, `CastTo`)
 // =============================================================================
 //
 // Houses `Value` composite constructors/accessors plus top-level dispatch for
 // `ToPgText`, `ParseFromText`, and `CastTo`. Domain-specific formatting,
 // parsing, and checked casting live in the sibling translation units:
-//   - `common/value_datetime.cpp`     (civil calendar, temporal & interval)
-//   - `common/value_numeric_cast.cpp` (numeric/int/float8/uuid/bytea casts)
-//   - `common/value_composite.cpp`    (`ARRAY` & `STRUCT` recursive text I/O)
+//   - `common/types/value_datetime.cpp`     (civil calendar, temporal & interval)
+//   - `common/types/value_numeric_cast.cpp` (numeric/int/float8/uuid/bytea casts)
+//   - `common/types/value_composite.cpp`    (`ARRAY` & `STRUCT` recursive text I/O)
 // =============================================================================
 
 #include "common/types/value.hpp"

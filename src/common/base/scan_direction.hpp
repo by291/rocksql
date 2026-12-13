@@ -1,13 +1,14 @@
 #pragma once
 
 // =============================================================================
-// common/scan_direction.hpp — Shared Logical Key Scan Direction
+// common/base/scan_direction.hpp — Shared Logical Key Scan Direction
 // =============================================================================
 //
-// Defines `ScanDirection` in `common/` so both `common/io/sorted_spill_file.hpp`
-// and `storage/scan_options.hpp` (plus upper txn, planner, optimizer, and
-// execution layers) share one canonical definition without violating acyclic
-// `common -> storage` layering rules.
+// Defines `ScanDirection` in `common/base/` so both
+// `runtime/resource/sorted_spill_file.hpp` and `storage/scan_options.hpp`
+// (plus upper txn, planner, optimizer, and execution layers) share one
+// canonical definition without violating acyclic `common -> storage` layering
+// rules.
 //
 // Dependency Invariant:
 //   Depends ONLY on C++ standard library headers.

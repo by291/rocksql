@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/data_chunk.cpp — DataChunk Batch Initialization & Slicing
+// runtime/vector/data_chunk.cpp — DataChunk Batch Initialization & Slicing
 // =============================================================================
 
 #include "runtime/vector/data_chunk.hpp"

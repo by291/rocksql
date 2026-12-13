@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/value_compare.hpp — PostgreSQL Total Ordering for `Value`
+// common/types/value_compare.hpp — PostgreSQL Total Ordering for `Value`
 // =============================================================================
 //
 // Single source of truth for PostgreSQL total value ordering shared across the

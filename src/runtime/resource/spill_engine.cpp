@@ -1,5 +1,5 @@
 // =============================================================================
-// common/io/spill_engine.cpp — Unified MemoryPool-Governed Spill Engine
+// runtime/resource/spill_engine.cpp — Unified MemoryPool-Governed Spill Engine
 // =============================================================================
 //
 // Implements `SpillEngine`, `SpillStream`, `PinnedBlockGuard`,

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
+// runtime/resource/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
 // =============================================================================
 //
 // Implements `RootMemoryPool`, `SpillableStageGroup`, `QueryMemoryPool`,

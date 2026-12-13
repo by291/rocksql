@@ -1,5 +1,5 @@
 // =============================================================================
-// common/cooperative_scheduler.cpp — Unified Core-Aligned MLFQ Scheduler
+// runtime/resource/cooperative_scheduler.cpp — Unified Core-Aligned MLFQ Scheduler
 // =============================================================================
 //
 // Implements `rocksql::CooperativeScheduler` with strict lock-hierarchy,

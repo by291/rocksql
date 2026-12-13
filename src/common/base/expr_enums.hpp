@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/expr_enums.hpp — Shared Expression, Clause & Visitor Enums
+// common/base/expr_enums.hpp — Shared Expression, Clause & Visitor Enums
 // =============================================================================
 //
 // Pure standard-library leaf header in `rocksql_common` defining operator,

@@ -1,11 +1,11 @@
 #pragma once
 
 // =============================================================================
-// common/logging.hpp — Structured Logging v2, Correlation Context & Rate Limits
+// runtime/observability/logging.hpp — Structured Logging v2, Correlation Context & Rate Limits
 // =============================================================================
 //
 // Provides RockSQL's engine-wide structured logging subsystem strictly inside
-// `rocksql_common` (preserving the 15-library acyclic CMake DAG):
+// `rocksql_runtime_obs` (preserving the acyclic CMake static library DAG):
 //   - Component-scoped verbosity (`LogComp`) backed by a lock-free atomic level
 //     table (`ShouldLog()` costs one `relaxed` atomic load when disabled).
 //   - Typed structured logging (`event` + `KV(key, value)`) serialized directly
@@ -403,7 +403,7 @@ extern std::array<std::atomic<uint8_t>, kLogCompCount> g_effective_comp_levels;
 // -----------------------------------------------------------------------------
 
 // Lightweight 32-byte POD correlation metadata carried on the current execution
-// thread (confined strictly to `src/common/logging.cpp` per Rule 2n) and
+// thread (confined strictly to `src/runtime/observability/logging.cpp` per Rule 2n) and
 // propagated by value across `CooperativeScheduler::SubmitAsync` /
 // `RunParallel`. Purely diagnostic — never influences SQL execution semantics.
 struct LogContext {

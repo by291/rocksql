@@ -15,7 +15,7 @@
 //   This internal header MUST NEVER be included by `dml_operators.hpp` or
 //   external modules; `PhysicalUpdate` holds `UpdatePlanBuffer` via an opaque
 //   `std::unique_ptr` PIMPL so `dml_operators.hpp` remains decoupled from
-//   `common/io/sorted_spill_file.hpp`.
+//   `runtime/resource/sorted_spill_file.hpp`.
 // =============================================================================
 
 #include <cstddef>

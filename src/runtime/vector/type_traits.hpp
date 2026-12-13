@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/type_traits.hpp — Compile-Time `TypeId` Traits & Exhaustive Visitors
+// runtime/vector/type_traits.hpp — Compile-Time `TypeId` Traits & Exhaustive Visitors
 // =============================================================================
 //
 // Centralizes the mapping between runtime `TypeId` tags and their compile-time
@@ -40,7 +40,7 @@
 namespace rocksql {
 
 // Forward declaration so `TypeTraits<TypeId::ARRAY>` can name `ListEntry`
-// without pulling `runtime/vector.hpp` into `runtime/type_traits.hpp`.
+// without pulling `runtime/vector/vector.hpp` into `runtime/vector/type_traits.hpp`.
 struct ListEntry;
 
 // Compact string slot byte width shared by `RowLayout` varlen/composite cells.

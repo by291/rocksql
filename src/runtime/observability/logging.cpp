@@ -1,5 +1,5 @@
 // =============================================================================
-// common/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
+// runtime/observability/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
 // =============================================================================
 
 #include "runtime/observability/logging.hpp"
@@ -60,7 +60,7 @@ constexpr const char* kTextLogPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [t:%t] 
 constexpr uint8_t kInheritGlobalLevel = 0xFFu;
 
 // Purely diagnostic thread-local correlation metadata (confined strictly to
-// `common/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
+// `runtime/observability/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
 // SQL query semantics or execution behavior).
 thread_local LogContext g_tls_log_context{};
 

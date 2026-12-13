@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/io/sorted_spill_file.hpp — Quota-Tracked Sorted Runs & Undo Spill Log
+// runtime/resource/sorted_spill_file.hpp — Quota-Tracked Sorted Runs & Undo Spill Log
 // =============================================================================
 //
 // Self-contained, lock-free temporary-file storage primitives integrated with

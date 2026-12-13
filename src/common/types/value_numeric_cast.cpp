@@ -1,5 +1,5 @@
 // =============================================================================
-// common/value_numeric_cast.cpp — Numeric, Scalar, UUID & BYTEA Casts / Text I/O
+// common/types/value_numeric_cast.cpp — Numeric, Scalar, UUID & BYTEA Casts / Text I/O
 // =============================================================================
 //
 // Implements unboxed scalar parsing, formatting, and checked numeric

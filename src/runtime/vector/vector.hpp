@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/vector.hpp — Columnar Vector, SelectionVector & StringHeap Arena
+// runtime/vector/vector.hpp — Columnar Vector, SelectionVector & StringHeap Arena
 // =============================================================================
 //
 // Represents a single typed column batch across three physical layouts:

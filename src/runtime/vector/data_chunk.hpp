@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/data_chunk.hpp — Horizontal Batch of Columnar Vectors
+// runtime/vector/data_chunk.hpp — Horizontal Batch of Columnar Vectors
 // =============================================================================
 //
 // `DataChunk` represents a horizontal slice of up to `capacity_` (typically

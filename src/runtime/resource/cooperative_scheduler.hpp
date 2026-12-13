@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/cooperative_scheduler.hpp — Unified Core-Aligned MLFQ Scheduler
+// runtime/resource/cooperative_scheduler.hpp — Unified Core-Aligned MLFQ Scheduler
 // =============================================================================
 //
 // Single-pool, core-aligned cooperative Multi-Level Feedback Queue (MLFQ)
@@ -9,7 +9,7 @@
 // and background maintenance (`AUTO-ANALYZE`).
 //
 // Layering Invariant:
-//   Lives strictly inside `rocksql_common` with ZERO `storage/`, `txn/`,
+//   Lives strictly inside `rocksql_runtime_res` with ZERO `storage/`, `txn/`,
 //   `execution/`, `server/`, or `<asio/...>` includes so every engine layer
 //   consumes one unified scheduler without introducing dependency cycles.
 //
@@ -28,7 +28,7 @@
 //          at `olap_max_cores` (default `max(1, compute_cores / 2)`), scheduled
 //          via per-`fair_key` round-robin DRR rings, and yields cooperatively.
 //   - Blocking wait compensation (`ScopedBlockingWait` via
-//     `common/blocking_wait_scope.hpp`): every scheduler worker installs
+//     `runtime/observability/blocking_wait_scope.hpp`): every scheduler worker installs
 //     thread-local blocking hooks so lock/SSI/WAL/`pg_sleep`/`RunParallel`
 //     waits release their compute token and spawn bounded elastic compensation
 //     threads.

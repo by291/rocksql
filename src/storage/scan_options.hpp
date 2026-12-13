@@ -10,7 +10,7 @@
 // headers into upstream layers.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers and `common/scan_direction.hpp`
+//   Depends ONLY on C++ standard library headers and `common/base/scan_direction.hpp`
 //   (zero RocksDB or `txn/` dependencies).
 // =============================================================================
 

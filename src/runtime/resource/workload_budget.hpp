@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/workload_budget.hpp — Runtime MLFQ Demotion & Cooperative Yield Budget
+// runtime/resource/workload_budget.hpp — Runtime MLFQ Demotion & Cooperative Yield Budget
 // =============================================================================
 //
 // Tracks cumulative per-query execution cost (`scanned_rows_`, `cpu_ns_`, and

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/blocking_wait_scope.hpp — Zero-Dependency Blocking Wait Hooks
+// runtime/observability/blocking_wait_scope.hpp — Zero-Dependency Blocking Wait Hooks
 // =============================================================================
 //
 // Provides a strictly unidirectional, zero-dependency signaling bridge between
@@ -10,7 +10,7 @@
 // worker threads (covering both session tasks and parallel helper morsels
 // uniformly):
 //   - Layering invariant: depends ONLY on the C++ standard library (zero
-//     Asio, RocksDB, `txn/`, or `server/` includes) so `common/` and `txn/`
+//     Asio, RocksDB, `txn/`, or `server/` includes) so `runtime/` and `txn/`
 //     never depend upward on `server/`.
 //   - Non-pool fast path: embedded callers, unit tests without installed hooks,
 //     and the Asio I/O thread leave the `thread_local` `on_enter` pointer

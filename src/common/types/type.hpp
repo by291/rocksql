@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/type.hpp — Logical SQL Type System, ExtraTypeInfo & PG OID Mappings
+// common/types/type.hpp — Logical SQL Type System, ExtraTypeInfo & PG OID Mappings
 // =============================================================================
 //
 // Separates the compact `TypeId` tag (used in variant dispatch, key encoding,

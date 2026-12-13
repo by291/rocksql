@@ -8,7 +8,7 @@
 // shared across `Distinct`, `SetOp`, `StreamAgg`, `HashAgg`, `HashJoin`, and
 // `RecursiveUnion` (all backed by single-FD `SpillBackingFile`,
 // `PartitionedSpillWriter`, and `SpillPartitionHandle` in
-// `common/io/spill_engine.hpp`):
+// `runtime/resource/spill_engine.hpp`):
 //   - Independent per-recursion-depth 64-bit hash seeds (`SpillHashSeedForDepth`)
 //   - Upper-bit partition routing orthogonal to `LinearProbingHashTable`'s lower
 //     bucket mask (`SpillPartitionOfHash`)

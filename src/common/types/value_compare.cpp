@@ -1,5 +1,5 @@
 // =============================================================================
-// common/value_compare.cpp — PostgreSQL Total Ordering for `Value`
+// common/types/value_compare.cpp — PostgreSQL Total Ordering for `Value`
 // =============================================================================
 //
 // Implements `CompareNonNullPgValues` and `CompareSortValues` so optimizer

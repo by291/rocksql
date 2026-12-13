@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/text_utils.hpp — Stateless UTF-8, Pattern & PostgreSQL Array Utilities
+// common/base/text_utils.hpp — Stateless UTF-8, Pattern & PostgreSQL Array Utilities
 // =============================================================================
 //
 // Houses self-contained text manipulation, SQL pattern matching (`LIKE`/`ILIKE`

@@ -3,11 +3,11 @@
 // =============================================================================
 //
 // unit test suite verifying:
-//   1. Thread-safe Timezone engine (`common/timezone.hpp`): fixed offsets,
+//   1. Thread-safe Timezone engine (`common/types/timezone.hpp`): fixed offsets,
 //      abbreviations, RFC 8536 IANA `TZif` parsing (`Asia/Shanghai`,
 //      `America/New_York` DST transitions, gaps & folds), and path-traversal /
 //      unknown-zone rejection (`22023`).
-//   2. PostgreSQL JSONB engine (`common/jsonb_utils.hpp`): strict RFC 8259
+//   2. PostgreSQL JSONB engine (`common/types/jsonb_utils.hpp`): strict RFC 8259
 //      parsing, UTF-16 surrogate pairs, `\u0000` -> `22P05`, depth > 256 ->
 //      `54000`, extreme decimal exponents (`1e500`), `1 == 1.0`, PG `(len, lex)`
 //      key order, `compareJsonbContainers` hierarchy, and MemComparable

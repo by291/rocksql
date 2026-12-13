@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/tuple_data_collection.hpp — Compact Row Layout & Block Tuple Store
+// runtime/vector/tuple_data_collection.hpp — Compact Row Layout & Block Tuple Store
 // =============================================================================
 //
 // Cache-friendly, block-allocated row storage replacing `std::vector<Value>`

@@ -22,7 +22,7 @@
 //     physical lowering.
 //
 // Invariant: Keeps minimal includes (`<cstdint>`, `<limits>`,
-// `common/config.hpp`) and forward-declares `Catalog` so `session.hpp`,
+// `common/base/config.hpp`) and forward-declares `Catalog` so `session.hpp`,
 // `planner.hpp`, `cost_model.hpp`, and `optimizer.hpp` can include it cleanly
 // without circular header dependencies.
 // =============================================================================

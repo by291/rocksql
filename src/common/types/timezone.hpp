@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/timezone.hpp — Thread-Safe Offset & RFC 8536 IANA TZif Timezone Engine
+// common/types/timezone.hpp — Thread-Safe Offset & RFC 8536 IANA TZif Timezone Engine
 // =============================================================================
 //
 // Zero-dependency PostgreSQL-compatible timezone resolution and conversion:

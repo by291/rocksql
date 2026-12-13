@@ -16,7 +16,7 @@
 //     without touching scan coordinators or query planners.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers and `common/status.hpp`
+//   Depends ONLY on C++ standard library headers and `common/base/status.hpp`
 //   (zero `<rocksdb/...>`).
 // =============================================================================
 

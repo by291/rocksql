@@ -1,9 +1,9 @@
 // =============================================================================
-// common/text_utils.cpp — Stateless UTF-8, Pattern & PostgreSQL Array Utilities
+// common/base/text_utils.cpp — Stateless UTF-8, Pattern & PostgreSQL Array Utilities
 // =============================================================================
 //
 // Implements the stateless text, SQL `LIKE`/`ILIKE`, POSIX ERE regex, and
-// PostgreSQL text-array codecs declared in `common/text_utils.hpp`.
+// PostgreSQL text-array codecs declared in `common/base/text_utils.hpp`.
 // =============================================================================
 
 #include "common/base/text_utils.hpp"

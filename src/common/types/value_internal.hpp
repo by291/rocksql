@@ -1,21 +1,21 @@
 #pragma once
 
 // =============================================================================
-// common/value_internal.hpp — Private Cross-TU Helpers for `common/value*.cpp`
+// common/types/value_internal.hpp — Private Cross-TU Helpers for `common/types/value*.cpp`
 // =============================================================================
 //
 // Declares internal constants, ASCII utilities, and cross-domain parser /
 // formatter entry points shared strictly among the four split `Value`
 // translation units:
-//   - `src/common/value.cpp`              (core `Value` methods & `CastTo`)
-//   - `src/common/value_datetime.cpp`     (civil calendar, temporal & interval)
-//   - `src/common/value_numeric_cast.cpp` (numeric/float/int/uuid/bytea casts)
-//   - `src/common/value_composite.cpp`    (`ARRAY` / `STRUCT` text I/O)
+//   - `src/common/types/value.cpp`              (core `Value` methods & `CastTo`)
+//   - `src/common/types/value_datetime.cpp`     (civil calendar, temporal & interval)
+//   - `src/common/types/value_numeric_cast.cpp` (numeric/float/int/uuid/bytea casts)
+//   - `src/common/types/value_composite.cpp`    (`ARRAY` / `STRUCT` text I/O)
 //
 // Visibility Invariant:
-//   This header MUST NEVER be included by `src/common/value.hpp` or any file
-//   outside `src/common/value*.cpp`. External consumers depend strictly on
-//   `common/value.hpp`.
+//   This header MUST NEVER be included by `src/common/types/value.hpp` or any file
+//   outside `src/common/types/value*.cpp`. External consumers depend strictly on
+//   `common/types/value.hpp`.
 // =============================================================================
 
 #include <array>

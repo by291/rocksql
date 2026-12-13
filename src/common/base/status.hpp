@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/status.hpp — Error Handling & PostgreSQL SQLSTATE Propagation
+// common/base/status.hpp — Error Handling & PostgreSQL SQLSTATE Propagation
 // =============================================================================
 //
 // RockSQL avoids throwing C++ exceptions across engine module boundaries.

@@ -1,5 +1,5 @@
 // =============================================================================
-// runtime/chunk_utils.cpp — Pure `DataChunk` & `Vector` Row Transfer Helpers
+// runtime/vector/chunk_utils.cpp — Pure `DataChunk` & `Vector` Row Transfer Helpers
 // =============================================================================
 
 #include "runtime/vector/chunk_utils.hpp"

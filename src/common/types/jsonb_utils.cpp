@@ -1,5 +1,5 @@
 // =============================================================================
-// common/jsonb_utils.cpp — PostgreSQL-Compatible Binary JSONB Codec & Operators
+// common/types/jsonb_utils.cpp — PostgreSQL-Compatible Binary JSONB Codec & Operators
 // =============================================================================
 //
 // Implements:

@@ -774,7 +774,7 @@ struct BoundUpdateAssignment {
 // Bound `ON CONFLICT` clause carried by `BoundInsert` and `LogicalInsert`
 // (lowered into `PhysicalOnConflict` at the physical planning boundary;
 // `OnConflictAction` and `OnConflictArbiterKind` live in
-// `common/expr_enums.hpp`).
+// `common/base/expr_enums.hpp`).
 //
 // For `DO_UPDATE`, expressions in `assignments` and `where_expr` reference
 // existing target columns under `BoundInsert::table_index` and proposed

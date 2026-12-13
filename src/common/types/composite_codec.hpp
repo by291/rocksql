@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/composite_codec.hpp — Binary Scalar & Composite (ARRAY/STRUCT) Codec
+// common/types/composite_codec.hpp — Binary Scalar & Composite (ARRAY/STRUCT) Codec
 // =============================================================================
 //
 // Centralizes RockSQL's compact binary cell encoding for both scalar values
@@ -13,13 +13,13 @@
 //     `[end_offsets: count * uint32 LE]`     (cumulative end offsets into payload)
 //     `[payloads: contiguous raw bytes for non-NULL items]`
 //
-// Why This Lives in `src/common/`:
+// Why This Lives in `src/common/types/`:
 //   Both `storage/RowCodec` (on-disk table rows) and `execution/` runtime
 //   structures (`TupleDataCollection`, `HashJoin`, `MergeJoin`, `Window`,
 //   `RuntimeFilter` spill/materialization) share this exact cell encoding.
-//   Hosting it in `src/common/` eliminates upward execution -> storage header
-//   dependencies while guaranteeing byte-for-byte parity between storage rows
-//   and in-memory / spilled tuple buffers.
+//   Hosting it in `src/common/types/` eliminates upward execution -> storage
+//   header dependencies while guaranteeing byte-for-byte parity between storage
+//   rows and in-memory / spilled tuple buffers.
 // =============================================================================
 
 #include <string>

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/value.hpp — Scalar SQL Value Container, PG Text I/O & Checked Casts
+// common/types/value.hpp — Scalar SQL Value Container, PG Text I/O & Checked Casts
 // =============================================================================
 //
 // `Value` represents a single typed scalar SQL value (or a typed SQL NULL).

@@ -19,7 +19,7 @@
 // Header Isolation:
 //   All Asio types live behind the PIMPL `Impl` struct so callers (including
 //   `main.cpp` and integration tests) never pay `<asio.hpp>` compile overhead.
-//   `common/cooperative_scheduler.hpp` has zero Asio dependencies, allowing
+//   `runtime/resource/cooperative_scheduler.hpp` has zero Asio dependencies, allowing
 //   `PgServer` to expose `CooperativeSchedulerStats` cleanly.
 //
 // Shutdown Lifecycle:

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/session_activity.cpp — Timeout Parsing, SessionActivity & Registry
+// runtime/observability/session_activity.cpp — Timeout Parsing, SessionActivity & Registry
 // =============================================================================
 //
 // Implements PostgreSQL timeout GUC parsing/formatting, 2000-01-01 epoch UTC

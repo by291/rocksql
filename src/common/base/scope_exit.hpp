@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/scope_exit.hpp — Generic RAII Scope Exit Guard
+// common/base/scope_exit.hpp — Generic RAII Scope Exit Guard
 // =============================================================================
 //
 // Executes an arbitrary callable unconditionally when the enclosing scope

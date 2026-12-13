@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/validity_mask.hpp — Columnar NULL Bitmask with All-Valid Fast Path
+// runtime/vector/validity_mask.hpp — Columnar NULL Bitmask with All-Valid Fast Path
 // =============================================================================
 //
 // Each columnar `Vector` tracks row nullability in a `ValidityMask` storing 1

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/binary_codec.hpp — Portable Little- & Big-Endian Binary Codec Helpers
+// common/base/binary_codec.hpp — Portable Little- & Big-Endian Binary Codec Helpers
 // =============================================================================
 //
 // Centralizes unaligned-safe little-endian (LE), big-endian (BE), and

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/value_composite.cpp — PostgreSQL `ARRAY` & `STRUCT` Text I/O
+// common/types/value_composite.cpp — PostgreSQL `ARRAY` & `STRUCT` Text I/O
 // =============================================================================
 //
 // Implements recursive PostgreSQL wire-text formatters (`{...}`, `(...)`) and

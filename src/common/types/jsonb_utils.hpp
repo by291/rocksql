@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/jsonb_utils.hpp — PostgreSQL-Compatible Binary JSONB Codec & Operators
+// common/types/jsonb_utils.hpp — PostgreSQL-Compatible Binary JSONB Codec & Operators
 // =============================================================================
 //
 // Implements RockSQL's canonical self-contained Binary JSONB representation,

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/composite_codec.cpp — Binary Scalar & Composite Cell Codec
+// common/types/composite_codec.cpp — Binary Scalar & Composite Cell Codec
 // =============================================================================
 
 #include "common/types/composite_codec.hpp"

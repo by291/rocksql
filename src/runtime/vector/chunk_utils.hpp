@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// runtime/chunk_utils.hpp — Pure `DataChunk` & `Vector` Row Transfer Helpers
+// runtime/vector/chunk_utils.hpp — Pure `DataChunk` & `Vector` Row Transfer Helpers
 // =============================================================================
 //
 // Houses storage-independent, operator-independent `DataChunk` / `Vector` row
