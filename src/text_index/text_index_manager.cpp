@@ -73,10 +73,22 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
 
 [[nodiscard]] bool ValidateTextIndexColumns(const TableCatalogEntry& table,
                                             const IndexCatalogEntry& idx) {
-  if (!idx.IsBm25() || idx.key_columns.empty() || idx.key_columns.size() > 8u ||
-      idx.bm25_spec->field_weights.size() != idx.key_columns.size()) {
+  if (idx.IsBm25()) {
+    if (idx.key_columns.empty() || idx.key_columns.size() > 8u ||
+        idx.bm25_spec->field_weights.size() != idx.key_columns.size()) {
+      return false;
+    }
+  } else if (idx.IsTrigram()) {
+    if (idx.key_columns.size() != 1u ||
+        (idx.trigram_spec->gram_size != 2u &&
+         idx.trigram_spec->gram_size != 3u) ||
+        (idx.trigram_spec->gram_size == 2u && idx.trigram_spec->cjk_bigram)) {
+      return false;
+    }
+  } else {
     return false;
   }
+
   for (const IndexColumnDef& kc : idx.key_columns) {
     if (kc.col_idx >= table.columns.size() ||
         table.columns[kc.col_idx].type.id != TypeId::TEXT) {
@@ -86,13 +98,86 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
   return true;
 }
 
-[[nodiscard]] bool ManifestMatchesSpec(const TextIndexManifest& man,
-                                       const Bm25IndexSpec& spec) noexcept {
-  return man.artifact_id == spec.artifact_id &&
+[[nodiscard]] TextIndexManifest MakeManifestForEntry(
+    const IndexCatalogEntry& entry, uint64_t active_gen, uint64_t applied_ts,
+    uint64_t min_vis_ts) {
+  TextIndexManifest man;
+  man.artifact_id = entry.TextArtifactId();
+  man.active_gen = active_gen;
+  man.applied_ts = applied_ts;
+  man.min_visible_snapshot_ts = min_vis_ts;
+  if (entry.IsTrigram()) {
+    man.index_mode = TextIndexMode::TRIGRAM;
+    man.gram_size = entry.trigram_spec->gram_size;
+    man.cjk_bigram = entry.trigram_spec->cjk_bigram;
+    man.tokenizer = TextTokenizerKind::STANDARD;
+    man.num_fields = 1;
+    man.k1 = 0.0f;
+    man.b = 0.0f;
+  } else {
+    const Bm25IndexSpec& spec = *entry.bm25_spec;
+    man.index_mode = TextIndexMode::BM25;
+    man.tokenizer = spec.tokenizer;
+    man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
+    man.k1 = spec.k1;
+    man.b = spec.b;
+  }
+  return man;
+}
+
+[[nodiscard]] bool ManifestMatchesEntry(
+    const TextIndexManifest& man, const IndexCatalogEntry& entry) noexcept {
+  if (man.artifact_id != entry.TextArtifactId() || man.active_gen == 0u) {
+    return false;
+  }
+  if (entry.IsTrigram()) {
+    return man.index_mode == TextIndexMode::TRIGRAM && man.num_fields == 1u &&
+           man.gram_size == entry.trigram_spec->gram_size &&
+           man.cjk_bigram == entry.trigram_spec->cjk_bigram;
+  }
+  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  return man.index_mode == TextIndexMode::BM25 &&
          man.tokenizer == spec.tokenizer &&
          man.num_fields == static_cast<uint8_t>(spec.field_weights.size()) &&
          std::fabs(man.k1 - spec.k1) < 1e-6f &&
-         std::fabs(man.b - spec.b) < 1e-6f && man.active_gen > 0;
+         std::fabs(man.b - spec.b) < 1e-6f;
+}
+
+[[nodiscard]] bool SegmentMatchesEntry(
+    const Bm25Segment& seg, const IndexCatalogEntry& entry) noexcept {
+  if (entry.IsTrigram()) {
+    return seg.index_mode() == TextIndexMode::TRIGRAM &&
+           seg.gram_size() == entry.trigram_spec->gram_size &&
+           seg.cjk_bigram() == entry.trigram_spec->cjk_bigram;
+  }
+  return seg.index_mode() == TextIndexMode::BM25 &&
+         seg.field_weights() == entry.bm25_spec->field_weights;
+}
+
+[[nodiscard]] Bm25SegmentBuilder MakeBuilderForEntry(
+    const IndexCatalogEntry& entry) {
+  if (entry.IsTrigram()) {
+    return Bm25SegmentBuilder(
+        TextTokenizerKind::STANDARD, /*k1=*/0.0f,
+        /*b=*/0.0f, std::vector<float>{1.0f}, TextIndexMode::TRIGRAM,
+        entry.trigram_spec->gram_size, entry.trigram_spec->cjk_bigram);
+  }
+  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  return Bm25SegmentBuilder(spec.tokenizer, spec.k1, spec.b,
+                            spec.field_weights);
+}
+
+[[nodiscard]] text_query::TokenizedDocument TokenizeFieldsForEntry(
+    std::span<const std::optional<std::string_view>> fields,
+    const IndexCatalogEntry& entry) {
+  if (entry.IsTrigram()) {
+    return trigram_query::ExtractTrigramDocument(
+        fields.empty() ? std::nullopt : fields[0],
+        entry.trigram_spec->gram_size, entry.trigram_spec->cjk_bigram);
+  }
+  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  return text_query::TokenizeDocumentFields(fields, spec.field_weights,
+                                            spec.tokenizer);
 }
 
 }  // namespace
@@ -265,7 +350,6 @@ Result<Bm25Segment> TextIndexManager::BuildSegmentFromSnapshot(
         "TextIndexManager::BuildSegmentFromSnapshot invalid arguments");
   }
 
-  const Bm25IndexSpec& spec = *index_entry.bm25_spec;
   const std::vector<uint32_t> proj = ExtractKeyColIndices(index_entry);
   const uint32_t sid = table.effective_storage_id();
   const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
@@ -277,8 +361,7 @@ Result<Bm25Segment> TextIndexManager::BuildSegmentFromSnapshot(
     full_schema.push_back(col.type);
   }
 
-  Bm25SegmentBuilder builder(spec.tokenizer, spec.k1, spec.b,
-                             spec.field_weights);
+  Bm25SegmentBuilder builder = MakeBuilderForEntry(index_entry);
   auto iter = storage_->NewStorageIterator(prefix, snapshot_ts, prefix,
                                            prefix_end, kOlapScanReadOptions);
   if (iter == nullptr) {
@@ -323,8 +406,8 @@ Result<Bm25Segment> TextIndexManager::BuildSegmentFromSnapshot(
       }
     }
 
-    text_query::TokenizedDocument doc = text_query::TokenizeDocumentFields(
-        fields, spec.field_weights, spec.tokenizer);
+    text_query::TokenizedDocument doc =
+        TokenizeFieldsForEntry(fields, index_entry);
     if (doc.is_all_null) {
       continue;
     }
@@ -389,7 +472,9 @@ Status TextIndexManager::ReplayDeltaTailIntoDeltaStore(
   for (const ColumnDef& col : table->columns) {
     full_schema.push_back(col.type);
   }
-  const Bm25IndexSpec& spec = idx->bm25_spec();
+  const bool is_trigram = idx->IsTrigram();
+  const Bm25IndexSpec& bm25_spec = idx->bm25_spec();
+  const TrigramIndexSpec& trigram_spec = idx->trigram_spec();
   std::vector<std::optional<std::string_view>> fields;
   fields.reserve(col_indices.size());
 
@@ -421,9 +506,14 @@ Status TextIndexManager::ReplayDeltaTailIntoDeltaStore(
           }
         }
 
-        out_delta->ApplyPut(pk, commit_ts,
-                            text_query::TokenizeDocumentFields(
-                                fields, spec.field_weights, spec.tokenizer));
+        text_query::TokenizedDocument tok_doc =
+            is_trigram
+                ? trigram_query::ExtractTrigramDocument(
+                      fields.empty() ? std::nullopt : fields[0],
+                      trigram_spec.gram_size, trigram_spec.cjk_bigram)
+                : text_query::TokenizeDocumentFields(
+                      fields, bm25_spec.field_weights, bm25_spec.tokenizer);
+        out_delta->ApplyPut(pk, commit_ts, std::move(tok_doc));
         return Status::Ok();
       });
 }
@@ -452,7 +542,7 @@ Status TextIndexManager::RecoverOnOpen() {
       if (!ValidateTextIndexColumns(*tbl, idx)) {
         continue;
       }
-      owned_artifact_ids.insert(idx.bm25_spec->artifact_id);
+      owned_artifact_ids.insert(idx.TextArtifactId());
       to_recover.push_back(PendingRecover{tbl, idx});
     }
   }
@@ -481,8 +571,8 @@ Status TextIndexManager::RecoverOnOpen() {
   const uint64_t history_low = storage_->FullHistoryTsLow();
 
   for (const PendingRecover& item : to_recover) {
-    const Bm25IndexSpec& spec = *item.index_entry.bm25_spec;
-    const auto dir = ArtifactDirPath(spec.artifact_id);
+    const uint64_t artifact_id = item.index_entry.TextArtifactId();
+    const auto dir = ArtifactDirPath(artifact_id);
 
     // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
     // `recovered_ts` so no commit between recovery and live streaming is lost.
@@ -502,7 +592,7 @@ Status TextIndexManager::RecoverOnOpen() {
     auto man_res = bm25_format::LoadManifest(dir);
     if (man_res.ok()) {
       const TextIndexManifest& man = man_res.value();
-      const bool meta_ok = ManifestMatchesSpec(man, spec);
+      const bool meta_ok = ManifestMatchesEntry(man, item.index_entry);
       const bool history_ok = (man.applied_ts >= recovered_ts) ||
                               (man.applied_ts + 1u >= history_low);
 
@@ -511,7 +601,7 @@ Status TextIndexManager::RecoverOnOpen() {
             bm25_format::SegmentFilePath(dir, man.active_gen));
         if (snap_res.ok() && snap_res.value().applied_ts == man.applied_ts &&
             snap_res.value().artifact_id == man.artifact_id &&
-            snap_res.value().segment.field_weights() == spec.field_weights) {
+            SegmentMatchesEntry(snap_res.value().segment, item.index_entry)) {
           seg_ptr = std::make_shared<const Bm25Segment>(
               std::move(snap_res.value().segment));
           applied_ts = man.applied_ts;
@@ -523,7 +613,7 @@ Status TextIndexManager::RecoverOnOpen() {
           RSQL_LOG(
               OPS, WARN, "text_index_recover_corrupt_snapshot_rebuild",
               KV("index_id", item.index_entry.index_id),
-              KV("artifact_id", spec.artifact_id),
+              KV("artifact_id", artifact_id),
               KV("err", snap_res.ok() ? "manifest/segment metadata mismatch"
                                       : snap_res.status().message()));
         }
@@ -540,21 +630,14 @@ Status TextIndexManager::RecoverOnOpen() {
                                     ? (man_res.value().active_gen + 1u)
                                     : 1u;
       const auto spath = bm25_format::SegmentFilePath(dir, next_gen);
-      if (Status st = bm25_format::SaveSegmentToFile(
-              spath, built.value(), spec.artifact_id, recovered_ts);
+      if (Status st = bm25_format::SaveSegmentToFile(spath, built.value(),
+                                                     artifact_id, recovered_ts);
           !st.ok()) {
         return st;
       }
       min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
-      TextIndexManifest man;
-      man.artifact_id = spec.artifact_id;
-      man.active_gen = next_gen;
-      man.applied_ts = recovered_ts;
-      man.min_visible_snapshot_ts = min_vis_snap_ts;
-      man.tokenizer = spec.tokenizer;
-      man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
-      man.k1 = spec.k1;
-      man.b = spec.b;
+      const TextIndexManifest man = MakeManifestForEntry(
+          item.index_entry, next_gen, recovered_ts, min_vis_snap_ts);
       if (Status st = bm25_format::SaveManifest(dir, man); !st.ok()) {
         return st;
       }
@@ -606,8 +689,8 @@ Status TextIndexManager::PrebuildIndexSnapshotToDir(
                          "PrebuildIndexSnapshotToDir: invalid BM25 index");
   }
 
-  const Bm25IndexSpec& spec = *index_entry.bm25_spec;
-  const auto dir = ArtifactDirPath(spec.artifact_id);
+  const uint64_t artifact_id = index_entry.TextArtifactId();
+  const auto dir = ArtifactDirPath(artifact_id);
 
   auto cleanup_dir = [&]() noexcept {
     std::error_code ec;
@@ -622,8 +705,9 @@ Status TextIndexManager::PrebuildIndexSnapshotToDir(
   }
 
   // Enforce `RootMemoryPool::TEXT_INDEX` sub-cap BEFORE persisting/committing
-  // so `CREATE INDEX ... USING bm25` fails cleanly with `53200 OUT_OF_MEMORY`
-  // when the new segment cannot fit even after LRU-evicting cold indexes.
+  // so `CREATE INDEX ... USING bm25 | trigram` fails cleanly with `53200
+  // OUT_OF_MEMORY` when the new segment cannot fit even after LRU-evicting
+  // cold indexes.
   const uint64_t seg_bytes = built.value().EstimatedMemoryBytes();
   if (!TryReserveWithLruEviction(seg_bytes, index_entry.index_id)) {
     cleanup_dir();
@@ -642,22 +726,15 @@ Status TextIndexManager::PrebuildIndexSnapshotToDir(
   } guard{memory_pool_, seg_bytes};
 
   if (Status st = bm25_format::SaveSegmentToFile(
-          bm25_format::SegmentFilePath(dir, 1), built.value(), spec.artifact_id,
+          bm25_format::SegmentFilePath(dir, 1), built.value(), artifact_id,
           snapshot_ts);
       !st.ok()) {
     cleanup_dir();
     return st;
   }
 
-  TextIndexManifest man;
-  man.artifact_id = spec.artifact_id;
-  man.active_gen = 1;
-  man.applied_ts = snapshot_ts;
-  man.min_visible_snapshot_ts = snapshot_ts;
-  man.tokenizer = spec.tokenizer;
-  man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
-  man.k1 = spec.k1;
-  man.b = spec.b;
+  const TextIndexManifest man = MakeManifestForEntry(
+      index_entry, /*active_gen=*/1u, snapshot_ts, snapshot_ts);
   if (Status st = bm25_format::SaveManifest(dir, man); !st.ok()) {
     cleanup_dir();
     return st;
@@ -673,11 +750,10 @@ Status TextIndexManager::ActivatePrebuiltIndex(
     uint64_t commit_ts) {
   if (table == nullptr || !ValidateTextIndexColumns(*table, index_entry)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ActivatePrebuiltIndex: invalid BM25 index");
+                         "ActivatePrebuiltIndex: invalid text index");
   }
 
-  const Bm25IndexSpec& spec = *index_entry.bm25_spec;
-  const auto dir = ArtifactDirPath(spec.artifact_id);
+  const auto dir = ArtifactDirPath(index_entry.TextArtifactId());
   auto loaded =
       bm25_format::LoadSegmentFromFile(bm25_format::SegmentFilePath(dir, 1));
   if (!loaded.ok()) {
@@ -780,7 +856,7 @@ Status TextIndexManager::OnTableCommitted(
   // rotated to a new `artifact_id` (`TRUNCATE TABLE` / rewrite / `DROP COLUMN`).
   std::unordered_set<uint32_t> live_bm25_ids;
   for (const IndexCatalogEntry& idx : table->indexes) {
-    if (idx.IsBm25()) {
+    if (idx.IsTextInverted()) {
       live_bm25_ids.insert(idx.index_id);
     }
   }
@@ -794,8 +870,8 @@ Status TextIndexManager::OnTableCommitted(
         bool keep = false;
         if (live_bm25_ids.contains(cur->index_id())) {
           for (const IndexCatalogEntry& idx : table->indexes) {
-            if (idx.index_id == cur->index_id() && idx.IsBm25() &&
-                idx.bm25_spec->artifact_id == cur->artifact_id()) {
+            if (idx.index_id == cur->index_id() && idx.IsTextInverted() &&
+                idx.TextArtifactId() == cur->artifact_id()) {
               keep = true;
               break;
             }
@@ -823,7 +899,7 @@ Status TextIndexManager::OnTableCommitted(
     }
     if (auto existing = GetIndex(idx.index_id);
         existing != nullptr &&
-        existing->artifact_id() == idx.bm25_spec->artifact_id) {
+        existing->artifact_id() == idx.TextArtifactId()) {
       existing->RefreshTable(table, ExtractKeyColIndices(idx));
       continue;
     }
@@ -839,24 +915,17 @@ Status TextIndexManager::OnTableCommitted(
       return built.status();
     }
 
-    const Bm25IndexSpec& spec = *idx.bm25_spec;
-    const auto dir = ArtifactDirPath(spec.artifact_id);
-    if (Status st = bm25_format::SaveSegmentToFile(
-            bm25_format::SegmentFilePath(dir, 1), built.value(),
-            spec.artifact_id, snap_ts);
+    const uint64_t artifact_id = idx.TextArtifactId();
+    const auto dir = ArtifactDirPath(artifact_id);
+    if (Status st =
+            bm25_format::SaveSegmentToFile(bm25_format::SegmentFilePath(dir, 1),
+                                           built.value(), artifact_id, snap_ts);
         !st.ok()) {
       return st;
     }
 
-    TextIndexManifest man;
-    man.artifact_id = spec.artifact_id;
-    man.active_gen = 1;
-    man.applied_ts = snap_ts;
-    man.min_visible_snapshot_ts = snap_ts;
-    man.tokenizer = spec.tokenizer;
-    man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
-    man.k1 = spec.k1;
-    man.b = spec.b;
+    const TextIndexManifest man =
+        MakeManifestForEntry(idx, /*active_gen=*/1u, snap_ts, snap_ts);
     if (Status st = bm25_format::SaveManifest(dir, man); !st.ok()) {
       return st;
     }
@@ -999,7 +1068,7 @@ Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
 
   const IndexCatalogEntry* entry = nullptr;
   for (const IndexCatalogEntry& c : table->indexes) {
-    if (c.index_id == idx->index_id() && c.IsBm25()) {
+    if (c.index_id == idx->index_id() && c.IsTextInverted()) {
       entry = &c;
       break;
     }
@@ -1039,15 +1108,8 @@ Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
 
   const uint64_t new_min_vis_ts =
       std::max(idx->min_visible_snapshot_ts(), snap_ts);
-  TextIndexManifest man;
-  man.artifact_id = idx->artifact_id();
-  man.active_gen = new_gen;
-  man.applied_ts = snap_ts;
-  man.min_visible_snapshot_ts = new_min_vis_ts;
-  man.tokenizer = idx->bm25_spec().tokenizer;
-  man.num_fields = static_cast<uint8_t>(idx->bm25_spec().field_weights.size());
-  man.k1 = idx->bm25_spec().k1;
-  man.b = idx->bm25_spec().b;
+  const TextIndexManifest man =
+      MakeManifestForEntry(*entry, new_gen, snap_ts, new_min_vis_ts);
   if (Status st = bm25_format::SaveManifest(idx->artifact_dir(), man);
       !st.ok()) {
     std::error_code rm_ec;
@@ -1251,8 +1313,8 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   const IndexCatalogEntry* entry = nullptr;
   if (table != nullptr) {
     for (const IndexCatalogEntry& e : table->indexes) {
-      if (e.index_id == idx->index_id() && e.IsBm25() &&
-          e.bm25_spec->artifact_id == idx->artifact_id()) {
+      if (e.index_id == idx->index_id() && e.IsTextInverted() &&
+          e.TextArtifactId() == idx->artifact_id()) {
         entry = &e;
         break;
       }
@@ -1288,7 +1350,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
                                                 : txn_mgr_->CurrentTimestamp();
   const uint64_t history_low = storage_->FullHistoryTsLow();
-  const Bm25IndexSpec& spec = *entry->bm25_spec;
+  const uint64_t artifact_id = entry->TextArtifactId();
   const auto& dir = idx->artifact_dir();
 
   std::shared_ptr<const Bm25Segment> seg_ptr;
@@ -1300,7 +1362,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   auto man_res = bm25_format::LoadManifest(dir);
   if (man_res.ok()) {
     const TextIndexManifest& man = man_res.value();
-    const bool meta_ok = ManifestMatchesSpec(man, spec);
+    const bool meta_ok = ManifestMatchesEntry(man, *entry);
     const bool history_ok = (man.applied_ts >= recovered_ts) ||
                             (man.applied_ts + 1u >= history_low);
     if (meta_ok && history_ok) {
@@ -1308,7 +1370,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
           bm25_format::SegmentFilePath(dir, man.active_gen));
       if (snap_res.ok() && snap_res.value().applied_ts == man.applied_ts &&
           snap_res.value().artifact_id == man.artifact_id &&
-          snap_res.value().segment.field_weights() == spec.field_weights) {
+          SegmentMatchesEntry(snap_res.value().segment, *entry)) {
         seg_ptr = std::make_shared<const Bm25Segment>(
             std::move(snap_res.value().segment));
         disk_applied_ts = man.applied_ts;
@@ -1318,7 +1380,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
       } else {
         RSQL_LOG(OPS, WARN, "text_index_reload_corrupt_snapshot_rebuild",
                  KV("index_id", idx->index_id()),
-                 KV("artifact_id", spec.artifact_id),
+                 KV("artifact_id", artifact_id),
                  KV("err", snap_res.ok() ? "manifest/segment metadata mismatch"
                                          : snap_res.status().message()));
       }
@@ -1356,23 +1418,16 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
                  man_res.ok() ? man_res.value().active_gen : uint64_t{0});
     const uint64_t next_gen = prev_gen + 1u;
     const auto spath = bm25_format::SegmentFilePath(dir, next_gen);
-    if (Status st = bm25_format::SaveSegmentToFile(
-            spath, built.value(), spec.artifact_id, recovered_ts);
+    if (Status st = bm25_format::SaveSegmentToFile(spath, built.value(),
+                                                   artifact_id, recovered_ts);
         !st.ok()) {
       idx->AbortReloadToEvicted(kReloadFailBackoffNs);
       return;
     }
 
     min_vis_ts = std::max(min_vis_ts, recovered_ts);
-    TextIndexManifest man;
-    man.artifact_id = spec.artifact_id;
-    man.active_gen = next_gen;
-    man.applied_ts = recovered_ts;
-    man.min_visible_snapshot_ts = min_vis_ts;
-    man.tokenizer = spec.tokenizer;
-    man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
-    man.k1 = spec.k1;
-    man.b = spec.b;
+    const TextIndexManifest man =
+        MakeManifestForEntry(*entry, next_gen, recovered_ts, min_vis_ts);
     if (Status st = bm25_format::SaveManifest(dir, man); !st.ok()) {
       std::error_code rm_ec;
       std::filesystem::remove(spath, rm_ec);
@@ -1454,7 +1509,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
       disk_gen, seg_bytes, delta_bytes, std::move(new_sub), min_vis_ts);
   if (installed) {
     RSQL_LOG(OPS, INFO, "text_index_reloaded", KV("index_id", idx->index_id()),
-             KV("artifact_id", spec.artifact_id),
+             KV("artifact_id", artifact_id),
              KV("loaded_from_disk", loaded_from_disk),
              KV("applied_ts", disk_applied_ts), KV("visible_ts", recovered_ts),
              KV("segment_bytes", seg_bytes), KV("delta_bytes", delta_bytes),

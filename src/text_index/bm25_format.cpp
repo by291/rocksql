@@ -39,6 +39,43 @@ constexpr std::string_view kManifestMagic = "RSQTMAN1";
   }
 }
 
+[[nodiscard]] bool DecodeModeAndFlags(uint8_t mode_byte, uint8_t flags_byte,
+                                      TextIndexMode* out_mode,
+                                      uint8_t* out_gram_size,
+                                      bool* out_cjk_bigram) noexcept {
+  if (mode_byte == 0u) {
+    if (flags_byte != 0u) {
+      return false;
+    }
+    *out_mode = TextIndexMode::BM25;
+    *out_gram_size = 3u;
+    *out_cjk_bigram = true;
+    return true;
+  }
+  if (mode_byte == 1u) {
+    const uint8_t gram = static_cast<uint8_t>(flags_byte & 0x0Fu);
+    const bool cjk = ((flags_byte & 0x10u) != 0u);
+    if ((flags_byte & 0xE0u) != 0u || (gram != 2u && gram != 3u) ||
+        (gram == 2u && cjk)) {
+      return false;
+    }
+    *out_mode = TextIndexMode::TRIGRAM;
+    *out_gram_size = gram;
+    *out_cjk_bigram = cjk;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] uint8_t EncodeModeFlags(TextIndexMode mode, uint8_t gram_size,
+                                      bool cjk_bigram) noexcept {
+  if (mode == TextIndexMode::BM25) {
+    return 0u;
+  }
+  return static_cast<uint8_t>((gram_size & 0x0Fu) |
+                              (cjk_bigram ? 0x10u : 0x00u));
+}
+
 [[nodiscard]] uint16_t ReadU16Le(const uint8_t* p) noexcept {
   return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
                                (static_cast<uint16_t>(p[1]) << 8u));
@@ -173,7 +210,8 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   //   [8..12)  format_version (u32 = 1)
   //   [12]     tokenizer (u8)
   //   [13]     num_fields (u8)
-  //   [14..16) reserved (u16 = 0)
+  //   [14]     index_mode (u8: 0 = BM25, 1 = TRIGRAM)
+  //   [15]     mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
   //   [16..20) k1 (f32)
   //   [20..24) b (f32)
   //   [24..32) num_docs (u64)
@@ -190,7 +228,10 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   file_bytes.push_back(
       static_cast<char>(static_cast<uint8_t>(segment.tokenizer())));
   file_bytes.push_back(static_cast<char>(static_cast<uint8_t>(weights.size())));
-  AppendU16Le(&file_bytes, 0u);
+  file_bytes.push_back(
+      static_cast<char>(static_cast<uint8_t>(segment.index_mode())));
+  file_bytes.push_back(static_cast<char>(EncodeModeFlags(
+      segment.index_mode(), segment.gram_size(), segment.cjk_bigram())));
   AppendF32Le(&file_bytes, segment.k1());
   AppendF32Le(&file_bytes, segment.b());
   binary_codec::AppendU64Le(&file_bytes, segment.num_docs());
@@ -246,6 +287,15 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   }
 
   const uint8_t num_fields = hdr[13];
+  TextIndexMode index_mode = TextIndexMode::BM25;
+  uint8_t gram_size = 3;
+  bool cjk_bigram = true;
+  if (!DecodeModeAndFlags(hdr[14], hdr[15], &index_mode, &gram_size,
+                          &cjk_bigram)) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "BM25 load: invalid index_mode/flags ({}/{}) in '{}'",
+                          hdr[14], hdr[15], path.string());
+  }
   const float k1 = ReadF32Le(hdr + 16);
   const float b = ReadF32Le(hdr + 20);
   const uint64_t num_docs = ReadU64Le(hdr + 24);
@@ -437,7 +487,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
       tokenizer, k1, b, std::move(weights), live_docs, total_weighted_len,
       std::move(doc_lens), std::move(doc_mvcc), std::move(pk_keys),
       std::move(terms), std::move(blocks), std::move(postings_blob),
-      std::move(positions_blob));
+      std::move(positions_blob), index_mode, gram_size, cjk_bigram);
   if (!seg_res.ok()) {
     return seg_res.status();
   }
@@ -456,7 +506,8 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   //   [8..12)  version (u32 = 1)
   //   [12]     tokenizer (u8)
   //   [13]     num_fields (u8)
-  //   [14..16) reserved (2 bytes = 0)
+  //   [14]     index_mode (u8: 0 = BM25, 1 = TRIGRAM)
+  //   [15]     mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
   //   [16..20) k1 (f32)
   //   [20..24) b (f32)
   //   [24..32) reserved (u64 = 0)
@@ -471,7 +522,9 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   binary_codec::AppendU32Le(&body, kManifestFormatVersion);
   body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.tokenizer)));
   body.push_back(static_cast<char>(manifest.num_fields));
-  AppendU16Le(&body, 0u);
+  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.index_mode)));
+  body.push_back(static_cast<char>(EncodeModeFlags(
+      manifest.index_mode, manifest.gram_size, manifest.cjk_bigram)));
   AppendF32Le(&body, manifest.k1);
   AppendF32Le(&body, manifest.b);
   binary_codec::AppendU64Le(&body, 0u);
@@ -532,6 +585,13 @@ Result<TextIndexManifest> LoadManifest(
   TextIndexManifest out;
   out.tokenizer = tokenizer;
   out.num_fields = p[13];
+  if (!DecodeModeAndFlags(p[14], p[15], &out.index_mode, &out.gram_size,
+                          &out.cjk_bigram)) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "BM25 manifest: invalid index_mode/flags ({}/{}) in '{}'", p[14], p[15],
+        path.string());
+  }
   out.k1 = ReadF32Le(p + 16);
   out.b = ReadF32Le(p + 20);
   out.artifact_id = ReadU64Le(p + 32);

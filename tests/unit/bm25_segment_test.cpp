@@ -497,5 +497,138 @@ TEST(Bm25SegmentTest, FormatPersistenceRoundTripAndCorruptionDetection) {
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
+TEST(Bm25SegmentTest, TrigramSegmentLeapfrogWandCompactionAndPersistence) {
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, /*k1=*/0.0f,
+                             /*b=*/0.0f, {1.0f}, TextIndexMode::TRIGRAM,
+                             /*gram_size=*/3u, /*cjk_bigram=*/true);
+
+  // Insert 400 docs spanning 4 posting blocks (128 docs/block) so Leapfrog and
+  // WAND block skipping are genuinely exercised.
+  for (uint32_t i = 0; i < 400u; ++i) {
+    std::string text = "common_log_prefix_record_" + std::to_string(i);
+    if (i == 350u) {
+      text += "_rare_timeout_token";
+    } else if (i == 200u) {
+      text = "欢迎来到北京市海淀区";
+    } else if (i == 10u) {
+      text = "rocksql_htap_engine";
+    }
+    builder.AddDocument("pk_" + std::to_string(i),
+                        trigram_query::ExtractTrigramDocument(text, 3u, true),
+                        /*insert_ts=*/10);
+  }
+
+  const Bm25Segment seg = builder.Build();
+  EXPECT_EQ(seg.index_mode(), TextIndexMode::TRIGRAM);
+  EXPECT_EQ(seg.gram_size(), 3u);
+  EXPECT_TRUE(seg.cjk_bigram());
+  // Compact trigram mode omits the position stream completely.
+  EXPECT_TRUE(seg.positions_blob_raw().empty());
+
+  // 1. Leapfrog intersection skips intermediate posting blocks for the common
+  //    term when intersected with a rare term residing in block 3.
+  {
+    const auto dnf = trigram_query::ExtractTrigramsFromLike(
+        "%common_log%rare_timeout%", 3u, true);
+    ASSERT_FALSE(dnf.match_all);
+    TrigramDnfCursor cursor;
+    ASSERT_TRUE(cursor.Init(&seg, &dnf, /*read_ts=*/10).ok());
+    std::vector<Bm25Candidate> out;
+    ASSERT_TRUE(cursor.NextBatch(32, &out));
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].logical_pk, "pk_350");
+    EXPECT_GT(cursor.blocks_skipped(), 0u);
+  }
+
+  // 2. Multi-branch DNF (`OR`) deduplicates cleanly and supports CJK 2-grams.
+  {
+    const auto b1 = trigram_query::ExtractTrigramsFromLike("%北京%", 3u, true);
+    const auto b2 =
+        trigram_query::ExtractTrigramsFromLike("%rare_timeout%", 3u, true);
+    const auto u = trigram_query::UnionTrigramDnf(b1, b2);
+    TrigramDnfCursor cursor;
+    ASSERT_TRUE(cursor.Init(&seg, &u, /*read_ts=*/10).ok());
+    std::vector<Bm25Candidate> out;
+    ASSERT_TRUE(cursor.NextBatch(32, &out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].logical_pk, "pk_200");
+    EXPECT_EQ(out[1].logical_pk, "pk_350");
+  }
+
+  // 3. WAND similarity cursor computes exact Jaccard similarity matching
+  //    `ComputeTrigramSimilarity` and respects threshold updates.
+  {
+    const std::string q = "rocksql_htap_engin";
+    const auto q_grams = trigram_query::ExtractCanonicalTrigrams(q);
+    const double expected_sim =
+        trigram_query::ComputeTrigramSimilarity("rocksql_htap_engine", q);
+    TrigramSimilarityCursor cursor;
+    ASSERT_TRUE(cursor.Init(&seg, q_grams, 0.5, true, /*read_ts=*/10).ok());
+    std::vector<Bm25Candidate> out;
+    ASSERT_TRUE(cursor.NextBatch(32, &out));
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].logical_pk, "pk_10");
+    EXPECT_NEAR(out[0].score, expected_sim, 1e-9);
+  }
+
+  // 4. Delta folding, zero-retokenization compaction, and disk round-trip.
+  TextDeltaStore delta;
+  delta.ApplyPut(
+      "pk_400", /*commit_ts=*/20,
+      trigram_query::ExtractTrigramDocument("北京市朝阳区", 3u, true));
+  delta.ApplyDelete("pk_200", /*commit_ts=*/20);
+
+  std::vector<TextDeltaCandidate> dmatches;
+  TextDeltaPkSet dsuperseded;
+  const auto cjk_dnf =
+      trigram_query::ExtractTrigramsFromLike("%北京%", 3u, true);
+  delta.CollectVisibleTrigramDnfMatches(20, cjk_dnf, &dmatches, &dsuperseded);
+  EXPECT_EQ(dsuperseded.size(), 2u);
+  ASSERT_EQ(dmatches.size(), 1u);
+  EXPECT_EQ(dmatches[0].logical_pk, "pk_400");
+
+  auto compacted_res =
+      seg.Compact(/*safe_gc_ts=*/15, &delta, /*compact_ts=*/20);
+  ASSERT_TRUE(compacted_res.ok()) << compacted_res.status().message();
+  const Bm25Segment& compacted = compacted_res.value();
+  EXPECT_EQ(compacted.index_mode(), TextIndexMode::TRIGRAM);
+  EXPECT_TRUE(compacted.positions_blob_raw().empty());
+
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "rocksql_trigram_format_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  const auto seg_path = bm25_format::SegmentFilePath(tmp_dir, 1);
+  ASSERT_TRUE(bm25_format::SaveSegmentToFile(seg_path, compacted,
+                                             /*artifact_id=*/99, 20)
+                  .ok());
+
+  TextIndexManifest man;
+  man.artifact_id = 99;
+  man.active_gen = 1;
+  man.applied_ts = 20;
+  man.min_visible_snapshot_ts = 10;
+  man.index_mode = TextIndexMode::TRIGRAM;
+  man.gram_size = 3;
+  man.cjk_bigram = true;
+  man.num_fields = 1;
+  man.k1 = 0.0f;
+  man.b = 0.0f;
+  ASSERT_TRUE(bm25_format::SaveManifest(tmp_dir, man).ok());
+
+  auto loaded_man = bm25_format::LoadManifest(tmp_dir);
+  ASSERT_TRUE(loaded_man.ok());
+  EXPECT_EQ(loaded_man.value(), man);
+
+  auto loaded_seg = bm25_format::LoadSegmentFromFile(seg_path);
+  ASSERT_TRUE(loaded_seg.ok());
+  EXPECT_EQ(loaded_seg.value().segment.index_mode(), TextIndexMode::TRIGRAM);
+  EXPECT_EQ(loaded_seg.value().segment.gram_size(), 3u);
+  EXPECT_TRUE(loaded_seg.value().segment.cjk_bigram());
+  EXPECT_TRUE(loaded_seg.value().segment.positions_blob_raw().empty());
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 }  // namespace rocksql

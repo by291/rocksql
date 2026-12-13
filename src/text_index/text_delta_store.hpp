@@ -22,6 +22,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "common/types/text_query.hpp"
+#include "common/types/trigram_query.hpp"
 #include "text_index/bm25_segment.hpp"
 
 namespace rocksql {
@@ -86,6 +87,26 @@ class TextDeltaStore {
                              bool ordered_by_score,
                              std::vector<TextDeltaCandidate>* out_matches,
                              const TextDeltaPkSet* exclude_pks = nullptr) const;
+
+  // Evaluates a `TrigramDnfQuery` against all visible post-checkpoint delta
+  // versions at `read_ts`, populating `out_superseded_pks` with EVERY visible
+  // delta PK (`PUT`, `ALL_NULL`, or `DELETE`) and `out_matches` with matching
+  // non-deleted delta documents.
+  void CollectVisibleTrigramDnfMatches(
+      uint64_t read_ts, const trigram_query::TrigramDnfQuery& query,
+      std::vector<TextDeltaCandidate>* out_matches,
+      TextDeltaPkSet* out_superseded_pks,
+      const TextDeltaPkSet* exclude_pks = nullptr) const;
+
+  // Evaluates exact Jaccard trigram similarity over `query_grams` against all
+  // visible post-checkpoint delta versions at `read_ts`, populating
+  // `out_superseded_pks` and `out_matches` (sorted descending when `ordered`).
+  void CollectVisibleTrigramSimilarityMatches(
+      uint64_t read_ts, std::span<const std::string> query_grams,
+      double min_sim, bool threshold_inclusive, bool ordered,
+      std::vector<TextDeltaCandidate>* out_matches,
+      TextDeltaPkSet* out_superseded_pks,
+      const TextDeltaPkSet* exclude_pks = nullptr) const;
 
   // Prunes all versions with `commit_ts <= compact_ts` after compaction has
   // durably folded them into the new `Bm25Segment`.

@@ -41,6 +41,9 @@ struct TextIndexManifest {
   uint8_t num_fields = 1;
   float k1 = 1.2f;
   float b = 0.75f;
+  TextIndexMode index_mode = TextIndexMode::BM25;
+  uint8_t gram_size = 3;
+  bool cjk_bigram = true;
 
   bool operator==(const TextIndexManifest&) const = default;
 };

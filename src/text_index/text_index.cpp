@@ -90,10 +90,10 @@ TextIndex::TextIndex(std::shared_ptr<const TableCatalogEntry> table,
                      uint64_t initial_min_visible_snapshot_ts)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
-      artifact_id_(index_entry.bm25_spec.has_value()
-                       ? index_entry.bm25_spec->artifact_id
-                       : 0u),
+      artifact_id_(index_entry.TextArtifactId()),
+      access_method_(index_entry.access_method),
       spec_(index_entry.bm25_spec.value_or(Bm25IndexSpec{})),
+      trigram_spec_(index_entry.trigram_spec.value_or(TrigramIndexSpec{})),
       schema_name_(index_entry.schema_name),
       table_name_(table != nullptr ? table->table_name : std::string{}),
       index_name_(std::move(index_entry.index_name)),
@@ -220,6 +220,77 @@ bool TextIndex::SnapshotForSearch(uint64_t read_ts,
   delta_.CollectVisibleMatches(read_ts, query, out->stats, spec_.k1, spec_.b,
                                ordered_by_score, &out->delta_matches,
                                ryow_superseded_pks);
+  return true;
+}
+
+bool TextIndex::SnapshotForTrigramDnf(
+    uint64_t read_ts, const trigram_query::TrigramDnfQuery& query,
+    const TextDeltaPkSet* ryow_superseded_pks,
+    TrigramIndexSearchSnapshot* out) const {
+  if (out == nullptr || !IsTrigram() ||
+      state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    return false;
+  }
+  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  if (state_.load(std::memory_order_acquire) != TextIndexState::READY ||
+      segment_ == nullptr || col_indices_.empty() ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+
+  out->segment = segment_;
+  out->spec = trigram_spec_;
+  out->indexed_col_idx = col_indices_[0];
+  delta_.CollectVisibleTrigramDnfMatches(read_ts, query, &out->delta_matches,
+                                         &out->superseded_pks,
+                                         ryow_superseded_pks);
+  if (ryow_superseded_pks != nullptr) {
+    for (const std::string& pk : *ryow_superseded_pks) {
+      out->superseded_pks.insert(pk);
+    }
+  }
+  return true;
+}
+
+bool TextIndex::SnapshotForTrigramSimilarity(
+    uint64_t read_ts, std::span<const std::string> query_grams, double min_sim,
+    bool threshold_inclusive, bool ordered,
+    const TextDeltaPkSet* ryow_superseded_pks,
+    TrigramIndexSearchSnapshot* out) const {
+  if (out == nullptr || !IsTrigram() ||
+      state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    return false;
+  }
+  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  if (state_.load(std::memory_order_acquire) != TextIndexState::READY ||
+      segment_ == nullptr || col_indices_.empty() ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+
+  out->segment = segment_;
+  out->spec = trigram_spec_;
+  out->indexed_col_idx = col_indices_[0];
+  delta_.CollectVisibleTrigramSimilarityMatches(
+      read_ts, query_grams, min_sim, threshold_inclusive, ordered,
+      &out->delta_matches, &out->superseded_pks, ryow_superseded_pks);
+  if (ryow_superseded_pks != nullptr) {
+    for (const std::string& pk : *ryow_superseded_pks) {
+      out->superseded_pks.insert(pk);
+    }
+  }
   return true;
 }
 
@@ -366,8 +437,12 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
     }
   }
 
-  text_query::TokenizedDocument tok_doc = text_query::TokenizeDocumentFields(
-      fields, spec_.field_weights, spec_.tokenizer);
+  text_query::TokenizedDocument tok_doc =
+      IsTrigram() ? trigram_query::ExtractTrigramDocument(
+                        fields.empty() ? std::nullopt : fields[0],
+                        trigram_spec_.gram_size, trigram_spec_.cjk_bigram)
+                  : text_query::TokenizeDocumentFields(
+                        fields, spec_.field_weights, spec_.tokenizer);
 
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
@@ -486,10 +561,21 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   manifest.applied_ts = compact_ts;
   manifest.min_visible_snapshot_ts =
       min_visible_snapshot_ts_.load(std::memory_order_acquire);
-  manifest.tokenizer = spec_.tokenizer;
-  manifest.num_fields = static_cast<uint8_t>(spec_.field_weights.size());
-  manifest.k1 = spec_.k1;
-  manifest.b = spec_.b;
+  if (IsTrigram()) {
+    manifest.index_mode = TextIndexMode::TRIGRAM;
+    manifest.gram_size = trigram_spec_.gram_size;
+    manifest.cjk_bigram = trigram_spec_.cjk_bigram;
+    manifest.tokenizer = TextTokenizerKind::STANDARD;
+    manifest.num_fields = 1;
+    manifest.k1 = 0.0f;
+    manifest.b = 0.0f;
+  } else {
+    manifest.index_mode = TextIndexMode::BM25;
+    manifest.tokenizer = spec_.tokenizer;
+    manifest.num_fields = static_cast<uint8_t>(spec_.field_weights.size());
+    manifest.k1 = spec_.k1;
+    manifest.b = spec_.b;
+  }
   if (Status st = bm25_format::SaveManifest(artifact_dir_, manifest);
       !st.ok()) {
     std::error_code ec;
@@ -791,10 +877,22 @@ TextIndexTelemetryRow TextIndex::GetTelemetryRow(
   row.index_name = index_name_;
   row.artifact_id = artifact_id_;
   row.state = StateName(state_.load(std::memory_order_acquire));
-  row.tokenizer = std::string(TextTokenizerName(spec_.tokenizer));
-  row.k1 = spec_.k1;
-  row.b = spec_.b;
-  row.weights = FormatWeights(spec_.field_weights);
+  if (IsTrigram()) {
+    row.access_method = "trigram";
+    row.tokenizer =
+        (trigram_spec_.gram_size == 2u)
+            ? "trigram(2)"
+            : (trigram_spec_.cjk_bigram ? "trigram(3,cjk)" : "trigram(3)");
+    row.k1 = 0.0f;
+    row.b = 0.0f;
+    row.weights.clear();
+  } else {
+    row.access_method = "bm25";
+    row.tokenizer = std::string(TextTokenizerName(spec_.tokenizer));
+    row.k1 = spec_.k1;
+    row.b = spec_.b;
+    row.weights = FormatWeights(spec_.field_weights);
+  }
   row.applied_ts = applied_ts_.load(std::memory_order_acquire);
   row.visible_ts = visible_ts_.load(std::memory_order_acquire);
   row.lag_ts = (current_global_ts > row.visible_ts)

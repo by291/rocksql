@@ -38,10 +38,17 @@
 #include "common/base/status.hpp"
 #include "common/types/text_query.hpp"
 #include "common/types/text_tokenizer.hpp"
+#include "common/types/trigram_query.hpp"
 
 namespace rocksql {
 
 class TextDeltaStore;
+
+// Persistent segment specialization sharing `Bm25Segment` storage & MVCC.
+enum class TextIndexMode : uint8_t {
+  BM25 = 0,
+  TRIGRAM = 1,
+};
 
 // Fixed number of postings per compressed block (tunable WAND skip granularity).
 inline constexpr uint32_t kBm25BlockDocs = 128;
@@ -214,12 +221,146 @@ class Bm25SearchCursor {
   uint64_t docs_scored_ = 0;
 };
 
+// Stateful Leapfrog / Galloping DNF cursor evaluating `TrigramDnfQuery`
+// (`LIKE` / `ILIKE` / `~` / `~*`) over an immutable trigram `Bm25Segment` at
+// MVCC snapshot `read_ts`. Yields distinct matching `doc_id`s in ascending
+// order.
+class TrigramDnfCursor {
+ public:
+  TrigramDnfCursor() = default;
+
+  [[nodiscard]] Status Init(const Bm25Segment* segment,
+                            const trigram_query::TrigramDnfQuery* query,
+                            uint64_t read_ts);
+
+  // Pulls up to `batch_size` additional MVCC-visible matching candidates into
+  // `out` (cleared before populating). Returns `false` when exhausted.
+  [[nodiscard]] bool NextBatch(size_t batch_size,
+                               std::vector<Bm25Candidate>* out);
+
+  [[nodiscard]] bool done() const noexcept { return done_; }
+  [[nodiscard]] uint64_t blocks_visited() const noexcept {
+    return blocks_visited_;
+  }
+  [[nodiscard]] uint64_t blocks_skipped() const noexcept {
+    return blocks_skipped_;
+  }
+
+ private:
+  struct PostingCursor {
+    static constexpr uint32_t kExhaustedDoc =
+        std::numeric_limits<uint32_t>::max();
+
+    const Bm25Segment* seg = nullptr;
+    const Bm25TermEntry* entry = nullptr;
+    uint32_t block_idx = 0;
+    uint32_t block_end = 0;
+    uint32_t cur_doc = kExhaustedDoc;
+    bool block_decoded = false;
+    uint32_t in_block_idx = 0;
+    std::vector<uint32_t> doc_ids;
+    std::vector<float> tfs;
+
+    void Init(const Bm25Segment* s, const Bm25TermEntry* e);
+    void AdvanceTo(uint32_t target_doc, uint64_t* blocks_visited,
+                   uint64_t* blocks_skipped);
+    void DecodeCurrentBlock(uint64_t* blocks_visited);
+  };
+
+  struct BranchState {
+    std::vector<PostingCursor> cursors;
+    uint32_t cur_doc = PostingCursor::kExhaustedDoc;
+    bool exhausted = true;
+
+    void AdvanceToNextMatch(const Bm25Segment* seg, uint64_t read_ts,
+                            uint32_t min_target_doc, uint64_t* blocks_visited,
+                            uint64_t* blocks_skipped);
+  };
+
+  const Bm25Segment* seg_ = nullptr;
+  uint64_t read_ts_ = 0;
+  bool done_ = true;
+  std::vector<BranchState> branches_;
+  uint64_t blocks_visited_ = 0;
+  uint64_t blocks_skipped_ = 0;
+};
+
+// Stateful WAND / T-occurrence similarity cursor evaluating exact Jaccard
+// `similarity(col, query)` over an immutable `gram_size = 3` trigram
+// `Bm25Segment` at MVCC snapshot `read_ts`.
+class TrigramSimilarityCursor {
+ public:
+  TrigramSimilarityCursor() = default;
+
+  [[nodiscard]] Status Init(const Bm25Segment* segment,
+                            std::span<const std::string> query_grams,
+                            double min_similarity, bool threshold_inclusive,
+                            uint64_t read_ts);
+
+  // Monotonically raises the minimum Jaccard similarity floor once a Top-K
+  // heap reaches `limit + offset` verified rows. Ties at `min_sim` are always
+  // retained so deterministic `logical_pk` tie-breaking stays 100% exact.
+  void UpdateMinSimilarityThreshold(double min_sim) noexcept;
+
+  // Pulls up to `batch_size` additional MVCC-visible matching candidates (with
+  // exact Jaccard similarity in `Bm25Candidate::score`) into `out`.
+  [[nodiscard]] bool NextBatch(size_t batch_size,
+                               std::vector<Bm25Candidate>* out);
+
+  [[nodiscard]] bool done() const noexcept { return done_; }
+  [[nodiscard]] uint64_t blocks_visited() const noexcept {
+    return blocks_visited_;
+  }
+  [[nodiscard]] uint64_t blocks_skipped() const noexcept {
+    return blocks_skipped_;
+  }
+
+ private:
+  struct PostingCursor {
+    static constexpr uint32_t kExhaustedDoc =
+        std::numeric_limits<uint32_t>::max();
+
+    const Bm25Segment* seg = nullptr;
+    const Bm25TermEntry* entry = nullptr;
+    uint32_t block_idx = 0;
+    uint32_t block_end = 0;
+    uint32_t cur_doc = kExhaustedDoc;
+    bool block_decoded = false;
+    uint32_t in_block_idx = 0;
+    std::vector<uint32_t> doc_ids;
+    std::vector<float> tfs;
+
+    void Init(const Bm25Segment* s, const Bm25TermEntry* e);
+    void AdvanceTo(uint32_t target_doc, uint64_t* blocks_visited,
+                   uint64_t* blocks_skipped);
+    void DecodeCurrentBlock(uint64_t* blocks_visited);
+  };
+
+  void RecomputeMinOverlap() noexcept;
+  [[nodiscard]] bool NextCandidate(Bm25Candidate* out);
+
+  const Bm25Segment* seg_ = nullptr;
+  uint64_t read_ts_ = 0;
+  size_t query_gram_count_ = 0;
+  double min_sim_ = 0.0;
+  bool threshold_inclusive_ = true;
+  size_t k_req_ = 1;
+  bool done_ = true;
+
+  std::vector<PostingCursor> cursors_;
+  std::vector<uint32_t> order_;
+  uint64_t blocks_visited_ = 0;
+  uint64_t blocks_skipped_ = 0;
+};
+
 // Builder accumulating documents into an immutable, block-compressed
-// `Bm25Segment`.
+// `Bm25Segment` (supporting both `BM25` and position-less `TRIGRAM` modes).
 class Bm25SegmentBuilder {
  public:
   Bm25SegmentBuilder(TextTokenizerKind tokenizer, float k1, float b,
-                     std::vector<float> field_weights);
+                     std::vector<float> field_weights,
+                     TextIndexMode index_mode = TextIndexMode::BM25,
+                     uint8_t gram_size = 3, bool cjk_bigram = true);
 
   // Appends one tokenized document version for `logical_pk` at `insert_ts`.
   // If `logical_pk` currently has a live document (`delete_ts == UINT64_MAX`),
@@ -251,6 +392,9 @@ class Bm25SegmentBuilder {
   float k1_ = 1.2f;
   float b_ = 0.75f;
   std::vector<float> field_weights_;
+  TextIndexMode index_mode_ = TextIndexMode::BM25;
+  uint8_t gram_size_ = 3;
+  bool cjk_bigram_ = true;
 
   std::vector<float> doc_lens_;
   std::vector<Bm25DocMvcc> doc_mvcc_;
@@ -279,6 +423,11 @@ class Bm25Segment {
   [[nodiscard]] TextTokenizerKind tokenizer() const noexcept {
     return tokenizer_;
   }
+  [[nodiscard]] TextIndexMode index_mode() const noexcept {
+    return index_mode_;
+  }
+  [[nodiscard]] uint8_t gram_size() const noexcept { return gram_size_; }
+  [[nodiscard]] bool cjk_bigram() const noexcept { return cjk_bigram_; }
   [[nodiscard]] float k1() const noexcept { return k1_; }
   [[nodiscard]] float b() const noexcept { return b_; }
   [[nodiscard]] const std::vector<float>& field_weights() const noexcept {
@@ -370,7 +519,9 @@ class Bm25Segment {
       std::vector<Bm25DocMvcc> doc_mvcc, std::vector<std::string> pk_keys,
       std::vector<Bm25TermEntry> terms,
       std::vector<Bm25PostingBlockMeta> blocks,
-      std::vector<uint8_t> postings_blob, std::vector<uint8_t> positions_blob);
+      std::vector<uint8_t> postings_blob, std::vector<uint8_t> positions_blob,
+      TextIndexMode index_mode = TextIndexMode::BM25, uint8_t gram_size = 3,
+      bool cjk_bigram = true);
 
   // Helper varint codec shared between `Bm25SegmentBuilder`, `Bm25SearchCursor`,
   // and `Compact`.
@@ -381,6 +532,8 @@ class Bm25Segment {
  private:
   friend class Bm25SegmentBuilder;
   friend class Bm25SearchCursor;
+  friend class TrigramDnfCursor;
+  friend class TrigramSimilarityCursor;
 
   void RebuildAuxiliaryMaps();
 
@@ -388,6 +541,9 @@ class Bm25Segment {
   float k1_ = 1.2f;
   float b_ = 0.75f;
   std::vector<float> field_weights_;
+  TextIndexMode index_mode_ = TextIndexMode::BM25;
+  uint8_t gram_size_ = 3;
+  bool cjk_bigram_ = true;
 
   uint64_t live_docs_ = 0;
   uint64_t deleted_docs_ = 0;

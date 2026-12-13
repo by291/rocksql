@@ -185,6 +185,104 @@ void TextDeltaStore::CollectVisibleMatches(
   }
 }
 
+void TextDeltaStore::CollectVisibleTrigramDnfMatches(
+    uint64_t read_ts, const trigram_query::TrigramDnfQuery& query,
+    std::vector<TextDeltaCandidate>* out_matches,
+    TextDeltaPkSet* out_superseded_pks,
+    const TextDeltaPkSet* exclude_pks) const {
+  out_matches->clear();
+  out_superseded_pks->clear();
+
+  for (const auto& [pk, chain] : chains_) {
+    const TextDeltaVersion* vis = nullptr;
+    for (const TextDeltaVersion& v : chain) {
+      if (v.commit_ts <= read_ts) {
+        vis = &v;
+        break;
+      }
+    }
+    if (vis == nullptr) {
+      continue;
+    }
+
+    // Any visible delta version (`PUT`, `ALL_NULL`, or `DELETE`) supersedes an
+    // older version of `pk` in the immutable segment.
+    out_superseded_pks->insert(pk);
+    if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
+      continue;
+    }
+    if (vis->is_delete || vis->doc.is_all_null) {
+      continue;
+    }
+    if (trigram_query::MatchesTrigramDnf(vis->doc, query)) {
+      out_matches->push_back(TextDeltaCandidate{pk, 0.0});
+    }
+  }
+}
+
+void TextDeltaStore::CollectVisibleTrigramSimilarityMatches(
+    uint64_t read_ts, std::span<const std::string> query_grams, double min_sim,
+    bool threshold_inclusive, bool ordered,
+    std::vector<TextDeltaCandidate>* out_matches,
+    TextDeltaPkSet* out_superseded_pks,
+    const TextDeltaPkSet* exclude_pks) const {
+  out_matches->clear();
+  out_superseded_pks->clear();
+
+  const double q_cnt = static_cast<double>(query_grams.size());
+  for (const auto& [pk, chain] : chains_) {
+    const TextDeltaVersion* vis = nullptr;
+    for (const TextDeltaVersion& v : chain) {
+      if (v.commit_ts <= read_ts) {
+        vis = &v;
+        break;
+      }
+    }
+    if (vis == nullptr) {
+      continue;
+    }
+
+    out_superseded_pks->insert(pk);
+    if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
+      continue;
+    }
+    if (vis->is_delete || vis->doc.is_all_null || query_grams.empty()) {
+      continue;
+    }
+
+    size_t overlap = 0;
+    for (const std::string& gram : query_grams) {
+      if (vis->doc.postings.contains(gram)) {
+        ++overlap;
+      }
+    }
+    if (overlap == 0u) {
+      continue;
+    }
+
+    const double dl = static_cast<double>(vis->doc.weighted_doc_len);
+    const double ov = static_cast<double>(overlap);
+    const double denom = dl + q_cnt - ov;
+    const double sim = (denom > 0.0) ? (ov / denom) : 0.0;
+    const bool passes =
+        threshold_inclusive ? (sim >= min_sim) : (sim > min_sim);
+    if (passes) {
+      out_matches->push_back(TextDeltaCandidate{pk, sim});
+    }
+  }
+
+  if (ordered) {
+    std::sort(out_matches->begin(), out_matches->end(),
+              [](const TextDeltaCandidate& a,
+                 const TextDeltaCandidate& b_cand) noexcept {
+                if (a.score != b_cand.score) {
+                  return a.score > b_cand.score;
+                }
+                return a.logical_pk < b_cand.logical_pk;
+              });
+  }
+}
+
 void TextDeltaStore::PruneAtOrBelow(uint64_t compact_ts) {
   for (auto it = chains_.begin(); it != chains_.end();) {
     auto& chain = it->second;

@@ -35,6 +35,7 @@
 #include "common/base/status.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/types/text_query.hpp"
+#include "common/types/trigram_query.hpp"
 #include "text_index/bm25_segment.hpp"
 #include "text_index/text_delta_store.hpp"
 #include "txn/change_stream.hpp"
@@ -62,6 +63,16 @@ struct TextIndexSearchSnapshot {
   std::vector<uint32_t> indexed_col_indices;
 };
 
+// Lock-free read snapshot returned by `TextIndex::SnapshotForTrigramDnf` and
+// `TextIndex::SnapshotForTrigramSimilarity`.
+struct TrigramIndexSearchSnapshot {
+  std::shared_ptr<const Bm25Segment> segment;
+  std::vector<TextDeltaCandidate> delta_matches;
+  TextDeltaPkSet superseded_pks;
+  TrigramIndexSpec spec;
+  uint32_t indexed_col_idx = 0;
+};
+
 class TextIndex {
  public:
   TextIndex(std::shared_ptr<const TableCatalogEntry> table,
@@ -85,8 +96,17 @@ class TextIndex {
   [[nodiscard]] uint32_t table_id() const noexcept { return table_id_; }
   [[nodiscard]] uint32_t index_id() const noexcept { return index_id_; }
   [[nodiscard]] uint64_t artifact_id() const noexcept { return artifact_id_; }
+  [[nodiscard]] IndexAccessMethod access_method() const noexcept {
+    return access_method_;
+  }
+  [[nodiscard]] bool IsTrigram() const noexcept {
+    return access_method_ == IndexAccessMethod::TRIGRAM;
+  }
   [[nodiscard]] const Bm25IndexSpec& bm25_spec() const noexcept {
     return spec_;
+  }
+  [[nodiscard]] const TrigramIndexSpec& trigram_spec() const noexcept {
+    return trigram_spec_;
   }
   [[nodiscard]] std::vector<uint32_t> indexed_col_indices() const {
     std::shared_lock<std::shared_mutex> lk(mu_);
@@ -140,6 +160,21 @@ class TextIndex {
       uint64_t ryow_extra_live_docs, double ryow_extra_weighted_len,
       std::span<const uint64_t> ryow_extra_term_dfs,
       TextIndexSearchSnapshot* out) const;
+
+  // Captures a consistent trigram DNF search snapshot (`segment` + matching
+  // delta PKs + `superseded_pks`) at `read_ts`. Returns `false` if not `READY`,
+  // not a trigram index, or `read_ts < min_visible_snapshot_ts()`.
+  [[nodiscard]] bool SnapshotForTrigramDnf(
+      uint64_t read_ts, const trigram_query::TrigramDnfQuery& query,
+      const TextDeltaPkSet* ryow_superseded_pks,
+      TrigramIndexSearchSnapshot* out) const;
+
+  // Captures a consistent trigram Jaccard similarity snapshot at `read_ts`.
+  [[nodiscard]] bool SnapshotForTrigramSimilarity(
+      uint64_t read_ts, std::span<const std::string> query_grams,
+      double min_sim, bool threshold_inclusive, bool ordered,
+      const TextDeltaPkSet* ryow_superseded_pks,
+      TrigramIndexSearchSnapshot* out) const;
 
   // Waits up to `timeout_ms` (under `ScopedBlockingWait` + cancellation checks)
   // for `visible_ts() >= target_ts`. Returns `true` if caught up, `false` if
@@ -230,7 +265,9 @@ class TextIndex {
   const uint32_t table_id_ = 0;
   const uint32_t index_id_ = 0;
   const uint64_t artifact_id_ = 0;
+  const IndexAccessMethod access_method_ = IndexAccessMethod::BM25;
   const Bm25IndexSpec spec_;
+  const TrigramIndexSpec trigram_spec_;
   const std::string schema_name_;
   const std::string table_name_;
   const std::string index_name_;
