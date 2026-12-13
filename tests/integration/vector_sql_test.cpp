@@ -433,5 +433,81 @@ TEST_F(VectorSqlTest, HnswDdlCatalogTelemetryAndSessionGucs) {
   EXPECT_TRUE(after_drop.rows.empty());
 }
 
+TEST_F(VectorSqlTest, QuantizationDdlMetadataAndRerankGuc) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE q_items (id INT PRIMARY KEY, emb VECTOR(4))");
+  ExecOk(*sess,
+         "INSERT INTO q_items VALUES "
+         "(1, '[1,0,0,0]'), (2, '[0,1,0,0]'), (3, '[0,0,1,0]')");
+
+  // Unknown quantization value must be rejected with INVALID_PARAMETER_VALUE.
+  EXPECT_EQ(ExecErr(*sess,
+                    "CREATE INDEX idx_bad_q ON q_items "
+                    "USING hnsw (emb vector_l2_ops) "
+                    "WITH (quantization = 'int4')")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Create quantized indexes using both quoted and unquoted values and aliases.
+  ExecOk(*sess,
+         "CREATE INDEX idx_q_fp16 ON q_items USING hnsw (emb vector_l2_ops) "
+         "WITH (m = 8, ef_construction = 32, quantization = 'f16')");
+  ExecOk(*sess,
+         "CREATE INDEX idx_q_sq8 ON q_items USING hnsw (emb vector_cosine_ops) "
+         "WITH (m = 10, ef_construction = 40, quantization = sq8)");
+  ExecOk(*sess,
+         "CREATE INDEX idx_q_bq ON q_items USING hnsw (emb vector_ip_ops) "
+         "WITH (quantization = 'binary')");
+
+  // Verify `pg_catalog.rocksql_vector_indexes` reports `quantization` and
+  // `reload_count = 0`.
+  QueryResult tel =
+      ExecOk(*sess,
+             "SELECT index_name, quantization, reload_count "
+             "FROM pg_catalog.rocksql_vector_indexes ORDER BY index_name");
+  ASSERT_EQ(tel.rows.size(), 3u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "idx_q_bq");
+  EXPECT_EQ(tel.rows[0][1].GetText(), "bq");
+  EXPECT_EQ(tel.rows[0][2].GetInt8(), 0);
+  EXPECT_EQ(tel.rows[1][0].GetText(), "idx_q_fp16");
+  EXPECT_EQ(tel.rows[1][1].GetText(), "fp16");
+  EXPECT_EQ(tel.rows[1][2].GetInt8(), 0);
+  EXPECT_EQ(tel.rows[2][0].GetText(), "idx_q_sq8");
+  EXPECT_EQ(tel.rows[2][1].GetText(), "sq8");
+  EXPECT_EQ(tel.rows[2][2].GetInt8(), 0);
+
+  // Verify `pg_get_indexdef` and `pg_class.reloptions` surface quantization.
+  QueryResult defs = ExecOk(*sess,
+                            "SELECT relname, pg_get_indexdef(oid), "
+                            "reloptions::text "
+                            "FROM pg_catalog.pg_class "
+                            "WHERE relname IN ('idx_q_fp16', 'idx_q_sq8', "
+                            "'idx_q_bq') ORDER BY relname");
+  ASSERT_EQ(defs.rows.size(), 3u);
+  EXPECT_NE(defs.rows[0][1].GetText().find("quantization='bq'"),
+            std::string::npos);
+  EXPECT_NE(defs.rows[0][2].GetText().find("quantization=bq"),
+            std::string::npos);
+  EXPECT_NE(defs.rows[1][1].GetText().find("quantization='fp16'"),
+            std::string::npos);
+  EXPECT_NE(defs.rows[2][1].GetText().find("quantization='sq8'"),
+            std::string::npos);
+
+  // Verify `hnsw.rerank_factor` GUC bounds, SET / SET LOCAL / RESET behavior.
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.rerank_factor"), "0");
+  ExecOk(*sess, "SET hnsw.rerank_factor = 8");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.rerank_factor"), "8");
+  EXPECT_EQ(ExecErr(*sess, "SET hnsw.rerank_factor = 65").sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  ExecOk(*sess, "BEGIN");
+  ExecOk(*sess, "SET LOCAL hnsw.rerank_factor = 12");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.rerank_factor"), "12");
+  ExecOk(*sess, "COMMIT");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.rerank_factor"), "8");
+  ExecOk(*sess, "RESET hnsw.rerank_factor");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.rerank_factor"), "0");
+}
+
 }  // namespace
 }  // namespace rocksql

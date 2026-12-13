@@ -183,12 +183,23 @@ enum VectorDistanceMetricPb {
   VECTOR_METRIC_IP = 2;
 }
 
+// Index-level vector quantization encoding for an HNSW vector index.
+// Proto3 default `0` (`VECTOR_QUANT_NONE`) preserves 100% compatibility with
+// existing persisted HNSW index metadata.
+enum VectorQuantizationPb {
+  VECTOR_QUANT_NONE = 0;
+  VECTOR_QUANT_FP16 = 1;
+  VECTOR_QUANT_SQ8 = 2;
+  VECTOR_QUANT_BQ = 3;
+}
+
 // Persistent HNSW index parameters and sidecar artifact binding.
 message HnswIndexSpecPb {
   VectorDistanceMetricPb metric = 1;
   uint32 m = 2;
   uint32 ef_construction = 3;
   uint64 artifact_id = 4;
+  VectorQuantizationPb quantization = 5;
 }
 
 // Secondary or unique index metadata attached to a table.

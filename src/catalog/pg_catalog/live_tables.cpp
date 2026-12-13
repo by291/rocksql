@@ -434,6 +434,11 @@ std::vector<std::vector<Value>> MaterializePgClass(
         opts.push_back(
             Value::MakeText("ef_construction=" +
                             std::to_string(idx.hnsw_spec->ef_construction)));
+        if (idx.hnsw_spec->quantization != VectorQuantization::NONE) {
+          opts.push_back(Value::MakeText("quantization=" +
+                                         std::string(VectorQuantizationName(
+                                             idx.hnsw_spec->quantization))));
+        }
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       }
@@ -2081,6 +2086,8 @@ const VirtualColumnDef kRocksqlVectorIndexesCols[] = {
     {"delta_vectors", LogicalType{TypeId::INT8}},
     {"graph_bytes", LogicalType{TypeId::INT8}},
     {"compaction_count", LogicalType{TypeId::INT8}},
+    {"quantization", LogicalType{TypeId::TEXT}},
+    {"reload_count", LogicalType{TypeId::INT8}},
 };
 
 double EstimateRocksqlVectorIndexesRows(const CatalogView& catalog) noexcept {
@@ -2133,6 +2140,8 @@ std::vector<std::vector<Value>> MaterializeRocksqlVectorIndexes(
         Value::MakeInt8(ClampUint64ToInt8(r.delta_vectors)),
         Value::MakeInt8(ClampUint64ToInt8(r.graph_bytes)),
         Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+        Value::MakeText(r.quantization),
+        Value::MakeInt8(ClampUint64ToInt8(r.reload_count)),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }

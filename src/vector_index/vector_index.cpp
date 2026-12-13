@@ -604,6 +604,8 @@ VectorIndexTelemetryRow VectorIndex::GetTelemetryRow(
                    ? (current_global_ts - row.visible_ts)
                    : 0u;
   row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
+  row.quantization = std::string(VectorQuantizationName(spec_.quantization));
+  row.reload_count = 0;
 
   std::shared_lock<std::shared_mutex> lk(mu_);
   if (graph_ != nullptr) {

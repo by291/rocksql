@@ -168,6 +168,7 @@ struct QueryConfig {
       HnswIterativeScanMode::RELAXED_ORDER;
   uint32_t hnsw_max_scan_tuples = kDefaultHnswMaxScanTuples;
   uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
+  uint32_t hnsw_rerank_factor = kDefaultHnswRerankFactor;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

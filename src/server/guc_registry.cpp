@@ -1214,7 +1214,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  // --- 6b. HNSW Vector Index Runtime GUCs (4, outside OptimizerConfig) -----
+  // --- 6b. HNSW Vector Index Runtime GUCs (5, outside OptimizerConfig) -----
   d.push_back(GucDescriptor{
       "hnsw.ef_search",
       GucMutability::USERSET,
@@ -1344,6 +1344,33 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
       [](const GucShowContext& ctx) -> std::string {
         return std::to_string(ctx.config->effective().hnsw_catchup_timeout_ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "hnsw.rerank_factor",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t val = ctx.config->reset_baseline().hnsw_rerank_factor;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "hnsw.rerank_factor", stmt.value_text, 0u, kMaxHnswRerankFactor);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<uint32_t>(parsed.value());
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().hnsw_rerank_factor = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().hnsw_rerank_factor = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().hnsw_rerank_factor);
       },
   });
 

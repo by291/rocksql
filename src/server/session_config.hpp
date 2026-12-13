@@ -79,6 +79,7 @@ struct SessionGucs {
       HnswIterativeScanMode::RELAXED_ORDER;
   uint32_t hnsw_max_scan_tuples = kDefaultHnswMaxScanTuples;
   uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
+  uint32_t hnsw_rerank_factor = kDefaultHnswRerankFactor;
 
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
@@ -93,7 +94,8 @@ struct SessionGucs {
            hnsw_ef_search == o.hnsw_ef_search &&
            hnsw_iterative_scan == o.hnsw_iterative_scan &&
            hnsw_max_scan_tuples == o.hnsw_max_scan_tuples &&
-           hnsw_catchup_timeout_ms == o.hnsw_catchup_timeout_ms;
+           hnsw_catchup_timeout_ms == o.hnsw_catchup_timeout_ms &&
+           hnsw_rerank_factor == o.hnsw_rerank_factor;
   }
 };
 

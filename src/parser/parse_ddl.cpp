@@ -2024,6 +2024,20 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
       } else if (de.arg->node_case == PG_QUERY__NODE__NODE_STRING &&
                  de.arg->string != nullptr) {
         val = PbStr(de.arg->string->sval);
+      } else if (de.arg->node_case == PG_QUERY__NODE__NODE_TYPE_NAME &&
+                 de.arg->type_name != nullptr) {
+        // PostgreSQL `reloptions` parses unquoted identifiers (e.g.
+        // `WITH (quantization = sq8)`) as a single-element `TypeName`.
+        const auto name_nodes =
+            PbNodes(de.arg->type_name->names, de.arg->type_name->n_names);
+        if (name_nodes.size() == 1 && name_nodes[0] != nullptr &&
+            name_nodes[0]->node_case == PG_QUERY__NODE__NODE_STRING &&
+            name_nodes[0]->string != nullptr) {
+          val = PbStr(name_nodes[0]->string->sval);
+        } else {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for index option \"{}\"", key);
+        }
       } else if (de.arg->node_case == PG_QUERY__NODE__NODE_FLOAT &&
                  de.arg->float_ != nullptr) {
         val = PbStr(de.arg->float_->fval);

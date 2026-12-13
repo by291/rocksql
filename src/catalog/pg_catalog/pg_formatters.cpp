@@ -330,6 +330,14 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
                 ? QuotePgIdentIfNeeded(
                       tbl->columns[idx.key_columns[0].col_idx].name)
                 : std::string("?");
+        if (idx.hnsw_spec->quantization != VectorQuantization::NONE) {
+          return fmt::format(
+              "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
+              "WITH (m={}, ef_construction={}, quantization='{}')",
+              QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
+              opclass, idx.hnsw_spec->m, idx.hnsw_spec->ef_construction,
+              VectorQuantizationName(idx.hnsw_spec->quantization));
+        }
         return fmt::format(
             "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
             "WITH (m={}, ef_construction={})",

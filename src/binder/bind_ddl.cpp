@@ -983,6 +983,37 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
       });
+
+      // Handle string-valued HNSW options before integer parsing.
+      if (k == "quantization") {
+        std::string v = opt_val;
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+        if (v == "none" || v == "f32" || v == "float32") {
+          spec.quantization = VectorQuantization::NONE;
+        } else if (v == "fp16" || v == "f16") {
+          spec.quantization = VectorQuantization::FP16;
+        } else if (v == "sq8" || v == "int8") {
+          spec.quantization = VectorQuantization::SQ8;
+        } else if (v == "bq" || v == "binary") {
+          spec.quantization = VectorQuantization::BQ;
+        } else {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for HNSW option \"quantization\" "
+              "(expected none, fp16, sq8, or bq)",
+              opt_val);
+        }
+        continue;
+      }
+
+      if (k != "m" && k != "ef_construction") {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized HNSW index option \"{}\"",
+                              opt_key_raw);
+      }
+
       int64_t parsed = 0;
       const auto [ptr, ec] = std::from_chars(
           opt_val.data(), opt_val.data() + opt_val.size(), parsed);
@@ -1000,7 +1031,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
                                 parsed);
         }
         spec.m = static_cast<uint16_t>(parsed);
-      } else if (k == "ef_construction") {
+      } else {
         if (parsed < 4 || parsed > 1000) {
           return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                                 "HNSW option \"ef_construction\" must be "
@@ -1008,10 +1039,6 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
                                 parsed);
         }
         spec.ef_construction = static_cast<uint16_t>(parsed);
-      } else {
-        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
-                              "unrecognized HNSW index option \"{}\"",
-                              opt_key_raw);
       }
     }
 

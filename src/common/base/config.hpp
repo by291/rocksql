@@ -38,6 +38,10 @@ inline constexpr uint32_t kDefaultHnswMaxScanTuples = 20000;
 inline constexpr uint32_t kMaxHnswMaxScanTuples = 1000000;
 inline constexpr uint64_t kDefaultHnswCatchupTimeoutMs = 200;
 inline constexpr uint64_t kMaxHnswCatchupTimeoutMs = 60000;
+// Rerank oversampling factor for quantized HNSW scans (`0` = automatic default
+// per quantization mode: NONE=1, FP16=1, SQ8=2, BQ=4; `1..64` = explicit).
+inline constexpr uint32_t kDefaultHnswRerankFactor = 0;
+inline constexpr uint32_t kMaxHnswRerankFactor = 64;
 
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,

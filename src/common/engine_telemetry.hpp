@@ -137,6 +137,8 @@ struct VectorIndexTelemetryRow {
   uint64_t delta_vectors = 0;
   uint64_t graph_bytes = 0;
   uint64_t compaction_count = 0;
+  std::string quantization;
+  uint64_t reload_count = 0;
 };
 
 // Non-owning observability provider registered on `Catalog` by `Database`.

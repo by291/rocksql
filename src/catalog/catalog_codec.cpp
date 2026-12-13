@@ -501,6 +501,20 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       h_pb->set_m(idx.hnsw_spec->m);
       h_pb->set_ef_construction(idx.hnsw_spec->ef_construction);
       h_pb->set_artifact_id(idx.hnsw_spec->artifact_id);
+      switch (idx.hnsw_spec->quantization) {
+        case VectorQuantization::NONE:
+          h_pb->set_quantization(pb::VECTOR_QUANT_NONE);
+          break;
+        case VectorQuantization::FP16:
+          h_pb->set_quantization(pb::VECTOR_QUANT_FP16);
+          break;
+        case VectorQuantization::SQ8:
+          h_pb->set_quantization(pb::VECTOR_QUANT_SQ8);
+          break;
+        case VectorQuantization::BQ:
+          h_pb->set_quantization(pb::VECTOR_QUANT_BQ);
+          break;
+      }
     }
     for (const IndexColumnDef& kc : idx.key_columns) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
@@ -853,6 +867,24 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       spec.m = static_cast<uint16_t>(h_pb.m());
       spec.ef_construction = static_cast<uint16_t>(h_pb.ef_construction());
       spec.artifact_id = h_pb.artifact_id();
+      switch (h_pb.quantization()) {
+        case pb::VECTOR_QUANT_NONE:
+          spec.quantization = VectorQuantization::NONE;
+          break;
+        case pb::VECTOR_QUANT_FP16:
+          spec.quantization = VectorQuantization::FP16;
+          break;
+        case pb::VECTOR_QUANT_SQ8:
+          spec.quantization = VectorQuantization::SQ8;
+          break;
+        case pb::VECTOR_QUANT_BQ:
+          spec.quantization = VectorQuantization::BQ;
+          break;
+        default:
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: unknown HNSW quantization in Protobuf metadata");
+      }
       idx.hnsw_spec = spec;
     }
 
