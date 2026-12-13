@@ -20,6 +20,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/expr_enums.hpp"
+#include "common/types/trigram_query.hpp"
 #include "function/table_function.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/plan_types.hpp"
@@ -100,6 +101,7 @@ enum class PhysicalPlanKind {
   MULTI_INDEX_SCAN,
   VECTOR_INDEX_SCAN,
   BM25_INDEX_SCAN,
+  TRIGRAM_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -412,6 +414,68 @@ struct PhysicalBm25IndexScanNode : PhysicalPlanNode {
         residual_filter(std::move(res_filter)),
         text_selectivity(txt_sel),
         filter_selectivity(filt_sel) {}
+};
+
+// Execution mode for `PhysicalTrigramIndexScanNode`.
+enum class TrigramScanMode : uint8_t {
+  PATTERN_FILTER = 0,     // LIKE / ILIKE / ~ / ~* (AND/OR on one TEXT column)
+  SIMILARITY_FILTER = 1,  // WHERE similarity(col, q) >= / > thresh (unordered)
+  SIMILARITY_TOPK = 2,  // ORDER BY similarity(col, q) DESC [NULLS LAST] LIMIT K
+};
+
+// Single pattern predicate atom inside a trigram DNF branch.
+struct TrigramPatternAtom {
+  BinaryOp op = BinaryOp::LIKE;  // LIKE, ILIKE, REGEX_MATCH, REGEX_IMATCH
+  std::unique_ptr<PhysicalExpr> pattern_expr;
+  std::optional<trigram_query::TrigramDnfQuery> static_dnf;
+};
+
+// Native multi-version Trigram/N-gram inverted index scan (`USING trigram`)
+// accelerating `LIKE`, `ILIKE`, POSIX ERE regex (`~`, `~*`), and `similarity()`
+// filter / Top-K queries with lossless-recall exact verification and transparent
+// exact fallback.
+struct PhysicalTrigramIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+  uint32_t indexed_col_idx = 0;
+  TrigramScanMode mode = TrigramScanMode::PATTERN_FILTER;
+
+  // For `PATTERN_FILTER`: logical OR of AND-groups of pattern predicates on
+  // `indexed_col_idx`.
+  std::vector<std::vector<TrigramPatternAtom>> pattern_dnf;
+
+  // For `SIMILARITY_FILTER` and `SIMILARITY_TOPK`:
+  std::unique_ptr<PhysicalExpr> query_expr;
+  std::unique_ptr<PhysicalExpr> threshold_expr;
+  bool threshold_inclusive = true;
+  bool require_match = true;
+  uint64_t limit = 0;
+  uint64_t offset = 0;
+  bool emit_similarity_col = false;
+
+  std::vector<uint32_t> projected_col_indices;
+  std::unique_ptr<PhysicalExpr> residual_filter;
+  double trigram_selectivity = 0.05;
+  double filter_selectivity = 1.0;
+  size_t estimated_grams = 3;
+
+  PhysicalTrigramIndexScanNode(
+      std::shared_ptr<const TableCatalogEntry> tbl, IndexCatalogEntry idx,
+      uint32_t col_idx, TrigramScanMode scan_mode,
+      std::vector<uint32_t> col_indices, std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalExpr> res_filter = nullptr,
+      double trigram_sel = 0.05, double filt_sel = 1.0, size_t est_grams = 3)
+      : PhysicalPlanNode(PhysicalPlanKind::TRIGRAM_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        index(std::move(idx)),
+        indexed_col_idx(col_idx),
+        mode(scan_mode),
+        projected_col_indices(std::move(col_indices)),
+        residual_filter(std::move(res_filter)),
+        trigram_selectivity(trigram_sel),
+        filter_selectivity(filt_sel),
+        estimated_grams(est_grams) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
@@ -1270,6 +1334,19 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       const auto& bs = static_cast<const PhysicalBm25IndexScanNode&>(node);
       visit(bs.query_expr.get());
       visit(bs.residual_filter.get());
+      return;
+    }
+
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& ts = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      for (const auto& branch : ts.pattern_dnf) {
+        for (const TrigramPatternAtom& atom : branch) {
+          visit(atom.pattern_expr.get());
+        }
+      }
+      visit(ts.query_expr.get());
+      visit(ts.threshold_expr.get());
+      visit(ts.residual_filter.get());
       return;
     }
 

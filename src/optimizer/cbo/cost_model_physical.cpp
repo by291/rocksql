@@ -194,6 +194,46 @@ CostEstimate CostModel::EstimateBm25IndexScanCost(
   return CostEstimate{est_rows, total_cost, params.index_seek_cost};
 }
 
+CostEstimate CostModel::EstimateTrigramIndexScanCost(
+    double table_rows, TrigramScanMode mode, uint64_t k,
+    double trigram_selectivity, double residual_selectivity, size_t num_grams,
+    const CostParameters& params) noexcept {
+  const double rows = std::max(0.0, table_rows);
+  const double tri_sel = std::clamp(trigram_selectivity, 1e-4, 1.0);
+  const double res_sel = std::clamp(residual_selectivity, 1e-4, 1.0);
+  const double cand_docs = rows * tri_sel;
+  const double gram_seek_factor =
+      static_cast<double>(std::clamp<size_t>(num_grams, 1u, 16u));
+
+  if (mode == TrigramScanMode::SIMILARITY_TOPK) {
+    const double need = static_cast<double>(k);
+    if (need <= 0.0) {
+      return CostEstimate{0.0, 0.0, 0.0};
+    }
+    const double est_rows = std::min(need, cand_docs * res_sel);
+    const double wand_docs =
+        std::min(cand_docs, std::max(16.0, need * 4.0) / res_sel);
+    const double verify_lookups =
+        std::min(cand_docs, std::max(need, 8.0) / res_sel);
+    const double total_cost =
+        params.index_seek_cost * (1.0 + 0.1 * gram_seek_factor) +
+        wand_docs * (params.seq_page_cost * 0.05) +
+        verify_lookups * params.random_page_cost;
+    return CostEstimate{est_rows, total_cost, total_cost};
+  }
+
+  // Batched `MultiGet` verification amortizes per-candidate RocksDB lookup
+  // overhead, while still allowing B-Tree prefix `IndexScan` (contiguous range,
+  // zero false-positive rechecks) to win for leading-prefix `LIKE 'abc%'`.
+  const double est_rows = cand_docs * res_sel;
+  const double seek_cost =
+      params.index_seek_cost * (1.0 + 0.08 * gram_seek_factor);
+  const double verify_unit =
+      params.seq_page_cost * 0.04 + params.random_page_cost * 0.65;
+  const double total_cost = seek_cost + cand_docs * verify_unit;
+  return CostEstimate{est_rows, total_cost, seek_cost};
+}
+
 namespace {
 
 // resolved `child_srcs` (shared between `ResolvePhysicalColumnSourcesImpl` and
@@ -350,6 +390,23 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         s.scan_instance_id = scan_id;
       }
       if (scan.emit_score_col) {
+        srcs.emplace_back();
+      }
+      return srcs;
+    }
+
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return std::vector<ColumnStatSource>(node.schema.size());
+      }
+      auto srcs = BuildScanColumnSources(*scan.table,
+                                         scan.projected_col_indices, catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      if (scan.emit_similarity_col) {
         srcs.emplace_back();
       }
       return srcs;
@@ -905,6 +962,17 @@ CostEstimate CostModel::EstimatePhysicalNode(
       return EstimateBm25IndexScanCost(
           base_rows, need, scan.ordered_by_score, scan.text_selectivity,
           scan.filter_selectivity, scan.indexed_col_indices.size(), params);
+    }
+
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      const double base_rows = (scan.table != nullptr)
+                                   ? EstimateSeqScanRows(*scan.table, catalog)
+                                   : 1000.0;
+      const uint64_t need = scan.limit + scan.offset;
+      return EstimateTrigramIndexScanCost(
+          base_rows, scan.mode, need, scan.trigram_selectivity,
+          scan.filter_selectivity, scan.estimated_grams, params);
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
@@ -1987,6 +2055,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::MULTI_INDEX_SCAN:
     case PhysicalPlanKind::VECTOR_INDEX_SCAN:
     case PhysicalPlanKind::BM25_INDEX_SCAN:
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::WORK_TABLE_SCAN:

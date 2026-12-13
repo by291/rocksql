@@ -493,6 +493,13 @@ class CostModel {
       double text_selectivity, double residual_selectivity, size_t num_fields,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates total & startup cost of a `PhysicalTrigramIndexScanNode` in
+  // `PATTERN_FILTER`, `SIMILARITY_FILTER`, or `SIMILARITY_TOPK` mode.
+  [[nodiscard]] static CostEstimate EstimateTrigramIndexScanCost(
+      double table_rows, TrigramScanMode mode, uint64_t k,
+      double trigram_selectivity, double residual_selectivity, size_t num_grams,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
   // cliffs and parallel worker speedup + `CombineWorkerSinks`.
   [[nodiscard]] static CostEstimate EstimateDistinctCost(

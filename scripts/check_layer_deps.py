@@ -1835,7 +1835,7 @@ def main() -> int:
             "optimizer/physical/physical_optimizer_internal.hpp",
             re.compile(
                 r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
-                r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
+                r"trigram_candidates|dml_lowering|join_lowering|ordered_agg)\.cpp|"
                 r"rewrites/runtime_filter_pushdown\.cpp)"
             ),
         ),

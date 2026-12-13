@@ -158,6 +158,27 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
              PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
     }
 
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      for (const auto& branch : s.pattern_dnf) {
+        for (const TrigramPatternAtom& atom : branch) {
+          if (!PhysicalExprIsPureAndFaultFree(atom.pattern_expr.get())) {
+            return false;
+          }
+        }
+      }
+      return PhysicalExprIsPureAndFaultFree(s.query_expr.get()) &&
+             PhysicalExprIsPureAndFaultFree(s.threshold_expr.get()) &&
+             PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& f = static_cast<const PhysicalFilterNode&>(node);
       if (!PhysicalExprIsPureAndFaultFree(f.predicate.get())) {

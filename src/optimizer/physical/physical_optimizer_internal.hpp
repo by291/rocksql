@@ -82,6 +82,19 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     std::optional<double> enclosing_limit_rows,
     const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
 
+// Native Trigram (`USING trigram`) candidate builders for `LIKE`/`ILIKE`/
+// `~`/`~*` filter scans and `similarity()` filter / Top-K scans, defined in
+// `physical_trigram_candidates.cpp`.
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildTrigramFilterCandidate(
+    const LogicalGet& get, const LogicalFilter& enclosing_filter,
+    const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
+    bool zero_output_cols);
+
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildTrigramTopKCandidate(
+    const LogicalLimit& lim, const LogicalSort& sort,
+    const LogicalProjection* strip_proj, uint64_t limit_val,
+    uint64_t offset_val, const planner_detail::LowerContext& lctx);
+
 // Row locking (`FOR UPDATE`/`SHARE` + EPQ) and DML (`INSERT`/`UPDATE`/`DELETE`)
 // lowering, defined in `physical_dml_lowering.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerLockRowsNode(

@@ -820,6 +820,62 @@ std::string FormatNodeLine(
       return out;
     }
 
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.index.index_name.empty()
+              ? std::string_view("<unknown>")
+              : std::string_view(scan.index.index_name);
+      const std::string_view mode_str = [&]() noexcept -> std::string_view {
+        switch (scan.mode) {
+          case TrigramScanMode::PATTERN_FILTER:
+            return "pattern";
+          case TrigramScanMode::SIMILARITY_FILTER:
+            return "similarity_filter";
+          case TrigramScanMode::SIMILARITY_TOPK:
+            return "similarity_topk";
+        }
+        return "pattern";
+      }();
+      const uint8_t gram_sz = scan.index.trigram_spec.has_value()
+                                  ? scan.index.trigram_spec->gram_size
+                                  : 3u;
+      const bool cjk_bi = scan.index.trigram_spec.has_value() &&
+                          scan.index.trigram_spec->cjk_bigram;
+
+      std::string out = fmt::format(
+          "TrigramIndexScan on {} using {} (mode={}, gram_size={}, "
+          "cjk_bigram={}",
+          tbl, idx_name, mode_str, gram_sz, cjk_bi ? "true" : "false");
+      if (scan.mode == TrigramScanMode::SIMILARITY_TOPK) {
+        fmt::format_to(std::back_inserter(out), ", limit={}", scan.limit);
+        if (scan.offset > 0) {
+          fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
+        }
+      }
+      fmt::format_to(std::back_inserter(out), ", cols={}",
+                     FormatColumnList(scan.table.get(),
+                                      scan.projected_col_indices, scan.schema));
+      if (scan.emit_similarity_col) {
+        out += ", emit_similarity=true";
+      }
+      if (scan.residual_filter != nullptr && scan.table != nullptr) {
+        std::vector<ColumnSchema> base_schema;
+        base_schema.reserve(scan.table->columns.size());
+        for (const ColumnDef& col : scan.table->columns) {
+          base_schema.push_back(ColumnSchema{col.name, col.type});
+        }
+        fmt::format_to(std::back_inserter(out), ", filter={}",
+                       FormatPhysicalExpr(scan.residual_filter.get(),
+                                          &base_schema, false, subplan_labels));
+      }
+      out.push_back(')');
+      return out;
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(
@@ -1786,7 +1842,8 @@ void AppendPlanLines(
            node.kind == PhysicalPlanKind::INDEX_SCAN ||
            node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN ||
            node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN ||
-           node.kind == PhysicalPlanKind::BM25_INDEX_SCAN);
+           node.kind == PhysicalPlanKind::BM25_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
            tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
@@ -1860,7 +1917,11 @@ void AppendPlanLines(
       }
 
       const bool is_bm25_scan =
-          (node.kind == PhysicalPlanKind::BM25_INDEX_SCAN);
+          (node.kind == PhysicalPlanKind::BM25_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN);
+      const std::string_view inv_label =
+          (node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN) ? "trigram"
+                                                              : "bm25";
       const bool has_bm25_stats =
           (tel->bm25_blocks_visited > 0 || tel->bm25_blocks_skipped > 0 ||
            tel->bm25_docs_scored > 0 || tel->bm25_delta_scanned > 0 ||
@@ -1870,18 +1931,18 @@ void AppendPlanLines(
         if (tel->bm25_fallback_exact) {
           fmt::format_to(
               out,
-              " (bm25: blocks_visited={} blocks_skipped={} docs_scored={} "
+              " ({}: blocks_visited={} blocks_skipped={} docs_scored={} "
               "delta_scanned={} mvcc_filtered={} filter_rejected={} "
               "fallback=exact)",
-              tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
+              inv_label, tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
               tel->bm25_docs_scored, tel->bm25_delta_scanned,
               tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
         } else {
           fmt::format_to(
               out,
-              " (bm25: blocks_visited={} blocks_skipped={} docs_scored={} "
+              " ({}: blocks_visited={} blocks_skipped={} docs_scored={} "
               "delta_scanned={} mvcc_filtered={} filter_rejected={})",
-              tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
+              inv_label, tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
               tel->bm25_docs_scored, tel->bm25_delta_scanned,
               tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
         }

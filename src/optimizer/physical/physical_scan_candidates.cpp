@@ -1841,6 +1841,29 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
   }
 
+  // Candidate 2d: Native Trigram inverted index scan (`LIKE` / `ILIKE` / `~` /
+  // `~*` or `similarity(col, q) >= / > thresh`).
+  if (toggles.enable_indexscan && enclosing_filter != nullptr &&
+      !winner_is_always_prefer_pk) {
+    auto trigram_filt_res = TryBuildTrigramFilterCandidate(
+        get, *enclosing_filter, required_order, lctx, zero_output_cols);
+    if (!trigram_filt_res.ok()) {
+      return trigram_filt_res.status();
+    }
+    if (trigram_filt_res.value().has_value()) {
+      LoweredPlan trigram_plan = std::move(*trigram_filt_res.value());
+      const bool cand_satisfies =
+          OrderSatisfies(trigram_plan.props, required_order);
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *trigram_plan.node, cand_satisfies, enclosing_limit_rows, lctx);
+      if (cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_satisfies = cand_satisfies;
+        best_plan = std::move(trigram_plan);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Candidate 3: Order-Driven `PhysicalIndexScanNode`
   // ---------------------------------------------------------------------------
@@ -2249,6 +2272,24 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
             bm25_plan.node->estimated_cost <
                 standard_plan.node->estimated_cost) {
           return bm25_plan;
+        }
+      }
+
+      if (const_limit.has_value() && const_offset.has_value() &&
+          *const_limit > 0 && *const_offset >= 0) {
+        auto trigram_cand_res = TryBuildTrigramTopKCandidate(
+            lim, *fused_sort, strip_proj, static_cast<uint64_t>(*const_limit),
+            static_cast<uint64_t>(*const_offset), lctx);
+        if (!trigram_cand_res.ok()) {
+          return trigram_cand_res.status();
+        }
+        if (trigram_cand_res.value().has_value()) {
+          LoweredPlan trigram_plan = std::move(*trigram_cand_res.value());
+          if (trigram_plan.node != nullptr && standard_plan.node != nullptr &&
+              trigram_plan.node->estimated_cost <
+                  standard_plan.node->estimated_cost) {
+            return trigram_plan;
+          }
         }
       }
 

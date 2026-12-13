@@ -22,6 +22,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/operators/bm25_index_scan.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/operators/trigram_index_scan.hpp"
 #include "execution/operators/vector_index_scan.hpp"
 #include "execution/tuple_utils.hpp"
 #include "plan/physical_expr_visitor.hpp"
@@ -182,6 +183,38 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.query_expr ? scan.query_expr->Clone() : nullptr,
           scan.ordered_by_score, scan.require_match, scan.limit, scan.offset,
           scan.projected_col_indices, scan.emit_score_col,
+          scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
+          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::TRIGRAM_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalTrigramIndexScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      std::vector<std::vector<TrigramPatternAtom>> cloned_dnf;
+      cloned_dnf.reserve(scan.pattern_dnf.size());
+      for (const auto& branch : scan.pattern_dnf) {
+        std::vector<TrigramPatternAtom> cloned_branch;
+        cloned_branch.reserve(branch.size());
+        for (const TrigramPatternAtom& atom : branch) {
+          cloned_branch.push_back(TrigramPatternAtom{
+              .op = atom.op,
+              .pattern_expr =
+                  atom.pattern_expr ? atom.pattern_expr->Clone() : nullptr,
+              .static_dnf = atom.static_dnf,
+          });
+        }
+        cloned_dnf.push_back(std::move(cloned_branch));
+      }
+      out.source = std::make_unique<PhysicalTrigramIndexScan>(
+          scan.table, scan.index, scan.indexed_col_idx, scan.mode,
+          std::move(cloned_dnf),
+          scan.query_expr ? scan.query_expr->Clone() : nullptr,
+          scan.threshold_expr ? scan.threshold_expr->Clone() : nullptr,
+          scan.threshold_inclusive, scan.require_match, scan.limit, scan.offset,
+          scan.projected_col_indices, scan.emit_similarity_col,
           scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
           ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
       out.source_plan = &node;

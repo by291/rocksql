@@ -356,6 +356,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/index_scan_parallel.cpp
   src/execution/operators/multi_index_scan.cpp
   src/execution/operators/bm25_index_scan.cpp
+  src/execution/operators/trigram_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/update_plan_buffer.cpp
@@ -470,6 +471,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/physical/physical_dml_lowering.cpp
   src/optimizer/physical/physical_optimizer.cpp
   src/optimizer/physical/physical_scan_candidates.cpp
+  src/optimizer/physical/physical_trigram_candidates.cpp
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp
 )
