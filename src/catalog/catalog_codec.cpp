@@ -482,6 +482,26 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     i_pb->set_created_commit_ts(idx.created_commit_ts);
     i_pb->set_is_constraint(idx.is_constraint);
     i_pb->set_pending_commit_ts_stamp(idx.pending_commit_ts_stamp);
+    i_pb->set_access_method(idx.access_method == IndexAccessMethod::HNSW
+                                ? pb::INDEX_ACCESS_METHOD_HNSW
+                                : pb::INDEX_ACCESS_METHOD_BTREE);
+    if (idx.hnsw_spec.has_value()) {
+      pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
+      switch (idx.hnsw_spec->metric) {
+        case VectorDistanceMetric::L2:
+          h_pb->set_metric(pb::VECTOR_METRIC_L2);
+          break;
+        case VectorDistanceMetric::COSINE:
+          h_pb->set_metric(pb::VECTOR_METRIC_COSINE);
+          break;
+        case VectorDistanceMetric::IP:
+          h_pb->set_metric(pb::VECTOR_METRIC_IP);
+          break;
+      }
+      h_pb->set_m(idx.hnsw_spec->m);
+      h_pb->set_ef_construction(idx.hnsw_spec->ef_construction);
+      h_pb->set_artifact_id(idx.hnsw_spec->artifact_id);
+    }
     for (const IndexColumnDef& kc : idx.key_columns) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
       kc_pb->set_col_idx(kc.col_idx);
@@ -798,6 +818,43 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     idx.created_commit_ts = i_pb.created_commit_ts();
     idx.is_constraint = i_pb.is_constraint();
     idx.pending_commit_ts_stamp = i_pb.pending_commit_ts_stamp();
+    idx.access_method = (i_pb.access_method() == pb::INDEX_ACCESS_METHOD_HNSW)
+                            ? IndexAccessMethod::HNSW
+                            : IndexAccessMethod::BTREE;
+    if (idx.access_method == IndexAccessMethod::HNSW) {
+      if (!i_pb.has_hnsw_spec()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: HNSW index missing hnsw_spec in Protobuf metadata");
+      }
+      const pb::HnswIndexSpecPb& h_pb = i_pb.hnsw_spec();
+      HnswIndexSpec spec;
+      switch (h_pb.metric()) {
+        case pb::VECTOR_METRIC_L2:
+          spec.metric = VectorDistanceMetric::L2;
+          break;
+        case pb::VECTOR_METRIC_COSINE:
+          spec.metric = VectorDistanceMetric::COSINE;
+          break;
+        case pb::VECTOR_METRIC_IP:
+          spec.metric = VectorDistanceMetric::IP;
+          break;
+        default:
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: unknown HNSW metric in Protobuf metadata");
+      }
+      if (h_pb.m() < 2 || h_pb.m() > 100 || h_pb.ef_construction() < 4 ||
+          h_pb.ef_construction() > 1000) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid HNSW parameters in Protobuf metadata");
+      }
+      spec.m = static_cast<uint16_t>(h_pb.m());
+      spec.ef_construction = static_cast<uint16_t>(h_pb.ef_construction());
+      spec.artifact_id = h_pb.artifact_id();
+      idx.hnsw_spec = spec;
+    }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
     std::unordered_set<uint32_t> seen_cols;
@@ -1502,8 +1559,9 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
 // =============================================================================
 
 Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
-  if (entry.drop_id == 0 || (entry.data_delete_ranges.empty() &&
-                             entry.columnar_replica_ids.empty())) {
+  if (entry.drop_id == 0 ||
+      (entry.data_delete_ranges.empty() && entry.columnar_replica_ids.empty() &&
+       entry.vector_artifact_ids.empty())) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: invalid DeferredDropEntry for Protobuf serialization");
@@ -1533,6 +1591,15 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
     doc.add_columnar_replica_ids(rid);
   }
 
+  for (uint64_t aid : entry.vector_artifact_ids) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero vector_artifact_id in DeferredDropEntry");
+    }
+    doc.add_vector_artifact_ids(aid);
+  }
+
   return SerializeProtoStrict(doc, "DeferredDropEntry");
 }
 
@@ -1555,11 +1622,12 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
         SqlState::INTERNAL_ERROR,
         "Catalog: drop_id mismatch in Protobuf DeferredDropEntry");
   }
-  if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0) {
+  if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0 &&
+      doc.vector_artifact_ids_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: empty ranges and columnar_replica_ids in Protobuf "
-        "DeferredDropEntry");
+        "Catalog: empty ranges, columnar_replica_ids, and vector_artifact_ids "
+        "in Protobuf DeferredDropEntry");
   }
 
   DeferredDropEntry entry;
@@ -1568,6 +1636,8 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
   entry.data_delete_ranges.reserve(static_cast<size_t>(doc.ranges_size()));
   entry.columnar_replica_ids.reserve(
       static_cast<size_t>(doc.columnar_replica_ids_size()));
+  entry.vector_artifact_ids.reserve(
+      static_cast<size_t>(doc.vector_artifact_ids_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -1586,6 +1656,15 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
           "Catalog: zero columnar_replica_id in Protobuf DeferredDropEntry");
     }
     entry.columnar_replica_ids.push_back(rid);
+  }
+
+  for (uint64_t aid : doc.vector_artifact_ids()) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero vector_artifact_id in Protobuf DeferredDropEntry");
+    }
+    entry.vector_artifact_ids.push_back(aid);
   }
 
   return entry;

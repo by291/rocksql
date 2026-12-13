@@ -298,6 +298,9 @@ PhysicalUpdate::PhysicalUpdate(
 
     for (size_t idx_i = 0; idx_i < table_->indexes.size(); ++idx_i) {
       const IndexCatalogEntry& idx = table_->indexes[idx_i];
+      if (!idx.IsBtree()) {
+        continue;
+      }
       bool idx_col_modified = false;
       for (const IndexColumnDef& kc : idx.key_columns) {
         if (kc.col_idx < assigned_col_mask.size() &&

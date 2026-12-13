@@ -74,7 +74,8 @@ class DeferredDropQueue {
   [[nodiscard]] Status StageDeferredDrop(
       uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
       StorageWriteBatch* batch, DeferredDropEntry* staged_out,
-      std::vector<uint64_t> columnar_replica_ids = {});
+      std::vector<uint64_t> columnar_replica_ids = {},
+      std::vector<uint64_t> vector_artifact_ids = {});
 
   // Publishes a durably committed `DeferredDropEntry` into `pending_drops_`
   // strictly AFTER the commit `WriteBatch` succeeds.
@@ -84,6 +85,11 @@ class DeferredDropQueue {
   // `columnar_replica_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
   // `WriteBatch` commits (crash-safe directory reclamation).
   void SetColumnarDropCallback(std::function<void(uint64_t)> cb);
+
+  // Installs the post-commit callback invoked for each reclaimed HNSW
+  // `vector_artifact_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
+  // `WriteBatch` commits (crash-safe sidecar directory reclamation).
+  void SetVectorIndexDropCallback(std::function<void(uint64_t)> cb);
 
   // Reclaims all queued deferred drops with `drop_ts <= safe_gc_ts`.
   // Snapshots eligible entries under shared `mu_`, releases `mu_` BEFORE
@@ -97,6 +103,10 @@ class DeferredDropQueue {
   // deferred drops (`0` if none). Used by `CatalogStore::LoadFromDisk()` to
   // guarantee monotonic replica ID allocation across restarts.
   [[nodiscard]] uint64_t MaxColumnarReplicaId() const;
+
+  // Returns the maximum `vector_artifact_id` across all currently queued
+  // deferred drops (`0` if none).
+  [[nodiscard]] uint64_t MaxVectorArtifactId() const;
 
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;
@@ -115,6 +125,7 @@ class DeferredDropQueue {
   // invocation or nested inside `mu_`.
   mutable std::mutex callback_mu_;
   std::function<void(uint64_t)> columnar_drop_cb_;
+  std::function<void(uint64_t)> vector_drop_cb_;
 };
 
 }  // namespace rocksql

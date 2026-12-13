@@ -253,9 +253,16 @@ Status CatalogStore::LoadFromDisk() {
   snap->table_epochs.reserve(snap->tables_by_id.size());
   for (const auto& [tid, tbl] : snap->tables_by_id) {
     snap->table_epochs.emplace(tid, TableEpochPair{1u, 1u});
-    if (tbl != nullptr && tbl->columnar_replica.has_value()) {
-      max_replica_id =
-          std::max(max_replica_id, tbl->columnar_replica->replica_id);
+    if (tbl != nullptr) {
+      if (tbl->columnar_replica.has_value()) {
+        max_replica_id =
+            std::max(max_replica_id, tbl->columnar_replica->replica_id);
+      }
+      for (const IndexCatalogEntry& idx : tbl->indexes) {
+        if (idx.hnsw_spec.has_value()) {
+          max_replica_id = std::max(max_replica_id, idx.hnsw_spec->artifact_id);
+        }
+      }
     }
   }
   snap->view_schema_epochs.reserve(snap->views_by_id.size());
@@ -288,6 +295,7 @@ Status CatalogStore::LoadFromDisk() {
   // `replica_id` across both live tables and pending deferred drops.
   max_replica_id =
       std::max(max_replica_id, drop_queue_->MaxColumnarReplicaId());
+  max_replica_id = std::max(max_replica_id, drop_queue_->MaxVectorArtifactId());
   uint64_t persisted_next_replica_id = 1;
   auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
   if (!rep_id_res.ok()) {
@@ -520,20 +528,20 @@ uint64_t CatalogStore::GetTableReplicaEpoch(
   return (it != snap->table_epochs.end()) ? it->second.replica_epoch : 0;
 }
 
-Result<uint64_t> CatalogStore::AllocateColumnarReplicaId() {
+Result<uint64_t> CatalogStore::AllocateSidecarArtifactId() {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "CatalogStore::AllocateColumnarReplicaId called with null RocksEngine");
+        "CatalogStore::AllocateSidecarArtifactId called with null RocksEngine");
   }
 
   std::unique_lock<std::mutex> lock(replica_id_mu_);
   if (next_columnar_replica_id_ == std::numeric_limits<uint64_t>::max()) {
     lock.unlock();
-    RSQL_LOG(TXN, ERROR, "columnar_replica_id_exhausted");
+    RSQL_LOG(TXN, ERROR, "sidecar_artifact_id_exhausted");
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "CatalogStore::AllocateColumnarReplicaId exhausted uint64_t IDs");
+        "CatalogStore::AllocateSidecarArtifactId exhausted uint64_t IDs");
   }
 
   const uint64_t allocated = next_columnar_replica_id_;

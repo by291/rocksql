@@ -206,6 +206,7 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);
 
   void SetColumnarDropCallback(std::function<void(uint64_t)> cb);
+  void SetVectorIndexDropCallback(std::function<void(uint64_t)> cb);
   [[nodiscard]] Result<ReclaimedDropResult> ReclaimDeferredDrops(
       uint64_t safe_gc_ts);
   [[nodiscard]] size_t PendingDeferredDropCount() const;
@@ -245,6 +246,7 @@ class Catalog final : public TxnCommitParticipant {
       const TableOverlayMutationFlags& flags);
 
   [[nodiscard]] Result<uint32_t> AllocateIndexId();
+  [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
   [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,

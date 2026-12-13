@@ -439,7 +439,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   for (const IndexCatalogEntry& idx : inner.table->indexes) {
     // Strictly enforce MVCC index visibility (`idx.created_commit_ts <=
     // snapshot_read_ts`) so older snapshots never probe post-snapshot indexes.
-    if (idx.created_commit_ts > snapshot_read_ts) {
+    if (!idx.IsBtree() || idx.created_commit_ts > snapshot_read_ts) {
       continue;
     }
     consider_index(idx);

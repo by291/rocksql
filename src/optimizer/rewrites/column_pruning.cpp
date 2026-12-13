@@ -894,6 +894,9 @@ struct ColumnPruner {
             child_needed.insert(ColumnBinding{del.table_index, pk_col});
           }
           for (const IndexCatalogEntry& idx : del.table->indexes) {
+            if (!idx.IsBtree()) {
+              continue;
+            }
             for (const IndexColumnDef& kc : idx.key_columns) {
               child_needed.insert(ColumnBinding{del.table_index, kc.col_idx});
             }

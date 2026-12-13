@@ -574,7 +574,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
   std::vector<size_t> sorted_unique_index_positions;
   for (size_t i = 0; i < table_->indexes.size(); ++i) {
-    if (table_->indexes[i].is_unique) {
+    if (table_->indexes[i].IsBtree() && table_->indexes[i].is_unique) {
       sorted_unique_index_positions.push_back(i);
     }
   }
@@ -1034,7 +1034,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       std::vector<size_t> sorted_all_index_positions;
       sorted_all_index_positions.reserve(table_->indexes.size());
       for (size_t i = 0; i < table_->indexes.size(); ++i) {
-        sorted_all_index_positions.push_back(i);
+        if (table_->indexes[i].IsBtree()) {
+          sorted_all_index_positions.push_back(i);
+        }
       }
       std::sort(sorted_all_index_positions.begin(),
                 sorted_all_index_positions.end(), [this](size_t a, size_t b) {
@@ -1304,6 +1306,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     staged_index_puts.reserve(table_->indexes.size());
 
     for (const IndexCatalogEntry& idx : table_->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
           write_sid, idx, full_row_values, pk_vals);
       if (rec.is_unique_non_null) {
@@ -1520,6 +1525,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     staged_index_puts.reserve(table_->indexes.size());
 
     for (const IndexCatalogEntry& idx : table_->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       idx_values.clear();
       idx_is_desc.clear();
       idx_values.reserve(idx.key_columns.size());

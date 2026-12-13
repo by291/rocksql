@@ -186,6 +186,10 @@ void Catalog::SetColumnarDropCallback(std::function<void(uint64_t)> cb) {
   drop_queue_->SetColumnarDropCallback(std::move(cb));
 }
 
+void Catalog::SetVectorIndexDropCallback(std::function<void(uint64_t)> cb) {
+  drop_queue_->SetVectorIndexDropCallback(std::move(cb));
+}
+
 Result<ReclaimedDropResult> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   return drop_queue_->Reclaim(safe_gc_ts);
 }
@@ -254,8 +258,12 @@ Result<uint32_t> Catalog::AllocateIndexId() {
   return seq_mgr_->AllocateIndexId();
 }
 
+Result<uint64_t> Catalog::AllocateSidecarArtifactId() {
+  return store_->AllocateSidecarArtifactId();
+}
+
 Result<uint64_t> Catalog::AllocateColumnarReplicaId() {
-  return store_->AllocateColumnarReplicaId();
+  return store_->AllocateSidecarArtifactId();
 }
 
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {

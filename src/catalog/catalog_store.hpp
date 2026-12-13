@@ -389,7 +389,14 @@ class CatalogStore {
   // Allocates the next strictly monotonic columnar replica ID, persisted
   // durably under `cf_sys["next_columnar_replica_id"]` so replica directory
   // names (`r_<replica_id>`) are never reused across restarts or aborts.
-  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
+  // Allocates a strictly monotonic, crash-durable sidecar artifact ID shared
+  // across columnar replicas and persistent HNSW vector indexes.
+  [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
+
+  // Compatibility alias forwarding to `AllocateSidecarArtifactId()`.
+  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId() {
+    return AllocateSidecarArtifactId();
+  }
 
   // Returns the monotonic schema epoch for `view_id` (`0` if absent) in
   // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).

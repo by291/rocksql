@@ -335,7 +335,7 @@ struct UniquePointMatch {
   std::optional<UniquePointMatch> best_unique;
   std::vector<uint32_t> idx_cols;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.is_unique || idx.key_columns.empty()) {
+    if (!idx.IsBtree() || !idx.is_unique || idx.key_columns.empty()) {
       continue;
     }
     // MVCC index visibility invariant: never scan an index whose backfill

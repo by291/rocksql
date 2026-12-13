@@ -1099,7 +1099,7 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     // (`idx.created_commit_ts > snapshot_read_ts`), falling back to `SeqScan`
     // (or older indexes). Uncommitted indexes in the creating transaction's
     // own overlay carry `created_commit_ts == 0` so RYOW scans succeed.
-    if (idx.created_commit_ts > snapshot_read_ts) {
+    if (!idx.IsBtree() || idx.created_commit_ts > snapshot_read_ts) {
       continue;
     }
     consider_index(idx);

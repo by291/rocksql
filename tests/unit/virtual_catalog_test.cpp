@@ -57,12 +57,12 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 33 PostgreSQL compatibility and telemetry virtual relations must be
+  // All 34 PostgreSQL compatibility and telemetry virtual relations must be
   // registered (including live `pg_namespace`, `pg_views`, `pg_sequence`,
-  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 7 `rocksql_*`
-  // telemetry views including `rocksql_log_stats` and
-  // `rocksql_flight_recorder`).
-  EXPECT_EQ(all.size(), 33u);
+  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 8 `rocksql_*`
+  // telemetry views including `rocksql_vector_indexes`, `rocksql_log_stats`,
+  // and `rocksql_flight_recorder`).
+  EXPECT_EQ(all.size(), 34u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -138,14 +138,14 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       2.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
                                             CatalogView{}),
-                   2.0);
+                   3.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),
       1.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
                        LookupVirtualCatalogTable("pg_type"), CatalogView{}),
-                   31.0);
+                   33.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
                        LookupVirtualCatalogTable("pg_roles"), CatalogView{}),
                    1.0);
@@ -524,16 +524,16 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   ASSERT_TRUE(sess->Execute("INSERT INTO tel_t VALUES (1, 'alpha')").ok());
   ASSERT_TRUE(sess->Execute("SELECT v FROM tel_t WHERE id = 1").ok());
 
-  // 1. pg_catalog.rocksql_memory_pools -> 6 tier rows.
+  // 1. pg_catalog.rocksql_memory_pools -> 7 tier rows.
   auto mem_res = sess->Execute("SELECT * FROM pg_catalog.rocksql_memory_pools");
   ASSERT_TRUE(mem_res.ok()) << mem_res.status().message();
   ASSERT_EQ(mem_res.value().size(), 1u);
   const auto& mem_rows = mem_res.value()[0].rows;
-  ASSERT_EQ(mem_rows.size(), 6u);
+  ASSERT_EQ(mem_rows.size(), 7u);
 
   const std::vector<std::string> expected_tiers = {
-      "root",          "oltp_shielded", "olap_spillable",
-      "non_spillable", "txn_write",     "columnar_cache",
+      "root",      "oltp_shielded",  "olap_spillable", "non_spillable",
+      "txn_write", "columnar_cache", "vector_index",
   };
   for (size_t i = 0; i < expected_tiers.size(); ++i) {
     ASSERT_EQ(mem_rows[i].size(), 6u);

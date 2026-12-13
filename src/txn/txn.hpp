@@ -248,6 +248,12 @@ class Transaction {
     return write_buffer_.CommittedCount();
   }
 
+  // Returns true iff this transaction has at least one live committed-statement
+  // write whose logical key starts with `prefix`. O(1) when no writes exist.
+  [[nodiscard]] Result<bool> HasWritesInPrefix(std::string_view prefix) const {
+    return write_buffer_.HasWritesInPrefix(prefix);
+  }
+
   // Returns true iff `write_buffer_` holds at least one committed-statement
   // non-`0x03` data or index mutation (`live_committed_count_ >
   // committed_meta_write_count_`), returning `false` for read-only and

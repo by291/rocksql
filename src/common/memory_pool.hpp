@@ -72,6 +72,7 @@ enum class MemoryPoolKind : uint8_t {
   COLUMNAR_CACHE = 5,
   QUERY = 6,
   OPERATOR = 7,
+  VECTOR_INDEX = 8,
 };
 
 // Configuration for lazy, hysteresis-guarded elastic BlockCache coordination.
@@ -160,6 +161,28 @@ class RootMemoryPool {
   void SetElasticCacheThrottleForTest(
       std::chrono::nanoseconds interval) noexcept;
 
+  // Configures an explicit memory sub-cap for resident vector indexes
+  // (`MemoryPoolKind::VECTOR_INDEX`). Passing `0` reverts to the default
+  // sub-cap (`50%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
+  // when `global_limit_ == 0`).
+  void SetVectorIndexMemoryBudget(uint64_t budget_bytes) noexcept {
+    vector_index_limit_.store(budget_bytes, std::memory_order_release);
+  }
+
+  // Effective ceiling for `MemoryPoolKind::VECTOR_INDEX` (`0` = unlimited).
+  [[nodiscard]] uint64_t VectorIndexLimitBytes() const noexcept;
+
+  // Attempts to atomically reserve `bytes` in `MemoryPoolKind::VECTOR_INDEX`,
+  // enforcing BOTH the vector-index sub-cap (`VectorIndexLimitBytes()`) and
+  // the instance-wide `OlapCapBytes()` ceiling so resident HNSW graphs can
+  // never crowd out `OLTP_SHIELDED` or spillable OLAP queries.
+  [[nodiscard]] bool ReserveVectorIndex(uint64_t bytes) noexcept;
+
+  // Releases `bytes` previously reserved in `MemoryPoolKind::VECTOR_INDEX`.
+  void ReleaseVectorIndex(uint64_t bytes) noexcept {
+    Release(bytes, MemoryPoolKind::VECTOR_INDEX);
+  }
+
   // Attempts to atomically reserve `bytes` under `cls` and `is_spillable`.
   //   - `STANDARD`: enforces `total_tracked_bytes_ + bytes <= olap_cap`.
   //   - `OLTP_SHIELDED`: charges `oltp_bytes_`; succeeds when
@@ -224,6 +247,10 @@ class RootMemoryPool {
 
   [[nodiscard]] uint64_t ColumnarCacheBytes() const noexcept {
     return columnar_cache_bytes_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] uint64_t VectorIndexBytes() const noexcept {
+    return vector_index_bytes_.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] uint64_t QueryPeakBytes() const noexcept {
@@ -305,6 +332,8 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> non_spillable_bytes_{0};
   alignas(64) std::atomic<uint64_t> txn_write_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_bytes_{0};
+  alignas(64) std::atomic<uint64_t> vector_index_bytes_{0};
+  alignas(64) std::atomic<uint64_t> vector_index_limit_{0};
 
   alignas(64) std::atomic<uint64_t> total_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> query_peak_bytes_{0};
@@ -313,11 +342,16 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> non_spillable_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> txn_write_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_peak_bytes_{0};
+  alignas(64) std::atomic<uint64_t> vector_index_peak_bytes_{0};
 
   alignas(64) std::atomic<uint32_t> active_spillable_groups_{0};
 
   // Serializes OLTP fast-path vs shield-bypass checks without blocking OLAP.
   mutable std::mutex oltp_reserve_mu_;
+
+  // Serializes `VECTOR_INDEX` sub-cap checks so concurrent builds/loads never
+  // overshoot `VectorIndexLimitBytes()`.
+  mutable std::mutex vector_reserve_mu_;
 
   // Elastic BlockCache coordination state.
   std::atomic<bool> has_elastic_hook_{false};

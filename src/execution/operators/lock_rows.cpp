@@ -96,6 +96,9 @@ Status RecordRowIndexConflictTs(const TableCatalogEntry& table,
   const uint32_t sid = table.effective_storage_id();
   txn->RecordStorageTableMapping(sid, table.table_id);
   for (const IndexCatalogEntry& idx : table.indexes) {
+    if (!idx.IsBtree()) {
+      continue;
+    }
     const EncodedIndexRecord rec =
         EncodeIndexRecordFromRow(sid, idx, row, pk_vals);
     if (Status st = txn->RecordReadCommittedConflictTs(rec.key, conflict_ts);

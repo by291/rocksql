@@ -129,7 +129,12 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     }
   }
 
+  bool has_btree_indexes = false;
   for (const IndexCatalogEntry& idx : table_->indexes) {
+    if (!idx.IsBtree()) {
+      continue;
+    }
+    has_btree_indexes = true;
     for (const IndexColumnDef& kc : idx.key_columns) {
       if (kc.col_idx >= total_cols ||
           target_col_slots_[kc.col_idx] == kPrunedSlot) {
@@ -183,9 +188,8 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   // secondary indexes, no incoming FKs, and no `RETURNING` clause — extract
   // ONLY the primary key values directly from `target_col_slots_` without
   // allocating or populating a `total_cols`-wide `std::vector<Value>`.
-  const bool pk_only_fast_path = table_->indexes.empty() &&
-                                 !has_incoming_fks_ &&
-                                 returning_state_ == nullptr;
+  const bool pk_only_fast_path =
+      !has_btree_indexes && !has_incoming_fks_ && returning_state_ == nullptr;
 
   const uint32_t write_sid = table_->effective_storage_id();
   txn_->RecordStorageTableMapping(write_sid, table_->table_id);
@@ -299,6 +303,9 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     // Buffer tombstones for every attached secondary and unique index entry
     // derived from the authoritative (possibly EPQ-refreshed) `row_vals`.
     for (const IndexCatalogEntry& idx : table_->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       const detail::EncodedIndexRecord idx_rec =
           detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals, pk_vals);
       if (Status st = txn_->BufferDelete(idx_rec.key); !st.ok()) {

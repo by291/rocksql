@@ -1132,3 +1132,48 @@ TEST(TxnWriteBufferTest,
   buf.Clear();
   EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
 }
+
+TEST(TxnWriteBufferTest, HasWritesInPrefixInMemorySavepointAndSpilled) {
+  ScopedTempDir tmp("rocksql_twb_has_writes_in_prefix");
+  TxnBufferConfig cfg;
+  cfg.spill_bytes = 512;
+  cfg.max_write_bytes = 64 * 1024;
+  cfg.spill_dir = tmp.path.string();
+
+  TxnWriteBuffer buf(/*txn_id=*/15, cfg);
+
+  // Empty fast path.
+  auto empty_res = buf.HasWritesInPrefix("tbl_a:");
+  ASSERT_TRUE(empty_res.ok());
+  EXPECT_FALSE(empty_res.value());
+
+  ASSERT_TRUE(buf.BufferPut("tbl_b:001", "val1", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(buf.CommitStatement(1, IsolationLevel::REPEATABLE_READ).ok());
+  EXPECT_FALSE(buf.HasWritesInPrefix("tbl_a:").value());
+  EXPECT_TRUE(buf.HasWritesInPrefix("tbl_b:").value());
+
+  // Savepoint rollback erases `tbl_a:` entries cleanly.
+  buf.Savepoint("sp1");
+  ASSERT_TRUE(buf.BufferPut("tbl_a:001", "va", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(buf.CommitStatement(2, IsolationLevel::REPEATABLE_READ).ok());
+  EXPECT_TRUE(buf.HasWritesInPrefix("tbl_a:").value());
+
+  ASSERT_TRUE(buf.RollbackToSavepoint("sp1").ok());
+  EXPECT_FALSE(buf.HasWritesInPrefix("tbl_a:").value());
+  EXPECT_TRUE(buf.HasWritesInPrefix("tbl_b:").value());
+
+  // Force spill and verify prefix checks across spilled runs.
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(buf.BufferPut("tbl_c:" + std::to_string(i),
+                              std::string(64, 'x'), WriteIntent::INSERT)
+                    .ok());
+  }
+  ASSERT_TRUE(buf.CommitStatement(3, IsolationLevel::REPEATABLE_READ).ok());
+  EXPECT_TRUE(buf.HasSpilledData());
+  EXPECT_FALSE(buf.HasWritesInPrefix("tbl_a:").value());
+  EXPECT_TRUE(buf.HasWritesInPrefix("tbl_b:").value());
+  EXPECT_TRUE(buf.HasWritesInPrefix("tbl_c:").value());
+  EXPECT_FALSE(buf.HasWritesInPrefix("tbl_d:").value());
+
+  buf.Clear();
+}

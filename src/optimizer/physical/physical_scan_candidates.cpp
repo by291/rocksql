@@ -607,7 +607,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     candidates.emplace_back(std::nullopt);
   }
   for (const IndexCatalogEntry& idx : get.table->indexes) {
-    if (idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
+    if (!idx.IsBtree() ||
+        idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
       continue;
     }
     candidates.emplace_back(idx);

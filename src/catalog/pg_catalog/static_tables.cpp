@@ -54,8 +54,12 @@ std::vector<std::vector<Value>> MaterializePgAm(
   const std::vector<Value> r1 = {Value::MakeInt8(kBtreeAmOid),
                                  Value::MakeText("btree"), Value::MakeInt8(0),
                                  Value::MakeText("i")};
+  const std::vector<Value> r2 = {Value::MakeInt8(kHnswAmOid),
+                                 Value::MakeText("hnsw"), Value::MakeInt8(0),
+                                 Value::MakeText("i")};
   rows.push_back(ProjectVirtualRow(r0, projected_col_indices));
   rows.push_back(ProjectVirtualRow(r1, projected_col_indices));
+  rows.push_back(ProjectVirtualRow(r2, projected_col_indices));
   return rows;
 }
 
@@ -141,7 +145,7 @@ void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry) {
   registry.RegisterTable(VirtualTable{
       .name = "pg_am",
       .columns = kPgAmCols,
-      .estimate_rows = &EstimateFixedRows<2>,
+      .estimate_rows = &EstimateFixedRows<3>,
       .materialize = &MaterializePgAm,
   });
 

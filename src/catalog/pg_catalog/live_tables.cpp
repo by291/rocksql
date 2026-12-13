@@ -425,9 +425,22 @@ std::vector<std::vector<Value>> MaterializePgClass(
 
     // Emit each secondary index (`relkind = 'i'`).
     for (const IndexCatalogEntry& idx : tbl->indexes) {
+      const int64_t am_oid = idx.IsHnsw() ? kHnswAmOid : kBtreeAmOid;
+      std::optional<Value> idx_reloptions;
+      if (idx.IsHnsw()) {
+        std::vector<Value> opts;
+        opts.push_back(
+            Value::MakeText("m=" + std::to_string(idx.hnsw_spec->m)));
+        opts.push_back(
+            Value::MakeText("ef_construction=" +
+                            std::to_string(idx.hnsw_spec->ef_construction)));
+        idx_reloptions = Value::MakeArray(
+            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
+      }
       const std::vector<Value> idx_row = MakePgClassRow(
-          PgIndexOid(idx.index_id), idx.index_name, ns_oid, kBtreeAmOid, false,
-          "i", static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n");
+          PgIndexOid(idx.index_id), idx.index_name, ns_oid, am_oid, false, "i",
+          static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n",
+          std::move(idx_reloptions));
       rows.push_back(ProjectVirtualRow(idx_row, projected_col_indices));
     }
   }
@@ -2045,6 +2058,88 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
 }
 
 // =============================================================================
+// 15b. rocksql_vector_indexes (live per-index HNSW vector index telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlVectorIndexesCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"index_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"index_name", LogicalType{TypeId::TEXT}},
+    {"artifact_id", LogicalType{TypeId::INT8}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"metric", LogicalType{TypeId::TEXT}},
+    {"dim", LogicalType{TypeId::INT4}},
+    {"m", LogicalType{TypeId::INT4}},
+    {"ef_construction", LogicalType{TypeId::INT4}},
+    {"applied_ts", LogicalType{TypeId::INT8}},
+    {"visible_ts", LogicalType{TypeId::INT8}},
+    {"lag_ts", LogicalType{TypeId::INT8}},
+    {"live_vectors", LogicalType{TypeId::INT8}},
+    {"deleted_vectors", LogicalType{TypeId::INT8}},
+    {"delta_vectors", LogicalType{TypeId::INT8}},
+    {"graph_bytes", LogicalType{TypeId::INT8}},
+    {"compaction_count", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlVectorIndexesRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.IsHnsw()) {
+        ++count;
+      }
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlVectorIndexes(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<VectorIndexTelemetryRow> stats =
+      catalog.telemetry_provider()->GetVectorIndexStats();
+  rows.reserve(stats.size());
+  for (const VectorIndexTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeInt4(ClampUint32ToInt4(r.index_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeText(r.index_name),
+        Value::MakeInt8(ClampUint64ToInt8(r.artifact_id)),
+        Value::MakeText(r.state),
+        Value::MakeText(r.metric),
+        Value::MakeInt4(static_cast<int32_t>(r.dim)),
+        Value::MakeInt4(static_cast<int32_t>(r.m)),
+        Value::MakeInt4(static_cast<int32_t>(r.ef_construction)),
+        Value::MakeInt8(ClampUint64ToInt8(r.applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.visible_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.lag_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.live_vectors)),
+        Value::MakeInt8(ClampUint64ToInt8(r.deleted_vectors)),
+        Value::MakeInt8(ClampUint64ToInt8(r.delta_vectors)),
+        Value::MakeInt8(ClampUint64ToInt8(r.graph_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 16. rocksql_log_stats
 // =============================================================================
 
@@ -2281,6 +2376,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlColumnarReplicasCols,
       .estimate_rows = &EstimateRocksqlColumnarReplicasRows,
       .materialize = &MaterializeRocksqlColumnarReplicas,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_vector_indexes",
+      .columns = kRocksqlVectorIndexesCols,
+      .estimate_rows = &EstimateRocksqlVectorIndexesRows,
+      .materialize = &MaterializeRocksqlVectorIndexes,
   });
 
   registry.RegisterTable(VirtualTable{

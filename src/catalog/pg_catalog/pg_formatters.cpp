@@ -311,6 +311,32 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
         return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
       }
 
+      if (idx.IsHnsw()) {
+        std::string_view opclass = "vector_l2_ops";
+        switch (idx.hnsw_spec->metric) {
+          case VectorDistanceMetric::L2:
+            opclass = "vector_l2_ops";
+            break;
+          case VectorDistanceMetric::COSINE:
+            opclass = "vector_cosine_ops";
+            break;
+          case VectorDistanceMetric::IP:
+            opclass = "vector_ip_ops";
+            break;
+        }
+        const std::string col_name =
+            (!idx.key_columns.empty() &&
+             idx.key_columns[0].col_idx < tbl->columns.size())
+                ? QuotePgIdentIfNeeded(
+                      tbl->columns[idx.key_columns[0].col_idx].name)
+                : std::string("?");
+        return fmt::format(
+            "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
+            "WITH (m={}, ef_construction={})",
+            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
+            opclass, idx.hnsw_spec->m, idx.hnsw_spec->ef_construction);
+      }
+
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
       for (const IndexColumnDef& kc : idx.key_columns) {

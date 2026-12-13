@@ -115,6 +115,30 @@ struct ColumnarReplicaTelemetryRow {
   uint64_t compaction_count = 0;
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_vector_indexes` for each
+// active persistent HNSW vector index.
+struct VectorIndexTelemetryRow {
+  uint32_t table_id = 0;
+  uint32_t index_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::string index_name;
+  uint64_t artifact_id = 0;
+  std::string state;
+  std::string metric;
+  uint16_t dim = 0;
+  uint16_t m = 0;
+  uint16_t ef_construction = 0;
+  uint64_t applied_ts = 0;
+  uint64_t visible_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t live_vectors = 0;
+  uint64_t deleted_vectors = 0;
+  uint64_t delta_vectors = 0;
+  uint64_t graph_bytes = 0;
+  uint64_t compaction_count = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -135,6 +159,11 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<ColumnarReplicaTelemetryRow>
   GetColumnarReplicaStats() const = 0;
+
+  [[nodiscard]] virtual std::vector<VectorIndexTelemetryRow>
+  GetVectorIndexStats() const {
+    return {};
+  }
 };
 
 }  // namespace rocksql

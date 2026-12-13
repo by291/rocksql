@@ -374,6 +374,12 @@ class TxnWriteBuffer {
   // committed entry without copying its value payload.
   [[nodiscard]] Result<bool> HasCommitted(std::string_view logical_key) const;
 
+  // Returns true iff `committed_` contains at least one live (`PUT` or
+  // `DELETE`, non-`ERASED`) entry whose logical key begins with `prefix`.
+  // Runs in O(1) when the buffer is empty, O(log M) in memory, and checks at
+  // most one merged entry when spilled.
+  [[nodiscard]] Result<bool> HasWritesInPrefix(std::string_view prefix) const;
+
   // Returns a sorted iterator over live committed keys in `[start_key,
   // end_key)` (empty `end_key` = unbounded) in either `FORWARD` or `BACKWARD`
   // order. Includes tombstones so two-way MVCC merges suppress older RocksDB

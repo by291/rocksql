@@ -170,6 +170,27 @@ message IndexColumnDefPb {
   bool is_desc = 2;
 }
 
+// Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index).
+enum IndexAccessMethodPb {
+  INDEX_ACCESS_METHOD_BTREE = 0;
+  INDEX_ACCESS_METHOD_HNSW = 1;
+}
+
+// Distance metric for an HNSW vector index.
+enum VectorDistanceMetricPb {
+  VECTOR_METRIC_L2 = 0;
+  VECTOR_METRIC_COSINE = 1;
+  VECTOR_METRIC_IP = 2;
+}
+
+// Persistent HNSW index parameters and sidecar artifact binding.
+message HnswIndexSpecPb {
+  VectorDistanceMetricPb metric = 1;
+  uint32 m = 2;
+  uint32 ef_construction = 3;
+  uint64 artifact_id = 4;
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -181,6 +202,8 @@ message IndexCatalogEntryPb {
   uint64 created_commit_ts = 7;
   bool is_constraint = 8;
   bool pending_commit_ts_stamp = 9;
+  IndexAccessMethodPb access_method = 10;
+  HnswIndexSpecPb hnsw_spec = 11;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -404,4 +427,5 @@ message DeferredDropEntryPb {
   uint64 drop_ts = 2;
   repeated KeyRangePb ranges = 3;
   repeated uint64 columnar_replica_ids = 4;
+  repeated uint64 vector_artifact_ids = 5;
 }

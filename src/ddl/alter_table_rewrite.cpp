@@ -440,6 +440,9 @@ Status StreamRewriteNonPkTable(
       if (!new_tbl.indexes.empty()) {
         (void)detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
         for (const IndexCatalogEntry& idx : new_tbl.indexes) {
+          if (!idx.IsBtree()) {
+            continue;
+          }
           detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
               write_sid, idx, new_row, pk_vals);
           if (rec.is_unique_non_null) {
@@ -641,6 +644,9 @@ Status StreamRewritePkChangingTable(
       (void)detail::EncodePkFromRowValues(new_tbl, row, &pk_vals);
 
       for (const IndexCatalogEntry& idx : new_tbl.indexes) {
+        if (!idx.IsBtree()) {
+          continue;
+        }
         detail::EncodedIndexRecord rec =
             detail::EncodeIndexRecordFromRow(write_sid, idx, row, pk_vals);
         if (rec.is_unique_non_null) {

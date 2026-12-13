@@ -667,7 +667,7 @@ void PopulateBaseTableConstraints(
   // Snapshot-visible secondary unique indexes (`created_commit_ts <=
   // snapshot_read_ts`).
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.is_unique || idx.key_columns.empty() ||
+    if (!idx.IsBtree() || !idx.is_unique || idx.key_columns.empty() ||
         idx.created_commit_ts > snapshot_read_ts) {
       continue;
     }

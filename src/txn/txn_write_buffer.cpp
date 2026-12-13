@@ -1887,6 +1887,31 @@ Result<bool> TxnWriteBuffer::HasCommitted(std::string_view logical_key) const {
   return kind != CommittedEntryKind::ERASED;
 }
 
+Result<bool> TxnWriteBuffer::HasWritesInPrefix(std::string_view prefix) const {
+  if (live_committed_count_ == 0) {
+    return false;
+  }
+
+  if (!committed_spill_.HasRuns()) {
+    for (auto it = committed_mem_.lower_bound(prefix);
+         it != committed_mem_.end(); ++it) {
+      if (!it->first.starts_with(prefix)) {
+        return false;
+      }
+      if (it->second.kind != CommittedEntryKind::ERASED) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Iterator it = NewCommittedIterator(prefix, "", ScanDirection::FORWARD);
+  if (!it.status().ok()) {
+    return it.status();
+  }
+  return it.Valid() && it.Key().starts_with(prefix);
+}
+
 TxnWriteBuffer::Iterator TxnWriteBuffer::NewCommittedIterator(
     std::string_view start_key, std::string_view end_key,
     ScanDirection dir) const {

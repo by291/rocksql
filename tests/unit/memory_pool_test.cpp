@@ -410,5 +410,44 @@ TEST(MemoryPoolTest,
   EXPECT_EQ(root.TotalTrackedBytes(), 0u);
 }
 
+TEST(MemoryPoolTest, VectorIndexSubCapAndReleaseAccounting) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/20 * kMiB,
+                      /*oltp_shield_bytes=*/4 * kMiB);
+  // Default vector index sub-cap is 50% of OlapCapBytes (16 MiB / 2 = 8 MiB).
+  EXPECT_EQ(root.OlapCapBytes(), 16 * kMiB);
+  EXPECT_EQ(root.VectorIndexLimitBytes(), 8 * kMiB);
+
+  ASSERT_TRUE(root.ReserveVectorIndex(5 * kMiB));
+  EXPECT_EQ(root.VectorIndexBytes(), 5 * kMiB);
+  EXPECT_EQ(root.TotalTrackedBytes(), 5 * kMiB);
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+  // Exceeding the 8 MiB sub-cap must fail even though global budget has room.
+  EXPECT_FALSE(root.ReserveVectorIndex(4 * kMiB));
+  EXPECT_EQ(root.VectorIndexBytes(), 5 * kMiB);
+
+  // Explicit sub-cap override raises the limit (bounded by OlapCapBytes).
+  root.SetVectorIndexMemoryBudget(12 * kMiB);
+  EXPECT_EQ(root.VectorIndexLimitBytes(), 12 * kMiB);
+  ASSERT_TRUE(root.ReserveVectorIndex(4 * kMiB));
+  EXPECT_EQ(root.VectorIndexBytes(), 9 * kMiB);
+
+  // SnapshotTiers exposes the dedicated `vector_index` tier.
+  bool found_vec_tier = false;
+  for (const auto& t : root.SnapshotTiers()) {
+    if (t.kind == MemoryPoolKind::VECTOR_INDEX) {
+      found_vec_tier = true;
+      EXPECT_STREQ(t.name, "vector_index");
+      EXPECT_EQ(t.used_bytes, 9 * kMiB);
+      EXPECT_EQ(t.limit_bytes, 12 * kMiB);
+    }
+  }
+  EXPECT_TRUE(found_vec_tier);
+
+  root.ReleaseVectorIndex(9 * kMiB);
+  EXPECT_EQ(root.VectorIndexBytes(), 0u);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

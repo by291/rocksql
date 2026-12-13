@@ -38,6 +38,9 @@ namespace {
   out_ranges->emplace_back(data_prefix, std::move(data_upper).value());
 
   for (const IndexCatalogEntry& idx : table.indexes) {
+    if (!idx.IsBtree()) {
+      continue;
+    }
     const std::string idx_prefix =
         KeyCodec::EncodeIndexPrefix(table_id, idx.index_id);
     auto idx_upper = catalog_detail::ComputePrefixUpper(idx_prefix, context);
@@ -597,6 +600,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   uint32_t dropped_committed_tid = 0;
   uint32_t committed_sid = 0;
   std::vector<uint64_t> deferred_columnar_ids;
+  std::vector<uint64_t> deferred_vector_ids;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
     dropped_committed_tid = tid;
@@ -611,6 +615,11 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
         cit->second->columnar_replica->replica_id != 0) {
       deferred_columnar_ids.push_back(
           cit->second->columnar_replica->replica_id);
+    }
+    for (const IndexCatalogEntry& idx : cit->second->indexes) {
+      if (idx.IsHnsw() && idx.hnsw_spec->artifact_id != 0) {
+        deferred_vector_ids.push_back(idx.hnsw_spec->artifact_id);
+      }
     }
   }
 
@@ -635,9 +644,9 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
   }
   if (dropped_committed_tid != 0) {
-    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          dropped_committed_tid,
-                                          std::move(deferred_columnar_ids));
+    txn->ddl_journal().RecordDeferredDrop(
+        std::move(deferred_ranges), dropped_committed_tid,
+        std::move(deferred_columnar_ids), std::move(deferred_vector_ids));
   }
 
   // Record post-commit replica detachment when either the active staged entry
@@ -740,8 +749,23 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   //   3. Enqueue `[old_storage_id data + index ranges]` (and committed
   //      `old_replica_id`, if any) into `DeferredDropQueue` so physical space
   //      is reclaimed once all older snapshots complete.
+  // Rotate each HNSW index's `artifact_id` alongside `new_storage_id` so
+  // post-commit initializes clean empty HNSW graphs for the truncated table,
+  // while pre-truncate artifact directories are reclaimed once older snapshots
+  // finish.
+  for (IndexCatalogEntry& idx : updated.indexes) {
+    if (idx.IsHnsw()) {
+      auto new_aid_res = AllocateSidecarArtifactId();
+      if (!new_aid_res.ok()) {
+        return new_aid_res.status();
+      }
+      idx.hnsw_spec->artifact_id = new_aid_res.value();
+    }
+  }
+
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   std::vector<uint64_t> deferred_columnar_ids;
+  std::vector<uint64_t> deferred_vector_ids;
   const auto cit = committed->tables_by_id.find(table_id);
   if (cit != committed->tables_by_id.end() && cit->second != nullptr &&
       cit->second->effective_storage_id() == old_storage_id) {
@@ -768,6 +792,11 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       deferred_columnar_ids.push_back(
           cit->second->columnar_replica->replica_id);
     }
+    for (const IndexCatalogEntry& cidx : cit->second->indexes) {
+      if (cidx.IsHnsw() && cidx.hnsw_spec->artifact_id != 0) {
+        deferred_vector_ids.push_back(cidx.hnsw_spec->artifact_id);
+      }
+    }
   }
 
   auto tbl_pb = catalog_detail::SerializeTableProto(updated);
@@ -785,10 +814,11 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       table_id, /*schema_mutated=*/true,
       /*replica_mutated=*/new_replica_id != 0);
 
-  if (!deferred_ranges.empty() || !deferred_columnar_ids.empty()) {
-    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          /*dropped_committed_table_id=*/0,
-                                          std::move(deferred_columnar_ids));
+  if (!deferred_ranges.empty() || !deferred_columnar_ids.empty() ||
+      !deferred_vector_ids.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(
+        std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
+        std::move(deferred_columnar_ids), std::move(deferred_vector_ids));
   }
   if (new_replica_id != 0 || old_replica_id != 0) {
     txn->ddl_journal().RecordColumnarReplicaOp(
@@ -988,10 +1018,17 @@ Status CatalogStore::StageTableMutationInTxn(
       retired_columnar_ids.push_back(rid);
     }
   }
-  if (!deferred_ranges.empty() || !retired_columnar_ids.empty()) {
-    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          /*dropped_committed_table_id=*/0,
-                                          std::move(retired_columnar_ids));
+  std::vector<uint64_t> retired_vector_ids;
+  for (uint64_t aid : flags.retired_vector_artifact_ids) {
+    if (aid != 0) {
+      retired_vector_ids.push_back(aid);
+    }
+  }
+  if (!deferred_ranges.empty() || !retired_columnar_ids.empty() ||
+      !retired_vector_ids.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(
+        std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
+        std::move(retired_columnar_ids), std::move(retired_vector_ids));
   }
   if (flags.clear_stats || flags.row_layout_rewritten) {
     txn->ddl_journal().RecordTableWriteEffect(tid, flags.clear_stats,

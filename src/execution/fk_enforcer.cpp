@@ -468,7 +468,7 @@ FkEnforcer::FindParentRowPkIncludingStatement(
   // Fast path 2: parent UNIQUE index matches `ref_col_ids` set (all probe
   // values are guaranteed non-NULL under `MATCH SIMPLE`).
   for (const IndexCatalogEntry& idx : parent_table.indexes) {
-    if (!idx.is_unique || idx.key_columns.size() != n) {
+    if (!idx.IsBtree() || !idx.is_unique || idx.key_columns.size() != n) {
       continue;
     }
     if (idx.created_commit_ts > 0 && idx.created_commit_ts > txn_->read_ts()) {
@@ -626,7 +626,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
   const IndexCatalogEntry* best_idx = nullptr;
   size_t best_prefix_len = 0;
   for (const IndexCatalogEntry& idx : child_table.indexes) {
-    if (idx.created_commit_ts > 0 && idx.created_commit_ts > txn_->read_ts()) {
+    if (!idx.IsBtree() || (idx.created_commit_ts > 0 &&
+                           idx.created_commit_ts > txn_->read_ts())) {
       continue;
     }
     size_t matched_len = 0;
@@ -969,6 +970,9 @@ Status FkEnforcer::ApplyChildWaveDelete(
     const uint32_t csid = child_table->effective_storage_id();
     txn_->RecordStorageTableMapping(csid, child_table->table_id);
     for (const IndexCatalogEntry& idx : child_table->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       detail::EncodedIndexRecord rec =
           detail::EncodeIndexRecordFromRow(csid, idx, eff_row, pk_vals);
       if (Status st = txn_->BufferDelete(rec.key); !st.ok()) {
@@ -1268,6 +1272,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       }
     }
     for (const IndexCatalogEntry& idx : child_table->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
           csid, idx, pm.old_row, pm.old_pk_vals);
       if (Status st = txn_->BufferDelete(old_rec.key); !st.ok()) {
@@ -1368,6 +1375,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     };
     std::vector<UniqueDstCheck> unique_dsts;
     for (const IndexCatalogEntry& idx : child_table->indexes) {
+      if (!idx.IsBtree()) {
+        continue;
+      }
       detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
           csid, idx, pm.new_row, pm.new_pk_vals);
       if (new_rec.is_unique_non_null) {

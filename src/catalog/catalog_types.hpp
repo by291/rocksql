@@ -219,6 +219,11 @@ struct TableOverlayMutationFlags {
   // strictly after all older snapshots complete.
   std::vector<uint64_t> retired_columnar_replica_ids;
 
+  // Committed HNSW vector index artifact IDs retired by this table mutation
+  // (e.g., `ALTER TABLE DROP COLUMN` or full-table rewrite), staged into
+  // `DeferredDropQueue` at commit for snapshot-safe on-disk cleanup.
+  std::vector<uint64_t> retired_vector_artifact_ids;
+
   // True when an online non-blocking backfill (`ALTER TABLE SET
   // (columnar_replica = on)`) already pre-built the new replica directory and
   // will invoke `ColumnarManager::ActivatePrebuiltReplica` directly after the
@@ -233,6 +238,29 @@ struct IndexColumnDef {
   bool is_desc = false;
 
   bool operator==(const IndexColumnDef&) const = default;
+};
+
+// Secondary index access method.
+enum class IndexAccessMethod : uint8_t {
+  BTREE = 0,
+  HNSW = 1,
+};
+
+// Distance metric associated with a vector index operator class.
+enum class VectorDistanceMetric : uint8_t {
+  L2 = 0,      // vector_l2_ops (<->)
+  COSINE = 1,  // vector_cosine_ops (<=>)
+  IP = 2,      // vector_ip_ops (<#>)
+};
+
+// Persistent configuration & artifact binding for an HNSW vector index.
+struct HnswIndexSpec {
+  VectorDistanceMetric metric = VectorDistanceMetric::L2;
+  uint16_t m = 16;
+  uint16_t ef_construction = 64;
+  uint64_t artifact_id = 0;
+
+  bool operator==(const HnswIndexSpec&) const = default;
 };
 
 // Persistent catalog metadata for one secondary or unique index on a table.
@@ -256,12 +284,16 @@ struct IndexCatalogEntry {
   // keeps this `false`.
   bool is_constraint = false;
   bool pending_commit_ts_stamp = false;
+  IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  std::optional<HnswIndexSpec> hnsw_spec;
 
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
                     std::string name, bool unique,
                     std::vector<IndexColumnDef> keys, uint64_t created_ts = 0,
-                    bool constraint = false)
+                    bool constraint = false,
+                    IndexAccessMethod am = IndexAccessMethod::BTREE,
+                    std::optional<HnswIndexSpec> hnsw = std::nullopt)
       : index_id(iid),
         table_id(tid),
         schema_name(std::move(schema)),
@@ -269,7 +301,17 @@ struct IndexCatalogEntry {
         is_unique(unique),
         key_columns(std::move(keys)),
         created_commit_ts(created_ts),
-        is_constraint(constraint) {}
+        is_constraint(constraint),
+        access_method(am),
+        hnsw_spec(hnsw) {}
+
+  [[nodiscard]] bool IsBtree() const noexcept {
+    return access_method == IndexAccessMethod::BTREE;
+  }
+
+  [[nodiscard]] bool IsHnsw() const noexcept {
+    return access_method == IndexAccessMethod::HNSW && hnsw_spec.has_value();
+  }
 
   bool operator==(const IndexCatalogEntry&) const = default;
 };
@@ -761,6 +803,8 @@ struct CreateIndexRequest {
   bool is_unique = false;
   bool if_not_exists = false;
   std::vector<IndexColumnDef> key_columns;
+  IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  std::optional<HnswIndexSpec> hnsw_spec;
 };
 
 // Maximum per-column sample rows retained via reservoir sampling during
@@ -1005,6 +1049,7 @@ struct DeferredDropEntry {
   uint64_t drop_ts = 0;
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
   std::vector<uint64_t> columnar_replica_ids;
+  std::vector<uint64_t> vector_artifact_ids;
 
   bool operator==(const DeferredDropEntry&) const = default;
 };
@@ -1012,12 +1057,13 @@ struct DeferredDropEntry {
 // Result returned by `DeferredDropQueue::Reclaim` and
 // `Catalog::ReclaimDeferredDrops`, capturing the count of reclaimed
 // deferred-drop records, all half-open `[start, end)` key ranges committed
-// via `DeleteRangeUdt`, and all reclaimed columnar replica IDs whose directory
-// cleanup callbacks ran post-commit.
+// via `DeleteRangeUdt`, and all reclaimed columnar replica & vector artifact
+// IDs whose directory cleanup callbacks ran post-commit.
 struct ReclaimedDropResult {
   size_t reclaimed_entries = 0;
   std::vector<std::pair<std::string, std::string>> ranges;
   std::vector<uint64_t> columnar_replica_ids;
+  std::vector<uint64_t> vector_artifact_ids;
 
   bool operator==(const ReclaimedDropResult&) const = default;
 };
