@@ -45,9 +45,12 @@ FAN_IN_CEILINGS_PCT: dict[str, float] = {
 ROCKSDB_FAN_IN_CEILING_PCT = 2.5
 ROCKSDB_CPP_ALLOWLIST = {
     "storage/rocks_engine.cpp",
+    "storage/rocks_engine_io.cpp",
+    "storage/rocks_engine_range.cpp",
     "storage/storage_perf.cpp",
 }
 ROCKSDB_HPP_ALLOWLIST = {
+    "storage/rocks_engine_internal.hpp",
     "storage/rocks_engine_test_access.hpp",
 }
 PROTOBUF_CPP_ALLOWLIST = {
@@ -403,7 +406,7 @@ def main() -> int:
         )
     else:
         print(
-            "  [OK]   <rocksdb/...> is strictly confined to storage/{rocks_engine,storage_perf}.cpp "
+            "  [OK]   <rocksdb/...> is strictly confined to storage/{rocks_engine*,storage_perf}.cpp "
             "(zero leaks across src/ headers, execution/, or rocks_engine_test_access.hpp)"
         )
 
@@ -1775,6 +1778,10 @@ def main() -> int:
         (
             "txn/txn_manager_internal.hpp",
             re.compile(r"txn/txn_(?:manager|commit_pipeline|commit_barrier)\.cpp"),
+        ),
+        (
+            "storage/rocks_engine_internal.hpp",
+            re.compile(r"storage/rocks_engine(?:|_io|_range)\.cpp"),
         ),
     ]
     core_private_leaks: list[str] = []

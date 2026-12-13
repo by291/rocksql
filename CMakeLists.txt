@@ -141,6 +141,8 @@ target_link_libraries(rocksql_common
 # 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, scan predicates, storage perf.
 add_library(rocksql_storage STATIC
   src/storage/rocks_engine.cpp
+  src/storage/rocks_engine_io.cpp
+  src/storage/rocks_engine_range.cpp
   src/storage/storage_access.cpp
   src/storage/storage_perf.cpp
   src/storage/key_codec.cpp
