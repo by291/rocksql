@@ -754,6 +754,10 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
                      : PaxEncoding::PLAIN;
         break;
     }
+  } else if (slice.type.id == TypeId::VECTOR) {
+    // High-entropy float32 embedding payloads use direct `PLAIN` encoding so
+    // flush paths skip ineffective RLE / dictionary passes.
+    chosen = PaxEncoding::PLAIN;
   } else {
     const bool rle_eligible =
         (n >= 4u) && (num_runs <= n / 4u) && (rle_size < plain_size);
@@ -863,10 +867,18 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
         raw.size(), pax_detail::kMaxMiniBlockUncompressedBytes);
   }
 
-  // Step 6: Conditional outer compression (< 95% threshold) and XXH3 checksum.
+  // Step 6: Conditional outer compression (< 95% threshold; stricter < 90%
+  // threshold for high-entropy float32 `VECTOR` blocks so SIMD scans avoid
+  // decompression CPU overhead when compression gains are negligible) and XXH3.
   ColumnarCompression actual_comp = ColumnarCompression::NONE;
   pax_detail::ApplyOuterCompression(raw, compression, zstd_level,
                                     &result.payload, &actual_comp);
+  if (slice.type.id == TypeId::VECTOR &&
+      actual_comp != ColumnarCompression::NONE &&
+      result.payload.size() * 10u >= raw.size() * 9u) {
+    result.payload = raw;
+    actual_comp = ColumnarCompression::NONE;
+  }
 
   if (result.payload.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::Error(SqlState::INTERNAL_ERROR,

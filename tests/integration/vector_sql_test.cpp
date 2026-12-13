@@ -292,5 +292,65 @@ TEST_F(VectorSqlTest, PgCatalogMetadataForVectorType) {
   EXPECT_EQ(ValText(*sess, pt.rows[1][1]), "_vector");
 }
 
+TEST_F(VectorSqlTest, PaxColumnarReplicaSupportsVectorColumnsAndTopKParity) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE vec_pax ("
+         "  id INT PRIMARY KEY,"
+         "  cat INT NOT NULL,"
+         "  emb VECTOR(4)"
+         ") WITH (columnar_replica = on)");
+
+  // Insert 64 rows across 4 categories (including NULL vectors) so PAX
+  // segments + ZoneMaps on `cat` are materialized.
+  for (int i = 1; i <= 64; ++i) {
+    const int cat = i % 4;
+    if (i % 16 == 0) {
+      ExecOk(*sess, "INSERT INTO vec_pax VALUES (" + std::to_string(i) + ", " +
+                        std::to_string(cat) + ", NULL)");
+    } else {
+      const float x = static_cast<float>(i) * 0.1f;
+      const float y = static_cast<float>(65 - i) * 0.1f;
+      ExecOk(*sess, "INSERT INTO vec_pax VALUES (" + std::to_string(i) + ", " +
+                        std::to_string(cat) + ", '[" + std::to_string(x) + "," +
+                        std::to_string(y) + ",1.0,0.5]')");
+    }
+  }
+
+  // Wait for columnar replica to catch up and flush a PAX segment.
+  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ExecOk(*sess, "ANALYZE vec_pax");
+
+  const std::string query =
+      "SELECT id, emb <-> '[2.0,4.5,1.0,0.5]' AS d "
+      "FROM vec_pax WHERE cat = 2 AND emb IS NOT NULL "
+      "ORDER BY d LIMIT 5";
+
+  // Compare forced RowStore scan vs forced ColumnarScan for exact parity.
+  ExecOk(*sess, "SET enable_columnar_scan = off");
+  QueryResult row_res = ExecOk(*sess, query);
+
+  ExecOk(*sess, "SET enable_columnar_scan = on");
+  QueryResult pax_explain = ExecOk(*sess, "EXPLAIN " + query);
+  bool saw_columnar_scan = false;
+  for (const auto& r : pax_explain.rows) {
+    if (!r.empty() && !r[0].IsNull() &&
+        r[0].GetText().find("ColumnarScan") != std::string::npos) {
+      saw_columnar_scan = true;
+    }
+  }
+  EXPECT_TRUE(saw_columnar_scan);
+
+  QueryResult pax_res = ExecOk(*sess, query);
+  ASSERT_EQ(pax_res.rows.size(), row_res.rows.size());
+  ASSERT_EQ(pax_res.rows.size(), 5u);
+  for (size_t i = 0; i < row_res.rows.size(); ++i) {
+    EXPECT_EQ(pax_res.rows[i][0].GetInt4(), row_res.rows[i][0].GetInt4());
+    EXPECT_NEAR(pax_res.rows[i][1].GetFloat8(), row_res.rows[i][1].GetFloat8(),
+                1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

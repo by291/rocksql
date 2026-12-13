@@ -83,7 +83,7 @@ constexpr size_t kEarlyFlushVarlenBytes = 128u * 1024u * 1024u;
 
 [[nodiscard]] constexpr bool IsVarLenColumn(TypeId id) noexcept {
   return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
-         id == TypeId::ARRAY || id == TypeId::STRUCT;
+         id == TypeId::VECTOR || id == TypeId::ARRAY || id == TypeId::STRUCT;
 }
 
 }  // namespace
@@ -109,7 +109,11 @@ void PaxSegmentWriter::ColumnBuffer::ResetForRowGroup() {
   }
 
   zone_map = ColumnZoneMap{};
-  zone_map.has_zone_map = true;
+  // High-dimensional `VECTOR` columns are never range-pruned via min/max
+  // ZoneMaps; skipping ZoneMap construction avoids bloating RowGroup footers
+  // with multi-kilobyte vector bounds while keeping sibling scalar ZoneMaps
+  // active for late materialization.
+  zone_map.has_zone_map = (type.id != TypeId::VECTOR);
 }
 
 uint64_t PaxSegmentWriter::ColumnBuffer::EstimatedBytes() const noexcept {
@@ -421,6 +425,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         case TypeId::TEXT:
         case TypeId::BYTEA:
         case TypeId::JSONB:
+        case TypeId::VECTOR:
         case TypeId::ARRAY:
         case TypeId::STRUCT:
           buf.varlen_offsets.push_back(
@@ -433,7 +438,11 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
       continue;
     }
 
-    if (v.Type() != buf.type) {
+    const bool vector_type_compat =
+        (v.Type().id == TypeId::VECTOR && buf.type.id == TypeId::VECTOR &&
+         (v.Type().vector_dim == 0 || buf.type.vector_dim == 0 ||
+          v.Type().vector_dim == buf.type.vector_dim));
+    if (v.Type() != buf.type && !vector_type_compat) {
       return Status::Errorf(SqlState::DATATYPE_MISMATCH,
                             "PaxSegmentWriter: column '{}' expects {}, got {}",
                             table_->columns[c].name, buf.type.Name(),
@@ -488,6 +497,13 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
       }
       case TypeId::JSONB: {
         const std::string& s = v.GetJsonb();
+        buf.varlen_bytes.append(s.data(), s.size());
+        buf.varlen_offsets.push_back(
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      case TypeId::VECTOR: {
+        const std::string& s = v.GetVectorBytes();
         buf.varlen_bytes.append(s.data(), s.size());
         buf.varlen_offsets.push_back(
             static_cast<uint64_t>(buf.varlen_bytes.size()));
@@ -639,6 +655,7 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
             case TypeId::TEXT:
             case TypeId::BYTEA:
             case TypeId::JSONB:
+            case TypeId::VECTOR:
             case TypeId::ARRAY:
             case TypeId::STRUCT:
               buf.varlen_offsets.push_back(
@@ -753,6 +770,13 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
                 static_cast<uint32_t>(buf.varlen_bytes.size()));
             if (need_zm)
               kb.AppendJsonb(sv);
+            break;
+          }
+          case TypeId::VECTOR: {
+            const std::string_view sv = uf.GetData<std::string_view>()[phys];
+            buf.varlen_bytes.append(sv.data(), sv.size());
+            buf.varlen_offsets.push_back(
+                static_cast<uint32_t>(buf.varlen_bytes.size()));
             break;
           }
           case TypeId::ARRAY:
