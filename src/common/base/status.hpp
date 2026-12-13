@@ -74,6 +74,7 @@ enum class SqlState {
   INVALID_PARAMETER_VALUE,              // 22023: invalid_parameter_value
   ARRAY_SUBSCRIPT_ERROR,  // 2202E: array_subscript_error / byte offset error
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
+  BAD_COPY_FILE_FORMAT,         // 22P04: bad_copy_file_format
   UNTRANSLATABLE_CHARACTER,  // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
   DEPENDENT_OBJECTS_STILL_EXIST,        // 2BP01: dependent_objects_still_exist
   ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
@@ -94,12 +95,14 @@ enum class SqlState {
   STATEMENT_TOO_COMPLEX,  // 54001: statement_too_complex (FK cascade depth)
   OBJECT_NOT_IN_PREREQUISITE_STATE,  // 55000: object_not_in_prerequisite_state
   CANT_CHANGE_RUNTIME_PARAM,         // 55P02: cant_change_runtime_param
-  LOCK_NOT_AVAILABLE,     // 55P03: lock_not_available (NOWAIT / lock_timeout)
-  QUERY_CANCELED,         // 57014: query_canceled
-  ADMIN_SHUTDOWN,         // 57P01: admin_shutdown
-  PROTOCOL_VIOLATION,     // 08P01: protocol_violation
-  FEATURE_NOT_SUPPORTED,  // 0A000: feature_not_supported
-  INTERNAL_ERROR          // XX000: internal_error
+  LOCK_NOT_AVAILABLE,      // 55P03: lock_not_available (NOWAIT / lock_timeout)
+  QUERY_CANCELED,          // 57014: query_canceled
+  ADMIN_SHUTDOWN,          // 57P01: admin_shutdown
+  IO_ERROR,                // 58030: io_error
+  INSUFFICIENT_PRIVILEGE,  // 42501: insufficient_privilege
+  PROTOCOL_VIOLATION,      // 08P01: protocol_violation
+  FEATURE_NOT_SUPPORTED,   // 0A000: feature_not_supported
+  INTERNAL_ERROR           // XX000: internal_error
 };
 
 // Maps a strongly-typed SqlState enum to its exact 5-character PostgreSQL code.
@@ -201,6 +204,8 @@ enum class SqlState {
       return "2202E";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
+    case SqlState::BAD_COPY_FILE_FORMAT:
+      return "22P04";
     case SqlState::UNTRANSLATABLE_CHARACTER:
       return "22P05";
     case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
@@ -247,6 +252,10 @@ enum class SqlState {
       return "57014";
     case SqlState::ADMIN_SHUTDOWN:
       return "57P01";
+    case SqlState::IO_ERROR:
+      return "58030";
+    case SqlState::INSUFFICIENT_PRIVILEGE:
+      return "42501";
     case SqlState::PROTOCOL_VIOLATION:
       return "08P01";
     case SqlState::FEATURE_NOT_SUPPORTED:

@@ -181,6 +181,8 @@ struct ComponentLevelOverride {
     case SqlState::ADMIN_SHUTDOWN:
     case SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT:
     case SqlState::PROTOCOL_VIOLATION:
+    case SqlState::IO_ERROR:
+    case SqlState::INSUFFICIENT_PRIVILEGE:
     case SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED:
       return LogLevel::WARN;
 
@@ -214,6 +216,7 @@ struct ComponentLevelOverride {
     case SqlState::INVALID_SCHEMA_NAME:
     case SqlState::CARDINALITY_VIOLATION:
     case SqlState::DATA_EXCEPTION:
+    case SqlState::BAD_COPY_FILE_FORMAT:
     case SqlState::NOT_NULL_VIOLATION:
     case SqlState::FOREIGN_KEY_VIOLATION:
     case SqlState::UNIQUE_VIOLATION:

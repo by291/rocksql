@@ -503,6 +503,10 @@ add_library(rocksql_server STATIC
   src/server/session_extended.cpp
   src/server/guc_registry.cpp
   src/server/txn_statement_scope.cpp
+  src/server/copy/copy_options.cpp
+  src/server/copy/copy_text_csv.cpp
+  src/server/copy/copy_jsonl.cpp
+  src/server/copy/copy_xlsx.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp
@@ -738,6 +742,7 @@ if(BUILD_TESTING)
     tests/unit/range_asof_join_rf_test.cpp
     tests/unit/columnar_pax_test.cpp
     tests/unit/columnar_manager_test.cpp
+    tests/unit/copy_codecs_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE
