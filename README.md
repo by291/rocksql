@@ -100,6 +100,8 @@ SELECT pool_name, used_bytes, peak_bytes, limit_bytes
 FROM pg_catalog.rocksql_memory_pools;
 ```
 
+> **Hands-on examples**: See [`examples/README.md`](examples/README.md) for 9 progressive, ready-to-run demos (`00_quickstart_crud.sql` through dual-engine HTAP, CBO/Runtime Filters/ASOF Join, recursive/window analytics, JSONB/ARRAY/STRUCT, transactional DDL, `pg_catalog` observability, and a zero-dependency dual-connection SSI + `SKIP LOCKED` concurrency script).
+
 > **Note for `psycopg` (psycopg3) users**: RockSQL currently implements PostgreSQL v3 text wire format (`format = 0`). Use `%t` (`PyFormat.TEXT`) instead of `%s` for parameterized queries (e.g., `cur.execute("SELECT * FROM orders WHERE order_id = %t", (12345,))`).
 
 ---
