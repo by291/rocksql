@@ -114,7 +114,7 @@ CREATE INDEX [IF NOT EXISTS] <index_name>
   - Include both BM25 and Trigram indexes in `EstimateRocksqlTextIndexesRows` and `TextIndexManager::GetTelemetryRows()`.
   - Append one trailing column `access_method TEXT` (`'bm25'` or `'trigram'`) to `kRocksqlTextIndexesCols` and `TextIndexTelemetryRow` (backward-compatible for all existing queries selecting named columns).
   - For Trigram rows: `tokenizer` reports `"trigram(3,cjk)"` / `"trigram(3)"` / `"trigram(2)"`; `k1 = 0.0`, `b = 0.0`, `weights = ""`.
-- Runtime GUC: `trigram.catchup_timeout_ms` (uint64 ms, default `100`, range `[0, 60000]`), registered in `guc_registry.cpp` and plumbed via `SessionConfig` -> `ExecContext::config.trigram_catchup_timeout_ms` (excluded from `SessionConfig::PlanKey()`, matching `bm25.catchup_timeout_ms`).
+- Runtime GUC: `trigram.catchup_timeout_ms` (uint64 ms, default `200`, range `[0, 60000]`), registered in `guc_registry.cpp` and plumbed via `SessionConfig` -> `ExecContext::config.trigram_catchup_timeout_ms` (excluded from `SessionConfig::PlanKey()`, matching `bm25.catchup_timeout_ms`).
 
 ---
 

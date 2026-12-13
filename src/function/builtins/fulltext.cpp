@@ -719,6 +719,8 @@ Status EvalShowTrgmRow(const LogicalType& return_type,
     formatted.push_back(trigram_query::FormatTrigramForShow(g));
   }
   std::sort(formatted.begin(), formatted.end());
+  formatted.erase(std::unique(formatted.begin(), formatted.end()),
+                  formatted.end());
 
   std::vector<Value> elems;
   elems.reserve(formatted.size());

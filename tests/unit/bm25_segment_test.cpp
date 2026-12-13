@@ -630,5 +630,50 @@ TEST(Bm25SegmentTest, TrigramSegmentLeapfrogWandCompactionAndPersistence) {
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
+TEST(Bm25SegmentTest, TrigramSimilarityCursorIeee754UlpBoundarySoundness) {
+  // Reproduces the exact binary64 ULP boundary where `min_sim * Q` rounds UP
+  // by 1 ULP (`Q = 33164`, `overlap = L_d = 16583`, `min_sim = 16583/33164`):
+  // `TrigramSimilarityCursor` must never prune the exact-boundary document.
+  constexpr size_t kQueryCount = 33164u;
+  constexpr size_t kDocOverlap = 16583u;
+  const double min_sim =
+      static_cast<double>(kDocOverlap) / static_cast<double>(kQueryCount);
+
+  std::vector<std::string> q_grams;
+  q_grams.reserve(kQueryCount);
+  text_query::TokenizedDocument doc;
+  doc.is_all_null = false;
+  doc.weighted_doc_len = static_cast<float>(kDocOverlap);
+  for (size_t i = 0; i < kQueryCount; ++i) {
+    // 1-byte internal tag + 4-byte unique token payload.
+    std::string g(5, '\0');
+    g[0] = trigram_query::kGramTagInternal;
+    g[1] = static_cast<char>('a' + (i % 26));
+    g[2] = static_cast<char>('a' + ((i / 26) % 26));
+    g[3] = static_cast<char>('a' + ((i / 676) % 26));
+    g[4] = static_cast<char>('a' + ((i / 17576) % 26));
+    if (i < kDocOverlap) {
+      doc.postings.emplace(
+          g, text_query::DocTermPosting{.weighted_tf = 1.0f, .positions = {}});
+    }
+    q_grams.push_back(std::move(g));
+  }
+
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, /*k1=*/0.0f,
+                             /*b=*/0.0f, {1.0f}, TextIndexMode::TRIGRAM,
+                             /*gram_size=*/3u, /*cjk_bigram=*/true);
+  builder.AddDocument("boundary_pk", doc, /*insert_ts=*/10);
+  const Bm25Segment seg = builder.Build();
+
+  TrigramSimilarityCursor cur;
+  ASSERT_TRUE(
+      cur.Init(&seg, q_grams, min_sim, /*threshold_inclusive=*/true, 10).ok());
+  std::vector<Bm25Candidate> hits;
+  ASSERT_TRUE(cur.NextBatch(16, &hits));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits[0].logical_pk, "boundary_pk");
+  EXPECT_DOUBLE_EQ(hits[0].score, min_sim);
+}
+
 }  // namespace
 }  // namespace rocksql

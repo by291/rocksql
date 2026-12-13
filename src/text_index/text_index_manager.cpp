@@ -901,8 +901,9 @@ Status TextIndexManager::OnTableCommitted(
         existing != nullptr &&
         existing->artifact_id() == idx.TextArtifactId()) {
       existing->RefreshTable(table, ExtractKeyColIndices(idx));
-      (void)SyncOneIndex(existing);
-      if (commit_ts > 0 && txn_mgr_ != nullptr &&
+      const Status sync_st = SyncOneIndex(existing);
+      if (sync_st.ok() && commit_ts > 0 && txn_mgr_ != nullptr &&
+          existing->state() == TextIndexState::READY &&
           !txn_mgr_->HasTableWritesAfter(table->table_id, commit_ts)) {
         existing->AdvanceVisibleTs(commit_ts);
       }

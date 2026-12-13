@@ -105,9 +105,14 @@ void EmitGramsForLiteralRun(std::span<const uint32_t> run, bool start_anchored,
         kGramTagEnd, run.subspan(len - boundary_len, boundary_len)));
   }
 
+  // Bound temporary gram emission on huge literal patterns (e.g. multi-MB
+  // strings) before `NormalizeBranch` truncates to `kMaxGramsPerBranch`.
+  // Dropping additional AND conjuncts is always sound (superset).
+  constexpr size_t kMaxRawGramsCap = kMaxGramsPerBranch * 4u;
+
   // Internal sliding-window `g`-grams.
   if (len >= g) {
-    for (size_t i = 0u; i + g <= len; ++i) {
+    for (size_t i = 0u; i + g <= len && out->size() < kMaxRawGramsCap; ++i) {
       out->push_back(MakeTaggedGram(kGramTagInternal, run.subspan(i, g)));
     }
   }
@@ -115,7 +120,7 @@ void EmitGramsForLiteralRun(std::span<const uint32_t> run, bool start_anchored,
   // Filter-only CJK 2-grams (`0x02`) when `g == 3 && cjk_bigram` so 2-char
   // Chinese substrings (e.g., `LIKE '%北京%'`) hit the index cleanly.
   if (g == 3u && cjk_bigram && len >= 2u) {
-    for (size_t i = 0u; i + 1u < len; ++i) {
+    for (size_t i = 0u; i + 1u < len && out->size() < kMaxRawGramsCap; ++i) {
       if (text_tokenizer::IsCjkCodepoint(run[i]) &&
           text_tokenizer::IsCjkCodepoint(run[i + 1u])) {
         out->push_back(MakeTaggedGram(kGramTagCjkBigram, run.subspan(i, 2u)));
@@ -809,7 +814,7 @@ bool MatchesTrigramDnf(const text_query::TokenizedDocument& doc,
 
   for (const TrigramBranch& branch : query.branches) {
     if (branch.required_grams.empty()) {
-      return true;
+      continue;
     }
     bool all_present = true;
     for (const std::string& gram : branch.required_grams) {
@@ -927,21 +932,25 @@ TrigramDnfQuery ExtractTrigramsFromLike(std::string_view pattern,
     const unsigned char first_byte =
         static_cast<unsigned char>(pattern[lit_pi]);
 
-    // Malformed/truncated UTF-8 byte: break the literal run conservatively so
-    // we never emit a gram that disagrees with `MatchLike`'s byte stepping.
-    if ((first_byte & 0x80u) != 0u && plen == 1u) {
+    size_t dec_pos = lit_pi;
+    const uint32_t cp = text_tokenizer::DecodeUtf8Codepoint(pattern, &dec_pos);
+
+    // Malformed, truncated, overlong, surrogate, or >U+10FFFF UTF-8 sequence:
+    // `DecodeUtf8Codepoint` steps 1 byte (`dec_pos != lit_pi + plen`) whereas
+    // `MatchLike` steps `plen` bytes. Break the literal run conservatively so
+    // we never emit a gram that disagrees with document indexing.
+    if (((first_byte & 0x80u) != 0u && plen == 1u) ||
+        dec_pos != lit_pi + plen) {
       saw_wildcard = true;
       if (!current.cps.empty()) {
         runs.push_back(std::move(current));
         current = LiteralRun{};
       }
       current.at_start = false;
-      pi = lit_pi + 1u;
+      pi = lit_pi + plen;
       continue;
     }
 
-    size_t dec_pos = lit_pi;
-    const uint32_t cp = text_tokenizer::DecodeUtf8Codepoint(pattern, &dec_pos);
     current.cps.push_back(NormalizeTrigramCodepoint(cp));
     pi = lit_pi + plen;
   }

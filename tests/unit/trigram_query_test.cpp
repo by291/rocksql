@@ -256,5 +256,51 @@ TEST(TrigramQueryTest, DnfAlgebraAndSimilarity) {
   EXPECT_EQ(FormatTrigramForShow(std::string(1, kGramTagSingle) + "a"), "^a$");
 }
 
+TEST(TrigramQueryTest, MalformedUtf8AndHugePatternSafety) {
+  // Overlong 2-byte NUL and UTF-16 surrogate sequences must NEVER cause false
+  // negatives between `MatchLike` and `ExtractTrigramsFromLike`.
+  const std::vector<std::pair<std::string, std::string>> malformed_cases = {
+      {"x\xC0\x80y", "%x\xC0\x80y%"},
+      {"prefix_x\xC0\x80y_suffix", "%x\xC0\x80y%"},
+      {"\xED\xA0\x80"
+       "ab",
+       "\xED\xA0\x80"
+       "ab"},
+      {"pre_\xED\xA0\x80"
+       "abc_post",
+       "%\xED\xA0\x80"
+       "abc%"},
+      {"\xF4\x90\x80\x80"
+       "rocksql",
+       "%\xF4\x90\x80\x80"
+       "rocksql%"},
+  };
+  for (const auto& [doc_str, pat] : malformed_cases) {
+    ASSERT_TRUE(text_utils::MatchLike(doc_str, pat, /*case_insensitive=*/false))
+        << "MatchLike unexpectedly false for malformed UTF-8 test case";
+    for (uint8_t g : {uint8_t{2}, uint8_t{3}}) {
+      const auto doc = ExtractTrigramDocument(doc_str, g, /*cjk_bigram=*/true);
+      const auto dnf = ExtractTrigramsFromLike(pat, g, /*cjk_bigram=*/true);
+      EXPECT_TRUE(MatchesTrigramDnf(doc, dnf))
+          << "False negative on malformed UTF-8 LIKE for g="
+          << static_cast<int>(g);
+    }
+  }
+
+  // Huge literal pattern must stay strictly bounded (`<= kMaxGramsPerBranch`)
+  // and still match the target document soundly.
+  std::string huge(256 * 1024, 'a');
+  for (size_t i = 0; i < huge.size(); i += 7) {
+    huge[i] = static_cast<char>('a' + (i % 26));
+  }
+  const std::string huge_pat = "%" + huge + "%";
+  const auto dnf = ExtractTrigramsFromLike(huge_pat, 3, /*cjk_bigram=*/true);
+  ASSERT_FALSE(dnf.match_all);
+  ASSERT_EQ(dnf.branches.size(), 1u);
+  EXPECT_LE(dnf.branches[0].required_grams.size(), kMaxGramsPerBranch);
+  const auto huge_doc = ExtractTrigramDocument(huge, 3, /*cjk_bigram=*/true);
+  EXPECT_TRUE(MatchesTrigramDnf(huge_doc, dnf));
+}
+
 }  // namespace
 }  // namespace rocksql::trigram_query

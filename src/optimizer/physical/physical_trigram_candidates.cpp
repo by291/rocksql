@@ -430,13 +430,36 @@ struct MatchedSimilarityPred {
         return static_cast<double>(v.GetInt4());
       case TypeId::INT8:
         return static_cast<double>(v.GetInt8());
+      case TypeId::NUMERIC: {
+        const double scale =
+            std::pow(10.0, static_cast<double>(v.Type().scale));
+        return static_cast<double>(v.GetNumeric()) / scale;
+      }
       default:
         return std::nullopt;
     }
   }
   if (expr->kind == BoundExprKind::CAST) {
-    return TryExtractConstantDouble(
-        static_cast<const BoundCastExpr&>(*expr).arg.get());
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.arg == nullptr) {
+      return std::nullopt;
+    }
+    const TypeId dst = cast.return_type.id;
+    const TypeId src = cast.arg->return_type.id;
+    // Only unwrap lossless/widening numeric casts to `FLOAT8` (or `NUMERIC`
+    // from exact integers/NUMERIC); never unwrap narrowing casts such as
+    // `CAST(0.3 AS INT4)` which truncate the threshold value.
+    const bool safe_widening =
+        (dst == TypeId::FLOAT8 &&
+         (src == TypeId::FLOAT8 || src == TypeId::INT4 || src == TypeId::INT8 ||
+          src == TypeId::NUMERIC)) ||
+        (dst == TypeId::NUMERIC &&
+         (src == TypeId::INT4 || src == TypeId::INT8 ||
+          src == TypeId::NUMERIC));
+    if (!safe_widening) {
+      return std::nullopt;
+    }
+    return TryExtractConstantDouble(cast.arg.get());
   }
   return std::nullopt;
 }
@@ -549,7 +572,11 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
   };
 
   // Match all conjuncts that can be accelerated by any trigram index on `get`.
+  // Also retain any constant non-NULL regex atoms from unmatched conjuncts on
+  // the same column so `ExecutePatternSearch` always pre-validates their RE2
+  // syntax before trusting a 0-candidate short-circuit (`2201B` parity).
   std::vector<MatchedConjunct> matched_conjs;
+  std::vector<std::pair<uint32_t, MatchedPatternAtom>> unmatched_regex_checks;
   for (const BoundExpr* conj : conjuncts) {
     uint32_t col_idx = 0;
     std::vector<std::vector<MatchedPatternAtom>> raw_dnf;
@@ -561,6 +588,10 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
     const auto indexes = FindMatchingTrigramIndexes(
         *get.table, col_idx, lctx.opt_ctx.snapshot_read_ts,
         /*require_gram_size_3=*/false);
+    const IndexCatalogEntry* matched_idx = nullptr;
+    std::vector<std::vector<std::optional<trigram_query::TrigramDnfQuery>>>
+        matched_static_dnfs;
+    size_t matched_est_grams = 1;
     for (const IndexCatalogEntry* idx : indexes) {
       const TrigramIndexSpec& spec = *idx->trigram_spec;
       std::vector<std::vector<std::optional<trigram_query::TrigramDnfQuery>>>
@@ -593,14 +624,35 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
       }
 
       if (all_branches_usable) {
-        matched_conjs.push_back(MatchedConjunct{
-            .col_idx = col_idx,
-            .idx = idx,
-            .raw_dnf = std::move(raw_dnf),
-            .static_dnfs = std::move(static_dnfs),
-            .est_grams = std::max<size_t>(1u, min_branch_grams),
-        });
+        matched_idx = idx;
+        matched_static_dnfs = std::move(static_dnfs);
+        matched_est_grams = std::max<size_t>(1u, min_branch_grams);
         break;
+      }
+    }
+
+    if (matched_idx != nullptr) {
+      matched_conjs.push_back(MatchedConjunct{
+          .col_idx = col_idx,
+          .idx = matched_idx,
+          .raw_dnf = std::move(raw_dnf),
+          .static_dnfs = std::move(matched_static_dnfs),
+          .est_grams = matched_est_grams,
+      });
+    } else {
+      for (const auto& branch : raw_dnf) {
+        for (const MatchedPatternAtom& atom : branch) {
+          if ((atom.op == BinaryOp::REGEX_MATCH ||
+               atom.op == BinaryOp::REGEX_IMATCH) &&
+              atom.pattern_expr != nullptr &&
+              atom.pattern_expr->kind == BoundExprKind::CONSTANT) {
+            const Value& v =
+                static_cast<const BoundConstantExpr&>(*atom.pattern_expr).value;
+            if (!v.IsNull() && v.Type().id == TypeId::TEXT) {
+              unmatched_regex_checks.emplace_back(col_idx, atom);
+            }
+          }
+        }
       }
     }
   }
@@ -649,14 +701,25 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
       for (size_t bi = 0; bi < mc.raw_dnf.size(); ++bi) {
         LoweredBranchBuilder lb;
         for (size_t ai = 0; ai < mc.raw_dnf[bi].size(); ++ai) {
-          // Skip constant atoms that yielded no static_dnf (`match_all`) when
-          // another atom in the same AND branch already provides filtering.
-          if (mc.raw_dnf[bi][ai].pattern_expr->kind ==
-                  BoundExprKind::CONSTANT &&
+          const MatchedPatternAtom& atom = mc.raw_dnf[bi][ai];
+          const bool is_regex = (atom.op == BinaryOp::REGEX_MATCH ||
+                                 atom.op == BinaryOp::REGEX_IMATCH);
+          // Skip constant LIKE/ILIKE atoms that yielded no static_dnf
+          // (`match_all`) when another atom in the same AND branch already
+          // provides filtering. Always retain constant REGEX atoms (with
+          // `match_all` static DNF) so `ExecutePatternSearch` validates their
+          // RE2 syntax and preserves `2201B` parity on invalid patterns.
+          if (atom.pattern_expr->kind == BoundExprKind::CONSTANT &&
               !mc.static_dnfs[bi][ai].has_value()) {
+            if (!is_regex) {
+              continue;
+            }
+            lb.atoms.push_back(atom);
+            lb.static_dnfs.emplace_back(
+                trigram_query::TrigramDnfQuery{.match_all = true});
             continue;
           }
-          lb.atoms.push_back(mc.raw_dnf[bi][ai]);
+          lb.atoms.push_back(atom);
           lb.static_dnfs.push_back(mc.static_dnfs[bi][ai]);
         }
         if (!lb.atoms.empty()) {
@@ -673,12 +736,20 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
         for (size_t bi = 0; bi < mc.raw_dnf.size(); ++bi) {
           LoweredBranchBuilder lb = prev;
           for (size_t ai = 0; ai < mc.raw_dnf[bi].size(); ++ai) {
-            if (mc.raw_dnf[bi][ai].pattern_expr->kind ==
-                    BoundExprKind::CONSTANT &&
+            const MatchedPatternAtom& atom = mc.raw_dnf[bi][ai];
+            const bool is_regex = (atom.op == BinaryOp::REGEX_MATCH ||
+                                   atom.op == BinaryOp::REGEX_IMATCH);
+            if (atom.pattern_expr->kind == BoundExprKind::CONSTANT &&
                 !mc.static_dnfs[bi][ai].has_value()) {
+              if (!is_regex) {
+                continue;
+              }
+              lb.atoms.push_back(atom);
+              lb.static_dnfs.emplace_back(
+                  trigram_query::TrigramDnfQuery{.match_all = true});
               continue;
             }
-            lb.atoms.push_back(mc.raw_dnf[bi][ai]);
+            lb.atoms.push_back(atom);
             lb.static_dnfs.push_back(mc.static_dnfs[bi][ai]);
           }
           next.push_back(std::move(lb));
@@ -691,6 +762,18 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
 
   if (combined_branches.empty()) {
     return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  // Attach any unmatched constant regex atoms on `best_col_idx` (e.g.
+  // `WHERE body ~ '[unclosed' AND body LIKE '%zzz%'`) with `match_all` DNF so
+  // `ExecutePatternSearch` always validates RE2 syntax before returning 0 rows.
+  for (const auto& [rcol, ratom] : unmatched_regex_checks) {
+    if (rcol != best_col_idx) {
+      continue;
+    }
+    combined_branches[0].atoms.push_back(ratom);
+    combined_branches[0].static_dnfs.emplace_back(
+        trigram_query::TrigramDnfQuery{.match_all = true});
   }
 
   // Lower pattern expressions (column-free -> empty `SlotMap`).

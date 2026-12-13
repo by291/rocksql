@@ -474,15 +474,6 @@ std::vector<std::vector<Value>> MaterializePgClass(
         opts.push_back(Value::MakeText(std::move(weights_str)));
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
-      } else if (idx.IsTrigram()) {
-        std::vector<Value> opts;
-        opts.push_back(Value::MakeText(
-            fmt::format("gram_size={}", idx.trigram_spec->gram_size)));
-        opts.push_back(Value::MakeText(idx.trigram_spec->cjk_bigram
-                                           ? "cjk_bigram=true"
-                                           : "cjk_bigram=false"));
-        idx_reloptions = Value::MakeArray(
-            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       }
       const std::vector<Value> idx_row = MakePgClassRow(
           PgIndexOid(idx.index_id), idx.index_name, ns_oid, am_oid, false, "i",

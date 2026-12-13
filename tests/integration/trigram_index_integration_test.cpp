@@ -329,18 +329,45 @@ TEST_F(TrigramIndexIntegrationTest, RegexMatchingUnicodeFoldingAnd2201BParity) {
   auto bad2 = sess.Execute("SELECT id FROM docs WHERE body ~ 'zzzzz\\1'");
   ASSERT_FALSE(bad2.ok());
   EXPECT_EQ(bad2.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+
+  // Invalid regex combined with an otherwise-selective trigram LIKE/OR atom
+  // MUST still raise `2201B` (never short-circuited to 0 rows).
+  auto bad3 = sess.Execute(
+      "SELECT id FROM docs WHERE body ~ '[unclosed' AND body LIKE '%zzzzz%'");
+  ASSERT_FALSE(bad3.ok());
+  EXPECT_EQ(bad3.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+
+  auto bad4 = sess.Execute(
+      "SELECT id FROM docs WHERE (body ~ '[unclosed' AND body LIKE '%zzzzz%') "
+      "OR body LIKE '%yyyyy%'");
+  ASSERT_FALSE(bad4.ok());
+  EXPECT_EQ(bad4.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
 }
 
 TEST_F(TrigramIndexIntegrationTest,
        SimilarityFilterTopKNullsFirstSafetyAndShowTrgm) {
   Session sess(db_.get());
 
-  // Verify `show_trgm` and standalone `similarity` NULL-strictness.
-  QueryResult st =
-      ExecOk(sess, "SELECT show_trgm('Rock'), similarity('a', NULL)");
+  // Verify `show_trgm` (including deduplication when literal `$` collides with
+  // end-marker display) and standalone `similarity` NULL-strictness.
+  QueryResult st = ExecOk(sess,
+                          "SELECT show_trgm('Rock'), similarity('a', NULL), "
+                          "show_trgm('ab$ab')");
   ASSERT_EQ(st.rows.size(), 1u);
   EXPECT_FALSE(st.rows[0][0].IsNull());
   EXPECT_TRUE(st.rows[0][1].IsNull());
+  ASSERT_FALSE(st.rows[0][2].IsNull());
+  {
+    const auto& elems = st.rows[0][2].GetArray();
+    std::vector<std::string> seen;
+    seen.reserve(elems.size());
+    for (const Value& e : elems) {
+      seen.emplace_back(e.GetText());
+    }
+    EXPECT_TRUE(std::is_sorted(seen.begin(), seen.end()));
+    EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end())
+        << "show_trgm('ab$ab') must not emit duplicate display elements";
+  }
 
   ExecOk(sess, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT)");
   ExecOk(sess, "BEGIN");
@@ -366,7 +393,8 @@ TEST_F(TrigramIndexIntegrationTest,
 
   ExecOk(sess, "CREATE INDEX idx_items_trgm ON items USING trigram (name)");
 
-  // 1. Similarity filter (`>=`, `>`, and zero-col `COUNT(*)`).
+  // 1. Similarity filter (`>=`, `>`, zero-col `COUNT(*)`, `NUMERIC` threshold,
+  //    and narrowing `CAST(0.3 AS INT4)` threshold).
   AssertExactParity(sess,
                     "SELECT id, name FROM items WHERE similarity(name, "
                     "'rocksql_engine') >= 0.4",
@@ -375,6 +403,14 @@ TEST_F(TrigramIndexIntegrationTest,
                     "SELECT COUNT(*) FROM items WHERE similarity(name, "
                     "'rocksql_engine') > 0.3",
                     /*expect_trigram_plan=*/true);
+  AssertExactParity(sess,
+                    "SELECT COUNT(*) FROM items WHERE similarity(name, "
+                    "'rocksql_engine') >= 0.0::NUMERIC",
+                    /*expect_trigram_plan=*/false);
+  AssertExactParity(sess,
+                    "SELECT COUNT(*) FROM items WHERE similarity(name, "
+                    "'rocksql_engine') >= CAST(0.3 AS INT4)",
+                    /*expect_trigram_plan=*/false);
 
   // 2. CRITICAL NULLS FIRST safety on nullable column: bare `DESC LIMIT 5`
   //    MUST decline `TrigramIndexScan` so row 205 (`NULL`) comes FIRST!

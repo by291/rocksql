@@ -1411,22 +1411,40 @@ void TrigramDnfCursor::PostingCursor::DecodeCurrentBlock(
 void TrigramDnfCursor::PostingCursor::AdvanceTo(uint32_t target_doc,
                                                 uint64_t* blocks_visited,
                                                 uint64_t* blocks_skipped) {
-  if (cur_doc == kExhaustedDoc || cur_doc >= target_doc) {
-    return;
-  }
-
-  // Skip whole 128-doc blocks whose `last_doc_id < target_doc` without decoding
-  // their compressed delta-varint payload.
-  while (block_idx < block_end &&
-         seg->blocks_[block_idx].last_doc_id < target_doc) {
-    ++block_idx;
-    block_decoded = false;
-    ++(*blocks_skipped);
-  }
-
-  if (block_idx >= block_end) {
+  if (block_idx >= block_end || target_doc == kExhaustedDoc) {
     cur_doc = kExhaustedDoc;
+    block_idx = block_end;
     return;
+  }
+  if (cur_doc != kExhaustedDoc && cur_doc >= target_doc) {
+    return;
+  }
+
+  // Binary-search over 128-doc block headers so frequent grams jump directly
+  // past non-overlapping blocks in O(log B) without decoding skipped payloads.
+  if (target_doc > seg->blocks_[block_idx].last_doc_id) {
+    const uint32_t start_blk = block_idx;
+    const auto begin_it = seg->blocks_.begin() + block_idx;
+    const auto end_it = seg->blocks_.begin() + block_end;
+    auto it = std::lower_bound(
+        begin_it, end_it, target_doc,
+        [](const Bm25PostingBlockMeta& meta, uint32_t target) noexcept {
+          return meta.last_doc_id < target;
+        });
+    if (it == end_it) {
+      *blocks_skipped += (block_end - start_blk) - (block_decoded ? 1u : 0u);
+      block_idx = block_end;
+      cur_doc = kExhaustedDoc;
+      block_decoded = false;
+      return;
+    }
+    const uint32_t next_blk = static_cast<uint32_t>(it - seg->blocks_.begin());
+    const uint32_t jumped = next_blk - start_blk;
+    if (jumped > (block_decoded ? 1u : 0u)) {
+      *blocks_skipped += jumped - (block_decoded ? 1u : 0u);
+    }
+    block_idx = next_blk;
+    block_decoded = false;
   }
 
   if (!block_decoded) {
@@ -1671,20 +1689,40 @@ void TrigramSimilarityCursor::PostingCursor::DecodeCurrentBlock(
 
 void TrigramSimilarityCursor::PostingCursor::AdvanceTo(
     uint32_t target_doc, uint64_t* blocks_visited, uint64_t* blocks_skipped) {
-  if (cur_doc == kExhaustedDoc || cur_doc >= target_doc) {
-    return;
-  }
-
-  while (block_idx < block_end &&
-         seg->blocks_[block_idx].last_doc_id < target_doc) {
-    ++block_idx;
-    block_decoded = false;
-    ++(*blocks_skipped);
-  }
-
-  if (block_idx >= block_end) {
+  if (block_idx >= block_end || target_doc == kExhaustedDoc) {
     cur_doc = kExhaustedDoc;
+    block_idx = block_end;
     return;
+  }
+  if (cur_doc != kExhaustedDoc && cur_doc >= target_doc) {
+    return;
+  }
+
+  // Binary-search over 128-doc block headers in O(log B) and account strictly
+  // for skipped undecoded blocks.
+  if (target_doc > seg->blocks_[block_idx].last_doc_id) {
+    const uint32_t start_blk = block_idx;
+    const auto begin_it = seg->blocks_.begin() + block_idx;
+    const auto end_it = seg->blocks_.begin() + block_end;
+    auto it = std::lower_bound(
+        begin_it, end_it, target_doc,
+        [](const Bm25PostingBlockMeta& meta, uint32_t target) noexcept {
+          return meta.last_doc_id < target;
+        });
+    if (it == end_it) {
+      *blocks_skipped += (block_end - start_blk) - (block_decoded ? 1u : 0u);
+      block_idx = block_end;
+      cur_doc = kExhaustedDoc;
+      block_decoded = false;
+      return;
+    }
+    const uint32_t next_blk = static_cast<uint32_t>(it - seg->blocks_.begin());
+    const uint32_t jumped = next_blk - start_blk;
+    if (jumped > (block_decoded ? 1u : 0u)) {
+      *blocks_skipped += jumped - (block_decoded ? 1u : 0u);
+    }
+    block_idx = next_blk;
+    block_decoded = false;
   }
 
   if (!block_decoded) {
@@ -1730,10 +1768,24 @@ void TrigramSimilarityCursor::RecomputeMinOverlap() noexcept {
   }
 
   // Since `L_d >= overlap`, `sim = overlap / (L_d + Q - overlap) <= overlap / Q`.
-  // Subtracting a tiny `1e-12` epsilon protects against IEEE-754 rounding so
-  // tied scores are never pruned prematurely.
-  const double raw = min_sim_ * static_cast<double>(query_gram_count_) - 1e-12;
-  const size_t needed = (raw <= 1.0) ? 1u : static_cast<size_t>(std::ceil(raw));
+  // Verify the initial `ceil(min_sim * Q)` bound directly against exact
+  // binary64 division `ov / Q` so IEEE-754 rounding on large `Q` (where
+  // `ULP(min_sim * Q) > 1e-12`) never prunes a valid boundary document.
+  const double q_cnt = static_cast<double>(query_gram_count_);
+  const double raw = min_sim_ * q_cnt;
+  size_t needed = (raw <= 1.0) ? 1u : static_cast<size_t>(std::ceil(raw));
+  if (needed > query_gram_count_) {
+    needed = query_gram_count_;
+  }
+  while (needed > 1u) {
+    const double max_sim_below = static_cast<double>(needed - 1u) / q_cnt;
+    const bool below_passes = threshold_inclusive_ ? (max_sim_below >= min_sim_)
+                                                   : (max_sim_below > min_sim_);
+    if (!below_passes) {
+      break;
+    }
+    --needed;
+  }
   k_req_ = std::max<size_t>(1u, needed);
 }
 
