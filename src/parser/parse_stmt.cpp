@@ -1801,6 +1801,36 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
         break;
       return ParseCompositeTypeStmt(*node->composite_type_stmt);
 
+    case PG_QUERY__NODE__NODE_LISTEN_STMT: {
+      if (node->listen_stmt == nullptr)
+        break;
+      auto out = std::make_unique<ast::ListenStmt>();
+      out->channel = std::string(PbStr(node->listen_stmt->conditionname));
+      return out;
+    }
+
+    case PG_QUERY__NODE__NODE_UNLISTEN_STMT: {
+      if (node->unlisten_stmt == nullptr)
+        break;
+      auto out = std::make_unique<ast::UnlistenStmt>();
+      const std::string_view ch = PbStr(node->unlisten_stmt->conditionname);
+      if (ch.empty()) {
+        out->unlisten_all = true;
+      } else {
+        out->channel = std::string(ch);
+      }
+      return out;
+    }
+
+    case PG_QUERY__NODE__NODE_NOTIFY_STMT: {
+      if (node->notify_stmt == nullptr)
+        break;
+      auto out = std::make_unique<ast::NotifyStmt>();
+      out->channel = std::string(PbStr(node->notify_stmt->conditionname));
+      out->payload = std::string(PbStr(node->notify_stmt->payload));
+      return out;
+    }
+
     default:
       return Unsupported(fmt::format("statement '{}'", PbNodeTypeName(node)));
   }

@@ -35,6 +35,7 @@
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/flight_recorder.hpp"
+#include "common/notification_broker.hpp"
 #include "common/session_activity.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -929,6 +930,70 @@ Status EvalPgSleepRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Result<FunctionBindResult> ResolvePgNotify(const ScalarFunction& /*self*/,
+                                           const FunctionBindInput& input) {
+  if (input.args.size() != 2u) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function pg_notify expects 2 arguments, got {}",
+                          input.args.size());
+  }
+
+  FunctionBindResult res;
+  res.return_type = LogicalType{TypeId::TEXT};
+  res.arg_actions.reserve(2u);
+  for (size_t i = 0; i < 2u; ++i) {
+    const TypeId tid = input.args[i].type.id;
+    if (tid == TypeId::TEXT) {
+      res.arg_actions.push_back(BoundArgAction::Keep());
+    } else if (tid == TypeId::SQL_NULL) {
+      res.arg_actions.push_back(
+          BoundArgAction::Cast(LogicalType{TypeId::TEXT}));
+    } else {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function pg_notify expects text arguments, got {}",
+                            input.args[i].type.Name());
+    }
+  }
+  return res;
+}
+
+Status EvalPgNotifyRow(const LogicalType& /*return_type*/,
+                       const std::vector<Vector>& arg_vecs, size_t in_idx,
+                       Vector* dst, size_t out_idx,
+                       const FunctionContext* ctx) {
+  if (ctx != nullptr) {
+    if (Status st = ctx->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
+  if (arg_vecs[0].IsNull(in_idx)) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "channel name cannot be empty");
+  }
+
+  const std::string_view channel = arg_vecs[0].GetText(in_idx);
+  if (Status st = ValidateNotifyChannel(channel); !st.ok()) {
+    return st;
+  }
+
+  // PostgreSQL treats a NULL payload in `pg_notify(channel, NULL)` as empty
+  // string `""`.
+  const std::string_view payload = arg_vecs[1].IsNull(in_idx)
+                                       ? std::string_view{}
+                                       : arg_vecs[1].GetText(in_idx);
+  if (Status st = ValidateNotifyPayload(payload); !st.ok()) {
+    return st;
+  }
+
+  if (ctx != nullptr && ctx->notify_state != nullptr) {
+    ctx->notify_state->StageNotify(std::string(channel), std::string(payload));
+  }
+
+  dst->SetText(out_idx, "");
+  return Status::Ok();
+}
+
 Status EvalRocksqlDumpDiagnosticsRow(const LogicalType& /*return_type*/,
                                      const std::vector<Vector>& arg_vecs,
                                      size_t in_idx, Vector* dst, size_t out_idx,
@@ -1215,6 +1280,18 @@ void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintAllFloat8,
       .resolve = &ResolveUnaryFloat8ToText,
       .eval = &RunVolatileRowLoop<&EvalPgSleepRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_notify",
+      .explain_name = "pg_notify",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::VOLATILE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolvePgNotify,
+      .eval = &RunVolatileRowLoop<&EvalPgNotifyRow>,
   });
 
   registry.RegisterScalar(ScalarFunction{

@@ -107,6 +107,7 @@ struct DdlContext {
   SessionActivity* activity = nullptr;
   SessionRegistry* session_registry = nullptr;
   SessionSequenceState* seq_state = nullptr;
+  SessionNotifyState* notify_state = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
   CooperativeScheduler* scheduler = nullptr;
@@ -173,6 +174,9 @@ struct DdlContext {
   }
   if (effective_ctx.services.seq_state == nullptr) {
     effective_ctx.services.seq_state = ctx.seq_state;
+  }
+  if (effective_ctx.services.notify_state == nullptr) {
+    effective_ctx.services.notify_state = ctx.notify_state;
   }
   if (effective_ctx.services.memory_pool == nullptr) {
     effective_ctx.services.memory_pool = ctx.memory_pool;

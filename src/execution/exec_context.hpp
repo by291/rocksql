@@ -117,6 +117,7 @@ struct EngineServices {
   SessionRegistry* session_registry = nullptr;
   SessionActivity* activity = nullptr;
   SessionSequenceState* seq_state = nullptr;
+  SessionNotifyState* notify_state = nullptr;
 };
 
 // Immutable per-statement configuration and session snapshots.
@@ -278,6 +279,7 @@ struct ExecContext {
     fctx.search_path =
         (config.search_path != nullptr) ? config.search_path.get() : nullptr;
     fctx.seq_state = services.seq_state;
+    fctx.notify_state = services.notify_state;
     fctx.activity = services.activity;
     fctx.session_registry = services.session_registry;
     fctx.txn_start_pg_usecs = config.txn_start_pg_usecs;

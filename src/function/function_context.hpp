@@ -37,6 +37,7 @@
 namespace rocksql {
 
 class Catalog;
+class SessionNotifyState;
 class Transaction;
 
 // Per-session sequence state backing PostgreSQL `currval()` and `lastval()`.
@@ -73,8 +74,10 @@ struct FunctionContext {
   // `SET search_path = ''`).
   const std::vector<std::string>* search_path = nullptr;
 
-  // Session-scoped sequence, cancellation, and backend-control services.
+  // Session-scoped sequence, cancellation, notification, and backend-control
+  // services.
   SessionSequenceState* seq_state = nullptr;
+  SessionNotifyState* notify_state = nullptr;
   SessionActivity* activity = nullptr;
   SessionRegistry* session_registry = nullptr;
 

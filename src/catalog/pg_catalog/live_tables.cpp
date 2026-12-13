@@ -2255,6 +2255,45 @@ std::vector<std::vector<Value>> MaterializeRocksqlTextIndexes(
 }
 
 // =============================================================================
+// 15d. rocksql_notify_stats (live LISTEN / NOTIFY pub/sub broker telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlNotifyStatsCols[] = {
+    {"active_listeners", LogicalType{TypeId::INT8}},
+    {"active_channels", LogicalType{TypeId::INT8}},
+    {"total_subscriptions", LogicalType{TypeId::INT8}},
+    {"pending_notifications", LogicalType{TypeId::INT8}},
+    {"pending_bytes", LogicalType{TypeId::INT8}},
+    {"total_published", LogicalType{TypeId::INT8}},
+    {"total_delivered", LogicalType{TypeId::INT8}},
+    {"total_dropped", LogicalType{TypeId::INT8}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlNotifyStats(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const NotifyStatsSnapshot stats =
+      catalog.telemetry_provider()->GetNotifyStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt8(ClampUint64ToInt8(stats.active_listeners)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.active_channels)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_subscriptions)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.pending_notifications)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.pending_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_published)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_delivered)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_dropped)),
+  };
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
+}
+
+// =============================================================================
 // 16. rocksql_log_stats
 // =============================================================================
 
@@ -2505,6 +2544,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlTextIndexesCols,
       .estimate_rows = &EstimateRocksqlTextIndexesRows,
       .materialize = &MaterializeRocksqlTextIndexes,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_notify_stats",
+      .columns = kRocksqlNotifyStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlNotifyStats,
   });
 
   registry.RegisterTable(VirtualTable{

@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 144 built-in scalar functions must be registered with valid metadata
+  // All 145 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 144u);
+  EXPECT_EQ(all.size(), 145u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -118,8 +118,8 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   // constant-folded.
   for (std::string_view name :
        {"pg_backend_pid", "pg_cancel_backend", "pg_terminate_backend",
-        "pg_sleep", "rocksql_dump_diagnostics", "nextval", "currval", "setval",
-        "lastval"}) {
+        "pg_sleep", "pg_notify", "rocksql_dump_diagnostics", "nextval",
+        "currval", "setval", "lastval"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::VOLATILE) << name;
@@ -380,7 +380,7 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 134u);
+  EXPECT_EQ(user_facing_count, 135u);
 
   // Internal tokenizer-pinned BM25 helper must NOT be callable directly from
   // user SQL.
@@ -414,6 +414,7 @@ TEST(FunctionRegistryTest, ImmutableSingleShotBootstrapAndConcurrentLookup) {
   ASSERT_NE(builtins.LookupScalar("abs"), nullptr);
   ASSERT_NE(builtins.LookupAggregate("sum"), nullptr);
   ASSERT_NE(builtins.LookupTable("generate_series"), nullptr);
+  ASSERT_NE(builtins.LookupTable("pg_listening_channels"), nullptr);
 
   // Multi-threaded concurrent read stress across all three namespaces verifies
   // lock-free read-only stability under ThreadSanitizer.

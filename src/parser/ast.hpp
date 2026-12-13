@@ -490,7 +490,10 @@ enum class StmtKind {
   VACUUM,
   ANALYZE,
   CREATE_STATISTICS,
-  DROP_STATISTICS
+  DROP_STATISTICS,
+  LISTEN,
+  UNLISTEN,
+  NOTIFY
 };
 
 // Base class for all top-level SQL statements produced by `Parser::Parse`.
@@ -1382,6 +1385,29 @@ struct AnalyzeStmt : Statement {
   std::optional<TableRef> table;
 
   AnalyzeStmt() noexcept : Statement(StmtKind::ANALYZE) {}
+};
+
+// `LISTEN <channel>;` subscribing the session to asynchronous notifications.
+struct ListenStmt : Statement {
+  std::string channel;
+
+  ListenStmt() noexcept : Statement(StmtKind::LISTEN) {}
+};
+
+// `UNLISTEN <channel>;` or `UNLISTEN *;` cancelling notification subscriptions.
+struct UnlistenStmt : Statement {
+  std::string channel;
+  bool unlisten_all = false;
+
+  UnlistenStmt() noexcept : Statement(StmtKind::UNLISTEN) {}
+};
+
+// `NOTIFY <channel> [, '<payload>'];` broadcasting a transactional notification.
+struct NotifyStmt : Statement {
+  std::string channel;
+  std::string payload;
+
+  NotifyStmt() noexcept : Statement(StmtKind::NOTIFY) {}
 };
 
 }  // namespace rocksql::ast

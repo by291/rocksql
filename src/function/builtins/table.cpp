@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/notification_broker.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -226,6 +227,65 @@ Result<bool> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
   return true;
 }
 
+// -----------------------------------------------------------------------------
+// 3. pg_listening_channels()
+// -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolvePgListeningChannels(
+    const TableFunction& self, const FunctionBindInput& input) {
+  if (!input.args.empty()) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_listening_channels expects 0 arguments, got {}",
+        input.args.size());
+  }
+
+  TableFuncResolveResult res;
+  res.columns.push_back(
+      TableFuncColumn{std::string(self.name), LogicalType{TypeId::TEXT}});
+  return res;
+}
+
+struct PgListeningChannelsState final : TableFuncState {
+  std::vector<std::string> channels;
+  size_t cursor = 0;
+};
+
+Result<std::unique_ptr<TableFuncState>> InitPgListeningChannels(
+    const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
+    const TableFuncBindData* /*bind_data*/,
+    const std::vector<LogicalType>& output_types, const FunctionContext* ctx) {
+  if (!evaluated_args.empty() || output_types.size() != 1u) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "pg_listening_channels: invalid argument or output column count");
+  }
+
+  auto state = std::make_unique<PgListeningChannelsState>();
+  if (ctx != nullptr && ctx->notify_state != nullptr) {
+    state->channels = ctx->notify_state->ListeningChannels();
+  }
+  return state;
+}
+
+Result<bool> ScanPgListeningChannels(TableFuncState* base_state,
+                                     DataChunk* chunk) {
+  auto* state = static_cast<PgListeningChannelsState*>(base_state);
+  if (state == nullptr || state->cursor >= state->channels.size()) {
+    return false;
+  }
+
+  const size_t avail = state->channels.size() - state->cursor;
+  const size_t take = std::min<size_t>(kStandardVectorSize, avail);
+  Vector& dst = chunk->data(0);
+  for (size_t i = 0; i < take; ++i) {
+    dst.SetText(i, state->channels[state->cursor + i]);
+  }
+  state->cursor += take;
+  chunk->SetCardinality(take);
+  return true;
+}
+
 }  // namespace
 
 void RegisterTableBuiltins(FunctionRegistry& registry) {
@@ -248,6 +308,17 @@ void RegisterTableBuiltins(FunctionRegistry& registry) {
       .resolve = &ResolveUnnest,
       .init = &InitUnnest,
       .scan = &ScanUnnest,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "pg_listening_channels",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 0,
+      .arg_hint = nullptr,
+      .resolve = &ResolvePgListeningChannels,
+      .init = &InitPgListeningChannels,
+      .scan = &ScanPgListeningChannels,
   });
 }
 

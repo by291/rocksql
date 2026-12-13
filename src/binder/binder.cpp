@@ -751,10 +751,13 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 
     case ast::StmtKind::SET_GUC:
     case ast::StmtKind::SHOW_GUC:
+    case ast::StmtKind::LISTEN:
+    case ast::StmtKind::UNLISTEN:
+    case ast::StmtKind::NOTIFY:
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
-          "SET/SHOW/RESET GUC statements are executed directly by Session and "
-          "cannot be bound");
+          "SET/SHOW/RESET/LISTEN/UNLISTEN/NOTIFY statements are executed "
+          "directly by Session and cannot be bound");
 
     case ast::StmtKind::CREATE_INDEX:
       return BindCreateIndex(static_cast<const ast::CreateIndexStmt&>(stmt),

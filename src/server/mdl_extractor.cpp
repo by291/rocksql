@@ -813,8 +813,12 @@ class MdlCollector {
       case ast::StmtKind::SET_GUC:
       case ast::StmtKind::SHOW_GUC:
       case ast::StmtKind::VACUUM:
-        // Transaction control, GUC commands, and bare `VACUUM` touch no
-        // individual table schemas via MDL.
+      case ast::StmtKind::LISTEN:
+      case ast::StmtKind::UNLISTEN:
+      case ast::StmtKind::NOTIFY:
+        // Transaction control, GUC commands, bare `VACUUM`, and
+        // `LISTEN`/`UNLISTEN`/`NOTIFY` touch no individual table schemas via
+        // MDL.
         return;
     }
   }
