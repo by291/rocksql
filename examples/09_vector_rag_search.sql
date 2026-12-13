@@ -16,10 +16,10 @@
 --   psql -h 127.0.0.1 -p 7654 -U postgres -f examples/09_vector_rag_search.sql
 -- =============================================================================
 
-\echo '=== [09] Setting up isolated schema ex_vector_rag ==='
-DROP SCHEMA IF EXISTS ex_vector_rag CASCADE;
-CREATE SCHEMA ex_vector_rag;
-SET search_path TO ex_vector_rag, public;
+\echo '=== [09] Setting up isolated schema vector_rag ==='
+DROP SCHEMA IF EXISTS vector_rag CASCADE;
+CREATE SCHEMA vector_rag;
+SET search_path TO vector_rag, public;
 
 -- 1. Create a hybrid RAG document table with BOTH a PAX columnar replica
 --    (for analytical vector centroid aggregations) and an HNSW index (below).
@@ -132,6 +132,6 @@ ORDER BY embedding <=> '[1,0,0,0,0,0,0,0]'
 LIMIT 2;
 
 \echo ''
-\echo '=== Cleanup ex_vector_rag ==='
-DROP SCHEMA ex_vector_rag CASCADE;
+\echo '=== Cleanup vector_rag ==='
+DROP SCHEMA vector_rag CASCADE;
 RESET search_path;
