@@ -433,7 +433,8 @@ def main() -> int:
     else:
         print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
-    # 2h. Removed dead headers must not reappear in includes or on disk.
+    # 2h. Removed dead headers must not reappear in includes (across src/,
+    #     tests/, and benchmarks/) or on disk.
     dead_headers = {
         "catalog/ddl_types.hpp",
         "common/shared_gate.hpp",
@@ -447,11 +448,22 @@ def main() -> int:
         "txn/txn_types.hpp",
     }
     dead_refs = [
-        f"{rel} -> {inc}"
+        f"src/{rel} -> {inc}"
         for rel, incs in direct_local.items()
         for inc in incs
         if inc in dead_headers
     ]
+    for extra_root in (REPO_ROOT / "tests", REPO_ROOT / "benchmarks"):
+        if not extra_root.exists():
+            continue
+        for path in sorted(extra_root.rglob("*")):
+            if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
+                continue
+            loc_incs, _ = parse_includes(path)
+            for inc in loc_incs:
+                if inc in dead_headers:
+                    rel = path.relative_to(REPO_ROOT).as_posix()
+                    dead_refs.append(f"{rel} -> {inc}")
     dead_files = sorted(
         hdr for hdr in dead_headers if (SRC_ROOT / hdr).exists()
     )
@@ -461,7 +473,10 @@ def main() -> int:
         )
         print(f"  [FAIL] deleted headers still present: refs={dead_refs}, files={dead_files}")
     else:
-        print("  [OK]   zero references or leftover files for deleted dead headers")
+        print(
+            "  [OK]   zero references (src/tests/benchmarks) or leftover files "
+            "for deleted dead headers"
+        )
 
     # 2i. `src/ddl/` and `src/execution/stats/` module isolation:
     #     - `src/ddl/` must have ZERO transitive `server/` or PG wire includes.

@@ -75,14 +75,14 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 # =============================================================================
 # Full-Stack Acyclic Static Library DAG (17 Libraries, 0 SCCs)
 # =============================================================================
-#   rocksql_common            (stateless primitives: base + types; PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: simdjson, re2)
+#   rocksql_common            (stateless primitives: base + types; PUBLIC: fmt, xxHash; PRIVATE: simdjson, re2)
 #     ├── rocksql_parser      (PRIVATE: libpg-query)
 #     └── rocksql_runtime_obs (observability + blocking_wait_scope; PUBLIC: spdlog)
 #           ├── rocksql_function
 #           ├── rocksql_storage   (PRIVATE: RocksDB)
-#           └── rocksql_runtime_res (memory_pool, scheduler, spill_engine; PRIVATE: lz4, zstd)
+#           └── rocksql_runtime_res (memory_pool, scheduler, spill_engine; PUBLIC: unordered_dense; PRIVATE: lz4, zstd)
 #                 ├── rocksql_runtime (vector, DataChunk, HashTable, TupleDataCollection)
-#                 └── rocksql_txn     (+ rocksql_storage; PUBLIC: unordered_dense)
+#                 └── rocksql_txn     (+ rocksql_storage)
 #                       └── rocksql_catalog (PRIVATE: protobuf)
 #                             ├── rocksql_columnar (+ rocksql_runtime; PRIVATE: protobuf, lz4, zstd)
 #                             ├── rocksql_physical_plan (+ rocksql_function)
@@ -116,7 +116,6 @@ target_link_libraries(rocksql_common
   PUBLIC
     fmt::fmt
     xxHash::xxhash
-    unordered_dense::unordered_dense
   PRIVATE
     simdjson::simdjson
     re2::re2
@@ -150,6 +149,7 @@ target_compile_options(rocksql_runtime_res PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_runtime_res
   PUBLIC
     rocksql_runtime_obs
+    unordered_dense::unordered_dense
   PRIVATE
     lz4::lz4
     zstd::libzstd
@@ -189,7 +189,6 @@ target_link_libraries(rocksql_txn
   PUBLIC
     rocksql_storage
     rocksql_runtime_res
-    unordered_dense::unordered_dense
 )
 
 # 4. `rocksql_catalog`: MVCC UDT `cf_meta` Protobuf catalog & virtual pg_catalog.
