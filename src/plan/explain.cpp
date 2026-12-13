@@ -724,6 +724,53 @@ std::string FormatNodeLine(
           fmt::join(rf_items, ", "));
     }
 
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.index.index_name.empty()
+              ? std::string_view("<unknown>")
+              : std::string_view(scan.index.index_name);
+      const std::string_view metric_name = [&]() -> std::string_view {
+        switch (scan.metric) {
+          case VectorDistanceMetric::L2:
+            return "l2";
+          case VectorDistanceMetric::COSINE:
+            return "cosine";
+          case VectorDistanceMetric::IP:
+            return "ip";
+        }
+        return "unknown";
+      }();
+
+      std::string out = fmt::format(
+          "VectorIndexScan on {} using {} (metric={}, dim={}, limit={}", tbl,
+          idx_name, metric_name, scan.dim, scan.limit);
+      if (scan.offset > 0) {
+        fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
+      }
+      fmt::format_to(std::back_inserter(out), ", cols={}",
+                     FormatColumnList(scan.table.get(),
+                                      scan.projected_col_indices, scan.schema));
+      if (scan.emit_distance_col) {
+        out += ", emit_dist=true";
+      }
+      if (scan.residual_filter != nullptr && scan.table != nullptr) {
+        std::vector<ColumnSchema> base_schema;
+        base_schema.reserve(scan.table->columns.size());
+        for (const ColumnDef& col : scan.table->columns) {
+          base_schema.push_back(ColumnSchema{col.name, col.type});
+        }
+        fmt::format_to(std::back_inserter(out), ", filter={}",
+                       FormatPhysicalExpr(scan.residual_filter.get(),
+                                          &base_schema, false, subplan_labels));
+      }
+      out.push_back(')');
+      return out;
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(
@@ -1688,7 +1735,8 @@ void AppendPlanLines(
       const bool is_storage_op =
           (node.kind == PhysicalPlanKind::SEQ_SCAN ||
            node.kind == PhysicalPlanKind::INDEX_SCAN ||
-           node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN);
+           node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
            tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
@@ -1734,6 +1782,30 @@ void AppendPlanLines(
               tel->row_groups_total, tel->row_groups_pruned_zonemap,
               tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
               tel->pax_bytes_read, tel->delta_rows_merged);
+        }
+      }
+
+      const bool is_vector_scan =
+          (node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN);
+      const bool has_vector_stats =
+          (tel->vector_hnsw_visited > 0 || tel->vector_delta_scanned > 0 ||
+           tel->vector_mvcc_filtered > 0 || tel->vector_filter_rejected > 0 ||
+           tel->vector_fallback_exact);
+      if (is_vector_scan || has_vector_stats) {
+        if (tel->vector_fallback_exact) {
+          fmt::format_to(
+              out,
+              " (vector: hnsw_visited={} delta_scanned={} mvcc_filtered={} "
+              "filter_rejected={} fallback=exact)",
+              tel->vector_hnsw_visited, tel->vector_delta_scanned,
+              tel->vector_mvcc_filtered, tel->vector_filter_rejected);
+        } else {
+          fmt::format_to(
+              out,
+              " (vector: hnsw_visited={} delta_scanned={} mvcc_filtered={} "
+              "filter_rejected={})",
+              tel->vector_hnsw_visited, tel->vector_delta_scanned,
+              tel->vector_mvcc_filtered, tel->vector_filter_rejected);
         }
       }
     }

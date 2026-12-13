@@ -175,6 +175,23 @@ void PipelineTelemetryTable::AddColumnarStats(
       records[idx].fell_back_to_row_store || fell_back_to_row_store;
 }
 
+void PipelineTelemetryTable::AddVectorIndexStats(
+    const PhysicalPlanNode* node, uint64_t hnsw_visited, uint64_t delta_scanned,
+    uint64_t mvcc_filtered, uint64_t filter_rejected, bool fallback_exact) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].vector_hnsw_visited += hnsw_visited;
+  records[idx].vector_delta_scanned += delta_scanned;
+  records[idx].vector_mvcc_filtered += mvcc_filtered;
+  records[idx].vector_filter_rejected += filter_rejected;
+  records[idx].vector_fallback_exact =
+      records[idx].vector_fallback_exact || fallback_exact;
+}
+
 void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
                          const PhysicalPlanNode* source_plan,
                          std::span<const PhysicalPlanNode* const> op_plans,

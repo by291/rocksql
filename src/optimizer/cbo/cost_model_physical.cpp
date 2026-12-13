@@ -189,6 +189,23 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       return srcs;
     }
 
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return std::vector<ColumnStatSource>(node.schema.size());
+      }
+      auto srcs = BuildScanColumnSources(*scan.table,
+                                         scan.projected_col_indices, catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      if (scan.emit_distance_col) {
+        srcs.emplace_back();
+      }
+      return srcs;
+    }
+
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
@@ -712,6 +729,30 @@ CostEstimate CostModel::EstimatePhysicalNode(
           *scan.table, scan.spec, est_rows, tbl_stats, scan.preserve_order);
       return EstimateAccessPathCost(path, params,
                                     ctx.config.max_parallel_workers);
+    }
+
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      const double base_rows = (scan.table != nullptr)
+                                   ? EstimateSeqScanRows(*scan.table, catalog)
+                                   : 1000.0;
+      const double sel = std::clamp(scan.filter_selectivity, 1e-4, 1.0);
+      const double need =
+          static_cast<double>(scan.limit) + static_cast<double>(scan.offset);
+      const double est_rows = std::min(need, std::max(0.0, base_rows * sel));
+      const uint16_t m =
+          scan.index.hnsw_spec.has_value() ? scan.index.hnsw_spec->m : 16;
+      const double log_n = std::log2(std::max(base_rows, 2.0));
+      const double ef = std::max(static_cast<double>(kDefaultHnswEfSearch),
+                                 std::max(1.0, need));
+      const double dist_cost =
+          0.02 * params.seq_page_cost *
+          std::max(1.0, static_cast<double>(scan.dim) / 16.0);
+      const double graph_hops = (ef / sel) * log_n * static_cast<double>(m);
+      const double verify_cost =
+          (std::max(1.0, need) / sel) * params.random_page_cost;
+      const double total_cost = graph_hops * dist_cost + verify_cost;
+      return CostEstimate{est_rows, total_cost, total_cost};
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
@@ -1771,6 +1812,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::MULTI_INDEX_SCAN:
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::WORK_TABLE_SCAN:

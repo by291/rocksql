@@ -21,6 +21,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/operators/vector_index_scan.hpp"
 #include "execution/tuple_utils.hpp"
 #include "plan/physical_expr_visitor.hpp"
 
@@ -152,6 +153,21 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.projected_col_indices,
           scan.fallback_predicate ? scan.fallback_predicate->Clone() : nullptr,
           ctx.txn, ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      out.source = std::make_unique<PhysicalVectorIndexScan>(
+          scan.table, scan.index, scan.indexed_col_idx, scan.metric, scan.dim,
+          scan.query_vec_expr ? scan.query_vec_expr->Clone() : nullptr,
+          scan.limit, scan.offset, scan.projected_col_indices,
+          scan.emit_distance_col,
+          scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
+          scan.col_is_not_null, ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
       out.source_plan = &node;
       return out;
     }

@@ -573,6 +573,7 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
     case PhysicalPlanKind::MULTI_INDEX_SCAN:
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::FILTER:

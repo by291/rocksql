@@ -340,6 +340,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/index_scan_bounds.cpp
   src/execution/operators/index_scan_parallel.cpp
   src/execution/operators/multi_index_scan.cpp
+  src/execution/operators/vector_index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/update_plan_buffer.cpp
   src/execution/operators/dml_target_pk_set.cpp

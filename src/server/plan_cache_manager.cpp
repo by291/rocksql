@@ -117,6 +117,20 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
       break;
     }
 
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, s.index.index_id);
+      HashMix(h, static_cast<uint64_t>(s.metric));
+      HashMix(h, s.dim);
+      HashMix(h, s.limit);
+      HashMix(h, s.offset);
+      HashMix(h, s.emit_distance_col ? 1u : 0u);
+      HashMix(h, s.col_is_not_null ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
+      break;
+    }
+
     case PhysicalPlanKind::VALUES: {
       const auto& v = static_cast<const PhysicalValuesNode&>(node);
       HashMix(h, static_cast<uint64_t>(v.rows.size()));
@@ -195,6 +209,9 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
         max_ts = std::max(max_ts, br.index->created_commit_ts);
       }
     }
+  } else if (node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN) {
+    const auto& vscan = static_cast<const PhysicalVectorIndexScanNode&>(node);
+    max_ts = std::max(max_ts, vscan.index.created_commit_ts);
   }
 
   for (const auto& child : node.children) {

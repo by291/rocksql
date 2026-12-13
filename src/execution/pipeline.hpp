@@ -95,6 +95,9 @@ struct PipelineTelemetryTable {
                         uint64_t mini_blocks_skipped_late_mat,
                         uint64_t delta_rows_merged, uint64_t pax_bytes_read,
                         bool fell_back_to_row_store);
+  void AddVectorIndexStats(const PhysicalPlanNode* node, uint64_t hnsw_visited,
+                           uint64_t delta_scanned, uint64_t mvcc_filtered,
+                           uint64_t filter_rejected, bool fallback_exact);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);

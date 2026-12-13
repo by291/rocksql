@@ -74,6 +74,13 @@ struct OperatorTelemetry {
   uint64_t delta_rows_merged = 0;
   uint64_t pax_bytes_read = 0;
   bool fell_back_to_row_store = false;
+
+  // Native HNSW vector index scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  uint64_t vector_hnsw_visited = 0;
+  uint64_t vector_delta_scanned = 0;
+  uint64_t vector_mvcc_filtered = 0;
+  uint64_t vector_filter_rejected = 0;
+  bool vector_fallback_exact = false;
 };
 
 // Discriminator for physical plan nodes.
@@ -82,6 +89,7 @@ enum class PhysicalPlanKind {
   VIRTUAL_SCAN,
   INDEX_SCAN,
   MULTI_INDEX_SCAN,
+  VECTOR_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -288,6 +296,61 @@ struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
         branches(std::move(scan_branches)),
         projected_col_indices(std::move(col_indices)),
         fallback_predicate(std::move(fallback_pred)) {}
+};
+
+// Top-K nearest-neighbor scan backed by a persistent multi-version HNSW vector
+// index (`USING hnsw`), with bounded `ChangeStream` visibility catch-up,
+// transactional RYOW overlay, iterative filtered graph expansion, exact SIMD
+// reranking, and transparent exact-scan fallback on timeout/eviction or
+// nullable-column exhaustion.
+struct PhysicalVectorIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+  uint32_t indexed_col_idx = 0;
+  VectorDistanceMetric metric = VectorDistanceMetric::L2;
+  uint16_t dim = 0;
+  std::unique_ptr<PhysicalExpr> query_vec_expr;
+  uint64_t limit = 0;
+  uint64_t offset = 0;
+  std::vector<uint32_t> projected_col_indices;
+  // When true, the final column in `schema` is the exact `FLOAT8` distance
+  // (`<->` / `<=>` / `<#>`) computed during verification/rerank so an
+  // enclosing `Projection` can read it directly without redundant SIMD work.
+  bool emit_distance_col = false;
+  // Optional residual `WHERE` predicate resolved against full base-table
+  // column slots `[0 .. table->columns.size() - 1]`.
+  std::unique_ptr<PhysicalExpr> residual_filter;
+  // True when `indexed_col_idx` is provably non-NULL for every matching row
+  // (schema `NOT NULL` or null-rejecting `residual_filter`). When `false` and
+  // HNSW finds fewer than `limit + offset` non-NULL rows, execution falls back
+  // to exact scan so `NULL`-vector rows are preserved (`NULLS LAST`).
+  bool col_is_not_null = false;
+  // Estimated selectivity of `residual_filter` in `(0, 1]`.
+  double filter_selectivity = 1.0;
+
+  PhysicalVectorIndexScanNode(
+      std::shared_ptr<const TableCatalogEntry> tbl, IndexCatalogEntry idx,
+      uint32_t col_idx, VectorDistanceMetric dist_metric, uint16_t vec_dim,
+      std::unique_ptr<PhysicalExpr> query_expr, uint64_t lim, uint64_t off,
+      std::vector<uint32_t> col_indices, bool emit_dist,
+      std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalExpr> res_filter = nullptr, bool not_null = false,
+      double filt_sel = 1.0)
+      : PhysicalPlanNode(PhysicalPlanKind::VECTOR_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        index(std::move(idx)),
+        indexed_col_idx(col_idx),
+        metric(dist_metric),
+        dim(vec_dim),
+        query_vec_expr(std::move(query_expr)),
+        limit(lim),
+        offset(off),
+        projected_col_indices(std::move(col_indices)),
+        emit_distance_col(emit_dist),
+        residual_filter(std::move(res_filter)),
+        col_is_not_null(not_null),
+        filter_selectivity(filt_sel) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
@@ -1132,6 +1195,13 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       if (include_epq_predicates) {
         visit(ms.fallback_predicate.get());
       }
+      return;
+    }
+
+    case PhysicalPlanKind::VECTOR_INDEX_SCAN: {
+      const auto& vs = static_cast<const PhysicalVectorIndexScanNode&>(node);
+      visit(vs.query_vec_expr.get());
+      visit(vs.residual_filter.get());
       return;
     }
 

@@ -154,6 +154,8 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
       case PhysicalPlanKind::INDEX_SCAN:
         static_cast<PhysicalIndexScanNode*>(cur)->preserve_order = true;
         return;
+      case PhysicalPlanKind::VECTOR_INDEX_SCAN:
+        return;
       case PhysicalPlanKind::FILTER:
       case PhysicalPlanKind::PROJECTION:
       case PhysicalPlanKind::LIMIT:
