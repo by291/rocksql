@@ -1,14 +1,21 @@
 # =============================================================================
 # .github/workflows/ci.yml — RockSQL Continuous Integration
 # =============================================================================
-# Parallel 4-lane pipeline with 3-tier caching:
-#   1. firewall        (ubuntu-26.04, ~10s)  — compile-firewall & DAG check
-#   2. format          (macos-26, ~20s)      — parallel clang-format --Werror
-#   3. tidy            (macos-26, ~1-2m warm)— proto-only + parallel clang-tidy
-#   4. build-and-test  (ubuntu-26.04 + macos-26 matrix in parallel)
-#      - vcpkg binary cache + ccache + pip wheel cache
-#      - full build (all targets + benchmarks)
-#      - parallel CTest (unit + integration + SLT) + parallel E2E (pytest-xdist)
+# Two-stage job-level parallel pipeline with 3-tier caching:
+#
+#   Stage 1 (start in parallel immediately):
+#     - firewall  (ubuntu-26.04)               — compile-firewall & DAG check
+#     - format    (macos-26)                   — clang-format --Werror
+#     - tidy      (macos-26, proto-only)       — clang-tidy -warnings-as-errors
+#     - build     (ubuntu-26.04 + macos-26)    — vcpkg cache + ccache; uploads
+#                                                per-suite test/server binaries
+#
+#   Stage 2 (fans out across dedicated runners per OS after `build`; tests run
+#   serially inside each runner to eliminate cross-test CPU/latency contention):
+#     - test-unit        (2 shards/OS: core, engine)
+#     - test-integration (2 GTest shards/OS via GTEST_TOTAL_SHARDS=2)
+#     - test-slt         (1 runner/OS: sqllogictest_suite)
+#     - test-e2e         (1 runner/OS: rocksql-server + psql + pytest)
 # =============================================================================
 
 name: CI
@@ -33,7 +40,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. Compile-Firewall & Module DAG Invariants (~10s, zero C++ build)
+  # Stage 1a: Compile-Firewall & Module DAG Invariants (~10s, zero C++ build)
   # ---------------------------------------------------------------------------
   firewall:
     name: Compile Firewall & DAG
@@ -45,7 +52,7 @@ jobs:
         run: python3 scripts/check_layer_deps.py
 
   # ---------------------------------------------------------------------------
-  # 2. C++20 Formatting Check (parallel clang-format, zero vcpkg build)
+  # Stage 1b: C++20 Formatting Check (zero vcpkg build)
   # ---------------------------------------------------------------------------
   format:
     name: C++ Format Check
@@ -55,13 +62,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install clang-format
         run: brew install clang-format
-      - name: Check C++20 formatting in parallel
+      - name: Check C++20 formatting
         run: |
           find src tests benchmarks -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 \
             | xargs -0 -n 32 -P "$(sysctl -n hw.ncpu)" clang-format --dry-run --Werror
 
   # ---------------------------------------------------------------------------
-  # 3. Parallel clang-tidy across all src/**/*.cpp (proto-only, no C++ build)
+  # Stage 1c: clang-tidy across all src/**/*.cpp (proto-only, no C++ build)
   # ---------------------------------------------------------------------------
   tidy:
     name: clang-tidy (src/)
@@ -102,16 +109,16 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/vcpkg-bincache"
           cmake --preset default -DROCKSQL_CLANG_TIDY_WERROR=ON
 
-      - name: Run parallel clang-tidy across all src/**/*.cpp TUs
+      - name: Run clang-tidy across all src/**/*.cpp TUs
         run: cmake --build build --target tidy
 
   # ---------------------------------------------------------------------------
-  # 4. Cross-Platform Build + Full Test Matrix (Linux Clang & macOS Apple Clang)
+  # Stage 1d: Cross-Platform Build (Linux Clang & macOS Apple Clang)
   # ---------------------------------------------------------------------------
-  build-and-test:
-    name: Build & Test (${{ matrix.name }})
+  build:
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -133,19 +140,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build & E2E client tools (Linux)
+      - name: Install build toolchain (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache clang lld pkg-config postgresql-client
+            ninja-build ccache clang lld pkg-config
           echo "NPROC=$(nproc)" >> "${GITHUB_ENV}"
 
-      - name: Install build & E2E client tools (macOS)
+      - name: Install build toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install ninja ccache libpq
-          echo "/opt/homebrew/opt/libpq/bin" >> "${GITHUB_PATH}"
+          brew install ninja ccache
           echo "NPROC=$(sysctl -n hw.ncpu)" >> "${GITHUB_ENV}"
 
       - name: Resolve VCPKG_ROOT and revision
@@ -178,13 +184,6 @@ jobs:
           key: ccache-${{ matrix.name }}
           max-size: 1G
 
-      - name: Setup Python with pip cache
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: tests/e2e/requirements.txt
-
       - name: Configure CMake (default preset)
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-bincache"
@@ -195,20 +194,211 @@ jobs:
       - name: Build all engine, test, and benchmark targets
         run: cmake --build build --parallel "${NPROC}" --target all rocksql_benchmarks
 
-      - name: Run C++ unit, integration, and SLT suites in parallel
+      - name: Upload unit-core binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-unit-core
+          retention-days: 1
+          path: |
+            build/rocksql_storage_txn_tests
+            build/rocksql_execution_tests
+            build/rocksql_frontend_opt_tests
+
+      - name: Upload unit-engine binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-unit-engine
+          retention-days: 1
+          path: |
+            build/rocksql_server_wire_tests
+            build/rocksql_engine_unit_tests
+
+      - name: Upload integration test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-integration
+          retention-days: 1
+          path: build/rocksql_integration_tests
+
+      - name: Upload SLT test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-slt
+          retention-days: 1
+          path: build/sqllogictest_suite
+
+      - name: Upload rocksql-server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-server
+          retention-days: 1
+          path: build/rocksql-server
+
+  # ---------------------------------------------------------------------------
+  # Stage 2a: Unit Tests (2 shards per OS on dedicated runners, zero contention)
+  # ---------------------------------------------------------------------------
+  test-unit:
+    name: Unit (${{ matrix.name }} / ${{ matrix.shard }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-clang
+            os: ubuntu-26.04
+            shard: core
+          - name: linux-clang
+            os: ubuntu-26.04
+            shard: engine
+          - name: macos-arm64
+            os: macos-26
+            shard: core
+          - name: macos-arm64
+            os: macos-26
+            shard: engine
+    steps:
+      - name: Download unit test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-unit-${{ matrix.shard }}
+          path: build
+
+      - name: Run unit tests (core shard)
+        if: matrix.shard == 'core'
         run: |
-          ctest --preset default \
-            --output-on-failure \
-            --parallel "${NPROC}" \
-            --label-exclude e2e \
-            --repeat until-pass:2
+          chmod +x build/rocksql_storage_txn_tests build/rocksql_execution_tests build/rocksql_frontend_opt_tests
+          ./build/rocksql_storage_txn_tests --gtest_brief=1
+          ./build/rocksql_execution_tests --gtest_brief=1
+          ./build/rocksql_frontend_opt_tests --gtest_brief=1
+
+      - name: Run unit tests (engine shard)
+        if: matrix.shard == 'engine'
+        run: |
+          chmod +x build/rocksql_server_wire_tests build/rocksql_engine_unit_tests
+          ./build/rocksql_server_wire_tests --gtest_brief=1
+          ./build/rocksql_engine_unit_tests --gtest_brief=1
+
+  # ---------------------------------------------------------------------------
+  # Stage 2b: Integration Tests (2 GTest shards per OS on dedicated runners)
+  # ---------------------------------------------------------------------------
+  test-integration:
+    name: Integration (${{ matrix.name }} / shard ${{ matrix.shard }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-clang
+            os: ubuntu-26.04
+            shard: 0
+          - name: linux-clang
+            os: ubuntu-26.04
+            shard: 1
+          - name: macos-arm64
+            os: macos-26
+            shard: 0
+          - name: macos-arm64
+            os: macos-26
+            shard: 1
+    env:
+      GTEST_TOTAL_SHARDS: "2"
+      GTEST_SHARD_INDEX: ${{ matrix.shard }}
+    steps:
+      - name: Download integration test binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-integration
+          path: build
+
+      - name: Run integration test shard
+        run: |
+          chmod +x build/rocksql_integration_tests
+          ./build/rocksql_integration_tests --gtest_brief=1
+
+  # ---------------------------------------------------------------------------
+  # Stage 2c: SQL Logic Tests (dedicated runner per OS)
+  # ---------------------------------------------------------------------------
+  test-slt:
+    name: SLT (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-clang
+            os: ubuntu-26.04
+          - name: macos-arm64
+            os: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SLT binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-slt
+          path: build
+
+      - name: Run SQL Logic Tests
+        run: |
+          chmod +x build/sqllogictest_suite
+          ./build/sqllogictest_suite --gtest_brief=1
+
+  # ---------------------------------------------------------------------------
+  # Stage 2d: Live TCP Python E2E Suite (dedicated runner per OS)
+  # ---------------------------------------------------------------------------
+  test-e2e:
+    name: E2E (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-clang
+            os: ubuntu-26.04
+          - name: macos-arm64
+            os: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install psql client (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Install psql client (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libpq
+          echo "/opt/homebrew/opt/libpq/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup Python with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/e2e/requirements.txt
+
+      - name: Download rocksql-server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}-server
+          path: build
 
       - name: Provision E2E Python environment
-        run: |
-          bash scripts/setup-e2e-venv.sh
-          .venv/bin/pip install pytest-xdist
+        run: bash scripts/setup-e2e-venv.sh
 
-      - name: Run live TCP E2E suite in parallel
+      - name: Run live TCP E2E suite
         env:
           ROCKSQL_SERVER_BIN: ${{ github.workspace }}/build/rocksql-server
-        run: .venv/bin/pytest -n auto --dist loadscope -v tests/e2e/
+        run: |
+          chmod +x build/rocksql-server
+          .venv/bin/pytest -v tests/e2e/
