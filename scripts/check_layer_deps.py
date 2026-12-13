@@ -137,6 +137,9 @@ COMMON_RES_FILES = {
     "sorted_spill_file.cpp",
     "spill_engine.hpp",
     "spill_engine.cpp",
+    "spill_internal.hpp",
+    "spill_io_helpers.cpp",
+    "spill_stream.cpp",
     "workload_budget.hpp",
     "workload_budget.cpp",
 }
@@ -1706,7 +1709,7 @@ def main() -> int:
     #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
     #      - `<spdlog/...>` is confined strictly to `common/logging.{hpp,cpp}`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
-    #        `common/spill_engine.cpp` and `columnar/pax_bitpack.cpp`.
+    #        `common/spill_io_helpers.cpp` and `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_utils.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
     generated_proto_headers = {
@@ -1724,7 +1727,7 @@ def main() -> int:
         "common/logging.cpp",
     }
     lz4_zstd_allowlist = {
-        "common/spill_engine.cpp",
+        "common/spill_io_helpers.cpp",
         "columnar/pax_bitpack.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_utils.cpp"}
@@ -1793,6 +1796,10 @@ def main() -> int:
                 r"common/vector/(?:row_layout|row_layout_codec|"
                 r"tuple_data_collection)\.cpp"
             ),
+        ),
+        (
+            "common/spill_internal.hpp",
+            re.compile(r"common/spill_(?:io_helpers|engine|stream)\.cpp"),
         ),
     ]
     core_private_leaks: list[str] = []

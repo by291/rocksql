@@ -104,6 +104,8 @@ add_library(rocksql_common STATIC
   src/common/session_activity.cpp
   src/common/sorted_spill_file.cpp
   src/common/spill_engine.cpp
+  src/common/spill_io_helpers.cpp
+  src/common/spill_stream.cpp
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_utils.cpp
   src/common/types/timezone.cpp
