@@ -439,6 +439,7 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/analysis/equivalence_class.cpp
   src/optimizer/analysis/expr_properties.cpp
   src/optimizer/analysis/logical_properties.cpp
+  src/optimizer/analysis/predicate_properties.cpp
   src/optimizer/analysis/physical_properties.cpp
   src/optimizer/analysis/value_domain.cpp
   src/optimizer/rewrites/column_pruning.cpp
