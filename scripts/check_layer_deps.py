@@ -692,7 +692,7 @@ def main() -> int:
     tls_allowlist = {
         "common/blocking_wait_scope.cpp",
         "common/cooperative_scheduler.cpp",
-        "common/types/jsonb_utils.cpp",
+        "common/types/jsonb_codec.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
         "common/logging.cpp",
@@ -1710,7 +1710,7 @@ def main() -> int:
     #      - `<spdlog/...>` is confined strictly to `common/logging.{hpp,cpp}`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
     #        `common/spill_io_helpers.cpp` and `columnar/pax_bitpack.cpp`.
-    #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_utils.cpp`.
+    #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
     generated_proto_headers = {
         "catalog/proto/catalog.pb.h",
@@ -1730,7 +1730,7 @@ def main() -> int:
         "common/spill_io_helpers.cpp",
         "columnar/pax_bitpack.cpp",
     }
-    simdjson_allowlist = {"common/types/jsonb_utils.cpp"}
+    simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
     re2_allowlist = {"common/base/text_utils.cpp"}
 
     third_party_header_leaks: list[str] = []
@@ -1800,6 +1800,10 @@ def main() -> int:
         (
             "common/spill_internal.hpp",
             re.compile(r"common/spill_(?:io_helpers|engine|stream)\.cpp"),
+        ),
+        (
+            "common/types/jsonb_internal.hpp",
+            re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
         ),
     ]
     core_private_leaks: list[str] = []
