@@ -316,6 +316,7 @@ add_library(rocksql_binder STATIC
   src/binder/bind_ddl.cpp
   src/binder/bind_dml.cpp
   src/binder/bind_expr.cpp
+  src/binder/bind_expr_ops.cpp
   src/binder/bind_from_join.cpp
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp

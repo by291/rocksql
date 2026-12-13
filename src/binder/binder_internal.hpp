@@ -355,6 +355,30 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const ast::Expr* ast_lhs, const ast::Expr* ast_rhs,
     ParamBindState* params);
 
+// Binds a positional parameter `$n` against `ctx.params`, optionally inferring
+// its type from `expected_type`.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindParamExpr(
+    const ast::ParamExpr& param, const BindContext& ctx,
+    LogicalType expected_type);
+
+// -----------------------------------------------------------------------------
+// Operator Expression Binders (`src/binder/bind_expr_ops.cpp`)
+// -----------------------------------------------------------------------------
+
+// Binds unary `+` / `-` expressions over numeric and interval operands.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindUnaryOpExpr(
+    const ast::UnaryOpExpr& unary, const BindContext& ctx,
+    LogicalType expected_type);
+
+// Binds binary arithmetic, string, JSONB, temporal, comparison, and row-value
+// operator expressions with PostgreSQL coercion rules.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
+    const ast::BinaryOpExpr& bin, const BindContext& ctx);
+
+// Binds boolean connectives (`AND`, `OR`, `NOT`).
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindBoolOpExpr(
+    const ast::BoolOpExpr& bool_expr, const BindContext& ctx);
+
 // Resolves the unified result `LogicalType` across sibling branches (`CASE`
 // arms, `COALESCE` args, or `VALUES` column cells) and inserts casts.
 [[nodiscard]] Result<LogicalType> ResolveCommonBranchType(
