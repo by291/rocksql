@@ -375,13 +375,20 @@ TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
       HnswIndexSpec{VectorDistanceMetric::L2, 8, 32, 1});
   VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
                    std::filesystem::temp_directory_path(), &pool, graph, 1, 1,
-                   gbytes, ChangeStream::Subscription{});
+                   gbytes, ChangeStream::Subscription{},
+                   /*initial_min_visible_snapshot_ts=*/5);
   EXPECT_EQ(pool.VectorIndexBytes(), gbytes);
+
+  // `read_ts < min_visible_snapshot_ts` MUST reject index usage so older
+  // snapshots fall back to exact scan.
+  VectorIndexSearchSnapshot snap;
+  EXPECT_FALSE(
+      vidx.SnapshotForSearch(4, std::vector<float>{1, 2, 3, 4}, &snap));
+  EXPECT_TRUE(vidx.SnapshotForSearch(5, std::vector<float>{1, 2, 3, 4}, &snap));
 
   vidx.EvictFromMemory();
   EXPECT_EQ(vidx.state(), VectorIndexState::EVICTED);
   EXPECT_EQ(pool.VectorIndexBytes(), 0u);
-  VectorIndexSearchSnapshot snap;
   EXPECT_FALSE(
       vidx.SnapshotForSearch(10, std::vector<float>{1, 2, 3, 4}, &snap));
 }

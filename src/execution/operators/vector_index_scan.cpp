@@ -790,11 +790,24 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
       if (iter_mode == HnswIterativeScanMode::RELAXED_ORDER) {
         break;
       }
-      // `STRICT_ORDER`: continue expanding until the cursor's frontier passes
-      // the current `need`-th exact distance (bounded by `max_scan_tuples`).
+      // `STRICT_ORDER`: continue expanding until the HNSW frontier AND the
+      // next unconsumed RYOW/delta candidates are all at or beyond `kth_dist`
+      // (bounded by `max_scan_tuples`).
       const double kth_dist = compute_kth_dist();
-      if (frontier_dist >= kth_dist && ryow_idx >= ryow_candidates.size() &&
-          delta_idx >= snap.delta_candidates.size()) {
+      const bool ryow_past_kth =
+          (ryow_idx >= ryow_candidates.size()) ||
+          std::isnan(ryow_candidates[ryow_idx].exact_dist) ||
+          ryow_candidates[ryow_idx].exact_dist >= kth_dist;
+      bool delta_past_kth = (delta_idx >= snap.delta_candidates.size());
+      if (!delta_past_kth) {
+        const float raw_d = snap.delta_candidates[delta_idx].graph_distance;
+        const double sql_d =
+            (metric_ == VectorDistanceMetric::L2 && raw_d >= 0.0f)
+                ? std::sqrt(static_cast<double>(raw_d))
+                : static_cast<double>(raw_d);
+        delta_past_kth = std::isnan(sql_d) || sql_d >= kth_dist;
+      }
+      if (frontier_dist >= kth_dist && ryow_past_kth && delta_past_kth) {
         break;
       }
     }

@@ -1126,6 +1126,25 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return Status::Ok();
   }
 
+  // HNSW vector indexes require a fixed-dimension `VECTOR(dim)` column; reject
+  // `ALTER COLUMN ... TYPE` to non-vector or unconstrained `VECTOR` types so
+  // no broken zombie HNSW index can be committed to the catalog.
+  for (const IndexCatalogEntry& idx : cur.indexes) {
+    if (!idx.IsHnsw()) {
+      continue;
+    }
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      if (kc.col_idx == col_idx &&
+          (new_type.id != TypeId::VECTOR || new_type.vector_dim == 0)) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot alter type of column \"{}\" to \"{}\" because HNSW index "
+            "\"{}\" requires a fixed-dimension VECTOR column",
+            old_col.name, new_type.Name(), idx.index_name);
+      }
+    }
+  }
+
   // Check FK type compatibility for both outgoing and incoming FKs touching
   // `col_id` (`CommonSuperType(child_type, parent_type) != INVALID`).
   for (const ForeignKeyConstraintDef& fk : cur.foreign_keys) {

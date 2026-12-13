@@ -6,16 +6,20 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/logging.hpp"
 #include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
@@ -417,6 +421,7 @@ Status VectorIndexManager::RecoverOnOpen() {
     std::shared_ptr<const HnswGraph> graph_ptr;
     uint64_t applied_ts = 0;
     uint64_t active_gen = 1;
+    uint64_t min_vis_snap_ts = item.index_entry.created_commit_ts;
 
     auto man_res = hnsw_format::LoadManifest(dir);
     if (man_res.ok()) {
@@ -430,17 +435,21 @@ Status VectorIndexManager::RecoverOnOpen() {
       if (meta_ok && history_ok) {
         auto snap_res = hnsw_format::LoadGraphFromFile(
             hnsw_format::GraphFilePath(dir, man.active_gen));
-        if (snap_res.ok()) {
+        if (snap_res.ok() && snap_res.value().applied_ts == man.applied_ts &&
+            snap_res.value().artifact_id == man.artifact_id) {
           graph_ptr = std::make_shared<const HnswGraph>(
               std::move(snap_res.value().graph));
           applied_ts = man.applied_ts;
           active_gen = man.active_gen;
+          min_vis_snap_ts =
+              std::max(min_vis_snap_ts, man.min_visible_snapshot_ts);
           loaded_from_disk = true;
         } else {
           RSQL_LOG(OPS, WARN, "vector_index_recover_corrupt_snapshot_rebuild",
                    KV("index_id", item.index_entry.index_id),
                    KV("artifact_id", spec.artifact_id),
-                   KV("err", snap_res.status().message()));
+                   KV("err", snap_res.ok() ? "manifest/graph metadata mismatch"
+                                           : snap_res.status().message()));
         }
       }
     }
@@ -451,16 +460,21 @@ Status VectorIndexManager::RecoverOnOpen() {
       if (!built.ok()) {
         return built.status();
       }
-      const auto gpath = hnsw_format::GraphFilePath(dir, 1);
+      const uint64_t next_gen = (man_res.ok() && man_res.value().active_gen > 0)
+                                    ? (man_res.value().active_gen + 1u)
+                                    : 1u;
+      const auto gpath = hnsw_format::GraphFilePath(dir, next_gen);
       if (Status st = hnsw_format::SaveGraphToFile(
               gpath, built.value(), spec.artifact_id, recovered_ts);
           !st.ok()) {
         return st;
       }
+      min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
       VectorIndexManifest man;
       man.artifact_id = spec.artifact_id;
-      man.active_gen = 1;
+      man.active_gen = next_gen;
       man.applied_ts = recovered_ts;
+      man.min_visible_snapshot_ts = min_vis_snap_ts;
       man.dim = item.dim;
       man.m = spec.m;
       man.ef_construction = spec.ef_construction;
@@ -468,9 +482,15 @@ Status VectorIndexManager::RecoverOnOpen() {
       if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
         return st;
       }
+      if (man_res.ok() && man_res.value().active_gen > 0 &&
+          man_res.value().active_gen != next_gen) {
+        std::error_code rm_ec;
+        std::filesystem::remove(
+            hnsw_format::GraphFilePath(dir, man_res.value().active_gen), rm_ec);
+      }
       graph_ptr = std::make_shared<const HnswGraph>(std::move(built).value());
       applied_ts = recovered_ts;
-      active_gen = 1;
+      active_gen = next_gen;
     }
 
     const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
@@ -480,7 +500,7 @@ Status VectorIndexManager::RecoverOnOpen() {
     auto vidx = std::make_shared<VectorIndex>(
         item.table, item.index_entry, item.dim, dir, memory_pool_,
         reserved ? graph_ptr : nullptr, applied_ts, active_gen,
-        reserved ? graph_bytes : 0u, std::move(sub));
+        reserved ? graph_bytes : 0u, std::move(sub), min_vis_snap_ts);
 
     if (!reserved) {
       vidx->EvictFromMemory();
@@ -619,11 +639,12 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
     return Status::Ok();
   }
 
-  // Drain any concurrent commits in `(backfill_read_ts, commit_ts]` from
+  // Drain any concurrent commits in `(backfill_read_ts, ceiling_ts]` from
   // `pre_backfill_sub` (falling back to RocksDB UDT delta replay on overflow).
   ChangeStream* cs =
       (txn_mgr_ != nullptr) ? txn_mgr_->change_stream() : nullptr;
   bool need_tail_replay = false;
+  uint64_t tail_ceiling_ts = commit_ts;
   if (cs != nullptr && vidx->subscription().is_open()) {
     std::lock_guard<std::mutex> slk(vidx->sync_mutex());
     std::vector<ChangeBatch> batches;
@@ -638,7 +659,9 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
       }
       if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
         need_tail_replay = true;
-        cs->ResetCursorToLatest(&vidx->subscription());
+        const uint64_t reset_ts =
+            cs->ResetCursorToLatest(&vidx->subscription());
+        tail_ceiling_ts = std::max(commit_ts, reset_ts);
         break;
       }
       for (const ChangeBatch& b : batches) {
@@ -657,14 +680,31 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
     need_tail_replay = (commit_ts > backfill_read_ts);
   }
 
-  if (need_tail_replay && commit_ts > backfill_read_ts) {
+  if (need_tail_replay && tail_ceiling_ts > backfill_read_ts) {
+    if (storage_ == nullptr ||
+        backfill_read_ts + 1u < storage_->FullHistoryTsLow()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "HNSW activation tail history pruned; caller must fall back to "
+          "post-commit rebuild");
+    }
     if (Status st = ReplayDeltaTailIntoIndex(vidx, table, backfill_read_ts + 1u,
-                                             commit_ts);
+                                             tail_ceiling_ts);
         !st.ok()) {
       return st;
     }
+    vidx->AdvanceVisibleTs(tail_ceiling_ts);
   }
-  vidx->AdvanceVisibleTs(commit_ts);
+
+  // Only advance `visible_ts` up to `commit_ts` when no newer unpolled writes
+  // to `table` exist beyond `vidx->visible_ts()` (guards the window between
+  // `watermark_->Complete()` and `ChangeStream::Publish()`).
+  const uint64_t cur_vis = vidx->visible_ts();
+  if (commit_ts > cur_vis &&
+      (txn_mgr_ == nullptr ||
+       !txn_mgr_->HasTableWritesAfter(table->table_id, cur_vis))) {
+    vidx->AdvanceVisibleTs(commit_ts);
+  }
 
   // Fold any concurrent backfill deltas into a clean durable checkpoint if
   // deltas arrived during online build.
@@ -676,6 +716,7 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
   }
 
   RegisterIndex(std::move(vidx));
+  WakeSync();
   return Status::Ok();
 }
 
@@ -694,7 +735,9 @@ Status VectorIndexManager::OnTableCommitted(
     auto existing = GetIndex(idx.index_id);
     if (existing != nullptr &&
         existing->artifact_id() == idx.hnsw_spec->artifact_id) {
-      existing->RefreshTable(table);
+      const uint32_t new_col_idx =
+          idx.key_columns.empty() ? 0u : idx.key_columns[0].col_idx;
+      existing->RefreshTable(table, new_col_idx);
       continue;
     }
 
@@ -728,6 +771,7 @@ Status VectorIndexManager::OnTableCommitted(
     man.artifact_id = idx.hnsw_spec->artifact_id;
     man.active_gen = 1;
     man.applied_ts = snap_ts;
+    man.min_visible_snapshot_ts = snap_ts;
     man.dim = dim;
     man.m = idx.hnsw_spec->m;
     man.ef_construction = idx.hnsw_spec->ef_construction;
@@ -743,7 +787,7 @@ Status VectorIndexManager::OnTableCommitted(
 
     auto vidx = std::make_shared<VectorIndex>(
         table, idx, dim, dir, memory_pool_, reserved ? graph_ptr : nullptr,
-        snap_ts, 1u, reserved ? graph_bytes : 0u, std::move(sub));
+        snap_ts, 1u, reserved ? graph_bytes : 0u, std::move(sub), snap_ts);
     if (!reserved) {
       vidx->EvictFromMemory();
     }
@@ -853,7 +897,8 @@ void VectorIndexManager::RunCooperativeSyncPass() {
 
 Status VectorIndexManager::RebuildIndexFromCurrentSnapshot(
     const std::shared_ptr<VectorIndex>& idx) {
-  if (idx == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr) {
+  if (idx == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr ||
+      idx->state() == VectorIndexState::DROPPING) {
     return Status::Ok();
   }
 
@@ -886,45 +931,78 @@ Status VectorIndexManager::RebuildIndexFromCurrentSnapshot(
   auto built =
       BuildGraphFromSnapshot(*table, *entry, idx->dim(), snap_ts, nullptr);
   if (!built.ok()) {
+    new_sub.Close();
     return built.status();
   }
 
-  const uint64_t new_gen = 1u;
-  if (Status st = hnsw_format::SaveGraphToFile(
-          hnsw_format::GraphFilePath(idx->artifact_dir(), new_gen),
-          built.value(), idx->artifact_id(), snap_ts);
+  if (idx->state() == VectorIndexState::DROPPING) {
+    new_sub.Close();
+    return Status::Ok();
+  }
+
+  // Allocate a strictly newer generation (`old_gen + 1`) so an in-flight
+  // `SIGKILL` before `SaveManifest` never overwrites the active `.hnsw` file!
+  const uint64_t old_gen = idx->active_gen();
+  const uint64_t new_gen = old_gen + 1u;
+  const auto new_graph_path =
+      hnsw_format::GraphFilePath(idx->artifact_dir(), new_gen);
+  if (Status st = hnsw_format::SaveGraphToFile(new_graph_path, built.value(),
+                                               idx->artifact_id(), snap_ts);
       !st.ok()) {
+    new_sub.Close();
     return st;
   }
+
+  const uint64_t new_min_vis_ts =
+      std::max(idx->min_visible_snapshot_ts(), snap_ts);
   VectorIndexManifest man;
   man.artifact_id = idx->artifact_id();
   man.active_gen = new_gen;
   man.applied_ts = snap_ts;
+  man.min_visible_snapshot_ts = new_min_vis_ts;
   man.dim = idx->dim();
   man.m = idx->hnsw_spec().m;
   man.ef_construction = idx->hnsw_spec().ef_construction;
   man.metric = idx->hnsw_spec().metric;
   if (Status st = hnsw_format::SaveManifest(idx->artifact_dir(), man);
       !st.ok()) {
+    std::error_code rm_ec;
+    std::filesystem::remove(new_graph_path, rm_ec);
+    new_sub.Close();
     return st;
   }
 
   auto graph_ptr = std::make_shared<const HnswGraph>(std::move(built).value());
   const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
   if (!TryReserveWithLruEviction(graph_bytes, idx->index_id())) {
+    new_sub.Close();
     idx->EvictFromMemory();
     return Status::Ok();
   }
 
-  idx->InstallResyncedGraph(std::move(graph_ptr), snap_ts, new_gen, graph_bytes,
-                            std::move(new_sub));
+  const bool installed = idx->InstallResyncedGraph(
+      std::move(graph_ptr), snap_ts, new_gen, graph_bytes, std::move(new_sub),
+      new_min_vis_ts);
+  if (installed && old_gen > 0 && old_gen != new_gen) {
+    std::error_code rm_ec;
+    std::filesystem::remove(
+        hnsw_format::GraphFilePath(idx->artifact_dir(), old_gen), rm_ec);
+  }
   return Status::Ok();
 }
 
 Status VectorIndexManager::SyncOneIndex(
     const std::shared_ptr<VectorIndex>& idx) {
-  if (idx == nullptr || txn_mgr_ == nullptr ||
-      idx->state() == VectorIndexState::DROPPING) {
+  if (idx == nullptr || txn_mgr_ == nullptr) {
+    return Status::Ok();
+  }
+  const VectorIndexState st = idx->state();
+  if (st == VectorIndexState::DROPPING) {
+    return Status::Ok();
+  }
+  if (st == VectorIndexState::EVICTED) {
+    std::lock_guard<std::mutex> slk(idx->sync_mutex());
+    idx->subscription().Close();
     return Status::Ok();
   }
 
@@ -933,15 +1011,12 @@ Status VectorIndexManager::SyncOneIndex(
     return Status::Ok();
   }
 
-  // Sample `VisibleTs()` BEFORE draining `ChangeStream`: because `TxnManager`
-  // publishes into `ChangeStream` before advancing `watermark_->VisibleTs()`,
-  // draining to `TIMEOUT` guarantees every event with `commit_ts <= pre_poll_ts`
-  // has been applied.
   const uint64_t pre_poll_ts = txn_mgr_->CurrentTimestamp();
   bool needs_resync = false;
   {
     std::lock_guard<std::mutex> slk(idx->sync_mutex());
-    if (!idx->subscription().is_open()) {
+    if (idx->state() != VectorIndexState::READY ||
+        !idx->subscription().is_open()) {
       return Status::Ok();
     }
 
@@ -963,8 +1038,8 @@ Status VectorIndexManager::SyncOneIndex(
       for (const ChangeBatch& batch : batches) {
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == idx->table_id()) {
-            if (Status st = idx->ApplySingleEvent(ev); !st.ok()) {
-              return st;
+            if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
+              return ev_st;
             }
           }
         }
@@ -977,7 +1052,13 @@ Status VectorIndexManager::SyncOneIndex(
     return RebuildIndexFromCurrentSnapshot(idx);
   }
 
-  if (pre_poll_ts > idx->visible_ts()) {
+  // Only advance `visible_ts_` to `pre_poll_ts` when no writes to this table
+  // occurred after `cur_vis`: `TxnManager` calls `watermark_->Complete()`
+  // before `ChangeStream::Publish()`, so unconditionally advancing `visible_ts_`
+  // across that window could skip an in-flight table commit!
+  const uint64_t cur_vis = idx->visible_ts();
+  if (pre_poll_ts > cur_vis &&
+      !txn_mgr_->HasTableWritesAfter(idx->table_id(), cur_vis)) {
     idx->AdvanceVisibleTs(pre_poll_ts);
   }
 
@@ -1025,18 +1106,67 @@ Result<bool> VectorIndexManager::WaitForVisibleTs(
     return true;
   }
 
-  // Fast synchronous poll when no scheduler is attached (unit tests), or wake
-  // the cooperative `L1_INTERACTIVE` worker and wait up to `timeout_ms`.
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    if (Status st = SyncOneIndex(idx); !st.ok()) {
-      return st;
-    }
-    return idx->visible_ts() >= target_ts &&
-           idx->state() == VectorIndexState::READY;
-  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
-  WakeSync();
-  return idx->WaitForVisibleTs(target_ts, timeout_ms, activity, cancel_flag);
+  for (;;) {
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire)) {
+      return Status::Error(SqlState::QUERY_CANCELED,
+                           "canceling statement due to user request");
+    }
+
+    if (idx->state() != VectorIndexState::READY) {
+      return false;
+    }
+    if (idx->visible_ts() >= target_ts) {
+      return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const uint64_t rem_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count());
+
+    if (scheduler_ != nullptr && !scheduler_->IsStopping()) {
+      WakeSync();
+      // Wait in bounded 5ms slices so if a concurrent commit crossed
+      // `watermark_->Complete()` just before `ChangeStream::Publish()`, a
+      // follow-up `WakeSync()` picks it up promptly.
+      const uint64_t slice_ms =
+          std::max<uint64_t>(1u, std::min<uint64_t>(rem_ms, 5u));
+      auto wait_res =
+          idx->WaitForVisibleTs(target_ts, slice_ms, activity, cancel_flag);
+      if (!wait_res.ok()) {
+        return wait_res.status();
+      }
+      if (wait_res.value()) {
+        return true;
+      }
+    } else {
+      if (Status st = SyncOneIndex(idx); !st.ok()) {
+        return st;
+      }
+      if (idx->state() == VectorIndexState::READY &&
+          idx->visible_ts() >= target_ts) {
+        return true;
+      }
+      const uint64_t slice_ms = std::min<uint64_t>(rem_ms, 2u);
+      if (slice_ms == 0) {
+        return false;
+      }
+      ScopedBlockingWait blocking_guard;
+      std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+    }
+  }
 }
 
 // =============================================================================

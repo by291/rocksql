@@ -92,15 +92,15 @@ class HnswSearchCursor {
   // True iff the entire reachable Layer-0 component was exhausted (as opposed
   // to hitting `max_scan_tuples` with unexplored candidates still queued).
   [[nodiscard]] bool graph_exhausted() const noexcept {
-    return initialized_ && pending_.empty() &&
+    return initialized_ && pending_.empty() && deferred_.empty() &&
            buffered_pos_ >= buffered_.size();
   }
 
   // True iff the cursor cannot yield any more candidates (either exhausted or
-  // `scanned_tuples_ >= max_scan_tuples_`).
+  // `scanned_tuples_ >= max_scan_tuples_` with no buffered/deferred items left).
   [[nodiscard]] bool done() const noexcept {
     return !initialized_ ||
-           (buffered_pos_ >= buffered_.size() &&
+           (buffered_pos_ >= buffered_.size() && deferred_.empty() &&
             (pending_.empty() || scanned_tuples_ >= max_scan_tuples_));
   }
 
@@ -134,6 +134,11 @@ class HnswSearchCursor {
   // Layer-0 min-heap of unexplored candidate nodes (`pending_.front()` has the
   // smallest graph distance).
   std::vector<HeapItem> pending_;
+
+  // Min-heap of already-expanded visible nodes deferred from earlier waves
+  // because their distance exceeded that wave's cutoff; merged cleanly into
+  // subsequent waves in strict ascending distance order.
+  std::vector<HeapItem> deferred_;
 
   // Sorted buffer of visible candidates discovered during the current beam
   // expansion step and not yet handed to the caller.

@@ -594,6 +594,7 @@ Status HnswSearchCursor::Init(const HnswGraph* graph,
   max_scan_tuples_ = std::max<uint32_t>(1u, max_scan_tuples);
   scanned_tuples_ = 0;
   pending_.clear();
+  deferred_.clear();
   buffered_.clear();
   buffered_pos_ = 0;
   initialized_ = true;
@@ -655,9 +656,30 @@ void HnswSearchCursor::ExpandStep(size_t target_visible) {
   std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(max_cmp)>
       window(max_cmp);
 
-  std::vector<HeapItem> deferred_overflow;
+  // Pull previously deferred visible nodes into `window` up to `desired_visible`
+  // so closer deferred items compete fairly with unexplored `pending_` nodes.
+  while (!deferred_.empty() && (window.size() < desired_visible ||
+                                deferred_.front().dist < window.top().dist)) {
+    std::pop_heap(deferred_.begin(), deferred_.end(), MinDistCmp{});
+    const HeapItem item = deferred_.back();
+    deferred_.pop_back();
+    window.push(item);
+    if (window.size() > desired_visible) {
+      deferred_.push_back(window.top());
+      std::push_heap(deferred_.begin(), deferred_.end(), MinDistCmp{});
+      window.pop();
+      break;
+    }
+  }
 
   while (!pending_.empty() && scanned_tuples_ < max_scan_tuples_) {
+    // Stop early before popping if the best remaining unexplored node is
+    // already farther than the worst visible node in our current full wave.
+    if (window.size() >= desired_visible &&
+        pending_.front().dist > window.top().dist) {
+      break;
+    }
+
     std::pop_heap(pending_.begin(), pending_.end(), MinDistCmp{});
     const HeapItem cur = pending_.back();
     pending_.pop_back();
@@ -666,7 +688,8 @@ void HnswSearchCursor::ExpandStep(size_t target_visible) {
     if (graph_->NodeMvcc(cur.node_id).VisibleAt(read_ts_)) {
       window.push(cur);
       if (window.size() > desired_visible) {
-        deferred_overflow.push_back(window.top());
+        deferred_.push_back(window.top());
+        std::push_heap(deferred_.begin(), deferred_.end(), MinDistCmp{});
         window.pop();
       }
     }
@@ -691,16 +714,10 @@ void HnswSearchCursor::ExpandStep(size_t target_visible) {
     }
   }
 
-  buffered_.reserve(window.size() + deferred_overflow.size());
+  buffered_.reserve(window.size());
   while (!window.empty()) {
     buffered_.push_back(window.top());
     window.pop();
-  }
-  // Keep any overflow visible nodes discovered during this wave queued inside
-  // `buffered_` behind the closer items so subsequent `NextBatch()` calls never
-  // lose a visible candidate.
-  for (const HeapItem& extra : deferred_overflow) {
-    buffered_.push_back(extra);
   }
   std::sort(buffered_.begin(), buffered_.end(),
             [](const HeapItem& a, const HeapItem& b) noexcept {
@@ -731,6 +748,20 @@ bool HnswSearchCursor::NextBatch(size_t batch_size,
     }
 
     if (pending_.empty() || scanned_tuples_ >= max_scan_tuples_) {
+      // No further graph expansion possible; drain any remaining already-
+      // discovered visible candidates from `deferred_` in ascending distance
+      // order so no visible candidate is ever dropped.
+      if (!deferred_.empty()) {
+        std::pop_heap(deferred_.begin(), deferred_.end(), MinDistCmp{});
+        const HeapItem item = deferred_.back();
+        deferred_.pop_back();
+        out->push_back(HnswCandidate{
+            .node_id = item.node_id,
+            .graph_distance = item.dist,
+            .logical_pk = graph_->NodePk(item.node_id),
+        });
+        continue;
+      }
       break;
     }
 

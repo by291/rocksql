@@ -196,7 +196,17 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
               RSQL_LOG(OPS, WARN, "vector_index_activate_prebuilt_failed",
                        KV("table_id", pb.table_id), KV("index_id", pb.index_id),
                        KV("artifact_id", pb.new_replica_id),
-                       KV("msg", act_st.message()));
+                       KV("msg", act_st.message()),
+                       KV("falling_back_to_post_commit_build", true));
+              if (Status fb_st = db_->vector_index_manager()->OnTableCommitted(
+                      tbl_res.value());
+                  !fb_st.ok()) {
+                RSQL_LOG(OPS, WARN, "vector_index_fallback_build_failed",
+                         KV("table_id", pb.table_id),
+                         KV("index_id", pb.index_id),
+                         KV("artifact_id", pb.new_replica_id),
+                         KV("msg", fb_st.message()));
+              }
             }
             break;
           }

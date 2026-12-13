@@ -139,7 +139,6 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   }
 
   const uint64_t payload_bytes = payload.size();
-  const uint64_t checksum = HashBytes64(payload);
 
   // Fixed 80-byte little-endian header:
   //   [0..8)   magic ("RSQHNSW1")
@@ -157,7 +156,7 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   //   [48..56) applied_ts (u64)
   //   [56..64) artifact_id (u64)
   //   [64..72) payload_bytes (u64)
-  //   [72..80) checksum_xxh3 (u64)
+  //   [72..80) checksum_xxh3 over header[0..72) + payload
   std::string file_bytes;
   file_bytes.reserve(kGraphHeaderBytes + payload.size());
   file_bytes.append(kGraphMagic.data(), kGraphMagic.size());
@@ -177,6 +176,13 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   binary_codec::AppendU64Le(&file_bytes, applied_ts);
   binary_codec::AppendU64Le(&file_bytes, artifact_id);
   binary_codec::AppendU64Le(&file_bytes, payload_bytes);
+
+  const uint64_t hash_pair[2] = {
+      HashBytes64(std::string_view(file_bytes.data(), 72)),
+      HashBytes64(payload),
+  };
+  const uint64_t checksum = HashBytes64(std::string_view(
+      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
   binary_codec::AppendU64Le(&file_bytes, checksum);
   file_bytes.append(payload);
 
@@ -245,7 +251,12 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
 
   const std::string_view payload_view(raw.data() + kGraphHeaderBytes,
                                       static_cast<size_t>(payload_bytes));
-  const uint64_t actual_checksum = HashBytes64(payload_view);
+  const uint64_t hash_pair[2] = {
+      HashBytes64(std::string_view(raw.data(), 72)),
+      HashBytes64(payload_view),
+  };
+  const uint64_t actual_checksum = HashBytes64(std::string_view(
+      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
   if (actual_checksum != expected_checksum) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "HNSW load: XXH3 checksum mismatch in '{}'",
@@ -408,7 +419,8 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   //   [24..32) artifact_id (u64)
   //   [32..40) active_gen (u64)
   //   [40..48) applied_ts (u64)
-  //   [48..56) checksum_xxh3 over bytes [0..48)
+  //   [48..56) min_visible_snapshot_ts (u64)
+  //   [56..64) checksum_xxh3 over bytes [0..56)
   std::string body;
   body.reserve(kManifestBytes);
   body.append(kManifestMagic.data(), kManifestMagic.size());
@@ -424,6 +436,7 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   binary_codec::AppendU64Le(&body, manifest.artifact_id);
   binary_codec::AppendU64Le(&body, manifest.active_gen);
   binary_codec::AppendU64Le(&body, manifest.applied_ts);
+  binary_codec::AppendU64Le(&body, manifest.min_visible_snapshot_ts);
 
   const uint64_t checksum = HashBytes64(body);
   binary_codec::AppendU64Le(&body, checksum);
@@ -452,9 +465,9 @@ Result<VectorIndexManifest> LoadManifest(
   }
 
   const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t expected_checksum = ReadU64Le(p + 48);
+  const uint64_t expected_checksum = ReadU64Le(p + 56);
   const uint64_t actual_checksum =
-      HashBytes64(std::string_view(raw.data(), 48));
+      HashBytes64(std::string_view(raw.data(), 56));
   if (actual_checksum != expected_checksum) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "HNSW manifest: XXH3 checksum mismatch in '{}'",
@@ -483,6 +496,7 @@ Result<VectorIndexManifest> LoadManifest(
   out.artifact_id = ReadU64Le(p + 24);
   out.active_gen = ReadU64Le(p + 32);
   out.applied_ts = ReadU64Le(p + 40);
+  out.min_visible_snapshot_ts = ReadU64Le(p + 48);
   return out;
 }
 

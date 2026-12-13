@@ -74,15 +74,13 @@ VectorIndex::VectorIndex(std::shared_ptr<const TableCatalogEntry> table,
                          std::shared_ptr<const HnswGraph> initial_graph,
                          uint64_t initial_applied_ts, uint64_t initial_gen,
                          uint64_t initial_tracked_bytes,
-                         ChangeStream::Subscription subscription)
+                         ChangeStream::Subscription subscription,
+                         uint64_t initial_min_visible_snapshot_ts)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
       artifact_id_(index_entry.hnsw_spec.has_value()
                        ? index_entry.hnsw_spec->artifact_id
                        : 0u),
-      col_idx_(index_entry.key_columns.empty()
-                   ? 0u
-                   : index_entry.key_columns[0].col_idx),
       dim_(dim),
       spec_(index_entry.hnsw_spec.value_or(HnswIndexSpec{})),
       schema_name_(index_entry.schema_name),
@@ -93,9 +91,13 @@ VectorIndex::VectorIndex(std::shared_ptr<const TableCatalogEntry> table,
       visible_ts_(initial_applied_ts),
       applied_ts_(initial_applied_ts),
       active_gen_(initial_gen),
+      min_visible_snapshot_ts_(initial_min_visible_snapshot_ts),
       last_access_ns_(SteadyNowNs()),
       tracked_bytes_(initial_tracked_bytes),
       table_(std::move(table)),
+      col_idx_(index_entry.key_columns.empty()
+                   ? 0u
+                   : index_entry.key_columns[0].col_idx),
       full_schema_(table_ != nullptr ? ExtractFullSchema(*table_)
                                      : std::vector<LogicalType>{}),
       graph_(std::move(initial_graph)),
@@ -137,12 +139,14 @@ void VectorIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
   NotifyWaiters();
 }
 
-void VectorIndex::RefreshTable(std::shared_ptr<const TableCatalogEntry> table) {
+void VectorIndex::RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
+                               uint32_t new_col_idx) {
   if (table == nullptr) {
     return;
   }
   std::unique_lock<std::shared_mutex> lk(mu_);
   table_ = std::move(table);
+  col_idx_ = new_col_idx;
   full_schema_ = ExtractFullSchema(*table_);
 }
 
@@ -153,10 +157,14 @@ bool VectorIndex::SnapshotForSearch(uint64_t read_ts,
       state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
     return false;
   }
+  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+    return false;
+  }
 
   std::shared_lock<std::shared_mutex> lk(mu_);
   if (state_.load(std::memory_order_acquire) != VectorIndexState::READY ||
-      graph_ == nullptr) {
+      graph_ == nullptr ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
@@ -231,6 +239,9 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
 
   if (ev.op == ChangeOp::TRUNCATE) {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+      return Status::Ok();
+    }
     const uint64_t old_delta = tracked_delta_bytes_;
     delta_.Clear();
     tracked_delta_bytes_ = 0;
@@ -241,6 +252,9 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
 
   if (ev.op == ChangeOp::DELETE) {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+      return Status::Ok();
+    }
     delta_.ApplyDelete(ev.logical_pk, ev.commit_ts);
     const uint64_t new_delta_bytes = delta_.EstimatedMemoryBytes();
     if (new_delta_bytes > tracked_delta_bytes_) {
@@ -263,16 +277,21 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
   // evolution safe via `DecodeTableRow`).
   std::shared_ptr<const TableCatalogEntry> tbl;
   std::vector<LogicalType> schema_copy;
+  uint32_t col_idx = 0;
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
+    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+      return Status::Ok();
+    }
     tbl = table_;
     schema_copy = full_schema_;
+    col_idx = col_idx_;
   }
-  if (tbl == nullptr || col_idx_ >= tbl->columns.size()) {
+  if (tbl == nullptr || col_idx >= tbl->columns.size()) {
     return Status::Ok();
   }
 
-  const uint32_t proj[1] = {col_idx_};
+  const uint32_t proj[1] = {col_idx};
   auto row_res = DecodeTableRow(*tbl, ev.row_payload, schema_copy, proj);
   if (!row_res.ok()) {
     return row_res.status();
@@ -280,7 +299,7 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
 
   std::optional<std::vector<float>> decoded_vec;
   const Value& cell = row_res.value()[0];
-  if (!cell.IsNull()) {
+  if (!cell.IsNull() && tbl->columns[col_idx].type.id == TypeId::VECTOR) {
     const std::string& bytes = cell.GetVectorBytes();
     if (bytes.size() == static_cast<size_t>(dim_) * sizeof(float)) {
       std::vector<float> floats(dim_);
@@ -291,6 +310,11 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
 
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    // Re-check `state_` under `mu_` so a concurrent `EvictFromMemory()` or
+    // `MarkDroppingAndClose()` cannot be racingly undermined or leak budget.
+    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+      return Status::Ok();
+    }
     if (decoded_vec.has_value()) {
       delta_.ApplyPut(ev.logical_pk, ev.commit_ts, *decoded_vec);
     } else {
@@ -404,6 +428,8 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   manifest.artifact_id = artifact_id_;
   manifest.active_gen = next_gen;
   manifest.applied_ts = compact_ts;
+  manifest.min_visible_snapshot_ts =
+      min_visible_snapshot_ts_.load(std::memory_order_acquire);
   manifest.dim = dim_;
   manifest.m = spec_.m;
   manifest.ef_construction = spec_.ef_construction;
@@ -518,17 +544,25 @@ void VectorIndex::MarkResyncing() noexcept {
   NotifyWaiters();
 }
 
-void VectorIndex::InstallResyncedGraph(
+bool VectorIndex::InstallResyncedGraph(
     std::shared_ptr<const HnswGraph> new_graph, uint64_t new_applied_ts,
     uint64_t new_gen, uint64_t new_tracked_bytes,
-    ChangeStream::Subscription new_sub) {
-  {
-    std::lock_guard<std::mutex> slk(sync_mu_);
-    sub_.Close();
-    sub_ = std::move(new_sub);
-  }
+    ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
+  // Strict lock ordering: `sync_mu_` -> `mu_`, matching `MarkDroppingAndClose`.
+  std::lock_guard<std::mutex> slk(sync_mu_);
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    if (state_.load(std::memory_order_acquire) == VectorIndexState::DROPPING) {
+      new_sub.Close();
+      if (memory_pool_ != nullptr && new_tracked_bytes > 0) {
+        memory_pool_->ReleaseVectorIndex(new_tracked_bytes);
+      }
+      return false;
+    }
+
+    sub_.Close();
+    sub_ = std::move(new_sub);
+
     const uint64_t old_total = tracked_graph_bytes_ + tracked_delta_bytes_;
     graph_ = std::move(new_graph);
     delta_.Clear();
@@ -538,10 +572,16 @@ void VectorIndex::InstallResyncedGraph(
     applied_ts_.store(new_applied_ts, std::memory_order_release);
     visible_ts_.store(new_applied_ts, std::memory_order_release);
     active_gen_.store(new_gen, std::memory_order_release);
+    uint64_t cur_min = min_visible_snapshot_ts_.load(std::memory_order_acquire);
+    while (cur_min < new_min_visible_snapshot_ts &&
+           !min_visible_snapshot_ts_.compare_exchange_weak(
+               cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
+               std::memory_order_relaxed)) {}
     state_.store(VectorIndexState::READY, std::memory_order_release);
     last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
   }
   NotifyWaiters();
+  return true;
 }
 
 VectorIndexTelemetryRow VectorIndex::GetTelemetryRow(

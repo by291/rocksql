@@ -69,7 +69,8 @@ class VectorIndex {
               std::shared_ptr<const HnswGraph> initial_graph,
               uint64_t initial_applied_ts, uint64_t initial_gen,
               uint64_t initial_tracked_bytes,
-              ChangeStream::Subscription subscription);
+              ChangeStream::Subscription subscription,
+              uint64_t initial_min_visible_snapshot_ts = 0);
 
   ~VectorIndex() noexcept;
 
@@ -83,7 +84,10 @@ class VectorIndex {
   [[nodiscard]] uint32_t table_id() const noexcept { return table_id_; }
   [[nodiscard]] uint32_t index_id() const noexcept { return index_id_; }
   [[nodiscard]] uint64_t artifact_id() const noexcept { return artifact_id_; }
-  [[nodiscard]] uint32_t indexed_col_idx() const noexcept { return col_idx_; }
+  [[nodiscard]] uint32_t indexed_col_idx() const noexcept {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return col_idx_;
+  }
   [[nodiscard]] uint16_t dim() const noexcept { return dim_; }
   [[nodiscard]] const HnswIndexSpec& hnsw_spec() const noexcept {
     return spec_;
@@ -103,6 +107,12 @@ class VectorIndex {
   }
   [[nodiscard]] uint64_t applied_ts() const noexcept {
     return applied_ts_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t active_gen() const noexcept {
+    return active_gen_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t min_visible_snapshot_ts() const noexcept {
+    return min_visible_snapshot_ts_.load(std::memory_order_acquire);
   }
   [[nodiscard]] uint64_t last_access_ns() const noexcept {
     return last_access_ns_.load(std::memory_order_relaxed);
@@ -168,13 +178,17 @@ class VectorIndex {
   void MarkResyncing() noexcept;
 
   // Replaces graph/subscription after a full resync rebuild from RocksDB.
-  void InstallResyncedGraph(std::shared_ptr<const HnswGraph> new_graph,
-                            uint64_t new_applied_ts, uint64_t new_gen,
-                            uint64_t new_tracked_bytes,
-                            ChangeStream::Subscription new_sub);
+  // Returns `false` if this index transitioned to `DROPPING` concurrently (in
+  // which case `new_sub` is closed and `new_tracked_bytes` is released).
+  [[nodiscard]] bool InstallResyncedGraph(
+      std::shared_ptr<const HnswGraph> new_graph, uint64_t new_applied_ts,
+      uint64_t new_gen, uint64_t new_tracked_bytes,
+      ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts);
 
-  // Refreshes the cached table schema pointer after non-destructive DDL.
-  void RefreshTable(std::shared_ptr<const TableCatalogEntry> table);
+  // Refreshes the cached table schema pointer and indexed column slot after
+  // non-destructive DDL (including O(1) `ALTER TABLE DROP COLUMN` shifts).
+  void RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
+                    uint32_t new_col_idx);
 
   // Accesses the underlying `ChangeStream::Subscription` strictly under
   // `sync_mu_`.
@@ -195,7 +209,6 @@ class VectorIndex {
   const uint32_t table_id_ = 0;
   const uint32_t index_id_ = 0;
   const uint64_t artifact_id_ = 0;
-  const uint32_t col_idx_ = 0;
   const uint16_t dim_ = 0;
   const HnswIndexSpec spec_;
   const std::string schema_name_;
@@ -208,14 +221,16 @@ class VectorIndex {
   std::atomic<uint64_t> visible_ts_{0};
   std::atomic<uint64_t> applied_ts_{0};
   std::atomic<uint64_t> active_gen_{0};
+  std::atomic<uint64_t> min_visible_snapshot_ts_{0};
   std::atomic<uint64_t> compaction_count_{0};
   mutable std::atomic<uint64_t> last_access_ns_{0};
   std::atomic<uint64_t> tracked_bytes_{0};
 
-  // Protects `table_`, `full_schema_`, `graph_`, `delta_`, and tracked byte
-  // breakdown. Never held across disk I/O or HNSW construction.
+  // Protects `table_`, `col_idx_`, `full_schema_`, `graph_`, `delta_`, and
+  // tracked byte breakdown. Never held across disk I/O or HNSW construction.
   mutable std::shared_mutex mu_;
   std::shared_ptr<const TableCatalogEntry> table_;
+  uint32_t col_idx_ = 0;
   std::vector<LogicalType> full_schema_;
   std::shared_ptr<const HnswGraph> graph_;
   VectorDeltaStore delta_;

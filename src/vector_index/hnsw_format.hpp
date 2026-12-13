@@ -37,6 +37,12 @@ struct VectorIndexManifest {
   uint64_t artifact_id = 0;
   uint64_t active_gen = 0;
   uint64_t applied_ts = 0;
+  // Minimum MVCC snapshot `read_ts` that may safely use this index. Advanced
+  // to `snap_ts` on full snapshot rebuilds (`RESYNC_REQUIRED` or history-pruned
+  // recovery) so older `REPEATABLE READ` / `SERIALIZABLE` snapshots fall back
+  // transparently to exact scan instead of missing rows deleted/updated after
+  // their snapshot.
+  uint64_t min_visible_snapshot_ts = 0;
   uint16_t dim = 0;
   uint16_t m = 16;
   uint16_t ef_construction = 64;
@@ -55,7 +61,7 @@ struct LoadedHnswSnapshot {
 namespace hnsw_format {
 
 inline constexpr size_t kGraphHeaderBytes = 80;
-inline constexpr size_t kManifestBytes = 56;
+inline constexpr size_t kManifestBytes = 64;
 inline constexpr uint32_t kGraphFormatVersion = 1;
 inline constexpr uint32_t kManifestFormatVersion = 1;
 

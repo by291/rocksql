@@ -642,5 +642,50 @@ TEST_F(VectorSearchIntegrationTest, PaxColumnarAndHnswThreeWayCoexistence) {
   }
 }
 
+TEST_F(VectorSearchIntegrationTest,
+       AlterTableDropPrecedingColumnAndRejectInvalidAlterType) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE evol ("
+         "  id INT PRIMARY KEY,"
+         "  extra TEXT NOT NULL,"
+         "  emb VECTOR(4) NOT NULL,"
+         "  note TEXT NOT NULL"
+         ")");
+  std::mt19937 rng(404);
+  for (int i = 1; i <= 200; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO evol VALUES ({}, 'x', '{}', 'n{}')",
+                             i, FormatVecLiteral(MakeRandVec(rng, 4)), i));
+  }
+  ExecOk(sess,
+         "CREATE INDEX idx_evol_cos ON evol USING hnsw (emb vector_cosine_ops) "
+         "WITH (m = 12, ef_construction = 48)");
+  ExecOk(sess, "ANALYZE evol");
+
+  // 1. O(1) `ALTER TABLE DROP COLUMN extra` shifts `emb` from slot 2 -> slot 1
+  //    while `note` (`TEXT`) moves into slot 2. Subsequent `INSERT`s and
+  //    `UPDATE`s MUST decode `emb` at slot 1 (never slot 2) and remain
+  //    searchable via `VectorIndexScan`.
+  ExecOk(sess, "ALTER TABLE evol DROP COLUMN extra");
+  ExecOk(sess, "INSERT INTO evol VALUES (999, '[1,0,0,0]', 'after_drop')");
+
+  const auto top = CollectIntIds(
+      ExecOk(sess, "SELECT id FROM evol ORDER BY emb <=> '[1,0,0,0]' LIMIT 1"));
+  ASSERT_EQ(top.size(), 1U);
+  EXPECT_EQ(top[0], 999);
+
+  // 2. `ALTER COLUMN emb TYPE TEXT` and `TYPE VECTOR` (unconstrained) MUST be
+  //    rejected cleanly while an HNSW index depends on `emb`.
+  Status err_text =
+      ExecErr(sess, "ALTER TABLE evol ALTER COLUMN emb TYPE TEXT");
+  EXPECT_EQ(err_text.sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+      << err_text.message();
+
+  Status err_unconstrained =
+      ExecErr(sess, "ALTER TABLE evol ALTER COLUMN emb TYPE VECTOR");
+  EXPECT_EQ(err_unconstrained.sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+      << err_unconstrained.message();
+}
+
 }  // namespace
 }  // namespace rocksql
