@@ -876,15 +876,17 @@ def main() -> int:
         )
 
     # 2u. Runtime, Function, Parser, Binder & Optimizer modular isolation:
-    #     - `src/runtime/`: zero transitive includes outside `{common, runtime}`.
-    #     - `src/function/`: zero transitive includes outside `{common, function}`.
-    #     - `src/parser/`: zero transitive includes of
-    #       `{function, binder, planner, optimizer, execution, ddl, server}`,
+    #     - `src/runtime/`: three strictly acyclic sub-tiers (`observability` ->
+    #       `resource` -> `vector`) with zero flat/unexpected root entries.
+    #     - `src/function/`: zero transitive includes outside
+    #       `{common, runtime/observability, function}`.
+    #     - `src/parser/`: zero transitive includes outside `{common, parser}`,
     #       and `<pg_query.h>` strictly confined to `src/parser/`.
     #     - `src/binder/`: zero transitive includes of
     #       `{planner, optimizer, execution, ddl, server}`.
     #     - `src/optimizer/`: zero transitive includes of `execution/`.
-    #     - `common/value_internal.hpp` strictly private to `src/common/value*.cpp`.
+    #     - `common/types/value_internal.hpp` strictly private to
+    #       `src/common/types/value*.cpp`.
     #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
     runtime_allowed_by_tier = {
         "runtime/observability": {"common", "runtime/observability"},
@@ -1569,6 +1571,71 @@ def main() -> int:
             "  [OK]   Structured logging v2 firewall (Rule 2aa) enforced "
             "(zero <spdlog/spdlog.h> includes or raw spdlog::* calls outside "
             "runtime/observability/logging.cpp)"
+        )
+
+    # 2ab. Canonical `src/`-relative local includes & strict third-party header
+    #      confinement:
+    #      - Every quoted `#include "..."` inside `src/` must resolve to an
+    #        exact `src/`-relative header in `known_headers` (or generated
+    #        Protobuf headers) so relative includes like `"../types/value.hpp"`
+    #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
+    #      - `<spdlog/...>` is confined strictly to `runtime/observability/logging.{hpp,cpp}`.
+    #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
+    #        `runtime/resource/spill_engine.cpp` and `columnar/pax_codec.cpp`.
+    #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_utils.cpp`.
+    #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
+    generated_proto_headers = {
+        "catalog/proto/catalog.pb.h",
+        "columnar/proto/columnar.pb.h",
+    }
+    non_canonical_local_incs: list[str] = []
+    for rel, incs in sorted(direct_local.items()):
+        for inc in incs:
+            if inc not in known_headers and inc not in generated_proto_headers:
+                non_canonical_local_incs.append(f"src/{rel} -> \"{inc}\"")
+
+    spdlog_header_allowlist = {
+        "runtime/observability/logging.hpp",
+        "runtime/observability/logging.cpp",
+    }
+    lz4_zstd_allowlist = {
+        "runtime/resource/spill_engine.cpp",
+        "columnar/pax_codec.cpp",
+    }
+    simdjson_allowlist = {"common/types/jsonb_utils.cpp"}
+    re2_allowlist = {"common/base/text_utils.cpp"}
+
+    third_party_header_leaks: list[str] = []
+    for rel, sys_incs in sorted(direct_sys.items()):
+        for inc in sys_incs:
+            if inc.startswith("spdlog/") and rel not in spdlog_header_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif (
+                (inc == "lz4.h" or inc.startswith("lz4") or inc == "zstd.h" or inc.startswith("zstd"))
+                and rel not in lz4_zstd_allowlist
+            ):
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif inc == "simdjson.h" and rel not in simdjson_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif inc.startswith("re2/") and rel not in re2_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+
+    if non_canonical_local_incs or third_party_header_leaks:
+        failures.append(
+            "Canonical include / third-party header firewall (Rule 2ab) violations: "
+            f"non_canonical={non_canonical_local_incs}, "
+            f"third_party={third_party_header_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 2ab canonical include / third-party confinement violations: "
+            f"non_canonical={non_canonical_local_incs}, "
+            f"third_party={third_party_header_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Canonical src/-relative include & third-party confinement "
+            "(Rule 2ab) enforced (zero relative local includes; spdlog/lz4/zstd/"
+            "simdjson/re2 strictly confined)"
         )
 
     # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill
