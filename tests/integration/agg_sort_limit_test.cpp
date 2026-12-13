@@ -275,6 +275,7 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
   EXPECT_EQ(dist[2][0].GetText(), "west");
   EXPECT_TRUE(run_query("SELECT id FROM sales LIMIT 5 OFFSET 5000").empty());
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }

@@ -753,6 +753,7 @@ TEST_F(Bm25HybridIntegrationTest,
       (static_cast<uint64_t>(std::min(bytes_a, bytes_b)) / 2u);
   DbConfig tight_cfg;
   tight_cfg.text_index_memory_budget_bytes = one_index_budget;
+  sess.reset();
   OpenDb(tight_cfg);
 
   // Post-eviction DML on whichever index is EVICTED (or force-touch both so
@@ -847,6 +848,7 @@ TEST_F(Bm25HybridIntegrationTest,
   // back to exact scan (`fallback=exact`) with exact results!
   DbConfig tiny_cfg;
   tiny_cfg.text_index_memory_budget_bytes = 1024;
+  s_main.reset();
   OpenDb(tiny_cfg);
   auto s_tiny = db_->CreateSession();
 
@@ -868,6 +870,7 @@ TEST_F(Bm25HybridIntegrationTest,
   // Reopen with one-index budget and race `DROP INDEX` concurrently with cold
   // reload readers -> must leave 0 leaked `TEXT_INDEX` bytes once both indexes
   // are dropped.
+  s_tiny.reset();
   OpenDb(tight_cfg);
   auto s_drop = db_->CreateSession();
   std::thread reader_race([&]() {
