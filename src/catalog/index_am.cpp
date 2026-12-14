@@ -1,0 +1,303 @@
+// =============================================================================
+// catalog/index_am.cpp — Secondary Index Access Method Descriptor Table
+// =============================================================================
+//
+// Defines the single static `IndexAmDescriptor` registry for RockSQL's 4
+// secondary index access methods (`BTREE`, `HNSW`, `BM25`, `TRIGRAM`) together
+// with their `pg_get_indexdef` and `pg_class.reloptions` formatters.
+// =============================================================================
+
+#include "catalog/index_am.hpp"
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+
+#include <array>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "catalog/catalog_types.hpp"
+
+namespace rocksql {
+namespace {
+
+// -----------------------------------------------------------------------------
+// Shared Formatting Helpers
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string_view HnswOpclassName(
+    VectorDistanceMetric metric) noexcept {
+  switch (metric) {
+    case VectorDistanceMetric::L2:
+      return "vector_l2_ops";
+    case VectorDistanceMetric::COSINE:
+      return "vector_cosine_ops";
+    case VectorDistanceMetric::IP:
+      return "vector_ip_ops";
+  }
+
+  return "vector_l2_ops";
+}
+
+[[nodiscard]] std::string FormatNoSuffix(const IndexCatalogEntry& /*idx*/,
+                                         size_t /*col_pos*/) {
+  return {};
+}
+
+[[nodiscard]] std::string FormatEmptyWithClause(
+    const IndexCatalogEntry& /*idx*/) {
+  return {};
+}
+
+[[nodiscard]] std::vector<std::string> FormatEmptyRelOptions(
+    const IndexCatalogEntry& /*idx*/) {
+  return {};
+}
+
+// -----------------------------------------------------------------------------
+// B-Tree Formatters
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string FormatBtreeKeySuffix(const IndexCatalogEntry& idx,
+                                               size_t col_pos) {
+  if (col_pos < idx.key_columns.size() && idx.key_columns[col_pos].is_desc) {
+    return "DESC";
+  }
+
+  return {};
+}
+
+// -----------------------------------------------------------------------------
+// HNSW Vector Index Formatters
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string FormatHnswKeySuffix(const IndexCatalogEntry& idx,
+                                              size_t col_pos) {
+  if (col_pos != 0 || !idx.IsHnsw()) {
+    return {};
+  }
+
+  return std::string(HnswOpclassName(idx.hnsw_spec->metric));
+}
+
+[[nodiscard]] std::string FormatHnswWithClause(const IndexCatalogEntry& idx) {
+  if (!idx.IsHnsw()) {
+    return {};
+  }
+
+  const HnswIndexSpec& spec = *idx.hnsw_spec;
+  if (spec.quantization != VectorQuantization::NONE) {
+    return fmt::format("m={}, ef_construction={}, quantization='{}'", spec.m,
+                       spec.ef_construction,
+                       VectorQuantizationName(spec.quantization));
+  }
+
+  return fmt::format("m={}, ef_construction={}", spec.m, spec.ef_construction);
+}
+
+[[nodiscard]] std::vector<std::string> FormatHnswRelOptions(
+    const IndexCatalogEntry& idx) {
+  if (!idx.IsHnsw()) {
+    return {};
+  }
+
+  const HnswIndexSpec& spec = *idx.hnsw_spec;
+  std::vector<std::string> opts;
+  opts.reserve(spec.quantization != VectorQuantization::NONE ? 3u : 2u);
+  opts.push_back(fmt::format("m={}", spec.m));
+  opts.push_back(fmt::format("ef_construction={}", spec.ef_construction));
+  if (spec.quantization != VectorQuantization::NONE) {
+    opts.push_back(fmt::format("quantization={}",
+                               VectorQuantizationName(spec.quantization)));
+  }
+
+  return opts;
+}
+
+// -----------------------------------------------------------------------------
+// BM25 Full-Text Index Formatters
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string FormatBm25WeightsList(
+    const std::vector<float>& weights) {
+  std::vector<std::string> parts;
+  parts.reserve(weights.size());
+  for (float w : weights) {
+    parts.push_back(fmt::format("{:g}", w));
+  }
+
+  return fmt::format("{}", fmt::join(parts, ","));
+}
+
+[[nodiscard]] std::string FormatBm25WithClause(const IndexCatalogEntry& idx) {
+  if (!idx.IsBm25()) {
+    return {};
+  }
+
+  const Bm25IndexSpec& spec = *idx.bm25_spec;
+  return fmt::format("tokenizer='{}', k1={:g}, b={:g}, weights='{}'",
+                     TextTokenizerName(spec.tokenizer), spec.k1, spec.b,
+                     FormatBm25WeightsList(spec.field_weights));
+}
+
+[[nodiscard]] std::vector<std::string> FormatBm25RelOptions(
+    const IndexCatalogEntry& idx) {
+  if (!idx.IsBm25()) {
+    return {};
+  }
+
+  const Bm25IndexSpec& spec = *idx.bm25_spec;
+  std::vector<std::string> opts;
+  opts.reserve(4u);
+  opts.push_back(
+      fmt::format("tokenizer={}", TextTokenizerName(spec.tokenizer)));
+  opts.push_back(fmt::format("k1={:g}", spec.k1));
+  opts.push_back(fmt::format("b={:g}", spec.b));
+  opts.push_back(
+      fmt::format("weights={}", FormatBm25WeightsList(spec.field_weights)));
+
+  return opts;
+}
+
+// -----------------------------------------------------------------------------
+// Trigram / N-Gram Index Formatters
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string FormatTrigramWithClause(
+    const IndexCatalogEntry& idx) {
+  if (!idx.IsTrigram()) {
+    return {};
+  }
+
+  const TrigramIndexSpec& spec = *idx.trigram_spec;
+  return fmt::format("gram_size={}, cjk_bigram={}", spec.gram_size,
+                     spec.cjk_bigram ? "true" : "false");
+}
+
+[[nodiscard]] std::vector<std::string> FormatTrigramRelOptions(
+    const IndexCatalogEntry& idx) {
+  if (!idx.IsTrigram()) {
+    return {};
+  }
+
+  const TrigramIndexSpec& spec = *idx.trigram_spec;
+  return {
+      fmt::format("gram_size={}", spec.gram_size),
+      spec.cjk_bigram ? std::string("cjk_bigram=true")
+                      : std::string("cjk_bigram=false"),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Static Descriptor Table (Indexed Directly by `IndexAccessMethod`)
+// -----------------------------------------------------------------------------
+
+// Upper bound matching PostgreSQL's `INDEX_MAX_KEYS` for B-Tree indexes.
+constexpr uint32_t kBtreeMaxKeyColumns = 32;
+constexpr uint32_t kBm25MaxKeyColumns = 8;
+
+constexpr std::array<IndexAmDescriptor, 4> kIndexAmDescriptors = {{
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::BTREE,
+        .sql_name = "btree",
+        .display_name = "B-Tree",
+        .pg_am_oid = kIndexAmOidBtree,
+        .sidecar_kind = std::nullopt,
+        .supports_unique = true,
+        .supports_ordering = true,
+        .supports_with_options = false,
+        .supports_opclass = false,
+        .min_key_columns = 1,
+        .max_key_columns = kBtreeMaxKeyColumns,
+        .format_key_column_suffix = &FormatBtreeKeySuffix,
+        .format_with_clause = &FormatEmptyWithClause,
+        .format_reloptions = &FormatEmptyRelOptions,
+    },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::HNSW,
+        .sql_name = "hnsw",
+        .display_name = "HNSW",
+        .pg_am_oid = kIndexAmOidHnsw,
+        .sidecar_kind = SidecarKind::VECTOR_INDEX,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = true,
+        .supports_opclass = true,
+        .min_key_columns = 1,
+        .max_key_columns = 1,
+        .format_key_column_suffix = &FormatHnswKeySuffix,
+        .format_with_clause = &FormatHnswWithClause,
+        .format_reloptions = &FormatHnswRelOptions,
+    },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::BM25,
+        .sql_name = "bm25",
+        .display_name = "BM25",
+        .pg_am_oid = kIndexAmOidBm25,
+        .sidecar_kind = SidecarKind::TEXT_INDEX,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = true,
+        .supports_opclass = false,
+        .min_key_columns = 1,
+        .max_key_columns = kBm25MaxKeyColumns,
+        .format_key_column_suffix = &FormatNoSuffix,
+        .format_with_clause = &FormatBm25WithClause,
+        .format_reloptions = &FormatBm25RelOptions,
+    },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::TRIGRAM,
+        .sql_name = "trigram",
+        .display_name = "trigram",
+        .pg_am_oid = kIndexAmOidTrigram,
+        .sidecar_kind = SidecarKind::TEXT_INDEX,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = true,
+        .supports_opclass = false,
+        .min_key_columns = 1,
+        .max_key_columns = 1,
+        .format_key_column_suffix = &FormatNoSuffix,
+        .format_with_clause = &FormatTrigramWithClause,
+        .format_reloptions = &FormatTrigramRelOptions,
+    },
+}};
+
+static_assert(kIndexAmDescriptors[0].method == IndexAccessMethod::BTREE);
+static_assert(kIndexAmDescriptors[1].method == IndexAccessMethod::HNSW);
+static_assert(kIndexAmDescriptors[2].method == IndexAccessMethod::BM25);
+static_assert(kIndexAmDescriptors[3].method == IndexAccessMethod::TRIGRAM);
+
+}  // namespace
+
+const IndexAmDescriptor& GetIndexAmDescriptor(IndexAccessMethod am) noexcept {
+  const auto idx = static_cast<size_t>(am);
+  if (idx < kIndexAmDescriptors.size()) {
+    return kIndexAmDescriptors[idx];
+  }
+
+  return kIndexAmDescriptors[0];
+}
+
+std::optional<IndexAccessMethod> ParseIndexAccessMethod(
+    std::string_view raw) noexcept {
+  if (raw.empty()) {
+    return IndexAccessMethod::BTREE;
+  }
+
+  for (const IndexAmDescriptor& desc : kIndexAmDescriptors) {
+    if (detail::EqualsAsciiIgnoreCase(raw, desc.sql_name)) {
+      return desc.method;
+    }
+  }
+
+  return std::nullopt;
+}
+
+std::span<const IndexAmDescriptor> AllIndexAmDescriptors() noexcept {
+  return kIndexAmDescriptors;
+}
+
+}  // namespace rocksql

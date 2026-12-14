@@ -239,6 +239,7 @@ add_library(rocksql_storage STATIC
   src/catalog/catalog_snapshot.cpp
   src/catalog/catalog_store.cpp
   src/catalog/deferred_drop_queue.cpp
+  src/catalog/index_am.cpp
   src/catalog/sequence_manager.cpp
   src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
@@ -594,6 +595,7 @@ if(BUILD_TESTING)
     tests/unit/lock_manager_test.cpp
     tests/unit/ssi_manager_test.cpp
     tests/unit/catalog_index_test.cpp
+    tests/unit/index_am_test.cpp
     tests/unit/catalog_sequence_test.cpp
     tests/unit/catalog_fk_overlay_test.cpp
     tests/unit/schema_view_overlay_test.cpp

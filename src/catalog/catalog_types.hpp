@@ -246,6 +246,25 @@ struct IndexColumnDef {
   bool operator==(const IndexColumnDef&) const = default;
 };
 
+// Abstract immutable base for access-method-specific persistent index options
+// (e.g., HNSW graph parameters, BM25F tokenizer/weights, Trigram gram size).
+//
+// Design & Open-Closed Invariant:
+//   - Common index lifecycle fields (`access_method`, `sidecar_artifact_id`)
+//     belong directly on `IndexCatalogEntry` and `CreateIndexRequest`.
+//   - Concrete AM option structs live in `catalog/index_am.hpp` so adding
+//     future access methods (`GIN`, `IVFFlat`, `BRIN`, etc.) never modifies
+//     `catalog_types.hpp` or grows `sizeof(IndexCatalogEntry)`.
+//   - Downcasting always checks `method() == T::kAccessMethod` followed by
+//     `static_cast<const T*>` (strictly zero `dynamic_cast`).
+struct IndexAmSpec {
+  virtual ~IndexAmSpec() = default;
+
+  [[nodiscard]] virtual IndexAccessMethod method() const noexcept = 0;
+  [[nodiscard]] virtual bool Equals(
+      const IndexAmSpec& other) const noexcept = 0;
+};
+
 // Persistent configuration & artifact binding for an HNSW vector index.
 struct HnswIndexSpec {
   VectorDistanceMetric metric = VectorDistanceMetric::L2;
