@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -359,14 +360,113 @@ class JiebaDictionary {
   return kDict;
 }
 
+// Per-call reusable scratch storage for `TokenizeJieba`.
+//
+// Typical Chinese clauses between punctuation marks are <= 64 Han characters
+// and OOV HMM runs are <= 32 characters, so inline stack arrays eliminate
+// heap allocations completely on the hot path while seamlessly reusing heap
+// vectors across long clauses without any `thread_local` state.
+struct JiebaScratch {
+  static constexpr size_t kInlineHanCap = 64;
+  static constexpr size_t kInlineHmmCap = 32;
+
+  std::array<CharSpan, kInlineHanCap> han_inline{};
+  size_t han_inline_len = 0;
+  std::vector<CharSpan> han_heap;
+  bool han_on_heap = false;
+
+  std::vector<CharSpan> non_han_cjk;
+
+  std::array<double, kInlineHanCap + 1u> dp_prob_inline{};
+  std::array<size_t, kInlineHanCap> dp_end_inline{};
+  std::vector<double> dp_prob_heap;
+  std::vector<size_t> dp_end_heap;
+
+  std::array<std::array<uint8_t, 4>, kInlineHmmCap> hmm_backptr_inline{};
+  std::array<uint8_t, kInlineHmmCap> hmm_path_inline{};
+  std::vector<std::array<uint8_t, 4>> hmm_backptr_heap;
+  std::vector<uint8_t> hmm_path_heap;
+
+  void PushHan(CharSpan sp) {
+    if (!han_on_heap) {
+      if (han_inline_len < kInlineHanCap) {
+        han_inline[han_inline_len++] = sp;
+        return;
+      }
+      han_heap.assign(han_inline.begin(), han_inline.end());
+      han_on_heap = true;
+    }
+    han_heap.push_back(sp);
+  }
+
+  [[nodiscard]] bool HanEmpty() const noexcept {
+    return han_on_heap ? han_heap.empty() : (han_inline_len == 0u);
+  }
+
+  [[nodiscard]] std::span<const CharSpan> HanSpan() const noexcept {
+    if (han_on_heap) {
+      return han_heap;
+    }
+    return {han_inline.data(), han_inline_len};
+  }
+
+  void ClearHan() noexcept {
+    han_inline_len = 0;
+    if (han_on_heap) {
+      han_heap.clear();
+      han_on_heap = false;
+    }
+  }
+
+  [[nodiscard]] double* DpProbBuf(size_t needed) {
+    if (needed <= dp_prob_inline.size()) {
+      return dp_prob_inline.data();
+    }
+    if (dp_prob_heap.size() < needed) {
+      dp_prob_heap.resize(needed);
+    }
+    return dp_prob_heap.data();
+  }
+
+  [[nodiscard]] size_t* DpEndBuf(size_t needed) {
+    if (needed <= dp_end_inline.size()) {
+      return dp_end_inline.data();
+    }
+    if (dp_end_heap.size() < needed) {
+      dp_end_heap.resize(needed);
+    }
+    return dp_end_heap.data();
+  }
+
+  [[nodiscard]] std::array<uint8_t, 4>* HmmBackptrBuf(size_t needed) {
+    if (needed <= hmm_backptr_inline.size()) {
+      return hmm_backptr_inline.data();
+    }
+    if (hmm_backptr_heap.size() < needed) {
+      hmm_backptr_heap.resize(needed);
+    }
+    return hmm_backptr_heap.data();
+  }
+
+  [[nodiscard]] uint8_t* HmmPathBuf(size_t needed) {
+    if (needed <= hmm_path_inline.size()) {
+      return hmm_path_inline.data();
+    }
+    if (hmm_path_heap.size() < needed) {
+      hmm_path_heap.resize(needed);
+    }
+    return hmm_path_heap.data();
+  }
+};
+
 // Emits one primary Han word spanning `spans[w_start .. w_end)` at `word_pos =
 // (*next_pos)++`. In `TokenizeMode::INDEX` (Search Mode), also emits every
 // dictionary-verified 2-char and 3-char sub-word inside longer (>2 / >3 char)
 // words at the SAME `word_pos` (`positionIncrement = 0`) so exact phrase
 // positions of subsequent words stay identical to `TokenizeMode::QUERY`.
 void EmitHanWord(std::string_view input, const JiebaDictionary& dict,
-                 const std::vector<CharSpan>& spans, size_t w_start,
-                 size_t w_end, TokenizeMode mode, uint32_t* next_pos,
+                 std::span<const CharSpan> spans, size_t w_start, size_t w_end,
+                 TokenizeMode mode, uint32_t* next_pos,
                  std::vector<TextToken>* out) {
   if (w_start >= w_end) {
     return;
@@ -428,9 +528,9 @@ void EmitHanWord(std::string_view input, const JiebaDictionary& dict,
 // Runs 4-state (`B/E/M/S`) Viterbi decoding over a contiguous OOV run of
 // `spans[run_start .. run_end)` (length >= 2) and emits the resulting words.
 void SegmentOovWithHmm(std::string_view input, const JiebaDictionary& dict,
-                       const std::vector<CharSpan>& spans, size_t run_start,
-                       size_t run_end, TokenizeMode mode, uint32_t* next_pos,
-                       std::vector<TextToken>* out) {
+                       std::span<const CharSpan> spans, size_t run_start,
+                       size_t run_end, TokenizeMode mode, JiebaScratch* scratch,
+                       uint32_t* next_pos, std::vector<TextToken>* out) {
   const size_t len = run_end - run_start;
   if (len == 0u) {
     return;
@@ -451,7 +551,7 @@ void SegmentOovWithHmm(std::string_view input, const JiebaDictionary& dict,
 
   std::array<double, 4> prev_dp{};
   std::array<double, 4> cur_dp{};
-  std::vector<std::array<uint8_t, 4>> backptr(len);
+  std::array<uint8_t, 4>* const backptr = scratch->HmmBackptrBuf(len);
 
   for (size_t s = 0; s < 4u; ++s) {
     prev_dp[s] = static_cast<double>(dict.HmmStart(s)) +
@@ -483,7 +583,7 @@ void SegmentOovWithHmm(std::string_view input, const JiebaDictionary& dict,
 
   // A valid word sequence must terminate in either `E` (end of multi-char word)
   // or `S` (single-character word).
-  std::vector<uint8_t> path(len);
+  uint8_t* const path = scratch->HmmPathBuf(len);
   path[len - 1u] = static_cast<uint8_t>(
       (prev_dp[kStateE] >= prev_dp[kStateS]) ? kStateE : kStateS);
   for (size_t t = len - 1u; t > 0u; --t) {
@@ -531,8 +631,9 @@ void SegmentOovWithHmm(std::string_view input, const JiebaDictionary& dict,
 // Segments a contiguous Han codepoint run via DAG maximum-probability DP +
 // HMM Viterbi OOV recognition.
 void EmitHanRun(std::string_view input, const JiebaDictionary& dict,
-                const std::vector<CharSpan>& spans, TokenizeMode mode,
-                uint32_t* next_pos, std::vector<TextToken>* out) {
+                std::span<const CharSpan> spans, TokenizeMode mode,
+                JiebaScratch* scratch, uint32_t* next_pos,
+                std::vector<TextToken>* out) {
   const size_t n = spans.size();
   if (n == 0u) {
     return;
@@ -546,12 +647,12 @@ void EmitHanRun(std::string_view input, const JiebaDictionary& dict,
     return;
   }
 
-  // Step 1: Backward DAG dynamic programming.
-  // `dp_prob[i]` holds the maximum log-probability of segmenting `spans[i..n)`,
-  // and `dp_end[i]` holds the exclusive end index `j + 1` of the optimal first
-  // word starting at `i`.
-  std::vector<double> dp_prob(n + 1u, 0.0);
-  std::vector<size_t> dp_end(n, 0u);
+  // Step 1: Backward DAG dynamic programming using stack/reused scratch
+  // buffers (`dp_prob[i]` = max log-prob of `spans[i..n)`, `dp_end[i]` =
+  // exclusive end index `j + 1` of the optimal first word starting at `i`).
+  double* const dp_prob = scratch->DpProbBuf(n + 1u);
+  size_t* const dp_end = scratch->DpEndBuf(n);
+  dp_prob[n] = 0.0;
   const double fallback_lp = static_cast<double>(dict.min_log_prob());
 
   for (size_t i = n; i-- > 0u;) {
@@ -616,7 +717,7 @@ void EmitHanRun(std::string_view input, const JiebaDictionary& dict,
           EmitHanWord(input, dict, spans, k, k + 1u, mode, next_pos, out);
         }
       } else {
-        SegmentOovWithHmm(input, dict, spans, oov_start, oov_end, mode,
+        SegmentOovWithHmm(input, dict, spans, oov_start, oov_end, mode, scratch,
                           next_pos, out);
       }
     }
@@ -718,8 +819,7 @@ uint32_t TokenizeJieba(std::string_view input, TokenizeMode mode,
   std::string word_buf;
   uint32_t word_start = 0;
   uint32_t word_end = 0;
-  std::vector<CharSpan> han_run;
-  std::vector<CharSpan> non_han_cjk_run;
+  JiebaScratch scratch;
 
   auto flush_word = [&]() {
     if (!word_buf.empty()) {
@@ -733,15 +833,16 @@ uint32_t TokenizeJieba(std::string_view input, TokenizeMode mode,
     }
   };
   auto flush_han = [&]() {
-    if (!han_run.empty()) {
-      EmitHanRun(input, dict, han_run, mode, &next_pos, out);
-      han_run.clear();
+    if (!scratch.HanEmpty()) {
+      EmitHanRun(input, dict, scratch.HanSpan(), mode, &scratch, &next_pos,
+                 out);
+      scratch.ClearHan();
     }
   };
   auto flush_non_han_cjk = [&]() {
-    if (!non_han_cjk_run.empty()) {
-      EmitNonHanCjkRun(input, non_han_cjk_run, mode, &next_pos, out);
-      non_han_cjk_run.clear();
+    if (!scratch.non_han_cjk.empty()) {
+      EmitNonHanCjkRun(input, scratch.non_han_cjk, mode, &next_pos, out);
+      scratch.non_han_cjk.clear();
     }
   };
 
@@ -754,7 +855,7 @@ uint32_t TokenizeJieba(std::string_view input, TokenizeMode mode,
     if (IsHanCodepoint(cp)) {
       flush_word();
       flush_non_han_cjk();
-      han_run.push_back(CharSpan{
+      scratch.PushHan(CharSpan{
           .cp = cp,
           .start_byte = static_cast<uint32_t>(cp_start),
           .end_byte = static_cast<uint32_t>(cp_end),
@@ -765,7 +866,7 @@ uint32_t TokenizeJieba(std::string_view input, TokenizeMode mode,
     if (IsCjkCodepoint(cp)) {
       flush_word();
       flush_han();
-      non_han_cjk_run.push_back(CharSpan{
+      scratch.non_han_cjk.push_back(CharSpan{
           .cp = cp,
           .start_byte = static_cast<uint32_t>(cp_start),
           .end_byte = static_cast<uint32_t>(cp_end),
