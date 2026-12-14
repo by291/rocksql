@@ -377,6 +377,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/index_scan_parallel.cpp
   src/execution/operators/multi_index_scan.cpp
   src/execution/operators/bm25_index_scan.cpp
+  src/execution/operators/sidecar_scan_helper.cpp
   src/execution/operators/trigram_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp
   src/execution/operators/update.cpp
@@ -642,6 +643,7 @@ if(BUILD_TESTING)
     tests/unit/hash_join_swisstable_test.cpp
     tests/unit/agg_radix_sort_test.cpp
     tests/unit/native_parallel_exec_test.cpp
+    tests/unit/sidecar_scan_helper_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE
