@@ -185,7 +185,8 @@ Result<QueryResult> SessionCopyCoordinator::FinishCopyIn(Session* session) {
   }
 
   if (!from_simple && !portal_name.empty()) {
-    session->MarkPortalCopyCompleted(portal_name, res.value().command_tag);
+    session->extended_reg_.MarkPortalCopyCompleted(portal_name,
+                                                   res.value().command_tag);
   }
 
   if (session->ShouldLogQueryComplete(elapsed_ms)) {
@@ -258,7 +259,7 @@ Result<bool> SessionCopyCoordinator::PullCopyOutChunk(
     ClearMetadata();
 
     if (!from_simple && !portal_name.empty()) {
-      session->MarkPortalCopyCompleted(portal_name, tag);
+      session->extended_reg_.MarkPortalCopyCompleted(portal_name, tag);
     }
     if (session->ShouldLogQueryComplete(elapsed_ms)) {
       session->LogQueryComplete(proto, sql, session->last_txn_id_, tag,

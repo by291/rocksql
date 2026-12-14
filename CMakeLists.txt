@@ -523,7 +523,7 @@ add_library(rocksql_server STATIC
   src/server/session.cpp
   src/server/session_txn.cpp
   src/server/plan_cache_manager.cpp
-  src/server/session_streaming.cpp
+  src/server/session_stream_runner.cpp
   src/server/session_utility.cpp
   src/server/metadata_lock_planner.cpp
   src/server/session_extended_state.cpp

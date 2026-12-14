@@ -63,7 +63,6 @@
 //     woken waiters always observe cleaned-up catalog state.
 // =============================================================================
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -83,18 +82,14 @@
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "notify/notification_broker.hpp"
-#include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "runtime/memory_pool.hpp"
 #include "server/copy/copy_executor.hpp"
 #include "server/copy/session_copy_coordinator.hpp"
-#include "server/mdl_extractor.hpp"
-#include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session_config.hpp"
 #include "server/session_extended_state.hpp"
+#include "server/session_stream_runner.hpp"
 #include "server/session_txn.hpp"
-#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
@@ -507,6 +502,7 @@ class Session {
 
  private:
   friend class ExtendedQueryRegistry;
+  friend class QueryStreamRunner;
   friend class SessionTxnController;
   friend class TxnStatementScope;
   friend class copy::CopyInSession;
@@ -579,16 +575,13 @@ class Session {
   [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
       uint64_t owner_id, const BoundStatement& bound,
       std::vector<MdlLockTarget>* out_seq_targets = nullptr);
-  [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
-  [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
-      bool chain, std::string_view reason);
-  [[nodiscard]] Result<QueryResult> ExecuteRollbackToSavepoint(
-      std::string_view name);
   [[nodiscard]] QueryResult ApplySessionCharacteristics(
       const ast::SetSessionCharacteristicsStmt& stmt) noexcept;
   [[nodiscard]] Result<QueryResult> ExecuteSetGuc(const ast::SetGucStmt& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteShowGuc(
       const ast::ShowGucStmt& stmt) const;
+  [[nodiscard]] Result<QueryResult> ExecuteListenUnlistenNotify(
+      const ast::Statement& stmt, bool fail_in_txn);
 
   [[nodiscard]] Status CheckSessionAliveAndIdleTimeout();
   void RefreshIdleInTxnTimer() noexcept;
@@ -634,32 +627,17 @@ class Session {
       const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
       bool* out_streamable, QueryResult* out_non_streaming,
       PointDirectSink* point_direct = nullptr);
-  [[nodiscard]] Result<SimpleStatementStart> StartNextSimpleStatementInternal(
-      ResultBatchSink* direct_point_sink,
-      StreamBatchStatus* direct_point_status);
-  enum class StreamPullOutcome {
-    YIELD_BATCH,
-    PORTAL_SUSPENDED,
-    STREAM_EOF,
-  };
 
-  // Shared streaming chunk-slice puller unifying Simple Query and Portal
-  // streaming loops with exact `max_rows` 1-chunk lookahead boundary check.
-  [[nodiscard]] Result<StreamPullOutcome> PullStreamingBatch(
-      StreamingQueryState* state, uint32_t max_rows, bool is_portal,
-      uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
+  using StreamPullOutcome = QueryStreamRunner::StreamPullOutcome;
 
   [[nodiscard]] Result<std::string> FinishStreamingState(
       StreamingQueryState* state);
   void AbortStreamingState(StreamingQueryState* state,
                            bool fail_in_txn) noexcept;
-  [[nodiscard]] Result<DrainedStreamPayload> DrainStreamingStateToChunks(
-      std::unique_ptr<StreamingQueryState> stream);
   [[nodiscard]] Status MaterializeSuspendedInTxnPortals(
       const std::string* skip_portal_name = nullptr);
   [[nodiscard]] Status MaterializeSuspendedIdlePortals(
       const std::string* skip_portal_name = nullptr);
-  [[nodiscard]] Status CloseAllStreamingPortals(bool abort_txns);
   void BeginStreamingStatementActivity(std::string_view sql_text);
   void EndStreamingStatementActivity() noexcept;
 
@@ -669,12 +647,8 @@ class Session {
       const ExecContext* exec_ctx = nullptr,
       PlanCacheState* plan_cache = nullptr);
 
-  void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
-  void AbortActiveCopy(bool fail_in_txn) noexcept;
   void FinalizeActiveCopyLifecycle(bool from_simple_stream,
                                    bool reset_simple_stream) noexcept;
-  void MarkPortalCopyCompleted(std::string_view portal_name,
-                               std::string_view command_tag) noexcept;
 
   [[nodiscard]] LogContext MakeLogContext(
       uint64_t query_id, const char* tier = nullptr) const noexcept;
@@ -701,7 +675,7 @@ class Session {
 
   // Reverse-Order Destruction Sequence (mirrors `~Session()`):
   //   `activity_` -> `notify_state_` -> `txn_ctrl_` -> `extended_reg_` ->
-  //   `simple_stream_` -> `copy_coord_`.
+  //   `stream_runner_` -> `copy_coord_`.
   // C++ destroys members in exact reverse order so wire COPY, streaming
   // executors, and portals always release `TxnIterator`s BEFORE `txn_ctrl_`
   // destroys `active_txn_`.
@@ -709,10 +683,10 @@ class Session {
   std::unique_ptr<SessionNotifyState> notify_state_;
   SessionTxnController txn_ctrl_;
   ExtendedQueryRegistry extended_reg_;
-  std::unique_ptr<SimpleQueryStream> simple_stream_;
+  QueryStreamRunner stream_runner_;
 
-  // Declared LAST so wire COPY sessions always tear down BEFORE `simple_stream_`,
-  // `extended_reg_`, and `txn_ctrl_` (`active_txn_`).
+  // Declared LAST so wire COPY sessions always tear down BEFORE
+  // `stream_runner_`, `extended_reg_`, and `txn_ctrl_` (`active_txn_`).
   copy::SessionCopyCoordinator copy_coord_;
 };
 

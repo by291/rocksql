@@ -5,13 +5,14 @@
 // Implements `Session`'s lifecycle, activity/timeout wrappers, Simple Query
 // execution loop, state-machine dispatch, and MVCC plan execution. Related
 // collaborator modules live in:
-//   - `src/server/session_txn.cpp`           (explicit txn, MDL, savepoints)
+//   - `src/server/session_txn.cpp`             (explicit txn, MDL, savepoints)
+//   - `src/server/session_extended_state.cpp`  (PostgreSQL v3 Extended Query)
+//   - `src/server/session_stream_runner.cpp`   (streaming & Simple Query runner)
 //   - `src/server/copy/session_copy_coordinator.cpp` (wire & file COPY)
-//   - `src/server/guc_registry.cpp`          (table-driven GUC SET/SHOW/RESET)
-//   - `src/server/metadata_lock_planner.cpp` (statement & closure MDL locking)
-//   - `src/server/plan_cache_manager.cpp`    (Generic/Custom/PSP plan caching)
-//   - `src/server/session_utility.cpp`       (DDL, ANALYZE, EXPLAIN)
-//   - `src/server/session_extended_state.cpp` (PostgreSQL v3 Extended Query)
+//   - `src/server/guc_registry.cpp`            (table-driven GUC SET/SHOW/RESET)
+//   - `src/server/metadata_lock_planner.cpp`   (statement & closure MDL locking)
+//   - `src/server/plan_cache_manager.cpp`      (Generic/Custom/PSP plan caching)
+//   - `src/server/session_utility.cpp`         (DDL, ANALYZE, EXPLAIN)
 // =============================================================================
 
 #include "server/session.hpp"
@@ -182,7 +183,8 @@ Session::Session(Database* db, SessionInitInfo init)
                 (db != nullptr && db->txn_manager() != nullptr)
                     ? db->txn_manager()->lock_manager()
                     : nullptr),
-      extended_reg_(this) {
+      extended_reg_(this),
+      stream_runner_(this) {
   if (db_ != nullptr && conn_id_ == 0 && db_->session_registry() != nullptr) {
     conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
   }
@@ -437,7 +439,7 @@ Session::~Session() {
   // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, unregister
   // from `NotificationBroker`, and unregister from `SessionRegistry` ONLY AFTER
   // locks are released cleanly.
-  AbortAndResetExplicitTxn("disconnect");
+  txn_ctrl_.AbortAndResetExplicitTxn(this, "disconnect");
   if (notify_state_ != nullptr) {
     notify_state_->Shutdown();
   }
@@ -600,24 +602,10 @@ void Session::EndStreamingStatementActivity() noexcept {
 void Session::FinalizeActiveCopyLifecycle(bool from_simple_stream,
                                           bool reset_simple_stream) noexcept {
   if (from_simple_stream) {
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      if (reset_simple_stream ||
-          simple_stream_->next_idx >= simple_stream_->stmts.size()) {
-        simple_stream_.reset();
-      }
-    }
+    stream_runner_.FinalizeSimpleStreamCopyLifecycle(reset_simple_stream);
   } else {
     extended_reg_.DisarmPortalExecActivityIfArmed();
   }
-}
-
-void Session::MarkPortalCopyCompleted(std::string_view portal_name,
-                                      std::string_view command_tag) noexcept {
-  extended_reg_.MarkPortalCopyCompleted(portal_name, command_tag);
 }
 
 // -----------------------------------------------------------------------------
@@ -729,12 +717,97 @@ Status Session::MaterializeSuspendedIdlePortals(
   return extended_reg_.MaterializeSuspendedIdlePortals(skip_portal_name);
 }
 
-Status Session::CloseAllStreamingPortals(bool abort_txns) {
-  return extended_reg_.CloseAllStreamingPortals(abort_txns);
+// -----------------------------------------------------------------------------
+// Streaming Query Facade Delegations (`QueryStreamRunner`)
+// -----------------------------------------------------------------------------
+
+Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
+    std::string_view sql, ResultBatchSink& first_batch_sink) {
+  return stream_runner_.ExecuteSimpleQueryFirstStep(sql, first_batch_sink);
 }
 
-void Session::AbortActiveCopy(bool fail_in_txn) noexcept {
-  copy_coord_.AbortActiveCopy(this, fail_in_txn);
+Status Session::BeginSimpleQueryStream(std::string_view sql) {
+  return stream_runner_.BeginSimpleQueryStream(sql);
+}
+
+Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
+  return stream_runner_.StartNextSimpleStatement();
+}
+
+Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
+  return stream_runner_.FetchNextSimpleBatch(sink);
+}
+
+void Session::AbortSimpleQueryStream() noexcept {
+  stream_runner_.AbortSimpleQueryStream();
+}
+
+WorkloadTier Session::ActiveStreamWorkloadTier() const noexcept {
+  return stream_runner_.ActiveStreamWorkloadTier();
+}
+
+Result<std::unique_ptr<StreamingQueryState>> Session::OpenStreamingQuery(
+    const ast::Statement& stmt, std::string_view sql,
+    const std::vector<LogicalType>* param_type_hints,
+    const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
+    bool* out_streamable, QueryResult* out_non_streaming,
+    PointDirectSink* point_direct) {
+  return stream_runner_.OpenStreamingQuery(
+      stmt, sql, param_type_hints, bound_params, plan_cache, out_streamable,
+      out_non_streaming, point_direct);
+}
+
+Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
+  return stream_runner_.FinishStreamingState(state);
+}
+
+void Session::AbortStreamingState(StreamingQueryState* state,
+                                  bool fail_in_txn) noexcept {
+  stream_runner_.AbortStreamingState(state, fail_in_txn);
+}
+
+Result<QueryResult> Session::ExecuteListenUnlistenNotify(
+    const ast::Statement& stmt, bool fail_in_txn) {
+  auto wrap_err = [&](Status st) -> Status {
+    return fail_in_txn ? FailInTxn(std::move(st)) : st;
+  };
+
+  if (stmt.kind == ast::StmtKind::LISTEN) {
+    const auto& listen_stmt = static_cast<const ast::ListenStmt&>(stmt);
+    if (Status st = ValidateNotifyChannel(listen_stmt.channel); !st.ok()) {
+      return wrap_err(std::move(st));
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyListen(listen_stmt.channel);
+    }
+    return QueryResult{.command_tag = "LISTEN"};
+  }
+
+  if (stmt.kind == ast::StmtKind::UNLISTEN) {
+    const auto& unlisten_stmt = static_cast<const ast::UnlistenStmt&>(stmt);
+    if (!unlisten_stmt.unlisten_all) {
+      if (Status st = ValidateNotifyChannel(unlisten_stmt.channel); !st.ok()) {
+        return wrap_err(std::move(st));
+      }
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyUnlisten(unlisten_stmt.channel,
+                                          unlisten_stmt.unlisten_all);
+    }
+    return QueryResult{.command_tag = "UNLISTEN"};
+  }
+
+  const auto& notify_stmt = static_cast<const ast::NotifyStmt&>(stmt);
+  if (Status st = ValidateNotifyChannel(notify_stmt.channel); !st.ok()) {
+    return wrap_err(std::move(st));
+  }
+  if (Status st = ValidateNotifyPayload(notify_stmt.payload); !st.ok()) {
+    return wrap_err(std::move(st));
+  }
+  if (notify_state_ != nullptr) {
+    notify_state_->StageOrApplyNotify(notify_stmt.channel, notify_stmt.payload);
+  }
+  return QueryResult{.command_tag = "NOTIFY"};
 }
 
 Status Session::FeedCopyInChunk(std::string_view bytes) {
@@ -756,23 +829,6 @@ Result<bool> Session::PullCopyOutChunk(std::string* out_bytes,
 
 void Session::AbortCopyOut(bool fail_in_txn) noexcept {
   copy_coord_.AbortCopyOut(this, fail_in_txn);
-}
-
-void Session::AbortAndResetExplicitTxn(std::string_view reason) {
-  txn_ctrl_.AbortAndResetExplicitTxn(this, reason);
-}
-
-Status Session::BeginChainedTxn(TxnCharacteristics chars) {
-  return txn_ctrl_.BeginChainedTxn(this, chars);
-}
-
-Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
-  return txn_ctrl_.ExecuteRollbackToSavepoint(this, name);
-}
-
-Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
-                                                    std::string_view reason) {
-  return txn_ctrl_.ExecuteAbortOrRollback(this, chain, reason);
 }
 
 Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
@@ -910,7 +966,7 @@ Result<QueryResult> Session::ExecuteInFailedTxnState(
   // (or raising `3B001` while remaining in `'E'` if the savepoint is missing).
   if (stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT) {
     const auto& rb_sp = static_cast<const ast::RollbackToSavepointStmt&>(stmt);
-    return ExecuteRollbackToSavepoint(rb_sp.name);
+    return txn_ctrl_.ExecuteRollbackToSavepoint(this, rb_sp.name);
   }
 
   // In PostgreSQL's `TBLOCK_ABORT` state, both `ROLLBACK` and `COMMIT` clean up
@@ -922,7 +978,8 @@ Result<QueryResult> Session::ExecuteInFailedTxnState(
     const bool chain = (stmt.kind == ast::StmtKind::COMMIT)
                            ? static_cast<const ast::CommitStmt&>(stmt).chain
                            : static_cast<const ast::RollbackStmt&>(stmt).chain;
-    return ExecuteAbortOrRollback(chain, chain ? "abort_chain" : "rollback");
+    return txn_ctrl_.ExecuteAbortOrRollback(this, chain,
+                                            chain ? "abort_chain" : "rollback");
   }
 
   return Status::Error(
@@ -948,7 +1005,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
                            ? static_cast<const ast::CommitStmt&>(stmt).chain
                            : static_cast<const ast::RollbackStmt&>(stmt).chain;
     if (!chain) {
-      if (Status close_st = CloseAllStreamingPortals(/*abort_txns=*/false);
+      if (Status close_st =
+              extended_reg_.CloseAllStreamingPortals(/*abort_txns=*/false);
           !close_st.ok()) {
         return close_st;
       }
@@ -1026,44 +1084,10 @@ Result<QueryResult> Session::ExecuteInIdleState(
     return ExecuteShowGuc(static_cast<const ast::ShowGucStmt&>(stmt));
   }
 
-  if (stmt.kind == ast::StmtKind::LISTEN) {
-    const auto& listen_stmt = static_cast<const ast::ListenStmt&>(stmt);
-    if (Status st = ValidateNotifyChannel(listen_stmt.channel); !st.ok()) {
-      return st;
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyListen(listen_stmt.channel);
-    }
-    return QueryResult{.command_tag = "LISTEN"};
-  }
-
-  if (stmt.kind == ast::StmtKind::UNLISTEN) {
-    const auto& unlisten_stmt = static_cast<const ast::UnlistenStmt&>(stmt);
-    if (!unlisten_stmt.unlisten_all) {
-      if (Status st = ValidateNotifyChannel(unlisten_stmt.channel); !st.ok()) {
-        return st;
-      }
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyUnlisten(unlisten_stmt.channel,
-                                          unlisten_stmt.unlisten_all);
-    }
-    return QueryResult{.command_tag = "UNLISTEN"};
-  }
-
-  if (stmt.kind == ast::StmtKind::NOTIFY) {
-    const auto& notify_stmt = static_cast<const ast::NotifyStmt&>(stmt);
-    if (Status st = ValidateNotifyChannel(notify_stmt.channel); !st.ok()) {
-      return st;
-    }
-    if (Status st = ValidateNotifyPayload(notify_stmt.payload); !st.ok()) {
-      return st;
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyNotify(notify_stmt.channel,
-                                        notify_stmt.payload);
-    }
-    return QueryResult{.command_tag = "NOTIFY"};
+  if (stmt.kind == ast::StmtKind::LISTEN ||
+      stmt.kind == ast::StmtKind::UNLISTEN ||
+      stmt.kind == ast::StmtKind::NOTIFY) {
+    return ExecuteListenUnlistenNotify(stmt, /*fail_in_txn=*/false);
   }
 
   // ---------------------------------------------------------------------------
@@ -1202,8 +1226,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   if (stmt.kind == ast::StmtKind::ROLLBACK) {
     const auto& rb_stmt = static_cast<const ast::RollbackStmt&>(stmt);
-    return ExecuteAbortOrRollback(
-        rb_stmt.chain, rb_stmt.chain ? "rollback_chain" : "rollback");
+    return txn_ctrl_.ExecuteAbortOrRollback(
+        this, rb_stmt.chain, rb_stmt.chain ? "rollback_chain" : "rollback");
   }
 
   if (stmt.kind == ast::StmtKind::COMMIT) {
@@ -1213,7 +1237,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   if (stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT) {
     const auto& rb_sp = static_cast<const ast::RollbackToSavepointStmt&>(stmt);
-    return ExecuteRollbackToSavepoint(rb_sp.name);
+    return txn_ctrl_.ExecuteRollbackToSavepoint(this, rb_sp.name);
   }
 
   // Drain and close any suspended `IN_TXN` streaming portals BEFORE running any
@@ -1262,44 +1286,10 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   // Transactional `LISTEN` / `UNLISTEN` / `NOTIFY` inside `IN_TXN` (permitted
   // in `READ ONLY` transactions, staged until `COMMIT`, and savepoint-aware).
-  if (stmt.kind == ast::StmtKind::LISTEN) {
-    const auto& listen_stmt = static_cast<const ast::ListenStmt&>(stmt);
-    if (Status st = ValidateNotifyChannel(listen_stmt.channel); !st.ok()) {
-      return FailInTxn(std::move(st));
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyListen(listen_stmt.channel);
-    }
-    return QueryResult{.command_tag = "LISTEN"};
-  }
-
-  if (stmt.kind == ast::StmtKind::UNLISTEN) {
-    const auto& unlisten_stmt = static_cast<const ast::UnlistenStmt&>(stmt);
-    if (!unlisten_stmt.unlisten_all) {
-      if (Status st = ValidateNotifyChannel(unlisten_stmt.channel); !st.ok()) {
-        return FailInTxn(std::move(st));
-      }
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyUnlisten(unlisten_stmt.channel,
-                                          unlisten_stmt.unlisten_all);
-    }
-    return QueryResult{.command_tag = "UNLISTEN"};
-  }
-
-  if (stmt.kind == ast::StmtKind::NOTIFY) {
-    const auto& notify_stmt = static_cast<const ast::NotifyStmt&>(stmt);
-    if (Status st = ValidateNotifyChannel(notify_stmt.channel); !st.ok()) {
-      return FailInTxn(std::move(st));
-    }
-    if (Status st = ValidateNotifyPayload(notify_stmt.payload); !st.ok()) {
-      return FailInTxn(std::move(st));
-    }
-    if (notify_state_ != nullptr) {
-      notify_state_->StageOrApplyNotify(notify_stmt.channel,
-                                        notify_stmt.payload);
-    }
-    return QueryResult{.command_tag = "NOTIFY"};
+  if (stmt.kind == ast::StmtKind::LISTEN ||
+      stmt.kind == ast::StmtKind::UNLISTEN ||
+      stmt.kind == ast::StmtKind::NOTIFY) {
+    return ExecuteListenUnlistenNotify(stmt, /*fail_in_txn=*/true);
   }
 
   // ---------------------------------------------------------------------------

@@ -600,9 +600,9 @@ void SessionTxnController::AbortAndResetExplicitTxn(Session* session,
   // and all streaming portals (both `IN_TXN` and `IDLE`) strictly BEFORE
   // aborting/destroying `active_txn_` so zero `TxnIterator`s outlive their
   // owning `Transaction`.
-  session->AbortActiveCopy(/*fail_in_txn=*/false);
-  session->AbortSimpleQueryStream();
-  (void)session->CloseAllStreamingPortals(/*abort_txns=*/true);
+  session->copy_coord_.AbortActiveCopy(session, /*fail_in_txn=*/false);
+  session->stream_runner_.AbortSimpleQueryStream();
+  (void)session->extended_reg_.CloseAllStreamingPortals(/*abort_txns=*/true);
 
   if (active_txn_) {
     const uint64_t txn_id = active_txn_->txn_id();
@@ -728,7 +728,8 @@ Result<QueryResult> SessionTxnController::ExecuteCommitExplicitTxn(
   // Close and finalize any suspended `IN_TXN` streaming portals (releasing
   // all open `TxnIterator`s and committing their statement locks/writes)
   // strictly BEFORE `TxnManager::Commit()` runs.
-  if (Status close_st = session->CloseAllStreamingPortals(/*abort_txns=*/false);
+  if (Status close_st =
+          session->extended_reg_.CloseAllStreamingPortals(/*abort_txns=*/false);
       !close_st.ok()) {
     AbortAndResetExplicitTxn(session, "commit_failed");
     return close_st;

@@ -1067,8 +1067,8 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
       return err;
     };
 
-    auto pull_res = s->PullStreamingBatch(st, max_rows, /*is_portal=*/true,
-                                          &fetched_so_far, sink);
+    auto pull_res = s->stream_runner_.PullStreamingBatch(
+        st, max_rows, /*is_portal=*/true, &fetched_so_far, sink);
     if (!pull_res.ok()) {
       return fail_portal_stream(pull_res.status());
     }
@@ -1198,7 +1198,7 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
 void ExtendedQueryRegistry::AbortActivePortalExecute(
     const std::string& portal_name) noexcept {
   if (session_->copy_coord_.HasActivePortalCopy(portal_name)) {
-    session_->AbortActiveCopy(/*fail_in_txn=*/false);
+    session_->copy_coord_.AbortActiveCopy(session_, /*fail_in_txn=*/false);
   }
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     if (it->second.stream != nullptr) {
@@ -1370,7 +1370,8 @@ Status ExtendedQueryRegistry::MaterializePortalStream(
   // `AbortForTermination()` clears `portals_` mid-cleanup, `stream` remains
   // valid for the duration of teardown and we never dereference a freed Portal.
   std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
-  auto drained_res = session_->DrainStreamingStateToChunks(std::move(stream));
+  auto drained_res =
+      session_->stream_runner_.DrainStreamingStateToChunks(std::move(stream));
   if (!drained_res.ok()) {
     Status err = drained_res.status();
     // Re-lookup `portal_name` because `ADMIN_SHUTDOWN` may have triggered

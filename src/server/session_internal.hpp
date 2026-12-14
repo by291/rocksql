@@ -6,12 +6,14 @@
 //
 // Declares internal helpers shared strictly across the `Session` implementation
 // translation units in `src/server/`:
-//   - `session.cpp`              (core state machine, txn lifecycle, query exec)
+//   - `session.cpp`              (thin facade, activity wrappers, query exec)
+//   - `session_txn.cpp`          (explicit txn, MDL, savepoints, timeouts)
+//   - `session_extended_state.cpp` (PostgreSQL v3 Extended Query & plan LRU)
+//   - `session_stream_runner.cpp`  (streaming query core & Simple Query stream)
 //   - `guc_registry.cpp`         (table-driven GUC registry)
 //   - `metadata_lock_planner.cpp`(statement & closure MDL acquisition)
 //   - `plan_cache_manager.cpp`   (Generic/Custom/PSP plan caching)
 //   - `session_utility.cpp`      (DDL bridges, ANALYZE, EXPLAIN)
-//   - `session_extended_state.cpp` (PostgreSQL v3 Extended Query)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/server/session.hpp` or any file

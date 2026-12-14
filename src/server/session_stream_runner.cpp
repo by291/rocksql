@@ -1,21 +1,21 @@
 // =============================================================================
-// server/session_streaming.cpp — Streaming Query & Portal Lifecycle Helpers
+// server/session_stream_runner.cpp — Streaming Query & Simple Query Runner
 // =============================================================================
 //
-// Implements incremental pull-based query streaming shared by Extended Query
-// suspended `Portal`s and Simple Query batch streaming (`PgConnection`):
-//   - `OpenStreamingQuery`, `PullStreamingBatch`, `FinishStreamingState`,
-//     `AbortStreamingState`
-//   - `CloseOrAbortPortalStream`, `MaterializePortalStream`,
-//     `MaterializeSuspendedInTxnPortals`, `MaterializeSuspendedIdlePortals`,
-//     `CloseAllStreamingPortals`
-//   - `ExecuteSimpleQueryFirstStep`, `BeginSimpleQueryStream`,
-//     `StartNextSimpleStatement`, `FetchNextSimpleBatch`,
-//     `AbortSimpleQueryStream`
+// Implements `QueryStreamRunner`:
+//   - Shared pull-based streaming execution engine (`OpenStreamingQuery`,
+//     `PullStreamingBatch`, `FinishStreamingState`, `AbortStreamingState`,
+//     `DrainStreamingStateToChunks`) used by both Simple Query batch streaming
+//     (`PgConnection`) and suspended Extended Query `Portal`s.
+//   - Protocol-agnostic Simple Query streaming (`ExecuteSimpleQueryFirstStep`,
+//     `BeginSimpleQueryStream`, `StartNextSimpleStatement`,
+//     `FetchNextSimpleBatch`, `AbortSimpleQueryStream`,
+//     `ActiveStreamWorkloadTier`, `FinalizeSimpleStreamCopyLifecycle`).
+//   - Shared `session_detail::MaterializeRowsToChunks` and
+//     `session_detail::StreamWorkloadTier` helpers.
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "server/session_stream_runner.hpp"
 
 #include <fmt/format.h>
 
@@ -23,7 +23,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,7 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
@@ -45,22 +43,30 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "server/session.hpp"
+#include "server/session_internal.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 
+QueryStreamRunner::QueryStreamRunner(Session* session) noexcept
+    : session_(session) {}
+
+QueryStreamRunner::~QueryStreamRunner() = default;
+
 // =============================================================================
-// Streaming Query & Portal Lifecycle Helpers
+// Shared Streaming Execution Core
 // =============================================================================
 
-Result<std::unique_ptr<Session::StreamingQueryState>>
-Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
-                            const std::vector<LogicalType>* param_type_hints,
-                            const std::vector<Value>* bound_params,
-                            PlanCacheState* plan_cache, bool* out_streamable,
-                            QueryResult* out_non_streaming,
-                            PointDirectSink* point_direct) {
+Result<std::unique_ptr<StreamingQueryState>>
+QueryStreamRunner::OpenStreamingQuery(
+    const ast::Statement& stmt, std::string_view sql,
+    const std::vector<LogicalType>* param_type_hints,
+    const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
+    bool* out_streamable, QueryResult* out_non_streaming,
+    PointDirectSink* point_direct) {
+  Session* const s = session_;
   *out_streamable = false;
 
   const bool candidate_kind = (stmt.kind == ast::StmtKind::SELECT ||
@@ -68,11 +74,12 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                                stmt.kind == ast::StmtKind::UPDATE ||
                                stmt.kind == ast::StmtKind::DELETE);
 
-  if (txn_state() == TxnState::FAILED_TXN || !candidate_kind) {
-    ExecContext exec_ctx = BuildExecContext();
+  if (s->txn_state() == Session::TxnState::FAILED_TXN || !candidate_kind) {
+    ExecContext exec_ctx = s->BuildExecContext();
     exec_ctx.config.params = bound_params;
 
-    auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
+    auto res =
+        s->ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
     if (!res.ok()) {
       return res.status();
     }
@@ -82,29 +89,29 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     return std::unique_ptr<StreamingQueryState>{};
   }
 
-  Catalog* catalog = db_->catalog();
+  Catalog* catalog = s->db_->catalog();
 
-  const bool is_idle = (txn_state() == TxnState::IDLE);
+  const bool is_idle = (s->txn_state() == Session::TxnState::IDLE);
 
   // Drain any other suspended portals BEFORE acquiring MDL / `BeginStatement`
   // so `active_iterators_ == 0` and no same-session locks conflict.
   if (is_idle) {
-    if (Status mat_st = MaterializeSuspendedIdlePortals(); !mat_st.ok()) {
+    if (Status mat_st = s->MaterializeSuspendedIdlePortals(); !mat_st.ok()) {
       return mat_st;
     }
   } else {
-    if (active_txn() == nullptr) {
-      txn_ctrl_.set_txn_state(TxnState::FAILED_TXN);
+    if (s->active_txn() == nullptr) {
+      s->txn_ctrl_.set_txn_state(Session::TxnState::FAILED_TXN);
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session missing active transaction");
     }
-    if (Status mat_st = MaterializeSuspendedInTxnPortals(); !mat_st.ok()) {
+    if (Status mat_st = s->MaterializeSuspendedInTxnPortals(); !mat_st.ok()) {
       return mat_st;
     }
   }
 
   auto scope_res =
-      TxnStatementScope::BeginForStatement(this, stmt,
+      TxnStatementScope::BeginForStatement(s, stmt,
                                            TxnScopeOptions{
                                                .is_ddl = false,
                                                .allow_lock_free_admin = is_idle,
@@ -116,10 +123,10 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   }
   TxnStatementScope scope = std::move(scope_res).value();
 
-  ExecContext temp_ctx = BuildExecContext();
+  ExecContext temp_ctx = s->BuildExecContext();
   temp_ctx.config.params = bound_params;
 
-  auto prepared_res = PreparePlanForExecution(
+  auto prepared_res = s->PreparePlanForExecution(
       stmt, scope.txn(), param_type_hints, &temp_ctx, plan_cache);
   if (!prepared_res.ok()) {
     return scope.Fail(prepared_res.status());
@@ -138,8 +145,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     temp_ctx.config.stmt_start_pg_usecs = now_usecs;
     temp_ctx.config.max_parallel_workers = 0;
 
-    if (activity_ != nullptr) {
-      activity_->SetWorkloadTier("L0_OLTP");
+    if (s->activity_ != nullptr) {
+      s->activity_->SetWorkloadTier("L0_OLTP");
     }
 
     std::vector<Value> row;
@@ -159,7 +166,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     if (point_direct != nullptr && point_direct->sink != nullptr) {
       if (found) {
         point_direct->sink->ConsumeSingleRow(
-            row, config_.effective().timezone_spec.get());
+            row, s->config_.effective().timezone_spec.get());
       }
       point_direct->sink->OnCommandComplete(tag);
       if (point_direct->rows_fetched_out != nullptr) {
@@ -262,7 +269,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     Status err = exec_res.status();
     AbortStreamingState(state.get(), /*fail_in_txn=*/!is_idle);
     if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
+      s->AbortForTermination();
     }
     return err;
   }
@@ -274,7 +281,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   if (Status dep_st = state->executor->ExecuteDependencies(); !dep_st.ok()) {
     AbortStreamingState(state.get(), /*fail_in_txn=*/!is_idle);
     if (dep_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
+      s->AbortForTermination();
     }
     return dep_st;
   }
@@ -283,7 +290,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   return state;
 }
 
-Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
+Result<std::string> QueryStreamRunner::FinishStreamingState(
+    StreamingQueryState* state) {
   if (state == nullptr) {
     return std::string{};
   }
@@ -316,8 +324,8 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   return command_tag;
 }
 
-void Session::AbortStreamingState(StreamingQueryState* state,
-                                  bool fail_in_txn) noexcept {
+void QueryStreamRunner::AbortStreamingState(StreamingQueryState* state,
+                                            bool fail_in_txn) noexcept {
   if (state == nullptr) {
     return;
   }
@@ -336,12 +344,13 @@ void Session::AbortStreamingState(StreamingQueryState* state,
   }
 }
 
-Result<DrainedStreamPayload> Session::DrainStreamingStateToChunks(
+Result<DrainedStreamPayload> QueryStreamRunner::DrainStreamingStateToChunks(
     std::unique_ptr<StreamingQueryState> stream) {
   if (stream == nullptr) {
     return DrainedStreamPayload{};
   }
 
+  Session* const s = session_;
   StreamingQueryState* st = stream.get();
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
@@ -359,7 +368,7 @@ Result<DrainedStreamPayload> Session::DrainStreamingStateToChunks(
   }
 
   RootMemoryPool* const root_pool =
-      (db_ != nullptr) ? db_->memory_pool() : nullptr;
+      (s->db_ != nullptr) ? s->db_->memory_pool() : nullptr;
   const std::shared_ptr<ExecContext> exec_ctx =
       (st->executor != nullptr) ? st->executor->shared_exec_ctx() : nullptr;
   const MemoryClass portal_mem_class = (exec_ctx != nullptr)
@@ -464,7 +473,7 @@ Result<DrainedStreamPayload> Session::DrainStreamingStateToChunks(
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
+        s->AbortForTermination();
       }
       return err;
     }
@@ -504,12 +513,15 @@ Result<DrainedStreamPayload> Session::DrainStreamingStateToChunks(
 // Shared Streaming Batch Pull Engine (Simple Query + Extended Query Portals)
 // =============================================================================
 
-Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
-    StreamingQueryState* state, uint32_t max_rows, bool is_portal,
-    uint64_t* rows_fetched_this_execute, ResultBatchSink& sink) {
+Result<QueryStreamRunner::StreamPullOutcome>
+QueryStreamRunner::PullStreamingBatch(StreamingQueryState* state,
+                                      uint32_t max_rows, bool is_portal,
+                                      uint64_t* rows_fetched_this_execute,
+                                      ResultBatchSink& sink) {
   uint64_t fetched_so_far =
       (rows_fetched_this_execute != nullptr) ? *rows_fetched_this_execute : 0;
-  const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
+  const TimeZoneSpec* const tz =
+      session_->config_.effective().timezone_spec.get();
 
   while (!sink.ShouldYieldBatch() &&
          (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
@@ -641,19 +653,34 @@ WorkloadTier StreamWorkloadTier(const StreamingQueryState* state) noexcept {
 
 }  // namespace session_detail
 
-WorkloadTier Session::ActiveStreamWorkloadTier() const noexcept {
+WorkloadTier QueryStreamRunner::ActiveStreamWorkloadTier() const noexcept {
   if (simple_stream_ != nullptr && simple_stream_->active_stmt != nullptr) {
     return session_detail::StreamWorkloadTier(
         simple_stream_->active_stmt.get());
   }
-  return extended_reg_.MaxActivePortalWorkloadTier();
+  return session_->extended_reg_.MaxActivePortalWorkloadTier();
+}
+
+void QueryStreamRunner::FinalizeSimpleStreamCopyLifecycle(
+    bool reset_simple_stream) noexcept {
+  if (simple_stream_ == nullptr) {
+    return;
+  }
+  if (simple_stream_->stmt_activity_armed) {
+    session_->EndStreamingStatementActivity();
+    simple_stream_->stmt_activity_armed = false;
+  }
+  if (reset_simple_stream ||
+      simple_stream_->next_idx >= simple_stream_->stmts.size()) {
+    simple_stream_.reset();
+  }
 }
 
 // =============================================================================
 // Protocol-Agnostic Streaming Simple Query API
 // =============================================================================
 
-Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
+Result<SimpleFirstStepResult> QueryStreamRunner::ExecuteSimpleQueryFirstStep(
     std::string_view sql, ResultBatchSink& first_batch_sink) {
   if (Status begin_st = BeginSimpleQueryStream(sql); !begin_st.ok()) {
     return begin_st;
@@ -686,9 +713,9 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   }
 
   // For streamable `SELECT` / `DML RETURNING`, pull and push the first bounded
-  // batch into `first_batch_sink` inside the exact same `CooperativeScheduler` hop. Any
-  // immediate error (`SELECT 1 / 0`) propagates out BEFORE `PgConnection`
-  // writes `'T'`, preserving wire error deferral identically.
+  // batch into `first_batch_sink` inside the exact same `CooperativeScheduler`
+  // hop. Any immediate error (`SELECT 1 / 0`) propagates out BEFORE
+  // `PgConnection` writes `'T'`, preserving wire error deferral identically.
   if (out.is_streaming) {
     auto batch_res = FetchNextSimpleBatch(first_batch_sink);
     if (!batch_res.ok()) {
@@ -700,36 +727,37 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   return out;
 }
 
-Status Session::BeginSimpleQueryStream(std::string_view sql) {
+Status QueryStreamRunner::BeginSimpleQueryStream(std::string_view sql) {
+  Session* const s = session_;
   AbortSimpleQueryStream();
 
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(
-      active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
+  s->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(
+      s->active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
 
-  if (db_ == nullptr || db_->catalog() == nullptr ||
-      db_->txn_manager() == nullptr) {
+  if (s->db_ == nullptr || s->db_->catalog() == nullptr ||
+      s->db_->txn_manager() == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::BeginSimpleQueryStream called on uninitialized Database");
   }
 
-  last_txn_id_ = active_txn_id();
+  s->last_txn_id_ = s->active_txn_id();
 
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    LogQueryError("simple", sql, last_txn_id_, alive_st, 0.0);
+  if (Status alive_st = s->CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    s->LogQueryError("simple", sql, s->last_txn_id_, alive_st, 0.0);
     return alive_st;
   }
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
-    Status err = HandleParseError(parsed_res.status());
-    if (activity_) {
-      activity_->UpdateStateAndQuery(IdleStateName(), sql,
-                                     /*update_query_start=*/true);
+    Status err = s->HandleParseError(parsed_res.status());
+    if (s->activity_) {
+      s->activity_->UpdateStateAndQuery(s->IdleStateName(), sql,
+                                        /*update_query_start=*/true);
     }
-    RefreshIdleInTxnTimer();
-    LogQueryError("simple", sql, last_txn_id_, err, 0.0);
+    s->RefreshIdleInTxnTimer();
+    s->LogQueryError("simple", sql, s->last_txn_id_, err, 0.0);
     return err;
   }
 
@@ -740,23 +768,25 @@ Status Session::BeginSimpleQueryStream(std::string_view sql) {
   stream->batch_started_at = std::chrono::steady_clock::now();
 
   if (stream->stmts.empty()) {
-    RefreshIdleInTxnTimer();
+    s->RefreshIdleInTxnTimer();
   }
 
   simple_stream_ = std::move(stream);
   return Status::Ok();
 }
 
-Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
+Result<SimpleStatementStart> QueryStreamRunner::StartNextSimpleStatement() {
   return StartNextSimpleStatementInternal(/*direct_point_sink=*/nullptr,
                                           /*direct_point_status=*/nullptr);
 }
 
-Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
+Result<SimpleStatementStart>
+QueryStreamRunner::StartNextSimpleStatementInternal(
     ResultBatchSink* direct_point_sink,
     StreamBatchStatus* direct_point_status) {
-  ScopedLogContext log_ctx_guard(MakeLogContext(
-      active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
+  Session* const s = session_;
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(
+      s->active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
 
   if (simple_stream_ == nullptr) {
     return SimpleStatementStart{.done = true};
@@ -773,17 +803,17 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
     return SimpleStatementStart{.done = true};
   }
 
-  // Copy `sql` and `stmt_started_at` locally BEFORE any helper that may call
-  // `AbortForTermination()` (which runs `AbortSimpleQueryStream()` and frees
-  // `*simple_stream_`), preventing heap-use-after-free in error logging.
+  // Copy `sql` locally BEFORE any helper that may call `AbortForTermination()`
+  // (which runs `AbortSimpleQueryStream()` and frees `*simple_stream_`),
+  // preventing heap-use-after-free in error logging.
   const std::string sql = sq.sql;
 
-  if (activity_ && activity_->IsTerminated()) {
-    AbortForTermination();
+  if (s->activity_ && s->activity_->IsTerminated()) {
+    s->AbortForTermination();
     Status err =
         Status::Error(SqlState::ADMIN_SHUTDOWN,
                       "terminating connection due to administrator command");
-    LogQueryError("simple", sql, last_txn_id_, err, 0.0);
+    s->LogQueryError("simple", sql, s->last_txn_id_, err, 0.0);
     simple_stream_.reset();
     return err;
   }
@@ -793,7 +823,7 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   const auto stmt_started_at = std::chrono::steady_clock::now();
   sq.stmt_started_at = stmt_started_at;
 
-  BeginStreamingStatementActivity(sql);
+  s->BeginStreamingStatementActivity(sql);
   sq.stmt_activity_armed = true;
 
   auto elapsed_ms = [&stmt_started_at]() {
@@ -803,19 +833,13 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   };
 
   auto fail_stmt = [&](Status err) -> Status {
-    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      simple_stream_.reset();
-    }
+    s->LogQueryError("simple", sql, s->last_txn_id_, err, elapsed_ms());
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/true);
     return err;
   };
 
   if (stmt_ptr == nullptr) {
-    return fail_stmt(FailInTxn(Status::Error(
+    return fail_stmt(s->FailInTxn(Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::StartNextSimpleStatement encountered null AST")));
   }
@@ -827,8 +851,8 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   if (stmt_ptr->kind == ast::StmtKind::COPY) {
     const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*stmt_ptr);
     if (!copy_stmt.filename.has_value()) {
-      auto start_res = copy_coord_.StartWireCopy(
-          this, copy_stmt, sql, /*from_simple_stream=*/true,
+      auto start_res = s->copy_coord_.StartWireCopy(
+          s, copy_stmt, sql, /*from_simple_stream=*/true,
           /*portal_name=*/"", stmt_started_at);
       if (!start_res.ok()) {
         return fail_stmt(start_res.status());
@@ -865,20 +889,14 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
 
   if (point_direct.executed) {
     const double ms = elapsed_ms();
-    if (ShouldLogQueryComplete(ms)) {
-      LogQueryComplete("simple", sql, last_txn_id_, point_tag, point_rows, ms);
+    if (s->ShouldLogQueryComplete(ms)) {
+      s->LogQueryComplete("simple", sql, s->last_txn_id_, point_tag, point_rows,
+                          ms);
     }
-    bool more_stmts = false;
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      more_stmts = (simple_stream_->next_idx < simple_stream_->stmts.size());
-      if (!more_stmts) {
-        simple_stream_.reset();
-      }
-    }
+    const bool more_stmts =
+        (simple_stream_ != nullptr &&
+         simple_stream_->next_idx < simple_stream_->stmts.size());
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
 
     if (direct_point_status != nullptr) {
       direct_point_status->finished = true;
@@ -893,23 +911,16 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
 
   if (!is_streamable) {
     const double ms = elapsed_ms();
-    if (ShouldLogQueryComplete(ms)) {
+    if (s->ShouldLogQueryComplete(ms)) {
       const uint64_t n = non_streaming.TotalRowCount();
       const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
-      LogQueryComplete("simple", sql, last_txn_id_, non_streaming.command_tag,
-                       rows, ms);
+      s->LogQueryComplete("simple", sql, s->last_txn_id_,
+                          non_streaming.command_tag, rows, ms);
     }
-    bool more_stmts = false;
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      more_stmts = (simple_stream_->next_idx < simple_stream_->stmts.size());
-      if (!more_stmts) {
-        simple_stream_.reset();
-      }
-    }
+    const bool more_stmts =
+        (simple_stream_ != nullptr &&
+         simple_stream_->next_idx < simple_stream_->stmts.size());
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
 
     SimpleStatementStart out;
     out.is_streaming = false;
@@ -933,9 +944,11 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   return out;
 }
 
-Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
-  ScopedLogContext log_ctx_guard(MakeLogContext(
-      active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
+Result<StreamBatchStatus> QueryStreamRunner::FetchNextSimpleBatch(
+    ResultBatchSink& sink) {
+  Session* const s = session_;
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(
+      s->active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
 
   if (simple_stream_ == nullptr || simple_stream_->active_stmt == nullptr) {
     return StreamBatchStatus{.finished = true};
@@ -961,21 +974,15 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
                         /*fail_in_txn=*/!owned_st->is_idle_autocommit());
     owned_st.reset();
     if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
+      s->AbortForTermination();
     }
-    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      simple_stream_.reset();
-    }
+    s->LogQueryError("simple", sql, s->last_txn_id_, err, elapsed_ms());
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/true);
     return err;
   };
 
   if (st->is_point_result) {
-    const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
+    const TimeZoneSpec* const tz = s->config_.effective().timezone_spec.get();
     const uint64_t total_rows = st->total_rows_emitted;
     const std::string tag = st->point_command_tag;
     if (st->point_row.has_value()) {
@@ -985,18 +992,10 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
     sink.OnCommandComplete(tag);
 
     const double ms = elapsed_ms();
-    if (ShouldLogQueryComplete(ms)) {
-      LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
+    if (s->ShouldLogQueryComplete(ms)) {
+      s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows, ms);
     }
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
-        simple_stream_.reset();
-      }
-    }
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
     return StreamBatchStatus{.finished = true};
   }
 
@@ -1017,14 +1016,8 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
   owned_st.reset();
   if (!fin_res.ok()) {
     Status err = fin_res.status();
-    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
-    if (simple_stream_ != nullptr) {
-      if (simple_stream_->stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        simple_stream_->stmt_activity_armed = false;
-      }
-      simple_stream_.reset();
-    }
+    s->LogQueryError("simple", sql, s->last_txn_id_, err, elapsed_ms());
+    FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/true);
     return err;
   }
 
@@ -1032,25 +1025,17 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
   sink.OnCommandComplete(tag);
 
   const double ms = elapsed_ms();
-  if (ShouldLogQueryComplete(ms)) {
-    LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
+  if (s->ShouldLogQueryComplete(ms)) {
+    s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows, ms);
   }
-  if (simple_stream_ != nullptr) {
-    if (simple_stream_->stmt_activity_armed) {
-      EndStreamingStatementActivity();
-      simple_stream_->stmt_activity_armed = false;
-    }
-    if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
-      simple_stream_.reset();
-    }
-  }
+  FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
 
   return StreamBatchStatus{.finished = true};
 }
 
-void Session::AbortSimpleQueryStream() noexcept {
-  if (copy_coord_.HasActiveSimpleCopy()) {
-    AbortActiveCopy(/*fail_in_txn=*/false);
+void QueryStreamRunner::AbortSimpleQueryStream() noexcept {
+  if (session_->copy_coord_.HasActiveSimpleCopy()) {
+    session_->copy_coord_.AbortActiveCopy(session_, /*fail_in_txn=*/false);
   }
   if (simple_stream_ == nullptr) {
     return;
@@ -1061,11 +1046,7 @@ void Session::AbortSimpleQueryStream() noexcept {
                         /*fail_in_txn=*/false);
     simple_stream_->active_stmt.reset();
   }
-  if (simple_stream_->stmt_activity_armed) {
-    EndStreamingStatementActivity();
-    simple_stream_->stmt_activity_armed = false;
-  }
-  simple_stream_.reset();
+  FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/true);
 }
 
 }  // namespace rocksql

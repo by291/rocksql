@@ -949,9 +949,9 @@ struct CopyOutSession::Impl {
     }
 
     uint64_t batch_rows = 0;
-    auto pull_res =
-        session->PullStreamingBatch(stream_state.get(), /*max_rows=*/0,
-                                    /*is_portal=*/false, &batch_rows, sink);
+    auto pull_res = session->stream_runner_.PullStreamingBatch(
+        stream_state.get(), /*max_rows=*/0, /*is_portal=*/false, &batch_rows,
+        sink);
     if (!sink_err.ok()) {
       return sink_err;
     }
