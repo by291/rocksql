@@ -2082,9 +2082,10 @@ TEST(OltpFastPathTest,
   EXPECT_EQ(cache.total_custom_executions, 0u);
   EXPECT_EQ(cache.total_invalidations, 0u);
 
-  // 3. Negative control: a `REPEATABLE READ` historical snapshot predating a
-  //    subsequent DDL must STILL bypass shared `PlanCacheState` without mutating
-  //    counters or invalidating the cache.
+  // 3. A default `REPEATABLE READ` snapshot predating an UNRELATED DDL also
+  //    sees identical referenced-table epochs in both its snapshot and the
+  //    latest committed catalog, so it stays on the cached fast path with zero
+  //    invalidations.
   {
     auto t_rr = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                          AccessMode::READ_ONLY);
@@ -2100,12 +2101,67 @@ TEST(OltpFastPathTest,
         db->catalog(), mdl_planner, make_mdl_ctx(t_rr.get()), sess_cfg,
         del_stmt, t_rr.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
     ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
-    EXPECT_NE(plan_res.value().physical_plan.get(), cached_phys_ptr.get());
+    EXPECT_EQ(plan_res.value().physical_plan.get(), cached_phys_ptr.get());
     db->txn_manager()->Abort(t_rr.get());
   }
-  EXPECT_EQ(cache.total_generic_executions, 2u);
+  EXPECT_EQ(cache.total_generic_executions, 3u);
   EXPECT_EQ(cache.total_custom_executions, 0u);
   EXPECT_EQ(cache.total_invalidations, 0u);
+
+  // 4. Negative control: when the REFERENCED table itself is altered, an older
+  //    `REPEATABLE READ` snapshot bypasses shared `PlanCacheState` completely
+  //    (neither bumping counters nor invalidating/clobbering cache), both
+  //    before and after a current transaction refreshes the cached plan.
+  {
+    auto t_rr_old = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                             AccessMode::READ_ONLY);
+    ASSERT_NE(t_rr_old, nullptr);
+
+    ASSERT_TRUE(
+        ddl_sess->Execute("ALTER TABLE target_t ADD COLUMN extra INT").ok());
+    ASSERT_TRUE(db->catalog()->IsHistoricalSnapshot(t_rr_old.get()));
+
+    // Older RR snapshot bypasses shared cache when the referenced table changed
+    // in the latest committed catalog (preserving `PlanCacheBypass` contract).
+    auto old_bypass = PlanCacheManager::PreparePlan(
+        db->catalog(), mdl_planner, make_mdl_ctx(t_rr_old.get()), sess_cfg,
+        del_stmt, t_rr_old.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+    ASSERT_TRUE(old_bypass.ok()) << old_bypass.status().message();
+    EXPECT_NE(old_bypass.value().physical_plan.get(), cached_phys_ptr.get());
+    EXPECT_EQ(cache.total_generic_executions, 3u);
+    EXPECT_EQ(cache.total_invalidations, 0u);
+
+    // A current transaction MUST see the schema mismatch and invalidate +
+    // rebuild the cached plan for the new schema.
+    std::shared_ptr<const PhysicalPlanNode> refreshed_phys_ptr;
+    {
+      auto t_cur = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                            AccessMode::READ_WRITE);
+      ASSERT_NE(t_cur, nullptr);
+      auto refreshed = PlanCacheManager::PreparePlan(
+          db->catalog(), mdl_planner, make_mdl_ctx(t_cur.get()), sess_cfg,
+          del_stmt, t_cur.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+      ASSERT_TRUE(refreshed.ok()) << refreshed.status().message();
+      refreshed_phys_ptr = refreshed.value().physical_plan;
+      EXPECT_NE(refreshed_phys_ptr.get(), cached_phys_ptr.get());
+      db->txn_manager()->Abort(t_cur.get());
+    }
+    EXPECT_EQ(cache.total_invalidations, 1u);
+
+    // Re-running the pre-ALTER historical RR snapshot against the post-ALTER
+    // cached plan MUST also fall back to local compilation without invalidating
+    // or clobbering the refreshed cache.
+    const uint64_t generic_before = cache.total_generic_executions;
+    auto old_fallback = PlanCacheManager::PreparePlan(
+        db->catalog(), mdl_planner, make_mdl_ctx(t_rr_old.get()), sess_cfg,
+        del_stmt, t_rr_old.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+    ASSERT_TRUE(old_fallback.ok()) << old_fallback.status().message();
+    EXPECT_NE(old_fallback.value().physical_plan.get(),
+              refreshed_phys_ptr.get());
+    EXPECT_EQ(cache.total_generic_executions, generic_before);
+    EXPECT_EQ(cache.total_invalidations, 1u);
+    db->txn_manager()->Abort(t_rr_old.get());
+  }
 }
 
 }  // namespace

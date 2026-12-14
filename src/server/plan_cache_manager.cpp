@@ -938,9 +938,14 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
   }
 
   // Fast path: 1 atomic load when no DDL has committed anywhere in the
-  // database since this dependency fingerprint was last verified.
+  // database since this dependency fingerprint was last verified. Historical
+  // snapshots MUST verify per-table epochs against their own `CatalogView`
+  // rather than trusting the latest committed `ddl_epoch` shortcut, and must
+  // never advance `validated_ddl_epoch` (which could mask newer DDL on
+  // referenced tables for subsequent non-historical callers).
+  const bool is_historical = cat.IsHistoricalSnapshot();
   const uint64_t cur_ddl_epoch = cat.ddl_epoch();
-  if (cur_ddl_epoch == deps->validated_ddl_epoch) {
+  if (!is_historical && cur_ddl_epoch == deps->validated_ddl_epoch) {
     return true;
   }
 
@@ -992,9 +997,12 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
   }
 
   // All referenced tables, views, schemas, and unqualified names still match:
-  // advance `validated_ddl_epoch` so subsequent calls resume the 1-atomic-load
-  // fast path with zero invalidation.
-  deps->validated_ddl_epoch = cur_ddl_epoch;
+  // advance `validated_ddl_epoch` for current (non-historical) snapshots so
+  // subsequent calls resume the 1-atomic-load fast path with zero
+  // invalidation.
+  if (!is_historical) {
+    deps->validated_ddl_epoch = cur_ddl_epoch;
+  }
   return true;
 }
 
@@ -1138,26 +1146,24 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   // snapshots predating the latest committed DDL (compiling directly against
   // `VisibleSnapshot(txn)` with zero shared-cache ping-pong).
   //
-  // `READ COMMITTED` statements always acquire `SHARE` MDL on referenced
-  // tables BEFORE taking their statement snapshot (`TxnStatementScope`), so
-  // `IsHistoricalSnapshot(txn)` can only become true if an unrelated table's
-  // DDL commits between `Begin()` and `PreparePlan()`. Keeping `READ COMMITTED`
-  // eligible lets `ValidateDependencies(cat_view, &gp.deps)` verify per-table
-  // epochs on the statement's visible snapshot and stay on the cached fast
-  // path, while `can_persist_to_cache()` still prevents mutating or populating
-  // `plan_cache` from a snapshot predating a newer committed DDL.
-  const bool is_historical_rr_or_ser =
-      txn != nullptr &&
-      txn->isolation_level() != IsolationLevel::READ_COMMITTED &&
-      catalog->IsHistoricalSnapshot(txn);
-
-  const bool cache_eligible =
-      plan_cache != nullptr &&
-      (stmt.kind == ast::StmtKind::SELECT ||
-       stmt.kind == ast::StmtKind::INSERT ||
-       stmt.kind == ast::StmtKind::UPDATE ||
-       stmt.kind == ast::StmtKind::DELETE) &&
-      (txn == nullptr || (!txn->HasMetaWrites() && !is_historical_rr_or_ser));
+  // Bypass the shared plan cache strictly for non-DML statements or
+  // transactions with staged uncommitted DDL overlays (`HasMetaWrites()`), so
+  // RYOW sees uncommitted schema changes and `ROLLBACK` can never leave a
+  // poisoned plan in cache.
+  //
+  // Historical snapshots (`IsHistoricalSnapshot(txn)`) remain eligible to
+  // validate and reuse an existing cached plan whenever all referenced tables'
+  // epochs and unqualified-name resolutions match `cat_view` (e.g., when only
+  // unrelated tables underwent concurrent DDL under default `REPEATABLE READ`
+  // or `READ COMMITTED`), while `ValidateDependencies` refuses to advance
+  // `validated_ddl_epoch` and `can_persist_to_cache()` prevents mutating or
+  // clobbering `plan_cache` when a referenced table's epoch actually differs.
+  const bool cache_eligible = plan_cache != nullptr &&
+                              (stmt.kind == ast::StmtKind::SELECT ||
+                               stmt.kind == ast::StmtKind::INSERT ||
+                               stmt.kind == ast::StmtKind::UPDATE ||
+                               stmt.kind == ast::StmtKind::DELETE) &&
+                              (txn == nullptr || !txn->HasMetaWrites());
 
   // Compiles directly against `cat_view` without reading or mutating
   // `plan_cache` (used for uncacheable statements, RYOW overlays, and
@@ -1272,6 +1278,31 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   const bool has_tracked_state =
       plan_cache->generic_plan.has_value() || plan_cache->warmup_tracked ||
       plan_cache->psp_profile_computed || !plan_cache->psp_variants.empty();
+
+  // If this transaction's snapshot is historical (predates some newer committed
+  // DDL), we can ONLY reuse an already-cached plan whose dependencies are still
+  // identical in BOTH `cat_view` (this txn's snapshot) AND the latest committed
+  // snapshot (i.e., only unrelated tables underwent DDL). An unwarmed statement
+  // on a historical snapshot compiles directly without mutating cache counters.
+  const bool is_historical_snapshot = !can_persist_to_cache();
+  if (!has_tracked_state && is_historical_snapshot) {
+    return compile_without_cache();
+  }
+
+  const CatalogView latest_cat_view =
+      is_historical_snapshot ? catalog->View(/*txn=*/nullptr, cur_search_path)
+                             : CatalogView{};
+  auto validate_deps_for_reuse = [&](PlanDependencySet* deps) -> bool {
+    if (!ValidateDependencies(cat_view, deps)) {
+      return false;
+    }
+    if (is_historical_snapshot &&
+        !ValidateDependencies(latest_cat_view, deps)) {
+      return false;
+    }
+    return true;
+  };
+
   if (has_tracked_state) {
     bool fingerprint_valid = true;
     if (plan_cache->generic_plan.has_value()) {
@@ -1281,7 +1312,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
                           gp.param_types == cur_param_types &&
                           gp.optimizer_config == cur_opt_config &&
                           stats_versions_match(gp.table_stats_versions) &&
-                          ValidateDependencies(cat_view, &gp.deps);
+                          validate_deps_for_reuse(&gp.deps);
     }
     if (fingerprint_valid && plan_cache->warmup_tracked) {
       fingerprint_valid =
@@ -1290,7 +1321,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
           plan_cache->tracked_param_types == cur_param_types &&
           plan_cache->tracked_optimizer_config == cur_opt_config &&
           stats_versions_match(plan_cache->tracked_stats_versions) &&
-          ValidateDependencies(cat_view, &plan_cache->tracked_deps);
+          validate_deps_for_reuse(&plan_cache->tracked_deps);
     }
     if (fingerprint_valid && !plan_cache->psp_variants.empty()) {
       CachedGenericPlan& vp = plan_cache->psp_variants.front().plan;
@@ -1299,7 +1330,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
                           vp.param_types == cur_param_types &&
                           vp.optimizer_config == cur_opt_config &&
                           stats_versions_match(vp.table_stats_versions) &&
-                          ValidateDependencies(cat_view, &vp.deps);
+                          validate_deps_for_reuse(&vp.deps);
       if (fingerprint_valid) {
         // Keep all peer variants' `validated_ddl_epoch` synchronized so every
         // variant stays on the 1-atomic-load fast path after unrelated DDL.
