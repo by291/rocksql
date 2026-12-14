@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 
+#include "common/obs/logging.hpp"
 #include "parser/ast.hpp"
 #include "server/session.hpp"
 
@@ -74,6 +75,61 @@ Result<CopyStartInfo> SessionCopyCoordinator::StartWireCopy(
   active_copy_portal_name_.assign(portal_name);
   active_copy_started_at_ = started_at;
   return info;
+}
+
+Result<CopyStartInfo> SessionCopyCoordinator::StartPortalCopy(
+    Session* session, const std::string& portal_name) {
+  session->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(
+      session->MakeLogContext(session->active_query_id_));
+
+  if (Status alive_st = session->CheckSessionAliveAndIdleTimeout();
+      !alive_st.ok()) {
+    return alive_st;
+  }
+
+  auto* portal = session->extended_reg_.FindPortal(portal_name);
+  if (portal == nullptr) {
+    return session->FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                             "portal \"{}\" does not exist",
+                                             portal_name));
+  }
+
+  if (portal->is_empty || portal->parsed_ast == nullptr ||
+      portal->parsed_ast->kind != ast::StmtKind::COPY) {
+    return session->FailInTxn(Status::Error(SqlState::PROTOCOL_VIOLATION,
+                                            "portal is not a COPY statement"));
+  }
+
+  if (session->txn_state() == Session::TxnState::FAILED_TXN) {
+    return Status::Error(
+        SqlState::IN_FAILED_SQL_TRANSACTION,
+        "current transaction is aborted, commands ignored until end of "
+        "transaction block");
+  }
+
+  const auto& copy_stmt =
+      static_cast<const ast::CopyStmt&>(*portal->parsed_ast);
+  const std::string sql = portal->sql;
+  const auto started_at = std::chrono::steady_clock::now();
+
+  session->extended_reg_.ArmPortalExecActivity(sql);
+
+  auto start_res =
+      StartWireCopy(session, copy_stmt, sql,
+                    /*from_simple_stream=*/false, portal_name, started_at);
+  if (!start_res.ok()) {
+    session->extended_reg_.DisarmPortalExecActivityIfArmed();
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - started_at)
+                          .count();
+    session->LogQueryError("extended", sql, session->last_txn_id_,
+                           start_res.status(), ms);
+    return start_res.status();
+  }
+
+  portal->executed = true;
+  return start_res;
 }
 
 Status SessionCopyCoordinator::FeedCopyInChunk(Session* session,

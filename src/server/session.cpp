@@ -11,7 +11,7 @@
 //   - `src/server/metadata_lock_planner.cpp` (statement & closure MDL locking)
 //   - `src/server/plan_cache_manager.cpp`    (Generic/Custom/PSP plan caching)
 //   - `src/server/session_utility.cpp`       (DDL, ANALYZE, EXPLAIN)
-//   - `src/server/session_extended.cpp`      (PostgreSQL v3 Extended Query)
+//   - `src/server/session_extended_state.cpp` (PostgreSQL v3 Extended Query)
 // =============================================================================
 
 #include "server/session.hpp"
@@ -181,7 +181,8 @@ Session::Session(Database* db, SessionInitInfo init)
       txn_ctrl_((db != nullptr) ? db->catalog() : nullptr,
                 (db != nullptr && db->txn_manager() != nullptr)
                     ? db->txn_manager()->lock_manager()
-                    : nullptr) {
+                    : nullptr),
+      extended_reg_(this) {
   if (db_ != nullptr && conn_id_ == 0 && db_->session_registry() != nullptr) {
     conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
   }
@@ -577,29 +578,6 @@ Status Session::CheckSessionAliveAndIdleTimeout() {
   return txn_ctrl_.CheckSessionAliveAndIdleTimeout(this);
 }
 
-Session::Portal::Portal() = default;
-Session::Portal::~Portal() = default;
-Session::Portal::Portal(Portal&&) noexcept = default;
-Session::Portal& Session::Portal::operator=(Portal&&) noexcept = default;
-
-void Session::Portal::ResetMaterializedState() noexcept {
-  materialized_columns.clear();
-  materialized_chunks.clear();
-  materialized_command_tag.clear();
-  chunk_cursor = 0;
-  row_in_chunk_cursor = 0;
-  materialized_pool.reset();
-  materialized_query_pool.reset();
-}
-
-void Session::Portal::ReleaseMaterializedPayload() noexcept {
-  materialized_chunks.clear();
-  chunk_cursor = 0;
-  row_in_chunk_cursor = 0;
-  materialized_pool.reset();
-  materialized_query_pool.reset();
-}
-
 void Session::BeginStreamingStatementActivity(std::string_view sql_text) {
   if (activity_ != nullptr) {
     activity_->BeginStatementExecution(
@@ -632,19 +610,127 @@ void Session::FinalizeActiveCopyLifecycle(bool from_simple_stream,
         simple_stream_.reset();
       }
     }
-  } else if (active_portal_exec_armed_) {
-    EndStreamingStatementActivity();
-    active_portal_exec_armed_ = false;
+  } else {
+    extended_reg_.DisarmPortalExecActivityIfArmed();
   }
 }
 
 void Session::MarkPortalCopyCompleted(std::string_view portal_name,
                                       std::string_view command_tag) noexcept {
-  if (auto it = portals_.find(std::string(portal_name)); it != portals_.end()) {
-    it->second.materialized_command_tag.assign(command_tag);
-    it->second.executed = true;
-    it->second.failed_status.reset();
-  }
+  extended_reg_.MarkPortalCopyCompleted(portal_name, command_tag);
+}
+
+// -----------------------------------------------------------------------------
+// Extended Query Facade Delegations (`ExtendedQueryRegistry`)
+// -----------------------------------------------------------------------------
+
+Status Session::Parse(const std::string& stmt_name, std::string_view sql,
+                      const std::vector<uint32_t>& param_oids) {
+  return extended_reg_.Parse(stmt_name, sql, param_oids);
+}
+
+Status Session::BindWithDecoder(const std::string& portal_name,
+                                const std::string& stmt_name,
+                                const BindParamDecoder& decode_fn) {
+  return extended_reg_.BindWithDecoder(portal_name, stmt_name, decode_fn);
+}
+
+Status Session::BindValues(const std::string& portal_name,
+                           const std::string& stmt_name,
+                           std::vector<Value> bound_params) {
+  return extended_reg_.BindValues(portal_name, stmt_name,
+                                  std::move(bound_params));
+}
+
+Status Session::BindText(
+    const std::string& portal_name, const std::string& stmt_name,
+    const std::vector<std::optional<std::string>>& text_params) {
+  return extended_reg_.BindText(portal_name, stmt_name, text_params);
+}
+
+Result<StatementDescription> Session::DescribeStatement(
+    const std::string& stmt_name) {
+  return extended_reg_.DescribeStatement(stmt_name);
+}
+
+Result<StatementDescription> Session::DescribePortal(
+    const std::string& portal_name) {
+  return extended_reg_.DescribePortal(portal_name);
+}
+
+Result<PortalExecuteResult> Session::ExecutePortal(
+    const std::string& portal_name, uint32_t max_rows) {
+  return extended_reg_.ExecutePortal(portal_name, max_rows);
+}
+
+Result<StreamBatchStatus> Session::ExecutePortalBatch(
+    const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
+    uint64_t* rows_fetched_this_execute, ResultBatchSink& sink) {
+  return extended_reg_.ExecutePortalBatch(portal_name, max_rows, is_first_batch,
+                                          rows_fetched_this_execute, sink);
+}
+
+void Session::AbortActivePortalExecute(
+    const std::string& portal_name) noexcept {
+  extended_reg_.AbortActivePortalExecute(portal_name);
+}
+
+Status Session::CloseStatement(const std::string& stmt_name) {
+  return extended_reg_.CloseStatement(stmt_name);
+}
+
+Status Session::ClosePortal(const std::string& portal_name) {
+  return extended_reg_.ClosePortal(portal_name);
+}
+
+std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
+    const std::string& stmt_name) const {
+  return extended_reg_.GetPreparedStatementStats(stmt_name);
+}
+
+void Session::OnProtocolError() noexcept {
+  extended_reg_.OnProtocolError();
+}
+
+void Session::Sync() {
+  extended_reg_.Sync();
+}
+
+bool Session::IsPreparedStatementCopy(std::string_view stmt_name) const {
+  return extended_reg_.IsPreparedStatementCopy(stmt_name);
+}
+
+bool Session::IsPortalCopy(std::string_view portal_name) const {
+  return extended_reg_.IsPortalCopy(portal_name);
+}
+
+Result<copy::CopyStartInfo> Session::StartPortalCopy(
+    const std::string& portal_name) {
+  return copy_coord_.StartPortalCopy(this, portal_name);
+}
+
+WorkloadTier Session::PortalWorkloadTier(
+    const std::string& portal_name) const noexcept {
+  return extended_reg_.PortalWorkloadTier(portal_name);
+}
+
+bool Session::HasActivePortalStream(
+    const std::string& portal_name) const noexcept {
+  return extended_reg_.HasActivePortalStream(portal_name);
+}
+
+Status Session::MaterializeSuspendedInTxnPortals(
+    const std::string* skip_portal_name) {
+  return extended_reg_.MaterializeSuspendedInTxnPortals(skip_portal_name);
+}
+
+Status Session::MaterializeSuspendedIdlePortals(
+    const std::string* skip_portal_name) {
+  return extended_reg_.MaterializeSuspendedIdlePortals(skip_portal_name);
+}
+
+Status Session::CloseAllStreamingPortals(bool abort_txns) {
+  return extended_reg_.CloseAllStreamingPortals(abort_txns);
 }
 
 void Session::AbortActiveCopy(bool fail_in_txn) noexcept {
@@ -888,7 +974,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
           SqlState::NO_ACTIVE_SQL_TRANSACTION,
           "COMMIT AND CHAIN can only be used in transaction blocks");
     }
-    portals_.clear();
+    extended_reg_.ClearPortals();
     return QueryResult{.command_tag = "COMMIT"};
   }
 
@@ -899,7 +985,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
           SqlState::NO_ACTIVE_SQL_TRANSACTION,
           "ROLLBACK AND CHAIN can only be used in transaction blocks");
     }
-    portals_.clear();
+    extended_reg_.ClearPortals();
     return QueryResult{.command_tag = "ROLLBACK"};
   }
 

@@ -79,6 +79,10 @@ class SessionCopyCoordinator {
       bool from_simple_stream, std::string_view portal_name,
       std::chrono::steady_clock::time_point started_at);
 
+  // Validates and starts a wire `COPY` bound to an Extended Query portal.
+  [[nodiscard]] Result<CopyStartInfo> StartPortalCopy(
+      Session* session, const std::string& portal_name);
+
   // Feeds one incoming PostgreSQL v3 `CopyData` ('d') chunk into the active
   // `COPY IN` session.
   [[nodiscard]] Status FeedCopyInChunk(Session* session,

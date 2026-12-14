@@ -1,32 +1,25 @@
 // =============================================================================
-// server/session_extended.cpp — PostgreSQL v3 Extended Query Protocol Handlers
+// server/session_extended_state.cpp — Extended Query Registry & Plan-Cache LRU
 // =============================================================================
 //
-// Implements `Session`'s stateful PostgreSQL v3 Extended Query operations
-// (keeping Simple Query execution and txn state transitions in `session.cpp`,
-// GUCs in `guc_registry.cpp` / `session_config.hpp`, and DDL/`ANALYZE`/`EXPLAIN`
-// in `session_utility.cpp`):
-//   - `Parse`: parses SQL, rejects multi-command strings (`42601`), builds an
-//     explicit `CatalogView` bound to `active_txn_` when `IN_TXN`, acquires
-//     transient `SHARE` MDL
-//     (never `EXCLUSIVE` at prepare time, and never leaking locks across
-//     `Parse` return), binds with parameter type OID hints
-//     (`Binder::BindWithParams`), and records prepared statement metadata.
-//   - `BindWithDecoder` / `BindValues` / `BindText`: protocol-agnostic portal
-//     binding invoking a caller-supplied decoder (e.g., PG v3
-//     `wire_detail::DecodeBindParams` in `PgConnection`) with the session's
-//     effective `TimeZoneSpec*`, then snapshotting SQL/metadata into a `Portal`.
-//   - `DescribeStatement` & `DescribePortal`: return parameter OIDs and
-//     `RowDescription` column schemas (`StatementDescription`).
-//   - `ExecutePortal`: lazily re-parses and re-binds on first execution under
-//     full statement Table-Level MDL (`ExecuteStatement`), preventing stale
-//     catalog pointers across concurrent DDL, and slices materialized rows
-//     across `max_rows` cursor calls.
-//   - `CloseStatement`, `ClosePortal`, `Sync`, and `OnProtocolError`.
+// Implements `ExtendedQueryRegistry`:
+//   - Prepared statement lifecycle (`Parse`, `CloseStatement`,
+//     `GetPreparedStatementStats`) and O(1) bounded per-session compiled
+//     plan-payload LRU eviction (`plan_cache_lru_`, `plan_cache_bytes_`).
+//   - Portal binding (`BindWithDecoder`, `BindValues`, `BindText`), schema
+//     inspection (`DescribeStatement`, `DescribePortal`), streaming /
+//     materialized execution (`ExecutePortal`, `ExecutePortalBatch`,
+//     `ExecutePortalWithSink`, `AbortActivePortalExecute`), wire `COPY` portal
+//     dispatch (`StartPortalCopy`, `MarkPortalCopyCompleted`), `ClosePortal`,
+//     `OnProtocolError`, and `Sync`.
+//   - Portal stream materialization & savepoint coordination
+//     (`CloseOrAbortPortalStream`, `MaterializePortalStream`,
+//     `MaterializeSuspendedInTxnPortals`, `MaterializeSuspendedIdlePortals`,
+//     `CloseAllStreamingPortals`, `PreparePortalsForRollbackToSavepoint`,
+//     `PrunePortalsAfterSavepoint`, `ClampPortalSavepointDepths`).
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "server/session_extended_state.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +43,9 @@
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
+#include "server/plan_cache_manager.hpp"
+#include "server/session.hpp"
+#include "server/session_internal.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -68,20 +64,82 @@ LogicalType ResolvePgParamOid(const CatalogView& catalog, uint32_t oid) {
   return t;
 }
 
+Status EnsureParamHintsResolved(const std::vector<LogicalType>& param_hints) {
+  for (size_t i = 0; i < param_hints.size(); ++i) {
+    if (param_hints[i].id == TypeId::SQL_NULL) {
+      return Status::Errorf(SqlState::INDETERMINATE_DATATYPE,
+                            "could not determine data type of parameter ${}",
+                            i + 1);
+    }
+  }
+  return Status::Ok();
+}
+
+// Protocol-agnostic `ResultBatchSink` that materializes boxed `Value` rows for
+// embedded C++ `Session::ExecutePortal` callers without yielding mid-batch.
+class RowMaterializingSink final : public ResultBatchSink {
+ public:
+  explicit RowMaterializingSink(PortalExecuteResult* out) noexcept
+      : out_(out) {}
+
+  void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
+                         size_t row_count,
+                         const TimeZoneSpec* /*tz*/) override {
+    out_->rows.reserve(out_->rows.size() + row_count);
+    for (size_t i = 0; i < row_count; ++i) {
+      out_->rows.push_back(ExtractChunkRow(chunk, start_row + i, {}));
+    }
+  }
+
+  void ConsumeSingleRow(std::span<const Value> row,
+                        const TimeZoneSpec* /*tz*/) override {
+    out_->rows.emplace_back(row.begin(), row.end());
+  }
+
+  void OnCommandComplete(std::string_view command_tag) override {
+    out_->command_tag.assign(command_tag.data(), command_tag.size());
+  }
+
+ private:
+  PortalExecuteResult* out_ = nullptr;
+};
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
-// Extended Query Lifecycle & Wire Protocol State Helpers
+// Portal & Registry Lifecycle
 // -----------------------------------------------------------------------------
 
-void Session::OnProtocolError() noexcept {
-  if (txn_state() == TxnState::IN_TXN) {
-    txn_ctrl_.set_txn_state(TxnState::FAILED_TXN);
-    OnNonQueryProtocolStepEnd();
+ExtendedQueryRegistry::Portal::Portal() = default;
+ExtendedQueryRegistry::Portal::~Portal() = default;
+ExtendedQueryRegistry::Portal::Portal(Portal&&) noexcept = default;
+ExtendedQueryRegistry::Portal& ExtendedQueryRegistry::Portal::operator=(
+    Portal&&) noexcept = default;
+
+ExtendedQueryRegistry::ExtendedQueryRegistry(Session* session) noexcept
+    : session_(session) {}
+
+ExtendedQueryRegistry::~ExtendedQueryRegistry() = default;
+
+// -----------------------------------------------------------------------------
+// Plan-Cache LRU Management & Wire Protocol Helpers
+// -----------------------------------------------------------------------------
+
+void ExtendedQueryRegistry::OnProtocolError() noexcept {
+  if (session_->txn_state() == Session::TxnState::IN_TXN) {
+    session_->txn_ctrl_.set_txn_state(Session::TxnState::FAILED_TXN);
+    session_->OnNonQueryProtocolStepEnd();
   }
 }
 
-void Session::RemovePreparedFromPlanCacheLru(
+void ExtendedQueryRegistry::Sync() noexcept {
+  // Auto-commit transactions already complete per statement in `ExecutePortal`,
+  // while explicit transactions, prepared statements, and suspended portals
+  // persist across `Sync` per PG v3 semantics.
+  session_->RefreshIdleInTxnTimer();
+}
+
+void ExtendedQueryRegistry::RemovePreparedFromPlanCacheLru(
     PreparedStatement* entry) noexcept {
   if (entry == nullptr || !entry->in_plan_cache_lru) {
     return;
@@ -92,7 +150,8 @@ void Session::RemovePreparedFromPlanCacheLru(
   entry->cached_plan_bytes = 0;
 }
 
-void Session::ErasePreparedStatement(const std::string& stmt_name) noexcept {
+void ExtendedQueryRegistry::ErasePreparedStatement(
+    const std::string& stmt_name) noexcept {
   if (auto it = prepared_statements_.find(stmt_name);
       it != prepared_statements_.end()) {
     RemovePreparedFromPlanCacheLru(&it->second);
@@ -100,13 +159,16 @@ void Session::ErasePreparedStatement(const std::string& stmt_name) noexcept {
   }
 }
 
-void Session::EvictPlanCacheLruIfNeeded(
+void ExtendedQueryRegistry::EvictPlanCacheLruIfNeeded(
     std::string_view protect_stmt_name) noexcept {
   const uint32_t max_plans =
-      (db_ != nullptr) ? db_->config().max_cached_plans_per_session : 256u;
+      (session_->db_ != nullptr)
+          ? session_->db_->config().max_cached_plans_per_session
+          : 256u;
   const uint64_t max_bytes =
-      (db_ != nullptr) ? db_->config().max_plan_cache_bytes_per_session
-                       : (8ULL * 1024ULL * 1024ULL);
+      (session_->db_ != nullptr)
+          ? session_->db_->config().max_plan_cache_bytes_per_session
+          : (8ULL * 1024ULL * 1024ULL);
 
   while (!plan_cache_lru_.empty()) {
     const bool over_count =
@@ -139,8 +201,8 @@ void Session::EvictPlanCacheLruIfNeeded(
   }
 }
 
-void Session::SyncPreparedPlanCacheLru(const std::string& stmt_name,
-                                       bool move_to_front) {
+void ExtendedQueryRegistry::SyncPreparedPlanCacheLru(
+    const std::string& stmt_name, bool move_to_front) {
   auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
     return;
@@ -172,40 +234,46 @@ void Session::SyncPreparedPlanCacheLru(const std::string& stmt_name,
   EvictPlanCacheLruIfNeeded(stmt_name);
 }
 
-Status Session::Parse(const std::string& stmt_name, std::string_view sql,
-                      const std::vector<uint32_t>& param_oids) {
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+// -----------------------------------------------------------------------------
+// Parse / Bind / Describe
+// -----------------------------------------------------------------------------
+
+Status ExtendedQueryRegistry::Parse(const std::string& stmt_name,
+                                    std::string_view sql,
+                                    const std::vector<uint32_t>& param_oids) {
+  Session* const s = session_;
+  s->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(s->active_query_id_));
 
   const auto started_at = std::chrono::steady_clock::now();
-  const uint64_t txn_id = active_txn_id();
+  const uint64_t txn_id = s->active_txn_id();
 
   auto fail = [&](Status st) {
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - started_at)
                           .count();
-    LogQueryError("extended_parse", sql, txn_id, st, ms);
+    s->LogQueryError("extended_parse", sql, txn_id, st, ms);
     return st;
   };
 
-  if (db_ == nullptr || db_->catalog() == nullptr ||
-      db_->txn_manager() == nullptr) {
+  if (s->db_ == nullptr || s->db_->catalog() == nullptr ||
+      s->db_->txn_manager() == nullptr) {
     return fail(
         Status::Error(SqlState::INTERNAL_ERROR,
                       "Session::Parse called on uninitialized Database"));
   }
 
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+  if (Status alive_st = s->CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
     return fail(std::move(alive_st));
   }
 
   // Arm statement timeout & `pg_stat_activity` state around `Parse` so
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
-  ScopedStatementActivity stmt_guard(this, sql);
+  Session::ScopedStatementActivity stmt_guard(s, sql);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
-    Status err = HandleParseError(parsed_res.status());
+    Status err = s->HandleParseError(parsed_res.status());
     // Do not clobber a previously active unnamed statement when `25P02`
     // rejects a command in an already-aborted transaction block.
     if (stmt_name.empty() &&
@@ -217,17 +285,17 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   auto& stmts = parsed_res.value();
   if (stmts.size() > 1) {
-    if (stmt_name.empty() && txn_state() != TxnState::FAILED_TXN) {
+    if (stmt_name.empty() && s->txn_state() != Session::TxnState::FAILED_TXN) {
       ErasePreparedStatement("");
     }
-    return fail(FailInTxn(Status::Error(
+    return fail(s->FailInTxn(Status::Error(
         SqlState::SYNTAX_ERROR,
         "cannot insert multiple commands into a prepared statement")));
   }
 
-  if (txn_state() == TxnState::FAILED_TXN && !stmts.empty() &&
-      stmts[0] != nullptr && !IsTxnEndStatement(*stmts[0]) &&
-      !IsRollbackToSavepointStatement(*stmts[0])) {
+  if (s->txn_state() == Session::TxnState::FAILED_TXN && !stmts.empty() &&
+      stmts[0] != nullptr && !Session::IsTxnEndStatement(*stmts[0]) &&
+      !Session::IsRollbackToSavepointStatement(*stmts[0])) {
     return fail(Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
@@ -242,24 +310,25 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   // Named statements cannot be silently overwritten without Close ('C').
   if (!stmt_name.empty() && prepared_statements_.contains(stmt_name)) {
-    return fail(FailInTxn(
+    return fail(s->FailInTxn(
         Status::Errorf(SqlState::DUPLICATE_PREPARED_STATEMENT,
                        "prepared statement \"{}\" already exists", stmt_name)));
   }
 
-  Transaction* const cur_txn = active_txn();
+  Transaction* const cur_txn = s->active_txn();
   const bool parse_use_latest =
       cur_txn != nullptr &&
       cur_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
   const CatalogView parse_cat_view =
-      parse_use_latest ? MakeCatalogView(cur_txn).WithLatestCommitted()
-                       : MakeCatalogView(cur_txn);
+      parse_use_latest ? s->MakeCatalogView(cur_txn).WithLatestCommitted()
+                       : s->MakeCatalogView(cur_txn);
+
   std::vector<LogicalType> param_hints;
   param_hints.reserve(param_oids.size());
   for (size_t i = 0; i < param_oids.size(); ++i) {
     const LogicalType t = ResolvePgParamOid(parse_cat_view, param_oids[i]);
     if (t.id == TypeId::INVALID) {
-      return fail(FailInTxn(Status::Errorf(
+      return fail(s->FailInTxn(Status::Errorf(
           SqlState::FEATURE_NOT_SUPPORTED,
           "unsupported PostgreSQL parameter type OID {} for parameter ${}",
           param_oids[i], i + 1)));
@@ -272,12 +341,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   entry.param_oids = param_oids;
 
   if (stmts.empty()) {
-    for (size_t i = 0; i < param_hints.size(); ++i) {
-      if (param_hints[i].id == TypeId::SQL_NULL) {
-        return fail(FailInTxn(Status::Errorf(
-            SqlState::INDETERMINATE_DATATYPE,
-            "could not determine data type of parameter ${}", i + 1)));
-      }
+    if (Status hint_st = EnsureParamHintsResolved(param_hints); !hint_st.ok()) {
+      return fail(s->FailInTxn(std::move(hint_st)));
     }
     entry.param_types = std::move(param_hints);
     entry.is_empty = true;
@@ -286,7 +351,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   if (stmts[0] == nullptr) {
-    return fail(FailInTxn(
+    return fail(s->FailInTxn(
         Status::Error(SqlState::INTERNAL_ERROR,
                       "Session::Parse encountered null parsed statement")));
   }
@@ -306,12 +371,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
       entry.parsed_ast->kind == ast::StmtKind::COPY ||
       entry.parsed_ast->kind == ast::StmtKind::ALTER_TABLE ||
       entry.parsed_ast->kind == ast::StmtKind::CREATE_TABLE_AS) {
-    for (size_t i = 0; i < param_hints.size(); ++i) {
-      if (param_hints[i].id == TypeId::SQL_NULL) {
-        return fail(FailInTxn(Status::Errorf(
-            SqlState::INDETERMINATE_DATATYPE,
-            "could not determine data type of parameter ${}", i + 1)));
-      }
+    if (Status hint_st = EnsureParamHintsResolved(param_hints); !hint_st.ok()) {
+      return fail(s->FailInTxn(std::move(hint_st)));
     }
 
     entry.param_types = std::move(param_hints);
@@ -325,15 +386,15 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return Status::Ok();
   }
 
-  TxnManager* txn_mgr = db_->txn_manager();
+  TxnManager* const txn_mgr = s->db_->txn_manager();
 
-  // `Parse` only validates/binds metadata and `ExecutePortal` re-parses and
-  // re-binds on first execution. Therefore `Parse` NEVER acquires `EXCLUSIVE`
-  // DDL locks at prepare time (`force_share = true`), and acquires `SHARE` MDL
-  // strictly transiently for the duration of `Parse`:
+  // `Parse` only validates/binds metadata and `ExecutePortal` re-binds under
+  // full statement MDL on first execution. Therefore `Parse` NEVER acquires
+  // `EXCLUSIVE` DDL locks at prepare time (`force_share = true`), and acquires
+  // `SHARE` MDL strictly transiently for the duration of `Parse`:
   //   - `IDLE`: under a temporary `owner_id` released on scope exit.
-  //   - `IN_TXN`: under `active_txn_->txn_id()` wrapped in `CaptureUndoMark` /
-  //     `RollbackToUndoMark` so pre-existing locks held by `active_txn_` stay
+  //   - `IN_TXN`: under `active_txn->txn_id()` wrapped in `CaptureUndoMark` /
+  //     `RollbackToUndoMark` so pre-existing locks held by `active_txn` stay
   //     intact while `Parse`-only locks release immediately upon `Parse` return
   //     (guaranteeing `DEFERRABLE` holds zero MDL before `EnsureSafeSnapshot`).
   ScopedLockOwnerGuard idle_parse_guard(
@@ -347,36 +408,36 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         txn_mgr->lock_manager()->CaptureUndoMark(mdl_owner_id);
   }
   ScopeExit release_in_txn_parse_mdl{[&]() {
-    if (in_txn_parse_undo_mark.has_value() && active_txn() != nullptr &&
+    if (in_txn_parse_undo_mark.has_value() && s->active_txn() != nullptr &&
         txn_mgr->lock_manager() != nullptr) {
       txn_mgr->lock_manager()->RollbackToUndoMark(mdl_owner_id,
                                                   *in_txn_parse_undo_mark);
     }
   }};
 
-  if (Status mdl_st =
-          AcquireStatementMdl(mdl_owner_id, *entry.parsed_ast,
-                              BuildMdlExecContext(cur_txn, parse_use_latest),
-                              /*force_share=*/true);
+  if (Status mdl_st = s->AcquireStatementMdl(
+          mdl_owner_id, *entry.parsed_ast,
+          s->BuildMdlExecContext(cur_txn, parse_use_latest),
+          /*force_share=*/true);
       !mdl_st.ok()) {
     if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
+      s->AbortForTermination();
     }
-    return fail(FailInTxn(std::move(mdl_st)));
+    return fail(s->FailInTxn(std::move(mdl_st)));
   }
 
   std::vector<LogicalType> resolved_params;
   auto bound_res = Binder::BindWithParams(*entry.parsed_ast, parse_cat_view,
                                           param_hints, &resolved_params);
   if (!bound_res.ok()) {
-    return fail(FailInTxn(bound_res.status()));
+    return fail(s->FailInTxn(bound_res.status()));
   }
 
   const BoundStatement& bound = *bound_res.value();
   entry.param_types = std::move(resolved_params);
-  entry.is_txn_end = IsTxnEndStatement(*entry.parsed_ast);
+  entry.is_txn_end = Session::IsTxnEndStatement(*entry.parsed_ast);
   entry.is_rollback_to_savepoint =
-      IsRollbackToSavepointStatement(*entry.parsed_ast);
+      Session::IsRollbackToSavepointStatement(*entry.parsed_ast);
 
   const bool dml_has_returning =
       (bound.kind == BoundStmtKind::INSERT &&
@@ -389,7 +450,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   if (bound.kind == BoundStmtKind::SELECT || dml_has_returning) {
     auto logical_res = Planner::CreateLogicalPlan(bound);
     if (!logical_res.ok()) {
-      return fail(FailInTxn(logical_res.status()));
+      return fail(s->FailInTxn(logical_res.status()));
     }
     entry.columns = logical_res.value()->schema;
     entry.returns_rows = true;
@@ -414,7 +475,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         *entry.parsed_ast, bound_res.value().get(), parse_cat_view);
     entry.plan_cache->cached_parse_bind = PlanCacheState::CachedParseBind{
         std::move(bound_res).value(), std::move(bind_deps),
-        config_.effective().search_path, config_.effective().timezone,
+        s->config_.effective().search_path, s->config_.effective().timezone,
         entry.param_types};
   }
 
@@ -424,20 +485,21 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   return Status::Ok();
 }
 
-Status Session::BindWithDecoder(const std::string& portal_name,
-                                const std::string& stmt_name,
-                                const BindParamDecoder& decode_fn) {
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+Status ExtendedQueryRegistry::BindWithDecoder(
+    const std::string& portal_name, const std::string& stmt_name,
+    const BindParamDecoder& decode_fn) {
+  Session* const s = session_;
+  s->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(s->active_query_id_));
 
-  const uint64_t txn_id = active_txn_id();
+  const uint64_t txn_id = s->active_txn_id();
 
   auto fail = [&](std::string_view sql_ctx, Status st) {
-    LogQueryError("extended_bind", sql_ctx, txn_id, st, 0.0);
+    s->LogQueryError("extended_bind", sql_ctx, txn_id, st, 0.0);
     return st;
   };
 
-  if (db_ == nullptr) {
+  if (s->db_ == nullptr) {
     return fail(
         stmt_name,
         Status::Error(
@@ -445,15 +507,16 @@ Status Session::BindWithDecoder(const std::string& portal_name,
             "Session::BindWithDecoder called on uninitialized Database"));
   }
 
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+  if (Status alive_st = s->CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
     return fail(stmt_name, std::move(alive_st));
   }
 
-  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopeExit refresh_guard{[s]() { s->OnNonQueryProtocolStepEnd(); }};
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
-    if (portal_name.empty() && txn_state() != TxnState::FAILED_TXN) {
+    if (portal_name.empty() &&
+        s->txn_state() != Session::TxnState::FAILED_TXN) {
       if (auto old_it = portals_.find(""); old_it != portals_.end()) {
         (void)CloseOrAbortPortalStream(&old_it->second);
         // Use key-based erase: `CloseOrAbortPortalStream` may trigger
@@ -463,13 +526,13 @@ Status Session::BindWithDecoder(const std::string& portal_name,
       }
     }
     return fail(stmt_name,
-                FailInTxn(Status::Errorf(
+                s->FailInTxn(Status::Errorf(
                     SqlState::INVALID_SQL_STATEMENT_NAME,
                     "prepared statement \"{}\" does not exist", stmt_name)));
   }
   const PreparedStatement& stmt = stmt_it->second;
 
-  if (txn_state() == TxnState::FAILED_TXN && !stmt.is_empty &&
+  if (s->txn_state() == Session::TxnState::FAILED_TXN && !stmt.is_empty &&
       !stmt.is_txn_end && !stmt.is_rollback_to_savepoint) {
     return fail(
         stmt.sql,
@@ -487,28 +550,28 @@ Status Session::BindWithDecoder(const std::string& portal_name,
     // `portals_` inside `CloseOrAbortPortalStream`.
     portals_.erase(portal_name);
     if (!close_st.ok()) {
-      return fail(stmt.sql, FailInTxn(std::move(close_st)));
+      return fail(stmt.sql, s->FailInTxn(std::move(close_st)));
     }
   }
 
   if (!decode_fn) {
     return fail(stmt.sql,
-                FailInTxn(Status::Error(
+                s->FailInTxn(Status::Error(
                     SqlState::INTERNAL_ERROR,
                     "Session::BindWithDecoder called with empty decoder")));
   }
 
   auto decoded_res = decode_fn(stmt.param_types, stmt.columns.size(),
-                               config_.effective().timezone_spec.get());
+                               s->config_.effective().timezone_spec.get());
   if (!decoded_res.ok()) {
-    return fail(stmt.sql, FailInTxn(decoded_res.status()));
+    return fail(stmt.sql, s->FailInTxn(decoded_res.status()));
   }
 
   std::vector<Value> bound_params = std::move(decoded_res).value();
   if (bound_params.size() != stmt.param_types.size()) {
     return fail(
         stmt.sql,
-        FailInTxn(Status::Errorf(
+        s->FailInTxn(Status::Errorf(
             SqlState::PROTOCOL_VIOLATION,
             "bind supplies {} parameters, but prepared statement \"{}\" "
             "requires {}",
@@ -531,15 +594,15 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   portal.is_txn_end = stmt.is_txn_end;
   portal.is_rollback_to_savepoint = stmt.is_rollback_to_savepoint;
   portal.created_at_savepoint_depth =
-      active_txn() != nullptr ? active_txn()->savepoint_depth() : 0;
+      s->active_txn() != nullptr ? s->active_txn()->savepoint_depth() : 0;
 
   portals_.insert_or_assign(portal_name, std::move(portal));
   return Status::Ok();
 }
 
-Status Session::BindValues(const std::string& portal_name,
-                           const std::string& stmt_name,
-                           std::vector<Value> bound_params) {
+Status ExtendedQueryRegistry::BindValues(const std::string& portal_name,
+                                         const std::string& stmt_name,
+                                         std::vector<Value> bound_params) {
   return BindWithDecoder(
       portal_name, stmt_name,
       [&bound_params, &stmt_name](
@@ -571,7 +634,7 @@ Status Session::BindValues(const std::string& portal_name,
       });
 }
 
-Status Session::BindText(
+Status ExtendedQueryRegistry::BindText(
     const std::string& portal_name, const std::string& stmt_name,
     const std::vector<std::optional<std::string>>& text_params) {
   return BindWithDecoder(
@@ -606,25 +669,27 @@ Status Session::BindText(
       });
 }
 
-Result<StatementDescription> Session::DescribeStatement(
+Result<StatementDescription> ExtendedQueryRegistry::DescribeStatement(
     const std::string& stmt_name) {
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+  Session* const s = session_;
+  s->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(s->active_query_id_));
 
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    LogQueryError("extended_describe", stmt_name, active_txn_id(), alive_st,
-                  0.0);
+  if (Status alive_st = s->CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    s->LogQueryError("extended_describe", stmt_name, s->active_txn_id(),
+                     alive_st, 0.0);
     return alive_st;
   }
 
-  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopeExit refresh_guard{[s]() { s->OnNonQueryProtocolStepEnd(); }};
 
   const auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
-    Status err = FailInTxn(
+    Status err = s->FailInTxn(
         Status::Errorf(SqlState::INVALID_SQL_STATEMENT_NAME,
                        "prepared statement \"{}\" does not exist", stmt_name));
-    LogQueryError("extended_describe", stmt_name, active_txn_id(), err, 0.0);
+    s->LogQueryError("extended_describe", stmt_name, s->active_txn_id(), err,
+                     0.0);
     return err;
   }
 
@@ -635,25 +700,27 @@ Result<StatementDescription> Session::DescribeStatement(
   return desc;
 }
 
-Result<StatementDescription> Session::DescribePortal(
+Result<StatementDescription> ExtendedQueryRegistry::DescribePortal(
     const std::string& portal_name) {
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+  Session* const s = session_;
+  s->active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(s->active_query_id_));
 
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    LogQueryError("extended_describe", portal_name, active_txn_id(), alive_st,
-                  0.0);
+  if (Status alive_st = s->CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    s->LogQueryError("extended_describe", portal_name, s->active_txn_id(),
+                     alive_st, 0.0);
     return alive_st;
   }
 
-  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopeExit refresh_guard{[s]() { s->OnNonQueryProtocolStepEnd(); }};
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    Status err =
-        FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                 "cursor \"{}\" does not exist", portal_name));
-    LogQueryError("extended_describe", portal_name, active_txn_id(), err, 0.0);
+    Status err = s->FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                             "cursor \"{}\" does not exist",
+                                             portal_name));
+    s->LogQueryError("extended_describe", portal_name, s->active_txn_id(), err,
+                     0.0);
     return err;
   }
 
@@ -663,76 +730,11 @@ Result<StatementDescription> Session::DescribePortal(
   return desc;
 }
 
-namespace {
+// -----------------------------------------------------------------------------
+// Portal Execution (Embedded & Wire Streaming)
+// -----------------------------------------------------------------------------
 
-// Converts legacy row-major non-streaming results (`SHOW` / `EXPLAIN`) into
-// owned columnar `DataChunk`s so `Portal` materialization stays 100%
-// `DataChunk`-only with zero dual `chunks` vs `rows` cursor logic.
-std::vector<DataChunk> MaterializeRowsToChunks(
-    const std::vector<ColumnSchema>& columns,
-    const std::vector<std::vector<Value>>& rows) {
-  if (rows.empty()) {
-    return {};
-  }
-
-  std::vector<LogicalType> col_types;
-  col_types.reserve(columns.size());
-  for (const ColumnSchema& col : columns) {
-    col_types.push_back(col.type);
-  }
-
-  std::vector<DataChunk> chunks;
-  size_t offset = 0;
-  while (offset < rows.size()) {
-    const size_t batch =
-        std::min<size_t>(kStandardVectorSize, rows.size() - offset);
-    DataChunk chunk;
-    chunk.Initialize(col_types, batch);
-    for (size_t r = 0; r < batch; ++r) {
-      const auto& row = rows[offset + r];
-      for (size_t c = 0; c < col_types.size() && c < row.size(); ++c) {
-        chunk.data(c).SetValue(r, row[c]);
-      }
-    }
-    chunk.SetCardinality(batch);
-    chunks.push_back(std::move(chunk));
-    offset += batch;
-  }
-  return chunks;
-}
-
-// Protocol-agnostic `ResultBatchSink` that materializes boxed `Value` rows for
-// embedded C++ `Session::ExecutePortal` callers without yielding mid-batch.
-class RowMaterializingSink final : public ResultBatchSink {
- public:
-  explicit RowMaterializingSink(PortalExecuteResult* out) noexcept
-      : out_(out) {}
-
-  void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
-                         size_t row_count,
-                         const TimeZoneSpec* /*tz*/) override {
-    out_->rows.reserve(out_->rows.size() + row_count);
-    for (size_t i = 0; i < row_count; ++i) {
-      out_->rows.push_back(ExtractChunkRow(chunk, start_row + i, {}));
-    }
-  }
-
-  void ConsumeSingleRow(std::span<const Value> row,
-                        const TimeZoneSpec* /*tz*/) override {
-    out_->rows.emplace_back(row.begin(), row.end());
-  }
-
-  void OnCommandComplete(std::string_view command_tag) override {
-    out_->command_tag.assign(command_tag.data(), command_tag.size());
-  }
-
- private:
-  PortalExecuteResult* out_ = nullptr;
-};
-
-}  // namespace
-
-Result<PortalExecuteResult> Session::ExecutePortal(
+Result<PortalExecuteResult> ExtendedQueryRegistry::ExecutePortal(
     const std::string& portal_name, uint32_t max_rows) {
   PortalExecuteResult out;
   RowMaterializingSink sink(&out);
@@ -751,7 +753,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   return out;
 }
 
-Result<StreamBatchStatus> Session::ExecutePortalBatch(
+Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalBatch(
     const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
     uint64_t* rows_fetched_this_execute, ResultBatchSink& sink) {
   return ExecutePortalWithSink(portal_name, max_rows, is_first_batch,
@@ -759,17 +761,18 @@ Result<StreamBatchStatus> Session::ExecutePortalBatch(
                                /*out_columns=*/nullptr);
 }
 
-Result<StreamBatchStatus> Session::ExecutePortalWithSink(
+Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
     const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
     uint64_t* rows_fetched_this_execute, ResultBatchSink& sink,
     std::vector<ColumnSchema>* out_columns) {
-  if (is_first_batch || active_query_id_ == 0) {
-    active_query_id_ = NextQueryId();
+  Session* const s = session_;
+  if (is_first_batch || s->active_query_id_ == 0) {
+    s->active_query_id_ = NextQueryId();
   }
-  ScopedLogContext log_ctx_guard(MakeLogContext(
-      active_query_id_, WorkloadTierName(PortalWorkloadTier(portal_name))));
+  ScopedLogContext log_ctx_guard(s->MakeLogContext(
+      s->active_query_id_, WorkloadTierName(PortalWorkloadTier(portal_name))));
 
-  const uint64_t current_txn_id = active_txn_id();
+  const uint64_t current_txn_id = s->active_txn_id();
 
   auto elapsed_ms = [this]() {
     return std::chrono::duration<double, std::milli>(
@@ -778,21 +781,21 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
         .count();
   };
 
-  auto disarm_activity = [this]() noexcept {
+  auto disarm_activity = [this, s]() noexcept {
     if (active_portal_exec_armed_) {
-      EndStreamingStatementActivity();
+      s->EndStreamingStatementActivity();
       active_portal_exec_armed_ = false;
     } else {
-      OnNonQueryProtocolStepEnd();
+      s->OnNonQueryProtocolStepEnd();
     }
   };
 
-  if (db_ == nullptr || db_->catalog() == nullptr ||
-      db_->txn_manager() == nullptr) {
+  if (s->db_ == nullptr || s->db_->catalog() == nullptr ||
+      s->db_->txn_manager() == nullptr) {
     Status err = Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::ExecutePortalBatch called on uninitialized Database");
-    LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
+    s->LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
     return err;
   }
 
@@ -802,19 +805,20 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     }
     active_portal_exec_started_at_ = std::chrono::steady_clock::now();
 
-    if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-      LogQueryError("extended", portal_name, current_txn_id, alive_st, 0.0);
+    if (Status alive_st = s->CheckSessionAliveAndIdleTimeout();
+        !alive_st.ok()) {
+      s->LogQueryError("extended", portal_name, current_txn_id, alive_st, 0.0);
       return alive_st;
     }
   }
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    Status err =
-        FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                 "cursor \"{}\" does not exist", portal_name));
+    Status err = s->FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                             "cursor \"{}\" does not exist",
+                                             portal_name));
     disarm_activity();
-    LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
+    s->LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
     return err;
   }
   Portal& portal = it->second;
@@ -825,14 +829,14 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     return StreamBatchStatus{.finished = true, .empty_query = true};
   }
 
-  if (txn_state() == TxnState::FAILED_TXN && !portal.is_txn_end &&
+  if (s->txn_state() == Session::TxnState::FAILED_TXN && !portal.is_txn_end &&
       !portal.is_rollback_to_savepoint) {
     Status err = Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
     disarm_activity();
-    LogQueryError("extended", portal.sql, current_txn_id, err, 0.0);
+    s->LogQueryError("extended", portal.sql, current_txn_id, err, 0.0);
     return err;
   }
 
@@ -843,9 +847,9 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   // Reject re-execution of a portal whose prior streaming or materialization
   // attempt failed rather than returning a bogus empty `CommandComplete`.
   if (portal.failed_status.has_value()) {
-    Status err = FailInTxn(*portal.failed_status);
+    Status err = s->FailInTxn(*portal.failed_status);
     disarm_activity();
-    LogQueryError("extended", portal_sql, current_txn_id, err, 0.0);
+    s->LogQueryError("extended", portal_sql, current_txn_id, err, 0.0);
     return err;
   }
 
@@ -853,14 +857,14 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   // this `Execute` message so multi-batch streaming honors the original command
   // deadline instead of resetting it per batch.
   if (is_first_batch) {
-    BeginStreamingStatementActivity(portal_sql);
+    s->BeginStreamingStatementActivity(portal_sql);
     active_portal_exec_armed_ = true;
   }
 
   bool opened_this_call = false;
   if (!portal.executed && portal.stream == nullptr) {
     opened_this_call = true;
-    last_txn_id_ = active_txn_id();
+    s->last_txn_id_ = s->active_txn_id();
 
     // Copy immutable handles locally BEFORE execution because `COMMIT` /
     // `ROLLBACK` clears `portals_` and `ROLLBACK TO SAVEPOINT` can erase this
@@ -891,21 +895,22 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     }};
 
     if (parsed_ast == nullptr) {
-      Status err = FailInTxn(Status::Error(
+      Status err = s->FailInTxn(Status::Error(
           SqlState::INTERNAL_ERROR,
           "Session::ExecutePortalBatch encountered null prepared AST"));
       disarm_activity();
-      LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+      s->LogQueryError("extended", sql, s->last_txn_id_, err, elapsed_ms());
       return err;
     }
 
     if (!is_txn_end && !is_rollback_to_savepoint) {
-      Status mat_st = (txn_state() == TxnState::IN_TXN)
-                          ? MaterializeSuspendedInTxnPortals(&portal_name)
-                          : MaterializeSuspendedIdlePortals(&portal_name);
+      Status mat_st = MaterializeSuspendedPortals(
+          /*want_idle_autocommit=*/s->txn_state() != Session::TxnState::IN_TXN,
+          &portal_name);
       if (!mat_st.ok()) {
         disarm_activity();
-        LogQueryError("extended", sql, last_txn_id_, mat_st, elapsed_ms());
+        s->LogQueryError("extended", sql, s->last_txn_id_, mat_st,
+                         elapsed_ms());
         return mat_st;
       }
     }
@@ -922,20 +927,20 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
         .command_tag_out = &point_tag,
         .executed = false,
     };
-    auto open_res = OpenStreamingQuery(
+    auto open_res = s->OpenStreamingQuery(
         *parsed_ast, sql, &param_types, &bound_params, plan_cache.get(),
         &is_streamable, &non_streaming, &point_direct);
     if (!open_res.ok()) {
       disarm_activity();
-      LogQueryError("extended", sql, last_txn_id_, open_res.status(),
-                    elapsed_ms());
+      s->LogQueryError("extended", sql, s->last_txn_id_, open_res.status(),
+                       elapsed_ms());
       return open_res.status();
     }
 
     // Zero-pipeline `PointPlan` fast path already committed its transaction
     // scope and emitted directly into `sink` (0 or 1 rows + `CommandComplete`),
-    // finishing in 1 step for any `max_rows >= 0` with zero `StreamingQueryState`
-    // or `DataChunk` allocation.
+    // finishing in 1 step for any `max_rows >= 0` with zero
+    // `StreamingQueryState` or `DataChunk` allocation.
     if (point_direct.executed) {
       if (rows_fetched_this_execute != nullptr) {
         *rows_fetched_this_execute = point_rows;
@@ -951,8 +956,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
         live->second.executed = true;
         live->second.failed_status.reset();
       }
-      LogQueryComplete("extended", sql, last_txn_id_, point_tag, point_rows,
-                       elapsed_ms());
+      s->LogQueryComplete("extended", sql, s->last_txn_id_, point_tag,
+                          point_rows, elapsed_ms());
       disarm_activity();
       return StreamBatchStatus{.finished = true, .suspended = false};
     }
@@ -960,8 +965,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     if (!is_streamable) {
       const uint64_t n = non_streaming.TotalRowCount();
       const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
-      LogQueryComplete("extended", sql, last_txn_id_, non_streaming.command_tag,
-                       rows, elapsed_ms());
+      s->LogQueryComplete("extended", sql, s->last_txn_id_,
+                          non_streaming.command_tag, rows, elapsed_ms());
 
       if (is_txn_end || is_rollback_to_savepoint) {
         std::string tag = std::move(non_streaming.command_tag);
@@ -985,24 +990,25 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
       std::vector<DataChunk> mat_chunks =
           !non_streaming.chunks.empty()
               ? std::move(non_streaming.chunks)
-              : MaterializeRowsToChunks(non_streaming.columns,
-                                        non_streaming.rows);
+              : session_detail::MaterializeRowsToChunks(non_streaming.columns,
+                                                        non_streaming.rows);
       uint64_t mat_bytes = 0;
       for (const DataChunk& c : mat_chunks) {
         mat_bytes += EstimateChunkMemoryBytes(c);
       }
-      if (mat_bytes > 0 && db_ != nullptr && db_->memory_pool() != nullptr) {
+      if (mat_bytes > 0 && s->db_ != nullptr &&
+          s->db_->memory_pool() != nullptr) {
         auto mat_qp = std::make_shared<QueryMemoryPool>(
-            db_->memory_pool(), MemoryClass::OLTP_SHIELDED);
+            s->db_->memory_pool(), MemoryClass::OLTP_SHIELDED);
         auto mat_pool = std::make_unique<OperatorMemoryPool>(
             mat_qp, /*work_mem_bytes=*/0, /*is_spillable=*/false);
         if (!mat_pool->TryReserveNonSpillable(mat_bytes)) {
-          Status err = FailInTxn(Status::Error(
+          Status err = s->FailInTxn(Status::Error(
               SqlState::OUT_OF_MEMORY,
               "materialized portal buffer exceeded max_query_memory_bytes"));
           portal.failed_status = err;
           disarm_activity();
-          LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+          s->LogQueryError("extended", sql, s->last_txn_id_, err, elapsed_ms());
           return err;
         }
         portal.materialized_query_pool = std::move(mat_qp);
@@ -1027,13 +1033,13 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   // ---------------------------------------------------------------------------
   if (portal.stream != nullptr) {
     if (is_first_batch && !opened_this_call) {
-      Status mat_st = (txn_state() == TxnState::IN_TXN)
-                          ? MaterializeSuspendedInTxnPortals(&portal_name)
-                          : MaterializeSuspendedIdlePortals(&portal_name);
+      Status mat_st = MaterializeSuspendedPortals(
+          /*want_idle_autocommit=*/s->txn_state() != Session::TxnState::IN_TXN,
+          &portal_name);
       if (!mat_st.ok()) {
         disarm_activity();
-        LogQueryError("extended", portal_sql, last_txn_id_, mat_st,
-                      elapsed_ms());
+        s->LogQueryError("extended", portal_sql, s->last_txn_id_, mat_st,
+                         elapsed_ms());
         return mat_st;
       }
     }
@@ -1045,23 +1051,24 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
     auto fail_portal_stream = [&](Status err) -> Status {
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
-      AbortStreamingState(owned_st.get(),
-                          /*fail_in_txn=*/!owned_st->is_idle_autocommit());
+      s->AbortStreamingState(owned_st.get(),
+                             /*fail_in_txn=*/!owned_st->is_idle_autocommit());
       owned_st.reset();
       portal.ResetMaterializedState();
       portal.failed_status = err;
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         // Call LAST: `AbortForTermination()` clears `portals_` and frees
         // `portal`. Log using local `portal_sql` only.
-        AbortForTermination();
+        s->AbortForTermination();
       }
       disarm_activity();
-      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
+      s->LogQueryError("extended", portal_sql, s->last_txn_id_, err,
+                       elapsed_ms());
       return err;
     };
 
-    auto pull_res = PullStreamingBatch(st, max_rows, /*is_portal=*/true,
-                                       &fetched_so_far, sink);
+    auto pull_res = s->PullStreamingBatch(st, max_rows, /*is_portal=*/true,
+                                          &fetched_so_far, sink);
     if (!pull_res.ok()) {
       return fail_portal_stream(pull_res.status());
     }
@@ -1070,23 +1077,23 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
       *rows_fetched_this_execute = fetched_so_far;
     }
 
-    if (pull_res.value() == StreamPullOutcome::YIELD_BATCH) {
+    if (pull_res.value() == Session::StreamPullOutcome::YIELD_BATCH) {
       // Mid-stream batch yield: return control to caller for backpressure
       // while keeping `statement_timeout` armed for the next batch.
       return StreamBatchStatus{.finished = false};
     }
 
-    if (pull_res.value() == StreamPullOutcome::PORTAL_SUSPENDED) {
+    if (pull_res.value() == Session::StreamPullOutcome::PORTAL_SUSPENDED) {
       sink.OnPortalSuspended();
-      LogQueryComplete("extended", portal_sql, last_txn_id_, "PORTAL SUSPENDED",
-                       fetched_so_far, elapsed_ms());
+      s->LogQueryComplete("extended", portal_sql, s->last_txn_id_,
+                          "PORTAL SUSPENDED", fetched_so_far, elapsed_ms());
       disarm_activity();
       return StreamBatchStatus{.finished = true, .suspended = true};
     }
 
     std::vector<ColumnSchema> cols = st->columns;
     std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
-    auto fin_res = FinishStreamingState(owned_st.get());
+    auto fin_res = s->FinishStreamingState(owned_st.get());
     owned_st.reset();
     if (!fin_res.ok()) {
       Status err = fin_res.status();
@@ -1095,7 +1102,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
         live->second.failed_status = err;
       }
       disarm_activity();
-      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
+      s->LogQueryError("extended", portal_sql, s->last_txn_id_, err,
+                       elapsed_ms());
       return err;
     }
 
@@ -1107,8 +1115,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     portal.failed_status.reset();
 
     sink.OnCommandComplete(tag);
-    LogQueryComplete("extended", portal_sql, last_txn_id_, tag, fetched_so_far,
-                     elapsed_ms());
+    s->LogQueryComplete("extended", portal_sql, s->last_txn_id_, tag,
+                        fetched_so_far, elapsed_ms());
     disarm_activity();
     return StreamBatchStatus{.finished = true, .suspended = false};
   }
@@ -1121,7 +1129,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   }
 
   const auto& chunks = portal.materialized_chunks;
-  const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
+  const TimeZoneSpec* const tz = s->config_.effective().timezone_spec.get();
 
   while (portal.chunk_cursor < chunks.size() && !sink.ShouldYieldBatch() &&
          (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
@@ -1187,29 +1195,31 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   return StreamBatchStatus{.finished = true, .suspended = false};
 }
 
-void Session::AbortActivePortalExecute(
+void ExtendedQueryRegistry::AbortActivePortalExecute(
     const std::string& portal_name) noexcept {
-  if (copy_coord_.HasActivePortalCopy(portal_name)) {
-    AbortActiveCopy(/*fail_in_txn=*/false);
+  if (session_->copy_coord_.HasActivePortalCopy(portal_name)) {
+    session_->AbortActiveCopy(/*fail_in_txn=*/false);
   }
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     if (it->second.stream != nullptr) {
       std::unique_ptr<StreamingQueryState> owned_st =
           std::move(it->second.stream);
-      AbortStreamingState(owned_st.get(), /*fail_in_txn=*/false);
+      session_->AbortStreamingState(owned_st.get(), /*fail_in_txn=*/false);
       owned_st.reset();
       it->second.ResetMaterializedState();
       it->second.failed_status =
           Status::Error(SqlState::QUERY_CANCELED, "portal execution aborted");
     }
   }
-  if (active_portal_exec_armed_) {
-    EndStreamingStatementActivity();
-    active_portal_exec_armed_ = false;
-  }
+  DisarmPortalExecActivityIfArmed();
 }
 
-bool Session::IsPreparedStatementCopy(std::string_view stmt_name) const {
+// -----------------------------------------------------------------------------
+// Wire COPY Portal Coordination
+// -----------------------------------------------------------------------------
+
+bool ExtendedQueryRegistry::IsPreparedStatementCopy(
+    std::string_view stmt_name) const {
   auto it = prepared_statements_.find(std::string(stmt_name));
   if (it == prepared_statements_.end()) {
     return false;
@@ -1218,7 +1228,7 @@ bool Session::IsPreparedStatementCopy(std::string_view stmt_name) const {
          it->second.parsed_ast->kind == ast::StmtKind::COPY;
 }
 
-bool Session::IsPortalCopy(std::string_view portal_name) const {
+bool ExtendedQueryRegistry::IsPortalCopy(std::string_view portal_name) const {
   auto it = portals_.find(std::string(portal_name));
   if (it == portals_.end() || it->second.is_empty || it->second.executed ||
       it->second.parsed_ast == nullptr ||
@@ -1230,74 +1240,53 @@ bool Session::IsPortalCopy(std::string_view portal_name) const {
   return !copy_stmt.filename.has_value();
 }
 
-Result<copy::CopyStartInfo> Session::StartPortalCopy(
-    const std::string& portal_name) {
-  active_query_id_ = NextQueryId();
-  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
-
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    return alive_st;
-  }
-
+ExtendedQueryRegistry::Portal* ExtendedQueryRegistry::FindPortal(
+    const std::string& portal_name) noexcept {
   auto it = portals_.find(portal_name);
-  if (it == portals_.end()) {
-    return FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                    "portal \"{}\" does not exist",
-                                    portal_name));
-  }
-
-  Portal& portal = it->second;
-  if (portal.is_empty || portal.parsed_ast == nullptr ||
-      portal.parsed_ast->kind != ast::StmtKind::COPY) {
-    return FailInTxn(Status::Error(SqlState::PROTOCOL_VIOLATION,
-                                   "portal is not a COPY statement"));
-  }
-
-  if (txn_state() == TxnState::FAILED_TXN) {
-    return Status::Error(
-        SqlState::IN_FAILED_SQL_TRANSACTION,
-        "current transaction is aborted, commands ignored until end of "
-        "transaction block");
-  }
-
-  const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*portal.parsed_ast);
-  const std::string sql = portal.sql;
-  const auto started_at = std::chrono::steady_clock::now();
-
-  BeginStreamingStatementActivity(sql);
-  active_portal_exec_armed_ = true;
-
-  auto start_res = copy_coord_.StartWireCopy(this, copy_stmt, sql,
-                                             /*from_simple_stream=*/false,
-                                             portal_name, started_at);
-  if (!start_res.ok()) {
-    EndStreamingStatementActivity();
-    active_portal_exec_armed_ = false;
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - started_at)
-                          .count();
-    LogQueryError("extended", sql, last_txn_id_, start_res.status(), ms);
-    return start_res.status();
-  }
-
-  portal.executed = true;
-  return start_res;
+  return (it != portals_.end()) ? &it->second : nullptr;
 }
 
-Status Session::CloseStatement(const std::string& stmt_name) {
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+void ExtendedQueryRegistry::ArmPortalExecActivity(std::string_view sql_text) {
+  session_->BeginStreamingStatementActivity(sql_text);
+  active_portal_exec_armed_ = true;
+}
+
+void ExtendedQueryRegistry::MarkPortalCopyCompleted(
+    std::string_view portal_name, std::string_view command_tag) noexcept {
+  if (auto it = portals_.find(std::string(portal_name)); it != portals_.end()) {
+    it->second.materialized_command_tag.assign(command_tag);
+    it->second.executed = true;
+    it->second.failed_status.reset();
+  }
+}
+
+void ExtendedQueryRegistry::DisarmPortalExecActivityIfArmed() noexcept {
+  if (active_portal_exec_armed_) {
+    session_->EndStreamingStatementActivity();
+    active_portal_exec_armed_ = false;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Close & Observability
+// -----------------------------------------------------------------------------
+
+Status ExtendedQueryRegistry::CloseStatement(const std::string& stmt_name) {
+  if (Status alive_st = session_->CheckSessionAliveAndIdleTimeout();
+      !alive_st.ok()) {
     return alive_st;
   }
-  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopeExit refresh_guard{[this]() { session_->OnNonQueryProtocolStepEnd(); }};
   ErasePreparedStatement(stmt_name);
   return Status::Ok();
 }
 
-Status Session::ClosePortal(const std::string& portal_name) {
-  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+Status ExtendedQueryRegistry::ClosePortal(const std::string& portal_name) {
+  if (Status alive_st = session_->CheckSessionAliveAndIdleTimeout();
+      !alive_st.ok()) {
     return alive_st;
   }
-  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopeExit refresh_guard{[this]() { session_->OnNonQueryProtocolStepEnd(); }};
 
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     Status close_st = CloseOrAbortPortalStream(&it->second);
@@ -1305,13 +1294,14 @@ Status Session::ClosePortal(const std::string& portal_name) {
     // `portals_` inside `CloseOrAbortPortalStream`.
     portals_.erase(portal_name);
     if (!close_st.ok()) {
-      return FailInTxn(std::move(close_st));
+      return session_->FailInTxn(std::move(close_st));
     }
   }
   return Status::Ok();
 }
 
-std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
+std::optional<PreparedStatementStats>
+ExtendedQueryRegistry::GetPreparedStatementStats(
     const std::string& stmt_name) const {
   const auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
@@ -1346,11 +1336,213 @@ std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
   return stats;
 }
 
-void Session::Sync() {
-  // Auto-commit transactions already complete per statement in `ExecutePortal`,
-  // while explicit transactions, prepared statements, and suspended portals
-  // persist across `Sync` per PG v3 semantics.
-  RefreshIdleInTxnTimer();
+// -----------------------------------------------------------------------------
+// Portal Stream Materialization, Workload Tier & Savepoint Coordination
+// -----------------------------------------------------------------------------
+
+Status ExtendedQueryRegistry::CloseOrAbortPortalStream(Portal* portal) {
+  if (portal == nullptr || portal->stream == nullptr) {
+    return Status::Ok();
+  }
+
+  std::unique_ptr<StreamingQueryState> stream = std::move(portal->stream);
+  if (!stream->is_idle_autocommit() &&
+      session_->txn_state() == Session::TxnState::FAILED_TXN) {
+    session_->AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
+    return Status::Ok();
+  }
+
+  auto fin_res = session_->FinishStreamingState(stream.get());
+  if (!fin_res.ok()) {
+    return fin_res.status();
+  }
+  return Status::Ok();
+}
+
+Status ExtendedQueryRegistry::MaterializePortalStream(
+    const std::string& portal_name) {
+  auto it = portals_.find(portal_name);
+  if (it == portals_.end() || it->second.stream == nullptr) {
+    return Status::Ok();
+  }
+
+  // Detach ownership of the live stream into a local `unique_ptr` so even if
+  // `AbortForTermination()` clears `portals_` mid-cleanup, `stream` remains
+  // valid for the duration of teardown and we never dereference a freed Portal.
+  std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
+  auto drained_res = session_->DrainStreamingStateToChunks(std::move(stream));
+  if (!drained_res.ok()) {
+    Status err = drained_res.status();
+    // Re-lookup `portal_name` because `ADMIN_SHUTDOWN` may have triggered
+    // `AbortForTermination()` and cleared `portals_`.
+    if (auto live = portals_.find(portal_name); live != portals_.end()) {
+      live->second.ResetMaterializedState();
+      live->second.failed_status = err;
+    }
+    return err;
+  }
+
+  DrainedStreamPayload payload = std::move(drained_res).value();
+  if (auto live = portals_.find(portal_name); live != portals_.end()) {
+    live->second.ResetMaterializedState();
+    live->second.materialized_columns = std::move(payload.columns);
+    live->second.materialized_chunks = std::move(payload.chunks);
+    live->second.materialized_command_tag = std::move(payload.command_tag);
+    if (!live->second.materialized_chunks.empty()) {
+      live->second.materialized_query_pool = std::move(payload.query_pool);
+      live->second.materialized_pool = std::move(payload.pool);
+    }
+    live->second.executed = true;
+    live->second.failed_status.reset();
+  }
+  return Status::Ok();
+}
+
+Status ExtendedQueryRegistry::MaterializeSuspendedPortals(
+    bool want_idle_autocommit, const std::string* skip_portal_name) {
+  std::vector<std::string> targets;
+  for (const auto& [pname, portal] : portals_) {
+    if (skip_portal_name != nullptr && pname == *skip_portal_name) {
+      continue;
+    }
+    if (portal.stream == nullptr ||
+        portal.stream->is_idle_autocommit() != want_idle_autocommit) {
+      continue;
+    }
+    targets.push_back(pname);
+  }
+
+  for (const std::string& pname : targets) {
+    if (Status st = MaterializePortalStream(pname); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
+Status ExtendedQueryRegistry::MaterializeSuspendedInTxnPortals(
+    const std::string* skip_portal_name) {
+  return MaterializeSuspendedPortals(/*want_idle_autocommit=*/false,
+                                     skip_portal_name);
+}
+
+Status ExtendedQueryRegistry::MaterializeSuspendedIdlePortals(
+    const std::string* skip_portal_name) {
+  return MaterializeSuspendedPortals(/*want_idle_autocommit=*/true,
+                                     skip_portal_name);
+}
+
+Status ExtendedQueryRegistry::CloseAllStreamingPortals(bool abort_txns) {
+  // Detach all streams into a local vector FIRST so `FinishStreamingState()`
+  // triggering `AbortForTermination()` (which clears `portals_`) can never
+  // invalidate map iteration.
+  std::vector<std::unique_ptr<StreamingQueryState>> streams;
+  for (auto& [pname, portal] : portals_) {
+    (void)pname;
+    if (portal.stream != nullptr) {
+      streams.push_back(std::move(portal.stream));
+    }
+  }
+
+  Status first_err = Status::Ok();
+  for (auto& stream : streams) {
+    if (abort_txns ||
+        (!stream->is_idle_autocommit() &&
+         session_->txn_state() == Session::TxnState::FAILED_TXN)) {
+      session_->AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
+    } else {
+      auto fin_res = session_->FinishStreamingState(stream.get());
+      if (!fin_res.ok() && first_err.ok()) {
+        first_err = fin_res.status();
+      }
+    }
+  }
+  return first_err;
+}
+
+void ExtendedQueryRegistry::ClampPortalSavepointDepths(
+    size_t target_depth) noexcept {
+  for (auto& [portal_name, portal] : portals_) {
+    (void)portal_name;
+    portal.created_at_savepoint_depth =
+        std::min(portal.created_at_savepoint_depth, target_depth);
+  }
+}
+
+Status ExtendedQueryRegistry::PreparePortalsForRollbackToSavepoint(
+    size_t target_depth, bool in_failed_txn) {
+  // Enforce `active_iterators_ == 0` strictly BEFORE `RollbackToSavepoint`:
+  //   1. Abort any streaming portal created strictly AFTER the target savepoint
+  //      (it is about to be erased below anyway, so never drain it).
+  //   2. For surviving pre-savepoint portals holding a live `IN_TXN` stream:
+  //      - In `FAILED_TXN`, abort the stream without calling `CommitStatement()`
+  //        and reset `executed = false` so the portal can cleanly re-run after
+  //        savepoint recovery.
+  //      - In `IN_TXN`, materialize remaining rows under the portal's snapshot
+  //        so it stays readable after `ROLLBACK TO SAVEPOINT`.
+  std::vector<std::string> to_materialize;
+  for (auto& [pname, portal] : portals_) {
+    if (portal.stream == nullptr || portal.stream->is_idle_autocommit()) {
+      continue;
+    }
+    if (portal.created_at_savepoint_depth > target_depth) {
+      session_->AbortStreamingState(portal.stream.get(), /*fail_in_txn=*/false);
+      portal.stream.reset();
+    } else if (in_failed_txn) {
+      session_->AbortStreamingState(portal.stream.get(), /*fail_in_txn=*/false);
+      portal.stream.reset();
+      portal.executed = false;
+      portal.failed_status.reset();
+    } else {
+      to_materialize.push_back(pname);
+    }
+  }
+
+  for (const std::string& pname : to_materialize) {
+    if (Status mat_st = MaterializePortalStream(pname); !mat_st.ok()) {
+      return mat_st;
+    }
+  }
+  return Status::Ok();
+}
+
+void ExtendedQueryRegistry::PrunePortalsAfterSavepoint(
+    size_t target_depth) noexcept {
+  for (auto it = portals_.begin(); it != portals_.end();) {
+    if (it->second.created_at_savepoint_depth > target_depth) {
+      it = portals_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+WorkloadTier ExtendedQueryRegistry::PortalWorkloadTier(
+    const std::string& portal_name) const noexcept {
+  auto it = portals_.find(portal_name);
+  return (it != portals_.end())
+             ? session_detail::StreamWorkloadTier(it->second.stream.get())
+             : WorkloadTier::L0_OLTP;
+}
+
+WorkloadTier ExtendedQueryRegistry::MaxActivePortalWorkloadTier()
+    const noexcept {
+  WorkloadTier highest = WorkloadTier::L0_OLTP;
+  for (const auto& [name, portal] : portals_) {
+    (void)name;
+    const WorkloadTier t =
+        session_detail::StreamWorkloadTier(portal.stream.get());
+    if (static_cast<uint8_t>(t) > static_cast<uint8_t>(highest)) {
+      highest = t;
+    }
+  }
+  return highest;
+}
+
+bool ExtendedQueryRegistry::HasActivePortalStream(
+    const std::string& portal_name) const noexcept {
+  auto it = portals_.find(portal_name);
+  return it != portals_.end() && it->second.stream != nullptr;
 }
 
 }  // namespace rocksql

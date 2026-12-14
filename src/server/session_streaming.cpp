@@ -336,34 +336,12 @@ void Session::AbortStreamingState(StreamingQueryState* state,
   }
 }
 
-Status Session::CloseOrAbortPortalStream(Portal* portal) {
-  if (portal == nullptr || portal->stream == nullptr) {
-    return Status::Ok();
+Result<DrainedStreamPayload> Session::DrainStreamingStateToChunks(
+    std::unique_ptr<StreamingQueryState> stream) {
+  if (stream == nullptr) {
+    return DrainedStreamPayload{};
   }
 
-  std::unique_ptr<StreamingQueryState> stream = std::move(portal->stream);
-  if (!stream->is_idle_autocommit() && txn_state() == TxnState::FAILED_TXN) {
-    AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
-    return Status::Ok();
-  }
-
-  auto fin_res = FinishStreamingState(stream.get());
-  if (!fin_res.ok()) {
-    return fin_res.status();
-  }
-  return Status::Ok();
-}
-
-Status Session::MaterializePortalStream(const std::string& portal_name) {
-  auto it = portals_.find(portal_name);
-  if (it == portals_.end() || it->second.stream == nullptr) {
-    return Status::Ok();
-  }
-
-  // Detach ownership of the live stream into a local `unique_ptr` so even if
-  // `AbortForTermination()` clears `portals_` mid-cleanup, `stream` remains
-  // valid for the duration of teardown and we never dereference a freed Portal.
-  std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
   StreamingQueryState* st = stream.get();
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
@@ -372,7 +350,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   //   1. Zero `ExtractChunkRow()` `Value` boxing happens during materialization.
   //   2. A mid-stream error or `AbortForTermination()` automatically destroys
   //      `local_pool` and releases 100% of tracked bytes without stranding
-  //      partial rows inside `portal.materialized_result`.
+  //      partial rows inside `portal.materialized_chunks`.
   std::vector<ColumnSchema> columns = st->columns;
   std::vector<LogicalType> col_types;
   col_types.reserve(columns.size());
@@ -468,10 +446,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
         !app_st.ok()) {
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
-      if (auto live = portals_.find(portal_name); live != portals_.end()) {
-        live->second.ResetMaterializedState();
-        live->second.failed_status = app_st;
-      }
       return app_st;
     }
     st->total_rows_emitted += rem;
@@ -489,13 +463,8 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       Status err = pull_res.status();
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
-
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
-      } else if (auto live = portals_.find(portal_name);
-                 live != portals_.end()) {
-        live->second.ResetMaterializedState();
-        live->second.failed_status = err;
       }
       return err;
     }
@@ -509,10 +478,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     if (Status app_st = append_slice(chunk, /*start_row=*/0, n); !app_st.ok()) {
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
-      if (auto live = portals_.find(portal_name); live != portals_.end()) {
-        live->second.ResetMaterializedState();
-        live->second.failed_status = app_st;
-      }
       return app_st;
     }
     st->total_rows_emitted += n;
@@ -521,98 +486,18 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   auto fin_res = FinishStreamingState(st);
   stream.reset();
   if (!fin_res.ok()) {
-    Status err = fin_res.status();
-    // Re-lookup `portal_name` because `FinishStreamingState` may have called
-    // `AbortForTermination()` and cleared `portals_`.
-    if (auto live = portals_.find(portal_name); live != portals_.end()) {
-      live->second.ResetMaterializedState();
-      live->second.failed_status = err;
-    }
-    return err;
+    return fin_res.status();
   }
 
-  if (auto live = portals_.find(portal_name); live != portals_.end()) {
-    live->second.ResetMaterializedState();
-    live->second.materialized_columns = std::move(columns);
-    live->second.materialized_chunks = std::move(drained_chunks);
-    live->second.materialized_command_tag = std::move(fin_res).value();
-    if (!live->second.materialized_chunks.empty()) {
-      live->second.materialized_query_pool = std::move(local_query_pool);
-      live->second.materialized_pool = std::move(local_pool);
-    }
-    live->second.executed = true;
-    live->second.failed_status.reset();
+  DrainedStreamPayload payload;
+  payload.columns = std::move(columns);
+  payload.chunks = std::move(drained_chunks);
+  payload.command_tag = std::move(fin_res).value();
+  if (!payload.chunks.empty()) {
+    payload.query_pool = std::move(local_query_pool);
+    payload.pool = std::move(local_pool);
   }
-  return Status::Ok();
-}
-
-Status Session::MaterializeSuspendedInTxnPortals(
-    const std::string* skip_portal_name) {
-  std::vector<std::string> targets;
-  for (const auto& [pname, portal] : portals_) {
-    if (skip_portal_name != nullptr && pname == *skip_portal_name) {
-      continue;
-    }
-    if (portal.stream == nullptr || portal.stream->is_idle_autocommit()) {
-      continue;
-    }
-    targets.push_back(pname);
-  }
-
-  for (const std::string& pname : targets) {
-    if (Status st = MaterializePortalStream(pname); !st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
-}
-
-Status Session::MaterializeSuspendedIdlePortals(
-    const std::string* skip_portal_name) {
-  std::vector<std::string> targets;
-  for (const auto& [pname, portal] : portals_) {
-    if (skip_portal_name != nullptr && pname == *skip_portal_name) {
-      continue;
-    }
-    if (portal.stream == nullptr || !portal.stream->is_idle_autocommit()) {
-      continue;
-    }
-    targets.push_back(pname);
-  }
-
-  for (const std::string& pname : targets) {
-    if (Status st = MaterializePortalStream(pname); !st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
-}
-
-Status Session::CloseAllStreamingPortals(bool abort_txns) {
-  // Detach all streams into a local vector FIRST so `FinishStreamingState()`
-  // triggering `AbortForTermination()` (which clears `portals_`) can never
-  // invalidate map iteration.
-  std::vector<std::unique_ptr<StreamingQueryState>> streams;
-  for (auto& [pname, portal] : portals_) {
-    (void)pname;
-    if (portal.stream != nullptr) {
-      streams.push_back(std::move(portal.stream));
-    }
-  }
-
-  Status first_err = Status::Ok();
-  for (auto& stream : streams) {
-    if (abort_txns || (!stream->is_idle_autocommit() &&
-                       txn_state() == TxnState::FAILED_TXN)) {
-      AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
-    } else {
-      auto fin_res = FinishStreamingState(stream.get());
-      if (!fin_res.ok() && first_err.ok()) {
-        first_err = fin_res.status();
-      }
-    }
-  }
-  return first_err;
+  return payload;
 }
 
 // =============================================================================
@@ -709,37 +594,44 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
   return StreamPullOutcome::STREAM_EOF;
 }
 
-WorkloadTier Session::ActiveStreamWorkloadTier() const noexcept {
-  if (simple_stream_ != nullptr && simple_stream_->active_stmt != nullptr &&
-      simple_stream_->active_stmt->executor != nullptr) {
-    const auto& ctx = simple_stream_->active_stmt->executor->shared_exec_ctx();
-    if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
-      return ctx->state.workload_budget->tier();
-    }
+namespace session_detail {
+
+std::vector<DataChunk> MaterializeRowsToChunks(
+    const std::vector<ColumnSchema>& columns,
+    const std::vector<std::vector<Value>>& rows) {
+  if (rows.empty()) {
+    return {};
   }
 
-  WorkloadTier highest = WorkloadTier::L0_OLTP;
-  for (const auto& [name, portal] : portals_) {
-    (void)name;
-    if (portal.stream != nullptr && portal.stream->executor != nullptr) {
-      const auto& ctx = portal.stream->executor->shared_exec_ctx();
-      if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
-        const WorkloadTier t = ctx->state.workload_budget->tier();
-        if (static_cast<uint8_t>(t) > static_cast<uint8_t>(highest)) {
-          highest = t;
-        }
+  std::vector<LogicalType> col_types;
+  col_types.reserve(columns.size());
+  for (const ColumnSchema& col : columns) {
+    col_types.push_back(col.type);
+  }
+
+  std::vector<DataChunk> chunks;
+  size_t offset = 0;
+  while (offset < rows.size()) {
+    const size_t batch =
+        std::min<size_t>(kStandardVectorSize, rows.size() - offset);
+    DataChunk chunk;
+    chunk.Initialize(col_types, batch);
+    for (size_t r = 0; r < batch; ++r) {
+      const auto& row = rows[offset + r];
+      for (size_t c = 0; c < col_types.size() && c < row.size(); ++c) {
+        chunk.data(c).SetValue(r, row[c]);
       }
     }
+    chunk.SetCardinality(batch);
+    chunks.push_back(std::move(chunk));
+    offset += batch;
   }
-  return highest;
+  return chunks;
 }
 
-WorkloadTier Session::PortalWorkloadTier(
-    const std::string& portal_name) const noexcept {
-  auto it = portals_.find(portal_name);
-  if (it != portals_.end() && it->second.stream != nullptr &&
-      it->second.stream->executor != nullptr) {
-    const auto& ctx = it->second.stream->executor->shared_exec_ctx();
+WorkloadTier StreamWorkloadTier(const StreamingQueryState* state) noexcept {
+  if (state != nullptr && state->executor != nullptr) {
+    const auto& ctx = state->executor->shared_exec_ctx();
     if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
       return ctx->state.workload_budget->tier();
     }
@@ -747,10 +639,14 @@ WorkloadTier Session::PortalWorkloadTier(
   return WorkloadTier::L0_OLTP;
 }
 
-bool Session::HasActivePortalStream(
-    const std::string& portal_name) const noexcept {
-  auto it = portals_.find(portal_name);
-  return it != portals_.end() && it->second.stream != nullptr;
+}  // namespace session_detail
+
+WorkloadTier Session::ActiveStreamWorkloadTier() const noexcept {
+  if (simple_stream_ != nullptr && simple_stream_->active_stmt != nullptr) {
+    return session_detail::StreamWorkloadTier(
+        simple_stream_->active_stmt.get());
+  }
+  return extended_reg_.MaxActivePortalWorkloadTier();
 }
 
 // =============================================================================

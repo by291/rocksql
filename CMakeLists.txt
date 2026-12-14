@@ -526,7 +526,7 @@ add_library(rocksql_server STATIC
   src/server/session_streaming.cpp
   src/server/session_utility.cpp
   src/server/metadata_lock_planner.cpp
-  src/server/session_extended.cpp
+  src/server/session_extended_state.cpp
   src/server/sidecar_coordinator.cpp
   src/server/guc_registry.cpp
   src/server/txn_statement_scope.cpp

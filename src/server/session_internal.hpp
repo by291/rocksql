@@ -11,7 +11,7 @@
 //   - `metadata_lock_planner.cpp`(statement & closure MDL acquisition)
 //   - `plan_cache_manager.cpp`   (Generic/Custom/PSP plan caching)
 //   - `session_utility.cpp`      (DDL bridges, ANALYZE, EXPLAIN)
-//   - `session_extended.cpp`     (PostgreSQL v3 Extended Query protocol)
+//   - `session_extended_state.cpp` (PostgreSQL v3 Extended Query)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/server/session.hpp` or any file
@@ -88,6 +88,18 @@ ExecutePhysicalPlanInTxn(const PhysicalPlanNode& physical_plan,
                                                uint64_t rows_affected,
                                                uint64_t row_count);
 
+// Converts legacy row-major non-streaming results (`SHOW` / `EXPLAIN`) into
+// owned columnar `DataChunk`s so `Portal` materialization stays 100%
+// `DataChunk`-only with zero dual `chunks` vs `rows` cursor logic.
+[[nodiscard]] std::vector<DataChunk> MaterializeRowsToChunks(
+    const std::vector<ColumnSchema>& columns,
+    const std::vector<std::vector<Value>>& rows);
+
+// Returns the live runtime MLFQ `WorkloadTier` of an open streaming query state
+// (defaults to `WorkloadTier::L0_OLTP` if null or uninitialized).
+[[nodiscard]] WorkloadTier StreamWorkloadTier(
+    const StreamingQueryState* state) noexcept;
+
 }  // namespace session_detail
 
 // -----------------------------------------------------------------------------
@@ -111,7 +123,7 @@ ExecutePhysicalPlanInTxn(const PhysicalPlanNode& physical_plan,
 // pipeline `PointPlan` queries execute directly against `Transaction::Get`
 // and emit into `sink` without allocating a `StreamingQueryState`,
 // `PipelineExecutor`, or `DataChunk`.
-struct Session::PointDirectSink {
+struct PointDirectSink {
   ResultBatchSink* sink = nullptr;
   uint64_t* rows_fetched_out = nullptr;
   std::vector<ColumnSchema>* columns_out = nullptr;
@@ -119,7 +131,7 @@ struct Session::PointDirectSink {
   bool executed = false;
 };
 
-struct Session::StreamingQueryState {
+struct StreamingQueryState {
   std::shared_ptr<const PhysicalPlanNode> plan_keepalive;
   std::vector<Value> bound_params_keepalive;
   TxnStatementScope txn_scope;
@@ -146,9 +158,20 @@ struct Session::StreamingQueryState {
   }
 };
 
+// Materialized payload returned by `DrainStreamingStateToChunks` when a
+// suspended streaming portal must drain remaining rows before releasing its
+// underlying `Transaction` / `TxnIterator`s.
+struct DrainedStreamPayload {
+  std::vector<ColumnSchema> columns;
+  std::vector<DataChunk> chunks;
+  std::string command_tag;
+  std::shared_ptr<QueryMemoryPool> query_pool;
+  std::unique_ptr<OperatorMemoryPool> pool;
+};
+
 // Multi-statement Simple Query streaming cursor owned by `Session` while
 // `PgConnection::Handle(SimpleQueryMsg)` drains statements and row batches.
-struct Session::SimpleQueryStream {
+struct SimpleQueryStream {
   std::string sql;
   std::vector<std::unique_ptr<ast::Statement>> stmts;
   size_t next_idx = 0;

@@ -627,7 +627,7 @@ void SessionTxnController::AbortAndResetExplicitTxn(Session* session,
   txn_state_ = TxnState::IDLE;
   idle_in_txn_since_ns_ = 0;
   SyncActivityTxnState(session);
-  session->portals_.clear();
+  session->extended_reg_.ClearPortals();
 }
 
 Result<QueryResult> SessionTxnController::BeginExplicitTxn(
@@ -763,7 +763,7 @@ Result<QueryResult> SessionTxnController::ExecuteCommitExplicitTxn(
     session->notify_state_->OnCommit();
   }
   session->SyncApplicationName();
-  session->portals_.clear();
+  session->extended_reg_.ClearPortals();
 
   if (stmt.chain) {
     SyncActivityTxnState(session);
@@ -859,11 +859,7 @@ Result<QueryResult> SessionTxnController::ExecuteReleaseSavepoint(
   // Clamp surviving portals' depths down to `target_idx` so rolling back a
   // future sibling savepoint at `target_idx` will not mistakenly drop portals
   // created before that sibling savepoint.
-  for (auto& [portal_name, portal] : session->portals_) {
-    (void)portal_name;
-    portal.created_at_savepoint_depth =
-        std::min(portal.created_at_savepoint_depth, *target_idx);
-  }
+  session->extended_reg_.ClampPortalSavepointDepths(*target_idx);
 
   RSQL_LOG(TXN, DEBUG, "txn_release_savepoint",
            KV("conn_id", session->conn_id_),
@@ -891,37 +887,14 @@ Result<QueryResult> SessionTxnController::ExecuteRollbackToSavepoint(
                                     "savepoint \"{}\" does not exist", name));
   }
 
-  // Enforce `active_iterators_ == 0` strictly BEFORE `RollbackToSavepoint`:
-  //   1. Abort any streaming portal created strictly AFTER the target savepoint
-  //      (it is about to be erased below anyway, so never drain it).
-  //   2. For surviving pre-savepoint portals holding a live `IN_TXN` stream:
-  //      - In `FAILED_TXN`, abort the stream without calling `CommitStatement()`
-  //        and reset `executed = false` so the portal can cleanly re-run after
-  //        savepoint recovery.
-  //      - In `IN_TXN`, materialize remaining rows under the portal's snapshot
-  //        so it stays readable after `ROLLBACK TO SAVEPOINT`.
-  std::vector<std::string> to_materialize;
-  for (auto& [pname, portal] : session->portals_) {
-    if (portal.stream == nullptr || portal.stream->is_idle_autocommit()) {
-      continue;
-    }
-    if (portal.created_at_savepoint_depth > *target_idx) {
-      session->AbortStreamingState(portal.stream.get(), /*fail_in_txn=*/false);
-      portal.stream.reset();
-    } else if (txn_state_ == TxnState::FAILED_TXN) {
-      session->AbortStreamingState(portal.stream.get(), /*fail_in_txn=*/false);
-      portal.stream.reset();
-      portal.executed = false;
-      portal.failed_status.reset();
-    } else {
-      to_materialize.push_back(pname);
-    }
-  }
-
-  for (const std::string& pname : to_materialize) {
-    if (Status mat_st = session->MaterializePortalStream(pname); !mat_st.ok()) {
-      return mat_st;
-    }
+  // Enforce `active_iterators_ == 0` strictly BEFORE `RollbackToSavepoint`
+  // (abort post-savepoint streaming portals and materialize or reset surviving
+  // pre-savepoint streams depending on `FAILED_TXN` vs `IN_TXN`).
+  if (Status prep_st =
+          session->extended_reg_.PreparePortalsForRollbackToSavepoint(
+              *target_idx, txn_state_ == TxnState::FAILED_TXN);
+      !prep_st.ok()) {
+    return prep_st;
   }
 
   if (Status st = active_txn_->RollbackToSavepoint(name); !st.ok()) {
@@ -942,14 +915,7 @@ Result<QueryResult> SessionTxnController::ExecuteRollbackToSavepoint(
 
   // Close portals bound strictly after the target savepoint while preserving
   // portals created at or before it (`created_at_savepoint_depth <= target_idx`).
-  const size_t target_depth = *target_idx;
-  for (auto it = session->portals_.begin(); it != session->portals_.end();) {
-    if (it->second.created_at_savepoint_depth > target_depth) {
-      it = session->portals_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  session->extended_reg_.PrunePortalsAfterSavepoint(*target_idx);
 
   // `ROLLBACK TO SAVEPOINT` recovers an aborted (`FAILED_TXN` / `'E'`) block
   // back to active `IN_TXN` (`'T'`) while keeping pre-savepoint MDL/row locks.

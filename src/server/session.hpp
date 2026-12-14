@@ -63,14 +63,11 @@
 //     woken waiters always observe cleaned-up catalog state.
 // =============================================================================
 
-#include <ankerl/unordered_dense.h>
-
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -95,6 +92,7 @@
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session_config.hpp"
+#include "server/session_extended_state.hpp"
 #include "server/session_txn.hpp"
 #include "txn/txn_write_buffer.hpp"
 
@@ -103,9 +101,13 @@ namespace rocksql {
 struct LogContext;
 class Database;
 struct BoundStatement;
+struct DrainedStreamPayload;
 struct ExecContext;
 struct PhysicalPlanNode;
+struct PointDirectSink;
 struct SessionInitInfo;
+struct SimpleQueryStream;
+struct StreamingQueryState;
 class Transaction;
 class TxnStatementScope;
 
@@ -366,9 +368,7 @@ class Session {
   // `tz` carries this session's effective timezone (never null) so wire and
   // text parameter decoders interpret zone-less `TIMESTAMPTZ` strings without
   // thread-local timezone state.
-  using BindParamDecoder = std::function<Result<std::vector<Value>>(
-      std::span<const LogicalType> param_types, size_t result_column_count,
-      const TimeZoneSpec* tz)>;
+  using BindParamDecoder = ExtendedQueryRegistry::BindParamDecoder;
 
   [[nodiscard]] Status Parse(const std::string& stmt_name, std::string_view sql,
                              const std::vector<uint32_t>& param_oids);
@@ -414,10 +414,10 @@ class Session {
   // Returns the current number of prepared statements in this session holding
   // resident compiled plan payloads and their estimated aggregate heap bytes.
   [[nodiscard]] size_t CachedPlanCount() const noexcept {
-    return plan_cache_lru_.size();
+    return extended_reg_.CachedPlanCount();
   }
   [[nodiscard]] uint64_t CachedPlanBytes() const noexcept {
-    return plan_cache_bytes_;
+    return extended_reg_.CachedPlanBytes();
   }
 
   void Sync();
@@ -506,11 +506,14 @@ class Session {
       const std::string& portal_name) const noexcept;
 
  private:
+  friend class ExtendedQueryRegistry;
   friend class SessionTxnController;
   friend class TxnStatementScope;
   friend class copy::CopyInSession;
   friend class copy::CopyOutSession;
   friend class copy::SessionCopyCoordinator;
+
+  using StreamingQueryState = rocksql::StreamingQueryState;
 
   // Builds an effective `ExecContext` by layering this session's activity,
   // registry, sequence state, memory governance, cooperative scheduler, and
@@ -539,75 +542,6 @@ class Session {
 
    private:
     Session* session_ = nullptr;
-  };
-
-  struct PreparedStatement {
-    std::string sql;
-    std::shared_ptr<const ast::Statement> parsed_ast;
-    std::shared_ptr<PlanCacheState> plan_cache;
-    std::vector<uint32_t> param_oids;
-    std::vector<LogicalType> param_types;
-    std::vector<ColumnSchema> columns;
-    bool is_empty = false;
-    bool returns_rows = false;
-    bool is_txn_end = false;
-    bool is_rollback_to_savepoint = false;
-
-    // Intrusive tracking into `Session::plan_cache_lru_` for O(1) MRU refresh
-    // and bounded per-session compiled plan-payload eviction.
-    bool in_plan_cache_lru = false;
-    std::list<std::string>::iterator plan_cache_lru_it;
-    uint64_t cached_plan_bytes = 0;
-  };
-
-  struct PointDirectSink;
-  struct StreamingQueryState;
-  struct SimpleQueryStream;
-
-  struct Portal {
-    Portal();
-    ~Portal();
-    Portal(Portal&&) noexcept;
-    Portal& operator=(Portal&&) noexcept;
-
-    Portal(const Portal&) = delete;
-    Portal& operator=(const Portal&) = delete;
-
-    std::string stmt_name;
-    std::string sql;
-    std::shared_ptr<const ast::Statement> parsed_ast;
-    std::shared_ptr<PlanCacheState> plan_cache;
-    std::vector<LogicalType> param_types;
-    std::vector<ColumnSchema> columns;
-    std::vector<Value> bound_params;
-    bool is_empty = false;
-    bool returns_rows = false;
-    bool is_txn_end = false;
-    bool is_rollback_to_savepoint = false;
-    size_t created_at_savepoint_depth = 0;
-    bool executed = false;
-    std::optional<Status> failed_status;
-    std::unique_ptr<StreamingQueryState> stream;
-    std::vector<ColumnSchema> materialized_columns;
-
-    // Non-spillable query & operator pool accounting for `materialized_chunks`
-    // while this portal is suspended; released immediately at EOF
-    // (`!suspended`), on error/abort, on re-bind, or on `ClosePortal()` /
-    // `~Portal()`.
-    std::shared_ptr<QueryMemoryPool> materialized_query_pool;
-    std::unique_ptr<OperatorMemoryPool> materialized_pool;
-    std::vector<DataChunk> materialized_chunks;
-    std::string materialized_command_tag;
-    size_t chunk_cursor = 0;
-    size_t row_in_chunk_cursor = 0;
-
-    // Clears all materialized state (results, cursors, and tracked RAM).
-    void ResetMaterializedState() noexcept;
-
-    // Releases materialized chunk buffers and `materialized_pool` once
-    // the portal reaches EOF while retaining `materialized_columns` and
-    // `materialized_command_tag` for PostgreSQL re-execute semantics.
-    void ReleaseMaterializedPayload() noexcept;
   };
 
   [[nodiscard]] CatalogView MakeCatalogView(
@@ -715,19 +649,12 @@ class Session {
       StreamingQueryState* state, uint32_t max_rows, bool is_portal,
       uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
 
-  // Unified Portal execution core shared by `ExecutePortalBatch` (wire
-  // `PgWireBatchSink`) and `ExecutePortal` (embedded `RowMaterializingSink`).
-  [[nodiscard]] Result<StreamBatchStatus> ExecutePortalWithSink(
-      const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
-      uint64_t* rows_fetched_this_execute, ResultBatchSink& sink,
-      std::vector<ColumnSchema>* out_columns = nullptr);
-
   [[nodiscard]] Result<std::string> FinishStreamingState(
       StreamingQueryState* state);
   void AbortStreamingState(StreamingQueryState* state,
                            bool fail_in_txn) noexcept;
-  [[nodiscard]] Status CloseOrAbortPortalStream(Portal* portal);
-  [[nodiscard]] Status MaterializePortalStream(const std::string& portal_name);
+  [[nodiscard]] Result<DrainedStreamPayload> DrainStreamingStateToChunks(
+      std::unique_ptr<StreamingQueryState> stream);
   [[nodiscard]] Status MaterializeSuspendedInTxnPortals(
       const std::string* skip_portal_name = nullptr);
   [[nodiscard]] Status MaterializeSuspendedIdlePortals(
@@ -773,7 +700,7 @@ class Session {
   SessionSequenceState seq_state_;
 
   // Reverse-Order Destruction Sequence (mirrors `~Session()`):
-  //   `activity_` -> `notify_state_` -> `txn_ctrl_` -> extended query state ->
+  //   `activity_` -> `notify_state_` -> `txn_ctrl_` -> `extended_reg_` ->
   //   `simple_stream_` -> `copy_coord_`.
   // C++ destroys members in exact reverse order so wire COPY, streaming
   // executors, and portals always release `TxnIterator`s BEFORE `txn_ctrl_`
@@ -781,24 +708,11 @@ class Session {
   std::shared_ptr<SessionActivity> activity_;
   std::unique_ptr<SessionNotifyState> notify_state_;
   SessionTxnController txn_ctrl_;
-
-  void RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept;
-  void ErasePreparedStatement(const std::string& stmt_name) noexcept;
-  void SyncPreparedPlanCacheLru(const std::string& stmt_name,
-                                bool move_to_front);
-  void EvictPlanCacheLruIfNeeded(std::string_view protect_stmt_name) noexcept;
-
-  ankerl::unordered_dense::map<std::string, PreparedStatement>
-      prepared_statements_;
-  std::list<std::string> plan_cache_lru_;
-  uint64_t plan_cache_bytes_ = 0;
-  ankerl::unordered_dense::map<std::string, Portal> portals_;
-  std::chrono::steady_clock::time_point active_portal_exec_started_at_;
-  bool active_portal_exec_armed_ = false;
+  ExtendedQueryRegistry extended_reg_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
 
   // Declared LAST so wire COPY sessions always tear down BEFORE `simple_stream_`,
-  // `portals_`, and `txn_ctrl_` (`active_txn_`).
+  // `extended_reg_`, and `txn_ctrl_` (`active_txn_`).
   copy::SessionCopyCoordinator copy_coord_;
 };
 
