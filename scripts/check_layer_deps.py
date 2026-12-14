@@ -2258,18 +2258,30 @@ def main() -> int:
         )
 
     # 4. Non-blocking translation-unit size advisory (warning only, exit code
-    #    unaffected): flag any `src/**/*.cpp` exceeding 2,500 lines so future
-    #    file bloat stays visible without maintaining a brittle whitelist.
+    #    unaffected): flag any human-authored `src/**/*.cpp` exceeding 2,500
+    #    lines so future file bloat stays visible without maintaining a brittle
+    #    whitelist. Auto-generated binary data blobs (compiled from upstream
+    #    assets by `scripts/build_jieba_dict.py`) are excluded explicitly.
+    generated_binary_assets = {
+        "common/types/jieba_dict_data.cpp",
+    }
     soft_loc_limit = 2500
     oversized_tus: list[tuple[int, str]] = []
     for path in sorted(SRC_ROOT.rglob("*.cpp")):
         if not path.is_file():
             continue
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if rel in generated_binary_assets:
+            continue
         line_count = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
         if line_count > soft_loc_limit:
-            oversized_tus.append((line_count, path.relative_to(SRC_ROOT).as_posix()))
+            oversized_tus.append((line_count, rel))
 
     print(f"\nTranslation-unit size advisory (non-blocking warning > {soft_loc_limit} lines):")
+    print(
+        f"  [OK]   excluded {len(generated_binary_assets)} generated binary "
+        f"asset(s) from human-authored LOC advisory"
+    )
     if oversized_tus:
         for line_count, rel in sorted(oversized_tus, reverse=True):
             print(

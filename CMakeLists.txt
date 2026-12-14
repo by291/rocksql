@@ -167,6 +167,12 @@ add_library(rocksql_common STATIC
   src/common/vector/vector.cpp
   src/common/workload_budget.cpp
 )
+# Silence warnings and skip clang-tidy on the auto-generated zstd-compressed
+# Jieba dictionary blob (`scripts/build_jieba_dict.py`).
+set_source_files_properties(src/common/types/jieba_dict_data.cpp PROPERTIES
+  COMPILE_OPTIONS "-w"
+  SKIP_LINTING ON
+)
 # Expose src/ publicly so all engine modules and tests include headers uniformly
 # as "common/base/status.hpp", "common/logging.hpp", "common/vector/vector.hpp", etc.
 target_include_directories(rocksql_common
@@ -1045,7 +1051,7 @@ if(ROCKSQL_RUN_CLANG_TIDY AND ROCKSQL_CLANG_TIDY)
             -clang-tidy-binary "${ROCKSQL_CLANG_TIDY}"
             -p "${CMAKE_BINARY_DIR}"
             ${ROCKSQL_TIDY_EXTRA_ARGS}
-            "^${CMAKE_CURRENT_SOURCE_DIR}/src/.*\\.cpp$"
+            "^${CMAKE_CURRENT_SOURCE_DIR}/src/(?!.*jieba_dict_data\\.cpp$).*\\.cpp$"
     DEPENDS rocksql_protos
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Running parallel clang-tidy across all src/**/*.cpp translation units"
