@@ -83,29 +83,41 @@ Result<CopyStartInfo> SessionCopyCoordinator::StartPortalCopy(
   ScopedLogContext log_ctx_guard(
       session->MakeLogContext(session->active_query_id_));
 
+  const uint64_t current_txn_id = session->active_txn_id();
+  auto fail_early = [&](std::string_view sql_ctx, Status err) -> Status {
+    session->OnNonQueryProtocolStepEnd();
+    session->LogQueryError("extended", sql_ctx, current_txn_id, err, 0.0);
+    return err;
+  };
+
   if (Status alive_st = session->CheckSessionAliveAndIdleTimeout();
       !alive_st.ok()) {
+    session->LogQueryError("extended", portal_name, current_txn_id, alive_st,
+                           0.0);
     return alive_st;
   }
 
   auto* portal = session->extended_reg_.FindPortal(portal_name);
   if (portal == nullptr) {
-    return session->FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
-                                             "portal \"{}\" does not exist",
-                                             portal_name));
+    return fail_early(portal_name,
+                      session->FailInTxn(Status::Errorf(
+                          SqlState::INVALID_CURSOR_NAME,
+                          "portal \"{}\" does not exist", portal_name)));
+  }
+
+  if (session->txn_state() == Session::TxnState::FAILED_TXN) {
+    return fail_early(
+        portal->sql,
+        Status::Error(SqlState::IN_FAILED_SQL_TRANSACTION,
+                      "current transaction is aborted, commands ignored until "
+                      "end of transaction block"));
   }
 
   if (portal->is_empty || portal->parsed_ast == nullptr ||
       portal->parsed_ast->kind != ast::StmtKind::COPY) {
-    return session->FailInTxn(Status::Error(SqlState::PROTOCOL_VIOLATION,
-                                            "portal is not a COPY statement"));
-  }
-
-  if (session->txn_state() == Session::TxnState::FAILED_TXN) {
-    return Status::Error(
-        SqlState::IN_FAILED_SQL_TRANSACTION,
-        "current transaction is aborted, commands ignored until end of "
-        "transaction block");
+    return fail_early(portal->sql, session->FailInTxn(Status::Error(
+                                       SqlState::PROTOCOL_VIOLATION,
+                                       "portal is not a COPY statement")));
   }
 
   const auto& copy_stmt =
@@ -119,6 +131,8 @@ Result<CopyStartInfo> SessionCopyCoordinator::StartPortalCopy(
       StartWireCopy(session, copy_stmt, sql,
                     /*from_simple_stream=*/false, portal_name, started_at);
   if (!start_res.ok()) {
+    session->extended_reg_.MarkPortalCopyFailed(portal_name,
+                                                start_res.status());
     session->extended_reg_.DisarmPortalExecActivityIfArmed();
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - started_at)
@@ -141,6 +155,9 @@ Status SessionCopyCoordinator::FeedCopyInChunk(Session* session,
 
   Status st = active_copy_in_->FeedChunk(bytes);
   if (!st.ok()) {
+    if (!active_copy_from_simple_stream_) {
+      session->extended_reg_.MarkPortalCopyFailed(active_copy_portal_name_, st);
+    }
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - active_copy_started_at_)
@@ -176,6 +193,8 @@ Result<QueryResult> SessionCopyCoordinator::FinishCopyIn(Session* session) {
   if (!res.ok()) {
     if (res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
       session->AbortForTermination();
+    } else if (!from_simple) {
+      session->extended_reg_.MarkPortalCopyFailed(portal_name, res.status());
     }
     session->LogQueryError(proto, sql, session->last_txn_id_, res.status(),
                            elapsed_ms);
@@ -184,7 +203,7 @@ Result<QueryResult> SessionCopyCoordinator::FinishCopyIn(Session* session) {
     return res.status();
   }
 
-  if (!from_simple && !portal_name.empty()) {
+  if (!from_simple) {
     session->extended_reg_.MarkPortalCopyCompleted(portal_name,
                                                    res.value().command_tag);
   }
@@ -207,10 +226,16 @@ void SessionCopyCoordinator::AbortCopyIn(Session* session, bool fail_in_txn,
 
   std::unique_ptr<CopyInSession> copy_in = std::move(active_copy_in_);
   const bool from_simple = active_copy_from_simple_stream_;
+  const std::string portal_name = std::move(active_copy_portal_name_);
   ClearMetadata();
 
   copy_in->Abort(fail_in_txn, reason);
   copy_in.reset();
+  if (!from_simple) {
+    session->extended_reg_.MarkPortalCopyFailed(
+        portal_name, Status::Errorf(SqlState::QUERY_CANCELED,
+                                    "COPY from stdin failed: {}", reason));
+  }
   session->FinalizeActiveCopyLifecycle(from_simple,
                                        /*reset_simple_stream=*/true);
 }
@@ -232,10 +257,13 @@ Result<bool> SessionCopyCoordinator::PullCopyOutChunk(
     const bool from_simple = active_copy_from_simple_stream_;
     const std::string_view proto = from_simple ? "simple" : "extended";
     const std::string sql = std::move(active_copy_sql_);
+    const std::string portal_name = std::move(active_copy_portal_name_);
     ClearMetadata();
 
     if (res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
       session->AbortForTermination();
+    } else if (!from_simple) {
+      session->extended_reg_.MarkPortalCopyFailed(portal_name, res.status());
     }
     session->LogQueryError(proto, sql, session->last_txn_id_, res.status(),
                            elapsed_ms);
@@ -258,7 +286,7 @@ Result<bool> SessionCopyCoordinator::PullCopyOutChunk(
             .count();
     ClearMetadata();
 
-    if (!from_simple && !portal_name.empty()) {
+    if (!from_simple) {
       session->extended_reg_.MarkPortalCopyCompleted(portal_name, tag);
     }
     if (session->ShouldLogQueryComplete(elapsed_ms)) {
@@ -279,10 +307,16 @@ void SessionCopyCoordinator::AbortCopyOut(Session* session,
 
   std::unique_ptr<CopyOutSession> copy_out = std::move(active_copy_out_);
   const bool from_simple = active_copy_from_simple_stream_;
+  const std::string portal_name = std::move(active_copy_portal_name_);
   ClearMetadata();
 
   copy_out->Abort(fail_in_txn);
   copy_out.reset();
+  if (!from_simple) {
+    session->extended_reg_.MarkPortalCopyFailed(
+        portal_name,
+        Status::Error(SqlState::QUERY_CANCELED, "COPY to stdout aborted"));
+  }
   session->FinalizeActiveCopyLifecycle(from_simple,
                                        /*reset_simple_stream=*/true);
 }

@@ -1260,6 +1260,17 @@ void ExtendedQueryRegistry::MarkPortalCopyCompleted(
   }
 }
 
+void ExtendedQueryRegistry::MarkPortalCopyFailed(std::string_view portal_name,
+                                                 Status err) noexcept {
+  if (auto it = portals_.find(std::string(portal_name)); it != portals_.end()) {
+    it->second.ResetMaterializedState();
+    it->second.executed = true;
+    if (!it->second.failed_status.has_value()) {
+      it->second.failed_status = std::move(err);
+    }
+  }
+}
+
 void ExtendedQueryRegistry::DisarmPortalExecActivityIfArmed() noexcept {
   if (active_portal_exec_armed_) {
     session_->EndStreamingStatementActivity();
@@ -1445,11 +1456,32 @@ Status ExtendedQueryRegistry::CloseAllStreamingPortals(bool abort_txns) {
     }
   }
 
+  // Step 1: Close and destroy every pipeline executor BEFORE committing or
+  // aborting any `TxnStatementScope`, ensuring zero `TxnIterator`s remain alive
+  // on `active_txn_` even if an earlier stream triggers `ADMIN_SHUTDOWN`.
+  for (auto& stream : streams) {
+    if (stream->executor != nullptr) {
+      stream->executor->CloseStream();
+      stream->executor.reset();
+    }
+    stream->current_chunk.Clear();
+    stream->chunk_cursor = 0;
+    stream->stream_exhausted = true;
+  }
+
+  // Step 2: Finalize or abort each stream's transaction scope, disarming any
+  // remaining `EXPLICIT_IN_TXN` scope whose `active_txn_` was already torn down
+  // by an earlier `ADMIN_SHUTDOWN` termination.
   Status first_err = Status::Ok();
   for (auto& stream : streams) {
-    if (abort_txns ||
-        (!stream->is_idle_autocommit() &&
-         session_->txn_state() == Session::TxnState::FAILED_TXN)) {
+    if (!stream->is_idle_autocommit() && session_->active_txn() == nullptr) {
+      stream->finalized = true;
+      stream->txn_scope.DisarmAfterExternalAbort();
+      continue;
+    }
+
+    if (abort_txns || (!stream->is_idle_autocommit() &&
+                       session_->txn_state() != Session::TxnState::IN_TXN)) {
       session_->AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
     } else {
       auto fin_res = session_->FinishStreamingState(stream.get());

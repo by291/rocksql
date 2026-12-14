@@ -49,7 +49,6 @@
 #include "plan/plan_types.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/workload_budget.hpp"
-#include "server/copy/copy_executor.hpp"
 
 namespace rocksql {
 
@@ -220,6 +219,7 @@ class ExtendedQueryRegistry {
   void ArmPortalExecActivity(std::string_view sql_text);
   void MarkPortalCopyCompleted(std::string_view portal_name,
                                std::string_view command_tag) noexcept;
+  void MarkPortalCopyFailed(std::string_view portal_name, Status err) noexcept;
   void DisarmPortalExecActivityIfArmed() noexcept;
 
   // ---------------------------------------------------------------------------

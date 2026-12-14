@@ -106,6 +106,14 @@ class TxnStatementScope {
   // `ADMIN_SHUTDOWN` strictly after disarming `*this`), returning `err`.
   [[nodiscard]] Status Fail(Status err) noexcept;
 
+  // Disarms an `EXPLICIT_IN_TXN` scope without dereferencing `txn_` when the
+  // owning `Session`'s `active_txn_` was already aborted and destroyed by an
+  // earlier `ADMIN_SHUTDOWN` termination (e.g. in `CloseAllStreamingPortals`).
+  void DisarmAfterExternalAbort() noexcept {
+    armed_ = false;
+    txn_ = nullptr;
+  }
+
   [[nodiscard]] Transaction* txn() const noexcept { return txn_; }
   [[nodiscard]] bool is_idle_autocommit() const noexcept {
     return mode_ == Mode::IDLE_AUTOCOMMIT;

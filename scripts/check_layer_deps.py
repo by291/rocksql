@@ -720,7 +720,7 @@ def main() -> int:
     #     NEVER be included by `session.hpp`, any `server/wire/*` file, or any
     #     file outside `server/`.
     session_internal_leaks = sorted(
-        rel
+        f"src/{rel}"
         for rel, incs in memo_local.items()
         if "server/session_internal.hpp" in incs
         and (
@@ -729,6 +729,22 @@ def main() -> int:
             or not rel.startswith("server/")
         )
     )
+    for extra_root in (REPO_ROOT / "tests", REPO_ROOT / "benchmarks"):
+        if not extra_root.exists():
+            continue
+        for path in sorted(extra_root.rglob("*")):
+            if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
+                continue
+            local_incs, sys_incs = parse_includes(path)
+            trans_incs: set[str] = set(local_incs)
+            for inc in local_incs:
+                trans_incs.update(memo_local.get(inc, ()))
+            if (
+                "server/session_internal.hpp" in trans_incs
+                or "server/session_internal.hpp" in sys_incs
+            ):
+                session_internal_leaks.append(path.relative_to(REPO_ROOT).as_posix())
+    session_internal_leaks.sort()
     if session_internal_leaks:
         failures.append(
             f"Server header privacy violation: session_internal_leaks={session_internal_leaks}"
@@ -2562,6 +2578,7 @@ def main() -> int:
 
     session_hdr_firewall_targets = (
         "server/session.hpp",
+        "server/session_config.hpp",
         "server/session_txn.hpp",
         "server/session_extended_state.hpp",
         "server/session_stream_runner.hpp",

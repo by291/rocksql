@@ -46,7 +46,6 @@
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 #include "txn/txn.hpp"
-#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 

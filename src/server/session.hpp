@@ -65,7 +65,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -96,12 +95,9 @@ namespace rocksql {
 struct LogContext;
 class Database;
 struct BoundStatement;
-struct DrainedStreamPayload;
-struct ExecContext;
 struct PhysicalPlanNode;
 struct PointDirectSink;
 struct SessionInitInfo;
-struct SimpleQueryStream;
 struct StreamingQueryState;
 class Transaction;
 class TxnStatementScope;
