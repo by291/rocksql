@@ -1119,15 +1119,32 @@ Status VectorIndexManager::SyncOneIndex(
             if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
               return ev_st;
             }
+            if (idx->state() == VectorIndexState::EVICTED) {
+              idx->subscription().Close();
+              break;
+            }
+            if (idx->state() != VectorIndexState::READY) {
+              break;
+            }
           }
         }
+        if (idx->state() != VectorIndexState::READY) {
+          break;
+        }
         idx->AdvanceVisibleTs(batch.max_commit_ts);
+      }
+      if (idx->state() != VectorIndexState::READY) {
+        break;
       }
     }
   }
 
   if (needs_resync) {
     return RebuildIndexFromCurrentSnapshot(idx);
+  }
+
+  if (idx->state() != VectorIndexState::READY) {
+    return Status::Ok();
   }
 
   // Only advance `visible_ts_` to `pre_poll_ts` when no writes to this table

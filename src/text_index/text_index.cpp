@@ -374,7 +374,6 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
     delta_.Clear();
     tracked_delta_bytes_ = 0;
     ReleaseTrackedBytesLocked(old_delta);
-    AdvanceVisibleTs(ev.commit_ts);
     return Status::Ok();
   }
 
@@ -397,7 +396,6 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
         return Status::Ok();
       }
     }
-    AdvanceVisibleTs(ev.commit_ts);
     return Status::Ok();
   }
 
@@ -473,7 +471,6 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
     }
   }
 
-  AdvanceVisibleTs(ev.commit_ts);
   return Status::Ok();
 }
 

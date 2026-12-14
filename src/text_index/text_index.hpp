@@ -187,7 +187,10 @@ class TextIndex {
 
   // --- ChangeStream Delta Application & Compaction -------------------------
 
-  // Decodes and tokenizes `ev` and applies it to `delta_`.
+  // Decodes and tokenizes `ev` and applies it to `delta_` without advancing
+  // `visible_ts_`. Callers MUST invoke `AdvanceVisibleTs(...)` strictly AFTER
+  // applying all events belonging to a `ChangeBatch` / transaction so readers
+  // in `WaitForVisibleTs()` never observe a half-applied multi-row commit.
   [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev);
 
   // Advances `visible_ts_` monotonically to at least `ts` and wakes waiters.

@@ -148,9 +148,10 @@ class VectorIndex {
 
   // --- ChangeStream Delta Application & Compaction -------------------------
 
-  // Applies one decoded `ChangeEvent` into `delta_` (without advancing
-  // `visible_ts_` below its current value). Used by both live `ChangeStream`
-  // sync and startup `ForEachRawDataDeltaInRange` tail replay.
+  // Applies one decoded `ChangeEvent` into `delta_` without advancing
+  // `visible_ts_`. Callers MUST invoke `AdvanceVisibleTs(...)` strictly AFTER
+  // applying all events belonging to a `ChangeBatch` / transaction so readers
+  // in `WaitForVisibleTs()` never observe a half-applied multi-row commit.
   [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev);
 
   // Advances `visible_ts_` monotonically to at least `ts` and wakes any
