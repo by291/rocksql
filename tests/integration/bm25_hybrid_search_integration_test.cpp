@@ -982,5 +982,168 @@ TEST_F(Bm25HybridIntegrationTest, HybridVectorSq8AndBm25FRrfEndToEnd) {
   EXPECT_GT(res.rows[0][3].GetFloat8(), res.rows[1][3].GetFloat8());
 }
 
+TEST_F(Bm25HybridIntegrationTest,
+       JiebaChineseTokenizerPrecisionRecallPhraseParityAndRecovery) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE zh_news ("
+         "  id INT PRIMARY KEY, "
+         "  title TEXT NOT NULL, "
+         "  body TEXT NOT NULL"
+         ")");
+
+  // Seed enough background docs so CBO prefers `Bm25IndexScan`.
+  ExecOk(*sess, "BEGIN");
+  for (int i = 1; i <= 150; ++i) {
+    ExecOk(*sess,
+           fmt::format("INSERT INTO zh_news VALUES ({}, '日常科技简报第{}期', "
+                       "'常规系统运维巡检记录与服务器监控状态摘要{}')",
+                       i, i, i));
+  }
+  ExecOk(*sess,
+         "INSERT INTO zh_news VALUES "
+         "(1001, '南京市长江大桥', "
+         "'南京市长江大桥是中国自主设计的双层铁路公路两用桥'),"
+         "(1002, '市长专题会议', "
+         "'市长主持召开城市交通与民生保障工作会议'),"
+         "(1003, '中华人民共和国成立纪念', "
+         "'中华人民共和国成立七十余年来的科技发展成就'),"
+         "(1004, '中国科学院计算所报告', "
+         "'李小福担任创新办主任并发表分布式数据库研究论文')");
+  ExecOk(*sess, "COMMIT");
+  ExecOk(*sess, "ANALYZE zh_news");
+
+  // Create online BM25F index using the native Jieba Chinese tokenizer.
+  ExecOk(*sess,
+         "CREATE INDEX idx_zh_news_jieba ON zh_news USING bm25 (title, body) "
+         "WITH (tokenizer = 'jieba', weights = '2.0,1.0')");
+
+  // Verify `pg_catalog.rocksql_text_indexes` and `pg_get_indexdef()`.
+  QueryResult tele = ExecOk(*sess,
+                            "SELECT access_method, tokenizer, state FROM "
+                            "pg_catalog.rocksql_text_indexes "
+                            "WHERE index_name = 'idx_zh_news_jieba'");
+  ASSERT_EQ(tele.rows.size(), 1u);
+  EXPECT_EQ(tele.rows[0][0].GetText(), "bm25");
+  EXPECT_EQ(tele.rows[0][1].GetText(), "jieba");
+  EXPECT_EQ(tele.rows[0][2].GetText(), "READY");
+
+  QueryResult def_res =
+      ExecOk(*sess,
+             "SELECT pg_get_indexdef(oid) FROM pg_catalog.pg_class "
+             "WHERE relname = 'idx_zh_news_jieba'");
+  ASSERT_EQ(def_res.rows.size(), 1u);
+  EXPECT_NE(def_res.rows[0][0].GetText().find("tokenizer='jieba'"),
+            std::string::npos);
+
+  // 1. Disambiguation precision: searching "市长" MUST return ONLY id=1002
+  //    (zero cross-boundary false positive on id=1001 "南京市长江大桥")!
+  const std::string mayor_sql =
+      "SELECT id FROM zh_news "
+      "WHERE bm25_match(title, body, '市长') "
+      "ORDER BY bm25_score(title, body, '市长') DESC LIMIT 5";
+  EXPECT_NE(ExplainText(*sess, "EXPLAIN " + mayor_sql).find("Bm25IndexScan"),
+            std::string::npos);
+  QueryResult mayor_hits = ExecOk(*sess, mayor_sql);
+  ASSERT_EQ(mayor_hits.rows.size(), 1u);
+  EXPECT_EQ(mayor_hits.rows[0][0].GetInt4(), 1002);
+
+  // Verify `SeqScan` fallback (`__bm25_match_tok` rewrite) gives identical
+  // precision when `Bm25IndexScan` is bypassed via `OR id = -1`.
+  QueryResult seq_mayor =
+      ExecOk(*sess,
+             "SELECT id FROM zh_news "
+             "WHERE bm25_match(title, body, '市长') OR id = -1 ORDER BY id");
+  ASSERT_EQ(seq_mayor.rows.size(), 1u);
+  EXPECT_EQ(seq_mayor.rows[0][0].GetInt4(), 1002);
+
+  // 2. Search-mode sub-word recall ("长江", "大桥", "中华", "共和国") and
+  //    exact multi-word phrase queries (`"南京市 长江大桥"`, `"中华人民共和国 成立"`).
+  QueryResult sub_bridge =
+      ExecOk(*sess,
+             "SELECT id FROM zh_news WHERE bm25_match(title, body, '长江') "
+             "ORDER BY bm25_score(title, body, '长江') DESC LIMIT 5");
+  ASSERT_EQ(sub_bridge.rows.size(), 1u);
+  EXPECT_EQ(sub_bridge.rows[0][0].GetInt4(), 1001);
+
+  QueryResult phrase_bridge = ExecOk(
+      *sess,
+      "SELECT id FROM zh_news WHERE bm25_match(title, body, '\"南京市 "
+      "长江大桥\"') "
+      "ORDER BY bm25_score(title, body, '\"南京市 长江大桥\"') DESC LIMIT 5");
+  ASSERT_EQ(phrase_bridge.rows.size(), 1u);
+  EXPECT_EQ(phrase_bridge.rows[0][0].GetInt4(), 1001);
+
+  QueryResult phrase_prc =
+      ExecOk(*sess,
+             "SELECT id FROM zh_news WHERE bm25_match(title, body, "
+             "'\"中华人民共和国 成立\"') "
+             "ORDER BY bm25_score(title, body, '\"中华人民共和国 成立\"') DESC "
+             "LIMIT 5");
+  ASSERT_EQ(phrase_prc.rows.size(), 1u);
+  EXPECT_EQ(phrase_prc.rows[0][0].GetInt4(), 1003);
+
+  // 3. HMM OOV name/institution recognition (`李小福`, `计算所`).
+  QueryResult oov_hits = ExecOk(
+      *sess,
+      "SELECT id FROM zh_news WHERE bm25_match(title, body, '李小福 计算所') "
+      "ORDER BY bm25_score(title, body, '李小福 计算所') DESC LIMIT 5");
+  ASSERT_EQ(oov_hits.rows.size(), 1u);
+  EXPECT_EQ(oov_hits.rows[0][0].GetInt4(), 1004);
+
+  // 4. `bm25_snippet` with explicit 6th `'jieba'` tokenizer arg highlights
+  //    word boundaries cleanly and rejects unknown tokenizer names.
+  QueryResult snip = ExecOk(
+      *sess,
+      "SELECT bm25_snippet(body, '长江大桥', 80, '<b>', '</b>', 'jieba') "
+      "FROM zh_news WHERE id = 1001");
+  ASSERT_EQ(snip.rows.size(), 1u);
+  EXPECT_NE(snip.rows[0][0].GetText().find("<b>长江大桥</b>"),
+            std::string::npos);
+  EXPECT_FALSE(
+      sess->Execute(
+              "SELECT bm25_snippet('abc', 'abc', 80, '<b>', '</b>', 'bogus')")
+          .ok());
+
+  // 5. RYOW uncommitted writes + ROLLBACK isolation.
+  ExecOk(*sess, "BEGIN");
+  ExecOk(*sess,
+         "INSERT INTO zh_news VALUES "
+         "(2001, '量子计算突破', '未提交的量子计算实验成果')");
+  QueryResult ryow_hits = ExecOk(
+      *sess,
+      "SELECT id FROM zh_news WHERE bm25_match(title, body, '+量子 +计算') "
+      "ORDER BY bm25_score(title, body, '+量子 +计算') DESC LIMIT 5");
+  ASSERT_EQ(ryow_hits.rows.size(), 1u);
+  EXPECT_EQ(ryow_hits.rows[0][0].GetInt4(), 2001);
+  ExecOk(*sess, "ROLLBACK");
+
+  QueryResult post_rb = ExecOk(
+      *sess,
+      "SELECT id FROM zh_news WHERE bm25_match(title, body, '+量子 +计算')");
+  EXPECT_TRUE(post_rb.rows.empty());
+
+  // 6. Close & reopen persistence recovery preserves `tokenizer = 'jieba'`.
+  sess.reset();
+  OpenDb(DbConfig{});
+  auto sess2 = db_->CreateSession();
+  QueryResult after_reopen = ExecOk(*sess2, mayor_sql);
+  ASSERT_EQ(after_reopen.rows.size(), 1u);
+  EXPECT_EQ(after_reopen.rows[0][0].GetInt4(), 1002);
+
+  // Alias `'zh'` works identically on DDL.
+  ExecOk(*sess2, "CREATE TABLE zh_alias (id INT PRIMARY KEY, body TEXT)");
+  ExecOk(*sess2,
+         "CREATE INDEX idx_zh_alias ON zh_alias USING bm25 (body) "
+         "WITH (tokenizer = 'zh')");
+  QueryResult alias_tele =
+      ExecOk(*sess2,
+             "SELECT tokenizer FROM pg_catalog.rocksql_text_indexes "
+             "WHERE index_name = 'idx_zh_alias'");
+  ASSERT_EQ(alias_tele.rows.size(), 1u);
+  EXPECT_EQ(alias_tele.rows[0][0].GetText(), "jieba");
+}
+
 }  // namespace
 }  // namespace rocksql

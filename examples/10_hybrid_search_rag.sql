@@ -213,6 +213,30 @@ ORDER BY bm25_score(title, body, 'hybrid vector bm25') DESC
 LIMIT 3;
 
 \echo ''
+\echo '=== Path 5: Native Jieba Chinese word-segmentation BM25 index (tokenizer = ''jieba'') ==='
+CREATE TABLE zh_articles (
+    id    INT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body  TEXT NOT NULL
+);
+
+INSERT INTO zh_articles VALUES
+    (1, '南京市长江大桥', '南京市长江大桥是中国自主设计的双层铁路公路两用桥'),
+    (2, '市长专题会议',   '市长主持召开城市交通与民生保障工作会议'),
+    (3, '中华人民共和国', '中华人民共和国成立以来科技与基础设施建设成就');
+
+CREATE INDEX idx_zh_art_jieba ON zh_articles
+    USING bm25 (title, body) WITH (tokenizer = 'jieba', weights = '2.0,1.0');
+
+-- Word-boundary disambiguation: querying '市长' matches ONLY id=2 (zero false
+-- positive on id=1 '南京市长江大桥'!), with native Jieba snippet highlighting.
+SELECT id,
+       title,
+       bm25_snippet(body, '市长', 64, '<b>', '</b>', 'jieba') AS snippet
+FROM zh_articles
+WHERE bm25_match(title, body, '市长');
+
+\echo ''
 \echo '=== Cleanup hybrid_rag ==='
 DROP SCHEMA hybrid_rag CASCADE;
 RESET search_path;
