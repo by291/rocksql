@@ -539,6 +539,7 @@ add_library(rocksql_server STATIC
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp
+  src/server/wire/pg_connection_copy_notify.cpp
   src/server/wire/pg_server.cpp
 )
 target_compile_options(rocksql_server PRIVATE -Wall -Wextra -Wpedantic)

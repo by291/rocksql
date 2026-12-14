@@ -699,7 +699,9 @@ def main() -> int:
         "server/wire/pg_wire_async.hpp",
         "server/wire/pg_wire.cpp",
         "server/wire/pg_connection.hpp",
+        "server/wire/pg_connection_internal.hpp",
         "server/wire/pg_connection.cpp",
+        "server/wire/pg_connection_copy_notify.cpp",
         "server/wire/pg_server.cpp",
     }
     asio_leaks = sorted(
@@ -1932,6 +1934,12 @@ def main() -> int:
             re.compile(r"optimizer/cbo/join_order_(?:pricing|dphyp)\.cpp"),
         ),
         (
+            "server/wire/pg_connection_internal.hpp",
+            re.compile(
+                r"server/wire/pg_connection(?:|_copy_notify)\.cpp"
+            ),
+        ),
+        (
             "optimizer/physical/physical_optimizer_internal.hpp",
             re.compile(
                 r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
@@ -2532,6 +2540,58 @@ def main() -> int:
             "  [OK]   SidecarScanHelper firewall (Rule 3h) enforced "
             "(private to the 3 sidecar scan .cpp TUs; zero vector_index/"
             "text_index/columnar/rocksdb leaks)"
+        )
+
+    # 3i. `server/copy/` & `Session` Collaborator Header Firewall:
+    #     1. Inside `src/server/copy/`, ONLY `copy_executor.cpp` may include
+    #        `txn/txn.hpp` or `server/session_internal.hpp` (directly or
+    #        transitively).
+    #     2. `server/session.hpp`, `server/session_txn.hpp`,
+    #        `server/session_extended_state.hpp`,
+    #        `server/session_stream_runner.hpp`, and
+    #        `server/copy/session_copy_coordinator.hpp` MUST have ZERO direct or
+    #        transitive includes of `txn/txn.hpp`, `server/session_internal.hpp`,
+    #        or any `server/wire/*` header.
+    copy_txn_leaks: list[str] = []
+    for rel, incs in sorted(memo_local.items()):
+        if not rel.startswith("server/copy/") or rel == "server/copy/copy_executor.cpp":
+            continue
+        for forbidden in ("txn/txn.hpp", "server/session_internal.hpp"):
+            if forbidden in incs:
+                copy_txn_leaks.append(f"{rel} -> {forbidden}")
+
+    session_hdr_firewall_targets = (
+        "server/session.hpp",
+        "server/session_txn.hpp",
+        "server/session_extended_state.hpp",
+        "server/session_stream_runner.hpp",
+        "server/copy/session_copy_coordinator.hpp",
+    )
+    session_hdr_leaks: list[str] = []
+    for rel in session_hdr_firewall_targets:
+        for inc in sorted(memo_local.get(rel, set())):
+            if (
+                inc in {"txn/txn.hpp", "server/session_internal.hpp"}
+                or inc.startswith("server/wire/")
+            ):
+                session_hdr_leaks.append(f"{rel} -> {inc}")
+
+    if copy_txn_leaks or session_hdr_leaks:
+        failures.append(
+            "Server copy & Session header firewall (Rule 3i) violations: "
+            f"copy_txn_leaks={copy_txn_leaks}, "
+            f"session_hdr_leaks={session_hdr_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3i server/copy & Session header firewall violations: "
+            f"copy_txn_leaks={copy_txn_leaks}, "
+            f"session_hdr_leaks={session_hdr_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Server copy & Session header firewall (Rule 3i) enforced "
+            "(server/copy/ confines txn/session_internal to copy_executor.cpp; "
+            "Session collaborator headers free of txn.hpp/session_internal/wire)"
         )
 
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
