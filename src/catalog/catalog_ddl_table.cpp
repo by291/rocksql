@@ -861,14 +861,16 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         /*prebuilt_already_activated=*/false);
   }
   if (rotated_any_hnsw) {
-    txn->ddl_journal().RecordVectorIndexOp(table_id, /*dropped_index_id=*/0,
-                                           /*is_drop_table=*/false,
-                                           /*refresh_table_indexes=*/true);
+    txn->ddl_journal().RecordVectorIndexOp(
+        table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
+        /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
+        /*rotates_all_indexes=*/true);
   }
   if (rotated_any_bm25) {
-    txn->ddl_journal().RecordTextIndexOp(table_id, /*dropped_index_id=*/0,
-                                         /*is_drop_table=*/false,
-                                         /*refresh_table_indexes=*/true);
+    txn->ddl_journal().RecordTextIndexOp(
+        table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
+        /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
+        /*rotates_all_indexes=*/true);
   }
   txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
   txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
@@ -1141,17 +1143,21 @@ Status CatalogStore::StageTableMutationInTxn(
       }
     }
   }
+  // Full-table rewrites allocate brand-new `index_id`s and retire all prior
+  // artifact IDs (`had_retired_*_artifacts = true`, `preserves_* = false`),
+  // so treat either explicit in-place rotation or full retirement without any
+  // surviving preserved index as `rotates_all_indexes = true`.
   if (touches_hnsw) {
     txn->ddl_journal().RecordVectorIndexOp(
         tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
         /*refresh_table_indexes=*/true, preserves_hnsw,
-        rotates_hnsw && !preserves_hnsw);
+        (rotates_hnsw || had_retired_vector_artifacts) && !preserves_hnsw);
   }
   if (touches_bm25) {
     txn->ddl_journal().RecordTextIndexOp(
         tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
         /*refresh_table_indexes=*/true, preserves_text,
-        rotates_text && !preserves_text);
+        (rotates_text || had_retired_text_artifacts) && !preserves_text);
   }
 
   const uint64_t old_replica_id = cur->columnar_replica.has_value()

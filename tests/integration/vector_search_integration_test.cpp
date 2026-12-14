@@ -1149,5 +1149,62 @@ TEST_F(VectorSearchIntegrationTest,
   EXPECT_EQ(res.rows[0][0].GetInt4(), 150);
 }
 
+TEST_F(VectorSearchIntegrationTest,
+       InstantAlterFollowedByFullRewriteSuppressesBulkChangeCapture) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE rewrite_cs_t (id INT PRIMARY KEY, emb VECTOR(3) NOT "
+         "NULL)");
+
+  for (int i = 1; i <= 60; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO rewrite_cs_t VALUES ({}, '[{},0,0]')",
+                             i, i));
+  }
+  ExecOk(sess,
+         "CREATE INDEX idx_rewrite_cs ON rewrite_cs_t USING hnsw "
+         "(emb vector_l2_ops)");
+  ExecOk(sess, "ANALYZE rewrite_cs_t");
+
+  auto tele_before = db_->vector_index_manager()->GetTelemetryRows();
+  ASSERT_EQ(tele_before.size(), 1U);
+  const uint32_t table_id = tele_before[0].table_id;
+  const uint64_t old_artifact_id = tele_before[0].artifact_id;
+
+  // Subscribe to `ChangeStream` before the combined DDL transaction so we can
+  // verify whether bulk-rewrite rows leaked into the bounded change ring.
+  ChangeStream* cs = db_->change_stream();
+  ASSERT_NE(cs, nullptr);
+  ChangeStream::Subscription sub = cs->Subscribe({table_id});
+
+  // Combine an instant metadata-only `ALTER TABLE` (`preserves_existing_index`)
+  // with a full-table rewrite (`ALTER COLUMN id TYPE BIGINT`, which allocates
+  // new `index_id`s and rotates all HNSW `artifact_id`s) in one transaction.
+  ExecOk(sess, "BEGIN");
+  ExecOk(sess, "ALTER TABLE rewrite_cs_t ADD COLUMN note TEXT DEFAULT 'x'");
+  ExecOk(sess, "ALTER TABLE rewrite_cs_t ALTER COLUMN id TYPE BIGINT");
+  ExecOk(sess, "COMMIT");
+
+  // Full-table rewrite rotated all HNSW artifacts, so bulk-rewrite capture into
+  // `ChangeStream` MUST stay suppressed (`TIMEOUT` -> zero captured events).
+  std::vector<ChangeBatch> batches;
+  uint64_t resync_ts = 0;
+  const ChangePollStatus poll_st =
+      cs->Poll(&sub, /*timeout_ms=*/0, &batches, &resync_ts);
+  EXPECT_EQ(poll_st, ChangePollStatus::TIMEOUT);
+  EXPECT_TRUE(batches.empty());
+  sub.Close();
+
+  // Verify the HNSW index rotated cleanly to a fresh artifact and serves exact
+  // ANN results after the rewrite.
+  auto tele_after = db_->vector_index_manager()->GetTelemetryRows();
+  ASSERT_EQ(tele_after.size(), 1U);
+  EXPECT_NE(tele_after[0].artifact_id, old_artifact_id);
+
+  auto res = ExecOk(
+      sess, "SELECT id FROM rewrite_cs_t ORDER BY emb <-> '[1,0,0]' LIMIT 3");
+  ASSERT_EQ(res.rows.size(), 3U);
+  EXPECT_EQ(res.rows[0][0].GetInt8(), 1);
+}
+
 }  // namespace
 }  // namespace rocksql
