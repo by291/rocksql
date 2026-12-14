@@ -856,6 +856,29 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     tr.final_new_rid = op.new_replica_id;
   }
 
+  struct CoalescedIndexPreservation {
+    bool any_preserved = false;
+    bool any_rotated_all = false;
+  };
+  std::unordered_map<uint32_t, CoalescedIndexPreservation> vector_preservation;
+  for (const TxnDdlJournal::VectorIndexDdlOp& op : journal.vector_index_ops()) {
+    if (op.table_id == 0) {
+      continue;
+    }
+    auto& st = vector_preservation[op.table_id];
+    st.any_preserved = st.any_preserved || op.preserves_existing_index;
+    st.any_rotated_all = st.any_rotated_all || op.rotates_all_indexes;
+  }
+  std::unordered_map<uint32_t, CoalescedIndexPreservation> text_preservation;
+  for (const TxnDdlJournal::TextIndexDdlOp& op : journal.text_index_ops()) {
+    if (op.table_id == 0) {
+      continue;
+    }
+    auto& st = text_preservation[op.table_id];
+    st.any_preserved = st.any_preserved || op.preserves_existing_index;
+    st.any_rotated_all = st.any_rotated_all || op.rotates_all_indexes;
+  }
+
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
       dropped_committed_table_ids;
   std::unordered_set<uint32_t> suppress_change_capture_tids;
@@ -869,7 +892,19 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
           (trit != replica_transitions.end() && trit->second.initialized &&
            trit->second.first_old_rid != 0 &&
            trit->second.first_old_rid == trit->second.final_new_rid);
-      if (!replica_preserved_across_txn) {
+
+      const auto vit = vector_preservation.find(tid);
+      const bool vector_preserved_across_txn =
+          (vit != vector_preservation.end() && vit->second.any_preserved &&
+           !vit->second.any_rotated_all);
+
+      const auto xit = text_preservation.find(tid);
+      const bool text_preserved_across_txn =
+          (xit != text_preservation.end() && xit->second.any_preserved &&
+           !xit->second.any_rotated_all);
+
+      if (!replica_preserved_across_txn && !vector_preserved_across_txn &&
+          !text_preserved_across_txn) {
         suppress_change_capture_tids.insert(tid);
       }
     }

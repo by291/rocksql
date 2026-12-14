@@ -123,6 +123,8 @@ class TxnDdlJournal {
     uint32_t dropped_index_id = 0;
     bool is_drop_table = false;
     bool refresh_table_indexes = false;
+    bool preserves_existing_index = false;
+    bool rotates_all_indexes = false;
   };
 
   // Post-commit BM25 full-text index lifecycle event staged by DDL (`DROP
@@ -134,6 +136,8 @@ class TxnDdlJournal {
     uint32_t dropped_index_id = 0;
     bool is_drop_table = false;
     bool refresh_table_indexes = false;
+    bool preserves_existing_index = false;
+    bool rotates_all_indexes = false;
   };
 
   TxnDdlJournal() = default;
@@ -439,7 +443,9 @@ class TxnDdlJournal {
 
   void RecordVectorIndexOp(uint32_t table_id, uint32_t dropped_index_id = 0,
                            bool is_drop_table = false,
-                           bool refresh_table_indexes = false) {
+                           bool refresh_table_indexes = false,
+                           bool preserves_existing_index = false,
+                           bool rotates_all_indexes = false) {
     if (table_id == 0 && dropped_index_id == 0) {
       return;
     }
@@ -448,12 +454,16 @@ class TxnDdlJournal {
         dropped_index_id,
         is_drop_table,
         refresh_table_indexes,
+        preserves_existing_index,
+        rotates_all_indexes,
     });
   }
 
   void RecordTextIndexOp(uint32_t table_id, uint32_t dropped_index_id = 0,
                          bool is_drop_table = false,
-                         bool refresh_table_indexes = false) {
+                         bool refresh_table_indexes = false,
+                         bool preserves_existing_index = false,
+                         bool rotates_all_indexes = false) {
     if (table_id == 0 && dropped_index_id == 0) {
       return;
     }
@@ -462,6 +472,8 @@ class TxnDdlJournal {
         dropped_index_id,
         is_drop_table,
         refresh_table_indexes,
+        preserves_existing_index,
+        rotates_all_indexes,
     });
   }
 

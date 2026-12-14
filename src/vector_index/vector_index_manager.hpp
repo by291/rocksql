@@ -137,10 +137,14 @@ class VectorIndexManager {
       uint64_t commit_ts);
 
   // Refreshes or re-initializes HNSW indexes attached to `table` after
-  // `TRUNCATE TABLE` or full-table rewrite commits (rotating to any newly
-  // allocated `artifact_id`s and detaching retired ones).
+  // `TRUNCATE TABLE`, O(1) `DROP COLUMN`, instant `ALTER TABLE`, or full-table
+  // rewrite commits (rotating to any newly allocated `artifact_id`s and
+  // detaching retired ones). When `commit_ts > 0`, surviving metadata-only DDL
+  // indexes also sync any same-transaction DML and advance `visible_ts` past
+  // `commit_ts` so immediate ANN queries never stall on `TableWriteTsTracker`.
   [[nodiscard]] Status OnTableCommitted(
-      const std::shared_ptr<const TableCatalogEntry>& table);
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint64_t commit_ts = 0);
 
   // Detaches and closes a dropped HNSW index without unlinking its on-disk
   // directory (which is deferred to `ReclaimRetiredArtifactDir` via
@@ -239,6 +243,7 @@ class VectorIndexManager {
 
   std::atomic<bool> stopped_{false};
   std::atomic<bool> sync_scheduled_{false};
+  std::atomic<bool> sync_requested_{false};
   std::atomic<bool> compaction_scheduled_{false};
   uint64_t sync_fair_key_ = 0x56454353594E4301ULL;     // "VECSYNC1"
   uint64_t compact_fair_key_ = 0x564543434D504301ULL;  // "VECCMPC1"

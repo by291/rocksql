@@ -1099,24 +1099,59 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
+  // Track whether surviving HNSW / BM25 / Trigram indexes kept their existing
+  // `artifact_id`s (O(1) instant DDL, which MUST keep `ChangeStream` capture
+  // enabled for same-txn DML) or rotated all artifacts (full-table rewrite,
+  // which rebuilds fresh artifacts from the committed snapshot post-commit).
+  ankerl::unordered_dense::map<uint32_t, uint64_t> old_hnsw_artifacts;
+  ankerl::unordered_dense::map<uint32_t, uint64_t> old_text_artifacts;
+  for (const IndexCatalogEntry& old_idx : cur->indexes) {
+    if (old_idx.IsHnsw()) {
+      old_hnsw_artifacts.emplace(old_idx.index_id,
+                                 old_idx.hnsw_spec->artifact_id);
+    } else if (old_idx.IsTextInverted()) {
+      old_text_artifacts.emplace(old_idx.index_id, old_idx.TextArtifactId());
+    }
+  }
+
   bool touches_hnsw = had_retired_vector_artifacts;
   bool touches_bm25 = had_retired_text_artifacts;
+  bool preserves_hnsw = false;
+  bool rotates_hnsw = false;
+  bool preserves_text = false;
+  bool rotates_text = false;
   for (const IndexCatalogEntry& idx : updated->indexes) {
     if (idx.IsHnsw()) {
       touches_hnsw = true;
+      const auto it = old_hnsw_artifacts.find(idx.index_id);
+      if (it != old_hnsw_artifacts.end() &&
+          it->second == idx.hnsw_spec->artifact_id) {
+        preserves_hnsw = true;
+      } else if (it != old_hnsw_artifacts.end()) {
+        rotates_hnsw = true;
+      }
     } else if (idx.IsTextInverted()) {
       touches_bm25 = true;
+      const auto it = old_text_artifacts.find(idx.index_id);
+      if (it != old_text_artifacts.end() &&
+          it->second == idx.TextArtifactId()) {
+        preserves_text = true;
+      } else if (it != old_text_artifacts.end()) {
+        rotates_text = true;
+      }
     }
   }
   if (touches_hnsw) {
-    txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
-                                           /*is_drop_table=*/false,
-                                           /*refresh_table_indexes=*/true);
+    txn->ddl_journal().RecordVectorIndexOp(
+        tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
+        /*refresh_table_indexes=*/true, preserves_hnsw,
+        rotates_hnsw && !preserves_hnsw);
   }
   if (touches_bm25) {
-    txn->ddl_journal().RecordTextIndexOp(tid, /*dropped_index_id=*/0,
-                                         /*is_drop_table=*/false,
-                                         /*refresh_table_indexes=*/true);
+    txn->ddl_journal().RecordTextIndexOp(
+        tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
+        /*refresh_table_indexes=*/true, preserves_text,
+        rotates_text && !preserves_text);
   }
 
   const uint64_t old_replica_id = cur->columnar_replica.has_value()

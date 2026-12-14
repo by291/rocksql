@@ -43,6 +43,7 @@
 #include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 #include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql {
@@ -1046,6 +1047,106 @@ TEST_F(VectorSearchIntegrationTest,
     EXPECT_EQ(db_->memory_pool()->VectorIndexBytes(), 0U);
     EXPECT_TRUE(db_->vector_index_manager()->GetTelemetryRows().empty());
   }
+}
+
+TEST_F(VectorSearchIntegrationTest,
+       InstantAlterTableAdvancesVectorVisibleTsWithoutStall) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE alter_vis_t (id INT PRIMARY KEY, emb VECTOR(3) NOT "
+         "NULL)");
+
+  // Seed enough rows so CBO prefers `VectorIndexScan` over a sequential scan.
+  for (int i = 1; i <= 120; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO alter_vis_t VALUES ({}, '[{},{},0]')",
+                             i, i, i));
+  }
+  ExecOk(sess,
+         "CREATE INDEX idx_alter_vis ON alter_vis_t USING hnsw "
+         "(emb vector_l2_ops)");
+  ExecOk(sess, "ANALYZE alter_vis_t");
+
+  // 1. Metadata-only instant `ALTER TABLE ADD COLUMN` advances the table's
+  //    `TableWriteTsTracker` without emitting row-level `ChangeStream` deltas.
+  //    `VectorIndexManager::OnTableCommitted` must advance `visible_ts` to at
+  //    least the DDL `commit_ts` so immediate ANN queries do not stall or fall
+  //    back to an exact scan.
+  ExecOk(sess, "ALTER TABLE alter_vis_t ADD COLUMN note TEXT DEFAULT 'x'");
+  const uint64_t ddl_commit_ts = db_->txn_manager()->CurrentTimestamp();
+
+  auto tele = db_->vector_index_manager()->GetTelemetryRows();
+  ASSERT_EQ(tele.size(), 1U);
+  EXPECT_GE(tele[0].visible_ts, ddl_commit_ts);
+
+  ExecOk(sess, "SET hnsw.catchup_timeout_ms = 5");
+  const std::string qsql =
+      "SELECT id FROM alter_vis_t ORDER BY emb <-> '[1,1,0]' LIMIT 3";
+  const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql);
+  EXPECT_NE(exp.find("VectorIndexScan"), std::string::npos) << exp;
+  EXPECT_EQ(exp.find("fallback=exact"), std::string::npos) << exp;
+
+  auto res = ExecOk(sess, qsql);
+  ASSERT_EQ(res.rows.size(), 3U);
+  EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+
+  // 2. Explicit transaction combining DML (`INSERT`) + instant `ALTER TABLE`
+  //    in the same commit: `OnTableCommitted` must sync the same-txn DML into
+  //    the HNSW delta store BEFORE advancing `visible_ts`, so the newly
+  //    inserted row is immediately visible through `VectorIndexScan`.
+  ExecOk(sess, "BEGIN");
+  ExecOk(sess, "INSERT INTO alter_vis_t (id, emb) VALUES (999, '[0,0,0]')");
+  ExecOk(sess, "ALTER TABLE alter_vis_t ADD COLUMN tag INT DEFAULT 7");
+  ExecOk(sess, "COMMIT");
+
+  const uint64_t combined_commit_ts = db_->txn_manager()->CurrentTimestamp();
+  tele = db_->vector_index_manager()->GetTelemetryRows();
+  ASSERT_EQ(tele.size(), 1U);
+  EXPECT_GE(tele[0].visible_ts, combined_commit_ts);
+
+  const std::string qsql2 =
+      "SELECT id FROM alter_vis_t ORDER BY emb <-> '[0,0,0]' LIMIT 1";
+  const std::string exp2 = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql2);
+  EXPECT_NE(exp2.find("VectorIndexScan"), std::string::npos) << exp2;
+  EXPECT_EQ(exp2.find("fallback=exact"), std::string::npos) << exp2;
+
+  auto res2 = ExecOk(sess, qsql2);
+  ASSERT_EQ(res2.rows.size(), 1U);
+  EXPECT_EQ(res2.rows[0][0].GetInt4(), 999);
+}
+
+TEST_F(VectorSearchIntegrationTest,
+       RapidBackToBackCommitsDoNotLoseVectorWakeSync) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE burst_vec_t (id INT PRIMARY KEY, emb VECTOR(3) NOT "
+         "NULL)");
+
+  for (int i = 1; i <= 100; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO burst_vec_t VALUES ({}, '[{},0,0]')",
+                             i, i + 100));
+  }
+  ExecOk(sess,
+         "CREATE INDEX idx_burst_vec ON burst_vec_t USING hnsw "
+         "(emb vector_l2_ops)");
+  ExecOk(sess, "ANALYZE burst_vec_t");
+
+  // Rapid burst of 50 autocommit writes exercises `WakeSync()` arriving while a
+  // prior `RunCooperativeSyncPass()` is clearing `sync_scheduled_`.
+  for (int i = 101; i <= 150; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO burst_vec_t VALUES ({}, '[{},0,0]')",
+                             i, 151 - i));
+  }
+
+  ExecOk(sess, "SET hnsw.catchup_timeout_ms = 200");
+  const std::string qsql =
+      "SELECT id FROM burst_vec_t ORDER BY emb <-> '[1,0,0]' LIMIT 5";
+  const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql);
+  EXPECT_NE(exp.find("VectorIndexScan"), std::string::npos) << exp;
+  EXPECT_EQ(exp.find("fallback=exact"), std::string::npos) << exp;
+
+  auto res = ExecOk(sess, qsql);
+  ASSERT_EQ(res.rows.size(), 5U);
+  EXPECT_EQ(res.rows[0][0].GetInt4(), 150);
 }
 
 }  // namespace

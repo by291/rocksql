@@ -803,7 +803,7 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
 }
 
 Status VectorIndexManager::OnTableCommitted(
-    const std::shared_ptr<const TableCatalogEntry>& table) {
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t commit_ts) {
   if (table == nullptr) {
     return Status::Ok();
   }
@@ -820,6 +820,17 @@ Status VectorIndexManager::OnTableCommitted(
       const uint32_t new_col_idx =
           idx.key_columns.empty() ? 0u : idx.key_columns[0].col_idx;
       existing->RefreshTable(table, new_col_idx);
+
+      // Drain any same-transaction DML deltas before advancing `visible_ts`
+      // past `commit_ts` for metadata-only DDL (`ALTER TABLE ADD/RENAME/DROP`),
+      // ensuring immediate ANN queries neither stall on `TableWriteTsTracker`
+      // nor skip newer post-DDL writes.
+      const Status sync_st = SyncOneIndex(existing);
+      if (sync_st.ok() && commit_ts > 0 && txn_mgr_ != nullptr &&
+          existing->state() == VectorIndexState::READY &&
+          !txn_mgr_->HasTableWritesAfter(table->table_id, commit_ts)) {
+        existing->AdvanceVisibleTs(commit_ts);
+      }
       continue;
     }
 
@@ -951,6 +962,12 @@ void VectorIndexManager::WakeSync() noexcept {
   if (scheduler_ == nullptr || scheduler_->IsStopping()) {
     return;
   }
+
+  // Record `sync_requested_` BEFORE attempting to claim `sync_scheduled_` so a
+  // wakeup arriving mid-pass is guaranteed to trigger another `SyncAllNow()`
+  // iteration without a lost-wakeup stall (Dekker total-order pair with
+  // `RunCooperativeSyncPass`).
+  sync_requested_.store(true, std::memory_order_seq_cst);
   if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
     if (!TryEnterBackgroundTask()) {
       sync_scheduled_.store(false, std::memory_order_seq_cst);
@@ -967,15 +984,25 @@ void VectorIndexManager::WakeSync() noexcept {
 }
 
 void VectorIndexManager::RunCooperativeSyncPass() {
-  struct Guard {
-    VectorIndexManager* self;
-    ~Guard() noexcept {
-      self->sync_scheduled_.store(false, std::memory_order_seq_cst);
-      self->ExitBackgroundTask();
+  for (;;) {
+    while (sync_requested_.exchange(false, std::memory_order_seq_cst) &&
+           !stopped_.load(std::memory_order_acquire)) {
+      (void)SyncAllNow();
     }
-  } guard{this};
 
-  (void)SyncAllNow();
+    sync_scheduled_.store(false, std::memory_order_seq_cst);
+
+    // Dekker re-check: if a producer set `sync_requested_` right before we
+    // cleared `sync_scheduled_`, re-claim `sync_scheduled_` and continue.
+    if (sync_requested_.load(std::memory_order_seq_cst) &&
+        !stopped_.load(std::memory_order_acquire) &&
+        !sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
+      continue;
+    }
+    break;
+  }
+
+  ExitBackgroundTask();
 }
 
 Status VectorIndexManager::RebuildIndexFromCurrentSnapshot(
