@@ -821,7 +821,7 @@ Status HandleSetOrResetRelOptions(
     const TableCatalogEntry& cur, const ast::AlterTableAction& act,
     const ddl::DdlContext& ctx, bool pure_reloptions_stmt, Catalog* catalog,
     Transaction* txn, const ExecContext* exec_ctx,
-    std::optional<ddl::PrebuiltColumnarBackfill>* out_prebuilt) {
+    std::optional<ddl::PrebuiltSidecarBackfill>* out_prebuilt) {
   const bool is_reset =
       (act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS);
 
@@ -937,8 +937,9 @@ Status HandleSetOrResetRelOptions(
   // statement with zero prior uncommitted schema/data mutations in `txn`).
   const bool can_online_backfill =
       pure_reloptions_stmt && !txn->HasMetaWrites() &&
-      !txn->HasCommittedDataWrites() && ctx.columnar_manager != nullptr &&
-      ctx.txn_mgr != nullptr && out_prebuilt != nullptr;
+      !txn->HasCommittedDataWrites() &&
+      ctx.services.columnar_manager != nullptr && ctx.txn_mgr != nullptr &&
+      out_prebuilt != nullptr;
 
   if (can_online_backfill) {
     // 1. Subscribe `ChangeStream` strictly BEFORE opening `backfill_txn` so
@@ -984,8 +985,9 @@ Status HandleSetOrResetRelOptions(
       };
     }
 
-    if (Status build_st = ctx.columnar_manager->PrebuildReplicaSnapshotToDir(
-            table_for_backfill, new_rid, backfill_read_ts, cancel_check);
+    if (Status build_st =
+            ctx.services.columnar_manager->PrebuildReplicaSnapshotToDir(
+                table_for_backfill, new_rid, backfill_read_ts, cancel_check);
         !build_st.ok()) {
       return build_st;
     }
@@ -993,12 +995,14 @@ Status HandleSetOrResetRelOptions(
     // 4. Close `backfill_txn` cleanly now that `manifest.pb` is durably written.
     backfill_guard.CloseNow();
 
-    ddl::PrebuiltColumnarBackfill prebuilt;
+    ddl::PrebuiltSidecarBackfill prebuilt;
+    prebuilt.kind = SidecarKind::COLUMNAR_REPLICA;
     prebuilt.table_id = cur.table_id;
     prebuilt.new_replica_id = new_rid;
     prebuilt.old_replica_id = old_rid;
     prebuilt.backfill_read_ts = backfill_read_ts;
-    prebuilt.staging_dir = ctx.columnar_manager->ReplicaDirPath(new_rid);
+    prebuilt.staging_dir =
+        ctx.services.columnar_manager->ReplicaDirPath(new_rid);
     prebuilt.pre_backfill_sub = std::move(pre_backfill_sub);
     prebuilt.cleanup_on_destroy = true;
 
@@ -1072,13 +1076,13 @@ namespace ddl {
 
 Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
                                              const DdlContext& ctx) {
-  if (ctx.catalog == nullptr || ctx.txn == nullptr) {
+  if (ctx.services.catalog == nullptr || ctx.txn == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ddl::ExecuteAlterTableStatement called without catalog or txn");
   }
 
-  Catalog* catalog = ctx.catalog;
+  Catalog* catalog = ctx.services.catalog;
   Transaction* txn = ctx.txn;
   const CatalogView cat_view = ctx.catalog_view();
 
@@ -1144,7 +1148,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
       break;
     }
   }
-  std::optional<PrebuiltColumnarBackfill> prebuilt_backfill;
+  std::optional<PrebuiltSidecarBackfill> prebuilt_backfill;
 
   for (const ast::AlterTableAction& act : stmt.actions) {
     if (Status st = effective_ctx.CheckCancelled(); !st.ok()) {
@@ -1246,7 +1250,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
   DdlResult res;
   res.command_tag = "ALTER TABLE";
-  res.prebuilt_columnar_backfill = std::move(prebuilt_backfill);
+  res.prebuilt_sidecar_backfill = std::move(prebuilt_backfill);
   return res;
 }
 

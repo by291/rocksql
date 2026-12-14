@@ -47,11 +47,10 @@
 #include "parser/ast.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
-#include "text_index/text_index_manager.hpp"
+#include "server/sidecar_coordinator.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
-#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -87,22 +86,24 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   const SessionGucs& eff = config_.effective();
 
   ddl::DdlContext ctx;
-  ctx.catalog = (db_ != nullptr) ? db_->catalog() : nullptr;
-  ctx.columnar_manager = (db_ != nullptr) ? db_->columnar_manager() : nullptr;
-  ctx.vector_index_manager =
+  ctx.services.catalog = (db_ != nullptr) ? db_->catalog() : nullptr;
+  ctx.services.columnar_manager =
+      (db_ != nullptr) ? db_->columnar_manager() : nullptr;
+  ctx.services.vector_index_manager =
       (db_ != nullptr) ? db_->vector_index_manager() : nullptr;
-  ctx.text_index_manager =
+  ctx.services.text_index_manager =
       (db_ != nullptr) ? db_->text_index_manager() : nullptr;
+  ctx.services.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
+  ctx.services.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
+  ctx.services.scheduler = (db_ != nullptr) ? db_->scheduler() : nullptr;
+  ctx.services.session_registry =
+      (db_ != nullptr) ? db_->session_registry() : nullptr;
+  ctx.services.activity = activity_.get();
+  ctx.services.seq_state = &seq_state_;
+  ctx.services.notify_state = notify_state_.get();
   ctx.txn_mgr = (db_ != nullptr) ? db_->txn_manager() : nullptr;
   ctx.txn = txn;
   ctx.base_exec_ctx = exec_ctx;
-  ctx.activity = activity_.get();
-  ctx.session_registry = (db_ != nullptr) ? db_->session_registry() : nullptr;
-  ctx.seq_state = &seq_state_;
-  ctx.notify_state = notify_state_.get();
-  ctx.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
-  ctx.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
-  ctx.scheduler = (db_ != nullptr) ? db_->scheduler() : nullptr;
   ctx.spill_dir = (db_ != nullptr) ? std::string_view(db_->spill_dir())
                                    : std::string_view{};
   ctx.timezone = eff.timezone_spec;
@@ -142,112 +143,18 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
   ddl::DdlResult ddl_res = std::move(body_res).value();
 
   if (Status commit_st = scope.Commit(); !commit_st.ok()) {
-    // Any `ddl_res.prebuilt_columnar_backfill` RAII destructor immediately
-    // deletes `<data_dir>/columnar/r_<new_replica_id>/` on commit failure.
+    // Any `ddl_res.prebuilt_sidecar_backfill` RAII destructor immediately
+    // deletes its staging artifact directory on commit failure.
     return commit_st;
   }
 
-  // Activate any prebuilt online sidecar backfill (PAX columnar replica or
-  // HNSW vector index) strictly AFTER the DDL transaction committed and
-  // released the commit leader lock so it is `READY` immediately upon return!
-  if (ddl_res.prebuilt_columnar_backfill.has_value() && db_ != nullptr &&
-      db_->catalog() != nullptr && db_->txn_manager() != nullptr) {
-    ddl::PrebuiltSidecarBackfill& pb = *ddl_res.prebuilt_columnar_backfill;
-    pb.DisarmCleanup();
-
-    if (pb.kind == ddl::SidecarBackfillKind::COLUMNAR_REPLICA &&
-        db_->columnar_manager() != nullptr) {
-      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
-      if (tbl_res.ok() && tbl_res.value() != nullptr &&
-          tbl_res.value()->HasReadyColumnarReplica() &&
-          tbl_res.value()->columnar_replica->replica_id == pb.new_replica_id) {
-        const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
-        Status act_st = db_->columnar_manager()->ActivatePrebuiltReplica(
-            tbl_res.value(), std::move(pb.pre_backfill_sub),
-            pb.backfill_read_ts, commit_ts);
-        if (!act_st.ok()) {
-          if (pb.old_replica_id != 0) {
-            db_->columnar_manager()->OnReplicaDisabledOrDropped(
-                pb.table_id, pb.old_replica_id);
-          }
-          RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
-                   KV("table_id", pb.table_id),
-                   KV("replica_id", pb.new_replica_id),
-                   KV("msg", act_st.message()),
-                   KV("falling_back_to_post_commit_build", true));
-          if (Status fb_st =
-                  db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
-              !fb_st.ok()) {
-            RSQL_LOG(COLUMNAR, WARN, "columnar_fallback_build_failed",
-                     KV("table_id", pb.table_id),
-                     KV("replica_id", pb.new_replica_id),
-                     KV("msg", fb_st.message()));
-          }
-        }
-      }
-    } else if (pb.kind == ddl::SidecarBackfillKind::VECTOR_INDEX &&
-               db_->vector_index_manager() != nullptr) {
-      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
-      if (tbl_res.ok() && tbl_res.value() != nullptr) {
-        for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
-          if (idx.index_id == pb.index_id && idx.IsHnsw() &&
-              idx.sidecar_artifact_id == pb.new_replica_id) {
-            const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
-            Status act_st = db_->vector_index_manager()->ActivatePrebuiltIndex(
-                tbl_res.value(), idx, std::move(pb.pre_backfill_sub),
-                pb.backfill_read_ts, commit_ts);
-            if (!act_st.ok()) {
-              RSQL_LOG(OPS, WARN, "vector_index_activate_prebuilt_failed",
-                       KV("table_id", pb.table_id), KV("index_id", pb.index_id),
-                       KV("artifact_id", pb.new_replica_id),
-                       KV("msg", act_st.message()),
-                       KV("falling_back_to_post_commit_build", true));
-              if (Status fb_st = db_->vector_index_manager()->OnTableCommitted(
-                      tbl_res.value());
-                  !fb_st.ok()) {
-                RSQL_LOG(OPS, WARN, "vector_index_fallback_build_failed",
-                         KV("table_id", pb.table_id),
-                         KV("index_id", pb.index_id),
-                         KV("artifact_id", pb.new_replica_id),
-                         KV("msg", fb_st.message()));
-              }
-            }
-            break;
-          }
-        }
-      }
-    } else if (pb.kind == ddl::SidecarBackfillKind::TEXT_INDEX &&
-               db_->text_index_manager() != nullptr) {
-      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
-      if (tbl_res.ok() && tbl_res.value() != nullptr) {
-        for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
-          if (idx.index_id == pb.index_id && idx.IsTextInverted() &&
-              idx.sidecar_artifact_id == pb.new_replica_id) {
-            const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
-            Status act_st = db_->text_index_manager()->ActivatePrebuiltIndex(
-                tbl_res.value(), idx, std::move(pb.pre_backfill_sub),
-                pb.backfill_read_ts, commit_ts);
-            if (!act_st.ok()) {
-              RSQL_LOG(OPS, WARN, "text_index_activate_prebuilt_failed",
-                       KV("table_id", pb.table_id), KV("index_id", pb.index_id),
-                       KV("artifact_id", pb.new_replica_id),
-                       KV("msg", act_st.message()),
-                       KV("falling_back_to_post_commit_build", true));
-              if (Status fb_st = db_->text_index_manager()->OnTableCommitted(
-                      tbl_res.value());
-                  !fb_st.ok()) {
-                RSQL_LOG(OPS, WARN, "text_index_fallback_build_failed",
-                         KV("table_id", pb.table_id),
-                         KV("index_id", pb.index_id),
-                         KV("artifact_id", pb.new_replica_id),
-                         KV("msg", fb_st.message()));
-              }
-            }
-            break;
-          }
-        }
-      }
-    }
+  // Activate any prebuilt online sidecar backfill (PAX columnar replica, HNSW
+  // vector index, or BM25/trigram text index) strictly AFTER the DDL
+  // transaction committed and released the commit leader lock.
+  if (ddl_res.prebuilt_sidecar_backfill.has_value() && db_ != nullptr &&
+      db_->sidecar_coordinator() != nullptr) {
+    db_->sidecar_coordinator()->ActivatePrebuiltBackfill(
+        *ddl_res.prebuilt_sidecar_backfill, db_->catalog(), db_->txn_manager());
   }
 
   return WrapDdlResult(std::move(ddl_res));

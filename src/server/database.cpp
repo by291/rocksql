@@ -22,6 +22,7 @@
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
+#include "server/sidecar_coordinator.hpp"
 #include "storage/rocks_engine.hpp"
 #include "text_index/text_index_manager.hpp"
 #include "txn/change_stream.hpp"
@@ -40,9 +41,7 @@ Database::Database(
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<NotificationBroker> notify_broker,
     std::unique_ptr<Catalog> catalog,
-    std::unique_ptr<ColumnarManager> columnar_manager,
-    std::unique_ptr<VectorIndexManager> vector_index_manager,
-    std::unique_ptr<TextIndexManager> text_index_manager,
+    std::unique_ptr<SidecarCoordinator> sidecars,
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
@@ -55,9 +54,7 @@ Database::Database(
       session_registry_(std::move(session_registry)),
       notify_broker_(std::move(notify_broker)),
       catalog_(std::move(catalog)),
-      columnar_manager_(std::move(columnar_manager)),
-      vector_index_manager_(std::move(vector_index_manager)),
-      text_index_manager_(std::move(text_index_manager)),
+      sidecars_(std::move(sidecars)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -66,6 +63,18 @@ StorageAccess* Database::storage_access() const noexcept {
 
 ChangeStream* Database::change_stream() const noexcept {
   return (txn_manager_ != nullptr) ? txn_manager_->change_stream() : nullptr;
+}
+
+ColumnarManager* Database::columnar_manager() const noexcept {
+  return (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
+}
+
+VectorIndexManager* Database::vector_index_manager() const noexcept {
+  return (sidecars_ != nullptr) ? sidecars_->vector_index_manager() : nullptr;
+}
+
+TextIndexManager* Database::text_index_manager() const noexcept {
+  return (sidecars_ != nullptr) ? sidecars_->text_index_manager() : nullptr;
 }
 
 CooperativeScheduler* Database::scheduler() const noexcept {
@@ -101,31 +110,16 @@ Database::~Database() {
   }
   const auto t2 = std::chrono::steady_clock::now();
 
-  // 3. Durably flush buffered columnar & vector deltas and unsubscribe all live
-  //    sidecars strictly BEFORE closing `ChangeStream` and tearing down
-  //    `memory_pool_` / `engine_`.
-  if (columnar_manager_ != nullptr) {
-    LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
-               "shutdown_flush_columnar_replicas_failed",
-               columnar_manager_->FlushAllReplicas());
-    columnar_manager_->Stop();
-  }
-  if (vector_index_manager_ != nullptr) {
-    LogIfError(LogComp::OPS, LogLevel::WARN,
-               "shutdown_flush_vector_indexes_failed",
-               vector_index_manager_->FlushAllIndexes());
-    vector_index_manager_->Stop();
-  }
-  if (text_index_manager_ != nullptr) {
-    LogIfError(LogComp::OPS, LogLevel::WARN,
-               "shutdown_flush_text_indexes_failed",
-               text_index_manager_->FlushAllIndexes());
-    text_index_manager_->Stop();
+  // 3. Durably flush buffered sidecar deltas and unsubscribe all live sidecars
+  //    strictly BEFORE closing `ChangeStream` and tearing down `memory_pool_`
+  //    / `engine_`.
+  if (sidecars_ != nullptr) {
+    sidecars_->FlushAndStopAll();
   }
   const auto t3 = std::chrono::steady_clock::now();
 
   // 4. Close `ChangeStream` cleanly and clear the elastic BlockCache hook.
-  //    C++ member destruction then tears down `columnar_manager_`, `catalog_`,
+  //    C++ member destruction then tears down `sidecars_`, `catalog_`,
   //    `txn_manager_`, and finally `engine_` in strict dependency order.
   if (txn_manager_ != nullptr) {
     if (ChangeStream* cs = txn_manager_->change_stream(); cs != nullptr) {
@@ -492,94 +486,44 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         normalized.text_index_memory_budget_bytes);
   }
 
-  auto columnar_manager = std::make_unique<ColumnarManager>(
+  auto sidecars = std::make_unique<SidecarCoordinator>(
       engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
       resource_scheduler->scheduler());
-  ColumnarManager* raw_col_mgr = columnar_manager.get();
+  SidecarCoordinator* raw_sidecars = sidecars.get();
 
-  auto vector_index_manager = std::make_unique<VectorIndexManager>(
-      engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
-      resource_scheduler->scheduler());
-  VectorIndexManager* raw_vec_mgr = vector_index_manager.get();
-
-  auto text_index_manager = std::make_unique<TextIndexManager>(
-      engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
-      resource_scheduler->scheduler());
-  TextIndexManager* raw_text_mgr = text_index_manager.get();
-
-  // Wire post-commit per-table statistics delta tracking and columnar/vector/
-  // text sync wakeups into `Catalog` / `TxnManager`.
+  // Wire post-commit per-table statistics delta tracking and unified sidecar
+  // lifecycle callbacks into `Catalog` / `TxnManager`.
   Catalog* raw_catalog = catalog.get();
   TxnManager* raw_txn_mgr = txn_manager.get();
-  catalog->SetSidecarDropCallback([raw_col_mgr, raw_vec_mgr, raw_text_mgr](
-                                      SidecarKind kind, uint64_t artifact_id) {
-    switch (kind) {
-      case SidecarKind::COLUMNAR_REPLICA:
-        raw_col_mgr->ReclaimRetiredReplicaDir(artifact_id);
-        break;
-      case SidecarKind::VECTOR_INDEX:
-        raw_vec_mgr->ReclaimRetiredArtifactDir(artifact_id);
-        break;
-      case SidecarKind::TEXT_INDEX:
-        raw_text_mgr->ReclaimRetiredArtifactDir(artifact_id);
-        break;
-    }
-  });
+  catalog->SetSidecarDropCallback(
+      [raw_sidecars](SidecarKind kind, uint64_t artifact_id) {
+        raw_sidecars->ReclaimRetiredArtifact(kind, artifact_id);
+      });
   catalog->SetOldestActiveReadTsCallback(
       [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
         return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
       });
   txn_manager->SetPostCommitMutationCallback(
-      [raw_catalog, raw_col_mgr, raw_vec_mgr, raw_text_mgr](
+      [raw_catalog, raw_sidecars](
           const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
         raw_catalog->RecordCommittedTableMutations(deltas);
-        raw_col_mgr->WakeSync();
-        raw_vec_mgr->WakeSync();
-        raw_text_mgr->WakeSync();
+        raw_sidecars->WakeAllSync();
       });
   txn_manager->SetPostCommitSidecarDdlCallback(
-      [raw_col_mgr, raw_vec_mgr, raw_text_mgr](
-          const std::vector<SidecarDdlOp>& ops, uint64_t commit_ts) {
-        if (ops.empty()) {
-          return;
-        }
-        if (raw_col_mgr != nullptr) {
-          raw_col_mgr->OnDdlOpsCommitted(ops, commit_ts);
-        }
-        if (raw_vec_mgr != nullptr) {
-          raw_vec_mgr->OnDdlOpsCommitted(ops, commit_ts);
-        }
-        if (raw_text_mgr != nullptr) {
-          raw_text_mgr->OnDdlOpsCommitted(ops, commit_ts);
-        }
+      [raw_sidecars](const std::vector<SidecarDdlOp>& ops, uint64_t commit_ts) {
+        raw_sidecars->OnDdlOpsCommitted(ops, commit_ts);
       });
   txn_manager->SetPostAbortCallback(
       [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
 
-  auto rollback_sidecar_callbacks = [&]() noexcept {
+  if (Status rec_st = sidecars->RecoverAllOnOpen(); !rec_st.ok()) {
     txn_manager->SetPostCommitMutationCallback(nullptr);
     txn_manager->SetPostCommitSidecarDdlCallback(nullptr);
     txn_manager->SetPostAbortCallback(nullptr);
     catalog->SetSidecarDropCallback(nullptr);
     catalog->SetOldestActiveReadTsCallback(nullptr);
-    columnar_manager->Stop();
-    vector_index_manager->Stop();
-    text_index_manager->Stop();
-  };
-
-  if (Status rec_st = columnar_manager->RecoverOnOpen(); !rec_st.ok()) {
-    rollback_sidecar_callbacks();
+    sidecars->StopAll();
     return rec_st;
-  }
-
-  if (Status vrec_st = vector_index_manager->RecoverOnOpen(); !vrec_st.ok()) {
-    rollback_sidecar_callbacks();
-    return vrec_st;
-  }
-
-  if (Status trec_st = text_index_manager->RecoverOnOpen(); !trec_st.ok()) {
-    rollback_sidecar_callbacks();
-    return trec_st;
   }
 
   const size_t table_count = catalog->ListTables().size();
@@ -589,8 +533,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized, spill_dir, block_cache_min_bytes, block_cache_max_bytes,
       std::move(engine), std::move(memory_pool), std::move(spill_engine),
       std::move(txn_manager), std::move(session_registry),
-      std::move(notify_broker), std::move(catalog), std::move(columnar_manager),
-      std::move(vector_index_manager), std::move(text_index_manager),
+      std::move(notify_broker), std::move(catalog), std::move(sidecars),
       std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
 
@@ -816,24 +759,21 @@ SchedulerStatsSnapshot Database::SnapshotSchedulerStats() const {
 
 std::vector<ColumnarReplicaTelemetryRow> Database::GetColumnarReplicaStats()
     const {
-  if (columnar_manager_ == nullptr) {
-    return {};
-  }
-  return columnar_manager_->GetTelemetryRows();
+  ColumnarManager* mgr = columnar_manager();
+  return (mgr != nullptr) ? mgr->GetTelemetryRows()
+                          : std::vector<ColumnarReplicaTelemetryRow>{};
 }
 
 std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
-  if (vector_index_manager_ == nullptr) {
-    return {};
-  }
-  return vector_index_manager_->GetTelemetryRows();
+  VectorIndexManager* mgr = vector_index_manager();
+  return (mgr != nullptr) ? mgr->GetTelemetryRows()
+                          : std::vector<VectorIndexTelemetryRow>{};
 }
 
 std::vector<TextIndexTelemetryRow> Database::GetTextIndexStats() const {
-  if (text_index_manager_ == nullptr) {
-    return {};
-  }
-  return text_index_manager_->GetTelemetryRows();
+  TextIndexManager* mgr = text_index_manager();
+  return (mgr != nullptr) ? mgr->GetTelemetryRows()
+                          : std::vector<TextIndexTelemetryRow>{};
 }
 
 NotifyStatsSnapshot Database::GetNotifyStats() const {
@@ -947,24 +887,20 @@ bool Database::EmitHealthSummaryNow(bool force) {
 }
 
 Status Database::FlushColumnarReplicas() {
-  if (columnar_manager_ == nullptr) {
-    return Status::Ok();
-  }
-  return columnar_manager_->FlushAllReplicas();
+  return (sidecars_ != nullptr)
+             ? sidecars_->FlushKind(SidecarKind::COLUMNAR_REPLICA)
+             : Status::Ok();
 }
 
 Status Database::FlushVectorIndexes() {
-  if (vector_index_manager_ == nullptr) {
-    return Status::Ok();
-  }
-  return vector_index_manager_->FlushAllIndexes();
+  return (sidecars_ != nullptr)
+             ? sidecars_->FlushKind(SidecarKind::VECTOR_INDEX)
+             : Status::Ok();
 }
 
 Status Database::FlushTextIndexes() {
-  if (text_index_manager_ == nullptr) {
-    return Status::Ok();
-  }
-  return text_index_manager_->FlushAllIndexes();
+  return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::TEXT_INDEX)
+                                : Status::Ok();
 }
 
 Result<GcStats> Database::RunVacuum() {
@@ -990,69 +926,11 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t oldest_active_read_ts = txn_manager_->OldestActiveReadTs();
 
-  // Coordinate columnar replica maintenance before computing RocksDB's MVCC GC
-  // watermark:
-  //   - Explicit `VACUUM` flushes buffered columnar deltas so durable
-  //     `applied_ts` advances and synchronously compacts eligible replicas.
-  //   - Background GC schedules cooperative `L2_OLAP` compaction when any
-  //     replica crosses segment-count or reclaimable-delete thresholds.
-  if (columnar_manager_ != nullptr &&
-      columnar_manager_->ActiveReplicaCount() > 0) {
-    if (trigger == "vacuum") {
-      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
-                 "vacuum_columnar_flush_failed",
-                 columnar_manager_->FlushAllReplicas(), KV("trigger", trigger));
-      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
-                 "vacuum_columnar_compact_failed",
-                 columnar_manager_->CompactEligibleReplicas(
-                     oldest_active_read_ts, /*schedule_async=*/false),
-                 KV("trigger", trigger));
-    } else {
-      columnar_manager_->WakeSync();
-      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
-                 "vacuum_columnar_compact_failed",
-                 columnar_manager_->CompactEligibleReplicas(
-                     oldest_active_read_ts, /*schedule_async=*/true),
-                 KV("trigger", trigger));
-    }
-  }
-
-  if (vector_index_manager_ != nullptr &&
-      vector_index_manager_->ActiveIndexCount() > 0) {
-    if (trigger == "vacuum") {
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_flush_failed",
-                 vector_index_manager_->FlushAllIndexes(),
-                 KV("trigger", trigger));
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_compact_failed",
-                 vector_index_manager_->CompactEligibleIndexes(
-                     oldest_active_read_ts, /*schedule_async=*/false),
-                 KV("trigger", trigger));
-    } else {
-      vector_index_manager_->WakeSync();
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_compact_failed",
-                 vector_index_manager_->CompactEligibleIndexes(
-                     oldest_active_read_ts, /*schedule_async=*/true),
-                 KV("trigger", trigger));
-    }
-  }
-
-  if (text_index_manager_ != nullptr &&
-      text_index_manager_->ActiveIndexCount() > 0) {
-    if (trigger == "vacuum") {
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_text_flush_failed",
-                 text_index_manager_->FlushAllIndexes(),
-                 KV("trigger", trigger));
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_text_compact_failed",
-                 text_index_manager_->CompactEligibleIndexes(
-                     oldest_active_read_ts, /*schedule_async=*/false),
-                 KV("trigger", trigger));
-    } else {
-      text_index_manager_->WakeSync();
-      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_text_compact_failed",
-                 text_index_manager_->CompactEligibleIndexes(
-                     oldest_active_read_ts, /*schedule_async=*/true),
-                 KV("trigger", trigger));
-    }
+  // Coordinate sidecar maintenance (explicit `VACUUM` flushes + compacts
+  // synchronously; background GC wakes sync + schedules coalesced `L2_OLAP`
+  // compaction) strictly BEFORE computing RocksDB's MVCC GC watermark.
+  if (sidecars_ != nullptr) {
+    sidecars_->RunMaintenancePass(trigger, oldest_active_read_ts);
   }
 
   // Coordinate RocksDB's MVCC GC watermark with the minimum durable columnar,
@@ -1062,19 +940,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // rebuilds).
   uint64_t safe_gc_ts = oldest_active_read_ts;
   uint64_t max_columnar_gc_ts_low = std::numeric_limits<uint64_t>::max();
-  uint64_t min_sidecar_applied = std::numeric_limits<uint64_t>::max();
-  if (columnar_manager_ != nullptr) {
-    min_sidecar_applied =
-        std::min(min_sidecar_applied, columnar_manager_->MinDurableAppliedTs());
-  }
-  if (vector_index_manager_ != nullptr) {
-    min_sidecar_applied = std::min(
-        min_sidecar_applied, vector_index_manager_->MinDurableAppliedTs());
-  }
-  if (text_index_manager_ != nullptr) {
-    min_sidecar_applied = std::min(min_sidecar_applied,
-                                   text_index_manager_->MinDurableAppliedTs());
-  }
+  const uint64_t min_sidecar_applied =
+      (sidecars_ != nullptr) ? sidecars_->MinDurableAppliedTs()
+                             : std::numeric_limits<uint64_t>::max();
   if (min_sidecar_applied < std::numeric_limits<uint64_t>::max()) {
     const uint64_t min_applied = min_sidecar_applied;
     {

@@ -2397,6 +2397,55 @@ def main() -> int:
             "parallel std::optional<*IndexSpec> fields)"
         )
 
+    # 3g. Sidecar Lifecycle Unification Firewall (`src/`):
+    #     - Permanently retires the triplicated sidecar DDL journal mutators,
+    #       post-commit DDL callbacks, deferred-drop callbacks, and duplicate
+    #       DDL backfill types in favor of `SidecarDdlOp`,
+    #       `RetiredSidecarArtifact`, `SidecarEngine`, `SidecarSyncDriver`,
+    #       and `SidecarCoordinator`.
+    retired_sidecar_symbols = (
+        "RecordColumnarReplicaOp",
+        "RecordVectorIndexOp",
+        "RecordTextIndexOp",
+        "SetPostCommitColumnarDdlCallback",
+        "SetPostCommitVectorDdlCallback",
+        "SetPostCommitTextDdlCallback",
+        "SetColumnarDropCallback",
+        "SetVectorIndexDropCallback",
+        "SetTextIndexDropCallback",
+        "SidecarBackfillKind",
+        "PrebuiltColumnarBackfill",
+        "prebuilt_columnar_backfill",
+    )
+    retired_sidecar_re = re.compile(
+        r"\b(?:" + "|".join(retired_sidecar_symbols) + r")\b"
+    )
+    retired_sidecar_hits: list[str] = []
+    for rel in sorted(all_files):
+        text = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"),
+            (SRC_ROOT / rel).read_text(encoding="utf-8", errors="replace"),
+        )
+        found = sorted(set(retired_sidecar_re.findall(text)))
+        if found:
+            retired_sidecar_hits.append(f"{rel}: {', '.join(found)}")
+
+    if retired_sidecar_hits:
+        failures.append(
+            "Sidecar lifecycle unification firewall (Rule 3g) violations — "
+            "retired triplicated sidecar symbols found in src/: "
+            + "; ".join(retired_sidecar_hits)
+        )
+        print(
+            "  [FAIL] Rule 3g retired triplicated sidecar symbols found in src/: "
+            + "; ".join(retired_sidecar_hits)
+        )
+    else:
+        print(
+            "  [OK]   Sidecar lifecycle unification firewall (Rule 3g) enforced "
+            "(zero retired triplicated sidecar DDL/drop/backfill symbols across src/)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)

@@ -1495,11 +1495,11 @@ TEST(AlterTruncateCtasFkTest,
     auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
                                             AccessMode::READ_WRITE, false, 999);
     ddl::DdlContext ctx;
-    ctx.catalog = env.db->catalog();
+    ctx.services.catalog = env.db->catalog();
     ctx.txn = txn.get();
-    ctx.activity = &act;
-    ctx.memory_pool = env.db->memory_pool();
-    ctx.spill_engine = env.db->spill_engine();
+    ctx.services.activity = &act;
+    ctx.services.memory_pool = env.db->memory_pool();
+    ctx.services.spill_engine = env.db->spill_engine();
     ctx.spill_dir = env.db->spill_dir();
 
     Result<ddl::DdlResult> res =
@@ -1658,10 +1658,10 @@ TEST(AlterTruncateCtasFkTest,
     auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
                                             AccessMode::READ_WRITE);
     ddl::DdlContext ctx;
-    ctx.catalog = env.db->catalog();
+    ctx.services.catalog = env.db->catalog();
     ctx.txn = txn.get();
-    ctx.memory_pool = env.db->memory_pool();
-    ctx.spill_engine = env.db->spill_engine();
+    ctx.services.memory_pool = env.db->memory_pool();
+    ctx.services.spill_engine = env.db->spill_engine();
     ctx.spill_dir = env.db->spill_dir();
 
     auto res = ddl::ExecuteDdlStatement(*parsed.value()[0], ctx);

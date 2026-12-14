@@ -45,24 +45,17 @@ namespace ddl {
 // loops (`ALTER TABLE` validation/rewrites and `TRUNCATE`).
 inline constexpr uint64_t kDdlCancelCheckStride = 256;
 
-// Identifies which sidecar subsystem owns a `PrebuiltSidecarBackfill`.
-enum class SidecarBackfillKind : uint8_t {
-  COLUMNAR_REPLICA = 0,
-  VECTOR_INDEX = 1,
-  TEXT_INDEX = 2,
-};
-
 // Prebuilt online sidecar staging state shared by autocommit
 // `ALTER TABLE ... SET (columnar_replica = on)` and autocommit
-// `CREATE INDEX ... USING hnsw`. Owns the pre-backfill
+// `CREATE INDEX ... USING hnsw | bm25 | trigram`. Owns the pre-backfill
 // `ChangeStream::Subscription` and the staging artifact directory:
 //   - If the DDL transaction fails or aborts prior to commit, the RAII
 //     destructor removes `staging_dir` immediately (zero orphan directories).
-//   - Once the autocommit DDL commits, `Session::ExecuteDdl` disarms cleanup
-//     and hands `pre_backfill_sub` to `ColumnarManager::ActivatePrebuiltReplica`
-//     or `VectorIndexManager::ActivatePrebuiltIndex`.
+//   - Once the autocommit DDL commits, `Session::ExecuteDdl` delegates to
+//     `SidecarCoordinator::ActivatePrebuiltBackfill`, which disarms cleanup
+//     and hands `pre_backfill_sub` to the owning sidecar manager.
 struct PrebuiltSidecarBackfill {
-  SidecarBackfillKind kind = SidecarBackfillKind::COLUMNAR_REPLICA;
+  SidecarKind kind = SidecarKind::COLUMNAR_REPLICA;
   uint32_t table_id = 0;
   uint32_t index_id = 0;
   uint64_t new_replica_id = 0;
@@ -84,33 +77,22 @@ struct PrebuiltSidecarBackfill {
   void CleanupStagingDirNow() noexcept;
 };
 
-using PrebuiltColumnarBackfill = PrebuiltSidecarBackfill;
-
 // Narrow result returned by `ddl::ExecuteDdlStatement` and
 // `ddl::ExecuteAlterTableStatement` (wrapped into `QueryResult` by `Session`).
 struct DdlResult {
   std::string command_tag;
   uint64_t rows_affected = 0;
-  std::optional<PrebuiltSidecarBackfill> prebuilt_columnar_backfill;
+  std::optional<PrebuiltSidecarBackfill> prebuilt_sidecar_backfill;
 };
 
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.
+// Embeds `EngineServices` directly so database/session service handles are
+// defined once and threaded uniformly across DDL and execution.
 struct DdlContext {
-  Catalog* catalog = nullptr;
-  ColumnarManager* columnar_manager = nullptr;
-  VectorIndexManager* vector_index_manager = nullptr;
-  TextIndexManager* text_index_manager = nullptr;
+  EngineServices services;
   TxnManager* txn_mgr = nullptr;
   Transaction* txn = nullptr;
   const ExecContext* base_exec_ctx = nullptr;
-
-  SessionActivity* activity = nullptr;
-  SessionRegistry* session_registry = nullptr;
-  SessionSequenceState* seq_state = nullptr;
-  SessionNotifyState* notify_state = nullptr;
-  RootMemoryPool* memory_pool = nullptr;
-  SpillEngine* spill_engine = nullptr;
-  CooperativeScheduler* scheduler = nullptr;
 
   std::string_view spill_dir;
   std::shared_ptr<const TimeZoneSpec> timezone;
@@ -123,13 +105,14 @@ struct DdlContext {
   uint32_t conn_id = 0;
   bool in_explicit_txn = false;
 
-  // Returns an explicit zero-TLS `CatalogView` bound to `catalog`, `txn`, and
-  // `search_path` (preserving an explicitly empty `SET search_path = ''`).
+  // Returns an explicit zero-TLS `CatalogView` bound to `services.catalog`,
+  // `txn`, and `search_path` (preserving an explicitly empty
+  // `SET search_path = ''`).
   [[nodiscard]] CatalogView catalog_view() const noexcept {
     const std::span<const std::string> sp =
         (search_path != nullptr) ? std::span<const std::string>(*search_path)
                                  : CatalogReadContext::DefaultSearchPath();
-    return CatalogView(catalog, txn, sp);
+    return CatalogView(services.catalog, txn, sp);
   }
 };
 
@@ -155,40 +138,41 @@ struct DdlContext {
   }
 
   if (effective_ctx.services.catalog == nullptr) {
-    effective_ctx.services.catalog = ctx.catalog;
+    effective_ctx.services.catalog = ctx.services.catalog;
   }
   if (effective_ctx.services.columnar_manager == nullptr) {
-    effective_ctx.services.columnar_manager = ctx.columnar_manager;
+    effective_ctx.services.columnar_manager = ctx.services.columnar_manager;
   }
   if (effective_ctx.services.vector_index_manager == nullptr) {
-    effective_ctx.services.vector_index_manager = ctx.vector_index_manager;
+    effective_ctx.services.vector_index_manager =
+        ctx.services.vector_index_manager;
   }
   if (effective_ctx.services.text_index_manager == nullptr) {
-    effective_ctx.services.text_index_manager = ctx.text_index_manager;
+    effective_ctx.services.text_index_manager = ctx.services.text_index_manager;
   }
   if (effective_ctx.services.activity == nullptr) {
-    effective_ctx.services.activity = ctx.activity;
+    effective_ctx.services.activity = ctx.services.activity;
   }
   if (effective_ctx.services.session_registry == nullptr) {
-    effective_ctx.services.session_registry = ctx.session_registry;
+    effective_ctx.services.session_registry = ctx.services.session_registry;
   }
   if (effective_ctx.services.seq_state == nullptr) {
-    effective_ctx.services.seq_state = ctx.seq_state;
+    effective_ctx.services.seq_state = ctx.services.seq_state;
   }
   if (effective_ctx.services.notify_state == nullptr) {
-    effective_ctx.services.notify_state = ctx.notify_state;
+    effective_ctx.services.notify_state = ctx.services.notify_state;
   }
   if (effective_ctx.services.memory_pool == nullptr) {
-    effective_ctx.services.memory_pool = ctx.memory_pool;
+    effective_ctx.services.memory_pool = ctx.services.memory_pool;
   }
   if (effective_ctx.services.spill_engine == nullptr) {
-    effective_ctx.services.spill_engine = ctx.spill_engine;
+    effective_ctx.services.spill_engine = ctx.services.spill_engine;
   }
   if (effective_ctx.config.spill_dir.empty() && !ctx.spill_dir.empty()) {
     effective_ctx.config.spill_dir = std::string(ctx.spill_dir);
   }
   if (allow_parallel && effective_ctx.services.scheduler == nullptr) {
-    effective_ctx.services.scheduler = ctx.scheduler;
+    effective_ctx.services.scheduler = ctx.services.scheduler;
   }
 
   if (effective_ctx.config.timezone == nullptr && ctx.timezone != nullptr) {

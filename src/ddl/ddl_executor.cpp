@@ -79,8 +79,8 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
                                             ctx.txn->start_pg_usecs());
 
   auto exec_res = PipelineBuilder::BuildExecutor(
-      *physical_res.value(), ctx.txn, ctx.catalog, /*collect_telemetry=*/false,
-      &run_ctx, /*discard_results=*/false);
+      *physical_res.value(), ctx.txn, ctx.services.catalog,
+      /*collect_telemetry=*/false, &run_ctx, /*discard_results=*/false);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -97,6 +97,133 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
   }
 
   return exec->rows_affected();
+}
+
+// Executes the shared online non-blocking `CREATE INDEX ... USING hnsw | bm25 |
+// trigram` lifecycle:
+//   1. Rejects explicit transaction blocks (`25001 ACTIVE_SQL_TRANSACTION`) so
+//      concurrent OLTP DML proceeds freely under `SHARE_UPDATE_EXCLUSIVE`.
+//   2. Short-circuits `IF NOT EXISTS` / duplicate relation names BEFORE
+//      allocating a sidecar artifact ID or scanning the table.
+//   3. Subscribes to `ChangeStream` strictly BEFORE opening the read-only
+//      `REPEATABLE_READ` snapshot transaction (Dekker fence) and prebuilds the
+//      sidecar artifact directory via `prebuild_fn`.
+//   4. Registers the index in `Catalog` within `ctx.txn` and attaches
+//      `prebuilt_sidecar_backfill` for post-commit activation by
+//      `SidecarCoordinator::ActivatePrebuiltBackfill`.
+struct OnlineSidecarCreateOutcome {
+  bool skipped_if_not_exists = false;
+  uint64_t artifact_id = 0;
+  std::optional<PrebuiltSidecarBackfill> prebuilt;
+};
+
+template <typename PrebuildFn>
+Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
+    SidecarKind kind, std::string_view am_name, CreateIndexRequest* req,
+    const DdlContext& ctx, const CatalogView& cat_view, bool has_manager,
+    PrebuildFn&& prebuild_fn) {
+  if (ctx.in_explicit_txn) {
+    return Status::Errorf(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "CREATE INDEX USING {} cannot run inside a transaction block", am_name);
+  }
+
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+
+  auto tbl_res = cat_view.ResolveTable(req->schema_name, req->table_name);
+  if (!tbl_res.ok()) {
+    return tbl_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
+
+  // Short-circuit `IF NOT EXISTS` or duplicate relation name BEFORE allocating
+  // a sidecar artifact ID or scanning the table.
+  if (auto existing_idx = catalog->GetIndex(req->schema_name, req->index_name,
+                                            CatalogReadContext{txn});
+      existing_idx.ok()) {
+    if (req->if_not_exists) {
+      return OnlineSidecarCreateOutcome{.skipped_if_not_exists = true};
+    }
+    return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                          "relation \"{}\" already exists", req->index_name);
+  }
+
+  auto aid_res = catalog->AllocateSidecarArtifactId();
+  if (!aid_res.ok()) {
+    return aid_res.status();
+  }
+  const uint64_t artifact_id = aid_res.value();
+  req->sidecar_artifact_id = artifact_id;
+
+  std::optional<PrebuiltSidecarBackfill> prebuilt_out;
+  if (has_manager && ctx.txn_mgr != nullptr) {
+    ChangeStream* cs = ctx.txn_mgr->change_stream();
+    ChangeStream::Subscription pre_sub = (cs != nullptr)
+                                             ? cs->Subscribe({table->table_id})
+                                             : ChangeStream::Subscription{};
+
+    // Pin `backfill_read_ts` strictly AFTER subscribing to `ChangeStream`
+    // (Dekker fence) using a read-only transaction so MVCC GC retains snapshot
+    // history across the online sidecar build.
+    auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+    struct BackfillTxnGuard {
+      TxnManager* mgr = nullptr;
+      std::unique_ptr<Transaction> t;
+      void CloseNow() noexcept {
+        if (mgr != nullptr && t != nullptr) {
+          mgr->Abort(t.get());
+          t.reset();
+        }
+      }
+      ~BackfillTxnGuard() noexcept { CloseNow(); }
+    } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
+
+    const uint64_t backfill_read_ts = backfill_guard.t->read_ts();
+
+    IndexCatalogEntry prebuild_entry(
+        /*iid=*/0, table->table_id, table->schema_name, req->index_name,
+        /*unique=*/false, req->key_columns, /*created_ts=*/0,
+        /*constraint=*/false, req->access_method, artifact_id, req->am_spec);
+
+    auto cancel_check = [&ctx]() -> Status {
+      return (ctx.services.activity != nullptr)
+                 ? ctx.services.activity->CheckCancelled()
+                 : Status::Ok();
+    };
+
+    Result<std::string> staging_dir_res =
+        prebuild_fn(table, prebuild_entry, backfill_read_ts, cancel_check);
+    if (!staging_dir_res.ok()) {
+      return staging_dir_res.status();
+    }
+    backfill_guard.CloseNow();
+
+    PrebuiltSidecarBackfill pb;
+    pb.kind = kind;
+    pb.table_id = table->table_id;
+    pb.new_replica_id = artifact_id;
+    pb.backfill_read_ts = backfill_read_ts;
+    pb.staging_dir = std::move(staging_dir_res).value();
+    pb.pre_backfill_sub = std::move(pre_sub);
+    pb.cleanup_on_destroy = true;
+    prebuilt_out = std::move(pb);
+  }
+
+  auto idx_res = catalog->CreateIndexInTxn(*req, txn, ctx.services.activity);
+  if (!idx_res.ok()) {
+    return idx_res.status();
+  }
+  if (prebuilt_out.has_value()) {
+    prebuilt_out->index_id = idx_res.value().index_id;
+  }
+
+  return OnlineSidecarCreateOutcome{
+      .skipped_if_not_exists = false,
+      .artifact_id = artifact_id,
+      .prebuilt = std::move(prebuilt_out),
+  };
 }
 
 }  // namespace
@@ -157,13 +284,13 @@ void PrebuiltSidecarBackfill::CleanupStagingDirNow() noexcept {
 
 Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                                       const DdlContext& ctx) {
-  if (ctx.catalog == nullptr || ctx.txn == nullptr) {
+  if (ctx.services.catalog == nullptr || ctx.txn == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ddl::ExecuteDdlStatement called without catalog or transaction");
   }
 
-  Catalog* catalog = ctx.catalog;
+  Catalog* catalog = ctx.services.catalog;
   Transaction* txn = ctx.txn;
   const CatalogView cat_view = ctx.catalog_view();
   const auto t0 = std::chrono::steady_clock::now();
@@ -222,108 +349,34 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     // Online non-blocking `CREATE INDEX ... USING hnsw` lifecycle (autocommit
     // only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit transaction blocks
-    // with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP DML proceeds
-    // freely during graph pre-build and `ChangeStream` tail catch-up).
+    // Online non-blocking `CREATE INDEX ... USING hnsw | bm25 | trigram`
+    // lifecycle (autocommit only under `SHARE_UPDATE_EXCLUSIVE`).
     if (create_idx.request.access_method == IndexAccessMethod::HNSW) {
-      if (ctx.in_explicit_txn) {
-        return Status::Error(
-            SqlState::ACTIVE_SQL_TRANSACTION,
-            "CREATE INDEX USING hnsw cannot run inside a transaction block");
-      }
-
-      auto tbl_res = cat_view.ResolveTable(create_idx.request.schema_name,
-                                           create_idx.request.table_name);
-      if (!tbl_res.ok()) {
-        return tbl_res.status();
-      }
-      const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
-
-      // Short-circuit `IF NOT EXISTS` or duplicate relation name BEFORE
-      // allocating a sidecar artifact ID or scanning the table.
-      if (auto existing_idx = catalog->GetIndex(create_idx.request.schema_name,
-                                                create_idx.request.index_name,
-                                                CatalogReadContext{txn});
-          existing_idx.ok()) {
-        if (create_idx.request.if_not_exists) {
-          return DdlResult{.command_tag = "CREATE INDEX"};
-        }
-        return Status::Errorf(SqlState::DUPLICATE_OBJECT,
-                              "relation \"{}\" already exists",
-                              create_idx.request.index_name);
-      }
-
-      auto aid_res = catalog->AllocateSidecarArtifactId();
-      if (!aid_res.ok()) {
-        return aid_res.status();
-      }
-      const uint64_t artifact_id = aid_res.value();
-      create_idx.request.sidecar_artifact_id = artifact_id;
-
-      std::optional<PrebuiltSidecarBackfill> prebuilt_out;
-      if (ctx.vector_index_manager != nullptr && ctx.txn_mgr != nullptr) {
-        ChangeStream* cs = ctx.txn_mgr->change_stream();
-        ChangeStream::Subscription pre_sub =
-            (cs != nullptr) ? cs->Subscribe({table->table_id})
-                            : ChangeStream::Subscription{};
-
-        // Pin `backfill_read_ts` strictly AFTER subscribing to `ChangeStream`
-        // (Dekker fence) using a read-only transaction so MVCC GC retains
-        // snapshot history across the online graph build.
-        auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                               AccessMode::READ_ONLY);
-        struct BackfillTxnGuard {
-          TxnManager* mgr = nullptr;
-          std::unique_ptr<Transaction> t;
-          void CloseNow() noexcept {
-            if (mgr != nullptr && t != nullptr) {
-              mgr->Abort(t.get());
-              t.reset();
+      auto online_res = ExecuteOnlineSidecarCreateIndex(
+          SidecarKind::VECTOR_INDEX, "hnsw", &create_idx.request, ctx, cat_view,
+          ctx.services.vector_index_manager != nullptr,
+          [&](const std::shared_ptr<const TableCatalogEntry>& table,
+              const IndexCatalogEntry& prebuild_entry,
+              uint64_t backfill_read_ts,
+              const std::function<Status()>& cancel_check)
+              -> Result<std::string> {
+            if (Status pre_st = ctx.services.vector_index_manager
+                                    ->PrebuildIndexSnapshotToDir(
+                                        table, prebuild_entry, backfill_read_ts,
+                                        cancel_check);
+                !pre_st.ok()) {
+              return pre_st;
             }
-          }
-          ~BackfillTxnGuard() noexcept { CloseNow(); }
-        } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
-
-        const uint64_t backfill_read_ts = backfill_guard.t->read_ts();
-
-        IndexCatalogEntry prebuild_entry(
-            /*iid=*/0, table->table_id, table->schema_name,
-            create_idx.request.index_name, /*unique=*/false,
-            create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, create_idx.request.access_method, artifact_id,
-            create_idx.request.am_spec);
-
-        auto cancel_check = [&ctx]() -> Status {
-          return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
-                                           : Status::Ok();
-        };
-
-        if (Status pre_st =
-                ctx.vector_index_manager->PrebuildIndexSnapshotToDir(
-                    table, prebuild_entry, backfill_read_ts, cancel_check);
-            !pre_st.ok()) {
-          return pre_st;
-        }
-        backfill_guard.CloseNow();
-
-        PrebuiltSidecarBackfill pb;
-        pb.kind = SidecarBackfillKind::VECTOR_INDEX;
-        pb.table_id = table->table_id;
-        pb.new_replica_id = artifact_id;
-        pb.backfill_read_ts = backfill_read_ts;
-        pb.staging_dir =
-            ctx.vector_index_manager->ArtifactDirPath(artifact_id).string();
-        pb.pre_backfill_sub = std::move(pre_sub);
-        pb.cleanup_on_destroy = true;
-        prebuilt_out = std::move(pb);
+            return ctx.services.vector_index_manager
+                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
+                .string();
+          });
+      if (!online_res.ok()) {
+        return online_res.status();
       }
-
-      auto idx_res =
-          catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
-      if (!idx_res.ok()) {
-        return idx_res.status();
-      }
-      if (prebuilt_out.has_value()) {
-        prebuilt_out->index_id = idx_res.value().index_id;
+      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
+      if (outcome.skipped_if_not_exists) {
+        return DdlResult{.command_tag = "CREATE INDEX"};
       }
 
       const HnswIndexSpec* hnsw_spec =
@@ -333,7 +386,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                KV("schema", create_idx.request.schema_name),
                KV("index", create_idx.request.index_name),
                KV("table", create_idx.request.table_name),
-               KV("artifact_id", artifact_id),
+               KV("artifact_id", outcome.artifact_id),
                KV("m", hnsw_spec != nullptr ? hnsw_spec->m : 0),
                KV("ef_construction",
                   hnsw_spec != nullptr ? hnsw_spec->ef_construction : 0),
@@ -341,121 +394,39 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,
-          .prebuilt_columnar_backfill = std::move(prebuilt_out),
+          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
       };
     }
 
-    // Online non-blocking `CREATE INDEX ... USING bm25 | trigram` lifecycle
-    // (autocommit only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit
-    // transaction blocks with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP
-    // DML proceeds freely during segment pre-build and `ChangeStream` tail
-    // catch-up).
     if (create_idx.request.access_method == IndexAccessMethod::BM25 ||
         create_idx.request.access_method == IndexAccessMethod::TRIGRAM) {
       const bool is_trigram =
           (create_idx.request.access_method == IndexAccessMethod::TRIGRAM);
-      if (ctx.in_explicit_txn) {
-        return Status::Error(
-            SqlState::ACTIVE_SQL_TRANSACTION,
-            is_trigram
-                ? "CREATE INDEX USING trigram cannot run inside a transaction "
-                  "block"
-                : "CREATE INDEX USING bm25 cannot run inside a transaction "
-                  "block");
-      }
-
-      auto tbl_res = cat_view.ResolveTable(create_idx.request.schema_name,
-                                           create_idx.request.table_name);
-      if (!tbl_res.ok()) {
-        return tbl_res.status();
-      }
-      const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
-
-      // Short-circuit `IF NOT EXISTS` or duplicate relation name BEFORE
-      // allocating a sidecar artifact ID or scanning the table.
-      if (auto existing_idx = catalog->GetIndex(create_idx.request.schema_name,
-                                                create_idx.request.index_name,
-                                                CatalogReadContext{txn});
-          existing_idx.ok()) {
-        if (create_idx.request.if_not_exists) {
-          return DdlResult{.command_tag = "CREATE INDEX"};
-        }
-        return Status::Errorf(SqlState::DUPLICATE_OBJECT,
-                              "relation \"{}\" already exists",
-                              create_idx.request.index_name);
-      }
-
-      auto aid_res = catalog->AllocateSidecarArtifactId();
-      if (!aid_res.ok()) {
-        return aid_res.status();
-      }
-      const uint64_t artifact_id = aid_res.value();
-      create_idx.request.sidecar_artifact_id = artifact_id;
-
-      std::optional<PrebuiltSidecarBackfill> prebuilt_out;
-      if (ctx.text_index_manager != nullptr && ctx.txn_mgr != nullptr) {
-        ChangeStream* cs = ctx.txn_mgr->change_stream();
-        ChangeStream::Subscription pre_sub =
-            (cs != nullptr) ? cs->Subscribe({table->table_id})
-                            : ChangeStream::Subscription{};
-
-        // Pin `backfill_read_ts` strictly AFTER subscribing to `ChangeStream`
-        // (Dekker fence) using a read-only transaction so MVCC GC retains
-        // snapshot history across the online segment build.
-        auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                               AccessMode::READ_ONLY);
-        struct BackfillTxnGuard {
-          TxnManager* mgr = nullptr;
-          std::unique_ptr<Transaction> t;
-          void CloseNow() noexcept {
-            if (mgr != nullptr && t != nullptr) {
-              mgr->Abort(t.get());
-              t.reset();
+      auto online_res = ExecuteOnlineSidecarCreateIndex(
+          SidecarKind::TEXT_INDEX, is_trigram ? "trigram" : "bm25",
+          &create_idx.request, ctx, cat_view,
+          ctx.services.text_index_manager != nullptr,
+          [&](const std::shared_ptr<const TableCatalogEntry>& table,
+              const IndexCatalogEntry& prebuild_entry,
+              uint64_t backfill_read_ts,
+              const std::function<Status()>& cancel_check)
+              -> Result<std::string> {
+            if (Status pre_st =
+                    ctx.services.text_index_manager->PrebuildIndexSnapshotToDir(
+                        table, prebuild_entry, backfill_read_ts, cancel_check);
+                !pre_st.ok()) {
+              return pre_st;
             }
-          }
-          ~BackfillTxnGuard() noexcept { CloseNow(); }
-        } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
-
-        const uint64_t backfill_read_ts = backfill_guard.t->read_ts();
-
-        IndexCatalogEntry prebuild_entry(
-            /*iid=*/0, table->table_id, table->schema_name,
-            create_idx.request.index_name, /*unique=*/false,
-            create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, create_idx.request.access_method, artifact_id,
-            create_idx.request.am_spec);
-
-        auto cancel_check = [&ctx]() -> Status {
-          return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
-                                           : Status::Ok();
-        };
-
-        if (Status pre_st = ctx.text_index_manager->PrebuildIndexSnapshotToDir(
-                table, prebuild_entry, backfill_read_ts, cancel_check);
-            !pre_st.ok()) {
-          return pre_st;
-        }
-        backfill_guard.CloseNow();
-
-        PrebuiltSidecarBackfill pb;
-        pb.kind = SidecarBackfillKind::TEXT_INDEX;
-        pb.table_id = table->table_id;
-        pb.new_replica_id = artifact_id;
-        pb.backfill_read_ts = backfill_read_ts;
-        pb.staging_dir =
-            ctx.text_index_manager->ArtifactDirPath(artifact_id).string();
-        pb.pre_backfill_sub = std::move(pre_sub);
-        pb.cleanup_on_destroy = true;
-        prebuilt_out = std::move(pb);
+            return ctx.services.text_index_manager
+                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
+                .string();
+          });
+      if (!online_res.ok()) {
+        return online_res.status();
       }
-
-      auto idx_res =
-          catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
-      if (!idx_res.ok()) {
-        return idx_res.status();
-      }
-      if (prebuilt_out.has_value()) {
-        prebuilt_out->index_id = idx_res.value().index_id;
+      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
+      if (outcome.skipped_if_not_exists) {
+        return DdlResult{.command_tag = "CREATE INDEX"};
       }
 
       if (is_trigram) {
@@ -466,7 +437,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
             KV("index", create_idx.request.index_name),
             KV("table", create_idx.request.table_name),
-            KV("artifact_id", artifact_id),
+            KV("artifact_id", outcome.artifact_id),
             KV("gram_size",
                tri_spec != nullptr ? static_cast<int>(tri_spec->gram_size) : 0),
             KV("cjk_bigram", tri_spec != nullptr && tri_spec->cjk_bigram),
@@ -479,7 +450,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                  KV("schema", create_idx.request.schema_name),
                  KV("index", create_idx.request.index_name),
                  KV("table", create_idx.request.table_name),
-                 KV("artifact_id", artifact_id),
+                 KV("artifact_id", outcome.artifact_id),
                  KV("tokenizer",
                     TextTokenizerName(bm25_spec != nullptr
                                           ? bm25_spec->tokenizer
@@ -489,12 +460,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,
-          .prebuilt_columnar_backfill = std::move(prebuilt_out),
+          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
       };
     }
 
-    auto idx_res =
-        catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
+    auto idx_res = catalog->CreateIndexInTxn(create_idx.request, txn,
+                                             ctx.services.activity);
     if (!idx_res.ok()) {
       return idx_res.status();
     }
@@ -1522,8 +1493,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::string> truncated_names;
     truncated_names.reserve(target_order.size());
     for (uint32_t tid : target_order) {
-      if (ctx.activity != nullptr) {
-        if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+      if (ctx.services.activity != nullptr) {
+        if (Status st = ctx.services.activity->CheckCancelled(); !st.ok()) {
           return st;
         }
       }

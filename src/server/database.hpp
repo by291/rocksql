@@ -44,6 +44,7 @@ class CooperativeScheduler;
 class ResourceScheduler;
 class RocksEngine;
 class RootMemoryPool;
+class SidecarCoordinator;
 class StorageAccess;
 class Session;
 class TextIndexManager;
@@ -158,15 +159,12 @@ class Database final : public EngineTelemetryProvider {
     return notify_broker_.get();
   }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
-  [[nodiscard]] ColumnarManager* columnar_manager() const noexcept {
-    return columnar_manager_.get();
+  [[nodiscard]] SidecarCoordinator* sidecar_coordinator() const noexcept {
+    return sidecars_.get();
   }
-  [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept {
-    return vector_index_manager_.get();
-  }
-  [[nodiscard]] TextIndexManager* text_index_manager() const noexcept {
-    return text_index_manager_.get();
-  }
+  [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
+  [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
+  [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
   [[nodiscard]] Status FlushColumnarReplicas();
   [[nodiscard]] Status FlushVectorIndexes();
   [[nodiscard]] Status FlushTextIndexes();
@@ -228,9 +226,7 @@ class Database final : public EngineTelemetryProvider {
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<NotificationBroker> notify_broker,
            std::unique_ptr<Catalog> catalog,
-           std::unique_ptr<ColumnarManager> columnar_manager,
-           std::unique_ptr<VectorIndexManager> vector_index_manager,
-           std::unique_ptr<TextIndexManager> text_index_manager,
+           std::unique_ptr<SidecarCoordinator> sidecars,
            std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept;
 
   // Must be invoked strictly under `resource_scheduler_->RunGcSerialized` (or
@@ -261,9 +257,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<NotificationBroker> notify_broker_;
   std::unique_ptr<Catalog> catalog_;
-  std::unique_ptr<ColumnarManager> columnar_manager_;
-  std::unique_ptr<VectorIndexManager> vector_index_manager_;
-  std::unique_ptr<TextIndexManager> text_index_manager_;
+  std::unique_ptr<SidecarCoordinator> sidecars_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC
