@@ -68,7 +68,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                                stmt.kind == ast::StmtKind::UPDATE ||
                                stmt.kind == ast::StmtKind::DELETE);
 
-  if (txn_state_ == TxnState::FAILED_TXN || !candidate_kind) {
+  if (txn_state() == TxnState::FAILED_TXN || !candidate_kind) {
     ExecContext exec_ctx = BuildExecContext();
     exec_ctx.config.params = bound_params;
 
@@ -84,7 +84,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
 
   Catalog* catalog = db_->catalog();
 
-  const bool is_idle = (txn_state_ == TxnState::IDLE);
+  const bool is_idle = (txn_state() == TxnState::IDLE);
 
   // Drain any other suspended portals BEFORE acquiring MDL / `BeginStatement`
   // so `active_iterators_ == 0` and no same-session locks conflict.
@@ -93,8 +93,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       return mat_st;
     }
   } else {
-    if (!active_txn_) {
-      txn_state_ = TxnState::FAILED_TXN;
+    if (active_txn() == nullptr) {
+      txn_ctrl_.set_txn_state(TxnState::FAILED_TXN);
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session missing active transaction");
     }
@@ -342,7 +342,7 @@ Status Session::CloseOrAbortPortalStream(Portal* portal) {
   }
 
   std::unique_ptr<StreamingQueryState> stream = std::move(portal->stream);
-  if (!stream->is_idle_autocommit() && txn_state_ == TxnState::FAILED_TXN) {
+  if (!stream->is_idle_autocommit() && txn_state() == TxnState::FAILED_TXN) {
     AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
     return Status::Ok();
   }
@@ -602,8 +602,8 @@ Status Session::CloseAllStreamingPortals(bool abort_txns) {
 
   Status first_err = Status::Ok();
   for (auto& stream : streams) {
-    if (abort_txns ||
-        (!stream->is_idle_autocommit() && txn_state_ == TxnState::FAILED_TXN)) {
+    if (abort_txns || (!stream->is_idle_autocommit() &&
+                       txn_state() == TxnState::FAILED_TXN)) {
       AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
     } else {
       auto fin_res = FinishStreamingState(stream.get());
@@ -818,7 +818,7 @@ Status Session::BeginSimpleQueryStream(std::string_view sql) {
         "Session::BeginSimpleQueryStream called on uninitialized Database");
   }
 
-  last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
+  last_txn_id_ = active_txn_id();
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
     LogQueryError("simple", sql, last_txn_id_, alive_st, 0.0);

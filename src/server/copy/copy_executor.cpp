@@ -409,16 +409,14 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "CopyInSession::Open called for COPY TO");
   }
-  if (session->txn_state_ == Session::TxnState::FAILED_TXN) {
+  if (session->txn_state() == Session::TxnState::FAILED_TXN) {
     return Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
   }
   if (!stmt.filename.has_value() && !allow_wire_stdin) {
-    if (session->txn_state_ == Session::TxnState::IN_TXN) {
-      session->txn_state_ = Session::TxnState::FAILED_TXN;
-    }
+    session->txn_ctrl_.MarkFailedIfActive();
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "COPY ... FROM STDIN requires the PostgreSQL wire protocol");
@@ -426,9 +424,7 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
 
   auto opts_res = ParseCopyOptions(stmt);
   if (!opts_res.ok()) {
-    if (session->txn_state_ == Session::TxnState::IN_TXN) {
-      session->txn_state_ = Session::TxnState::FAILED_TXN;
-    }
+    session->txn_ctrl_.MarkFailedIfActive();
     return opts_res.status();
   }
 
@@ -438,9 +434,7 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
         session->db_->config().copy_allowed_dir, *stmt.filename,
         /*is_from=*/true);
     if (!path_res.ok()) {
-      if (session->txn_state_ == Session::TxnState::IN_TXN) {
-        session->txn_state_ = Session::TxnState::FAILED_TXN;
-      }
+      session->txn_ctrl_.MarkFailedIfActive();
       return path_res.status();
     }
     resolved_file = std::move(path_res).value();
@@ -455,12 +449,12 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
 
   // Materialize any suspended streaming portals before acquiring MDL and
   // starting the `COPY FROM` statement transaction scope.
-  if (session->txn_state_ == Session::TxnState::IDLE) {
+  if (session->txn_state() == Session::TxnState::IDLE) {
     if (Status mat_st = session->MaterializeSuspendedIdlePortals();
         !mat_st.ok()) {
       return mat_st;
     }
-  } else if (session->txn_state_ == Session::TxnState::IN_TXN) {
+  } else if (session->txn_state() == Session::TxnState::IN_TXN) {
     if (Status mat_st = session->MaterializeSuspendedInTxnPortals();
         !mat_st.ok()) {
       return mat_st;
@@ -516,8 +510,9 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
       .lock_timeout_ms = session->config_.effective().lock_timeout_ms,
       .catalog_view = cat_view,
   };
-  if (Status seq_mdl = session->mdl_planner_.AcquirePostBindTableSequenceMdl(
-          impl->txn_scope.txn()->txn_id(), *impl->table, mdl_ctx);
+  if (Status seq_mdl =
+          session->txn_ctrl_.mdl_planner().AcquirePostBindTableSequenceMdl(
+              impl->txn_scope.txn()->txn_id(), *impl->table, mdl_ctx);
       !seq_mdl.ok()) {
     return fail_open(std::move(seq_mdl));
   }
@@ -1247,9 +1242,8 @@ struct CopyOutSession::Impl {
     if (stream_state != nullptr && session != nullptr) {
       session->AbortStreamingState(stream_state.get(), fail_in_txn);
       stream_state.reset();
-    } else if (fail_in_txn && session != nullptr &&
-               session->txn_state_ == Session::TxnState::IN_TXN) {
-      session->txn_state_ = Session::TxnState::FAILED_TXN;
+    } else if (fail_in_txn && session != nullptr) {
+      session->txn_ctrl_.MarkFailedIfActive();
     }
     CleanupTempFiles();
     ReleaseActiveCounter();
@@ -1280,25 +1274,21 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "CopyOutSession::Open called for COPY FROM");
   }
-  if (session->txn_state_ == Session::TxnState::FAILED_TXN) {
+  if (session->txn_state() == Session::TxnState::FAILED_TXN) {
     return Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
   }
   if (!stmt.filename.has_value() && !allow_wire_stdout) {
-    if (session->txn_state_ == Session::TxnState::IN_TXN) {
-      session->txn_state_ = Session::TxnState::FAILED_TXN;
-    }
+    session->txn_ctrl_.MarkFailedIfActive();
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "COPY ... TO STDOUT requires the PostgreSQL wire protocol");
   }
 
   auto fail_early = [&](Status st) -> Status {
-    if (session->txn_state_ == Session::TxnState::IN_TXN) {
-      session->txn_state_ = Session::TxnState::FAILED_TXN;
-    }
+    session->txn_ctrl_.MarkFailedIfActive();
     return st;
   };
 
@@ -1339,8 +1329,7 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
     query_ptr = stmt.query.get();
   } else {
     // Reject `COPY view_name TO` per PostgreSQL (`use COPY (SELECT ...) TO`).
-    const CatalogView pre_cat =
-        session->MakeCatalogView(session->active_txn_.get());
+    const CatalogView pre_cat = session->MakeCatalogView(session->active_txn());
     if (auto rel = pre_cat.ResolveRelation(stmt.table_schema, stmt.table_name);
         rel.ok()) {
       if (rel.value().kind == ResolvedRelationKind::VIEW) {
@@ -1366,7 +1355,7 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
   impl->target_file_path = std::move(resolved_file);
   impl->synthesized_query = std::move(synthesized);
   impl->was_in_explicit_txn =
-      (session->txn_state_ == Session::TxnState::IN_TXN);
+      (session->txn_state() == Session::TxnState::IN_TXN);
   impl->started_at = std::chrono::steady_clock::now();
 
   bool streamable = false;

@@ -95,6 +95,7 @@
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session_config.hpp"
+#include "server/session_txn.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -284,11 +285,7 @@ struct PreparedStatementStats {
 class Session {
  public:
   // PostgreSQL v3 ReadyForQuery transaction block state.
-  enum class TxnState {
-    IDLE,
-    IN_TXN,
-    FAILED_TXN,
-  };
+  using TxnState = SessionTxnController::TxnState;
 
   explicit Session(Database* db, uint32_t conn_id = 0);
   Session(Database* db, SessionInitInfo init);
@@ -438,11 +435,15 @@ class Session {
   // `pg_terminate_backend` or server shutdown (`57P01`).
   void AbortForTermination();
 
-  [[nodiscard]] TxnState txn_state() const noexcept { return txn_state_; }
+  [[nodiscard]] TxnState txn_state() const noexcept {
+    return txn_ctrl_.txn_state();
+  }
   [[nodiscard]] uint32_t conn_id() const noexcept { return conn_id_; }
-  [[nodiscard]] uint64_t active_txn_id() const noexcept;
+  [[nodiscard]] uint64_t active_txn_id() const noexcept {
+    return txn_ctrl_.active_txn_id();
+  }
   [[nodiscard]] Transaction* active_txn() const noexcept {
-    return active_txn_.get();
+    return txn_ctrl_.active_txn();
   }
   [[nodiscard]] uint64_t idle_in_txn_timeout_ms() const noexcept {
     return config_.effective().idle_in_txn_timeout_ms;
@@ -505,6 +506,7 @@ class Session {
       const std::string& portal_name) const noexcept;
 
  private:
+  friend class SessionTxnController;
   friend class TxnStatementScope;
   friend class copy::CopyInSession;
   friend class copy::CopyOutSession;
@@ -766,25 +768,19 @@ class Session {
   // Transactional session GUCs and default transaction characteristics.
   SessionConfig config_;
 
-  // Per-statement Metadata Lock (MDL) acquisition coordinator.
-  MetadataLockPlanner mdl_planner_{nullptr, nullptr};
-
-  // Steady-clock timestamp (ns) when the session last finished work while
-  // `txn_state_ != IDLE` (`0` when `IDLE`), used for embedded lazy
-  // `idle_in_transaction_session_timeout` enforcement.
-  int64_t idle_in_txn_since_ns_ = 0;
-  uint64_t activity_txn_id_ = 0;
-  std::shared_ptr<SessionActivity> activity_;
-
-  std::unique_ptr<Transaction> active_txn_;
-  TxnState txn_state_ = TxnState::IDLE;
-
   // Per-session `currval()` / `lastval()` sequence cache (persists across
   // transaction boundaries for the lifetime of this connection).
   SessionSequenceState seq_state_;
 
-  // Per-session transactional `LISTEN / NOTIFY` staging & delivery mailbox.
+  // Reverse-Order Destruction Sequence (mirrors `~Session()`):
+  //   `activity_` -> `notify_state_` -> `txn_ctrl_` -> extended query state ->
+  //   `simple_stream_` -> `copy_coord_`.
+  // C++ destroys members in exact reverse order so wire COPY, streaming
+  // executors, and portals always release `TxnIterator`s BEFORE `txn_ctrl_`
+  // destroys `active_txn_`.
+  std::shared_ptr<SessionActivity> activity_;
   std::unique_ptr<SessionNotifyState> notify_state_;
+  SessionTxnController txn_ctrl_;
 
   void RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept;
   void ErasePreparedStatement(const std::string& stmt_name) noexcept;
@@ -797,12 +793,12 @@ class Session {
   std::list<std::string> plan_cache_lru_;
   uint64_t plan_cache_bytes_ = 0;
   ankerl::unordered_dense::map<std::string, Portal> portals_;
-  std::unique_ptr<SimpleQueryStream> simple_stream_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_;
   bool active_portal_exec_armed_ = false;
+  std::unique_ptr<SimpleQueryStream> simple_stream_;
 
   // Declared LAST so wire COPY sessions always tear down BEFORE `simple_stream_`,
-  // `portals_`, and `active_txn_`.
+  // `portals_`, and `txn_ctrl_` (`active_txn_`).
   copy::SessionCopyCoordinator copy_coord_;
 };
 

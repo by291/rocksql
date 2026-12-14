@@ -75,8 +75,8 @@ LogicalType ResolvePgParamOid(const CatalogView& catalog, uint32_t oid) {
 // -----------------------------------------------------------------------------
 
 void Session::OnProtocolError() noexcept {
-  if (txn_state_ == TxnState::IN_TXN) {
-    txn_state_ = TxnState::FAILED_TXN;
+  if (txn_state() == TxnState::IN_TXN) {
+    txn_ctrl_.set_txn_state(TxnState::FAILED_TXN);
     OnNonQueryProtocolStepEnd();
   }
 }
@@ -178,7 +178,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
 
   const auto started_at = std::chrono::steady_clock::now();
-  const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+  const uint64_t txn_id = active_txn_id();
 
   auto fail = [&](Status st) {
     const double ms = std::chrono::duration<double, std::milli>(
@@ -217,7 +217,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   auto& stmts = parsed_res.value();
   if (stmts.size() > 1) {
-    if (stmt_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
+    if (stmt_name.empty() && txn_state() != TxnState::FAILED_TXN) {
       ErasePreparedStatement("");
     }
     return fail(FailInTxn(Status::Error(
@@ -225,7 +225,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         "cannot insert multiple commands into a prepared statement")));
   }
 
-  if (txn_state_ == TxnState::FAILED_TXN && !stmts.empty() &&
+  if (txn_state() == TxnState::FAILED_TXN && !stmts.empty() &&
       stmts[0] != nullptr && !IsTxnEndStatement(*stmts[0]) &&
       !IsRollbackToSavepointStatement(*stmts[0])) {
     return fail(Status::Error(
@@ -247,13 +247,13 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
                        "prepared statement \"{}\" already exists", stmt_name)));
   }
 
+  Transaction* const cur_txn = active_txn();
   const bool parse_use_latest =
-      active_txn_ != nullptr &&
-      active_txn_->isolation_level() == IsolationLevel::READ_COMMITTED;
+      cur_txn != nullptr &&
+      cur_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
   const CatalogView parse_cat_view =
-      parse_use_latest
-          ? MakeCatalogView(active_txn_.get()).WithLatestCommitted()
-          : MakeCatalogView(active_txn_.get());
+      parse_use_latest ? MakeCatalogView(cur_txn).WithLatestCommitted()
+                       : MakeCatalogView(cur_txn);
   std::vector<LogicalType> param_hints;
   param_hints.reserve(param_oids.size());
   for (size_t i = 0; i < param_oids.size(); ++i) {
@@ -338,26 +338,26 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   //     (guaranteeing `DEFERRABLE` holds zero MDL before `EnsureSafeSnapshot`).
   ScopedLockOwnerGuard idle_parse_guard(
       txn_mgr->lock_manager(),
-      active_txn_ ? 0 : txn_mgr->AllocateLockOwnerId());
+      cur_txn != nullptr ? 0 : txn_mgr->AllocateLockOwnerId());
   const uint64_t mdl_owner_id =
-      active_txn_ ? active_txn_->txn_id() : idle_parse_guard.owner_id();
+      cur_txn != nullptr ? cur_txn->txn_id() : idle_parse_guard.owner_id();
   std::optional<size_t> in_txn_parse_undo_mark;
-  if (active_txn_ && txn_mgr->lock_manager() != nullptr) {
+  if (cur_txn != nullptr && txn_mgr->lock_manager() != nullptr) {
     in_txn_parse_undo_mark =
         txn_mgr->lock_manager()->CaptureUndoMark(mdl_owner_id);
   }
   ScopeExit release_in_txn_parse_mdl{[&]() {
-    if (in_txn_parse_undo_mark.has_value() && active_txn_ &&
+    if (in_txn_parse_undo_mark.has_value() && active_txn() != nullptr &&
         txn_mgr->lock_manager() != nullptr) {
       txn_mgr->lock_manager()->RollbackToUndoMark(mdl_owner_id,
                                                   *in_txn_parse_undo_mark);
     }
   }};
 
-  if (Status mdl_st = AcquireStatementMdl(
-          mdl_owner_id, *entry.parsed_ast,
-          BuildMdlExecContext(active_txn_.get(), parse_use_latest),
-          /*force_share=*/true);
+  if (Status mdl_st =
+          AcquireStatementMdl(mdl_owner_id, *entry.parsed_ast,
+                              BuildMdlExecContext(cur_txn, parse_use_latest),
+                              /*force_share=*/true);
       !mdl_st.ok()) {
     if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
@@ -407,8 +407,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::INSERT ||
        bound.kind == BoundStmtKind::UPDATE ||
        bound.kind == BoundStmtKind::DELETE) &&
-      (active_txn_ == nullptr || (!active_txn_->HasMetaWrites() &&
-                                  !parse_cat_view.IsHistoricalSnapshot()));
+      (cur_txn == nullptr ||
+       (!cur_txn->HasMetaWrites() && !parse_cat_view.IsHistoricalSnapshot()));
   if (bind_cacheable && entry.plan_cache != nullptr) {
     PlanDependencySet bind_deps = PlanCacheManager::BuildPlanDependencySet(
         *entry.parsed_ast, bound_res.value().get(), parse_cat_view);
@@ -430,7 +430,7 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   active_query_id_ = NextQueryId();
   ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
 
-  const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+  const uint64_t txn_id = active_txn_id();
 
   auto fail = [&](std::string_view sql_ctx, Status st) {
     LogQueryError("extended_bind", sql_ctx, txn_id, st, 0.0);
@@ -453,7 +453,7 @@ Status Session::BindWithDecoder(const std::string& portal_name,
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
-    if (portal_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
+    if (portal_name.empty() && txn_state() != TxnState::FAILED_TXN) {
       if (auto old_it = portals_.find(""); old_it != portals_.end()) {
         (void)CloseOrAbortPortalStream(&old_it->second);
         // Use key-based erase: `CloseOrAbortPortalStream` may trigger
@@ -469,7 +469,7 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   }
   const PreparedStatement& stmt = stmt_it->second;
 
-  if (txn_state_ == TxnState::FAILED_TXN && !stmt.is_empty &&
+  if (txn_state() == TxnState::FAILED_TXN && !stmt.is_empty &&
       !stmt.is_txn_end && !stmt.is_rollback_to_savepoint) {
     return fail(
         stmt.sql,
@@ -531,7 +531,7 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   portal.is_txn_end = stmt.is_txn_end;
   portal.is_rollback_to_savepoint = stmt.is_rollback_to_savepoint;
   portal.created_at_savepoint_depth =
-      active_txn_ ? active_txn_->savepoint_depth() : 0;
+      active_txn() != nullptr ? active_txn()->savepoint_depth() : 0;
 
   portals_.insert_or_assign(portal_name, std::move(portal));
   return Status::Ok();
@@ -612,8 +612,8 @@ Result<StatementDescription> Session::DescribeStatement(
   ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    LogQueryError("extended_describe", stmt_name,
-                  active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
+    LogQueryError("extended_describe", stmt_name, active_txn_id(), alive_st,
+                  0.0);
     return alive_st;
   }
 
@@ -624,8 +624,7 @@ Result<StatementDescription> Session::DescribeStatement(
     Status err = FailInTxn(
         Status::Errorf(SqlState::INVALID_SQL_STATEMENT_NAME,
                        "prepared statement \"{}\" does not exist", stmt_name));
-    LogQueryError("extended_describe", stmt_name,
-                  active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
+    LogQueryError("extended_describe", stmt_name, active_txn_id(), err, 0.0);
     return err;
   }
 
@@ -642,8 +641,8 @@ Result<StatementDescription> Session::DescribePortal(
   ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
-    LogQueryError("extended_describe", portal_name,
-                  active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
+    LogQueryError("extended_describe", portal_name, active_txn_id(), alive_st,
+                  0.0);
     return alive_st;
   }
 
@@ -654,8 +653,7 @@ Result<StatementDescription> Session::DescribePortal(
     Status err =
         FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
                                  "cursor \"{}\" does not exist", portal_name));
-    LogQueryError("extended_describe", portal_name,
-                  active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
+    LogQueryError("extended_describe", portal_name, active_txn_id(), err, 0.0);
     return err;
   }
 
@@ -771,7 +769,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   ScopedLogContext log_ctx_guard(MakeLogContext(
       active_query_id_, WorkloadTierName(PortalWorkloadTier(portal_name))));
 
-  const uint64_t current_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+  const uint64_t current_txn_id = active_txn_id();
 
   auto elapsed_ms = [this]() {
     return std::chrono::duration<double, std::milli>(
@@ -827,7 +825,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     return StreamBatchStatus{.finished = true, .empty_query = true};
   }
 
-  if (txn_state_ == TxnState::FAILED_TXN && !portal.is_txn_end &&
+  if (txn_state() == TxnState::FAILED_TXN && !portal.is_txn_end &&
       !portal.is_rollback_to_savepoint) {
     Status err = Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
@@ -862,7 +860,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   bool opened_this_call = false;
   if (!portal.executed && portal.stream == nullptr) {
     opened_this_call = true;
-    last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
+    last_txn_id_ = active_txn_id();
 
     // Copy immutable handles locally BEFORE execution because `COMMIT` /
     // `ROLLBACK` clears `portals_` and `ROLLBACK TO SAVEPOINT` can erase this
@@ -902,7 +900,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     }
 
     if (!is_txn_end && !is_rollback_to_savepoint) {
-      Status mat_st = (txn_state_ == TxnState::IN_TXN)
+      Status mat_st = (txn_state() == TxnState::IN_TXN)
                           ? MaterializeSuspendedInTxnPortals(&portal_name)
                           : MaterializeSuspendedIdlePortals(&portal_name);
       if (!mat_st.ok()) {
@@ -1029,7 +1027,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   // ---------------------------------------------------------------------------
   if (portal.stream != nullptr) {
     if (is_first_batch && !opened_this_call) {
-      Status mat_st = (txn_state_ == TxnState::IN_TXN)
+      Status mat_st = (txn_state() == TxnState::IN_TXN)
                           ? MaterializeSuspendedInTxnPortals(&portal_name)
                           : MaterializeSuspendedIdlePortals(&portal_name);
       if (!mat_st.ok()) {
@@ -1255,7 +1253,7 @@ Result<copy::CopyStartInfo> Session::StartPortalCopy(
                                    "portal is not a COPY statement"));
   }
 
-  if (txn_state_ == TxnState::FAILED_TXN) {
+  if (txn_state() == TxnState::FAILED_TXN) {
     return Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "

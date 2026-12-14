@@ -107,7 +107,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         const size_t undo_mark =
             (lm != nullptr) ? lm->CaptureUndoMark(owner_id) : 0;
 
-        if (Status acq_st = session->mdl_planner_.AcquireMdlTargets(
+        if (Status acq_st = session->txn_ctrl_.mdl_planner().AcquireMdlTargets(
                 owner_id, cached.targets, mdl_ctx);
             !acq_st.ok()) {
           return acq_st;
@@ -170,7 +170,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // ---------------------------------------------------------------------------
   // Case 1: IDLE Autocommit Statement (Query, DML, or Autocommit DDL)
   // ---------------------------------------------------------------------------
-  if (session->txn_state_ == Session::TxnState::IDLE) {
+  if (session->txn_ctrl_.txn_state() == Session::TxnState::IDLE) {
     const TxnCharacteristics& def_chars = session->config_.default_txn_chars();
     if (opts.check_read_only) {
       if (Status ro_st =
@@ -359,13 +359,12 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // ---------------------------------------------------------------------------
   // Case 2: Explicit Transaction Block (`IN_TXN`)
   // ---------------------------------------------------------------------------
-  if (!session->active_txn_) {
-    session->txn_state_ = Session::TxnState::FAILED_TXN;
+  Transaction* const active_txn = session->txn_ctrl_.active_txn();
+  if (active_txn == nullptr) {
+    session->txn_ctrl_.set_txn_state(Session::TxnState::FAILED_TXN);
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session missing active transaction");
   }
-
-  Transaction* const active_txn = session->active_txn_.get();
 
   if (opts.check_read_only) {
     if (Status ro_st =
@@ -512,7 +511,7 @@ Status TxnStatementScope::Commit() {
       if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         sess->AbortForTermination();
       } else if (!is_idle) {
-        sess->txn_state_ = Session::TxnState::FAILED_TXN;
+        sess->txn_ctrl_.set_txn_state(Session::TxnState::FAILED_TXN);
       }
     }
     return stmt_st;
@@ -579,9 +578,8 @@ void TxnStatementScope::Abort(bool fail_in_txn) noexcept {
     if (sess != nullptr && sess->activity_) {
       sess->activity_->OnTransactionEnd();
     }
-  } else if (!is_idle && fail_in_txn && sess != nullptr &&
-             sess->txn_state_ == Session::TxnState::IN_TXN) {
-    sess->txn_state_ = Session::TxnState::FAILED_TXN;
+  } else if (!is_idle && fail_in_txn && sess != nullptr) {
+    sess->txn_ctrl_.MarkFailedIfActive();
   }
 }
 

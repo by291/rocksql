@@ -113,7 +113,7 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.enable_aqe = eff.enable_aqe;
   ctx.spill_compression = eff.spill_compression;
   ctx.conn_id = conn_id_;
-  ctx.in_explicit_txn = (active_txn_.get() == txn && txn != nullptr);
+  ctx.in_explicit_txn = (active_txn() == txn && txn != nullptr);
   return ctx;
 }
 
@@ -162,7 +162,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
 
 Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
                                              const ExecContext* exec_ctx) {
-  if (db_ == nullptr || db_->catalog() == nullptr || !active_txn_) {
+  Transaction* const cur_txn = active_txn();
+  if (db_ == nullptr || db_->catalog() == nullptr || cur_txn == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::ExecuteDdlInTxn called without active transaction");
@@ -175,25 +176,25 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
   // (`0x01`/`0x02`/`0x03`) AND `TxnDdlJournal` to exact pre-statement state
   // while keeping user savepoints intact.
   constexpr std::string_view kInternalSp = "__rocksql_internal_ddl_stmt";
-  active_txn_->Savepoint(std::string(kInternalSp));
+  cur_txn->Savepoint(std::string(kInternalSp));
 
-  auto body_res = ddl::ExecuteDdlStatement(
-      stmt, BuildDdlContext(active_txn_.get(), exec_ctx));
+  auto body_res =
+      ddl::ExecuteDdlStatement(stmt, BuildDdlContext(cur_txn, exec_ctx));
   if (!body_res.ok()) {
-    active_txn_->RollbackStatement();
-    (void)active_txn_->RollbackToSavepoint(kInternalSp);
-    (void)active_txn_->ReleaseSavepoint(kInternalSp);
+    cur_txn->RollbackStatement();
+    (void)cur_txn->RollbackToSavepoint(kInternalSp);
+    (void)cur_txn->ReleaseSavepoint(kInternalSp);
     return body_res.status();
   }
 
-  if (Status stmt_st = active_txn_->CommitStatement(); !stmt_st.ok()) {
-    active_txn_->RollbackStatement();
-    (void)active_txn_->RollbackToSavepoint(kInternalSp);
-    (void)active_txn_->ReleaseSavepoint(kInternalSp);
+  if (Status stmt_st = cur_txn->CommitStatement(); !stmt_st.ok()) {
+    cur_txn->RollbackStatement();
+    (void)cur_txn->RollbackToSavepoint(kInternalSp);
+    (void)cur_txn->ReleaseSavepoint(kInternalSp);
     return stmt_st;
   }
 
-  (void)active_txn_->ReleaseSavepoint(kInternalSp);
+  (void)cur_txn->ReleaseSavepoint(kInternalSp);
   return WrapDdlResult(std::move(body_res).value());
 }
 
@@ -235,7 +236,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     opts.exec_ctx = &analyze_ctx;
     opts.session_pid = conn_id_;
     opts.force_bump_version = true;
-    opts.caller_txn = active_txn_.get();
+    opts.caller_txn = active_txn();
     opts.out_txn_id = &last_txn_id_;
     opts.sampling_threshold_bytes =
         analyze_ctx.config.analyze_sampling_threshold_bytes;
@@ -250,7 +251,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     return Status::Ok();
   };
 
-  const CatalogView analyze_cat_view = MakeCatalogView(active_txn_.get());
+  const CatalogView analyze_cat_view = MakeCatalogView(active_txn());
 
   if (analyze_stmt.table.has_value()) {
     // Named `ANALYZE [schema.]tbl`: caller (`ExecuteInIdleState`) already

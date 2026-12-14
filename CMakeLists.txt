@@ -521,6 +521,7 @@ add_library(rocksql_server STATIC
   src/server/mdl_extractor.cpp
   src/server/resource_scheduler.cpp
   src/server/session.cpp
+  src/server/session_txn.cpp
   src/server/plan_cache_manager.cpp
   src/server/session_streaming.cpp
   src/server/session_utility.cpp
