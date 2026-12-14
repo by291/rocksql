@@ -2469,10 +2469,31 @@ def main() -> int:
         "execution/operators/trigram_index_scan.cpp",
     }
     sidecar_helper_privacy_leaks = sorted(
-        rel
-        for rel, incs in direct_local.items()
-        if sidecar_helper_hdr in incs and rel not in sidecar_helper_allowed
+        f"src/{rel}"
+        for rel, incs in memo_local.items()
+        if sidecar_helper_hdr in incs
+        and rel != sidecar_helper_hdr
+        and rel not in sidecar_helper_allowed
     )
+    sidecar_helper_test_allowlist = {
+        "tests/unit/sidecar_scan_helper_test.cpp",
+    }
+    for extra_root in (REPO_ROOT / "tests", REPO_ROOT / "benchmarks"):
+        if not extra_root.exists():
+            continue
+        for path in sorted(extra_root.rglob("*")):
+            if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
+                continue
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if rel in sidecar_helper_test_allowlist:
+                continue
+            local_incs, sys_incs = parse_includes(path)
+            trans_incs: set[str] = set(local_incs)
+            for inc in local_incs:
+                trans_incs.update(memo_local.get(inc, ()))
+            if sidecar_helper_hdr in trans_incs or sidecar_helper_hdr in sys_incs:
+                sidecar_helper_privacy_leaks.append(rel)
+    sidecar_helper_privacy_leaks.sort()
     sidecar_helper_forbidden_mods = {
         "vector_index",
         "text_index",

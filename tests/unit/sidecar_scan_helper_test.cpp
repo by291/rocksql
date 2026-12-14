@@ -243,24 +243,26 @@ TEST_F(SidecarScanHelperTest,
   EXPECT_EQ(zero_col_batch.candidate_indices,
             (std::vector<size_t>{0u, 1u, 2u}));
 
-  // Verify historical `TRUNCATE` generation detection + mapping registration.
+  // Verify 2nd-generation historical `TRUNCATE` detection + mapping
+  // registration (`is_historical_generation == true` AND
+  // `eff_storage_id != table_id`), plus `40001` snapshot-incompatibility check.
   table_.storage_id = 99;
   table_.storage_history.push_back(StorageGenerationEntry{
-      .storage_id = 42, .replaced_commit_ts = read_txn->read_ts() + 100});
+      .storage_id = 77, .replaced_commit_ts = read_txn->read_ts() + 100});
   auto hist_res = sidecar_scan::PrepareSidecarScanPrefix(
       *read_txn, table_, /*record_ssi_if_serializable=*/false);
   ASSERT_TRUE(hist_res.ok());
-  EXPECT_EQ(hist_res.value().eff_storage_id, 42u);
+  EXPECT_EQ(hist_res.value().eff_storage_id, 77u);
   EXPECT_TRUE(hist_res.value().is_historical_generation);
+  EXPECT_EQ(read_txn->ResolveLogicalTableId(77u), 42u);
 
-  table_.storage_id = 99;
   table_.storage_history.clear();
-  auto rotated_res = sidecar_scan::PrepareSidecarScanPrefix(
+  table_.min_compatible_read_ts = read_txn->read_ts() + 1;
+  auto incompat_res = sidecar_scan::PrepareSidecarScanPrefix(
       *read_txn, table_, /*record_ssi_if_serializable=*/false);
-  ASSERT_TRUE(rotated_res.ok());
-  EXPECT_EQ(rotated_res.value().eff_storage_id, 99u);
-  EXPECT_FALSE(rotated_res.value().is_historical_generation);
-  EXPECT_EQ(read_txn->ResolveLogicalTableId(99u), 42u);
+  EXPECT_FALSE(incompat_res.ok());
+  EXPECT_EQ(incompat_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  table_.min_compatible_read_ts = 0;
 }
 
 TEST_F(SidecarScanHelperTest,
@@ -411,27 +413,65 @@ TEST_F(SidecarScanHelperTest,
   EXPECT_EQ(filtered_seen, 100u);
   EXPECT_EQ(rejected, 200u);
 
-  // (c) Cooperative cancellation triggers `SqlState::QUERY_CANCELED`.
+  // (c) Cooperative cancellation triggers `SqlState::QUERY_CANCELED` on row 0
+  //     (before any batch callback runs), and incompatible table rewrites
+  //     surface `40001 SERIALIZATION_FAILURE`.
   SessionActivity activity(/*pid=*/1);
   activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
   activity.RequestCancel();
   ExecContext cancel_ctx;
   cancel_ctx.services.activity = &activity;
+  size_t cancel_callbacks = 0;
   Status cancel_st = sidecar_scan::RunFullTableFallbackScan(
       *read_txn, table_, &cancel_ctx, schema.full_schema_types,
+      schema.all_col_indices, /*filter_exec=*/nullptr,
+      /*filter_inside_helper=*/true, nullptr,
+      [&](const std::vector<std::string>&,
+          const std::vector<std::vector<Value>>&,
+          const std::vector<uint32_t>&) -> Status {
+        ++cancel_callbacks;
+        return Status::Ok();
+      });
+  EXPECT_FALSE(cancel_st.ok());
+  EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
+  EXPECT_EQ(cancel_callbacks, 0u);
+
+  table_.min_compatible_read_ts = read_txn->read_ts() + 1;
+  Status incompat_st = sidecar_scan::RunFullTableFallbackScan(
+      *read_txn, table_, /*exec_ctx=*/nullptr, schema.full_schema_types,
       schema.all_col_indices, /*filter_exec=*/nullptr,
       /*filter_inside_helper=*/true, nullptr,
       [](const std::vector<std::string>&,
          const std::vector<std::vector<Value>>&,
          const std::vector<uint32_t>&) -> Status { return Status::Ok(); });
-  EXPECT_FALSE(cancel_st.ok());
-  EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
+  EXPECT_FALSE(incompat_st.ok());
+  EXPECT_EQ(incompat_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  table_.min_compatible_read_ts = 0;
 
-  // (d) `FinalizeTopKResults` handles ordering, offset, limit, and `UINT64_MAX`
-  //     overflow safely.
+  // (d) `FinalizeTopKResults` handles ordering, offset, limit, `limit == 0`,
+  //     `offset >= size`, and `UINT64_MAX` overflow safely.
   EXPECT_EQ(sidecar_scan::SaturatingAddU64(
                 std::numeric_limits<uint64_t>::max() - 5u, 100u),
             std::numeric_limits<uint64_t>::max());
+
+  auto desc_nulls_last = [](const sidecar_scan::SidecarResultRow& a,
+                            const sidecar_scan::SidecarResultRow& b) {
+    if (a.metric_is_null != b.metric_is_null) {
+      return !a.metric_is_null;
+    }
+    return a.metric > b.metric;
+  };
+  {
+    std::vector<sidecar_scan::SidecarResultRow> lim0(2);
+    sidecar_scan::FinalizeTopKResults(&lim0, /*limit=*/0u, /*offset=*/1u,
+                                      desc_nulls_last);
+    EXPECT_TRUE(lim0.empty());
+
+    std::vector<sidecar_scan::SidecarResultRow> off_oob(2);
+    sidecar_scan::FinalizeTopKResults(&off_oob, /*limit=*/5u, /*offset=*/10u,
+                                      desc_nulls_last);
+    EXPECT_TRUE(off_oob.empty());
+  }
 
   std::vector<sidecar_scan::SidecarResultRow> rows;
   for (int32_t id = 1; id <= 5; ++id) {
@@ -442,15 +482,8 @@ TEST_F(SidecarScanHelperTest,
     r.logical_pk = "pk_" + std::to_string(id);
     rows.push_back(std::move(r));
   }
-  sidecar_scan::FinalizeTopKResults(
-      &rows, /*limit=*/2u, /*offset=*/1u,
-      [](const sidecar_scan::SidecarResultRow& a,
-         const sidecar_scan::SidecarResultRow& b) {
-        if (a.metric_is_null != b.metric_is_null) {
-          return !a.metric_is_null;
-        }
-        return a.metric > b.metric;
-      });
+  sidecar_scan::FinalizeTopKResults(&rows, /*limit=*/2u, /*offset=*/1u,
+                                    desc_nulls_last);
   ASSERT_EQ(rows.size(), 2u);
   EXPECT_EQ(rows[0].projected_vals[0].GetInt4(), 3);
   EXPECT_EQ(rows[1].projected_vals[0].GetInt4(), 2);

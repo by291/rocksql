@@ -73,6 +73,11 @@ Result<Value> EvalScalarOnce(const PhysicalExpr& expr,
 Result<SidecarTablePrefix> PrepareSidecarScanPrefix(
     const Transaction& txn, const TableCatalogEntry& table,
     bool record_ssi_if_serializable) {
+  if (Status compat_st = Catalog::CheckTableSnapshotCompatible(table, txn);
+      !compat_st.ok()) {
+    return compat_st;
+  }
+
   SidecarTablePrefix out;
   out.eff_storage_id = table.effective_storage_id_for_read_ts(txn.read_ts());
   if (out.eff_storage_id != table.table_id) {

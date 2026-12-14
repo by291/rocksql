@@ -145,7 +145,7 @@ template <typename ManagerT, typename IndexT>
 
   auto caught_up_res =
       mgr->WaitForVisibleTs(index_id, expected_artifact_id, read_ts, timeout_ms,
-                            activity, /*out_reason=*/nullptr);
+                            activity, /*cancel_flag=*/nullptr);
   if (!caught_up_res.ok()) {
     return caught_up_res.status();
   }
@@ -323,6 +323,11 @@ template <typename OnBatchFn>
     std::span<const uint32_t> all_col_indices, ExpressionExecutor* filter_exec,
     bool filter_inside_helper, uint64_t* filter_rejected_out,
     OnBatchFn&& on_batch) {
+  if (Status compat_st = Catalog::CheckTableSnapshotCompatible(table, txn);
+      !compat_st.ok()) {
+    return compat_st;
+  }
+
   const uint32_t eff_storage_id =
       table.effective_storage_id_for_read_ts(txn.read_ts());
   if (eff_storage_id != table.table_id) {
@@ -377,7 +382,7 @@ template <typename OnBatchFn>
 
   uint64_t scanned = 0;
   for (; iter->Valid(); iter->Next()) {
-    if ((++scanned & 0xFFu) == 0u && exec_ctx != nullptr) {
+    if ((scanned++ & 0xFFu) == 0u && exec_ctx != nullptr) {
       if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
         return st;
       }
@@ -419,6 +424,10 @@ void FinalizeTopKResults(std::vector<RowT>* rows, uint64_t limit,
   if (rows == nullptr || rows->empty()) {
     return;
   }
+  if (limit == 0u) {
+    rows->clear();
+    return;
+  }
 
   const uint64_t need = SaturatingAddU64(limit, offset);
   if (rows->size() > need) {
@@ -454,8 +463,8 @@ template <typename RowT>
     std::span<const RowT> results, std::span<const LogicalType> output_types,
     std::span<const uint32_t> projected_col_indices, bool emit_metric_col,
     size_t* emit_pos, DataChunk* chunk) {
-  chunk->Reset();
   if (*emit_pos >= results.size()) {
+    chunk->Reset();
     chunk->SetCardinality(0);
     return SourceResult::FINISHED;
   }

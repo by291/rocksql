@@ -213,14 +213,15 @@ Status PhysicalTrigramIndexScan::ExecuteExactFallbackSimilarity(
           const std::vector<std::vector<Value>>& batch_rows,
           const std::vector<uint32_t>& passing_pos) -> Status {
         for (uint32_t pos : passing_pos) {
-          const Value& col_val = (indexed_col_idx_ < batch_rows[pos].size())
-                                     ? batch_rows[pos][indexed_col_idx_]
-                                     : Value::Null();
-          const bool row_null = query_is_null || col_val.IsNull() ||
-                                col_val.Type().id != TypeId::TEXT;
+          const Value* col_val = (indexed_col_idx_ < batch_rows[pos].size())
+                                     ? &batch_rows[pos][indexed_col_idx_]
+                                     : nullptr;
+          const bool row_null = query_is_null || col_val == nullptr ||
+                                col_val->IsNull() ||
+                                col_val->Type().id != TypeId::TEXT;
           double sim = 0.0;
           if (!row_null) {
-            sim = trigram_query::ComputeTrigramSimilarity(col_val.GetText(),
+            sim = trigram_query::ComputeTrigramSimilarity(col_val->GetText(),
                                                           query_text);
           }
 
@@ -756,6 +757,7 @@ void PhysicalTrigramIndexScan::Close() noexcept {
   FlushTelemetry();
   results_.clear();
   results_.shrink_to_fit();
+  emit_pos_ = 0;
 }
 
 }  // namespace rocksql

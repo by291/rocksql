@@ -174,6 +174,10 @@ Status PhysicalBm25IndexScan::ExecuteExactFallback(
   fallback_exact_ = true;
   results_.clear();
 
+  if (ordered_by_score_ && limit_ == 0u) {
+    return Status::Ok();
+  }
+
   const Bm25IndexSpec* bm25_ptr = index_.SpecAs<Bm25IndexSpec>();
   const Bm25IndexSpec spec =
       (bm25_ptr != nullptr) ? *bm25_ptr : Bm25IndexSpec{};
@@ -323,6 +327,10 @@ Status PhysicalBm25IndexScan::ExecuteSearch() {
     return eval_res.status();
   }
 
+  if (ordered_by_score_ && limit_ == 0u) {
+    return Status::Ok();
+  }
+
   const Value& qval = eval_res.value();
   if (qval.IsNull()) {
     if (require_match_) {
@@ -330,10 +338,6 @@ Status PhysicalBm25IndexScan::ExecuteSearch() {
     }
     return ExecuteExactFallback(/*query_is_null=*/true,
                                 text_query::ParsedBm25Query{});
-  }
-
-  if (ordered_by_score_ && limit_ == 0) {
-    return Status::Ok();
   }
 
   const text_query::ParsedBm25Query parsed =
@@ -483,9 +487,9 @@ Status PhysicalBm25IndexScan::ExecuteSearch() {
 
   std::vector<Bm25Candidate> seg_batch;
   const size_t batch_target =
-      ordered_by_score_
-          ? static_cast<size_t>(std::clamp<uint64_t>(need * 2u, 32u, 256u))
-          : 256u;
+      ordered_by_score_ ? static_cast<size_t>(std::clamp<uint64_t>(
+                              std::min<uint64_t>(need, 128u) * 2u, 32u, 256u))
+                        : 256u;
 
   while (cursor.NextBatch(batch_target, &seg_batch)) {
     if (exec_ctx_ != nullptr) {
@@ -573,6 +577,7 @@ void PhysicalBm25IndexScan::Close() noexcept {
   FlushTelemetry();
   results_.clear();
   results_.shrink_to_fit();
+  emit_pos_ = 0;
 }
 
 }  // namespace rocksql
