@@ -171,6 +171,7 @@ add_library(rocksql_common STATIC
   src/runtime/row_layout.cpp
   src/runtime/row_layout_codec.cpp
   src/runtime/scheduler_workers.cpp
+  src/runtime/sidecar_sync_driver.cpp
   src/runtime/sorted_spill_file.cpp
   src/runtime/spill_engine.cpp
   src/runtime/spill_io_helpers.cpp
@@ -584,6 +585,7 @@ if(BUILD_TESTING)
     tests/unit/common_test.cpp
     tests/unit/common_utils_test.cpp
     tests/unit/cooperative_scheduler_test.cpp
+    tests/unit/sidecar_sync_driver_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
     tests/unit/change_stream_test.cpp

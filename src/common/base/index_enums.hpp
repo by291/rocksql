@@ -39,6 +39,61 @@ enum class SidecarKind : uint8_t {
   TEXT_INDEX = 2,
 };
 
+// Returns the canonical lowercase log/telemetry name for a sidecar subsystem.
+[[nodiscard]] inline constexpr std::string_view SidecarKindName(
+    SidecarKind kind) noexcept {
+  switch (kind) {
+    case SidecarKind::COLUMNAR_REPLICA:
+      return "columnar";
+    case SidecarKind::VECTOR_INDEX:
+      return "vector_index";
+    case SidecarKind::TEXT_INDEX:
+      return "text_index";
+  }
+
+  return "columnar";
+}
+
+// Identifies one retired on-disk sidecar artifact directory queued in
+// `DeferredDropQueue` (`cf_sys["gc_drop:<id>"]`) until all older MVCC snapshots
+// finish.
+struct RetiredSidecarArtifact {
+  SidecarKind kind = SidecarKind::COLUMNAR_REPLICA;
+  uint64_t artifact_id = 0;
+
+  bool operator==(const RetiredSidecarArtifact&) const = default;
+};
+
+// Lifecycle transition emitted by `TxnDdlJournal` and delivered strictly
+// post-commit after `ReleaseOrHandoffLeader()` (never on rollback).
+enum class SidecarDdlAction : uint8_t {
+  ACTIVATE_OR_REFRESH = 0,      // Table/replica created, altered, or truncated
+  DISABLE_OR_DROP_REPLICA = 1,  // Columnar replica explicitly disabled/detached
+  DROP_INDEX = 2,               // Single secondary sidecar index dropped
+  DROP_TABLE = 3,               // Owning table dropped (detach all sidecars)
+};
+
+// Unified transactional sidecar DDL event carried by `TxnDdlJournal` and
+// fanned out post-commit by `SidecarCoordinator` to each `SidecarEngine`:
+//   - For `COLUMNAR_REPLICA`, `old_artifact_id` / `new_artifact_id` /
+//     `prebuilt_already_activated` drive per-table multi-DDL coalescing inside
+//     both `TxnManager` (`suppress_change_capture_tids`) and `ColumnarManager`.
+//   - For `VECTOR_INDEX` / `TEXT_INDEX`, `index_id` identifies single-index
+//     drops while `preserves_existing` / `rotates_all` inform `TxnManager`
+//     whether any surviving index kept its artifact across an `ALTER TABLE`
+//     (requiring `ChangeStream` capture to remain enabled for same-txn DML).
+struct SidecarDdlOp {
+  SidecarKind kind = SidecarKind::COLUMNAR_REPLICA;
+  SidecarDdlAction action = SidecarDdlAction::ACTIVATE_OR_REFRESH;
+  uint32_t table_id = 0;
+  uint32_t index_id = 0;
+  uint64_t new_artifact_id = 0;
+  uint64_t old_artifact_id = 0;
+  bool prebuilt_already_activated = false;
+  bool preserves_existing = false;
+  bool rotates_all = false;
+};
+
 // Secondary index access method registered in `pg_catalog.pg_am`.
 enum class IndexAccessMethod : uint8_t {
   BTREE = 0,
