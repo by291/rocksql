@@ -26,13 +26,13 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/memory_pool.hpp"
 #include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

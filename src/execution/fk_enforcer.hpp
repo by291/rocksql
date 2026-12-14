@@ -50,10 +50,10 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "plan/physical_expr.hpp"
+#include "runtime/memory_pool.hpp"
 
 namespace rocksql {
 

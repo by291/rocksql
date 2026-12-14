@@ -1,5 +1,5 @@
 // =============================================================================
-// common/scheduler_workers.cpp — Direct Handoff, Elastic Spawning & Workers
+// runtime/scheduler_workers.cpp — Direct Handoff, Elastic Spawning & Workers
 // =============================================================================
 //
 // Implements:
@@ -11,7 +11,7 @@
 //     `GeneralWorkerLoop` / `ControlWorkerLoop`.
 // =============================================================================
 
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -36,7 +36,7 @@
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
-#include "common/scheduler_internal.hpp"
+#include "runtime/scheduler_internal.hpp"
 
 namespace rocksql {
 namespace {

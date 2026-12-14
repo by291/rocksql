@@ -26,7 +26,6 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/value.hpp"
 #include "ddl/ddl_context.hpp"
@@ -34,6 +33,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "parser/parser.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/scheduler_internal.hpp — Private Thread-Binding State for Scheduler
+// runtime/scheduler_internal.hpp — Private Thread-Binding State for Scheduler
 // =============================================================================
 //
 // Strictly private to `src/common/{cooperative_scheduler,scheduler_workers}.cpp`
@@ -13,7 +13,7 @@
 
 #pragma once
 
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 
 namespace rocksql::scheduler_detail {
 

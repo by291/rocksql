@@ -79,7 +79,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
@@ -89,6 +88,7 @@
 #include "notify/notification_broker.hpp"
 #include "optimizer/logical_plan.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/copy/copy_executor.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"

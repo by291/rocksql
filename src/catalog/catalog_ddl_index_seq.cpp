@@ -28,7 +28,7 @@
 #include "catalog/table_row_codec.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/sorted_spill_file.hpp"
+#include "runtime/sorted_spill_file.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

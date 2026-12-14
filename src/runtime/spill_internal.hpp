@@ -1,8 +1,8 @@
 // =============================================================================
-// common/spill_internal.hpp — Private Compression Helpers for SpillEngine
+// runtime/spill_internal.hpp — Private Compression Helpers for SpillEngine
 // =============================================================================
 //
-// Strictly private to `src/common/spill_{io_helpers,engine,stream}.cpp`
+// Strictly private to `src/runtime/spill_{io_helpers,engine,stream}.cpp`
 // (enforced by `scripts/check_layer_deps.py` Rules 2d & 2ac). Never included
 // by `spill_engine.hpp`, upper layers, or tests.
 //
@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <string>
 
-#include "common/spill_engine.hpp"
+#include "runtime/spill_engine.hpp"
 
 namespace rocksql::io_detail {
 

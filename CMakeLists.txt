@@ -107,47 +107,34 @@ add_custom_target(rocksql_protos DEPENDS
 # =============================================================================
 # Coarse 6-Library Acyclic Static Build DAG (0 SCCs)
 # =============================================================================
-# Fine-grained 13-module `#include` and third-party isolation boundaries are
+# Fine-grained 18-module `#include` and third-party isolation boundaries are
 # enforced by `scripts/check_layer_deps.py`; CMake static libraries align with
 # real link, test, and third-party isolation boundaries:
 #
-#   rocksql_common        (src/common/;
+#   rocksql_common        (src/common/{base,types,obs,vector}/ + src/text/ +
+#                          src/notify/ + src/runtime/;
 #                          PUBLIC: fmt, xxHash, unordered_dense;
 #                          PRIVATE: spdlog, simdjson, re2, lz4, zstd)
 #     └── rocksql_storage (src/storage/ + src/txn/ + src/catalog/;
 #                          PRIVATE: RocksDB, protobuf)
 #           └── rocksql_core (src/function/ + src/plan/)
-#                 ├── rocksql_execution (src/columnar/ + src/execution/;
+#                 ├── rocksql_execution (src/columnar/ + src/vector_index/ +
+#                 │                      src/text_index/ + src/execution/;
 #                 │                      PRIVATE: protobuf, lz4, zstd)
 #                 └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/;
 #                                        PRIVATE: libpg-query)
 #                       └── rocksql_server (src/ddl/ + src/server/;
 #                                           PRIVATE: CLI11, asio)
 
-# 1. `rocksql_common`: Shared engine foundation — stateless base/types,
-#    vectorized containers, observability, memory/scheduler governance & spill.
+# 1. `rocksql_common`: Shared engine foundation — zero-root `src/common/`
+#    (`base/`, `types/`, `obs/`, `vector/`), standalone `src/text/` and
+#    `src/notify/`, and stateful `src/runtime/` (memory, spill, scheduler,
+#    pool-backed tuple store).
 add_library(rocksql_common STATIC
+  # common/base
   src/common/base/atomic_file.cpp
   src/common/base/text_utils.cpp
-  src/common/obs/blocking_wait_scope.cpp
-  src/common/obs/flight_recorder.cpp
-  src/common/obs/logging.cpp
-  src/common/obs/session_activity.cpp
-  src/common/cooperative_scheduler.cpp
-  src/common/memory_pool.cpp
-  src/common/scheduler_workers.cpp
-  src/common/sorted_spill_file.cpp
-  src/common/spill_engine.cpp
-  src/common/spill_io_helpers.cpp
-  src/common/spill_stream.cpp
-  # notify
-  src/notify/notification_broker.cpp
-  # text
-  src/text/assets/jieba_dict_data.cpp
-  src/text/jieba_tokenizer.cpp
-  src/text/text_query.cpp
-  src/text/text_tokenizer.cpp
-  src/text/trigram_query.cpp
+  # common/types
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_codec.cpp
   src/common/types/jsonb_key_codec.cpp
@@ -161,13 +148,35 @@ add_library(rocksql_common STATIC
   src/common/types/value_numeric_cast.cpp
   src/common/types/vector_codec.cpp
   src/common/types/vector_ops.cpp
+  # common/obs
+  src/common/obs/blocking_wait_scope.cpp
+  src/common/obs/flight_recorder.cpp
+  src/common/obs/logging.cpp
+  src/common/obs/session_activity.cpp
+  # common/vector
   src/common/vector/chunk_utils.cpp
   src/common/vector/data_chunk.cpp
-  src/common/vector/row_layout.cpp
-  src/common/vector/row_layout_codec.cpp
-  src/common/vector/tuple_data_collection.cpp
   src/common/vector/vector.cpp
-  src/common/workload_budget.cpp
+  # notify
+  src/notify/notification_broker.cpp
+  # text
+  src/text/assets/jieba_dict_data.cpp
+  src/text/jieba_tokenizer.cpp
+  src/text/text_query.cpp
+  src/text/text_tokenizer.cpp
+  src/text/trigram_query.cpp
+  # runtime
+  src/runtime/cooperative_scheduler.cpp
+  src/runtime/memory_pool.cpp
+  src/runtime/row_layout.cpp
+  src/runtime/row_layout_codec.cpp
+  src/runtime/scheduler_workers.cpp
+  src/runtime/sorted_spill_file.cpp
+  src/runtime/spill_engine.cpp
+  src/runtime/spill_io_helpers.cpp
+  src/runtime/spill_stream.cpp
+  src/runtime/tuple_data_collection.cpp
+  src/runtime/workload_budget.cpp
 )
 # Silence warnings and skip clang-tidy on the auto-generated zstd-compressed
 # Jieba dictionary blob (`scripts/build_jieba_dict.py`).

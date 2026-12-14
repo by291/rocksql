@@ -21,16 +21,16 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/plan_types.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/spill_engine.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 

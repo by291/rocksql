@@ -39,8 +39,8 @@
 #include "columnar/pax_segment_reader.hpp"
 #include "columnar/segment_delete_map.hpp"
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/engine_telemetry.hpp"
+#include "runtime/memory_pool.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/sorted_spill_file.hpp — Quota-Tracked Sorted Runs & Undo Spill Log
+// runtime/sorted_spill_file.hpp — Quota-Tracked Sorted Runs & Undo Spill Log
 // =============================================================================
 //
 // Self-contained, lock-free temporary-file storage primitives integrated with
@@ -32,7 +32,7 @@
 
 #include "common/base/scan_direction.hpp"
 #include "common/base/status.hpp"
-#include "common/spill_engine.hpp"
+#include "runtime/spill_engine.hpp"
 
 namespace rocksql {
 

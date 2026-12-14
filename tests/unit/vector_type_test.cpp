@@ -17,8 +17,8 @@
 #include "common/types/value_compare.hpp"
 #include "common/types/vector_codec.hpp"
 #include "common/types/vector_ops.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "common/vector/vector.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 

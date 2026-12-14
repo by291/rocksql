@@ -26,8 +26,6 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -41,6 +39,8 @@
 #include "execution/tuple_utils.hpp"
 #include "plan/explain.hpp"
 #include "plan/physical_plan.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"

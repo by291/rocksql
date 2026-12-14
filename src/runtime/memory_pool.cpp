@@ -1,5 +1,5 @@
 // =============================================================================
-// common/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
+// runtime/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
 // =============================================================================
 //
 // Implements `RootMemoryPool`, `SpillableStageGroup`, `QueryMemoryPool`,
@@ -16,7 +16,7 @@
 //     `>= max(4 MiB, max_cache / 32)` hysteresis, lock-free fast skip).
 // =============================================================================
 
-#include "common/memory_pool.hpp"
+#include "runtime/memory_pool.hpp"
 
 #include <algorithm>
 #include <cstdio>

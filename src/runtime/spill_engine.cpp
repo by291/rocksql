@@ -1,5 +1,5 @@
 // =============================================================================
-// common/spill_engine.cpp — MemoryPool-Governed Spill Block Manager
+// runtime/spill_engine.cpp — MemoryPool-Governed Spill Block Manager
 // =============================================================================
 //
 // Implements `PinnedBlockGuard`, `SpillBlockHandle`, and `SpillEngine`:
@@ -10,7 +10,7 @@
 //     token-bucket write throttling (`<= 10ms` cancellation slices).
 // =============================================================================
 
-#include "common/spill_engine.hpp"
+#include "runtime/spill_engine.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -29,7 +29,7 @@
 #include "common/base/binary_codec.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
-#include "common/spill_internal.hpp"
+#include "runtime/spill_internal.hpp"
 
 namespace rocksql {
 

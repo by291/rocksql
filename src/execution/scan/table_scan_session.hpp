@@ -28,9 +28,9 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/workload_budget.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/workload_budget.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/scan_predicate.hpp"
 

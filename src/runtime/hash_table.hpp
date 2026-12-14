@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/vector/hash_table.hpp — 16-Byte SwissTable SIMD Open-Addressing Hash Table
+// runtime/hash_table.hpp — 16-Byte SwissTable SIMD Open-Addressing Hash Table
 // =============================================================================
 //
 // Power-of-two append-only SwissTable hash table shared across RockSQL's
@@ -56,7 +56,7 @@
 #define ROCKSQL_SWISS_HAS_SSE2 1
 #endif
 
-#include "common/memory_pool.hpp"
+#include "runtime/memory_pool.hpp"
 
 namespace rocksql {
 

@@ -32,7 +32,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
@@ -41,6 +40,7 @@
 #include "execution/scan/table_scan_session.hpp"
 #include "execution/tuple_utils.hpp"
 #include "plan/physical_expr.hpp"
+#include "runtime/memory_pool.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

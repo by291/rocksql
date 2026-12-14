@@ -34,14 +34,14 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/memory_pool.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/vector/hash_table.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "execution/tuple_utils.hpp"
+#include "runtime/hash_table.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/spill_engine.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "storage/row_codec.hpp"
 
 namespace rocksql {

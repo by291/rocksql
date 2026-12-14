@@ -17,10 +17,10 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "text_index/bm25_format.hpp"

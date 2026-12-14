@@ -11,12 +11,12 @@
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/vector_codec.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 #include "vector_index/hnsw_format.hpp"
 
 namespace rocksql {

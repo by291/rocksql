@@ -1,5 +1,5 @@
 // =============================================================================
-// common/vector/tuple_data_collection.cpp — Block-Managed Compact Tuple Store
+// runtime/tuple_data_collection.cpp — Block-Managed Compact Tuple Store
 // =============================================================================
 //
 // Implements `TupleDataCollection`: memory-tracked fixed-block and string-
@@ -7,7 +7,7 @@
 // and column-oriented gather into output `DataChunk`s.
 // =============================================================================
 
-#include "common/vector/tuple_data_collection.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -22,8 +22,8 @@
 #include <vector>
 
 #include "common/types/composite_codec.hpp"
-#include "common/vector/tuple_data_internal.hpp"
 #include "common/vector/type_traits.hpp"
+#include "runtime/tuple_data_internal.hpp"
 
 namespace rocksql {
 

@@ -29,8 +29,8 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/vector_ops.hpp"
+#include "runtime/memory_pool.hpp"
 #include "vector_index/hnsw_format.hpp"
 #include "vector_index/hnsw_graph.hpp"
 #include "vector_index/vector_delta_store.hpp"

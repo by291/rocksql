@@ -11,10 +11,10 @@
 
 #include "common/base/config.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/memory_pool.hpp"
-#include "common/sorted_spill_file.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/spill_telemetry.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/sorted_spill_file.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {

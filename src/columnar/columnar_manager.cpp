@@ -16,10 +16,10 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/session_activity.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn_manager.hpp"

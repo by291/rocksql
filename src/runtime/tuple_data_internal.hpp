@@ -1,8 +1,8 @@
 // =============================================================================
-// common/vector/tuple_data_internal.hpp — Private RowLayout & TupleData Helpers
+// runtime/tuple_data_internal.hpp — Private RowLayout & TupleData Helpers
 // =============================================================================
 //
-// Strictly private to `src/common/vector/{row_layout,row_layout_codec,
+// Strictly private to `src/runtime/{row_layout,row_layout_codec,
 // tuple_data_collection}.cpp` (enforced by `scripts/check_layer_deps.py`
 // Rule 2ac). Never included by public headers, upper layers, or tests.
 //
@@ -23,8 +23,8 @@
 
 #include "common/types/composite_codec.hpp"
 #include "common/types/value_compare.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "common/vector/type_traits.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql::tuple_data_detail {
 

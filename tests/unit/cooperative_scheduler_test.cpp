@@ -42,11 +42,11 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/workload_budget.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/workload_budget.hpp"
 
 namespace {
 

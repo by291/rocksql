@@ -1,5 +1,5 @@
 // =============================================================================
-// common/sorted_spill_file.cpp — Quota-Tracked Sorted Runs & Undo Spill Log
+// runtime/sorted_spill_file.cpp — Quota-Tracked Sorted Runs & Undo Spill Log
 // =============================================================================
 //
 // Implements `SortedSpillFile`, `SpillMergeCursor`, and `UndoSpillLog` wired
@@ -7,7 +7,7 @@
 // limiter, and open-file telemetry.
 // =============================================================================
 
-#include "common/sorted_spill_file.hpp"
+#include "runtime/sorted_spill_file.hpp"
 
 #include <algorithm>
 #include <cassert>

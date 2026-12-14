@@ -44,7 +44,6 @@
 #include "common/base/binary_codec.hpp"
 #include "common/base/expr_enums.hpp"
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -52,6 +51,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "plan/physical_expr.hpp"
+#include "runtime/memory_pool.hpp"
 #include "storage/scan_predicate.hpp"
 
 namespace rocksql {

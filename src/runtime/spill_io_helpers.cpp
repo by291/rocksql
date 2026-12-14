@@ -1,5 +1,5 @@
 // =============================================================================
-// common/spill_io_helpers.cpp — Spill Compression Codecs & POSIX I/O Helpers
+// runtime/spill_io_helpers.cpp — Spill Compression Codecs & POSIX I/O Helpers
 // =============================================================================
 //
 // Confines `<lz4.h>` and `<zstd.h>` strictly to this translation unit inside
@@ -9,7 +9,7 @@
 // startup stale `.spill` file cleanup.
 // =============================================================================
 
-#include "common/spill_engine.hpp"
+#include "runtime/spill_engine.hpp"
 
 #include <fcntl.h>
 #include <fmt/format.h>
@@ -32,7 +32,7 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/obs/logging.hpp"
-#include "common/spill_internal.hpp"
+#include "runtime/spill_internal.hpp"
 
 namespace rocksql {
 namespace {

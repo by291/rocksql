@@ -31,7 +31,6 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/cooperative_scheduler.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -47,6 +46,7 @@
 #include "execution/runtime_filter.hpp"
 #include "function/function_registry.hpp"
 #include "plan/physical_plan.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"

@@ -41,11 +41,11 @@
 #include <utility>
 #include <vector>
 
-#include "common/cooperative_scheduler.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 
 namespace rocksql {
 namespace {

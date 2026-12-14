@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/memory_pool.hpp — Hierarchical HTAP Memory Governance & RAII Buffers
+// runtime/memory_pool.hpp — Hierarchical HTAP Memory Governance & RAII Buffers
 // =============================================================================
 //
 // Provides tree-structured, cache-line-aligned instance-wide memory governance

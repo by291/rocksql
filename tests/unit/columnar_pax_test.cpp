@@ -27,11 +27,11 @@
 #include "columnar/pax_segment_writer.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
+#include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/scan_predicate.hpp"
 

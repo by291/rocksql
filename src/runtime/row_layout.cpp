@@ -1,5 +1,5 @@
 // =============================================================================
-// common/vector/row_layout.cpp — Compact Row Layout, Comparison & Sort Prefix
+// runtime/row_layout.cpp — Compact Row Layout, Comparison & Sort Prefix
 // =============================================================================
 //
 // Implements:
@@ -9,7 +9,7 @@
 //     encoding (`BuildSortPrefixPlan`, `EncodeSortPrefix16`), and row equality.
 // =============================================================================
 
-#include "common/vector/tuple_data_collection.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -28,8 +28,8 @@
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/value_compare.hpp"
 #include "common/types/vector_codec.hpp"
-#include "common/vector/tuple_data_internal.hpp"
 #include "common/vector/type_traits.hpp"
+#include "runtime/tuple_data_internal.hpp"
 
 namespace rocksql {
 

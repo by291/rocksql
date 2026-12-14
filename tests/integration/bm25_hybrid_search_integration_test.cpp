@@ -46,7 +46,7 @@
 #include <fmt/format.h>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "text_index/text_index_manager.hpp"

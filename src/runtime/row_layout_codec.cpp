@@ -1,5 +1,5 @@
 // =============================================================================
-// common/vector/row_layout_codec.cpp — RowLayout Hashing, Packing & Spill Codec
+// runtime/row_layout_codec.cpp — RowLayout Hashing, Packing & Spill Codec
 // =============================================================================
 //
 // Implements:
@@ -12,7 +12,7 @@
 //     `Deserialize*`).
 // =============================================================================
 
-#include "common/vector/tuple_data_collection.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -28,8 +28,8 @@
 #include "common/base/hash_utils.hpp"
 #include "common/types/composite_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
-#include "common/vector/tuple_data_internal.hpp"
 #include "common/vector/type_traits.hpp"
+#include "runtime/tuple_data_internal.hpp"
 
 namespace rocksql {
 namespace {

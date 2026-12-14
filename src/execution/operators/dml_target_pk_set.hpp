@@ -18,7 +18,7 @@
 // Visibility Invariant:
 //   `dml_operators.hpp` holds `DmlTargetPkSet` strictly via an opaque
 //   `std::unique_ptr<DmlTargetPkSet>` PIMPL so `dml_operators.hpp` remains
-//   decoupled from `common/sorted_spill_file.hpp`.
+//   decoupled from `runtime/sorted_spill_file.hpp`.
 // =============================================================================
 
 #include <cstdint>

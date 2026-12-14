@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/cooperative_scheduler.hpp — Unified Core-Aligned MLFQ Scheduler
+// runtime/cooperative_scheduler.hpp — Unified Core-Aligned MLFQ Scheduler
 // =============================================================================
 //
 // Single-pool, core-aligned cooperative Multi-Level Feedback Queue (MLFQ)

@@ -15,7 +15,7 @@
 //   This internal header MUST NEVER be included by `dml_operators.hpp` or
 //   external modules; `PhysicalUpdate` holds `UpdatePlanBuffer` via an opaque
 //   `std::unique_ptr` PIMPL so `dml_operators.hpp` remains decoupled from
-//   `common/sorted_spill_file.hpp`.
+//   `runtime/sorted_spill_file.hpp`.
 // =============================================================================
 
 #include <cstddef>
@@ -28,12 +28,12 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
-#include "common/sorted_spill_file.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/value.hpp"
 #include "execution/operators/dml_operators.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/sorted_spill_file.hpp"
+#include "runtime/spill_engine.hpp"
 
 namespace rocksql {
 

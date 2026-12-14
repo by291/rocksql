@@ -32,8 +32,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 
 namespace rocksql {
 

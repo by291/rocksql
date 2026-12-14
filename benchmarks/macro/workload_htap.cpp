@@ -51,10 +51,10 @@
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "common/types/value.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

@@ -27,13 +27,13 @@
 #include <utility>
 #include <vector>
 
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/tuple_utils.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 

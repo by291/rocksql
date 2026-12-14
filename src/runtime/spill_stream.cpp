@@ -1,5 +1,5 @@
 // =============================================================================
-// common/spill_stream.cpp — Framed Spill Streams & Partitioned Spill Writers
+// runtime/spill_stream.cpp — Framed Spill Streams & Partitioned Spill Writers
 // =============================================================================
 //
 // Implements:
@@ -11,7 +11,7 @@
 //     sort spill writers with bounded scratch buffers and frame compression.
 // =============================================================================
 
-#include "common/spill_engine.hpp"
+#include "runtime/spill_engine.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -24,7 +24,7 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/obs/logging.hpp"
-#include "common/spill_internal.hpp"
+#include "runtime/spill_internal.hpp"
 
 namespace rocksql {
 

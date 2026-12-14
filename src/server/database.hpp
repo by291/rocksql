@@ -31,8 +31,8 @@
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/spill_engine.hpp"
 #include "notify/notification_broker.hpp"
+#include "runtime/spill_engine.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {

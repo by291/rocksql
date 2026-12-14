@@ -29,13 +29,13 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/value.hpp"
-#include "common/workload_budget.hpp"
 #include "function/function_context.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/spill_engine.hpp"
+#include "runtime/workload_budget.hpp"
 
 namespace rocksql {
 

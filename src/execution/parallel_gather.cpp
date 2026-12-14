@@ -31,10 +31,10 @@
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
 
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "execution/tuple_utils.hpp"
+#include "runtime/cooperative_scheduler.hpp"
+#include "runtime/memory_pool.hpp"
 
 namespace rocksql {
 

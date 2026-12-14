@@ -35,9 +35,9 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
-#include "common/sorted_spill_file.hpp"
-#include "common/spill_engine.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/sorted_spill_file.hpp"
+#include "runtime/spill_engine.hpp"
 
 namespace rocksql {
 namespace {

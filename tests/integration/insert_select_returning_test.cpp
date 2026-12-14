@@ -30,11 +30,11 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/memory_pool.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "parser/parser.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/session.hpp"

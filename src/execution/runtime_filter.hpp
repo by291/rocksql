@@ -31,11 +31,11 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/vector/tuple_data_collection.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 

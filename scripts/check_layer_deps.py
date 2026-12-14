@@ -20,10 +20,10 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 
 DOMAIN_MODULES = {
     "common/obs",
-    "common/resource",
     "common/vector",
     "notify",
     "text",
+    "runtime",
     "storage",
     "txn",
     "catalog",
@@ -120,25 +120,6 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
-COMMON_RES_FILES = {
-    "cooperative_scheduler.hpp",
-    "cooperative_scheduler.cpp",
-    "memory_pool.hpp",
-    "memory_pool.cpp",
-    "scheduler_internal.hpp",
-    "scheduler_workers.cpp",
-    "sorted_spill_file.hpp",
-    "sorted_spill_file.cpp",
-    "spill_engine.hpp",
-    "spill_engine.cpp",
-    "spill_internal.hpp",
-    "spill_io_helpers.cpp",
-    "spill_stream.cpp",
-    "workload_budget.hpp",
-    "workload_budget.cpp",
-}
-
-
 def module_of(rel_path: str) -> str:
     parts = rel_path.split("/")
     if len(parts) <= 1:
@@ -146,8 +127,6 @@ def module_of(rel_path: str) -> str:
     if parts[0] == "common":
         if len(parts) >= 3 and parts[1] in {"base", "types", "obs", "vector"}:
             return f"common/{parts[1]}"
-        if len(parts) == 2 and parts[1] in COMMON_RES_FILES:
-            return "common/resource"
         return "common/<unexpected>"
     return parts[0]
 
@@ -308,37 +287,29 @@ def main() -> int:
     else:
         print("  [OK]   execution/pipeline.hpp does not include umbrella execution/operator.hpp")
 
-    # 2d. `src/common/` 5-tier acyclic firewall (`base` -> `types` -> `obs` ->
-    #     `resource` -> `vector`), zero unexpected root entries under
-    #     `src/common/`, and retired `src/runtime/` absent.
+    # 2d. `src/common/` 4-tier acyclic leaf firewall (`base` -> `types` ->
+    #     `obs` -> `vector`): strictly ZERO loose root files under `src/common/`,
+    #     strictly subdirectories `{base, types, obs, vector}`, and ZERO
+    #     outgoing dependencies to `runtime/`, `text/`, `notify/`, or any
+    #     domain module.
     common_allowed_by_tier = {
         "common/base": {"common/base"},
         "common/types": {"common/base", "common/types"},
         "common/obs": {"common/base", "common/types", "common/obs"},
-        "common/resource": {
-            "common/base",
-            "common/types",
-            "common/obs",
-            "common/resource",
-        },
         "common/vector": {
             "common/base",
             "common/types",
             "common/obs",
-            "common/resource",
             "common/vector",
         },
     }
     common_leaks: list[str] = []
-    common_allowed_root_files = COMMON_RES_FILES
     common_unexpected = sorted(
         p.relative_to(SRC_ROOT).as_posix()
         for p in (SRC_ROOT / "common").iterdir()
-        if (p.is_file() and p.name not in common_allowed_root_files)
+        if p.is_file()
         or (p.is_dir() and p.name not in {"base", "types", "obs", "vector"})
     )
-    if (SRC_ROOT / "runtime").exists():
-        common_unexpected.append("src/runtime (retired; merged into src/common/)")
     for rel, incs in memo_local.items():
         if not rel.startswith("common/"):
             continue
@@ -358,8 +329,37 @@ def main() -> int:
         )
     else:
         print(
-            "  [OK]   src/common/ 5-tier acyclic boundary enforced "
-            "(base -> types -> obs -> res -> vector; subdirs strictly {base,types,obs,vector})"
+            "  [OK]   src/common/ zero-root 4-tier acyclic leaf enforced "
+            "(base -> types -> obs -> vector; zero root files; zero outgoing deps)"
+        )
+
+    # 2d-runtime. `src/runtime/` stateful resource-governance firewall:
+    #             - `src/runtime/` (memory pools, spill engine, cooperative
+    #               scheduler, workload budgets, pool-backed tuple store &
+    #               SwissTable) may depend ONLY on `common/{base,types,obs,
+    #               vector}` and `runtime` (zero `text/`, `notify/`,
+    #               `storage/`, `txn/`, `catalog/`, or upper modules).
+    runtime_allowed_deps = {
+        "common/base",
+        "common/types",
+        "common/obs",
+        "common/vector",
+        "runtime",
+    }
+    runtime_out_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("runtime/")
+        for inc in incs
+        if module_of(inc) not in runtime_allowed_deps
+    )
+    if runtime_out_leaks:
+        failures.append(f"src/runtime/ firewall violations: out={runtime_out_leaks}")
+        print(f"  [FAIL] src/runtime/ firewall violations: out={runtime_out_leaks}")
+    else:
+        print(
+            "  [OK]   src/runtime/ firewall enforced "
+            "(depends only on common/{base,types,obs,vector}; zero text/notify/domain leaks)"
         )
 
     # 2d-notify. `src/notify/` standalone pub/sub firewall:
@@ -402,7 +402,7 @@ def main() -> int:
     # 2d-text. `src/text/` standalone text-analysis firewall:
     #          - `src/text/` (including `src/text/assets/`) may depend ONLY on
     #            `common/base` and `text` (zero `common/types`, `common/obs`,
-    #            `common/resource`, `common/vector`, `notify`, or domain mods).
+    #            `common/vector`, `runtime`, `notify`, or domain mods).
     #          - Only `text/`, `function/`, `plan/`, `text_index/`,
     #            `execution/`, `optimizer/`, `ddl/`, `server/` (and `main.cpp`
     #            transitively via `server/`) may depend on `text/`, keeping
@@ -496,8 +496,8 @@ def main() -> int:
     # 2f. Lower-layer acyclic boundaries enforced at header level:
     #       storage/ -> common/{base,types,obs}/ only
     #                   (+ common/vector/ strictly in storage/scan_predicate.*)
-    #       txn/     -> common/{base,types,obs,resource}/, storage/ only
-    #       catalog/ -> common/{base,types,obs,resource}/, storage/, txn/ only
+    #       txn/     -> common/{base,types,obs}/, runtime/, storage/ only
+    #       catalog/ -> common/{base,types,obs}/, runtime/, storage/, txn/ only
     lower_layer_rules = [
         (
             "storage",
@@ -509,7 +509,7 @@ def main() -> int:
                 "common/base",
                 "common/types",
                 "common/obs",
-                "common/resource",
+                "runtime",
                 "storage",
                 "txn",
             },
@@ -520,7 +520,7 @@ def main() -> int:
                 "common/base",
                 "common/types",
                 "common/obs",
-                "common/resource",
+                "runtime",
                 "storage",
                 "txn",
                 "catalog",
@@ -541,7 +541,7 @@ def main() -> int:
             and module_of(inc) not in allowed_mods
             and not (
                 rel in storage_vector_allowlist
-                and module_of(inc) in {"common/resource", "common/vector"}
+                and module_of(inc) == "common/vector"
             )
         )
         if upward:
@@ -771,7 +771,7 @@ def main() -> int:
     thread_local_re = re.compile(r"\bthread_local\b")
     tls_allowlist = {
         "common/obs/blocking_wait_scope.cpp",
-        "common/cooperative_scheduler.cpp",
+        "runtime/cooperative_scheduler.cpp",
         "common/types/jsonb_codec.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
@@ -1068,10 +1068,10 @@ def main() -> int:
     #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
     function_allowed_mods = {
         "common/obs",
-        "common/resource",
         "common/vector",
         "notify",
         "text",
+        "runtime",
         "storage",
         "txn",
         "catalog",
@@ -1127,10 +1127,10 @@ def main() -> int:
     )
     parser_forbidden = {
         "common/obs",
-        "common/resource",
         "common/vector",
         "notify",
         "text",
+        "runtime",
         "storage",
         "txn",
         "catalog",
@@ -1768,7 +1768,7 @@ def main() -> int:
     #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
     #      - `<spdlog/...>` is confined strictly to `common/obs/logging.cpp`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
-    #        `common/spill_io_helpers.cpp`, `text/jieba_tokenizer.cpp`, and
+    #        `runtime/spill_io_helpers.cpp`, `text/jieba_tokenizer.cpp`, and
     #        `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
@@ -1788,7 +1788,7 @@ def main() -> int:
         "common/obs/logging.cpp",
     }
     lz4_zstd_allowlist = {
-        "common/spill_io_helpers.cpp",
+        "runtime/spill_io_helpers.cpp",
         "text/jieba_tokenizer.cpp",
         "columnar/pax_bitpack.cpp",
     }
@@ -1859,23 +1859,23 @@ def main() -> int:
             re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
         ),
         (
-            "common/vector/tuple_data_internal.hpp",
+            "runtime/tuple_data_internal.hpp",
             re.compile(
-                r"common/vector/(?:row_layout|row_layout_codec|"
+                r"runtime/(?:row_layout|row_layout_codec|"
                 r"tuple_data_collection)\.cpp"
             ),
         ),
         (
-            "common/spill_internal.hpp",
-            re.compile(r"common/spill_(?:io_helpers|engine|stream)\.cpp"),
+            "runtime/spill_internal.hpp",
+            re.compile(r"runtime/spill_(?:io_helpers|engine|stream)\.cpp"),
         ),
         (
             "common/types/jsonb_internal.hpp",
             re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
         ),
         (
-            "common/scheduler_internal.hpp",
-            re.compile(r"common/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
+            "runtime/scheduler_internal.hpp",
+            re.compile(r"runtime/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
         ),
         (
             "ddl/alter_table_internal.hpp",

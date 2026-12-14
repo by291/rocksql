@@ -1,5 +1,5 @@
 // =============================================================================
-// common/cooperative_scheduler.cpp — MLFQ Scheduler API, Lifecycle & Yield
+// runtime/cooperative_scheduler.cpp — MLFQ Scheduler API, Lifecycle & Yield
 // =============================================================================
 //
 // Implements:
@@ -10,7 +10,7 @@
 //   - Runtime demotion, cooperative yield, and `ScopedBlockingWait` hooks.
 // =============================================================================
 
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -30,7 +30,7 @@
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/scheduler_internal.hpp"
+#include "runtime/scheduler_internal.hpp"
 
 namespace rocksql {
 namespace {

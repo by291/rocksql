@@ -31,14 +31,14 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "common/vector/hash_table.hpp"
-#include "common/vector/tuple_data_collection.hpp"
 #include "common/vector/validity_mask.hpp"
 #include "common/vector/vector.hpp"
+#include "runtime/hash_table.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 

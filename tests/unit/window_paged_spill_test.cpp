@@ -35,9 +35,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "common/memory_pool.hpp"
 #include "common/obs/session_activity.hpp"
-#include "common/spill_engine.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -47,6 +45,8 @@
 #include "execution/operators/window_setop_operators.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/function_registry.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/pg_wire.hpp"
