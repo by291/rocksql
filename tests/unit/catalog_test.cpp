@@ -31,6 +31,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"

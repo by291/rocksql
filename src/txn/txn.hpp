@@ -47,16 +47,17 @@
 #include "common/base/status.hpp"
 #include "storage/scan_options.hpp"
 #include "txn/commit_watermark_tracker.hpp"
-#include "txn/lock_manager.hpp"
-#include "txn/ssi_manager.hpp"
+#include "txn/lock_mode.hpp"
 #include "txn/txn_ddl_journal.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
+class LockManager;
 class RocksEngine;
-class StorageAccess;
 class SessionActivity;
+class SsiManager;
+class StorageAccess;
 class TxnIterator;
 class TxnManager;
 

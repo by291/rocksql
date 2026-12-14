@@ -39,8 +39,8 @@ DOMAIN_MODULES = {
 # Transitive fan-in ceilings across all `src/**/*.cpp` translation units.
 FAN_IN_CEILINGS_PCT: dict[str, float] = {
     "txn/txn.hpp": 20.0,
-    "txn/lock_manager.hpp": 20.0,
-    "txn/ssi_manager.hpp": 20.0,
+    "txn/lock_manager.hpp": 8.0,
+    "txn/ssi_manager.hpp": 8.0,
 }
 ROCKSDB_FAN_IN_CEILING_PCT = 2.5
 ROCKSDB_CPP_ALLOWLIST = {

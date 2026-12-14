@@ -21,6 +21,8 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/active_txn_registry.hpp"
+#include "txn/lock_manager.hpp"
+#include "txn/ssi_manager.hpp"
 #include "txn/txn_iterator.hpp"
 
 namespace rocksql {

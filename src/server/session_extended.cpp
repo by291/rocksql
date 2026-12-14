@@ -50,6 +50,7 @@
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 

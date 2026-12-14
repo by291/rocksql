@@ -28,6 +28,8 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/lock_manager.hpp"
+#include "txn/ssi_manager.hpp"
 #include "txn/txn_commit_participant.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
