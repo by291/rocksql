@@ -134,13 +134,14 @@ add_library(rocksql_common STATIC
   src/common/flight_recorder.cpp
   src/common/logging.cpp
   src/common/memory_pool.cpp
-  src/common/notification_broker.cpp
   src/common/scheduler_workers.cpp
   src/common/session_activity.cpp
   src/common/sorted_spill_file.cpp
   src/common/spill_engine.cpp
   src/common/spill_io_helpers.cpp
   src/common/spill_stream.cpp
+  # notify
+  src/notify/notification_broker.cpp
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_codec.cpp
   src/common/types/jsonb_key_codec.cpp

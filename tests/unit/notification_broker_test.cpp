@@ -2,7 +2,7 @@
 // tests/unit/notification_broker_test.cpp — LISTEN / NOTIFY Broker Unit Tests
 // =============================================================================
 //
-// Verifies the core `src/common/notification_broker.{hpp,cpp}` primitives:
+// Verifies the core `src/notify/notification_broker.{hpp,cpp}` primitives:
 //   1. Channel & payload validation bounds (`1..63` bytes, `0..8000` bytes,
 //      NUL-byte rejection with SQLSTATE `22023`).
 //   2. Multi-channel subscribe, unsubscribe, `UNLISTEN *`, fan-out delivery,
@@ -26,7 +26,7 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/notification_broker.hpp"
+#include "notify/notification_broker.hpp"
 
 namespace rocksql {
 namespace {

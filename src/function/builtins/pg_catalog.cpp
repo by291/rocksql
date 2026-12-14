@@ -35,7 +35,6 @@
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/flight_recorder.hpp"
-#include "common/notification_broker.hpp"
 #include "common/session_activity.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -45,6 +44,7 @@
 #include "function/function_context.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "notify/notification_broker.hpp"
 
 namespace rocksql::function_detail {
 namespace {

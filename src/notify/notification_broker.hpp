@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/notification_broker.hpp — Transactional LISTEN / NOTIFY Pub/Sub Core
+// notify/notification_broker.hpp — Transactional LISTEN / NOTIFY Pub/Sub Core
 // =============================================================================
 //
 // Layer-neutral, zero-dependency transactional pub/sub infrastructure powering

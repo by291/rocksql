@@ -22,6 +22,7 @@ DOMAIN_MODULES = {
     "common/observability",
     "common/resource",
     "common/vector",
+    "notify",
     "storage",
     "txn",
     "catalog",
@@ -126,8 +127,6 @@ COMMON_OBS_FILES = {
     "flight_recorder.cpp",
     "logging.hpp",
     "logging.cpp",
-    "notification_broker.hpp",
-    "notification_broker.cpp",
     "session_activity.hpp",
     "session_activity.cpp",
 }
@@ -373,6 +372,43 @@ def main() -> int:
         print(
             "  [OK]   src/common/ 5-tier acyclic boundary enforced "
             "(base -> types -> obs -> res -> vector; subdirs strictly {base,types,vector})"
+        )
+
+    # 2d-notify. `src/notify/` standalone pub/sub firewall:
+    #            - `src/notify/` may depend ONLY on `common/base`,
+    #              `common/observability`, and `notify`.
+    #            - Only `function/` and `server/` may include `notify/`
+    #              (keeping storage, txn, catalog, sidecars, execution, parser,
+    #              binder, optimizer, and ddl strictly free of pub/sub).
+    notify_allowed_deps = {"common/base", "common/observability", "notify"}
+    notify_out_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("notify/")
+        for inc in incs
+        if module_of(inc) not in notify_allowed_deps
+    )
+    notify_allowed_consumers = {"notify", "function", "server"}
+    notify_in_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel != "main.cpp" and module_of(rel) not in notify_allowed_consumers
+        for inc in incs
+        if module_of(inc) == "notify"
+    )
+    if notify_out_leaks or notify_in_leaks:
+        failures.append(
+            f"src/notify/ firewall violations: out={notify_out_leaks}, "
+            f"in={notify_in_leaks}"
+        )
+        print(
+            f"  [FAIL] src/notify/ firewall violations: out={notify_out_leaks}, "
+            f"in={notify_in_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   src/notify/ firewall enforced "
+            "(depends only on common/base + common/obs; consumed only by function/ & server/)"
         )
 
     # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine{,_io,_range}.cpp`,
@@ -996,6 +1032,7 @@ def main() -> int:
         "common/observability",
         "common/resource",
         "common/vector",
+        "notify",
         "storage",
         "txn",
         "catalog",

@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/notification_broker.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -28,6 +27,7 @@
 #include "function/function_context.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"
+#include "notify/notification_broker.hpp"
 
 namespace rocksql::function_detail {
 namespace {

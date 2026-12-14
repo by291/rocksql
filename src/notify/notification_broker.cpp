@@ -1,12 +1,12 @@
 // =============================================================================
-// common/notification_broker.cpp — Transactional LISTEN / NOTIFY Implementation
+// notify/notification_broker.cpp — Transactional LISTEN / NOTIFY Implementation
 // =============================================================================
 //
 // Implements channel/payload validation, `NotifyMailbox`, `NotificationBroker`,
-// and `SessionNotifyState` declared in `common/notification_broker.hpp`.
+// and `SessionNotifyState` declared in `notify/notification_broker.hpp`.
 // =============================================================================
 
-#include "common/notification_broker.hpp"
+#include "notify/notification_broker.hpp"
 
 #include <algorithm>
 #include <cstdint>
