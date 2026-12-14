@@ -447,10 +447,10 @@ bool RootMemoryPool::ReserveVectorIndex(uint64_t bytes) noexcept {
       reserved = true;
       snap_total = next_total;
     } else {
-      const uint64_t olap_cap = OlapCapBytes();
       uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
       for (;;) {
-        if (bytes > olap_cap || cur_total > olap_cap - bytes) {
+        const uint64_t eff_cap = EffectiveStandardTotalCapBytes();
+        if (bytes > eff_cap || cur_total > eff_cap - bytes) {
           snap_total = cur_total;
           break;
         }
@@ -508,10 +508,10 @@ bool RootMemoryPool::ReserveTextIndex(uint64_t bytes) noexcept {
       reserved = true;
       snap_total = next_total;
     } else {
-      const uint64_t olap_cap = OlapCapBytes();
       uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
       for (;;) {
-        if (bytes > olap_cap || cur_total > olap_cap - bytes) {
+        const uint64_t eff_cap = EffectiveStandardTotalCapBytes();
+        if (bytes > eff_cap || cur_total > eff_cap - bytes) {
           snap_total = cur_total;
           break;
         }
@@ -554,10 +554,10 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
   }
 
   if (cls == MemoryClass::STANDARD) {
-    const uint64_t olap_cap = OlapCapBytes();
     uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
     for (;;) {
-      if (bytes > olap_cap || cur_total > olap_cap - bytes) {
+      const uint64_t eff_cap = EffectiveStandardTotalCapBytes();
+      if (bytes > eff_cap || cur_total > eff_cap - bytes) {
         // Spillable `STANDARD` probes routinely return `false` to drive normal
         // `SpillEngine` LRU eviction loops; only emit `WARN` when a
         // non-spillable reservation is exhausted.
@@ -840,8 +840,9 @@ bool RootMemoryPool::WouldExceedLimit(uint64_t additional_bytes,
     return false;
   }
 
-  const uint64_t eff_cap =
-      (cls == MemoryClass::STANDARD) ? OlapCapBytes() : global_limit_;
+  const uint64_t eff_cap = (cls == MemoryClass::STANDARD)
+                               ? EffectiveStandardTotalCapBytes()
+                               : global_limit_;
   const uint64_t total = TotalTrackedBytes();
   if (total > eff_cap) {
     return true;

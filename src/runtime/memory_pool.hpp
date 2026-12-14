@@ -304,6 +304,23 @@ class RootMemoryPool {
                : 0u;
   }
 
+  // Effective unified ceiling for `MemoryClass::STANDARD` (and sidecar index)
+  // reservations on `total_tracked_bytes_`. Holds back strictly the UNCLAIMED
+  // portion of `oltp_shield_bytes_` (`max(0, oltp_shield_bytes_ - cur_oltp)`)
+  // so active `OLTP_SHIELDED` bytes are never double-counted against
+  // `OlapCapBytes()`, while simultaneously preserving BOTH:
+  //   1. `total_tracked_bytes_ <= global_limit_`
+  //   2. `non_oltp_bytes <= OlapCapBytes()`
+  [[nodiscard]] uint64_t EffectiveStandardTotalCapBytes() const noexcept {
+    if (global_limit_ == 0u) {
+      return 0u;
+    }
+    const uint64_t cur_oltp = oltp_bytes_.load(std::memory_order_acquire);
+    const uint64_t unclaimed_shield =
+        (oltp_shield_bytes_ > cur_oltp) ? (oltp_shield_bytes_ - cur_oltp) : 0u;
+    return global_limit_ - unclaimed_shield;
+  }
+
   // Precomputed 85% soft spillable ceiling of `OlapCapBytes()`, initialized
   // once in the constructor using exact overflow-safe integer arithmetic.
   [[nodiscard]] uint64_t OlapSoftCapBytes() const noexcept {

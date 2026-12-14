@@ -471,5 +471,59 @@ TEST(MemoryPoolTest, VectorIndexSubCapAndReleaseAccounting) {
   EXPECT_EQ(root.TotalTrackedBytes(), 0u);
 }
 
+TEST(MemoryPoolTest, StandardReserveDoesNotDoubleCountActiveOltpShieldBytes) {
+  // 12 MiB global limit, 3 MiB OLTP shield -> 9 MiB non-OLTP cap.
+  RootMemoryPool root(/*max_query_memory_bytes=*/12 * kMiB,
+                      /*oltp_shield_bytes=*/3 * kMiB);
+  ASSERT_EQ(root.OlapCapBytes(), 9 * kMiB);
+  EXPECT_EQ(root.EffectiveStandardTotalCapBytes(), 9 * kMiB);
+
+  OperatorMemoryPool oltp(&root, /*work_mem_bytes=*/0, /*is_spillable=*/false,
+                          MemoryClass::OLTP_SHIELDED);
+  OperatorMemoryPool std_spill(&root, /*work_mem_bytes=*/9 * kMiB,
+                               /*is_spillable=*/true, MemoryClass::STANDARD);
+  OperatorMemoryPool std_non_spill(&root, /*work_mem_bytes=*/0,
+                                   /*is_spillable=*/false,
+                                   MemoryClass::STANDARD);
+
+  // Case 1: OLTP uses 2 MiB of its 3 MiB shield -> 1 MiB unclaimed shield
+  // remains reserved, so STANDARD can still use its full 9 MiB (total 11 MiB):
+  // 5 MiB spillable (inside soft cap) + 4 MiB non-spillable = 9 MiB.
+  ASSERT_TRUE(oltp.TryReserveNonSpillable(2 * kMiB));
+  EXPECT_EQ(root.EffectiveStandardTotalCapBytes(), 11 * kMiB);
+
+  ASSERT_TRUE(std_spill.TryReserve(5 * kMiB));
+  EXPECT_FALSE(root.WouldExceedLimit(4 * kMiB, MemoryClass::STANDARD));
+  ASSERT_TRUE(std_non_spill.TryReserveNonSpillable(4 * kMiB));
+  EXPECT_EQ(root.TotalTrackedBytes(), 11 * kMiB);
+
+  // Non-OLTP is now at its exact 9 MiB cap; further STANDARD allocation MUST
+  // fail so the remaining 1 MiB of OLTP shield stays untouched.
+  EXPECT_TRUE(root.WouldExceedLimit(1, MemoryClass::STANDARD));
+  EXPECT_FALSE(std_non_spill.TryReserveNonSpillable(1));
+
+  // OLTP can still claim its remaining 1 MiB shield up to 12 MiB global cap.
+  ASSERT_TRUE(oltp.TryReserveNonSpillable(1 * kMiB));
+  EXPECT_EQ(root.TotalTrackedBytes(), 12 * kMiB);
+
+  // Case 2: OLTP bursts to 5 MiB (> 3 MiB shield) while STANDARD holds 4.5 MiB
+  // (total 9.5 MiB > 9 MiB `OlapCapBytes`, < 12 MiB `global_limit`). STANDARD
+  // non-spillable reservations MUST succeed up to `global_limit_` (12 MiB).
+  std_spill.Release(5 * kMiB);
+  std_non_spill.Release(4 * kMiB);
+  ASSERT_TRUE(oltp.TryReserveNonSpillable(2 * kMiB));  // OLTP = 5 MiB
+  EXPECT_EQ(root.EffectiveStandardTotalCapBytes(), 12 * kMiB);
+
+  ASSERT_TRUE(std_non_spill.TryReserveNonSpillable(4500 * kKiB));
+  EXPECT_TRUE(std_non_spill.TryReserveNonSpillable(512 * kKiB));
+  EXPECT_FALSE(std_non_spill.TryReserveNonSpillable(3 * kMiB));
+  EXPECT_LE(root.TotalTrackedBytes(), 12 * kMiB);
+
+  std_spill.Release(std_spill.UsedBytes());
+  std_non_spill.Release(std_non_spill.UsedBytes());
+  oltp.Release(oltp.UsedBytes());
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql
