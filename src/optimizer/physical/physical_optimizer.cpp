@@ -486,7 +486,30 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
         return slots_res.status();
       }
 
-      auto exprs_res = LowerBoundExprListToPhysical(proj.expressions,
+      std::vector<std::unique_ptr<BoundExpr>> rewritten_proj_exprs;
+      bool any_proj_rewritten = false;
+      for (const auto& e : proj.expressions) {
+        if (RewriteBm25CallsOverLogicalChild(e.get(), proj.children[0].get(),
+                                             lctx.opt_ctx.snapshot_read_ts) !=
+            nullptr) {
+          any_proj_rewritten = true;
+          break;
+        }
+      }
+      const std::vector<std::unique_ptr<BoundExpr>>* eff_proj_exprs =
+          &proj.expressions;
+      if (any_proj_rewritten) {
+        rewritten_proj_exprs.reserve(proj.expressions.size());
+        for (const auto& e : proj.expressions) {
+          auto rw = RewriteBm25CallsOverLogicalChild(
+              e.get(), proj.children[0].get(), lctx.opt_ctx.snapshot_read_ts);
+          rewritten_proj_exprs.push_back((rw != nullptr) ? std::move(rw)
+                                                         : e->Clone());
+        }
+        eff_proj_exprs = &rewritten_proj_exprs;
+      }
+
+      auto exprs_res = LowerBoundExprListToPhysical(*eff_proj_exprs,
                                                     slots_res.value(), lctx);
       if (!exprs_res.ok()) {
         return exprs_res.status();

@@ -682,9 +682,12 @@ void CollectAndConjuncts(const BoundExpr* expr,
 
 // Rewrites any `bm25_match(c1, ..., q)` matching an MVCC-visible BM25 index
 // with a non-`STANDARD` tokenizer on `table` into internal
-// `__bm25_match_tok(c1, ..., q, tokenizer_id)` so non-BM25 fallback plans
-// (`SeqScan`, `B-Tree + Filter`, `VectorIndexScan`) preserve exact tokenizer
-// plan invariance. Returns `nullptr` when no rewrite is needed.
+// Rewrites `bm25_match(c1, ..., q)` and `bm25_score(c1, ..., q)` calls
+// targeting columns covered by a non-`STANDARD` BM25 index into internal
+// `__bm25_match_tok` / `__bm25_score_tok` so non-BM25 fallback plans
+// (`SeqScan`, `B-Tree + Filter`, `VectorIndexScan`, `Projection`, `Sort`/`TopN`)
+// preserve exact tokenizer plan invariance. Returns `nullptr` when no rewrite
+// is needed.
 [[nodiscard]] std::unique_ptr<BoundExpr> RewriteBm25MatchForTableTokenizers(
     const BoundExpr* pred, const TableCatalogEntry& table,
     const ankerl::unordered_dense::map<ColumnBinding, uint32_t>&
@@ -706,30 +709,62 @@ void CollectAndConjuncts(const BoundExpr* expr,
     return nullptr;
   }
 
-  const ScalarFunction* tok_fn =
+  const ScalarFunction* match_tok_fn =
       FunctionRegistry::Instance().LookupScalar("__bm25_match_tok");
-  if (tok_fn == nullptr) {
+  const ScalarFunction* score_tok_fn =
+      FunctionRegistry::Instance().LookupScalar("__bm25_score_tok");
+  if (match_tok_fn == nullptr && score_tok_fn == nullptr) {
     return nullptr;
   }
 
-  bool needs_rewrite = false;
-  VisitBoundExpr(*pred, [&](const BoundExpr& e) {
-    if (needs_rewrite || e.kind != BoundExprKind::SCALAR_FUNC) {
-      return;
+  auto try_find_target_idx =
+      [&](const BoundExpr& e, const ScalarFunction** out_tok_fn,
+          LogicalType* out_ret_type) -> const IndexCatalogEntry* {
+    if (e.kind != BoundExprKind::SCALAR_FUNC) {
+      return nullptr;
     }
     const auto& fn = static_cast<const BoundScalarFuncExpr&>(e);
-    if (fn.func == nullptr || fn.func->name != "bm25_match") {
-      return;
+    if (fn.func == nullptr) {
+      return nullptr;
     }
+    const ScalarFunction* target_fn = nullptr;
+    LogicalType ret_type{TypeId::BOOLEAN};
+    std::string_view expected_name;
+    if (fn.func->name == "bm25_match" && match_tok_fn != nullptr) {
+      target_fn = match_tok_fn;
+      ret_type = LogicalType{TypeId::BOOLEAN};
+      expected_name = "bm25_match";
+    } else if (fn.func->name == "bm25_score" && score_tok_fn != nullptr) {
+      target_fn = score_tok_fn;
+      ret_type = LogicalType{TypeId::FLOAT8};
+      expected_name = "bm25_score";
+    } else {
+      return nullptr;
+    }
+
     auto matched = MatchBm25Call(&e, get_binding_to_col, /*inner_proj=*/nullptr,
-                                 "bm25_match");
+                                 expected_name);
     if (!matched.has_value()) {
-      return;
+      return nullptr;
     }
     const IndexCatalogEntry* idx =
         FindMatchingBm25Index(table, matched->col_indices, snapshot_read_ts);
-    if (idx != nullptr &&
-        idx->bm25_spec->tokenizer != TextTokenizerKind::STANDARD) {
+    if (idx == nullptr ||
+        idx->bm25_spec->tokenizer == TextTokenizerKind::STANDARD) {
+      return nullptr;
+    }
+    if (out_tok_fn != nullptr) {
+      *out_tok_fn = target_fn;
+    }
+    if (out_ret_type != nullptr) {
+      *out_ret_type = std::move(ret_type);
+    }
+    return idx;
+  };
+
+  bool needs_rewrite = false;
+  VisitBoundExpr(*pred, [&](const BoundExpr& e) {
+    if (!needs_rewrite && try_find_target_idx(e, nullptr, nullptr) != nullptr) {
       needs_rewrite = true;
     }
   });
@@ -739,25 +774,18 @@ void CollectAndConjuncts(const BoundExpr* expr,
 
   std::unique_ptr<BoundExpr> cloned = pred->Clone();
   TransformBoundExpr(cloned, [&](std::unique_ptr<BoundExpr>& node) {
-    if (node == nullptr || node->kind != BoundExprKind::SCALAR_FUNC) {
+    if (node == nullptr) {
       return VisitControl::CONTINUE;
     }
-    auto& fn = static_cast<BoundScalarFuncExpr&>(*node);
-    if (fn.func == nullptr || fn.func->name != "bm25_match") {
-      return VisitControl::CONTINUE;
-    }
-    auto matched = MatchBm25Call(node.get(), get_binding_to_col,
-                                 /*inner_proj=*/nullptr, "bm25_match");
-    if (!matched.has_value()) {
-      return VisitControl::CONTINUE;
-    }
+    const ScalarFunction* target_fn = nullptr;
+    LogicalType ret_type{TypeId::BOOLEAN};
     const IndexCatalogEntry* idx =
-        FindMatchingBm25Index(table, matched->col_indices, snapshot_read_ts);
-    if (idx == nullptr ||
-        idx->bm25_spec->tokenizer == TextTokenizerKind::STANDARD) {
+        try_find_target_idx(*node, &target_fn, &ret_type);
+    if (idx == nullptr || target_fn == nullptr) {
       return VisitControl::CONTINUE;
     }
 
+    auto& fn = static_cast<BoundScalarFuncExpr&>(*node);
     std::vector<std::unique_ptr<BoundExpr>> new_args;
     new_args.reserve(fn.args.size() + 1u);
     for (auto& a : fn.args) {
@@ -765,11 +793,31 @@ void CollectAndConjuncts(const BoundExpr* expr,
     }
     new_args.push_back(std::make_unique<BoundConstantExpr>(
         Value::MakeInt4(static_cast<int32_t>(idx->bm25_spec->tokenizer))));
-    node = std::make_unique<BoundScalarFuncExpr>(
-        tok_fn, LogicalType{TypeId::BOOLEAN}, std::move(new_args));
+    node = std::make_unique<BoundScalarFuncExpr>(target_fn, ret_type,
+                                                 std::move(new_args));
     return VisitControl::SKIP_CHILDREN;
   });
   return cloned;
+}
+
+[[nodiscard]] const LogicalGet* FindUnderlyingSingleGet(
+    const LogicalPlanNode* node) noexcept {
+  const LogicalPlanNode* cur = node;
+  while (cur != nullptr) {
+    if (cur->kind == LogicalPlanKind::GET) {
+      return static_cast<const LogicalGet*>(cur);
+    }
+    if ((cur->kind == LogicalPlanKind::FILTER ||
+         cur->kind == LogicalPlanKind::SORT ||
+         cur->kind == LogicalPlanKind::LIMIT ||
+         cur->kind == LogicalPlanKind::LOCK_ROWS) &&
+        cur->children.size() == 1u) {
+      cur = cur->children[0].get();
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
 }
 
 // Estimates combined selectivity strictly over `remaining_conjuncts` against
@@ -1309,6 +1357,25 @@ void CollectAndConjuncts(const BoundExpr* expr,
 }
 
 }  // namespace
+
+std::unique_ptr<BoundExpr> RewriteBm25CallsOverLogicalChild(
+    const BoundExpr* expr, const LogicalPlanNode* child,
+    uint64_t snapshot_read_ts) {
+  if (expr == nullptr || child == nullptr) {
+    return nullptr;
+  }
+  const LogicalGet* get = FindUnderlyingSingleGet(child);
+  if (get == nullptr || get->table == nullptr) {
+    return nullptr;
+  }
+  ankerl::unordered_dense::map<ColumnBinding, uint32_t> get_binding_to_col;
+  for (size_t i = 0;
+       i < get->bindings.size() && i < get->projected_col_indices.size(); ++i) {
+    get_binding_to_col.emplace(get->bindings[i], get->projected_col_indices[i]);
+  }
+  return RewriteBm25MatchForTableTokenizers(
+      expr, *get->table, get_binding_to_col, snapshot_read_ts);
+}
 
 // Unified leaf access-path search for `LogicalGet` (optionally wrapped by an
 // enclosing `LogicalFilter`). Competes up to four physical access paths under
@@ -2020,7 +2087,34 @@ Result<LoweredPlan> LowerSortNode(const LogicalSort& sort,
 
   out_props = DeriveSortProperties(child.value().props, sort.order_by);
 
-  auto order_by_res = LowerOrderByItems(sort.order_by, slots_res.value(), lctx);
+  std::vector<BoundOrderByItem> rewritten_order_by;
+  bool any_order_rewritten = false;
+  for (const BoundOrderByItem& item : sort.order_by) {
+    if (RewriteBm25CallsOverLogicalChild(
+            item.expr.get(), sort.children[0].get(),
+            lctx.opt_ctx.snapshot_read_ts) != nullptr) {
+      any_order_rewritten = true;
+      break;
+    }
+  }
+  const std::vector<BoundOrderByItem>* effective_order_by = &sort.order_by;
+  if (any_order_rewritten) {
+    rewritten_order_by.reserve(sort.order_by.size());
+    for (const BoundOrderByItem& item : sort.order_by) {
+      auto rw = RewriteBm25CallsOverLogicalChild(item.expr.get(),
+                                                 sort.children[0].get(),
+                                                 lctx.opt_ctx.snapshot_read_ts);
+      rewritten_order_by.push_back(BoundOrderByItem{
+          .expr = (rw != nullptr) ? std::move(rw) : item.expr->Clone(),
+          .is_desc = item.is_desc,
+          .nulls_first = item.nulls_first,
+      });
+    }
+    effective_order_by = &rewritten_order_by;
+  }
+
+  auto order_by_res =
+      LowerOrderByItems(*effective_order_by, slots_res.value(), lctx);
   if (!order_by_res.ok()) {
     return order_by_res.status();
   }
@@ -2209,8 +2303,35 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
       PhysicalProperties topn_props =
           DeriveSortProperties(sort_child.props, fused_sort->order_by);
 
+      std::vector<BoundOrderByItem> rewritten_topn_order;
+      bool any_topn_rewritten = false;
+      for (const BoundOrderByItem& item : fused_sort->order_by) {
+        if (RewriteBm25CallsOverLogicalChild(
+                item.expr.get(), fused_sort->children[0].get(),
+                lctx.opt_ctx.snapshot_read_ts) != nullptr) {
+          any_topn_rewritten = true;
+          break;
+        }
+      }
+      const std::vector<BoundOrderByItem>* eff_topn_order =
+          &fused_sort->order_by;
+      if (any_topn_rewritten) {
+        rewritten_topn_order.reserve(fused_sort->order_by.size());
+        for (const BoundOrderByItem& item : fused_sort->order_by) {
+          auto rw = RewriteBm25CallsOverLogicalChild(
+              item.expr.get(), fused_sort->children[0].get(),
+              lctx.opt_ctx.snapshot_read_ts);
+          rewritten_topn_order.push_back(BoundOrderByItem{
+              .expr = (rw != nullptr) ? std::move(rw) : item.expr->Clone(),
+              .is_desc = item.is_desc,
+              .nulls_first = item.nulls_first,
+          });
+        }
+        eff_topn_order = &rewritten_topn_order;
+      }
+
       auto order_by_res =
-          LowerOrderByItems(fused_sort->order_by, sort_slots_res.value(), lctx);
+          LowerOrderByItems(*eff_topn_order, sort_slots_res.value(), lctx);
       if (!order_by_res.ok()) {
         return order_by_res.status();
       }

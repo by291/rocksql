@@ -282,14 +282,17 @@ TokenizedDocument TokenizeDocumentFields(
     }
   }
 
-  // Ensure every posting's position list is strictly sorted (already true in
-  // single-pass tokenization, defended against duplicate CJK unigram/bigram
-  // edge cases).
+  // Ensure every posting's position list is strictly sorted and deduplicated
+  // (protects against duplicate identical positions from repetitive search-mode
+  // sub-words such as "一九九九年" -> "九九" emitted twice at `word_pos`).
   for (auto& [term, posting] : doc.postings) {
     (void)term;
     if (!std::is_sorted(posting.positions.begin(), posting.positions.end())) {
       std::sort(posting.positions.begin(), posting.positions.end());
     }
+    posting.positions.erase(
+        std::unique(posting.positions.begin(), posting.positions.end()),
+        posting.positions.end());
   }
 
   return doc;

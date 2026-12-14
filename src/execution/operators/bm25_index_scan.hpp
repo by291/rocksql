@@ -7,7 +7,8 @@
 // Declares `PhysicalBm25IndexScan`, the vectorized leaf `PhysicalSource`
 // executing `PhysicalBm25IndexScanNode`:
 //   - Evaluates the query expression once and parses it using the index's
-//     configured `TextTokenizerKind` (`standard`, `english`, or `simple`).
+//     configured `TextTokenizerKind` (`standard`, `english`, `simple`, or
+//     `jieba`).
 //   - Registers SSI range locks when running under `SERIALIZABLE` isolation.
 //   - Performs bounded `TextIndexManager::WaitForVisibleTs` catch-up (triggering
 //     single-flight cold-index reload when `EVICTED`).

@@ -836,9 +836,41 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
 
   // Collect all base-table column indices referenced by `select_list` up front
   // so `MatchUniquePointKey` can prefer covering unique secondary indexes.
+  bool has_non_standard_bm25 = false;
+  for (const IndexCatalogEntry& idx : base_ref.table->indexes) {
+    if (idx.IsBm25() && idx.created_commit_ts <= opt_ctx.snapshot_read_ts &&
+        idx.bm25_spec->tokenizer != TextTokenizerKind::STANDARD) {
+      has_non_standard_bm25 = true;
+      break;
+    }
+  }
+  auto contains_bm25_call = [](const BoundExpr* expr) -> bool {
+    if (expr == nullptr) {
+      return false;
+    }
+    bool found = false;
+    VisitBoundExpr(*expr, [&](const BoundExpr& e) {
+      if (found || e.kind != BoundExprKind::SCALAR_FUNC) {
+        return;
+      }
+      const auto& fn = static_cast<const BoundScalarFuncExpr&>(e);
+      if (fn.func != nullptr &&
+          (fn.func->name == "bm25_match" || fn.func->name == "bm25_score")) {
+        found = true;
+      }
+    });
+    return found;
+  };
+  if (has_non_standard_bm25 && contains_bm25_call(sel.where_expr.get())) {
+    return std::unique_ptr<PointPlan>{nullptr};
+  }
+
   std::vector<uint32_t> select_needed_cols;
   for (const BoundSelectItem& item : sel.select_list) {
     if (item.expr == nullptr || HasDisallowedPointExpr(item.expr.get())) {
+      return std::unique_ptr<PointPlan>{nullptr};
+    }
+    if (has_non_standard_bm25 && contains_bm25_call(item.expr.get())) {
       return std::unique_ptr<PointPlan>{nullptr};
     }
     if (!CollectReferencedTableCols(item.expr.get(), base_ref.table_index,

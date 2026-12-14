@@ -8,7 +8,8 @@
 //       * `bm25_match(c1 [, c2 ... c8], query) -> boolean`   (operator `@@@`)
 //       * `__bm25_match_tok(c1 [, ...], query, tok_id) -> boolean` (internal)
 //       * `bm25_score(c1 [, c2 ... c8], query) -> float8`
-//       * `bm25_snippet(text, query [, max_chars [, pre, post]]) -> text`
+//       * `__bm25_score_tok(c1 [, ...], query, tok_id) -> float8` (internal)
+//       * `bm25_snippet(text, query [, max_chars [, pre, post [, tok]]]) -> text`
 //   - Hybrid Reciprocal Rank Fusion (Vector + BM25):
 //       * `rrf_score(rank1, rank2 [, k := 60]) -> float8`
 //       * `rrf_score_weighted(rank1, w1, rank2, w2 [, k := 60]) -> float8`
@@ -139,8 +140,9 @@ Result<FunctionBindResult> ResolveVariadicBm25Text(
   };
 }
 
-Result<FunctionBindResult> ResolveBm25MatchTok(const ScalarFunction& /*self*/,
-                                               const FunctionBindInput& input) {
+template <TypeId ReturnId>
+Result<FunctionBindResult> ResolveBm25WithTok(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
   if (input.args.size() < 3u || input.args.size() > 10u) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                           "function {} expects 3 to 10 arguments, got {}",
@@ -170,7 +172,7 @@ Result<FunctionBindResult> ResolveBm25MatchTok(const ScalarFunction& /*self*/,
   }
 
   return FunctionBindResult{
-      .return_type = LogicalType{TypeId::BOOLEAN},
+      .return_type = LogicalType{ReturnId},
       .arg_actions = std::move(actions),
   };
 }
@@ -420,23 +422,29 @@ Status EvalBm25MatchTok(const LogicalType& return_type,
                             /*has_tok_arg=*/true);
 }
 
-Status EvalBm25Score(const LogicalType& /*return_type*/,
-                     const std::vector<Vector>& arg_vecs, bool all_const,
-                     size_t count, Vector* out,
-                     const FunctionContext* /*ctx*/) {
-  const size_t query_arg_idx = arg_vecs.size() - 1u;
+Status EvalBm25ScoreChunk(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, bool all_const,
+                          size_t count, Vector* out,
+                          const FunctionContext* /*ctx*/, bool has_tok_arg) {
+  const size_t n_args = arg_vecs.size();
+  const size_t query_arg_idx = has_tok_arg ? (n_args - 2u) : (n_args - 1u);
   const size_t field_count = query_arg_idx;
   const bool const_query =
-      (arg_vecs[query_arg_idx].vector_type() == VectorType::CONSTANT);
+      (arg_vecs[query_arg_idx].vector_type() == VectorType::CONSTANT) &&
+      (!has_tok_arg || arg_vecs.back().vector_type() == VectorType::CONSTANT);
 
   std::optional<text_query::ParsedBm25Query> cached_query;
+  TextTokenizerKind cached_tok = TextTokenizerKind::STANDARD;
   bool cached_query_null = false;
   if (const_query) {
     if (arg_vecs[query_arg_idx].IsNull(0)) {
       cached_query_null = true;
     } else {
+      if (has_tok_arg && !arg_vecs.back().IsNull(0)) {
+        cached_tok = DecodeTokenizerId(arg_vecs.back().GetInt4(0));
+      }
       cached_query = text_query::ParseBm25Query(
-          arg_vecs[query_arg_idx].GetText(0), TextTokenizerKind::STANDARD);
+          arg_vecs[query_arg_idx].GetText(0), cached_tok);
     }
   }
 
@@ -458,8 +466,8 @@ Status EvalBm25Score(const LogicalType& /*return_type*/,
                 ? std::nullopt
                 : std::optional<std::string_view>(arg_vecs[f].GetText(in_idx));
       }
-      const auto doc = text_query::TokenizeDocumentFields(
-          fields, {}, TextTokenizerKind::STANDARD);
+      const auto doc =
+          text_query::TokenizeDocumentFields(fields, {}, cached_tok);
       dst->SetFloat8(out_idx,
                      text_query::ScoreSingleDocBm25(doc, *cached_query));
       return;
@@ -469,8 +477,12 @@ Status EvalBm25Score(const LogicalType& /*return_type*/,
       dst->SetNull(out_idx);
       return;
     }
+    const TextTokenizerKind tok =
+        (has_tok_arg && !arg_vecs.back().IsNull(in_idx))
+            ? DecodeTokenizerId(arg_vecs.back().GetInt4(in_idx))
+            : TextTokenizerKind::STANDARD;
     const auto parsed = text_query::ParseBm25Query(
-        arg_vecs[query_arg_idx].GetText(in_idx), TextTokenizerKind::STANDARD);
+        arg_vecs[query_arg_idx].GetText(in_idx), tok);
     if (!parsed.has_positive_clause) {
       dst->SetFloat8(out_idx, 0.0);
       return;
@@ -481,8 +493,7 @@ Status EvalBm25Score(const LogicalType& /*return_type*/,
               ? std::nullopt
               : std::optional<std::string_view>(arg_vecs[f].GetText(in_idx));
     }
-    const auto doc = text_query::TokenizeDocumentFields(
-        fields, {}, TextTokenizerKind::STANDARD);
+    const auto doc = text_query::TokenizeDocumentFields(fields, {}, tok);
     dst->SetFloat8(out_idx, text_query::ScoreSingleDocBm25(doc, parsed));
   };
 
@@ -498,6 +509,20 @@ Status EvalBm25Score(const LogicalType& /*return_type*/,
     eval_one(i, out, i);
   }
   return Status::Ok();
+}
+
+Status EvalBm25Score(const LogicalType& return_type,
+                     const std::vector<Vector>& arg_vecs, bool all_const,
+                     size_t count, Vector* out, const FunctionContext* ctx) {
+  return EvalBm25ScoreChunk(return_type, arg_vecs, all_const, count, out, ctx,
+                            /*has_tok_arg=*/false);
+}
+
+Status EvalBm25ScoreTok(const LogicalType& return_type,
+                        const std::vector<Vector>& arg_vecs, bool all_const,
+                        size_t count, Vector* out, const FunctionContext* ctx) {
+  return EvalBm25ScoreChunk(return_type, arg_vecs, all_const, count, out, ctx,
+                            /*has_tok_arg=*/true);
 }
 
 Status EvalBm25SnippetRow(const LogicalType& /*return_type*/,
@@ -765,8 +790,9 @@ void RegisterFullTextBuiltins(FunctionRegistry& registry) {
   });
 
   // Internal tokenizer-bound matcher emitted by the physical optimizer on
-  // fallback (`SeqScan` / `B-Tree + Filter`) paths so `'english'` / `'simple'`
-  // BM25 indexes maintain 100% boolean plan invariance across all plans.
+  // fallback (`SeqScan` / `B-Tree + Filter` / `Projection`) paths so
+  // `'english'` / `'simple'` / `'jieba'` BM25 indexes maintain 100% plan
+  // invariance across all plans.
   registry.RegisterScalar(ScalarFunction{
       .name = "__bm25_match_tok",
       .explain_name = "bm25_match",
@@ -775,7 +801,7 @@ void RegisterFullTextBuiltins(FunctionRegistry& registry) {
       .max_args = 10,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintBm25MatchTok,
-      .resolve = &ResolveBm25MatchTok,
+      .resolve = &ResolveBm25WithTok<TypeId::BOOLEAN>,
       .eval = &EvalBm25MatchTok,
       .is_internal = true,
       .is_strict = false,
@@ -791,6 +817,23 @@ void RegisterFullTextBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintAllText,
       .resolve = &ResolveVariadicBm25Text<TypeId::FLOAT8>,
       .eval = &EvalBm25Score,
+      .is_strict = false,
+  });
+
+  // Internal tokenizer-bound scorer mirroring `__bm25_match_tok` so fallback
+  // `WHERE bm25_score(...)`, `ORDER BY bm25_score(...)`, and `SELECT`
+  // projections use the matching non-`STANDARD` BM25 index tokenizer.
+  registry.RegisterScalar(ScalarFunction{
+      .name = "__bm25_score_tok",
+      .explain_name = "bm25_score",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 10,
+      .volatility = FunctionVolatility::STABLE,
+      .arg_hint = &HintBm25MatchTok,
+      .resolve = &ResolveBm25WithTok<TypeId::FLOAT8>,
+      .eval = &EvalBm25ScoreTok,
+      .is_internal = true,
       .is_strict = false,
   });
 

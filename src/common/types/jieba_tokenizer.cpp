@@ -28,9 +28,12 @@ constexpr size_t kStateE = 1;  // End of multi-char word
 constexpr size_t kStateM = 2;  // Middle of multi-char word
 constexpr size_t kStateS = 3;  // Single-character word
 
-// Finite sentinel log-probability used for impossible HMM transitions and
-// unseen character emissions (avoids IEEE -inf arithmetic edge cases).
+// Finite sentinel log-probability used for impossible HMM start/transition
+// edges (avoids IEEE -inf arithmetic edge cases), and a strictly finite floor
+// for unseen character emissions (below the model's minimum -17.33f so rare or
+// CJK Extension-B codepoints never wipe out accumulated `prev_dp` scores).
 constexpr float kMinHmmLogProb = -1.0e30f;
+constexpr float kUnseenHmmEmitLogProb = -25.0f;
 
 // Transparent hash for zero-allocation `std::string_view` lookups into the
 // read-only prefix dictionary map.
@@ -169,19 +172,33 @@ class JiebaDictionary {
           return entry.codepoint < target;
         });
     if (it == table.end() || it->codepoint != cp) {
-      return kMinHmmLogProb;
+      return kUnseenHmmEmitLogProb;
     }
     return it->log_prob;
   }
 
  private:
+  void ClearOnError() noexcept {
+    prefix_map_.clear();
+    string_arena_.clear();
+    string_arena_.shrink_to_fit();
+    for (auto& tbl : hmm_emit_) {
+      tbl.clear();
+      tbl.shrink_to_fit();
+    }
+    word_count_ = 0;
+    loaded_ = false;
+  }
+
   void LoadEmbedded() {
     using namespace jieba_detail;
 
     const unsigned long long raw_sz =
         ZSTD_getFrameContentSize(kJiebaDictZstd, kJiebaDictZstdSize);
     if (raw_sz == ZSTD_CONTENTSIZE_ERROR ||
-        raw_sz == ZSTD_CONTENTSIZE_UNKNOWN || raw_sz < kJiebaDictHeaderBytes) {
+        raw_sz == ZSTD_CONTENTSIZE_UNKNOWN || raw_sz < kJiebaDictHeaderBytes ||
+        raw_sz > static_cast<unsigned long long>(
+                     std::numeric_limits<size_t>::max())) {
       return;
     }
 
@@ -211,14 +228,14 @@ class JiebaDictionary {
       return;
     }
 
-    // Validate exact payload bounds before reading any table slice.
-    size_t expected_remaining = static_cast<size_t>(arena_bytes) +
-                                static_cast<size_t>(n_words) * 5u +
-                                (4u + 16u) * sizeof(float);
+    // Validate exact payload bounds in `uint64_t` before reading any slice.
+    uint64_t expected_remaining = static_cast<uint64_t>(arena_bytes) +
+                                  static_cast<uint64_t>(n_words) * 5u +
+                                  static_cast<uint64_t>((4u + 16u) * 4u);
     for (uint32_t ec : emit_counts) {
-      expected_remaining += static_cast<size_t>(ec) * 8u;
+      expected_remaining += static_cast<uint64_t>(ec) * 8u;
     }
-    if (static_cast<size_t>(end - ptr) != expected_remaining) {
+    if (static_cast<uint64_t>(end - ptr) != expected_remaining) {
       return;
     }
 
@@ -242,11 +259,12 @@ class JiebaDictionary {
 
     for (uint32_t i = 0; i < n_words; ++i) {
       const size_t wlen = word_lens[i];
-      if (arena_off + wlen > string_arena_.size()) {
+      const uint32_t freq = ReadLeU32(word_freqs + static_cast<size_t>(i) * 4u);
+      if (wlen == 0u || freq == 0u || arena_off + wlen > string_arena_.size()) {
+        ClearOnError();
         return;
       }
 
-      const uint32_t freq = ReadLeU32(word_freqs + static_cast<size_t>(i) * 4u);
       float lp =
           static_cast<float>(std::log(static_cast<double>(freq)) - log_total);
       if (lp >= -1.0e-7f) {
@@ -276,6 +294,11 @@ class JiebaDictionary {
       }
     }
 
+    if (arena_off != string_arena_.size()) {
+      ClearOnError();
+      return;
+    }
+
     // Load HMM start & 4x4 transition probability matrices.
     for (size_t s = 0; s < kJiebaHmmStateCount; ++s) {
       hmm_start_[s] = ReadLeF32(ptr);
@@ -288,15 +311,23 @@ class JiebaDictionary {
       }
     }
 
-    // Load sorted per-state HMM emission tables.
+    // Load sorted per-state HMM emission tables and verify monotonic ordering
+    // required by `std::lower_bound`.
     for (size_t s = 0; s < kJiebaHmmStateCount; ++s) {
       const uint32_t ec = emit_counts[s];
       hmm_emit_[s].resize(ec);
       const uint8_t* cps_ptr = ptr;
       const uint8_t* probs_ptr = ptr + static_cast<size_t>(ec) * 4u;
+      uint32_t prev_cp = 0;
       for (uint32_t j = 0; j < ec; ++j) {
+        const uint32_t cp = ReadLeU32(cps_ptr + static_cast<size_t>(j) * 4u);
+        if (j > 0u && cp < prev_cp) {
+          ClearOnError();
+          return;
+        }
+        prev_cp = cp;
         hmm_emit_[s][j] = HmmEmitEntry{
-            .codepoint = ReadLeU32(cps_ptr + static_cast<size_t>(j) * 4u),
+            .codepoint = cp,
             .log_prob = ReadLeF32(probs_ptr + static_cast<size_t>(j) * 4u),
         };
       }
@@ -577,8 +608,13 @@ void EmitHanRun(std::string_view input, const JiebaDictionary& dict,
       const uint32_t sb = spans[oov_start].start_byte;
       const uint32_t eb = spans[oov_end - 1u].end_byte;
       if (dict.IsWord(input.substr(sb, eb - sb))) {
-        EmitHanWord(input, dict, spans, oov_start, oov_end, mode, next_pos,
-                    out);
+        // The DAG already evaluated this dictionary word and rejected it
+        // because individual single-character probabilities scored higher
+        // (e.g. "不在", "没了", "对了"): preserve the DAG's single-character
+        // split instead of merging or invoking HMM (matches upstream Jieba).
+        for (size_t k = oov_start; k < oov_end; ++k) {
+          EmitHanWord(input, dict, spans, k, k + 1u, mode, next_pos, out);
+        }
       } else {
         SegmentOovWithHmm(input, dict, spans, oov_start, oov_end, mode,
                           next_pos, out);

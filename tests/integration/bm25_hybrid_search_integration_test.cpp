@@ -1049,14 +1049,41 @@ TEST_F(Bm25HybridIntegrationTest,
   ASSERT_EQ(mayor_hits.rows.size(), 1u);
   EXPECT_EQ(mayor_hits.rows[0][0].GetInt4(), 1002);
 
-  // Verify `SeqScan` fallback (`__bm25_match_tok` rewrite) gives identical
-  // precision when `Bm25IndexScan` is bypassed via `OR id = -1`.
+  // Verify `SeqScan` fallback (`__bm25_match_tok` and `__bm25_score_tok`
+  // rewrites in filter, sort/TopN, and `SELECT` projection) gives 100%
+  // plan-invariant precision (zero `'市长'` false positive on id=1001!).
   QueryResult seq_mayor =
       ExecOk(*sess,
              "SELECT id FROM zh_news "
              "WHERE bm25_match(title, body, '市长') OR id = -1 ORDER BY id");
   ASSERT_EQ(seq_mayor.rows.size(), 1u);
   EXPECT_EQ(seq_mayor.rows[0][0].GetInt4(), 1002);
+
+  QueryResult score_filter =
+      ExecOk(*sess,
+             "SELECT id FROM zh_news WHERE bm25_score(title, body, '市长') > 0 "
+             "ORDER BY id");
+  ASSERT_EQ(score_filter.rows.size(), 1u);
+  EXPECT_EQ(score_filter.rows[0][0].GetInt4(), 1002);
+
+  QueryResult proj_check =
+      ExecOk(*sess,
+             "SELECT id, bm25_match(title, body, '市长'), "
+             "bm25_score(title, body, '市长') FROM zh_news WHERE id = 1001");
+  ASSERT_EQ(proj_check.rows.size(), 1u);
+  EXPECT_FALSE(proj_check.rows[0][1].GetBool());
+  EXPECT_DOUBLE_EQ(proj_check.rows[0][2].GetFloat8(), 0.0);
+
+  ExecOk(*sess, "SET enable_indexscan = off");
+  QueryResult noidx_score =
+      ExecOk(*sess,
+             "SELECT id, bm25_score(title, body, '市长') AS s FROM zh_news "
+             "ORDER BY s DESC, id ASC LIMIT 3");
+  ExecOk(*sess, "SET enable_indexscan = on");
+  ASSERT_EQ(noidx_score.rows.size(), 3u);
+  EXPECT_EQ(noidx_score.rows[0][0].GetInt4(), 1002);
+  EXPECT_GT(noidx_score.rows[0][1].GetFloat8(), 0.0);
+  EXPECT_DOUBLE_EQ(noidx_score.rows[1][1].GetFloat8(), 0.0);
 
   // 2. Search-mode sub-word recall ("长江", "大桥", "中华", "共和国") and
   //    exact multi-word phrase queries (`"南京市 长江大桥"`, `"中华人民共和国 成立"`).

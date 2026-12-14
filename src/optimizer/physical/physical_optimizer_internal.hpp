@@ -82,6 +82,15 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     std::optional<double> enclosing_limit_rows,
     const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
 
+// Rewrites `bm25_match(...)` and `bm25_score(...)` expressions referencing a
+// non-`STANDARD` BM25 index beneath `child` into internal tokenizer-pinned
+// `__bm25_match_tok` / `__bm25_score_tok` calls so `Projection`, `Sort`, and
+// `TopN` fallback paths preserve exact tokenizer plan invariance. Returns
+// `nullptr` when no rewrite is needed.
+[[nodiscard]] std::unique_ptr<BoundExpr> RewriteBm25CallsOverLogicalChild(
+    const BoundExpr* expr, const LogicalPlanNode* child,
+    uint64_t snapshot_read_ts);
+
 // Native Trigram (`USING trigram`) candidate builders for `LIKE`/`ILIKE`/
 // `~`/`~*` filter scans and `similarity()` filter / Top-K scans, defined in
 // `physical_trigram_candidates.cpp`.

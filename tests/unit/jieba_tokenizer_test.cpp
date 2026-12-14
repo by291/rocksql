@@ -67,6 +67,35 @@ TEST(JiebaTokenizerTest, DisambiguationEliminatesCrossWordFalsePositives) {
   EXPECT_TRUE(ContainsTerm(index_terms, "长江"));
   EXPECT_TRUE(ContainsTerm(index_terms, "大桥"));
   EXPECT_FALSE(ContainsTerm(index_terms, "市长"));
+
+  // DAG-rejected dictionary compounds (where P(c0)*P(c1) > P(c0c1), e.g.,
+  // "不在", "没了", "对了") must stay split into individual chars matching
+  // upstream Jieba rather than re-merging in `flush_oov`.
+  const std::vector<std::string> split_dag =
+      ExtractTerms("北京不在南方", TokenizeMode::QUERY);
+  ASSERT_EQ(split_dag.size(), 4u);
+  EXPECT_EQ(split_dag[0], "北京");
+  EXPECT_EQ(split_dag[1], "不");
+  EXPECT_EQ(split_dag[2], "在");
+  EXPECT_EQ(split_dag[3], "南方");
+
+  // Unseen CJK Extension-B character (`U+20000`) inside an OOV run must NOT
+  // wipe out accumulated HMM Viterbi scores for preceding characters.
+  const std::vector<std::string> ext_b =
+      ExtractTerms("小明\xF0\xA0\x80\x80", TokenizeMode::QUERY);
+  ASSERT_EQ(ext_b.size(), 2u);
+  EXPECT_EQ(ext_b[0], "小明");
+  EXPECT_EQ(ext_b[1], "\xF0\xA0\x80\x80");
+
+  // Repetitive compounds (`"一九九九年"` -> `"九九"` emitted twice at same
+  // `word_pos`) must deduplicate `positions` in `TokenizeDocumentFields`.
+  std::vector<std::optional<std::string_view>> rep_fields = {"一九九九年"};
+  const std::vector<float> rep_weights = {1.0f};
+  const auto rep_doc = text_query::TokenizeDocumentFields(
+      rep_fields, rep_weights, TextTokenizerKind::JIEBA);
+  const auto it_99 = rep_doc.postings.find("九九");
+  ASSERT_NE(it_99, rep_doc.postings.end());
+  EXPECT_EQ(it_99->second.positions.size(), 1u);
 }
 
 TEST(JiebaTokenizerTest, SearchModeSubwordsAndExactPhrasePositionAlignment) {

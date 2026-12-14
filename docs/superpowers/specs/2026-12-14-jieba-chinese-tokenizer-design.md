@@ -39,15 +39,15 @@ This feature adds a dictionary-backed Chinese word segmenter implementing the cl
 ### 3.1 Compact Embedded Binary Dictionary & Licensing
 
 - **Provenance & License**: Source dictionary (`jieba.dict.utf8`) and HMM model (`hmm_model.utf8`) come from upstream MIT-licensed Jieba (`fxsjy/jieba` / `yanyiwu/cppjieba`). Store full MIT license notice in `third_party/jieba/LICENSE` and a reproducible generator script `scripts/build_jieba_dict.py`.
-- **Pre-Compiled Binary Format (`RJBD` v1)** compressed with `zstd -19` into `src/common/types/jieba_dict_data.cpp` (`extern const uint8_t kJiebaDictZstd[]`, `kJiebaDictZstdSize`):
-  - **Header**: magic `"RJBD"` (4B), version `1` (u32), `word_count` (u32), `string_arena_bytes` (u32), `min_log_prob` (f32), `hmm_emit_counts[4]` (4 × u32).
+- **Pre-Compiled Binary Format (`RJBD` v1, columnar)** compressed with `zstd -19` into `src/common/types/jieba_dict_data.cpp` (`extern const uint8_t kJiebaDictZstd[]`, `kJiebaDictZstdSize`):
+  - **Header (40 bytes)**: magic `"RJBD"` (4B), version `1` (u32), `word_count` (u32), `string_arena_bytes` (u32), `total_freq` (u64), `hmm_emit_counts[4]` (4 × u32).
   - **Dictionary Table**:
-    - Flat concatenated UTF-8 word arena (`string_arena_bytes`) — single allocation on load!
-    - `word_count` fixed records `(uint32_t offset, uint16_t byte_len, float log_prob)` where `log_prob = log(freq / total_freq)` is precomputed offline.
+    - Flat concatenated UTF-8 word arena (`string_arena_bytes`, sorted lexicographically) — single allocation on load!
+    - Columnar `word_lens[word_count]` (`uint8_t`) and `word_freqs[word_count]` (`uint32_t`) — maximizes zstd compression (~1.49 MiB for all 348,982 words + HMM model) and computes `log(freq / total_freq)` on lazy load in ~2 ms.
     - At lazy load time, populates a single `ankerl::unordered_dense::map<std::string_view, float>` mapping every word to its `log_prob` (`< 0.0f`) and every strict UTF-8 prefix (not already a word) to `0.0f` (prefix sentinel). Memory stays compact (~15 MB) with zero per-word heap allocations.
   - **HMM Model Table**:
     - `start_prob[4]` (`float[4]`), `trans_prob[4][4]` (`float[4][4]`) for states `{B=0, E=1, M=2, S=3}`.
-    - For each state `s in 0..3`: sorted array of `EmitEntry{uint32_t codepoint, float log_prob}` queried via `std::lower_bound` (zero hash overhead, cache-friendly, ~150 KB uncompressed).
+    - For each state `s in 0..3`: columnar sorted `uint32_t codepoints[E_s]` + `float log_probs[E_s]` queried via `std::lower_bound` (zero hash overhead, cache-friendly, ~150 KB uncompressed).
 - **Lazy Thread-Safe Singleton**:
   - `const JiebaDictionary& GetJiebaDictionary()` uses a function-local `static` (`__cxa_guard`, guaranteed thread-safe in C++20) that calls `ZSTD_decompress` once on first use and validates the magic/bounds.
   - Read-only after init -> **100% lock-free concurrent tokenization** across all worker threads.

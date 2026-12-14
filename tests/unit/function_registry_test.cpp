@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 147 built-in scalar functions must be registered with valid metadata
+  // All 148 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 147u);
+  EXPECT_EQ(all.size(), 148u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -382,16 +382,20 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   }
   EXPECT_EQ(user_facing_count, 137u);
 
-  // Internal tokenizer-pinned BM25 helper must NOT be callable directly from
+  // Internal tokenizer-pinned BM25 helpers must NOT be callable directly from
   // user SQL.
-  auto internal_bm25 =
-      Parser::Parse("SELECT __bm25_match_tok('hello', 'hello', 1)");
-  ASSERT_TRUE(internal_bm25.ok());
-  ASSERT_EQ(internal_bm25.value().size(), 1u);
-  auto internal_bm25_bind = Binder::Bind(*internal_bm25.value()[0], catalog);
-  EXPECT_FALSE(internal_bm25_bind.ok());
-  EXPECT_EQ(internal_bm25_bind.status().sql_state(),
-            SqlState::UNDEFINED_FUNCTION);
+  for (std::string_view sql : {
+           "SELECT __bm25_match_tok('hello', 'hello', 1)",
+           "SELECT __bm25_score_tok('hello', 'hello', 3)",
+       }) {
+    auto internal_bm25 = Parser::Parse(sql);
+    ASSERT_TRUE(internal_bm25.ok());
+    ASSERT_EQ(internal_bm25.value().size(), 1u);
+    auto internal_bm25_bind = Binder::Bind(*internal_bm25.value()[0], catalog);
+    EXPECT_FALSE(internal_bm25_bind.ok());
+    EXPECT_EQ(internal_bm25_bind.status().sql_state(),
+              SqlState::UNDEFINED_FUNCTION);
+  }
 
   // Unknown functions parse syntactically and fail bind cleanly with 42883.
   auto unknown = Parser::Parse("SELECT stddev(1)");
