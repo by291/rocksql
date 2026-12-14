@@ -159,7 +159,6 @@ add_library(rocksql_common STATIC
   src/common/types/trigram_query.cpp
   src/common/types/vector_codec.cpp
   src/common/types/vector_ops.cpp
-  src/common/types/vector_quant.cpp
   src/common/vector/chunk_utils.cpp
   src/common/vector/data_chunk.cpp
   src/common/vector/row_layout.cpp
@@ -315,6 +314,7 @@ add_library(rocksql_execution STATIC
   src/vector_index/vector_delta_store.cpp
   src/vector_index/vector_index.cpp
   src/vector_index/vector_index_manager.cpp
+  src/vector_index/vector_quant.cpp
   # text_index
   src/text_index/bm25_format.cpp
   src/text_index/bm25_segment.cpp

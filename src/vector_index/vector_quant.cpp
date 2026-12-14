@@ -1,8 +1,8 @@
 // =============================================================================
-// common/types/vector_quant.cpp — FP16, Per-Vector SQ8 & 1-Bit BQ SIMD Kernels
+// vector_index/vector_quant.cpp — FP16, Per-Vector SQ8 & 1-Bit BQ SIMD Kernels
 // =============================================================================
 
-#include "common/types/vector_quant.hpp"
+#include "vector_index/vector_quant.hpp"
 
 #include <algorithm>
 #include <bit>

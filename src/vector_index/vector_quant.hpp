@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/vector_quant.hpp — FP16, Per-Vector SQ8 & 1-Bit BQ SIMD Kernels
+// vector_index/vector_quant.hpp — FP16, Per-Vector SQ8 & 1-Bit BQ SIMD Kernels
 // =============================================================================
 //
 // Implements index-level quantization encoders and architecture-dispatched SIMD

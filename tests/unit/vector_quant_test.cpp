@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "common/types/vector_ops.hpp"
-#include "common/types/vector_quant.hpp"
+#include "vector_index/vector_quant.hpp"
 
 namespace rocksql::vector_quant {
 namespace {

@@ -49,7 +49,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/types/vector_quant.hpp"
+#include "vector_index/vector_quant.hpp"
 
 namespace rocksql {
 
