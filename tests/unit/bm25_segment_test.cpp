@@ -15,11 +15,15 @@
 
 #include <gtest/gtest.h>
 
+#include "catalog/catalog_types.hpp"
+#include "runtime/memory_pool.hpp"
+#include "storage/row_codec.hpp"
 #include "text/text_query.hpp"
 #include "text/text_tokenizer.hpp"
 #include "text_index/bm25_format.hpp"
 #include "text_index/bm25_segment.hpp"
 #include "text_index/text_delta_store.hpp"
+#include "text_index/text_index.hpp"
 
 namespace rocksql {
 namespace {
@@ -738,6 +742,93 @@ TEST(Bm25SegmentTest, JiebaTokenizerSegmentSearchAndPersistenceRoundTrip) {
   EXPECT_EQ(loaded_seg.value().segment.tokenizer(), TextTokenizerKind::JIEBA);
 
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(Bm25SegmentTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 1;
+  tbl->schema_name = "public";
+  tbl->table_name = "docs";
+  tbl->schema_version = 1;
+  tbl->columns = {
+      ColumnDef(/*id=*/1, "id", LogicalType{TypeId::INT4},
+                /*is_nullable=*/false),
+      ColumnDef(/*id=*/2, "body", LogicalType{TypeId::TEXT},
+                /*is_nullable=*/true),
+  };
+
+  IndexCatalogEntry idx_entry(
+      /*iid=*/12, /*tid=*/1, "public", "idx_docs_bm25", false,
+      {IndexColumnDef{1, false}}, 1, false, IndexAccessMethod::BM25,
+      /*artifact_id=*/12,
+      std::make_shared<Bm25IndexSpec>(TextTokenizerKind::STANDARD, 1.2f, 0.75f,
+                                      std::vector<float>{1.0f}));
+
+  RootMemoryPool pool(/*limit_bytes=*/0);
+  Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, 1.2f, 0.75f, {1.0f});
+  auto seg0 = std::make_shared<Bm25Segment>(builder.Build());
+  TextIndex tidx(tbl, idx_entry, std::filesystem::temp_directory_path(), &pool,
+                 seg0, /*initial_applied_ts=*/1, /*initial_gen=*/1,
+                 /*initial_tracked_bytes=*/0, ChangeStream::Subscription{});
+  ASSERT_EQ(tidx.visible_ts(), 1u);
+
+  const std::vector<Value> row1 = {Value::MakeInt4(1),
+                                   Value::MakeText("standard document")};
+  const std::vector<Value> row2 = {Value::MakeInt4(2),
+                                   Value::MakeText("quantum_needle document")};
+
+  ChangeEvent ev1;
+  ev1.table_id = 1;
+  ev1.commit_ts = 10;
+  ev1.op = ChangeOp::PUT;
+  ev1.logical_pk = "pk_1";
+  ev1.row_payload = RowCodec::EncodeLiveRow(1, row1);
+
+  ChangeEvent ev2;
+  ev2.table_id = 1;
+  ev2.commit_ts = 10;
+  ev2.op = ChangeOp::PUT;
+  ev2.logical_pk = "pk_2";
+  ev2.row_payload = RowCodec::EncodeLiveRow(1, row2);
+
+  // Applying individual events of a multi-row transaction MUST NOT advance
+  // `visible_ts_` prematurely before the batch boundary completes.
+  ASSERT_TRUE(tidx.ApplySingleEvent(ev1).ok());
+  EXPECT_EQ(tidx.visible_ts(), 1u);
+  ASSERT_TRUE(tidx.ApplySingleEvent(ev2).ok());
+  EXPECT_EQ(tidx.visible_ts(), 1u);
+
+  ChangeEvent del_ev;
+  del_ev.table_id = 1;
+  del_ev.commit_ts = 12;
+  del_ev.op = ChangeOp::DELETE;
+  del_ev.logical_pk = "pk_1";
+  ASSERT_TRUE(tidx.ApplySingleEvent(del_ev).ok());
+  EXPECT_EQ(tidx.visible_ts(), 1u);
+
+  // Batch-boundary advance makes the full transaction visible atomically.
+  tidx.AdvanceVisibleTs(10);
+  EXPECT_EQ(tidx.visible_ts(), 10u);
+
+  const ParsedBm25Query q =
+      ParseBm25Query("quantum_needle", TextTokenizerKind::STANDARD);
+  const std::vector<uint64_t> zero_extra(q.unique_positive_terms.size(), 0);
+  TextIndexSearchSnapshot snap;
+  ASSERT_TRUE(tidx.SnapshotForSearch(/*read_ts=*/10, q,
+                                     /*ordered_by_score=*/true,
+                                     /*ryow_superseded_pks=*/nullptr,
+                                     /*ryow_extra_live_docs=*/0,
+                                     /*ryow_extra_weighted_len=*/0.0,
+                                     zero_extra, &snap));
+  ASSERT_EQ(snap.delta_matches.size(), 1u);
+  EXPECT_EQ(snap.delta_matches[0].logical_pk, "pk_2");
+
+  ChangeEvent trunc_ev;
+  trunc_ev.table_id = 1;
+  trunc_ev.commit_ts = 20;
+  trunc_ev.op = ChangeOp::TRUNCATE;
+  ASSERT_TRUE(tidx.ApplySingleEvent(trunc_ev).ok());
+  EXPECT_EQ(tidx.visible_ts(), 10u);
 }
 
 }  // namespace

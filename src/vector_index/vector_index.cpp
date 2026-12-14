@@ -240,9 +240,7 @@ Result<bool> VectorIndex::WaitForVisibleTs(
 }
 
 Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
-  const VectorIndexState st = state_.load(std::memory_order_acquire);
-  if (st == VectorIndexState::DROPPING || st == VectorIndexState::EVICTED ||
-      st == VectorIndexState::RELOADING) {
+  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
     return Status::Ok();
   }
 

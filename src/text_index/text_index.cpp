@@ -359,9 +359,7 @@ Result<bool> TextIndex::WaitForVisibleTs(uint64_t target_ts,
 }
 
 Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
-  const TextIndexState st = state_.load(std::memory_order_acquire);
-  if (st == TextIndexState::DROPPING || st == TextIndexState::EVICTED ||
-      st == TextIndexState::RELOADING) {
+  if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
     return Status::Ok();
   }
 

@@ -30,14 +30,8 @@
 
 namespace rocksql {
 
-class Catalog;
-class ColumnarManager;
-class CooperativeScheduler;
-class SessionRegistry;
-class TextIndexManager;
 class Transaction;
 class TxnManager;
-class VectorIndexManager;
 
 namespace ddl {
 

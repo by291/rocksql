@@ -2428,7 +2428,12 @@ def main() -> int:
         )
         found = sorted(set(retired_sidecar_re.findall(text)))
         if found:
-            retired_sidecar_hits.append(f"{rel}: {', '.join(found)}")
+            display_path = (
+                rel.relative_to(SRC_ROOT.parent)
+                if isinstance(rel, Path) and rel.is_absolute()
+                else rel
+            )
+            retired_sidecar_hits.append(f"{display_path}: {', '.join(found)}")
 
     if retired_sidecar_hits:
         failures.append(

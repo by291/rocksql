@@ -31,6 +31,7 @@
 #include "catalog/catalog_types.hpp"
 #include "common/types/vector_ops.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/row_codec.hpp"
 #include "vector_index/hnsw_format.hpp"
 #include "vector_index/hnsw_graph.hpp"
 #include "vector_index/vector_delta_store.hpp"
@@ -678,6 +679,91 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
 
   std::error_code ec;
   std::filesystem::remove_all(base_dir, ec);
+}
+
+TEST(HnswGraphTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 1;
+  tbl->schema_name = "public";
+  tbl->table_name = "docs";
+  tbl->schema_version = 1;
+  tbl->columns = {
+      ColumnDef(/*id=*/1, "id", LogicalType{TypeId::INT4},
+                /*is_nullable=*/false),
+      ColumnDef(/*id=*/2, "emb", LogicalType::Vector(3), /*is_nullable=*/true),
+  };
+
+  IndexCatalogEntry idx_entry(
+      /*iid=*/11, /*tid=*/1, "public", "idx_docs_vec", false,
+      {IndexColumnDef{1, false}}, 1, false, IndexAccessMethod::HNSW,
+      /*artifact_id=*/11,
+      std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8, 32,
+                                      VectorQuantization::NONE));
+
+  RootMemoryPool pool(/*limit_bytes=*/0);
+  auto g0 = std::make_shared<HnswGraph>(3, VectorDistanceMetric::L2, 8, 32);
+  VectorIndex vidx(tbl, idx_entry, /*dim=*/3,
+                   std::filesystem::temp_directory_path(), &pool, g0,
+                   /*initial_applied_ts=*/1, /*initial_gen=*/1,
+                   /*initial_tracked_bytes=*/0, ChangeStream::Subscription{});
+  ASSERT_EQ(vidx.visible_ts(), 1u);
+
+  auto pack_vec = [](float a, float b, float c) {
+    const float v[3] = {a, b, c};
+    return Value::MakeVector(
+        std::string(reinterpret_cast<const char*>(v), sizeof(v)), 3);
+  };
+  const std::vector<Value> row1 = {Value::MakeInt4(1),
+                                   pack_vec(1.0f, 0.0f, 0.0f)};
+  const std::vector<Value> row2 = {Value::MakeInt4(2),
+                                   pack_vec(1337.0f, 0.0f, 0.0f)};
+
+  ChangeEvent ev1;
+  ev1.table_id = 1;
+  ev1.commit_ts = 10;
+  ev1.op = ChangeOp::PUT;
+  ev1.logical_pk = "pk_1";
+  ev1.row_payload = RowCodec::EncodeLiveRow(1, row1);
+
+  ChangeEvent ev2;
+  ev2.table_id = 1;
+  ev2.commit_ts = 10;
+  ev2.op = ChangeOp::PUT;
+  ev2.logical_pk = "pk_2";
+  ev2.row_payload = RowCodec::EncodeLiveRow(1, row2);
+
+  // Applying individual events of a multi-row transaction MUST NOT advance
+  // `visible_ts_` prematurely before the batch boundary completes.
+  ASSERT_TRUE(vidx.ApplySingleEvent(ev1).ok());
+  EXPECT_EQ(vidx.visible_ts(), 1u);
+  ASSERT_TRUE(vidx.ApplySingleEvent(ev2).ok());
+  EXPECT_EQ(vidx.visible_ts(), 1u);
+
+  // DELETE and TRUNCATE events must also defer visibility advance to caller.
+  ChangeEvent del_ev;
+  del_ev.table_id = 1;
+  del_ev.commit_ts = 12;
+  del_ev.op = ChangeOp::DELETE;
+  del_ev.logical_pk = "pk_1";
+  ASSERT_TRUE(vidx.ApplySingleEvent(del_ev).ok());
+  EXPECT_EQ(vidx.visible_ts(), 1u);
+
+  // Batch-boundary advance makes the full transaction visible atomically.
+  vidx.AdvanceVisibleTs(10);
+  EXPECT_EQ(vidx.visible_ts(), 10u);
+
+  const float query[3] = {1337.0f, 0.0f, 0.0f};
+  VectorIndexSearchSnapshot snap;
+  ASSERT_TRUE(vidx.SnapshotForSearch(/*read_ts=*/10, query, &snap));
+  ASSERT_EQ(snap.delta_candidates.size(), 2u);
+  EXPECT_EQ(snap.delta_candidates[0].logical_pk, "pk_2");
+
+  ChangeEvent trunc_ev;
+  trunc_ev.table_id = 1;
+  trunc_ev.commit_ts = 20;
+  trunc_ev.op = ChangeOp::TRUNCATE;
+  ASSERT_TRUE(vidx.ApplySingleEvent(trunc_ev).ok());
+  EXPECT_EQ(vidx.visible_ts(), 10u);
 }
 
 }  // namespace

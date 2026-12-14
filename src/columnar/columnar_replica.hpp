@@ -196,8 +196,11 @@ class ColumnarReplica {
       const std::function<bool(uint64_t)>& has_table_writes_after,
       uint64_t delta_flush_bytes, const std::atomic<bool>* stop_flag = nullptr);
 
-  // Applies a single `ChangeEvent` directly (used by recovery tail replay and
-  // unit tests). Caller does NOT hold `mutate_mu_`.
+  // Applies a single `ChangeEvent` directly and advances `visible_ts_`
+  // immediately. Strictly for offline pre-registration callers (startup tail
+  // replay, prebuilt activation) and unit tests; live `SyncFromChangeStream()`
+  // always applies whole batches atomically via `ApplyEvents()`. Caller does
+  // NOT hold `mutate_mu_`.
   [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev);
 
   // Advances `visible_ts_` monotonically to at least `new_visible_ts` and wakes

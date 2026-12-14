@@ -221,7 +221,8 @@ void SidecarCoordinator::ActivatePrebuiltBackfill(
                    KV("artifact_id", pb.new_replica_id),
                    KV("msg", act_st.message()),
                    KV("falling_back_to_post_commit_build", true));
-          if (Status fb_st = vector_index_manager_->OnTableCommitted(table);
+          if (Status fb_st =
+                  vector_index_manager_->OnTableCommitted(table, commit_ts);
               !fb_st.ok()) {
             RSQL_LOG(OPS, WARN, "vector_index_fallback_build_failed",
                      KV("table_id", pb.table_id), KV("index_id", pb.index_id),
@@ -249,7 +250,8 @@ void SidecarCoordinator::ActivatePrebuiltBackfill(
                    KV("artifact_id", pb.new_replica_id),
                    KV("msg", act_st.message()),
                    KV("falling_back_to_post_commit_build", true));
-          if (Status fb_st = text_index_manager_->OnTableCommitted(table);
+          if (Status fb_st =
+                  text_index_manager_->OnTableCommitted(table, commit_ts);
               !fb_st.ok()) {
             RSQL_LOG(OPS, WARN, "text_index_fallback_build_failed",
                      KV("table_id", pb.table_id), KV("index_id", pb.index_id),

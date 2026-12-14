@@ -831,6 +831,7 @@ Status TextIndexManager::ActivatePrebuiltIndex(
   }
 
   RegisterIndex(std::move(tidx));
+  WakeSync();
   return Status::Ok();
 }
 
@@ -1176,6 +1177,9 @@ Status TextIndexManager::SyncOneIndex(const std::shared_ptr<TextIndex>& idx) {
             }
             if (idx->state() == TextIndexState::EVICTED) {
               idx->subscription().Close();
+              break;
+            }
+            if (idx->state() != TextIndexState::READY) {
               break;
             }
           }

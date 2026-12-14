@@ -168,6 +168,12 @@ Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
     // history across the online sidecar build.
     auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                            AccessMode::READ_ONLY);
+    if (backfill_txn == nullptr) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "CREATE INDEX USING {} failed to open snapshot "
+                            "transaction",
+                            am_name);
+    }
     struct BackfillTxnGuard {
       TxnManager* mgr = nullptr;
       std::unique_ptr<Transaction> t;
@@ -275,9 +281,17 @@ void PrebuiltSidecarBackfill::CleanupStagingDirNow() noexcept {
   std::filesystem::remove_all(staging_dir, ec);
   if (ec) {
     try {
-      RSQL_LOG(COLUMNAR, WARN, "columnar_staging_cleanup_failed",
-               KV("table_id", table_id), KV("replica_id", new_replica_id),
-               KV("dir", staging_dir), KV("msg", ec.message()));
+      if (kind == SidecarKind::COLUMNAR_REPLICA) {
+        RSQL_LOG(COLUMNAR, WARN, "sidecar_staging_cleanup_failed",
+                 KV("sidecar", SidecarKindName(kind)), KV("table_id", table_id),
+                 KV("artifact_id", new_replica_id), KV("dir", staging_dir),
+                 KV("msg", ec.message()));
+      } else {
+        RSQL_LOG(OPS, WARN, "sidecar_staging_cleanup_failed",
+                 KV("sidecar", SidecarKindName(kind)), KV("table_id", table_id),
+                 KV("artifact_id", new_replica_id), KV("dir", staging_dir),
+                 KV("msg", ec.message()));
+      }
     } catch (...) {}
   }
 }
@@ -347,8 +361,6 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
     auto& create_idx = static_cast<BoundCreateIndex&>(*bound_res.value());
 
-    // Online non-blocking `CREATE INDEX ... USING hnsw` lifecycle (autocommit
-    // only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit transaction blocks
     // Online non-blocking `CREATE INDEX ... USING hnsw | bm25 | trigram`
     // lifecycle (autocommit only under `SHARE_UPDATE_EXCLUSIVE`).
     if (create_idx.request.access_method == IndexAccessMethod::HNSW) {
