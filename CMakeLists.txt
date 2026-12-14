@@ -112,8 +112,8 @@ add_custom_target(rocksql_protos DEPENDS
 # real link, test, and third-party isolation boundaries:
 #
 #   rocksql_common        (src/common/;
-#                          PUBLIC: fmt, spdlog, xxHash, unordered_dense;
-#                          PRIVATE: simdjson, re2, lz4, zstd)
+#                          PUBLIC: fmt, xxHash, unordered_dense;
+#                          PRIVATE: spdlog, simdjson, re2, lz4, zstd)
 #     └── rocksql_storage (src/storage/ + src/txn/ + src/catalog/;
 #                          PRIVATE: RocksDB, protobuf)
 #           └── rocksql_core (src/function/ + src/plan/)
@@ -177,10 +177,10 @@ target_compile_options(rocksql_common PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_common
   PUBLIC
     fmt::fmt
-    spdlog::spdlog
     xxHash::xxhash
     unordered_dense::unordered_dense
   PRIVATE
+    spdlog::spdlog
     simdjson::simdjson
     re2::re2
     lz4::lz4

@@ -104,6 +104,51 @@ struct ActiveSinkConfig {
   uint32_t flush_interval_sec = 2;
 };
 
+// Lossless internal conversions between RockSQL `LogLevel` and
+// `spdlog::level::level_enum`, kept strictly private to `logging.cpp` so no
+// downstream translation unit ever includes `<spdlog/...>`.
+[[nodiscard]] constexpr LogLevel ToLogLevel(
+    spdlog::level::level_enum lvl) noexcept {
+  switch (lvl) {
+    case spdlog::level::trace:
+      return LogLevel::TRACE;
+    case spdlog::level::debug:
+      return LogLevel::DEBUG;
+    case spdlog::level::info:
+      return LogLevel::INFO;
+    case spdlog::level::warn:
+      return LogLevel::WARN;
+    case spdlog::level::err:
+      return LogLevel::ERROR;
+    case spdlog::level::critical:
+      return LogLevel::CRITICAL;
+    case spdlog::level::off:
+    default:
+      return LogLevel::OFF;
+  }
+}
+
+[[nodiscard]] constexpr spdlog::level::level_enum ToSpdlogLevel(
+    LogLevel lvl) noexcept {
+  switch (lvl) {
+    case LogLevel::TRACE:
+      return spdlog::level::trace;
+    case LogLevel::DEBUG:
+      return spdlog::level::debug;
+    case LogLevel::INFO:
+      return spdlog::level::info;
+    case LogLevel::WARN:
+      return spdlog::level::warn;
+    case LogLevel::ERROR:
+      return spdlog::level::err;
+    case LogLevel::CRITICAL:
+      return spdlog::level::critical;
+    case LogLevel::OFF:
+    default:
+      return spdlog::level::off;
+  }
+}
+
 // Active logging runtime replaced atomically under `g_runtime_mu` by
 // `InitLogging()` / `ReopenLogFile()` / `ShutdownLogging()`. Readers copy the
 // `shared_ptr` under `g_runtime_mu` and immediately unlock before formatting
@@ -484,7 +529,7 @@ const char* LogFormatName(LogFormat format) noexcept {
   }
 }
 
-Result<spdlog::level::level_enum> ParseLogLevel(std::string_view level_str) {
+Result<LogLevel> ParseLogLevel(std::string_view level_str) {
   const std::string_view trimmed = TrimAsciiWhitespace(level_str);
   std::string lower;
   lower.reserve(trimmed.size());
@@ -493,25 +538,25 @@ Result<spdlog::level::level_enum> ParseLogLevel(std::string_view level_str) {
   }
 
   if (lower == "trace") {
-    return spdlog::level::trace;
+    return LogLevel::TRACE;
   }
   if (lower == "debug") {
-    return spdlog::level::debug;
+    return LogLevel::DEBUG;
   }
   if (lower == "info") {
-    return spdlog::level::info;
+    return LogLevel::INFO;
   }
   if (lower == "warn" || lower == "warning") {
-    return spdlog::level::warn;
+    return LogLevel::WARN;
   }
   if (lower == "error" || lower == "err") {
-    return spdlog::level::err;
+    return LogLevel::ERROR;
   }
   if (lower == "critical" || lower == "crit") {
-    return spdlog::level::critical;
+    return LogLevel::CRITICAL;
   }
   if (lower == "off") {
-    return spdlog::level::off;
+    return LogLevel::OFF;
   }
 
   return Status::Errorf(SqlState::INVALID_TEXT_REPRESENTATION,
@@ -638,7 +683,7 @@ Result<std::vector<ComponentLevelOverride>> ParseComponentLogLevels(
                               "invalid level '{}' for log component '{}'",
                               lvl_part, comp_part);
       }
-      ov.level = ToLogLevel(lvl_res.value());
+      ov.level = lvl_res.value();
     }
 
     overrides.push_back(ov);
@@ -859,7 +904,7 @@ Status InitLogging(const LogConfig& config) {
   if (!level_res.ok()) {
     return level_res.status();
   }
-  const LogLevel global_level = ToLogLevel(level_res.value());
+  const LogLevel global_level = level_res.value();
 
   auto overrides_res = ParseComponentLogLevels(config.component_levels);
   if (!overrides_res.ok()) {

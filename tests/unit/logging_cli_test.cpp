@@ -445,14 +445,14 @@ TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
 // -----------------------------------------------------------------------------
 
 TEST(LoggingTest, ParsesLogLevelsCaseInsensitively) {
-  EXPECT_EQ(ParseLogLevel("TRACE").value(), spdlog::level::trace);
-  EXPECT_EQ(ParseLogLevel("debug").value(), spdlog::level::debug);
-  EXPECT_EQ(ParseLogLevel("Info").value(), spdlog::level::info);
-  EXPECT_EQ(ParseLogLevel("WARN").value(), spdlog::level::warn);
-  EXPECT_EQ(ParseLogLevel("warning").value(), spdlog::level::warn);
-  EXPECT_EQ(ParseLogLevel("ERROR").value(), spdlog::level::err);
-  EXPECT_EQ(ParseLogLevel("err").value(), spdlog::level::err);
-  EXPECT_EQ(ParseLogLevel("OFF").value(), spdlog::level::off);
+  EXPECT_EQ(ParseLogLevel("TRACE").value(), LogLevel::TRACE);
+  EXPECT_EQ(ParseLogLevel("debug").value(), LogLevel::DEBUG);
+  EXPECT_EQ(ParseLogLevel("Info").value(), LogLevel::INFO);
+  EXPECT_EQ(ParseLogLevel("WARN").value(), LogLevel::WARN);
+  EXPECT_EQ(ParseLogLevel("warning").value(), LogLevel::WARN);
+  EXPECT_EQ(ParseLogLevel("ERROR").value(), LogLevel::ERROR);
+  EXPECT_EQ(ParseLogLevel("err").value(), LogLevel::ERROR);
+  EXPECT_EQ(ParseLogLevel("OFF").value(), LogLevel::OFF);
 
   auto bad = ParseLogLevel("verbose");
   EXPECT_FALSE(bad.ok());
@@ -1568,8 +1568,8 @@ TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
 // -----------------------------------------------------------------------------
 
 TEST(LoggingV2Test, ParsesLogCompFormatAndComponentOverrides) {
-  EXPECT_EQ(ParseLogLevel("CRITICAL").value(), spdlog::level::critical);
-  EXPECT_EQ(ParseLogLevel("crit").value(), spdlog::level::critical);
+  EXPECT_EQ(ParseLogLevel("CRITICAL").value(), LogLevel::CRITICAL);
+  EXPECT_EQ(ParseLogLevel("crit").value(), LogLevel::CRITICAL);
 
   EXPECT_EQ(ParseLogComp("OPS").value(), LogComp::OPS);
   EXPECT_EQ(ParseLogComp("audit").value(), LogComp::AUDIT);

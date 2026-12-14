@@ -1688,7 +1688,7 @@ def main() -> int:
     #        exact `src/`-relative header in `known_headers` (or generated
     #        Protobuf headers) so relative includes like `"../types/value.hpp"`
     #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
-    #      - `<spdlog/...>` is confined strictly to `common/logging.{hpp,cpp}`.
+    #      - `<spdlog/...>` is confined strictly to `common/logging.cpp`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
     #        `common/spill_io_helpers.cpp` and `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
@@ -1706,7 +1706,6 @@ def main() -> int:
                 non_canonical_local_incs.append(f"src/{rel} -> \"{inc}\"")
 
     spdlog_header_allowlist = {
-        "common/logging.hpp",
         "common/logging.cpp",
     }
     lz4_zstd_allowlist = {

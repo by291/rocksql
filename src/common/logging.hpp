@@ -25,13 +25,13 @@
 //     and hermetic in-memory test capture (`ScopedLogCapture`).
 //
 // Layering Invariant:
-//   Must NEVER include `cooperative_scheduler.hpp`, `<spdlog/spdlog.h>`, or
-//   any higher domain module header so all 214+ translation units compile fast
-//   and cleanly with zero cycles.
+//   Must NEVER include `cooperative_scheduler.hpp`, any `<spdlog/...>` header,
+//   or any higher domain module header so all 270+ translation units compile
+//   fast and cleanly with zero cycles (`spdlog::spdlog` is strictly `PRIVATE`
+//   to `rocksql_common` and confined to `src/common/logging.cpp`).
 // =============================================================================
 
 #include <fmt/format.h>
-#include <spdlog/common.h>
 
 #include <array>
 #include <atomic>
@@ -105,49 +105,6 @@ struct ComponentLevelOverride {
 [[nodiscard]] const char* LogCompName(LogComp comp) noexcept;
 [[nodiscard]] const char* LogLevelName(LogLevel level) noexcept;
 [[nodiscard]] const char* LogFormatName(LogFormat format) noexcept;
-
-// Lossless conversions between RockSQL `LogLevel` and `spdlog::level_enum`.
-[[nodiscard]] constexpr LogLevel ToLogLevel(
-    spdlog::level::level_enum lvl) noexcept {
-  switch (lvl) {
-    case spdlog::level::trace:
-      return LogLevel::TRACE;
-    case spdlog::level::debug:
-      return LogLevel::DEBUG;
-    case spdlog::level::info:
-      return LogLevel::INFO;
-    case spdlog::level::warn:
-      return LogLevel::WARN;
-    case spdlog::level::err:
-      return LogLevel::ERROR;
-    case spdlog::level::critical:
-      return LogLevel::CRITICAL;
-    case spdlog::level::off:
-    default:
-      return LogLevel::OFF;
-  }
-}
-
-[[nodiscard]] constexpr spdlog::level::level_enum ToSpdlogLevel(
-    LogLevel lvl) noexcept {
-  switch (lvl) {
-    case LogLevel::TRACE:
-      return spdlog::level::trace;
-    case LogLevel::DEBUG:
-      return spdlog::level::debug;
-    case LogLevel::INFO:
-      return spdlog::level::info;
-    case LogLevel::WARN:
-      return spdlog::level::warn;
-    case LogLevel::ERROR:
-      return spdlog::level::err;
-    case LogLevel::CRITICAL:
-      return spdlog::level::critical;
-    case LogLevel::OFF:
-    default:
-      return spdlog::level::off;
-  }
-}
 
 // Classifies every PostgreSQL SQLSTATE into its canonical server log severity.
 //
@@ -257,10 +214,8 @@ struct ComponentLevelOverride {
 }
 
 // Parses a textual severity name (case-insensitive: `trace`, `debug`, `info`,
-// `warn`/`warning`, `error`/`err`, `critical`/`crit`, `off`) into
-// `spdlog::level::level_enum`.
-[[nodiscard]] Result<spdlog::level::level_enum> ParseLogLevel(
-    std::string_view level_str);
+// `warn`/`warning`, `error`/`err`, `critical`/`crit`, `off`) into `LogLevel`.
+[[nodiscard]] Result<LogLevel> ParseLogLevel(std::string_view level_str);
 
 // Parses a component name (`ops`, `audit`, `sql`, `storage`, `txn`, `columnar`,
 // `governance`, `exec`, `optimizer`, case-insensitive).

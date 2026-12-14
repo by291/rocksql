@@ -727,7 +727,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
               target);
         }
         const LogLevel old_level = GetGlobalLogLevel();
-        const LogLevel new_level = ToLogLevel(parsed.value());
+        const LogLevel new_level = parsed.value();
         SetGlobalLogLevel(new_level);
         RSQL_LOG(AUDIT, INFO, "guc_log_level_changed",
                  KV("old_level", LogLevelName(old_level)),
