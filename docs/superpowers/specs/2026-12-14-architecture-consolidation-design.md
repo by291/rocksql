@@ -50,7 +50,7 @@ Although the coarse compile-time firewalls in `scripts/check_layer_deps.py` rema
 ### Goals
 - **Eliminate active bug drift & structural duplication across Sidecar engines**: Fix `VectorIndexManager`'s missing `sync_requested_` Dekker wakeup and `OnTableCommitted(commit_ts)`, then extract a shared `SidecarSyncDriver` + `SidecarEngine` + `SidecarCoordinator` + `SidecarDdlOp` + `SidecarScanHelper` so future fixes apply once.
 - **Unify 4-AM Index Metadata & Lifecycle**: Replace 3 parallel `std::optional<*Spec>` fields on `IndexCatalogEntry` with `std::variant` (`IndexSpec`) and introduce a static `IndexAmDescriptor` table (`src/catalog/index_am.{hpp,cpp}`) governing AM properties, formatting, artifact extraction, and DDL/catalog dispatch.
-- **Re-establish clean `src/common/` boundaries**: Split `src/common/` into 4 cohesive, strictly acyclic top-level modules — `src/common/` (pure foundation: `base/`, `types/`, `obs/`, `vector/`, zero loose root files), `src/runtime/` (memory/spill/scheduler/budget/sidecar base), `src/text_analysis/` (tokenizers, Jieba + generated dict asset, BM25/Trigram query compilers), and `src/notify/` (`NotificationBroker`) — and relocate `vector_quant` into `src/vector_index/`.
+- **Re-establish clean `src/common/` boundaries**: Split `src/common/` into 4 cohesive, strictly acyclic top-level modules — `src/common/` (pure foundation: `base/`, `types/`, `obs/`, `vector/`, zero loose root files), `src/runtime/` (memory/spill/scheduler/budget/tuple-store/sidecar base), `src/text/` (tokenizers, Jieba + generated dict asset, BM25/Trigram query compilers), and `src/notify/` (`NotificationBroker`) — and relocate `vector_quant` into `src/vector_index/`.
 - **Decompose `Session` into a thin facade + 4 cohesive layers**: Shrink `session.hpp` to a ~250–350 LOC facade while preserving 100% of its public API for `PgConnection` and tests, delegating internals to `SessionTxnController`, `ExtendedQueryRegistry`, `QueryStreamRunner`, and `SessionCopyCoordinator`.
 - **Tighten compile-time firewalls**: Drop `txn/lock_manager.hpp` & `txn/ssi_manager.hpp` fan-in from 19.3% to ≤ 5% (ratchet ceiling to `8.0%`), drop `text_tokenizer.hpp` fan-in from 71.5% to ≤ 8.0% (decoupling both `catalog_types.hpp` and `plan/physical_plan.hpp`), remove `<spdlog/common.h>` from `logging.hpp` to make `spdlog::spdlog` truly `PRIVATE` on `rocksql_common`, and isolate `jieba_dict_data.cpp` from `clang-tidy` and TU-size noise.
 - **Zero 2,500-LOC warnings & clean naming**: Split all oversized and threshold god files (`live_tables`, `parse_stmt`, `bind_ddl`, `constraint_rewrites`, `physical_scan_candidates`, `bm25_segment`, `pg_connection`).
@@ -76,7 +76,7 @@ Although the coarse compile-time firewalls in `scripts/check_layer_deps.py` rema
    - `RocksDB` `PRIVATE` to `rocksql_storage` (`storage/{rocks_engine*,storage_perf}.cpp`).
    - `Protobuf` `PRIVATE` to `rocksql_storage` (`catalog/catalog_codec.cpp`) and `rocksql_execution` (`columnar/{pax_encoder,columnar_manifest}.cpp`), retaining `PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` for ASan compatibility.
    - `spdlog` upgraded to `PRIVATE` on `rocksql_common` (`common/obs/logging.cpp` only).
-   - `simdjson` confined to `common/types/jsonb_codec.cpp`; `re2` confined to `common/base/text_utils.cpp` and `text_analysis/trigram_query.cpp`; `lz4` confined to `runtime/spill_*` and `columnar/pax_*`; `zstd` confined to `runtime/spill_*`, `text_analysis/jieba_tokenizer.cpp`, and `columnar/pax_*`; `libpg-query` confined to `src/parser/`; `asio` confined to `src/server/wire/` async files; `libzip`/`expat`/`zlib` confined to `src/server/copy/copy_xlsx.cpp`.
+   - `simdjson` confined to `common/types/jsonb_codec.cpp`; `re2` confined to `common/base/text_utils.cpp`; `lz4` confined to `runtime/spill_*` and `columnar/pax_*`; `zstd` confined to `runtime/spill_*`, `text/jieba_tokenizer.cpp`, and `columnar/pax_*`; `libpg-query` confined to `src/parser/`; `asio` confined to `src/server/wire/` async files; `libzip`/`expat`/`zlib` confined to `src/server/copy/copy_xlsx.cpp`.
 3. **Backward-Compatible Persistent Metadata**: Existing `catalog.proto` field numbers (`columnar_replica_ids`, `vector_artifact_ids`, `text_artifact_ids` on `DeferredDropProto` and `hnsw_spec`/`bm25_spec`/`trigram_spec` on `IndexProto`) are preserved on the wire/disk; `CatalogCodec` translates between them and the unified C++ `IndexSpec` variant and `RetiredSidecarArtifact` vector transparently.
 4. **Phased Green Gate**: Every phase lands as a self-contained green commit where:
    - `python3 scripts/check_layer_deps.py` passes with 0 errors (and 0 warnings once Phase 2 completes),
@@ -98,7 +98,7 @@ Everything in A plus `IndexSpec`/`IndexAmDescriptor`, `SidecarScanHelper`, and e
 
 ### Approach C: Full Structural Consolidation *(Selected)*
 Combines Approach B+ with:
-1. **Decomposing `src/common/`** into 4 clean, acyclic top-level modules (`src/common/`, `src/runtime/`, `src/text_analysis/`, `src/notify/`) + relocating `vector_quant` into `src/vector_index/`.
+1. **Decomposing `src/common/`** into 4 clean, acyclic top-level modules (`src/common/`, `src/runtime/`, `src/text/`, `src/notify/`) + relocating `vector_quant` into `src/vector_index/`.
 2. **Multi-layer `Session` decomposition** into a thin facade + 4 focused collaborators (`SessionTxnController`, `ExtendedQueryRegistry`, `QueryStreamRunner`, `SessionCopyCoordinator`) + splitting `pg_connection.cpp`.
 3. **Full 4-AM Index & Sidecar Unification** (`IndexSpec` variant, `IndexAmDescriptor`, `SidecarDdlOp`, `SidecarSyncDriver`, `SidecarEngine`, `SidecarCoordinator`, `SidecarScanHelper`).
 4. **Complete god-file decomposition**, `check_layer_deps.py` modularization, and full documentation sync.
@@ -114,7 +114,7 @@ Combines Approach B+ with:
 CMake Library         Logical Modules under src/ (0 SCCs enforced by check_layer_deps.py)
 ─────────────────────────────────────────────────────────────────────────────────────────
 1. rocksql_common     • src/common/         (base/ -> types/ -> obs/ [incl. blocking_wait_scope] -> vector/ [Vector, DataChunk, ValidityMask, TypeTraits, ChunkUtils]; ZERO root files, ZERO outgoing module deps)
-                      • src/text_analysis/  (tokenizers, Jieba + assets/, BM25 & Trigram query engines + lightweight trigram_dnf.hpp)
+                      • src/text/           (tokenizers, Jieba + assets/, BM25 & Trigram query engines + lightweight trigram_dnf.hpp)
                       • src/notify/         (NotificationBroker, NotifyMailbox, SessionNotifyState)
                       • src/runtime/        (memory_pool, spill_*, cooperative_scheduler, workload_budget,
                                              tuple_data_collection, row_layout*, hash_table,
@@ -144,19 +144,19 @@ CMake Library         Logical Modules under src/ (0 SCCs enforced by check_layer
 | Module | Allowed Internal Module Dependencies | Forbidden |
 |---|---|---|
 | `common` | *(none)* — internal 4-tier DAG `base -> types -> obs -> vector` | All other modules |
-| `text_analysis` | `common/base`, `common/obs` (only if logging needed; zero `common/types/value.hpp`) | `runtime`, `notify`, all domain modules |
-| `notify` | `common/base`, `common/obs` | `text_analysis`, `runtime`, all domain modules |
-| `runtime` | `common` (`base`, `types`, `obs`, `vector`) | `text_analysis`, `notify`, all domain modules |
-| `catalog` | `common`, `runtime`, `storage`, `txn` | **`text_analysis`**, `notify`, all upper modules |
-| `vector_index` | `common`, `runtime`, `storage`, `txn`, `catalog` | `columnar`, `text_index`, `text_analysis`, `notify`, upper modules, `rocks_engine.hpp` |
-| `text_index` | `common`, `runtime`, `text_analysis`, `storage`, `txn`, `catalog` | `columnar`, `vector_index`, `notify`, upper modules, `rocks_engine.hpp` |
+| `text` | `common/base` only (zero `common/types`, `common/obs`, `common/vector`) | `runtime`, `notify`, all domain modules |
+| `notify` | `common/base`, `common/obs` | `text`, `runtime`, all domain modules |
+| `runtime` | `common` (`base`, `types`, `obs`, `vector`) | `text`, `notify`, all domain modules |
+| `catalog` | `common`, `runtime`, `storage`, `txn` | **`text`**, `notify`, all upper modules |
+| `vector_index` | `common`, `runtime`, `storage`, `txn`, `catalog` | `columnar`, `text_index`, `text`, `notify`, upper modules, `rocks_engine.hpp` |
+| `text_index` | `common`, `runtime`, `text`, `storage`, `txn`, `catalog` | `columnar`, `vector_index`, `notify`, upper modules, `rocks_engine.hpp` |
 
 **Concrete `src/common/` File Relocations** *(Builder-check calls)*:
 - `common/{logging,flight_recorder,session_activity,engine_telemetry,blocking_wait_scope}.*` → `common/obs/` (`blocking_wait_scope` has stdlib-only dependencies and is already used by `session_activity.cpp`; placing it in `common/obs/` avoids a `common <-> runtime` cycle)
 - `common/{memory_pool,spill_engine,spill_stream,spill_io_helpers,spill_internal,sorted_spill_file,cooperative_scheduler,scheduler_workers,scheduler_internal,workload_budget}.*` → `src/runtime/`
 - `common/vector/{tuple_data_collection,row_layout,row_layout_codec,tuple_data_internal,hash_table}.*` → `src/runtime/` (these `OperatorMemoryPool`-managed containers depend on `memory_pool.hpp` and are consumed exclusively by `execution/`; moving them to `src/runtime/` keeps `common/` a pure 0-outgoing-dependency leaf while leaving `common/vector/{vector,data_chunk,chunk_utils,type_traits,validity_mask}` clean and cycle-free)
-- `common/types/{text_tokenizer,jieba_tokenizer,text_query,trigram_query}.*` → `src/text_analysis/` (plus extract the 18-line `TrigramBranch`/`TrigramDnfQuery` PODs into `src/text_analysis/trigram_dnf.hpp` with zero `text_query`/`text_tokenizer` includes)
-- `common/types/jieba_dict_data.{hpp,cpp}` → `src/text_analysis/assets/jieba_dict_data.{hpp,cpp}` (with `SKIP_LINTING ON`, `-w`, excluded from `tidy` regex and 2,500-LOC warning; `scripts/build_jieba_dict.py` updated to emit to this path)
+- `common/types/{text_tokenizer,jieba_tokenizer,text_query,trigram_query}.*` and `trigram_dnf.hpp` → `src/text/`
+- `common/types/jieba_dict_data.{hpp,cpp}` → `src/text/assets/jieba_dict_data.{hpp,cpp}` (with `SKIP_LINTING ON`, `-w`, excluded from `tidy` regex and 2,500-LOC warning; `scripts/build_jieba_dict.py` updated to emit to this path)
 - `common/notification_broker.{hpp,cpp}` → `src/notify/notification_broker.{hpp,cpp}`
 - `common/types/vector_quant.{hpp,cpp}` → `src/vector_index/vector_quant.{hpp,cpp}`
 - Result: **zero loose files in `src/common/` root**, strict **0-SCC** acyclicity (`common -> runtime`, never `common <- runtime`), and `src/common/` drops from 89 files / 119.9k LOC to ~30 files / ~11k LOC.
@@ -175,8 +175,8 @@ CMake Library         Logical Modules under src/ (0 SCCs enforced by check_layer
    - Expected effect: transitive fan-in of `txn/lock_manager.hpp` and `txn/ssi_manager.hpp` drops from **53/274 (19.3%) → ≤ 8/274 (~3%)**; tighten `check_layer_deps.py` ceiling from `20.0%` to `8.0%`.
 3. **Break `catalog_types.hpp` & `plan/physical_plan.hpp` → `text_tokenizer.hpp` Fan-In (71.5% → ~6.5%)** *(Builder-check call)*:
    - Move `enum class TextTokenizerKind : uint8_t` (and `constexpr TextTokenizerName(TextTokenizerKind)`) plus `enum class SidecarKind : uint8_t` and `enum class IndexAccessMethod : uint8_t` into `common/base/sql_enums.hpp` (or a dedicated `common/base/index_enums.hpp`), removing `#include "common/types/text_tokenizer.hpp"` from `catalog/catalog_types.hpp`.
-   - Split the 18-line `TrigramBranch` / `TrigramDnfQuery` PODs into `text_analysis/trigram_dnf.hpp` (depends only on `<string>` and `<vector>`, zero `text_query`/`text_tokenizer` includes) and include `text_analysis/trigram_dnf.hpp` from `plan/physical_plan.hpp` instead of `trigram_query.hpp`.
-   - Add an explicit fan-in ceiling in `check_layer_deps.py`: `text_analysis/text_tokenizer.hpp` ≤ `8.0%` (remaining ~6.2%–6.7% comes from `text_index/`, `function/builtins/fulltext.cpp`, and `bm25_index_scan.cpp`, avoiding unnecessary PIMPL churn on `TextIndexManager`).
+   - Split the 18-line `TrigramBranch` / `TrigramDnfQuery` PODs into `text/trigram_dnf.hpp` (depends only on `<string>` and `<vector>`, zero `text_query`/`text_tokenizer` includes) and include `text/trigram_dnf.hpp` from `plan/physical_plan.hpp` instead of `trigram_query.hpp`.
+   - Add an explicit fan-in ceiling in `check_layer_deps.py`: `text/text_tokenizer.hpp` ≤ `8.0%` (remaining ~6.2%–6.7% comes from `text_index/`, `function/builtins/fulltext.cpp`, and `bm25_index_scan.cpp`, avoiding unnecessary PIMPL churn on `TextIndexManager`).
 4. **Remove `<spdlog/common.h>` from `logging.hpp` & Upgrade `spdlog::spdlog` to `PRIVATE` on `rocksql_common`** *(Builder-check call)*:
    - Remove `#include <spdlog/common.h>` from `logging.hpp`; move `ToLogLevel(spdlog::level::level_enum)` and `ToSpdlogLevel(LogLevel)` private inside `logging.cpp`; change `ParseLogLevel(std::string_view)` to return `Result<LogLevel>` and update its only two callers (`src/server/guc_registry.cpp` and `tests/unit/logging_cli_test.cpp`).
    - Move `spdlog::spdlog` from `PUBLIC` to `PRIVATE` in `CMakeLists.txt` (`rocksql_common`) and tighten Rule 2aa/2ab so zero `<spdlog/...>` headers may be included anywhere outside `common/obs/logging.cpp`.
@@ -342,10 +342,10 @@ PgConnection (src/server/wire/)  ──►  Session (thin facade, server/session
 
 1. **Modularize `scripts/check_layer_deps.py`**:
    - Extract the 2,000-line `main()` into clean, focused rule functions (e.g., `check_fan_in()`, `check_scc()`, `check_foundation_modules()`, `check_storage_txn_catalog()`, `check_frontend_plan_execution()`, `check_sidecar_firewalls()`, `check_third_party_confinement()`, `check_private_internals()`, `check_hygiene_and_tests()`, `check_tu_sizes()`), with each function ≤ 150 lines.
-   - Update rules for the 18 logical modules (`common`, `text_analysis`, `notify`, `runtime`, `storage`, `txn`, `catalog`, `function`, `plan`, `columnar`, `vector_index`, `text_index`, `execution`, `parser`, `binder`, `optimizer`, `ddl`, `server`).
-   - Tighten fan-in ceilings: `txn/lock_manager.hpp` ≤ `8.0%`, `txn/ssi_manager.hpp` ≤ `8.0%`, `text_analysis/text_tokenizer.hpp` ≤ `8.0%`.
+   - Update rules for the 18 logical modules (`common`, `text`, `notify`, `runtime`, `storage`, `txn`, `catalog`, `function`, `plan`, `columnar`, `vector_index`, `text_index`, `execution`, `parser`, `binder`, `optimizer`, `ddl`, `server`).
+   - Tighten fan-in ceilings: `txn/lock_manager.hpp` ≤ `8.0%`, `txn/ssi_manager.hpp` ≤ `8.0%`, `text/text_tokenizer.hpp` ≤ `8.0%`.
    - Enforce `server/copy/` firewall (only `copy_executor.cpp` and `session_copy_coordinator.cpp` may touch `txn/txn.hpp` or `session_internal.hpp`; `libzip`/`expat`/`zlib` confined strictly to `copy_xlsx.cpp`).
-   - Exclude generated `src/text_analysis/assets/jieba_dict_data.cpp` from the 2,500-LOC human-authored TU advisory (explicitly labeled as generated binary asset, not a generic whitelist).
+   - Exclude generated `src/text/assets/jieba_dict_data.cpp` from the 2,500-LOC human-authored TU advisory (explicitly labeled as generated binary asset, not a generic whitelist).
    - Update `CMakeLists.txt` `tidy` regex to exclude `assets/jieba_dict_data.cpp` and mark it `SKIP_LINTING ON` + `-w`.
 
 2. **Documentation Sync**:
@@ -359,7 +359,7 @@ PgConnection (src/server/wire/)  ──►  Session (thin facade, server/session
 | Phase | Scope | Verification Gate |
 |---|---|---|
 | **Phase 1: Bug-Drift Fixes & Compile-Firewall Tightening** | `VectorIndexManager` `sync_requested_` + `OnTableCommitted(commit_ts)`; decouple `txn.hpp` from `lock_manager.hpp`/`ssi_manager.hpp`; move `TextTokenizerKind`/`SidecarKind`/`IndexAccessMethod` to `common/base/`; split `trigram_dnf.hpp` out of `trigram_query.hpp` for `plan/physical_plan.hpp`; remove `<spdlog/common.h>` from `logging.hpp` (`ParseLogLevel -> Result<LogLevel>`) & switch `spdlog` → `PRIVATE`; move `vector_quant` → `src/vector_index/`; isolate `jieba_dict_data.cpp` in CMake `tidy`/`SKIP_LINTING` | `check_layer_deps.py` + zero-warning build + `ctest -LE e2e` |
-| **Phase 2: `src/common/` 4-Module Decomposition** | Move observability → `common/obs/`, runtime/memory/spill/scheduler → `src/runtime/`, text/Jieba/BM25/Trigram query engines + dict asset → `src/text_analysis/`, `NotificationBroker` → `src/notify/`; rewrite includes across `src/`, `tests/`, `benchmarks/`; update `CMakeLists.txt`, `scripts/build_jieba_dict.py`, and `check_layer_deps.py` | `check_layer_deps.py` (0 SCCs, 18 modules) + full build + `ctest -LE e2e` |
+| **Phase 2: `src/common/` 4-Module Decomposition** | Move observability → `common/obs/`, runtime/memory/spill/scheduler/tuple-store → `src/runtime/`, text/Jieba/BM25/Trigram query engines + dict asset → `src/text/`, `NotificationBroker` → `src/notify/`; rewrite includes across `src/`, `tests/`, `benchmarks/`; update `CMakeLists.txt`, `scripts/build_jieba_dict.py`, and `check_layer_deps.py` | `check_layer_deps.py` (0 SCCs, 18 modules) + full build + `ctest -LE e2e` |
 | **Phase 3: 4-AM Index Unification (`IndexSpec` + `IndexAmDescriptor`)** | Convert `IndexCatalogEntry` & `CreateIndexRequest` to `IndexSpec` `std::variant`; introduce `catalog/index_am.{hpp,cpp}`; refactor `catalog_codec`, `catalog_ddl_*`, `pg_catalog`, `pg_formatters`, `bind_ddl`, `ddl_executor`, `alter_table_*` to use `IndexAmDescriptor` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
 | **Phase 4: Sidecar Lifecycle Unification (`TxnDdlJournal` + `SidecarSyncDriver` + `SidecarCoordinator`)** | Unify `SidecarDdlOp` & `RetiredSidecarArtifact` across `TxnDdlJournal`, `TxnManager`, `DeferredDropQueue`, `CatalogCodec`; add `runtime/sidecar_sync_driver.{hpp,cpp}` & `runtime/sidecar_engine.hpp`; adopt in all 3 managers; add `server/sidecar_coordinator.{hpp,cpp}`; embed `EngineServices` in `DdlContext` & rename `prebuilt_sidecar_backfill` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
 | **Phase 5: `SidecarScanHelper` Unification** | Extract `execution/operators/sidecar_scan_helper.{hpp,cpp}` (`TryCatchUpSidecar`, `VerifyAndFetchBaseRows`, `ScanUncommittedTableRows`, `RunFullTableFallbackScan`) and refactor `vector_index_scan.cpp`, `bm25_index_scan.cpp`, `trigram_index_scan.cpp` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
