@@ -1,5 +1,5 @@
 // =============================================================================
-// common/session_activity.cpp — Timeout Parsing, SessionActivity & Registry
+// common/obs/session_activity.cpp — Timeout Parsing, SessionActivity & Registry
 // =============================================================================
 //
 // Implements PostgreSQL timeout GUC parsing/formatting, 2000-01-01 epoch UTC
@@ -7,7 +7,7 @@
 // and `SessionRegistry` lock-safe dispatch.
 // =============================================================================
 
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -16,8 +16,8 @@
 #include <utility>
 
 #include "common/base/text_utils.hpp"
-#include "common/blocking_wait_scope.hpp"
-#include "common/logging.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/logging.hpp"
 
 namespace rocksql {
 namespace {

@@ -17,8 +17,8 @@
 
 #include "execution/operators/hash_join_internal.hpp"
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 
 #include <algorithm>
 #include <array>

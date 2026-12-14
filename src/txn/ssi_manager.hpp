@@ -67,7 +67,7 @@
 
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 
 namespace rocksql {
 

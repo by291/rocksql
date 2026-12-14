@@ -33,7 +33,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/engine_telemetry.hpp"
+#include "common/obs/engine_telemetry.hpp"
 #include "text/text_query.hpp"
 #include "text/trigram_query.hpp"
 #include "text_index/bm25_segment.hpp"

@@ -17,7 +17,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"

@@ -26,7 +26,7 @@
 #include "catalog/deferred_drop_queue.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"

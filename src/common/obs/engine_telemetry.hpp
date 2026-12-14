@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/engine_telemetry.hpp — Layer-Neutral Live Engine Telemetry Interface
+// common/obs/engine_telemetry.hpp — Layer-Neutral Live Engine Telemetry API
 // =============================================================================
 //
 // Declares plain POD snapshot structs and the pure abstract

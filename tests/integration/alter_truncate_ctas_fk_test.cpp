@@ -27,7 +27,7 @@
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/value.hpp"
 #include "ddl/ddl_context.hpp"
 #include "ddl/ddl_executor.hpp"

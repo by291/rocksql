@@ -29,8 +29,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/engine_telemetry.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/engine_telemetry.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/spill_engine.hpp"
 #include "notify/notification_broker.hpp"
 #include "txn/mvcc_gc.hpp"

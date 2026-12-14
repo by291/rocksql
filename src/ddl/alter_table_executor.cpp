@@ -32,7 +32,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "ddl/alter_table_internal.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/epq_helpers.hpp"

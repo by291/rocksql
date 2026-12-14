@@ -28,12 +28,12 @@
 #include <utility>
 #include <vector>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 
-#include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {

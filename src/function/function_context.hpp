@@ -31,7 +31,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 
 namespace rocksql {

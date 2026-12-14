@@ -80,7 +80,7 @@
 
 #include "common/base/status.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"

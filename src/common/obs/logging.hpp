@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/logging.hpp — Structured Logging v2, Correlation Context & Rate Limits
+// common/obs/logging.hpp — Structured Logging v2, Correlation Context & Limits
 // =============================================================================
 //
 // Provides RockSQL's engine-wide structured logging subsystem strictly inside
@@ -25,10 +25,11 @@
 //     and hermetic in-memory test capture (`ScopedLogCapture`).
 //
 // Layering Invariant:
-//   Must NEVER include `cooperative_scheduler.hpp`, any `<spdlog/...>` header,
-//   or any higher domain module header so all 270+ translation units compile
-//   fast and cleanly with zero cycles (`spdlog::spdlog` is strictly `PRIVATE`
-//   to `rocksql_common` and confined to `src/common/logging.cpp`).
+//   Tier 3 (`src/common/obs/`): must NEVER include `runtime/` headers, any
+//   `<spdlog/...>` header, or any higher domain module header so all 270+
+//   translation units compile fast and cleanly with zero cycles
+//   (`spdlog::spdlog` is strictly `PRIVATE` to `rocksql_common` and confined
+//   to `src/common/obs/logging.cpp`).
 // =============================================================================
 
 #include <fmt/format.h>

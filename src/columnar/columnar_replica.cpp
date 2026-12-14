@@ -17,10 +17,10 @@
 
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_segment_writer.hpp"
-#include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"

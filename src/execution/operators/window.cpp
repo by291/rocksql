@@ -20,7 +20,7 @@
 //     one `SpillableStageGroup` token across coordinator and workers.
 // =============================================================================
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "execution/operators/window_operator.hpp"
 
 #include <algorithm>

@@ -21,7 +21,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/spill_engine.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"

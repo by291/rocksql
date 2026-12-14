@@ -30,7 +30,7 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "ddl/ddl_context.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/epq_helpers.hpp"

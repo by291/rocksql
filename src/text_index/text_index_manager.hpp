@@ -47,7 +47,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/engine_telemetry.hpp"
+#include "common/obs/engine_telemetry.hpp"
 #include "text_index/text_index.hpp"
 #include "txn/change_stream.hpp"
 

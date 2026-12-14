@@ -24,7 +24,7 @@
 #include "catalog/catalog_store.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "catalog_test_helpers.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"

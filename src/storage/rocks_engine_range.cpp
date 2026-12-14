@@ -27,7 +27,7 @@
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_internal.hpp"
 

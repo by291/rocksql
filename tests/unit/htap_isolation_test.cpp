@@ -38,10 +38,10 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/workload_budget.hpp"
 #include "server/cli_config.hpp"
 #include "server/concurrency_policy.hpp"

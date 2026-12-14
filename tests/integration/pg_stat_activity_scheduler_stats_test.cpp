@@ -42,7 +42,7 @@
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
 #include "common/cooperative_scheduler.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"

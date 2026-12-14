@@ -47,10 +47,10 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/engine_telemetry.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/engine_telemetry.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 

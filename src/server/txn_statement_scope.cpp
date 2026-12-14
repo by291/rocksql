@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "parser/ast.hpp"
 #include "server/database.hpp"
 #include "server/plan_cache_manager.hpp"

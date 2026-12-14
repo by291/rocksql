@@ -28,7 +28,7 @@
 //          at `olap_max_cores` (default `max(1, compute_cores / 2)`), scheduled
 //          via per-`fair_key` round-robin DRR rings, and yields cooperatively.
 //   - Blocking wait compensation (`ScopedBlockingWait` via
-//     `common/blocking_wait_scope.hpp`): every scheduler worker installs
+//     `common/obs/blocking_wait_scope.hpp`): every scheduler worker installs
 //     thread-local blocking hooks so lock/SSI/WAL/`pg_sleep`/`RunParallel`
 //     waits release their compute token and spawn bounded elastic compensation
 //     threads.

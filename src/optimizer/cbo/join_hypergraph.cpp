@@ -15,7 +15,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"

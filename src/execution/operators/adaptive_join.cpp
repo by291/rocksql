@@ -21,8 +21,8 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 #include "execution/pipeline.hpp"
 #include "plan/physical_plan.hpp"
 

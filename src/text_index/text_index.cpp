@@ -14,10 +14,10 @@
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
-#include "common/blocking_wait_scope.hpp"
-#include "common/logging.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "text_index/bm25_format.hpp"
 
 namespace rocksql {

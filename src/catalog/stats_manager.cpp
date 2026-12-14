@@ -4,7 +4,7 @@
 
 #include "catalog/stats_manager.hpp"
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 
 #include <algorithm>
 #include <charconv>

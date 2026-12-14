@@ -91,7 +91,7 @@
 #include "common/base/config.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "txn/lock_mode.hpp"
 
 namespace rocksql {

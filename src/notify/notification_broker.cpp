@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 
 namespace rocksql {
 namespace {

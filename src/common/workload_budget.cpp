@@ -10,7 +10,7 @@
 
 #include "common/workload_budget.hpp"
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 
 #include <utility>
 

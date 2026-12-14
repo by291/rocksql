@@ -19,7 +19,7 @@ SRC_ROOT = REPO_ROOT / "src"
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 
 DOMAIN_MODULES = {
-    "common/observability",
+    "common/obs",
     "common/resource",
     "common/vector",
     "notify",
@@ -120,17 +120,6 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
-COMMON_OBS_FILES = {
-    "blocking_wait_scope.hpp",
-    "blocking_wait_scope.cpp",
-    "engine_telemetry.hpp",
-    "flight_recorder.hpp",
-    "flight_recorder.cpp",
-    "logging.hpp",
-    "logging.cpp",
-    "session_activity.hpp",
-    "session_activity.cpp",
-}
 COMMON_RES_FILES = {
     "cooperative_scheduler.hpp",
     "cooperative_scheduler.cpp",
@@ -155,10 +144,8 @@ def module_of(rel_path: str) -> str:
     if len(parts) <= 1:
         return "<root>"
     if parts[0] == "common":
-        if len(parts) >= 3 and parts[1] in {"base", "types", "vector"}:
+        if len(parts) >= 3 and parts[1] in {"base", "types", "obs", "vector"}:
             return f"common/{parts[1]}"
-        if len(parts) == 2 and parts[1] in COMMON_OBS_FILES:
-            return "common/observability"
         if len(parts) == 2 and parts[1] in COMMON_RES_FILES:
             return "common/resource"
         return "common/<unexpected>"
@@ -321,34 +308,34 @@ def main() -> int:
     else:
         print("  [OK]   execution/pipeline.hpp does not include umbrella execution/operator.hpp")
 
-    # 2d. `src/common/` 5-tier acyclic firewall (`base` -> `types` ->
-    #     `observability` -> `resource` -> `vector`), zero flat/unexpected root
-    #     entries under `src/common/`, and retired `src/runtime/` absent.
+    # 2d. `src/common/` 5-tier acyclic firewall (`base` -> `types` -> `obs` ->
+    #     `resource` -> `vector`), zero unexpected root entries under
+    #     `src/common/`, and retired `src/runtime/` absent.
     common_allowed_by_tier = {
         "common/base": {"common/base"},
         "common/types": {"common/base", "common/types"},
-        "common/observability": {"common/base", "common/types", "common/observability"},
+        "common/obs": {"common/base", "common/types", "common/obs"},
         "common/resource": {
             "common/base",
             "common/types",
-            "common/observability",
+            "common/obs",
             "common/resource",
         },
         "common/vector": {
             "common/base",
             "common/types",
-            "common/observability",
+            "common/obs",
             "common/resource",
             "common/vector",
         },
     }
     common_leaks: list[str] = []
-    common_allowed_root_files = COMMON_OBS_FILES | COMMON_RES_FILES
+    common_allowed_root_files = COMMON_RES_FILES
     common_unexpected = sorted(
         p.relative_to(SRC_ROOT).as_posix()
         for p in (SRC_ROOT / "common").iterdir()
         if (p.is_file() and p.name not in common_allowed_root_files)
-        or (p.is_dir() and p.name not in {"base", "types", "vector"})
+        or (p.is_dir() and p.name not in {"base", "types", "obs", "vector"})
     )
     if (SRC_ROOT / "runtime").exists():
         common_unexpected.append("src/runtime (retired; merged into src/common/)")
@@ -372,16 +359,16 @@ def main() -> int:
     else:
         print(
             "  [OK]   src/common/ 5-tier acyclic boundary enforced "
-            "(base -> types -> obs -> res -> vector; subdirs strictly {base,types,vector})"
+            "(base -> types -> obs -> res -> vector; subdirs strictly {base,types,obs,vector})"
         )
 
     # 2d-notify. `src/notify/` standalone pub/sub firewall:
     #            - `src/notify/` may depend ONLY on `common/base`,
-    #              `common/observability`, and `notify`.
+    #              `common/obs`, and `notify`.
     #            - Only `function/` and `server/` may include `notify/`
     #              (keeping storage, txn, catalog, sidecars, execution, parser,
     #              binder, optimizer, and ddl strictly free of pub/sub).
-    notify_allowed_deps = {"common/base", "common/observability", "notify"}
+    notify_allowed_deps = {"common/base", "common/obs", "notify"}
     notify_out_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -507,21 +494,21 @@ def main() -> int:
         )
 
     # 2f. Lower-layer acyclic boundaries enforced at header level:
-    #       storage/ -> common/{base,types,observability}/ only
+    #       storage/ -> common/{base,types,obs}/ only
     #                   (+ common/vector/ strictly in storage/scan_predicate.*)
-    #       txn/     -> common/{base,types,observability,resource}/, storage/ only
-    #       catalog/ -> common/{base,types,observability,resource}/, storage/, txn/ only
+    #       txn/     -> common/{base,types,obs,resource}/, storage/ only
+    #       catalog/ -> common/{base,types,obs,resource}/, storage/, txn/ only
     lower_layer_rules = [
         (
             "storage",
-            {"common/base", "common/types", "common/observability", "storage"},
+            {"common/base", "common/types", "common/obs", "storage"},
         ),
         (
             "txn",
             {
                 "common/base",
                 "common/types",
-                "common/observability",
+                "common/obs",
                 "common/resource",
                 "storage",
                 "txn",
@@ -532,7 +519,7 @@ def main() -> int:
             {
                 "common/base",
                 "common/types",
-                "common/observability",
+                "common/obs",
                 "common/resource",
                 "storage",
                 "txn",
@@ -783,12 +770,12 @@ def main() -> int:
     )
     thread_local_re = re.compile(r"\bthread_local\b")
     tls_allowlist = {
-        "common/blocking_wait_scope.cpp",
+        "common/obs/blocking_wait_scope.cpp",
         "common/cooperative_scheduler.cpp",
         "common/types/jsonb_codec.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
-        "common/logging.cpp",
+        "common/obs/logging.cpp",
         "function/builtins/bytea_uuid.cpp",
         "function/builtins/math.cpp",
     }
@@ -1080,7 +1067,7 @@ def main() -> int:
     #       `src/common/types/value*.cpp`.
     #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
     function_allowed_mods = {
-        "common/observability",
+        "common/obs",
         "common/resource",
         "common/vector",
         "notify",
@@ -1139,7 +1126,7 @@ def main() -> int:
         if hdr in incs and rel != hdr and not owner_re.fullmatch(rel)
     )
     parser_forbidden = {
-        "common/observability",
+        "common/obs",
         "common/resource",
         "common/vector",
         "notify",
@@ -1731,10 +1718,10 @@ def main() -> int:
             "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
         )
 
-    # 2aa. Structured logging v2 firewall (`common/logging.hpp` single gateway):
+    # 2aa. Structured logging v2 firewall (`common/obs/logging.hpp` single gateway):
     #      - `<spdlog/spdlog.h>` and raw `spdlog::(trace|debug|info|warn|error|
     #        critical|log|should_log|default_logger|set_default_logger)` calls
-    #        are strictly confined to `src/common/logging.cpp`.
+    #        are strictly confined to `src/common/obs/logging.cpp`.
     #      - All engine modules must emit logs via `RSQL_LOG*` / `LogIfError`.
     raw_spdlog_call_re = re.compile(
         r"\bspdlog::(?:trace|debug|info|warn|error|critical|log|should_log|"
@@ -1744,7 +1731,7 @@ def main() -> int:
     raw_spdlog_calls: list[str] = []
     for path in all_files:
         rel = path.relative_to(SRC_ROOT).as_posix()
-        if rel == "common/logging.cpp":
+        if rel == "common/obs/logging.cpp":
             continue
         _, sys_incs = parse_includes(path)
         for inc in sys_incs:
@@ -1770,7 +1757,7 @@ def main() -> int:
         print(
             "  [OK]   Structured logging v2 firewall (Rule 2aa) enforced "
             "(zero <spdlog/spdlog.h> includes or raw spdlog::* calls outside "
-            "common/logging.cpp)"
+            "common/obs/logging.cpp)"
         )
 
     # 2ab. Canonical `src/`-relative local includes & strict third-party header
@@ -1779,9 +1766,10 @@ def main() -> int:
     #        exact `src/`-relative header in `known_headers` (or generated
     #        Protobuf headers) so relative includes like `"../types/value.hpp"`
     #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
-    #      - `<spdlog/...>` is confined strictly to `common/logging.cpp`.
+    #      - `<spdlog/...>` is confined strictly to `common/obs/logging.cpp`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
-    #        `common/spill_io_helpers.cpp` and `columnar/pax_bitpack.cpp`.
+    #        `common/spill_io_helpers.cpp`, `text/jieba_tokenizer.cpp`, and
+    #        `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
     #      - `<zip.h>`, `<expat.h>`, and `<zlib.h>` are confined strictly to
@@ -1797,7 +1785,7 @@ def main() -> int:
                 non_canonical_local_incs.append(f"src/{rel} -> \"{inc}\"")
 
     spdlog_header_allowlist = {
-        "common/logging.cpp",
+        "common/obs/logging.cpp",
     }
     lz4_zstd_allowlist = {
         "common/spill_io_helpers.cpp",

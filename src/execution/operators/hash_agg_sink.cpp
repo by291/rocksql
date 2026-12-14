@@ -19,8 +19,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 #include "execution/expression_executor.hpp"
 
 namespace rocksql {

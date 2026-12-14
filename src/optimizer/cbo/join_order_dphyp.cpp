@@ -27,8 +27,8 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
 #include "optimizer/cbo/cost_model.hpp"

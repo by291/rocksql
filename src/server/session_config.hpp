@@ -29,7 +29,7 @@
 
 #include "common/base/config.hpp"
 #include "common/base/sql_enums.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/spill_engine.hpp"
 #include "common/types/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"

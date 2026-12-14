@@ -29,10 +29,10 @@
 #include <vector>
 
 #include "common/base/binary_codec.hpp"
-#include "common/blocking_wait_scope.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/active_txn_registry.hpp"

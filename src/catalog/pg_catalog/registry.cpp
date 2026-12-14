@@ -10,7 +10,7 @@
 
 #include "catalog/pg_catalog_virtual.hpp"
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 
 #include <cstdlib>
 #include <memory>

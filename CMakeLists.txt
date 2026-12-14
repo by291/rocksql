@@ -129,13 +129,13 @@ add_custom_target(rocksql_protos DEPENDS
 add_library(rocksql_common STATIC
   src/common/base/atomic_file.cpp
   src/common/base/text_utils.cpp
-  src/common/blocking_wait_scope.cpp
+  src/common/obs/blocking_wait_scope.cpp
+  src/common/obs/flight_recorder.cpp
+  src/common/obs/logging.cpp
+  src/common/obs/session_activity.cpp
   src/common/cooperative_scheduler.cpp
-  src/common/flight_recorder.cpp
-  src/common/logging.cpp
   src/common/memory_pool.cpp
   src/common/scheduler_workers.cpp
-  src/common/session_activity.cpp
   src/common/sorted_spill_file.cpp
   src/common/spill_engine.cpp
   src/common/spill_io_helpers.cpp
@@ -176,7 +176,7 @@ set_source_files_properties(src/text/assets/jieba_dict_data.cpp PROPERTIES
   SKIP_LINTING ON
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly
-# as "common/base/status.hpp", "common/logging.hpp", "common/vector/vector.hpp", etc.
+# as "common/base/status.hpp", "common/obs/logging.hpp", "common/vector/vector.hpp", etc.
 target_include_directories(rocksql_common
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 )

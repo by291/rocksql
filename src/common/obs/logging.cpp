@@ -1,10 +1,10 @@
 // =============================================================================
-// common/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
+// common/obs/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
 // =============================================================================
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 
-#include "common/flight_recorder.hpp"
+#include "common/obs/flight_recorder.hpp"
 
 #include <spdlog/async.h>
 #include <spdlog/async_logger.h>

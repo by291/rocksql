@@ -13,9 +13,9 @@
 
 #include "catalog/catalog.hpp"
 #include "columnar/columnar_manager.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
 #include "common/memory_pool.hpp"
+#include "common/obs/flight_recorder.hpp"
+#include "common/obs/logging.hpp"
 #include "common/spill_engine.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/stats/stats_analyzer.hpp"

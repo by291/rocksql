@@ -25,8 +25,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/active_txn_registry.hpp"
 #include "txn/lock_manager.hpp"

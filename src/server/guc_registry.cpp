@@ -31,8 +31,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "server/concurrency_policy.hpp"
 #include "txn/txn.hpp"

@@ -34,7 +34,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/engine_telemetry.hpp"
+#include "common/obs/engine_telemetry.hpp"
 #include "txn/change_stream.hpp"
 #include "vector_index/hnsw_graph.hpp"
 #include "vector_index/vector_delta_store.hpp"

@@ -11,11 +11,11 @@
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
-#include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
-#include "common/logging.hpp"
 #include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/blocking_wait_scope.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/vector_codec.hpp"
 #include "vector_index/hnsw_format.hpp"
 

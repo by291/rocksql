@@ -15,7 +15,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "function/builtins/builtin_registration.hpp"
 
 namespace rocksql {

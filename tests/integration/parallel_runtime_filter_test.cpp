@@ -46,7 +46,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/cooperative_scheduler.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/session_activity.hpp"
 #include "execution/exec_context.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

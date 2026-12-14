@@ -28,7 +28,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "common/logging.hpp"
+#include "common/obs/logging.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"

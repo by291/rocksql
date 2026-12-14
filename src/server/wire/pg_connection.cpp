@@ -54,8 +54,8 @@
 
 #include "common/base/scope_exit.hpp"
 #include "common/base/text_utils.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "common/obs/logging.hpp"
+#include "common/obs/session_activity.hpp"
 #include "notify/notification_broker.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
