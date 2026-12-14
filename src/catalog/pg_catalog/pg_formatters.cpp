@@ -312,94 +312,39 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
         return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
       }
 
-      if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
-          hnsw_spec != nullptr) {
-        std::string_view opclass = "vector_l2_ops";
-        switch (hnsw_spec->metric) {
-          case VectorDistanceMetric::L2:
-            opclass = "vector_l2_ops";
-            break;
-          case VectorDistanceMetric::COSINE:
-            opclass = "vector_cosine_ops";
-            break;
-          case VectorDistanceMetric::IP:
-            opclass = "vector_ip_ops";
-            break;
-        }
-        const std::string col_name =
-            (!idx.key_columns.empty() &&
-             idx.key_columns[0].col_idx < tbl->columns.size())
-                ? QuotePgIdentIfNeeded(
-                      tbl->columns[idx.key_columns[0].col_idx].name)
-                : std::string("?");
-        if (hnsw_spec->quantization != VectorQuantization::NONE) {
-          return fmt::format(
-              "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
-              "WITH (m={}, ef_construction={}, quantization='{}')",
-              QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-              opclass, hnsw_spec->m, hnsw_spec->ef_construction,
-              VectorQuantizationName(hnsw_spec->quantization));
-        }
-        return fmt::format(
-            "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
-            "WITH (m={}, ef_construction={})",
-            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-            opclass, hnsw_spec->m, hnsw_spec->ef_construction);
-      }
-
-      if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
-          bm25_spec != nullptr) {
-        std::vector<std::string> col_parts;
-        col_parts.reserve(idx.key_columns.size());
-        for (const IndexColumnDef& kc : idx.key_columns) {
-          col_parts.push_back(
-              (kc.col_idx < tbl->columns.size())
-                  ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
-                  : std::string("?"));
-        }
-        std::vector<std::string> weight_parts;
-        weight_parts.reserve(bm25_spec->field_weights.size());
-        for (float w : bm25_spec->field_weights) {
-          weight_parts.push_back(fmt::format("{:g}", w));
-        }
-        return fmt::format(
-            "CREATE INDEX {} ON {}.{} USING bm25 ({}) "
-            "WITH (tokenizer='{}', k1={:g}, b={:g}, weights='{}')",
-            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-            fmt::join(col_parts, ", "), TextTokenizerName(bm25_spec->tokenizer),
-            bm25_spec->k1, bm25_spec->b, fmt::join(weight_parts, ","));
-      }
-
-      if (const TrigramIndexSpec* trigram_spec = idx.SpecAs<TrigramIndexSpec>();
-          trigram_spec != nullptr) {
-        const std::string col_name =
-            (!idx.key_columns.empty() &&
-             idx.key_columns[0].col_idx < tbl->columns.size())
-                ? QuotePgIdentIfNeeded(
-                      tbl->columns[idx.key_columns[0].col_idx].name)
-                : std::string("?");
-        return fmt::format(
-            "CREATE INDEX {} ON {}.{} USING trigram ({}) "
-            "WITH (gram_size={}, cjk_bigram={})",
-            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-            trigram_spec->gram_size,
-            trigram_spec->cjk_bigram ? "true" : "false");
-      }
-
+      // Render `CREATE [UNIQUE ]INDEX ... USING <am> (<cols>) [WITH (...)]`
+      // generically via the AM's descriptor so future access methods require
+      // zero branching in `pg_formatters.cpp`.
+      const IndexAmDescriptor& am = GetIndexAmDescriptor(idx.access_method);
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
-      for (const IndexColumnDef& kc : idx.key_columns) {
+      for (size_t pos = 0; pos < idx.key_columns.size(); ++pos) {
+        const IndexColumnDef& kc = idx.key_columns[pos];
         const std::string col_name =
             (kc.col_idx < tbl->columns.size())
                 ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
                 : std::string("?");
-        key_parts.push_back(kc.is_desc ? fmt::format("{} DESC", col_name)
-                                       : col_name);
+        const std::string suffix = (am.format_key_column_suffix != nullptr)
+                                       ? am.format_key_column_suffix(idx, pos)
+                                       : std::string{};
+        key_parts.push_back(
+            suffix.empty() ? col_name : fmt::format("{} {}", col_name, suffix));
       }
-      return fmt::format("{} {} ON {}.{} USING btree ({})",
+
+      const std::string with_clause = (am.format_with_clause != nullptr)
+                                          ? am.format_with_clause(idx)
+                                          : std::string{};
+      if (!with_clause.empty()) {
+        return fmt::format(
+            "{} {} ON {}.{} USING {} ({}) WITH ({})",
+            idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
+            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, am.sql_name,
+            fmt::join(key_parts, ", "), with_clause);
+      }
+      return fmt::format("{} {} ON {}.{} USING {} ({})",
                          idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
                          QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-                         fmt::join(key_parts, ", "));
+                         am.sql_name, fmt::join(key_parts, ", "));
     }
   }
 

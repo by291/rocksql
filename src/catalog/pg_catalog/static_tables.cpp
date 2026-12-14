@@ -6,7 +6,7 @@
 // scalar types, access methods, default collation, and built-in superuser role:
 //
 //   1. `pg_type`      — 11 built-in PostgreSQL scalar type OIDs
-//   2. `pg_am`        — `heap` (2), `btree` (403)
+//   2. `pg_am`        — `heap` (2) plus all index AMs in `AllIndexAmDescriptors`
 //   3. `pg_collation` — `default` (100)
 //   4. `pg_roles`     — `rocksql` (10)
 //
@@ -22,7 +22,10 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <string>
 #include <vector>
+
+#include "catalog/index_am.hpp"
 
 namespace rocksql::pg_catalog_detail {
 namespace {
@@ -44,30 +47,32 @@ const VirtualColumnDef kPgAmCols[] = {
     {"amtype", LogicalType{TypeId::TEXT}},
 };
 
+double EstimatePgAmRows(const CatalogView& /*catalog*/) noexcept {
+  return static_cast<double>(1 + AllIndexAmDescriptors().size());
+}
+
 std::vector<std::vector<Value>> MaterializePgAm(
     const CatalogView& /*catalog*/,
     std::span<const uint32_t> projected_col_indices) {
+  const auto index_ams = AllIndexAmDescriptors();
   std::vector<std::vector<Value>> rows;
-  const std::vector<Value> r0 = {Value::MakeInt8(kHeapAmOid),
-                                 Value::MakeText("heap"), Value::MakeInt8(0),
-                                 Value::MakeText("t")};
-  const std::vector<Value> r1 = {Value::MakeInt8(kBtreeAmOid),
-                                 Value::MakeText("btree"), Value::MakeInt8(0),
-                                 Value::MakeText("i")};
-  const std::vector<Value> r2 = {Value::MakeInt8(kHnswAmOid),
-                                 Value::MakeText("hnsw"), Value::MakeInt8(0),
-                                 Value::MakeText("i")};
-  const std::vector<Value> r3 = {Value::MakeInt8(kBm25AmOid),
-                                 Value::MakeText("bm25"), Value::MakeInt8(0),
-                                 Value::MakeText("i")};
-  const std::vector<Value> r4 = {Value::MakeInt8(kTrigramAmOid),
-                                 Value::MakeText("trigram"), Value::MakeInt8(0),
-                                 Value::MakeText("i")};
-  rows.push_back(ProjectVirtualRow(r0, projected_col_indices));
-  rows.push_back(ProjectVirtualRow(r1, projected_col_indices));
-  rows.push_back(ProjectVirtualRow(r2, projected_col_indices));
-  rows.push_back(ProjectVirtualRow(r3, projected_col_indices));
-  rows.push_back(ProjectVirtualRow(r4, projected_col_indices));
+  rows.reserve(1 + index_ams.size());
+
+  // Table access method (`amtype = 't'`).
+  const std::vector<Value> heap_row = {
+      Value::MakeInt8(kHeapAmOid), Value::MakeText("heap"), Value::MakeInt8(0),
+      Value::MakeText("t")};
+  rows.push_back(ProjectVirtualRow(heap_row, projected_col_indices));
+
+  // Registered secondary index access methods (`amtype = 'i'`) in canonical
+  // `pg_am.oid` order (`403`, `600`, `601`, `602`, ...).
+  for (const IndexAmDescriptor& am : index_ams) {
+    const std::vector<Value> am_row = {
+        Value::MakeInt8(am.pg_am_oid),
+        Value::MakeText(std::string(am.sql_name)), Value::MakeInt8(0),
+        Value::MakeText("i")};
+    rows.push_back(ProjectVirtualRow(am_row, projected_col_indices));
+  }
   return rows;
 }
 
@@ -153,7 +158,7 @@ void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry) {
   registry.RegisterTable(VirtualTable{
       .name = "pg_am",
       .columns = kPgAmCols,
-      .estimate_rows = &EstimateFixedRows<5>,
+      .estimate_rows = &EstimatePgAmRows,
       .materialize = &MaterializePgAm,
   });
 

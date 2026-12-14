@@ -424,60 +424,27 @@ std::vector<std::vector<Value>> MaterializePgClass(
       rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
     }
 
-    // Emit each secondary index (`relkind = 'i'`).
+    // Emit each secondary index (`relkind = 'i'`), sourcing both `relam` and
+    // `reloptions` from the AM's static `IndexAmDescriptor`.
     for (const IndexCatalogEntry& idx : tbl->indexes) {
-      const int64_t am_oid =
-          idx.IsHnsw()
-              ? kHnswAmOid
-              : (idx.IsBm25()
-                     ? kBm25AmOid
-                     : (idx.IsTrigram() ? kTrigramAmOid : kBtreeAmOid));
+      const IndexAmDescriptor& am = GetIndexAmDescriptor(idx.access_method);
       std::optional<Value> idx_reloptions;
-      if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
-          hnsw_spec != nullptr) {
-        std::vector<Value> opts;
-        opts.push_back(Value::MakeText("m=" + std::to_string(hnsw_spec->m)));
-        opts.push_back(Value::MakeText(
-            "ef_construction=" + std::to_string(hnsw_spec->ef_construction)));
-        if (hnsw_spec->quantization != VectorQuantization::NONE) {
-          opts.push_back(Value::MakeText(
-              "quantization=" +
-              std::string(VectorQuantizationName(hnsw_spec->quantization))));
-        }
-        idx_reloptions = Value::MakeArray(
-            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
-      } else if (const TrigramIndexSpec* trigram_spec =
-                     idx.SpecAs<TrigramIndexSpec>();
-                 trigram_spec != nullptr) {
-        std::vector<Value> opts;
-        opts.push_back(Value::MakeText(
-            fmt::format("gram_size={}", trigram_spec->gram_size)));
-        opts.push_back(Value::MakeText(
-            trigram_spec->cjk_bigram ? "cjk_bigram=true" : "cjk_bigram=false"));
-        idx_reloptions = Value::MakeArray(
-            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
-      } else if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
-                 bm25_spec != nullptr) {
-        std::vector<Value> opts;
-        opts.push_back(Value::MakeText(
-            "tokenizer=" +
-            std::string(TextTokenizerName(bm25_spec->tokenizer))));
-        opts.push_back(Value::MakeText(fmt::format("k1={:g}", bm25_spec->k1)));
-        opts.push_back(Value::MakeText(fmt::format("b={:g}", bm25_spec->b)));
-        std::string weights_str = "weights=";
-        for (size_t wi = 0; wi < bm25_spec->field_weights.size(); ++wi) {
-          if (wi > 0) {
-            weights_str.push_back(',');
+      if (am.format_reloptions != nullptr) {
+        std::vector<std::string> raw_opts = am.format_reloptions(idx);
+        if (!raw_opts.empty()) {
+          std::vector<Value> opts;
+          opts.reserve(raw_opts.size());
+          for (std::string& entry : raw_opts) {
+            opts.push_back(Value::MakeText(std::move(entry)));
           }
-          weights_str += fmt::format("{:g}", bm25_spec->field_weights[wi]);
+          idx_reloptions = Value::MakeArray(
+              LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
         }
-        opts.push_back(Value::MakeText(std::move(weights_str)));
-        idx_reloptions = Value::MakeArray(
-            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       }
+
       const std::vector<Value> idx_row = MakePgClassRow(
-          PgIndexOid(idx.index_id), idx.index_name, ns_oid, am_oid, false, "i",
-          static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n",
+          PgIndexOid(idx.index_id), idx.index_name, ns_oid, am.pg_am_oid, false,
+          "i", static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n",
           std::move(idx_reloptions));
       rows.push_back(ProjectVirtualRow(idx_row, projected_col_indices));
     }
