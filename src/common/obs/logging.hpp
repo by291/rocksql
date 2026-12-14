@@ -365,7 +365,7 @@ extern std::array<std::atomic<uint8_t>, kLogCompCount> g_effective_comp_levels;
 // -----------------------------------------------------------------------------
 
 // Lightweight 32-byte POD correlation metadata carried on the current execution
-// thread (confined strictly to `src/common/logging.cpp` per Rule 2n) and
+// thread (confined strictly to `src/common/obs/logging.cpp` per Rule 2n) and
 // propagated by value across `CooperativeScheduler::SubmitAsync` /
 // `RunParallel`. Purely diagnostic — never influences SQL execution semantics.
 struct LogContext {

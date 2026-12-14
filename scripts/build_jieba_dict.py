@@ -238,6 +238,7 @@ def emit_cpp(
             "",
         ]
     )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -245,7 +246,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dict", type=pathlib.Path, required=True)
     parser.add_argument("--hmm", type=pathlib.Path, required=True)
-    parser.add_argument("--out-cpp", type=pathlib.Path, required=True)
+    default_out_cpp = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "src"
+        / "text"
+        / "assets"
+        / "jieba_dict_data.cpp"
+    )
+    parser.add_argument(
+        "--out-cpp",
+        type=pathlib.Path,
+        default=default_out_cpp,
+        help="Output C++ asset path (default: src/text/assets/jieba_dict_data.cpp)",
+    )
     parser.add_argument("--zstd-level", type=int, default=19)
     args = parser.parse_args()
 

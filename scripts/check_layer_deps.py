@@ -28,6 +28,8 @@ DOMAIN_MODULES = {
     "txn",
     "catalog",
     "columnar",
+    "vector_index",
+    "text_index",
     "parser",
     "binder",
     "function",
@@ -1134,6 +1136,9 @@ def main() -> int:
         "storage",
         "txn",
         "catalog",
+        "columnar",
+        "vector_index",
+        "text_index",
         "function",
         "binder",
         "plan",
@@ -1160,7 +1165,18 @@ def main() -> int:
             for inc in (memo_sys.get(rel, set()) | memo_local.get(rel, set()))
         )
     )
-    binder_forbidden = {"notify", "text", "plan", "optimizer", "execution", "ddl", "server"}
+    binder_forbidden = {
+        "notify",
+        "text",
+        "columnar",
+        "vector_index",
+        "text_index",
+        "plan",
+        "optimizer",
+        "execution",
+        "ddl",
+        "server",
+    }
     binder_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -1343,7 +1359,11 @@ def main() -> int:
         "rocksql_storage_txn_tests": (
             {
                 "common/vector",
+                "notify",
+                "text",
                 "columnar",
+                "vector_index",
+                "text_index",
                 "function",
                 "parser",
                 "binder",

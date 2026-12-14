@@ -61,7 +61,7 @@ constexpr const char* kTextLogPattern =
 constexpr uint8_t kInheritGlobalLevel = 0xFFu;
 
 // Purely diagnostic thread-local correlation metadata (confined strictly to
-// `common/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
+// `common/obs/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
 // SQL query semantics or execution behavior).
 thread_local LogContext g_tls_log_context{};
 

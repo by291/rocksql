@@ -2,8 +2,8 @@
 // runtime/scheduler_internal.hpp — Private Thread-Binding State for Scheduler
 // =============================================================================
 //
-// Strictly private to `src/common/{cooperative_scheduler,scheduler_workers}.cpp`
-// (enforced by `scripts/check_layer_deps.py` Rules 2d & 2ac). Never included
+// Strictly private to `src/runtime/{cooperative_scheduler,scheduler_workers}.cpp`
+// (enforced by `scripts/check_layer_deps.py` Rules 2d-runtime & 2ac). Never included
 // by `cooperative_scheduler.hpp`, upper layers, or tests.
 //
 // Declares the trivial per-OS-thread `WorkerTlsState` struct and its accessor
@@ -29,7 +29,7 @@ struct WorkerTlsState {
 };
 
 // Returns the calling OS thread's scheduler TLS binding (defined in
-// `common/cooperative_scheduler.cpp`).
+// `runtime/cooperative_scheduler.cpp`).
 [[nodiscard]] WorkerTlsState& TlsState() noexcept;
 
 // RAII binder installed at the top of each `CooperativeScheduler` worker loop.

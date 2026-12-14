@@ -25,10 +25,11 @@
 //      `pg_notify()` stay 100% thread-safe.
 //
 // Layer Boundary Invariant:
-//   Tier 3 (`common/observability` alongside `session_activity.hpp`): depends
-//   strictly on `common/base/` and standard C++20 / `ankerl::unordered_dense`.
-//   Contains zero `storage/`, `txn/`, `catalog/`, `server/`, or `<asio/...>`
-//   dependencies.
+//   Standalone pub/sub module (`src/notify/`): depends strictly on
+//   `common/base/`, `common/obs/`, and standard C++20 /
+//   `ankerl::unordered_dense`. Contains zero `common/types/`, `common/vector/`,
+//   `runtime/`, `text/`, `storage/`, `txn/`, `catalog/`, `server/`, or
+//   `<asio/...>` dependencies.
 // =============================================================================
 
 #include <ankerl/unordered_dense.h>
