@@ -1,14 +1,14 @@
 // =============================================================================
-// common/types/text_tokenizer.cpp — Zero-Dependency Multilingual Tokenizer
+// text/text_tokenizer.cpp — Zero-Dependency Multilingual Tokenizer
 // =============================================================================
 
-#include "common/types/text_tokenizer.hpp"
+#include "text/text_tokenizer.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 
-#include "common/types/jieba_tokenizer.hpp"
+#include "text/jieba_tokenizer.hpp"
 
 namespace rocksql {
 

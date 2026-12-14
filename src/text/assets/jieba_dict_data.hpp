@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/jieba_dict_data.hpp — Embedded Pre-Compiled Jieba Dict Asset
+// text/assets/jieba_dict_data.hpp — Embedded Pre-Compiled Jieba Dict Asset
 // =============================================================================
 //
 // Declares the zstd-compressed binary `RJBD` v1 blob generated from the
@@ -27,7 +27,8 @@
 //        - `float    log_probs[E_s]`
 //
 // Layer Boundary Invariant:
-//   Tier 2 (`src/common/types/`): depends strictly on standard C++20 headers.
+//   Binary asset under `src/text/assets/`: depends strictly on standard C++20
+//   headers.
 // =============================================================================
 
 #include <cstddef>

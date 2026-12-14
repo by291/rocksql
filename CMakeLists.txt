@@ -142,6 +142,12 @@ add_library(rocksql_common STATIC
   src/common/spill_stream.cpp
   # notify
   src/notify/notification_broker.cpp
+  # text
+  src/text/assets/jieba_dict_data.cpp
+  src/text/jieba_tokenizer.cpp
+  src/text/text_query.cpp
+  src/text/text_tokenizer.cpp
+  src/text/trigram_query.cpp
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_codec.cpp
   src/common/types/jsonb_key_codec.cpp
@@ -153,11 +159,6 @@ add_library(rocksql_common STATIC
   src/common/types/value_composite.cpp
   src/common/types/value_datetime.cpp
   src/common/types/value_numeric_cast.cpp
-  src/common/types/jieba_dict_data.cpp
-  src/common/types/jieba_tokenizer.cpp
-  src/common/types/text_query.cpp
-  src/common/types/text_tokenizer.cpp
-  src/common/types/trigram_query.cpp
   src/common/types/vector_codec.cpp
   src/common/types/vector_ops.cpp
   src/common/vector/chunk_utils.cpp
@@ -170,7 +171,7 @@ add_library(rocksql_common STATIC
 )
 # Silence warnings and skip clang-tidy on the auto-generated zstd-compressed
 # Jieba dictionary blob (`scripts/build_jieba_dict.py`).
-set_source_files_properties(src/common/types/jieba_dict_data.cpp PROPERTIES
+set_source_files_properties(src/text/assets/jieba_dict_data.cpp PROPERTIES
   COMPILE_OPTIONS "-w"
   SKIP_LINTING ON
 )
@@ -1052,7 +1053,7 @@ if(ROCKSQL_RUN_CLANG_TIDY AND ROCKSQL_CLANG_TIDY)
             -clang-tidy-binary "${ROCKSQL_CLANG_TIDY}"
             -p "${CMAKE_BINARY_DIR}"
             ${ROCKSQL_TIDY_EXTRA_ARGS}
-            "^${CMAKE_CURRENT_SOURCE_DIR}/src/(?!.*jieba_dict_data\\.cpp$).*\\.cpp$"
+            "^${CMAKE_CURRENT_SOURCE_DIR}/src/(?!text/assets/jieba_dict_data\\.cpp$).*\\.cpp$"
     DEPENDS rocksql_protos
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Running parallel clang-tidy across all src/**/*.cpp translation units"

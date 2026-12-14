@@ -28,7 +28,6 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/types/trigram_query.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -41,6 +40,7 @@
 #include "optimizer/planner_internal.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"
 #include "plan/physical_expr.hpp"
+#include "text/trigram_query.hpp"
 
 namespace rocksql::physical_opt_detail {
 namespace {

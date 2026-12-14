@@ -36,9 +36,9 @@
 #include <ankerl/unordered_dense.h>
 
 #include "common/base/status.hpp"
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
-#include "common/types/trigram_query.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
+#include "text/trigram_query.hpp"
 
 namespace rocksql {
 

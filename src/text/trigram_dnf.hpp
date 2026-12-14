@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/trigram_dnf.hpp — Lightweight Trigram DNF Prefilter Plan PODs
+// text/trigram_dnf.hpp — Lightweight Trigram DNF Prefilter Plan PODs
 // =============================================================================
 //
 // Defines the minimal Disjunctive Normal Form (OR-of-ANDs) trigram prefilter
@@ -9,8 +9,9 @@
 // (`PhysicalTrigramIndexScanNode`) so the physical plan IR never pulls in
 // `trigram_query.hpp`, `text_query.hpp`, or `text_tokenizer.hpp` transitively.
 //
-// Dependency Invariant:
-//   Tier 2 (`src/common/types/`): depends ONLY on C++ standard library headers.
+// Layer Boundary Invariant:
+//   Standalone foundation module (`src/text/`): depends ONLY on C++ standard
+//   library headers.
 // =============================================================================
 
 #include <cstddef>

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/text_query.hpp — BM25 Query Parser, Matcher, Scorer & Snippets
+// text/text_query.hpp — BM25 Query Parser, Matcher, Scorer & Snippets
 // =============================================================================
 //
 // Shared full-text query semantics consumed identically by:
@@ -19,6 +19,11 @@
 //     and repeated words such as `"foo foo"`)
 //   - Unclosed quotes degrade gracefully to regular terms (never error on raw
 //     search-box strings).
+//
+// Layer Boundary Invariant:
+//   Standalone foundation module (`src/text/`): depends strictly on standard
+//   C++20 headers, `common/base/`, `text/text_tokenizer.hpp`, and
+//   `ankerl::unordered_dense`.
 // =============================================================================
 
 #include <cstddef>
@@ -31,7 +36,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/types/text_tokenizer.hpp"
+#include "text/text_tokenizer.hpp"
 
 namespace rocksql::text_query {
 

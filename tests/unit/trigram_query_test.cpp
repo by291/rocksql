@@ -2,7 +2,7 @@
 // tests/unit/trigram_query_test.cpp — Trigram Codec & Query Extractor Tests
 // =============================================================================
 
-#include "common/types/trigram_query.hpp"
+#include "text/trigram_query.hpp"
 
 #include <gtest/gtest.h>
 

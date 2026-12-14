@@ -31,10 +31,10 @@
 #include <fmt/format.h>
 
 #include "catalog/catalog_types.hpp"
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
 #include "text_index/bm25_segment.hpp"
 
 namespace rocksql {

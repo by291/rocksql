@@ -6,7 +6,7 @@ Reads:
   - `hmm_model.utf8`  (4-state B/E/M/S start, trans, and emission log-probs)
 
 Writes:
-  - `src/common/types/jieba_dict_data.cpp` containing `kJiebaDictZstd[]`
+  - `src/text/assets/jieba_dict_data.cpp` containing `kJiebaDictZstd[]`
     (zstd-compressed `RJBD` v1 columnar little-endian binary table).
 """
 
@@ -200,7 +200,7 @@ def emit_cpp(
 ) -> None:
     lines: list[str] = [
         "// =============================================================================",
-        "// common/types/jieba_dict_data.cpp — Embedded Zstd-Compressed Jieba Dict Asset",
+        "// text/assets/jieba_dict_data.cpp — Embedded Zstd-Compressed Jieba Dict Asset",
         "// =============================================================================",
         "//",
         "// Generated automatically by `scripts/build_jieba_dict.py` from upstream",
@@ -213,7 +213,7 @@ def emit_cpp(
         f"//   - Zstd compressed  : {len(compressed)} bytes",
         "// =============================================================================",
         "",
-        '#include "common/types/jieba_dict_data.hpp"',
+        '#include "text/assets/jieba_dict_data.hpp"',
         "",
         "namespace rocksql::text_tokenizer::jieba_detail {",
         "",

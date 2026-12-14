@@ -1,13 +1,14 @@
 #pragma once
 
 // =============================================================================
-// common/types/jieba_tokenizer.hpp — Native C++20 Jieba Chinese Word Segmenter
+// text/jieba_tokenizer.hpp — Native C++20 Jieba Chinese Word Segmenter
 // =============================================================================
 //
 // Self-contained Chinese word-segmentation engine implementing the classic
 // Jieba pipeline (Prefix Dictionary + DAG Maximum-Probability DP + 4-State
 // HMM Viterbi OOV Recognition + Search/Exact Dual Mode) backed by the
-// embedded zstd-compressed MIT Jieba dictionary (`jieba_dict_data.{hpp,cpp}`).
+// embedded zstd-compressed MIT Jieba dictionary
+// (`text/assets/jieba_dict_data.{hpp,cpp}`).
 //
 // Key Properties:
 //   - Lazy, thread-safe initialization on first `TextTokenizerKind::JIEBA`
@@ -22,16 +23,17 @@
 //     `pos_offsets` between `INDEX` and `QUERY` modes.
 //
 // Layer Boundary Invariant:
-//   Tier 2 (`src/common/types/`): depends strictly on standard C++20 headers,
-//   `common/types/text_tokenizer.hpp`, `common/types/jieba_dict_data.hpp`,
-//   `ankerl::unordered_dense`, and (private to `.cpp`) `<zstd.h>`.
+//   Standalone foundation module (`src/text/`): depends strictly on standard
+//   C++20 headers, `common/base/`, `text/text_tokenizer.hpp`,
+//   `text/assets/jieba_dict_data.hpp`, `ankerl::unordered_dense`, and
+//   (private to `.cpp`) `<zstd.h>`.
 // =============================================================================
 
 #include <cstdint>
 #include <string_view>
 #include <vector>
 
-#include "common/types/text_tokenizer.hpp"
+#include "text/text_tokenizer.hpp"
 
 namespace rocksql::text_tokenizer {
 

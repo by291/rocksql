@@ -28,9 +28,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
-#include "common/types/trigram_query.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/vector.hpp"
 #include "function/eval_helpers.hpp"
@@ -38,6 +35,9 @@
 #include "function/function_context.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
+#include "text/trigram_query.hpp"
 
 namespace rocksql::function_detail {
 namespace {

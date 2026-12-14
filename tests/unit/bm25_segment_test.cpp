@@ -15,8 +15,8 @@
 
 #include <gtest/gtest.h>
 
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
 #include "text_index/bm25_format.hpp"
 #include "text_index/bm25_segment.hpp"
 #include "text_index/text_delta_store.hpp"

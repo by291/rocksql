@@ -20,10 +20,10 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/expr_enums.hpp"
-#include "common/types/trigram_dnf.hpp"
 #include "function/table_function.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/plan_types.hpp"
+#include "text/trigram_dnf.hpp"
 
 namespace rocksql {
 

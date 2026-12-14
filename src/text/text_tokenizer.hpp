@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/text_tokenizer.hpp — Zero-Dependency Multilingual Tokenizer
+// text/text_tokenizer.hpp — Zero-Dependency Multilingual Tokenizer
 // =============================================================================
 //
 // Shared UTF-8 full-text tokenizer consumed identically by:
@@ -23,7 +23,9 @@
 //     lazy-loaded embedded MIT dictionary.
 //
 // Layer Boundary Invariant:
-//   Tier 2 (`src/common/types/`): depends strictly on standard C++20 headers.
+//   Standalone foundation module (`src/text/`): depends strictly on standard
+//   C++20 headers and `common/base/` (zero `common/types`, `common/obs`,
+//   `runtime`, `notify`, or domain-module includes).
 // =============================================================================
 
 #include <cstddef>

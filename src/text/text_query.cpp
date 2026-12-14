@@ -1,8 +1,8 @@
 // =============================================================================
-// common/types/text_query.cpp — BM25 Query Parser, Matcher, Scorer & Snippets
+// text/text_query.cpp — BM25 Query Parser, Matcher, Scorer & Snippets
 // =============================================================================
 
-#include "common/types/text_query.hpp"
+#include "text/text_query.hpp"
 
 #include <algorithm>
 #include <cmath>

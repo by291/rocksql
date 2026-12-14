@@ -1,8 +1,8 @@
 // =============================================================================
-// common/types/jieba_tokenizer.cpp — Native C++20 Jieba Chinese Word Segmenter
+// text/jieba_tokenizer.cpp — Native C++20 Jieba Chinese Word Segmenter
 // =============================================================================
 
-#include "common/types/jieba_tokenizer.hpp"
+#include "text/jieba_tokenizer.hpp"
 
 #include <zstd.h>
 
@@ -18,7 +18,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/types/jieba_dict_data.hpp"
+#include "text/assets/jieba_dict_data.hpp"
 
 namespace rocksql::text_tokenizer {
 namespace {

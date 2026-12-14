@@ -1,5 +1,5 @@
 // =============================================================================
-// common/types/jieba_dict_data.cpp — Embedded Zstd-Compressed Jieba Dict Asset
+// text/assets/jieba_dict_data.cpp — Embedded Zstd-Compressed Jieba Dict Asset
 // =============================================================================
 //
 // Generated automatically by `scripts/build_jieba_dict.py` from upstream
@@ -11,7 +11,7 @@
 //   - Zstd compressed  : 1559044 bytes
 // =============================================================================
 
-#include "common/types/jieba_dict_data.hpp"
+#include "text/assets/jieba_dict_data.hpp"
 
 namespace rocksql::text_tokenizer::jieba_detail {
 

@@ -35,7 +35,6 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/types/text_query.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -44,6 +43,7 @@
 #include "execution/operator_base.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/physical_plan.hpp"
+#include "text/text_query.hpp"
 
 namespace rocksql {
 

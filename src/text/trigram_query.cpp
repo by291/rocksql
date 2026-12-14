@@ -1,5 +1,5 @@
 // =============================================================================
-// common/types/trigram_query.cpp — Tagged UTF-8 N-Gram Codec & Query Extractors
+// text/trigram_query.cpp — Tagged UTF-8 N-Gram Codec & Query Extractors
 // =============================================================================
 //
 // Implements 4-namespace collision-free UTF-8 n-gram tokenization, canonical
@@ -8,7 +8,7 @@
 // (`~`, `~*`).
 // =============================================================================
 
-#include "common/types/trigram_query.hpp"
+#include "text/trigram_query.hpp"
 
 #include <algorithm>
 #include <cstddef>

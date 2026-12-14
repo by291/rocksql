@@ -23,6 +23,7 @@ DOMAIN_MODULES = {
     "common/resource",
     "common/vector",
     "notify",
+    "text",
     "storage",
     "txn",
     "catalog",
@@ -42,7 +43,7 @@ FAN_IN_CEILINGS_PCT: dict[str, float] = {
     "txn/txn.hpp": 20.0,
     "txn/lock_manager.hpp": 8.0,
     "txn/ssi_manager.hpp": 8.0,
-    "common/types/text_tokenizer.hpp": 8.0,
+    "text/text_tokenizer.hpp": 8.0,
 }
 ROCKSDB_FAN_IN_CEILING_PCT = 2.5
 ROCKSDB_CPP_ALLOWLIST = {
@@ -409,6 +410,56 @@ def main() -> int:
         print(
             "  [OK]   src/notify/ firewall enforced "
             "(depends only on common/base + common/obs; consumed only by function/ & server/)"
+        )
+
+    # 2d-text. `src/text/` standalone text-analysis firewall:
+    #          - `src/text/` (including `src/text/assets/`) may depend ONLY on
+    #            `common/base` and `text` (zero `common/types`, `common/obs`,
+    #            `common/resource`, `common/vector`, `notify`, or domain mods).
+    #          - Only `text/`, `function/`, `plan/`, `text_index/`,
+    #            `execution/`, `optimizer/`, `ddl/`, `server/` (and `main.cpp`
+    #            transitively via `server/`) may depend on `text/`, keeping
+    #            `common/*`, `notify/`, `storage/`, `txn/`, `catalog/`,
+    #            `columnar/`, `vector_index/`, `parser/`, and `binder/` strictly
+    #            free of text analysis.
+    text_allowed_deps = {"common/base", "text"}
+    text_out_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("text/")
+        for inc in incs
+        if module_of(inc) not in text_allowed_deps
+    )
+    text_allowed_consumers = {
+        "text",
+        "function",
+        "plan",
+        "text_index",
+        "execution",
+        "optimizer",
+        "ddl",
+        "server",
+    }
+    text_in_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel != "main.cpp" and module_of(rel) not in text_allowed_consumers
+        for inc in incs
+        if module_of(inc) == "text"
+    )
+    if text_out_leaks or text_in_leaks:
+        failures.append(
+            f"src/text/ firewall violations: out={text_out_leaks}, "
+            f"in={text_in_leaks}"
+        )
+        print(
+            f"  [FAIL] src/text/ firewall violations: out={text_out_leaks}, "
+            f"in={text_in_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   src/text/ firewall enforced "
+            "(depends only on common/base; isolated from common/types, storage/txn/catalog, columnar/vector_index, parser/binder)"
         )
 
     # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine{,_io,_range}.cpp`,
@@ -1033,6 +1084,7 @@ def main() -> int:
         "common/resource",
         "common/vector",
         "notify",
+        "text",
         "storage",
         "txn",
         "catalog",
@@ -1090,6 +1142,8 @@ def main() -> int:
         "common/observability",
         "common/resource",
         "common/vector",
+        "notify",
+        "text",
         "storage",
         "txn",
         "catalog",
@@ -1119,7 +1173,7 @@ def main() -> int:
             for inc in (memo_sys.get(rel, set()) | memo_local.get(rel, set()))
         )
     )
-    binder_forbidden = {"plan", "optimizer", "execution", "ddl", "server"}
+    binder_forbidden = {"notify", "text", "plan", "optimizer", "execution", "ddl", "server"}
     binder_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -1747,7 +1801,7 @@ def main() -> int:
     }
     lz4_zstd_allowlist = {
         "common/spill_io_helpers.cpp",
-        "common/types/jieba_tokenizer.cpp",
+        "text/jieba_tokenizer.cpp",
         "columnar/pax_bitpack.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
@@ -2096,6 +2150,8 @@ def main() -> int:
     #       `.storage_format` / `->storage_format`) references in non-comment
     #       code across `src/**/*.{hpp,cpp}`.
     columnar_forbidden_mods = {
+        "notify",
+        "text",
         "parser",
         "binder",
         "function",
@@ -2234,7 +2290,10 @@ def main() -> int:
     #       `{parser, binder, function, plan, optimizer, execution, columnar,
     #       vector_index, ddl, server}`, `storage/rocks_engine.hpp`,
     #       `<rocksdb/...>`, or `<asio/...>`.
-    text_forbidden_mods = columnar_forbidden_mods | {"columnar", "vector_index"}
+    text_forbidden_mods = (columnar_forbidden_mods - {"text"}) | {
+        "columnar",
+        "vector_index",
+    }
     text_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2300,7 +2359,7 @@ def main() -> int:
     #    whitelist. Auto-generated binary data blobs (compiled from upstream
     #    assets by `scripts/build_jieba_dict.py`) are excluded explicitly.
     generated_binary_assets = {
-        "common/types/jieba_dict_data.cpp",
+        "text/assets/jieba_dict_data.cpp",
     }
     soft_loc_limit = 2500
     oversized_tus: list[tuple[int, str]] = []

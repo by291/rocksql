@@ -10,9 +10,9 @@
 #include <thread>
 #include <vector>
 
-#include "common/types/jieba_tokenizer.hpp"
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
+#include "text/jieba_tokenizer.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
 
 namespace rocksql::text_tokenizer {
 namespace {

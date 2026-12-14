@@ -24,10 +24,10 @@
 #include <string_view>
 #include <vector>
 
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
 #include "common/vector/vector.hpp"
 #include "function/function_registry.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
 
 namespace rocksql {
 namespace {

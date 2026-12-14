@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/types/trigram_query.hpp — Tagged UTF-8 N-Gram Codec & Query Extractors
+// text/trigram_query.hpp — Tagged UTF-8 N-Gram Codec & Query Extractors
 // =============================================================================
 //
 // Shared trigram / bigram tokenization, `LIKE`/`ILIKE`/POSIX-ERE DNF query
@@ -10,7 +10,7 @@
 //   - `src/function/builtins/fulltext.cpp` (`similarity`, `show_trgm`)
 //   - `src/text_index/` (`Bm25Segment` trigram mode, `TextDeltaStore`,
 //     `TextIndex`, `TrigramDnfCursor`, `TrigramSimilarityCursor`)
-//   - `src/optimizer/physical/trigram_scan_candidates.cpp` (static pre-check)
+//   - `src/optimizer/physical/physical_trigram_candidates.cpp` (static pre-check)
 //   - `src/execution/operators/trigram_index_scan.cpp` (runtime extraction &
 //     RYOW verification)
 //
@@ -25,9 +25,10 @@
 //     - `0x05` + 1 normalized codepoint               (single-char exact, g=3)
 //
 // Layer Boundary Invariant:
-//   Tier 2 (`src/common/types/`): depends strictly on standard C++20 headers,
-//   `common/base/`, `common/types/text_tokenizer.hpp`, and
-//   `common/types/text_query.hpp` (zero `<re2/...>` or upper-layer includes).
+//   Standalone foundation module (`src/text/`): depends strictly on standard
+//   C++20 headers, `common/base/`, `text/text_tokenizer.hpp`,
+//   `text/text_query.hpp`, and `text/trigram_dnf.hpp` (zero `<re2/...>` or
+//   upper-layer includes).
 // =============================================================================
 
 #include <cstddef>
@@ -38,9 +39,9 @@
 #include <string_view>
 #include <vector>
 
-#include "common/types/text_query.hpp"
-#include "common/types/text_tokenizer.hpp"
-#include "common/types/trigram_dnf.hpp"
+#include "text/text_query.hpp"
+#include "text/text_tokenizer.hpp"
+#include "text/trigram_dnf.hpp"
 
 namespace rocksql::trigram_query {
 

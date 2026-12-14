@@ -21,8 +21,8 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/types/text_query.hpp"
-#include "common/types/trigram_query.hpp"
+#include "text/text_query.hpp"
+#include "text/trigram_query.hpp"
 #include "text_index/bm25_segment.hpp"
 
 namespace rocksql {
