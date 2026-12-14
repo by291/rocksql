@@ -18,6 +18,9 @@
 //     lightweight Porter suffix stemming on ASCII words.
 //   - `SIMPLE`: ASCII lowercase splitting strictly on whitespace and ASCII
 //     punctuation (no stemming, no stopwords, no CJK bigram splitting).
+//   - `JIEBA`: dictionary-backed Chinese word segmentation (DAG + 4-state HMM
+//     Viterbi + search-mode sub-words in `INDEX`, exact words in `QUERY`) with
+//     lazy-loaded embedded MIT dictionary.
 //
 // Layer Boundary Invariant:
 //   Tier 2 (`src/common/types/`): depends strictly on standard C++20 headers.
@@ -36,6 +39,7 @@ enum class TextTokenizerKind : uint8_t {
   STANDARD = 0,
   ENGLISH = 1,
   SIMPLE = 2,
+  JIEBA = 3,
 };
 
 // Returns the canonical lowercase SQL/telemetry name for a tokenizer kind.
@@ -48,12 +52,15 @@ enum class TextTokenizerKind : uint8_t {
       return "english";
     case TextTokenizerKind::SIMPLE:
       return "simple";
+    case TextTokenizerKind::JIEBA:
+      return "jieba";
   }
   return "standard";
 }
 
 // Parses a case-insensitive SQL tokenizer option (`standard`/`unicode`,
-// `english`/`en`, `simple`). Returns `false` if unrecognized.
+// `english`/`en`, `simple`, `jieba`/`zh`/`chinese`). Returns `false` if
+// unrecognized.
 [[nodiscard]] bool ParseTextTokenizerKind(std::string_view raw,
                                           TextTokenizerKind* out) noexcept;
 

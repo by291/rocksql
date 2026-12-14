@@ -152,6 +152,8 @@ add_library(rocksql_common STATIC
   src/common/types/value_composite.cpp
   src/common/types/value_datetime.cpp
   src/common/types/value_numeric_cast.cpp
+  src/common/types/jieba_dict_data.cpp
+  src/common/types/jieba_tokenizer.cpp
   src/common/types/text_query.cpp
   src/common/types/text_tokenizer.cpp
   src/common/types/trigram_query.cpp
@@ -747,6 +749,7 @@ if(BUILD_TESTING)
     tests/unit/columnar_pax_test.cpp
     tests/unit/columnar_manager_test.cpp
     tests/unit/copy_codecs_test.cpp
+    tests/unit/jieba_tokenizer_test.cpp
     tests/unit/trigram_query_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests

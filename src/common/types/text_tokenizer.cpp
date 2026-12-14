@@ -8,6 +8,8 @@
 #include <array>
 #include <cctype>
 
+#include "common/types/jieba_tokenizer.hpp"
+
 namespace rocksql {
 
 bool ParseTextTokenizerKind(std::string_view raw,
@@ -32,6 +34,10 @@ bool ParseTextTokenizerKind(std::string_view raw,
   }
   if (lower == "simple") {
     *out = TextTokenizerKind::SIMPLE;
+    return true;
+  }
+  if (lower == "jieba" || lower == "zh" || lower == "chinese") {
+    *out = TextTokenizerKind::JIEBA;
     return true;
   }
   return false;
@@ -409,6 +415,10 @@ uint32_t TokenizeText(std::string_view input, TextTokenizerKind kind,
                       uint32_t base_position) {
   if (out == nullptr || input.empty()) {
     return base_position;
+  }
+
+  if (kind == TextTokenizerKind::JIEBA) {
+    return TokenizeJieba(input, mode, out, base_position);
   }
 
   uint32_t next_pos = base_position;

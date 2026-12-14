@@ -1710,6 +1710,7 @@ def main() -> int:
     }
     lz4_zstd_allowlist = {
         "common/spill_io_helpers.cpp",
+        "common/types/jieba_tokenizer.cpp",
         "columnar/pax_bitpack.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
