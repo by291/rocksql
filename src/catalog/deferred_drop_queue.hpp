@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -68,55 +69,37 @@ class DeferredDropQueue {
   }
 
   // Serializes a `DeferredDropEntry` with `drop_ts`, `ranges`, and optional
-  // `columnar_replica_ids` into `batch` (`cf_sys["gc_drop:<id>"]`) without
+  // `retired_sidecars` into `batch` (`cf_sys["gc_drop:<id>"]`) without
   // mutating in-memory `pending_drops_` until `OnCommitted()` is called after
   // WAL persistence succeeds.
   [[nodiscard]] Status StageDeferredDrop(
       uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
       StorageWriteBatch* batch, DeferredDropEntry* staged_out,
-      std::vector<uint64_t> columnar_replica_ids = {},
-      std::vector<uint64_t> vector_artifact_ids = {},
-      std::vector<uint64_t> text_artifact_ids = {});
+      std::vector<RetiredSidecarArtifact> retired_sidecars = {});
 
   // Publishes a durably committed `DeferredDropEntry` into `pending_drops_`
   // strictly AFTER the commit `WriteBatch` succeeds.
   void OnCommitted(DeferredDropEntry entry);
 
-  // Installs the post-commit callback invoked for each reclaimed
-  // `columnar_replica_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
+  // Installs the unified post-commit callback invoked for each reclaimed
+  // `(SidecarKind, artifact_id)` strictly AFTER the `DeleteSys("gc_drop:<id>")`
   // `WriteBatch` commits (crash-safe directory reclamation).
-  void SetColumnarDropCallback(std::function<void(uint64_t)> cb);
-
-  // Installs the post-commit callback invoked for each reclaimed HNSW
-  // `vector_artifact_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
-  // `WriteBatch` commits (crash-safe sidecar directory reclamation).
-  void SetVectorIndexDropCallback(std::function<void(uint64_t)> cb);
-
-  // Installs the post-commit callback invoked for each reclaimed BM25
-  // `text_artifact_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
-  // `WriteBatch` commits (crash-safe sidecar directory reclamation).
-  void SetTextIndexDropCallback(std::function<void(uint64_t)> cb);
+  void SetSidecarDropCallback(std::function<void(SidecarKind, uint64_t)> cb);
 
   // Reclaims all queued deferred drops with `drop_ts <= safe_gc_ts`.
   // Snapshots eligible entries under shared `mu_`, releases `mu_` BEFORE
   // issuing one atomic `WriteBatch` (`DeleteRangeUdt` + `DeleteSys`), calls
   // `engine_->NotifyDataRangeDeleted()` strictly when KV ranges were deleted,
-  // erases reclaimed IDs under unique `mu_`, and invokes `columnar_drop_cb_`
+  // erases reclaimed IDs under unique `mu_`, and invokes `sidecar_drop_cb_`
   // strictly AFTER the `WriteBatch` commits.
   [[nodiscard]] Result<ReclaimedDropResult> Reclaim(uint64_t safe_gc_ts);
 
-  // Returns the maximum `columnar_replica_id` across all currently queued
-  // deferred drops (`0` if none). Used by `CatalogStore::LoadFromDisk()` to
-  // guarantee monotonic replica ID allocation across restarts.
-  [[nodiscard]] uint64_t MaxColumnarReplicaId() const;
-
-  // Returns the maximum `vector_artifact_id` across all currently queued
-  // deferred drops (`0` if none).
-  [[nodiscard]] uint64_t MaxVectorArtifactId() const;
-
-  // Returns the maximum `text_artifact_id` across all currently queued
-  // deferred drops (`0` if none).
-  [[nodiscard]] uint64_t MaxTextArtifactId() const;
+  // Returns the maximum retired `artifact_id` across all currently queued
+  // deferred drops (optionally filtered to one `SidecarKind`), or `0` if none.
+  // Used by `CatalogStore::LoadFromDisk()` to guarantee strictly monotonic
+  // sidecar artifact ID allocation across restarts.
+  [[nodiscard]] uint64_t MaxRetiredArtifactId(
+      std::optional<SidecarKind> kind = std::nullopt) const;
 
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;
@@ -134,9 +117,7 @@ class DeferredDropQueue {
   // Leaf mutex guarding callback installation/copy; never held across callback
   // invocation or nested inside `mu_`.
   mutable std::mutex callback_mu_;
-  std::function<void(uint64_t)> columnar_drop_cb_;
-  std::function<void(uint64_t)> vector_drop_cb_;
-  std::function<void(uint64_t)> text_drop_cb_;
+  std::function<void(SidecarKind, uint64_t)> sidecar_drop_cb_;
 };
 
 }  // namespace rocksql

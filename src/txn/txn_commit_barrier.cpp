@@ -834,51 +834,53 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     slot.mark_rewritten = slot.mark_rewritten || eff.mark_rewritten;
   }
 
-  // Coalesce `columnar_replica_ops_` per `table_id` using `first_old_rid` and
-  // `final_new_rid` (mirroring `Database`'s post-commit coalescing): a table's
-  // columnar replica is preserved (and therefore MUST retain `ChangeStream`
-  // capture for any same-txn DML) ONLY when `first_old_rid != 0 &&
-  // first_old_rid == final_new_rid` across the entire transaction. If ANY
-  // action in the same transaction rotated `replica_id` (e.g., a full-table
-  // rewrite followed by an O(1) `ADD`/`DROP COLUMN`), post-commit rebuilds the
-  // new replica from scratch and bulk-rewrite capture remains suppressed!
+  // Coalesce `sidecar_ops_` per `table_id` across the entire transaction to
+  // decide whether bulk-rewrite `ChangeStream` capture may be suppressed:
+  //   - `COLUMNAR_REPLICA`: preserved (MUST keep capture enabled) ONLY when
+  //     `first_old_id != 0 && first_old_id == final_new_id`.
+  //   - `VECTOR_INDEX` / `TEXT_INDEX`: preserved when `any_preserved &&
+  //     !any_rotated_all`.
   struct CoalescedReplicaTransition {
     uint64_t first_old_rid = 0;
     uint64_t final_new_rid = 0;
     bool initialized = false;
   };
-  std::unordered_map<uint32_t, CoalescedReplicaTransition> replica_transitions;
-  for (const TxnDdlJournal::ColumnarReplicaDdlOp& op :
-       journal.columnar_replica_ops()) {
-    auto& tr = replica_transitions[op.table_id];
-    if (!tr.initialized) {
-      tr.first_old_rid = op.old_replica_id;
-      tr.initialized = true;
-    }
-    tr.final_new_rid = op.new_replica_id;
-  }
-
   struct CoalescedIndexPreservation {
     bool any_preserved = false;
     bool any_rotated_all = false;
   };
+
+  std::unordered_map<uint32_t, CoalescedReplicaTransition> replica_transitions;
   std::unordered_map<uint32_t, CoalescedIndexPreservation> vector_preservation;
-  for (const TxnDdlJournal::VectorIndexDdlOp& op : journal.vector_index_ops()) {
-    if (op.table_id == 0) {
-      continue;
-    }
-    auto& st = vector_preservation[op.table_id];
-    st.any_preserved = st.any_preserved || op.preserves_existing_index;
-    st.any_rotated_all = st.any_rotated_all || op.rotates_all_indexes;
-  }
   std::unordered_map<uint32_t, CoalescedIndexPreservation> text_preservation;
-  for (const TxnDdlJournal::TextIndexDdlOp& op : journal.text_index_ops()) {
+
+  for (const SidecarDdlOp& op : journal.sidecar_ops()) {
     if (op.table_id == 0) {
       continue;
     }
-    auto& st = text_preservation[op.table_id];
-    st.any_preserved = st.any_preserved || op.preserves_existing_index;
-    st.any_rotated_all = st.any_rotated_all || op.rotates_all_indexes;
+    switch (op.kind) {
+      case SidecarKind::COLUMNAR_REPLICA: {
+        auto& tr = replica_transitions[op.table_id];
+        if (!tr.initialized) {
+          tr.first_old_rid = op.old_artifact_id;
+          tr.initialized = true;
+        }
+        tr.final_new_rid = op.new_artifact_id;
+        break;
+      }
+      case SidecarKind::VECTOR_INDEX: {
+        auto& st = vector_preservation[op.table_id];
+        st.any_preserved = st.any_preserved || op.preserves_existing;
+        st.any_rotated_all = st.any_rotated_all || op.rotates_all;
+        break;
+      }
+      case SidecarKind::TEXT_INDEX: {
+        auto& st = text_preservation[op.table_id];
+        st.any_preserved = st.any_preserved || op.preserves_existing;
+        st.any_rotated_all = st.any_rotated_all || op.rotates_all;
+        break;
+      }
+    }
   }
 
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
@@ -1280,36 +1282,14 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
   ReleaseOrHandoffLeader();
 
-  if (!journal.columnar_replica_ops().empty()) {
-    PostCommitColumnarDdlCallback col_cb;
+  if (!journal.sidecar_ops().empty()) {
+    PostCommitSidecarDdlCallback sidecar_cb;
     {
       std::lock_guard<std::mutex> lock(test_hook_mu_);
-      col_cb = post_commit_columnar_ddl_cb_;
+      sidecar_cb = post_commit_sidecar_ddl_cb_;
     }
-    if (col_cb) {
-      col_cb(journal.columnar_replica_ops(), commit_ts);
-    }
-  }
-
-  if (!journal.vector_index_ops().empty()) {
-    PostCommitVectorDdlCallback vec_cb;
-    {
-      std::lock_guard<std::mutex> lock(test_hook_mu_);
-      vec_cb = post_commit_vector_ddl_cb_;
-    }
-    if (vec_cb) {
-      vec_cb(journal.vector_index_ops(), commit_ts);
-    }
-  }
-
-  if (!journal.text_index_ops().empty()) {
-    PostCommitTextDdlCallback text_cb;
-    {
-      std::lock_guard<std::mutex> lock(test_hook_mu_);
-      text_cb = post_commit_text_ddl_cb_;
-    }
-    if (text_cb) {
-      text_cb(journal.text_index_ops(), commit_ts);
+    if (sidecar_cb) {
+      sidecar_cb(journal.sidecar_ops(), commit_ts);
     }
   }
 

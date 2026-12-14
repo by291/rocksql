@@ -288,13 +288,11 @@ Status CatalogStore::LoadFromDisk() {
     return st;
   }
 
-  // Initialize monotonic columnar replica ID allocator strictly above the
+  // Initialize monotonic sidecar artifact ID allocator strictly above the
   // persisted `cf_sys["next_columnar_replica_id"]` watermark AND the max
-  // `replica_id` across both live tables and pending deferred drops.
+  // artifact ID across both live tables and pending deferred drops.
   max_replica_id =
-      std::max(max_replica_id, drop_queue_->MaxColumnarReplicaId());
-  max_replica_id = std::max(max_replica_id, drop_queue_->MaxVectorArtifactId());
-  max_replica_id = std::max(max_replica_id, drop_queue_->MaxTextArtifactId());
+      std::max(max_replica_id, drop_queue_->MaxRetiredArtifactId());
   uint64_t persisted_next_replica_id = 1;
   auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
   if (!rep_id_res.ok()) {

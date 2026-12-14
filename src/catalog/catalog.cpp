@@ -182,16 +182,9 @@ std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
   return DeferredDropQueue::GcDropKey(drop_id);
 }
 
-void Catalog::SetColumnarDropCallback(std::function<void(uint64_t)> cb) {
-  drop_queue_->SetColumnarDropCallback(std::move(cb));
-}
-
-void Catalog::SetVectorIndexDropCallback(std::function<void(uint64_t)> cb) {
-  drop_queue_->SetVectorIndexDropCallback(std::move(cb));
-}
-
-void Catalog::SetTextIndexDropCallback(std::function<void(uint64_t)> cb) {
-  drop_queue_->SetTextIndexDropCallback(std::move(cb));
+void Catalog::SetSidecarDropCallback(
+    std::function<void(SidecarKind, uint64_t)> cb) {
+  drop_queue_->SetSidecarDropCallback(std::move(cb));
 }
 
 Result<ReclaimedDropResult> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {

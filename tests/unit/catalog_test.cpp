@@ -22,6 +22,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_store.hpp"
+#include "catalog/deferred_drop_queue.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/obs/session_activity.hpp"
@@ -3314,7 +3315,8 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
       upd->columnar_replica.reset();
       TableOverlayMutationFlags flags;
       flags.replica_only = true;
-      flags.retired_columnar_replica_ids = {retired_rid};
+      flags.retired_sidecars = {
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, retired_rid}};
       ASSERT_TRUE(cat->StageTableMutationInTxn(txn.get(), upd, flags).ok());
       ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
       disable_commit_ts = mgr.CurrentTimestamp();
@@ -3333,8 +3335,9 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
         catalog_detail::DeserializeDeferredDropProto(sys_it->Value());
     ASSERT_TRUE(decoded.ok()) << decoded.status().message();
     EXPECT_TRUE(decoded.value().data_delete_ranges.empty());
-    EXPECT_EQ(decoded.value().columnar_replica_ids,
-              (std::vector<uint64_t>{retired_rid}));
+    EXPECT_EQ(decoded.value().retired_sidecars,
+              (std::vector<RetiredSidecarArtifact>{RetiredSidecarArtifact{
+                  SidecarKind::COLUMNAR_REPLICA, retired_rid}}));
     dropped_drop_id = decoded.value().drop_id;
   }
 
@@ -3353,10 +3356,10 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     const uint64_t next_rid = cat->AllocateColumnarReplicaId().value();
     EXPECT_GT(next_rid, retired_rid);
 
-    std::vector<uint64_t> callback_rids;
+    std::vector<RetiredSidecarArtifact> callback_artifacts;
     bool sys_deleted_before_cb = false;
-    cat->SetColumnarDropCallback([&](uint64_t rid) {
-      callback_rids.push_back(rid);
+    cat->SetSidecarDropCallback([&](SidecarKind kind, uint64_t aid) {
+      callback_artifacts.push_back(RetiredSidecarArtifact{kind, aid});
       auto check = eng->GetSys(Catalog::GcDropMetaKey(dropped_drop_id));
       ASSERT_TRUE(check.ok());
       sys_deleted_before_cb = !check.value().has_value();
@@ -3366,7 +3369,7 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     auto early = cat->ReclaimDeferredDrops(disable_commit_ts - 1);
     ASSERT_TRUE(early.ok());
     EXPECT_EQ(early.value().reclaimed_entries, 0u);
-    EXPECT_TRUE(callback_rids.empty());
+    EXPECT_TRUE(callback_artifacts.empty());
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
 
     // Watermark at `disable_commit_ts`: reclaims atomically, invokes callback
@@ -3375,12 +3378,68 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
     EXPECT_TRUE(reclaimed.value().ranges.empty());
-    EXPECT_EQ(reclaimed.value().columnar_replica_ids,
-              (std::vector<uint64_t>{retired_rid}));
-    EXPECT_EQ(callback_rids, (std::vector<uint64_t>{retired_rid}));
+    const std::vector<RetiredSidecarArtifact> expected_retired{
+        RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, retired_rid}};
+    EXPECT_EQ(reclaimed.value().retired_sidecars, expected_retired);
+    EXPECT_EQ(callback_artifacts, expected_retired);
     EXPECT_TRUE(sys_deleted_before_cb);
     EXPECT_EQ(eng->ddl_delete_gen(), 0u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
+  // Verify Protobuf wire compatibility across all three `SidecarKind` values
+  // (`COLUMNAR_REPLICA`, `VECTOR_INDEX`, `TEXT_INDEX`) and unified
+  // `SetSidecarDropCallback` dispatch.
+  DeferredDropEntry entry;
+  entry.drop_id = 7;
+  entry.drop_ts = 100;
+  entry.retired_sidecars = {
+      RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, 11},
+      RetiredSidecarArtifact{SidecarKind::VECTOR_INDEX, 22},
+      RetiredSidecarArtifact{SidecarKind::TEXT_INDEX, 33},
+  };
+
+  auto raw = catalog_detail::SerializeDeferredDropProto(entry);
+  ASSERT_TRUE(raw.ok()) << raw.status().message();
+  auto decoded =
+      catalog_detail::DeserializeDeferredDropProto(raw.value(), entry.drop_id);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  EXPECT_EQ(decoded.value().drop_id, 7u);
+  EXPECT_EQ(decoded.value().drop_ts, 100u);
+  EXPECT_EQ(decoded.value().retired_sidecars, entry.retired_sidecars);
+
+  const auto tmp = FreshTestDir("catalog_deferred_drop_multikind");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    DeferredDropQueue queue(eng.get());
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    DeferredDropEntry staged;
+    ASSERT_TRUE(queue
+                    .StageDeferredDrop(/*drop_ts=*/50, /*ranges=*/{}, &batch,
+                                       &staged, entry.retired_sidecars)
+                    .ok());
+    ASSERT_TRUE(eng->WriteBatch(&batch, /*sync_wal=*/false).ok());
+    queue.OnCommitted(std::move(staged));
+
+    EXPECT_EQ(queue.MaxRetiredArtifactId(), 33u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::COLUMNAR_REPLICA), 11u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::VECTOR_INDEX), 22u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::TEXT_INDEX), 33u);
+
+    std::vector<RetiredSidecarArtifact> dispatched;
+    queue.SetSidecarDropCallback([&](SidecarKind kind, uint64_t aid) {
+      dispatched.push_back(RetiredSidecarArtifact{kind, aid});
+    });
+
+    auto reclaimed = queue.Reclaim(50);
+    ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().retired_sidecars, entry.retired_sidecars);
+    EXPECT_EQ(dispatched, entry.retired_sidecars);
   }
 
   std::filesystem::remove_all(tmp);

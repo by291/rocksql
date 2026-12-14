@@ -112,9 +112,7 @@ Status DeferredDropQueue::LoadFromDisk() {
 Status DeferredDropQueue::StageDeferredDrop(
     uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
     StorageWriteBatch* batch, DeferredDropEntry* staged_out,
-    std::vector<uint64_t> columnar_replica_ids,
-    std::vector<uint64_t> vector_artifact_ids,
-    std::vector<uint64_t> text_artifact_ids) {
+    std::vector<RetiredSidecarArtifact> retired_sidecars) {
   if (batch == nullptr || staged_out == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeferredDropQueue::StageDeferredDrop null argument");
@@ -124,9 +122,7 @@ Status DeferredDropQueue::StageDeferredDrop(
   entry.drop_id = AllocateDropId();
   entry.drop_ts = drop_ts;
   entry.data_delete_ranges = std::move(ranges);
-  entry.columnar_replica_ids = std::move(columnar_replica_ids);
-  entry.vector_artifact_ids = std::move(vector_artifact_ids);
-  entry.text_artifact_ids = std::move(text_artifact_ids);
+  entry.retired_sidecars = std::move(retired_sidecars);
 
   auto encoded = catalog_detail::SerializeDeferredDropProto(entry);
   if (!encoded.ok()) {
@@ -143,22 +139,10 @@ void DeferredDropQueue::OnCommitted(DeferredDropEntry entry) {
   pending_drops_.emplace(entry.drop_id, std::move(entry));
 }
 
-void DeferredDropQueue::SetColumnarDropCallback(
-    std::function<void(uint64_t)> cb) {
+void DeferredDropQueue::SetSidecarDropCallback(
+    std::function<void(SidecarKind, uint64_t)> cb) {
   std::lock_guard<std::mutex> lock(callback_mu_);
-  columnar_drop_cb_ = std::move(cb);
-}
-
-void DeferredDropQueue::SetVectorIndexDropCallback(
-    std::function<void(uint64_t)> cb) {
-  std::lock_guard<std::mutex> lock(callback_mu_);
-  vector_drop_cb_ = std::move(cb);
-}
-
-void DeferredDropQueue::SetTextIndexDropCallback(
-    std::function<void(uint64_t)> cb) {
-  std::lock_guard<std::mutex> lock(callback_mu_);
-  text_drop_cb_ = std::move(cb);
+  sidecar_drop_cb_ = std::move(cb);
 }
 
 Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
@@ -193,23 +177,15 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   const uint64_t delete_ts = std::max(safe_gc_ts, engine_->FullHistoryTsLow());
 
   std::vector<std::pair<std::string, std::string>> reclaimed_ranges;
-  std::vector<uint64_t> reclaimed_columnar_ids;
-  std::vector<uint64_t> reclaimed_vector_ids;
-  std::vector<uint64_t> reclaimed_text_ids;
+  std::vector<RetiredSidecarArtifact> reclaimed_sidecars;
   StorageWriteBatch batch = engine_->NewWriteBatch();
   for (DeferredDropEntry& entry : eligible) {
     for (auto& [start, end] : entry.data_delete_ranges) {
       batch.DeleteRangeUdt(start, end, delete_ts);
       reclaimed_ranges.emplace_back(std::move(start), std::move(end));
     }
-    for (uint64_t rid : entry.columnar_replica_ids) {
-      reclaimed_columnar_ids.push_back(rid);
-    }
-    for (uint64_t aid : entry.vector_artifact_ids) {
-      reclaimed_vector_ids.push_back(aid);
-    }
-    for (uint64_t aid : entry.text_artifact_ids) {
-      reclaimed_text_ids.push_back(aid);
+    for (const RetiredSidecarArtifact& artifact : entry.retired_sidecars) {
+      reclaimed_sidecars.push_back(artifact);
     }
     batch.DeleteSys(GcDropKey(entry.drop_id));
   }
@@ -219,7 +195,7 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   }
 
   // Signal `RocksEngine::ddl_delete_gen_` ONLY when physical `DeleteRange`
-  // tombstones actually entered `cf_data` / `cf_index` (skipping columnar-only
+  // tombstones actually entered `cf_data` / `cf_index` (skipping sidecar-only
   // drops so background GC does not trigger redundant KV compactions).
   if (!reclaimed_ranges.empty()) {
     engine_->NotifyDataRangeDeleted();
@@ -233,55 +209,22 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     }
   }
 
-  // Phase 4: Invoke sidecar directory drop callbacks strictly AFTER the
-  // `DeleteSys("gc_drop:<id>")` WriteBatch committed and with zero locks held.
-  if (!reclaimed_columnar_ids.empty()) {
-    std::function<void(uint64_t)> cb;
+  // Phase 4: Invoke the unified sidecar directory drop callback strictly AFTER
+  // the `DeleteSys("gc_drop:<id>")` WriteBatch committed and with zero locks
+  // held.
+  if (!reclaimed_sidecars.empty()) {
+    std::function<void(SidecarKind, uint64_t)> cb;
     {
       std::lock_guard<std::mutex> lock(callback_mu_);
-      cb = columnar_drop_cb_;
+      cb = sidecar_drop_cb_;
     }
     if (cb) {
-      for (uint64_t rid : reclaimed_columnar_ids) {
-        cb(rid);
+      for (const RetiredSidecarArtifact& artifact : reclaimed_sidecars) {
+        cb(artifact.kind, artifact.artifact_id);
       }
     } else {
-      RSQL_LOG(COLUMNAR, WARN, "deferred_drop_columnar_callback_unset",
-               KV("count", reclaimed_columnar_ids.size()),
-               KV("safe_gc_ts", safe_gc_ts));
-    }
-  }
-
-  if (!reclaimed_vector_ids.empty()) {
-    std::function<void(uint64_t)> cb;
-    {
-      std::lock_guard<std::mutex> lock(callback_mu_);
-      cb = vector_drop_cb_;
-    }
-    if (cb) {
-      for (uint64_t aid : reclaimed_vector_ids) {
-        cb(aid);
-      }
-    } else {
-      RSQL_LOG(OPS, WARN, "deferred_drop_vector_callback_unset",
-               KV("count", reclaimed_vector_ids.size()),
-               KV("safe_gc_ts", safe_gc_ts));
-    }
-  }
-
-  if (!reclaimed_text_ids.empty()) {
-    std::function<void(uint64_t)> cb;
-    {
-      std::lock_guard<std::mutex> lock(callback_mu_);
-      cb = text_drop_cb_;
-    }
-    if (cb) {
-      for (uint64_t aid : reclaimed_text_ids) {
-        cb(aid);
-      }
-    } else {
-      RSQL_LOG(OPS, WARN, "deferred_drop_text_callback_unset",
-               KV("count", reclaimed_text_ids.size()),
+      RSQL_LOG(OPS, WARN, "deferred_drop_sidecar_callback_unset",
+               KV("count", reclaimed_sidecars.size()),
                KV("safe_gc_ts", safe_gc_ts));
     }
   }
@@ -289,43 +232,20 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   ReclaimedDropResult result;
   result.reclaimed_entries = eligible.size();
   result.ranges = std::move(reclaimed_ranges);
-  result.columnar_replica_ids = std::move(reclaimed_columnar_ids);
-  result.vector_artifact_ids = std::move(reclaimed_vector_ids);
-  result.text_artifact_ids = std::move(reclaimed_text_ids);
+  result.retired_sidecars = std::move(reclaimed_sidecars);
   return result;
 }
 
-uint64_t DeferredDropQueue::MaxColumnarReplicaId() const {
-  std::shared_lock<std::shared_mutex> lock(mu_);
-  uint64_t max_rid = 0;
-  for (const auto& [drop_id, entry] : pending_drops_) {
-    (void)drop_id;
-    for (uint64_t rid : entry.columnar_replica_ids) {
-      max_rid = std::max(max_rid, rid);
-    }
-  }
-  return max_rid;
-}
-
-uint64_t DeferredDropQueue::MaxVectorArtifactId() const {
+uint64_t DeferredDropQueue::MaxRetiredArtifactId(
+    std::optional<SidecarKind> kind) const {
   std::shared_lock<std::shared_mutex> lock(mu_);
   uint64_t max_aid = 0;
   for (const auto& [drop_id, entry] : pending_drops_) {
     (void)drop_id;
-    for (uint64_t aid : entry.vector_artifact_ids) {
-      max_aid = std::max(max_aid, aid);
-    }
-  }
-  return max_aid;
-}
-
-uint64_t DeferredDropQueue::MaxTextArtifactId() const {
-  std::shared_lock<std::shared_mutex> lock(mu_);
-  uint64_t max_aid = 0;
-  for (const auto& [drop_id, entry] : pending_drops_) {
-    (void)drop_id;
-    for (uint64_t aid : entry.text_artifact_ids) {
-      max_aid = std::max(max_aid, aid);
+    for (const RetiredSidecarArtifact& artifact : entry.retired_sidecars) {
+      if (!kind.has_value() || artifact.kind == *kind) {
+        max_aid = std::max(max_aid, artifact.artifact_id);
+      }
     }
   }
   return max_aid;

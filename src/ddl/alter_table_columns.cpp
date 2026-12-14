@@ -923,8 +923,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // O(1) path!).
   std::vector<IndexCatalogEntry> surviving_indexes;
   std::vector<uint32_t> dropped_index_ids;
-  std::vector<uint64_t> retired_vector_artifact_ids;
-  std::vector<uint64_t> retired_text_artifact_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
   for (IndexCatalogEntry idx : updated.indexes) {
     bool touches = false;
     for (IndexColumnDef& kc : idx.key_columns) {
@@ -938,13 +937,10 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     }
     if (touches) {
       const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
-      if (kind == SidecarKind::VECTOR_INDEX) {
+      if (kind.has_value()) {
         if (idx.sidecar_artifact_id != 0) {
-          retired_vector_artifact_ids.push_back(idx.sidecar_artifact_id);
-        }
-      } else if (kind == SidecarKind::TEXT_INDEX) {
-        if (idx.sidecar_artifact_id != 0) {
-          retired_text_artifact_ids.push_back(idx.sidecar_artifact_id);
+          retired_sidecars.push_back(
+              RetiredSidecarArtifact{*kind, idx.sidecar_artifact_id});
         }
       } else {
         dropped_index_ids.push_back(idx.index_id);
@@ -1010,8 +1006,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     flags.row_layout_rewritten = true;
     flags.clear_stats = true;
     flags.replaced_or_dropped_index_ids = std::move(dropped_index_ids);
-    flags.retired_vector_artifact_ids = std::move(retired_vector_artifact_ids);
-    flags.retired_text_artifact_ids = std::move(retired_text_artifact_ids);
+    flags.retired_sidecars = std::move(retired_sidecars);
 
     if (Status st = catalog->StageTableMutationInTxn(
             txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),

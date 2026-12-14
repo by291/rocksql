@@ -709,21 +709,10 @@ void TxnManager::SetPostCommitMutationCallback(PostCommitMutationCallback cb) {
   post_commit_mutation_cb_ = std::move(cb);
 }
 
-void TxnManager::SetPostCommitColumnarDdlCallback(
-    PostCommitColumnarDdlCallback cb) {
+void TxnManager::SetPostCommitSidecarDdlCallback(
+    PostCommitSidecarDdlCallback cb) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
-  post_commit_columnar_ddl_cb_ = std::move(cb);
-}
-
-void TxnManager::SetPostCommitVectorDdlCallback(
-    PostCommitVectorDdlCallback cb) {
-  std::lock_guard<std::mutex> lock(test_hook_mu_);
-  post_commit_vector_ddl_cb_ = std::move(cb);
-}
-
-void TxnManager::SetPostCommitTextDdlCallback(PostCommitTextDdlCallback cb) {
-  std::lock_guard<std::mutex> lock(test_hook_mu_);
-  post_commit_text_ddl_cb_ = std::move(cb);
+  post_commit_sidecar_ddl_cb_ = std::move(cb);
 }
 
 void TxnManager::SetPostAbortCallback(PostAbortCallback cb) {

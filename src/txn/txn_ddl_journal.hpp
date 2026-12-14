@@ -48,20 +48,19 @@
 #include <utility>
 #include <vector>
 
+#include "common/base/index_enums.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
 
 class TxnDdlJournal {
  public:
-  // Deferred `cf_data` / `cf_index` key ranges and/or retired columnar replica
-  // / vector artifact IDs to persist into `cf_sys["gc_drop:<id>"]` at commit.
+  // Deferred `cf_data` / `cf_index` key ranges and/or retired sidecar artifact
+  // IDs to persist into `cf_sys["gc_drop:<id>"]` at commit.
   struct DeferredDropOp {
     std::vector<std::pair<std::string, std::string>> ranges;
     uint32_t dropped_committed_table_id = 0;
-    std::vector<uint64_t> columnar_replica_ids;
-    std::vector<uint64_t> vector_artifact_ids;
-    std::vector<uint64_t> text_artifact_ids;
+    std::vector<RetiredSidecarArtifact> retired_sidecars;
   };
 
   // Prefix filter marking a table (`is_index == false`) or single secondary
@@ -102,44 +101,6 @@ class TxnDdlJournal {
     bool altered_committed_without_restart = false;
   };
 
-  // Post-commit columnar replica lifecycle event staged by DDL (`CREATE TABLE
-  // ... WITH (columnar_replica = on)`, `ALTER TABLE SET/RESET`, full-table
-  // rewrites, `TRUNCATE`, `DROP TABLE`). Unwound automatically across
-  // `ROLLBACK TO SAVEPOINT` and delivered strictly AFTER
-  // `ReleaseOrHandoffLeader()` on transaction COMMIT (never on ROLLBACK).
-  struct ColumnarReplicaDdlOp {
-    uint32_t table_id = 0;
-    uint64_t new_replica_id = 0;
-    uint64_t old_replica_id = 0;
-    bool prebuilt_already_activated = false;
-  };
-
-  // Post-commit HNSW vector index lifecycle event staged by DDL (`DROP INDEX`,
-  // `DROP TABLE`, `TRUNCATE TABLE`, or `ALTER TABLE` touching an HNSW index).
-  // Unwound automatically across `ROLLBACK TO SAVEPOINT` and delivered strictly
-  // AFTER `ReleaseOrHandoffLeader()` on durable COMMIT.
-  struct VectorIndexDdlOp {
-    uint32_t table_id = 0;
-    uint32_t dropped_index_id = 0;
-    bool is_drop_table = false;
-    bool refresh_table_indexes = false;
-    bool preserves_existing_index = false;
-    bool rotates_all_indexes = false;
-  };
-
-  // Post-commit BM25 full-text index lifecycle event staged by DDL (`DROP
-  // INDEX`, `DROP TABLE`, `TRUNCATE TABLE`, or `ALTER TABLE` touching a BM25
-  // index). Unwound automatically across `ROLLBACK TO SAVEPOINT` and delivered
-  // strictly AFTER `ReleaseOrHandoffLeader()` on durable COMMIT.
-  struct TextIndexDdlOp {
-    uint32_t table_id = 0;
-    uint32_t dropped_index_id = 0;
-    bool is_drop_table = false;
-    bool refresh_table_indexes = false;
-    bool preserves_existing_index = false;
-    bool rotates_all_indexes = false;
-  };
-
   TxnDdlJournal() = default;
 
   // Returns true iff no rollbackable DDL side effects and no staged `_rowid`
@@ -148,8 +109,7 @@ class TxnDdlJournal {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
-           columnar_replica_ops_.empty() && vector_index_ops_.empty() &&
-           text_index_ops_.empty() && staged_rowid_next_.empty();
+           sidecar_ops_.empty() && staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -157,28 +117,24 @@ class TxnDdlJournal {
   void RecordDeferredDrop(
       std::vector<std::pair<std::string, std::string>> ranges,
       uint32_t dropped_committed_table_id = 0,
-      std::vector<uint64_t> columnar_replica_ids = {},
-      std::vector<uint64_t> vector_artifact_ids = {},
-      std::vector<uint64_t> text_artifact_ids = {}) {
+      std::vector<RetiredSidecarArtifact> retired_sidecars = {}) {
     if (ranges.empty() && dropped_committed_table_id == 0 &&
-        columnar_replica_ids.empty() && vector_artifact_ids.empty() &&
-        text_artifact_ids.empty()) {
+        retired_sidecars.empty()) {
       return;
     }
     deferred_drops_.push_back(DeferredDropOp{
         std::move(ranges),
         dropped_committed_table_id,
-        std::move(columnar_replica_ids),
-        std::move(vector_artifact_ids),
-        std::move(text_artifact_ids),
+        std::move(retired_sidecars),
     });
   }
 
-  void RecordDeferredColumnarDrop(uint64_t replica_id) {
-    if (replica_id == 0) {
+  void RecordDeferredSidecarDrop(SidecarKind kind, uint64_t artifact_id) {
+    if (artifact_id == 0) {
       return;
     }
-    RecordDeferredDrop({}, /*dropped_committed_table_id=*/0, {replica_id});
+    RecordDeferredDrop({}, /*dropped_committed_table_id=*/0,
+                       {RetiredSidecarArtifact{kind, artifact_id}});
   }
 
   void RecordDroppedTableDataPrefix(uint32_t table_id) {
@@ -310,20 +266,18 @@ class TxnDdlJournal {
     });
   }
 
-  // Records a savepoint-rollbackable post-commit columnar replica lifecycle
-  // transition for `table_id`.
-  void RecordColumnarReplicaOp(uint32_t table_id, uint64_t new_replica_id,
-                               uint64_t old_replica_id,
-                               bool prebuilt_already_activated = false) {
-    if (table_id == 0 || (new_replica_id == 0 && old_replica_id == 0)) {
+  // Records a savepoint-rollbackable post-commit sidecar lifecycle transition
+  // (for `COLUMNAR_REPLICA`, `VECTOR_INDEX`, or `TEXT_INDEX`), delivered
+  // strictly AFTER `ReleaseOrHandoffLeader()` on durable COMMIT.
+  void RecordSidecarOp(SidecarDdlOp op) {
+    if (op.table_id == 0 && op.index_id == 0) {
       return;
     }
-    columnar_replica_ops_.push_back(ColumnarReplicaDdlOp{
-        table_id,
-        new_replica_id,
-        old_replica_id,
-        prebuilt_already_activated,
-    });
+    if (op.kind == SidecarKind::COLUMNAR_REPLICA && op.new_artifact_id == 0 &&
+        op.old_artifact_id == 0) {
+      return;
+    }
+    sidecar_ops_.push_back(op);
   }
 
   // Allocates and advances the staged monotonic `_rowid` counter for an
@@ -441,55 +395,8 @@ class TxnDdlJournal {
     return staged_seq_runtimes_;
   }
 
-  void RecordVectorIndexOp(uint32_t table_id, uint32_t dropped_index_id = 0,
-                           bool is_drop_table = false,
-                           bool refresh_table_indexes = false,
-                           bool preserves_existing_index = false,
-                           bool rotates_all_indexes = false) {
-    if (table_id == 0 && dropped_index_id == 0) {
-      return;
-    }
-    vector_index_ops_.push_back(VectorIndexDdlOp{
-        table_id,
-        dropped_index_id,
-        is_drop_table,
-        refresh_table_indexes,
-        preserves_existing_index,
-        rotates_all_indexes,
-    });
-  }
-
-  void RecordTextIndexOp(uint32_t table_id, uint32_t dropped_index_id = 0,
-                         bool is_drop_table = false,
-                         bool refresh_table_indexes = false,
-                         bool preserves_existing_index = false,
-                         bool rotates_all_indexes = false) {
-    if (table_id == 0 && dropped_index_id == 0) {
-      return;
-    }
-    text_index_ops_.push_back(TextIndexDdlOp{
-        table_id,
-        dropped_index_id,
-        is_drop_table,
-        refresh_table_indexes,
-        preserves_existing_index,
-        rotates_all_indexes,
-    });
-  }
-
-  [[nodiscard]] const std::vector<ColumnarReplicaDdlOp>& columnar_replica_ops()
-      const noexcept {
-    return columnar_replica_ops_;
-  }
-
-  [[nodiscard]] const std::vector<VectorIndexDdlOp>& vector_index_ops()
-      const noexcept {
-    return vector_index_ops_;
-  }
-
-  [[nodiscard]] const std::vector<TextIndexDdlOp>& text_index_ops()
-      const noexcept {
-    return text_index_ops_;
+  [[nodiscard]] const std::vector<SidecarDdlOp>& sidecar_ops() const noexcept {
+    return sidecar_ops_;
   }
 
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
@@ -507,9 +414,7 @@ class TxnDdlJournal {
         table_epoch_mutations_.size(),
         truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
-        columnar_replica_ops_.size(),
-        vector_index_ops_.size(),
-        text_index_ops_.size(),
+        sidecar_ops_.size(),
     });
   }
 
@@ -524,9 +429,7 @@ class TxnDdlJournal {
     table_epoch_mutations_.resize(wm.table_epoch_mutations_len);
     truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
-    columnar_replica_ops_.resize(wm.columnar_replica_ops_len);
-    vector_index_ops_.resize(wm.vector_index_ops_len);
-    text_index_ops_.resize(wm.text_index_ops_len);
+    sidecar_ops_.resize(wm.sidecar_ops_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -546,9 +449,7 @@ class TxnDdlJournal {
     table_epoch_mutations_.clear();
     truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
-    columnar_replica_ops_.clear();
-    vector_index_ops_.clear();
-    text_index_ops_.clear();
+    sidecar_ops_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -561,9 +462,7 @@ class TxnDdlJournal {
     size_t table_epoch_mutations_len = 0;
     size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
-    size_t columnar_replica_ops_len = 0;
-    size_t vector_index_ops_len = 0;
-    size_t text_index_ops_len = 0;
+    size_t sidecar_ops_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -572,9 +471,7 @@ class TxnDdlJournal {
   std::vector<TableEpochMutation> table_epoch_mutations_;
   std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
-  std::vector<ColumnarReplicaDdlOp> columnar_replica_ops_;
-  std::vector<VectorIndexDdlOp> vector_index_ops_;
-  std::vector<TextIndexDdlOp> text_index_ops_;
+  std::vector<SidecarDdlOp> sidecar_ops_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };

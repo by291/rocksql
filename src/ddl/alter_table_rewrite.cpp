@@ -318,14 +318,10 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
 
   for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
     const std::optional<SidecarKind> kind = old_idx.SidecarKindOpt();
-    if (kind == SidecarKind::VECTOR_INDEX) {
+    if (kind.has_value()) {
       if (old_idx.sidecar_artifact_id != 0) {
-        flags->retired_vector_artifact_ids.push_back(
-            old_idx.sidecar_artifact_id);
-      }
-    } else if (kind == SidecarKind::TEXT_INDEX) {
-      if (old_idx.sidecar_artifact_id != 0) {
-        flags->retired_text_artifact_ids.push_back(old_idx.sidecar_artifact_id);
+        flags->retired_sidecars.push_back(
+            RetiredSidecarArtifact{*kind, old_idx.sidecar_artifact_id});
       }
     } else {
       flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);
@@ -367,7 +363,8 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
       return new_rid_res.status();
     }
     if (old_rid != 0) {
-      flags->retired_columnar_replica_ids.push_back(old_rid);
+      flags->retired_sidecars.push_back(
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
     }
     new_tbl->columnar_replica->replica_id = new_rid_res.value();
     new_tbl->columnar_replica->state = ColumnarReplicaState::READY;

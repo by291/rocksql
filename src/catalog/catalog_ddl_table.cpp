@@ -500,9 +500,14 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   }
 
   if (allocated_columnar_rid != 0) {
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        new_entry.table_id, allocated_columnar_rid, /*old_replica_id=*/0,
-        /*prebuilt_already_activated=*/false);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = new_entry.table_id,
+        .new_artifact_id = allocated_columnar_rid,
+        .old_artifact_id = 0,
+        .prebuilt_already_activated = false,
+    });
   }
 
   for (size_t i = 0; i < owned_sequences.size(); ++i) {
@@ -599,9 +604,9 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   uint32_t dropped_committed_tid = 0;
   uint32_t committed_sid = 0;
-  std::vector<uint64_t> deferred_columnar_ids;
-  std::vector<uint64_t> deferred_vector_ids;
-  std::vector<uint64_t> deferred_text_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
+  bool had_deferred_vector_ids = false;
+  bool had_deferred_text_ids = false;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
     dropped_committed_tid = tid;
@@ -614,18 +619,23 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     }
     if (cit->second->columnar_replica.has_value() &&
         cit->second->columnar_replica->replica_id != 0) {
-      deferred_columnar_ids.push_back(
-          cit->second->columnar_replica->replica_id);
+      retired_sidecars.push_back(
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
+                                 cit->second->columnar_replica->replica_id});
     }
     for (const IndexCatalogEntry& idx : cit->second->indexes) {
       if (idx.sidecar_artifact_id == 0) {
         continue;
       }
       const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
-      if (kind == SidecarKind::VECTOR_INDEX) {
-        deferred_vector_ids.push_back(idx.sidecar_artifact_id);
-      } else if (kind == SidecarKind::TEXT_INDEX) {
-        deferred_text_ids.push_back(idx.sidecar_artifact_id);
+      if (kind.has_value()) {
+        retired_sidecars.push_back(
+            RetiredSidecarArtifact{*kind, idx.sidecar_artifact_id});
+        if (*kind == SidecarKind::VECTOR_INDEX) {
+          had_deferred_vector_ids = true;
+        } else if (*kind == SidecarKind::TEXT_INDEX) {
+          had_deferred_text_ids = true;
+        }
       }
     }
   }
@@ -650,13 +660,10 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   if (committed_sid != 0 && committed_sid != target_sid) {
     txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
   }
-  const bool had_deferred_vector_ids = !deferred_vector_ids.empty();
-  const bool had_deferred_text_ids = !deferred_text_ids.empty();
   if (dropped_committed_tid != 0) {
-    txn->ddl_journal().RecordDeferredDrop(
-        std::move(deferred_ranges), dropped_committed_tid,
-        std::move(deferred_columnar_ids), std::move(deferred_vector_ids),
-        std::move(deferred_text_ids));
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          dropped_committed_tid,
+                                          std::move(retired_sidecars));
   }
 
   // Record post-commit replica detachment when either the active staged entry
@@ -671,22 +678,36 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     committed_rid = cit->second->columnar_replica->replica_id;
   }
   if (had_deferred_vector_ids) {
-    txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
-                                           /*is_drop_table=*/true);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::VECTOR_INDEX,
+        .action = SidecarDdlAction::DROP_TABLE,
+        .table_id = tid,
+    });
   }
   if (had_deferred_text_ids) {
-    txn->ddl_journal().RecordTextIndexOp(tid, /*dropped_index_id=*/0,
-                                         /*is_drop_table=*/true);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::TEXT_INDEX,
+        .action = SidecarDdlAction::DROP_TABLE,
+        .table_id = tid,
+    });
   }
   if (committed_rid != 0) {
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        tid, /*new_replica_id=*/0, committed_rid,
-        /*prebuilt_already_activated=*/false);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = SidecarDdlAction::DISABLE_OR_DROP_REPLICA,
+        .table_id = tid,
+        .new_artifact_id = 0,
+        .old_artifact_id = committed_rid,
+    });
   }
   if (target_rid != 0 && target_rid != committed_rid) {
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        tid, /*new_replica_id=*/0, target_rid,
-        /*prebuilt_already_activated=*/false);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = SidecarDdlAction::DISABLE_OR_DROP_REPLICA,
+        .table_id = tid,
+        .new_artifact_id = 0,
+        .old_artifact_id = target_rid,
+    });
   }
   return Status::Ok();
 }
@@ -791,9 +812,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   }
 
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
-  std::vector<uint64_t> deferred_columnar_ids;
-  std::vector<uint64_t> deferred_vector_ids;
-  std::vector<uint64_t> deferred_text_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
   const auto cit = committed->tables_by_id.find(table_id);
   if (cit != committed->tables_by_id.end() && cit->second != nullptr &&
       cit->second->effective_storage_id() == old_storage_id) {
@@ -817,18 +836,18 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
     }
     if (cit->second->columnar_replica.has_value() &&
         cit->second->columnar_replica->replica_id != 0) {
-      deferred_columnar_ids.push_back(
-          cit->second->columnar_replica->replica_id);
+      retired_sidecars.push_back(
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
+                                 cit->second->columnar_replica->replica_id});
     }
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
       if (cidx.sidecar_artifact_id == 0) {
         continue;
       }
-      const std::optional<SidecarKind> kind = cidx.SidecarKindOpt();
-      if (kind == SidecarKind::VECTOR_INDEX) {
-        deferred_vector_ids.push_back(cidx.sidecar_artifact_id);
-      } else if (kind == SidecarKind::TEXT_INDEX) {
-        deferred_text_ids.push_back(cidx.sidecar_artifact_id);
+      if (const std::optional<SidecarKind> kind = cidx.SidecarKindOpt();
+          kind.has_value()) {
+        retired_sidecars.push_back(
+            RetiredSidecarArtifact{*kind, cidx.sidecar_artifact_id});
       }
     }
   }
@@ -848,29 +867,39 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       table_id, /*schema_mutated=*/true,
       /*replica_mutated=*/new_replica_id != 0);
 
-  if (!deferred_ranges.empty() || !deferred_columnar_ids.empty() ||
-      !deferred_vector_ids.empty() || !deferred_text_ids.empty()) {
-    txn->ddl_journal().RecordDeferredDrop(
-        std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
-        std::move(deferred_columnar_ids), std::move(deferred_vector_ids),
-        std::move(deferred_text_ids));
+  if (!deferred_ranges.empty() || !retired_sidecars.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          /*dropped_committed_table_id=*/0,
+                                          std::move(retired_sidecars));
   }
   if (new_replica_id != 0 || old_replica_id != 0) {
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        table_id, new_replica_id, old_replica_id,
-        /*prebuilt_already_activated=*/false);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = (new_replica_id == 0)
+                      ? SidecarDdlAction::DISABLE_OR_DROP_REPLICA
+                      : SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = table_id,
+        .new_artifact_id = new_replica_id,
+        .old_artifact_id = old_replica_id,
+    });
   }
   if (rotated_any_vector) {
-    txn->ddl_journal().RecordVectorIndexOp(
-        table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
-        /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
-        /*rotates_all_indexes=*/true);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::VECTOR_INDEX,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = table_id,
+        .preserves_existing = false,
+        .rotates_all = true,
+    });
   }
   if (rotated_any_text) {
-    txn->ddl_journal().RecordTextIndexOp(
-        table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
-        /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
-        /*rotates_all_indexes=*/true);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::TEXT_INDEX,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = table_id,
+        .preserves_existing = false,
+        .rotates_all = true,
+    });
   }
   txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
   txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
@@ -1059,32 +1088,24 @@ Status CatalogStore::StageTableMutationInTxn(
       txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, old_iid);
     }
   }
-  std::vector<uint64_t> retired_columnar_ids;
-  for (uint64_t rid : flags.retired_columnar_replica_ids) {
-    if (rid != 0) {
-      retired_columnar_ids.push_back(rid);
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
+  bool had_retired_vector_artifacts = false;
+  bool had_retired_text_artifacts = false;
+  for (const RetiredSidecarArtifact& artifact : flags.retired_sidecars) {
+    if (artifact.artifact_id == 0) {
+      continue;
+    }
+    retired_sidecars.push_back(artifact);
+    if (artifact.kind == SidecarKind::VECTOR_INDEX) {
+      had_retired_vector_artifacts = true;
+    } else if (artifact.kind == SidecarKind::TEXT_INDEX) {
+      had_retired_text_artifacts = true;
     }
   }
-  std::vector<uint64_t> retired_vector_ids;
-  for (uint64_t aid : flags.retired_vector_artifact_ids) {
-    if (aid != 0) {
-      retired_vector_ids.push_back(aid);
-    }
-  }
-  std::vector<uint64_t> retired_text_ids;
-  for (uint64_t aid : flags.retired_text_artifact_ids) {
-    if (aid != 0) {
-      retired_text_ids.push_back(aid);
-    }
-  }
-  const bool had_retired_vector_artifacts = !retired_vector_ids.empty();
-  const bool had_retired_text_artifacts = !retired_text_ids.empty();
-  if (!deferred_ranges.empty() || !retired_columnar_ids.empty() ||
-      had_retired_vector_artifacts || had_retired_text_artifacts) {
-    txn->ddl_journal().RecordDeferredDrop(
-        std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
-        std::move(retired_columnar_ids), std::move(retired_vector_ids),
-        std::move(retired_text_ids));
+  if (!deferred_ranges.empty() || !retired_sidecars.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          /*dropped_committed_table_id=*/0,
+                                          std::move(retired_sidecars));
   }
   if (flags.clear_stats || flags.row_layout_rewritten) {
     txn->ddl_journal().RecordTableWriteEffect(tid, flags.clear_stats,
@@ -1149,18 +1170,26 @@ Status CatalogStore::StageTableMutationInTxn(
   // Full-table rewrites allocate brand-new `index_id`s and retire all prior
   // artifact IDs (`had_retired_*_artifacts = true`, `preserves_* = false`),
   // so treat either explicit in-place rotation or full retirement without any
-  // surviving preserved index as `rotates_all_indexes = true`.
+  // surviving preserved index as `rotates_all = true`.
   if (touches_vector) {
-    txn->ddl_journal().RecordVectorIndexOp(
-        tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
-        /*refresh_table_indexes=*/true, preserves_vector,
-        (rotates_vector || had_retired_vector_artifacts) && !preserves_vector);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::VECTOR_INDEX,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = tid,
+        .preserves_existing = preserves_vector,
+        .rotates_all = (rotates_vector || had_retired_vector_artifacts) &&
+                       !preserves_vector,
+    });
   }
   if (touches_text) {
-    txn->ddl_journal().RecordTextIndexOp(
-        tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
-        /*refresh_table_indexes=*/true, preserves_text,
-        (rotates_text || had_retired_text_artifacts) && !preserves_text);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::TEXT_INDEX,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = tid,
+        .preserves_existing = preserves_text,
+        .rotates_all =
+            (rotates_text || had_retired_text_artifacts) && !preserves_text,
+    });
   }
 
   const uint64_t old_replica_id = cur->columnar_replica.has_value()
@@ -1170,9 +1199,16 @@ Status CatalogStore::StageTableMutationInTxn(
                                       ? updated->columnar_replica->replica_id
                                       : 0u;
   if (old_replica_id != new_replica_id) {
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        tid, new_replica_id, old_replica_id,
-        flags.prebuilt_columnar_replica_activated);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = (new_replica_id == 0)
+                      ? SidecarDdlAction::DISABLE_OR_DROP_REPLICA
+                      : SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = tid,
+        .new_artifact_id = new_replica_id,
+        .old_artifact_id = old_replica_id,
+        .prebuilt_already_activated = flags.prebuilt_columnar_replica_activated,
+    });
   } else if (new_replica_id != 0 &&
              (flags.clear_stats || flags.row_layout_rewritten)) {
     // Metadata-only DDL (e.g., O(1) `ADD/DROP COLUMN`) preserves the live
@@ -1180,9 +1216,14 @@ Status CatalogStore::StageTableMutationInTxn(
     // at `commit_ts`. Record a preserve op (`new == old`) so commit keeps
     // `ChangeStream` capture enabled for any same-txn DML and advances
     // `visible_ts` past `commit_ts` after `ReleaseOrHandoffLeader()`.
-    txn->ddl_journal().RecordColumnarReplicaOp(
-        tid, new_replica_id, old_replica_id,
-        /*prebuilt_already_activated=*/false);
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = SidecarKind::COLUMNAR_REPLICA,
+        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+        .table_id = tid,
+        .new_artifact_id = new_replica_id,
+        .old_artifact_id = old_replica_id,
+        .prebuilt_already_activated = false,
+    });
   }
 
   return Status::Ok();

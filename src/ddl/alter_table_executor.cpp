@@ -879,7 +879,8 @@ Status HandleSetOrResetRelOptions(
     TableOverlayMutationFlags flags;
     flags.replica_only = true;
     if (old_rid != 0) {
-      flags.retired_columnar_replica_ids.push_back(old_rid);
+      flags.retired_sidecars.push_back(
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
     }
 
     if (Status st = catalog->StageTableMutationInTxn(
@@ -1005,7 +1006,8 @@ Status HandleSetOrResetRelOptions(
     flags.replica_only = true;
     flags.prebuilt_columnar_replica_activated = true;
     if (old_rid != 0) {
-      flags.retired_columnar_replica_ids.push_back(old_rid);
+      flags.retired_sidecars.push_back(
+          RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
     }
 
     if (Status st =
@@ -1039,7 +1041,8 @@ Status HandleSetOrResetRelOptions(
   flags.replica_only = pure_reloptions_stmt;
   flags.prebuilt_columnar_replica_activated = false;
   if (old_rid != 0) {
-    flags.retired_columnar_replica_ids.push_back(old_rid);
+    flags.retired_sidecars.push_back(
+        RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
   }
 
   if (Status st = catalog->StageTableMutationInTxn(

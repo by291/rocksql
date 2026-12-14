@@ -609,16 +609,12 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
   }
 
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
-  std::vector<uint64_t> deferred_vector_ids;
-  std::vector<uint64_t> deferred_text_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
   if (existed_committed) {
     if (committed_sidecar_kind.has_value()) {
       if (committed_artifact_id != 0) {
-        if (*committed_sidecar_kind == SidecarKind::VECTOR_INDEX) {
-          deferred_vector_ids.push_back(committed_artifact_id);
-        } else if (*committed_sidecar_kind == SidecarKind::TEXT_INDEX) {
-          deferred_text_ids.push_back(committed_artifact_id);
-        }
+        retired_sidecars.push_back(RetiredSidecarArtifact{
+            *committed_sidecar_kind, committed_artifact_id});
       }
     } else {
       const std::string idx_prefix =
@@ -648,17 +644,18 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
       txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, iid);
     }
   }
-  if (!deferred_ranges.empty() || !deferred_vector_ids.empty() ||
-      !deferred_text_ids.empty()) {
-    txn->ddl_journal().RecordDeferredDrop(
-        std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
-        /*columnar_replica_ids=*/{}, std::move(deferred_vector_ids),
-        std::move(deferred_text_ids));
+  if (!deferred_ranges.empty() || !retired_sidecars.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          /*dropped_committed_table_id=*/0,
+                                          std::move(retired_sidecars));
   }
-  if (committed_sidecar_kind == SidecarKind::VECTOR_INDEX) {
-    txn->ddl_journal().RecordVectorIndexOp(tid, iid);
-  } else if (committed_sidecar_kind == SidecarKind::TEXT_INDEX) {
-    txn->ddl_journal().RecordTextIndexOp(tid, iid);
+  if (committed_sidecar_kind.has_value()) {
+    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+        .kind = *committed_sidecar_kind,
+        .action = SidecarDdlAction::DROP_INDEX,
+        .table_id = tid,
+        .index_id = iid,
+    });
   }
   return Status::Ok();
 }

@@ -912,42 +912,36 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
   }
 
-  // Merge all deferred physical drop ranges and retired columnar replica /
-  // vector / text artifact IDs from `ddl_journal`.
+  // Merge all deferred physical drop ranges and retired sidecar artifact IDs
+  // from `ddl_journal`, deduplicating by `(kind, artifact_id)`.
   std::vector<std::pair<std::string, std::string>> merged_drop_ranges;
-  std::vector<uint64_t> merged_columnar_replica_ids;
-  std::vector<uint64_t> merged_vector_artifact_ids;
-  std::vector<uint64_t> merged_text_artifact_ids;
+  std::vector<RetiredSidecarArtifact> merged_retired_sidecars;
   for (const TxnDdlJournal::DeferredDropOp& drop :
        ddl_journal.deferred_drops()) {
     for (const auto& r : drop.ranges) {
       merged_drop_ranges.push_back(r);
     }
-    for (uint64_t rid : drop.columnar_replica_ids) {
-      if (rid != 0) {
-        merged_columnar_replica_ids.push_back(rid);
-      }
-    }
-    for (uint64_t aid : drop.vector_artifact_ids) {
-      if (aid != 0) {
-        merged_vector_artifact_ids.push_back(aid);
-      }
-    }
-    for (uint64_t aid : drop.text_artifact_ids) {
-      if (aid != 0) {
-        merged_text_artifact_ids.push_back(aid);
+    for (const RetiredSidecarArtifact& artifact : drop.retired_sidecars) {
+      if (artifact.artifact_id != 0) {
+        merged_retired_sidecars.push_back(artifact);
       }
     }
   }
-  catalog_detail::DeduplicateAndSort(merged_columnar_replica_ids);
-  catalog_detail::DeduplicateAndSort(merged_vector_artifact_ids);
-  catalog_detail::DeduplicateAndSort(merged_text_artifact_ids);
+  std::sort(
+      merged_retired_sidecars.begin(), merged_retired_sidecars.end(),
+      [](const RetiredSidecarArtifact& a, const RetiredSidecarArtifact& b) {
+        if (a.kind != b.kind) {
+          return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+        }
+        return a.artifact_id < b.artifact_id;
+      });
+  merged_retired_sidecars.erase(std::unique(merged_retired_sidecars.begin(),
+                                            merged_retired_sidecars.end()),
+                                merged_retired_sidecars.end());
 
   const bool has_surviving_ddl_writes =
       !final_meta_ops.empty() || !merged_drop_ranges.empty() ||
-      !merged_columnar_replica_ids.empty() ||
-      !merged_vector_artifact_ids.empty() ||
-      !merged_text_artifact_ids.empty() || !table_effects.empty() ||
+      !merged_retired_sidecars.empty() || !table_effects.empty() ||
       !surviving_rowid_hwms.empty() || !seq_ops.empty();
   *has_surviving_ddl_writes_out = has_surviving_ddl_writes;
 
@@ -997,18 +991,13 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]` whenever
-  // KV key ranges, retired columnar replicas, vector artifacts, or text
-  // artifacts exist.
+  // KV key ranges or retired sidecar artifacts exist.
   std::optional<DeferredDropEntry> staged_drop;
-  if (!merged_drop_ranges.empty() || !merged_columnar_replica_ids.empty() ||
-      !merged_vector_artifact_ids.empty() ||
-      !merged_text_artifact_ids.empty()) {
+  if (!merged_drop_ranges.empty() || !merged_retired_sidecars.empty()) {
     DeferredDropEntry drop_entry;
     if (Status st = drop_queue_->StageDeferredDrop(
             effective_commit_ts, std::move(merged_drop_ranges), batch,
-            &drop_entry, std::move(merged_columnar_replica_ids),
-            std::move(merged_vector_artifact_ids),
-            std::move(merged_text_artifact_ids));
+            &drop_entry, std::move(merged_retired_sidecars));
         !st.ok()) {
       return st;
     }

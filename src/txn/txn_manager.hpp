@@ -243,21 +243,11 @@ class TxnManager {
   void SetPostCommitMutationCallback(PostCommitMutationCallback cb);
 
   // Registers an optional post-commit callback receiving savepoint-survived
-  // `TxnDdlJournal::ColumnarReplicaDdlOp` events strictly AFTER
-  // `ReleaseOrHandoffLeader()` on durable DDL COMMIT (never inside the commit
-  // leader lock, never on ROLLBACK).
-  using PostCommitColumnarDdlCallback = std::function<void(
-      const std::vector<TxnDdlJournal::ColumnarReplicaDdlOp>&,
-      uint64_t commit_ts)>;
-  void SetPostCommitColumnarDdlCallback(PostCommitColumnarDdlCallback cb);
-
-  using PostCommitVectorDdlCallback = std::function<void(
-      const std::vector<TxnDdlJournal::VectorIndexDdlOp>&, uint64_t commit_ts)>;
-  void SetPostCommitVectorDdlCallback(PostCommitVectorDdlCallback cb);
-
-  using PostCommitTextDdlCallback = std::function<void(
-      const std::vector<TxnDdlJournal::TextIndexDdlOp>&, uint64_t commit_ts)>;
-  void SetPostCommitTextDdlCallback(PostCommitTextDdlCallback cb);
+  // `SidecarDdlOp` events strictly AFTER `ReleaseOrHandoffLeader()` on durable
+  // DDL COMMIT (never inside the commit leader lock, never on ROLLBACK).
+  using PostCommitSidecarDdlCallback =
+      std::function<void(const std::vector<SidecarDdlOp>&, uint64_t commit_ts)>;
+  void SetPostCommitSidecarDdlCallback(PostCommitSidecarDdlCallback cb);
 
   // Registers an optional callback invoked strictly on `Abort()` and RAII
   // `~Transaction()` auto-abort when the transaction had staged `0x03`
@@ -442,9 +432,7 @@ class TxnManager {
   std::function<Status(size_t chunk_idx)> large_txn_chunk_hook_;
   std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
-  PostCommitColumnarDdlCallback post_commit_columnar_ddl_cb_;
-  PostCommitVectorDdlCallback post_commit_vector_ddl_cb_;
-  PostCommitTextDdlCallback post_commit_text_ddl_cb_;
+  PostCommitSidecarDdlCallback post_commit_sidecar_ddl_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling

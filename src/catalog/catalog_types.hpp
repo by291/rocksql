@@ -215,21 +215,11 @@ struct TableOverlayMutationFlags {
   // not abort with `40001` and table statistics remain visible.
   bool replica_only = false;
 
-  // Committed columnar replica IDs retired by this table mutation (e.g.,
-  // disabling a replica or replacing it on full-table rewrite), staged into
-  // `DeferredDropQueue` at commit so their on-disk directories are unlinked
-  // strictly after all older snapshots complete.
-  std::vector<uint64_t> retired_columnar_replica_ids;
-
-  // Committed HNSW vector index artifact IDs retired by this table mutation
-  // (e.g., `ALTER TABLE DROP COLUMN` or full-table rewrite), staged into
+  // Committed sidecar artifact IDs (`COLUMNAR_REPLICA`, `VECTOR_INDEX`,
+  // `TEXT_INDEX`) retired by this table mutation (e.g., disabling a replica,
+  // `ALTER TABLE DROP COLUMN`, or full-table rewrite), staged into
   // `DeferredDropQueue` at commit for snapshot-safe on-disk cleanup.
-  std::vector<uint64_t> retired_vector_artifact_ids;
-
-  // Committed BM25 full-text index artifact IDs retired by this table mutation
-  // (e.g., `ALTER TABLE DROP COLUMN` or full-table rewrite), staged into
-  // `DeferredDropQueue` at commit for snapshot-safe on-disk cleanup.
-  std::vector<uint64_t> retired_text_artifact_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
 
   // True when an online non-blocking backfill (`ALTER TABLE SET
   // (columnar_replica = on)`) already pre-built the new replica directory and
@@ -1138,9 +1128,7 @@ struct DeferredDropEntry {
   uint64_t drop_id = 0;
   uint64_t drop_ts = 0;
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
-  std::vector<uint64_t> columnar_replica_ids;
-  std::vector<uint64_t> vector_artifact_ids;
-  std::vector<uint64_t> text_artifact_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
 
   bool operator==(const DeferredDropEntry&) const = default;
 };
@@ -1148,14 +1136,12 @@ struct DeferredDropEntry {
 // Result returned by `DeferredDropQueue::Reclaim` and
 // `Catalog::ReclaimDeferredDrops`, capturing the count of reclaimed
 // deferred-drop records, all half-open `[start, end)` key ranges committed
-// via `DeleteRangeUdt`, and all reclaimed columnar replica, vector artifact,
-// and text artifact IDs whose directory cleanup callbacks ran post-commit.
+// via `DeleteRangeUdt`, and all reclaimed sidecar artifacts whose directory
+// cleanup callbacks ran post-commit.
 struct ReclaimedDropResult {
   size_t reclaimed_entries = 0;
   std::vector<std::pair<std::string, std::string>> ranges;
-  std::vector<uint64_t> columnar_replica_ids;
-  std::vector<uint64_t> vector_artifact_ids;
-  std::vector<uint64_t> text_artifact_ids;
+  std::vector<RetiredSidecarArtifact> retired_sidecars;
 
   bool operator==(const ReclaimedDropResult&) const = default;
 };
