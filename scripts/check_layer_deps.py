@@ -2334,6 +2334,65 @@ def main() -> int:
             "(src/text_index/ isolated from upper/columnar/vector_index/rocksdb/asio layers)"
         )
 
+    # 3f. Open-Closed Index AM Spec Firewall (`src/catalog/catalog_types.hpp`):
+    #     - `catalog_types.hpp` defines only the abstract `IndexAmSpec` base and
+    #       the open `std::shared_ptr<const IndexAmSpec> am_spec` handle on
+    #       `IndexCatalogEntry` / `CreateIndexRequest`.
+    #     - Concrete AM option structs (`HnswIndexSpec`, `Bm25IndexSpec`,
+    #       `TrigramIndexSpec`, ...) MUST stay outside `catalog_types.hpp` (in
+    #       `src/catalog/index_am.hpp`), and zero parallel
+    #       `std::optional<*IndexSpec>` fields may creep back into
+    #       `catalog_types.hpp`.
+    catalog_types_path = SRC_ROOT / "catalog" / "catalog_types.hpp"
+    catalog_types_code = comment_re.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        catalog_types_path.read_text(encoding="utf-8", errors="replace"),
+    )
+    concrete_am_spec_leaks = sorted(
+        set(
+            re.findall(
+                r"\b(?:HnswIndexSpec|Bm25IndexSpec|TrigramIndexSpec)\b",
+                catalog_types_code,
+            )
+        )
+    )
+    optional_am_spec_leaks = sorted(
+        set(
+            re.findall(
+                r"std::optional\s*<\s*[A-Za-z0-9_]*IndexSpec\s*>",
+                catalog_types_code,
+            )
+        )
+    )
+    missing_open_am_handle = (
+        "struct IndexAmSpec" not in catalog_types_code
+        or "std::shared_ptr<const IndexAmSpec> am_spec" not in catalog_types_code
+    )
+    if (
+        concrete_am_spec_leaks
+        or optional_am_spec_leaks
+        or missing_open_am_handle
+    ):
+        failures.append(
+            "Open-closed IndexAmSpec firewall (Rule 3f) violations in "
+            "src/catalog/catalog_types.hpp: "
+            f"concrete_specs={concrete_am_spec_leaks}, "
+            f"optional_specs={optional_am_spec_leaks}, "
+            f"missing_open_am_handle={missing_open_am_handle}"
+        )
+        print(
+            "  [FAIL] Rule 3f open-closed IndexAmSpec firewall violations: "
+            f"concrete_specs={concrete_am_spec_leaks}, "
+            f"optional_specs={optional_am_spec_leaks}, "
+            f"missing_open_am_handle={missing_open_am_handle}"
+        )
+    else:
+        print(
+            "  [OK]   Open-closed IndexAmSpec firewall (Rule 3f) enforced "
+            "(src/catalog/catalog_types.hpp contains zero concrete AM specs or "
+            "parallel std::optional<*IndexSpec> fields)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)

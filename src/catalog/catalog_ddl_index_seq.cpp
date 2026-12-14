@@ -203,13 +203,11 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return tbl_pb.status();
   }
 
-  // Sidecar HNSW vector, BM25 full-text, and Trigram indexes do NOT store
-  // `cf_index` key-value entries; their persistent artifacts are pre-built
-  // off-line via `VectorIndexManager` / `TextIndexManager` and activated on
+  // Sidecar-backed indexes (`HNSW`, `BM25`, `TRIGRAM`, and any future sidecar
+  // AM) do NOT store `cf_index` key-value entries; their persistent artifacts
+  // are pre-built off-line via their owning sidecar manager and activated on
   // commit. Skip the synchronous B-Tree KV backfill.
-  if (req.access_method == IndexAccessMethod::HNSW ||
-      req.access_method == IndexAccessMethod::BM25 ||
-      req.access_method == IndexAccessMethod::TRIGRAM) {
+  if (new_index.IsSidecarIndex()) {
     if (Status st = txn->ApplyMetaPut(
             KeyCodec::EncodeMetaTableKey(old_table_ptr->table_id),
             std::move(tbl_pb).value());
@@ -575,12 +573,11 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
   }
 
   // Enqueue deferred physical drop if this index existed on disk in the
-  // committed snapshot (B-Tree -> `cf_index` range, HNSW/BM25 -> `artifact_id`).
+  // committed snapshot (B-Tree -> `cf_index` range, sidecar AM ->
+  // `sidecar_artifact_id`).
   bool existed_committed = false;
-  bool committed_is_hnsw = false;
-  bool committed_is_bm25 = false;
-  uint64_t committed_vector_artifact_id = 0;
-  uint64_t committed_text_artifact_id = 0;
+  std::optional<SidecarKind> committed_sidecar_kind;
+  uint64_t committed_artifact_id = 0;
   uint32_t committed_sid = 0;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
@@ -588,13 +585,8 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
       if (cidx.index_id == iid) {
         existed_committed = true;
-        committed_is_hnsw = cidx.IsHnsw();
-        committed_is_bm25 = cidx.IsTextInverted();
-        if (committed_is_hnsw) {
-          committed_vector_artifact_id = cidx.sidecar_artifact_id;
-        } else if (committed_is_bm25) {
-          committed_text_artifact_id = cidx.TextArtifactId();
-        }
+        committed_sidecar_kind = cidx.SidecarKindOpt();
+        committed_artifact_id = cidx.sidecar_artifact_id;
         break;
       }
     }
@@ -604,13 +596,13 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
   std::vector<uint64_t> deferred_vector_ids;
   std::vector<uint64_t> deferred_text_ids;
   if (existed_committed) {
-    if (committed_is_hnsw) {
-      if (committed_vector_artifact_id != 0) {
-        deferred_vector_ids.push_back(committed_vector_artifact_id);
-      }
-    } else if (committed_is_bm25) {
-      if (committed_text_artifact_id != 0) {
-        deferred_text_ids.push_back(committed_text_artifact_id);
+    if (committed_sidecar_kind.has_value()) {
+      if (committed_artifact_id != 0) {
+        if (*committed_sidecar_kind == SidecarKind::VECTOR_INDEX) {
+          deferred_vector_ids.push_back(committed_artifact_id);
+        } else if (*committed_sidecar_kind == SidecarKind::TEXT_INDEX) {
+          deferred_text_ids.push_back(committed_artifact_id);
+        }
       }
     } else {
       const std::string idx_prefix =
@@ -634,7 +626,7 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
                                               /*replica_mutated=*/false);
 
   const uint32_t owner_sid = owner->effective_storage_id();
-  if (!committed_is_hnsw && !committed_is_bm25) {
+  if (!committed_sidecar_kind.has_value()) {
     txn->ddl_journal().RecordDroppedIndexDataPrefix(owner_sid, iid);
     if (committed_sid != 0 && committed_sid != owner_sid) {
       txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, iid);
@@ -647,9 +639,9 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
         /*columnar_replica_ids=*/{}, std::move(deferred_vector_ids),
         std::move(deferred_text_ids));
   }
-  if (committed_is_hnsw) {
+  if (committed_sidecar_kind == SidecarKind::VECTOR_INDEX) {
     txn->ddl_journal().RecordVectorIndexOp(tid, iid);
-  } else if (committed_is_bm25) {
+  } else if (committed_sidecar_kind == SidecarKind::TEXT_INDEX) {
     txn->ddl_journal().RecordTextIndexOp(tid, iid);
   }
   return Status::Ok();

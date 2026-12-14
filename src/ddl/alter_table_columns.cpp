@@ -29,6 +29,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/ddl_context.hpp"
@@ -936,13 +937,14 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
       }
     }
     if (touches) {
-      if (idx.IsHnsw()) {
+      const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
+      if (kind == SidecarKind::VECTOR_INDEX) {
         if (idx.sidecar_artifact_id != 0) {
           retired_vector_artifact_ids.push_back(idx.sidecar_artifact_id);
         }
-      } else if (idx.IsTextInverted()) {
-        if (idx.TextArtifactId() != 0) {
-          retired_text_artifact_ids.push_back(idx.TextArtifactId());
+      } else if (kind == SidecarKind::TEXT_INDEX) {
+        if (idx.sidecar_artifact_id != 0) {
+          retired_text_artifact_ids.push_back(idx.sidecar_artifact_id);
         }
       } else {
         dropped_index_ids.push_back(idx.index_id);
@@ -1149,7 +1151,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         }
       }
     } else if (idx.IsTextInverted()) {
-      const char* kind_label = idx.IsTrigram() ? "trigram" : "BM25";
+      const std::string_view kind_label =
+          GetIndexAmDescriptor(idx.access_method).display_name;
       for (const IndexColumnDef& kc : idx.key_columns) {
         if (kc.col_idx == col_idx && new_type.id != TypeId::TEXT) {
           return Status::Errorf(

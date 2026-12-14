@@ -317,14 +317,15 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   new_tbl->RefreshEvolutionLayouts();
 
   for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
-    if (old_idx.IsHnsw()) {
+    const std::optional<SidecarKind> kind = old_idx.SidecarKindOpt();
+    if (kind == SidecarKind::VECTOR_INDEX) {
       if (old_idx.sidecar_artifact_id != 0) {
         flags->retired_vector_artifact_ids.push_back(
             old_idx.sidecar_artifact_id);
       }
-    } else if (old_idx.IsTextInverted()) {
-      if (old_idx.TextArtifactId() != 0) {
-        flags->retired_text_artifact_ids.push_back(old_idx.TextArtifactId());
+    } else if (kind == SidecarKind::TEXT_INDEX) {
+      if (old_idx.sidecar_artifact_id != 0) {
+        flags->retired_text_artifact_ids.push_back(old_idx.sidecar_artifact_id);
       }
     } else {
       flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);

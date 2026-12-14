@@ -618,10 +618,14 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
           cit->second->columnar_replica->replica_id);
     }
     for (const IndexCatalogEntry& idx : cit->second->indexes) {
-      if (idx.IsHnsw() && idx.sidecar_artifact_id != 0) {
+      if (idx.sidecar_artifact_id == 0) {
+        continue;
+      }
+      const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
+      if (kind == SidecarKind::VECTOR_INDEX) {
         deferred_vector_ids.push_back(idx.sidecar_artifact_id);
-      } else if (idx.IsTextInverted() && idx.TextArtifactId() != 0) {
-        deferred_text_ids.push_back(idx.TextArtifactId());
+      } else if (kind == SidecarKind::TEXT_INDEX) {
+        deferred_text_ids.push_back(idx.sidecar_artifact_id);
       }
     }
   }
@@ -763,27 +767,26 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   //   3. Enqueue `[old_storage_id data + index ranges]` (and committed
   //      `old_replica_id`, if any) into `DeferredDropQueue` so physical space
   //      is reclaimed once all older snapshots complete.
-  // Rotate each HNSW index's `artifact_id` alongside `new_storage_id` so
-  // post-commit initializes clean empty HNSW graphs for the truncated table,
-  // while pre-truncate artifact directories are reclaimed once older snapshots
-  // finish.
-  bool rotated_any_hnsw = false;
-  bool rotated_any_bm25 = false;
+  // Rotate each sidecar index's `sidecar_artifact_id` alongside
+  // `new_storage_id` so post-commit initializes clean empty artifacts for the
+  // truncated table, while pre-truncate artifact directories are reclaimed once
+  // older snapshots finish.
+  bool rotated_any_vector = false;
+  bool rotated_any_text = false;
   for (IndexCatalogEntry& idx : updated.indexes) {
-    if (idx.IsHnsw()) {
-      auto new_aid_res = AllocateSidecarArtifactId();
-      if (!new_aid_res.ok()) {
-        return new_aid_res.status();
-      }
-      idx.SetSidecarArtifactId(new_aid_res.value());
-      rotated_any_hnsw = true;
-    } else if (idx.IsBm25() || idx.IsTrigram()) {
-      auto new_aid_res = AllocateSidecarArtifactId();
-      if (!new_aid_res.ok()) {
-        return new_aid_res.status();
-      }
-      idx.SetSidecarArtifactId(new_aid_res.value());
-      rotated_any_bm25 = true;
+    const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
+    if (!kind.has_value()) {
+      continue;
+    }
+    auto new_aid_res = AllocateSidecarArtifactId();
+    if (!new_aid_res.ok()) {
+      return new_aid_res.status();
+    }
+    idx.SetSidecarArtifactId(new_aid_res.value());
+    if (*kind == SidecarKind::VECTOR_INDEX) {
+      rotated_any_vector = true;
+    } else if (*kind == SidecarKind::TEXT_INDEX) {
+      rotated_any_text = true;
     }
   }
 
@@ -818,10 +821,14 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
           cit->second->columnar_replica->replica_id);
     }
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
-      if (cidx.IsHnsw() && cidx.sidecar_artifact_id != 0) {
+      if (cidx.sidecar_artifact_id == 0) {
+        continue;
+      }
+      const std::optional<SidecarKind> kind = cidx.SidecarKindOpt();
+      if (kind == SidecarKind::VECTOR_INDEX) {
         deferred_vector_ids.push_back(cidx.sidecar_artifact_id);
-      } else if (cidx.IsTextInverted() && cidx.TextArtifactId() != 0) {
-        deferred_text_ids.push_back(cidx.TextArtifactId());
+      } else if (kind == SidecarKind::TEXT_INDEX) {
+        deferred_text_ids.push_back(cidx.sidecar_artifact_id);
       }
     }
   }
@@ -853,13 +860,13 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         table_id, new_replica_id, old_replica_id,
         /*prebuilt_already_activated=*/false);
   }
-  if (rotated_any_hnsw) {
+  if (rotated_any_vector) {
     txn->ddl_journal().RecordVectorIndexOp(
         table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
         /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
         /*rotates_all_indexes=*/true);
   }
-  if (rotated_any_bm25) {
+  if (rotated_any_text) {
     txn->ddl_journal().RecordTextIndexOp(
         table_id, /*dropped_index_id=*/0, /*is_drop_table=*/false,
         /*refresh_table_indexes=*/true, /*preserves_existing_index=*/false,
@@ -1094,41 +1101,45 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
-  // Track whether surviving HNSW / BM25 / Trigram indexes kept their existing
-  // `artifact_id`s (O(1) instant DDL, which MUST keep `ChangeStream` capture
-  // enabled for same-txn DML) or rotated all artifacts (full-table rewrite,
-  // which rebuilds fresh artifacts from the committed snapshot post-commit).
-  ankerl::unordered_dense::map<uint32_t, uint64_t> old_hnsw_artifacts;
+  // Track whether surviving sidecar indexes kept their existing
+  // `sidecar_artifact_id`s (O(1) instant DDL, which MUST keep `ChangeStream`
+  // capture enabled for same-txn DML) or rotated all artifacts (full-table
+  // rewrite, which rebuilds fresh artifacts from the committed snapshot
+  // post-commit).
+  ankerl::unordered_dense::map<uint32_t, uint64_t> old_vector_artifacts;
   ankerl::unordered_dense::map<uint32_t, uint64_t> old_text_artifacts;
   for (const IndexCatalogEntry& old_idx : cur->indexes) {
-    if (old_idx.IsHnsw()) {
-      old_hnsw_artifacts.emplace(old_idx.index_id, old_idx.sidecar_artifact_id);
-    } else if (old_idx.IsTextInverted()) {
-      old_text_artifacts.emplace(old_idx.index_id, old_idx.TextArtifactId());
+    const std::optional<SidecarKind> kind = old_idx.SidecarKindOpt();
+    if (kind == SidecarKind::VECTOR_INDEX) {
+      old_vector_artifacts.emplace(old_idx.index_id,
+                                   old_idx.sidecar_artifact_id);
+    } else if (kind == SidecarKind::TEXT_INDEX) {
+      old_text_artifacts.emplace(old_idx.index_id, old_idx.sidecar_artifact_id);
     }
   }
 
-  bool touches_hnsw = had_retired_vector_artifacts;
-  bool touches_bm25 = had_retired_text_artifacts;
-  bool preserves_hnsw = false;
-  bool rotates_hnsw = false;
+  bool touches_vector = had_retired_vector_artifacts;
+  bool touches_text = had_retired_text_artifacts;
+  bool preserves_vector = false;
+  bool rotates_vector = false;
   bool preserves_text = false;
   bool rotates_text = false;
   for (const IndexCatalogEntry& idx : updated->indexes) {
-    if (idx.IsHnsw()) {
-      touches_hnsw = true;
-      const auto it = old_hnsw_artifacts.find(idx.index_id);
-      if (it != old_hnsw_artifacts.end() &&
+    const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
+    if (kind == SidecarKind::VECTOR_INDEX) {
+      touches_vector = true;
+      const auto it = old_vector_artifacts.find(idx.index_id);
+      if (it != old_vector_artifacts.end() &&
           it->second == idx.sidecar_artifact_id) {
-        preserves_hnsw = true;
-      } else if (it != old_hnsw_artifacts.end()) {
-        rotates_hnsw = true;
+        preserves_vector = true;
+      } else if (it != old_vector_artifacts.end()) {
+        rotates_vector = true;
       }
-    } else if (idx.IsTextInverted()) {
-      touches_bm25 = true;
+    } else if (kind == SidecarKind::TEXT_INDEX) {
+      touches_text = true;
       const auto it = old_text_artifacts.find(idx.index_id);
       if (it != old_text_artifacts.end() &&
-          it->second == idx.TextArtifactId()) {
+          it->second == idx.sidecar_artifact_id) {
         preserves_text = true;
       } else if (it != old_text_artifacts.end()) {
         rotates_text = true;
@@ -1139,13 +1150,13 @@ Status CatalogStore::StageTableMutationInTxn(
   // artifact IDs (`had_retired_*_artifacts = true`, `preserves_* = false`),
   // so treat either explicit in-place rotation or full retirement without any
   // surviving preserved index as `rotates_all_indexes = true`.
-  if (touches_hnsw) {
+  if (touches_vector) {
     txn->ddl_journal().RecordVectorIndexOp(
         tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
-        /*refresh_table_indexes=*/true, preserves_hnsw,
-        (rotates_hnsw || had_retired_vector_artifacts) && !preserves_hnsw);
+        /*refresh_table_indexes=*/true, preserves_vector,
+        (rotates_vector || had_retired_vector_artifacts) && !preserves_vector);
   }
-  if (touches_bm25) {
+  if (touches_text) {
     txn->ddl_journal().RecordTextIndexOp(
         tid, /*dropped_index_id=*/0, /*is_drop_table=*/false,
         /*refresh_table_indexes=*/true, preserves_text,
