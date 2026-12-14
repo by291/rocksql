@@ -931,32 +931,15 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
   if (stmt_ptr->kind == ast::StmtKind::COPY) {
     const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*stmt_ptr);
     if (!copy_stmt.filename.has_value()) {
-      copy::CopyStartInfo copy_info;
-      if (copy_stmt.is_from) {
-        auto open_res = copy::CopyInSession::Open(this, copy_stmt,
-                                                  /*allow_wire_stdin=*/true);
-        if (!open_res.ok()) {
-          return fail_stmt(open_res.status());
-        }
-        copy_info = open_res.value()->StartInfo();
-        active_copy_in_ = std::move(open_res).value();
-      } else {
-        auto open_res = copy::CopyOutSession::Open(this, copy_stmt,
-                                                   /*allow_wire_stdout=*/true);
-        if (!open_res.ok()) {
-          return fail_stmt(open_res.status());
-        }
-        copy_info = open_res.value()->StartInfo();
-        active_copy_out_ = std::move(open_res).value();
+      auto start_res = copy_coord_.StartWireCopy(
+          this, copy_stmt, sql, /*from_simple_stream=*/true,
+          /*portal_name=*/"", stmt_started_at);
+      if (!start_res.ok()) {
+        return fail_stmt(start_res.status());
       }
 
-      active_copy_from_simple_stream_ = true;
-      active_copy_sql_ = sql;
-      active_copy_portal_name_.clear();
-      active_copy_started_at_ = stmt_started_at;
-
       SimpleStatementStart out;
-      out.copy_start = copy_info;
+      out.copy_start = start_res.value();
       out.has_more_statements =
           (simple_stream_ != nullptr &&
            simple_stream_->next_idx < simple_stream_->stmts.size());
@@ -1170,7 +1153,7 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
 }
 
 void Session::AbortSimpleQueryStream() noexcept {
-  if (active_copy_from_simple_stream_) {
+  if (copy_coord_.HasActiveSimpleCopy()) {
     AbortActiveCopy(/*fail_in_txn=*/false);
   }
   if (simple_stream_ == nullptr) {

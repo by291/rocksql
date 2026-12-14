@@ -534,6 +534,7 @@ add_library(rocksql_server STATIC
   src/server/copy/copy_jsonl.cpp
   src/server/copy/copy_xlsx.cpp
   src/server/copy/copy_executor.cpp
+  src/server/copy/session_copy_coordinator.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp

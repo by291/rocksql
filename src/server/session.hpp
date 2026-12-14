@@ -90,6 +90,7 @@
 #include "optimizer/optimizer_context.hpp"
 #include "runtime/memory_pool.hpp"
 #include "server/copy/copy_executor.hpp"
+#include "server/copy/session_copy_coordinator.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"
@@ -361,7 +362,7 @@ class Session {
                                               std::string* out_command_tag);
   void AbortCopyOut(bool fail_in_txn) noexcept;
   [[nodiscard]] bool HasActiveCopy() const noexcept {
-    return active_copy_in_ != nullptr || active_copy_out_ != nullptr;
+    return copy_coord_.HasActiveCopy();
   }
 
   // Extended Query Protocol Operations (protocol-agnostic):
@@ -507,6 +508,7 @@ class Session {
   friend class TxnStatementScope;
   friend class copy::CopyInSession;
   friend class copy::CopyOutSession;
+  friend class copy::SessionCopyCoordinator;
 
   // Builds an effective `ExecContext` by layering this session's activity,
   // registry, sequence state, memory governance, cooperative scheduler, and
@@ -740,7 +742,10 @@ class Session {
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
   void AbortActiveCopy(bool fail_in_txn) noexcept;
-  void FinalizeActiveCopyLifecycle(bool reset_simple_stream) noexcept;
+  void FinalizeActiveCopyLifecycle(bool from_simple_stream,
+                                   bool reset_simple_stream) noexcept;
+  void MarkPortalCopyCompleted(std::string_view portal_name,
+                               std::string_view command_tag) noexcept;
 
   [[nodiscard]] LogContext MakeLogContext(
       uint64_t query_id, const char* tier = nullptr) const noexcept;
@@ -793,14 +798,12 @@ class Session {
   uint64_t plan_cache_bytes_ = 0;
   ankerl::unordered_dense::map<std::string, Portal> portals_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
-  std::unique_ptr<copy::CopyInSession> active_copy_in_;
-  std::unique_ptr<copy::CopyOutSession> active_copy_out_;
-  bool active_copy_from_simple_stream_ = false;
-  std::string active_copy_sql_;
-  std::string active_copy_portal_name_;
-  std::chrono::steady_clock::time_point active_copy_started_at_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_;
   bool active_portal_exec_armed_ = false;
+
+  // Declared LAST so wire COPY sessions always tear down BEFORE `simple_stream_`,
+  // `portals_`, and `active_txn_`.
+  copy::SessionCopyCoordinator copy_coord_;
 };
 
 }  // namespace rocksql

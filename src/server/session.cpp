@@ -1121,8 +1121,9 @@ void Session::EndStreamingStatementActivity() noexcept {
   RefreshIdleInTxnTimer();
 }
 
-void Session::FinalizeActiveCopyLifecycle(bool reset_simple_stream) noexcept {
-  if (active_copy_from_simple_stream_) {
+void Session::FinalizeActiveCopyLifecycle(bool from_simple_stream,
+                                          bool reset_simple_stream) noexcept {
+  if (from_simple_stream) {
     if (simple_stream_ != nullptr) {
       if (simple_stream_->stmt_activity_armed) {
         EndStreamingStatementActivity();
@@ -1137,158 +1138,40 @@ void Session::FinalizeActiveCopyLifecycle(bool reset_simple_stream) noexcept {
     EndStreamingStatementActivity();
     active_portal_exec_armed_ = false;
   }
+}
 
-  active_copy_from_simple_stream_ = false;
-  active_copy_sql_.clear();
-  active_copy_portal_name_.clear();
+void Session::MarkPortalCopyCompleted(std::string_view portal_name,
+                                      std::string_view command_tag) noexcept {
+  if (auto it = portals_.find(std::string(portal_name)); it != portals_.end()) {
+    it->second.materialized_command_tag.assign(command_tag);
+    it->second.executed = true;
+    it->second.failed_status.reset();
+  }
 }
 
 void Session::AbortActiveCopy(bool fail_in_txn) noexcept {
-  if (active_copy_in_ != nullptr) {
-    active_copy_in_->Abort(fail_in_txn, "session_abort");
-    active_copy_in_.reset();
-    FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
-  }
-  if (active_copy_out_ != nullptr) {
-    active_copy_out_->Abort(fail_in_txn);
-    active_copy_out_.reset();
-    FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
-  }
+  copy_coord_.AbortActiveCopy(this, fail_in_txn);
 }
 
 Status Session::FeedCopyInChunk(std::string_view bytes) {
-  if (active_copy_in_ == nullptr) {
-    return Status::Error(SqlState::PROTOCOL_VIOLATION,
-                         "no active COPY FROM STDIN session");
-  }
-  Status st = active_copy_in_->FeedChunk(bytes);
-  if (!st.ok()) {
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - active_copy_started_at_)
-            .count();
-    const std::string_view proto =
-        active_copy_from_simple_stream_ ? "simple" : "extended";
-    LogQueryError(proto, active_copy_sql_, last_txn_id_, st, elapsed_ms);
-  }
-  return st;
+  return copy_coord_.FeedCopyInChunk(this, bytes);
 }
 
 Result<QueryResult> Session::FinishCopyIn() {
-  if (active_copy_in_ == nullptr) {
-    return Status::Error(SqlState::PROTOCOL_VIOLATION,
-                         "no active COPY FROM STDIN session");
-  }
-
-  std::unique_ptr<copy::CopyInSession> copy_in = std::move(active_copy_in_);
-  auto res = copy_in->Finish();
-  copy_in.reset();
-
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - active_copy_started_at_)
-          .count();
-  const std::string_view proto =
-      active_copy_from_simple_stream_ ? "simple" : "extended";
-
-  if (!res.ok()) {
-    if (res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-    }
-    LogQueryError(proto, active_copy_sql_, last_txn_id_, res.status(),
-                  elapsed_ms);
-    FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
-    return res.status();
-  }
-
-  if (!active_copy_from_simple_stream_ && !active_copy_portal_name_.empty()) {
-    if (auto it = portals_.find(active_copy_portal_name_);
-        it != portals_.end()) {
-      it->second.materialized_command_tag = res.value().command_tag;
-      it->second.executed = true;
-      it->second.failed_status.reset();
-    }
-  }
-
-  if (ShouldLogQueryComplete(elapsed_ms)) {
-    LogQueryComplete(proto, active_copy_sql_, last_txn_id_,
-                     res.value().command_tag, res.value().rows_affected,
-                     elapsed_ms);
-  }
-  FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/false);
-  return res;
+  return copy_coord_.FinishCopyIn(this);
 }
 
 void Session::AbortCopyIn(bool fail_in_txn, std::string_view reason) noexcept {
-  if (active_copy_in_ == nullptr) {
-    return;
-  }
-  std::unique_ptr<copy::CopyInSession> copy_in = std::move(active_copy_in_);
-  copy_in->Abort(fail_in_txn, reason);
-  copy_in.reset();
-  FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
+  copy_coord_.AbortCopyIn(this, fail_in_txn, reason);
 }
 
 Result<bool> Session::PullCopyOutChunk(std::string* out_bytes,
                                        std::string* out_command_tag) {
-  if (active_copy_out_ == nullptr) {
-    return Status::Error(SqlState::PROTOCOL_VIOLATION,
-                         "no active COPY TO STDOUT session");
-  }
-
-  auto res = active_copy_out_->PullNextChunk(out_bytes, out_command_tag);
-  if (!res.ok()) {
-    active_copy_out_.reset();
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - active_copy_started_at_)
-            .count();
-    const std::string_view proto =
-        active_copy_from_simple_stream_ ? "simple" : "extended";
-    if (res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-    }
-    LogQueryError(proto, active_copy_sql_, last_txn_id_, res.status(),
-                  elapsed_ms);
-    FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
-    return res.status();
-  }
-
-  if (res.value()) {
-    active_copy_out_.reset();
-    const std::string tag =
-        (out_command_tag != nullptr) ? *out_command_tag : std::string("COPY 0");
-    if (!active_copy_from_simple_stream_ && !active_copy_portal_name_.empty()) {
-      if (auto it = portals_.find(active_copy_portal_name_);
-          it != portals_.end()) {
-        it->second.materialized_command_tag = tag;
-        it->second.executed = true;
-        it->second.failed_status.reset();
-      }
-    }
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - active_copy_started_at_)
-            .count();
-    const std::string_view proto =
-        active_copy_from_simple_stream_ ? "simple" : "extended";
-    if (ShouldLogQueryComplete(elapsed_ms)) {
-      LogQueryComplete(proto, active_copy_sql_, last_txn_id_, tag, /*rows=*/0,
-                       elapsed_ms);
-    }
-    FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/false);
-  }
-  return res;
+  return copy_coord_.PullCopyOutChunk(this, out_bytes, out_command_tag);
 }
 
 void Session::AbortCopyOut(bool fail_in_txn) noexcept {
-  if (active_copy_out_ == nullptr) {
-    return;
-  }
-  std::unique_ptr<copy::CopyOutSession> copy_out = std::move(active_copy_out_);
-  copy_out->Abort(fail_in_txn);
-  copy_out.reset();
-  FinalizeActiveCopyLifecycle(/*reset_simple_stream=*/true);
+  copy_coord_.AbortCopyOut(this, fail_in_txn);
 }
 
 void Session::AbortAndResetExplicitTxn(std::string_view reason) {
@@ -1884,21 +1767,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // `COPY ... FROM/TO '<file>'` (Server-Side Sandboxed File Import/Export)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::COPY) {
-    const auto& copy_stmt = static_cast<const ast::CopyStmt&>(stmt);
-    if (copy_stmt.is_from) {
-      auto open_res = copy::CopyInSession::Open(this, copy_stmt,
-                                                /*allow_wire_stdin=*/false);
-      if (!open_res.ok()) {
-        return open_res.status();
-      }
-      return open_res.value()->ExecuteFromFile();
-    }
-    auto open_res = copy::CopyOutSession::Open(this, copy_stmt,
-                                               /*allow_wire_stdout=*/false);
-    if (!open_res.ok()) {
-      return open_res.status();
-    }
-    return open_res.value()->ExecuteToFile();
+    return copy_coord_.ExecuteFileCopy(this,
+                                       static_cast<const ast::CopyStmt&>(stmt));
   }
 
   // ---------------------------------------------------------------------------
@@ -2263,21 +2133,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // `COPY ... FROM/TO '<file>'` Inside `IN_TXN`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::COPY) {
-    const auto& copy_stmt = static_cast<const ast::CopyStmt&>(stmt);
-    if (copy_stmt.is_from) {
-      auto open_res = copy::CopyInSession::Open(this, copy_stmt,
-                                                /*allow_wire_stdin=*/false);
-      if (!open_res.ok()) {
-        return open_res.status();
-      }
-      return open_res.value()->ExecuteFromFile();
-    }
-    auto open_res = copy::CopyOutSession::Open(this, copy_stmt,
-                                               /*allow_wire_stdout=*/false);
-    if (!open_res.ok()) {
-      return open_res.status();
-    }
-    return open_res.value()->ExecuteToFile();
+    return copy_coord_.ExecuteFileCopy(this,
+                                       static_cast<const ast::CopyStmt&>(stmt));
   }
 
   // ---------------------------------------------------------------------------

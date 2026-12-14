@@ -1191,8 +1191,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
 void Session::AbortActivePortalExecute(
     const std::string& portal_name) noexcept {
-  if (!active_copy_from_simple_stream_ &&
-      active_copy_portal_name_ == portal_name) {
+  if (copy_coord_.HasActivePortalCopy(portal_name)) {
     AbortActiveCopy(/*fail_in_txn=*/false);
   }
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
@@ -1270,43 +1269,21 @@ Result<copy::CopyStartInfo> Session::StartPortalCopy(
   BeginStreamingStatementActivity(sql);
   active_portal_exec_armed_ = true;
 
-  copy::CopyStartInfo info;
-  if (copy_stmt.is_from) {
-    auto open_res =
-        copy::CopyInSession::Open(this, copy_stmt, /*allow_wire_stdin=*/true);
-    if (!open_res.ok()) {
-      EndStreamingStatementActivity();
-      active_portal_exec_armed_ = false;
-      const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - started_at)
-                            .count();
-      LogQueryError("extended", sql, last_txn_id_, open_res.status(), ms);
-      return open_res.status();
-    }
-    info = open_res.value()->StartInfo();
-    active_copy_in_ = std::move(open_res).value();
-  } else {
-    auto open_res =
-        copy::CopyOutSession::Open(this, copy_stmt, /*allow_wire_stdout=*/true);
-    if (!open_res.ok()) {
-      EndStreamingStatementActivity();
-      active_portal_exec_armed_ = false;
-      const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - started_at)
-                            .count();
-      LogQueryError("extended", sql, last_txn_id_, open_res.status(), ms);
-      return open_res.status();
-    }
-    info = open_res.value()->StartInfo();
-    active_copy_out_ = std::move(open_res).value();
+  auto start_res = copy_coord_.StartWireCopy(this, copy_stmt, sql,
+                                             /*from_simple_stream=*/false,
+                                             portal_name, started_at);
+  if (!start_res.ok()) {
+    EndStreamingStatementActivity();
+    active_portal_exec_armed_ = false;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - started_at)
+                          .count();
+    LogQueryError("extended", sql, last_txn_id_, start_res.status(), ms);
+    return start_res.status();
   }
 
-  active_copy_from_simple_stream_ = false;
-  active_copy_sql_ = sql;
-  active_copy_portal_name_ = portal_name;
-  active_copy_started_at_ = started_at;
   portal.executed = true;
-  return info;
+  return start_res;
 }
 
 Status Session::CloseStatement(const std::string& stmt_name) {
