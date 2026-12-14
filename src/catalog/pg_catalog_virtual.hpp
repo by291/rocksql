@@ -37,7 +37,6 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
-#include "catalog/index_am.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -49,14 +48,17 @@ namespace rocksql {
 // -----------------------------------------------------------------------------
 
 // Fixed PostgreSQL-compatible OID constants for static catalog objects.
+// Pinned against `catalog/index_am.hpp` via `static_assert` in
+// `src/catalog/pg_catalog/static_tables.cpp` so this header avoids exposing
+// concrete AM spec types transitively.
 inline constexpr int64_t kPgCatalogNsOid = 11;
 inline constexpr int64_t kPublicNsOid = 2200;
 inline constexpr int64_t kDefaultOwnerOid = 10;
 inline constexpr int64_t kHeapAmOid = 2;
-inline constexpr int64_t kBtreeAmOid = kIndexAmOidBtree;
-inline constexpr int64_t kHnswAmOid = kIndexAmOidHnsw;
-inline constexpr int64_t kBm25AmOid = kIndexAmOidBm25;
-inline constexpr int64_t kTrigramAmOid = kIndexAmOidTrigram;
+inline constexpr int64_t kBtreeAmOid = 403;
+inline constexpr int64_t kHnswAmOid = 600;
+inline constexpr int64_t kBm25AmOid = 601;
+inline constexpr int64_t kTrigramAmOid = 602;
 inline constexpr int64_t kDefaultCollationOid = 100;
 inline constexpr int64_t kPgClassRelOid = 1259;
 

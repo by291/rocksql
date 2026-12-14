@@ -302,4 +302,12 @@ std::span<const IndexAmDescriptor> AllIndexAmDescriptors() noexcept {
   return kIndexAmDescriptors;
 }
 
+std::optional<SidecarKind> IndexCatalogEntry::SidecarKindOpt() const noexcept {
+  return GetIndexAmDescriptor(access_method).sidecar_kind;
+}
+
+bool CreateIndexRequest::IsSidecarIndex() const noexcept {
+  return GetIndexAmDescriptor(access_method).sidecar_kind.has_value();
+}
+
 }  // namespace rocksql

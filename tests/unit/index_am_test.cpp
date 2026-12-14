@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
@@ -233,6 +234,12 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_EQ(hnsw_a.SpecAs<Bm25IndexSpec>(), nullptr);
   EXPECT_EQ(hnsw_a.SpecAs<TrigramIndexSpec>(), nullptr);
 
+  // Value inequality when AM-specific fields differ (distinct from artifact_id).
+  IndexCatalogEntry hnsw_diff_m = hnsw_a;
+  hnsw_diff_m.am_spec = std::make_shared<HnswIndexSpec>(
+      VectorDistanceMetric::COSINE, 24, 64, VectorQuantization::SQ8);
+  EXPECT_NE(hnsw_a, hnsw_diff_m);
+
   // BM25 and Trigram map to SidecarKind::TEXT_INDEX and expose TextArtifactId.
   IndexCatalogEntry bm25_idx(
       3, 10, "public", "idx_bm25", false,
@@ -251,6 +258,48 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_EQ(bm25_idx.SpecAs<HnswIndexSpec>(), nullptr);
   EXPECT_EQ(bm25_idx.SpecAs<TrigramIndexSpec>(), nullptr);
 
+  IndexCatalogEntry bm25_diff = bm25_idx;
+  bm25_diff.am_spec = std::make_shared<Bm25IndexSpec>(
+      TextTokenizerKind::JIEBA, 1.4f, 0.7f, std::vector<float>{2.5f});
+  EXPECT_NE(bm25_idx, bm25_diff);
+
+  IndexCatalogEntry tri_idx(
+      4, 10, "public", "idx_tri", false,
+      std::vector<IndexColumnDef>{{0, false}}, 0, false,
+      IndexAccessMethod::TRIGRAM, /*artifact_id=*/404,
+      std::make_shared<TrigramIndexSpec>(/*gram_size=*/2,
+                                         /*cjk_bigram=*/false));
+  EXPECT_TRUE(tri_idx.IsTrigram());
+  EXPECT_TRUE(tri_idx.IsTextInverted());
+  EXPECT_TRUE(tri_idx.IsSidecarIndex());
+  EXPECT_EQ(tri_idx.SidecarKindOpt(), SidecarKind::TEXT_INDEX);
+  EXPECT_EQ(tri_idx.TextArtifactId(), 404u);
+  ASSERT_NE(tri_idx.SpecAs<TrigramIndexSpec>(), nullptr);
+  EXPECT_EQ(tri_idx.SpecAs<TrigramIndexSpec>()->gram_size, 2u);
+  EXPECT_FALSE(tri_idx.SpecAs<TrigramIndexSpec>()->cjk_bigram);
+  EXPECT_EQ(tri_idx.SpecAs<HnswIndexSpec>(), nullptr);
+  EXPECT_EQ(tri_idx.SpecAs<Bm25IndexSpec>(), nullptr);
+
+  IndexCatalogEntry tri_diff = tri_idx;
+  tri_diff.am_spec = std::make_shared<TrigramIndexSpec>(3, true);
+  EXPECT_NE(tri_idx, tri_diff);
+
+  // CreateIndexRequest::SpecAs<T>() and IsSidecarIndex() mirror descriptor
+  // ownership cleanly across all four AMs.
+  CreateIndexRequest bt_req;
+  bt_req.access_method = IndexAccessMethod::BTREE;
+  EXPECT_FALSE(bt_req.IsSidecarIndex());
+  EXPECT_EQ(bt_req.SpecAs<HnswIndexSpec>(), nullptr);
+
+  CreateIndexRequest tri_req;
+  tri_req.access_method = IndexAccessMethod::TRIGRAM;
+  tri_req.sidecar_artifact_id = 505;
+  tri_req.am_spec = std::make_shared<TrigramIndexSpec>(3, true);
+  EXPECT_TRUE(tri_req.IsSidecarIndex());
+  ASSERT_NE(tri_req.SpecAs<TrigramIndexSpec>(), nullptr);
+  EXPECT_EQ(tri_req.SpecAs<TrigramIndexSpec>()->gram_size, 3u);
+  EXPECT_EQ(tri_req.SpecAs<Bm25IndexSpec>(), nullptr);
+
   // Mismatched access_method vs am_spec->method() is rejected safely.
   IndexCatalogEntry mismatched = hnsw_a;
   mismatched.access_method = IndexAccessMethod::BM25;
@@ -258,6 +307,97 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_FALSE(mismatched.IsBm25());
   EXPECT_EQ(mismatched.SpecAs<HnswIndexSpec>(), nullptr);
   EXPECT_EQ(mismatched.SpecAs<Bm25IndexSpec>(), nullptr);
+}
+
+TEST(IndexAmTest, ProtobufRoundTripPreservesAllFourAmSpecsAndRejectsInvalid) {
+  TableCatalogEntry tbl;
+  tbl.table_id = 42;
+  tbl.storage_id = 42;
+  tbl.schema_name = "public";
+  tbl.table_name = "docs";
+  tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT8}, false},
+      ColumnDef{2, "title", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{3, "body", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{4, "emb", LogicalType::Vector(4), true},
+  };
+  tbl.pk_col_indices = {0};
+  tbl.next_col_id = 5;
+
+  tbl.indexes = {
+      IndexCatalogEntry(100, 42, "public", "idx_docs_btree", /*unique=*/true,
+                        std::vector<IndexColumnDef>{{1, false}, {2, true}},
+                        /*created_ts=*/7,
+                        /*constraint=*/false, IndexAccessMethod::BTREE),
+      IndexCatalogEntry(
+          101, 42, "public", "idx_docs_hnsw", /*unique=*/false,
+          std::vector<IndexColumnDef>{{3, false}}, /*created_ts=*/8,
+          /*constraint=*/false, IndexAccessMethod::HNSW, /*artifact_id=*/7001,
+          std::make_shared<HnswIndexSpec>(VectorDistanceMetric::COSINE, 12, 48,
+                                          VectorQuantization::SQ8)),
+      IndexCatalogEntry(
+          102, 42, "public", "idx_docs_bm25", /*unique=*/false,
+          std::vector<IndexColumnDef>{{1, false}, {2, false}}, /*created_ts=*/9,
+          /*constraint=*/false, IndexAccessMethod::BM25, /*artifact_id=*/7002,
+          std::make_shared<Bm25IndexSpec>(TextTokenizerKind::JIEBA, 1.5f, 0.6f,
+                                          std::vector<float>{2.0f, 0.5f})),
+      IndexCatalogEntry(
+          103, 42, "public", "idx_docs_tri", /*unique=*/false,
+          std::vector<IndexColumnDef>{{2, false}}, /*created_ts=*/10,
+          /*constraint=*/false, IndexAccessMethod::TRIGRAM,
+          /*artifact_id=*/7003,
+          std::make_shared<TrigramIndexSpec>(/*gram_size=*/2,
+                                             /*cjk_bigram=*/false)),
+  };
+
+  auto encoded = catalog_detail::SerializeTableProto(tbl);
+  ASSERT_TRUE(encoded.ok()) << encoded.status().message();
+
+  auto decoded = catalog_detail::DeserializeTableProto(encoded.value(), 42);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  ASSERT_EQ(decoded.value().indexes.size(), tbl.indexes.size());
+
+  // Deep value equality must hold across freshly deserialized shared_ptr specs.
+  for (size_t i = 0; i < tbl.indexes.size(); ++i) {
+    EXPECT_EQ(decoded.value().indexes[i], tbl.indexes[i]) << "index #" << i;
+    if (tbl.indexes[i].am_spec != nullptr) {
+      EXPECT_NE(decoded.value().indexes[i].am_spec.get(),
+                tbl.indexes[i].am_spec.get());
+    }
+  }
+  EXPECT_EQ(decoded.value().indexes[1].SidecarArtifactId(), 7001u);
+  EXPECT_EQ(decoded.value().indexes[2].SidecarArtifactId(), 7002u);
+  EXPECT_EQ(decoded.value().indexes[3].SidecarArtifactId(), 7003u);
+
+  // SerializeTableProto must fail fast when am_spec is missing or mismatched.
+  {
+    TableCatalogEntry bad = tbl;
+    bad.indexes[1].am_spec.reset();
+    auto res = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    TableCatalogEntry bad = tbl;
+    bad.indexes[2].am_spec =
+        std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2);
+    auto res = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    TableCatalogEntry bad = tbl;
+    bad.indexes[0].am_spec = std::make_shared<TrigramIndexSpec>(3, true);
+    auto res = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // DeserializeTableProto rejects corrupt / truncated payloads.
+  {
+    auto res = catalog_detail::DeserializeTableProto("not-valid-proto", 42);
+    EXPECT_FALSE(res.ok());
+  }
 }
 
 }  // namespace

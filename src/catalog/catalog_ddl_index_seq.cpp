@@ -50,6 +50,22 @@ namespace {
         SqlState::SYNTAX_ERROR,
         "index \"" + req.index_name + "\" must specify at least one column");
   }
+  if (req.access_method == IndexAccessMethod::BTREE) {
+    if (req.am_spec != nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "B-Tree index \"{}\" must not specify an IndexAmSpec",
+          req.index_name);
+    }
+  } else {
+    if (req.am_spec == nullptr || req.am_spec->method() != req.access_method) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "index \"{}\" is missing or has mismatched IndexAmSpec for access "
+          "method {}",
+          req.index_name, static_cast<int>(req.access_method));
+    }
+  }
   return Status::Ok();
 }
 

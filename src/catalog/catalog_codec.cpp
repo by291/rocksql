@@ -498,8 +498,15 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_TRIGRAM);
         break;
     }
-    if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
-        hnsw_spec != nullptr) {
+    if (idx.access_method == IndexAccessMethod::BTREE) {
+      if (idx.am_spec != nullptr) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "B-Tree index \"{}\" must not carry a non-null IndexAmSpec",
+            idx.index_name);
+      }
+    } else if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
+               hnsw_spec != nullptr) {
       pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
       switch (hnsw_spec->metric) {
         case VectorDistanceMetric::L2:
@@ -559,6 +566,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       t_pb->set_gram_size(trigram_spec->gram_size);
       t_pb->set_cjk_bigram(trigram_spec->cjk_bigram);
       t_pb->set_artifact_id(idx.sidecar_artifact_id);
+    } else {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "non-B-Tree index \"{}\" is missing or has mismatched IndexAmSpec "
+          "for access method {}",
+          idx.index_name, static_cast<int>(idx.access_method));
     }
     for (const IndexColumnDef& kc : idx.key_columns) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();

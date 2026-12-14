@@ -355,18 +355,10 @@ struct IndexCatalogEntry {
     return IsBm25() || IsTrigram();
   }
 
-  [[nodiscard]] std::optional<SidecarKind> SidecarKindOpt() const noexcept {
-    switch (access_method) {
-      case IndexAccessMethod::BTREE:
-        return std::nullopt;
-      case IndexAccessMethod::HNSW:
-        return SidecarKind::VECTOR_INDEX;
-      case IndexAccessMethod::BM25:
-      case IndexAccessMethod::TRIGRAM:
-        return SidecarKind::TEXT_INDEX;
-    }
-    return std::nullopt;
-  }
+  // Defined out-of-line in `catalog/index_am.cpp` via `GetIndexAmDescriptor`
+  // so `catalog_types.hpp` remains permanently closed when future AMs are
+  // registered.
+  [[nodiscard]] std::optional<SidecarKind> SidecarKindOpt() const noexcept;
 
   [[nodiscard]] bool IsSidecarIndex() const noexcept {
     return SidecarKindOpt().has_value();
@@ -900,9 +892,9 @@ struct CreateIndexRequest {
     return static_cast<const T*>(am_spec.get());
   }
 
-  [[nodiscard]] bool IsSidecarIndex() const noexcept {
-    return access_method != IndexAccessMethod::BTREE;
-  }
+  // Defined out-of-line in `catalog/index_am.cpp` via `GetIndexAmDescriptor`
+  // so future non-sidecar AMs (`HASH`, `BRIN`, etc.) are classified accurately.
+  [[nodiscard]] bool IsSidecarIndex() const noexcept;
 };
 
 // Maximum per-column sample rows retained via reservoir sampling during

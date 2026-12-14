@@ -30,6 +30,11 @@
 namespace rocksql::pg_catalog_detail {
 namespace {
 
+static_assert(kBtreeAmOid == kIndexAmOidBtree);
+static_assert(kHnswAmOid == kIndexAmOidHnsw);
+static_assert(kBm25AmOid == kIndexAmOidBm25);
+static_assert(kTrigramAmOid == kIndexAmOidTrigram);
+
 template <int N>
 double EstimateFixedRows(const CatalogView& /*catalog*/) noexcept {
   return static_cast<double>(N);

@@ -289,7 +289,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             /*iid=*/0, table->table_id, table->schema_name,
             create_idx.request.index_name, /*unique=*/false,
             create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, IndexAccessMethod::HNSW, artifact_id,
+            /*constraint=*/false, create_idx.request.access_method, artifact_id,
             create_idx.request.am_spec);
 
         auto cancel_check = [&ctx]() -> Status {

@@ -2351,7 +2351,7 @@ def main() -> int:
     concrete_am_spec_leaks = sorted(
         set(
             re.findall(
-                r"\b(?:HnswIndexSpec|Bm25IndexSpec|TrigramIndexSpec)\b",
+                r"\b(?!IndexAmSpec\b)[A-Za-z0-9_]*IndexSpec\b",
                 catalog_types_code,
             )
         )
@@ -2366,7 +2366,11 @@ def main() -> int:
     )
     missing_open_am_handle = (
         "struct IndexAmSpec" not in catalog_types_code
-        or "std::shared_ptr<const IndexAmSpec> am_spec" not in catalog_types_code
+        or re.search(
+            r"std::shared_ptr\s*<\s*const\s+IndexAmSpec\s*>\s*am_spec",
+            catalog_types_code,
+        )
+        is None
     )
     if (
         concrete_am_spec_leaks
