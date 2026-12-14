@@ -1137,14 +1137,27 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   // plan in cache), and historical `REPEATABLE READ` / `SERIALIZABLE`
   // snapshots predating the latest committed DDL (compiling directly against
   // `VisibleSnapshot(txn)` with zero shared-cache ping-pong).
+  //
+  // `READ COMMITTED` statements always acquire `SHARE` MDL on referenced
+  // tables BEFORE taking their statement snapshot (`TxnStatementScope`), so
+  // `IsHistoricalSnapshot(txn)` can only become true if an unrelated table's
+  // DDL commits between `Begin()` and `PreparePlan()`. Keeping `READ COMMITTED`
+  // eligible lets `ValidateDependencies(cat_view, &gp.deps)` verify per-table
+  // epochs on the statement's visible snapshot and stay on the cached fast
+  // path, while `can_persist_to_cache()` still prevents mutating or populating
+  // `plan_cache` from a snapshot predating a newer committed DDL.
+  const bool is_historical_rr_or_ser =
+      txn != nullptr &&
+      txn->isolation_level() != IsolationLevel::READ_COMMITTED &&
+      catalog->IsHistoricalSnapshot(txn);
+
   const bool cache_eligible =
       plan_cache != nullptr &&
       (stmt.kind == ast::StmtKind::SELECT ||
        stmt.kind == ast::StmtKind::INSERT ||
        stmt.kind == ast::StmtKind::UPDATE ||
        stmt.kind == ast::StmtKind::DELETE) &&
-      (txn == nullptr ||
-       (!txn->HasMetaWrites() && !catalog->IsHistoricalSnapshot(txn)));
+      (txn == nullptr || (!txn->HasMetaWrites() && !is_historical_rr_or_ser));
 
   // Compiles directly against `cat_view` without reading or mutating
   // `plan_cache` (used for uncacheable statements, RYOW overlays, and

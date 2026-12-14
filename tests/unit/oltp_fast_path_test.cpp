@@ -47,7 +47,10 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "server/metadata_lock_planner.hpp"
+#include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
+#include "server/session_config.hpp"
 #include "server/wire/wire_codec.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_test_access.hpp"
@@ -1994,6 +1997,115 @@ TEST(OltpFastPathTest, SeqScanMinParallelRowsAndLimitParamCostProration) {
   }
 
   db->txn_manager()->Abort(txn.get());
+}
+
+// -----------------------------------------------------------------------------
+// Regression: `READ COMMITTED` PlanCache hit survives concurrent unrelated DDL
+// committing between `BeginTransaction()` and `PlanCacheManager::PreparePlan()`
+// while `REPEATABLE READ` historical snapshots still bypass shared cache state.
+// -----------------------------------------------------------------------------
+TEST(OltpFastPathTest,
+     ReadCommittedPlanCacheSurvivesConcurrentUnrelatedDdlRace) {
+  TempDirGuard dir("rc_plan_cache_unrelated_ddl_race");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto ddl_sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      ddl_sess->Execute("CREATE TABLE target_t (id INT PRIMARY KEY, v INT)")
+          .ok());
+
+  auto parsed_del = Parser::Parse("DELETE FROM target_t WHERE id = $1");
+  ASSERT_TRUE(parsed_del.ok()) << parsed_del.status().message();
+  ASSERT_EQ(parsed_del.value().size(), 1u);
+  const ast::Statement& del_stmt = *parsed_del.value()[0];
+
+  MetadataLockPlanner mdl_planner(db->catalog(),
+                                  db->txn_manager()->lock_manager());
+  SessionConfig sess_cfg;
+  const std::vector<LogicalType> param_hints{LogicalType{TypeId::INT4}};
+  PlanCacheState cache;
+
+  auto make_mdl_ctx = [&](Transaction* t) {
+    MdlExecContext ctx;
+    ctx.catalog_view = db->catalog()->View(t, sess_cfg.effective().search_path);
+    ctx.lock_timeout_ms = 0;
+    return ctx;
+  };
+
+  // 1. Warm up `cache.generic_plan` under a current `READ COMMITTED` snapshot.
+  std::shared_ptr<const PhysicalPlanNode> cached_phys_ptr;
+  {
+    auto t1 = db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                       AccessMode::READ_WRITE);
+    ASSERT_NE(t1, nullptr);
+    auto plan_res = PlanCacheManager::PreparePlan(
+        db->catalog(), mdl_planner, make_mdl_ctx(t1.get()), sess_cfg, del_stmt,
+        t1.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+    ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
+    ASSERT_NE(plan_res.value().physical_plan, nullptr);
+    cached_phys_ptr = plan_res.value().physical_plan;
+    db->txn_manager()->Abort(t1.get());
+  }
+  ASSERT_TRUE(cache.generic_plan.has_value());
+  EXPECT_EQ(cache.total_generic_executions, 1u);
+  EXPECT_EQ(cache.total_invalidations, 0u);
+
+  // 2. Start a fresh `READ COMMITTED` transaction, then commit an unrelated DDL
+  //    BEFORE `PreparePlan()` runs — deterministically reproducing the race
+  //    where `txn->read_ts() < latest_ddl_commit_ts_` on an untouched table.
+  {
+    auto t_rc = db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                         AccessMode::READ_WRITE);
+    ASSERT_NE(t_rc, nullptr);
+
+    ASSERT_TRUE(
+        ddl_sess
+            ->Execute("CREATE TABLE unrelated_staging_1 (k INT PRIMARY KEY)")
+            .ok());
+    ASSERT_TRUE(db->catalog()->IsHistoricalSnapshot(t_rc.get()));
+
+    auto plan_res = PlanCacheManager::PreparePlan(
+        db->catalog(), mdl_planner, make_mdl_ctx(t_rc.get()), sess_cfg,
+        del_stmt, t_rc.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+    ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
+    EXPECT_EQ(plan_res.value().physical_plan.get(), cached_phys_ptr.get());
+    db->txn_manager()->Abort(t_rc.get());
+  }
+  EXPECT_EQ(cache.total_generic_executions, 2u);
+  EXPECT_EQ(cache.total_custom_executions, 0u);
+  EXPECT_EQ(cache.total_invalidations, 0u);
+
+  // 3. Negative control: a `REPEATABLE READ` historical snapshot predating a
+  //    subsequent DDL must STILL bypass shared `PlanCacheState` without mutating
+  //    counters or invalidating the cache.
+  {
+    auto t_rr = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                         AccessMode::READ_ONLY);
+    ASSERT_NE(t_rr, nullptr);
+
+    ASSERT_TRUE(
+        ddl_sess
+            ->Execute("CREATE TABLE unrelated_staging_2 (k INT PRIMARY KEY)")
+            .ok());
+    ASSERT_TRUE(db->catalog()->IsHistoricalSnapshot(t_rr.get()));
+
+    auto plan_res = PlanCacheManager::PreparePlan(
+        db->catalog(), mdl_planner, make_mdl_ctx(t_rr.get()), sess_cfg,
+        del_stmt, t_rr.get(), &param_hints, /*exec_ctx=*/nullptr, &cache);
+    ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
+    EXPECT_NE(plan_res.value().physical_plan.get(), cached_phys_ptr.get());
+    db->txn_manager()->Abort(t_rr.get());
+  }
+  EXPECT_EQ(cache.total_generic_executions, 2u);
+  EXPECT_EQ(cache.total_custom_executions, 0u);
+  EXPECT_EQ(cache.total_invalidations, 0u);
 }
 
 }  // namespace
