@@ -34,6 +34,9 @@ constexpr std::string_view kManifestMagic = "RSQTMAN1";
     case 2:
       *out = TextTokenizerKind::SIMPLE;
       return true;
+    case 3:
+      *out = TextTokenizerKind::JIEBA;
+      return true;
     default:
       return false;
   }

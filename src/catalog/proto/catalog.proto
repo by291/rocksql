@@ -210,6 +210,7 @@ enum TextTokenizerKindPb {
   TEXT_TOKENIZER_STANDARD = 0;
   TEXT_TOKENIZER_ENGLISH = 1;
   TEXT_TOKENIZER_SIMPLE = 2;
+  TEXT_TOKENIZER_JIEBA = 3;
 }
 
 // Persistent BM25/BM25F full-text index parameters and sidecar artifact binding.

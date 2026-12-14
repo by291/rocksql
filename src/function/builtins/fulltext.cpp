@@ -177,9 +177,9 @@ Result<FunctionBindResult> ResolveBm25MatchTok(const ScalarFunction& /*self*/,
 
 Result<FunctionBindResult> ResolveBm25Snippet(const ScalarFunction& /*self*/,
                                               const FunctionBindInput& input) {
-  if (input.args.size() < 2u || input.args.size() > 5u) {
+  if (input.args.size() < 2u || input.args.size() > 6u) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function {} expects 2 to 5 arguments, got {}",
+                          "function {} expects 2 to 6 arguments, got {}",
                           input.func_name, input.args.size());
   }
 
@@ -307,6 +307,8 @@ Result<FunctionBindResult> ResolveRrfScoreWeighted(
       return TextTokenizerKind::ENGLISH;
     case 2:
       return TextTokenizerKind::SIMPLE;
+    case 3:
+      return TextTokenizerKind::JIEBA;
     default:
       return TextTokenizerKind::STANDARD;
   }
@@ -539,11 +541,25 @@ Status EvalBm25SnippetRow(const LogicalType& /*return_type*/,
     post_tag = arg_vecs[4].GetText(in_idx);
   }
 
-  const auto parsed = text_query::ParseBm25Query(arg_vecs[1].GetText(in_idx),
-                                                 TextTokenizerKind::STANDARD);
+  TextTokenizerKind tok = TextTokenizerKind::STANDARD;
+  if (arg_vecs.size() >= 6u) {
+    if (arg_vecs[5].IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+    const std::string_view raw_tok = arg_vecs[5].GetText(in_idx);
+    if (!ParseTextTokenizerKind(raw_tok, &tok)) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "invalid bm25_snippet tokenizer \"{}\" "
+                            "(expected standard, english, simple, or jieba)",
+                            raw_tok);
+    }
+  }
+
+  const auto parsed =
+      text_query::ParseBm25Query(arg_vecs[1].GetText(in_idx), tok);
   const std::string snippet = text_query::ExtractBm25Snippet(
-      arg_vecs[0].GetText(in_idx), parsed, TextTokenizerKind::STANDARD,
-      max_chars, pre_tag, post_tag);
+      arg_vecs[0].GetText(in_idx), parsed, tok, max_chars, pre_tag, post_tag);
   dst->SetText(out_idx, snippet);
   return Status::Ok();
 }
@@ -783,7 +799,7 @@ void RegisterFullTextBuiltins(FunctionRegistry& registry) {
       .explain_name = "bm25_snippet",
       .aliases = {},
       .min_args = 2,
-      .max_args = 5,
+      .max_args = 6,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintBm25Snippet,
       .resolve = &ResolveBm25Snippet,

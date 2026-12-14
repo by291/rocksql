@@ -675,5 +675,70 @@ TEST(Bm25SegmentTest, TrigramSimilarityCursorIeee754UlpBoundarySoundness) {
   EXPECT_DOUBLE_EQ(hits[0].score, min_sim);
 }
 
+TEST(Bm25SegmentTest, JiebaTokenizerSegmentSearchAndPersistenceRoundTrip) {
+  const std::vector<float> weights = {2.0f, 1.0f};
+  Bm25SegmentBuilder builder(TextTokenizerKind::JIEBA, 1.2f, 0.75f, weights);
+
+  std::vector<std::optional<std::string_view>> d1 = {"南京市长江大桥",
+                                                     "桥梁工程建成通车"};
+  std::vector<std::optional<std::string_view>> d2 = {"市长会议纪要",
+                                                     "讨论城市轨道交通规划"};
+  builder.AddDocument(
+      "pk_bridge",
+      TokenizeDocumentFields(d1, weights, TextTokenizerKind::JIEBA),
+      /*insert_ts=*/10);
+  builder.AddDocument(
+      "pk_mayor", TokenizeDocumentFields(d2, weights, TextTokenizerKind::JIEBA),
+      /*insert_ts=*/10);
+
+  const Bm25Segment seg = builder.Build();
+  EXPECT_EQ(seg.tokenizer(), TextTokenizerKind::JIEBA);
+
+  // Querying "市长" MUST match only `pk_mayor` (zero cross-word false positive
+  // on "南京市长江大桥").
+  {
+    const auto q = ParseBm25Query("市长", TextTokenizerKind::JIEBA);
+    const EffectiveBm25Stats stats = seg.ComputeEffectiveStats(
+        10, 10, q.unique_positive_terms, {}, 0, 0.0, {});
+    Bm25SearchCursor cur;
+    ASSERT_TRUE(cur.Init(&seg, &q, &stats, 10, true).ok());
+    std::vector<Bm25Candidate> hits;
+    ASSERT_TRUE(cur.NextBatch(16, &hits));
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].logical_pk, "pk_mayor");
+  }
+
+  // Persistence round-trip preserves `TextTokenizerKind::JIEBA` cleanly.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "rocksql_jieba_seg_unit_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  const auto seg_path = bm25_format::SegmentFilePath(tmp_dir, 1);
+  ASSERT_TRUE(
+      bm25_format::SaveSegmentToFile(seg_path, seg, /*artifact_id=*/77, 10)
+          .ok());
+
+  TextIndexManifest man;
+  man.artifact_id = 77;
+  man.active_gen = 1;
+  man.applied_ts = 10;
+  man.min_visible_snapshot_ts = 10;
+  man.tokenizer = TextTokenizerKind::JIEBA;
+  man.num_fields = 2;
+  man.k1 = 1.2f;
+  man.b = 0.75f;
+  ASSERT_TRUE(bm25_format::SaveManifest(tmp_dir, man).ok());
+
+  auto loaded_man = bm25_format::LoadManifest(tmp_dir);
+  ASSERT_TRUE(loaded_man.ok());
+  EXPECT_EQ(loaded_man.value().tokenizer, TextTokenizerKind::JIEBA);
+
+  auto loaded_seg = bm25_format::LoadSegmentFromFile(seg_path);
+  ASSERT_TRUE(loaded_seg.ok());
+  EXPECT_EQ(loaded_seg.value().segment.tokenizer(), TextTokenizerKind::JIEBA);
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 }  // namespace rocksql

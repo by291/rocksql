@@ -539,6 +539,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         case TextTokenizerKind::SIMPLE:
           b_pb->set_tokenizer(pb::TEXT_TOKENIZER_SIMPLE);
           break;
+        case TextTokenizerKind::JIEBA:
+          b_pb->set_tokenizer(pb::TEXT_TOKENIZER_JIEBA);
+          break;
       }
       b_pb->set_k1(idx.bm25_spec->k1);
       b_pb->set_b(idx.bm25_spec->b);
@@ -955,6 +958,9 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
           break;
         case pb::TEXT_TOKENIZER_SIMPLE:
           spec.tokenizer = TextTokenizerKind::SIMPLE;
+          break;
+        case pb::TEXT_TOKENIZER_JIEBA:
+          spec.tokenizer = TextTokenizerKind::JIEBA;
           break;
         default:
           return Status::Error(

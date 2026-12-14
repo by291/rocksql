@@ -1095,7 +1095,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
           return Status::Errorf(
               SqlState::INVALID_PARAMETER_VALUE,
               "invalid value \"{}\" for BM25 option \"tokenizer\" "
-              "(expected standard, english, or simple)",
+              "(expected standard, english, simple, or jieba)",
               opt_val);
         }
         continue;
