@@ -33,13 +33,12 @@
 // =============================================================================
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -48,6 +47,8 @@
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
+#include "runtime/sidecar_engine.hpp"
+#include "runtime/sidecar_sync_driver.hpp"
 #include "text_index/text_index.hpp"
 #include "txn/change_stream.hpp"
 
@@ -70,19 +71,25 @@ struct TextIndexManagerConfig {
   double compaction_delete_ratio_threshold = 0.20;
 };
 
-class TextIndexManager {
+class TextIndexManager final : public SidecarEngine {
  public:
   TextIndexManager(StorageAccess* storage, TxnManager* txn_mgr,
                    Catalog* catalog, RootMemoryPool* memory_pool,
                    CooperativeScheduler* scheduler,
                    TextIndexManagerConfig config = {});
 
-  ~TextIndexManager() noexcept;
+  ~TextIndexManager() noexcept override;
 
   TextIndexManager(const TextIndexManager&) = delete;
   TextIndexManager& operator=(const TextIndexManager&) = delete;
   TextIndexManager(TextIndexManager&&) = delete;
   TextIndexManager& operator=(TextIndexManager&&) = delete;
+
+  // --- SidecarEngine Interface ---------------------------------------------
+
+  [[nodiscard]] SidecarKind kind() const noexcept override {
+    return SidecarKind::TEXT_INDEX;
+  }
 
   // --- Directory Paths -----------------------------------------------------
 
@@ -95,20 +102,29 @@ class TextIndexManager {
 
   // --- Startup Recovery & Shutdown -----------------------------------------
 
-  [[nodiscard]] Status RecoverOnOpen();
+  [[nodiscard]] Status RecoverOnOpen() override;
 
   // Halts new cooperative sync/compaction/reload scheduling, drains in-flight
   // background tasks, unsubscribes all live indexes, and releases tracked
   // `TEXT_INDEX` bytes cleanly. Idempotent.
-  void Stop() noexcept;
+  void Stop() noexcept override;
 
   // --- Registry & Online DDL Lifecycle Hooks -------------------------------
 
   [[nodiscard]] std::shared_ptr<TextIndex> GetIndex(uint32_t index_id) const;
 
-  [[nodiscard]] size_t ActiveIndexCount() const noexcept {
+  [[nodiscard]] size_t ActiveCount() const noexcept override {
     return active_index_count_.load(std::memory_order_acquire);
   }
+
+  [[nodiscard]] size_t ActiveIndexCount() const noexcept {
+    return ActiveCount();
+  }
+
+  // Applies all post-commit `TEXT_INDEX` DDL transitions from one committed
+  // transaction strictly AFTER `ReleaseOrHandoffLeader()`.
+  void OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
+                         uint64_t commit_ts) override;
 
   // Pre-builds `seg_1.bm25` + atomic `manifest.bin` (`applied_ts =
   // snapshot_ts`) into `<data_dir>/text_index/t_<artifact_id>/` from a
@@ -143,11 +159,15 @@ class TextIndexManager {
 
   // Physically removes `<data_dir>/text_index/t_<artifact_id>/` strictly after
   // `DeferredDropQueue::Reclaim` confirms all older snapshots finished.
-  void ReclaimRetiredArtifactDir(uint64_t artifact_id) noexcept;
+  void ReclaimRetiredArtifact(uint64_t artifact_id) noexcept override;
+
+  void ReclaimRetiredArtifactDir(uint64_t artifact_id) noexcept {
+    ReclaimRetiredArtifact(artifact_id);
+  }
 
   // --- Cooperative Async Sync, Catch-Up & Compaction -----------------------
 
-  void WakeSync() noexcept;
+  void WakeSync() noexcept override;
   [[nodiscard]] Status SyncAllNow();
   [[nodiscard]] Status SyncIndexNow(uint32_t index_id);
 
@@ -159,17 +179,24 @@ class TextIndexManager {
       uint64_t timeout_ms, const SessionActivity* activity = nullptr,
       const std::atomic<bool>* cancel_flag = nullptr);
 
+  [[nodiscard]] Status CompactEligible(uint64_t safe_gc_ts,
+                                       bool schedule_async = false) override;
+
   [[nodiscard]] Status CompactEligibleIndexes(uint64_t safe_gc_ts,
-                                              bool schedule_async = false);
+                                              bool schedule_async = false) {
+    return CompactEligible(safe_gc_ts, schedule_async);
+  }
 
   [[nodiscard]] Status CompactIndex(uint32_t index_id, uint64_t safe_gc_ts,
                                     bool force = false);
 
-  [[nodiscard]] Status FlushAllIndexes();
+  [[nodiscard]] Status FlushAll() override;
+
+  [[nodiscard]] Status FlushAllIndexes() { return FlushAll(); }
 
   // --- Watermark & Telemetry -----------------------------------------------
 
-  [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept;
+  [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTelemetryRows() const;
 
  private:
@@ -191,15 +218,10 @@ class TextIndexManager {
   [[nodiscard]] Status RebuildIndexFromCurrentSnapshot(
       const std::shared_ptr<TextIndex>& idx);
   void TriggerReloadIfEvicted(const std::shared_ptr<TextIndex>& idx);
-  void RunCooperativeReloadTask(const std::shared_ptr<TextIndex>& idx);
   void ReloadOneIndex(const std::shared_ptr<TextIndex>& idx);
   [[nodiscard]] bool TryReserveWithLruEviction(uint64_t bytes,
                                                uint32_t exclude_index_id);
   void RegisterIndex(std::shared_ptr<TextIndex> idx);
-  void RunCooperativeSyncPass();
-  void RunCooperativeCompactionPass(uint64_t safe_gc_ts);
-  [[nodiscard]] bool TryEnterBackgroundTask() noexcept;
-  void ExitBackgroundTask() noexcept;
 
   StorageAccess* storage_ = nullptr;
   TxnManager* txn_mgr_ = nullptr;
@@ -212,17 +234,15 @@ class TextIndexManager {
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<TextIndex>> indexes_;
   std::atomic<size_t> active_index_count_{0};
 
-  std::atomic<bool> stopped_{false};
-  std::atomic<bool> sync_scheduled_{false};
-  std::atomic<bool> sync_requested_{false};
-  std::atomic<bool> compaction_scheduled_{false};
-  uint64_t sync_fair_key_ = 0x54585453594E4301ULL;     // "TXTSYNC1"
-  uint64_t compact_fair_key_ = 0x545854434D504301ULL;  // "TXTCMPC1"
-  uint64_t reload_fair_key_ = 0x54585452454C4401ULL;   // "TXTRELD1"
+  static constexpr uint64_t kSyncFairKey = 0x54585453594E4301ULL;  // "TXTSYNC1"
+  static constexpr uint64_t kCompactFairKey =
+      0x545854434D504301ULL;  // "TXTCMPC1"
+  static constexpr uint64_t kReloadFairKey =
+      0x54585452454C4401ULL;  // "TXTRELD1"
 
-  mutable std::mutex task_mu_;
-  std::condition_variable task_cv_;
-  uint32_t in_flight_tasks_ = 0;
+  // Declared last so background sync/compaction/reload tasks always drain
+  // before any manager registry or service pointers tear down.
+  SidecarSyncDriver sync_driver_;
 };
 
 }  // namespace rocksql

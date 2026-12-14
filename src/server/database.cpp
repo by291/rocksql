@@ -538,121 +538,19 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         raw_text_mgr->WakeSync();
       });
   txn_manager->SetPostCommitSidecarDdlCallback(
-      [raw_catalog, raw_col_mgr, raw_vec_mgr, raw_text_mgr, raw_txn_mgr](
+      [raw_col_mgr, raw_vec_mgr, raw_text_mgr](
           const std::vector<SidecarDdlOp>& ops, uint64_t commit_ts) {
-        if (raw_catalog == nullptr || ops.empty()) {
+        if (ops.empty()) {
           return;
         }
-
-        // 1. Coalesce multi-DDL columnar operations per `table_id` within a
-        //    single committed transaction strictly AFTER
-        //    `ReleaseOrHandoffLeader()`.
         if (raw_col_mgr != nullptr) {
-          struct CoalescedTableOp {
-            std::vector<uint64_t> old_replica_ids;
-            uint64_t final_new_replica_id = 0;
-            bool prebuilt_already_activated = false;
-          };
-          std::unordered_map<uint32_t, CoalescedTableOp> by_table;
-          std::vector<uint32_t> table_order;
-          for (const SidecarDdlOp& op : ops) {
-            if (op.kind != SidecarKind::COLUMNAR_REPLICA) {
-              continue;
-            }
-            auto [it, inserted] =
-                by_table.emplace(op.table_id, CoalescedTableOp{});
-            if (inserted) {
-              table_order.push_back(op.table_id);
-            }
-            if (op.old_artifact_id != 0) {
-              it->second.old_replica_ids.push_back(op.old_artifact_id);
-            }
-            it->second.final_new_replica_id = op.new_artifact_id;
-            it->second.prebuilt_already_activated =
-                op.prebuilt_already_activated;
-          }
-
-          for (uint32_t tid : table_order) {
-            const CoalescedTableOp& cop = by_table.at(tid);
-            if (cop.prebuilt_already_activated) {
-              continue;
-            }
-
-            for (uint64_t old_rid : cop.old_replica_ids) {
-              if (old_rid != cop.final_new_replica_id) {
-                raw_col_mgr->OnReplicaDisabledOrDropped(tid, old_rid);
-              }
-            }
-
-            if (cop.final_new_replica_id != 0) {
-              if (auto existing = raw_col_mgr->GetReplica(tid);
-                  existing != nullptr &&
-                  existing->replica_id() == cop.final_new_replica_id) {
-                (void)raw_col_mgr->SyncTableNow(tid);
-                if (raw_txn_mgr == nullptr ||
-                    !raw_txn_mgr->HasTableWritesAfter(tid, commit_ts)) {
-                  existing->AdvanceVisibleTs(commit_ts);
-                }
-                continue;
-              }
-
-              auto tbl_res = raw_catalog->GetTableById(tid);
-              if (tbl_res.ok() && tbl_res.value() != nullptr &&
-                  tbl_res.value()->HasReadyColumnarReplica() &&
-                  tbl_res.value()->columnar_replica->replica_id ==
-                      cop.final_new_replica_id) {
-                if (Status st =
-                        raw_col_mgr->OnReplicaCommitted(tbl_res.value());
-                    !st.ok()) {
-                  RSQL_LOG(COLUMNAR, WARN,
-                           "columnar_post_commit_activate_failed",
-                           KV("table_id", tid),
-                           KV("replica_id", cop.final_new_replica_id),
-                           KV("msg", st.message()));
-                }
-              }
-            }
-          }
+          raw_col_mgr->OnDdlOpsCommitted(ops, commit_ts);
         }
-
-        // 2. Dispatch vector and text secondary-index lifecycle transitions.
-        for (const SidecarDdlOp& op : ops) {
-          if (op.kind == SidecarKind::VECTOR_INDEX && raw_vec_mgr != nullptr) {
-            if (op.action == SidecarDdlAction::DROP_TABLE) {
-              raw_vec_mgr->OnTableDropped(op.table_id);
-            } else if (op.action == SidecarDdlAction::DROP_INDEX &&
-                       op.index_id != 0) {
-              raw_vec_mgr->OnIndexDropped(op.index_id);
-            } else if (op.action == SidecarDdlAction::ACTIVATE_OR_REFRESH &&
-                       op.table_id != 0) {
-              auto tbl_res = raw_catalog->GetTableById(op.table_id);
-              if (tbl_res.ok() && tbl_res.value() != nullptr) {
-                LogIfError(
-                    LogComp::OPS, LogLevel::WARN,
-                    "vector_index_post_commit_refresh_failed",
-                    raw_vec_mgr->OnTableCommitted(tbl_res.value(), commit_ts),
-                    KV("table_id", op.table_id));
-              }
-            }
-          } else if (op.kind == SidecarKind::TEXT_INDEX &&
-                     raw_text_mgr != nullptr) {
-            if (op.action == SidecarDdlAction::DROP_TABLE) {
-              raw_text_mgr->OnTableDropped(op.table_id);
-            } else if (op.action == SidecarDdlAction::DROP_INDEX &&
-                       op.index_id != 0) {
-              raw_text_mgr->OnIndexDropped(op.index_id);
-            } else if (op.action == SidecarDdlAction::ACTIVATE_OR_REFRESH &&
-                       op.table_id != 0) {
-              auto tbl_res = raw_catalog->GetTableById(op.table_id);
-              if (tbl_res.ok() && tbl_res.value() != nullptr) {
-                LogIfError(
-                    LogComp::OPS, LogLevel::WARN,
-                    "text_index_post_commit_refresh_failed",
-                    raw_text_mgr->OnTableCommitted(tbl_res.value(), commit_ts),
-                    KV("table_id", op.table_id));
-              }
-            }
-          }
+        if (raw_vec_mgr != nullptr) {
+          raw_vec_mgr->OnDdlOpsCommitted(ops, commit_ts);
+        }
+        if (raw_text_mgr != nullptr) {
+          raw_text_mgr->OnDdlOpsCommitted(ops, commit_ts);
         }
       });
   txn_manager->SetPostAbortCallback(

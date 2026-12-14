@@ -30,12 +30,12 @@
 // =============================================================================
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -45,6 +45,8 @@
 #include "columnar/columnar_replica.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
+#include "runtime/sidecar_engine.hpp"
+#include "runtime/sidecar_sync_driver.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {
@@ -72,18 +74,24 @@ struct ColumnarManagerConfig {
   double compaction_delete_ratio_threshold = 0.20;
 };
 
-class ColumnarManager {
+class ColumnarManager final : public SidecarEngine {
  public:
   ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr, Catalog* catalog,
                   RootMemoryPool* memory_pool, CooperativeScheduler* scheduler,
                   ColumnarManagerConfig config = {});
 
-  ~ColumnarManager() noexcept;
+  ~ColumnarManager() noexcept override;
 
   ColumnarManager(const ColumnarManager&) = delete;
   ColumnarManager& operator=(const ColumnarManager&) = delete;
   ColumnarManager(ColumnarManager&&) = delete;
   ColumnarManager& operator=(ColumnarManager&&) = delete;
+
+  // --- SidecarEngine Interface ----------------------------------------------
+
+  [[nodiscard]] SidecarKind kind() const noexcept override {
+    return SidecarKind::COLUMNAR_REPLICA;
+  }
 
   // --- Directory Paths ------------------------------------------------------
 
@@ -104,12 +112,12 @@ class ColumnarManager {
   //      recovered_ts]` via `ForEachRawDataDeltaInRange` when `applied_ts + 1
   //      >= FullHistoryTsLow()`, or rebuilds cleanly from live RocksDB
   //      snapshot at `recovered_ts` otherwise.
-  [[nodiscard]] Status RecoverOnOpen();
+  [[nodiscard]] Status RecoverOnOpen() override;
 
   // Halts new cooperative sync/compaction scheduling, waits for any in-flight
   // background tasks, unsubscribes all live replicas, and releases pinned
   // segment/delta handles cleanly. Idempotent.
-  void Stop() noexcept;
+  void Stop() noexcept override;
 
   // --- Replica Registry & Lifecycle Hooks -----------------------------------
 
@@ -118,9 +126,18 @@ class ColumnarManager {
       uint32_t table_id) const;
 
   // Returns the number of currently registered live replicas.
-  [[nodiscard]] size_t ActiveReplicaCount() const noexcept {
+  [[nodiscard]] size_t ActiveCount() const noexcept override {
     return active_replica_count_.load(std::memory_order_acquire);
   }
+
+  [[nodiscard]] size_t ActiveReplicaCount() const noexcept {
+    return ActiveCount();
+  }
+
+  // Coalesces and applies all post-commit `COLUMNAR_REPLICA` DDL transitions
+  // from one committed transaction strictly AFTER `ReleaseOrHandoffLeader()`.
+  void OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
+                         uint64_t commit_ts) override;
 
   // Invoked strictly AFTER `ReleaseOrHandoffLeader()` when a table with a
   // `READY` columnar replica commits (`CREATE TABLE ... WITH (...)`,
@@ -159,14 +176,18 @@ class ColumnarManager {
 
   // Physically removes `<data_dir>/columnar/r_<replica_id>/` once
   // `DeferredDropQueue::Reclaim` confirms all older snapshots have finished.
-  void ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept;
+  void ReclaimRetiredArtifact(uint64_t replica_id) noexcept override;
+
+  void ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {
+    ReclaimRetiredArtifact(replica_id);
+  }
 
   // --- Cooperative Async Sync, Catch-Up & Flush -----------------------------
 
   // Coalesced, non-blocking wake-up scheduling a cooperative `L1_INTERACTIVE`
   // `ReplicaSyncWorker` pass on `CooperativeScheduler`. Zero-overhead no-op
   // when no replicas are active or manager is stopping.
-  void WakeSync() noexcept;
+  void WakeSync() noexcept override;
 
   // Synchronously polls `ChangeStream` and updates every active replica.
   [[nodiscard]] Status SyncAllNow();
@@ -186,7 +207,9 @@ class ColumnarManager {
 
   // Syncs and durably flushes `DeltaStore` + dirty `.del` maps + `manifest.pb`
   // for every active replica (used by `VACUUM`, shutdown, and tests).
-  [[nodiscard]] Status FlushAllReplicas();
+  [[nodiscard]] Status FlushAll() override;
+
+  [[nodiscard]] Status FlushAllReplicas() { return FlushAll(); }
 
   // Syncs and durably flushes one table's replica.
   [[nodiscard]] Status FlushReplica(uint32_t table_id);
@@ -201,8 +224,13 @@ class ColumnarManager {
   // rows strictly where `delete_ts <= safe_gc_ts`). When `schedule_async` is
   // true and a `CooperativeScheduler` is attached, schedules one coalesced
   // `L2_OLAP` background task instead of blocking the caller.
+  [[nodiscard]] Status CompactEligible(uint64_t safe_gc_ts,
+                                       bool schedule_async = false) override;
+
   [[nodiscard]] Status CompactEligibleReplicas(uint64_t safe_gc_ts,
-                                               bool schedule_async = false);
+                                               bool schedule_async = false) {
+    return CompactEligible(safe_gc_ts, schedule_async);
+  }
 
   // Compacts one specific table's replica (`force = true` bypasses segment
   // count and delete-ratio thresholds).
@@ -214,7 +242,7 @@ class ColumnarManager {
 
   // Returns the minimum durable `applied_ts` across all active `READY`
   // replicas, or `UINT64_MAX` when no active replicas exist.
-  [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept;
+  [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept override;
 
   // Returns deterministic `table_id`-sorted rows backing
   // `pg_catalog.rocksql_columnar_replicas`.
@@ -231,8 +259,6 @@ class ColumnarManager {
   SnapshotAllReplicas() const;
   [[nodiscard]] Status SyncOneReplica(
       const std::shared_ptr<ColumnarReplica>& replica);
-  void RunCooperativeSyncPass();
-  void RunCooperativeCompactionPass(uint64_t safe_gc_ts);
   void RegisterReplica(std::shared_ptr<ColumnarReplica> replica);
   [[nodiscard]] Result<OpenedReplicaState> TryLoadAndValidateReplicaDir(
       const std::string& replica_dir,
@@ -241,8 +267,6 @@ class ColumnarManager {
       const std::shared_ptr<ColumnarReplica>& replica,
       const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
       uint64_t max_ts) const;
-  [[nodiscard]] bool TryEnterBackgroundTask() noexcept;
-  void ExitBackgroundTask() noexcept;
 
   StorageAccess* storage_ = nullptr;
   TxnManager* txn_mgr_ = nullptr;
@@ -250,9 +274,6 @@ class ColumnarManager {
   RootMemoryPool* memory_pool_ = nullptr;
   CooperativeScheduler* scheduler_ = nullptr;
   ColumnarManagerConfig config_{};
-
-  uint64_t sync_fair_key_ = 0;
-  uint64_t compaction_fair_key_ = 0;
 
   mutable std::shared_mutex registry_mu_;
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<ColumnarReplica>>
@@ -266,16 +287,9 @@ class ColumnarManager {
   std::deque<uint64_t> retired_replica_order_;
   std::atomic<size_t> active_replica_count_{0};
 
-  std::atomic<bool> stopped_{false};
-  std::atomic<bool> sync_scheduled_{false};
-  std::atomic<bool> sync_wake_requested_{false};
-  std::atomic<bool> compaction_scheduled_{false};
-
-  // Tracks active cooperative tasks submitted to `scheduler_` so `Stop()` can
-  // wait deterministically even if invoked before `scheduler_->Stop()`.
-  mutable std::mutex task_mu_;
-  std::condition_variable task_cv_;
-  uint32_t in_flight_tasks_ = 0;
+  // Declared last so background sync/compaction workers always drain before
+  // any manager registry or service pointers tear down.
+  SidecarSyncDriver sync_driver_;
 };
 
 }  // namespace rocksql

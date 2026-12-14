@@ -199,7 +199,13 @@ TextIndexManager::TextIndexManager(StorageAccess* storage, TxnManager* txn_mgr,
       catalog_(catalog),
       memory_pool_(memory_pool),
       scheduler_(scheduler),
-      config_(config) {}
+      config_(config),
+      sync_driver_(
+          scheduler, kSyncFairKey, kCompactFairKey,
+          [this]() { (void)SyncAllNow(); },
+          [this](uint64_t safe_gc_ts) {
+            (void)CompactEligible(safe_gc_ts, /*schedule_async=*/false);
+          }) {}
 
 TextIndexManager::~TextIndexManager() noexcept {
   Stop();
@@ -217,30 +223,8 @@ std::filesystem::path TextIndexManager::ArtifactDirPath(
   return TextRootDir() / fmt::format("t_{}", artifact_id);
 }
 
-bool TextIndexManager::TryEnterBackgroundTask() noexcept {
-  std::lock_guard<std::mutex> lk(task_mu_);
-  if (stopped_.load(std::memory_order_acquire)) {
-    return false;
-  }
-  ++in_flight_tasks_;
-  return true;
-}
-
-void TextIndexManager::ExitBackgroundTask() noexcept {
-  std::lock_guard<std::mutex> lk(task_mu_);
-  if (in_flight_tasks_ > 0) {
-    --in_flight_tasks_;
-  }
-  if (in_flight_tasks_ == 0) {
-    task_cv_.notify_all();
-  }
-}
-
 void TextIndexManager::Stop() noexcept {
-  const bool already = stopped_.exchange(true, std::memory_order_acq_rel);
-  if (already) {
-    return;
-  }
+  sync_driver_.StopAndDrain();
 
   std::vector<std::shared_ptr<TextIndex>> all;
   {
@@ -258,9 +242,6 @@ void TextIndexManager::Stop() noexcept {
       idx->MarkDroppingAndClose();
     }
   }
-
-  std::unique_lock<std::mutex> lk(task_mu_);
-  task_cv_.wait(lk, [this]() { return in_flight_tasks_ == 0; });
 }
 
 std::shared_ptr<TextIndex> TextIndexManager::GetIndex(uint32_t index_id) const {
@@ -994,8 +975,34 @@ void TextIndexManager::OnTableDropped(uint32_t table_id) {
   }
 }
 
-void TextIndexManager::ReclaimRetiredArtifactDir(
-    uint64_t artifact_id) noexcept {
+void TextIndexManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
+                                         uint64_t commit_ts) {
+  if (catalog_ == nullptr || ops.empty()) {
+    return;
+  }
+
+  for (const SidecarDdlOp& op : ops) {
+    if (op.kind != SidecarKind::TEXT_INDEX) {
+      continue;
+    }
+    if (op.action == SidecarDdlAction::DROP_TABLE) {
+      OnTableDropped(op.table_id);
+    } else if (op.action == SidecarDdlAction::DROP_INDEX && op.index_id != 0) {
+      OnIndexDropped(op.index_id);
+    } else if (op.action == SidecarDdlAction::ACTIVATE_OR_REFRESH &&
+               op.table_id != 0) {
+      auto tbl_res = catalog_->GetTableById(op.table_id);
+      if (tbl_res.ok() && tbl_res.value() != nullptr) {
+        LogIfError(LogComp::OPS, LogLevel::WARN,
+                   "text_index_post_commit_refresh_failed",
+                   OnTableCommitted(tbl_res.value(), commit_ts),
+                   KV("table_id", op.table_id));
+      }
+    }
+  }
+}
+
+void TextIndexManager::ReclaimRetiredArtifact(uint64_t artifact_id) noexcept {
   if (artifact_id == 0 || storage_ == nullptr) {
     return;
   }
@@ -1004,49 +1011,7 @@ void TextIndexManager::ReclaimRetiredArtifactDir(
 }
 
 void TextIndexManager::WakeSync() noexcept {
-  if (stopped_.load(std::memory_order_acquire) ||
-      active_index_count_.load(std::memory_order_acquire) == 0) {
-    return;
-  }
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-  // Set `sync_requested_` BEFORE checking `sync_scheduled_` so a wakeup that
-  // arrives mid-pass is guaranteed to trigger another `SyncAllNow()` iteration
-  // without a lost-wakeup stall.
-  sync_requested_.store(true, std::memory_order_seq_cst);
-  if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
-    if (!TryEnterBackgroundTask()) {
-      sync_scheduled_.store(false, std::memory_order_seq_cst);
-      return;
-    }
-    const auto st = scheduler_->TrySubmit(
-        WorkloadTier::L1_INTERACTIVE, [this]() { RunCooperativeSyncPass(); },
-        sync_fair_key_, /*bypass_queue_cap=*/true);
-    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-      sync_scheduled_.store(false, std::memory_order_seq_cst);
-      ExitBackgroundTask();
-    }
-  }
-}
-
-void TextIndexManager::RunCooperativeSyncPass() {
-  for (;;) {
-    while (sync_requested_.exchange(false, std::memory_order_seq_cst) &&
-           !stopped_.load(std::memory_order_acquire)) {
-      (void)SyncAllNow();
-    }
-    sync_scheduled_.store(false, std::memory_order_seq_cst);
-    // Dekker re-check: if a producer set `sync_requested_` right before we
-    // cleared `sync_scheduled_`, re-claim `sync_scheduled_` and continue.
-    if (sync_requested_.load(std::memory_order_seq_cst) &&
-        !stopped_.load(std::memory_order_acquire) &&
-        !sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
-      continue;
-    }
-    break;
-  }
-  ExitBackgroundTask();
+  sync_driver_.WakeSync(ActiveCount() > 0);
 }
 
 Status TextIndexManager::RebuildIndexFromCurrentSnapshot(
@@ -1253,7 +1218,7 @@ Status TextIndexManager::SyncAllNow() {
   const std::vector<std::shared_ptr<TextIndex>> all = SnapshotAllIndexes();
   Status first_err = Status::Ok();
   for (const auto& idx : all) {
-    if (stopped_.load(std::memory_order_acquire)) {
+    if (sync_driver_.IsStopped()) {
       break;
     }
     if (Status st = SyncOneIndex(idx); !st.ok() && first_err.ok()) {
@@ -1273,47 +1238,35 @@ Status TextIndexManager::SyncIndexNow(uint32_t index_id) {
 
 void TextIndexManager::TriggerReloadIfEvicted(
     const std::shared_ptr<TextIndex>& idx) {
-  if (idx == nullptr || stopped_.load(std::memory_order_acquire)) {
+  if (idx == nullptr || sync_driver_.IsStopped()) {
     return;
   }
   if (!idx->TryBeginReload()) {
     return;
   }
-  if (!TryEnterBackgroundTask()) {
-    idx->AbortReloadToEvicted(/*backoff_ns=*/0);
-    return;
-  }
 
   if (scheduler_ != nullptr && !scheduler_->IsStopping()) {
-    const auto st = scheduler_->TrySubmit(
-        WorkloadTier::L1_INTERACTIVE,
-        [this, idx]() { RunCooperativeReloadTask(idx); }, reload_fair_key_,
-        /*bypass_queue_cap=*/true);
-    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    if (!sync_driver_.TrySubmitBackgroundTask(
+            WorkloadTier::L1_INTERACTIVE,
+            [this, idx]() { ReloadOneIndex(idx); }, kReloadFairKey,
+            /*bypass_queue_cap=*/true)) {
       idx->AbortReloadToEvicted(/*backoff_ns=*/100'000'000ULL);
-      ExitBackgroundTask();
     }
     return;
   }
 
-  RunCooperativeReloadTask(idx);
-}
-
-void TextIndexManager::RunCooperativeReloadTask(
-    const std::shared_ptr<TextIndex>& idx) {
-  struct Guard {
-    TextIndexManager* self;
-    ~Guard() noexcept { self->ExitBackgroundTask(); }
-  } guard{this};
-
+  if (sync_driver_.IsStopped()) {
+    idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+    return;
+  }
   ReloadOneIndex(idx);
 }
 
 void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   constexpr uint64_t kReloadFailBackoffNs = 1'000'000'000ULL;
 
-  if (idx == nullptr || stopped_.load(std::memory_order_acquire) ||
-      storage_ == nullptr || txn_mgr_ == nullptr || catalog_ == nullptr) {
+  if (idx == nullptr || sync_driver_.IsStopped() || storage_ == nullptr ||
+      txn_mgr_ == nullptr || catalog_ == nullptr) {
     if (idx != nullptr) {
       idx->AbortReloadToEvicted(/*backoff_ns=*/0);
     }
@@ -1401,15 +1354,14 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   }
 
   if (!loaded_from_disk) {
-    if (stopped_.load(std::memory_order_acquire) ||
-        idx->state() != TextIndexState::RELOADING) {
+    if (sync_driver_.IsStopped() || idx->state() != TextIndexState::RELOADING) {
       idx->AbortReloadToEvicted(/*backoff_ns=*/0);
       return;
     }
 
     auto built = BuildSegmentFromSnapshot(
         *table, *entry, recovered_ts, [this, &idx]() -> Status {
-          if (stopped_.load(std::memory_order_acquire) ||
+          if (sync_driver_.IsStopped() ||
               idx->state() != TextIndexState::RELOADING) {
             return Status::Error(SqlState::QUERY_CANCELED,
                                  "text index reload aborted");
@@ -1420,8 +1372,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
       idx->AbortReloadToEvicted(kReloadFailBackoffNs);
       return;
     }
-    if (stopped_.load(std::memory_order_acquire) ||
-        idx->state() != TextIndexState::RELOADING) {
+    if (sync_driver_.IsStopped() || idx->state() != TextIndexState::RELOADING) {
       idx->AbortReloadToEvicted(/*backoff_ns=*/0);
       return;
     }
@@ -1507,8 +1458,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
     }
   } bytes_guard{memory_pool_, total_bytes};
 
-  if (stopped_.load(std::memory_order_acquire) ||
-      idx->state() != TextIndexState::RELOADING) {
+  if (sync_driver_.IsStopped() || idx->state() != TextIndexState::RELOADING) {
     idx->AbortReloadToEvicted(/*backoff_ns=*/0);
     return;
   }
@@ -1595,33 +1545,20 @@ Status TextIndexManager::CompactIndex(uint32_t index_id, uint64_t safe_gc_ts,
   return st;
 }
 
-Status TextIndexManager::CompactEligibleIndexes(uint64_t safe_gc_ts,
-                                                bool schedule_async) {
-  if (stopped_.load(std::memory_order_acquire)) {
+Status TextIndexManager::CompactEligible(uint64_t safe_gc_ts,
+                                         bool schedule_async) {
+  if (sync_driver_.IsStopped()) {
     return Status::Ok();
   }
   if (schedule_async && scheduler_ != nullptr && !scheduler_->IsStopping()) {
-    if (!compaction_scheduled_.exchange(true, std::memory_order_seq_cst)) {
-      if (!TryEnterBackgroundTask()) {
-        compaction_scheduled_.store(false, std::memory_order_seq_cst);
-        return Status::Ok();
-      }
-      const auto st = scheduler_->TrySubmit(
-          WorkloadTier::L2_OLAP,
-          [this, safe_gc_ts]() { RunCooperativeCompactionPass(safe_gc_ts); },
-          compact_fair_key_, /*bypass_queue_cap=*/true);
-      if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-        compaction_scheduled_.store(false, std::memory_order_seq_cst);
-        ExitBackgroundTask();
-      }
-    }
+    (void)sync_driver_.ScheduleCompactionIfIdle(safe_gc_ts);
     return Status::Ok();
   }
 
   const std::vector<std::shared_ptr<TextIndex>> all = SnapshotAllIndexes();
   Status first_err = Status::Ok();
   for (const auto& idx : all) {
-    if (stopped_.load(std::memory_order_acquire) || idx == nullptr ||
+    if (sync_driver_.IsStopped() || idx == nullptr ||
         idx->state() != TextIndexState::READY) {
       continue;
     }
@@ -1641,19 +1578,7 @@ Status TextIndexManager::CompactEligibleIndexes(uint64_t safe_gc_ts,
   return first_err;
 }
 
-void TextIndexManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
-  struct Guard {
-    TextIndexManager* self;
-    ~Guard() noexcept {
-      self->compaction_scheduled_.store(false, std::memory_order_seq_cst);
-      self->ExitBackgroundTask();
-    }
-  } guard{this};
-
-  (void)CompactEligibleIndexes(safe_gc_ts, /*schedule_async=*/false);
-}
-
-Status TextIndexManager::FlushAllIndexes() {
+Status TextIndexManager::FlushAll() {
   if (Status st = SyncAllNow(); !st.ok()) {
     return st;
   }

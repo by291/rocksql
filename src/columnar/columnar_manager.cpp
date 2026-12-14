@@ -92,12 +92,27 @@ ColumnarManager::ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr,
       catalog_(catalog),
       memory_pool_(memory_pool),
       scheduler_(scheduler),
-      config_(config) {
-  if (scheduler_ != nullptr) {
-    sync_fair_key_ = scheduler_->NextFairKey();
-    compaction_fair_key_ = scheduler_->NextFairKey();
-  }
-}
+      config_(config),
+      sync_driver_(
+          scheduler, (scheduler != nullptr) ? scheduler->NextFairKey() : 0u,
+          (scheduler != nullptr) ? scheduler->NextFairKey() : 0u,
+          [this]() {
+            if (Status st = SyncAllNow(); !st.ok()) {
+              if (st.sql_state() != SqlState::QUERY_CANCELED) {
+                RSQL_LOG(COLUMNAR, WARN, "columnar_sync_pass_error",
+                         KV("sqlstate", st.sql_state()),
+                         KV("msg", st.message()));
+              }
+            }
+          },
+          [this](uint64_t safe_gc_ts) {
+            if (Status st =
+                    CompactEligible(safe_gc_ts, /*schedule_async=*/false);
+                !st.ok() && st.sql_state() != SqlState::QUERY_CANCELED) {
+              RSQL_LOG(COLUMNAR, WARN, "columnar_compaction_error",
+                       KV("safe_gc_ts", safe_gc_ts), KV("msg", st.message()));
+            }
+          }) {}
 
 ColumnarManager::~ColumnarManager() noexcept {
   Stop();
@@ -119,16 +134,10 @@ std::string ColumnarManager::ReplicaDirPath(uint64_t replica_id) const {
 }
 
 void ColumnarManager::Stop() noexcept {
-  {
-    // Serialize `stopped_ = true` under `task_mu_` so `TryEnterBackgroundTask`
-    // can never increment `in_flight_tasks_` after `Stop()` begins waiting.
-    std::lock_guard<std::mutex> lock(task_mu_);
-    stopped_.store(true, std::memory_order_seq_cst);
-  }
-  sync_wake_requested_.store(false, std::memory_order_seq_cst);
+  // Drain all in-flight cooperative sync/compaction workers first so no
+  // background task can observe or race with detached replica handles below.
+  sync_driver_.StopAndDrain();
 
-  // Mark all active replicas dropping first so any concurrent
-  // `WaitForVisibleTs` callers wake up immediately.
   std::vector<std::shared_ptr<ColumnarReplica>> old_replicas;
   {
     std::unique_lock<std::shared_mutex> lock(registry_mu_);
@@ -143,13 +152,6 @@ void ColumnarManager::Stop() noexcept {
     retired_replica_ids_.clear();
     retired_replica_order_.clear();
     active_replica_count_.store(0, std::memory_order_release);
-  }
-
-  // Wait for any in-flight cooperative sync/compaction task submitted to
-  // `scheduler_` to exit before closing subscriptions and releasing state.
-  {
-    std::unique_lock<std::mutex> lock(task_mu_);
-    task_cv_.wait(lock, [this]() { return in_flight_tasks_ == 0; });
   }
 
   for (const std::shared_ptr<ColumnarReplica>& rep : old_replicas) {
@@ -339,7 +341,7 @@ Status ColumnarManager::RecoverOnOpen() {
     uint64_t next_seg_id = 1;
     auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
         table, storage_, replica_dir, spec.replica_id, rebuild_ts, &next_seg_id,
-        /*generation=*/1, memory_pool_, &stopped_);
+        /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag());
     if (!segs_res.ok()) {
       RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_rebuild_failed",
                KV("table_id", table->table_id),
@@ -388,7 +390,7 @@ Status ColumnarManager::OnReplicaCommitted(
         SqlState::INTERNAL_ERROR,
         "ColumnarManager::OnReplicaCommitted: missing storage or txn_mgr");
   }
-  if (stopped_.load(std::memory_order_acquire)) {
+  if (sync_driver_.IsStopped()) {
     return Status::Ok();
   }
 
@@ -413,7 +415,7 @@ Status ColumnarManager::OnReplicaCommitted(
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table, storage_, replica_dir, spec.replica_id, build_ts, &next_seg_id,
-      /*generation=*/1, memory_pool_, &stopped_);
+      /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag());
   if (!segs_res.ok()) {
     std::error_code ec;
     fs::remove_all(replica_dir, ec);
@@ -452,7 +454,7 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
         SqlState::INTERNAL_ERROR,
         "ColumnarManager::PrebuildReplicaSnapshotToDir: missing storage");
   }
-  if (stopped_.load(std::memory_order_acquire)) {
+  if (sync_driver_.IsStopped()) {
     return Status::Error(SqlState::ADMIN_SHUTDOWN,
                          "database is shutting down during columnar backfill");
   }
@@ -472,8 +474,8 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table_with_spec, storage_, replica_dir, replica_id, snapshot_ts,
-      &next_seg_id, /*generation=*/1, memory_pool_, &stopped_, scheduler_,
-      cancel_check);
+      &next_seg_id, /*generation=*/1, memory_pool_,
+      &sync_driver_.stopped_flag(), scheduler_, cancel_check);
   if (!segs_res.ok()) {
     std::error_code ec;
     fs::remove_all(replica_dir, ec);
@@ -576,7 +578,7 @@ Status ColumnarManager::ActivatePrebuiltReplica(
         }
         if (!tail_ok) {
           if (Status rebuild_st = replica->RebuildFromStorage(
-                  table, storage_, ceiling_ts, &stopped_);
+                  table, storage_, ceiling_ts, &sync_driver_.stopped_flag());
               !rebuild_st.ok()) {
             return rebuild_st;
           }
@@ -674,7 +676,86 @@ void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
            KV("was_registered", was_registered));
 }
 
-void ColumnarManager::ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {
+void ColumnarManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
+                                        uint64_t commit_ts) {
+  if (catalog_ == nullptr || ops.empty()) {
+    return;
+  }
+
+  // Coalesce multi-DDL operations per `table_id` within a single committed
+  // transaction (e.g., `CREATE TABLE ...; TRUNCATE; COMMIT;` or
+  // `CREATE TABLE ...; DROP TABLE; COMMIT;`) strictly AFTER
+  // `ReleaseOrHandoffLeader()`.
+  struct CoalescedTableOp {
+    std::vector<uint64_t> old_replica_ids;
+    uint64_t final_new_replica_id = 0;
+    bool prebuilt_already_activated = false;
+  };
+  ankerl::unordered_dense::map<uint32_t, CoalescedTableOp> by_table;
+  std::vector<uint32_t> table_order;
+  for (const SidecarDdlOp& op : ops) {
+    if (op.kind != SidecarKind::COLUMNAR_REPLICA) {
+      continue;
+    }
+    auto [it, inserted] = by_table.emplace(op.table_id, CoalescedTableOp{});
+    if (inserted) {
+      table_order.push_back(op.table_id);
+    }
+    if (op.old_artifact_id != 0) {
+      it->second.old_replica_ids.push_back(op.old_artifact_id);
+    }
+    it->second.final_new_replica_id = op.new_artifact_id;
+    it->second.prebuilt_already_activated = op.prebuilt_already_activated;
+  }
+
+  for (uint32_t tid : table_order) {
+    const CoalescedTableOp& cop = by_table.at(tid);
+    if (cop.prebuilt_already_activated) {
+      // `Session::ExecuteDdl` owns invoking `ActivatePrebuiltReplica` directly
+      // upon commit return (which atomically replaces and detaches any prior
+      // replica via `RegisterReplica`).
+      continue;
+    }
+
+    for (uint64_t old_rid : cop.old_replica_ids) {
+      if (old_rid != cop.final_new_replica_id) {
+        OnReplicaDisabledOrDropped(tid, old_rid);
+      }
+    }
+
+    if (cop.final_new_replica_id != 0) {
+      // Metadata-only DDL (e.g., O(1) `ADD/DROP COLUMN`) preserves the active
+      // replica without rotating `replica_id`: sync any same-txn DML events
+      // and advance `visible_ts` past `commit_ts` so immediate scans never
+      // stall on the DDL's `TableWriteTsTracker` timestamp.
+      if (auto existing = GetReplica(tid);
+          existing != nullptr &&
+          existing->replica_id() == cop.final_new_replica_id) {
+        (void)SyncTableNow(tid);
+        if (txn_mgr_ == nullptr ||
+            !txn_mgr_->HasTableWritesAfter(tid, commit_ts)) {
+          existing->AdvanceVisibleTs(commit_ts);
+        }
+        continue;
+      }
+
+      auto tbl_res = catalog_->GetTableById(tid);
+      if (tbl_res.ok() && tbl_res.value() != nullptr &&
+          tbl_res.value()->HasReadyColumnarReplica() &&
+          tbl_res.value()->columnar_replica->replica_id ==
+              cop.final_new_replica_id) {
+        if (Status st = OnReplicaCommitted(tbl_res.value()); !st.ok()) {
+          RSQL_LOG(COLUMNAR, WARN, "columnar_post_commit_activate_failed",
+                   KV("table_id", tid),
+                   KV("replica_id", cop.final_new_replica_id),
+                   KV("msg", st.message()));
+        }
+      }
+    }
+  }
+}
+
+void ColumnarManager::ReclaimRetiredArtifact(uint64_t replica_id) noexcept {
   if (replica_id == 0) {
     return;
   }
@@ -697,34 +778,7 @@ void ColumnarManager::ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {
 // =============================================================================
 
 void ColumnarManager::WakeSync() noexcept {
-  if (stopped_.load(std::memory_order_acquire) ||
-      active_replica_count_.load(std::memory_order_acquire) == 0) {
-    return;
-  }
-
-  // Total-order Dekker wakeup handshake paired with `RunCooperativeSyncPass()`
-  // (`seq_cst` store on `sync_wake_requested_` followed by `seq_cst` RMW on
-  // `sync_scheduled_`) prevents ARM64/x86-TSO StoreLoad reordering lost wakeups.
-  sync_wake_requested_.store(true, std::memory_order_seq_cst);
-
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-
-  if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
-    if (!TryEnterBackgroundTask()) {
-      sync_scheduled_.store(false, std::memory_order_seq_cst);
-      return;
-    }
-    const auto st = scheduler_->TrySubmit(
-        WorkloadTier::L1_INTERACTIVE, [this]() { RunCooperativeSyncPass(); },
-        sync_fair_key_,
-        /*bypass_queue_cap=*/true);
-    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-      sync_scheduled_.store(false, std::memory_order_seq_cst);
-      ExitBackgroundTask();
-    }
-  }
+  sync_driver_.WakeSync(ActiveCount() > 0);
 }
 
 Status ColumnarManager::SyncAllNow() {
@@ -733,13 +787,13 @@ Status ColumnarManager::SyncAllNow() {
   Status first_err = Status::Ok();
 
   for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
-    if (stopped_.load(std::memory_order_acquire)) {
+    if (sync_driver_.IsStopped()) {
       break;
     }
     if (scheduler_ != nullptr &&
         scheduler_->ShouldYieldFast(WorkloadTier::L1_INTERACTIVE)) {
-      scheduler_->YieldIfHigherPriorityWaiting(WorkloadTier::L1_INTERACTIVE,
-                                               nullptr, &stopped_);
+      scheduler_->YieldIfHigherPriorityWaiting(
+          WorkloadTier::L1_INTERACTIVE, nullptr, &sync_driver_.stopped_flag());
     }
 
     if (Status st = SyncOneReplica(rep); !st.ok() && first_err.ok()) {
@@ -851,7 +905,7 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
   }
 }
 
-Status ColumnarManager::FlushAllReplicas() {
+Status ColumnarManager::FlushAll() {
   const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
       SnapshotAllReplicas();
   Status first_err = Status::Ok();
@@ -926,10 +980,9 @@ bool ColumnarManager::HasCompactionEligibleReplicas(uint64_t safe_gc_ts) const {
   return false;
 }
 
-Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
-                                                bool schedule_async) {
-  if (stopped_.load(std::memory_order_acquire) ||
-      active_replica_count_.load(std::memory_order_acquire) == 0) {
+Status ColumnarManager::CompactEligible(uint64_t safe_gc_ts,
+                                        bool schedule_async) {
+  if (sync_driver_.IsStopped() || ActiveCount() == 0) {
     return Status::Ok();
   }
 
@@ -937,20 +990,7 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
     if (!HasCompactionEligibleReplicas(safe_gc_ts)) {
       return Status::Ok();
     }
-    if (!compaction_scheduled_.exchange(true, std::memory_order_acq_rel)) {
-      if (!TryEnterBackgroundTask()) {
-        compaction_scheduled_.store(false, std::memory_order_release);
-        return Status::Ok();
-      }
-      const auto st = scheduler_->TrySubmit(
-          WorkloadTier::L2_OLAP,
-          [this, safe_gc_ts]() { RunCooperativeCompactionPass(safe_gc_ts); },
-          compaction_fair_key_, /*bypass_queue_cap=*/true);
-      if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-        compaction_scheduled_.store(false, std::memory_order_release);
-        ExitBackgroundTask();
-      }
-    }
+    (void)sync_driver_.ScheduleCompactionIfIdle(safe_gc_ts);
     return Status::Ok();
   }
 
@@ -959,7 +999,7 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
   Status first_err = Status::Ok();
 
   for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
-    if (stopped_.load(std::memory_order_acquire)) {
+    if (sync_driver_.IsStopped()) {
       break;
     }
     if (rep == nullptr ||
@@ -991,10 +1031,10 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
       return r.ok() ? r.value() : nullptr;
     };
 
-    if (Status st = rep->Compact(table, fetch_latest, safe_gc_ts,
-                                 config_.compaction_min_segments,
-                                 config_.compaction_delete_ratio_threshold,
-                                 /*force=*/false, scheduler_, &stopped_);
+    if (Status st = rep->Compact(
+            table, fetch_latest, safe_gc_ts, config_.compaction_min_segments,
+            config_.compaction_delete_ratio_threshold, /*force=*/false,
+            scheduler_, &sync_driver_.stopped_flag());
         !st.ok() && first_err.ok()) {
       first_err = st;
     }
@@ -1033,10 +1073,10 @@ Status ColumnarManager::CompactReplica(
     return r.ok() ? r.value() : nullptr;
   };
 
-  return rep->Compact(table, fetch_latest, safe_gc_ts,
-                      config_.compaction_min_segments,
-                      config_.compaction_delete_ratio_threshold, force,
-                      scheduler_, &stopped_, after_phase2_hook_for_test);
+  return rep->Compact(
+      table, fetch_latest, safe_gc_ts, config_.compaction_min_segments,
+      config_.compaction_delete_ratio_threshold, force, scheduler_,
+      &sync_driver_.stopped_flag(), after_phase2_hook_for_test);
 }
 
 // =============================================================================
@@ -1128,54 +1168,7 @@ Status ColumnarManager::SyncOneReplica(
       [raw_txn_mgr, tid](uint64_t after_ts) -> bool {
         return raw_txn_mgr->HasTableWritesAfter(tid, after_ts);
       },
-      config_.delta_flush_bytes, &stopped_);
-}
-
-void ColumnarManager::RunCooperativeSyncPass() {
-  struct TaskGuard {
-    ColumnarManager* self;
-    ~TaskGuard() { self->ExitBackgroundTask(); }
-  } guard{this};
-
-  while (!stopped_.load(std::memory_order_acquire) &&
-         sync_wake_requested_.exchange(false, std::memory_order_seq_cst)) {
-    if (Status st = SyncAllNow(); !st.ok()) {
-      if (st.sql_state() != SqlState::QUERY_CANCELED) {
-        RSQL_LOG(COLUMNAR, WARN, "columnar_sync_pass_error",
-                 KV("sqlstate", st.sql_state()), KV("msg", st.message()));
-      }
-      break;
-    }
-  }
-
-  // Total-order Dekker clear + re-check paired with `WakeSync()` so a wake
-  // arriving right as the loop exits is never lost across StoreLoad reordering.
-  sync_scheduled_.store(false, std::memory_order_seq_cst);
-
-  if (!stopped_.load(std::memory_order_acquire) &&
-      sync_wake_requested_.load(std::memory_order_seq_cst)) {
-    WakeSync();
-  }
-}
-
-void ColumnarManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
-  struct TaskGuard {
-    ColumnarManager* self;
-    ~TaskGuard() {
-      self->compaction_scheduled_.store(false, std::memory_order_release);
-      self->ExitBackgroundTask();
-    }
-  } guard{this};
-
-  if (stopped_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  if (Status st = CompactEligibleReplicas(safe_gc_ts, /*schedule_async=*/false);
-      !st.ok() && st.sql_state() != SqlState::QUERY_CANCELED) {
-    RSQL_LOG(COLUMNAR, WARN, "columnar_compaction_error",
-             KV("safe_gc_ts", safe_gc_ts), KV("msg", st.message()));
-  }
+      config_.delta_flush_bytes, &sync_driver_.stopped_flag());
 }
 
 void ColumnarManager::RegisterReplica(
@@ -1191,7 +1184,7 @@ void ColumnarManager::RegisterReplica(
   // manager is not stopping and `Catalog` still owns this exact `READY`
   // `replica_id` (closing the post-MDL TOCTOU window against concurrent
   // `DROP TABLE`, disable, `TRUNCATE`, or full-table rewrite).
-  if (stopped_.load(std::memory_order_acquire)) {
+  if (sync_driver_.IsStopped()) {
     replica->StopAndDetach();
     return;
   }
@@ -1209,8 +1202,7 @@ void ColumnarManager::RegisterReplica(
   std::shared_ptr<ColumnarReplica> rejected;
   {
     std::unique_lock<std::shared_mutex> lock(registry_mu_);
-    if (stopped_.load(std::memory_order_acquire) ||
-        retired_replica_ids_.contains(rid)) {
+    if (sync_driver_.IsStopped() || retired_replica_ids_.contains(rid)) {
       rejected = std::move(replica);
     } else {
       auto it = replicas_by_table_.find(tid);
@@ -1352,25 +1344,6 @@ Status ColumnarManager::ReplayDeltaTailIntoReplica(
         }
         return replica->ApplySingleEvent(ev);
       });
-}
-
-bool ColumnarManager::TryEnterBackgroundTask() noexcept {
-  std::lock_guard<std::mutex> lock(task_mu_);
-  if (stopped_.load(std::memory_order_acquire)) {
-    return false;
-  }
-  ++in_flight_tasks_;
-  return true;
-}
-
-void ColumnarManager::ExitBackgroundTask() noexcept {
-  std::lock_guard<std::mutex> lock(task_mu_);
-  if (in_flight_tasks_ > 0) {
-    --in_flight_tasks_;
-  }
-  if (in_flight_tasks_ == 0) {
-    task_cv_.notify_all();
-  }
 }
 
 }  // namespace rocksql
