@@ -183,44 +183,53 @@ CMake Library         Logical Modules under src/ (0 SCCs enforced by check_layer
 
 ---
 
-### 5.3 Unified 4-AM Index Architecture (`IndexSpec` + `IndexAmDescriptor`)
+### 5.3 Unified 4-AM Index Architecture (`IndexAmSpec` + `IndexAmDescriptor`)
 
-1. **Type-Safe `IndexSpec` Variant (`src/catalog/catalog_types.hpp`)**:
-   ```cpp
-   using IndexSpec = std::variant<std::monostate, HnswIndexSpec, Bm25IndexSpec,
-                                  TrigramIndexSpec>;
-   ```
-   - Replace `std::optional<HnswIndexSpec> hnsw_spec;`, `std::optional<Bm25IndexSpec> bm25_spec;`, and `std::optional<TrigramIndexSpec> trigram_spec;` on `IndexCatalogEntry` (and `CreateIndexRequest`) with a single `IndexSpec spec;` member.
-   - Replace the 12-parameter `IndexCatalogEntry` constructor with a clean constructor taking `(index_id, table_id, schema, name, unique, keys, created_ts, constraint, access_method, IndexSpec spec = {})`.
-   - Provide clean accessors:
-     - `const HnswIndexSpec* hnsw_spec() const noexcept` / `HnswIndexSpec* mutable_hnsw_spec() noexcept` (and likewise for `bm25_spec`, `trigram_spec`)
-     - `bool IsBtree() const noexcept`, `bool IsSidecarIndex() const noexcept`
+1. **Open-Ended, Immutable `IndexAmSpec` + Lifted `sidecar_artifact_id` (`src/catalog/catalog_types.hpp`, `src/catalog/index_am.hpp`)**:
+   - Lift the common sidecar lifecycle field `uint64_t sidecar_artifact_id = 0;` directly onto `IndexCatalogEntry` and `CreateIndexRequest` so `catalog_ddl_*`, `alter_table_*`, `ddl_executor`, and deferred-drop logic read/rotate artifact IDs with zero per-AM branching.
+   - Replace the 3 parallel `std::optional<HnswIndexSpec|Bm25IndexSpec|TrigramIndexSpec>` fields on `IndexCatalogEntry` and `CreateIndexRequest` with a single open-ended immutable handle:
+     ```cpp
+     struct IndexAmSpec {
+       virtual ~IndexAmSpec() = default;
+       [[nodiscard]] virtual IndexAccessMethod method() const noexcept = 0;
+       [[nodiscard]] virtual bool Equals(const IndexAmSpec& other) const noexcept = 0;
+     };
+     ```
+     carried as `std::shared_ptr<const IndexAmSpec> am_spec;` (`nullptr` for B-Tree), with concrete `final` subclasses (`HnswIndexSpec`, `Bm25IndexSpec`, `TrigramIndexSpec`) defined in `src/catalog/index_am.hpp` — keeping `catalog_types.hpp` permanently closed for modification when future index AMs (`GIN`, `IVFFlat`, `BRIN`, etc.) are added.
+   - Replace the 12-parameter `IndexCatalogEntry` constructor with a clean constructor taking `(index_id, table_id, schema, name, unique, keys, created_ts, constraint, access_method, sidecar_artifact_id = 0, std::shared_ptr<const IndexAmSpec> am_spec = nullptr)`.
+   - Provide type-safe, zero-`dynamic_cast` accessors and lifecycle helpers:
+     - `template <typename T> const T* SpecAs() const noexcept` (validates `access_method == T::kAccessMethod && am_spec != nullptr && am_spec->method() == T::kAccessMethod`, then `static_cast<const T*>`)
+     - `bool IsBtree() const noexcept`, `bool IsHnsw() const noexcept`, `bool IsBm25() const noexcept`, `bool IsTrigram() const noexcept`, `bool IsTextInverted() const noexcept`, `bool IsSidecarIndex() const noexcept`
      - `std::optional<SidecarKind> SidecarKindOpt() const noexcept`
      - `uint64_t SidecarArtifactId() const noexcept` and `void SetSidecarArtifactId(uint64_t id) noexcept`
-   - Compile-time guarantee: an `IndexCatalogEntry` can never simultaneously hold two conflicting AM specs.
+   - Structural guarantees: `IndexCatalogEntry` never holds conflicting AM specs, its size and layout stay fixed as new AMs are added, COW `TableCatalogEntry` copies become O(1) refcount bumps (eliminating `Bm25IndexSpec::field_weights` vector copies), and Protobuf `catalog.proto` wire fields 11/12/13 stay 100% backward-compatible.
 2. **Static `IndexAmDescriptor` Registry (`src/catalog/index_am.{hpp,cpp}`)**:
    Centralizes all per-AM catalog/DDL/formatting metadata in a single table indexed by `IndexAccessMethod` (`BTREE`, `HNSW`, `BM25`, `TRIGRAM`):
    ```cpp
    struct IndexAmDescriptor {
-     IndexAccessMethod method;
+     IndexAccessMethod method = IndexAccessMethod::BTREE;
      std::string_view sql_name;            // "btree", "hnsw", "bm25", "trigram"
-     uint32_t pg_am_oid;                   // 403, 9001, 9002, 9003 (matching pg_am)
-     std::string_view pg_am_handler_name;
+     std::string_view display_name;        // "B-Tree", "HNSW", "BM25", "trigram"
+     int64_t pg_am_oid = 0;                // 403, 600, 601, 602 (matching pg_am)
      std::optional<SidecarKind> sidecar_kind;
-     bool supports_unique;
-     bool supports_ordering;
-     uint32_t min_key_columns;
-     uint32_t max_key_columns;
-     // Formats AM-specific `WITH (...)` options and opclasses for `pg_get_indexdef`.
-     std::string (*format_with_clause)(const IndexCatalogEntry&);
-     std::string (*format_key_opclass)(const IndexCatalogEntry&, size_t col_idx);
+     bool supports_unique = false;
+     bool supports_ordering = false;
+     bool supports_with_options = false;
+     bool supports_opclass = false;
+     uint32_t min_key_columns = 1;
+     uint32_t max_key_columns = 1;
+     // Formats AM-specific key column suffixes (`DESC` / opclass), `WITH (...)`
+     // clauses for `pg_get_indexdef`, and `pg_class.reloptions` entries.
+     std::string (*format_key_column_suffix)(const IndexCatalogEntry&, size_t col_pos) = nullptr;
+     std::string (*format_with_clause)(const IndexCatalogEntry&) = nullptr;
+     std::vector<std::string> (*format_reloptions)(const IndexCatalogEntry&) = nullptr;
    };
    const IndexAmDescriptor& GetIndexAmDescriptor(IndexAccessMethod am) noexcept;
    std::optional<IndexAccessMethod> ParseIndexAccessMethod(std::string_view raw) noexcept;
    std::span<const IndexAmDescriptor> AllIndexAmDescriptors() noexcept;
    ```
-   - Eliminates hardcoded AM tables/switches in `pg_catalog` (`pg_am`, `pg_index`), `pg_formatters.cpp` (`pg_get_indexdef`), `catalog_ddl_index_seq.cpp`, `catalog_ddl_table.cpp`, `alter_table_*.cpp`, `bind_ddl_index.cpp`, and `ddl_executor.cpp`.
-   - Optimizer candidate generators and physical execution operators remain explicitly typed per index semantics (B-Tree range/point, HNSW ANN, BM25 FTS, Trigram LIKE/Regex/Similarity) to avoid virtual dispatch overhead.
+   - Eliminates hardcoded AM tables/switches in `pg_catalog` (`pg_am`, `pg_class`), `pg_formatters.cpp` (`pg_get_indexdef`), `catalog_ddl_index_seq.cpp`, `catalog_ddl_table.cpp`, `alter_table_*.cpp`, `bind_ddl.cpp`, and `ddl_executor.cpp`.
+   - Optimizer candidate generators and physical execution operators remain explicitly typed per index semantics (B-Tree range/point, HNSW ANN, BM25 FTS, Trigram LIKE/Regex/Similarity) to avoid virtual dispatch overhead on hot query paths.
 
 ---
 
@@ -360,7 +369,7 @@ PgConnection (src/server/wire/)  ──►  Session (thin facade, server/session
 |---|---|---|
 | **Phase 1: Bug-Drift Fixes & Compile-Firewall Tightening** | `VectorIndexManager` `sync_requested_` + `OnTableCommitted(commit_ts)`; decouple `txn.hpp` from `lock_manager.hpp`/`ssi_manager.hpp`; move `TextTokenizerKind`/`SidecarKind`/`IndexAccessMethod` to `common/base/`; split `trigram_dnf.hpp` out of `trigram_query.hpp` for `plan/physical_plan.hpp`; remove `<spdlog/common.h>` from `logging.hpp` (`ParseLogLevel -> Result<LogLevel>`) & switch `spdlog` → `PRIVATE`; move `vector_quant` → `src/vector_index/`; isolate `jieba_dict_data.cpp` in CMake `tidy`/`SKIP_LINTING` | `check_layer_deps.py` + zero-warning build + `ctest -LE e2e` |
 | **Phase 2: `src/common/` 4-Module Decomposition** | Move observability → `common/obs/`, runtime/memory/spill/scheduler/tuple-store → `src/runtime/`, text/Jieba/BM25/Trigram query engines + dict asset → `src/text/`, `NotificationBroker` → `src/notify/`; rewrite includes across `src/`, `tests/`, `benchmarks/`; update `CMakeLists.txt`, `scripts/build_jieba_dict.py`, and `check_layer_deps.py` | `check_layer_deps.py` (0 SCCs, 18 modules) + full build + `ctest -LE e2e` |
-| **Phase 3: 4-AM Index Unification (`IndexSpec` + `IndexAmDescriptor`)** | Convert `IndexCatalogEntry` & `CreateIndexRequest` to `IndexSpec` `std::variant`; introduce `catalog/index_am.{hpp,cpp}`; refactor `catalog_codec`, `catalog_ddl_*`, `pg_catalog`, `pg_formatters`, `bind_ddl`, `ddl_executor`, `alter_table_*` to use `IndexAmDescriptor` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
+| **Phase 3: 4-AM Index Unification (`IndexAmSpec` + `IndexAmDescriptor`)** | Lift `sidecar_artifact_id` onto `IndexCatalogEntry` & `CreateIndexRequest` and replace 3 optional AM specs with open immutable `std::shared_ptr<const IndexAmSpec> am_spec`; move concrete AM specs into `catalog/index_am.{hpp,cpp}` alongside `IndexAmDescriptor`; refactor `catalog_codec`, `catalog_ddl_*`, `pg_catalog`, `pg_formatters`, `bind_ddl`, `ddl_executor`, `alter_table_*` to use `IndexAmDescriptor` + `sidecar_artifact_id` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
 | **Phase 4: Sidecar Lifecycle Unification (`TxnDdlJournal` + `SidecarSyncDriver` + `SidecarCoordinator`)** | Unify `SidecarDdlOp` & `RetiredSidecarArtifact` across `TxnDdlJournal`, `TxnManager`, `DeferredDropQueue`, `CatalogCodec`; add `runtime/sidecar_sync_driver.{hpp,cpp}` & `runtime/sidecar_engine.hpp`; adopt in all 3 managers; add `server/sidecar_coordinator.{hpp,cpp}`; embed `EngineServices` in `DdlContext` & rename `prebuilt_sidecar_backfill` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
 | **Phase 5: `SidecarScanHelper` Unification** | Extract `execution/operators/sidecar_scan_helper.{hpp,cpp}` (`TryCatchUpSidecar`, `VerifyAndFetchBaseRows`, `ScanUncommittedTableRows`, `RunFullTableFallbackScan`) and refactor `vector_index_scan.cpp`, `bm25_index_scan.cpp`, `trigram_index_scan.cpp` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
 | **Phase 6: Multi-Layer `Session` & `PgConnection` Decomposition** | Extract `SessionTxnController`, `ExtendedQueryRegistry`, `QueryStreamRunner`, `SessionCopyCoordinator`; trim `Session` to thin facade; split `pg_connection.cpp` into core + `pg_connection_copy_notify.cpp` | `check_layer_deps.py` + full build + `ctest -LE e2e` |
