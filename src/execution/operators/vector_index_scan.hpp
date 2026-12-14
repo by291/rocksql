@@ -79,8 +79,8 @@ class PhysicalVectorIndexScan final : public PhysicalSource {
  private:
   struct ResultRow {
     std::vector<Value> projected_vals;
-    bool dist_is_null = false;
-    double dist = 0.0;
+    bool metric_is_null = false;
+    double metric = 0.0;
     std::string logical_pk;
   };
 

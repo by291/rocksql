@@ -37,14 +37,11 @@
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 
-#include "catalog/table_row_codec.hpp"
 #include "common/types/vector_codec.hpp"
 #include "common/types/vector_ops.hpp"
+#include "execution/operators/sidecar_scan_helper.hpp"
 #include "execution/pipeline.hpp"
-#include "storage/key_codec.hpp"
-#include "storage/scan_options.hpp"
 #include "txn/txn.hpp"
-#include "txn/txn_iterator.hpp"
 #include "vector_index/hnsw_graph.hpp"
 #include "vector_index/vector_delta_store.hpp"
 #include "vector_index/vector_index.hpp"
@@ -52,14 +49,6 @@
 
 namespace rocksql {
 namespace {
-
-// Saturating `a + b` for `limit + offset` calculations.
-[[nodiscard]] uint64_t SaturatingAdd(uint64_t a, uint64_t b) noexcept {
-  if (a > std::numeric_limits<uint64_t>::max() - b) {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  return a + b;
-}
 
 // Validates and unpacks packed little-endian `float32` vector bytes into `out`.
 [[nodiscard]] Status DecodeVectorFloats(std::string_view raw_bytes,
@@ -106,28 +95,11 @@ PhysicalVectorIndexScan::PhysicalVectorIndexScan(
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
       plan_node_(plan_node) {
-  if (table_ != nullptr) {
-    const size_t ncols = table_->columns.size();
-    full_schema_types_.reserve(ncols);
-    all_col_indices_.reserve(ncols);
-    for (size_t i = 0; i < ncols; ++i) {
-      full_schema_types_.push_back(table_->columns[i].type);
-      all_col_indices_.push_back(static_cast<uint32_t>(i));
-    }
-
-    output_types_.reserve(projected_col_indices_.size() +
-                          (emit_distance_col_ ? 1U : 0U));
-    for (uint32_t col_idx : projected_col_indices_) {
-      if (col_idx < ncols) {
-        output_types_.push_back(table_->columns[col_idx].type);
-      } else {
-        output_types_.push_back(LogicalType{TypeId::INVALID});
-      }
-    }
-    if (emit_distance_col_) {
-      output_types_.push_back(LogicalType{TypeId::FLOAT8});
-    }
-  }
+  auto schema = sidecar_scan::BuildSidecarScanSchema(
+      table_.get(), projected_col_indices_, emit_distance_col_);
+  full_schema_types_ = std::move(schema.full_schema_types);
+  all_col_indices_ = std::move(schema.all_col_indices);
+  output_types_ = std::move(schema.output_types);
 
   if (residual_filter_ != nullptr) {
     filter_exec_ =
@@ -145,15 +117,15 @@ size_t PhysicalVectorIndexScan::PreferredBatchCapacity() const noexcept {
 
 bool PhysicalVectorIndexScan::ResultRowLess(const ResultRow& a,
                                             const ResultRow& b) noexcept {
-  if (a.dist_is_null != b.dist_is_null) {
-    return !a.dist_is_null;
+  if (a.metric_is_null != b.metric_is_null) {
+    return !a.metric_is_null;
   }
-  if (a.dist_is_null) {
+  if (a.metric_is_null) {
     return a.logical_pk < b.logical_pk;
   }
 
-  const bool a_nan = std::isnan(a.dist);
-  const bool b_nan = std::isnan(b.dist);
+  const bool a_nan = std::isnan(a.metric);
+  const bool b_nan = std::isnan(b.metric);
   if (a_nan != b_nan) {
     return !a_nan;
   }
@@ -161,8 +133,8 @@ bool PhysicalVectorIndexScan::ResultRowLess(const ResultRow& a,
     return a.logical_pk < b.logical_pk;
   }
 
-  if (a.dist != b.dist) {
-    return a.dist < b.dist;
+  if (a.metric != b.metric) {
+    return a.metric < b.metric;
   }
   return a.logical_pk < b.logical_pk;
 }
@@ -195,95 +167,37 @@ Status PhysicalVectorIndexScan::VerifyCandidateBatch(
     return Status::Ok();
   }
 
-  std::vector<std::string> full_keys;
-  std::vector<std::string_view> key_views;
-  full_keys.reserve(batch_pks.size());
-  key_views.reserve(batch_pks.size());
+  std::vector<std::string_view> pk_views;
+  pk_views.reserve(batch_pks.size());
   for (const std::string& pk : batch_pks) {
-    std::string key;
-    key.reserve(tbl_prefix.size() + pk.size());
-    key.append(tbl_prefix);
-    key.append(pk);
-    full_keys.push_back(std::move(key));
-  }
-  for (const std::string& k : full_keys) {
-    key_views.emplace_back(k);
+    pk_views.emplace_back(pk);
   }
 
-  auto vals_res = txn_->MultiGet(key_views, kOltpScanReadOptions);
-  if (!vals_res.ok()) {
-    return vals_res.status();
-  }
-  const auto& raw_vals = vals_res.value();
-
-  // Decode visible rows into a temporary batch. Full table columns are decoded
-  // so arbitrary `residual_filter_` SQL expressions evaluate with 100% fidelity
-  // and `indexed_col_idx_` is always available for exact SIMD reranking.
-  std::vector<size_t> live_indices;
-  std::vector<std::vector<Value>> decoded_rows;
-  live_indices.reserve(batch_pks.size());
-  decoded_rows.reserve(batch_pks.size());
-
-  for (size_t i = 0; i < batch_pks.size(); ++i) {
-    if (!raw_vals[i].has_value()) {
-      ++mvcc_filtered_;
-      continue;
-    }
-
-    auto row_res = DecodeTableRow(*table_, *raw_vals[i], full_schema_types_,
-                                  all_col_indices_);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-    live_indices.push_back(i);
-    decoded_rows.push_back(std::move(row_res.value()));
-  }
-
-  if (decoded_rows.empty()) {
-    return Status::Ok();
-  }
-
-  std::vector<uint32_t> passing_pos;
-  if (filter_exec_ != nullptr) {
-    const size_t nrows = decoded_rows.size();
-    DataChunk filter_chunk;
-    filter_chunk.Initialize(full_schema_types_, nrows);
-    for (size_t r = 0; r < nrows; ++r) {
-      for (size_t c = 0; c < full_schema_types_.size(); ++c) {
-        filter_chunk.data(c).SetValue(r, decoded_rows[r][c]);
-      }
-    }
-    filter_chunk.SetCardinality(nrows);
-
-    SelectionVector sel;
-    sel.indices.resize(nrows);
-    auto match_res = filter_exec_->Select(filter_chunk, &sel);
-    if (!match_res.ok()) {
-      return match_res.status();
-    }
-    const size_t matched = match_res.value();
-    filter_rejected_ += static_cast<uint64_t>(nrows - matched);
-    passing_pos.assign(sel.indices.begin(),
-                       sel.indices.begin() + static_cast<ptrdiff_t>(matched));
-  } else {
-    passing_pos.resize(decoded_rows.size());
-    for (size_t r = 0; r < decoded_rows.size(); ++r) {
-      passing_pos[r] = static_cast<uint32_t>(r);
-    }
+  // Always request full-row decoding (`require_full_row = true`) so
+  // `indexed_col_idx_` is available for exact SIMD distance reranking even
+  // when not projected into the output.
+  sidecar_scan::VerifiedBaseRowBatch verified;
+  if (Status st = sidecar_scan::VerifyAndFetchBaseRows(
+          *txn_, *table_, tbl_prefix, pk_views, full_schema_types_,
+          all_col_indices_, projected_col_indices_, filter_exec_.get(),
+          /*require_full_row=*/true, /*allow_zero_col_fast_path=*/false,
+          &mvcc_filtered_, &filter_rejected_, &verified);
+      !st.ok()) {
+    return st;
   }
 
   std::vector<float> row_vec;
-  for (uint32_t pos : passing_pos) {
-    const auto& row = decoded_rows[pos];
+  for (size_t i = 0; i < verified.candidate_indices.size(); ++i) {
+    auto& row = verified.rows[i];
     if (indexed_col_idx_ >= row.size() || row[indexed_col_idx_].IsNull()) {
       // A newer MVCC version cleared this vector to NULL.
       ++mvcc_filtered_;
       continue;
     }
 
-    Status dec_st =
-        DecodeVectorFloats(row[indexed_col_idx_].GetVectorBytes(), &row_vec);
-    if (!dec_st.ok()) {
+    if (Status dec_st = DecodeVectorFloats(
+            row[indexed_col_idx_].GetVectorBytes(), &row_vec);
+        !dec_st.ok()) {
       return dec_st;
     }
     auto dist_res = ComputeExactDistance(row_vec, query_vec);
@@ -292,13 +206,11 @@ Status PhysicalVectorIndexScan::VerifyCandidateBatch(
     }
 
     ResultRow out_row;
-    out_row.projected_vals.reserve(projected_col_indices_.size());
-    for (uint32_t col_idx : projected_col_indices_) {
-      out_row.projected_vals.push_back(row[col_idx]);
-    }
-    out_row.dist_is_null = false;
-    out_row.dist = dist_res.value();
-    out_row.logical_pk = batch_pks[live_indices[pos]];
+    out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
+        std::move(row), verified.rows_are_full_schema, projected_col_indices_);
+    out_row.metric_is_null = false;
+    out_row.metric = dist_res.value();
+    out_row.logical_pk = batch_pks[verified.candidate_indices[i]];
     accepted->push_back(std::move(out_row));
   }
 
@@ -314,18 +226,7 @@ Status PhysicalVectorIndexScan::ExecuteExactFallback(
     return Status::Ok();
   }
 
-  const uint64_t need = SaturatingAdd(limit_, offset_);
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-  const SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-
-  auto iter = txn_->ScanPrefix(tbl_prefix, kOlapScanReadOptions, activity);
-  if (iter == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "failed to open exact fallback scan iterator");
-  }
+  const uint64_t need = sidecar_scan::SaturatingAddU64(limit_, offset_);
 
   // Max-heap retaining strictly the best `need` rows under `ResultRowLess` so
   // exact fallback uses bounded `O(limit + offset)` memory.
@@ -347,131 +248,50 @@ Status PhysicalVectorIndexScan::ExecuteExactFallback(
     }
   };
 
-  std::vector<std::string> batch_pks;
-  std::vector<std::vector<Value>> batch_rows;
-  batch_pks.reserve(kStandardVectorSize);
-  batch_rows.reserve(kStandardVectorSize);
   std::vector<float> row_vec;
+  Status scan_st = sidecar_scan::RunFullTableFallbackScan(
+      *txn_, *table_, exec_ctx_, full_schema_types_, all_col_indices_,
+      filter_exec_.get(), /*filter_inside_helper=*/true, &filter_rejected_,
+      [&](const std::vector<std::string>& batch_pks,
+          const std::vector<std::vector<Value>>& batch_rows,
+          const std::vector<uint32_t>& passing_pos) -> Status {
+        for (uint32_t pos : passing_pos) {
+          const auto& row = batch_rows[pos];
+          ResultRow out_row;
+          out_row.projected_vals.reserve(projected_col_indices_.size());
+          for (uint32_t col_idx : projected_col_indices_) {
+            out_row.projected_vals.push_back(row[col_idx]);
+          }
+          out_row.logical_pk = batch_pks[pos];
 
-  auto flush_batch = [&]() -> Status {
-    if (batch_rows.empty()) {
-      return Status::Ok();
-    }
+          if (query_is_null || indexed_col_idx_ >= row.size() ||
+              row[indexed_col_idx_].IsNull()) {
+            out_row.metric_is_null = true;
+            out_row.metric = 0.0;
+          } else {
+            if (Status dec_st = DecodeVectorFloats(
+                    row[indexed_col_idx_].GetVectorBytes(), &row_vec);
+                !dec_st.ok()) {
+              return dec_st;
+            }
+            auto dist_res = ComputeExactDistance(row_vec, query_vec);
+            if (!dist_res.ok()) {
+              return dist_res.status();
+            }
+            out_row.metric_is_null = false;
+            out_row.metric = dist_res.value();
+          }
 
-    std::vector<uint32_t> passing_pos;
-    if (filter_exec_ != nullptr) {
-      const size_t nrows = batch_rows.size();
-      DataChunk filter_chunk;
-      filter_chunk.Initialize(full_schema_types_, nrows);
-      for (size_t r = 0; r < nrows; ++r) {
-        for (size_t c = 0; c < full_schema_types_.size(); ++c) {
-          filter_chunk.data(c).SetValue(r, batch_rows[r][c]);
+          push_row(std::move(out_row));
         }
-      }
-      filter_chunk.SetCardinality(nrows);
-
-      SelectionVector sel;
-      sel.indices.resize(nrows);
-      auto match_res = filter_exec_->Select(filter_chunk, &sel);
-      if (!match_res.ok()) {
-        return match_res.status();
-      }
-      const size_t matched = match_res.value();
-      filter_rejected_ += static_cast<uint64_t>(nrows - matched);
-      passing_pos.assign(sel.indices.begin(),
-                         sel.indices.begin() + static_cast<ptrdiff_t>(matched));
-    } else {
-      passing_pos.resize(batch_rows.size());
-      for (size_t r = 0; r < batch_rows.size(); ++r) {
-        passing_pos[r] = static_cast<uint32_t>(r);
-      }
-    }
-
-    for (uint32_t pos : passing_pos) {
-      const auto& row = batch_rows[pos];
-      ResultRow out_row;
-      out_row.projected_vals.reserve(projected_col_indices_.size());
-      for (uint32_t col_idx : projected_col_indices_) {
-        out_row.projected_vals.push_back(row[col_idx]);
-      }
-      out_row.logical_pk = std::move(batch_pks[pos]);
-
-      if (query_is_null || indexed_col_idx_ >= row.size() ||
-          row[indexed_col_idx_].IsNull()) {
-        out_row.dist_is_null = true;
-        out_row.dist = 0.0;
-      } else {
-        Status dec_st = DecodeVectorFloats(
-            row[indexed_col_idx_].GetVectorBytes(), &row_vec);
-        if (!dec_st.ok()) {
-          return dec_st;
-        }
-        auto dist_res = ComputeExactDistance(row_vec, query_vec);
-        if (!dist_res.ok()) {
-          return dist_res.status();
-        }
-        out_row.dist_is_null = false;
-        out_row.dist = dist_res.value();
-      }
-
-      push_row(std::move(out_row));
-    }
-
-    batch_pks.clear();
-    batch_rows.clear();
-    return Status::Ok();
-  };
-
-  for (; iter->Valid(); iter->Next()) {
-    if (exec_ctx_ != nullptr) {
-      Status cancel_st = exec_ctx_->CheckCancelled();
-      if (!cancel_st.ok()) {
-        return cancel_st;
-      }
-    }
-
-    const std::string_view key = iter->LogicalKey();
-    if (!key.starts_with(tbl_prefix)) {
-      break;
-    }
-
-    auto row_res = DecodeTableRow(*table_, iter->Value(), full_schema_types_,
-                                  all_col_indices_);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-
-    batch_pks.emplace_back(key.substr(tbl_prefix.size()));
-    batch_rows.push_back(std::move(row_res.value()));
-
-    if (batch_rows.size() >= kStandardVectorSize) {
-      Status flush_st = flush_batch();
-      if (!flush_st.ok()) {
-        return flush_st;
-      }
-    }
+        return Status::Ok();
+      });
+  if (!scan_st.ok()) {
+    return scan_st;
   }
 
-  if (!iter->status().ok()) {
-    return iter->status();
-  }
-
-  Status final_st = flush_batch();
-  if (!final_st.ok()) {
-    return final_st;
-  }
-
-  std::sort(top_heap.begin(), top_heap.end(), ResultRowLess);
-  if (offset_ < top_heap.size()) {
-    const size_t start = static_cast<size_t>(offset_);
-    const size_t count = static_cast<size_t>(
-        std::min<uint64_t>(limit_, top_heap.size() - start));
-    results_.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      results_.push_back(std::move(top_heap[start + i]));
-    }
-  }
-
+  sidecar_scan::FinalizeTopKResults(&top_heap, limit_, offset_, ResultRowLess);
+  results_ = std::move(top_heap);
   return Status::Ok();
 }
 
@@ -481,30 +301,20 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
                          "PhysicalVectorIndexScan missing table/txn/query");
   }
 
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  if (eff_storage_id != table_->table_id) {
-    txn_->RecordStorageTableMapping(eff_storage_id, table_->table_id);
-  }
-
   // Evaluate the constant/parameter query vector expression once.
-  DataChunk one_row;
-  one_row.SetCardinality(1);
-  Vector query_val_vec(query_vec_expr_->return_type, 1);
-  Status eval_st = ExpressionExecutor::Evaluate(*query_vec_expr_, one_row,
-                                                &query_val_vec, exec_ctx_);
-  if (!eval_st.ok()) {
-    return eval_st;
+  auto eval_res = sidecar_scan::EvalScalarOnce(*query_vec_expr_, exec_ctx_);
+  if (!eval_res.ok()) {
+    return eval_res.status();
   }
 
-  const Value qval = query_val_vec.GetValue(0);
+  const Value& qval = eval_res.value();
   if (qval.IsNull()) {
     return ExecuteExactFallback(/*query_is_null=*/true, {});
   }
 
   std::vector<float> query_vec;
-  Status dec_q_st = DecodeVectorFloats(qval.GetVectorBytes(), &query_vec);
-  if (!dec_q_st.ok()) {
+  if (Status dec_q_st = DecodeVectorFloats(qval.GetVectorBytes(), &query_vec);
+      !dec_q_st.ok()) {
     return dec_q_st;
   }
   if (query_vec.size() != dim_) {
@@ -525,22 +335,17 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-  const std::string tbl_upper = KeyCodec::PrefixUpperBound(tbl_prefix);
-
-  // Under `SERIALIZABLE`, acquire a prefix SIRead lock so concurrent inserts
-  // of closer vectors are detected cleanly as serialization conflicts.
-  if (txn_->isolation_level() == IsolationLevel::SERIALIZABLE) {
-    Status ssi_st = txn_->RecordSsiReadRange(tbl_prefix, tbl_upper);
-    if (!ssi_st.ok()) {
-      return ssi_st;
-    }
+  auto prefix_res = sidecar_scan::PrepareSidecarScanPrefix(
+      *txn_, *table_, /*record_ssi_if_serializable=*/true);
+  if (!prefix_res.ok()) {
+    return prefix_res.status();
   }
+  const auto& prefix = prefix_res.value();
 
   // If this snapshot predates a `TRUNCATE TABLE` generation rotation (so
   // `eff_storage_id` points to a historical storage generation), fall back to
   // exact scan against that historical prefix.
-  if (eff_storage_id != table_->effective_storage_id()) {
+  if (prefix.is_historical_generation) {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
@@ -552,25 +357,21 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
-  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.hnsw_catchup_timeout_ms
                                   : kDefaultHnswCatchupTimeoutMs;
   const SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
 
-  auto caught_up_res =
-      vim->WaitForVisibleTs(index_.index_id, expected_artifact_id,
-                            txn_->read_ts(), timeout_ms, activity, nullptr);
-  if (!caught_up_res.ok()) {
-    return caught_up_res.status();
+  auto vidx_res =
+      sidecar_scan::TryCatchUpSidecar<VectorIndexManager, VectorIndex>(
+          vim, index_.index_id, index_.sidecar_artifact_id, txn_->read_ts(),
+          timeout_ms, activity);
+  if (!vidx_res.ok()) {
+    return vidx_res.status();
   }
-  if (!caught_up_res.value()) {
-    return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
-  }
-
-  auto vidx = vim->GetIndex(index_.index_id);
-  if (vidx == nullptr || vidx->artifact_id() != expected_artifact_id) {
+  auto vidx = std::move(vidx_res).value();
+  if (vidx == nullptr) {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
@@ -584,68 +385,47 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
   // actually modified this table (`HasWritesInPrefix` is O(1) when clean).
   VectorDeltaPkSet ryow_superseded_pks;
   std::vector<RyowCandidate> ryow_candidates;
-  auto has_writes_res = txn_->HasWritesInPrefix(tbl_prefix);
-  if (!has_writes_res.ok()) {
-    return has_writes_res.status();
+  const uint32_t ryow_decode_cols[1] = {indexed_col_idx_};
+  std::vector<float> ryow_row_vec;
+
+  if (Status ryow_st = sidecar_scan::ScanUncommittedTableRows(
+          *txn_, *table_, prefix.tbl_prefix, prefix.tbl_upper,
+          full_schema_types_, ryow_decode_cols, &ryow_superseded_pks,
+          [&](std::string&& pk, std::vector<Value>&& row_vals) -> Status {
+            if (!row_vals.empty() && !row_vals[0].IsNull()) {
+              if (Status dec_st = DecodeVectorFloats(
+                      row_vals[0].GetVectorBytes(), &ryow_row_vec);
+                  !dec_st.ok()) {
+                return dec_st;
+              }
+              auto dist_res = ComputeExactDistance(ryow_row_vec, query_vec);
+              if (!dist_res.ok()) {
+                return dist_res.status();
+              }
+              ryow_candidates.push_back(
+                  RyowCandidate{std::move(pk), dist_res.value()});
+            }
+            return Status::Ok();
+          });
+      !ryow_st.ok()) {
+    return ryow_st;
   }
-  if (has_writes_res.value()) {
-    std::vector<float> row_vec;
-    auto wb_iter = txn_->NewCommittedDataIterator(tbl_prefix, tbl_upper);
-    for (; wb_iter->Valid(); wb_iter->Next()) {
-      const std::string_view key = wb_iter->Key();
-      if (!key.starts_with(tbl_prefix)) {
-        break;
-      }
 
-      std::string pk(key.substr(tbl_prefix.size()));
-      ryow_superseded_pks.insert(pk);
-
-      const WriteEntry& entry = wb_iter->Entry();
-      if (entry.is_delete) {
-        continue;
-      }
-
-      auto row_res = DecodeTableRow(*table_, entry.value, full_schema_types_,
-                                    all_col_indices_);
-      if (!row_res.ok()) {
-        return row_res.status();
-      }
-      const auto& row_vals = row_res.value();
-      if (indexed_col_idx_ < row_vals.size() &&
-          !row_vals[indexed_col_idx_].IsNull()) {
-        Status dec_st = DecodeVectorFloats(
-            row_vals[indexed_col_idx_].GetVectorBytes(), &row_vec);
-        if (!dec_st.ok()) {
-          return dec_st;
-        }
-        auto dist_res = ComputeExactDistance(row_vec, query_vec);
-        if (!dist_res.ok()) {
-          return dist_res.status();
-        }
-        ryow_candidates.push_back(
-            RyowCandidate{std::move(pk), dist_res.value()});
-      }
-    }
-    if (!wb_iter->status().ok()) {
-      return wb_iter->status();
-    }
-
-    std::sort(ryow_candidates.begin(), ryow_candidates.end(),
-              [](const RyowCandidate& a, const RyowCandidate& b) noexcept {
-                const bool a_nan = std::isnan(a.exact_dist);
-                const bool b_nan = std::isnan(b.exact_dist);
-                if (a_nan != b_nan) {
-                  return !a_nan;
-                }
-                if (a_nan) {
-                  return a.logical_pk < b.logical_pk;
-                }
-                if (a.exact_dist != b.exact_dist) {
-                  return a.exact_dist < b.exact_dist;
-                }
+  std::sort(ryow_candidates.begin(), ryow_candidates.end(),
+            [](const RyowCandidate& a, const RyowCandidate& b) noexcept {
+              const bool a_nan = std::isnan(a.exact_dist);
+              const bool b_nan = std::isnan(b.exact_dist);
+              if (a_nan != b_nan) {
+                return !a_nan;
+              }
+              if (a_nan) {
                 return a.logical_pk < b.logical_pk;
-              });
-  }
+              }
+              if (a.exact_dist != b.exact_dist) {
+                return a.exact_dist < b.exact_dist;
+              }
+              return a.logical_pk < b.logical_pk;
+            });
 
   const VectorQuantization quant = (hnsw_spec != nullptr)
                                        ? hnsw_spec->quantization
@@ -657,7 +437,7 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
   const uint32_t eff_rerank =
       (guc_rerank > 0) ? guc_rerank : DefaultRerankFactor(quant);
 
-  const uint64_t need = SaturatingAdd(limit_, offset_);
+  const uint64_t need = sidecar_scan::SaturatingAddU64(limit_, offset_);
   const uint64_t rerank_need =
       (eff_rerank > 1u &&
        need <= std::numeric_limits<uint64_t>::max() / eff_rerank)
@@ -708,10 +488,10 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
                      accepted.begin() + static_cast<ptrdiff_t>(need - 1U),
                      accepted.end(), ResultRowLess);
     const ResultRow& kth = accepted[static_cast<size_t>(need - 1U)];
-    if (kth.dist_is_null || std::isnan(kth.dist)) {
+    if (kth.metric_is_null || std::isnan(kth.metric)) {
       return std::numeric_limits<double>::infinity();
     }
-    return kth.dist;
+    return kth.metric;
   };
 
   bool first_iter = true;
@@ -798,8 +578,8 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
       enqueue_pk(cand.logical_pk);
     }
 
-    Status verify_st =
-        VerifyCandidateBatch(tbl_prefix, verify_pks, query_vec, &accepted);
+    Status verify_st = VerifyCandidateBatch(prefix.tbl_prefix, verify_pks,
+                                            query_vec, &accepted);
     if (!verify_st.ok()) {
       return verify_st;
     }
@@ -870,16 +650,8 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
-  std::sort(accepted.begin(), accepted.end(), ResultRowLess);
-  if (offset_ < accepted.size()) {
-    const size_t start = static_cast<size_t>(offset_);
-    const size_t count = static_cast<size_t>(
-        std::min<uint64_t>(limit_, accepted.size() - start));
-    results_.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      results_.push_back(std::move(accepted[start + i]));
-    }
-  }
+  sidecar_scan::FinalizeTopKResults(&accepted, limit_, offset_, ResultRowLess);
+  results_ = std::move(accepted);
 
   return Status::Ok();
 }
@@ -909,34 +681,9 @@ Result<SourceResult> PhysicalVectorIndexScan::GetData(DataChunk* chunk) {
     }
   }
 
-  if (emit_pos_ >= results_.size()) {
-    chunk->Reset();
-    chunk->SetCardinality(0);
-    return SourceResult::FINISHED;
-  }
-
-  const size_t remaining = results_.size() - emit_pos_;
-  const size_t batch = std::min(remaining, kStandardVectorSize);
-
-  chunk->Initialize(output_types_, batch);
-  const size_t proj_cols = projected_col_indices_.size();
-  for (size_t i = 0; i < batch; ++i) {
-    const ResultRow& row = results_[emit_pos_ + i];
-    for (size_t c = 0; c < proj_cols; ++c) {
-      chunk->data(c).SetValue(i, row.projected_vals[c]);
-    }
-    if (emit_distance_col_) {
-      if (row.dist_is_null) {
-        chunk->data(proj_cols).SetValue(i, Value::Null());
-      } else {
-        chunk->data(proj_cols).SetValue(i, Value::MakeFloat8(row.dist));
-      }
-    }
-  }
-  chunk->SetCardinality(batch);
-  emit_pos_ += batch;
-
-  return SourceResult::HAVE_MORE_OUTPUT;
+  return sidecar_scan::EmitSidecarResultBatch<ResultRow>(
+      results_, output_types_, projected_col_indices_, emit_distance_col_,
+      &emit_pos_, chunk);
 }
 
 void PhysicalVectorIndexScan::Close() noexcept {

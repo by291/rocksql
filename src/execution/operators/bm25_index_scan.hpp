@@ -84,8 +84,8 @@ class PhysicalBm25IndexScan final : public PhysicalSource {
  private:
   struct ResultRow {
     std::vector<Value> projected_vals;
-    bool score_is_null = false;
-    double score = 0.0;
+    bool metric_is_null = false;
+    double metric = 0.0;
     std::string logical_pk;
   };
 
