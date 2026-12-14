@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/index_am.hpp"
 #include "catalog/proto/catalog.pb.h"
 #include "common/types/composite_codec.hpp"
 #include "common/types/type.hpp"
@@ -496,9 +498,10 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_TRIGRAM);
         break;
     }
-    if (idx.hnsw_spec.has_value()) {
+    if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
+        hnsw_spec != nullptr) {
       pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
-      switch (idx.hnsw_spec->metric) {
+      switch (hnsw_spec->metric) {
         case VectorDistanceMetric::L2:
           h_pb->set_metric(pb::VECTOR_METRIC_L2);
           break;
@@ -509,10 +512,10 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
           h_pb->set_metric(pb::VECTOR_METRIC_IP);
           break;
       }
-      h_pb->set_m(idx.hnsw_spec->m);
-      h_pb->set_ef_construction(idx.hnsw_spec->ef_construction);
-      h_pb->set_artifact_id(idx.hnsw_spec->artifact_id);
-      switch (idx.hnsw_spec->quantization) {
+      h_pb->set_m(hnsw_spec->m);
+      h_pb->set_ef_construction(hnsw_spec->ef_construction);
+      h_pb->set_artifact_id(idx.sidecar_artifact_id);
+      switch (hnsw_spec->quantization) {
         case VectorQuantization::NONE:
           h_pb->set_quantization(pb::VECTOR_QUANT_NONE);
           break;
@@ -526,10 +529,10 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
           h_pb->set_quantization(pb::VECTOR_QUANT_BQ);
           break;
       }
-    }
-    if (idx.bm25_spec.has_value()) {
+    } else if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
+               bm25_spec != nullptr) {
       pb::Bm25IndexSpecPb* b_pb = i_pb->mutable_bm25_spec();
-      switch (idx.bm25_spec->tokenizer) {
+      switch (bm25_spec->tokenizer) {
         case TextTokenizerKind::STANDARD:
           b_pb->set_tokenizer(pb::TEXT_TOKENIZER_STANDARD);
           break;
@@ -543,18 +546,19 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
           b_pb->set_tokenizer(pb::TEXT_TOKENIZER_JIEBA);
           break;
       }
-      b_pb->set_k1(idx.bm25_spec->k1);
-      b_pb->set_b(idx.bm25_spec->b);
-      b_pb->set_artifact_id(idx.bm25_spec->artifact_id);
-      for (float w : idx.bm25_spec->field_weights) {
+      b_pb->set_k1(bm25_spec->k1);
+      b_pb->set_b(bm25_spec->b);
+      b_pb->set_artifact_id(idx.sidecar_artifact_id);
+      for (float w : bm25_spec->field_weights) {
         b_pb->add_field_weights(w);
       }
-    }
-    if (idx.trigram_spec.has_value()) {
+    } else if (const TrigramIndexSpec* trigram_spec =
+                   idx.SpecAs<TrigramIndexSpec>();
+               trigram_spec != nullptr) {
       pb::TrigramIndexSpecPb* t_pb = i_pb->mutable_trigram_spec();
-      t_pb->set_gram_size(idx.trigram_spec->gram_size);
-      t_pb->set_cjk_bigram(idx.trigram_spec->cjk_bigram);
-      t_pb->set_artifact_id(idx.trigram_spec->artifact_id);
+      t_pb->set_gram_size(trigram_spec->gram_size);
+      t_pb->set_cjk_bigram(trigram_spec->cjk_bigram);
+      t_pb->set_artifact_id(idx.sidecar_artifact_id);
     }
     for (const IndexColumnDef& kc : idx.key_columns) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
@@ -921,7 +925,6 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       }
       spec.m = static_cast<uint16_t>(h_pb.m());
       spec.ef_construction = static_cast<uint16_t>(h_pb.ef_construction());
-      spec.artifact_id = h_pb.artifact_id();
       switch (h_pb.quantization()) {
         case pb::VECTOR_QUANT_NONE:
           spec.quantization = VectorQuantization::NONE;
@@ -940,7 +943,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
               SqlState::INTERNAL_ERROR,
               "Catalog: unknown HNSW quantization in Protobuf metadata");
       }
-      idx.hnsw_spec = spec;
+      idx.sidecar_artifact_id = h_pb.artifact_id();
+      idx.am_spec = std::make_shared<HnswIndexSpec>(spec);
     } else if (idx.access_method == IndexAccessMethod::BM25) {
       if (!i_pb.has_bm25_spec()) {
         return Status::Error(
@@ -976,7 +980,6 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       }
       spec.k1 = b_pb.k1();
       spec.b = b_pb.b();
-      spec.artifact_id = b_pb.artifact_id();
       spec.field_weights.clear();
       spec.field_weights.reserve(
           static_cast<size_t>(b_pb.field_weights_size()));
@@ -995,7 +998,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             SqlState::INTERNAL_ERROR,
             "Catalog: BM25 field_weights count mismatch in Protobuf metadata");
       }
-      idx.bm25_spec = std::move(spec);
+      idx.sidecar_artifact_id = b_pb.artifact_id();
+      idx.am_spec = std::make_shared<Bm25IndexSpec>(std::move(spec));
     } else if (idx.access_method == IndexAccessMethod::TRIGRAM) {
       if (!i_pb.has_trigram_spec()) {
         return Status::Error(
@@ -1017,8 +1021,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       TrigramIndexSpec spec;
       spec.gram_size = static_cast<uint8_t>(t_pb.gram_size());
       spec.cjk_bigram = t_pb.cjk_bigram();
-      spec.artifact_id = t_pb.artifact_id();
-      idx.trigram_spec = spec;
+      idx.sidecar_artifact_id = t_pb.artifact_id();
+      idx.am_spec = std::make_shared<TrigramIndexSpec>(spec);
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));

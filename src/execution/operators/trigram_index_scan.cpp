@@ -536,8 +536,9 @@ Status PhysicalTrigramIndexScan::ExecuteExactFallbackSimilarity(
 }
 
 Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
+  const TrigramIndexSpec* tri_ptr = index_.SpecAs<TrigramIndexSpec>();
   const TrigramIndexSpec spec =
-      index_.trigram_spec.value_or(TrigramIndexSpec{});
+      (tri_ptr != nullptr) ? *tri_ptr : TrigramIndexSpec{};
   const uint32_t eff_storage_id =
       table_->effective_storage_id_for_read_ts(txn_->read_ts());
   const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
@@ -641,7 +642,7 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
     return ExecuteExactFallbackPattern();
   }
 
-  const uint64_t expected_artifact_id = spec.artifact_id;
+  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.trigram_catchup_timeout_ms
                                   : kDefaultTrigramCatchupTimeoutMs;
@@ -774,8 +775,9 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
 }
 
 Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
+  const TrigramIndexSpec* tri_ptr = index_.SpecAs<TrigramIndexSpec>();
   const TrigramIndexSpec spec =
-      index_.trigram_spec.value_or(TrigramIndexSpec{});
+      (tri_ptr != nullptr) ? *tri_ptr : TrigramIndexSpec{};
   const bool is_topk = (mode_ == TrigramScanMode::SIMILARITY_TOPK);
 
   if (query_expr_ == nullptr) {
@@ -872,7 +874,7 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
                                           min_threshold, threshold_inclusive_);
   }
 
-  const uint64_t expected_artifact_id = spec.artifact_id;
+  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.trigram_catchup_timeout_ms
                                   : kDefaultTrigramCatchupTimeoutMs;

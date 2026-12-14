@@ -24,6 +24,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "catalog/index_am.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
@@ -838,8 +839,9 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   // so `MatchUniquePointKey` can prefer covering unique secondary indexes.
   bool has_non_standard_bm25 = false;
   for (const IndexCatalogEntry& idx : base_ref.table->indexes) {
-    if (idx.IsBm25() && idx.created_commit_ts <= opt_ctx.snapshot_read_ts &&
-        idx.bm25_spec->tokenizer != TextTokenizerKind::STANDARD) {
+    const Bm25IndexSpec* bm25 = idx.SpecAs<Bm25IndexSpec>();
+    if (bm25 != nullptr && idx.created_commit_ts <= opt_ctx.snapshot_read_ts &&
+        bm25->tokenizer != TextTokenizerKind::STANDARD) {
       has_non_standard_bm25 = true;
       break;
     }

@@ -271,7 +271,9 @@ Status PhysicalBm25IndexScan::ExecuteExactFallback(
   fallback_exact_ = true;
   results_.clear();
 
-  const Bm25IndexSpec spec = index_.bm25_spec.value_or(Bm25IndexSpec{});
+  const Bm25IndexSpec* bm25_ptr = index_.SpecAs<Bm25IndexSpec>();
+  const Bm25IndexSpec spec =
+      (bm25_ptr != nullptr) ? *bm25_ptr : Bm25IndexSpec{};
   const uint32_t eff_storage_id =
       table_->effective_storage_id_for_read_ts(txn_->read_ts());
   const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
@@ -439,13 +441,14 @@ Status PhysicalBm25IndexScan::ExecuteExactFallback(
 }
 
 Status PhysicalBm25IndexScan::ExecuteSearch() {
+  const Bm25IndexSpec* bm25_ptr = index_.SpecAs<Bm25IndexSpec>();
   if (table_ == nullptr || txn_ == nullptr || query_expr_ == nullptr ||
-      !index_.bm25_spec.has_value()) {
+      bm25_ptr == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalBm25IndexScan missing table/txn/query/spec");
   }
 
-  const Bm25IndexSpec& spec = *index_.bm25_spec;
+  const Bm25IndexSpec& spec = *bm25_ptr;
   const uint32_t eff_storage_id =
       table_->effective_storage_id_for_read_ts(txn_->read_ts());
   if (eff_storage_id != table_->table_id) {
@@ -508,7 +511,7 @@ Status PhysicalBm25IndexScan::ExecuteSearch() {
     return ExecuteExactFallback(/*query_is_null=*/false, parsed);
   }
 
-  const uint64_t expected_artifact_id = spec.artifact_id;
+  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.bm25_catchup_timeout_ms
                                   : kDefaultBm25CatchupTimeoutMs;

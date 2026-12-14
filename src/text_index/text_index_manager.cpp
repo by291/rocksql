@@ -73,16 +73,17 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
 
 [[nodiscard]] bool ValidateTextIndexColumns(const TableCatalogEntry& table,
                                             const IndexCatalogEntry& idx) {
-  if (idx.IsBm25()) {
+  if (const Bm25IndexSpec* bm25 = idx.SpecAs<Bm25IndexSpec>();
+      bm25 != nullptr) {
     if (idx.key_columns.empty() || idx.key_columns.size() > 8u ||
-        idx.bm25_spec->field_weights.size() != idx.key_columns.size()) {
+        bm25->field_weights.size() != idx.key_columns.size()) {
       return false;
     }
-  } else if (idx.IsTrigram()) {
+  } else if (const TrigramIndexSpec* trigram = idx.SpecAs<TrigramIndexSpec>();
+             trigram != nullptr) {
     if (idx.key_columns.size() != 1u ||
-        (idx.trigram_spec->gram_size != 2u &&
-         idx.trigram_spec->gram_size != 3u) ||
-        (idx.trigram_spec->gram_size == 2u && idx.trigram_spec->cjk_bigram)) {
+        (trigram->gram_size != 2u && trigram->gram_size != 3u) ||
+        (trigram->gram_size == 2u && trigram->cjk_bigram)) {
       return false;
     }
   } else {
@@ -106,16 +107,17 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
   man.active_gen = active_gen;
   man.applied_ts = applied_ts;
   man.min_visible_snapshot_ts = min_vis_ts;
-  if (entry.IsTrigram()) {
+  if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
+      trigram != nullptr) {
     man.index_mode = TextIndexMode::TRIGRAM;
-    man.gram_size = entry.trigram_spec->gram_size;
-    man.cjk_bigram = entry.trigram_spec->cjk_bigram;
+    man.gram_size = trigram->gram_size;
+    man.cjk_bigram = trigram->cjk_bigram;
     man.tokenizer = TextTokenizerKind::STANDARD;
     man.num_fields = 1;
     man.k1 = 0.0f;
     man.b = 0.0f;
   } else {
-    const Bm25IndexSpec& spec = *entry.bm25_spec;
+    const Bm25IndexSpec& spec = *entry.SpecAs<Bm25IndexSpec>();
     man.index_mode = TextIndexMode::BM25;
     man.tokenizer = spec.tokenizer;
     man.num_fields = static_cast<uint8_t>(spec.field_weights.size());
@@ -130,12 +132,13 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
   if (man.artifact_id != entry.TextArtifactId() || man.active_gen == 0u) {
     return false;
   }
-  if (entry.IsTrigram()) {
+  if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
+      trigram != nullptr) {
     return man.index_mode == TextIndexMode::TRIGRAM && man.num_fields == 1u &&
-           man.gram_size == entry.trigram_spec->gram_size &&
-           man.cjk_bigram == entry.trigram_spec->cjk_bigram;
+           man.gram_size == trigram->gram_size &&
+           man.cjk_bigram == trigram->cjk_bigram;
   }
-  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  const Bm25IndexSpec& spec = *entry.SpecAs<Bm25IndexSpec>();
   return man.index_mode == TextIndexMode::BM25 &&
          man.tokenizer == spec.tokenizer &&
          man.num_fields == static_cast<uint8_t>(spec.field_weights.size()) &&
@@ -145,24 +148,27 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
 
 [[nodiscard]] bool SegmentMatchesEntry(
     const Bm25Segment& seg, const IndexCatalogEntry& entry) noexcept {
-  if (entry.IsTrigram()) {
+  if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
+      trigram != nullptr) {
     return seg.index_mode() == TextIndexMode::TRIGRAM &&
-           seg.gram_size() == entry.trigram_spec->gram_size &&
-           seg.cjk_bigram() == entry.trigram_spec->cjk_bigram;
+           seg.gram_size() == trigram->gram_size &&
+           seg.cjk_bigram() == trigram->cjk_bigram;
   }
+  const Bm25IndexSpec& spec = *entry.SpecAs<Bm25IndexSpec>();
   return seg.index_mode() == TextIndexMode::BM25 &&
-         seg.field_weights() == entry.bm25_spec->field_weights;
+         seg.field_weights() == spec.field_weights;
 }
 
 [[nodiscard]] Bm25SegmentBuilder MakeBuilderForEntry(
     const IndexCatalogEntry& entry) {
-  if (entry.IsTrigram()) {
-    return Bm25SegmentBuilder(
-        TextTokenizerKind::STANDARD, /*k1=*/0.0f,
-        /*b=*/0.0f, std::vector<float>{1.0f}, TextIndexMode::TRIGRAM,
-        entry.trigram_spec->gram_size, entry.trigram_spec->cjk_bigram);
+  if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
+      trigram != nullptr) {
+    return Bm25SegmentBuilder(TextTokenizerKind::STANDARD, /*k1=*/0.0f,
+                              /*b=*/0.0f, std::vector<float>{1.0f},
+                              TextIndexMode::TRIGRAM, trigram->gram_size,
+                              trigram->cjk_bigram);
   }
-  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  const Bm25IndexSpec& spec = *entry.SpecAs<Bm25IndexSpec>();
   return Bm25SegmentBuilder(spec.tokenizer, spec.k1, spec.b,
                             spec.field_weights);
 }
@@ -170,12 +176,13 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
 [[nodiscard]] text_query::TokenizedDocument TokenizeFieldsForEntry(
     std::span<const std::optional<std::string_view>> fields,
     const IndexCatalogEntry& entry) {
-  if (entry.IsTrigram()) {
+  if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
+      trigram != nullptr) {
     return trigram_query::ExtractTrigramDocument(
-        fields.empty() ? std::nullopt : fields[0],
-        entry.trigram_spec->gram_size, entry.trigram_spec->cjk_bigram);
+        fields.empty() ? std::nullopt : fields[0], trigram->gram_size,
+        trigram->cjk_bigram);
   }
-  const Bm25IndexSpec& spec = *entry.bm25_spec;
+  const Bm25IndexSpec& spec = *entry.SpecAs<Bm25IndexSpec>();
   return text_query::TokenizeDocumentFields(fields, spec.field_weights,
                                             spec.tokenizer);
 }

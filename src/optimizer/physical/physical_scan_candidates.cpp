@@ -23,6 +23,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "catalog/index_am.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
@@ -308,10 +309,11 @@ void PropagateSmallLimitBatchCap(PhysicalPlanNode* node, size_t cap) noexcept {
   // Find an MVCC-visible HNSW index matching `(indexed_col_idx, metric)`.
   const IndexCatalogEntry* chosen_idx = nullptr;
   for (const IndexCatalogEntry& idx : get->table->indexes) {
-    if (!idx.IsHnsw() || !idx.hnsw_spec.has_value()) {
+    const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
+    if (hnsw_spec == nullptr) {
       continue;
     }
-    if (idx.hnsw_spec->metric != metric) {
+    if (hnsw_spec->metric != metric) {
       continue;
     }
     if (idx.key_columns.size() != 1 ||
@@ -640,8 +642,7 @@ struct MatchedBm25Call {
     uint64_t snapshot_read_ts) noexcept {
   const IndexCatalogEntry* chosen = nullptr;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsBm25() || !idx.bm25_spec.has_value() ||
-        idx.created_commit_ts > snapshot_read_ts ||
+    if (!idx.IsBm25() || idx.created_commit_ts > snapshot_read_ts ||
         idx.key_columns.size() != col_indices.size()) {
       continue;
     }
@@ -699,8 +700,9 @@ void CollectAndConjuncts(const BoundExpr* expr,
 
   bool has_non_standard_bm25 = false;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (idx.IsBm25() && idx.created_commit_ts <= snapshot_read_ts &&
-        idx.bm25_spec->tokenizer != TextTokenizerKind::STANDARD) {
+    const Bm25IndexSpec* bm25 = idx.SpecAs<Bm25IndexSpec>();
+    if (bm25 != nullptr && idx.created_commit_ts <= snapshot_read_ts &&
+        bm25->tokenizer != TextTokenizerKind::STANDARD) {
       has_non_standard_bm25 = true;
       break;
     }
@@ -749,8 +751,9 @@ void CollectAndConjuncts(const BoundExpr* expr,
     }
     const IndexCatalogEntry* idx =
         FindMatchingBm25Index(table, matched->col_indices, snapshot_read_ts);
-    if (idx == nullptr ||
-        idx->bm25_spec->tokenizer == TextTokenizerKind::STANDARD) {
+    const Bm25IndexSpec* bm25 =
+        (idx != nullptr) ? idx->SpecAs<Bm25IndexSpec>() : nullptr;
+    if (bm25 == nullptr || bm25->tokenizer == TextTokenizerKind::STANDARD) {
       return nullptr;
     }
     if (out_tok_fn != nullptr) {
@@ -791,8 +794,8 @@ void CollectAndConjuncts(const BoundExpr* expr,
     for (auto& a : fn.args) {
       new_args.push_back(std::move(a));
     }
-    new_args.push_back(std::make_unique<BoundConstantExpr>(
-        Value::MakeInt4(static_cast<int32_t>(idx->bm25_spec->tokenizer))));
+    new_args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(
+        static_cast<int32_t>(idx->SpecAs<Bm25IndexSpec>()->tokenizer))));
     node = std::make_unique<BoundScalarFuncExpr>(target_fn, ret_type,
                                                  std::move(new_args));
     return VisitControl::SKIP_CHILDREN;

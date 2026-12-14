@@ -33,6 +33,7 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog_test_helpers.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
@@ -165,11 +166,11 @@ struct Bm25OptTestEnv {
     bm25_body.index_name = table_name + "_body_bm25";
     bm25_body.key_columns = {IndexColumnDef{3, /*is_desc=*/false}};
     bm25_body.access_method = IndexAccessMethod::BM25;
+    bm25_body.sidecar_artifact_id = 10;
     Bm25IndexSpec body_spec;
     body_spec.tokenizer = tokenizer;
     body_spec.field_weights = {1.0f};
-    body_spec.artifact_id = 10;
-    bm25_body.bm25_spec = body_spec;
+    bm25_body.am_spec = std::make_shared<Bm25IndexSpec>(std::move(body_spec));
     auto b1 =
         test_helpers::TestCreateIndex(catalog.get(), txn_mgr.get(), bm25_body);
     EXPECT_TRUE(b1.ok()) << b1.status().message();
@@ -182,11 +183,11 @@ struct Bm25OptTestEnv {
     bm25_multi.key_columns = {IndexColumnDef{2, /*is_desc=*/false},
                               IndexColumnDef{3, /*is_desc=*/false}};
     bm25_multi.access_method = IndexAccessMethod::BM25;
+    bm25_multi.sidecar_artifact_id = 11;
     Bm25IndexSpec multi_spec;
     multi_spec.tokenizer = tokenizer;
     multi_spec.field_weights = {2.0f, 1.0f};
-    multi_spec.artifact_id = 11;
-    bm25_multi.bm25_spec = multi_spec;
+    bm25_multi.am_spec = std::make_shared<Bm25IndexSpec>(std::move(multi_spec));
     auto b2 =
         test_helpers::TestCreateIndex(catalog.get(), txn_mgr.get(), bm25_multi);
     EXPECT_TRUE(b2.ok()) << b2.status().message();

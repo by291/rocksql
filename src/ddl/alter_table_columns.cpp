@@ -937,8 +937,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     }
     if (touches) {
       if (idx.IsHnsw()) {
-        if (idx.hnsw_spec->artifact_id != 0) {
-          retired_vector_artifact_ids.push_back(idx.hnsw_spec->artifact_id);
+        if (idx.sidecar_artifact_id != 0) {
+          retired_vector_artifact_ids.push_back(idx.sidecar_artifact_id);
         }
       } else if (idx.IsTextInverted()) {
         if (idx.TextArtifactId() != 0) {

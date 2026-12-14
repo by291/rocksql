@@ -1,12 +1,16 @@
 #pragma once
 
 // =============================================================================
-// catalog/index_am.hpp — Secondary Index Access Method Descriptor Registry
+// catalog/index_am.hpp — Index AM Specs & Access Method Descriptor Registry
 // =============================================================================
 //
-// Centralizes per-access-method metadata, capability flags, PG catalog OIDs,
-// and SQL / `pg_class.reloptions` formatting callbacks for all RockSQL
+// Centralizes per-access-method option structs, capability flags, PG catalog
+// OIDs, and SQL / `pg_class.reloptions` formatting callbacks for all RockSQL
 // secondary index access methods (`BTREE`, `HNSW`, `BM25`, `TRIGRAM`):
+//   - Concrete immutable `IndexAmSpec` subclasses (`HnswIndexSpec`,
+//     `Bm25IndexSpec`, `TrigramIndexSpec`) — kept strictly outside
+//     `catalog_types.hpp` so adding future AMs never modifies
+//     `IndexCatalogEntry`.
 //   - `IndexAmDescriptor`: static descriptor table entry indexed by
 //     `IndexAccessMethod` (single source of truth for `pg_catalog.pg_am`,
 //     `pg_catalog.pg_class`, `pg_get_indexdef`, and `BindCreateIndex`).
@@ -18,8 +22,9 @@
 //
 // Layer Boundary Invariant:
 //   Lives strictly inside `src/catalog/` (`rocksql_storage`): depends ONLY on
-//   `common/base/index_enums.hpp` and standard C++20 headers (zero `text/`,
-//   `vector_index/`, `text_index/`, `storage/`, or Protobuf `.pb.h` includes).
+//   `common/base/index_enums.hpp`, `catalog/catalog_types.hpp`, and standard
+//   C++20 headers (zero `text/`, `vector_index/`, `text_index/`, `storage/`,
+//   or Protobuf `.pb.h` includes).
 // =============================================================================
 
 #include <cstddef>
@@ -28,13 +33,127 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "catalog/catalog_types.hpp"
 #include "common/base/index_enums.hpp"
 
 namespace rocksql {
 
-struct IndexCatalogEntry;
+// -----------------------------------------------------------------------------
+// Concrete Immutable `IndexAmSpec` Subclasses
+// -----------------------------------------------------------------------------
+//
+// Sidecar artifact ownership (`sidecar_artifact_id`) lives directly on
+// `IndexCatalogEntry` / `CreateIndexRequest`; these structs carry strictly
+// AM-specific immutable index options.
+
+// Persistent configuration for an HNSW vector index (`USING hnsw`).
+struct HnswIndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::HNSW;
+
+  VectorDistanceMetric metric = VectorDistanceMetric::L2;
+  uint16_t m = 16;
+  uint16_t ef_construction = 64;
+  VectorQuantization quantization = VectorQuantization::NONE;
+
+  HnswIndexSpec() = default;
+  HnswIndexSpec(VectorDistanceMetric dist_metric, uint16_t m_param = 16,
+                uint16_t ef_param = 64,
+                VectorQuantization quant = VectorQuantization::NONE) noexcept
+      : metric(dist_metric),
+        m(m_param),
+        ef_construction(ef_param),
+        quantization(quant) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const HnswIndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool operator==(const HnswIndexSpec& other) const noexcept {
+    return metric == other.metric && m == other.m &&
+           ef_construction == other.ef_construction &&
+           quantization == other.quantization;
+  }
+};
+
+// Persistent configuration for a native BM25/BM25F full-text inverted index
+// covering 1..8 TEXT/VARCHAR columns (`USING bm25`).
+struct Bm25IndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::BM25;
+
+  TextTokenizerKind tokenizer = TextTokenizerKind::STANDARD;
+  float k1 = 1.2f;
+  float b = 0.75f;
+  // Per-column BM25F weights aligned 1-to-1 with
+  // `IndexCatalogEntry::key_columns` (length 1..8, every weight finite and
+  // > 0.0f).
+  std::vector<float> field_weights = {1.0f};
+
+  Bm25IndexSpec() = default;
+  Bm25IndexSpec(TextTokenizerKind tok, float k1_param = 1.2f,
+                float b_param = 0.75f, std::vector<float> weights = {1.0f})
+      : tokenizer(tok),
+        k1(k1_param),
+        b(b_param),
+        field_weights(std::move(weights)) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const Bm25IndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool operator==(const Bm25IndexSpec& other) const noexcept {
+    return tokenizer == other.tokenizer && k1 == other.k1 && b == other.b &&
+           field_weights == other.field_weights;
+  }
+};
+
+// Persistent configuration for a native Trigram/N-gram inverted index covering
+// one TEXT/VARCHAR column (`USING trigram`).
+struct TrigramIndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::TRIGRAM;
+
+  uint8_t gram_size = 3;
+  bool cjk_bigram = true;
+
+  TrigramIndexSpec() = default;
+  TrigramIndexSpec(uint8_t g_size, bool cjk_bi = true) noexcept
+      : gram_size(g_size), cjk_bigram(cjk_bi) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const TrigramIndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool operator==(const TrigramIndexSpec& other) const noexcept {
+    return gram_size == other.gram_size && cjk_bigram == other.cjk_bigram;
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Static `IndexAmDescriptor` Registry
+// -----------------------------------------------------------------------------
 
 // Canonical PostgreSQL-compatible `pg_am.oid` constants for RockSQL's
 // secondary index access methods (matching `pg_catalog_virtual.hpp`).

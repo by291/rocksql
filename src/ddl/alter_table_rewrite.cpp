@@ -318,9 +318,9 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
 
   for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
     if (old_idx.IsHnsw()) {
-      if (old_idx.hnsw_spec->artifact_id != 0) {
+      if (old_idx.sidecar_artifact_id != 0) {
         flags->retired_vector_artifact_ids.push_back(
-            old_idx.hnsw_spec->artifact_id);
+            old_idx.sidecar_artifact_id);
       }
     } else if (old_idx.IsTextInverted()) {
       if (old_idx.TextArtifactId() != 0) {
@@ -340,24 +340,12 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
     idx.table_id = new_tbl->table_id;
     idx.schema_name = new_tbl->schema_name;
     idx.created_commit_ts = 0;
-    if (idx.IsHnsw()) {
+    if (idx.IsSidecarIndex()) {
       auto new_aid_res = catalog->AllocateSidecarArtifactId();
       if (!new_aid_res.ok()) {
         return new_aid_res.status();
       }
-      idx.hnsw_spec->artifact_id = new_aid_res.value();
-    } else if (idx.IsBm25()) {
-      auto new_aid_res = catalog->AllocateSidecarArtifactId();
-      if (!new_aid_res.ok()) {
-        return new_aid_res.status();
-      }
-      idx.bm25_spec->artifact_id = new_aid_res.value();
-    } else if (idx.IsTrigram()) {
-      auto new_aid_res = catalog->AllocateSidecarArtifactId();
-      if (!new_aid_res.ok()) {
-        return new_aid_res.status();
-      }
-      idx.trigram_spec->artifact_id = new_aid_res.value();
+      idx.SetSidecarArtifactId(new_aid_res.value());
     }
     flags->newly_created_index_ids.push_back(idx.index_id);
   }

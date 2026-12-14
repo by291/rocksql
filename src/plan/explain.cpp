@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/index_am.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -748,11 +749,11 @@ std::string FormatNodeLine(
       std::string out = fmt::format(
           "VectorIndexScan on {} using {} (metric={}, dim={}, limit={}", tbl,
           idx_name, metric_name, scan.dim, scan.limit);
-      if (scan.index.hnsw_spec.has_value() &&
-          scan.index.hnsw_spec->quantization != VectorQuantization::NONE) {
-        fmt::format_to(
-            std::back_inserter(out), ", quant={}",
-            VectorQuantizationName(scan.index.hnsw_spec->quantization));
+      if (const HnswIndexSpec* hnsw_spec = scan.index.SpecAs<HnswIndexSpec>();
+          hnsw_spec != nullptr &&
+          hnsw_spec->quantization != VectorQuantization::NONE) {
+        fmt::format_to(std::back_inserter(out), ", quant={}",
+                       VectorQuantizationName(hnsw_spec->quantization));
       }
       if (scan.offset > 0) {
         fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
@@ -786,10 +787,10 @@ std::string FormatNodeLine(
           scan.index.index_name.empty()
               ? std::string_view("<unknown>")
               : std::string_view(scan.index.index_name);
+      const Bm25IndexSpec* bm25_spec = scan.index.SpecAs<Bm25IndexSpec>();
       const std::string_view tok_name =
-          scan.index.bm25_spec.has_value()
-              ? TextTokenizerName(scan.index.bm25_spec->tokenizer)
-              : std::string_view("standard");
+          (bm25_spec != nullptr) ? TextTokenizerName(bm25_spec->tokenizer)
+                                 : std::string_view("standard");
 
       std::string out = fmt::format(
           "Bm25IndexScan on {} using {} (mode={}, tokenizer={}", tbl, idx_name,
@@ -840,11 +841,11 @@ std::string FormatNodeLine(
         }
         return "pattern";
       }();
-      const uint8_t gram_sz = scan.index.trigram_spec.has_value()
-                                  ? scan.index.trigram_spec->gram_size
-                                  : 3u;
-      const bool cjk_bi = scan.index.trigram_spec.has_value() &&
-                          scan.index.trigram_spec->cjk_bigram;
+      const TrigramIndexSpec* trigram_spec =
+          scan.index.SpecAs<TrigramIndexSpec>();
+      const uint8_t gram_sz =
+          (trigram_spec != nullptr) ? trigram_spec->gram_size : 3u;
+      const bool cjk_bi = (trigram_spec != nullptr) && trigram_spec->cjk_bigram;
 
       std::string out = fmt::format(
           "TrigramIndexScan on {} using {} (mode={}, gram_size={}, "

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "txn/change_stream.hpp"

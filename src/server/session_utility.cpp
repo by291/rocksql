@@ -191,7 +191,7 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
       if (tbl_res.ok() && tbl_res.value() != nullptr) {
         for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
           if (idx.index_id == pb.index_id && idx.IsHnsw() &&
-              idx.hnsw_spec->artifact_id == pb.new_replica_id) {
+              idx.sidecar_artifact_id == pb.new_replica_id) {
             const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
             Status act_st = db_->vector_index_manager()->ActivatePrebuiltIndex(
                 tbl_res.value(), idx, std::move(pb.pre_backfill_sub),

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
 #include "common/base/text_utils.hpp"
 
 namespace rocksql {
@@ -311,9 +312,10 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
         return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
       }
 
-      if (idx.IsHnsw()) {
+      if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
+          hnsw_spec != nullptr) {
         std::string_view opclass = "vector_l2_ops";
-        switch (idx.hnsw_spec->metric) {
+        switch (hnsw_spec->metric) {
           case VectorDistanceMetric::L2:
             opclass = "vector_l2_ops";
             break;
@@ -330,22 +332,23 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
                 ? QuotePgIdentIfNeeded(
                       tbl->columns[idx.key_columns[0].col_idx].name)
                 : std::string("?");
-        if (idx.hnsw_spec->quantization != VectorQuantization::NONE) {
+        if (hnsw_spec->quantization != VectorQuantization::NONE) {
           return fmt::format(
               "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
               "WITH (m={}, ef_construction={}, quantization='{}')",
               QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-              opclass, idx.hnsw_spec->m, idx.hnsw_spec->ef_construction,
-              VectorQuantizationName(idx.hnsw_spec->quantization));
+              opclass, hnsw_spec->m, hnsw_spec->ef_construction,
+              VectorQuantizationName(hnsw_spec->quantization));
         }
         return fmt::format(
             "CREATE INDEX {} ON {}.{} USING hnsw ({} {}) "
             "WITH (m={}, ef_construction={})",
             QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-            opclass, idx.hnsw_spec->m, idx.hnsw_spec->ef_construction);
+            opclass, hnsw_spec->m, hnsw_spec->ef_construction);
       }
 
-      if (idx.IsBm25()) {
+      if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
+          bm25_spec != nullptr) {
         std::vector<std::string> col_parts;
         col_parts.reserve(idx.key_columns.size());
         for (const IndexColumnDef& kc : idx.key_columns) {
@@ -355,20 +358,20 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
                   : std::string("?"));
         }
         std::vector<std::string> weight_parts;
-        weight_parts.reserve(idx.bm25_spec->field_weights.size());
-        for (float w : idx.bm25_spec->field_weights) {
+        weight_parts.reserve(bm25_spec->field_weights.size());
+        for (float w : bm25_spec->field_weights) {
           weight_parts.push_back(fmt::format("{:g}", w));
         }
         return fmt::format(
             "CREATE INDEX {} ON {}.{} USING bm25 ({}) "
             "WITH (tokenizer='{}', k1={:g}, b={:g}, weights='{}')",
             QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-            fmt::join(col_parts, ", "),
-            TextTokenizerName(idx.bm25_spec->tokenizer), idx.bm25_spec->k1,
-            idx.bm25_spec->b, fmt::join(weight_parts, ","));
+            fmt::join(col_parts, ", "), TextTokenizerName(bm25_spec->tokenizer),
+            bm25_spec->k1, bm25_spec->b, fmt::join(weight_parts, ","));
       }
 
-      if (idx.IsTrigram()) {
+      if (const TrigramIndexSpec* trigram_spec = idx.SpecAs<TrigramIndexSpec>();
+          trigram_spec != nullptr) {
         const std::string col_name =
             (!idx.key_columns.empty() &&
              idx.key_columns[0].col_idx < tbl->columns.size())
@@ -379,8 +382,8 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
             "CREATE INDEX {} ON {}.{} USING trigram ({}) "
             "WITH (gram_size={}, cjk_bigram={})",
             QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
-            idx.trigram_spec->gram_size,
-            idx.trigram_spec->cjk_bigram ? "true" : "false");
+            trigram_spec->gram_size,
+            trigram_spec->cjk_bigram ? "true" : "false");
       }
 
       std::vector<std::string> key_parts;

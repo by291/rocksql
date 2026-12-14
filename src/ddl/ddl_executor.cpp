@@ -30,6 +30,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "ddl/alter_table_executor.hpp"
@@ -256,7 +257,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return aid_res.status();
       }
       const uint64_t artifact_id = aid_res.value();
-      create_idx.request.hnsw_spec->artifact_id = artifact_id;
+      create_idx.request.sidecar_artifact_id = artifact_id;
 
       std::optional<PrebuiltSidecarBackfill> prebuilt_out;
       if (ctx.vector_index_manager != nullptr && ctx.txn_mgr != nullptr) {
@@ -288,8 +289,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             /*iid=*/0, table->table_id, table->schema_name,
             create_idx.request.index_name, /*unique=*/false,
             create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, IndexAccessMethod::HNSW,
-            create_idx.request.hnsw_spec);
+            /*constraint=*/false, IndexAccessMethod::HNSW, artifact_id,
+            create_idx.request.am_spec);
 
         auto cancel_check = [&ctx]() -> Status {
           return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
@@ -325,15 +326,18 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         prebuilt_out->index_id = idx_res.value().index_id;
       }
 
-      RSQL_LOG(
-          AUDIT, INFO, "ddl_create_hnsw_index", KV("conn_id", ctx.conn_id),
-          KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
-          KV("index", create_idx.request.index_name),
-          KV("table", create_idx.request.table_name),
-          KV("artifact_id", artifact_id),
-          KV("m", create_idx.request.hnsw_spec->m),
-          KV("ef_construction", create_idx.request.hnsw_spec->ef_construction),
-          KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      const HnswIndexSpec* hnsw_spec =
+          create_idx.request.SpecAs<HnswIndexSpec>();
+      RSQL_LOG(AUDIT, INFO, "ddl_create_hnsw_index", KV("conn_id", ctx.conn_id),
+               KV("txn_id", txn_id),
+               KV("schema", create_idx.request.schema_name),
+               KV("index", create_idx.request.index_name),
+               KV("table", create_idx.request.table_name),
+               KV("artifact_id", artifact_id),
+               KV("m", hnsw_spec != nullptr ? hnsw_spec->m : 0),
+               KV("ef_construction",
+                  hnsw_spec != nullptr ? hnsw_spec->ef_construction : 0),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,
@@ -386,11 +390,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return aid_res.status();
       }
       const uint64_t artifact_id = aid_res.value();
-      if (is_trigram) {
-        create_idx.request.trigram_spec->artifact_id = artifact_id;
-      } else {
-        create_idx.request.bm25_spec->artifact_id = artifact_id;
-      }
+      create_idx.request.sidecar_artifact_id = artifact_id;
 
       std::optional<PrebuiltSidecarBackfill> prebuilt_out;
       if (ctx.text_index_manager != nullptr && ctx.txn_mgr != nullptr) {
@@ -422,9 +422,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             /*iid=*/0, table->table_id, table->schema_name,
             create_idx.request.index_name, /*unique=*/false,
             create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, create_idx.request.access_method,
-            /*hnsw=*/std::nullopt, create_idx.request.bm25_spec,
-            create_idx.request.trigram_spec);
+            /*constraint=*/false, create_idx.request.access_method, artifact_id,
+            create_idx.request.am_spec);
 
         auto cancel_check = [&ctx]() -> Status {
           return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
@@ -460,6 +459,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
 
       if (is_trigram) {
+        const TrigramIndexSpec* tri_spec =
+            create_idx.request.SpecAs<TrigramIndexSpec>();
         RSQL_LOG(
             AUDIT, INFO, "ddl_create_trigram_index", KV("conn_id", ctx.conn_id),
             KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
@@ -467,10 +468,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             KV("table", create_idx.request.table_name),
             KV("artifact_id", artifact_id),
             KV("gram_size",
-               static_cast<int>(create_idx.request.trigram_spec->gram_size)),
-            KV("cjk_bigram", create_idx.request.trigram_spec->cjk_bigram),
+               tri_spec != nullptr ? static_cast<int>(tri_spec->gram_size) : 0),
+            KV("cjk_bigram", tri_spec != nullptr && tri_spec->cjk_bigram),
             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       } else {
+        const Bm25IndexSpec* bm25_spec =
+            create_idx.request.SpecAs<Bm25IndexSpec>();
         RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index",
                  KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
                  KV("schema", create_idx.request.schema_name),
@@ -478,7 +481,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                  KV("table", create_idx.request.table_name),
                  KV("artifact_id", artifact_id),
                  KV("tokenizer",
-                    TextTokenizerName(create_idx.request.bm25_spec->tokenizer)),
+                    TextTokenizerName(bm25_spec != nullptr
+                                          ? bm25_spec->tokenizer
+                                          : TextTokenizerKind::STANDARD)),
                  KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       }
       return DdlResult{

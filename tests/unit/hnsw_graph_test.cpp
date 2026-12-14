@@ -372,7 +372,8 @@ TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
   IndexCatalogEntry idx_entry(
       /*iid=*/1, /*tid=*/1, "public", "idx_v", false,
       {IndexColumnDef{0, false}}, 1, false, IndexAccessMethod::HNSW,
-      HnswIndexSpec{VectorDistanceMetric::L2, 8, 32, 1});
+      /*artifact_id=*/1,
+      std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8, 32));
   VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
                    std::filesystem::temp_directory_path(), &pool, graph, 1, 1,
                    gbytes, ChangeStream::Subscription{},
@@ -650,8 +651,9 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
     IndexCatalogEntry idx_entry(
         /*iid=*/7, /*tid=*/1, "public", "idx_state", false,
         {IndexColumnDef{0, false}}, 1, false, IndexAccessMethod::HNSW,
-        HnswIndexSpec{VectorDistanceMetric::L2, 8, 32, 7,
-                      VectorQuantization::SQ8});
+        /*artifact_id=*/7,
+        std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8, 32,
+                                        VectorQuantization::SQ8));
     VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
                      std::filesystem::temp_directory_path(), &pool, g0, 1, 1,
                      b0, ChangeStream::Subscription{});

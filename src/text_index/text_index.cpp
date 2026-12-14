@@ -92,8 +92,12 @@ TextIndex::TextIndex(std::shared_ptr<const TableCatalogEntry> table,
       index_id_(index_entry.index_id),
       artifact_id_(index_entry.TextArtifactId()),
       access_method_(index_entry.access_method),
-      spec_(index_entry.bm25_spec.value_or(Bm25IndexSpec{})),
-      trigram_spec_(index_entry.trigram_spec.value_or(TrigramIndexSpec{})),
+      spec_(index_entry.SpecAs<Bm25IndexSpec>() != nullptr
+                ? *index_entry.SpecAs<Bm25IndexSpec>()
+                : Bm25IndexSpec{}),
+      trigram_spec_(index_entry.SpecAs<TrigramIndexSpec>() != nullptr
+                        ? *index_entry.SpecAs<TrigramIndexSpec>()
+                        : TrigramIndexSpec{}),
       schema_name_(index_entry.schema_name),
       table_name_(table != nullptr ? table->table_name : std::string{}),
       index_name_(std::move(index_entry.index_name)),

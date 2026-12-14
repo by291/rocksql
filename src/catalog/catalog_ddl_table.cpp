@@ -618,8 +618,8 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
           cit->second->columnar_replica->replica_id);
     }
     for (const IndexCatalogEntry& idx : cit->second->indexes) {
-      if (idx.IsHnsw() && idx.hnsw_spec->artifact_id != 0) {
-        deferred_vector_ids.push_back(idx.hnsw_spec->artifact_id);
+      if (idx.IsHnsw() && idx.sidecar_artifact_id != 0) {
+        deferred_vector_ids.push_back(idx.sidecar_artifact_id);
       } else if (idx.IsTextInverted() && idx.TextArtifactId() != 0) {
         deferred_text_ids.push_back(idx.TextArtifactId());
       }
@@ -775,21 +775,14 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       if (!new_aid_res.ok()) {
         return new_aid_res.status();
       }
-      idx.hnsw_spec->artifact_id = new_aid_res.value();
+      idx.SetSidecarArtifactId(new_aid_res.value());
       rotated_any_hnsw = true;
-    } else if (idx.IsBm25()) {
+    } else if (idx.IsBm25() || idx.IsTrigram()) {
       auto new_aid_res = AllocateSidecarArtifactId();
       if (!new_aid_res.ok()) {
         return new_aid_res.status();
       }
-      idx.bm25_spec->artifact_id = new_aid_res.value();
-      rotated_any_bm25 = true;
-    } else if (idx.IsTrigram()) {
-      auto new_aid_res = AllocateSidecarArtifactId();
-      if (!new_aid_res.ok()) {
-        return new_aid_res.status();
-      }
-      idx.trigram_spec->artifact_id = new_aid_res.value();
+      idx.SetSidecarArtifactId(new_aid_res.value());
       rotated_any_bm25 = true;
     }
   }
@@ -825,8 +818,8 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
           cit->second->columnar_replica->replica_id);
     }
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
-      if (cidx.IsHnsw() && cidx.hnsw_spec->artifact_id != 0) {
-        deferred_vector_ids.push_back(cidx.hnsw_spec->artifact_id);
+      if (cidx.IsHnsw() && cidx.sidecar_artifact_id != 0) {
+        deferred_vector_ids.push_back(cidx.sidecar_artifact_id);
       } else if (cidx.IsTextInverted() && cidx.TextArtifactId() != 0) {
         deferred_text_ids.push_back(cidx.TextArtifactId());
       }
@@ -1109,8 +1102,7 @@ Status CatalogStore::StageTableMutationInTxn(
   ankerl::unordered_dense::map<uint32_t, uint64_t> old_text_artifacts;
   for (const IndexCatalogEntry& old_idx : cur->indexes) {
     if (old_idx.IsHnsw()) {
-      old_hnsw_artifacts.emplace(old_idx.index_id,
-                                 old_idx.hnsw_spec->artifact_id);
+      old_hnsw_artifacts.emplace(old_idx.index_id, old_idx.sidecar_artifact_id);
     } else if (old_idx.IsTextInverted()) {
       old_text_artifacts.emplace(old_idx.index_id, old_idx.TextArtifactId());
     }
@@ -1127,7 +1119,7 @@ Status CatalogStore::StageTableMutationInTxn(
       touches_hnsw = true;
       const auto it = old_hnsw_artifacts.find(idx.index_id);
       if (it != old_hnsw_artifacts.end() &&
-          it->second == idx.hnsw_spec->artifact_id) {
+          it->second == idx.sidecar_artifact_id) {
         preserves_hnsw = true;
       } else if (it != old_hnsw_artifacts.end()) {
         rotates_hnsw = true;

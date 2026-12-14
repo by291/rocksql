@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "catalog/index_am.hpp"
 #include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
@@ -1048,7 +1049,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       }
     }
 
-    req.hnsw_spec = spec;
+    req.am_spec = std::make_shared<HnswIndexSpec>(spec);
   } else if (is_bm25) {
     if (stmt.is_unique) {
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
@@ -1192,22 +1193,22 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     // plans (`SeqScan`, `B-Tree + Filter`) always agree identically with
     // `Bm25IndexScan`.
     for (const IndexCatalogEntry& existing : table->indexes) {
-      if (!existing.IsBm25() || existing.key_columns != req.key_columns) {
+      const Bm25IndexSpec* existing_spec = existing.SpecAs<Bm25IndexSpec>();
+      if (existing_spec == nullptr || existing.key_columns != req.key_columns) {
         continue;
       }
-      if (existing.bm25_spec->tokenizer != spec.tokenizer) {
+      if (existing_spec->tokenizer != spec.tokenizer) {
         return Status::Errorf(
             SqlState::FEATURE_NOT_SUPPORTED,
             "cannot create BM25 index \"{}\" with tokenizer '{}' because "
             "existing BM25 index \"{}\" on the same column list uses "
             "tokenizer '{}'",
             stmt.index_name, TextTokenizerName(spec.tokenizer),
-            existing.index_name,
-            TextTokenizerName(existing.bm25_spec->tokenizer));
+            existing.index_name, TextTokenizerName(existing_spec->tokenizer));
       }
     }
 
-    req.bm25_spec = std::move(spec);
+    req.am_spec = std::make_shared<Bm25IndexSpec>(std::move(spec));
   } else if (is_trigram) {
     if (stmt.is_unique) {
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
@@ -1298,7 +1299,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       spec.cjk_bigram = cjk_bigram_specified ? cjk_bigram_val : true;
     }
 
-    req.trigram_spec = spec;
+    req.am_spec = std::make_shared<TrigramIndexSpec>(spec);
   } else if (!stmt.with_options.empty()) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "WITH options are not supported for B-Tree indexes");

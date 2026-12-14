@@ -28,6 +28,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "catalog/index_am.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -303,11 +304,12 @@ struct MatchedPatternAtom {
   std::vector<const IndexCatalogEntry*> gram3;
   std::vector<const IndexCatalogEntry*> gram2;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsTrigram() || idx.created_commit_ts > snapshot_read_ts ||
+    const TrigramIndexSpec* tri_spec = idx.SpecAs<TrigramIndexSpec>();
+    if (tri_spec == nullptr || idx.created_commit_ts > snapshot_read_ts ||
         idx.key_columns.size() != 1u || idx.key_columns[0].col_idx != col_idx) {
       continue;
     }
-    if (idx.trigram_spec->gram_size == 3u) {
+    if (tri_spec->gram_size == 3u) {
       gram3.push_back(&idx);
     } else if (!require_gram_size_3) {
       gram2.push_back(&idx);
@@ -593,7 +595,7 @@ LowerConjunctListToBaseSlots(const LogicalGet& get,
         matched_static_dnfs;
     size_t matched_est_grams = 1;
     for (const IndexCatalogEntry* idx : indexes) {
-      const TrigramIndexSpec& spec = *idx->trigram_spec;
+      const TrigramIndexSpec& spec = *idx->SpecAs<TrigramIndexSpec>();
       std::vector<std::vector<std::optional<trigram_query::TrigramDnfQuery>>>
           static_dnfs;
       static_dnfs.reserve(raw_dnf.size());

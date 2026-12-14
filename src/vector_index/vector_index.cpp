@@ -80,11 +80,11 @@ VectorIndex::VectorIndex(std::shared_ptr<const TableCatalogEntry> table,
                          uint64_t initial_min_visible_snapshot_ts)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
-      artifact_id_(index_entry.hnsw_spec.has_value()
-                       ? index_entry.hnsw_spec->artifact_id
-                       : 0u),
+      artifact_id_(index_entry.sidecar_artifact_id),
       dim_(dim),
-      spec_(index_entry.hnsw_spec.value_or(HnswIndexSpec{})),
+      spec_(index_entry.SpecAs<HnswIndexSpec>() != nullptr
+                ? *index_entry.SpecAs<HnswIndexSpec>()
+                : HnswIndexSpec{}),
       schema_name_(index_entry.schema_name),
       table_name_(table != nullptr ? table->table_name : std::string{}),
       index_name_(std::move(index_entry.index_name)),

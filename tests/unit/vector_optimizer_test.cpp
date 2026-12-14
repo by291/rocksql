@@ -20,6 +20,7 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog_test_helpers.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
@@ -121,12 +122,9 @@ struct VectorOptTestEnv {
     hnsw_req.index_name = table_name + "_emb_hnsw";
     hnsw_req.key_columns = {IndexColumnDef{3, /*is_desc=*/false}};
     hnsw_req.access_method = IndexAccessMethod::HNSW;
-    hnsw_req.hnsw_spec = HnswIndexSpec{
-        VectorDistanceMetric::COSINE,
-        /*m=*/16,
-        /*ef_construction=*/64,
-        /*artifact_id=*/1,
-    };
+    hnsw_req.sidecar_artifact_id = 1;
+    hnsw_req.am_spec = std::make_shared<HnswIndexSpec>(
+        VectorDistanceMetric::COSINE, /*m=*/16, /*ef_construction=*/64);
     auto hnsw_res =
         test_helpers::TestCreateIndex(catalog.get(), txn_mgr.get(), hnsw_req);
     EXPECT_TRUE(hnsw_res.ok()) << hnsw_res.status().message();

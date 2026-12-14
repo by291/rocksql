@@ -252,7 +252,7 @@ Result<HnswGraph> VectorIndexManager::BuildGraphFromSnapshot(
                          "arguments");
   }
 
-  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
+  const HnswIndexSpec& spec = *index_entry.SpecAs<HnswIndexSpec>();
   const uint32_t col_idx = index_entry.key_columns[0].col_idx;
   const uint32_t sid = table.effective_storage_id();
   const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
@@ -453,7 +453,7 @@ Status VectorIndexManager::RecoverOnOpen() {
       if (dim == 0) {
         continue;
       }
-      owned_artifact_ids.insert(idx.hnsw_spec->artifact_id);
+      owned_artifact_ids.insert(idx.sidecar_artifact_id);
       to_recover.push_back(PendingRecover{tbl, idx, dim});
     }
   }
@@ -482,8 +482,9 @@ Status VectorIndexManager::RecoverOnOpen() {
   const uint64_t history_low = storage_->FullHistoryTsLow();
 
   for (const PendingRecover& item : to_recover) {
-    const HnswIndexSpec& spec = *item.index_entry.hnsw_spec;
-    const auto dir = ArtifactDirPath(spec.artifact_id);
+    const HnswIndexSpec& spec = *item.index_entry.SpecAs<HnswIndexSpec>();
+    const uint64_t artifact_id = item.index_entry.sidecar_artifact_id;
+    const auto dir = ArtifactDirPath(artifact_id);
 
     // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
     // `recovered_ts` so no commit between recovery and live streaming is lost.
@@ -505,7 +506,7 @@ Status VectorIndexManager::RecoverOnOpen() {
       const VectorIndexManifest& man = man_res.value();
       const HnswVectorEncoding expected_enc =
           EncodingFromQuantization(spec.quantization);
-      const bool meta_ok = (man.artifact_id == spec.artifact_id &&
+      const bool meta_ok = (man.artifact_id == artifact_id &&
                             man.dim == item.dim && man.metric == spec.metric &&
                             man.encoding == expected_enc && man.active_gen > 0);
       const bool history_ok = (man.applied_ts >= recovered_ts) ||
@@ -527,7 +528,7 @@ Status VectorIndexManager::RecoverOnOpen() {
         } else {
           RSQL_LOG(OPS, WARN, "vector_index_recover_corrupt_snapshot_rebuild",
                    KV("index_id", item.index_entry.index_id),
-                   KV("artifact_id", spec.artifact_id),
+                   KV("artifact_id", artifact_id),
                    KV("err", snap_res.ok() ? "manifest/graph metadata mismatch"
                                            : snap_res.status().message()));
         }
@@ -544,14 +545,14 @@ Status VectorIndexManager::RecoverOnOpen() {
                                     ? (man_res.value().active_gen + 1u)
                                     : 1u;
       const auto gpath = hnsw_format::GraphFilePath(dir, next_gen);
-      if (Status st = hnsw_format::SaveGraphToFile(
-              gpath, built.value(), spec.artifact_id, recovered_ts);
+      if (Status st = hnsw_format::SaveGraphToFile(gpath, built.value(),
+                                                   artifact_id, recovered_ts);
           !st.ok()) {
         return st;
       }
       min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
       VectorIndexManifest man;
-      man.artifact_id = spec.artifact_id;
+      man.artifact_id = artifact_id;
       man.active_gen = next_gen;
       man.applied_ts = recovered_ts;
       man.min_visible_snapshot_ts = min_vis_snap_ts;
@@ -616,8 +617,9 @@ Status VectorIndexManager::PrebuildIndexSnapshotToDir(
         "HNSW index requires a fixed-dimension VECTOR(dim) column");
   }
 
-  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
-  const auto dir = ArtifactDirPath(spec.artifact_id);
+  const HnswIndexSpec& spec = *index_entry.SpecAs<HnswIndexSpec>();
+  const uint64_t artifact_id = index_entry.sidecar_artifact_id;
+  const auto dir = ArtifactDirPath(artifact_id);
 
   auto cleanup_dir = [&]() noexcept {
     std::error_code ec;
@@ -654,16 +656,16 @@ Status VectorIndexManager::PrebuildIndexSnapshotToDir(
     }
   } guard{memory_pool_, graph_bytes};
 
-  if (Status st = hnsw_format::SaveGraphToFile(
-          hnsw_format::GraphFilePath(dir, 1), built.value(), spec.artifact_id,
-          snapshot_ts);
+  if (Status st =
+          hnsw_format::SaveGraphToFile(hnsw_format::GraphFilePath(dir, 1),
+                                       built.value(), artifact_id, snapshot_ts);
       !st.ok()) {
     cleanup_dir();
     return st;
   }
 
   VectorIndexManifest man;
-  man.artifact_id = spec.artifact_id;
+  man.artifact_id = artifact_id;
   man.active_gen = 1;
   man.applied_ts = snapshot_ts;
   man.dim = dim;
@@ -690,8 +692,7 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
   }
 
   const uint16_t dim = ResolveIndexVectorDim(*table, index_entry);
-  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
-  const auto dir = ArtifactDirPath(spec.artifact_id);
+  const auto dir = ArtifactDirPath(index_entry.sidecar_artifact_id);
 
   auto man_res = hnsw_format::LoadManifest(dir);
   if (!man_res.ok()) {
@@ -816,7 +817,7 @@ Status VectorIndexManager::OnTableCommitted(
     surviving_hnsw_ids.insert(idx.index_id);
     auto existing = GetIndex(idx.index_id);
     if (existing != nullptr &&
-        existing->artifact_id() == idx.hnsw_spec->artifact_id) {
+        existing->artifact_id() == idx.sidecar_artifact_id) {
       const uint32_t new_col_idx =
           idx.key_columns.empty() ? 0u : idx.key_columns[0].col_idx;
       existing->RefreshTable(table, new_col_idx);
@@ -853,23 +854,24 @@ Status VectorIndexManager::OnTableCommitted(
       return built.status();
     }
 
-    const auto dir = ArtifactDirPath(idx.hnsw_spec->artifact_id);
+    const HnswIndexSpec& spec = *idx.SpecAs<HnswIndexSpec>();
+    const auto dir = ArtifactDirPath(idx.sidecar_artifact_id);
     if (Status st = hnsw_format::SaveGraphToFile(
             hnsw_format::GraphFilePath(dir, 1), built.value(),
-            idx.hnsw_spec->artifact_id, snap_ts);
+            idx.sidecar_artifact_id, snap_ts);
         !st.ok()) {
       return st;
     }
     VectorIndexManifest man;
-    man.artifact_id = idx.hnsw_spec->artifact_id;
+    man.artifact_id = idx.sidecar_artifact_id;
     man.active_gen = 1;
     man.applied_ts = snap_ts;
     man.min_visible_snapshot_ts = snap_ts;
     man.dim = dim;
-    man.m = idx.hnsw_spec->m;
-    man.ef_construction = idx.hnsw_spec->ef_construction;
-    man.metric = idx.hnsw_spec->metric;
-    man.encoding = EncodingFromQuantization(idx.hnsw_spec->quantization);
+    man.m = spec.m;
+    man.ef_construction = spec.ef_construction;
+    man.metric = spec.metric;
+    man.encoding = EncodingFromQuantization(spec.quantization);
     if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
       return st;
     }
@@ -1268,7 +1270,7 @@ void VectorIndexManager::ReloadOneIndex(
   if (table != nullptr) {
     for (const IndexCatalogEntry& e : table->indexes) {
       if (e.index_id == idx->index_id() && e.IsHnsw() &&
-          e.hnsw_spec->artifact_id == idx->artifact_id()) {
+          e.sidecar_artifact_id == idx->artifact_id()) {
         entry = &e;
         break;
       }
@@ -1303,7 +1305,8 @@ void VectorIndexManager::ReloadOneIndex(
   const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
                                                 : txn_mgr_->CurrentTimestamp();
   const uint64_t history_low = storage_->FullHistoryTsLow();
-  const HnswIndexSpec& spec = *entry->hnsw_spec;
+  const HnswIndexSpec& spec = *entry->SpecAs<HnswIndexSpec>();
+  const uint64_t artifact_id = entry->sidecar_artifact_id;
   const HnswVectorEncoding expected_enc =
       EncodingFromQuantization(spec.quantization);
   const auto& dir = idx->artifact_dir();
@@ -1317,7 +1320,7 @@ void VectorIndexManager::ReloadOneIndex(
   auto man_res = hnsw_format::LoadManifest(dir);
   if (man_res.ok()) {
     const VectorIndexManifest& man = man_res.value();
-    const bool meta_ok = (man.artifact_id == spec.artifact_id &&
+    const bool meta_ok = (man.artifact_id == artifact_id &&
                           man.dim == idx->dim() && man.metric == spec.metric &&
                           man.encoding == expected_enc && man.active_gen > 0);
     const bool history_ok = (man.applied_ts >= recovered_ts) ||
@@ -1338,7 +1341,7 @@ void VectorIndexManager::ReloadOneIndex(
       } else {
         RSQL_LOG(OPS, WARN, "vector_index_reload_corrupt_snapshot_rebuild",
                  KV("index_id", idx->index_id()),
-                 KV("artifact_id", spec.artifact_id),
+                 KV("artifact_id", artifact_id),
                  KV("err", snap_res.ok() ? "manifest/graph metadata mismatch"
                                          : snap_res.status().message()));
       }
@@ -1377,8 +1380,8 @@ void VectorIndexManager::ReloadOneIndex(
                  man_res.ok() ? man_res.value().active_gen : uint64_t{0});
     const uint64_t next_gen = prev_gen + 1u;
     const auto gpath = hnsw_format::GraphFilePath(dir, next_gen);
-    if (Status st = hnsw_format::SaveGraphToFile(
-            gpath, built.value(), spec.artifact_id, recovered_ts);
+    if (Status st = hnsw_format::SaveGraphToFile(gpath, built.value(),
+                                                 artifact_id, recovered_ts);
         !st.ok()) {
       idx->AbortReloadToEvicted(kReloadFailBackoffNs);
       return;
@@ -1386,7 +1389,7 @@ void VectorIndexManager::ReloadOneIndex(
 
     min_vis_ts = std::max(min_vis_ts, recovered_ts);
     VectorIndexManifest man;
-    man.artifact_id = spec.artifact_id;
+    man.artifact_id = artifact_id;
     man.active_gen = next_gen;
     man.applied_ts = recovered_ts;
     man.min_visible_snapshot_ts = min_vis_ts;
@@ -1472,11 +1475,11 @@ void VectorIndexManager::ReloadOneIndex(
       recovered_ts, disk_gen, graph_bytes, delta_bytes, std::move(new_sub),
       min_vis_ts);
   if (installed) {
-    RSQL_LOG(
-        OPS, INFO, "vector_index_reloaded", KV("index_id", idx->index_id()),
-        KV("artifact_id", spec.artifact_id), KV("from_disk", loaded_from_disk),
-        KV("graph_bytes", graph_bytes), KV("delta_bytes", delta_bytes),
-        KV("applied_ts", disk_applied_ts), KV("visible_ts", recovered_ts));
+    RSQL_LOG(OPS, INFO, "vector_index_reloaded",
+             KV("index_id", idx->index_id()), KV("artifact_id", artifact_id),
+             KV("from_disk", loaded_from_disk), KV("graph_bytes", graph_bytes),
+             KV("delta_bytes", delta_bytes), KV("applied_ts", disk_applied_ts),
+             KV("visible_ts", recovered_ts));
     WakeSync();
   }
 }

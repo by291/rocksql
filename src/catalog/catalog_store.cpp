@@ -259,16 +259,7 @@ Status CatalogStore::LoadFromDisk() {
             std::max(max_replica_id, tbl->columnar_replica->replica_id);
       }
       for (const IndexCatalogEntry& idx : tbl->indexes) {
-        if (idx.hnsw_spec.has_value()) {
-          max_replica_id = std::max(max_replica_id, idx.hnsw_spec->artifact_id);
-        }
-        if (idx.bm25_spec.has_value()) {
-          max_replica_id = std::max(max_replica_id, idx.bm25_spec->artifact_id);
-        }
-        if (idx.trigram_spec.has_value()) {
-          max_replica_id =
-              std::max(max_replica_id, idx.trigram_spec->artifact_id);
-        }
+        max_replica_id = std::max(max_replica_id, idx.sidecar_artifact_id);
       }
     }
   }

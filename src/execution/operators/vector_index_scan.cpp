@@ -547,11 +547,12 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
   VectorIndexManager* vim = (exec_ctx_ != nullptr)
                                 ? exec_ctx_->services.vector_index_manager
                                 : nullptr;
-  if (vim == nullptr || !index_.hnsw_spec.has_value()) {
+  const HnswIndexSpec* hnsw_spec = index_.SpecAs<HnswIndexSpec>();
+  if (vim == nullptr || hnsw_spec == nullptr) {
     return ExecuteExactFallback(/*query_is_null=*/false, query_vec);
   }
 
-  const uint64_t expected_artifact_id = index_.hnsw_spec->artifact_id;
+  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.hnsw_catchup_timeout_ms
                                   : kDefaultHnswCatchupTimeoutMs;
@@ -646,8 +647,8 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
               });
   }
 
-  const VectorQuantization quant = index_.hnsw_spec.has_value()
-                                       ? index_.hnsw_spec->quantization
+  const VectorQuantization quant = (hnsw_spec != nullptr)
+                                       ? hnsw_spec->quantization
                                        : VectorQuantization::NONE;
   const bool quantized = (quant != VectorQuantization::NONE);
   const uint32_t guc_rerank = (exec_ctx_ != nullptr)

@@ -75,42 +75,44 @@ namespace {
 
 [[nodiscard]] std::string FormatHnswKeySuffix(const IndexCatalogEntry& idx,
                                               size_t col_pos) {
-  if (col_pos != 0 || !idx.IsHnsw()) {
+  const HnswIndexSpec* spec = idx.SpecAs<HnswIndexSpec>();
+  if (col_pos != 0 || spec == nullptr) {
     return {};
   }
 
-  return std::string(HnswOpclassName(idx.hnsw_spec->metric));
+  return std::string(HnswOpclassName(spec->metric));
 }
 
 [[nodiscard]] std::string FormatHnswWithClause(const IndexCatalogEntry& idx) {
-  if (!idx.IsHnsw()) {
+  const HnswIndexSpec* spec = idx.SpecAs<HnswIndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const HnswIndexSpec& spec = *idx.hnsw_spec;
-  if (spec.quantization != VectorQuantization::NONE) {
-    return fmt::format("m={}, ef_construction={}, quantization='{}'", spec.m,
-                       spec.ef_construction,
-                       VectorQuantizationName(spec.quantization));
+  if (spec->quantization != VectorQuantization::NONE) {
+    return fmt::format("m={}, ef_construction={}, quantization='{}'", spec->m,
+                       spec->ef_construction,
+                       VectorQuantizationName(spec->quantization));
   }
 
-  return fmt::format("m={}, ef_construction={}", spec.m, spec.ef_construction);
+  return fmt::format("m={}, ef_construction={}", spec->m,
+                     spec->ef_construction);
 }
 
 [[nodiscard]] std::vector<std::string> FormatHnswRelOptions(
     const IndexCatalogEntry& idx) {
-  if (!idx.IsHnsw()) {
+  const HnswIndexSpec* spec = idx.SpecAs<HnswIndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const HnswIndexSpec& spec = *idx.hnsw_spec;
   std::vector<std::string> opts;
-  opts.reserve(spec.quantization != VectorQuantization::NONE ? 3u : 2u);
-  opts.push_back(fmt::format("m={}", spec.m));
-  opts.push_back(fmt::format("ef_construction={}", spec.ef_construction));
-  if (spec.quantization != VectorQuantization::NONE) {
+  opts.reserve(spec->quantization != VectorQuantization::NONE ? 3u : 2u);
+  opts.push_back(fmt::format("m={}", spec->m));
+  opts.push_back(fmt::format("ef_construction={}", spec->ef_construction));
+  if (spec->quantization != VectorQuantization::NONE) {
     opts.push_back(fmt::format("quantization={}",
-                               VectorQuantizationName(spec.quantization)));
+                               VectorQuantizationName(spec->quantization)));
   }
 
   return opts;
@@ -132,31 +134,31 @@ namespace {
 }
 
 [[nodiscard]] std::string FormatBm25WithClause(const IndexCatalogEntry& idx) {
-  if (!idx.IsBm25()) {
+  const Bm25IndexSpec* spec = idx.SpecAs<Bm25IndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const Bm25IndexSpec& spec = *idx.bm25_spec;
   return fmt::format("tokenizer='{}', k1={:g}, b={:g}, weights='{}'",
-                     TextTokenizerName(spec.tokenizer), spec.k1, spec.b,
-                     FormatBm25WeightsList(spec.field_weights));
+                     TextTokenizerName(spec->tokenizer), spec->k1, spec->b,
+                     FormatBm25WeightsList(spec->field_weights));
 }
 
 [[nodiscard]] std::vector<std::string> FormatBm25RelOptions(
     const IndexCatalogEntry& idx) {
-  if (!idx.IsBm25()) {
+  const Bm25IndexSpec* spec = idx.SpecAs<Bm25IndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const Bm25IndexSpec& spec = *idx.bm25_spec;
   std::vector<std::string> opts;
   opts.reserve(4u);
   opts.push_back(
-      fmt::format("tokenizer={}", TextTokenizerName(spec.tokenizer)));
-  opts.push_back(fmt::format("k1={:g}", spec.k1));
-  opts.push_back(fmt::format("b={:g}", spec.b));
+      fmt::format("tokenizer={}", TextTokenizerName(spec->tokenizer)));
+  opts.push_back(fmt::format("k1={:g}", spec->k1));
+  opts.push_back(fmt::format("b={:g}", spec->b));
   opts.push_back(
-      fmt::format("weights={}", FormatBm25WeightsList(spec.field_weights)));
+      fmt::format("weights={}", FormatBm25WeightsList(spec->field_weights)));
 
   return opts;
 }
@@ -167,26 +169,26 @@ namespace {
 
 [[nodiscard]] std::string FormatTrigramWithClause(
     const IndexCatalogEntry& idx) {
-  if (!idx.IsTrigram()) {
+  const TrigramIndexSpec* spec = idx.SpecAs<TrigramIndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const TrigramIndexSpec& spec = *idx.trigram_spec;
-  return fmt::format("gram_size={}, cjk_bigram={}", spec.gram_size,
-                     spec.cjk_bigram ? "true" : "false");
+  return fmt::format("gram_size={}, cjk_bigram={}", spec->gram_size,
+                     spec->cjk_bigram ? "true" : "false");
 }
 
 [[nodiscard]] std::vector<std::string> FormatTrigramRelOptions(
     const IndexCatalogEntry& idx) {
-  if (!idx.IsTrigram()) {
+  const TrigramIndexSpec* spec = idx.SpecAs<TrigramIndexSpec>();
+  if (spec == nullptr) {
     return {};
   }
 
-  const TrigramIndexSpec& spec = *idx.trigram_spec;
   return {
-      fmt::format("gram_size={}", spec.gram_size),
-      spec.cjk_bigram ? std::string("cjk_bigram=true")
-                      : std::string("cjk_bigram=false"),
+      fmt::format("gram_size={}", spec->gram_size),
+      spec->cjk_bigram ? std::string("cjk_bigram=true")
+                       : std::string("cjk_bigram=false"),
   };
 }
 

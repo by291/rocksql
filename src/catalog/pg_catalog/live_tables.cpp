@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
@@ -432,44 +433,43 @@ std::vector<std::vector<Value>> MaterializePgClass(
                      ? kBm25AmOid
                      : (idx.IsTrigram() ? kTrigramAmOid : kBtreeAmOid));
       std::optional<Value> idx_reloptions;
-      if (idx.IsHnsw()) {
+      if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
+          hnsw_spec != nullptr) {
         std::vector<Value> opts;
-        opts.push_back(
-            Value::MakeText("m=" + std::to_string(idx.hnsw_spec->m)));
-        opts.push_back(
-            Value::MakeText("ef_construction=" +
-                            std::to_string(idx.hnsw_spec->ef_construction)));
-        if (idx.hnsw_spec->quantization != VectorQuantization::NONE) {
-          opts.push_back(Value::MakeText("quantization=" +
-                                         std::string(VectorQuantizationName(
-                                             idx.hnsw_spec->quantization))));
+        opts.push_back(Value::MakeText("m=" + std::to_string(hnsw_spec->m)));
+        opts.push_back(Value::MakeText(
+            "ef_construction=" + std::to_string(hnsw_spec->ef_construction)));
+        if (hnsw_spec->quantization != VectorQuantization::NONE) {
+          opts.push_back(Value::MakeText(
+              "quantization=" +
+              std::string(VectorQuantizationName(hnsw_spec->quantization))));
         }
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
-      } else if (idx.IsTrigram()) {
+      } else if (const TrigramIndexSpec* trigram_spec =
+                     idx.SpecAs<TrigramIndexSpec>();
+                 trigram_spec != nullptr) {
         std::vector<Value> opts;
         opts.push_back(Value::MakeText(
-            fmt::format("gram_size={}", idx.trigram_spec->gram_size)));
-        opts.push_back(Value::MakeText(idx.trigram_spec->cjk_bigram
-                                           ? "cjk_bigram=true"
-                                           : "cjk_bigram=false"));
+            fmt::format("gram_size={}", trigram_spec->gram_size)));
+        opts.push_back(Value::MakeText(
+            trigram_spec->cjk_bigram ? "cjk_bigram=true" : "cjk_bigram=false"));
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
-      } else if (idx.IsBm25()) {
+      } else if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
+                 bm25_spec != nullptr) {
         std::vector<Value> opts;
         opts.push_back(Value::MakeText(
             "tokenizer=" +
-            std::string(TextTokenizerName(idx.bm25_spec->tokenizer))));
-        opts.push_back(
-            Value::MakeText(fmt::format("k1={:g}", idx.bm25_spec->k1)));
-        opts.push_back(
-            Value::MakeText(fmt::format("b={:g}", idx.bm25_spec->b)));
+            std::string(TextTokenizerName(bm25_spec->tokenizer))));
+        opts.push_back(Value::MakeText(fmt::format("k1={:g}", bm25_spec->k1)));
+        opts.push_back(Value::MakeText(fmt::format("b={:g}", bm25_spec->b)));
         std::string weights_str = "weights=";
-        for (size_t wi = 0; wi < idx.bm25_spec->field_weights.size(); ++wi) {
+        for (size_t wi = 0; wi < bm25_spec->field_weights.size(); ++wi) {
           if (wi > 0) {
             weights_str.push_back(',');
           }
-          weights_str += fmt::format("{:g}", idx.bm25_spec->field_weights[wi]);
+          weights_str += fmt::format("{:g}", bm25_spec->field_weights[wi]);
         }
         opts.push_back(Value::MakeText(std::move(weights_str)));
         idx_reloptions = Value::MakeArray(

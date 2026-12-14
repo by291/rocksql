@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -265,42 +266,15 @@ struct IndexAmSpec {
       const IndexAmSpec& other) const noexcept = 0;
 };
 
-// Persistent configuration & artifact binding for an HNSW vector index.
-struct HnswIndexSpec {
-  VectorDistanceMetric metric = VectorDistanceMetric::L2;
-  uint16_t m = 16;
-  uint16_t ef_construction = 64;
-  uint64_t artifact_id = 0;
-  VectorQuantization quantization = VectorQuantization::NONE;
-
-  bool operator==(const HnswIndexSpec&) const = default;
-};
-
-// Persistent configuration & artifact binding for a native BM25/BM25F full-text
-// inverted index covering 1..8 TEXT/VARCHAR columns.
-struct Bm25IndexSpec {
-  TextTokenizerKind tokenizer = TextTokenizerKind::STANDARD;
-  float k1 = 1.2f;
-  float b = 0.75f;
-  // Per-column BM25F weights aligned 1-to-1 with `IndexCatalogEntry::key_columns`
-  // (length 1..8, every weight finite and > 0.0f).
-  std::vector<float> field_weights = {1.0f};
-  uint64_t artifact_id = 0;
-
-  bool operator==(const Bm25IndexSpec&) const = default;
-};
-
-// Persistent configuration & artifact binding for a native Trigram/N-gram
-// inverted index covering one TEXT/VARCHAR column (`USING trigram`).
-struct TrigramIndexSpec {
-  uint8_t gram_size = 3;
-  bool cjk_bigram = true;
-  uint64_t artifact_id = 0;
-
-  bool operator==(const TrigramIndexSpec&) const = default;
-};
-
 // Persistent catalog metadata for one secondary or unique index on a table.
+//
+// Open-Closed Architecture:
+//   - Common lifecycle fields (`access_method`, `sidecar_artifact_id`) live
+//     directly on `IndexCatalogEntry`, decoupling DDL/alter/truncate/drop
+//     artifact management from per-AM option structures.
+//   - AM-specific persistent options live behind the immutable `am_spec`
+//     handle (`nullptr` for B-Tree), accessed via zero-`dynamic_cast`
+//     `SpecAs<T>()` (concrete subclasses live in `catalog/index_am.hpp`).
 struct IndexCatalogEntry {
   uint32_t index_id = 0;
   uint32_t table_id = 0;
@@ -322,9 +296,8 @@ struct IndexCatalogEntry {
   bool is_constraint = false;
   bool pending_commit_ts_stamp = false;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
-  std::optional<HnswIndexSpec> hnsw_spec;
-  std::optional<Bm25IndexSpec> bm25_spec;
-  std::optional<TrigramIndexSpec> trigram_spec;
+  uint64_t sidecar_artifact_id = 0;
+  std::shared_ptr<const IndexAmSpec> am_spec;
 
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
@@ -332,9 +305,8 @@ struct IndexCatalogEntry {
                     std::vector<IndexColumnDef> keys, uint64_t created_ts = 0,
                     bool constraint = false,
                     IndexAccessMethod am = IndexAccessMethod::BTREE,
-                    std::optional<HnswIndexSpec> hnsw = std::nullopt,
-                    std::optional<Bm25IndexSpec> bm25 = std::nullopt,
-                    std::optional<TrigramIndexSpec> trigram = std::nullopt)
+                    uint64_t artifact_id = 0,
+                    std::shared_ptr<const IndexAmSpec> spec = nullptr)
       : index_id(iid),
         table_id(tid),
         schema_name(std::move(schema)),
@@ -344,42 +316,86 @@ struct IndexCatalogEntry {
         created_commit_ts(created_ts),
         is_constraint(constraint),
         access_method(am),
-        hnsw_spec(hnsw),
-        bm25_spec(std::move(bm25)),
-        trigram_spec(trigram) {}
+        sidecar_artifact_id(artifact_id),
+        am_spec(std::move(spec)) {}
+
+  // Type-safe, zero-`dynamic_cast` accessor for concrete AM option structs
+  // deriving from `IndexAmSpec` (defined in `catalog/index_am.hpp`).
+  template <typename T>
+  [[nodiscard]] const T* SpecAs() const noexcept {
+    static_assert(std::is_base_of_v<IndexAmSpec, T>,
+                  "T must derive from IndexAmSpec");
+    if (access_method != T::kAccessMethod || am_spec == nullptr ||
+        am_spec->method() != T::kAccessMethod) {
+      return nullptr;
+    }
+    return static_cast<const T*>(am_spec.get());
+  }
 
   [[nodiscard]] bool IsBtree() const noexcept {
     return access_method == IndexAccessMethod::BTREE;
   }
 
   [[nodiscard]] bool IsHnsw() const noexcept {
-    return access_method == IndexAccessMethod::HNSW && hnsw_spec.has_value();
+    return access_method == IndexAccessMethod::HNSW && am_spec != nullptr &&
+           am_spec->method() == IndexAccessMethod::HNSW;
   }
 
   [[nodiscard]] bool IsBm25() const noexcept {
-    return access_method == IndexAccessMethod::BM25 && bm25_spec.has_value();
+    return access_method == IndexAccessMethod::BM25 && am_spec != nullptr &&
+           am_spec->method() == IndexAccessMethod::BM25;
   }
 
   [[nodiscard]] bool IsTrigram() const noexcept {
-    return access_method == IndexAccessMethod::TRIGRAM &&
-           trigram_spec.has_value();
+    return access_method == IndexAccessMethod::TRIGRAM && am_spec != nullptr &&
+           am_spec->method() == IndexAccessMethod::TRIGRAM;
   }
 
   [[nodiscard]] bool IsTextInverted() const noexcept {
     return IsBm25() || IsTrigram();
   }
 
-  [[nodiscard]] uint64_t TextArtifactId() const noexcept {
-    if (IsBm25()) {
-      return bm25_spec->artifact_id;
+  [[nodiscard]] std::optional<SidecarKind> SidecarKindOpt() const noexcept {
+    switch (access_method) {
+      case IndexAccessMethod::BTREE:
+        return std::nullopt;
+      case IndexAccessMethod::HNSW:
+        return SidecarKind::VECTOR_INDEX;
+      case IndexAccessMethod::BM25:
+      case IndexAccessMethod::TRIGRAM:
+        return SidecarKind::TEXT_INDEX;
     }
-    if (IsTrigram()) {
-      return trigram_spec->artifact_id;
-    }
-    return 0;
+    return std::nullopt;
   }
 
-  bool operator==(const IndexCatalogEntry&) const = default;
+  [[nodiscard]] bool IsSidecarIndex() const noexcept {
+    return SidecarKindOpt().has_value();
+  }
+
+  [[nodiscard]] uint64_t SidecarArtifactId() const noexcept {
+    return sidecar_artifact_id;
+  }
+
+  void SetSidecarArtifactId(uint64_t id) noexcept { sidecar_artifact_id = id; }
+
+  [[nodiscard]] uint64_t TextArtifactId() const noexcept {
+    return IsTextInverted() ? sidecar_artifact_id : 0;
+  }
+
+  [[nodiscard]] bool operator==(const IndexCatalogEntry& other) const noexcept {
+    const bool specs_equal = (am_spec == other.am_spec) ||
+                             (am_spec != nullptr && other.am_spec != nullptr &&
+                              am_spec->method() == other.am_spec->method() &&
+                              am_spec->Equals(*other.am_spec));
+    return index_id == other.index_id && table_id == other.table_id &&
+           schema_name == other.schema_name && index_name == other.index_name &&
+           is_unique == other.is_unique && key_columns == other.key_columns &&
+           created_commit_ts == other.created_commit_ts &&
+           is_constraint == other.is_constraint &&
+           pending_commit_ts_stamp == other.pending_commit_ts_stamp &&
+           access_method == other.access_method &&
+           sidecar_artifact_id == other.sidecar_artifact_id && specs_equal;
+  }
 };
 
 // Hard limits and thresholds for PostgreSQL-compatible extended multi-column
@@ -870,9 +886,23 @@ struct CreateIndexRequest {
   bool if_not_exists = false;
   std::vector<IndexColumnDef> key_columns;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
-  std::optional<HnswIndexSpec> hnsw_spec;
-  std::optional<Bm25IndexSpec> bm25_spec;
-  std::optional<TrigramIndexSpec> trigram_spec;
+  uint64_t sidecar_artifact_id = 0;
+  std::shared_ptr<const IndexAmSpec> am_spec;
+
+  template <typename T>
+  [[nodiscard]] const T* SpecAs() const noexcept {
+    static_assert(std::is_base_of_v<IndexAmSpec, T>,
+                  "T must derive from IndexAmSpec");
+    if (access_method != T::kAccessMethod || am_spec == nullptr ||
+        am_spec->method() != T::kAccessMethod) {
+      return nullptr;
+    }
+    return static_cast<const T*>(am_spec.get());
+  }
+
+  [[nodiscard]] bool IsSidecarIndex() const noexcept {
+    return access_method != IndexAccessMethod::BTREE;
+  }
 };
 
 // Maximum per-column sample rows retained via reservoir sampling during

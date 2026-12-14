@@ -188,10 +188,11 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   const uint32_t assigned_index_id = iid_res.value();
 
   IndexCatalogEntry new_index{
-      assigned_index_id, old_table_ptr->table_id, old_table_ptr->schema_name,
-      req.index_name,    req.is_unique,           req.key_columns,
-      /*created_ts=*/0,  /*constraint=*/false,    req.access_method,
-      req.hnsw_spec,     req.bm25_spec,           req.trigram_spec,
+      assigned_index_id,    old_table_ptr->table_id, old_table_ptr->schema_name,
+      req.index_name,       req.is_unique,           req.key_columns,
+      /*created_ts=*/0,
+      /*constraint=*/false, req.access_method,       req.sidecar_artifact_id,
+      req.am_spec,
   };
   new_index.pending_commit_ts_stamp = true;
 
@@ -590,7 +591,7 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
         committed_is_hnsw = cidx.IsHnsw();
         committed_is_bm25 = cidx.IsTextInverted();
         if (committed_is_hnsw) {
-          committed_vector_artifact_id = cidx.hnsw_spec->artifact_id;
+          committed_vector_artifact_id = cidx.sidecar_artifact_id;
         } else if (committed_is_bm25) {
           committed_text_artifact_id = cidx.TextArtifactId();
         }

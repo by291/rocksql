@@ -31,6 +31,7 @@
 #include <fmt/format.h>
 
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "text/text_query.hpp"

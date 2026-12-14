@@ -20,6 +20,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "catalog/index_am.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
@@ -943,10 +944,10 @@ CostEstimate CostModel::EstimatePhysicalNode(
                                    ? EstimateSeqScanRows(*scan.table, catalog)
                                    : 1000.0;
       const uint64_t need = scan.limit + scan.offset;
-      const uint16_t m =
-          scan.index.hnsw_spec.has_value() ? scan.index.hnsw_spec->m : 16;
-      const VectorQuantization quant = scan.index.hnsw_spec.has_value()
-                                           ? scan.index.hnsw_spec->quantization
+      const HnswIndexSpec* hnsw_spec = scan.index.SpecAs<HnswIndexSpec>();
+      const uint16_t m = (hnsw_spec != nullptr) ? hnsw_spec->m : 16;
+      const VectorQuantization quant = (hnsw_spec != nullptr)
+                                           ? hnsw_spec->quantization
                                            : VectorQuantization::NONE;
       return EstimateVectorIndexScanCost(base_rows, need, kDefaultHnswEfSearch,
                                          scan.filter_selectivity, scan.dim, m,
