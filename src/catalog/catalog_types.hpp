@@ -34,8 +34,8 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/index_enums.hpp"
 #include "common/base/sql_enums.hpp"
-#include "common/types/text_tokenizer.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
@@ -245,64 +245,6 @@ struct IndexColumnDef {
 
   bool operator==(const IndexColumnDef&) const = default;
 };
-
-// Secondary index access method.
-enum class IndexAccessMethod : uint8_t {
-  BTREE = 0,
-  HNSW = 1,
-  BM25 = 2,
-  TRIGRAM = 3,
-};
-
-// Distance metric associated with a vector index operator class.
-enum class VectorDistanceMetric : uint8_t {
-  L2 = 0,      // vector_l2_ops (<->)
-  COSINE = 1,  // vector_cosine_ops (<=>)
-  IP = 2,      // vector_ip_ops (<#>)
-};
-
-// Index-level vector quantization encoding stored inside an HNSW graph.
-// Base table rows remain exact `float32` so batched MVCC row verification
-// performs exact `float32` reranking transparently.
-enum class VectorQuantization : uint8_t {
-  NONE = 0,  // Exact float32 (4 bytes/dim)
-  FP16 = 1,  // IEEE-754 binary16 (2 bytes/dim)
-  SQ8 = 2,   // Per-vector dynamic int8/uint8 (16B header + 1 byte/dim)
-  BQ = 3,    // 1-bit sign binary quantization (ceil(dim/64) * 8 bytes)
-};
-
-// Returns the canonical lowercase SQL/telemetry name for a quantization mode.
-[[nodiscard]] inline constexpr std::string_view VectorQuantizationName(
-    VectorQuantization quant) noexcept {
-  switch (quant) {
-    case VectorQuantization::NONE:
-      return "none";
-    case VectorQuantization::FP16:
-      return "fp16";
-    case VectorQuantization::SQ8:
-      return "sq8";
-    case VectorQuantization::BQ:
-      return "bq";
-  }
-  return "none";
-}
-
-// Returns the automatic rerank oversampling multiplier used when
-// `hnsw.rerank_factor = 0` (auto).
-[[nodiscard]] inline constexpr uint32_t DefaultRerankFactor(
-    VectorQuantization quant) noexcept {
-  switch (quant) {
-    case VectorQuantization::NONE:
-      return 1;
-    case VectorQuantization::FP16:
-      return 1;
-    case VectorQuantization::SQ8:
-      return 2;
-    case VectorQuantization::BQ:
-      return 4;
-  }
-  return 1;
-}
 
 // Persistent configuration & artifact binding for an HNSW vector index.
 struct HnswIndexSpec {

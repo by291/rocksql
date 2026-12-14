@@ -32,37 +32,9 @@
 #include <string_view>
 #include <vector>
 
+#include "common/base/index_enums.hpp"
+
 namespace rocksql {
-
-// Persistent tokenizer selector stored on `Bm25IndexSpec` and `.bm25` headers.
-enum class TextTokenizerKind : uint8_t {
-  STANDARD = 0,
-  ENGLISH = 1,
-  SIMPLE = 2,
-  JIEBA = 3,
-};
-
-// Returns the canonical lowercase SQL/telemetry name for a tokenizer kind.
-[[nodiscard]] inline constexpr std::string_view TextTokenizerName(
-    TextTokenizerKind kind) noexcept {
-  switch (kind) {
-    case TextTokenizerKind::STANDARD:
-      return "standard";
-    case TextTokenizerKind::ENGLISH:
-      return "english";
-    case TextTokenizerKind::SIMPLE:
-      return "simple";
-    case TextTokenizerKind::JIEBA:
-      return "jieba";
-  }
-  return "standard";
-}
-
-// Parses a case-insensitive SQL tokenizer option (`standard`/`unicode`,
-// `english`/`en`, `simple`, `jieba`/`zh`/`chinese`). Returns `false` if
-// unrecognized.
-[[nodiscard]] bool ParseTextTokenizerKind(std::string_view raw,
-                                          TextTokenizerKind* out) noexcept;
 
 namespace text_tokenizer {
 

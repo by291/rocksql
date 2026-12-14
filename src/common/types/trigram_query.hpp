@@ -40,6 +40,7 @@
 
 #include "common/types/text_query.hpp"
 #include "common/types/text_tokenizer.hpp"
+#include "common/types/trigram_dnf.hpp"
 
 namespace rocksql::trigram_query {
 
@@ -49,29 +50,6 @@ inline constexpr char kGramTagCjkBigram = '\x02';
 inline constexpr char kGramTagInternal = '\x03';
 inline constexpr char kGramTagEnd = '\x04';
 inline constexpr char kGramTagSingle = '\x05';
-
-// Safety caps preventing combinatorial DNF blowup on complex `OR` / regex
-// alternations while always preserving lossless recall (sound superset).
-inline constexpr size_t kMaxTrigramDnfBranches = 16;
-inline constexpr size_t kMaxGramsPerBranch = 64;
-
-// One conjunctive (logical AND) branch of required tagged grams.
-struct TrigramBranch {
-  std::vector<std::string> required_grams;
-};
-
-// Disjunctive Normal Form (OR of ANDs) trigram prefilter query.
-struct TrigramDnfQuery {
-  // True iff no lossless prefilter can be extracted (e.g., `LIKE '%'`,
-  // `LIKE '%a%'` on a 3-gram index, malformed regex, or an OR arm yielding
-  // `match_all`). Callers must fall back to an exact scan.
-  bool match_all = true;
-
-  // Logical OR of non-empty AND branches (`1..kMaxTrigramDnfBranches`).
-  // Empty with `match_all == false` represents a statically unsatisfiable
-  // predicate (0 matching rows).
-  std::vector<TrigramBranch> branches;
-};
 
 // Normalizes one decoded Unicode codepoint for trigram indexing and matching:
 //   - ASCII `'A'..'Z'` -> `'a'..'z'`

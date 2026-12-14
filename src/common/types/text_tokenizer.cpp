@@ -12,37 +12,6 @@
 
 namespace rocksql {
 
-bool ParseTextTokenizerKind(std::string_view raw,
-                            TextTokenizerKind* out) noexcept {
-  if (out == nullptr) {
-    return false;
-  }
-
-  std::string lower;
-  lower.reserve(raw.size());
-  for (unsigned char c : raw) {
-    lower.push_back(static_cast<char>(std::tolower(c)));
-  }
-
-  if (lower == "standard" || lower == "unicode") {
-    *out = TextTokenizerKind::STANDARD;
-    return true;
-  }
-  if (lower == "english" || lower == "en") {
-    *out = TextTokenizerKind::ENGLISH;
-    return true;
-  }
-  if (lower == "simple") {
-    *out = TextTokenizerKind::SIMPLE;
-    return true;
-  }
-  if (lower == "jieba" || lower == "zh" || lower == "chinese") {
-    *out = TextTokenizerKind::JIEBA;
-    return true;
-  }
-  return false;
-}
-
 namespace text_tokenizer {
 namespace {
 
