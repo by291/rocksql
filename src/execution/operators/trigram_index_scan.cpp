@@ -15,43 +15,20 @@
 #include <utility>
 #include <vector>
 
-#include "catalog/table_row_codec.hpp"
 #include "common/base/config.hpp"
 #include "common/base/text_utils.hpp"
-#include "common/vector/vector.hpp"
+#include "execution/operators/sidecar_scan_helper.hpp"
 #include "execution/pipeline.hpp"
-#include "storage/key_codec.hpp"
 #include "text_index/bm25_segment.hpp"
 #include "text_index/text_delta_store.hpp"
 #include "text_index/text_index.hpp"
 #include "text_index/text_index_manager.hpp"
 #include "txn/txn.hpp"
-#include "txn/txn_iterator.hpp"
 
 namespace rocksql {
 namespace {
 
 constexpr size_t kTrigramCandidateBatchSize = 256;
-
-[[nodiscard]] uint64_t SaturatingAddU64(uint64_t a, uint64_t b) noexcept {
-  return (b > std::numeric_limits<uint64_t>::max() - a)
-             ? std::numeric_limits<uint64_t>::max()
-             : (a + b);
-}
-
-// Evaluates a column-free `PhysicalExpr` once against a 1-row empty `DataChunk`.
-[[nodiscard]] Result<Value> EvalScalarOnce(const PhysicalExpr& expr,
-                                           const ExecContext* exec_ctx) {
-  DataChunk empty_chunk;
-  empty_chunk.SetCardinality(1);
-  Vector out_vec(expr.return_type, 1);
-  if (Status st =
-          ExpressionExecutor::Evaluate(expr, empty_chunk, &out_vec, exec_ctx);
-      !st.ok()) {
-    return st;
-  }
-  return out_vec.GetValue(0);
-}
 
 // Converts a numeric threshold `Value` (`FLOAT8`/`INT4`/`INT8`/`NUMERIC`) to
 // `double`, returning `std::nullopt` for `SQL NULL`.
@@ -109,28 +86,11 @@ PhysicalTrigramIndexScan::PhysicalTrigramIndexScan(
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
       plan_node_(plan_node) {
-  if (table_ != nullptr) {
-    full_schema_types_.reserve(table_->columns.size());
-    all_col_indices_.reserve(table_->columns.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(table_->columns.size());
-         ++i) {
-      full_schema_types_.push_back(table_->columns[i].type);
-      all_col_indices_.push_back(i);
-    }
-
-    output_types_.reserve(projected_col_indices_.size() +
-                          (emit_similarity_col_ ? 1u : 0u));
-    for (uint32_t col_idx : projected_col_indices_) {
-      if (col_idx < table_->columns.size()) {
-        output_types_.push_back(table_->columns[col_idx].type);
-      } else {
-        output_types_.push_back(LogicalType{TypeId::INT4});
-      }
-    }
-    if (emit_similarity_col_) {
-      output_types_.push_back(LogicalType{TypeId::FLOAT8});
-    }
-  }
+  auto schema = sidecar_scan::BuildSidecarScanSchema(
+      table_.get(), projected_col_indices_, emit_similarity_col_);
+  full_schema_types_ = std::move(schema.full_schema_types);
+  all_col_indices_ = std::move(schema.all_col_indices);
+  output_types_ = std::move(schema.output_types);
 
   if (residual_filter_ != nullptr) {
     filter_exec_ =
@@ -150,12 +110,12 @@ bool PhysicalTrigramIndexScan::ResultRowBetter(const ResultRow& a,
                                                const ResultRow& b) noexcept {
   // DESC NULLS LAST: non-NULL beats NULL; higher finite similarity first;
   // deterministic ascending `logical_pk` tie-break.
-  if (a.sim_is_null != b.sim_is_null) {
-    return !a.sim_is_null;
+  if (a.metric_is_null != b.metric_is_null) {
+    return !a.metric_is_null;
   }
-  if (!a.sim_is_null) {
-    if (a.similarity != b.similarity) {
-      return a.similarity > b.similarity;
+  if (!a.metric_is_null) {
+    if (a.metric != b.metric) {
+      return a.metric > b.metric;
     }
   }
   return a.logical_pk < b.logical_pk;
@@ -169,114 +129,45 @@ Status PhysicalTrigramIndexScan::VerifyCandidateBatch(
     return Status::Ok();
   }
 
-  std::vector<std::string> full_keys;
-  std::vector<std::string_view> key_views;
-  full_keys.reserve(batch.size());
-  key_views.reserve(batch.size());
+  std::vector<std::string_view> pk_views;
+  pk_views.reserve(batch.size());
   for (const auto& [pk, sim] : batch) {
     (void)sim;
-    std::string k;
-    k.reserve(tbl_prefix.size() + pk.size());
-    k.append(tbl_prefix);
-    k.append(pk);
-    full_keys.push_back(std::move(k));
-    key_views.emplace_back(full_keys.back());
+    pk_views.emplace_back(pk);
   }
 
-  auto mg_res = txn_->MultiGet(key_views);
-  if (!mg_res.ok()) {
-    return mg_res.status();
+  // Zero-column `COUNT(*)` fast path for `SIMILARITY_FILTER` when neither
+  // projected columns nor `similarity` output remain.
+  const bool allow_zero_col =
+      (mode_ == TrigramScanMode::SIMILARITY_FILTER) && !emit_similarity_col_;
+  sidecar_scan::VerifiedBaseRowBatch verified;
+  if (Status st = sidecar_scan::VerifyAndFetchBaseRows(
+          *txn_, *table_, tbl_prefix, pk_views, full_schema_types_,
+          all_col_indices_, projected_col_indices_, filter_exec_.get(),
+          /*require_full_row=*/false, allow_zero_col, &mvcc_filtered_,
+          &filter_rejected_, &verified);
+      !st.ok()) {
+    return st;
   }
-  const auto& payloads = mg_res.value();
 
-  // Zero-column `COUNT(*)` fast path for `SIMILARITY_FILTER` when no residual
-  // filter remains: MVCC existence check only!
-  const bool zero_col_count_only =
-      (mode_ == TrigramScanMode::SIMILARITY_FILTER) &&
-      projected_col_indices_.empty() && !emit_similarity_col_ &&
-      filter_exec_ == nullptr;
-  if (zero_col_count_only) {
-    for (size_t i = 0; i < payloads.size(); ++i) {
-      if (!payloads[i].has_value()) {
-        ++mvcc_filtered_;
-        continue;
-      }
+  if (verified.zero_col_only) {
+    for (size_t batch_idx : verified.candidate_indices) {
       ResultRow row;
-      row.logical_pk = batch[i].first;
+      row.logical_pk = batch[batch_idx].first;
       accepted->push_back(std::move(row));
     }
     return Status::Ok();
   }
 
-  std::vector<size_t> live_indices;
-  std::vector<std::vector<Value>> decoded_rows;
-  live_indices.reserve(payloads.size());
-  decoded_rows.reserve(payloads.size());
-
-  const std::vector<uint32_t>& decode_cols =
-      (filter_exec_ != nullptr) ? all_col_indices_ : projected_col_indices_;
-
-  for (size_t i = 0; i < payloads.size(); ++i) {
-    if (!payloads[i].has_value()) {
-      ++mvcc_filtered_;
-      continue;
-    }
-    auto row_res =
-        DecodeTableRow(*table_, *payloads[i], full_schema_types_, decode_cols);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-    live_indices.push_back(i);
-    decoded_rows.push_back(std::move(row_res).value());
-  }
-
-  if (live_indices.empty()) {
-    return Status::Ok();
-  }
-
-  std::vector<uint8_t> keep_mask(live_indices.size(), 1u);
-  if (filter_exec_ != nullptr) {
-    DataChunk full_chunk;
-    full_chunk.Initialize(full_schema_types_, live_indices.size());
-    for (size_t r = 0; r < live_indices.size(); ++r) {
-      for (size_t c = 0; c < full_schema_types_.size(); ++c) {
-        full_chunk.data(c).SetValue(r, decoded_rows[r][c]);
-      }
-    }
-    full_chunk.SetCardinality(live_indices.size());
-
-    SelectionVector sel;
-    sel.indices.resize(live_indices.size());
-    auto match_res = filter_exec_->Select(full_chunk, &sel);
-    if (!match_res.ok()) {
-      return match_res.status();
-    }
-    const size_t matched = match_res.value();
-    filter_rejected_ += static_cast<uint64_t>(live_indices.size() - matched);
-    std::fill(keep_mask.begin(), keep_mask.end(), 0u);
-    for (size_t m = 0; m < matched; ++m) {
-      keep_mask[sel.indices[m]] = 1u;
-    }
-  }
-
-  for (size_t r = 0; r < live_indices.size(); ++r) {
-    if (keep_mask[r] == 0u) {
-      continue;
-    }
-    const size_t batch_idx = live_indices[r];
+  for (size_t r = 0; r < verified.candidate_indices.size(); ++r) {
+    const size_t batch_idx = verified.candidate_indices[r];
     ResultRow out_row;
-    out_row.similarity = batch[batch_idx].second;
-    out_row.sim_is_null = false;
+    out_row.metric = batch[batch_idx].second;
+    out_row.metric_is_null = false;
     out_row.logical_pk = batch[batch_idx].first;
-    out_row.projected_vals.reserve(projected_col_indices_.size());
-
-    if (filter_exec_ != nullptr) {
-      for (uint32_t col_idx : projected_col_indices_) {
-        out_row.projected_vals.push_back(decoded_rows[r][col_idx]);
-      }
-    } else {
-      out_row.projected_vals = std::move(decoded_rows[r]);
-    }
+    out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
+        std::move(verified.rows[r]), verified.rows_are_full_schema,
+        projected_col_indices_);
     accepted->push_back(std::move(out_row));
   }
 
@@ -287,98 +178,23 @@ Status PhysicalTrigramIndexScan::ExecuteExactFallbackPattern() {
   fallback_exact_ = true;
   results_.clear();
 
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-
-  const SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-  auto iter = txn_->ScanPrefix(tbl_prefix, kOlapScanReadOptions, activity);
-  if (iter == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PhysicalTrigramIndexScan: null ScanPrefix iterator");
-  }
-
-  std::vector<std::vector<Value>> batch_rows;
-  std::vector<std::string> batch_pks;
-  batch_rows.reserve(kStandardVectorSize);
-  batch_pks.reserve(kStandardVectorSize);
-
-  auto flush_batch = [&]() -> Status {
-    if (batch_rows.empty()) {
-      return Status::Ok();
-    }
-    std::vector<uint8_t> keep(batch_rows.size(), 1u);
-    if (filter_exec_ != nullptr) {
-      DataChunk full_chunk;
-      full_chunk.Initialize(full_schema_types_, batch_rows.size());
-      for (size_t r = 0; r < batch_rows.size(); ++r) {
-        for (size_t c = 0; c < full_schema_types_.size(); ++c) {
-          full_chunk.data(c).SetValue(r, batch_rows[r][c]);
+  return sidecar_scan::RunFullTableFallbackScan(
+      *txn_, *table_, exec_ctx_, full_schema_types_, all_col_indices_,
+      filter_exec_.get(), /*filter_inside_helper=*/true, &filter_rejected_,
+      [&](const std::vector<std::string>& batch_pks,
+          const std::vector<std::vector<Value>>& batch_rows,
+          const std::vector<uint32_t>& passing_pos) -> Status {
+        for (uint32_t pos : passing_pos) {
+          ResultRow out_row;
+          out_row.logical_pk = batch_pks[pos];
+          out_row.projected_vals.reserve(projected_col_indices_.size());
+          for (uint32_t col_idx : projected_col_indices_) {
+            out_row.projected_vals.push_back(batch_rows[pos][col_idx]);
+          }
+          results_.push_back(std::move(out_row));
         }
-      }
-      full_chunk.SetCardinality(batch_rows.size());
-
-      SelectionVector sel;
-      sel.indices.resize(batch_rows.size());
-      auto mres = filter_exec_->Select(full_chunk, &sel);
-      if (!mres.ok()) {
-        return mres.status();
-      }
-      const size_t matched = mres.value();
-      filter_rejected_ += static_cast<uint64_t>(batch_rows.size() - matched);
-      std::fill(keep.begin(), keep.end(), 0u);
-      for (size_t m = 0; m < matched; ++m) {
-        keep[sel.indices[m]] = 1u;
-      }
-    }
-
-    for (size_t r = 0; r < batch_rows.size(); ++r) {
-      if (keep[r] == 0u) {
-        continue;
-      }
-      ResultRow out_row;
-      out_row.logical_pk = std::move(batch_pks[r]);
-      out_row.projected_vals.reserve(projected_col_indices_.size());
-      for (uint32_t col_idx : projected_col_indices_) {
-        out_row.projected_vals.push_back(batch_rows[r][col_idx]);
-      }
-      results_.push_back(std::move(out_row));
-    }
-
-    batch_rows.clear();
-    batch_pks.clear();
-    return Status::Ok();
-  };
-
-  uint64_t scanned = 0;
-  for (; iter->Valid(); iter->Next()) {
-    if ((++scanned & 0xFFu) == 0u && exec_ctx_ != nullptr) {
-      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-    const std::string_view key = iter->LogicalKey();
-    if (!key.starts_with(tbl_prefix)) {
-      break;
-    }
-    auto row_res = DecodeTableRow(*table_, iter->Value(), full_schema_types_,
-                                  all_col_indices_);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-    batch_pks.emplace_back(key.substr(tbl_prefix.size()));
-    batch_rows.push_back(std::move(row_res).value());
-    if (batch_rows.size() >= kStandardVectorSize) {
-      if (Status st = flush_batch(); !st.ok()) {
-        return st;
-      }
-    }
-  }
-  if (!iter->status().ok()) {
-    return iter->status();
-  }
-  return flush_batch();
+        return Status::Ok();
+      });
 }
 
 Status PhysicalTrigramIndexScan::ExecuteExactFallbackSimilarity(
@@ -387,148 +203,57 @@ Status PhysicalTrigramIndexScan::ExecuteExactFallbackSimilarity(
   fallback_exact_ = true;
   results_.clear();
 
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-
-  const SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-  auto iter = txn_->ScanPrefix(tbl_prefix, kOlapScanReadOptions, activity);
-  if (iter == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PhysicalTrigramIndexScan: null ScanPrefix iterator");
-  }
-
   const bool is_topk = (mode_ == TrigramScanMode::SIMILARITY_TOPK);
   std::vector<ResultRow> accepted;
 
-  std::vector<std::vector<Value>> batch_rows;
-  std::vector<std::string> batch_pks;
-  batch_rows.reserve(kStandardVectorSize);
-  batch_pks.reserve(kStandardVectorSize);
+  Status scan_st = sidecar_scan::RunFullTableFallbackScan(
+      *txn_, *table_, exec_ctx_, full_schema_types_, all_col_indices_,
+      filter_exec_.get(), /*filter_inside_helper=*/true, &filter_rejected_,
+      [&](const std::vector<std::string>& batch_pks,
+          const std::vector<std::vector<Value>>& batch_rows,
+          const std::vector<uint32_t>& passing_pos) -> Status {
+        for (uint32_t pos : passing_pos) {
+          const Value& col_val = (indexed_col_idx_ < batch_rows[pos].size())
+                                     ? batch_rows[pos][indexed_col_idx_]
+                                     : Value::Null();
+          const bool row_null = query_is_null || col_val.IsNull() ||
+                                col_val.Type().id != TypeId::TEXT;
+          double sim = 0.0;
+          if (!row_null) {
+            sim = trigram_query::ComputeTrigramSimilarity(col_val.GetText(),
+                                                          query_text);
+          }
 
-  auto flush_batch = [&]() -> Status {
-    if (batch_rows.empty()) {
-      return Status::Ok();
-    }
-    std::vector<uint8_t> keep(batch_rows.size(), 1u);
-    if (filter_exec_ != nullptr) {
-      DataChunk full_chunk;
-      full_chunk.Initialize(full_schema_types_, batch_rows.size());
-      for (size_t r = 0; r < batch_rows.size(); ++r) {
-        for (size_t c = 0; c < full_schema_types_.size(); ++c) {
-          full_chunk.data(c).SetValue(r, batch_rows[r][c]);
+          if (min_threshold.has_value()) {
+            if (row_null || std::isnan(*min_threshold)) {
+              continue;
+            }
+            const bool ok = threshold_inclusive ? (sim >= *min_threshold)
+                                                : (sim > *min_threshold);
+            if (!ok) {
+              continue;
+            }
+          }
+
+          ResultRow out_row;
+          out_row.metric_is_null = row_null;
+          out_row.metric = sim;
+          out_row.logical_pk = batch_pks[pos];
+          out_row.projected_vals.reserve(projected_col_indices_.size());
+          for (uint32_t col_idx : projected_col_indices_) {
+            out_row.projected_vals.push_back(batch_rows[pos][col_idx]);
+          }
+          accepted.push_back(std::move(out_row));
         }
-      }
-      full_chunk.SetCardinality(batch_rows.size());
-
-      SelectionVector sel;
-      sel.indices.resize(batch_rows.size());
-      auto mres = filter_exec_->Select(full_chunk, &sel);
-      if (!mres.ok()) {
-        return mres.status();
-      }
-      const size_t matched = mres.value();
-      filter_rejected_ += static_cast<uint64_t>(batch_rows.size() - matched);
-      std::fill(keep.begin(), keep.end(), 0u);
-      for (size_t m = 0; m < matched; ++m) {
-        keep[sel.indices[m]] = 1u;
-      }
-    }
-
-    for (size_t r = 0; r < batch_rows.size(); ++r) {
-      if (keep[r] == 0u) {
-        continue;
-      }
-      const Value& col_val = (indexed_col_idx_ < batch_rows[r].size())
-                                 ? batch_rows[r][indexed_col_idx_]
-                                 : Value::Null();
-      const bool row_null = query_is_null || col_val.IsNull() ||
-                            col_val.Type().id != TypeId::TEXT;
-      double sim = 0.0;
-      if (!row_null) {
-        sim = trigram_query::ComputeTrigramSimilarity(col_val.GetText(),
-                                                      query_text);
-      }
-
-      if (min_threshold.has_value()) {
-        if (row_null || std::isnan(*min_threshold)) {
-          continue;
-        }
-        const bool ok = threshold_inclusive ? (sim >= *min_threshold)
-                                            : (sim > *min_threshold);
-        if (!ok) {
-          continue;
-        }
-      }
-
-      ResultRow out_row;
-      out_row.sim_is_null = row_null;
-      out_row.similarity = sim;
-      out_row.logical_pk = std::move(batch_pks[r]);
-      out_row.projected_vals.reserve(projected_col_indices_.size());
-      for (uint32_t col_idx : projected_col_indices_) {
-        out_row.projected_vals.push_back(batch_rows[r][col_idx]);
-      }
-      accepted.push_back(std::move(out_row));
-    }
-
-    batch_rows.clear();
-    batch_pks.clear();
-    return Status::Ok();
-  };
-
-  uint64_t scanned = 0;
-  for (; iter->Valid(); iter->Next()) {
-    if ((++scanned & 0xFFu) == 0u && exec_ctx_ != nullptr) {
-      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-    const std::string_view key = iter->LogicalKey();
-    if (!key.starts_with(tbl_prefix)) {
-      break;
-    }
-    auto row_res = DecodeTableRow(*table_, iter->Value(), full_schema_types_,
-                                  all_col_indices_);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-    batch_pks.emplace_back(key.substr(tbl_prefix.size()));
-    batch_rows.push_back(std::move(row_res).value());
-    if (batch_rows.size() >= kStandardVectorSize) {
-      if (Status st = flush_batch(); !st.ok()) {
-        return st;
-      }
-    }
-  }
-  if (!iter->status().ok()) {
-    return iter->status();
-  }
-  if (Status st = flush_batch(); !st.ok()) {
-    return st;
+        return Status::Ok();
+      });
+  if (!scan_st.ok()) {
+    return scan_st;
   }
 
   if (is_topk) {
-    const uint64_t need = SaturatingAddU64(limit_, offset_);
-    if (accepted.size() > need) {
-      std::partial_sort(accepted.begin(),
-                        accepted.begin() + static_cast<ptrdiff_t>(need),
-                        accepted.end(), ResultRowBetter);
-      accepted.resize(static_cast<size_t>(need));
-    } else {
-      std::sort(accepted.begin(), accepted.end(), ResultRowBetter);
-    }
-
-    if (offset_ >= accepted.size()) {
-      accepted.clear();
-    } else if (offset_ > 0) {
-      accepted.erase(accepted.begin(),
-                     accepted.begin() + static_cast<ptrdiff_t>(offset_));
-    }
-    if (accepted.size() > limit_) {
-      accepted.resize(static_cast<size_t>(limit_));
-    }
+    sidecar_scan::FinalizeTopKResults(&accepted, limit_, offset_,
+                                      ResultRowBetter);
   }
 
   results_ = std::move(accepted);
@@ -539,19 +264,13 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
   const TrigramIndexSpec* tri_ptr = index_.SpecAs<TrigramIndexSpec>();
   const TrigramIndexSpec spec =
       (tri_ptr != nullptr) ? *tri_ptr : TrigramIndexSpec{};
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-  const std::string tbl_upper = KeyCodec::PrefixUpperBound(tbl_prefix);
 
-  // Under `SERIALIZABLE`, acquire a prefix SIRead lock so concurrent inserts
-  // of matching rows are detected cleanly as SSI conflicts.
-  if (txn_->isolation_level() == IsolationLevel::SERIALIZABLE) {
-    if (Status ssi_st = txn_->RecordSsiReadRange(tbl_prefix, tbl_upper);
-        !ssi_st.ok()) {
-      return ssi_st;
-    }
+  auto prefix_res = sidecar_scan::PrepareSidecarScanPrefix(
+      *txn_, *table_, /*record_ssi_if_serializable=*/true);
+  if (!prefix_res.ok()) {
+    return prefix_res.status();
   }
+  const auto& prefix = prefix_res.value();
 
   // Evaluate all runtime pattern atoms, pre-checking regex syntax via RE2
   // (falling back cleanly to exact scan on invalid regex so `2201B` preserves
@@ -569,7 +288,8 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
       if (atom.pattern_expr == nullptr) {
         return ExecuteExactFallbackPattern();
       }
-      auto val_res = EvalScalarOnce(*atom.pattern_expr, exec_ctx_);
+      auto val_res =
+          sidecar_scan::EvalScalarOnce(*atom.pattern_expr, exec_ctx_);
       if (!val_res.ok()) {
         return val_res.status();
       }
@@ -632,81 +352,52 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
     return Status::Ok();
   }
 
-  if (eff_storage_id != table_->effective_storage_id()) {
+  if (prefix.is_historical_generation) {
     return ExecuteExactFallbackPattern();
   }
 
   TextIndexManager* tim =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.text_index_manager : nullptr;
-  if (tim == nullptr) {
-    return ExecuteExactFallbackPattern();
-  }
-
-  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.trigram_catchup_timeout_ms
                                   : kDefaultTrigramCatchupTimeoutMs;
   const SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
 
-  auto caught_up_res =
-      tim->WaitForVisibleTs(index_.index_id, expected_artifact_id,
-                            txn_->read_ts(), timeout_ms, activity, nullptr);
-  if (!caught_up_res.ok()) {
-    return caught_up_res.status();
+  auto tidx_res = sidecar_scan::TryCatchUpSidecar<TextIndexManager, TextIndex>(
+      tim, index_.index_id, index_.sidecar_artifact_id, txn_->read_ts(),
+      timeout_ms, activity);
+  if (!tidx_res.ok()) {
+    return tidx_res.status();
   }
-  if (!caught_up_res.value()) {
-    return ExecuteExactFallbackPattern();
-  }
-
-  auto tidx = tim->GetIndex(index_.index_id);
-  if (tidx == nullptr || !tidx->IsTrigram() ||
-      tidx->artifact_id() != expected_artifact_id) {
+  auto tidx = std::move(tidx_res).value();
+  if (tidx == nullptr || !tidx->IsTrigram()) {
     return ExecuteExactFallbackPattern();
   }
 
   // Build O(W) Read-Your-Own-Writes overlay only when this transaction wrote
-  // to the table.
+  // to the table, decoding strictly `indexed_col_idx_`.
   TextDeltaPkSet ryow_superseded_pks;
   std::vector<std::string> ryow_matched_pks;
+  const uint32_t ryow_decode_cols[1] = {indexed_col_idx_};
 
-  auto has_writes_res = txn_->HasWritesInPrefix(tbl_prefix);
-  if (!has_writes_res.ok()) {
-    return has_writes_res.status();
-  }
-  if (has_writes_res.value()) {
-    auto wb_iter = txn_->NewCommittedDataIterator(tbl_prefix, tbl_upper);
-    for (; wb_iter->Valid(); wb_iter->Next()) {
-      const std::string_view key = wb_iter->Key();
-      if (!key.starts_with(tbl_prefix)) {
-        break;
-      }
-      std::string pk(key.substr(tbl_prefix.size()));
-      ryow_superseded_pks.insert(pk);
-
-      const WriteEntry& entry = wb_iter->Entry();
-      if (entry.is_delete) {
-        continue;
-      }
-      auto row_res =
-          DecodeTableRow(*table_, entry.value, full_schema_types_,
-                         std::span<const uint32_t>(&indexed_col_idx_, 1u));
-      if (!row_res.ok()) {
-        return row_res.status();
-      }
-      const Value& cell = row_res.value()[0];
-      if (cell.IsNull() || cell.Type().id != TypeId::TEXT) {
-        continue;
-      }
-      const auto tok_doc = trigram_query::ExtractTrigramDocument(
-          cell.GetText(), spec.gram_size, spec.cjk_bigram);
-      if (trigram_query::MatchesTrigramDnf(tok_doc, combined_dnf)) {
-        ryow_matched_pks.push_back(std::move(pk));
-      }
-    }
-    if (!wb_iter->status().ok()) {
-      return wb_iter->status();
-    }
+  if (Status ryow_st = sidecar_scan::ScanUncommittedTableRows(
+          *txn_, *table_, prefix.tbl_prefix, prefix.tbl_upper,
+          full_schema_types_, ryow_decode_cols, &ryow_superseded_pks,
+          [&](std::string&& pk, std::vector<Value>&& row_vals) -> Status {
+            const Value& cell = row_vals[0];
+            if (cell.IsNull() || cell.Type().id != TypeId::TEXT) {
+              return Status::Ok();
+            }
+            const auto tok_doc = trigram_query::ExtractTrigramDocument(
+                cell.GetText(), spec.gram_size, spec.cjk_bigram);
+            if (trigram_query::MatchesTrigramDnf(tok_doc, combined_dnf)) {
+              ryow_matched_pks.push_back(std::move(pk));
+            }
+            return Status::Ok();
+          });
+      !ryow_st.ok()) {
+    return ryow_st;
   }
 
   TrigramIndexSearchSnapshot snap;
@@ -730,7 +421,8 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
     ++delta_scanned_;
   }
   if (!verify_batch.empty()) {
-    if (Status st = VerifyCandidateBatch(tbl_prefix, verify_batch, &accepted);
+    if (Status st =
+            VerifyCandidateBatch(prefix.tbl_prefix, verify_batch, &accepted);
         !st.ok()) {
       return st;
     }
@@ -761,7 +453,8 @@ Status PhysicalTrigramIndexScan::ExecutePatternSearch() {
       verify_batch.emplace_back(std::string(c.logical_pk), 0.0);
     }
     if (!verify_batch.empty()) {
-      if (Status st = VerifyCandidateBatch(tbl_prefix, verify_batch, &accepted);
+      if (Status st =
+              VerifyCandidateBatch(prefix.tbl_prefix, verify_batch, &accepted);
           !st.ok()) {
         return st;
       }
@@ -785,7 +478,7 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
                                           std::nullopt, true);
   }
 
-  auto q_res = EvalScalarOnce(*query_expr_, exec_ctx_);
+  auto q_res = sidecar_scan::EvalScalarOnce(*query_expr_, exec_ctx_);
   if (!q_res.ok()) {
     return q_res.status();
   }
@@ -793,7 +486,7 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
 
   std::optional<double> min_threshold;
   if (threshold_expr_ != nullptr) {
-    auto t_res = EvalScalarOnce(*threshold_expr_, exec_ctx_);
+    auto t_res = sidecar_scan::EvalScalarOnce(*threshold_expr_, exec_ctx_);
     if (!t_res.ok()) {
       return t_res.status();
     }
@@ -849,52 +542,34 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
                                           min_threshold, threshold_inclusive_);
   }
 
-  const uint32_t eff_storage_id =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(eff_storage_id);
-  const std::string tbl_upper = KeyCodec::PrefixUpperBound(tbl_prefix);
-
-  if (txn_->isolation_level() == IsolationLevel::SERIALIZABLE) {
-    if (Status ssi_st = txn_->RecordSsiReadRange(tbl_prefix, tbl_upper);
-        !ssi_st.ok()) {
-      return ssi_st;
-    }
+  auto prefix_res = sidecar_scan::PrepareSidecarScanPrefix(
+      *txn_, *table_, /*record_ssi_if_serializable=*/true);
+  if (!prefix_res.ok()) {
+    return prefix_res.status();
   }
+  const auto& prefix = prefix_res.value();
 
-  if (eff_storage_id != table_->effective_storage_id() ||
-      spec.gram_size != 3u) {
+  if (prefix.is_historical_generation || spec.gram_size != 3u) {
     return ExecuteExactFallbackSimilarity(/*query_is_null=*/false, qtext,
                                           min_threshold, threshold_inclusive_);
   }
 
   TextIndexManager* tim =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.text_index_manager : nullptr;
-  if (tim == nullptr) {
-    return ExecuteExactFallbackSimilarity(/*query_is_null=*/false, qtext,
-                                          min_threshold, threshold_inclusive_);
-  }
-
-  const uint64_t expected_artifact_id = index_.sidecar_artifact_id;
   const uint64_t timeout_ms = (exec_ctx_ != nullptr)
                                   ? exec_ctx_->config.trigram_catchup_timeout_ms
                                   : kDefaultTrigramCatchupTimeoutMs;
   const SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
 
-  auto caught_up_res =
-      tim->WaitForVisibleTs(index_.index_id, expected_artifact_id,
-                            txn_->read_ts(), timeout_ms, activity, nullptr);
-  if (!caught_up_res.ok()) {
-    return caught_up_res.status();
+  auto tidx_res = sidecar_scan::TryCatchUpSidecar<TextIndexManager, TextIndex>(
+      tim, index_.index_id, index_.sidecar_artifact_id, txn_->read_ts(),
+      timeout_ms, activity);
+  if (!tidx_res.ok()) {
+    return tidx_res.status();
   }
-  if (!caught_up_res.value()) {
-    return ExecuteExactFallbackSimilarity(/*query_is_null=*/false, qtext,
-                                          min_threshold, threshold_inclusive_);
-  }
-
-  auto tidx = tim->GetIndex(index_.index_id);
-  if (tidx == nullptr || !tidx->IsTrigram() ||
-      tidx->artifact_id() != expected_artifact_id) {
+  auto tidx = std::move(tidx_res).value();
+  if (tidx == nullptr || !tidx->IsTrigram()) {
     return ExecuteExactFallbackSimilarity(/*query_is_null=*/false, qtext,
                                           min_threshold, threshold_inclusive_);
   }
@@ -905,46 +580,27 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
 
   TextDeltaPkSet ryow_superseded_pks;
   std::vector<std::pair<std::string, double>> ryow_matches;
+  const uint32_t ryow_decode_cols[1] = {indexed_col_idx_};
 
-  auto has_writes_res = txn_->HasWritesInPrefix(tbl_prefix);
-  if (!has_writes_res.ok()) {
-    return has_writes_res.status();
-  }
-  if (has_writes_res.value()) {
-    auto wb_iter = txn_->NewCommittedDataIterator(tbl_prefix, tbl_upper);
-    for (; wb_iter->Valid(); wb_iter->Next()) {
-      const std::string_view key = wb_iter->Key();
-      if (!key.starts_with(tbl_prefix)) {
-        break;
-      }
-      std::string pk(key.substr(tbl_prefix.size()));
-      ryow_superseded_pks.insert(pk);
-
-      const WriteEntry& entry = wb_iter->Entry();
-      if (entry.is_delete) {
-        continue;
-      }
-      auto row_res =
-          DecodeTableRow(*table_, entry.value, full_schema_types_,
-                         std::span<const uint32_t>(&indexed_col_idx_, 1u));
-      if (!row_res.ok()) {
-        return row_res.status();
-      }
-      const Value& cell = row_res.value()[0];
-      if (cell.IsNull() || cell.Type().id != TypeId::TEXT) {
-        continue;
-      }
-      const double sim =
-          trigram_query::ComputeTrigramSimilarity(cell.GetText(), qtext);
-      const bool ok =
-          eff_inclusive ? (sim >= eff_min_sim) : (sim > eff_min_sim);
-      if (ok) {
-        ryow_matches.emplace_back(std::move(pk), sim);
-      }
-    }
-    if (!wb_iter->status().ok()) {
-      return wb_iter->status();
-    }
+  if (Status ryow_st = sidecar_scan::ScanUncommittedTableRows(
+          *txn_, *table_, prefix.tbl_prefix, prefix.tbl_upper,
+          full_schema_types_, ryow_decode_cols, &ryow_superseded_pks,
+          [&](std::string&& pk, std::vector<Value>&& row_vals) -> Status {
+            const Value& cell = row_vals[0];
+            if (cell.IsNull() || cell.Type().id != TypeId::TEXT) {
+              return Status::Ok();
+            }
+            const double sim =
+                trigram_query::ComputeTrigramSimilarity(cell.GetText(), qtext);
+            const bool ok =
+                eff_inclusive ? (sim >= eff_min_sim) : (sim > eff_min_sim);
+            if (ok) {
+              ryow_matches.emplace_back(std::move(pk), sim);
+            }
+            return Status::Ok();
+          });
+      !ryow_st.ok()) {
+    return ryow_st;
   }
 
   TrigramIndexSearchSnapshot snap;
@@ -957,8 +613,9 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
                                           min_threshold, threshold_inclusive_);
   }
 
-  const uint64_t need = is_topk ? SaturatingAddU64(limit_, offset_)
-                                : std::numeric_limits<uint64_t>::max();
+  const uint64_t need = is_topk
+                            ? sidecar_scan::SaturatingAddU64(limit_, offset_)
+                            : std::numeric_limits<uint64_t>::max();
   std::vector<ResultRow> accepted;
   if (is_topk) {
     accepted.reserve(static_cast<size_t>(std::min<uint64_t>(need, 4096u)));
@@ -975,7 +632,8 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
     ++delta_scanned_;
   }
   if (!verify_batch.empty()) {
-    if (Status st = VerifyCandidateBatch(tbl_prefix, verify_batch, &accepted);
+    if (Status st =
+            VerifyCandidateBatch(prefix.tbl_prefix, verify_batch, &accepted);
         !st.ok()) {
       return st;
     }
@@ -997,7 +655,7 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
                      accepted.end(), ResultRowBetter);
     accepted.resize(static_cast<size_t>(need));
     cursor.UpdateMinSimilarityThreshold(
-        accepted[static_cast<size_t>(need - 1u)].similarity);
+        accepted[static_cast<size_t>(need - 1u)].metric);
   };
   update_wand_threshold();
 
@@ -1019,7 +677,8 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
       verify_batch.emplace_back(std::string(c.logical_pk), c.score);
     }
     if (!verify_batch.empty()) {
-      if (Status st = VerifyCandidateBatch(tbl_prefix, verify_batch, &accepted);
+      if (Status st =
+              VerifyCandidateBatch(prefix.tbl_prefix, verify_batch, &accepted);
           !st.ok()) {
         return st;
       }
@@ -1040,24 +699,8 @@ Status PhysicalTrigramIndexScan::ExecuteSimilaritySearch() {
   }
 
   if (is_topk) {
-    if (accepted.size() > need) {
-      std::partial_sort(accepted.begin(),
-                        accepted.begin() + static_cast<ptrdiff_t>(need),
-                        accepted.end(), ResultRowBetter);
-      accepted.resize(static_cast<size_t>(need));
-    } else {
-      std::sort(accepted.begin(), accepted.end(), ResultRowBetter);
-    }
-
-    if (offset_ >= accepted.size()) {
-      accepted.clear();
-    } else if (offset_ > 0) {
-      accepted.erase(accepted.begin(),
-                     accepted.begin() + static_cast<ptrdiff_t>(offset_));
-    }
-    if (accepted.size() > limit_) {
-      accepted.resize(static_cast<size_t>(limit_));
-    }
+    sidecar_scan::FinalizeTopKResults(&accepted, limit_, offset_,
+                                      ResultRowBetter);
   }
 
   results_ = std::move(accepted);
@@ -1076,6 +719,11 @@ Status PhysicalTrigramIndexScan::ExecuteSearch() {
 }
 
 Result<SourceResult> PhysicalTrigramIndexScan::GetData(DataChunk* chunk) {
+  if (chunk == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalTrigramIndexScan::GetData null chunk");
+  }
+
   if (!executed_) {
     executed_ = true;
     Status st = ExecuteSearch();
@@ -1085,36 +733,13 @@ Result<SourceResult> PhysicalTrigramIndexScan::GetData(DataChunk* chunk) {
     }
   }
 
-  if (emit_pos_ >= results_.size()) {
+  const SourceResult res = sidecar_scan::EmitSidecarResultBatch<ResultRow>(
+      results_, output_types_, projected_col_indices_, emit_similarity_col_,
+      &emit_pos_, chunk);
+  if (res == SourceResult::FINISHED) {
     FlushTelemetry();
-    chunk->Reset();
-    return SourceResult::FINISHED;
   }
-
-  const size_t remaining = results_.size() - emit_pos_;
-  const size_t n = std::min(remaining, kStandardVectorSize);
-
-  chunk->Reset();
-  if (!output_types_.empty()) {
-    chunk->Initialize(output_types_, n);
-    for (size_t i = 0; i < n; ++i) {
-      const ResultRow& r = results_[emit_pos_ + i];
-      for (size_t c = 0; c < projected_col_indices_.size(); ++c) {
-        chunk->data(c).SetValue(i, r.projected_vals[c]);
-      }
-      if (emit_similarity_col_) {
-        const size_t sim_col = projected_col_indices_.size();
-        if (r.sim_is_null) {
-          chunk->data(sim_col).SetValue(i, Value::Null());
-        } else {
-          chunk->data(sim_col).SetValue(i, Value::MakeFloat8(r.similarity));
-        }
-      }
-    }
-  }
-  chunk->SetCardinality(n);
-  emit_pos_ += n;
-  return SourceResult::HAVE_MORE_OUTPUT;
+  return res;
 }
 
 void PhysicalTrigramIndexScan::FlushTelemetry() noexcept {

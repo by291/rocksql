@@ -2451,6 +2451,68 @@ def main() -> int:
             "(zero retired triplicated sidecar DDL/drop/backfill symbols across src/)"
         )
 
+    # 3h. SidecarScanHelper Compile-Firewall (`src/execution/operators/`):
+    #     - `execution/operators/sidecar_scan_helper.hpp` is strictly private to
+    #       its own `.cpp` and the three sidecar scan operator `.cpp` TUs
+    #       (`vector_index_scan.cpp`, `bm25_index_scan.cpp`,
+    #       `trigram_index_scan.cpp`) — zero `.hpp` header leaks anywhere under
+    #       `src/`.
+    #     - `execution/operators/sidecar_scan_helper.{hpp,cpp}` MUST have zero
+    #       direct or transitive includes from sidecar engine or frontend/server
+    #       modules (`vector_index`, `text_index`, `columnar`, `server`, `ddl`,
+    #       `parser`, `binder`, `optimizer`) and zero `<rocksdb/...>` includes.
+    sidecar_helper_hdr = "execution/operators/sidecar_scan_helper.hpp"
+    sidecar_helper_allowed = {
+        "execution/operators/sidecar_scan_helper.cpp",
+        "execution/operators/vector_index_scan.cpp",
+        "execution/operators/bm25_index_scan.cpp",
+        "execution/operators/trigram_index_scan.cpp",
+    }
+    sidecar_helper_privacy_leaks = sorted(
+        rel
+        for rel, incs in direct_local.items()
+        if sidecar_helper_hdr in incs and rel not in sidecar_helper_allowed
+    )
+    sidecar_helper_forbidden_mods = {
+        "vector_index",
+        "text_index",
+        "columnar",
+        "server",
+        "ddl",
+        "parser",
+        "binder",
+        "optimizer",
+    }
+    sidecar_helper_dep_leaks: list[str] = []
+    for rel in (
+        "execution/operators/sidecar_scan_helper.hpp",
+        "execution/operators/sidecar_scan_helper.cpp",
+    ):
+        for inc in sorted(memo_local.get(rel, set())):
+            if module_of(inc) in sidecar_helper_forbidden_mods:
+                sidecar_helper_dep_leaks.append(f"{rel} -> {inc}")
+        for sys_inc in sorted(memo_sys.get(rel, set())):
+            if sys_inc.startswith("rocksdb/"):
+                sidecar_helper_dep_leaks.append(f"{rel} -> <{sys_inc}>")
+
+    if sidecar_helper_privacy_leaks or sidecar_helper_dep_leaks:
+        failures.append(
+            "SidecarScanHelper firewall (Rule 3h) violations: "
+            f"privacy_leaks={sidecar_helper_privacy_leaks}, "
+            f"dep_leaks={sidecar_helper_dep_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3h SidecarScanHelper firewall violations: "
+            f"privacy_leaks={sidecar_helper_privacy_leaks}, "
+            f"dep_leaks={sidecar_helper_dep_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   SidecarScanHelper firewall (Rule 3h) enforced "
+            "(private to the 3 sidecar scan .cpp TUs; zero vector_index/"
+            "text_index/columnar/rocksdb leaks)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
