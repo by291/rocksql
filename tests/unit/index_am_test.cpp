@@ -29,7 +29,7 @@ namespace {
 
 TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   const auto all = AllIndexAmDescriptors();
-  ASSERT_EQ(all.size(), 4u);
+  ASSERT_EQ(all.size(), 5u);
 
   EXPECT_EQ(all[0].method, IndexAccessMethod::BTREE);
   EXPECT_EQ(all[0].sql_name, "btree");
@@ -74,6 +74,17 @@ TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   EXPECT_FALSE(all[3].supports_opclass);
   EXPECT_EQ(all[3].min_key_columns, 1u);
   EXPECT_EQ(all[3].max_key_columns, 1u);
+
+  EXPECT_EQ(all[4].method, IndexAccessMethod::GRAPH);
+  EXPECT_EQ(all[4].sql_name, "graph");
+  EXPECT_EQ(all[4].pg_am_oid, kGraphAmOid);
+  EXPECT_EQ(all[4].sidecar_kind, SidecarKind::GRAPH_INDEX);
+  EXPECT_FALSE(all[4].supports_unique);
+  EXPECT_FALSE(all[4].supports_ordering);
+  EXPECT_TRUE(all[4].supports_with_options);
+  EXPECT_FALSE(all[4].supports_opclass);
+  EXPECT_EQ(all[4].min_key_columns, 2u);
+  EXPECT_EQ(all[4].max_key_columns, 2u);
 }
 
 TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
@@ -83,6 +94,7 @@ TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
   EXPECT_EQ(ParseIndexAccessMethod("Hnsw"), IndexAccessMethod::HNSW);
   EXPECT_EQ(ParseIndexAccessMethod("BM25"), IndexAccessMethod::BM25);
   EXPECT_EQ(ParseIndexAccessMethod("TriGram"), IndexAccessMethod::TRIGRAM);
+  EXPECT_EQ(ParseIndexAccessMethod("Graph"), IndexAccessMethod::GRAPH);
 
   EXPECT_FALSE(ParseIndexAccessMethod("gin").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("ivfflat").has_value());
