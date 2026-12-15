@@ -6,7 +6,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 
 ## Quick Reading Paths
 
-- **New to RockSQL?** Start with [Architecture Overview](./architecture/overview.md), [SQL Reference](./query/sql-reference.md), and the 14 runnable demos in [`examples/README.md`](../examples/README.md).
+- **New to RockSQL?** Start with [Architecture Overview](./architecture/overview.md), [SQL Reference](./query/sql-reference.md), and the 15 runnable demos in [`examples/README.md`](../examples/README.md).
 - **Operating `rocksql-server`?** Read [Configuration & GUCs](./operations/configuration.md), [Observability & Flight Recorder](./operations/observability.md), and [Operational Runbooks](./operations/runbooks.md).
 - **Contributing C++20 code?** Read [Compile Firewalls](./architecture/compile-firewalls.md), [Build System & Testing](./development/testing.md), and [Engineering Conventions & Extension Recipes](./development/conventions.md).
 - **Tuning performance or HTAP isolation?** Read [Memory Governance](./runtime/memory-governance.md), [Cooperative MLFQ Scheduler](./runtime/scheduler.md), [Benchmarking Architecture](./development/benchmarking.md), and [CPU & Query Profiling](./development/profiling.md).
@@ -38,6 +38,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 | [Vector Search & HNSW Indexes](./indexes/vector-hnsw.md) | `VECTOR(dim)` (`1..16000`), NEON/AVX2 SIMD distance kernels, `HnswGraph`, FP16/SQ8/BQ quantization, iterative filtered ANN, `VECTOR_INDEX` budget + cold reload, and 3-way CBO. |
 | [Full-Text BM25 & Jieba Tokenization](./indexes/fulltext-bm25.md) | `USING bm25`, multi-column Okapi BM25F (`@@@`, `bm25_score`, `bm25_snippet`, Hybrid RRF), built-in C++20 Jieba Chinese tokenizer (DAG + HMM + zstd dictionary), `.bm25` segments, and Block-Max WAND. |
 | [Trigram Inverted Indexes](./indexes/trigram-index.md) | `USING trigram`, UTF-8 4-namespace tagged grams + CJK bigrams, DNF extraction for `LIKE`/`ILIKE`/POSIX regex (`~`, `~*`), Leapfrog/Galloping intersection, and WAND Top-K `similarity()`. |
+| [Native CSR/CSC Graph Indexes](./indexes/graph-csr.md) | `USING graph`, polymorphic `INT64`/`UUID`/`TEXT` CSR+CSC segments, `GraphDeltaStore` + RYOW + ephemeral MVCC fallback, all 10 traversal & analytics SQL functions, `rocksql_graph_indexes`, and single-snapshot ACID GraphRAG. |
 
 ### 4. Query Processing (`docs/query/`)
 | Guide | Summary |
