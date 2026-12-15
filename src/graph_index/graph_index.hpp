@@ -263,6 +263,15 @@ class GraphIndex {
   // closes `ChangeStream::Subscription`, and releases all tracked memory.
   void MarkDroppingAndClose() noexcept;
 
+  // Single-flight reload & resync gate wrappers that delegate to
+  // `residency_gate_` and wake `WaitForVisibleTs` waiters immediately on state
+  // transitions.
+  [[nodiscard]] bool TryBeginReload(uint64_t* reload_epoch_out) noexcept;
+  void AbortReloadToEvicted(uint64_t reload_epoch, uint64_t backoff_ns,
+                            std::string err = {}) noexcept;
+  [[nodiscard]] bool TryBeginResync(uint64_t* resync_epoch_out) noexcept;
+  void AbortResyncToEvicted(uint64_t resync_epoch) noexcept;
+
   // Atomically installs a cold-reloaded segment, replayed delta store, and
   // Dekker-fenced subscription iff `!dropping_` and `CompleteReload(epoch)`
   // succeeds. Releases newly reserved bytes and closes `new_sub` on rejection.

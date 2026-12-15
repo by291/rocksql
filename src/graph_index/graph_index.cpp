@@ -911,6 +911,53 @@ void GraphIndex::MarkDroppingAndClose() noexcept {
   NotifyWaiters();
 }
 
+bool GraphIndex::TryBeginReload(uint64_t* reload_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return residency_gate_.TryBeginReload(SteadyNowNs(), reload_epoch_out);
+}
+
+void GraphIndex::AbortReloadToEvicted(uint64_t reload_epoch,
+                                      uint64_t backoff_ns,
+                                      std::string err) noexcept {
+  residency_gate_.AbortReloadToEvicted(reload_epoch, SteadyNowNs(), backoff_ns,
+                                       std::move(err));
+  NotifyWaiters();
+}
+
+bool GraphIndex::TryBeginResync(uint64_t* resync_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!residency_gate_.TryBeginResync(resync_epoch_out)) {
+    return false;
+  }
+  NotifyWaiters();
+  return true;
+}
+
+void GraphIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
+  {
+    std::lock_guard<std::mutex> slk(sync_mu_);
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    residency_gate_.AbortResyncToEvicted(resync_epoch);
+    if (residency_gate_.state() == SidecarResidencyState::EVICTED) {
+      sub_.Close();
+      const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
+      segment_.reset();
+      delta_.Clear(nullptr);
+      published_delta_snap_.reset();
+      published_tombstones_.reset();
+      delta_dirty_ = false;
+      tracked_segment_bytes_ = 0;
+      tracked_delta_bytes_ = 0;
+      ReleaseTrackedBytesLocked(total);
+    }
+  }
+  NotifyWaiters();
+}
+
 bool GraphIndex::InstallReloadedSegment(
     uint64_t reload_epoch, std::shared_ptr<const GraphSegment> new_segment,
     GraphDeltaStore new_delta, uint64_t new_durable_applied_ts,

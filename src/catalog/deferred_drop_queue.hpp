@@ -101,6 +101,12 @@ class DeferredDropQueue {
   [[nodiscard]] uint64_t MaxRetiredArtifactId(
       std::optional<SidecarKind> kind = std::nullopt) const;
 
+  // Collects all currently queued retired sidecar `artifact_id`s for `kind`
+  // so startup orphan sweeps never delete directories still awaiting MVCC-safe
+  // deferred reclamation.
+  [[nodiscard]] std::vector<uint64_t> CollectPendingSidecarArtifacts(
+      SidecarKind kind) const;
+
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;
 

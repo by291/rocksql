@@ -34,6 +34,7 @@
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
 #include "graph_index/graph_index.hpp"
+#include "graph_index/graph_index_manager.hpp"
 #include "graph_index/graph_node_dict.hpp"
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
@@ -1175,6 +1176,26 @@ TEST(GraphCsrTest, GraphIndexLifecycleEvictionCompactionAndRowDecoder) {
   EXPECT_TRUE(gidx.is_dropping());
   EXPECT_EQ(pool.GraphIndexBytes(), 0u);
   fs::remove_all(tmp_dir, ec);
+}
+
+TEST(GraphCsrTest, GraphIndexManagerPathConfigAndEmptyLifecycle) {
+  GraphIndexManagerConfig cfg;
+  cfg.delta_merge_threshold = 1024;
+  cfg.compaction_delete_ratio_threshold = 0.25;
+
+  GraphIndexManager mgr(/*storage=*/nullptr, /*txn_mgr=*/nullptr,
+                        /*catalog=*/nullptr, /*memory_pool=*/nullptr,
+                        /*scheduler=*/nullptr, cfg);
+  EXPECT_EQ(mgr.kind(), SidecarKind::GRAPH_INDEX);
+  EXPECT_EQ(mgr.ActiveCount(), 0u);
+  EXPECT_EQ(mgr.MinDurableAppliedTs(), std::numeric_limits<uint64_t>::max());
+  EXPECT_TRUE(mgr.GetTelemetryRows().empty());
+  EXPECT_TRUE(mgr.RecoverOnOpen().ok());
+  EXPECT_TRUE(mgr.FlushAll().ok());
+  EXPECT_TRUE(
+      mgr.CompactEligible(/*safe_gc_ts=*/0, /*schedule_async=*/false).ok());
+  EXPECT_EQ(mgr.GetIndex(1), nullptr);
+  mgr.Stop();
 }
 
 }  // namespace

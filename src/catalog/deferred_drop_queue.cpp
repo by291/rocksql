@@ -251,6 +251,21 @@ uint64_t DeferredDropQueue::MaxRetiredArtifactId(
   return max_aid;
 }
 
+std::vector<uint64_t> DeferredDropQueue::CollectPendingSidecarArtifacts(
+    SidecarKind kind) const {
+  std::shared_lock<std::shared_mutex> lock(mu_);
+  std::vector<uint64_t> ids;
+  for (const auto& [drop_id, entry] : pending_drops_) {
+    (void)drop_id;
+    for (const RetiredSidecarArtifact& artifact : entry.retired_sidecars) {
+      if (artifact.kind == kind && artifact.artifact_id != 0) {
+        ids.push_back(artifact.artifact_id);
+      }
+    }
+  }
+  return ids;
+}
+
 size_t DeferredDropQueue::PendingCount() const {
   std::shared_lock<std::shared_mutex> lock(mu_);
   return pending_drops_.size();
