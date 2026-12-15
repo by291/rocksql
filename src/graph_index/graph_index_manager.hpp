@@ -197,11 +197,11 @@ class GraphIndexManager final : public SidecarEngine {
 
   [[nodiscard]] Status FlushAll() override;
 
-  // Returns the minimum `durable_applied_ts` across all resident `READY` graph
-  // indexes (or `UINT64_MAX` if none). Intentionally excludes `EVICTED`
-  // indexes so cold indexes never pin `FullHistoryTsLow()` indefinitely
-  // (evicted indexes rebuild cleanly from live snapshot if GC advances past
-  // their on-disk manifest).
+  // Returns the minimum `durable_applied_ts` across all non-dropping,
+  // non-`FAILED` graph indexes (`READY`, `EVICTED`, `RELOADING`, `RESYNCING`),
+  // or `UINT64_MAX` if none. Including `EVICTED` and `RELOADING` indexes pins
+  // RocksDB's `FullHistoryTsLow()` so concurrent `VACUUM` cannot prune the raw
+  // delta tail mid-reload (bounded upstream by `kColumnarGcLagGuardTs`).
   [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept override;
 
   [[nodiscard]] std::vector<GraphIndexTelemetryRow> GetTelemetryRows() const;
@@ -224,6 +224,9 @@ class GraphIndexManager final : public SidecarEngine {
       const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
       uint64_t max_ts) const;
 
+  [[nodiscard]] Status ApplyEventWithCatalogRefresh(
+      const std::shared_ptr<GraphIndex>& idx, const ChangeEvent& ev);
+
   [[nodiscard]] Status SyncOneIndex(const std::shared_ptr<GraphIndex>& idx);
 
   [[nodiscard]] Status RebuildIndexFromCurrentSnapshot(
@@ -235,11 +238,18 @@ class GraphIndexManager final : public SidecarEngine {
 
   // Attempts to reserve `bytes` from `RootMemoryPool::GRAPH_INDEX`, invoking
   // `SelectLruEvictionVictims` and epoch-checked `TryEvictFromMemory` outside
-  // `registry_mu_` when the sub-cap is tight.
+  // `registry_mu_` when the sub-cap is tight. Fails fast without evicting any
+  // healthy sibling when `bytes` cannot fit even after evicting all eligible
+  // candidates.
   [[nodiscard]] bool TryReserveWithLruEviction(uint64_t bytes,
                                                uint32_t exclude_index_id);
 
-  void RegisterIndex(std::shared_ptr<GraphIndex> idx);
+  // Publishes `idx` into `indexes_` ONLY if its `(index_id, table_id,
+  // artifact_id)` has not been concurrently dropped, retired, or superseded by
+  // a newer artifact in `Catalog` / drop tombstones. On rejection, immediately
+  // calls `idx->MarkDroppingAndClose()` so tracked memory and subscriptions are
+  // never leaked.
+  bool RegisterIndexIfLive(std::shared_ptr<GraphIndex> idx);
 
   StorageAccess* storage_ = nullptr;
   TxnManager* txn_mgr_ = nullptr;
@@ -248,8 +258,15 @@ class GraphIndexManager final : public SidecarEngine {
   CooperativeScheduler* scheduler_ = nullptr;
   GraphIndexManagerConfig config_;
 
+  std::shared_ptr<GraphArtifactIoGate> artifact_io_gate_ =
+      std::make_shared<GraphArtifactIoGate>();
+
   mutable std::shared_mutex registry_mu_;
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<GraphIndex>> indexes_;
+  ankerl::unordered_dense::set<uint32_t> dropped_index_ids_;
+  ankerl::unordered_dense::set<uint32_t> dropped_table_ids_;
+  ankerl::unordered_dense::set<uint64_t> retired_artifact_ids_;
+  ankerl::unordered_dense::map<uint32_t, uint64_t> latest_artifact_by_index_;
   std::atomic<size_t> active_index_count_{0};
 
   static constexpr uint64_t kSyncFairKey = 0x47525053594E4301ULL;  // "GRPSYNC1"

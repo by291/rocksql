@@ -275,7 +275,9 @@ GraphIndex::GraphIndex(
     uint64_t initial_gen, uint64_t initial_segment_bytes,
     uint64_t initial_delta_bytes, ChangeStream::Subscription subscription,
     uint64_t initial_min_visible_snapshot_ts,
-    std::optional<GraphDeltaStore> initial_delta, bool start_evicted)
+    std::optional<GraphDeltaStore> initial_delta, bool start_evicted,
+    std::shared_ptr<GraphArtifactIoGate> io_gate, uint64_t initial_node_count,
+    uint64_t initial_live_edge_count, uint64_t initial_deleted_edge_count)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
       artifact_id_(index_entry.sidecar_artifact_id),
@@ -284,6 +286,7 @@ GraphIndex::GraphIndex(
       index_name_(std::move(index_entry.index_name)),
       artifact_dir_(std::move(artifact_dir)),
       memory_pool_(memory_pool),
+      io_gate_(std::move(io_gate)),
       visible_ts_(std::max(initial_durable_applied_ts, initial_visible_ts)),
       durable_applied_ts_(initial_durable_applied_ts),
       active_gen_(initial_gen),
@@ -298,12 +301,16 @@ GraphIndex::GraphIndex(
                  : GraphDeltaStore(schema_, segment_.get())),
       tracked_segment_bytes_(start_evicted ? 0u : initial_segment_bytes),
       tracked_delta_bytes_(start_evicted ? 0u : initial_delta_bytes),
+      last_node_count_(initial_node_count),
+      last_live_edge_count_(initial_live_edge_count),
+      last_deleted_edge_count_(initial_deleted_edge_count),
       sub_(std::move(subscription)) {
   residency_gate_.TouchLru(SteadyNowNs());
 
   if (start_evicted) {
     delta_.Clear(nullptr);
-    (void)residency_gate_.TryMarkEvicted(residency_gate_.current_epoch());
+    // Initialize directly in `EVICTED` without inflating `evict_count_`.
+    residency_gate_.InitializeEvicted();
   } else {
     if (segment_ != nullptr) {
       last_node_count_ = segment_->num_nodes();
@@ -619,6 +626,7 @@ Status GraphIndex::ApplySingleEvent(const ChangeEvent& ev) {
 void GraphIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    bool evicted_on_publish = false;
     if (!dropping_.load(std::memory_order_acquire) &&
         residency_gate_.state() == SidecarResidencyState::READY &&
         delta_dirty_) {
@@ -638,6 +646,7 @@ void GraphIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
                    KV("index_id", index_id_), KV("artifact_id", artifact_id_),
                    KV("delta_bytes", new_delta_bytes));
           EvictSelfUnderLockLocked();
+          evicted_on_publish = true;
         }
       } else if (new_delta_bytes < tracked_delta_bytes_) {
         const uint64_t diff = tracked_delta_bytes_ - new_delta_bytes;
@@ -646,13 +655,31 @@ void GraphIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
       }
     }
 
-    uint64_t cur = visible_ts_.load(std::memory_order_acquire);
-    while (cur < ts &&
-           !visible_ts_.compare_exchange_weak(
-               cur, ts, std::memory_order_release, std::memory_order_relaxed)) {
+    // Do NOT advance `visible_ts_` if the index self-evicted (discarding the
+    // uncheckpointed delta) or is no longer `READY`, so `rocksql_graph_indexes`
+    // accurately reflects lag and cold reload replays the discarded tail.
+    if (!evicted_on_publish && !dropping_.load(std::memory_order_acquire) &&
+        residency_gate_.state() == SidecarResidencyState::READY) {
+      uint64_t cur = visible_ts_.load(std::memory_order_acquire);
+      while (cur < ts && !visible_ts_.compare_exchange_weak(
+                             cur, ts, std::memory_order_release,
+                             std::memory_order_relaxed)) {}
     }
   }
   NotifyWaiters();
+}
+
+void GraphIndex::ClearDeltaForReplay() noexcept {
+  std::unique_lock<std::shared_mutex> lk(mu_);
+  delta_.Clear(segment_.get());
+  published_delta_snap_.reset();
+  published_tombstones_.reset();
+  delta_dirty_ = false;
+  if (tracked_delta_bytes_ > 0) {
+    const uint64_t old_delta = tracked_delta_bytes_;
+    tracked_delta_bytes_ = 0;
+    ReleaseTrackedBytesLocked(old_delta);
+  }
 }
 
 bool GraphIndex::NeedsCompaction(size_t delta_merge_threshold,
@@ -765,7 +792,17 @@ Status GraphIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   const uint64_t new_min_visible = std::max(cur_min_visible, effective_gc_ts);
 
   // Phase 3: Durably persist `seg_<next_gen>.graph` + atomic `manifest.bin`
-  // BEFORE swapping in memory or unlinking `seg_<old_gen>.graph`.
+  // BEFORE swapping in memory or unlinking `seg_<old_gen>.graph`. Hold a
+  // `GraphArtifactIoGate` write guard so concurrent `DROP` + `VACUUM`
+  // reclamation can never race with disk writes and leave an orphan directory.
+  GraphArtifactIoGate::ScopedWriteGuard io_guard;
+  if (io_gate_ != nullptr) {
+    io_guard = io_gate_->TryBeginWrite(artifact_id_);
+    if (!io_guard || dropping_.load(std::memory_order_acquire)) {
+      return Status::Ok();
+    }
+  }
+
   const uint64_t next_gen = old_gen + 1u;
   const auto new_seg_path =
       graph_format::SegmentFilePath(artifact_dir_, next_gen);
@@ -1018,10 +1055,10 @@ bool GraphIndex::InstallResyncedSegment(
     uint64_t new_durable_applied_ts, uint64_t new_gen,
     uint64_t new_tracked_bytes, ChangeStream::Subscription new_sub,
     uint64_t new_min_visible_snapshot_ts) {
-  std::lock_guard<std::mutex> slk(sync_mu_);
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (dropping_.load(std::memory_order_acquire)) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        !residency_gate_.CompleteResync(resync_epoch)) {
       new_sub.Close();
       if (memory_pool_ != nullptr && new_tracked_bytes > 0) {
         memory_pool_->ReleaseGraphIndex(new_tracked_bytes);
@@ -1061,7 +1098,6 @@ bool GraphIndex::InstallResyncedSegment(
                std::memory_order_relaxed)) {}
 
     residency_gate_.TouchLru(SteadyNowNs());
-    residency_gate_.CompleteResync(resync_epoch);
   }
   NotifyWaiters();
   return true;
@@ -1069,7 +1105,16 @@ bool GraphIndex::InstallResyncedSegment(
 
 void GraphIndex::RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
                               GraphEdgeRowDecoder new_decoder) {
+  if (table == nullptr) {
+    return;
+  }
   std::unique_lock<std::shared_mutex> lk(mu_);
+  // Enforce monotonic schema_version upgrades so a detached cold reload
+  // running against an older table snapshot can never clobber a newer O(1)
+  // `ALTER TABLE` schema back to an older version.
+  if (table_ != nullptr && table->schema_version <= table_->schema_version) {
+    return;
+  }
   table_ = std::move(table);
   decoder_ = std::move(new_decoder);
 }
@@ -1079,14 +1124,20 @@ GraphIndexTelemetryRow GraphIndex::GetTelemetryRow(
   GraphIndexTelemetryRow row;
   row.index_id = index_id_;
   row.index_name = index_name_;
-  row.state =
-      dropping_.load(std::memory_order_acquire)
-          ? std::string("DROPPING")
-          : std::string(SidecarResidencyStateName(residency_gate_.state()));
   row.key_type = std::string(GraphNodeKeyKindName(spec_.key_kind));
   row.directed = spec_.directed;
   row.has_weights = spec_.weight_col_id.has_value();
   row.has_labels = spec_.label_col_id.has_value();
+
+  // Sample residency state, timestamps, segment counts, and tracked bytes
+  // together under `mu_` (strictly following lock order `mu_ ->
+  // residency_gate_.mu_`) so concurrent eviction/reload never produces a torn
+  // telemetry row.
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  row.state =
+      dropping_.load(std::memory_order_acquire)
+          ? std::string("DROPPING")
+          : std::string(SidecarResidencyStateName(residency_gate_.state()));
   row.segment_gen = active_gen_.load(std::memory_order_acquire);
   row.applied_ts = visible_ts_.load(std::memory_order_acquire);
   row.durable_applied_ts = durable_applied_ts_.load(std::memory_order_acquire);
@@ -1097,7 +1148,6 @@ GraphIndexTelemetryRow GraphIndex::GetTelemetryRow(
   row.reload_count = residency_gate_.reload_count();
   row.last_error = residency_gate_.last_error();
 
-  std::shared_lock<std::shared_mutex> lk(mu_);
   if (table_ != nullptr) {
     row.schema_name = table_->schema_name;
     row.table_name = table_->table_name;

@@ -2855,8 +2855,11 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
     });
 
     std::thread vacuum_flusher([&]() {
+      int32_t flush_seq = 0;
       while (!pipe_broken.load(std::memory_order_acquire)) {
-        (void)db->RunVacuum();
+        if (db->RunVacuum().ok()) {
+          emit(CommittedGraphOp{4, ++flush_seq});
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
       }
     });
@@ -2884,15 +2887,17 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
   std::set<int32_t> acked_inserts;
   std::set<int32_t> acked_deletes;
   size_t total_updates = 0;
+  size_t total_flushes = 0;
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(60);
   while (acked_inserts.size() < 12u || total_updates < 12u ||
-         acked_deletes.size() < 12u || !acked_inserts.contains(kAnchorEdgeId)) {
+         acked_deletes.size() < 12u || total_flushes < 1u ||
+         !acked_inserts.contains(kAnchorEdgeId)) {
     ASSERT_LT(std::chrono::steady_clock::now(), deadline)
-        << "Timed out waiting for concurrent graph DML ops: ins="
+        << "Timed out waiting for concurrent graph DML/flush ops: ins="
         << acked_inserts.size() << " upd=" << total_updates
-        << " del=" << acked_deletes.size();
+        << " del=" << acked_deletes.size() << " flushes=" << total_flushes;
 
     CommittedGraphOp op{};
     const PipeReadStatus st =
@@ -2904,6 +2909,8 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
       ++total_updates;
     } else if (op.kind == 3) {
       acked_deletes.insert(op.edge_id);
+    } else if (op.kind == 4) {
+      ++total_flushes;
     }
   }
 

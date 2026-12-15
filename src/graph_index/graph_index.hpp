@@ -45,6 +45,8 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
@@ -114,6 +116,111 @@ class GraphEdgeRowDecoder {
   std::optional<uint32_t> label_slot_;
 };
 
+// Coordinates per-artifact on-disk segment/manifest writers against
+// `DeferredDropQueue` artifact directory reclamation (`ReclaimRetiredArtifact`).
+// Once an artifact ID is marked retired, no new disk writer can begin and
+// `MarkRetiredAndWait` blocks until all in-flight writers finish, preventing a
+// racing compaction, reload, or rebuild from re-creating `g_<artifact_id>/`
+// after `std::filesystem::remove_all`.
+class GraphArtifactIoGate {
+ public:
+  class ScopedWriteGuard {
+   public:
+    ScopedWriteGuard() = default;
+    ScopedWriteGuard(GraphArtifactIoGate* gate, uint64_t artifact_id) noexcept
+        : gate_(gate), artifact_id_(artifact_id) {}
+    ~ScopedWriteGuard() noexcept { Reset(); }
+
+    ScopedWriteGuard(const ScopedWriteGuard&) = delete;
+    ScopedWriteGuard& operator=(const ScopedWriteGuard&) = delete;
+    ScopedWriteGuard(ScopedWriteGuard&& other) noexcept
+        : gate_(other.gate_), artifact_id_(other.artifact_id_) {
+      other.gate_ = nullptr;
+      other.artifact_id_ = 0;
+    }
+    ScopedWriteGuard& operator=(ScopedWriteGuard&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        gate_ = other.gate_;
+        artifact_id_ = other.artifact_id_;
+        other.gate_ = nullptr;
+        other.artifact_id_ = 0;
+      }
+      return *this;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+      return gate_ != nullptr;
+    }
+
+    void Reset() noexcept {
+      if (gate_ != nullptr) {
+        gate_->EndWrite(artifact_id_);
+        gate_ = nullptr;
+        artifact_id_ = 0;
+      }
+    }
+
+   private:
+    GraphArtifactIoGate* gate_ = nullptr;
+    uint64_t artifact_id_ = 0;
+  };
+
+  [[nodiscard]] ScopedWriteGuard TryBeginWrite(uint64_t artifact_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (retired_.contains(artifact_id)) {
+      return ScopedWriteGuard{};
+    }
+    ++active_writers_[artifact_id];
+    return ScopedWriteGuard(this, artifact_id);
+  }
+
+  void MarkRetired(uint64_t artifact_id) {
+    if (artifact_id == 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    retired_.insert(artifact_id);
+  }
+
+  void MarkRetiredAndWait(uint64_t artifact_id) {
+    if (artifact_id == 0) {
+      return;
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    retired_.insert(artifact_id);
+    cv_.wait(lk, [&]() {
+      const auto it = active_writers_.find(artifact_id);
+      return it == active_writers_.end() || it->second == 0;
+    });
+  }
+
+ private:
+  void EndWrite(uint64_t artifact_id) noexcept {
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const auto it = active_writers_.find(artifact_id);
+      if (it != active_writers_.end()) {
+        if (it->second <= 1) {
+          active_writers_.erase(it);
+          notify = true;
+        } else {
+          --it->second;
+        }
+      }
+    }
+    if (notify) {
+      cv_.notify_all();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::unordered_set<uint64_t> retired_;
+  std::unordered_map<uint64_t, uint32_t> active_writers_;
+};
+
 // Runtime owner of one persistent native CSR/CSC graph index.
 class GraphIndex {
  public:
@@ -128,7 +235,11 @@ class GraphIndex {
              ChangeStream::Subscription subscription,
              uint64_t initial_min_visible_snapshot_ts = 0,
              std::optional<GraphDeltaStore> initial_delta = std::nullopt,
-             bool start_evicted = false);
+             bool start_evicted = false,
+             std::shared_ptr<GraphArtifactIoGate> io_gate = nullptr,
+             uint64_t initial_node_count = 0,
+             uint64_t initial_live_edge_count = 0,
+             uint64_t initial_deleted_edge_count = 0);
 
   ~GraphIndex() noexcept;
 
@@ -241,6 +352,12 @@ class GraphIndex {
   // advances `visible_ts_` monotonically to at least `ts`, and wakes waiters.
   void AdvanceVisibleTs(uint64_t ts) noexcept;
 
+  // Discards any buffered delta mutations and resets published delta snapshots
+  // back to the clean base `segment_`, releasing tracked delta memory. Used
+  // when a pre-registration `ChangeStream` drain fails mid-batch and falls back
+  // to clean tail replay.
+  void ClearDeltaForReplay() noexcept;
+
   // Returns `true` iff pending delta mutations or base-segment delete ratio
   // warrants background compaction.
   [[nodiscard]] bool NeedsCompaction(size_t delta_merge_threshold,
@@ -283,15 +400,18 @@ class GraphIndex {
       uint64_t new_min_visible_snapshot_ts);
 
   // Atomically installs a freshly rebuilt segment after `RESYNC_REQUIRED` iff
-  // `!dropping_`. Releases newly reserved bytes and closes `new_sub` if dropped.
+  // `!dropping_` and `residency_gate_.CompleteResync(resync_epoch)` succeeds.
+  // Caller MUST hold `sync_mutex()`. Releases newly reserved bytes and closes
+  // `new_sub` on rejection.
   [[nodiscard]] bool InstallResyncedSegment(
       uint64_t resync_epoch, std::shared_ptr<const GraphSegment> new_segment,
       uint64_t new_durable_applied_ts, uint64_t new_gen,
       uint64_t new_tracked_bytes, ChangeStream::Subscription new_sub,
       uint64_t new_min_visible_snapshot_ts);
 
-  // Refreshes cached table schema & decoder after non-destructive DDL (e.g.,
-  // O(1) `ALTER TABLE ADD/DROP/RENAME COLUMN`).
+  // Refreshes cached table schema & decoder monotonically (ignoring entries
+  // whose `schema_version` is not strictly newer than `table_->schema_version`)
+  // after non-destructive DDL (e.g., O(1) `ALTER TABLE ADD/DROP/RENAME`).
   void RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
                     GraphEdgeRowDecoder new_decoder);
 
@@ -320,6 +440,7 @@ class GraphIndex {
   const std::string index_name_;
   const std::filesystem::path artifact_dir_;
   RootMemoryPool* const memory_pool_ = nullptr;
+  std::shared_ptr<GraphArtifactIoGate> io_gate_;
 
   std::atomic<bool> dropping_{false};
   mutable SidecarResidencyGate residency_gate_;

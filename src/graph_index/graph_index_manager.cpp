@@ -140,22 +140,76 @@ std::vector<std::shared_ptr<GraphIndex>> GraphIndexManager::SnapshotAllIndexes()
   return out;
 }
 
-void GraphIndexManager::RegisterIndex(std::shared_ptr<GraphIndex> idx) {
+bool GraphIndexManager::RegisterIndexIfLive(std::shared_ptr<GraphIndex> idx) {
+  if (idx == nullptr) {
+    return false;
+  }
+
+  // Verify the `(index_id, artifact_id)` still exists in live `Catalog` BEFORE
+  // taking `registry_mu_` (preserving lock order). Any `DROP INDEX` /
+  // `DROP TABLE` / `TRUNCATE` that commits concurrently after this check will
+  // either record a tombstone under `registry_mu_` before we insert (caught
+  // below) or acquire `registry_mu_` after we insert and detach `idx`.
+  if (catalog_ != nullptr) {
+    auto tbl_res = catalog_->GetTableById(idx->table_id());
+    bool still_live = false;
+    if (tbl_res.ok() && tbl_res.value() != nullptr) {
+      for (const IndexCatalogEntry& e : tbl_res.value()->indexes) {
+        if (e.index_id == idx->index_id() && e.IsGraph() &&
+            e.sidecar_artifact_id == idx->artifact_id()) {
+          still_live = true;
+          break;
+        }
+      }
+    }
+    if (!still_live) {
+      idx->MarkDroppingAndClose();
+      return false;
+    }
+  }
+
   std::shared_ptr<GraphIndex> replaced;
+  bool rejected = false;
   {
     std::unique_lock<std::shared_mutex> lk(registry_mu_);
-    auto it = indexes_.find(idx->index_id());
-    if (it != indexes_.end()) {
-      replaced = std::move(it->second);
-      it->second = std::move(idx);
+    const uint32_t iid = idx->index_id();
+    const uint32_t tid = idx->table_id();
+    const uint64_t aid = idx->artifact_id();
+
+    if (dropped_index_ids_.contains(iid) || dropped_table_ids_.contains(tid) ||
+        retired_artifact_ids_.contains(aid)) {
+      rejected = true;
+    } else if (const auto latest_it = latest_artifact_by_index_.find(iid);
+               latest_it != latest_artifact_by_index_.end() &&
+               latest_it->second > aid) {
+      rejected = true;
     } else {
-      indexes_.emplace(idx->index_id(), std::move(idx));
+      auto it = indexes_.find(iid);
+      if (it != indexes_.end()) {
+        if (it->second != nullptr && it->second->artifact_id() > aid) {
+          rejected = true;
+        } else {
+          replaced = std::move(it->second);
+          it->second = std::move(idx);
+          latest_artifact_by_index_[iid] = aid;
+        }
+      } else {
+        indexes_.emplace(iid, std::move(idx));
+        latest_artifact_by_index_[iid] = aid;
+      }
+      active_index_count_.store(indexes_.size(), std::memory_order_release);
     }
-    active_index_count_.store(indexes_.size(), std::memory_order_release);
+  }
+
+  if (rejected) {
+    idx->MarkDroppingAndClose();
+    return false;
   }
   if (replaced != nullptr) {
+    artifact_io_gate_->MarkRetired(replaced->artifact_id());
     replaced->MarkDroppingAndClose();
   }
+  return true;
 }
 
 bool GraphIndexManager::TryReserveWithLruEviction(uint64_t bytes,
@@ -163,6 +217,14 @@ bool GraphIndexManager::TryReserveWithLruEviction(uint64_t bytes,
   if (memory_pool_ == nullptr || bytes == 0) {
     return true;
   }
+
+  // Fast-fail before touching any sibling when `bytes` strictly exceeds the
+  // configured `GRAPH_INDEX` sub-cap.
+  const uint64_t limit = memory_pool_->GraphIndexLimitBytes();
+  if (limit > 0 && bytes > limit) {
+    return false;
+  }
+
   if (memory_pool_->ReserveGraphIndex(bytes)) {
     return true;
   }
@@ -184,6 +246,7 @@ bool GraphIndexManager::TryReserveWithLruEviction(uint64_t bytes,
 
   std::vector<LruEvictionCandidate> candidates;
   candidates.reserve(all.size());
+  uint64_t total_evictable_bytes = 0;
   for (const auto& idx : all) {
     if (idx == nullptr) {
       continue;
@@ -193,6 +256,9 @@ bool GraphIndexManager::TryReserveWithLruEviction(uint64_t bytes,
     const bool evictable = !idx->is_dropping() &&
                            idx->state() == SidecarResidencyState::READY &&
                            bytes_used > 0;
+    if (evictable && idx->index_id() != exclude_index_id) {
+      total_evictable_bytes += bytes_used;
+    }
     candidates.push_back(LruEvictionCandidate{
         .id = idx->index_id(),
         .resident_bytes = bytes_used,
@@ -200,6 +266,16 @@ bool GraphIndexManager::TryReserveWithLruEviction(uint64_t bytes,
         .evictable = evictable,
     });
     info_by_id.emplace(idx->index_id(), CandidateInfo{idx, epoch});
+  }
+
+  // Never evict healthy siblings if even evicting ALL eligible candidates
+  // cannot free enough budget to satisfy `bytes`.
+  if (limit > 0) {
+    const uint64_t cur_used = memory_pool_->GraphIndexBytes();
+    const uint64_t headroom = (limit > cur_used) ? (limit - cur_used) : 0u;
+    if (headroom + total_evictable_bytes < bytes) {
+      return false;
+    }
   }
 
   // Bounded passes: if a selected victim's `sync_mutex()` is busy or its epoch
@@ -557,8 +633,13 @@ Status GraphIndexManager::RecoverOnOpen() {
       const GraphIndexManifest& man = man_res.value();
       const bool meta_ok =
           ManifestMatches(man, artifact_id, item.decoder.schema());
-      const bool history_ok = (man.durable_applied_ts >= recovered_ts) ||
-                              (man.durable_applied_ts + 1u >= history_low);
+      // Reject any on-disk checkpoint ahead of the recovered RocksDB timeline
+      // (e.g., `sync_wal=false` crash where a graph checkpoint was fsynced
+      // beyond the recovered WAL watermark), and require full MVCC history for
+      // any raw delta tail `(durable_applied_ts, recovered_ts]`.
+      const bool history_ok = (man.durable_applied_ts <= recovered_ts) &&
+                              ((man.durable_applied_ts == recovered_ts) ||
+                               (man.durable_applied_ts + 1u >= history_low));
 
       if (meta_ok && history_ok) {
         auto snap_res = graph_format::LoadSegmentFromFile(
@@ -647,6 +728,10 @@ Status GraphIndexManager::RecoverOnOpen() {
       sub.Close();
     }
 
+    const uint64_t init_nodes = seg_ptr->num_nodes();
+    const uint64_t init_live = seg_ptr->live_edge_count();
+    const uint64_t init_del = seg_ptr->deleted_edge_count();
+
     auto gidx = std::make_shared<GraphIndex>(
         item.table, item.index_entry, item.spec, item.decoder, dir,
         memory_pool_, reserved ? seg_ptr : nullptr, durable_ts,
@@ -655,9 +740,10 @@ Status GraphIndexManager::RecoverOnOpen() {
         min_vis_snap_ts,
         reserved ? std::optional<GraphDeltaStore>(std::move(recovered_delta))
                  : std::nullopt,
-        /*start_evicted=*/!reserved);
+        /*start_evicted=*/!reserved, artifact_io_gate_, init_nodes, init_live,
+        init_del);
 
-    RegisterIndex(std::move(gidx));
+    (void)RegisterIndexIfLive(std::move(gidx));
   }
 
   return Status::Ok();
@@ -757,6 +843,9 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
   auto seg_ptr =
       std::make_shared<const GraphSegment>(std::move(loaded.value().segment));
   const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
+  const uint64_t init_nodes = seg_ptr->num_nodes();
+  const uint64_t init_live = seg_ptr->live_edge_count();
+  const uint64_t init_del = seg_ptr->deleted_edge_count();
   const bool reserved =
       TryReserveWithLruEviction(seg_bytes, index_entry.index_id);
   if (!reserved) {
@@ -766,8 +855,9 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
         memory_pool_, nullptr, backfill_read_ts, backfill_read_ts,
         /*initial_gen=*/1u, /*initial_segment_bytes=*/0u,
         /*initial_delta_bytes=*/0u, ChangeStream::Subscription{},
-        backfill_read_ts, std::nullopt, /*start_evicted=*/true);
-    RegisterIndex(std::move(gidx));
+        backfill_read_ts, std::nullopt, /*start_evicted=*/true,
+        artifact_io_gate_, init_nodes, init_live, init_del);
+    (void)RegisterIndexIfLive(std::move(gidx));
     return Status::Ok();
   }
 
@@ -775,11 +865,12 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
       table, index_entry, *spec, std::move(dec_res).value(), dir, memory_pool_,
       seg_ptr, backfill_read_ts, backfill_read_ts, /*initial_gen=*/1u,
       seg_bytes, /*initial_delta_bytes=*/0u, std::move(pre_backfill_sub),
-      backfill_read_ts);
+      backfill_read_ts, std::nullopt, /*start_evicted=*/false,
+      artifact_io_gate_, init_nodes, init_live, init_del);
 
   // Drain any concurrent OLTP DML committed in `(backfill_read_ts, commit_ts]`
   // from `pre_backfill_sub`, falling back to Dekker-fenced RocksDB tail replay
-  // on ring overflow.
+  // on ring overflow or batch decode failure.
   bool need_tail_replay = false;
   ChangeStream* cs =
       (txn_mgr_ != nullptr) ? txn_mgr_->change_stream() : nullptr;
@@ -802,12 +893,20 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == table->table_id &&
               ev.commit_ts > backfill_read_ts) {
-            if (Status st = gidx->ApplySingleEvent(ev); !st.ok()) {
-              return st;
+            if (Status st = ApplyEventWithCatalogRefresh(gidx, ev); !st.ok()) {
+              gidx->ClearDeltaForReplay();
+              need_tail_replay = true;
+              break;
             }
           }
         }
+        if (need_tail_replay) {
+          break;
+        }
         gidx->AdvanceVisibleTs(batch.max_commit_ts);
+      }
+      if (need_tail_replay) {
+        break;
       }
     }
   } else {
@@ -815,22 +914,45 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
   }
 
   if (need_tail_replay && commit_ts > backfill_read_ts) {
+    // Re-fetch latest table schema before tail replay in case an O(1) DDL
+    // committed between backfill snapshot and activation.
+    std::shared_ptr<const TableCatalogEntry> replay_tbl = table;
+    if (catalog_ != nullptr) {
+      if (auto latest = catalog_->GetTableById(table->table_id);
+          latest.ok() && latest.value() != nullptr) {
+        replay_tbl = std::move(latest).value();
+        for (const IndexCatalogEntry& e : replay_tbl->indexes) {
+          if (e.index_id == index_entry.index_id && e.IsGraph() &&
+              e.sidecar_artifact_id == index_entry.sidecar_artifact_id) {
+            if (const auto* sp = e.SpecAs<GraphIndexSpec>(); sp != nullptr) {
+              if (auto d = GraphEdgeRowDecoder::Create(*replay_tbl, e, *sp);
+                  d.ok()) {
+                gidx->RefreshTable(replay_tbl, std::move(d).value());
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
     if (cs != nullptr) {
       std::lock_guard<std::mutex> slk(gidx->sync_mutex());
       gidx->subscription().Close();
       gidx->subscription() = cs->Subscribe({table->table_id});
       const uint64_t tail_end =
           std::max(commit_ts, gidx->subscription().attached_visible_ts());
-      if (Status st = ReplayDeltaTailIntoIndex(gidx, table,
+      if (Status st = ReplayDeltaTailIntoIndex(gidx, replay_tbl,
                                                backfill_read_ts + 1u, tail_end);
           !st.ok()) {
+        gidx->MarkDroppingAndClose();
         return st;
       }
       gidx->AdvanceVisibleTs(tail_end);
     } else {
       if (Status st = ReplayDeltaTailIntoIndex(
-              gidx, table, backfill_read_ts + 1u, commit_ts);
+              gidx, replay_tbl, backfill_read_ts + 1u, commit_ts);
           !st.ok()) {
+        gidx->MarkDroppingAndClose();
         return st;
       }
       gidx->AdvanceVisibleTs(commit_ts);
@@ -842,8 +964,9 @@ Status GraphIndexManager::ActivatePrebuiltIndex(
     gidx->AdvanceVisibleTs(commit_ts);
   }
 
-  RegisterIndex(std::move(gidx));
-  WakeSync();
+  if (RegisterIndexIfLive(std::move(gidx))) {
+    WakeSync();
+  }
   return Status::Ok();
 }
 
@@ -864,6 +987,14 @@ Status GraphIndexManager::OnTableCommitted(
   std::vector<std::shared_ptr<GraphIndex>> to_drop;
   {
     std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    for (const IndexCatalogEntry& idx : table->indexes) {
+      if (idx.IsGraph() && idx.sidecar_artifact_id != 0) {
+        uint64_t& latest = latest_artifact_by_index_[idx.index_id];
+        if (idx.sidecar_artifact_id > latest) {
+          latest = idx.sidecar_artifact_id;
+        }
+      }
+    }
     for (auto it = indexes_.begin(); it != indexes_.end();) {
       const auto& cur = it->second;
       if (cur != nullptr && cur->table_id() == table->table_id) {
@@ -878,6 +1009,10 @@ Status GraphIndexManager::OnTableCommitted(
           }
         }
         if (!keep) {
+          retired_artifact_ids_.insert(cur->artifact_id());
+          if (!live_graph_ids.contains(cur->index_id())) {
+            dropped_index_ids_.insert(cur->index_id());
+          }
           to_drop.push_back(std::move(it->second));
           it = indexes_.erase(it);
           continue;
@@ -888,6 +1023,7 @@ Status GraphIndexManager::OnTableCommitted(
     active_index_count_.store(indexes_.size(), std::memory_order_release);
   }
   for (const auto& d : to_drop) {
+    artifact_io_gate_->MarkRetired(d->artifact_id());
     d->MarkDroppingAndClose();
   }
 
@@ -932,24 +1068,34 @@ Status GraphIndexManager::OnTableCommitted(
 
     const uint64_t artifact_id = idx.sidecar_artifact_id;
     const auto dir = ArtifactDirPath(artifact_id);
-    if (Status st = graph_format::SaveSegmentToFile(
-            graph_format::SegmentFilePath(dir, 1), built.value(), artifact_id,
-            snap_ts);
-        !st.ok()) {
-      sub.Close();
-      return st;
-    }
+    {
+      auto io_guard = artifact_io_gate_->TryBeginWrite(artifact_id);
+      if (!io_guard) {
+        sub.Close();
+        continue;
+      }
+      if (Status st = graph_format::SaveSegmentToFile(
+              graph_format::SegmentFilePath(dir, 1), built.value(), artifact_id,
+              snap_ts);
+          !st.ok()) {
+        sub.Close();
+        return st;
+      }
 
-    const GraphIndexManifest man = MakeManifest(
-        artifact_id, /*active_gen=*/1u, snap_ts, snap_ts, built.value());
-    if (Status st = graph_format::SaveManifest(dir, man); !st.ok()) {
-      sub.Close();
-      return st;
+      const GraphIndexManifest man = MakeManifest(
+          artifact_id, /*active_gen=*/1u, snap_ts, snap_ts, built.value());
+      if (Status st = graph_format::SaveManifest(dir, man); !st.ok()) {
+        sub.Close();
+        return st;
+      }
     }
 
     auto seg_ptr =
         std::make_shared<const GraphSegment>(std::move(built).value());
     const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
+    const uint64_t init_nodes = seg_ptr->num_nodes();
+    const uint64_t init_live = seg_ptr->live_edge_count();
+    const uint64_t init_del = seg_ptr->deleted_edge_count();
     const bool reserved = TryReserveWithLruEviction(seg_bytes, idx.index_id);
     if (!reserved) {
       sub.Close();
@@ -958,8 +1104,9 @@ Status GraphIndexManager::OnTableCommitted(
         table, idx, *spec, std::move(dec_res).value(), dir, memory_pool_,
         reserved ? seg_ptr : nullptr, snap_ts, snap_ts, /*initial_gen=*/1u,
         reserved ? seg_bytes : 0u, /*initial_delta_bytes=*/0u, std::move(sub),
-        snap_ts, std::nullopt, /*start_evicted=*/!reserved);
-    RegisterIndex(std::move(gidx));
+        snap_ts, std::nullopt, /*start_evicted=*/!reserved, artifact_io_gate_,
+        init_nodes, init_live, init_del);
+    (void)RegisterIndexIfLive(std::move(gidx));
   }
 
   return Status::Ok();
@@ -969,14 +1116,19 @@ void GraphIndexManager::OnIndexDropped(uint32_t index_id) {
   std::shared_ptr<GraphIndex> removed;
   {
     std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    dropped_index_ids_.insert(index_id);
     const auto it = indexes_.find(index_id);
     if (it != indexes_.end()) {
+      if (it->second != nullptr) {
+        retired_artifact_ids_.insert(it->second->artifact_id());
+      }
       removed = std::move(it->second);
       indexes_.erase(it);
       active_index_count_.store(indexes_.size(), std::memory_order_release);
     }
   }
   if (removed != nullptr) {
+    artifact_io_gate_->MarkRetired(removed->artifact_id());
     removed->MarkDroppingAndClose();
   }
 }
@@ -985,8 +1137,11 @@ void GraphIndexManager::OnTableDropped(uint32_t table_id) {
   std::vector<std::shared_ptr<GraphIndex>> removed;
   {
     std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    dropped_table_ids_.insert(table_id);
     for (auto it = indexes_.begin(); it != indexes_.end();) {
       if (it->second != nullptr && it->second->table_id() == table_id) {
+        dropped_index_ids_.insert(it->second->index_id());
+        retired_artifact_ids_.insert(it->second->artifact_id());
         removed.push_back(std::move(it->second));
         it = indexes_.erase(it);
       } else {
@@ -996,6 +1151,7 @@ void GraphIndexManager::OnTableDropped(uint32_t table_id) {
     active_index_count_.store(indexes_.size(), std::memory_order_release);
   }
   for (const auto& idx : removed) {
+    artifact_io_gate_->MarkRetired(idx->artifact_id());
     idx->MarkDroppingAndClose();
   }
 }
@@ -1031,6 +1187,14 @@ void GraphIndexManager::ReclaimRetiredArtifact(uint64_t artifact_id) noexcept {
   if (artifact_id == 0 || storage_ == nullptr) {
     return;
   }
+  {
+    std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    retired_artifact_ids_.insert(artifact_id);
+  }
+  // Wait for any in-flight segment/manifest disk writer on `artifact_id` to
+  // exit before deleting `g_<artifact_id>/` so no writer can recreate files
+  // after reclamation.
+  artifact_io_gate_->MarkRetiredAndWait(artifact_id);
   std::error_code ec;
   std::filesystem::remove_all(ArtifactDirPath(artifact_id), ec);
 }
@@ -1039,10 +1203,58 @@ void GraphIndexManager::WakeSync() noexcept {
   sync_driver_.WakeSync(ActiveCount() > 0);
 }
 
+Status GraphIndexManager::ApplyEventWithCatalogRefresh(
+    const std::shared_ptr<GraphIndex>& idx, const ChangeEvent& ev) {
+  Status st = idx->ApplySingleEvent(ev);
+  if (st.ok() || ev.op != ChangeOp::PUT || catalog_ == nullptr ||
+      idx->is_dropping()) {
+    return st;
+  }
+
+  // Same-transaction O(1) DDL + DML (e.g., `BEGIN; ALTER TABLE ... ADD COLUMN;
+  // INSERT INTO ...; COMMIT;`) publishes the DML batch to `ChangeStream` before
+  // post-commit `OnTableCommitted` refreshes `table_`. Refresh monotonically
+  // from live `Catalog` when a newer `schema_version` is present and retry.
+  auto latest_res = catalog_->GetTableById(idx->table_id());
+  if (!latest_res.ok() || latest_res.value() == nullptr) {
+    return st;
+  }
+  const auto& latest = latest_res.value();
+  const auto cur_tbl = idx->table();
+  if (cur_tbl != nullptr && latest->schema_version <= cur_tbl->schema_version) {
+    return st;
+  }
+
+  for (const IndexCatalogEntry& e : latest->indexes) {
+    if (e.index_id == idx->index_id() && e.IsGraph() &&
+        e.sidecar_artifact_id == idx->artifact_id()) {
+      const GraphIndexSpec* sp = e.SpecAs<GraphIndexSpec>();
+      if (sp == nullptr) {
+        return st;
+      }
+      auto dec_res = GraphEdgeRowDecoder::Create(*latest, e, *sp);
+      if (!dec_res.ok()) {
+        return st;
+      }
+      idx->RefreshTable(latest, std::move(dec_res).value());
+      return idx->ApplySingleEvent(ev);
+    }
+  }
+  return st;
+}
+
 Status GraphIndexManager::RebuildIndexFromCurrentSnapshot(
     const std::shared_ptr<GraphIndex>& idx) {
   if (idx == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr ||
       idx->is_dropping()) {
+    return Status::Ok();
+  }
+
+  // Hold `sync_mutex()` across the full resync so `RebuildIndexFromCurrentSnapshot`
+  // is strictly serialized against `CompactAndCheckpoint` (preventing same-gen
+  // `.graph` / `manifest.bin` overwrites) and `SyncOneIndex`.
+  std::lock_guard<std::mutex> slk(idx->sync_mutex());
+  if (idx->is_dropping()) {
     return Status::Ok();
   }
 
@@ -1061,31 +1273,42 @@ Status GraphIndexManager::RebuildIndexFromCurrentSnapshot(
     }
   } resync_guard{idx, resync_epoch, false};
 
+  // Dekker fence: subscribe BEFORE fetching live `TableCatalogEntry` so
+  // `table->schema_version` is >= any DDL committed at or before `snap_ts`.
+  ChangeStream* cs = txn_mgr_->change_stream();
+  ChangeStream::Subscription new_sub = (cs != nullptr)
+                                           ? cs->Subscribe({idx->table_id()})
+                                           : ChangeStream::Subscription{};
+  const uint64_t snap_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
+                                           : txn_mgr_->CurrentTimestamp();
+
   auto table_res = catalog_->GetTableById(idx->table_id());
   if (!table_res.ok() || table_res.value() == nullptr) {
+    new_sub.Close();
     return Status::Ok();
   }
   const std::shared_ptr<const TableCatalogEntry> table =
       std::move(table_res).value();
 
   const IndexCatalogEntry* entry = nullptr;
+  const GraphIndexSpec* spec = nullptr;
   for (const IndexCatalogEntry& c : table->indexes) {
     if (c.index_id == idx->index_id() && c.IsGraph() &&
         c.sidecar_artifact_id == idx->artifact_id()) {
       entry = &c;
+      spec = c.SpecAs<GraphIndexSpec>();
       break;
     }
   }
-  if (entry == nullptr) {
+  if (entry == nullptr || spec == nullptr) {
+    new_sub.Close();
     return Status::Ok();
   }
 
-  ChangeStream* cs = txn_mgr_->change_stream();
-  ChangeStream::Subscription new_sub = (cs != nullptr)
-                                           ? cs->Subscribe({table->table_id})
-                                           : ChangeStream::Subscription{};
-  const uint64_t snap_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
-                                           : txn_mgr_->CurrentTimestamp();
+  if (auto dec_res = GraphEdgeRowDecoder::Create(*table, *entry, *spec);
+      dec_res.ok()) {
+    idx->RefreshTable(table, std::move(dec_res).value());
+  }
 
   auto built = BuildSegmentFromSnapshot(*table, *entry, snap_ts, nullptr);
   if (!built.ok()) {
@@ -1100,47 +1323,56 @@ Status GraphIndexManager::RebuildIndexFromCurrentSnapshot(
 
   const uint64_t old_gen = idx->active_gen();
   const uint64_t new_gen = old_gen + 1u;
-  const auto new_seg_path =
-      graph_format::SegmentFilePath(idx->artifact_dir(), new_gen);
-  if (Status st = graph_format::SaveSegmentToFile(new_seg_path, built.value(),
-                                                  idx->artifact_id(), snap_ts);
-      !st.ok()) {
-    new_sub.Close();
-    return st;
-  }
-
   const uint64_t new_min_vis_ts =
       std::max(idx->min_visible_snapshot_ts(), snap_ts);
-  const GraphIndexManifest man = MakeManifest(
-      idx->artifact_id(), new_gen, snap_ts, new_min_vis_ts, built.value());
-  if (Status st = graph_format::SaveManifest(idx->artifact_dir(), man);
-      !st.ok()) {
-    std::error_code rm_ec;
-    std::filesystem::remove(new_seg_path, rm_ec);
-    new_sub.Close();
-    return st;
-  }
+  {
+    auto io_guard = artifact_io_gate_->TryBeginWrite(idx->artifact_id());
+    if (!io_guard || idx->is_dropping()) {
+      new_sub.Close();
+      return Status::Ok();
+    }
 
-  auto seg_ptr = std::make_shared<const GraphSegment>(std::move(built).value());
-  const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
-  if (!TryReserveWithLruEviction(seg_bytes, idx->index_id())) {
-    new_sub.Close();
-    if (old_gen > 0 && old_gen != new_gen) {
+    const auto new_seg_path =
+        graph_format::SegmentFilePath(idx->artifact_dir(), new_gen);
+    if (Status st = graph_format::SaveSegmentToFile(
+            new_seg_path, built.value(), idx->artifact_id(), snap_ts);
+        !st.ok()) {
+      new_sub.Close();
+      return st;
+    }
+
+    const GraphIndexManifest man = MakeManifest(
+        idx->artifact_id(), new_gen, snap_ts, new_min_vis_ts, built.value());
+    if (Status st = graph_format::SaveManifest(idx->artifact_dir(), man);
+        !st.ok()) {
+      std::error_code rm_ec;
+      std::filesystem::remove(new_seg_path, rm_ec);
+      new_sub.Close();
+      return st;
+    }
+
+    auto seg_ptr =
+        std::make_shared<const GraphSegment>(std::move(built).value());
+    const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
+    if (!TryReserveWithLruEviction(seg_bytes, idx->index_id())) {
+      new_sub.Close();
+      if (old_gen > 0 && old_gen != new_gen) {
+        std::error_code rm_ec;
+        std::filesystem::remove(
+            graph_format::SegmentFilePath(idx->artifact_dir(), old_gen), rm_ec);
+      }
+      return Status::Ok();
+    }
+
+    resync_guard.committed = true;
+    const bool installed = idx->InstallResyncedSegment(
+        resync_epoch, std::move(seg_ptr), snap_ts, new_gen, seg_bytes,
+        std::move(new_sub), new_min_vis_ts);
+    if (installed && old_gen > 0 && old_gen != new_gen) {
       std::error_code rm_ec;
       std::filesystem::remove(
           graph_format::SegmentFilePath(idx->artifact_dir(), old_gen), rm_ec);
     }
-    return Status::Ok();
-  }
-
-  resync_guard.committed = true;
-  const bool installed = idx->InstallResyncedSegment(
-      resync_epoch, std::move(seg_ptr), snap_ts, new_gen, seg_bytes,
-      std::move(new_sub), new_min_vis_ts);
-  if (installed && old_gen > 0 && old_gen != new_gen) {
-    std::error_code rm_ec;
-    std::filesystem::remove(
-        graph_format::SegmentFilePath(idx->artifact_dir(), old_gen), rm_ec);
   }
   return Status::Ok();
 }
@@ -1196,8 +1428,19 @@ Status GraphIndexManager::SyncOneIndex(const std::shared_ptr<GraphIndex>& idx) {
       for (const ChangeBatch& batch : batches) {
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == idx->table_id()) {
-            if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
-              return ev_st;
+            if (Status ev_st = ApplyEventWithCatalogRefresh(idx, ev);
+                !ev_st.ok()) {
+              // `ChangeStream::Poll` already advanced `next_seq_no_` past
+              // `batch` and earlier events in `batch` may have mutated
+              // unpublished `delta_`. Never return early with a consumed
+              // cursor or half-applied batch: trigger an atomic full snapshot
+              // resync instead.
+              RSQL_LOG(OPS, WARN, "graph_index_sync_batch_error_resync",
+                       KV("index_id", idx->index_id()),
+                       KV("artifact_id", idx->artifact_id()),
+                       KV("err", ev_st.message()));
+              needs_resync = true;
+              break;
             }
             if (idx->state() == SidecarResidencyState::EVICTED) {
               idx->subscription().Close();
@@ -1209,7 +1452,7 @@ Status GraphIndexManager::SyncOneIndex(const std::shared_ptr<GraphIndex>& idx) {
             }
           }
         }
-        if (idx->is_dropping() ||
+        if (needs_resync || idx->is_dropping() ||
             idx->state() != SidecarResidencyState::READY) {
           break;
         }
@@ -1217,7 +1460,8 @@ Status GraphIndexManager::SyncOneIndex(const std::shared_ptr<GraphIndex>& idx) {
         // all events in `batch` have been applied.
         idx->AdvanceVisibleTs(batch.max_commit_ts);
       }
-      if (idx->is_dropping() || idx->state() != SidecarResidencyState::READY) {
+      if (needs_resync || idx->is_dropping() ||
+          idx->state() != SidecarResidencyState::READY) {
         break;
       }
     }
@@ -1307,6 +1551,29 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
     return;
   }
 
+  // Dekker fence: subscribe to `ChangeStream` strictly BEFORE fetching the
+  // table catalog entry and sampling `recovered_ts`, so `table->schema_version`
+  // is guaranteed >= any O(1) DDL committed at or before `recovered_ts`.
+  ChangeStream* cs = txn_mgr_->change_stream();
+  ChangeStream::Subscription new_sub = (cs != nullptr)
+                                           ? cs->Subscribe({idx->table_id()})
+                                           : ChangeStream::Subscription{};
+  if (cs != nullptr && !new_sub.is_open()) {
+    idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
+    return;
+  }
+  struct SubGuard {
+    ChangeStream::Subscription* sub = nullptr;
+    ~SubGuard() noexcept {
+      if (sub != nullptr && sub->is_open()) {
+        sub->Close();
+      }
+    }
+  } sub_guard{&new_sub};
+
+  const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
+                                                : txn_mgr_->CurrentTimestamp();
+
   auto table_res = catalog_->GetTableById(idx->table_id());
   const std::shared_ptr<const TableCatalogEntry> table =
       table_res.ok() ? std::move(table_res).value() : nullptr;
@@ -1336,27 +1603,6 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
   const GraphEdgeRowDecoder decoder = std::move(dec_res).value();
   idx->RefreshTable(table, decoder);
 
-  // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
-  // `recovered_ts`.
-  ChangeStream* cs = txn_mgr_->change_stream();
-  ChangeStream::Subscription new_sub = (cs != nullptr)
-                                           ? cs->Subscribe({table->table_id})
-                                           : ChangeStream::Subscription{};
-  if (cs != nullptr && !new_sub.is_open()) {
-    idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
-    return;
-  }
-  struct SubGuard {
-    ChangeStream::Subscription* sub = nullptr;
-    ~SubGuard() noexcept {
-      if (sub != nullptr && sub->is_open()) {
-        sub->Close();
-      }
-    }
-  } sub_guard{&new_sub};
-
-  const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
-                                                : txn_mgr_->CurrentTimestamp();
   const uint64_t history_low = storage_->FullHistoryTsLow();
   const uint64_t artifact_id = entry->sidecar_artifact_id;
   const auto& dir = idx->artifact_dir();
@@ -1371,8 +1617,9 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
   if (man_res.ok()) {
     const GraphIndexManifest& man = man_res.value();
     const bool meta_ok = ManifestMatches(man, artifact_id, decoder.schema());
-    const bool history_ok = (man.durable_applied_ts >= recovered_ts) ||
-                            (man.durable_applied_ts + 1u >= history_low);
+    const bool history_ok = (man.durable_applied_ts <= recovered_ts) &&
+                            ((man.durable_applied_ts == recovered_ts) ||
+                             (man.durable_applied_ts + 1u >= history_low));
     if (meta_ok && history_ok) {
       auto snap_res = graph_format::LoadSegmentFromFile(
           graph_format::SegmentFilePath(dir, man.active_gen));
@@ -1395,11 +1642,11 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
     }
   }
 
-  if (!loaded_from_disk) {
+  auto rebuild_and_persist_snapshot = [&]() -> bool {
     if (sync_driver_.IsStopped() || idx->is_dropping() ||
         idx->state() != SidecarResidencyState::RELOADING) {
       idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
-      return;
+      return false;
     }
 
     auto built = BuildSegmentFromSnapshot(
@@ -1414,49 +1661,66 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
     if (!built.ok()) {
       idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
                                 built.status().message());
-      return;
+      return false;
     }
     if (sync_driver_.IsStopped() || idx->is_dropping() ||
         idx->state() != SidecarResidencyState::RELOADING) {
       idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
-      return;
+      return false;
     }
 
     const uint64_t prev_gen =
         std::max(idx->active_gen(),
                  man_res.ok() ? man_res.value().active_gen : uint64_t{0});
     const uint64_t next_gen = prev_gen + 1u;
-    const auto spath = graph_format::SegmentFilePath(dir, next_gen);
-    if (Status st = graph_format::SaveSegmentToFile(spath, built.value(),
-                                                    artifact_id, recovered_ts);
-        !st.ok()) {
-      idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
-                                st.message());
-      return;
-    }
+    {
+      auto io_guard = artifact_io_gate_->TryBeginWrite(artifact_id);
+      if (!io_guard || sync_driver_.IsStopped() || idx->is_dropping() ||
+          idx->state() != SidecarResidencyState::RELOADING) {
+        idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
+        return false;
+      }
 
-    min_vis_ts = std::max(min_vis_ts, recovered_ts);
-    const GraphIndexManifest man = MakeManifest(
-        artifact_id, next_gen, recovered_ts, min_vis_ts, built.value());
-    if (Status st = graph_format::SaveManifest(dir, man); !st.ok()) {
-      std::error_code rm_ec;
-      std::filesystem::remove(spath, rm_ec);
-      idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
-                                st.message());
-      return;
-    }
-    if (prev_gen > 0) {
-      std::error_code rm_ec;
-      std::filesystem::remove(graph_format::SegmentFilePath(dir, prev_gen),
-                              rm_ec);
+      const auto spath = graph_format::SegmentFilePath(dir, next_gen);
+      if (Status st = graph_format::SaveSegmentToFile(
+              spath, built.value(), artifact_id, recovered_ts);
+          !st.ok()) {
+        idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
+                                  st.message());
+        return false;
+      }
+
+      min_vis_ts = std::max(min_vis_ts, recovered_ts);
+      const GraphIndexManifest man = MakeManifest(
+          artifact_id, next_gen, recovered_ts, min_vis_ts, built.value());
+      if (Status st = graph_format::SaveManifest(dir, man); !st.ok()) {
+        std::error_code rm_ec;
+        std::filesystem::remove(spath, rm_ec);
+        idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
+                                  st.message());
+        return false;
+      }
+      if (prev_gen > 0) {
+        std::error_code rm_ec;
+        std::filesystem::remove(graph_format::SegmentFilePath(dir, prev_gen),
+                                rm_ec);
+      }
     }
     seg_ptr = std::make_shared<const GraphSegment>(std::move(built).value());
     disk_durable_ts = recovered_ts;
     disk_gen = next_gen;
+    loaded_from_disk = false;
+    return true;
+  };
+
+  if (!loaded_from_disk) {
+    if (!rebuild_and_persist_snapshot()) {
+      return;
+    }
   }
 
   // Anti-thrash budget pre-check BEFORE tail replay or sibling eviction.
-  const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
+  uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
   const uint64_t budget_limit =
       (memory_pool_ != nullptr) ? memory_pool_->GraphIndexLimitBytes() : 0u;
   if (budget_limit > 0 && seg_bytes > budget_limit) {
@@ -1469,21 +1733,44 @@ void GraphIndexManager::ReloadOneIndex(const std::shared_ptr<GraphIndex>& idx,
   }
 
   // Off-lock Zero-WAL tail replay `(disk_durable_ts, recovered_ts]` into a
-  // local `GraphDeltaStore` BEFORE reserving/evicting siblings.
+  // local `GraphDeltaStore` BEFORE reserving/evicting siblings. If concurrent
+  // MVCC GC advanced `FullHistoryTsLow()` past `disk_durable_ts + 1` (e.g. via
+  // `kColumnarGcLagGuardTs` on a long-idle cold index), fall back cleanly to a
+  // full snapshot rebuild at `recovered_ts`.
   GraphDeltaStore local_delta(decoder.schema(), seg_ptr.get());
   if (disk_durable_ts < recovered_ts) {
-    if (Status st = ReplayDeltaTailIntoDeltaStore(
-            *table, decoder, disk_durable_ts + 1u, recovered_ts, &local_delta);
-        !st.ok()) {
-      idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
-                                st.message());
-      return;
+    Status st = ReplayDeltaTailIntoDeltaStore(
+        *table, decoder, disk_durable_ts + 1u, recovered_ts, &local_delta);
+    if (!st.ok()) {
+      if (loaded_from_disk &&
+          storage_->FullHistoryTsLow() > disk_durable_ts + 1u) {
+        RSQL_LOG(OPS, WARN, "graph_index_reload_tail_pruned_rebuild",
+                 KV("index_id", idx->index_id()),
+                 KV("artifact_id", artifact_id),
+                 KV("disk_durable_ts", disk_durable_ts),
+                 KV("history_low", storage_->FullHistoryTsLow()));
+        if (!rebuild_and_persist_snapshot()) {
+          return;
+        }
+        seg_bytes = seg_ptr->EstimatedMemoryBytes();
+        if (budget_limit > 0 && seg_bytes > budget_limit) {
+          idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
+                                    "graph segment exceeds memory limit");
+          return;
+        }
+        local_delta.Clear(seg_ptr.get());
+      } else {
+        idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
+                                  st.message());
+        return;
+      }
+    } else {
+      if (!local_delta.Empty()) {
+        (void)local_delta.BuildSnapshot();
+        (void)local_delta.BuildTombstoneSnapshot();
+      }
+      min_vis_ts = std::max(min_vis_ts, recovered_ts);
     }
-    if (!local_delta.Empty()) {
-      (void)local_delta.BuildSnapshot();
-      (void)local_delta.BuildTombstoneSnapshot();
-    }
-    min_vis_ts = std::max(min_vis_ts, recovered_ts);
   }
 
   const uint64_t delta_bytes = local_delta.EstimatedMemoryBytes();
@@ -1674,7 +1961,7 @@ uint64_t GraphIndexManager::MinDurableAppliedTs() const noexcept {
   for (const auto& [iid, idx] : indexes_) {
     (void)iid;
     if (idx != nullptr && !idx->is_dropping() &&
-        idx->state() == SidecarResidencyState::READY) {
+        idx->state() != SidecarResidencyState::FAILED) {
       min_ts = std::min(min_ts, idx->durable_applied_ts());
     }
   }

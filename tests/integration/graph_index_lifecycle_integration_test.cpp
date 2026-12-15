@@ -75,6 +75,19 @@ QueryResult MustExec(Session* sess, const std::string& sql) {
   return std::move(res.value().back());
 }
 
+void ExpectError(Session* sess, const std::string& sql) {
+  auto res = sess->Execute(sql);
+  EXPECT_FALSE(res.ok()) << "Expected SQL error but succeeded: " << sql;
+}
+
+DbConfig MakeBaseConfig(const fs::path& dir) {
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  return cfg;
+}
+
 using EdgeMultiset =
     std::map<std::tuple<int64_t, int64_t, int64_t, std::string>, int>;
 
@@ -728,6 +741,353 @@ TEST(GraphIndexLifecycleIntegrationTest,
     ASSERT_TRUE(view.has_value());
     EXPECT_EQ(CollectEdgesFromView(*view), expected_edges);
   }
+}
+
+// =============================================================================
+// 6. Same-txn O(1) ALTER TABLE + DML, weight/label ALTER COLUMN TYPE, and
+//    ROLLBACK of DROP COLUMN ... CASCADE
+// =============================================================================
+
+TEST(GraphIndexLifecycleIntegrationTest,
+     SameTxnAlterTableAndDmlAndAlterWeightLabelType) {
+  ScopedTempDir tmp("rocksql_graph_same_txn_alter_dml_test");
+  auto db = Database::Open(MakeBaseConfig(tmp.path)).value();
+  auto sess = db->CreateSession();
+
+  MustExec(sess.get(),
+           "CREATE TABLE e_evo (id INT PRIMARY KEY, src BIGINT, dst BIGINT, "
+           "w FLOAT8, lbl TEXT)");
+  MustExec(sess.get(),
+           "INSERT INTO e_evo VALUES (1, 10, 20, 1.5, 'a'), "
+           "(2, 20, 30, 2.5, 'b')");
+  MustExec(sess.get(),
+           "CREATE INDEX idx_evo ON e_evo USING graph (src, dst) "
+           "WITH (weight_col = 'w', label_col = 'lbl')");
+
+  // Same-transaction O(1) ADD COLUMN + INSERT: row is encoded at schema_version
+  // v2 inside the same barrier commit that publishes to ChangeStream.
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "ALTER TABLE e_evo ADD COLUMN pad INT DEFAULT 7");
+  MustExec(sess.get(),
+           "INSERT INTO e_evo (id, src, dst, w, lbl, pad) "
+           "VALUES (3, 30, 40, 3.5, 'c', 99), (4, 40, 50, 4.5, 'd', 100)");
+  MustExec(sess.get(), "COMMIT");
+
+  // Same-transaction O(1) DROP COLUMN (non-indexed) + INSERT.
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "ALTER TABLE e_evo DROP COLUMN pad");
+  MustExec(sess.get(),
+           "INSERT INTO e_evo (id, src, dst, w, lbl) "
+           "VALUES (5, 50, 60, 5.5, 'e')");
+  MustExec(sess.get(), "COMMIT");
+
+  // Incompatible ALTER COLUMN TYPE on weight_col and label_col must be
+  // rejected while compatible widening on weight_col is rejected/handled per
+  // binder rules (non-numeric weight or non-string label must fail).
+  ExpectError(sess.get(), "ALTER TABLE e_evo ALTER COLUMN w TYPE TEXT");
+  ExpectError(sess.get(), "ALTER TABLE e_evo ALTER COLUMN lbl TYPE INT");
+
+  // ROLLBACK of ALTER TABLE DROP COLUMN ... CASCADE must preserve graph index.
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "ALTER TABLE e_evo DROP COLUMN w CASCADE");
+  MustExec(sess.get(), "ROLLBACK");
+
+  // Sync and assert exact bit-for-bit parity between RowStore and GraphIndex.
+  ASSERT_TRUE(db->graph_index_manager()->SyncAllNow().ok());
+  auto tbl = db->catalog()->GetTable("public", "e_evo").value();
+  const IndexCatalogEntry* meta = FindGraphIndexMeta(*tbl, "idx_evo");
+  ASSERT_NE(meta, nullptr);
+  auto gidx = db->graph_index_manager()->GetIndex(meta->index_id);
+  ASSERT_NE(gidx, nullptr);
+  ASSERT_EQ(gidx->state(), SidecarResidencyState::READY);
+
+  auto view = gidx->PinReadView(db->txn_manager()->CurrentTimestamp());
+  ASSERT_TRUE(view.has_value());
+  EXPECT_EQ(CollectEdgesFromView(*view),
+            CollectEdgesFromSql(sess.get(), "e_evo"));
+}
+
+// =============================================================================
+// 7. Ahead-of-timeline manifest (`durable_applied_ts > recovered_ts`) rebuilds
+//    cleanly + `MinDurableAppliedTs` pins GC across EVICTED indexes
+// =============================================================================
+
+TEST(GraphIndexLifecycleIntegrationTest,
+     AheadOfTimelineManifestRebuildsAndEvictedIndexPinsGc) {
+  ScopedTempDir tmp("rocksql_graph_ahead_manifest_gc_pin_test");
+  DbConfig cfg = MakeBaseConfig(tmp.path);
+  cfg.sync_wal = true;
+
+  fs::path artifact_dir;
+  uint64_t aid = 0;
+  uint64_t gen = 0;
+  EdgeMultiset expected_edges;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto sess = db->CreateSession();
+    MustExec(sess.get(),
+             "CREATE TABLE g_pin (id INT PRIMARY KEY, src INT, dst INT, "
+             "w FLOAT8, lbl TEXT)");
+    MustExec(sess.get(),
+             "INSERT INTO g_pin VALUES (1, 1, 2, 1.0, 'a'), "
+             "(2, 2, 3, 2.0, 'b')");
+    MustExec(sess.get(),
+             "CREATE INDEX idx_g_pin ON g_pin USING graph (src, dst) "
+             "WITH (weight_col = 'w', label_col = 'lbl')");
+    ASSERT_TRUE(db->graph_index_manager()->SyncAllNow().ok());
+    ASSERT_TRUE(db->RunVacuum().ok());
+    expected_edges = CollectEdgesFromSql(sess.get(), "g_pin");
+
+    auto tbl = db->catalog()->GetTable("public", "g_pin").value();
+    const IndexCatalogEntry* meta = FindGraphIndexMeta(*tbl, "idx_g_pin");
+    ASSERT_NE(meta, nullptr);
+    aid = meta->sidecar_artifact_id;
+    auto gidx = db->graph_index_manager()->GetIndex(meta->index_id);
+    ASSERT_NE(gidx, nullptr);
+
+    // Manually evict the index and verify `MinDurableAppliedTs()` still pins
+    // RocksDB MVCC GC at `gidx->durable_applied_ts()` rather than UINT64_MAX.
+    const uint64_t durable = gidx->durable_applied_ts();
+    const uint64_t epoch = gidx->residency_epoch();
+    ASSERT_TRUE(gidx->TryEvictFromMemory(epoch));
+    ASSERT_EQ(gidx->state(), SidecarResidencyState::EVICTED);
+    EXPECT_EQ(db->graph_index_manager()->MinDurableAppliedTs(), durable);
+
+    artifact_dir = db->graph_index_manager()->ArtifactDirPath(aid);
+  }
+
+  // Simulate a `sync_wal=false` crash where a graph checkpoint was fsynced at
+  // a future timestamp (`ts = 999999`) containing a phantom edge that never
+  // survived in RocksDB.
+  {
+    auto old_man_res = graph_format::LoadManifest(artifact_dir);
+    ASSERT_TRUE(old_man_res.ok());
+    const GraphIndexManifest old_man = old_man_res.value();
+    gen = old_man.active_gen + 1u;
+
+    GraphSegmentBuilder builder(old_man.schema);
+    auto add_edge = [&](int32_t pk_id, int64_t s, int64_t d, double w,
+                        std::string_view lbl) {
+      std::string pk(4, '\0');
+      pk[0] = static_cast<char>((pk_id >> 24) & 0xFF);
+      pk[1] = static_cast<char>((pk_id >> 16) & 0xFF);
+      pk[2] = static_cast<char>((pk_id >> 8) & 0xFF);
+      pk[3] = static_cast<char>(pk_id & 0xFF);
+      GraphEdgeInput in;
+      in.src = GraphNodeKey::Int64(s);
+      in.dst = GraphNodeKey::Int64(d);
+      in.logical_pk = pk;
+      in.create_ts = 1;
+      in.weight = w;
+      in.label = std::string(lbl);
+      ASSERT_TRUE(builder.AddEdge(std::move(in)).ok());
+    };
+    add_edge(1, 1, 2, 1.0, "a");
+    add_edge(2, 2, 3, 2.0, "b");
+    add_edge(999, 99, 100, 99.0, "phantom");  // Never committed in RowStore!
+    auto built = builder.Build();
+    ASSERT_TRUE(built.ok());
+
+    const uint64_t future_ts = 999999u;
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(
+                    graph_format::SegmentFilePath(artifact_dir, gen),
+                    built.value(), aid, future_ts)
+                    .ok());
+
+    GraphIndexManifest future_man = old_man;
+    future_man.active_gen = gen;
+    future_man.applied_ts = future_ts;
+    future_man.durable_applied_ts = future_ts;
+    future_man.node_count = built.value().num_nodes();
+    future_man.live_edge_count = built.value().live_edge_count();
+    future_man.deleted_edge_count = built.value().deleted_edge_count();
+    ASSERT_TRUE(graph_format::SaveManifest(artifact_dir, future_man).ok());
+  }
+
+  // Reopen: `RecoverOnOpen` MUST reject `durable_applied_ts > recovered_ts` and
+  // rebuild cleanly from RowStore without retaining the phantom edge.
+  {
+    auto db = Database::Open(cfg).value();
+    auto tbl = db->catalog()->GetTable("public", "g_pin").value();
+    const IndexCatalogEntry* meta = FindGraphIndexMeta(*tbl, "idx_g_pin");
+    ASSERT_NE(meta, nullptr);
+    auto gidx = db->graph_index_manager()->GetIndex(meta->index_id);
+    ASSERT_NE(gidx, nullptr);
+    EXPECT_EQ(gidx->state(), SidecarResidencyState::READY);
+    EXPECT_LE(gidx->durable_applied_ts(),
+              db->txn_manager()->CurrentTimestamp());
+
+    auto view = gidx->PinReadView(db->txn_manager()->CurrentTimestamp());
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(CollectEdgesFromView(*view), expected_edges);
+  }
+}
+
+// =============================================================================
+// 8. `start_evicted` telemetry accuracy + oversized request preserves siblings
+// =============================================================================
+
+TEST(GraphIndexLifecycleIntegrationTest,
+     StartEvictedTelemetryAndOversizedBudgetPreservesSiblings) {
+  ScopedTempDir tmp("rocksql_graph_start_evicted_telemetry_test");
+  DbConfig cfg = MakeBaseConfig(tmp.path);
+
+  uint64_t small_bytes = 0;
+  uint64_t large_bytes = 0;
+  {
+    auto db = Database::Open(cfg).value();
+    auto sess = db->CreateSession();
+    MustExec(sess.get(),
+             "CREATE TABLE g_small (id INT PRIMARY KEY, src INT, dst INT)");
+    MustExec(sess.get(), "INSERT INTO g_small VALUES (1, 1, 2), (2, 2, 3)");
+    MustExec(sess.get(),
+             "CREATE INDEX idx_small ON g_small USING graph (src, dst)");
+
+    MustExec(sess.get(),
+             "CREATE TABLE g_big (id INT PRIMARY KEY, src INT, dst INT, "
+             "lbl TEXT)");
+    for (int i = 1; i <= 150; ++i) {
+      MustExec(sess.get(),
+               "INSERT INTO g_big VALUES (" + std::to_string(i) + ", " +
+                   std::to_string(i) + ", " + std::to_string(i + 1) +
+                   ", 'payload_label_padding_" + std::to_string(i) + "')");
+    }
+    MustExec(sess.get(),
+             "CREATE INDEX idx_big ON g_big USING graph (src, dst) "
+             "WITH (label_col = 'lbl')");
+    ASSERT_TRUE(db->RunVacuum().ok());
+
+    auto ts = db->catalog()->GetTable("public", "g_small").value();
+    auto tb = db->catalog()->GetTable("public", "g_big").value();
+    small_bytes = db->graph_index_manager()
+                      ->GetIndex(FindGraphIndexMeta(*ts, "idx_small")->index_id)
+                      ->tracked_bytes();
+    large_bytes = db->graph_index_manager()
+                      ->GetIndex(FindGraphIndexMeta(*tb, "idx_big")->index_id)
+                      ->tracked_bytes();
+    ASSERT_GT(large_bytes, small_bytes);
+  }
+
+  // Reopen with budget that fits `idx_small` comfortably, but is STRICTLY
+  // smaller than `idx_big`!
+  // Expected:
+  //   - `idx_small` stays READY (never evicted by `idx_big`'s oversized
+  //     request!).
+  //   - `idx_big` starts EVICTED with `evict_count == 0` (never inflated to 1)
+  //     and accurate non-zero `node_count` / `live_edge_count`.
+  cfg.graph_index_memory_budget_bytes =
+      small_bytes + (large_bytes - small_bytes) / 3u;
+  ASSERT_GT(cfg.graph_index_memory_budget_bytes, small_bytes);
+  ASSERT_LT(cfg.graph_index_memory_budget_bytes, large_bytes);
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto ts = db->catalog()->GetTable("public", "g_small").value();
+    auto tb = db->catalog()->GetTable("public", "g_big").value();
+    const uint32_t small_id = FindGraphIndexMeta(*ts, "idx_small")->index_id;
+    const uint32_t big_id = FindGraphIndexMeta(*tb, "idx_big")->index_id;
+
+    auto g_small = db->graph_index_manager()->GetIndex(small_id);
+    auto g_big = db->graph_index_manager()->GetIndex(big_id);
+    ASSERT_NE(g_small, nullptr);
+    ASSERT_NE(g_big, nullptr);
+
+    EXPECT_EQ(g_small->state(), SidecarResidencyState::READY);
+    EXPECT_EQ(g_small->evict_count(), 0u);
+    EXPECT_EQ(g_big->state(), SidecarResidencyState::EVICTED);
+    EXPECT_EQ(g_big->evict_count(), 0u);
+
+    const auto cur_ts = db->txn_manager()->CurrentTimestamp();
+    const GraphIndexTelemetryRow big_row = g_big->GetTelemetryRow(cur_ts);
+    EXPECT_EQ(big_row.state, "EVICTED");
+    EXPECT_EQ(big_row.evict_count, 0u);
+    EXPECT_GT(big_row.node_count, 0u);
+    EXPECT_EQ(big_row.live_edge_count, 150u);
+    EXPECT_EQ(big_row.resident_bytes, 0u);
+
+    // Triggering a reload on `idx_big` (which exceeds budget) must NOT evict
+    // healthy `idx_small`.
+    auto wait_res = db->graph_index_manager()->WaitForVisibleTs(
+        big_id, g_big->artifact_id(), cur_ts, /*timeout_ms=*/200);
+    EXPECT_TRUE(wait_res.ok());
+    EXPECT_FALSE(wait_res.value());
+    EXPECT_EQ(g_small->state(), SidecarResidencyState::READY);
+    EXPECT_EQ(g_small->evict_count(), 0u);
+  }
+}
+
+// =============================================================================
+// 9. Concurrent DROP INDEX racing with active ReloadOneIndex & Compaction
+// =============================================================================
+
+TEST(GraphIndexLifecycleIntegrationTest,
+     ConcurrentDropDuringReloadAndCompactionLeaksZeroMemoryAndDisk) {
+  ScopedTempDir tmp("rocksql_graph_concurrent_drop_race_test");
+  auto db = Database::Open(MakeBaseConfig(tmp.path)).value();
+  auto sess = db->CreateSession();
+
+  MustExec(sess.get(),
+           "CREATE TABLE g_race (id INT PRIMARY KEY, src INT, dst INT, "
+           "w FLOAT8)");
+  for (int i = 1; i <= 80; ++i) {
+    MustExec(sess.get(), "INSERT INTO g_race VALUES (" + std::to_string(i) +
+                             ", " + std::to_string(i) + ", " +
+                             std::to_string((i % 80) + 1) + ", 1.0)");
+  }
+
+  for (int round = 0; round < 5; ++round) {
+    const std::string idx_name = "idx_race_" + std::to_string(round);
+    MustExec(sess.get(), "CREATE INDEX " + idx_name +
+                             " ON g_race USING graph (src, dst) "
+                             "WITH (weight_col = 'w')");
+    auto tbl = db->catalog()->GetTable("public", "g_race").value();
+    const IndexCatalogEntry* meta = FindGraphIndexMeta(*tbl, idx_name);
+    ASSERT_NE(meta, nullptr);
+    const uint32_t idx_id = meta->index_id;
+    const uint64_t aid = meta->sidecar_artifact_id;
+    const fs::path adir = db->graph_index_manager()->ArtifactDirPath(aid);
+
+    auto gidx = db->graph_index_manager()->GetIndex(idx_id);
+    ASSERT_NE(gidx, nullptr);
+    if (round % 2 == 0) {
+      ASSERT_TRUE(gidx->TryEvictFromMemory(gidx->residency_epoch()));
+    }
+
+    // Race reload / compaction against DROP INDEX + immediate VACUUM.
+    std::atomic<bool> go{false};
+    std::thread worker([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      const uint64_t ts = db->txn_manager()->CurrentTimestamp();
+      if (round % 2 == 0) {
+        (void)db->graph_index_manager()->WaitForVisibleTs(idx_id, aid, ts, 500);
+      } else {
+        (void)db->graph_index_manager()->CompactIndex(idx_id, ts, true);
+      }
+    });
+
+    std::thread dropper([&]() {
+      auto s2 = db->CreateSession();
+      go.store(true, std::memory_order_release);
+      MustExec(s2.get(), "DROP INDEX " + idx_name);
+      (void)db->RunVacuum();
+    });
+
+    worker.join();
+    dropper.join();
+
+    // Final vacuum guarantees DeferredDropQueue reclamation completes after
+    // all active snapshots/writers have exited.
+    ASSERT_TRUE(db->RunVacuum().ok());
+    EXPECT_EQ(db->graph_index_manager()->GetIndex(idx_id), nullptr);
+    EXPECT_FALSE(fs::exists(adir))
+        << "Reclaimed artifact directory recreated after DROP+VACUUM: " << adir;
+  }
+
+  EXPECT_EQ(db->memory_pool()->GraphIndexBytes(), 0u);
+  EXPECT_TRUE(db->graph_index_manager()->GetTelemetryRows().empty());
 }
 
 }  // namespace

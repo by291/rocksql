@@ -103,6 +103,11 @@ class SidecarResidencyGate {
 
   // --- Epoch-Guarded State Transitions -------------------------------------
 
+  // Initializes the gate directly in `EVICTED` state without incrementing
+  // `evict_count_` (used when a cold index cannot reserve initial memory at
+  // startup / activation and starts evicted rather than being evicted later).
+  void InitializeEvicted() noexcept;
+
   // Transitions `READY -> EVICTED` ONLY when `epoch_ == expected_epoch`,
   // incrementing `epoch_` and `evict_count_`. Returns `false` if the state is
   // not `READY` or a concurrent reload/resync already advanced `epoch_`.
@@ -133,7 +138,8 @@ class SidecarResidencyGate {
 
   // Completes a claimed resync (`RESYNCING -> READY`) iff
   // `epoch_ == resync_epoch`, clearing `last_error_` and waking waiters.
-  void CompleteResync(uint64_t resync_epoch) noexcept;
+  // Returns `true` iff the state transition actually occurred.
+  [[nodiscard]] bool CompleteResync(uint64_t resync_epoch) noexcept;
 
   // Aborts a claimed resync back to `EVICTED` iff `epoch_ == resync_epoch`
   // (used when post-resync memory reservation fails) and wakes waiters.

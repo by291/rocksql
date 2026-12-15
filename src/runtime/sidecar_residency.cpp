@@ -44,6 +44,13 @@ void SidecarResidencyGate::TouchLru(uint64_t now_ns) noexcept {
                               std::memory_order_relaxed)) {}
 }
 
+void SidecarResidencyGate::InitializeEvicted() noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  state_ = SidecarResidencyState::EVICTED;
+  state_atomic_.store(state_, std::memory_order_release);
+  ++epoch_;
+}
+
 bool SidecarResidencyGate::TryMarkEvicted(uint64_t expected_epoch,
                                           uint64_t* new_epoch) noexcept {
   std::lock_guard<std::mutex> lk(mu_);
@@ -141,8 +148,8 @@ bool SidecarResidencyGate::TryBeginResync(uint64_t* resync_epoch_out) noexcept {
   return true;
 }
 
-void SidecarResidencyGate::CompleteResync(uint64_t resync_epoch) noexcept {
-  bool should_notify = false;
+bool SidecarResidencyGate::CompleteResync(uint64_t resync_epoch) noexcept {
+  bool completed = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (state_ == SidecarResidencyState::RESYNCING && epoch_ == resync_epoch) {
@@ -151,13 +158,14 @@ void SidecarResidencyGate::CompleteResync(uint64_t resync_epoch) noexcept {
       ++epoch_;
       reload_backoff_until_ns_ = 0;
       last_error_.clear();
-      should_notify = true;
+      completed = true;
     }
   }
 
-  if (should_notify) {
+  if (completed) {
     cv_.notify_all();
   }
+  return completed;
 }
 
 void SidecarResidencyGate::AbortResyncToEvicted(
