@@ -211,7 +211,14 @@ When a row's physical encoding or primary-key bytes must change—or when the 25
   1. Allocates a fresh durable `new_replica_id`.
   2. Calls `change_stream->Subscribe({table_id})` **strictly before** opening a fresh `REPEATABLE_READ READ_ONLY` snapshot transaction `backfill_txn` so `backfill_read_ts >= attached_visible_ts` and `OldestActiveReadTs` pins RocksDB GC during backfill.
   3. Streams committed rows at `backfill_read_ts` into immutable `.pax` segments + atomic `manifest.pb` under `<data_dir>/columnar/r_<new_replica_id>/` via `ColumnarManager::PrebuildReplicaSnapshotToDir()` (cooperatively cancellable), then closes `backfill_txn`.
-  4. Stages `columnar_replica` with `flags.replica_only = true` and `flags.prebuilt_columnar_replica_activated = true` (zero `40001` aborts on concurrent `REPEATABLE READ` / `SERIALIZABLE` writers) and returns RAII `ddl::PrebuiltColumnarBackfill` (auto-deleting `staging_dir` on abort; handed to `ColumnarManager::ActivatePrebuiltReplica()` by `Session::ExecuteDdl` immediately after commit).
+  4. Stages `columnar_replica` with `flags.replica_only = true` and `flags.prebuilt_columnar_replica_activated = true` (zero `40001` aborts on concurrent `REPEATABLE READ` / `SERIALIZABLE` writers) and returns RAII `ddl::PrebuiltSidecarBackfill` on `DdlContext::prebuilt_sidecar_backfill` (auto-deleting `staging_dir` on abort; handed to `SidecarCoordinator::ActivatePrebuiltBackfill()` by `Session::ExecuteDdl` immediately after commit). `DdlContext` (`src/ddl/ddl_context.hpp`) embeds `EngineServices` directly rather than duplicating service pointers.
+
+### 4.5 Open-Closed 4-AM Index Metadata (`IndexAmSpec` & `IndexAmDescriptor`) & Unified Sidecar DDL
+
+RockSQL supports four index access methods — `B-Tree` (`403`), `HNSW` (`600`), `BM25` (`601`), and `Trigram` (`602`) — without polluting `src/catalog/catalog_types.hpp` with per-AM concrete structs:
+- **`IndexCatalogEntry` & `CreateIndexRequest`**: Lift `uint64_t sidecar_artifact_id = 0` directly onto the catalog entry and store AM-specific parameters behind an open-ended immutable `std::shared_ptr<const IndexAmSpec> am_spec` (`nullptr` for B-Tree), accessed via zero-`dynamic_cast` `SpecAs<T>()` (`HnswIndexSpec`, `Bm25IndexSpec`, `TrigramIndexSpec` live in `src/catalog/index_am.hpp`). Protobuf `catalog.proto` fields 11–13 stay 100% wire/disk-compatible via `CatalogCodec`.
+- **`IndexAmDescriptor` (`src/catalog/index_am.{hpp,cpp}`)**: Single static registry table governing SQL/display names, `pg_am.oid`, optional `SidecarKind`, capability flags (`supports_unique`, `supports_ordering`, `supports_with_options`, `supports_opclass`, key arity), and `pg_get_indexdef` / `reloptions` formatters across `pg_catalog`, `bind_ddl_index.cpp`, `catalog_ddl_*`, `ddl_executor.cpp`, and `alter_table_*`.
+- **Unified `SidecarDdlOp` & `RetiredSidecarArtifact`**: `TxnDdlJournal` records a single `SidecarDdlOp` vector (covering `COLUMNAR_REPLICA`, `VECTOR_INDEX`, and `TEXT_INDEX`) and `DeferredDropEntry` carries a unified `retired_sidecars` vector (`CatalogCodec` maps transparently to legacy `catalog.proto` fields). `TxnManager` fires one post-commit `SidecarDdlOp` callback into `SidecarCoordinator`, and `DeferredDropQueue` fires one `SetSidecarDropCallback(SidecarKind, uint64_t)` callback.
 
 ---
 
@@ -249,7 +256,7 @@ Deleting `cf_data`/`cf_index` prefixes synchronously during `DROP TABLE`, `DROP 
   1. Snapshot entries with `drop_ts <= safe_gc_ts` under shared `mu_`.
   2. Release `mu_` and execute one atomic `WriteBatch` containing `DeleteRangeUdt(start, end, max(safe_gc_ts, FullHistoryTsLow()))` plus `DeleteSys("gc_drop:<id>")`, signaling `NotifyDataRangeDeleted()` only when KV ranges were deleted.
   3. Erase reclaimed IDs from `pending_drops_` under unique `mu_`.
-  4. Invoke `columnar_drop_cb_(replica_id)` strictly **after** `DeleteSys` commits and with zero locks held so retired columnar directories are unlinked crash-safely.
+  4. Invoke `sidecar_drop_cb_(kind, artifact_id)` strictly **after** `DeleteSys` commits and with zero locks held so retired Columnar, HNSW, and BM25/Trigram directories are unlinked crash-safely via `SidecarCoordinator`.
 
 ### 6.2 Lock-Free `SequenceManager` (`src/catalog/sequence_manager.{hpp,cpp}`)
 
@@ -275,8 +282,9 @@ Deleting `cf_data`/`cf_index` prefixes synchronously during `DROP TABLE`, `DROP 
 
 | Module (`src/catalog/pg_catalog/`) | Registered Relations / Helpers |
 |---|---|
-| `live_tables.cpp` (17 live tables) | `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint`, `pg_stat_activity`, `pg_locks`, `pg_views`, `pg_statistic_ext`, `pg_stats_ext`, plus 5 live engine telemetry tables: `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas` |
-| `static_tables.cpp` (3 static tables) | `pg_am` (`heap`=2, `btree`=403), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10) |
+| `pg_live_catalog_tables.cpp` (10 live schema tables) | `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint`, `pg_views`, `pg_sequence`, `pg_depend` (zero lock/SSI/observability header dependencies) |
+| `rocksql_telemetry_views.cpp` (15 live runtime & telemetry views) | `pg_stat_activity`, `pg_locks`, `pg_statistic_ext`, `pg_stats_ext`, plus 11 `rocksql_*` views: `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder` |
+| `static_tables.cpp` (3 static tables) | `pg_am` (`heap`=2, `btree`=403, `hnsw`=600, `bm25`=601, `trigram`=602 via `AllIndexAmDescriptors()`), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10) |
 | `empty_views.cpp` (9 schema-only views) | `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules` |
 | `pg_formatters.cpp` | `FormatPgTypeName` (`format_type`), `LookupPgTypeOidByName` (`::regtype`), `FormatPgIndexDef` (`pg_get_indexdef`), `FormatPgConstraintDef` (`pg_get_constraintdef`), `FormatPgViewDef` (`pg_get_viewdef`), `IsPgRelationVisible` (`pg_table_is_visible`), `IsPgRelationPublishable`, `EncodeNumericTypmod` |
 
@@ -286,7 +294,7 @@ To avoid collisions across millions of user objects without persisting PostgreSQ
 
 | Object Kind | Helper Function | OID Formula / Range |
 |---|---|---|
-| Static system schemas / AM / owner | Constants | `pg_catalog = 11`, `public = 2200`, `owner = 10`, `heap = 2`, `btree = 403`, `default collation = 100` |
+| Static system schemas / AM / owner | Constants | `pg_catalog = 11`, `public = 2200`, `owner = 10`, `heap = 2`, `btree = 403`, `hnsw = 600`, `bm25 = 601`, `trigram = 602`, `default collation = 100` |
 | User Table | `PgTableOid(table_id)` | `16,384 + table_id` |
 | Explicit Primary Key Index | `PgPkIndexOid(table_id)` | `100,000,000 + table_id` |
 | View | `PgViewOid(view_id)` | `200,000,000 + view_id` (reversible via `DecodePgViewOid`) |

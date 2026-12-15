@@ -18,7 +18,7 @@ See also: [System Architecture](architecture.md), [Query Optimizer](query-optimi
 | **`SelectionVector`** | `src/common/vector/vector.hpp` | `std::vector<uint32_t>` mapping logical row positions `[0..count)` to physical buffer slots; empty vector acts as identity. |
 | **`StringHeap`** | `src/common/vector/vector.{hpp,cpp}` | Binary-safe chunked arena guaranteeing pointer-stable `std::string_view` storage for `TEXT`, `BYTEA`, and `JSONB` payloads for the lifetime of a `VectorBuffer`. Blocks grow geometrically from `initial_block_size` (clamped `[kSmallBlockSize = 256, kDefaultBlockSize = 4096]`) up to `kMaxBlockSize = 65536` (`64 KiB`), with dedicated `large_blocks_` for payloads `> 64 KiB`. `AllocateBytes(size_t)` advances an `active_block_idx_` cursor across retained blocks before allocating a new block (`AddString()` layers directly on `AllocateBytes` + `std::memcpy`). `Reset()` frees `large_blocks_` and retains a prefix of standard blocks up to `kMaxRetainedBlockBytes = 256 KiB` (rewinding `used = 0` and `active_block_idx_ = 0`) for zero-churn steady-state batch reuse. |
 
-### `RowLayout`, `CompactStringSlot`, and `TupleDataCollection` (`src/common/vector/tuple_data_collection.{hpp,cpp}`)
+### `RowLayout`, `CompactStringSlot`, and `TupleDataCollection` (`src/runtime/tuple_data_collection.{hpp,cpp}`, `src/runtime/row_layout*.{hpp,cpp}`)
 
 Blocking operators (`Sort`, `HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RangeJoin`, `CTE`, `NestedLoopJoin`) pack tuples into a cache-friendly, block-allocated compact row store instead of boxing `std::vector<Value>`:
 
@@ -34,7 +34,7 @@ Blocking operators (`Sort`, `HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RangeJo
 ```
 
 - **Strict-aliasing & cross-type total order**: Every multi-byte read/write uses `std::memcpy`. `RowLayout` provides PostgreSQL-exact total ordering (`CompareColumn`, `CompareNonNullCells`, `CompareRows`, `CompareVectorsToCompactRow`, `CompareVectorColumns`, and hoisted `EqualCompactRowRangeToUnified`) across all 17 `TypeId`s (`src/common/vector/type_traits.hpp`).
-- **Canonical 64-bit hashing (`src/common/base/hash_utils.hpp`, `src/common/vector/tuple_data_collection.{hpp,cpp}`)**:
+- **Canonical 64-bit hashing (`src/common/base/hash_utils.hpp`, `src/runtime/tuple_data_collection.{hpp,cpp}`)**:
   - **Fixed-width SplitMix64 mixing vs. `XXH3` varlen**: Fixed-width scalar cells and `Int128`s mix inline through SplitMix64-avalanched primitives (`Avalanche64`, `HashInit64`, `HashCombine64`, `HashFinalize64`), eliminating per-scalar `XXH3` call overhead while preserving full 64-bit avalanche quality for both lower-bit `SwissTable` indexing and upper-bit `SpillPartitionOfHash` routing. Variable-length payloads (`TEXT`, `BYTEA`, `JSONB`), `UUID`, and persisted PAX/delete-map checksums continue to use SIMD `XXH3` (`HashRawBytes64` / `XXH3_64bits_withSeed`), folding the 64-bit digest into `HashCombine64`.
   - **Single-pass batch & single-key parity**: `HashVectorTupleBatch` / `HashVectorTupleBatchUnified` fuse single-column fixed-width `FLAT && all_valid` inputs into **one pass** over `data[0..count-1]` (precomputing `HashInit64(seed)` mixed with `kNonNullMixTag`, eliminating `sel[r]` indirection and cutting `out_hashes` passes from 3 to 1). `RowLayout::HashSingleFixedValue<TypeId T>(val, seed)` provides the single source of truth shared identically by `HashCompactRowRange`, `HashVectorTupleBatch`, and `RuntimeFilterState::FilterChunk`.
 - **`TupleDataCollection` power-of-2 indexing & atomic chunk rollback**:
@@ -42,7 +42,7 @@ Blocking operators (`Sort`, `HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RangeJo
   - **Column-major batch append & `TryAppendChunk` rollback**: `AppendChunk` and `TryAppendChunk` write column-major (hoisting `ToUnifiedFormat` and `TypeId` dispatch once per column across all rows, splitting cleanly across multiple blocks when `rows_per_block_ < chunk.size()`). `TryAppendChunk` snapshots `{data_blocks_.size(), heap_blocks_.size(), large_heap_blocks_.size(), prev_heap_used, tracked_bytes_, row_count_}` before reserving slots and leaves `row_count_` untouched until all columns succeed; on any mid-chunk `OUT_OF_MEMORY` (`53200`), it truncates newly pushed blocks, restores `heap_blocks_.back().used`, releases `tracked_bytes_ - prev_tracked` from `tracker_`, and restores `tracked_bytes_`. Also provides hoisted `AppendRowFromUnified`, direct chunk gather, 24-byte `SortKeyEntry{uint8_t prefix[16], uint64_t row_id}` prefix encoding (`EncodeSortPrefix16`), and binary-safe spill serialization.
 - **`RowBuffer`**: Non-copyable, non-movable standalone single-row container backed by `std::vector<char>` (explicitly avoiding `std::string` SSO pointer invalidation) used by external K-way merge cursors and bounded TopN heaps.
 
-### 16-Way SIMD `SwissTable` (`src/common/vector/hash_table.hpp`)
+### 16-Way SIMD `SwissTable` (`src/runtime/hash_table.hpp`)
 
 Shared across `HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RecursiveCTE`, `StreamDistinct`, and `Window`, `LinearProbingHashTable` (`BasicLinearProbingHashTable<>`) is a power-of-two append-only SwissTable hash table governed by `OperatorMemoryPool`:
 
@@ -225,7 +225,7 @@ RockSQL separates aggregate metadata (`AggregateFunction` / `FunctionRegistry` i
 
 ### Unified Single-FD Partitioned Spill Operator Topologies (`src/execution/spill_partition_set.hpp`)
 
-All six Grace-Hash partitioned spill operators share the single-fd primitives in `src/common/io/spill_engine.{hpp,cpp}` (`SpillBackingFile`, `PartitionedSpillWriter` with `16 KiB`/slot staging and idempotent `FlushPartitionAndRecord`, and extent-indexed `SpillPartitionHandle`; see [HTAP Governance and Scheduling](htap-governance-and-scheduling.md) for `SpillEngine` framing, disk quota `53100`, and throttling internals). Partition routing uses `SpillHashSeedForDepth(depth)` and upper-bit `SpillPartitionOfHash(hash, 16)` (orthogonal to `SwissTable`'s lower bucket mask).
+All six Grace-Hash partitioned spill operators share the single-fd primitives in `src/runtime/spill_engine.{hpp,cpp}` (`SpillBackingFile`, `PartitionedSpillWriter` with `16 KiB`/slot staging and idempotent `FlushPartitionAndRecord`, and extent-indexed `SpillPartitionHandle`; see [HTAP Governance and Scheduling](htap-governance-and-scheduling.md) for `SpillEngine` framing, disk quota `53100`, and throttling internals). Partition routing uses `SpillHashSeedForDepth(depth)` and upper-bit `SpillPartitionOfHash(hash, 16)` (orthogonal to `SwissTable`'s lower bucket mask).
 
 ```
   Parallel Worker 0..W-1 (1 OS fd each via shared SpillBackingFile):
@@ -252,7 +252,7 @@ All six Grace-Hash partitioned spill operators share the single-fd primitives in
 
 ---
 
-## Morsel-Driven Parallelism (`src/execution/range_split_utils.{hpp,cpp}`)
+## Morsel-Driven Parallelism (`src/execution/scan/range_split.{hpp,cpp}`)
 
 RockSQL eliminates static scan skew across `CooperativeScheduler` workers via three morsel mechanisms:
 
@@ -308,14 +308,30 @@ Long-running scans, joins, sorts, window frames, spills, and DML loops check can
 
 ---
 
+## Sidecar Search Operators & Shared `SidecarScanHelper`
+
+All three secondary sidecar search operators — `PhysicalVectorIndexScan` (`src/execution/operators/vector_index_scan.cpp`), `PhysicalBm25IndexScan` (`src/execution/operators/bm25_index_scan.cpp`), and `PhysicalTrigramIndexScan` (`src/execution/operators/trigram_index_scan.cpp`) — delegate their shared MVCC/RYOW scaffolding to `SidecarScanHelper` (`src/execution/operators/sidecar_scan_helper.{hpp,cpp}`, private to those 3 operators under Rule 3h):
+
+- **`TryCatchUpSidecar()`**: Checks snapshot visibility against the sidecar's `visible_ts`, short-circuits via `HasTableWritesAfter` when no newer commits exist, waits cooperatively (`ScopedBlockingWait` + cancellation polling) up to `catchup_timeout_ms`, and triggers exact fallback when uncommitted RYOW writes exceed threshold or the index is resyncing/evicted.
+- **`VerifyAndFetchBaseRows()`**: Batched primary-key lookups via `Transaction::Get`/`MultiGet` at `read_ts`, row decoding, duplicate-PK suppression, and residual predicate evaluation.
+- **`ScanUncommittedTableRows()`**: Uniform RYOW overlay scanning uncommitted `Transaction` mutations for the target table (live inserts/updates and tombstoned PKs).
+- **`RunFullTableFallbackScan()`**: Exact full-table `Transaction::ScanPrefix` fallback with cooperative cancellation and `DataChunk` emission.
+
+### Backing Sidecar Engines (`rocksql_execution`)
+- **HNSW Vector Engine (`src/vector_index/`)**: `HnswGraph`, `HnswFormat`, `vector_quant` (FP16/SQ8/BQ quantized distance kernels with exact re-ranking), `VectorDeltaStore`, and `VectorIndexManager` (memory-sub-capped single-flight cold reload & `SidecarSyncDriver` Dekker wakeup).
+- **BM25F & Trigram Inverted Engine (`src/text_index/`, `src/text/`)**: `Bm25Segment` (`bm25_segment.cpp`) stores immutable 128-doc delta-varint posting blocks and lazy phrase-position streams, paired with `Bm25SearchCursor` (`bm25_cursor.cpp`, Block-Max WAND) and `TrigramDnfCursor` / `TrigramSimilarityCursor` (`trigram_cursor.cpp`, rarest-first Leapfrog DNF intersection & WAND Jaccard similarity). Text tokenization (ASCII `standard` + native C++20 Jieba DAG+HMM with embedded zstd dictionary `src/text/assets/jieba_dict_data.cpp`) and query compilers live in standalone `src/text/`.
+
+---
+
 ## Source File Reference
 
 | Subsystem | Source Files |
 | :--- | :--- |
-| **Vectorized Runtime** | `src/common/vector/data_chunk.{hpp,cpp}`, `src/common/vector/vector.{hpp,cpp}`, `src/common/vector/validity_mask.hpp`, `src/common/vector/type_traits.hpp`, `src/common/vector/tuple_data_collection.{hpp,cpp}`, `src/common/vector/hash_table.hpp`, `src/common/base/hash_utils.hpp` |
-| **Expressions & Kernels** | `src/execution/expression_executor.{hpp,cpp}`, `src/execution/expr/vector_kernels.hpp`, `src/execution/expr/{numeric_ops,vector_cast,subquery_executor}.cpp`, `src/function/{aggregate_function.hpp,function_registry.cpp}`, `src/function/builtins/{builtin,aggregate,array,datetime,jsonb,math,pg_catalog,sequence,string,table}_kernels.cpp` |
+| **Vectorized & Runtime Primitives** | `src/common/vector/{data_chunk,vector}.{hpp,cpp}`, `src/common/vector/{validity_mask,type_traits}.hpp`, `src/runtime/{tuple_data_collection,row_layout,row_layout_codec}.{hpp,cpp}`, `src/runtime/hash_table.hpp`, `src/common/base/hash_utils.hpp` |
+| **Expressions & Kernels** | `src/execution/expression_executor.{hpp,cpp}`, `src/execution/expr/vector_kernels.hpp`, `src/execution/expr/{numeric_ops,vector_cast,subquery_executor}.cpp`, `src/function/{aggregate_function.hpp,function_registry.cpp}`, `src/function/builtins/*.cpp` |
 | **Pipelines, DAG & Gather** | `src/execution/operator_base.hpp`, `src/execution/pipeline.{hpp,cpp}`, `src/execution/pipeline_driver.{hpp,cpp}`, `src/execution/dag_scheduler.cpp`, `src/execution/parallel_gather.cpp`, `src/execution/pipeline_builder*.cpp`, `src/execution/point_executor.{hpp,cpp}` |
-| **Scan & Morsel Parallelism** | `src/execution/operators/{seq_scan,index_scan,multi_index_scan,virtual_scan,values}.cpp`, `src/execution/row_store_scan_session.{hpp,cpp}`, `src/execution/range_split_utils.{hpp,cpp}` |
+| **Scan, Sidecars & Morsels** | `src/execution/operators/{seq_scan,index_scan*,multi_index_scan,virtual_scan,values}.cpp`, `src/execution/operators/{sidecar_scan_helper,vector_index_scan,bm25_index_scan,trigram_index_scan}.cpp`, `src/execution/scan/{table_scan_session.hpp,row_store_scan_session,columnar_scan_session,range_split}.{hpp,cpp}` |
+| **Sidecar Index Engines** | `src/columnar/*`, `src/vector_index/{hnsw_graph,hnsw_format,vector_quant,vector_delta_store,vector_index,vector_index_manager}.{hpp,cpp}`, `src/text_index/{bm25_segment,bm25_cursor,trigram_cursor,bm25_format,text_delta_store,text_index,text_index_manager}.{hpp,cpp}`, `src/text/*` |
 | **Join Operators** | `src/execution/operators/hash_join_{build,probe,spill}.cpp`, `src/execution/operators/{merge_join,index_nested_loop_join,nested_loop_join,range_join,asof_join,dependent_join,adaptive_join}.cpp` |
 | **Agg, Sort, TopN, Window, CTE, Spill** | `src/execution/operators/hash_agg_{state,sink,combine,source}.cpp`, `src/execution/operators/{stream_agg,distinct,sort,topn,partitioned_topn,window,window_frame,cte,set_op,limit,filter,projection}.cpp`, `src/execution/spill_partition_set.hpp` |
 | **DML, Runtime Filters & AQE** | `src/execution/operators/{insert,update,delete,lock_rows,update_plan_buffer,dml_target_pk_set}.cpp`, `src/execution/fk_enforcer.{hpp,cpp}`, `src/execution/runtime_filter.{hpp,cpp}`, `src/execution/aqe_safety_gates.{hpp,cpp}`, `src/execution/exec_context.hpp` |

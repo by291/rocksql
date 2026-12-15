@@ -8,7 +8,7 @@ RockSQL runs latency-sensitive OLTP transactions and memory-/CPU-intensive OLAP 
 
 ## 1. Hierarchical Memory Governance (`RootMemoryPool` / `QueryMemoryPool` / `OperatorMemoryPool`)
 
-Memory accounting is organized as a strict 3-level tree (`src/common/memory_pool.hpp`, `src/common/memory_pool.cpp`) backed by independently cache-line-aligned (`alignas(64)`) atomics to eliminate false sharing:
+Memory accounting is organized as a strict 3-level tree (`src/runtime/memory_pool.hpp`, `src/runtime/memory_pool.cpp`) backed by independently cache-line-aligned (`alignas(64)`) atomics to eliminate false sharing:
 
 ```
   RootMemoryPool  (single atomic ceiling: total_tracked_bytes_ <= global_limit_)
@@ -58,7 +58,7 @@ Memory accounting is organized as a strict 3-level tree (`src/common/memory_pool
   - Loads `cls = MemClass()` and `used = UsedBytes()` **once** at entry (avoiding duplicate reads across budget and floor checks).
   - Takes a zero-arbitration path (`eff_budget = work_mem_bytes_`, skipping `ComputeArbitratedBudget()`) whenever `root_ == nullptr || root_->MaxQueryMemoryBytes() == 0`.
   - Preserves bit-exact `member_floor_0` vs. `shortcut_floor` semantics on `OLTP_SHIELDED` with a single load of `root_->OltpShieldedBytes()` and `stage_group_->ActiveMemberCount()`: `member_floor_0` clamps `stage_budget / members` using `additional_bytes = 0` (`cur_oltp <= shield`), while `shortcut_floor` governs the protected-floor early exit using the caller's `additional_bytes` (`additional_bytes <= shield - cur_oltp`). On `STANDARD` queries both floors collapse to `base_floor = min(work_mem_bytes_, 64 KiB)` with zero extra atomic loads.
-- **Operator-Side Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` (`src/common/vector/tuple_data_collection.hpp`) predicts exact impending `DataBlock` allocations at block boundaries and feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner build/grouping loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert `ShouldSpill()` calls on `UsedBytes() != used_before`, eliminating per-row polling overhead while catching every allocation boundary before RAM overshoot.
+- **Operator-Side Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` (`src/runtime/tuple_data_collection.hpp`) predicts exact impending `DataBlock` allocations at block boundaries and feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner build/grouping loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert `ShouldSpill()` calls on `UsedBytes() != used_before`, eliminating per-row polling overhead while catching every allocation boundary before RAM overshoot.
 - **RAII Containers**: `TrackedByteBuffer` (`Reserve`/`Resize`/`ShrinkToFit`/`RebindPool`, returning SQLSTATE `53200` `OUT_OF_MEMORY` on failure with zero exceptions) and `TrackedReservation` guarantee deterministic leak-free releases. `OperatorMemoryPool` is non-copyable and non-movable and must always be declared before its child containers.
 
 ### 1.4 Unified `--total-memory-budget` Partitioning & Elastic `BlockCache`
@@ -87,7 +87,7 @@ When `block_cache_bytes` is not explicitly fixed by the user, `Database::Open()`
 
 ## 2. Unified `SpillEngine`, `SpillStream`, Single-FD Partitioned Spill & `SortedSpillFile`
 
-All temporary spill I/O across all six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`), single-stream / block-store operators (`Sort`, `Window`, `CTE`), `TxnWriteBuffer`, and `ALTER TABLE` PK rewrites flows through `SpillEngine` (`src/common/io/spill_engine.{hpp,cpp}`) and `SortedSpillFile` (`src/common/io/sorted_spill_file.{hpp,cpp}`).
+All temporary spill I/O across all six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`), single-stream / block-store operators (`Sort`, `Window`, `CTE`), `TxnWriteBuffer`, and `ALTER TABLE` PK rewrites flows through `SpillEngine` (`src/runtime/spill_engine.{hpp,cpp}`) and `SortedSpillFile` (`src/runtime/sorted_spill_file.{hpp,cpp}`).
 
 ### 2.1 Zero-Copy Block State Machine & Per-Pool O(1) Intrusive LRU
 
@@ -129,7 +129,7 @@ Waiters calling `PinBlock()` or `DestroyBlock()` while a block is in `EVICTING` 
 
 ### 2.3 Unified Single-FD Partitioned Spill (`SpillBackingFile`, `SpillPartitionHandle`, `PartitionedSpillWriter`)
 
-All six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`) share a single-fd partitioned spill layer (`src/common/io/spill_engine.{hpp,cpp}`, `src/execution/spill_partition_set.hpp`) that multiplexes all `P` logical partitions (and paired writers such as raw + partial or build + null-key) onto one lazy OS file per worker/level and merges worker partitions across threads in $O(1)$ with zero record copying or re-compression:
+All six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`) share a single-fd partitioned spill layer (`src/runtime/spill_engine.{hpp,cpp}`, `src/execution/spill_partition_set.hpp`) that multiplexes all `P` logical partitions (and paired writers such as raw + partial or build + null-key) onto one lazy OS file per worker/level and merges worker partitions across threads in $O(1)$ with zero record copying or re-compression:
 
 ```
   Worker / Stage PartitionedSpillWriter(s)          Ref-Counted Backing File
@@ -194,7 +194,7 @@ RockSQL protects hot OLTP point lookups and writes from cold analytical scans an
 
 ## 4. `CooperativeScheduler`: 4-Tier MLFQ, DRR Fairness & Elastic Compensation
 
-`CooperativeScheduler` (`src/common/cooperative_scheduler.{hpp,cpp}`) is a single core-aligned thread pool in `rocksql_common` shared across wire sessions (`PgServer`), intra-query parallel pipelines/gathers (`RunParallel` / `SubmitAsync`), and background `AUTO-ANALYZE` (`ResourceScheduler`, `src/server/resource_scheduler.{hpp,cpp}`).
+`CooperativeScheduler` (`src/runtime/cooperative_scheduler.{hpp,cpp}`) is a single core-aligned thread pool in `rocksql_common` shared across wire sessions (`PgServer`), intra-query parallel pipelines/gathers (`RunParallel` / `SubmitAsync`), background `AUTO-ANALYZE` (`ResourceScheduler`, `src/server/resource_scheduler.{hpp,cpp}`), and all three sidecar engines via `SidecarSyncDriver` (`src/runtime/sidecar_sync_driver.{hpp,cpp}` — Dekker lost-wakeup-free `L1_INTERACTIVE` sync & coalesced `L2_OLAP` compaction).
 
 ### 4.1 4-Tier Priority Architecture & Core Caps
 
@@ -209,7 +209,7 @@ Intra-query parallel fanout (`RecommendedParallelWorkers`) is clamped to `[1, mi
 
 ### 4.2 `QueryExecutionBudget`: Dynamic MLFQ Demotion & Cooperative Yielding
 
-`QueryExecutionBudget` (`src/common/workload_budget.{hpp,cpp}`) tracks cumulative `scanned_rows_`, `cpu_ns_`, and `spilled_` across operators, streaming portals, and sibling parallel workers:
+`QueryExecutionBudget` (`src/runtime/workload_budget.{hpp,cpp}`) tracks cumulative `scanned_rows_`, `cpu_ns_`, and `spilled_` across operators, streaming portals, and sibling parallel workers:
 
 ```
   L0_OLTP
@@ -300,7 +300,7 @@ When `TrySubmit(L0_OLTP)` sees `started && !stopping && l0_waiting_count == 0` a
 
 ### 4.3 `ScopedBlockingWait` Elastic Compensation & `30 s` Idle Shrink
 
-Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Commit / WAL sync, `SessionActivity` `pg_sleep`, and `RunParallel` / `ResourceScheduler` join waits) wrap their sleeping `cv.wait` calls in `ScopedBlockingWait` (`src/common/blocking_wait_scope.{hpp,cpp}`):
+Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Commit / WAL sync, `SessionActivity` `pg_sleep`, and `RunParallel` / `ResourceScheduler` join waits) wrap their sleeping `cv.wait` calls in `ScopedBlockingWait` (`src/common/obs/blocking_wait_scope.{hpp,cpp}`):
 - **Zero-Overhead Off-Pool Fast Path & Re-Entrancy**: Uses a trivial POD `thread_local BlockingWaitHooks` table plus a `thread_local uint32_t` nesting depth counter. Only the outermost `0 -> 1` transition calls `OnEnterBlocking` and `1 -> 0` calls `OnExitBlocking`; non-pool threads pay a single null-pointer branch check.
 - **Elastic Thread Spawning**: When a scheduler worker enters a blocking wait, `HandleEnterBlocking()` releases its compute token (`--active_compute_`, `++blocked_general_threads_`) and, if eligible work is queued and no idle worker is sleeping, reserves a `SpawnTicket` up to `max_threads` (default `max(compute_cores * 8, 64)`)—or `l0_control_reserved * 4` on the control lane—and spawns an elastic compensation OS thread strictly **outside** `mu_`.
 - **30-Second Idle Shrink & Zero Detached Threads**: Elastic compensation and control threads that stay idle past `idle_shrink_timeout_ms` (default `30,000 ms`) push their `worker_id` onto `exited_worker_ids_` and exit cleanly. Retired threads are joined exclusively by workers between tasks (`ReapExitedThreads()`) and during `Stop()`—never on `TrySubmit()` callers (such as the Asio network I/O thread) and never detached.
@@ -361,7 +361,7 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
 
 ## 6. Live HTAP Telemetry Views (`pg_catalog.rocksql_*`)
 
-RockSQL exposes real-time, lock-safe snapshots of all four governance layers via virtual `pg_catalog` views (`src/catalog/pg_catalog/live_tables.cpp`, backed by `EngineTelemetryProvider`):
+RockSQL exposes real-time, lock-safe snapshots of all four governance layers via virtual `pg_catalog` views (`src/catalog/pg_catalog/rocksql_telemetry_views.cpp`, backed by `EngineTelemetryProvider` in `src/common/obs/engine_telemetry.hpp`):
 
 | Virtual Relation | Rows | Key Columns |
 |---|---|---|

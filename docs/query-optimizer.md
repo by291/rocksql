@@ -361,15 +361,27 @@ When a parameterized prepared statement's optimal plan depends on runtime parame
 
 ---
 
+## Sidecar Index CBO Candidates (`HNSW`, `BM25`, `Trigram`)
+
+`PhysicalOptimizer` competes sidecar index scan candidates alongside `ROW_ROCKSDB`, `COLUMNAR_PAX`, and `B-Tree` scans under one unified cost model (`AnnotateNodeCost`, strictly enforced across all `optimizer/physical/` TUs by Rule 2y):
+
+- **HNSW Vector Top-K (`src/optimizer/physical/physical_vector_candidates.cpp`)**: Matches `ORDER BY l2_distance|cosine_distance|neg_inner_product(emb, q) ASC LIMIT k [OFFSET o]` patterns against MVCC-visible `USING hnsw` indexes, folding optional `WHERE` filters and direct distance emission into `PhysicalVectorIndexScanNode`.
+- **BM25/BM25F Filter & Top-K (`src/optimizer/physical/physical_bm25_candidates.cpp`)**: Matches `@@@` / `bm25_match(...)` filter predicates (`LowerGetLeaf`) and `ORDER BY bm25_score(...) DESC LIMIT k` Top-K patterns (`LowerLimitNode`) against MVCC-visible `USING bm25` indexes. For non-`STANDARD` tokenizers (e.g., `jieba`), `RewriteBm25MatchForTableTokenizers` / `RewriteBm25CallsOverLogicalChild` rewrites fallback `SeqScan`/`Projection`/`Sort`/`TopN` calls into tokenizer-pinned `__bm25_match_tok` / `__bm25_score_tok` so plan choice never alters query semantics.
+- **Trigram Pattern & Similarity (`src/optimizer/physical/physical_trigram_candidates.cpp`)**: Compiles `LIKE`/`ILIKE`/`~`/`~*` predicates into lightweight `TrigramDnfQuery` (`src/text/trigram_dnf.hpp`) and matches `similarity()` filters/Top-K scans against MVCC-visible `USING trigram` indexes.
+
+All four physical scan candidate TUs share `BoundExprHasLocalColumnRef`, `BoundExprHasVolatileOrSubquery`, and `ResolveSingleProjRef` via `physical_optimizer_internal.hpp`.
+
+---
+
 ## Source File Reference
 
 | Subsystem | Source Files |
 | :--- | :--- |
-| **Binder & Constraint AST Cache** | `src/binder/binder.{hpp,cpp}`, `src/binder/bind_{select,dml,ddl,expr,functions}.cpp`, `src/binder/parsed_expr_cache.{hpp,cpp}` |
+| **Parser & Binder** | `src/parser/{parse_stmt,parse_dml,parse_utility,parse_ddl,parse_expr,ast_format}.cpp`, `src/binder/{binder,bind_select,bind_dml,bind_ddl,bind_ddl_index,bind_ddl_alter,bind_expr,bind_expr_ops,bind_from_join,bind_cte,bind_functions,parsed_expr_cache}.cpp` |
 | **Logical Planner & Physical IR** | `src/optimizer/logical_planner.{hpp,cpp}`, `src/optimizer/logical_plan.hpp`, `src/plan/physical_plan.{hpp,cpp}`, `src/plan/physical_expr.{hpp,cpp}`, `src/plan/point_plan.hpp`, `src/plan/explain.{hpp,cpp}` |
 | **Statistics & Sampling** | `src/catalog/stats_manager.{hpp,cpp}`, `src/common/base/table_stats_delta.hpp`, `src/execution/stats/stats_analyzer.{hpp,cpp}` |
-| **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cost_model_{logical,physical}.cpp`, `src/optimizer/logical_properties.{hpp,cpp}` |
-| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/subquery_extract.cpp` / `src/optimizer/rewrites/dependent_join_unnest.cpp` / `src/optimizer/rewrites/dependent_join_pushdown.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/predicate_pushdown.cpp`, `src/optimizer/analysis/equivalence_class.{hpp,cpp}`, `src/optimizer/analysis/value_domain.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites.{hpp,cpp}`, `src/optimizer/rewrites/partitioned_topn.{hpp,cpp}`, `src/optimizer/rewrites/cte_cost_optimizer.{hpp,cpp}`, `src/optimizer/rewrites/eager_aggregation.{hpp,cpp}`, `src/optimizer/rewrites/in_list_rewrite.cpp`, `src/optimizer/rewrites/column_pruning.cpp` |
-| **DPhyp Hypergraph Join Order** | `src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_pricing.cpp` / `src/optimizer/cbo/join_order_dphyp.cpp` |
-| **Physical Optimizer & Lowering** | `src/optimizer/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical_properties.{hpp,cpp}`, `src/optimizer/physical/index_selection.cpp`, `src/optimizer/physical/inlj_selection.cpp`, `src/optimizer/physical/physical_join_lowering.cpp`, `src/optimizer/physical/physical_ordered_agg.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical_expr_lowering.{hpp,cpp}` |
+| **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/cbo/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cbo/cost_model_{logical,physical}.cpp`, `src/optimizer/analysis/{logical_properties,predicate_properties}.{hpp,cpp}` |
+| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/{subquery_extract,dependent_join_unnest,dependent_join_pushdown}.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/predicate_pushdown.cpp`, `src/optimizer/analysis/{equivalence_class,value_domain,expr_properties}.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp`, `src/optimizer/rewrites/{partitioned_topn,cte_cost_optimizer,eager_aggregation}.{hpp,cpp}`, `src/optimizer/rewrites/{in_list_rewrite,column_pruning}.cpp` |
+| **DPhyp Hypergraph Join Order** | `src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_{pricing,dphyp}.cpp` |
+| **Physical Optimizer & Lowering** | `src/optimizer/physical/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical/physical_{scan,vector,bm25,trigram}_candidates.cpp`, `src/optimizer/analysis/physical_properties.{hpp,cpp}`, `src/optimizer/physical/{index_selection,inlj_selection,physical_join_lowering,physical_ordered_agg,physical_dml_lowering}.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical/physical_expr_lowering.{hpp,cpp}` |
 | **Plan Cache, PSP & Point Planner** | `src/server/plan_cache_manager.{hpp,cpp}`, `src/optimizer/psp_dispatcher.{hpp,cpp}`, `src/optimizer/point_planner.{hpp,cpp}` |
