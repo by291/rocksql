@@ -19,13 +19,19 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include <xxhash.h>
+
+#include "common/base/atomic_file.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "graph_index/graph_format.hpp"
 #include "graph_index/graph_node_dict.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
@@ -336,6 +342,227 @@ TEST(GraphCsrTest, SegmentBuilderUndirectedSymmetryAndSingleSelfLoop) {
   // `b`'s CSR slice has `[a]`.
   ASSERT_EQ(seg.out_offsets()[vb + 1] - seg.out_offsets()[vb], 1u);
   EXPECT_EQ(seg.out_dst_vids()[seg.out_offsets()[vb]], va);
+}
+
+TEST(GraphCsrTest, FormatRoundTripAllKeyKindsAndManifest) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / "rocksql_graph_format_roundtrip_test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  // 1. INT64 directed weighted + labeled segment.
+  {
+    GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, true};
+    GraphSegmentBuilder b(schema);
+    ASSERT_TRUE(
+        b.AddEdge({"p1", GraphNodeKey::Int64(10), GraphNodeKey::Int64(20), 3.25,
+                   "FOLLOWS", 11, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    ASSERT_TRUE(b.AddEdge({"p2", GraphNodeKey::Int64(20),
+                           GraphNodeKey::Int64(10), -1.5, std::nullopt, 12, 99})
+                    .ok());
+    auto seg = b.Build();
+    ASSERT_TRUE(seg.ok());
+
+    const fs::path p = graph_format::SegmentFilePath(tmp_dir, 1);
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(p, seg.value(), 777, 100).ok());
+
+    auto loaded = graph_format::LoadSegmentFromFile(p);
+    ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+    EXPECT_EQ(loaded.value().artifact_id, 777u);
+    EXPECT_EQ(loaded.value().applied_ts, 100u);
+    const GraphSegment& s = loaded.value().segment;
+    EXPECT_EQ(s.schema(), schema);
+    EXPECT_EQ(s.num_nodes(), 2u);
+    EXPECT_EQ(s.num_edges(), 2u);
+    EXPECT_EQ(s.live_edge_count(), 1u);
+    EXPECT_EQ(s.deleted_edge_count(), 1u);
+    EXPECT_DOUBLE_EQ(s.out_weights()[0], 3.25);
+    EXPECT_DOUBLE_EQ(s.out_weights()[1], -1.5);
+    EXPECT_EQ(s.label_dict().LabelOf(s.out_label_ids()[0]),
+              std::optional<std::string_view>("FOLLOWS"));
+    EXPECT_EQ(s.out_label_ids()[1], kNullGraphLabelId);
+    EXPECT_EQ(s.LogicalPkOf(0), "p1");
+    EXPECT_EQ(s.edge_delete_ts()[1], 99u);
+  }
+
+  // 2. UUID undirected unweighted + unlabeled segment.
+  {
+    GraphSchemaConfig schema{GraphNodeKeyKind::UUID, false, false, false};
+    GraphSegmentBuilder b(schema);
+    const PgUuid u1 = MakeTestUuid(0x10, 0x01);
+    const PgUuid u2 = MakeTestUuid(0x20, 0x02);
+    ASSERT_TRUE(
+        b.AddEdge({"u1", GraphNodeKey::Uuid(u1), GraphNodeKey::Uuid(u2), 1.0,
+                   std::nullopt, 5, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    auto seg = b.Build();
+    ASSERT_TRUE(seg.ok());
+
+    const fs::path p = graph_format::SegmentFilePath(tmp_dir, 2);
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(p, seg.value(), 778, 50).ok());
+
+    auto loaded = graph_format::LoadSegmentFromFile(p);
+    ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+    const GraphSegment& s = loaded.value().segment;
+    EXPECT_EQ(s.schema(), schema);
+    EXPECT_EQ(s.num_nodes(), 2u);
+    EXPECT_EQ(s.num_fwd_entries(), 2u);
+    EXPECT_TRUE(s.in_offsets().empty());
+    EXPECT_EQ(s.node_dict().Resolve(0), GraphNodeKeyView::Uuid(u1));
+    EXPECT_EQ(s.node_dict().Resolve(1), GraphNodeKeyView::Uuid(u2));
+  }
+
+  // 3. TEXT directed + empty 0-node segment.
+  {
+    GraphSchemaConfig schema{GraphNodeKeyKind::TEXT, true, false, true};
+    GraphSegmentBuilder b_empty(schema);
+    auto empty_seg = b_empty.Build();
+    ASSERT_TRUE(empty_seg.ok());
+
+    const fs::path p_empty = graph_format::SegmentFilePath(tmp_dir, 3);
+    ASSERT_TRUE(
+        graph_format::SaveSegmentToFile(p_empty, empty_seg.value(), 779, 0)
+            .ok());
+    auto loaded_empty = graph_format::LoadSegmentFromFile(p_empty);
+    ASSERT_TRUE(loaded_empty.ok()) << loaded_empty.status().message();
+    EXPECT_EQ(loaded_empty.value().segment.num_nodes(), 0u);
+    EXPECT_EQ(loaded_empty.value().segment.num_edges(), 0u);
+
+    GraphSegmentBuilder b_txt(schema);
+    ASSERT_TRUE(b_txt
+                    .AddEdge({"t1", GraphNodeKey::Text("alice"),
+                              GraphNodeKey::Text("bob"), 1.0, "MENTIONS", 7,
+                              std::numeric_limits<uint64_t>::max()})
+                    .ok());
+    auto txt_seg = b_txt.Build();
+    ASSERT_TRUE(txt_seg.ok());
+    const fs::path p_txt = graph_format::SegmentFilePath(tmp_dir, 4);
+    ASSERT_TRUE(
+        graph_format::SaveSegmentToFile(p_txt, txt_seg.value(), 780, 7).ok());
+    auto loaded_txt = graph_format::LoadSegmentFromFile(p_txt);
+    ASSERT_TRUE(loaded_txt.ok()) << loaded_txt.status().message();
+    EXPECT_EQ(loaded_txt.value().segment.node_dict().Resolve(0),
+              GraphNodeKeyView::Text("alice"));
+    EXPECT_EQ(loaded_txt.value().segment.node_dict().Resolve(1),
+              GraphNodeKeyView::Text("bob"));
+  }
+
+  // 4. Manifest round-trip.
+  GraphIndexManifest mf;
+  mf.artifact_id = 42;
+  mf.active_gen = 9;
+  mf.applied_ts = 1000;
+  mf.durable_applied_ts = 990;
+  mf.min_visible_snapshot_ts = 500;
+  mf.node_count = 123;
+  mf.live_edge_count = 456;
+  mf.deleted_edge_count = 7;
+  mf.schema = GraphSchemaConfig{GraphNodeKeyKind::TEXT, true, true, true};
+  ASSERT_TRUE(graph_format::SaveManifest(tmp_dir, mf).ok());
+  auto loaded_mf = graph_format::LoadManifest(tmp_dir);
+  ASSERT_TRUE(loaded_mf.ok()) << loaded_mf.status().message();
+  EXPECT_EQ(loaded_mf.value(), mf);
+
+  fs::remove_all(tmp_dir, ec);
+}
+
+TEST(GraphCsrTest, FormatRejectsCorruptionTruncationAndTamperedCounts) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / "rocksql_graph_format_corrupt_test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, false};
+  GraphSegmentBuilder b(schema);
+  ASSERT_TRUE(
+      b.AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.5,
+                 std::nullopt, 1, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg = b.Build();
+  ASSERT_TRUE(seg.ok());
+
+  const fs::path seg_path = graph_format::SegmentFilePath(tmp_dir, 1);
+  ASSERT_TRUE(
+      graph_format::SaveSegmentToFile(seg_path, seg.value(), 10, 20).ok());
+
+  std::string raw;
+  ASSERT_TRUE(atomic_file::ReadEntireFile(seg_path, &raw).ok());
+  ASSERT_GT(raw.size(), graph_format::kSegmentHeaderBytes +
+                            graph_format::kSegmentFooterBytes);
+
+  // (a) Single bit-flip in payload.
+  {
+    std::string bad = raw;
+    bad[graph_format::kSegmentHeaderBytes] ^= 0x01;
+    const fs::path p = tmp_dir / "flip_payload.graph";
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(p, bad).ok());
+    auto r = graph_format::LoadSegmentFromFile(p);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // (b) Single bit-flip in XXH3-64 trailer.
+  {
+    std::string bad = raw;
+    bad.back() ^= 0x80;
+    const fs::path p = tmp_dir / "flip_crc.graph";
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(p, bad).ok());
+    auto r = graph_format::LoadSegmentFromFile(p);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // (c) Truncated file.
+  {
+    const fs::path p = tmp_dir / "truncated.graph";
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(p, raw.substr(0, 40)).ok());
+    auto r = graph_format::LoadSegmentFromFile(p);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // (d) Tampered `num_nodes = 0xFFFFFFFF` with recomputed valid XXH3-64 trailer
+  //     must fail bounds validation BEFORE allocating giant vectors.
+  {
+    std::string bad = raw;
+    const uint32_t huge_nodes = 0xFFFFFFFFu;
+    // `num_nodes` lives at byte offset 40 in the 104-byte header.
+    std::memcpy(bad.data() + 40, &huge_nodes, sizeof(huge_nodes));
+    const uint64_t new_hash =
+        XXH3_64bits(bad.data(), bad.size() - graph_format::kSegmentFooterBytes);
+    std::memcpy(bad.data() + bad.size() - graph_format::kSegmentFooterBytes,
+                &new_hash, sizeof(new_hash));
+    const fs::path p = tmp_dir / "tampered_count.graph";
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(p, bad).ok());
+    auto r = graph_format::LoadSegmentFromFile(p);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // (e) Corrupted manifest.bin.
+  {
+    GraphIndexManifest mf;
+    mf.artifact_id = 1;
+    ASSERT_TRUE(graph_format::SaveManifest(tmp_dir, mf).ok());
+    std::string mf_raw;
+    ASSERT_TRUE(atomic_file::ReadEntireFile(
+                    graph_format::ManifestFilePath(tmp_dir), &mf_raw)
+                    .ok());
+    mf_raw[12] ^= 0xFF;
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(
+                    graph_format::ManifestFilePath(tmp_dir), mf_raw)
+                    .ok());
+    auto r = graph_format::LoadManifest(tmp_dir);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  fs::remove_all(tmp_dir, ec);
 }
 
 }  // namespace
