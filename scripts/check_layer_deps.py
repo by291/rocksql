@@ -293,6 +293,10 @@ CORE_PRIVATE_HEADER_RULES = [
             r"text_index/(?:bm25_segment|bm25_cursor|trigram_cursor)\.cpp"
         ),
     ),
+    (
+        "graph_index/graph_op_guard_internal.hpp",
+        re.compile(r"graph_index/graph_(?:traversal|analytics)\.cpp"),
+    ),
 ]
 
 

@@ -370,6 +370,9 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
   std::vector<GraphVid> comp_min_vid(max_vid, kInvalidGraphVid);
   size_t active_count = 0;
   for (uint32_t v = 0; v < max_vid; ++v) {
+    if (Status step_st = guard.Step(); !step_st.ok()) {
+      return step_st;
+    }
     if (!active[v]) {
       continue;
     }
@@ -394,6 +397,9 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
   std::vector<GraphWccRow> out;
   out.reserve(active_count);
   for (uint32_t v = 0; v < max_vid; ++v) {
+    if (Status step_st = guard.Step(); !step_st.ok()) {
+      return step_st;
+    }
     if (!active[v]) {
       continue;
     }
@@ -458,6 +464,8 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
     size_t ia = 0;
     size_t ib = 0;
     while (ia < sa.size() && ib < sb.size()) {
+      const size_t prev_ia = ia;
+      const size_t prev_ib = ib;
       const GraphVid va = sa[ia];
       const GraphVid vb = sb[ib];
       if (va == vb) {
@@ -472,6 +480,10 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
         (void)NextDistinctVid(sa, &ia);
       } else {
         (void)NextDistinctVid(sb, &ib);
+      }
+      st = guard.Step(static_cast<uint64_t>((ia - prev_ia) + (ib - prev_ib)));
+      if (!st.ok()) {
+        return st;
       }
     }
     // Base segment `vid`s are already in canonical ascending external-key order.
@@ -557,6 +569,8 @@ Result<double> GraphJaccard(const GraphReadView& view, GraphNodeKeyView key_a,
     size_t ia = 0;
     size_t ib = 0;
     while (ia < sa.size() && ib < sb.size()) {
+      const size_t prev_ia = ia;
+      const size_t prev_ib = ib;
       const GraphVid va = sa[ia];
       const GraphVid vb = sb[ib];
       if (va == vb) {
@@ -571,14 +585,28 @@ Result<double> GraphJaccard(const GraphReadView& view, GraphNodeKeyView key_a,
         ++uni;
         (void)NextDistinctVid(sb, &ib);
       }
+      st = guard.Step(static_cast<uint64_t>((ia - prev_ia) + (ib - prev_ib)));
+      if (!st.ok()) {
+        return st;
+      }
     }
     while (ia < sa.size()) {
+      const size_t prev_ia = ia;
       ++uni;
       (void)NextDistinctVid(sa, &ia);
+      st = guard.Step(static_cast<uint64_t>(ia - prev_ia));
+      if (!st.ok()) {
+        return st;
+      }
     }
     while (ib < sb.size()) {
+      const size_t prev_ib = ib;
       ++uni;
       (void)NextDistinctVid(sb, &ib);
+      st = guard.Step(static_cast<uint64_t>(ib - prev_ib));
+      if (!st.ok()) {
+        return st;
+      }
     }
     return (uni == 0u)
                ? 0.0

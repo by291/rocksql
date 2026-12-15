@@ -164,9 +164,16 @@ struct SharedGraphBenchFixture {
       in.dst = GraphNodeKey::Int64(e.dst);
       in.weight = e.weight;
       in.create_ts = 1;
-      (void)builder.AddEdge(std::move(in));
+      if (Status st = builder.AddEdge(std::move(in)); !st.ok()) {
+        std::abort();
+      }
     }
-    direct_seg = std::make_shared<const GraphSegment>(builder.Build().value());
+    auto built_seg = builder.Build();
+    if (!built_seg.ok()) {
+      std::abort();
+    }
+    direct_seg =
+        std::make_shared<const GraphSegment>(std::move(built_seg).value());
 
     // 2. Open an embedded `Database` with BOTH a B-Tree index (for fair
     //    `WITH RECURSIVE` comparison) and a native `USING graph` CSR index,
@@ -306,6 +313,7 @@ void BM_GraphSegmentBuild(benchmark::State& state) {
 
   for (auto _ : state) {
     GraphSegmentBuilder builder(schema);
+    Status add_st = Status::Ok();
     for (const SyntheticEdge& e : f.edges) {
       GraphEdgeInput in;
       in.logical_pk = std::to_string(e.id);
@@ -313,9 +321,20 @@ void BM_GraphSegmentBuild(benchmark::State& state) {
       in.dst = GraphNodeKey::Int64(e.dst);
       in.weight = e.weight;
       in.create_ts = 1;
-      (void)builder.AddEdge(std::move(in));
+      add_st = builder.AddEdge(std::move(in));
+      if (!add_st.ok()) {
+        break;
+      }
+    }
+    if (!add_st.ok()) {
+      state.SkipWithError(std::string(add_st.message()));
+      break;
     }
     auto seg = builder.Build();
+    if (!seg.ok()) {
+      state.SkipWithError(std::string(seg.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(seg);
   }
   state.SetItemsProcessed(state.iterations() * kBenchEdges);
@@ -336,6 +355,10 @@ void BM_GraphBfs2HopDirectPruned(benchmark::State& state) {
   for (auto _ : state) {
     auto res = GraphBfs(view, GraphNodeKeyView::Int64(seed), 2,
                         GraphDirection::OUT, std::nullopt, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -353,6 +376,10 @@ void BM_GraphBfs2HopDirectWithPath(benchmark::State& state) {
   for (auto _ : state) {
     auto res = GraphBfs(view, GraphNodeKeyView::Int64(seed), 2,
                         GraphDirection::OUT, std::nullopt, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -372,6 +399,10 @@ void BM_SqlGraphBfs2HopCsr(benchmark::State& state) {
         "SELECT node_id, hop FROM graph_bfs('idx_bench_g', {}, 2, 'out')",
         seed);
     auto res = f.sess->Execute(sql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -390,9 +421,13 @@ void BM_SqlRecursiveCte2Hop(benchmark::State& state) {
         "  SELECT e.dst, w.hop + 1 "
         "  FROM walk w JOIN bench_edges e ON e.src = w.node_id "
         "  WHERE w.hop < 2"
-        ") SELECT DISTINCT node_id, MIN(hop) FROM walk GROUP BY node_id",
+        ") SELECT node_id, MIN(hop) FROM walk GROUP BY node_id",
         seed);
     auto res = f.sess->Execute(sql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -414,6 +449,10 @@ void BM_SqlGraphShortestPathCsr(benchmark::State& state) {
         "6, 'out')",
         seed, dst);
     auto res = f.sess->Execute(sql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -431,6 +470,10 @@ void BM_SqlGraphDijkstraCsr(benchmark::State& state) {
         "{}, {}, NULL, 'out')",
         seed, dst);
     auto res = f.sess->Execute(sql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     seed = (seed % kBenchNodes) + 1;
   }
@@ -449,6 +492,10 @@ void BM_GraphPageRank20Iter(benchmark::State& state) {
 
   for (auto _ : state) {
     auto res = GraphPageRank(view, 0.85, 20, 1e-6, /*weighted=*/false, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
   }
   state.SetItemsProcessed(state.iterations() * kBenchEdges);
@@ -462,6 +509,10 @@ void BM_GraphWcc(benchmark::State& state) {
 
   for (auto _ : state) {
     auto res = GraphWcc(view, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
   }
   state.SetItemsProcessed(state.iterations() * kBenchEdges);
@@ -479,6 +530,10 @@ void BM_GraphJaccardCleanFastPath(benchmark::State& state) {
     auto res = GraphJaccard(view, GraphNodeKeyView::Int64(a),
                             GraphNodeKeyView::Int64(b), GraphDirection::OUT,
                             std::nullopt, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
     a = b;
   }
@@ -507,6 +562,10 @@ void BM_SqlGraphRagHnswBfsBm25(benchmark::State& state) {
 
   for (auto _ : state) {
     auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
     benchmark::DoNotOptimize(res);
   }
   state.SetItemsProcessed(state.iterations());

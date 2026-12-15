@@ -407,19 +407,23 @@ def test_graph_mvcc_ryow_ssi_and_autocommit_mdl(
             assert sorted(outcomes) == ["40001", "ok"]
 
     # 3. Standalone autocommit `graph_neighbors` blocks behind uncommitted
-    #    `DROP INDEX` (`ACCESS_EXCLUSIVE` MDL) until rollback.
+    #    `DROP INDEX` (`ACCESS_EXCLUSIVE` MDL) until rollback, verified
+    #    deterministically via `pg_catalog.pg_locks` (`granted = false`).
     with server.connect(autocommit=False) as holder:
         with holder.cursor() as hcur:
             hcur.execute("DROP INDEX idx_acid")
 
-            started = threading.Event()
+            pid_ready = threading.Event()
             finished = threading.Event()
+            reader_pid_box: list[int] = []
             reader_rows: list[tuple[int]] = []
 
             def _run_autocommit_reader() -> None:
                 with server.connect(autocommit=True) as reader:
                     with reader.cursor() as rcur:
-                        started.set()
+                        rcur.execute("SELECT pg_backend_pid()")
+                        reader_pid_box.append(int(rcur.fetchone()[0]))
+                        pid_ready.set()
                         rcur.execute(
                             "SELECT node_id FROM graph_neighbors('idx_acid', 1, 'out')"
                         )
@@ -428,14 +432,36 @@ def test_graph_mvcc_ryow_ssi_and_autocommit_mdl(
 
             th = threading.Thread(target=_run_autocommit_reader, daemon=True)
             th.start()
-            assert started.wait(timeout=5.0)
-            time.sleep(0.12)
-            assert not finished.is_set(), (
-                "Autocommit graph_neighbors must block on ACCESS_SHARE MDL"
-            )
+            try:
+                assert pid_ready.wait(timeout=5.0)
+                reader_pid = reader_pid_box[0]
 
-            holder.rollback()
-            th.join(timeout=5.0)
+                # Poll `pg_catalog.pg_locks` deterministically until the
+                # autocommit reader is visibly waiting for `AccessShareLock`.
+                waiting = False
+                deadline = time.monotonic() + 5.0
+                with server.connect(autocommit=True) as obs:
+                    with obs.cursor() as ocur:
+                        while time.monotonic() < deadline:
+                            ocur.execute(
+                                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
+                                "WHERE pid = %t AND granted = false "
+                                "  AND mode = 'AccessShareLock'",
+                                (reader_pid,),
+                            )
+                            if ocur.fetchone()[0] >= 1:
+                                waiting = True
+                                break
+                            time.sleep(0.02)
+
+                assert waiting, (
+                    "Expected autocommit graph_neighbors to wait on AccessShareLock in pg_locks"
+                )
+                assert not finished.is_set()
+            finally:
+                holder.rollback()
+                th.join(timeout=5.0)
+
             assert finished.is_set()
             assert reader_rows == [(2,)]
 

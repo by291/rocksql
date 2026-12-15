@@ -30,6 +30,7 @@
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "runtime/memory_pool.hpp"
+#include "runtime/workload_budget.hpp"
 
 namespace rocksql {
 namespace {
@@ -561,6 +562,55 @@ TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
                         GraphDirection::OUT, std::nullopt, ctx);
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::QUERY_CANCELED);
+  }
+
+  // (d) Clean-segment two-pointer fast paths (`GraphCommonNeighbors`,
+  //     `GraphJaccard`) and `GraphWcc` DSU resolution loops must poll
+  //     `GraphOpGuard::Step()` so `QueryExecutionBudget` and cancellation
+  //     checkpoints fire mid-loop on high-degree clean hubs.
+  {
+    std::vector<GraphEdgeInput> hub_edges;
+    hub_edges.reserve(10000);
+    int64_t pk = 1;
+    for (int64_t v = 10; v < 5010; ++v) {
+      hub_edges.push_back(GraphEdgeInput{
+          .logical_pk = "h" + std::to_string(pk++),
+          .src = GraphNodeKey::Int64(1),
+          .dst = GraphNodeKey::Int64(v),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+      hub_edges.push_back(GraphEdgeInput{
+          .logical_pk = "h" + std::to_string(pk++),
+          .src = GraphNodeKey::Int64(2),
+          .dst = GraphNodeKey::Int64(v + 2500),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+    }
+    auto hub_seg = BuildInt64Segment(true, false, false, std::move(hub_edges));
+    GraphReadView hub_view(hub_seg, nullptr, nullptr, nullptr, 10);
+    ASSERT_TRUE(hub_view.IsCleanDenseSegment());
+
+    QueryExecutionBudget cn_budget(nullptr, {}, nullptr);
+    GraphExecContext cn_ctx;
+    cn_ctx.budget = &cn_budget;
+    auto cn_res = GraphCommonNeighbors(
+        hub_view, GraphNodeKeyView::Int64(1), GraphNodeKeyView::Int64(2),
+        GraphDirection::OUT, std::nullopt, cn_ctx);
+    ASSERT_TRUE(cn_res.ok());
+    EXPECT_EQ(cn_res.value().size(), 2500u);
+    EXPECT_GE(cn_budget.scanned_rows(), 4096u);
+
+    QueryExecutionBudget jac_budget(nullptr, {}, nullptr);
+    GraphExecContext jac_ctx;
+    jac_ctx.budget = &jac_budget;
+    auto jac_res = GraphJaccard(hub_view, GraphNodeKeyView::Int64(1),
+                                GraphNodeKeyView::Int64(2), GraphDirection::OUT,
+                                std::nullopt, jac_ctx);
+    ASSERT_TRUE(jac_res.ok());
+    EXPECT_NEAR(jac_res.value(), 2500.0 / 7500.0, 1e-9);
+    EXPECT_GE(jac_budget.scanned_rows(), 4096u);
   }
 }
 
