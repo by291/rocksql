@@ -31,6 +31,7 @@
 #include "common/base/index_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
 #include "graph_index/graph_node_dict.hpp"
 #include "graph_index/graph_segment.hpp"
@@ -563,6 +564,133 @@ TEST(GraphCsrTest, FormatRejectsCorruptionTruncationAndTamperedCounts) {
   }
 
   fs::remove_all(tmp_dir, ec);
+}
+
+TEST(GraphCsrTest, DeltaStoreMultiVersionPutUpdateDeleteAndIdempotency) {
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, true};
+  GraphSegmentBuilder builder(schema);
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                    "A", 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok());
+  const GraphSegment& base = seg_res.value();
+
+  GraphDeltaStore delta(schema, &base);
+  // UPDATE `e1` from (1->2) to (1->3) at ts=20.
+  ASSERT_TRUE(delta
+                  .ApplyPut("e1", 20, GraphNodeKeyView::Int64(1),
+                            GraphNodeKeyView::Int64(3), 2.5, "B")
+                  .ok());
+  // Idempotent retry at ts=20 must be a no-op.
+  ASSERT_TRUE(delta
+                  .ApplyPut("e1", 20, GraphNodeKeyView::Int64(1),
+                            GraphNodeKeyView::Int64(3), 2.5, "B")
+                  .ok());
+  // INSERT `e2` (3->4) introducing brand-new node 4 at ts=30, then DELETE at 40.
+  ASSERT_TRUE(delta
+                  .ApplyPut("e2", 30, GraphNodeKeyView::Int64(3),
+                            GraphNodeKeyView::Int64(4), 4.0, std::nullopt)
+                  .ok());
+  ASSERT_TRUE(delta.ApplyDelete("e2", 40).ok());
+  // Idempotent delete retry.
+  ASSERT_TRUE(delta.ApplyDelete("e2", 40).ok());
+
+  auto snap1 = delta.BuildSnapshot();
+  auto snap2 = delta.BuildSnapshot();
+  ASSERT_NE(snap1, nullptr);
+  EXPECT_EQ(snap1.get(), snap2.get());  // Cached lock-free snapshot reuse!
+  EXPECT_EQ(snap1->edges.size(), 2u);
+  EXPECT_EQ(snap1->extra_nodes.size(), 2u);  // Nodes 3 and 4.
+  EXPECT_GT(delta.EstimatedMemoryBytes(), 0u);
+
+  auto tombs = delta.BuildTombstoneSnapshot();
+  ASSERT_NE(tombs, nullptr);
+  const auto base_e1 = base.FindLiveEdgeByPk("e1");
+  ASSERT_TRUE(base_e1.has_value());
+  ASSERT_TRUE(tombs->contains(*base_e1));
+  EXPECT_EQ(tombs->at(*base_e1), 20u);
+
+  // Verify delta edge MVCC intervals: e1=[20, INF), e2=[30, 40).
+  bool saw_e1 = false;
+  bool saw_e2 = false;
+  for (const auto& e : snap1->edges) {
+    if (e.logical_pk == "e1") {
+      saw_e1 = true;
+      EXPECT_EQ(e.create_ts, 20u);
+      EXPECT_EQ(e.delete_ts, std::numeric_limits<uint64_t>::max());
+    } else if (e.logical_pk == "e2") {
+      saw_e2 = true;
+      EXPECT_EQ(e.create_ts, 30u);
+      EXPECT_EQ(e.delete_ts, 40u);
+    }
+  }
+  EXPECT_TRUE(saw_e1);
+  EXPECT_TRUE(saw_e2);
+}
+
+TEST(GraphCsrTest, CompactionPreservesActiveSnapshotHistoryAndPurgesOrphans) {
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, true};
+  GraphSegmentBuilder builder(schema);
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                    "OLD", 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok());
+  const GraphSegment& base = seg_res.value();
+
+  GraphDeltaStore delta(schema, &base);
+  ASSERT_TRUE(delta
+                  .ApplyPut("e1", 20, GraphNodeKeyView::Int64(1),
+                            GraphNodeKeyView::Int64(3), 2.0, "NEW")
+                  .ok());
+  ASSERT_TRUE(delta
+                  .ApplyPut("e2", 30, GraphNodeKeyView::Int64(3),
+                            GraphNodeKeyView::Int64(4), 3.0, "TMP")
+                  .ok());
+  ASSERT_TRUE(delta.ApplyDelete("e2", 40).ok());
+
+  auto tombs = delta.BuildTombstoneSnapshot();
+
+  // (a) Active REPEATABLE READ snapshot at safe_gc_ts=15 retains old e1 [10,20)
+  //     and deleted e2 [30,40), plus live e1 [20, INF).
+  auto c_hist = CompactGraphSegment(base, tombs.get(), &delta,
+                                    /*compact_ts=*/40, /*safe_gc_ts=*/15);
+  ASSERT_TRUE(c_hist.ok()) << c_hist.status().message();
+  EXPECT_EQ(c_hist.value().num_edges(), 3u);
+  EXPECT_EQ(c_hist.value().live_edge_count(), 1u);
+  EXPECT_EQ(c_hist.value().deleted_edge_count(), 2u);
+  EXPECT_EQ(c_hist.value().num_nodes(), 4u);
+
+  // (b) With safe_gc_ts=40, old e1 and deleted e2 are purged along with
+  //     orphaned nodes 2 and 4 and unused labels "OLD" and "TMP".
+  auto c_gc = CompactGraphSegment(base, tombs.get(), &delta,
+                                  /*compact_ts=*/40, /*safe_gc_ts=*/40);
+  ASSERT_TRUE(c_gc.ok()) << c_gc.status().message();
+  EXPECT_EQ(c_gc.value().num_edges(), 1u);
+  EXPECT_EQ(c_gc.value().live_edge_count(), 1u);
+  EXPECT_EQ(c_gc.value().deleted_edge_count(), 0u);
+  EXPECT_EQ(c_gc.value().num_nodes(), 2u);   // Only nodes 1 and 3 survive!
+  EXPECT_EQ(c_gc.value().num_labels(), 1u);  // Only label "NEW" survives!
+  EXPECT_EQ(c_gc.value().node_dict().Find(GraphNodeKeyView::Int64(2)),
+            std::nullopt);
+  EXPECT_EQ(c_gc.value().node_dict().Find(GraphNodeKeyView::Int64(4)),
+            std::nullopt);
+
+  // PruneAtOrBelow with a post-compact mutation (ts=50) preserves ts=50 cleanly.
+  ASSERT_TRUE(delta
+                  .ApplyPut("e3", 50, GraphNodeKeyView::Int64(3),
+                            GraphNodeKeyView::Int64(9), 1.0, "POST")
+                  .ok());
+  delta.PruneAtOrBelow(40, &c_gc.value());
+  auto post_snap = delta.BuildSnapshot();
+  ASSERT_EQ(post_snap->edges.size(), 1u);
+  EXPECT_EQ(post_snap->edges[0].logical_pk, "e3");
+  EXPECT_EQ(post_snap->edges[0].create_ts, 50u);
 }
 
 }  // namespace
