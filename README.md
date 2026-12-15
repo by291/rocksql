@@ -24,9 +24,13 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
   - Hierarchical `RootMemoryPool` (`OLTP_SHIELDED`, `OLAP_SPILLABLE`, `NON_SPILLABLE`, `TXN_WRITE`, `COLUMNAR_CACHE`) with elastic RocksDB `BlockCache` coordination.
   - Unified `SpillEngine` (LZ4/ZSTD/NONE, `temp_file_limit`, write I/O rate limiting) and RocksDB compaction rate limiting + `fill_cache=false` OLAP scan isolation.
   - Core-aligned 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) with dynamic `QueryExecutionBudget` demotion, DRR fairness, and `ScopedBlockingWait` elastic thread compensation.
+- **Multi-Modal Sidecar Search, Bulk `COPY` & `LISTEN`/`NOTIFY`**
+  - **Native HNSW Vector Search (`src/vector_index/`)**: `VECTOR(d)` with L2 (`<->`), Cosine (`<=>`), and Negative Inner Product (`<#>`) distance metrics, FP16/SQ8/BQ quantization, iterative filtered ANN search, and memory-capped on-demand cold reload.
+  - **Native BM25/BM25F Full-Text & Trigram Search (`src/text/`, `src/text_index/`)**: Multi-column BM25F (`@@@`, `bm25_score`, `bm25_match`), Block-Max WAND, built-in C++20 Jieba Chinese tokenizer (DAG + HMM + zstd-compressed dictionary), and Trigram inverted indexes (`LIKE`/`ILIKE`/regex/`similarity()`).
+  - **Extended `COPY` & Transactional Pub/Sub (`src/server/copy/`, `src/notify/`)**: Streaming `COPY FROM/TO` (`STDIN`/`STDOUT` & sandboxed files) supporting `TEXT`, `CSV`, `JSONL`, and `XLSX`, plus MVCC-transactional `LISTEN`/`UNLISTEN`/`NOTIFY` with async PG v3 `'A'` wire delivery.
 - **PostgreSQL 16 Compatibility**
-  - Powered by `libpg-query` and a Multi-Reactor async Asio C++20 coroutine PostgreSQL v3 wire server (TCP + Unix Domain Socket `/tmp/.s.PGSQL.<port>`, `psql` and `psycopg3` compatible), supporting all 15 SQL types including `NUMERIC(p,s)`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSONB`, recursive `ARRAY<T>`, and `STRUCT` / composite types.
-  - Clean 13-library strictly acyclic CMake DAG (`0` SCCs) enforced automatically by `scripts/check_layer_deps.py`.
+  - Powered by `libpg-query` and a Multi-Reactor async Asio C++20 coroutine PostgreSQL v3 wire server (TCP + Unix Domain Socket `/tmp/.s.PGSQL.<port>`, `psql` and `psycopg3` compatible), supporting `NUMERIC(p,s)`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSONB`, `VECTOR(d)`, recursive `ARRAY<T>`, and `STRUCT` / composite types.
+  - Clean 18-module / 6-library strictly acyclic CMake DAG (`0` SCCs, `0` TU-size warnings) enforced automatically by `scripts/check_layer_deps.py`.
 
 ---
 
@@ -122,7 +126,7 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
   - C++ unit, integration, `SIGKILL` crash-recovery, and SQL Logic Tests (`ctest --test-dir build -LE e2e`)
   - Live TCP & UDS `psycopg3` / `psql` / raw wire E2E tests (`.venv/bin/pytest tests/e2e/`)
   - Clean `ASan + UBSan` (`build-asan`) and `TSan` (`build-tsan`) suites with `0` warnings and `0` leaks/races
-  - `0` SCCs across `13` CMake libraries (`python3 scripts/check_layer_deps.py`)
+  - `0` SCCs across `18` logical modules / `6` CMake libraries (`python3 scripts/check_layer_deps.py`)
 
 ---
 
@@ -132,7 +136,7 @@ Detailed engineering documentation is organized into 13 focused reference guides
 
 | Document | Topics Covered |
 | :--- | :--- |
-| [System Architecture](docs/architecture.md) | Dual-engine HTAP dataflow, 13-library acyclic CMake DAG (`0` SCCs), compile-firewall rules (`check_layer_deps.py`), request & recovery lifecycles, dependency stack |
+| [System Architecture](docs/architecture.md) | Dual-engine HTAP & multi-sidecar dataflow, 18-module / 6-library acyclic CMake DAG (`0` SCCs), compile-firewall rules (`check_layer_deps.py`), request & recovery lifecycles, dependency stack |
 | [Storage Engine (RocksDB Row Store)](docs/storage-engine.md) | 4-CF UDT layout (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`), Pimpl `StorageAccess` / `StorageWriteBatch`, MemComparable `KeyCodec`, `RowCodec` v2 & O(1) schema evolution, binary JSONB, `RowStoreScanSession` |
 | [Native PAX Columnar Replica Engine](docs/columnar-engine.md) | Manual DDL opt-in & online non-blocking backfill, `TableScanSession`, `.pax` binary format (64K RowGroups / 4K Mini-Blocks), 5 adaptive encodings, 128B ZoneMaps, Late Materialization, `.del` & `DeltaStore`, `ReplicaSyncWorker`, 3-step lock-free Compactor, atomic `manifest.pb` & Zero-WAL recovery |
 | [Transactions, Concurrency & Crash Recovery](docs/transactions-and-concurrency.md) | MVCC & `CommitWatermarkTracker`, `TxnWriteBuffer` & bounded-RAM chunked pre-write, 3-stage pipelined Group Commit & `ChangeStream`, 64-shard `LockManager` (fast-path MDL, row locks, escalation, deadlock DFS), table-sharded `SsiManager` (`SERIALIZABLE`, `RO_SAFE`, `DEFERRABLE`), `MvccGc` & `SIGKILL` recovery |
@@ -142,7 +146,7 @@ Detailed engineering documentation is organized into 13 focused reference guides
 | [HTAP Resource Governance & Scheduling](docs/htap-governance-and-scheduling.md) | Hierarchical `RootMemoryPool` (5 tiers, `OLTP_SHIELDED` floor, `ReparentToOlap`, `SpillableStageGroup`), elastic `BlockCache` hysteresis, unified `SpillEngine` state machine (`temp_file_limit`, I/O rate limiting), RocksDB I/O isolation, 4-tier MLFQ `CooperativeScheduler`, `QueryExecutionBudget`, `ScopedBlockingWait` |
 | [Server, Session & Wire Protocol](docs/server-and-wire-protocol.md) | `Database` & `Session` lifecycles, `TxnStatementScope` & `MetadataLockPlanner`, `ResourceScheduler` offload, Multi-Reactor Asio C++20 coroutine PG v3 server (TCP + UDS), lazy idle timers, Simple & Extended Query state machines, streaming `PortalSuspended` backpressure, fused point-query wire I/O, `psql`/`psycopg3` interoperability |
 | [SQL Dialect, Types & Error Reference](docs/sql-reference.md) | All 15 data types & PG OIDs, coercion lattices, complete DDL/DML/analytical SQL syntax, 111 scalar + aggregate + table functions, `EXPLAIN (ANALYZE, BUFFERS)` telemetry guide, `SQLSTATE` error codes |
-| [Operations, GUCs & Observability](docs/operations-and-observability.md) | Safe standalone vs. embedded defaults, complete CLI flags / `ROCKSQL_*` env vars / TOML config, all 49 GUCs, all 29 `pg_catalog` & 5 live `rocksql_*` telemetry views, operational runbooks |
+| [Operations, GUCs & Observability](docs/operations-and-observability.md) | Safe standalone vs. embedded defaults, complete CLI flags / `ROCKSQL_*` env vars / TOML config, GUCs, `pg_catalog` & 11 live `rocksql_*` telemetry views, operational runbooks |
 | [Development, Testing & Engineering Conventions](docs/development-and-conventions.md) | Build presets (`default`, `debug`, `asan-ubsan`, `tsan`, `bench`), 3-tier CTest architecture, `SIGKILL` recovery & HTAP benchmarks, Global Lock Hierarchy DAG, C++20/firewall invariants, contributor extension recipes |
 | [Benchmarking & Profiling Architecture](docs/benchmarking-and-profiling.md) | 3-layer local benchmark framework (Micro / Embedded Macro / Live TCP & UDS Wire), CMake `bench` preset, JSON Schema v1, noise-aware regression diffing, two-tier safety guardrails, `EXPLAIN` + `sample`/`perf` & `profile wire` diagnostics (quick-start cookbook: [`benchmarks/README.md`](benchmarks/README.md)) |
 
@@ -157,7 +161,7 @@ cmake --build build -j
 # Run all C++ unit, integration, and SQL Logic Tests (sandbox-safe)
 ctest --test-dir build --output-on-failure -LE e2e -j
 
-# Verify 13-library DAG and compile-firewall invariants
+# Verify 18-module / 6-library DAG and compile-firewall invariants
 python3 scripts/check_layer_deps.py
 
 # Provision Python venv and run live TCP PostgreSQL wire E2E tests

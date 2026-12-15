@@ -7,6 +7,10 @@
 // lowerers live in sibling files:
 //   - `physical_scan_candidates.cpp`: leaf Seq/Columnar/Index/MultiIndex scan
 //     candidate selection, `SORT`, and `LIMIT`/`TopN` fusion
+//   - `physical_vector_candidates.cpp`: HNSW Top-K vector scan candidates
+//   - `physical_bm25_candidates.cpp`: BM25/BM25F filter/Top-K candidates &
+//     tokenizer-invariance rewriting
+//   - `physical_trigram_candidates.cpp`: Trigram LIKE/regex/similarity candidates
 //   - `physical_dml_lowering.cpp`: `LOCK_ROWS`, `INSERT`, `UPDATE`, `DELETE`
 //   - `physical_join_lowering.cpp`: five-way join algorithm competition
 //   - `physical_ordered_agg.cpp`: `StreamAgg` vs `HashAgg` and `SortedDistinct`

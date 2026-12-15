@@ -542,7 +542,7 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
                           const CatalogView& catalog);
 
 // -----------------------------------------------------------------------------
-// DDL Statement Binders (`src/binder/bind_ddl.cpp`)
+// DDL Statement Binders (`bind_ddl.cpp`, `bind_ddl_index.cpp`, `bind_ddl_alter.cpp`)
 // -----------------------------------------------------------------------------
 
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateTable(

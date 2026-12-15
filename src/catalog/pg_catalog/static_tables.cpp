@@ -2,16 +2,15 @@
 // catalog/pg_catalog/static_tables.cpp — Static Built-In Virtual Relations
 // =============================================================================
 //
-// Defines the four fixed-content `pg_catalog` relations that expose RockSQL's
-// scalar types, access methods, default collation, and built-in superuser role:
+// Defines the three fixed-content `pg_catalog` relations that expose RockSQL's
+// access methods, default collation, and built-in superuser role:
 //
-//   1. `pg_type`      — 11 built-in PostgreSQL scalar type OIDs
-//   2. `pg_am`        — `heap` (2) plus all index AMs in `AllIndexAmDescriptors`
-//   3. `pg_collation` — `default` (100)
-//   4. `pg_roles`     — `rocksql` (10)
+//   1. `pg_am`        — `heap` (2) plus all index AMs in `AllIndexAmDescriptors`
+//   2. `pg_collation` — `default` (100)
+//   3. `pg_roles`     — `rocksql` (10)
 //
-// (`pg_namespace` is live-materialized in `live_tables.cpp` to reflect dynamic
-// `CREATE/DROP/ALTER SCHEMA` mutations.)
+// (`pg_namespace` and `pg_type` are live-materialized in
+// `pg_live_catalog_tables.cpp` to reflect dynamic schema & composite-type DDL.)
 //
 // Each relation keeps its schema, row estimate, and static row synthesizer
 // immediately adjacent for effortless reading and verification.

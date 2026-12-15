@@ -25,8 +25,7 @@
 //       * `rocksql_telemetry_views.cpp` — live `pg_stat_activity`, `pg_locks`,
 //                                         `pg_statistic_ext`, `pg_stats_ext`,
 //                                         and `rocksql_*` telemetry views
-//       * `static_tables.cpp` — `pg_namespace`, `pg_type`, `pg_am`,
-//                               `pg_collation`, `pg_roles`
+//       * `static_tables.cpp` — `pg_am`, `pg_collation`, `pg_roles`
 //       * `empty_views.cpp`   — 12 schema-only PostgreSQL compatibility views
 //       * `pg_formatters.cpp` — `FormatPgTypeName`, `LookupPgTypeOidByName`,
 //                               `FormatPgIndexDef`, `IsPgRelationPublishable`

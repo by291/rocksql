@@ -8,7 +8,7 @@
 // tracking (`<>`), finite `IN`-set intersection, 3VL nullability facts, and
 // contradiction/implication/refutation queries across:
 //   - `equivalence_class.cpp`  (transitive bound propagation & pinning)
-//   - `constraint_rewrites.cpp` (3VL CHECK & NOT NULL pruning)
+//   - `constraint_rewrites_check.cpp` (3VL CHECK & NOT NULL pruning)
 //   - `selectivity_{scalar,extended}.cpp` (same-column range selectivity)
 //   - `index_selection.cpp` (constant bound comparisons)
 //
@@ -99,7 +99,7 @@ class ValueDomain {
 
   // Returns true iff every non-NULL value satisfying this domain satisfies
   // `col <op> target`. When `IsContradicted()` is true, returns `false`
-  // (matching `constraint_rewrites.cpp`'s `any_viable` tautology contract).
+  // (matching `constraint_rewrites_check.cpp`'s `any_viable` tautology contract).
   [[nodiscard]] bool ImpliesComparison(BinaryOp op,
                                        const Value& target) const noexcept;
 
