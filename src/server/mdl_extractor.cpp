@@ -16,6 +16,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/base/sql_ident.hpp"
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
 
@@ -23,83 +24,6 @@ namespace rocksql {
 namespace {
 
 using CteNameSet = std::unordered_set<std::string_view>;
-
-// Parses a static `[schema.]sequence_name` string argument passed to
-// `nextval('...')`, `currval('...')`, `setval('...', ...)`, or `'...'::regclass`
-// for pre-bind `SHARE` sequence MDL extraction. Strips ASCII whitespace and
-// simple matching double-quotes around each identifier segment; returns false
-// for empty or malformed inputs so runtime binding reports the exact SQL error.
-bool ParseStaticSequenceName(std::string_view raw, std::string* schema_out,
-                             std::string* name_out) {
-  auto trim = [](std::string_view sv) {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                           sv.front() == '\n' || sv.front() == '\r')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                           sv.back() == '\n' || sv.back() == '\r')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
-  auto unquote = [](std::string_view seg) -> std::string {
-    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
-      seg.remove_prefix(1);
-      seg.remove_suffix(1);
-      std::string out;
-      out.reserve(seg.size());
-      for (size_t i = 0; i < seg.size(); ++i) {
-        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
-          out.push_back('"');
-          ++i;
-        } else {
-          out.push_back(seg[i]);
-        }
-      }
-      return out;
-    }
-    std::string out(seg);
-    for (char& ch : out) {
-      if (ch >= 'A' && ch <= 'Z') {
-        ch = static_cast<char>(ch - 'A' + 'a');
-      }
-    }
-    return out;
-  };
-
-  raw = trim(raw);
-  if (raw.empty()) {
-    return false;
-  }
-
-  // Split on the first unquoted `.` if schema-qualified.
-  bool in_quotes = false;
-  size_t dot_pos = std::string_view::npos;
-  for (size_t i = 0; i < raw.size(); ++i) {
-    if (raw[i] == '"') {
-      if (in_quotes && i + 1 < raw.size() && raw[i + 1] == '"') {
-        ++i;
-      } else {
-        in_quotes = !in_quotes;
-      }
-    } else if (raw[i] == '.' && !in_quotes) {
-      if (dot_pos != std::string_view::npos) {
-        return false;
-      }
-      dot_pos = i;
-    }
-  }
-
-  if (dot_pos == std::string_view::npos) {
-    schema_out->clear();
-    *name_out = unquote(raw);
-  } else {
-    *schema_out = unquote(trim(raw.substr(0, dot_pos)));
-    *name_out = unquote(trim(raw.substr(dot_pos + 1)));
-  }
-  return !name_out->empty();
-}
 
 // Extracts a static sequence string literal from either `'seq'` or
 // `'seq'::regclass` (the two canonical forms used in `DEFAULT nextval(...)`
@@ -129,7 +53,7 @@ bool TryExtractStaticSeqLiteral(const ast::Expr* arg, std::string* schema_out,
   if (lit.value.Type().id != TypeId::TEXT || lit.value.IsNull()) {
     return false;
   }
-  return ParseStaticSequenceName(lit.value.GetText(), schema_out, name_out);
+  return ParseQualifiedIdentifier(lit.value.GetText(), schema_out, name_out);
 }
 
 // Collects raw MDL targets from unbound AST nodes while faithfully mirroring

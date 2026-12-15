@@ -32,6 +32,10 @@ namespace rocksql {
 [[nodiscard]] inline bool ParseQualifiedIdentifier(std::string_view raw,
                                                    std::string* schema_out,
                                                    std::string* name_out) {
+  if (schema_out == nullptr || name_out == nullptr) {
+    return false;
+  }
+
   auto trim_ws = [](std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
                            sv.front() == '\n' || sv.front() == '\r')) {

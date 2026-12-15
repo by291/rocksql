@@ -13,6 +13,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog_test_helpers.hpp"
+#include "common/base/sql_ident.hpp"
 #include "parser/parser.hpp"
 #include "server/mdl_extractor.hpp"
 #include "storage/rocks_engine.hpp"
@@ -684,6 +685,29 @@ TEST(MdlExtractorTest, SchemaAndViewMdlOrdering) {
     eng.reset();
     std::filesystem::remove_all(tmp);
   }
+}
+
+TEST(MdlExtractorTest, StaticQualifiedNameUsesCanonicalSqlIdentParser) {
+  // Verify MDL sequence extraction reuses `common/base/sql_ident.hpp`'s
+  // `ParseQualifiedIdentifier` (preserving quoted case, embedded dots, and
+  // escaped double-quotes while rejecting malformed literals cleanly).
+  std::string schema;
+  std::string name;
+  ASSERT_TRUE(
+      ParseQualifiedIdentifier("\"My\"\"Schema\".\"idx.1\"", &schema, &name));
+  EXPECT_EQ(schema, "My\"Schema");
+  EXPECT_EQ(name, "idx.1");
+  EXPECT_FALSE(ParseQualifiedIdentifier("ok", nullptr, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("ok", &schema, nullptr));
+
+  auto stmt =
+      ParseOne("SELECT nextval('\"My\"\"Schema\".\"seq.1\"'::regclass)");
+  auto targets = ExtractMdlTargets(*stmt);
+  std::vector<MdlLockTarget> expected = {
+      {LockResourceKind::OBJECT, "My\"Schema", "seq.1", RowLockMode::SHARE,
+       MdlObjectDomain::SEQUENCE},
+  };
+  EXPECT_EQ(targets, expected);
 }
 
 }  // namespace
