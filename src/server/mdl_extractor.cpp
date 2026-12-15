@@ -26,17 +26,20 @@ namespace {
 
 using CteNameSet = std::unordered_set<std::string_view>;
 
-// Extracts a static sequence string literal from either `'seq'` or
-// `'seq'::regclass` (the two canonical forms used in `DEFAULT nextval(...)`
-// and explicit SQL calls).
-bool TryExtractStaticSeqLiteral(const ast::Expr* arg, std::string* schema_out,
-                                std::string* name_out) {
+// Extracts a static SQL qualified identifier from a string literal `'name'` or
+// `'schema.name'`, optionally wrapped in `'...'::regclass` when
+// `allow_regclass_cast` is true (shared by sequence functions `nextval` /
+// `currval` / `setval` and all 10 `graph_*` index-backed SQL built-ins).
+bool TryExtractStaticQualifiedName(const ast::Expr* arg,
+                                   bool allow_regclass_cast,
+                                   std::string* schema_out,
+                                   std::string* name_out) {
   if (arg == nullptr) {
     return false;
   }
 
   const ast::Expr* inner = arg;
-  if (inner->kind == ast::ExprKind::TYPE_CAST) {
+  if (allow_regclass_cast && inner->kind == ast::ExprKind::TYPE_CAST) {
     const auto& tc = static_cast<const ast::TypeCastExpr&>(*inner);
     if (!tc.is_regclass) {
       return false;
@@ -55,6 +58,17 @@ bool TryExtractStaticSeqLiteral(const ast::Expr* arg, std::string* schema_out,
     return false;
   }
   return ParseQualifiedIdentifier(lit.value.GetText(), schema_out, name_out);
+}
+
+// Returns `true` iff `func_name` (already lowercased by parser) is one of the
+// 10 built-in graph SQL functions whose first argument is a static graph index
+// name (`'[schema.]index_name'`).
+bool IsGraphIndexBuiltin(std::string_view func_name) noexcept {
+  return func_name == "graph_neighbors" || func_name == "graph_bfs" ||
+         func_name == "graph_shortest_path" || func_name == "graph_dijkstra" ||
+         func_name == "graph_pagerank" || func_name == "graph_wcc" ||
+         func_name == "graph_common_neighbors" || func_name == "graph_degree" ||
+         func_name == "graph_reachable" || func_name == "graph_jaccard";
 }
 
 // Collects raw MDL targets from unbound AST nodes while faithfully mirroring
@@ -959,6 +973,44 @@ class MdlCollector {
               RowLockMode::SHARE, /*check_virtual_unqualified=*/true);
   }
 
+  void AddGraphIndexReadTarget(const ast::Expr* index_arg) {
+    std::string idx_schema;
+    std::string idx_name;
+    if (!TryExtractStaticQualifiedName(index_arg, /*allow_regclass_cast=*/false,
+                                       &idx_schema, &idx_name)) {
+      return;
+    }
+    if (idx_schema == "pg_catalog" || idx_name.empty()) {
+      return;
+    }
+
+    if (static_cast<bool>(catalog_)) {
+      if (auto resolved = catalog_.ResolveIndex(idx_schema, idx_name);
+          resolved.ok()) {
+        const std::string& resolved_schema = resolved.value().schema_name;
+        if (auto tbl_res = catalog_.GetTableById(resolved.value().table_id);
+            tbl_res.ok() && tbl_res.value() != nullptr) {
+          AddSchemaTarget(tbl_res.value()->schema_name,
+                          RowLockMode::ACCESS_SHARE);
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    tbl_res.value()->schema_name, tbl_res.value()->table_name,
+                    RowLockMode::ACCESS_SHARE,
+                    /*check_virtual_unqualified=*/false);
+        } else {
+          AddSchemaTarget(resolved_schema, RowLockMode::ACCESS_SHARE);
+        }
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                  resolved_schema, idx_name, RowLockMode::ACCESS_SHARE,
+                  /*check_virtual_unqualified=*/false);
+        return;
+      }
+    }
+
+    AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX, idx_schema,
+              idx_name, RowLockMode::ACCESS_SHARE,
+              /*check_virtual_unqualified=*/false);
+  }
+
   void WalkTableExpr(const ast::TableExpr& node,
                      const CteNameSet& active_ctes) {
     switch (node.kind) {
@@ -989,6 +1041,9 @@ class MdlCollector {
 
       case ast::TableExprKind::TABLE_FUNC: {
         const auto& tf = static_cast<const ast::TableFuncExpr&>(node);
+        if (!tf.args.empty() && IsGraphIndexBuiltin(tf.func_name)) {
+          AddGraphIndexReadTarget(tf.args[0].get());
+        }
         for (const auto& arg : tf.args) {
           WalkExpr(arg.get(), active_ctes);
         }
@@ -1111,12 +1166,18 @@ class MdlCollector {
              f.func_name == "setval")) {
           std::string seq_schema;
           std::string seq_name;
-          if (TryExtractStaticSeqLiteral(f.args[0].get(), &seq_schema,
-                                         &seq_name)) {
+          if (TryExtractStaticQualifiedName(f.args[0].get(),
+                                            /*allow_regclass_cast=*/true,
+                                            &seq_schema, &seq_name)) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
                       seq_schema, seq_name, RowLockMode::SHARE,
                       /*check_virtual_unqualified=*/false);
           }
+        } else if (!f.args.empty() && IsGraphIndexBuiltin(f.func_name)) {
+          // Extract static graph index names from scalar graph built-ins
+          // (`graph_degree`, `graph_reachable`, `graph_jaccard`, etc.) to
+          // acquire `ACCESS_SHARE` on `(SCHEMA, TABLE, INDEX)` before bind.
+          AddGraphIndexReadTarget(f.args[0].get());
         }
       } else if (node.kind == ast::ExprKind::SUBQUERY) {
         const auto& s = static_cast<const ast::SubqueryExpr&>(node);

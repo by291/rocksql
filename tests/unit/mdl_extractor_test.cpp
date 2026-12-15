@@ -12,6 +12,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/base/sql_ident.hpp"
 #include "parser/parser.hpp"
@@ -708,6 +709,127 @@ TEST(MdlExtractorTest, StaticQualifiedNameUsesCanonicalSqlIdentParser) {
        MdlObjectDomain::SEQUENCE},
   };
   EXPECT_EQ(targets, expected);
+}
+
+TEST(MdlExtractorTest,
+     ExtractsGraphIndexAccessShareLocksForTvfsScalarsAndLateral) {
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_mdl_graph_index_test";
+  std::filesystem::remove_all(tmp);
+
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+
+  ASSERT_TRUE(
+      test_helpers::TestCreateSchema(cat.get(), eng.get(), "analytics").ok());
+
+  CreateTableRequest edges_req;
+  edges_req.schema_name = "public";
+  edges_req.table_name = "edges";
+  edges_req.columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{0, "src", LogicalType{TypeId::INT8}, true},
+      ColumnDef{0, "dst", LogicalType{TypeId::INT8}, true},
+  };
+  edges_req.pk_column_names = {"id"};
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(), edges_req).ok());
+
+  CreateIndexRequest g1_req;
+  g1_req.schema_name = "public";
+  g1_req.index_name = "idx_edges_g";
+  g1_req.table_name = "edges";
+  g1_req.key_columns = {IndexColumnDef{1, false}, IndexColumnDef{2, false}};
+  g1_req.access_method = IndexAccessMethod::GRAPH;
+  g1_req.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+  g1_req.am_spec = std::make_shared<GraphIndexSpec>(GraphNodeKeyKind::INT64,
+                                                    /*directed=*/true);
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), eng.get(), g1_req).ok());
+
+  CreateTableRequest e2_req = edges_req;
+  e2_req.schema_name = "analytics";
+  e2_req.table_name = "e2";
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(), e2_req).ok());
+
+  CreateIndexRequest g2_req = g1_req;
+  g2_req.schema_name = "analytics";
+  g2_req.index_name = "idx_g2";
+  g2_req.table_name = "e2";
+  g2_req.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), eng.get(), g2_req).ok());
+
+  const CatalogView cv = cat->View();
+
+  // 1. Standalone graph TVF acquires ACCESS_SHARE on SCHEMA, TABLE, INDEX in
+  //    canonical `SCHEMA < TABLE < INDEX` order.
+  {
+    auto stmt = ParseOne("SELECT * FROM graph_bfs('idx_edges_g', 1, 2)");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::OBJECT, "public", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "public", "edges",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::OBJECT, "public", "idx_edges_g",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::INDEX},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
+  }
+
+  // 2. Scalar graph calls (`graph_degree` + schema-qualified `graph_reachable`).
+  {
+    auto stmt = ParseOne(
+        "SELECT graph_degree('idx_edges_g', id), "
+        "graph_reachable('analytics.idx_g2', 1, 2) FROM users");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::OBJECT, "analytics", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::OBJECT, "public", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "analytics", "e2",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "public", "edges",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "public", "users",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::OBJECT, "analytics", "idx_g2",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::INDEX},
+        {LockResourceKind::OBJECT, "public", "idx_edges_g",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::INDEX},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
+  }
+
+  // 3. LATERAL GraphRAG TVF extracts both outer table and graph edge table.
+  {
+    auto stmt = ParseOne(
+        "SELECT * FROM seeds s, "
+        "LATERAL graph_neighbors('idx_edges_g', s.id, 'both') AS g");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::OBJECT, "public", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "public", "edges",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "public", "seeds",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+        {LockResourceKind::OBJECT, "public", "idx_edges_g",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::INDEX},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
+  }
+
+  // 4. Non-constant index expression emits no spurious index target.
+  {
+    auto stmt = ParseOne("SELECT graph_degree(col, 1) FROM t");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::TABLE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
+  }
+
+  cat.reset();
+  eng.reset();
+  std::filesystem::remove_all(tmp);
 }
 
 }  // namespace
