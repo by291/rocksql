@@ -595,7 +595,7 @@ const VirtualColumnDef kRocksqlMemoryPoolsCols[] = {
 };
 
 double EstimateRocksqlMemoryPoolsRows(const CatalogView& /*catalog*/) noexcept {
-  return 6.0;
+  return 9.0;
 }
 
 std::vector<std::vector<Value>> MaterializeRocksqlMemoryPools(
@@ -1035,6 +1035,92 @@ std::vector<std::vector<Value>> MaterializeRocksqlTextIndexes(
 }
 
 // =============================================================================
+// 15c-2. rocksql_graph_indexes (live per-index native CSR/CSC graph telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlGraphIndexesCols[] = {
+    {"index_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"index_name", LogicalType{TypeId::TEXT}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"key_type", LogicalType{TypeId::TEXT}},
+    {"directed", LogicalType{TypeId::BOOLEAN}},
+    {"has_weights", LogicalType{TypeId::BOOLEAN}},
+    {"has_labels", LogicalType{TypeId::BOOLEAN}},
+    {"node_count", LogicalType{TypeId::INT8}},
+    {"live_edge_count", LogicalType{TypeId::INT8}},
+    {"deleted_edge_count", LogicalType{TypeId::INT8}},
+    {"delta_edge_count", LogicalType{TypeId::INT8}},
+    {"segment_gen", LogicalType{TypeId::INT8}},
+    {"resident_bytes", LogicalType{TypeId::INT8}},
+    {"applied_ts", LogicalType{TypeId::INT8}},
+    {"durable_applied_ts", LogicalType{TypeId::INT8}},
+    {"lag_ts", LogicalType{TypeId::INT8}},
+    {"evict_count", LogicalType{TypeId::INT8}},
+    {"reload_count", LogicalType{TypeId::INT8}},
+    {"last_error", LogicalType{TypeId::TEXT}},
+};
+
+double EstimateRocksqlGraphIndexesRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.IsGraph()) {
+        ++count;
+      }
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlGraphIndexes(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<GraphIndexTelemetryRow> stats =
+      catalog.telemetry_provider()->GetGraphIndexStats();
+  rows.reserve(stats.size());
+  for (const GraphIndexTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.index_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeText(r.index_name),
+        Value::MakeText(r.state),
+        Value::MakeText(r.key_type),
+        Value::MakeBool(r.directed),
+        Value::MakeBool(r.has_weights),
+        Value::MakeBool(r.has_labels),
+        Value::MakeInt8(ClampUint64ToInt8(r.node_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.live_edge_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.deleted_edge_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.delta_edge_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.segment_gen)),
+        Value::MakeInt8(ClampUint64ToInt8(r.resident_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.durable_applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.lag_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.evict_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.reload_count)),
+        Value::MakeText(r.last_error),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 15d. rocksql_notify_stats (live LISTEN / NOTIFY pub/sub broker telemetry)
 // =============================================================================
 
@@ -1292,6 +1378,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlTextIndexesCols,
       .estimate_rows = &EstimateRocksqlTextIndexesRows,
       .materialize = &MaterializeRocksqlTextIndexes,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_graph_indexes",
+      .columns = kRocksqlGraphIndexesCols,
+      .estimate_rows = &EstimateRocksqlGraphIndexesRows,
+      .materialize = &MaterializeRocksqlGraphIndexes,
   });
 
   registry.RegisterTable(VirtualTable{

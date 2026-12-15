@@ -42,6 +42,7 @@ namespace rocksql {
 class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
+class GraphIndexManager;
 class TextIndexManager;
 class Transaction;
 class VectorIndexManager;
@@ -111,6 +112,7 @@ struct EngineServices {
   ColumnarManager* columnar_manager = nullptr;
   VectorIndexManager* vector_index_manager = nullptr;
   TextIndexManager* text_index_manager = nullptr;
+  GraphIndexManager* graph_index_manager = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
   CooperativeScheduler* scheduler = nullptr;
@@ -174,6 +176,9 @@ struct QueryConfig {
   uint32_t hnsw_rerank_factor = kDefaultHnswRerankFactor;
   uint64_t bm25_catchup_timeout_ms = kDefaultBm25CatchupTimeoutMs;
   uint64_t trigram_catchup_timeout_ms = kDefaultTrigramCatchupTimeoutMs;
+  uint64_t graph_sync_wait_timeout_ms = kDefaultGraphSyncWaitTimeoutMs;
+  uint32_t graph_max_hops = kDefaultGraphMaxHops;
+  uint64_t graph_max_visited_nodes = kDefaultGraphMaxVisitedNodes;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

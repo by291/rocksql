@@ -51,6 +51,17 @@ inline constexpr uint64_t kMaxBm25CatchupTimeoutMs = 60000;
 inline constexpr uint64_t kDefaultTrigramCatchupTimeoutMs = 200;
 inline constexpr uint64_t kMaxTrigramCatchupTimeoutMs = 60000;
 
+// Runtime traversal and synchronization bounds for native CSR/CSC graph indexes
+// (`graph.sync_wait_timeout_ms`, `graph.max_hops`, `graph.max_visited_nodes`).
+inline constexpr uint64_t kDefaultGraphSyncWaitTimeoutMs = 5000;
+inline constexpr uint64_t kMaxGraphSyncWaitTimeoutMs = 300000;
+inline constexpr uint32_t kDefaultGraphMaxHops = 32;
+inline constexpr uint32_t kMinGraphMaxHops = 1;
+inline constexpr uint32_t kMaxGraphMaxHops = 1024;
+inline constexpr uint64_t kDefaultGraphMaxVisitedNodes = 1000000;
+inline constexpr uint64_t kMinGraphMaxVisitedNodes = 1000;
+inline constexpr uint64_t kMaxGraphMaxVisitedNodes = 100000000;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.

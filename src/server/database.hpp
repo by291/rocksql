@@ -41,6 +41,7 @@ class Catalog;
 class ChangeStream;
 class ColumnarManager;
 class CooperativeScheduler;
+class GraphIndexManager;
 class ResourceScheduler;
 class RocksEngine;
 class RootMemoryPool;
@@ -165,9 +166,11 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
+  [[nodiscard]] GraphIndexManager* graph_index_manager() const noexcept;
   [[nodiscard]] Status FlushColumnarReplicas();
   [[nodiscard]] Status FlushVectorIndexes();
   [[nodiscard]] Status FlushTextIndexes();
+  [[nodiscard]] Status FlushGraphIndexes();
   [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
     return memory_pool_.get();
   }
@@ -209,6 +212,8 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
+      const override;
+  [[nodiscard]] std::vector<GraphIndexTelemetryRow> GetGraphIndexStats()
       const override;
   [[nodiscard]] NotifyStatsSnapshot GetNotifyStats() const override;
   [[nodiscard]] CopyStatsSnapshot GetCopyStats() const override;

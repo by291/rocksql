@@ -15,6 +15,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/sql_ident.hpp"
 #include "parser/ast.hpp"
@@ -448,18 +449,18 @@ class MdlCollector {
         //   - B-Tree `CREATE INDEX` acquires `ShareRowExclusiveLock` (allows
         //     concurrent reads, blocks concurrent DML during synchronous KV
         //     backfill).
-        //   - Online HNSW `CREATE INDEX ... USING hnsw` acquires
-        //     `ShareUpdateExclusiveLock` (allows concurrent OLTP reads AND
-        //     DML writes while pre-building the graph from a snapshot +
-        //     `ChangeStream` catch-up, serializing peer DDL).
-        std::string am_lower = s.access_method;
-        std::transform(
-            am_lower.begin(), am_lower.end(), am_lower.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        const RowLockMode tbl_mode =
-            (am_lower == "hnsw" || am_lower == "bm25" || am_lower == "trigram")
-                ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
-                : RowLockMode::SHARE_ROW_EXCLUSIVE;
+        //   - Online sidecar `CREATE INDEX ... USING hnsw | bm25 | trigram |
+        //     graph` acquires `ShareUpdateExclusiveLock` (allows concurrent
+        //     OLTP reads AND DML writes while pre-building the artifact from a
+        //     snapshot + `ChangeStream` catch-up, serializing peer DDL).
+        const std::optional<IndexAccessMethod> parsed_am =
+            ParseIndexAccessMethod(s.access_method);
+        const bool is_online_sidecar_index =
+            parsed_am.has_value() &&
+            GetIndexAmDescriptor(*parsed_am).sidecar_kind.has_value();
+        const RowLockMode tbl_mode = is_online_sidecar_index
+                                         ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
+                                         : RowLockMode::SHARE_ROW_EXCLUSIVE;
         const std::string tbl_schema =
             ResolveLookupSchema(s.schema_name, s.table_name);
         AddSchemaTarget(tbl_schema, RowLockMode::ACCESS_SHARE);

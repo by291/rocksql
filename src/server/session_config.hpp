@@ -87,6 +87,11 @@ struct SessionGucs {
   uint64_t bm25_catchup_timeout_ms = kDefaultBm25CatchupTimeoutMs;
   uint64_t trigram_catchup_timeout_ms = kDefaultTrigramCatchupTimeoutMs;
 
+  // Runtime native CSR/CSC graph traversal & synchronization GUCs (`graph.*`).
+  uint64_t graph_sync_wait_timeout_ms = kDefaultGraphSyncWaitTimeoutMs;
+  uint32_t graph_max_hops = kDefaultGraphMaxHops;
+  uint64_t graph_max_visited_nodes = kDefaultGraphMaxVisitedNodes;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -103,7 +108,10 @@ struct SessionGucs {
            hnsw_catchup_timeout_ms == o.hnsw_catchup_timeout_ms &&
            hnsw_rerank_factor == o.hnsw_rerank_factor &&
            bm25_catchup_timeout_ms == o.bm25_catchup_timeout_ms &&
-           trigram_catchup_timeout_ms == o.trigram_catchup_timeout_ms;
+           trigram_catchup_timeout_ms == o.trigram_catchup_timeout_ms &&
+           graph_sync_wait_timeout_ms == o.graph_sync_wait_timeout_ms &&
+           graph_max_hops == o.graph_max_hops &&
+           graph_max_visited_nodes == o.graph_max_visited_nodes;
   }
 };
 

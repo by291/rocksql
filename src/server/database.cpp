@@ -17,6 +17,7 @@
 #include "common/obs/logging.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/stats/stats_analyzer.hpp"
+#include "graph_index/graph_index_manager.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "server/concurrency_policy.hpp"
@@ -75,6 +76,10 @@ VectorIndexManager* Database::vector_index_manager() const noexcept {
 
 TextIndexManager* Database::text_index_manager() const noexcept {
   return (sidecars_ != nullptr) ? sidecars_->text_index_manager() : nullptr;
+}
+
+GraphIndexManager* Database::graph_index_manager() const noexcept {
+  return (sidecars_ != nullptr) ? sidecars_->graph_index_manager() : nullptr;
 }
 
 CooperativeScheduler* Database::scheduler() const noexcept {
@@ -780,6 +785,12 @@ std::vector<TextIndexTelemetryRow> Database::GetTextIndexStats() const {
                           : std::vector<TextIndexTelemetryRow>{};
 }
 
+std::vector<GraphIndexTelemetryRow> Database::GetGraphIndexStats() const {
+  GraphIndexManager* mgr = graph_index_manager();
+  return (mgr != nullptr) ? mgr->GetTelemetryRows()
+                          : std::vector<GraphIndexTelemetryRow>{};
+}
+
 NotifyStatsSnapshot Database::GetNotifyStats() const {
   NotifyStatsSnapshot snap;
   if (notify_broker_ == nullptr) {
@@ -904,6 +915,11 @@ Status Database::FlushVectorIndexes() {
 
 Status Database::FlushTextIndexes() {
   return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::TEXT_INDEX)
+                                : Status::Ok();
+}
+
+Status Database::FlushGraphIndexes() {
+  return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::GRAPH_INDEX)
                                 : Status::Ok();
 }
 

@@ -1431,6 +1431,91 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  d.push_back(GucDescriptor{
+      "graph.sync_wait_timeout_ms",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().graph_sync_wait_timeout_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc("graph.sync_wait_timeout_ms",
+                                              stmt.value_text, 0u,
+                                              kMaxGraphSyncWaitTimeoutMs);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().graph_sync_wait_timeout_ms = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().graph_sync_wait_timeout_ms = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().graph_sync_wait_timeout_ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "graph.max_hops",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t val = ctx.config->reset_baseline().graph_max_hops;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParseBoundedUint64Guc("graph.max_hops", stmt.value_text,
+                                    kMinGraphMaxHops, kMaxGraphMaxHops);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<uint32_t>(parsed.value());
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().graph_max_hops = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().graph_max_hops = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().graph_max_hops);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "graph.max_visited_nodes",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().graph_max_visited_nodes;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "graph.max_visited_nodes", stmt.value_text,
+              kMinGraphMaxVisitedNodes, kMaxGraphMaxVisitedNodes);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().graph_max_visited_nodes = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().graph_max_visited_nodes = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().graph_max_visited_nodes);
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

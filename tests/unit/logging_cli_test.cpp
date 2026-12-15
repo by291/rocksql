@@ -130,6 +130,7 @@ class ScopedClearRocksqlEnv {
         work_mem_("ROCKSQL_WORK_MEM", nullptr),
         max_query_memory_("ROCKSQL_MAX_QUERY_MEMORY", nullptr),
         total_memory_budget_("ROCKSQL_TOTAL_MEMORY_BUDGET", nullptr),
+        graph_index_memory_limit_("ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT", nullptr),
         auto_analyze_interval_("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", nullptr),
         auto_analyze_threshold_("ROCKSQL_AUTO_ANALYZE_THRESHOLD", nullptr),
         auto_analyze_scale_("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", nullptr),
@@ -174,6 +175,7 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar work_mem_;
   ScopedEnvVar max_query_memory_;
   ScopedEnvVar total_memory_budget_;
+  ScopedEnvVar graph_index_memory_limit_;
   ScopedEnvVar auto_analyze_interval_;
   ScopedEnvVar auto_analyze_threshold_;
   ScopedEnvVar auto_analyze_scale_;
@@ -438,6 +440,24 @@ TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
   EXPECT_EQ(
       RunCli({"rocksql-server", "--config", bad_cfg.string()}, &cfg).status,
       CliParseStatus::ERROR);
+}
+
+TEST(CliConfigTest, ParsesGraphIndexMemoryLimitCliAndEnv) {
+  ScopedClearRocksqlEnv clear_env;
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli(
+        {"rocksql-server", "--graph-index-memory-limit", "128MiB"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.graph_index_memory_budget_bytes, 128ULL * 1024ULL * 1024ULL);
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT", "64MiB");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.graph_index_memory_budget_bytes, 64ULL * 1024ULL * 1024ULL);
+  }
 }
 
 // -----------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 #include "columnar/columnar_manager.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/ddl_context.hpp"
+#include "graph_index/graph_index_manager.hpp"
 #include "runtime/sidecar_engine.hpp"
 #include "text_index/text_index_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -37,8 +38,10 @@ SidecarCoordinator::SidecarCoordinator(StorageAccess* storage,
           storage, txn_mgr, catalog, memory_pool, scheduler)),
       text_index_manager_(std::make_unique<TextIndexManager>(
           storage, txn_mgr, catalog, memory_pool, scheduler)),
+      graph_index_manager_(std::make_unique<GraphIndexManager>(
+          storage, txn_mgr, catalog, memory_pool, scheduler)),
       engines_{columnar_manager_.get(), vector_index_manager_.get(),
-               text_index_manager_.get()} {}
+               text_index_manager_.get(), graph_index_manager_.get()} {}
 
 SidecarCoordinator::~SidecarCoordinator() noexcept {
   StopAll();
@@ -254,6 +257,35 @@ void SidecarCoordinator::ActivatePrebuiltBackfill(
                   text_index_manager_->OnTableCommitted(table, commit_ts);
               !fb_st.ok()) {
             RSQL_LOG(OPS, WARN, "text_index_fallback_build_failed",
+                     KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                     KV("artifact_id", pb.new_replica_id),
+                     KV("msg", fb_st.message()));
+          }
+        }
+        break;
+      }
+    }
+    return;
+  }
+
+  if (pb.kind == SidecarKind::GRAPH_INDEX && graph_index_manager_ != nullptr) {
+    for (const IndexCatalogEntry& idx : table->indexes) {
+      if (idx.index_id == pb.index_id && idx.IsGraph() &&
+          idx.sidecar_artifact_id == pb.new_replica_id) {
+        const uint64_t commit_ts = txn_mgr->CurrentTimestamp();
+        Status act_st = graph_index_manager_->ActivatePrebuiltIndex(
+            table, idx, std::move(pb.pre_backfill_sub), pb.backfill_read_ts,
+            commit_ts);
+        if (!act_st.ok()) {
+          RSQL_LOG(OPS, WARN, "graph_index_activate_prebuilt_failed",
+                   KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                   KV("artifact_id", pb.new_replica_id),
+                   KV("msg", act_st.message()),
+                   KV("falling_back_to_post_commit_build", true));
+          if (Status fb_st =
+                  graph_index_manager_->OnTableCommitted(table, commit_ts);
+              !fb_st.ok()) {
+            RSQL_LOG(OPS, WARN, "graph_index_fallback_build_failed",
                      KV("table_id", pb.table_id), KV("index_id", pb.index_id),
                      KV("artifact_id", pb.new_replica_id),
                      KV("msg", fb_st.message()));

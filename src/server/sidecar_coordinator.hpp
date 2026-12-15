@@ -39,6 +39,7 @@ namespace rocksql {
 class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
+class GraphIndexManager;
 class RootMemoryPool;
 class SidecarEngine;
 class StorageAccess;
@@ -75,6 +76,9 @@ class SidecarCoordinator {
   }
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept {
     return text_index_manager_.get();
+  }
+  [[nodiscard]] GraphIndexManager* graph_index_manager() const noexcept {
+    return graph_index_manager_.get();
   }
 
   // --- Unified Control-Plane Lifecycle -------------------------------------
@@ -129,7 +133,8 @@ class SidecarCoordinator {
   std::unique_ptr<ColumnarManager> columnar_manager_;
   std::unique_ptr<VectorIndexManager> vector_index_manager_;
   std::unique_ptr<TextIndexManager> text_index_manager_;
-  std::array<SidecarEngine*, 3> engines_{};
+  std::unique_ptr<GraphIndexManager> graph_index_manager_;
+  std::array<SidecarEngine*, kSidecarKindCount> engines_{};
 };
 
 }  // namespace rocksql

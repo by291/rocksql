@@ -144,6 +144,10 @@ struct DdlContext {
   if (effective_ctx.services.text_index_manager == nullptr) {
     effective_ctx.services.text_index_manager = ctx.services.text_index_manager;
   }
+  if (effective_ctx.services.graph_index_manager == nullptr) {
+    effective_ctx.services.graph_index_manager =
+        ctx.services.graph_index_manager;
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = ctx.services.activity;
   }

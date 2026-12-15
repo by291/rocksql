@@ -235,6 +235,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.text_index_manager == nullptr && db_ != nullptr) {
     effective_ctx.services.text_index_manager = db_->text_index_manager();
   }
+  if (effective_ctx.services.graph_index_manager == nullptr && db_ != nullptr) {
+    effective_ctx.services.graph_index_manager = db_->graph_index_manager();
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
   }
@@ -282,6 +285,10 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.bm25_catchup_timeout_ms = eff.bm25_catchup_timeout_ms;
   effective_ctx.config.trigram_catchup_timeout_ms =
       eff.trigram_catchup_timeout_ms;
+  effective_ctx.config.graph_sync_wait_timeout_ms =
+      eff.graph_sync_wait_timeout_ms;
+  effective_ctx.config.graph_max_hops = eff.graph_max_hops;
+  effective_ctx.config.graph_max_visited_nodes = eff.graph_max_visited_nodes;
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;

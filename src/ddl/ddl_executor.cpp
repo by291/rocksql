@@ -36,6 +36,7 @@
 #include "ddl/alter_table_executor.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
+#include "graph_index/graph_index_manager.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/ast.hpp"
@@ -469,6 +470,58 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                                           : TextTokenizerKind::STANDARD)),
                  KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       }
+      return DdlResult{
+          .command_tag = "CREATE INDEX",
+          .rows_affected = 0,
+          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
+      };
+    }
+
+    if (create_idx.request.access_method == IndexAccessMethod::GRAPH) {
+      auto online_res = ExecuteOnlineSidecarCreateIndex(
+          SidecarKind::GRAPH_INDEX, "graph", &create_idx.request, ctx, cat_view,
+          ctx.services.graph_index_manager != nullptr,
+          [&](const std::shared_ptr<const TableCatalogEntry>& table,
+              const IndexCatalogEntry& prebuild_entry,
+              uint64_t backfill_read_ts,
+              const std::function<Status()>& cancel_check)
+              -> Result<std::string> {
+            if (Status pre_st = ctx.services.graph_index_manager
+                                    ->PrebuildIndexSnapshotToDir(
+                                        table, prebuild_entry, backfill_read_ts,
+                                        cancel_check);
+                !pre_st.ok()) {
+              return pre_st;
+            }
+            return ctx.services.graph_index_manager
+                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
+                .string();
+          });
+      if (!online_res.ok()) {
+        return online_res.status();
+      }
+      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
+      if (outcome.skipped_if_not_exists) {
+        return DdlResult{.command_tag = "CREATE INDEX"};
+      }
+
+      const GraphIndexSpec* graph_spec =
+          create_idx.request.SpecAs<GraphIndexSpec>();
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_graph_index", KV("conn_id", ctx.conn_id),
+          KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
+          KV("index", create_idx.request.index_name),
+          KV("table", create_idx.request.table_name),
+          KV("artifact_id", outcome.artifact_id),
+          KV("key_type", GraphNodeKeyKindName(graph_spec != nullptr
+                                                  ? graph_spec->key_kind
+                                                  : GraphNodeKeyKind::INT64)),
+          KV("directed", graph_spec == nullptr || graph_spec->directed),
+          KV("has_weights",
+             graph_spec != nullptr && graph_spec->weight_col_id.has_value()),
+          KV("has_labels",
+             graph_spec != nullptr && graph_spec->label_col_id.has_value()),
+          KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,

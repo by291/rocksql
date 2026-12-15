@@ -57,13 +57,13 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 37 PostgreSQL compatibility and telemetry virtual relations must be
+  // All 38 PostgreSQL compatibility and telemetry virtual relations must be
   // registered (including live `pg_namespace`, `pg_views`, `pg_sequence`,
-  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 11 `rocksql_*`
+  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 12 `rocksql_*`
   // telemetry views including `rocksql_vector_indexes`, `rocksql_text_indexes`,
-  // `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, and
-  // `rocksql_flight_recorder`).
-  EXPECT_EQ(all.size(), 37u);
+  // `rocksql_graph_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`,
+  // `rocksql_log_stats`, and `rocksql_flight_recorder`).
+  EXPECT_EQ(all.size(), 38u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -139,7 +139,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       2.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
                                             CatalogView{}),
-                   5.0);
+                   6.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),
@@ -614,4 +614,57 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
     EXPECT_EQ(set_res.status().sql_state(), SqlState::CANT_CHANGE_RUNTIME_PARAM)
         << ro_guc;
   }
+
+  // 5. `pg_catalog.rocksql_graph_indexes` 21-column schema & `graph.*` GUCs.
+  const VirtualTable* graph_tbl = registry.Lookup("rocksql_graph_indexes");
+  ASSERT_NE(graph_tbl, nullptr);
+  const std::vector<std::pair<std::string_view, TypeId>> expected_graph_cols = {
+      {"index_id", TypeId::INT4},
+      {"schema_name", TypeId::TEXT},
+      {"table_name", TypeId::TEXT},
+      {"index_name", TypeId::TEXT},
+      {"state", TypeId::TEXT},
+      {"key_type", TypeId::TEXT},
+      {"directed", TypeId::BOOLEAN},
+      {"has_weights", TypeId::BOOLEAN},
+      {"has_labels", TypeId::BOOLEAN},
+      {"node_count", TypeId::INT8},
+      {"live_edge_count", TypeId::INT8},
+      {"deleted_edge_count", TypeId::INT8},
+      {"delta_edge_count", TypeId::INT8},
+      {"segment_gen", TypeId::INT8},
+      {"resident_bytes", TypeId::INT8},
+      {"applied_ts", TypeId::INT8},
+      {"durable_applied_ts", TypeId::INT8},
+      {"lag_ts", TypeId::INT8},
+      {"evict_count", TypeId::INT8},
+      {"reload_count", TypeId::INT8},
+      {"last_error", TypeId::TEXT},
+  };
+  ASSERT_EQ(graph_tbl->columns.size(), expected_graph_cols.size());
+  for (size_t i = 0; i < expected_graph_cols.size(); ++i) {
+    EXPECT_EQ(graph_tbl->columns[i].name, expected_graph_cols[i].first);
+    EXPECT_EQ(graph_tbl->columns[i].type.id, expected_graph_cols[i].second);
+  }
+
+  auto graph_res =
+      sess->Execute("SELECT * FROM pg_catalog.rocksql_graph_indexes");
+  ASSERT_TRUE(graph_res.ok()) << graph_res.status().message();
+  EXPECT_TRUE(graph_res.value()[0].rows.empty());
+
+  EXPECT_EQ(check_show("graph.sync_wait_timeout_ms"), "5000");
+  EXPECT_EQ(check_show("graph.max_hops"), "32");
+  EXPECT_EQ(check_show("graph.max_visited_nodes"), "1000000");
+  ASSERT_TRUE(sess->Execute("SET graph.sync_wait_timeout_ms = 2500").ok());
+  ASSERT_TRUE(sess->Execute("SET graph.max_hops = 64").ok());
+  ASSERT_TRUE(sess->Execute("SET graph.max_visited_nodes = 50000").ok());
+  EXPECT_EQ(check_show("graph.sync_wait_timeout_ms"), "2500");
+  EXPECT_EQ(check_show("graph.max_hops"), "64");
+  EXPECT_EQ(check_show("graph.max_visited_nodes"), "50000");
+  EXPECT_FALSE(sess->Execute("SET graph.max_hops = 0").ok());
+  EXPECT_FALSE(sess->Execute("SET graph.max_visited_nodes = 100").ok());
+  ASSERT_TRUE(sess->Execute("RESET ALL").ok());
+  EXPECT_EQ(check_show("graph.sync_wait_timeout_ms"), "5000");
+  EXPECT_EQ(check_show("graph.max_hops"), "32");
+  EXPECT_EQ(check_show("graph.max_visited_nodes"), "1000000");
 }
