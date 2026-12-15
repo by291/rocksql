@@ -18,6 +18,7 @@
 #include "catalog/index_am.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/sql_ident.hpp"
+#include "function/graph_query_provider.hpp"
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
 
@@ -58,17 +59,6 @@ bool TryExtractStaticQualifiedName(const ast::Expr* arg,
     return false;
   }
   return ParseQualifiedIdentifier(lit.value.GetText(), schema_out, name_out);
-}
-
-// Returns `true` iff `func_name` (already lowercased by parser) is one of the
-// 10 built-in graph SQL functions whose first argument is a static graph index
-// name (`'[schema.]index_name'`).
-bool IsGraphIndexBuiltin(std::string_view func_name) noexcept {
-  return func_name == "graph_neighbors" || func_name == "graph_bfs" ||
-         func_name == "graph_shortest_path" || func_name == "graph_dijkstra" ||
-         func_name == "graph_pagerank" || func_name == "graph_wcc" ||
-         func_name == "graph_common_neighbors" || func_name == "graph_degree" ||
-         func_name == "graph_reachable" || func_name == "graph_jaccard";
 }
 
 // Collects raw MDL targets from unbound AST nodes while faithfully mirroring
@@ -1006,6 +996,8 @@ class MdlCollector {
       }
     }
 
+    AddSchemaTarget(idx_schema.empty() ? ResolveCreationSchema("") : idx_schema,
+                    RowLockMode::ACCESS_SHARE);
     AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX, idx_schema,
               idx_name, RowLockMode::ACCESS_SHARE,
               /*check_virtual_unqualified=*/false);
@@ -1041,7 +1033,7 @@ class MdlCollector {
 
       case ast::TableExprKind::TABLE_FUNC: {
         const auto& tf = static_cast<const ast::TableFuncExpr&>(node);
-        if (!tf.args.empty() && IsGraphIndexBuiltin(tf.func_name)) {
+        if (!tf.args.empty() && IsGraphQueryBuiltinName(tf.func_name)) {
           AddGraphIndexReadTarget(tf.args[0].get());
         }
         for (const auto& arg : tf.args) {
@@ -1173,7 +1165,7 @@ class MdlCollector {
                       seq_schema, seq_name, RowLockMode::SHARE,
                       /*check_virtual_unqualified=*/false);
           }
-        } else if (!f.args.empty() && IsGraphIndexBuiltin(f.func_name)) {
+        } else if (!f.args.empty() && IsGraphQueryBuiltinName(f.func_name)) {
           // Extract static graph index names from scalar graph built-ins
           // (`graph_degree`, `graph_reachable`, `graph_jaccard`, etc.) to
           // acquire `ACCESS_SHARE` on `(SCHEMA, TABLE, INDEX)` before bind.

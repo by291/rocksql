@@ -827,6 +827,20 @@ TEST(MdlExtractorTest,
     EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
   }
 
+  // 5. Unresolved schema-qualified graph index still acquires SCHEMA
+  //    ACCESS_SHARE lock before INDEX ACCESS_SHARE to prevent DROP SCHEMA races.
+  {
+    auto stmt =
+        ParseOne("SELECT * FROM graph_neighbors('analytics.missing_idx', 1)");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::OBJECT, "analytics", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::OBJECT, "analytics", "missing_idx",
+         RowLockMode::ACCESS_SHARE, MdlObjectDomain::INDEX},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt, cv), expected);
+  }
+
   cat.reset();
   eng.reset();
   std::filesystem::remove_all(tmp);

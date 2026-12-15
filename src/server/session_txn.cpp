@@ -38,6 +38,7 @@
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "function/function_registry.hpp"
+#include "function/graph_query_provider.hpp"
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
 #include "server/database.hpp"
@@ -145,7 +146,8 @@ bool IsLockFreeExpr(const ast::Expr* expr,
       // state and require MDL / read-only transaction enforcement, so they
       // must never take the lock-free admin fast path.
       if (fc.func_name == "nextval" || fc.func_name == "currval" ||
-          fc.func_name == "setval" || fc.func_name == "lastval") {
+          fc.func_name == "setval" || fc.func_name == "lastval" ||
+          IsGraphQueryBuiltinName(fc.func_name)) {
         return false;
       }
 
@@ -213,6 +215,12 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te,
 
     case ast::TableExprKind::TABLE_FUNC: {
       const auto& tf = static_cast<const ast::TableFuncExpr&>(*te);
+      // Native graph table functions read persistent user graph indexes and
+      // require `(SCHEMA, TABLE, INDEX)` `ACCESS_SHARE` MDL + `DEFERRABLE`
+      // safe snapshots.
+      if (IsGraphQueryBuiltinName(tf.func_name)) {
+        return false;
+      }
       for (const auto& arg : tf.args) {
         if (!IsLockFreeExpr(arg.get(), ctes)) {
           return false;

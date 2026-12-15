@@ -1148,5 +1148,236 @@ TEST_F(GraphSqlQueryIntegrationTest,
                  SqlState::UNDEFINED_OBJECT);
 }
 
+// =============================================================================
+// 7. Review Hardening: Autocommit MDL, PointPlan Scalar Queries, Mid-Traversal
+//    Cancellation, Cross-search_path Scalar Views, PlanCache Shadowing & +Inf
+// =============================================================================
+
+TEST_F(GraphSqlQueryIntegrationTest,
+       AutocommitMdlPointPlanCancellationViewSearchPathAndPlanCacheShadowing) {
+  auto s1 = MakeSession();
+  auto s2 = MakeSession();
+
+  ExecOk(*s1, "CREATE TABLE rev_nodes (id BIGINT PRIMARY KEY, name TEXT)");
+  ExecOk(*s1,
+         "CREATE TABLE rev_edges ("
+         "  id INT PRIMARY KEY, src BIGINT, dst BIGINT, w FLOAT8)");
+  ExecOk(*s1, "INSERT INTO rev_nodes VALUES (1, 'n1'), (2, 'n2'), (3, 'n3')");
+  ExecOk(*s1,
+         "INSERT INTO rev_edges VALUES "
+         "  (1, 1, 2, 1.5), (2, 2, 3, 2.5), (3, 1, 3, 10.0)");
+  ExecOk(*s1,
+         "CREATE INDEX idx_rev ON rev_edges USING graph (src, dst) "
+         "WITH (weight_col = 'w')");
+
+  // --- C1: Standalone autocommit (IDLE) `graph_*` MUST acquire MDL ---
+  // Hold an uncommitted `DROP INDEX idx_rev` (`ACCESS_EXCLUSIVE` MDL) in `s1`,
+  // then run standalone autocommit `graph_neighbors` and `graph_degree` on `s2`
+  // (no `BEGIN`). Both MUST block until `s1` rolls back rather than taking the
+  // lock-free admin fast path.
+  {
+    ExecOk(*s1, "BEGIN");
+    ExecOk(*s1, "DROP INDEX idx_rev");
+
+    std::atomic<bool> reader_started{false};
+    std::atomic<bool> reader_finished{false};
+    int64_t deg_val = -1;
+    std::thread reader_th([&]() {
+      reader_started.store(true, std::memory_order_release);
+      auto r = ExecOk(*s2, "SELECT graph_degree('idx_rev', 1, 'out')");
+      if (!r.rows.empty()) {
+        deg_val = r.rows[0][0].GetInt8();
+      }
+      reader_finished.store(true, std::memory_order_release);
+    });
+
+    while (!reader_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    EXPECT_FALSE(reader_finished.load(std::memory_order_acquire))
+        << "Standalone autocommit graph_degree bypassed ACCESS_SHARE MDL";
+
+    ExecOk(*s1, "ROLLBACK");
+    reader_th.join();
+    EXPECT_TRUE(reader_finished.load(std::memory_order_acquire));
+    EXPECT_EQ(deg_val, 2);
+
+    // Also verify standalone autocommit TVF (`graph_neighbors`) blocks on MDL.
+    ExecOk(*s1, "BEGIN");
+    ExecOk(*s1, "DROP INDEX idx_rev");
+
+    std::atomic<bool> tvf_started{false};
+    std::atomic<bool> tvf_finished{false};
+    size_t tvf_rows = 0;
+    std::thread tvf_th([&]() {
+      tvf_started.store(true, std::memory_order_release);
+      auto r = ExecOk(*s2, "SELECT node_id FROM graph_neighbors('idx_rev', 1)");
+      tvf_rows = r.rows.size();
+      tvf_finished.store(true, std::memory_order_release);
+    });
+
+    while (!tvf_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    EXPECT_FALSE(tvf_finished.load(std::memory_order_acquire))
+        << "Standalone autocommit graph_neighbors bypassed ACCESS_SHARE MDL";
+
+    ExecOk(*s1, "ROLLBACK");
+    tvf_th.join();
+    EXPECT_TRUE(tvf_finished.load(std::memory_order_acquire));
+    EXPECT_EQ(tvf_rows, 2u);
+  }
+
+  // --- C2: PointPlan-eligible single-row PK lookups with graph scalars ---
+  {
+    auto p1 = ExecOk(
+        *s1, "SELECT graph_degree('idx_rev', id) FROM rev_nodes WHERE id = 1");
+    ASSERT_EQ(p1.rows.size(), 1u);
+    EXPECT_EQ(p1.rows[0][0].GetInt8(), 2);
+
+    auto p2 = ExecOk(*s1,
+                     "SELECT id FROM rev_nodes "
+                     "WHERE id = 1 AND graph_reachable('idx_rev', id, 3, 2)");
+    ASSERT_EQ(p2.rows.size(), 1u);
+    EXPECT_EQ(p2.rows[0][0].GetInt8(), 1);
+
+    auto p3 = ExecOk(
+        *s1, "SELECT id FROM rev_nodes WHERE id = graph_degree('idx_rev', 1)");
+    ASSERT_EQ(p3.rows.size(), 1u);
+    EXPECT_EQ(p3.rows[0][0].GetInt8(), 2);
+  }
+
+  // --- C3: Mid-traversal `statement_timeout` cancellation (`57014`) ---
+  {
+    // Build a dense 600-node graph (~12,000 directed edges) so Dijkstra / BFS
+    // crosses `kCoopCheckStride` (4096) steps and must observe deadline expiry.
+    ExecOk(*s1,
+           "CREATE TABLE dense_g ("
+           "  id INT PRIMARY KEY, src BIGINT, dst BIGINT, w FLOAT8)");
+    int eid = 1;
+    for (int batch = 0; batch < 12; ++batch) {
+      std::string sql = "INSERT INTO dense_g VALUES ";
+      bool first = true;
+      for (int u = batch * 50; u < (batch + 1) * 50; ++u) {
+        for (int off = 1; off <= 20; ++off) {
+          if (!first) {
+            sql += ", ";
+          }
+          first = false;
+          const int v = (u + off) % 600;
+          sql += "(" + std::to_string(eid++) + ", " + std::to_string(u) + ", " +
+                 std::to_string(v) + ", 1.0)";
+        }
+      }
+      ExecOk(*s1, sql);
+    }
+    ExecOk(*s1,
+           "CREATE INDEX idx_dense ON dense_g USING graph (src, dst) "
+           "WITH (weight_col = 'w')");
+
+    // Trigger explicit backend cancellation via `SessionActivity` from a
+    // peer thread / immediate deadline by setting `statement_timeout = 1`
+    // (1ms) and running a heavy cross-join of `graph_bfs` calls.
+    ExecOk(*s1, "SET statement_timeout = 1");
+    auto timeout_res = s1->Execute(
+        "SELECT count(*) FROM dense_g d, "
+        "LATERAL graph_bfs('idx_dense', d.src, 4, 'out') AS g");
+    ASSERT_FALSE(timeout_res.ok())
+        << "Expected statement_timeout to cancel heavy graph traversal";
+    EXPECT_EQ(timeout_res.status().sql_state(), SqlState::QUERY_CANCELED);
+    ExecOk(*s1, "SET statement_timeout = 0");
+  }
+
+  // --- C4: Scalar `graph_degree` / `graph_reachable` inside VIEW across
+  //         different caller `search_path` (even with shadowing in `public`) ---
+  {
+    ExecOk(*s1, "CREATE SCHEMA g_view_sch");
+    ExecOk(*s1, "SET search_path = g_view_sch");
+    ExecOk(*s1, "CREATE TABLE ve (id INT PRIMARY KEY, src BIGINT, dst BIGINT)");
+    ExecOk(*s1, "INSERT INTO ve VALUES (1, 10, 20), (2, 10, 30), (3, 20, 40)");
+    ExecOk(*s1, "CREATE INDEX v_idx ON ve USING graph (src, dst)");
+    ExecOk(*s1,
+           "CREATE VIEW g_view_sch.v_scalar AS "
+           "SELECT 10::bigint AS nid, "
+           "       graph_degree('v_idx', 10, 'out') AS deg, "
+           "       graph_reachable('v_idx', 10, 40, 3) AS rch");
+
+    // Create a shadowing `public.v_idx` with completely different edges.
+    ExecOk(*s1, "SET search_path = public");
+    ExecOk(*s1,
+           "CREATE TABLE pub_ve (id INT PRIMARY KEY, src BIGINT, dst BIGINT)");
+    ExecOk(*s1, "INSERT INTO pub_ve VALUES (1, 10, 99)");
+    ExecOk(*s1, "CREATE INDEX v_idx ON pub_ve USING graph (src, dst)");
+
+    // Querying `g_view_sch.v_scalar` under `search_path = public` MUST still
+    // resolve `g_view_sch.v_idx` (`deg = 2`, `rch = true`), NOT `public.v_idx`!
+    auto vr = ExecOk(*s1, "SELECT nid, deg, rch FROM g_view_sch.v_scalar");
+    ASSERT_EQ(vr.rows.size(), 1u);
+    EXPECT_EQ(vr.rows[0][1].GetInt8(), 2);
+    EXPECT_TRUE(vr.rows[0][2].GetBool());
+  }
+
+  // --- I2: `PlanCacheManager` invalidates unqualified graph index shadowing ---
+  {
+    ExecOk(*s1, "CREATE SCHEMA s_shadow");
+    ExecOk(*s1,
+           "CREATE TABLE public.sh_e1 (id INT PRIMARY KEY, src BIGINT, dst "
+           "BIGINT)");
+    ExecOk(*s1, "INSERT INTO public.sh_e1 VALUES (1, 1, 100)");
+    ExecOk(*s1,
+           "CREATE INDEX idx_shadow ON public.sh_e1 USING graph (src, dst)");
+    ExecOk(*s1,
+           "CREATE TABLE s_shadow.sh_e2 (id INT PRIMARY KEY, src BIGINT, dst "
+           "BIGINT)");
+    ExecOk(*s1, "INSERT INTO s_shadow.sh_e2 VALUES (1, 1, 200)");
+
+    ExecOk(*s1, "SET search_path = s_shadow, public");
+    ASSERT_TRUE(
+        s1->Parse("q_shadow",
+                  "SELECT node_id FROM graph_neighbors('idx_shadow', $1)", {})
+            .ok());
+
+    // Warm up generic plan cache (7 executions resolving to `public.idx_shadow`).
+    for (int i = 0; i < 7; ++i) {
+      auto r = RunPreparedOk(*s1, "q_shadow", {"1"});
+      ASSERT_EQ(r.rows.size(), 1u);
+      EXPECT_EQ(r.rows[0][0].GetInt8(), 100);
+    }
+
+    // Create a shadowing graph index earlier on `search_path` (`s_shadow`).
+    ExecOk(*s1,
+           "CREATE INDEX idx_shadow ON s_shadow.sh_e2 USING graph (src, dst)");
+
+    // Next prepared execution MUST invalidate the stale cached plan and return
+    // `200` from `s_shadow.idx_shadow`!
+    auto r_after = RunPreparedOk(*s1, "q_shadow", {"1"});
+    ASSERT_EQ(r_after.rows.size(), 1u);
+    EXPECT_EQ(r_after.rows[0][0].GetInt8(), 200);
+    ExecOk(*s1, "SET search_path = public");
+  }
+
+  // --- I4: `+Infinity` `max_weight` treated as unbounded; `NULL` idx -> 22023
+  {
+    auto inf_r = ExecOk(
+        *s1,
+        "SELECT step, node_id, cum_weight "
+        "FROM graph_dijkstra('idx_rev', 1, 3, 'Infinity'::float8, 'out') "
+        "ORDER BY step");
+    ASSERT_EQ(inf_r.rows.size(), 3u);
+    EXPECT_DOUBLE_EQ(inf_r.rows[2][2].GetFloat8(), 4.0);
+
+    ExpectSqlState(*s1,
+                   "SELECT * FROM graph_dijkstra('idx_rev', 1, 3, "
+                   "'-Infinity'::float8, 'out')",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*s1, "SELECT * FROM graph_neighbors(NULL, 1)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*s1, "SELECT graph_degree(NULL, 1)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

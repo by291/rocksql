@@ -82,6 +82,35 @@ constexpr int32_t kDefaultGraphMaxHopsArg = 16;
 // -----------------------------------------------------------------------------
 
 // Resolves argument 0 (`idx`) as a static string literal `'[schema.]index_name'`
+// Formats a resolved `(schema_name, index_name)` pair as a canonical doubly-
+// quoted `"schema"."index"` literal that round-trips losslessly through
+// `ParseQualifiedIdentifier`. Pinning scalar arg 0 to this canonical form
+// guarantees that views and `search_path`-spanning prepared statements resolve
+// the exact bind-time graph index regardless of caller `search_path`.
+[[nodiscard]] std::string FormatQualifiedGraphIndexName(
+    std::string_view schema_name, std::string_view index_name) {
+  auto quote = [](std::string_view ident, std::string* out) {
+    out->push_back('"');
+    for (char ch : ident) {
+      if (ch == '"') {
+        out->push_back('"');
+      }
+      out->push_back(ch);
+    }
+    out->push_back('"');
+  };
+
+  std::string out;
+  out.reserve(schema_name.size() + index_name.size() + 6u);
+  if (!schema_name.empty()) {
+    quote(schema_name, &out);
+    out.push_back('.');
+  }
+  quote(index_name, &out);
+  return out;
+}
+
+// Validates and resolves the static graph index name argument (arg 0)
 // against `input.catalog` (honoring `search_path`), verifying that it exists
 // and is a `USING graph` index.
 [[nodiscard]] Result<std::shared_ptr<GraphTableFuncBindData>>
@@ -93,6 +122,16 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
   }
 
   const BoundArgInfo& idx_arg = input.args[0];
+  // Check explicit SQL `NULL` literal BEFORE `!const_value.has_value()` so
+  // `graph_*(NULL, ...)` reports `22023` (`INVALID_PARAMETER_VALUE`) instead of
+  // `0A000` (`FEATURE_NOT_SUPPORTED`) since `BuildBoundArgInfo` omits
+  // `const_value` for untyped `SQL_NULL` literals.
+  if (idx_arg.type.id == TypeId::SQL_NULL) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "{}: graph index name argument must be a non-NULL string literal",
+        input.func_name);
+  }
   if (!idx_arg.const_value.has_value()) {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
@@ -373,6 +412,10 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
   if (std::isnan(w) || w < 0.0) {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "{}: max_weight must be >= 0 and non-NaN", fn_name);
+  }
+  // Treat `+Infinity` identically to `NULL` (unbounded cumulative weight cap).
+  if (std::isinf(w)) {
+    return std::optional<double>{std::nullopt};
   }
   return std::optional<double>{w};
 }
@@ -788,7 +831,8 @@ Result<FunctionBindResult> ResolveGraphDegree(const ScalarFunction& /*self*/,
   FunctionBindResult out;
   out.return_type = LogicalType{TypeId::INT8};
   out.arg_actions.reserve(input.args.size());
-  out.arg_actions.push_back(BoundArgAction::Keep());
+  out.arg_actions.push_back(BoundArgAction::ReplaceConst(Value::MakeText(
+      FormatQualifiedGraphIndexName(bind->schema_name, bind->index_name))));
 
   auto k_act =
       ResolveNodeKeyArgAction(input.func_name, input.args[1], bind->key_kind);
@@ -873,7 +917,8 @@ Result<FunctionBindResult> ResolveGraphReachable(
   FunctionBindResult out;
   out.return_type = LogicalType{TypeId::BOOLEAN};
   out.arg_actions.reserve(input.args.size());
-  out.arg_actions.push_back(BoundArgAction::Keep());
+  out.arg_actions.push_back(BoundArgAction::ReplaceConst(Value::MakeText(
+      FormatQualifiedGraphIndexName(bind->schema_name, bind->index_name))));
 
   for (size_t idx : {size_t{1}, size_t{2}}) {
     auto k_act = ResolveNodeKeyArgAction(input.func_name, input.args[idx],

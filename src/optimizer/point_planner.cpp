@@ -25,6 +25,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
+#include "function/graph_query_provider.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
@@ -63,6 +64,17 @@ using planner_detail::SlotMap;
       case BoundExprKind::WINDOW:
         disallowed = true;
         return VisitControl::STOP;
+      case BoundExprKind::SCALAR_FUNC: {
+        const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+        // Native graph scalar built-ins require statement-scoped
+        // `ExecGraphQueryAdapter` wiring from `PipelineBuilder` (not present on
+        // the zero-pipeline `PointExecutor` fast path).
+        if (sf.func != nullptr && IsGraphQueryBuiltinName(sf.func->name)) {
+          disallowed = true;
+          return VisitControl::STOP;
+        }
+        return VisitControl::CONTINUE;
+      }
       default:
         return VisitControl::CONTINUE;
     }
@@ -89,7 +101,8 @@ using planner_detail::SlotMap;
       case BoundExprKind::SCALAR_FUNC: {
         const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
         if (sf.func == nullptr ||
-            sf.func->volatility == FunctionVolatility::VOLATILE) {
+            sf.func->volatility == FunctionVolatility::VOLATILE ||
+            IsGraphQueryBuiltinName(sf.func->name)) {
           valid = false;
           return VisitControl::STOP;
         }

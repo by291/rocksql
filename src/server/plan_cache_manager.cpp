@@ -34,9 +34,11 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/base/sql_ident.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
 #include "execution/exec_context.hpp"
+#include "function/graph_query_provider.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/point_planner.hpp"
 #include "parser/ast.hpp"
@@ -675,6 +677,9 @@ class AstDependencyCollector {
       }
       case ast::TableExprKind::TABLE_FUNC: {
         const auto& tf = static_cast<const ast::TableFuncExpr&>(node);
+        if (IsGraphQueryBuiltinName(tf.func_name)) {
+          CheckUnqualifiedGraphIndexArg(tf.args);
+        }
         for (const auto& arg : tf.args) {
           WalkExpr(arg.get(), active_ctes);
         }
@@ -791,6 +796,8 @@ class AstDependencyCollector {
         if (f.func_name == "nextval" || f.func_name == "currval" ||
             f.func_name == "setval" || f.func_name == "lastval") {
           require_exact_ddl_epoch_ = true;
+        } else if (IsGraphQueryBuiltinName(f.func_name)) {
+          CheckUnqualifiedGraphIndexArg(f.args);
         }
       } else if (node.kind == ast::ExprKind::SUBQUERY) {
         const auto& s = static_cast<const ast::SubqueryExpr&>(node);
@@ -799,6 +806,32 @@ class AstDependencyCollector {
         }
       }
     });
+  }
+
+  void CheckUnqualifiedGraphIndexArg(
+      const std::vector<std::unique_ptr<ast::Expr>>& args) {
+    // An unqualified graph index name (e.g. `'idx'`) resolves through
+    // `search_path`, so creating a same-named index on another table in an
+    // earlier schema can shadow the currently bound table without touching the
+    // bound table's `schema_epoch`. Pinning `require_exact_ddl_epoch_` forces
+    // clean rebinding across any catalog DDL when the name is unqualified.
+    if (args.empty() || args[0] == nullptr ||
+        args[0]->kind != ast::ExprKind::LITERAL) {
+      require_exact_ddl_epoch_ = true;
+      return;
+    }
+    const auto& lit = static_cast<const ast::LiteralExpr&>(*args[0]);
+    if (lit.value.IsNull() || lit.value.Type().id != TypeId::TEXT) {
+      require_exact_ddl_epoch_ = true;
+      return;
+    }
+    std::string schema_name;
+    std::string index_name;
+    if (!ParseQualifiedIdentifier(lit.value.GetText(), &schema_name,
+                                  &index_name) ||
+        schema_name.empty()) {
+      require_exact_ddl_epoch_ = true;
+    }
   }
 
   CatalogView cat_;

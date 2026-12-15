@@ -1380,6 +1380,9 @@ TEST(DmlIndexParserBinderTest,
 
   expect_err("SELECT graph_degree(src_t, 1) FROM edges",
              SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("SELECT * FROM graph_neighbors(NULL, 1)",
+             SqlState::INVALID_PARAMETER_VALUE);
+  expect_err("SELECT graph_degree(NULL, 1)", SqlState::INVALID_PARAMETER_VALUE);
   expect_err("SELECT * FROM graph_neighbors('no_such_idx', 1)",
              SqlState::UNDEFINED_OBJECT);
   expect_err("SELECT * FROM graph_neighbors('idx_bt', 1)",
