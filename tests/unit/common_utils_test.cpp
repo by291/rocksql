@@ -128,6 +128,13 @@ TEST(CommonUtilsTest, ParseQualifiedIdentifierHandlesQuotesEscapesAndErrors) {
   EXPECT_FALSE(ParseQualifiedIdentifier(".foo", &schema, &name));
   EXPECT_FALSE(ParseQualifiedIdentifier("foo.", &schema, &name));
   EXPECT_FALSE(ParseQualifiedIdentifier("\"unclosed", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("a\"b\"c", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("\"a\"b", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("a\"b\"", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("\"a\" \"b\"", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("\"a\"b\"c\"", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("a\"b\"c.idx", &schema, &name));
+  EXPECT_FALSE(ParseQualifiedIdentifier("\"\"", &schema, &name));
 }
 
 TEST(CommonUtilsTest, UnifiedPgEpochOffsetMatchesTimezoneConstants) {

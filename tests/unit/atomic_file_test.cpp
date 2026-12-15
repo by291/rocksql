@@ -112,6 +112,19 @@ TEST(AtomicFileTest, SweepOrphanPrefixDirsStrictParsingAndSafety) {
                                   [](uint64_t) { return false; }),
             0u);
   EXPECT_EQ(SweepOrphanPrefixDirs(root, "g_", nullptr), 0u);
+
+  // Batch sweep across many orphan & live dirs removes every orphan cleanly.
+  ScopedTempDir batch_tmp("sweep_batch");
+  for (uint64_t i = 1; i <= 50; ++i) {
+    fs::create_directories(batch_tmp.path() / ("g_" + std::to_string(i)));
+  }
+  const size_t batch_removed = SweepOrphanPrefixDirs(
+      batch_tmp.path(), "g_", [](uint64_t id) { return (id % 2u) == 0u; });
+  EXPECT_EQ(batch_removed, 25u);
+  for (uint64_t i = 1; i <= 50; ++i) {
+    EXPECT_EQ(fs::exists(batch_tmp.path() / ("g_" + std::to_string(i))),
+              (i % 2u) == 0u);
+  }
 }
 
 }  // namespace

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace rocksql::atomic_file {
 namespace {
@@ -212,33 +213,43 @@ size_t SweepTempFiles(const fs::path& dir_path) noexcept {
     return 0u;
   }
 
-  size_t removed = 0;
-  fs::directory_iterator it(dir_path, ec);
-  if (ec) {
-    return 0u;
+  std::vector<fs::path> to_remove;
+  {
+    fs::directory_iterator it(dir_path, ec);
+    if (ec) {
+      return 0u;
+    }
+
+    // Collect matching entries before unlinking to avoid mutating the
+    // directory stream during iteration (unspecified behavior per C++20
+    // `[fs.class.directory_iterator]`).
+    for (; it != fs::directory_iterator(); it.increment(ec)) {
+      if (ec) {
+        break;
+      }
+
+      const fs::directory_entry& entry = *it;
+      std::error_code entry_ec;
+      if (entry.is_symlink(entry_ec) || entry_ec) {
+        continue;
+      }
+      if (!entry.is_regular_file(entry_ec) || entry_ec) {
+        continue;
+      }
+
+      const std::string fname = entry.path().filename().string();
+      if (fname.find(".tmp") == std::string::npos) {
+        continue;
+      }
+
+      to_remove.push_back(entry.path());
+    }
   }
 
-  for (; it != fs::directory_iterator(); it.increment(ec)) {
-    if (ec) {
-      break;
-    }
-
-    const fs::directory_entry& entry = *it;
-    std::error_code entry_ec;
-    if (entry.is_symlink(entry_ec) || entry_ec) {
-      continue;
-    }
-    if (!entry.is_regular_file(entry_ec) || entry_ec) {
-      continue;
-    }
-
-    const std::string fname = entry.path().filename().string();
-    if (fname.find(".tmp") == std::string::npos) {
-      continue;
-    }
-
+  size_t removed = 0;
+  for (const fs::path& p : to_remove) {
     std::error_code rm_ec;
-    if (fs::remove(entry.path(), rm_ec) && !rm_ec) {
+    if (fs::remove(p, rm_ec) && !rm_ec) {
       ++removed;
     }
   }
@@ -262,61 +273,66 @@ size_t SweepOrphanPrefixDirs(
     return 0u;
   }
 
-  size_t removed = 0;
-  fs::directory_iterator it(root_dir, ec);
-  if (ec) {
-    return 0u;
+  std::vector<fs::path> to_remove;
+  {
+    fs::directory_iterator it(root_dir, ec);
+    if (ec) {
+      return 0u;
+    }
+
+    // Snapshot candidate paths first so `fs::remove_all()` never mutates the
+    // directory stream while `fs::directory_iterator` is active.
+    for (; it != fs::directory_iterator(); it.increment(ec)) {
+      if (ec) {
+        break;
+      }
+
+      const fs::directory_entry& entry = *it;
+      std::error_code entry_ec;
+      if (entry.is_symlink(entry_ec) || entry_ec) {
+        // Never follow or delete symlinks when sweeping artifact roots.
+        continue;
+      }
+
+      const std::string fname = entry.path().filename().string();
+      if (fname.find(".tmp") != std::string::npos) {
+        to_remove.push_back(entry.path());
+        continue;
+      }
+
+      if (!entry.is_directory(entry_ec) || entry_ec) {
+        continue;
+      }
+
+      const std::string_view sv(fname);
+      if (!sv.starts_with(prefix)) {
+        continue;
+      }
+
+      const std::string_view suffix = sv.substr(prefix.size());
+      if (suffix.empty() || suffix.front() < '0' || suffix.front() > '9') {
+        continue;
+      }
+
+      uint64_t parsed_id = 0;
+      const auto [ptr, parse_ec] = std::from_chars(
+          suffix.data(), suffix.data() + suffix.size(), parsed_id);
+      if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+        continue;
+      }
+
+      if (is_live_id(parsed_id)) {
+        continue;
+      }
+
+      to_remove.push_back(entry.path());
+    }
   }
 
-  for (; it != fs::directory_iterator(); it.increment(ec)) {
-    if (ec) {
-      break;
-    }
-
-    const fs::directory_entry& entry = *it;
-    std::error_code entry_ec;
-    if (entry.is_symlink(entry_ec) || entry_ec) {
-      // Never follow or delete symlinks when sweeping artifact roots.
-      continue;
-    }
-
-    const std::string fname = entry.path().filename().string();
-    if (fname.find(".tmp") != std::string::npos) {
-      std::error_code rm_ec;
-      const std::uintmax_t n = fs::remove_all(entry.path(), rm_ec);
-      if (!rm_ec && n > 0u) {
-        ++removed;
-      }
-      continue;
-    }
-
-    if (!entry.is_directory(entry_ec) || entry_ec) {
-      continue;
-    }
-
-    const std::string_view sv(fname);
-    if (!sv.starts_with(prefix)) {
-      continue;
-    }
-
-    const std::string_view suffix = sv.substr(prefix.size());
-    if (suffix.empty() || suffix.front() < '0' || suffix.front() > '9') {
-      continue;
-    }
-
-    uint64_t parsed_id = 0;
-    const auto [ptr, parse_ec] = std::from_chars(
-        suffix.data(), suffix.data() + suffix.size(), parsed_id);
-    if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
-      continue;
-    }
-
-    if (is_live_id(parsed_id)) {
-      continue;
-    }
-
+  size_t removed = 0;
+  for (const fs::path& p : to_remove) {
     std::error_code rm_ec;
-    const std::uintmax_t n = fs::remove_all(entry.path(), rm_ec);
+    const std::uintmax_t n = fs::remove_all(p, rm_ec);
     if (!rm_ec && n > 0u) {
       ++removed;
     }

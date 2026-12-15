@@ -50,33 +50,51 @@ namespace rocksql {
     return sv;
   };
 
-  auto parse_segment = [](std::string_view seg) -> std::string {
-    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
+  auto parse_segment = [](std::string_view seg, std::string* out) -> bool {
+    if (seg.empty()) {
+      return false;
+    }
+
+    out->clear();
+
+    if (seg.front() == '"') {
+      // Quoted identifier: must start and end with `"` and every interior `"`
+      // must be escaped as `""`. Rejects malformed forms such as `"a"b`,
+      // `"a" "b"`, `"a"b"c"`, and empty `""`.
+      if (seg.size() < 2 || seg.back() != '"') {
+        return false;
+      }
       seg.remove_prefix(1);
       seg.remove_suffix(1);
 
-      std::string out;
-      out.reserve(seg.size());
+      out->reserve(seg.size());
       for (size_t i = 0; i < seg.size(); ++i) {
-        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
-          out.push_back('"');
+        if (seg[i] == '"') {
+          if (i + 1 >= seg.size() || seg[i + 1] != '"') {
+            return false;
+          }
+          out->push_back('"');
           ++i;
         } else {
-          out.push_back(seg[i]);
+          out->push_back(seg[i]);
         }
       }
 
-      return out;
+      return !out->empty();
     }
 
-    std::string out;
-    out.reserve(seg.size());
+    // Unquoted identifier: embedded `"` characters are invalid (`a"b"c`,
+    // `a"b"`). Fold ASCII `A..Z` to lowercase per PostgreSQL rules.
+    out->reserve(seg.size());
     for (char ch : seg) {
-      out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
-                                             : ch);
+      if (ch == '"') {
+        return false;
+      }
+      out->push_back(
+          (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
     }
 
-    return out;
+    return !out->empty();
   };
 
   raw = trim_ws(raw);
@@ -106,30 +124,28 @@ namespace rocksql {
   }
 
   if (dot_pos == std::string_view::npos) {
-    const std::string parsed_name = parse_segment(raw);
-    if (parsed_name.empty()) {
+    std::string parsed_name;
+    if (!parse_segment(raw, &parsed_name)) {
       return false;
     }
 
     schema_out->clear();
-    *name_out = parsed_name;
+    *name_out = std::move(parsed_name);
     return true;
   }
 
   const std::string_view schema_seg = trim_ws(raw.substr(0, dot_pos));
   const std::string_view name_seg = trim_ws(raw.substr(dot_pos + 1));
-  if (schema_seg.empty() || name_seg.empty()) {
+
+  std::string parsed_schema;
+  std::string parsed_name;
+  if (!parse_segment(schema_seg, &parsed_schema) ||
+      !parse_segment(name_seg, &parsed_name)) {
     return false;
   }
 
-  const std::string parsed_schema = parse_segment(schema_seg);
-  const std::string parsed_name = parse_segment(name_seg);
-  if (parsed_schema.empty() || parsed_name.empty()) {
-    return false;
-  }
-
-  *schema_out = parsed_schema;
-  *name_out = parsed_name;
+  *schema_out = std::move(parsed_schema);
+  *name_out = std::move(parsed_name);
   return true;
 }
 
