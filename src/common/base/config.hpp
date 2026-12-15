@@ -402,6 +402,11 @@ struct DbConfig {
   // global query memory cap is enabled, or unlimited otherwise).
   uint64_t text_index_memory_budget_bytes = 0;
 
+  // Optional explicit memory sub-cap for resident native CSR graph indexes
+  // (`MemoryPoolKind::GRAPH_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
+  // global query memory cap is enabled, or unlimited otherwise).
+  uint64_t graph_index_memory_budget_bytes = 0;
+
   // Per-session bounded FIFO mailbox caps for asynchronous `LISTEN / NOTIFY`
   // delivery (`drop-oldest` on overflow so one stalled listener never blocks
   // healthy publishers or sibling listeners).

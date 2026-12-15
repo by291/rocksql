@@ -50,6 +50,8 @@ namespace {
       return "vector_index";
     case MemoryPoolKind::TEXT_INDEX:
       return "text_index";
+    case MemoryPoolKind::GRAPH_INDEX:
+      return "graph_index";
     case MemoryPoolKind::QUERY:
       return "query";
     case MemoryPoolKind::OPERATOR:
@@ -204,9 +206,13 @@ std::atomic<uint64_t>* RootMemoryPool::TierCounter(
     case MemoryPoolKind::COLUMNAR_CACHE:
       return &columnar_cache_bytes_;
     case MemoryPoolKind::VECTOR_INDEX:
-      return &vector_index_bytes_;
     case MemoryPoolKind::TEXT_INDEX:
-      return &text_index_bytes_;
+    case MemoryPoolKind::GRAPH_INDEX: {
+      if (auto slot = SidecarTierSlot(tier); slot.has_value()) {
+        return &sidecar_index_tiers_[*slot].bytes;
+      }
+      return nullptr;
+    }
     case MemoryPoolKind::ROOT:
     case MemoryPoolKind::QUERY:
     case MemoryPoolKind::OPERATOR:
@@ -229,9 +235,13 @@ std::atomic<uint64_t>* RootMemoryPool::TierPeakCounter(
     case MemoryPoolKind::COLUMNAR_CACHE:
       return &columnar_cache_peak_bytes_;
     case MemoryPoolKind::VECTOR_INDEX:
-      return &vector_index_peak_bytes_;
     case MemoryPoolKind::TEXT_INDEX:
-      return &text_index_peak_bytes_;
+    case MemoryPoolKind::GRAPH_INDEX: {
+      if (auto slot = SidecarTierSlot(tier); slot.has_value()) {
+        return &sidecar_index_tiers_[*slot].peak_bytes;
+      }
+      return nullptr;
+    }
     case MemoryPoolKind::ROOT:
     case MemoryPoolKind::QUERY:
     case MemoryPoolKind::OPERATOR:
@@ -392,9 +402,35 @@ void RootMemoryPool::RecordTierAddition(uint64_t bytes, MemoryPoolKind tier,
   }
 }
 
-uint64_t RootMemoryPool::VectorIndexLimitBytes() const noexcept {
+void RootMemoryPool::SetSidecarIndexMemoryBudget(
+    MemoryPoolKind kind, uint64_t budget_bytes) noexcept {
+  const auto slot = SidecarTierSlot(kind);
+  if (!slot.has_value()) {
+    return;
+  }
+
+  sidecar_index_tiers_[*slot].limit.store(budget_bytes,
+                                          std::memory_order_release);
+}
+
+uint64_t RootMemoryPool::SidecarIndexBytes(MemoryPoolKind kind) const noexcept {
+  const auto slot = SidecarTierSlot(kind);
+  if (!slot.has_value()) {
+    return 0u;
+  }
+
+  return sidecar_index_tiers_[*slot].bytes.load(std::memory_order_relaxed);
+}
+
+uint64_t RootMemoryPool::SidecarIndexLimitBytes(
+    MemoryPoolKind kind) const noexcept {
+  const auto slot = SidecarTierSlot(kind);
+  if (!slot.has_value()) {
+    return 0u;
+  }
+
   const uint64_t configured =
-      vector_index_limit_.load(std::memory_order_acquire);
+      sidecar_index_tiers_[*slot].limit.load(std::memory_order_acquire);
   const uint64_t olap_cap = OlapCapBytes();
   if (configured > 0u) {
     return (olap_cap > 0u) ? std::min<uint64_t>(configured, olap_cap)
@@ -406,105 +442,37 @@ uint64_t RootMemoryPool::VectorIndexLimitBytes() const noexcept {
   return 0u;
 }
 
-uint64_t RootMemoryPool::TextIndexLimitBytes() const noexcept {
-  const uint64_t configured = text_index_limit_.load(std::memory_order_acquire);
-  const uint64_t olap_cap = OlapCapBytes();
-  if (configured > 0u) {
-    return (olap_cap > 0u) ? std::min<uint64_t>(configured, olap_cap)
-                           : configured;
-  }
-  if (olap_cap > 0u) {
-    return olap_cap / 4u;
-  }
-  return 0u;
-}
-
-bool RootMemoryPool::ReserveVectorIndex(uint64_t bytes) noexcept {
-  if (bytes == 0u) {
-    return true;
-  }
-
-  const uint64_t vec_limit = VectorIndexLimitBytes();
-  if (global_limit_ == 0u && vec_limit == 0u) {
-    ForceReserve(bytes, MemoryPoolKind::VECTOR_INDEX);
-    return true;
-  }
-
-  bool reserved = false;
-  uint64_t snap_vec = 0;
-  uint64_t snap_total = 0;
-  {
-    std::lock_guard<std::mutex> lk(vector_reserve_mu_);
-
-    const uint64_t cur_vec =
-        vector_index_bytes_.load(std::memory_order_acquire);
-    snap_vec = cur_vec;
-    if (vec_limit > 0u && (bytes > vec_limit || cur_vec > vec_limit - bytes)) {
-      snap_total = total_tracked_bytes_.load(std::memory_order_relaxed);
-    } else if (global_limit_ == 0u) {
-      const uint64_t next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
-      RecordTierAddition(bytes, MemoryPoolKind::VECTOR_INDEX, next_total);
-      reserved = true;
-      snap_total = next_total;
-    } else {
-      uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
-      for (;;) {
-        const uint64_t eff_cap = EffectiveStandardTotalCapBytes();
-        if (bytes > eff_cap || cur_total > eff_cap - bytes) {
-          snap_total = cur_total;
-          break;
-        }
-        const uint64_t next_total = cur_total + bytes;
-        if (total_tracked_bytes_.compare_exchange_weak(
-                cur_total, next_total, std::memory_order_acq_rel,
-                std::memory_order_relaxed)) {
-          RecordTierAddition(bytes, MemoryPoolKind::VECTOR_INDEX, next_total);
-          reserved = true;
-          snap_total = next_total;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!reserved) {
-    RSQL_LOG_EVERY_N_MS(
-        GOVERNANCE, WARN, 5000, "vector_index_memory_budget_exceeded",
-        KV("requested_bytes", bytes), KV("vector_index_used_bytes", snap_vec),
-        KV("vector_index_limit_bytes", vec_limit),
-        KV("total_bytes", snap_total), KV("global_limit_bytes", global_limit_));
+bool RootMemoryPool::ReserveSidecarIndex(MemoryPoolKind kind,
+                                         uint64_t bytes) noexcept {
+  const auto slot = SidecarTierSlot(kind);
+  if (!slot.has_value()) {
     return false;
   }
-
-  MaybeAdjustElasticCache();
-  return true;
-}
-
-bool RootMemoryPool::ReserveTextIndex(uint64_t bytes) noexcept {
   if (bytes == 0u) {
     return true;
   }
 
-  const uint64_t text_limit = TextIndexLimitBytes();
-  if (global_limit_ == 0u && text_limit == 0u) {
-    ForceReserve(bytes, MemoryPoolKind::TEXT_INDEX);
+  const uint64_t tier_limit = SidecarIndexLimitBytes(kind);
+  if (global_limit_ == 0u && tier_limit == 0u) {
+    ForceReserve(bytes, kind);
     return true;
   }
 
+  SidecarIndexTier& tier = sidecar_index_tiers_[*slot];
   bool reserved = false;
-  uint64_t snap_text = 0;
+  uint64_t snap_tier = 0;
   uint64_t snap_total = 0;
   {
-    std::lock_guard<std::mutex> lk(text_reserve_mu_);
+    std::lock_guard<std::mutex> lk(tier.reserve_mu);
 
-    const uint64_t cur_text = text_index_bytes_.load(std::memory_order_acquire);
-    snap_text = cur_text;
-    if (text_limit > 0u &&
-        (bytes > text_limit || cur_text > text_limit - bytes)) {
+    const uint64_t cur_tier = tier.bytes.load(std::memory_order_acquire);
+    snap_tier = cur_tier;
+    if (tier_limit > 0u &&
+        (bytes > tier_limit || cur_tier > tier_limit - bytes)) {
       snap_total = total_tracked_bytes_.load(std::memory_order_relaxed);
     } else if (global_limit_ == 0u) {
       const uint64_t next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
-      RecordTierAddition(bytes, MemoryPoolKind::TEXT_INDEX, next_total);
+      RecordTierAddition(bytes, kind, next_total);
       reserved = true;
       snap_total = next_total;
     } else {
@@ -519,7 +487,7 @@ bool RootMemoryPool::ReserveTextIndex(uint64_t bytes) noexcept {
         if (total_tracked_bytes_.compare_exchange_weak(
                 cur_total, next_total, std::memory_order_acq_rel,
                 std::memory_order_relaxed)) {
-          RecordTierAddition(bytes, MemoryPoolKind::TEXT_INDEX, next_total);
+          RecordTierAddition(bytes, kind, next_total);
           reserved = true;
           snap_total = next_total;
           break;
@@ -530,10 +498,10 @@ bool RootMemoryPool::ReserveTextIndex(uint64_t bytes) noexcept {
 
   if (!reserved) {
     RSQL_LOG_EVERY_N_MS(
-        GOVERNANCE, WARN, 5000, "text_index_memory_budget_exceeded",
-        KV("requested_bytes", bytes), KV("text_index_used_bytes", snap_text),
-        KV("text_index_limit_bytes", text_limit), KV("total_bytes", snap_total),
-        KV("global_limit_bytes", global_limit_));
+        GOVERNANCE, WARN, 5000, "sidecar_index_memory_budget_exceeded",
+        KV("pool", MemoryPoolKindName(kind)), KV("requested_bytes", bytes),
+        KV("tier_used_bytes", snap_tier), KV("tier_limit_bytes", tier_limit),
+        KV("total_bytes", snap_total), KV("global_limit_bytes", global_limit_));
     return false;
   }
 
@@ -791,14 +759,14 @@ uint64_t RootMemoryPool::ComputeArbitratedBudget(
   const uint64_t txn_write = txn_write_bytes_.load(std::memory_order_relaxed);
   const uint64_t col_cache =
       columnar_cache_bytes_.load(std::memory_order_relaxed);
-  const uint64_t vec_index =
-      vector_index_bytes_.load(std::memory_order_relaxed);
-  const uint64_t text_index = text_index_bytes_.load(std::memory_order_relaxed);
+  uint64_t sidecar_index_bytes = 0;
+  for (const SidecarIndexTier& tier : sidecar_index_tiers_) {
+    sidecar_index_bytes = SaturatingAddVal(
+        sidecar_index_bytes, tier.bytes.load(std::memory_order_relaxed));
+  }
   const uint64_t non_spill_pressure = SaturatingAddVal(
-      SaturatingAddVal(
-          SaturatingAddVal(SaturatingAddVal(non_spill, txn_write), col_cache),
-          vec_index),
-      text_index);
+      SaturatingAddVal(SaturatingAddVal(non_spill, txn_write), col_cache),
+      sidecar_index_bytes);
 
   const uint64_t oltp_used = oltp_bytes_.load(std::memory_order_relaxed);
   const uint64_t spill =
@@ -910,15 +878,22 @@ std::vector<MemoryPoolTierStats> RootMemoryPool::SnapshotTiers() const {
           MemoryPoolKind::VECTOR_INDEX,
           "vector_index",
           VectorIndexBytes(),
-          vector_index_peak_bytes_.load(std::memory_order_relaxed),
+          sidecar_index_tiers_[0].peak_bytes.load(std::memory_order_relaxed),
           VectorIndexLimitBytes(),
       },
       MemoryPoolTierStats{
           MemoryPoolKind::TEXT_INDEX,
           "text_index",
           TextIndexBytes(),
-          text_index_peak_bytes_.load(std::memory_order_relaxed),
+          sidecar_index_tiers_[1].peak_bytes.load(std::memory_order_relaxed),
           TextIndexLimitBytes(),
+      },
+      MemoryPoolTierStats{
+          MemoryPoolKind::GRAPH_INDEX,
+          "graph_index",
+          GraphIndexBytes(),
+          sidecar_index_tiers_[2].peak_bytes.load(std::memory_order_relaxed),
+          GraphIndexLimitBytes(),
       },
   };
 }

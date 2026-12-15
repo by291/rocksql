@@ -485,6 +485,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     memory_pool->SetTextIndexMemoryBudget(
         normalized.text_index_memory_budget_bytes);
   }
+  if (normalized.graph_index_memory_budget_bytes > 0) {
+    memory_pool->SetGraphIndexMemoryBudget(
+        normalized.graph_index_memory_budget_bytes);
+  }
 
   auto sidecars = std::make_unique<SidecarCoordinator>(
       engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),

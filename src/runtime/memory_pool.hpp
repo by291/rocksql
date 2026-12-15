@@ -35,6 +35,7 @@
 //     struct so child destructors release tracked bytes while the pool lives.
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -42,6 +43,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <vector>
 
@@ -74,6 +76,7 @@ enum class MemoryPoolKind : uint8_t {
   OPERATOR = 7,
   VECTOR_INDEX = 8,
   TEXT_INDEX = 9,
+  GRAPH_INDEX = 10,
 };
 
 // Configuration for lazy, hysteresis-guarded elastic BlockCache coordination.
@@ -162,47 +165,75 @@ class RootMemoryPool {
   void SetElasticCacheThrottleForTest(
       std::chrono::nanoseconds interval) noexcept;
 
-  // Configures an explicit memory sub-cap for resident vector indexes
-  // (`MemoryPoolKind::VECTOR_INDEX`). Passing `0` reverts to the default
-  // sub-cap (`25%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
-  // when `global_limit_ == 0`). Together with `TEXT_INDEX` (`25%`), sidecar
-  // indexes share a 50% combined default ceiling of `OlapCapBytes()`.
+  // ---------------------------------------------------------------------------
+  // Unified Sidecar Index Memory Sub-Caps (`VECTOR_INDEX`, `TEXT_INDEX`,
+  // `GRAPH_INDEX`)
+  // ---------------------------------------------------------------------------
+
+  // Configures an explicit memory sub-cap for a secondary-index sidecar tier
+  // (`VECTOR_INDEX`, `TEXT_INDEX`, or `GRAPH_INDEX`). Passing `0` reverts to
+  // the automatic default (`25%` of `OlapCapBytes()` when `global_limit_ > 0`,
+  // or unlimited when `global_limit_ == 0`).
+  void SetSidecarIndexMemoryBudget(MemoryPoolKind kind,
+                                   uint64_t budget_bytes) noexcept;
+
+  // Effective ceiling for a secondary-index sidecar tier (`0` = unlimited).
+  [[nodiscard]] uint64_t SidecarIndexLimitBytes(
+      MemoryPoolKind kind) const noexcept;
+
+  // Attempts to atomically reserve `bytes` in a secondary-index sidecar tier,
+  // enforcing BOTH the tier sub-cap (`SidecarIndexLimitBytes(kind)`) and the
+  // instance-wide `OlapCapBytes()` ceiling so resident sidecar indexes never
+  // crowd out `OLTP_SHIELDED` or spillable OLAP queries.
+  [[nodiscard]] bool ReserveSidecarIndex(MemoryPoolKind kind,
+                                         uint64_t bytes) noexcept;
+
+  // Releases `bytes` previously reserved in a secondary-index sidecar tier.
+  void ReleaseSidecarIndex(MemoryPoolKind kind, uint64_t bytes) noexcept {
+    Release(bytes, kind);
+  }
+
+  // Current resident bytes tracked in a secondary-index sidecar tier.
+  [[nodiscard]] uint64_t SidecarIndexBytes(MemoryPoolKind kind) const noexcept;
+
+  // Typed convenience wrappers forwarding to the unified sidecar tier table.
   void SetVectorIndexMemoryBudget(uint64_t budget_bytes) noexcept {
-    vector_index_limit_.store(budget_bytes, std::memory_order_release);
+    SetSidecarIndexMemoryBudget(MemoryPoolKind::VECTOR_INDEX, budget_bytes);
   }
-
-  // Effective ceiling for `MemoryPoolKind::VECTOR_INDEX` (`0` = unlimited).
-  [[nodiscard]] uint64_t VectorIndexLimitBytes() const noexcept;
-
-  // Attempts to atomically reserve `bytes` in `MemoryPoolKind::VECTOR_INDEX`,
-  // enforcing BOTH the vector-index sub-cap (`VectorIndexLimitBytes()`) and
-  // the instance-wide `OlapCapBytes()` ceiling so resident HNSW graphs can
-  // never crowd out `OLTP_SHIELDED` or spillable OLAP queries.
-  [[nodiscard]] bool ReserveVectorIndex(uint64_t bytes) noexcept;
-
-  // Releases `bytes` previously reserved in `MemoryPoolKind::VECTOR_INDEX`.
+  [[nodiscard]] uint64_t VectorIndexLimitBytes() const noexcept {
+    return SidecarIndexLimitBytes(MemoryPoolKind::VECTOR_INDEX);
+  }
+  [[nodiscard]] bool ReserveVectorIndex(uint64_t bytes) noexcept {
+    return ReserveSidecarIndex(MemoryPoolKind::VECTOR_INDEX, bytes);
+  }
   void ReleaseVectorIndex(uint64_t bytes) noexcept {
-    Release(bytes, MemoryPoolKind::VECTOR_INDEX);
+    ReleaseSidecarIndex(MemoryPoolKind::VECTOR_INDEX, bytes);
   }
 
-  // Configures an explicit memory sub-cap for resident BM25 full-text indexes
-  // (`MemoryPoolKind::TEXT_INDEX`). Passing `0` reverts to the default
-  // sub-cap (`25%` of `OlapCapBytes()` when `global_limit_ > 0`, or unlimited
-  // when `global_limit_ == 0`).
   void SetTextIndexMemoryBudget(uint64_t budget_bytes) noexcept {
-    text_index_limit_.store(budget_bytes, std::memory_order_release);
+    SetSidecarIndexMemoryBudget(MemoryPoolKind::TEXT_INDEX, budget_bytes);
+  }
+  [[nodiscard]] uint64_t TextIndexLimitBytes() const noexcept {
+    return SidecarIndexLimitBytes(MemoryPoolKind::TEXT_INDEX);
+  }
+  [[nodiscard]] bool ReserveTextIndex(uint64_t bytes) noexcept {
+    return ReserveSidecarIndex(MemoryPoolKind::TEXT_INDEX, bytes);
+  }
+  void ReleaseTextIndex(uint64_t bytes) noexcept {
+    ReleaseSidecarIndex(MemoryPoolKind::TEXT_INDEX, bytes);
   }
 
-  // Effective ceiling for `MemoryPoolKind::TEXT_INDEX` (`0` = unlimited).
-  [[nodiscard]] uint64_t TextIndexLimitBytes() const noexcept;
-
-  // Attempts to atomically reserve `bytes` in `MemoryPoolKind::TEXT_INDEX`,
-  // enforcing BOTH `TextIndexLimitBytes()` and `OlapCapBytes()`.
-  [[nodiscard]] bool ReserveTextIndex(uint64_t bytes) noexcept;
-
-  // Releases `bytes` previously reserved in `MemoryPoolKind::TEXT_INDEX`.
-  void ReleaseTextIndex(uint64_t bytes) noexcept {
-    Release(bytes, MemoryPoolKind::TEXT_INDEX);
+  void SetGraphIndexMemoryBudget(uint64_t budget_bytes) noexcept {
+    SetSidecarIndexMemoryBudget(MemoryPoolKind::GRAPH_INDEX, budget_bytes);
+  }
+  [[nodiscard]] uint64_t GraphIndexLimitBytes() const noexcept {
+    return SidecarIndexLimitBytes(MemoryPoolKind::GRAPH_INDEX);
+  }
+  [[nodiscard]] bool ReserveGraphIndex(uint64_t bytes) noexcept {
+    return ReserveSidecarIndex(MemoryPoolKind::GRAPH_INDEX, bytes);
+  }
+  void ReleaseGraphIndex(uint64_t bytes) noexcept {
+    ReleaseSidecarIndex(MemoryPoolKind::GRAPH_INDEX, bytes);
   }
 
   // Attempts to atomically reserve `bytes` under `cls` and `is_spillable`.
@@ -272,11 +303,15 @@ class RootMemoryPool {
   }
 
   [[nodiscard]] uint64_t VectorIndexBytes() const noexcept {
-    return vector_index_bytes_.load(std::memory_order_relaxed);
+    return SidecarIndexBytes(MemoryPoolKind::VECTOR_INDEX);
   }
 
   [[nodiscard]] uint64_t TextIndexBytes() const noexcept {
-    return text_index_bytes_.load(std::memory_order_relaxed);
+    return SidecarIndexBytes(MemoryPoolKind::TEXT_INDEX);
+  }
+
+  [[nodiscard]] uint64_t GraphIndexBytes() const noexcept {
+    return SidecarIndexBytes(MemoryPoolKind::GRAPH_INDEX);
   }
 
   [[nodiscard]] uint64_t QueryPeakBytes() const noexcept {
@@ -368,6 +403,33 @@ class RootMemoryPool {
   uint64_t oltp_shield_bytes_ = 0;
   uint64_t olap_soft_cap_ = 0;
 
+  // Per-tier state for secondary-index sidecar sub-pools (`VECTOR_INDEX`,
+  // `TEXT_INDEX`, `GRAPH_INDEX`). Each slot owns independent cache-line-aligned
+  // counters and a leaf serialization mutex so concurrent builds/loads on one
+  // sidecar tier never contend with or overshoot another tier's sub-cap.
+  struct alignas(64) SidecarIndexTier {
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> limit{0};
+    std::atomic<uint64_t> peak_bytes{0};
+    mutable std::mutex reserve_mu;
+  };
+
+  static constexpr size_t kSidecarIndexTierCount = 3;
+
+  [[nodiscard]] static std::optional<size_t> SidecarTierSlot(
+      MemoryPoolKind kind) noexcept {
+    switch (kind) {
+      case MemoryPoolKind::VECTOR_INDEX:
+        return size_t{0};
+      case MemoryPoolKind::TEXT_INDEX:
+        return size_t{1};
+      case MemoryPoolKind::GRAPH_INDEX:
+        return size_t{2};
+      default:
+        return std::nullopt;
+    }
+  }
+
   // Independently cache-line-aligned atomic counters (zero false sharing).
   alignas(64) std::atomic<uint64_t> total_tracked_bytes_{0};
   alignas(64) std::atomic<uint64_t> oltp_bytes_{0};
@@ -375,10 +437,6 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> non_spillable_bytes_{0};
   alignas(64) std::atomic<uint64_t> txn_write_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_bytes_{0};
-  alignas(64) std::atomic<uint64_t> vector_index_bytes_{0};
-  alignas(64) std::atomic<uint64_t> vector_index_limit_{0};
-  alignas(64) std::atomic<uint64_t> text_index_bytes_{0};
-  alignas(64) std::atomic<uint64_t> text_index_limit_{0};
 
   alignas(64) std::atomic<uint64_t> total_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> query_peak_bytes_{0};
@@ -387,21 +445,14 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> non_spillable_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> txn_write_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_peak_bytes_{0};
-  alignas(64) std::atomic<uint64_t> vector_index_peak_bytes_{0};
-  alignas(64) std::atomic<uint64_t> text_index_peak_bytes_{0};
+
+  // Unified secondary-index sidecar sub-pools (`VECTOR`, `TEXT`, `GRAPH`).
+  std::array<SidecarIndexTier, kSidecarIndexTierCount> sidecar_index_tiers_{};
 
   alignas(64) std::atomic<uint32_t> active_spillable_groups_{0};
 
   // Serializes OLTP fast-path vs shield-bypass checks without blocking OLAP.
   mutable std::mutex oltp_reserve_mu_;
-
-  // Serializes `VECTOR_INDEX` sub-cap checks so concurrent builds/loads never
-  // overshoot `VectorIndexLimitBytes()`.
-  mutable std::mutex vector_reserve_mu_;
-
-  // Serializes `TEXT_INDEX` sub-cap checks so concurrent builds/loads never
-  // overshoot `TextIndexLimitBytes()`.
-  mutable std::mutex text_reserve_mu_;
 
   // Elastic BlockCache coordination state.
   std::atomic<bool> has_elastic_hook_{false};

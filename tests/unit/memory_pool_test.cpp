@@ -525,5 +525,60 @@ TEST(MemoryPoolTest, StandardReserveDoesNotDoubleCountActiveOltpShieldBytes) {
   EXPECT_EQ(root.TotalTrackedBytes(), 0u);
 }
 
+TEST(MemoryPoolTest, GraphIndexTierBudgetClampingAndReserveRelease) {
+  // Global 100 MiB, OLTP shield 20 MiB => OlapCap = 80 MiB.
+  // Default auto cap for GRAPH_INDEX = 25% of OlapCap = 20 MiB.
+  RootMemoryPool root(/*max_query_memory_bytes=*/100 * kMiB,
+                      /*oltp_shield_bytes=*/20 * kMiB);
+  EXPECT_EQ(root.GraphIndexLimitBytes(), 20 * kMiB);
+  EXPECT_EQ(root.SidecarIndexLimitBytes(MemoryPoolKind::GRAPH_INDEX),
+            20 * kMiB);
+
+  ASSERT_TRUE(root.ReserveGraphIndex(12 * kMiB));
+  EXPECT_EQ(root.GraphIndexBytes(), 12 * kMiB);
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  EXPECT_FALSE(root.ReserveGraphIndex(10 * kMiB));
+
+  // Explicit budget larger than OlapCap clamps to OlapCap (80 MiB).
+  root.SetGraphIndexMemoryBudget(200 * kMiB);
+  EXPECT_EQ(root.GraphIndexLimitBytes(), 80 * kMiB);
+
+  // Generic SidecarIndex API matches GraphIndex wrappers identically.
+  ASSERT_TRUE(root.ReserveSidecarIndex(MemoryPoolKind::GRAPH_INDEX, 8 * kMiB));
+  EXPECT_EQ(root.SidecarIndexBytes(MemoryPoolKind::GRAPH_INDEX), 20 * kMiB);
+  root.ReleaseGraphIndex(20 * kMiB);
+  EXPECT_EQ(root.GraphIndexBytes(), 0u);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+
+  // SnapshotTiers exposes graph_index alongside vector_index and text_index.
+  bool saw_graph = false;
+  for (const auto& t : root.SnapshotTiers()) {
+    if (t.kind == MemoryPoolKind::GRAPH_INDEX) {
+      saw_graph = true;
+      EXPECT_STREQ(t.name, "graph_index");
+      EXPECT_EQ(t.peak_bytes, 20 * kMiB);
+      EXPECT_EQ(t.limit_bytes, 80 * kMiB);
+    }
+  }
+  EXPECT_TRUE(saw_graph);
+}
+
+TEST(MemoryPoolTest, GraphIndexTierUnboundedGlobalAndExplicitCap) {
+  // Global_limit == 0 defaults to unlimited (0), while an explicit
+  // SetGraphIndexMemoryBudget(N) enforces N.
+  RootMemoryPool root(/*max_query_memory_bytes=*/0);
+  EXPECT_EQ(root.GraphIndexLimitBytes(), 0u);
+  ASSERT_TRUE(root.ReserveGraphIndex(64 * kMiB));
+  EXPECT_EQ(root.GraphIndexBytes(), 64 * kMiB);
+  root.ReleaseGraphIndex(64 * kMiB);
+
+  root.SetGraphIndexMemoryBudget(16 * kMiB);
+  EXPECT_EQ(root.GraphIndexLimitBytes(), 16 * kMiB);
+  ASSERT_TRUE(root.ReserveGraphIndex(16 * kMiB));
+  EXPECT_FALSE(root.ReserveGraphIndex(1u));
+  root.ReleaseGraphIndex(16 * kMiB);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql
