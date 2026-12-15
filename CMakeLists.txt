@@ -472,6 +472,8 @@ add_library(rocksql_frontend STATIC
   src/optimizer/rewrites/column_pruning.cpp
   src/optimizer/rewrites/constant_folding.cpp
   src/optimizer/rewrites/constraint_rewrites.cpp
+  src/optimizer/rewrites/constraint_rewrites_check.cpp
+  src/optimizer/rewrites/constraint_rewrites_joins.cpp
   src/optimizer/rewrites/cte_cost_optimizer.cpp
   src/optimizer/rewrites/dependent_join_pushdown.cpp
   src/optimizer/rewrites/dependent_join_unnest.cpp

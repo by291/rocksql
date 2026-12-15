@@ -1951,6 +1951,12 @@ def main() -> int:
             ),
         ),
         (
+            "optimizer/rewrites/constraint_rewrites_internal.hpp",
+            re.compile(
+                r"optimizer/rewrites/constraint_rewrites(?:|_joins|_check)\.cpp"
+            ),
+        ),
+        (
             "execution/operators/index_scan_internal.hpp",
             re.compile(
                 r"execution/operators/index_scan(?:|_bounds|_parallel)\.cpp"
