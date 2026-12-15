@@ -6,6 +6,9 @@
 //
 // Private to `src/optimizer/physical/physical_optimizer.cpp`,
 // `src/optimizer/physical/physical_scan_candidates.cpp`,
+// `src/optimizer/physical/physical_vector_candidates.cpp`,
+// `src/optimizer/physical/physical_bm25_candidates.cpp`,
+// `src/optimizer/physical/physical_trigram_candidates.cpp`,
 // `src/optimizer/physical/physical_dml_lowering.cpp`,
 // `src/optimizer/physical/physical_join_lowering.cpp`,
 // `src/optimizer/physical/physical_ordered_agg.cpp`, and
@@ -13,9 +16,12 @@
 // =============================================================================
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+
+#include <ankerl/unordered_dense.h>
 
 #include "common/base/status.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -81,6 +87,42 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     const LogicalLimit& lim, const OrderSpec& required_order,
     std::optional<double> enclosing_limit_rows,
     const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
+
+// Shared expression/projection inspection helpers for sidecar scan candidate
+// matchers (defined in `physical_scan_candidates.cpp`, consumed by vector,
+// BM25, and trigram candidate builders).
+[[nodiscard]] bool BoundExprHasLocalColumnRef(const BoundExpr& expr) noexcept;
+[[nodiscard]] bool BoundExprHasVolatileOrSubquery(
+    const BoundExpr& expr) noexcept;
+[[nodiscard]] const BoundExpr* ResolveSingleProjRef(
+    const BoundExpr* expr, const LogicalProjection* proj) noexcept;
+
+// Native HNSW Vector (`USING hnsw`) Top-K candidate builder (defined in
+// `physical_vector_candidates.cpp`).
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildVectorIndexCandidate(
+    const LogicalLimit& lim, const LogicalSort& fused_sort,
+    const LogicalProjection* strip_proj, std::optional<int64_t> const_limit,
+    std::optional<int64_t> const_offset,
+    const planner_detail::LowerContext& lctx);
+
+// Native BM25 Full-Text (`USING bm25`) candidate builders & tokenizer-pinning
+// rewriters (defined in `physical_bm25_candidates.cpp`).
+[[nodiscard]] std::unique_ptr<BoundExpr> RewriteBm25MatchForTableTokenizers(
+    const BoundExpr* pred, const TableCatalogEntry& table,
+    const ankerl::unordered_dense::map<ColumnBinding, uint32_t>&
+        get_binding_to_col,
+    uint64_t snapshot_read_ts);
+
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildBm25FilterCandidate(
+    const LogicalGet& get, const LogicalFilter& enclosing_filter,
+    const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
+    bool zero_output_cols);
+
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildBm25TopKCandidate(
+    const LogicalLimit& lim, const LogicalSort& fused_sort,
+    const LogicalProjection* strip_proj, std::optional<int64_t> const_limit,
+    std::optional<int64_t> const_offset,
+    const planner_detail::LowerContext& lctx);
 
 // Rewrites `bm25_match(...)` and `bm25_score(...)` expressions referencing a
 // non-`STANDARD` BM25 index beneath `child` into internal tokenizer-pinned

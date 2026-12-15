@@ -500,6 +500,8 @@ add_library(rocksql_frontend STATIC
   src/optimizer/physical/physical_dml_lowering.cpp
   src/optimizer/physical/physical_optimizer.cpp
   src/optimizer/physical/physical_scan_candidates.cpp
+  src/optimizer/physical/physical_vector_candidates.cpp
+  src/optimizer/physical/physical_bm25_candidates.cpp
   src/optimizer/physical/physical_trigram_candidates.cpp
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp

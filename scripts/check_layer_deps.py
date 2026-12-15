@@ -1638,6 +1638,9 @@ def main() -> int:
     phys_lowering_tus = {
         "optimizer/physical/physical_optimizer.cpp",
         "optimizer/physical/physical_scan_candidates.cpp",
+        "optimizer/physical/physical_vector_candidates.cpp",
+        "optimizer/physical/physical_bm25_candidates.cpp",
+        "optimizer/physical/physical_trigram_candidates.cpp",
         "optimizer/physical/physical_dml_lowering.cpp",
         "optimizer/physical/physical_join_lowering.cpp",
         "optimizer/physical/physical_ordered_agg.cpp",
@@ -1976,7 +1979,8 @@ def main() -> int:
             "optimizer/physical/physical_optimizer_internal.hpp",
             re.compile(
                 r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
-                r"trigram_candidates|dml_lowering|join_lowering|ordered_agg)\.cpp|"
+                r"vector_candidates|bm25_candidates|trigram_candidates|"
+                r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
                 r"rewrites/runtime_filter_pushdown\.cpp)"
             ),
         ),

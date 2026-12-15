@@ -58,29 +58,7 @@ using ::rocksql::LowerBoundExprToPhysical;
 }
 
 [[nodiscard]] bool BoundExprReferencesAnyColumn(const BoundExpr& expr) {
-  bool found = false;
-  VisitBoundExpr(expr, [&](const BoundExpr& sub) {
-    if (sub.kind == BoundExprKind::COLUMN_REF) {
-      found = true;
-    }
-  });
-  return found;
-}
-
-[[nodiscard]] bool BoundExprHasVolatileOrSubquery(const BoundExpr& expr) {
-  bool bad = false;
-  VisitBoundExpr(expr, [&](const BoundExpr& sub) {
-    if (sub.kind == BoundExprKind::SUBQUERY) {
-      bad = true;
-    } else if (sub.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& fn = static_cast<const BoundScalarFuncExpr&>(sub);
-      if (fn.func != nullptr &&
-          fn.func->volatility == FunctionVolatility::VOLATILE) {
-        bad = true;
-      }
-    }
-  });
-  return bad;
+  return BoundExprHasLocalColumnRef(expr);
 }
 
 void CollectAndConjuncts(const BoundExpr* expr,
@@ -115,25 +93,6 @@ void CollectOrDisjuncts(const BoundExpr* expr,
     }
   }
   out->push_back(expr);
-}
-
-// Resolves a simple column reference through `inner_proj` back to `get`'s
-// underlying expression.
-[[nodiscard]] const BoundExpr* ResolveSingleProjRef(
-    const BoundExpr* expr, const LogicalProjection* inner_proj) noexcept {
-  if (expr == nullptr || inner_proj == nullptr ||
-      expr->kind != BoundExprKind::COLUMN_REF) {
-    return expr;
-  }
-  const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
-  for (size_t i = 0;
-       i < inner_proj->bindings.size() && i < inner_proj->expressions.size();
-       ++i) {
-    if (inner_proj->bindings[i] == ref.binding) {
-      return inner_proj->expressions[i].get();
-    }
-  }
-  return expr;
 }
 
 // Unwraps an implicit `CAST` that keeps `TypeId::TEXT` or `FLOAT8` intact.
