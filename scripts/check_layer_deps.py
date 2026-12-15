@@ -1885,6 +1885,13 @@ def main() -> int:
             ),
         ),
         (
+            "catalog/pg_catalog/pg_catalog_live_internal.hpp",
+            re.compile(
+                r"catalog/pg_catalog/(?:pg_live_catalog_tables|"
+                r"rocksql_telemetry_views)\.cpp"
+            ),
+        ),
+        (
             "txn/txn_manager_internal.hpp",
             re.compile(r"txn/txn_(?:manager|commit_pipeline|commit_barrier)\.cpp"),
         ),

@@ -18,7 +18,13 @@
 //   - Implementation files under `src/catalog/pg_catalog/` co-locate each
 //     relation's schema, row estimator, and row synthesizer side-by-side:
 //       * `registry.cpp`      — singleton registry, atomic validation & helpers
-//       * `live_tables.cpp`   — `pg_class`, `pg_attribute`, `pg_index`
+//       * `pg_live_catalog_tables.cpp` — live `pg_namespace`, `pg_type`,
+//                                        `pg_class`, `pg_attribute`, `pg_index`,
+//                                        `pg_attrdef`, `pg_constraint`,
+//                                        `pg_views`, `pg_sequence`, `pg_depend`
+//       * `rocksql_telemetry_views.cpp` — live `pg_stat_activity`, `pg_locks`,
+//                                         `pg_statistic_ext`, `pg_stats_ext`,
+//                                         and `rocksql_*` telemetry views
 //       * `static_tables.cpp` — `pg_namespace`, `pg_type`, `pg_am`,
 //                               `pg_collation`, `pg_roles`
 //       * `empty_views.cpp`   — 12 schema-only PostgreSQL compatibility views
@@ -319,6 +325,7 @@ using rocksql::IsPgRelationPublishable;
 namespace pg_catalog_detail {
 
 void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry);
+void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry);
 void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry);
 void RegisterEmptyPgCatalogViews(VirtualCatalogRegistry& registry);
 

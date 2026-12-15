@@ -3,8 +3,9 @@
 // =============================================================================
 //
 // Populates `VirtualCatalogRegistry::Instance()` deterministically from the
-// three cohesive category modules (`live_tables.cpp`, `static_tables.cpp`,
-// `empty_views.cpp`), enforces always-active release-safe validation on every
+// four cohesive category modules (`pg_live_catalog_tables.cpp`,
+// `rocksql_telemetry_views.cpp`, `static_tables.cpp`, `empty_views.cpp`),
+// enforces always-active release-safe validation on every
 // registration, and implements the shared row-projection and dispatch helpers.
 // =============================================================================
 
@@ -35,6 +36,7 @@ const VirtualCatalogRegistry& VirtualCatalogRegistry::Instance() {
     // adding a new virtual system relation never relies on cross-TU static
     // initialization order.
     pg_catalog_detail::RegisterLivePgCatalogTables(*reg);
+    pg_catalog_detail::RegisterRocksqlTelemetryViews(*reg);
     pg_catalog_detail::RegisterStaticPgCatalogTables(*reg);
     pg_catalog_detail::RegisterEmptyPgCatalogViews(*reg);
     return reg;

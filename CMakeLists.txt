@@ -244,7 +244,8 @@ add_library(rocksql_storage STATIC
   src/catalog/sequence_manager.cpp
   src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
-  src/catalog/pg_catalog/live_tables.cpp
+  src/catalog/pg_catalog/pg_live_catalog_tables.cpp
+  src/catalog/pg_catalog/rocksql_telemetry_views.cpp
   src/catalog/pg_catalog/static_tables.cpp
   src/catalog/pg_catalog/empty_views.cpp
   src/catalog/pg_catalog/pg_formatters.cpp
