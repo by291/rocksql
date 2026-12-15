@@ -1654,7 +1654,10 @@ Status GraphIndexManager::FlushAll() {
       continue;
     }
     std::lock_guard<std::mutex> slk(idx->sync_mutex());
-    if (Status st = idx->CompactAndCheckpoint(safe_gc_ts, /*force=*/true);
+    // Pass `force=false` so indexes with pending delta entries, uncheckpointed
+    // `visible_ts > durable_applied_ts`, or reclaimable tombstones are durably
+    // compacted, while already-clean indexes skip redundant full-CSR rewrites.
+    if (Status st = idx->CompactAndCheckpoint(safe_gc_ts, /*force=*/false);
         !st.ok() && first_err.ok()) {
       first_err = std::move(st);
     }

@@ -101,6 +101,9 @@ extern char** environ;
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
+#include "graph_index/graph_format.hpp"
+#include "graph_index/graph_index.hpp"
+#include "graph_index/graph_index_manager.hpp"
 #include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -2721,4 +2724,302 @@ TEST(SigkillCrashRecoveryTest,
       "LIMIT 1");
   ASSERT_EQ(post_hit.rows.size(), 1u);
   EXPECT_EQ(post_hit.rows[0][0].GetInt4(), 99999);
+}
+
+// =============================================================================
+// Scenario 8: Mid-Graph-Index Writes & VACUUM Flush `SIGKILL` Zero-WAL Recovery
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
+  struct CommittedGraphOp {
+    int32_t kind = 0;  // 0=ready, 1=insert, 2=update, 3=delete
+    int32_t edge_id = 0;
+  };
+
+  constexpr int32_t kInitialEdges = 150;
+  constexpr int32_t kAnchorEdgeId = 5000;
+
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S8 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto init_sess = db->CreateSession();
+
+    ChildMustExec(init_sess.get(),
+                  "CREATE TABLE graph_crash ("
+                  "  id INT PRIMARY KEY,"
+                  "  src BIGINT,"
+                  "  dst BIGINT,"
+                  "  w FLOAT8,"
+                  "  lbl TEXT)");
+
+    for (int32_t i = 1; i <= kInitialEdges; ++i) {
+      ChildMustExec(init_sess.get(), "INSERT INTO graph_crash VALUES (" +
+                                         std::to_string(i) + ", " +
+                                         std::to_string(i) + ", " +
+                                         std::to_string((i % 40) + 1) + ", " +
+                                         std::to_string(i) + ".5, 'base')");
+    }
+
+    ChildMustExec(
+        init_sess.get(),
+        "CREATE INDEX idx_graph_crash ON graph_crash USING graph (src, dst) "
+        "WITH (directed = true, weight_col = 'w', label_col = 'lbl')");
+    if (Status vac_st = db->RunVacuum().status(); !vac_st.ok()) {
+      ChildFail("S8 initial VACUUM", vac_st.message());
+    }
+
+    // Plant a stray `.tmp` file AND an orphan `g_999999` directory simulating
+    // a crashed mid-build artifact that `RecoverOnOpen()` must sweep cleanly.
+    {
+      const std::filesystem::path g_root = child_ctx.data_dir / "graph_index";
+      std::error_code ec;
+      std::filesystem::create_directories(g_root / "g_999999", ec);
+      std::ofstream out(g_root / "g_1" / "seg_999.graph.tmp.crash",
+                        std::ios::binary);
+      out << "partial_graph_staging_bytes";
+      out.flush();
+    }
+
+    CommittedGraphOp ready{0, kInitialEdges};
+    if (!WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready))) {
+      ChildFail("S8 ready pipe write", "failed sending ready marker");
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+    auto emit = [&](const CommittedGraphOp& op) {
+      std::lock_guard<std::mutex> lk(pipe_mu);
+      if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+        pipe_broken.store(true, std::memory_order_release);
+      }
+    };
+
+    // Commit a deterministic post-checkpoint anchor edge!
+    {
+      ChildMustExec(init_sess.get(), "INSERT INTO graph_crash VALUES (" +
+                                         std::to_string(kAnchorEdgeId) +
+                                         ", 7777, 8888, 42.25, 'anchor')");
+      emit(CommittedGraphOp{1, kAnchorEdgeId});
+    }
+
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = kAnchorEdgeId + 1;
+           !pipe_broken.load(std::memory_order_acquire) && id < 9000; ++id) {
+        auto r = sess->Execute(
+            "INSERT INTO graph_crash VALUES (" + std::to_string(id) + ", " +
+            std::to_string((id % 60) + 1) + ", " +
+            std::to_string(((id * 7) % 60) + 1) + ", 2.5, 'stream')");
+        if (r.ok()) {
+          emit(CommittedGraphOp{1, id});
+        }
+      }
+    });
+
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t iter = 0;
+           !pipe_broken.load(std::memory_order_acquire) && iter < 500; ++iter) {
+        const int32_t id = 1 + (iter % 40);
+        auto r =
+            sess->Execute("UPDATE graph_crash SET dst = " +
+                          std::to_string(((iter * 3) % 50) + 1) +
+                          ", w = " + std::to_string((iter % 10) + 1) +
+                          ".75, lbl = 'upd' WHERE id = " + std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedGraphOp{2, id});
+        }
+      }
+    });
+
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 100;
+           !pipe_broken.load(std::memory_order_acquire) && id <= 150; ++id) {
+        auto r = sess->Execute("DELETE FROM graph_crash WHERE id = " +
+                               std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedGraphOp{3, id});
+        }
+      }
+    });
+
+    std::thread vacuum_flusher([&]() {
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        (void)db->RunVacuum();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    vacuum_flusher.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s8_graph_zero_wal_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidGraphWritesAndFlushZeroWalRecovery",
+                          tmp.path, "run"));
+
+  CommittedGraphOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_EQ(ready.edge_id, kInitialEdges);
+
+  std::set<int32_t> acked_inserts;
+  std::set<int32_t> acked_deletes;
+  size_t total_updates = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (acked_inserts.size() < 12u || total_updates < 12u ||
+         acked_deletes.size() < 12u || !acked_inserts.contains(kAnchorEdgeId)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent graph DML ops: ins="
+        << acked_inserts.size() << " upd=" << total_updates
+        << " del=" << acked_deletes.size();
+
+    CommittedGraphOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts.insert(op.edge_id);
+    } else if (op.kind == 2) {
+      ++total_updates;
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.edge_id);
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight!
+  child.SendSigkill();
+
+  for (;;) {
+    CommittedGraphOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts.insert(op.edge_id);
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.edge_id);
+    }
+  }
+  child.ExpectDiedFromSigkill();
+
+  // Verify `.tmp` and orphan `g_999999` exist immediately post-crash and
+  // `manifest.bin` survived intact.
+  const std::filesystem::path graph_dir = tmp.path / "graph_index";
+  ASSERT_GE(CountTmpFilesRecursive(graph_dir), 1u);
+  ASSERT_TRUE(std::filesystem::exists(graph_dir / "g_999999"));
+
+  auto pre_manifest_res = graph_format::LoadManifest(graph_dir / "g_1");
+  ASSERT_TRUE(pre_manifest_res.ok()) << pre_manifest_res.status().message();
+  ASSERT_GT(pre_manifest_res.value().durable_applied_ts, 0u);
+
+  // --- Restart Database on Same `data_dir` (Zero-WAL Graph Recovery) ---------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // 1. Zero `.tmp` leftovers and zero orphan `g_999999` after `RecoverOnOpen()`.
+  EXPECT_EQ(CountTmpFilesRecursive(graph_dir), 0u);
+  EXPECT_FALSE(std::filesystem::exists(graph_dir / "g_999999"));
+
+  auto sess = db->CreateSession();
+
+  // 2. Verify `pg_catalog.rocksql_graph_indexes` reports `READY` with
+  //    `lag_ts == 0`.
+  QueryResult tel =
+      MustExecOne(sess.get(),
+                  "SELECT state, lag_ts FROM pg_catalog.rocksql_graph_indexes "
+                  "WHERE index_name = 'idx_graph_crash'");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "READY");
+  EXPECT_EQ(tel.rows[0][1].GetInt8(), 0);
+
+  // 3. Verify zero lost INSERTs and zero resurrected DELETEs in RowStore.
+  QueryResult all_rows = MustExecOne(
+      sess.get(), "SELECT id, src, dst, w, lbl FROM graph_crash ORDER BY id");
+  std::set<int32_t> live_ids;
+  std::map<std::tuple<int64_t, int64_t, int64_t, std::string>, int>
+      rowstore_edges;
+  for (const auto& r : all_rows.rows) {
+    live_ids.insert(r[0].GetInt4());
+    const int64_t src = r[1].GetInt8();
+    const int64_t dst = r[2].GetInt8();
+    const auto w_c =
+        static_cast<int64_t>(std::llround(r[3].GetFloat8() * 100.0));
+    const std::string lbl = r[4].IsNull() ? "<NULL>" : r[4].GetText();
+    ++rowstore_edges[std::make_tuple(src, dst, w_c, lbl)];
+  }
+  for (int32_t id : acked_inserts) {
+    EXPECT_TRUE(live_ids.contains(id)) << "Lost acknowledged INSERT id=" << id;
+  }
+  for (int32_t id : acked_deletes) {
+    EXPECT_FALSE(live_ids.contains(id))
+        << "Resurrected acknowledged DELETE id=" << id;
+  }
+
+  // 4. Verify bit-for-bit `GraphReadView` vs RowStore parity across all edges!
+  auto tbl = db->catalog()->GetTable("public", "graph_crash").value();
+  uint32_t graph_idx_id = 0;
+  for (const IndexCatalogEntry& idx : tbl->indexes) {
+    if (idx.index_name == "idx_graph_crash") {
+      graph_idx_id = idx.index_id;
+      break;
+    }
+  }
+  ASSERT_NE(graph_idx_id, 0u);
+  auto gidx = db->graph_index_manager()->GetIndex(graph_idx_id);
+  ASSERT_NE(gidx, nullptr);
+
+  auto view = gidx->PinReadView(db->txn_manager()->CurrentTimestamp());
+  ASSERT_TRUE(view.has_value());
+  std::map<std::tuple<int64_t, int64_t, int64_t, std::string>, int> graph_edges;
+  (void)view->ForEachLiveEdge([&](const GraphLogicalEdge& e) {
+    const int64_t src = view->ResolveNode(e.src).as_int64();
+    const int64_t dst = view->ResolveNode(e.dst).as_int64();
+    const auto w_c = static_cast<int64_t>(std::llround(e.weight * 100.0));
+    const auto lbl = view->ResolveEdgeLabel(e.raw_label_tag);
+    const std::string lbl_s = lbl.has_value() ? std::string(*lbl) : "<NULL>";
+    ++graph_edges[std::make_tuple(src, dst, w_c, lbl_s)];
+    return true;
+  });
+  EXPECT_EQ(graph_edges, rowstore_edges);
+
+  // 5. Verify post-recovery live DML continues syncing cleanly into GraphIndex.
+  MustExecOne(
+      sess.get(),
+      "INSERT INTO graph_crash VALUES (99999, 12345, 54321, 9.5, 'post')");
+  ASSERT_TRUE(db->graph_index_manager()->SyncAllNow().ok());
+  auto view_post = gidx->PinReadView(db->txn_manager()->CurrentTimestamp());
+  ASSERT_TRUE(view_post.has_value());
+  auto u = view_post->LookupNode(GraphNodeKeyView::Int64(12345));
+  ASSERT_TRUE(u.has_value());
+  EXPECT_EQ(view_post->Degree(*u, GraphDirection::OUT, GraphLabelFilter{}), 1u);
 }
