@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 150 built-in scalar functions must be registered with valid metadata
+  // All 151 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 150u);
+  EXPECT_EQ(all.size(), 151u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -380,7 +380,7 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 139u);
+  EXPECT_EQ(user_facing_count, 140u);
 
   // Internal tokenizer-pinned BM25 helpers must NOT be callable directly from
   // user SQL.
@@ -568,7 +568,14 @@ TEST(FunctionRegistryTest,
   EXPECT_EQ(reach->min_args, 3u);
   EXPECT_EQ(reach->max_args, 6u);
 
-  // All 4 traversal TVFs registered with exact arity bounds.
+  const ScalarFunction* jacc = reg.LookupScalar("graph_jaccard");
+  ASSERT_NE(jacc, nullptr);
+  EXPECT_EQ(jacc->volatility, FunctionVolatility::STABLE);
+  EXPECT_FALSE(jacc->is_strict);
+  EXPECT_EQ(jacc->min_args, 3u);
+  EXPECT_EQ(jacc->max_args, 5u);
+
+  // All 7 graph TVFs (4 traversal + 3 analytics) registered with exact arity.
   const TableFunction* nb = reg.LookupTable("graph_neighbors");
   ASSERT_NE(nb, nullptr);
   EXPECT_EQ(nb->min_args, 2u);
@@ -588,4 +595,19 @@ TEST(FunctionRegistryTest,
   ASSERT_NE(dijk, nullptr);
   EXPECT_EQ(dijk->min_args, 3u);
   EXPECT_EQ(dijk->max_args, 6u);
+
+  const TableFunction* pr = reg.LookupTable("graph_pagerank");
+  ASSERT_NE(pr, nullptr);
+  EXPECT_EQ(pr->min_args, 1u);
+  EXPECT_EQ(pr->max_args, 5u);
+
+  const TableFunction* wcc = reg.LookupTable("graph_wcc");
+  ASSERT_NE(wcc, nullptr);
+  EXPECT_EQ(wcc->min_args, 1u);
+  EXPECT_EQ(wcc->max_args, 1u);
+
+  const TableFunction* cn = reg.LookupTable("graph_common_neighbors");
+  ASSERT_NE(cn, nullptr);
+  EXPECT_EQ(cn->min_args, 3u);
+  EXPECT_EQ(cn->max_args, 5u);
 }

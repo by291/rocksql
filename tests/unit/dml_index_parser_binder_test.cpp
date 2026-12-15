@@ -1393,4 +1393,78 @@ TEST(DmlIndexParserBinderTest,
       SqlState::INVALID_PARAMETER_VALUE);
   expect_err("SELECT * FROM graph_neighbors('idx_g_int', 'not_an_int')",
              SqlState::UNDEFINED_FUNCTION);
+
+  // 4. Analytics TVFs (`graph_pagerank`, `graph_wcc`, `graph_common_neighbors`)
+  //    and scalar `graph_jaccard`: polymorphic output types, `$n` param
+  //    inference, numeric/boolean coercion, and `referenced_table_ids`.
+  {
+    std::vector<LogicalType> ptypes;
+    auto pr_res = bind_select(
+        "SELECT * FROM graph_pagerank('idx_g_uuid', $1, $2, $3, $4)", &ptypes);
+    ASSERT_TRUE(pr_res.ok()) << pr_res.status().message();
+    ASSERT_EQ(ptypes.size(), 4u);
+    EXPECT_EQ(ptypes[0].id, TypeId::FLOAT8);
+    EXPECT_EQ(ptypes[1].id, TypeId::INT4);
+    EXPECT_EQ(ptypes[2].id, TypeId::FLOAT8);
+    EXPECT_EQ(ptypes[3].id, TypeId::BOOLEAN);
+    auto* sel = static_cast<BoundSelect*>(pr_res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 2u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::UUID);
+    EXPECT_EQ(sel->select_list[1].expr->return_type.id, TypeId::FLOAT8);
+    auto* tf = static_cast<BoundTableFuncRef*>(sel->from_ref.get());
+    EXPECT_EQ(tf->referenced_table_ids, std::vector<uint32_t>{tbl->table_id});
+
+    // `NUMERIC` damping + `INT4` tolerance literal coercion.
+    auto pr_num = bind_select(
+        "SELECT * FROM graph_pagerank('idx_g_int', 0.85, 25, 0, true)");
+    ASSERT_TRUE(pr_num.ok()) << pr_num.status().message();
+  }
+
+  {
+    auto wcc_res = bind_select("SELECT * FROM graph_wcc('idx_g_text')");
+    ASSERT_TRUE(wcc_res.ok()) << wcc_res.status().message();
+    auto* sel = static_cast<BoundSelect*>(wcc_res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 2u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::TEXT);
+    EXPECT_EQ(sel->select_list[1].expr->return_type.id, TypeId::TEXT);
+  }
+
+  {
+    std::vector<LogicalType> ptypes;
+    auto cn_res = bind_select(
+        "SELECT * FROM graph_common_neighbors('idx_g_uuid', $1, $2, 'both')",
+        &ptypes);
+    ASSERT_TRUE(cn_res.ok()) << cn_res.status().message();
+    ASSERT_EQ(ptypes.size(), 2u);
+    EXPECT_EQ(ptypes[0].id, TypeId::UUID);
+    EXPECT_EQ(ptypes[1].id, TypeId::UUID);
+    auto* sel = static_cast<BoundSelect*>(cn_res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 1u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::UUID);
+  }
+
+  {
+    std::vector<LogicalType> ptypes;
+    auto jac_res =
+        bind_select("SELECT graph_jaccard('idx_g_int', $1, $2)", &ptypes);
+    ASSERT_TRUE(jac_res.ok()) << jac_res.status().message();
+    ASSERT_EQ(ptypes.size(), 2u);
+    EXPECT_EQ(ptypes[0].id, TypeId::INT8);
+    EXPECT_EQ(ptypes[1].id, TypeId::INT8);
+    auto* sel = static_cast<BoundSelect*>(jac_res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 1u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::FLOAT8);
+    auto* sf =
+        static_cast<BoundScalarFuncExpr*>(sel->select_list[0].expr.get());
+    EXPECT_EQ(sf->referenced_table_ids, std::vector<uint32_t>{tbl->table_id});
+  }
+
+  expect_err("SELECT * FROM graph_pagerank('idx_g_int', 'bad_float')",
+             SqlState::UNDEFINED_FUNCTION);
+  expect_err("SELECT * FROM graph_pagerank('idx_g_int', 0.85, 20, 1e-6, 'yes')",
+             SqlState::UNDEFINED_FUNCTION);
+  expect_err("SELECT * FROM graph_common_neighbors(NULL, 1, 2)",
+             SqlState::INVALID_PARAMETER_VALUE);
+  expect_err("SELECT graph_jaccard(NULL, 1, 2)",
+             SqlState::INVALID_PARAMETER_VALUE);
 }

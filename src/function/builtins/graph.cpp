@@ -63,6 +63,9 @@ namespace rocksql::function_detail {
 namespace {
 
 constexpr int32_t kDefaultGraphMaxHopsArg = 16;
+constexpr double kDefaultPageRankDamping = 0.85;
+constexpr int32_t kDefaultPageRankMaxIters = 20;
+constexpr double kDefaultPageRankTolerance = 1e-6;
 
 // Maps `GraphNodeKeyKind` to its canonical SQL output `LogicalType`.
 [[nodiscard]] LogicalType NodeKeySqlType(GraphNodeKeyKind kind) noexcept {
@@ -293,6 +296,68 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
                             "{}: max_weight expects numeric type, got {}",
                             fn_name, arg.type.Name());
   }
+}
+
+[[nodiscard]] Result<BoundArgAction> ResolveRequiredFloat8ArgAction(
+    std::string_view fn_name, std::string_view param_name,
+    const BoundArgInfo& arg) {
+  const LogicalType target{TypeId::FLOAT8};
+  if (arg.has_unresolved_param) {
+    return BoundArgAction::CastAndPropagate(target);
+  }
+  if (arg.type.id == TypeId::SQL_NULL) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: {} must not be NULL", fn_name, param_name);
+  }
+  switch (arg.type.id) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+      return BoundArgAction::Cast(target);
+    default:
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "{}: {} expects numeric type, got {}", fn_name,
+                            param_name, arg.type.Name());
+  }
+}
+
+[[nodiscard]] Result<BoundArgAction> ResolveRequiredInt4ArgAction(
+    std::string_view fn_name, std::string_view param_name,
+    const BoundArgInfo& arg) {
+  const LogicalType target{TypeId::INT4};
+  if (arg.has_unresolved_param) {
+    return BoundArgAction::CastAndPropagate(target);
+  }
+  if (arg.type.id == TypeId::SQL_NULL) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: {} must not be NULL", fn_name, param_name);
+  }
+  if (arg.type.id == TypeId::INT4 || arg.type.id == TypeId::INT8) {
+    return BoundArgAction::Cast(target);
+  }
+  return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                        "{}: {} expects integer type, got {}", fn_name,
+                        param_name, arg.type.Name());
+}
+
+[[nodiscard]] Result<BoundArgAction> ResolveRequiredBoolArgAction(
+    std::string_view fn_name, std::string_view param_name,
+    const BoundArgInfo& arg) {
+  const LogicalType target{TypeId::BOOLEAN};
+  if (arg.has_unresolved_param) {
+    return BoundArgAction::CastAndPropagate(target);
+  }
+  if (arg.type.id == TypeId::SQL_NULL) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: {} must not be NULL", fn_name, param_name);
+  }
+  if (arg.type.id == TypeId::BOOLEAN) {
+    return BoundArgAction::Cast(target);
+  }
+  return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                        "{}: {} expects BOOLEAN, got {}", fn_name, param_name,
+                        arg.type.Name());
 }
 
 [[nodiscard]] Result<BoundArgAction> ResolveDirectionArgAction(
@@ -1007,6 +1072,330 @@ Status EvalGraphReachableRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// 7. graph_pagerank(idx [, damping [, max_iters [, tolerance [, weighted]]]])
+//      -> (node_id <NodeT>, score FLOAT8)
+// -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolveGraphPageRank(
+    const TableFunction& /*self*/, const FunctionBindInput& input) {
+  auto bind_res = ResolveGraphIndexArg(input);
+  if (!bind_res.ok()) {
+    return bind_res.status();
+  }
+  auto bind = std::move(bind_res).value();
+
+  TableFuncResolveResult out;
+  out.arg_actions.reserve(input.args.size());
+  out.arg_actions.push_back(BoundArgAction::Keep());
+
+  if (input.args.size() >= 2) {
+    auto d_act = ResolveRequiredFloat8ArgAction(input.func_name, "damping",
+                                                input.args[1]);
+    if (!d_act.ok()) {
+      return d_act.status();
+    }
+    out.arg_actions.push_back(std::move(d_act).value());
+  }
+  if (input.args.size() >= 3) {
+    auto it_act = ResolveRequiredInt4ArgAction(input.func_name, "max_iters",
+                                               input.args[2]);
+    if (!it_act.ok()) {
+      return it_act.status();
+    }
+    out.arg_actions.push_back(std::move(it_act).value());
+  }
+  if (input.args.size() >= 4) {
+    auto tol_act = ResolveRequiredFloat8ArgAction(input.func_name, "tolerance",
+                                                  input.args[3]);
+    if (!tol_act.ok()) {
+      return tol_act.status();
+    }
+    out.arg_actions.push_back(std::move(tol_act).value());
+  }
+  if (input.args.size() >= 5) {
+    auto w_act = ResolveRequiredBoolArgAction(input.func_name, "weighted",
+                                              input.args[4]);
+    if (!w_act.ok()) {
+      return w_act.status();
+    }
+    out.arg_actions.push_back(std::move(w_act).value());
+  }
+
+  const LogicalType node_t = NodeKeySqlType(bind->key_kind);
+  out.columns = {
+      TableFuncColumn{"node_id", node_t},
+      TableFuncColumn{"score", LogicalType{TypeId::FLOAT8}},
+  };
+  out.referenced_table_ids = {bind->table_id};
+  out.bind_data = std::move(bind);
+  return out;
+}
+
+Result<std::unique_ptr<TableFuncState>> InitGraphPageRank(
+    const TableFunction& self, const std::vector<Value>& evaluated_args,
+    const TableFuncBindData* bind_data,
+    const std::vector<LogicalType>& /*output_types*/,
+    const FunctionContext* ctx) {
+  auto bres = RequireGraphBindData(self.name, bind_data, ctx);
+  if (!bres.ok()) {
+    return bres.status();
+  }
+
+  double damping = kDefaultPageRankDamping;
+  if (evaluated_args.size() >= 2) {
+    if (evaluated_args[1].IsNull()) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_pagerank: damping must not be NULL");
+    }
+    damping = evaluated_args[1].GetFloat8();
+  }
+
+  int32_t max_iters = kDefaultPageRankMaxIters;
+  if (evaluated_args.size() >= 3) {
+    if (evaluated_args[2].IsNull()) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_pagerank: max_iters must not be NULL");
+    }
+    max_iters = evaluated_args[2].GetInt4();
+  }
+
+  double tolerance = kDefaultPageRankTolerance;
+  if (evaluated_args.size() >= 4) {
+    if (evaluated_args[3].IsNull()) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_pagerank: tolerance must not be NULL");
+    }
+    tolerance = evaluated_args[3].GetFloat8();
+  }
+
+  bool weighted = false;
+  if (evaluated_args.size() >= 5) {
+    if (evaluated_args[4].IsNull()) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_pagerank: weighted must not be NULL");
+    }
+    weighted = evaluated_args[4].GetBool();
+  }
+
+  auto st_res = ctx->graph_provider->OpenPageRank(
+      *bres.value(), damping, max_iters, tolerance, weighted, *ctx);
+  if (!st_res.ok()) {
+    return st_res.status();
+  }
+  return std::unique_ptr<TableFuncState>(std::move(st_res).value());
+}
+
+// -----------------------------------------------------------------------------
+// 8. graph_wcc(idx) -> (node_id <NodeT>, component_id <NodeT>)
+// -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolveGraphWcc(const TableFunction& /*self*/,
+                                               const FunctionBindInput& input) {
+  auto bind_res = ResolveGraphIndexArg(input);
+  if (!bind_res.ok()) {
+    return bind_res.status();
+  }
+  auto bind = std::move(bind_res).value();
+
+  TableFuncResolveResult out;
+  out.arg_actions = {BoundArgAction::Keep()};
+
+  const LogicalType node_t = NodeKeySqlType(bind->key_kind);
+  out.columns = {
+      TableFuncColumn{"node_id", node_t},
+      TableFuncColumn{"component_id", node_t},
+  };
+  out.referenced_table_ids = {bind->table_id};
+  out.bind_data = std::move(bind);
+  return out;
+}
+
+Result<std::unique_ptr<TableFuncState>> InitGraphWcc(
+    const TableFunction& self, const std::vector<Value>& /*evaluated_args*/,
+    const TableFuncBindData* bind_data,
+    const std::vector<LogicalType>& /*output_types*/,
+    const FunctionContext* ctx) {
+  auto bres = RequireGraphBindData(self.name, bind_data, ctx);
+  if (!bres.ok()) {
+    return bres.status();
+  }
+
+  auto st_res = ctx->graph_provider->OpenWcc(*bres.value(), *ctx);
+  if (!st_res.ok()) {
+    return st_res.status();
+  }
+  return std::unique_ptr<TableFuncState>(std::move(st_res).value());
+}
+
+// -----------------------------------------------------------------------------
+// 9. graph_common_neighbors(idx, node_a, node_b [, dir [, label]])
+//      -> (node_id <NodeT>)
+// -----------------------------------------------------------------------------
+
+Result<TableFuncResolveResult> ResolveGraphCommonNeighbors(
+    const TableFunction& /*self*/, const FunctionBindInput& input) {
+  auto bind_res = ResolveGraphIndexArg(input);
+  if (!bind_res.ok()) {
+    return bind_res.status();
+  }
+  auto bind = std::move(bind_res).value();
+
+  TableFuncResolveResult out;
+  out.arg_actions.reserve(input.args.size());
+  out.arg_actions.push_back(BoundArgAction::Keep());
+
+  for (size_t idx : {size_t{1}, size_t{2}}) {
+    auto k_act = ResolveNodeKeyArgAction(input.func_name, input.args[idx],
+                                         bind->key_kind);
+    if (!k_act.ok()) {
+      return k_act.status();
+    }
+    out.arg_actions.push_back(std::move(k_act).value());
+  }
+
+  if (input.args.size() >= 4) {
+    auto d_act = ResolveDirectionArgAction(input.func_name, input.args[3]);
+    if (!d_act.ok()) {
+      return d_act.status();
+    }
+    out.arg_actions.push_back(std::move(d_act).value());
+  }
+  if (input.args.size() >= 5) {
+    auto l_act = ResolveLabelArgAction(input.func_name, input.args[4], *bind);
+    if (!l_act.ok()) {
+      return l_act.status();
+    }
+    out.arg_actions.push_back(std::move(l_act).value());
+  }
+
+  const LogicalType node_t = NodeKeySqlType(bind->key_kind);
+  out.columns = {
+      TableFuncColumn{"node_id", node_t},
+  };
+  out.referenced_table_ids = {bind->table_id};
+  out.bind_data = std::move(bind);
+  return out;
+}
+
+Result<std::unique_ptr<TableFuncState>> InitGraphCommonNeighbors(
+    const TableFunction& self, const std::vector<Value>& evaluated_args,
+    const TableFuncBindData* bind_data,
+    const std::vector<LogicalType>& /*output_types*/,
+    const FunctionContext* ctx) {
+  auto bres = RequireGraphBindData(self.name, bind_data, ctx);
+  if (!bres.ok()) {
+    return bres.status();
+  }
+
+  GraphDirection dir = GraphDirection::OUT;
+  if (evaluated_args.size() >= 4) {
+    if (Status st = ExtractDirectionValue(self.name, evaluated_args[3], &dir);
+        !st.ok()) {
+      return st;
+    }
+  }
+  std::optional<std::string_view> label;
+  if (evaluated_args.size() >= 5) {
+    label = ExtractOptionalLabelValue(evaluated_args[4]);
+  }
+
+  auto st_res = ctx->graph_provider->OpenCommonNeighbors(
+      *bres.value(), evaluated_args[1], evaluated_args[2], dir, label, *ctx);
+  if (!st_res.ok()) {
+    return st_res.status();
+  }
+  return std::unique_ptr<TableFuncState>(std::move(st_res).value());
+}
+
+// -----------------------------------------------------------------------------
+// 10. graph_jaccard(idx, node_a, node_b [, dir [, label]]) -> FLOAT8
+// -----------------------------------------------------------------------------
+
+Result<FunctionBindResult> ResolveGraphJaccard(const ScalarFunction& /*self*/,
+                                               const FunctionBindInput& input) {
+  auto bind_res = ResolveGraphIndexArg(input);
+  if (!bind_res.ok()) {
+    return bind_res.status();
+  }
+  auto bind = std::move(bind_res).value();
+
+  FunctionBindResult out;
+  out.return_type = LogicalType{TypeId::FLOAT8};
+  out.arg_actions.reserve(input.args.size());
+  out.arg_actions.push_back(BoundArgAction::ReplaceConst(Value::MakeText(
+      FormatQualifiedGraphIndexName(bind->schema_name, bind->index_name))));
+
+  for (size_t idx : {size_t{1}, size_t{2}}) {
+    auto k_act = ResolveNodeKeyArgAction(input.func_name, input.args[idx],
+                                         bind->key_kind);
+    if (!k_act.ok()) {
+      return k_act.status();
+    }
+    out.arg_actions.push_back(std::move(k_act).value());
+  }
+
+  if (input.args.size() >= 4) {
+    auto d_act = ResolveDirectionArgAction(input.func_name, input.args[3]);
+    if (!d_act.ok()) {
+      return d_act.status();
+    }
+    out.arg_actions.push_back(std::move(d_act).value());
+  }
+  if (input.args.size() >= 5) {
+    auto l_act = ResolveLabelArgAction(input.func_name, input.args[4], *bind);
+    if (!l_act.ok()) {
+      return l_act.status();
+    }
+    out.arg_actions.push_back(std::move(l_act).value());
+  }
+
+  out.referenced_table_ids = {bind->table_id};
+  return out;
+}
+
+Status EvalGraphJaccardRow(const LogicalType& /*return_type*/,
+                           const std::vector<Vector>& arg_vecs, size_t in_idx,
+                           Vector* dst, size_t out_idx,
+                           const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->graph_provider == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "graph_jaccard: missing GraphQueryProvider");
+  }
+
+  const Value idx_val = arg_vecs[0].GetValue(in_idx);
+  if (idx_val.IsNull() || idx_val.Type().id != TypeId::TEXT) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "graph_jaccard: invalid graph index name");
+  }
+
+  GraphDirection dir = GraphDirection::OUT;
+  if (arg_vecs.size() >= 4) {
+    if (Status st = ExtractDirectionValue("graph_jaccard",
+                                          arg_vecs[3].GetValue(in_idx), &dir);
+        !st.ok()) {
+      return st;
+    }
+  }
+  std::optional<std::string_view> label;
+  Value lbl_val;
+  if (arg_vecs.size() >= 5) {
+    lbl_val = arg_vecs[4].GetValue(in_idx);
+    label = ExtractOptionalLabelValue(lbl_val);
+  }
+
+  auto jacc_res = ctx->graph_provider->EvalJaccard(
+      idx_val.GetText(), arg_vecs[1].GetValue(in_idx),
+      arg_vecs[2].GetValue(in_idx), dir, label, *ctx);
+  if (!jacc_res.ok()) {
+    return jacc_res.status();
+  }
+  dst->SetValue(out_idx, jacc_res.value().has_value()
+                             ? Value::MakeFloat8(*jacc_res.value())
+                             : Value::Null(TypeId::FLOAT8));
+  return Status::Ok();
+}
+
 }  // namespace
 
 void RegisterGraphBuiltins(FunctionRegistry& registry) {
@@ -1056,7 +1445,42 @@ void RegisterGraphBuiltins(FunctionRegistry& registry) {
       .scan = &ScanGraphTableFunc,
   });
 
-  // --- Scalar Traversal Functions (2) ----------------------------------------
+  // --- Table-Valued Analytics Functions (3) ----------------------------------
+
+  registry.RegisterTable(TableFunction{
+      .name = "graph_pagerank",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 5,
+      .arg_hint = nullptr,
+      .resolve = &ResolveGraphPageRank,
+      .init = &InitGraphPageRank,
+      .scan = &ScanGraphTableFunc,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "graph_wcc",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .arg_hint = nullptr,
+      .resolve = &ResolveGraphWcc,
+      .init = &InitGraphWcc,
+      .scan = &ScanGraphTableFunc,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "graph_common_neighbors",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 5,
+      .arg_hint = nullptr,
+      .resolve = &ResolveGraphCommonNeighbors,
+      .init = &InitGraphCommonNeighbors,
+      .scan = &ScanGraphTableFunc,
+  });
+
+  // --- Scalar Traversal & Analytics Functions (3) ----------------------------
   // Marked `STABLE` (never constant-folded in stateless RBO, safe to evaluate
   // once for `all_const` chunks within a fixed MVCC statement) and
   // `is_strict = false` (`label = NULL` matches all edges rather than forcing
@@ -1087,6 +1511,21 @@ void RegisterGraphBuiltins(FunctionRegistry& registry) {
       .arg_hint = nullptr,
       .resolve = &ResolveGraphReachable,
       .eval = &RunScalarRowLoop<&EvalGraphReachableRow>,
+      .bind_args_reverse = false,
+      .is_internal = false,
+      .is_strict = false,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "graph_jaccard",
+      .explain_name = "graph_jaccard",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 5,
+      .volatility = FunctionVolatility::STABLE,
+      .arg_hint = nullptr,
+      .resolve = &ResolveGraphJaccard,
+      .eval = &RunScalarRowLoop<&EvalGraphJaccardRow>,
       .bind_args_reverse = false,
       .is_internal = false,
       .is_strict = false,

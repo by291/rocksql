@@ -1379,5 +1379,247 @@ TEST_F(GraphSqlQueryIntegrationTest,
   }
 }
 
+// =============================================================================
+// 8. Graph Analytics SQL Built-ins: PageRank, WCC, Common Neighbors & Jaccard
+// =============================================================================
+
+TEST_F(GraphSqlQueryIntegrationTest,
+       GraphAnalyticsPageRankWccCommonNeighborsAndJaccard) {
+  auto sess = MakeSession();
+
+  // --- Part A: Directed INT64 graph with two components, dangling sink,
+  //             parallel edges, and varied weights ---
+  ExecOk(*sess, "CREATE TABLE an_nodes (id BIGINT PRIMARY KEY, tag TEXT)");
+  ExecOk(*sess,
+         "INSERT INTO an_nodes VALUES (1, 'a'), (2, 'b'), (3, 'c'), "
+         "  (4, 'd'), (10, 'x'), (20, 'y'), (99, 'missing')");
+
+  ExecOk(*sess,
+         "CREATE TABLE an_edges ("
+         "  id INT PRIMARY KEY, src BIGINT, dst BIGINT, w FLOAT8, lbl TEXT)");
+  ExecOk(*sess,
+         "INSERT INTO an_edges VALUES "
+         // Component 1: {1, 2, 3, 4} where 3 is a high-weight hub and 4 is a
+         // dangling sink; parallel edges (1->3) test deduplication.
+         "  (1, 1, 2, 1.0, 'knows'),"
+         "  (2, 1, 3, 9.0, 'knows'),"
+         "  (3, 1, 3, 2.0, 'work'),"
+         "  (4, 2, 3, 1.0, 'knows'),"
+         "  (5, 2, 4, 1.0, 'knows'),"
+         "  (6, 3, 1, 1.0, 'knows'),"
+         // Component 2: {10, 20} disconnected from Component 1.
+         "  (7, 10, 20, 3.0, 'knows')");
+  ExecOk(*sess,
+         "CREATE INDEX idx_an ON an_edges USING graph (src, dst) "
+         "WITH (weight_col = 'w', label_col = 'lbl')");
+
+  // 1. `graph_pagerank`: unweighted vs weighted, dangling mass conservation,
+  //    `NUMERIC`/`INT4` argument coercion, and parameter validation (`22023`).
+  {
+    auto pr_u = ExecOk(*sess,
+                       "SELECT node_id, score "
+                       "FROM graph_pagerank('idx_an', 0.85, 50, 0, false) "
+                       "ORDER BY score DESC, node_id ASC");
+    ASSERT_EQ(pr_u.rows.size(), 6u);
+    double sum_u = 0.0;
+    double score3_u = 0.0;
+    double score2_u = 0.0;
+    for (const auto& r : pr_u.rows) {
+      const int64_t nid = r[0].GetInt8();
+      const double sc = r[1].GetFloat8();
+      sum_u += sc;
+      if (nid == 3) {
+        score3_u = sc;
+      } else if (nid == 2) {
+        score2_u = sc;
+      }
+    }
+    EXPECT_NEAR(sum_u, 1.0, 1e-4);
+    EXPECT_GT(score3_u, score2_u);
+
+    auto pr_w = ExecOk(*sess,
+                       "SELECT node_id, score "
+                       "FROM graph_pagerank('idx_an', 0.85, 50, 1e-8, true) "
+                       "ORDER BY node_id");
+    ASSERT_EQ(pr_w.rows.size(), 6u);
+    double sum_w = 0.0;
+    double score3_w = 0.0;
+    for (const auto& r : pr_w.rows) {
+      sum_w += r[1].GetFloat8();
+      if (r[0].GetInt8() == 3) {
+        score3_w = r[1].GetFloat8();
+      }
+    }
+    EXPECT_NEAR(sum_w, 1.0, 1e-4);
+    // Weighted mode sends 11/12 of node 1's mass to node 3 (vs 2/3 unweighted),
+    // boosting node 3's PageRank strictly above unweighted mode.
+    EXPECT_GT(score3_w, score3_u);
+
+    // Invalid parameters -> `22023`.
+    ExpectSqlState(*sess, "SELECT * FROM graph_pagerank('idx_an', 0.0)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess, "SELECT * FROM graph_pagerank('idx_an', 1.0)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess, "SELECT * FROM graph_pagerank('idx_an', 0.85, 0)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess, "SELECT * FROM graph_pagerank('idx_an', 0.85, 1001)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess,
+                   "SELECT * FROM graph_pagerank('idx_an', 0.85, 20, -1e-6)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess, "SELECT * FROM graph_pagerank('idx_an', NULL)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(
+        *sess, "SELECT * FROM graph_pagerank('idx_an', 0.85, 20, 1e-6, NULL)",
+        SqlState::INVALID_PARAMETER_VALUE);
+
+    // Non-positive edge weight in weighted PageRank -> `22023` (unweighted OK).
+    ExecOk(*sess, "BEGIN");
+    ExecOk(*sess, "INSERT INTO an_edges VALUES (8, 4, 1, 0.0, 'zero')");
+    auto ok_unw =
+        ExecOk(*sess, "SELECT count(*) FROM graph_pagerank('idx_an')");
+    EXPECT_EQ(ok_unw.rows[0][0].GetInt8(), 6);
+    ExpectSqlState(
+        *sess, "SELECT * FROM graph_pagerank('idx_an', 0.85, 20, 1e-6, true)",
+        SqlState::INVALID_PARAMETER_VALUE);
+    ExecOk(*sess, "ROLLBACK");
+  }
+
+  // 2. `graph_wcc`: canonical min external key + RYOW bridge merging components
+  //    and ROLLBACK splitting them cleanly.
+  {
+    auto wcc = ExecOk(*sess,
+                      "SELECT node_id, component_id "
+                      "FROM graph_wcc('idx_an') ORDER BY node_id");
+    ASSERT_EQ(wcc.rows.size(), 6u);
+    for (size_t i = 0; i < 4u; ++i) {
+      EXPECT_EQ(wcc.rows[i][1].GetInt8(), 1);
+    }
+    EXPECT_EQ(wcc.rows[4][0].GetInt8(), 10);
+    EXPECT_EQ(wcc.rows[4][1].GetInt8(), 10);
+    EXPECT_EQ(wcc.rows[5][0].GetInt8(), 20);
+    EXPECT_EQ(wcc.rows[5][1].GetInt8(), 10);
+
+    // RYOW bridge `4 -> 10` merges both components into component `1`, and
+    // deleting all edges of node `20` excludes orphaned `20` from both WCC and
+    // PageRank.
+    ExecOk(*sess, "BEGIN");
+    ExecOk(*sess, "INSERT INTO an_edges VALUES (9, 4, 10, 1.0, 'bridge')");
+    ExecOk(*sess, "DELETE FROM an_edges WHERE id = 7");
+    auto wcc_ryow = ExecOk(*sess,
+                           "SELECT node_id, component_id "
+                           "FROM graph_wcc('idx_an') ORDER BY node_id");
+    ASSERT_EQ(wcc_ryow.rows.size(), 5u);  // node 20 orphaned & excluded
+    for (const auto& r : wcc_ryow.rows) {
+      EXPECT_EQ(r[1].GetInt8(), 1);
+    }
+    auto pr_ryow =
+        ExecOk(*sess, "SELECT count(*) FROM graph_pagerank('idx_an')");
+    EXPECT_EQ(pr_ryow.rows[0][0].GetInt8(), 5);
+    ExecOk(*sess, "ROLLBACK");
+  }
+
+  // 3. `graph_common_neighbors` & `graph_jaccard`: parallel edge dedup,
+  //    direction, label filter, NULL/missing, LEFT JOIN `is_strict == false`,
+  //    `PointPlan`-eligible lookup, and cross-`search_path` `VIEW`.
+  {
+    // Out-neighbors of 1 = {2, 3} (parallel 1->3 deduped);
+    // Out-neighbors of 2 = {3, 4};
+    // Intersection = {3}, Union = {2, 3, 4} -> Jaccard = 1/3.
+    auto cn = ExecOk(
+        *sess,
+        "SELECT node_id FROM graph_common_neighbors('idx_an', 1, 2, 'out')");
+    ASSERT_EQ(cn.rows.size(), 1u);
+    EXPECT_EQ(cn.rows[0][0].GetInt8(), 3);
+
+    auto cn_work = ExecOk(
+        *sess,
+        "SELECT node_id FROM graph_common_neighbors('idx_an', 1, 2, 'out', "
+        "'work')");
+    EXPECT_TRUE(cn_work.rows.empty());
+
+    auto cn_null = ExecOk(
+        *sess,
+        "SELECT node_id FROM graph_common_neighbors('idx_an', 1, NULL, 'out')");
+    EXPECT_TRUE(cn_null.rows.empty());
+
+    auto jac = ExecOk(*sess,
+                      "SELECT graph_jaccard('idx_an', 1, 2, 'out'), "
+                      "       graph_jaccard('idx_an', 1, 2, 'out', NULL), "
+                      "       graph_jaccard('idx_an', 1, 999, 'out'), "
+                      "       graph_jaccard('idx_an', 1, NULL, 'out')");
+    ASSERT_EQ(jac.rows.size(), 1u);
+    EXPECT_NEAR(jac.rows[0][0].GetFloat8(), 1.0 / 3.0, 1e-12);
+    EXPECT_NEAR(jac.rows[0][1].GetFloat8(), 1.0 / 3.0, 1e-12);
+    EXPECT_DOUBLE_EQ(jac.rows[0][2].GetFloat8(), 0.0);
+    EXPECT_TRUE(jac.rows[0][3].IsNull());
+
+    // `PointPlan`-eligible PK query must route cleanly through PipelineBuilder.
+    auto pk_jac =
+        ExecOk(*sess,
+               "SELECT graph_jaccard('idx_an', id, 2, 'out') FROM an_nodes "
+               "WHERE id = 1");
+    ASSERT_EQ(pk_jac.rows.size(), 1u);
+    EXPECT_NEAR(pk_jac.rows[0][0].GetFloat8(), 1.0 / 3.0, 1e-12);
+
+    // `LEFT JOIN` with `label = NULL` preserves `is_strict == false`.
+    ExecOk(*sess, "CREATE TABLE an_match (nid BIGINT PRIMARY KEY)");
+    ExecOk(*sess, "INSERT INTO an_match VALUES (1)");
+    auto lj = ExecOk(
+        *sess,
+        "SELECT n.id, graph_jaccard('idx_an', m.nid, 2, 'out', NULL) AS j "
+        "FROM an_nodes n LEFT JOIN an_match m ON n.id = m.nid "
+        "WHERE n.id IN (1, 2) ORDER BY n.id");
+    ASSERT_EQ(lj.rows.size(), 2u);
+    EXPECT_NEAR(lj.rows[0][1].GetFloat8(), 1.0 / 3.0, 1e-12);
+    EXPECT_TRUE(lj.rows[1][1].IsNull());
+
+    // Cross-`search_path` `VIEW` calling `graph_jaccard`.
+    ExecOk(*sess, "CREATE SCHEMA an_vsch");
+    ExecOk(*sess,
+           "CREATE VIEW an_vsch.v_jac AS "
+           "SELECT graph_jaccard('idx_an', 1, 2, 'out') AS j");
+    ExecOk(*sess, "SET search_path = an_vsch");
+    auto vj = ExecOk(*sess, "SELECT j FROM an_vsch.v_jac");
+    ASSERT_EQ(vj.rows.size(), 1u);
+    EXPECT_NEAR(vj.rows[0][0].GetFloat8(), 1.0 / 3.0, 1e-12);
+    ExecOk(*sess, "SET search_path = public");
+  }
+
+  // --- Part B: Polymorphic TEXT WCC & empty post-TRUNCATE analytics ---
+  {
+    ExecOk(*sess, "CREATE TABLE an_txt (id INT PRIMARY KEY, s TEXT, d TEXT)");
+    ExecOk(*sess,
+           "INSERT INTO an_txt VALUES "
+           "  (1, 'zeta', 'alpha'), (2, 'beta', 'zeta'), "
+           "  (3, 'omega', 'mu')");
+    ExecOk(*sess, "CREATE INDEX idx_an_txt ON an_txt USING graph (s, d)");
+
+    auto wcc_t = ExecOk(*sess,
+                        "SELECT node_id, component_id "
+                        "FROM graph_wcc('idx_an_txt') ORDER BY node_id");
+    ASSERT_EQ(wcc_t.rows.size(), 5u);
+    // Component {'alpha', 'beta', 'zeta'} -> canonical min = 'alpha'.
+    EXPECT_EQ(wcc_t.rows[0][0].GetText(), "alpha");
+    EXPECT_EQ(wcc_t.rows[0][1].GetText(), "alpha");
+    EXPECT_EQ(wcc_t.rows[1][0].GetText(), "beta");
+    EXPECT_EQ(wcc_t.rows[1][1].GetText(), "alpha");
+    EXPECT_EQ(wcc_t.rows[4][0].GetText(), "zeta");
+    EXPECT_EQ(wcc_t.rows[4][1].GetText(), "alpha");
+    // Component {'mu', 'omega'} -> canonical min = 'mu'.
+    EXPECT_EQ(wcc_t.rows[2][0].GetText(), "mu");
+    EXPECT_EQ(wcc_t.rows[2][1].GetText(), "mu");
+    EXPECT_EQ(wcc_t.rows[3][0].GetText(), "omega");
+    EXPECT_EQ(wcc_t.rows[3][1].GetText(), "mu");
+
+    // Empty graph after `TRUNCATE` returns 0 rows cleanly (no NaN/div-by-zero).
+    ExecOk(*sess, "TRUNCATE TABLE an_txt");
+    EXPECT_TRUE(ExecOk(*sess, "SELECT * FROM graph_pagerank('idx_an_txt')")
+                    .rows.empty());
+    EXPECT_TRUE(
+        ExecOk(*sess, "SELECT * FROM graph_wcc('idx_an_txt')").rows.empty());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
