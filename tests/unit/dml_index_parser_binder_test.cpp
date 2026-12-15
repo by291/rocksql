@@ -1253,3 +1253,141 @@ TEST(DmlIndexParserBinderTest, CreateGraphIndexBindingAndValidation) {
       "WITH (weight_col = 'flag')",
       SqlState::DATATYPE_MISMATCH);
 }
+
+TEST(DmlIndexParserBinderTest,
+     BindGraphTableAndScalarFunctionsPolymorphicAndErrors) {
+  TempCatalogEnv env("rocksql_graph_func_bind_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "edges";
+  treq.columns = {
+      {0, "src_i", {TypeId::INT8}, true}, {1, "dst_i", {TypeId::INT8}, true},
+      {2, "src_u", {TypeId::UUID}, true}, {3, "dst_u", {TypeId::UUID}, true},
+      {4, "src_t", {TypeId::TEXT}, true}, {5, "dst_t", {TypeId::TEXT}, true},
+      {6, "w", {TypeId::FLOAT8}, true},   {7, "lbl", {TypeId::TEXT}, true},
+  };
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
+  auto tbl = env.catalog->GetTable("public", "edges").value();
+
+  auto add_graph_idx = [&](std::string name, uint32_t c0, uint32_t c1,
+                           GraphNodeKeyKind kind, bool with_label) {
+    CreateIndexRequest ireq;
+    ireq.schema_name = "public";
+    ireq.index_name = std::move(name);
+    ireq.table_name = "edges";
+    ireq.key_columns = {{c0, false}, {c1, false}};
+    ireq.access_method = IndexAccessMethod::GRAPH;
+    ireq.sidecar_artifact_id = env.catalog->AllocateSidecarArtifactId().value();
+    ireq.am_spec = std::make_shared<GraphIndexSpec>(
+        kind, /*directed=*/true,
+        /*weight_col_id=*/tbl->columns[6].col_id,
+        with_label ? std::optional<uint32_t>{tbl->columns[7].col_id}
+                   : std::nullopt,
+        "w", with_label ? "lbl" : "");
+    ASSERT_TRUE(
+        test_helpers::TestCreateIndex(env.catalog.get(), env.engine.get(), ireq)
+            .ok());
+  };
+
+  add_graph_idx("idx_g_int", 0, 1, GraphNodeKeyKind::INT64, true);
+  add_graph_idx("idx_g_uuid", 2, 3, GraphNodeKeyKind::UUID, false);
+  add_graph_idx("idx_g_text", 4, 5, GraphNodeKeyKind::TEXT, true);
+
+  // Also add a normal B-Tree index to verify non-graph rejection (`22023`).
+  CreateIndexRequest bt_req;
+  bt_req.schema_name = "public";
+  bt_req.index_name = "idx_bt";
+  bt_req.table_name = "edges";
+  bt_req.key_columns = {{0, false}};
+  ASSERT_TRUE(
+      test_helpers::TestCreateIndex(env.catalog.get(), env.engine.get(), bt_req)
+          .ok());
+
+  auto bind_select = [&](const char* sql,
+                         std::vector<LogicalType>* param_types = nullptr) {
+    auto p = Parser::Parse(sql);
+    EXPECT_TRUE(p.ok()) << sql << ": " << p.status().message();
+    if (param_types != nullptr) {
+      return Binder::BindWithParams(*p.value()[0], env.catalog->View(), {},
+                                    param_types);
+    }
+    return Binder::Bind(*p.value()[0], env.catalog->View());
+  };
+
+  // 1. Polymorphic `graph_bfs` output columns (`INT8`/`UUID`/`TEXT` + arrays)
+  //    and `referenced_table_ids`.
+  {
+    std::vector<LogicalType> ptypes;
+    auto res =
+        bind_select("SELECT * FROM graph_bfs('idx_g_uuid', $1, 2)", &ptypes);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(ptypes.size(), 1u);
+    EXPECT_EQ(ptypes[0].id, TypeId::UUID);
+    auto* sel = static_cast<BoundSelect*>(res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 5u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::UUID);
+    EXPECT_EQ(sel->select_list[1].expr->return_type.id, TypeId::INT4);
+    EXPECT_EQ(sel->select_list[2].expr->return_type.id, TypeId::UUID);
+    EXPECT_EQ(sel->select_list[3].expr->return_type,
+              LogicalType::Array(LogicalType{TypeId::UUID}));
+    EXPECT_EQ(sel->select_list[4].expr->return_type.id, TypeId::FLOAT8);
+    ASSERT_EQ(sel->from_ref->kind, BoundTableRefKind::TABLE_FUNC);
+    auto* tf = static_cast<BoundTableFuncRef*>(sel->from_ref.get());
+    EXPECT_EQ(tf->referenced_table_ids, std::vector<uint32_t>{tbl->table_id});
+  }
+
+  {
+    auto res = bind_select(
+        "SELECT * FROM graph_dijkstra('idx_g_text', 'a', 'b', 10.5, 'both', "
+        "'x')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* sel = static_cast<BoundSelect*>(res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 5u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::INT4);
+    EXPECT_EQ(sel->select_list[1].expr->return_type.id, TypeId::TEXT);
+    EXPECT_EQ(sel->select_list[2].expr->return_type.id, TypeId::TEXT);
+    EXPECT_EQ(sel->select_list[3].expr->return_type.id, TypeId::FLOAT8);
+    EXPECT_EQ(sel->select_list[4].expr->return_type.id, TypeId::FLOAT8);
+  }
+
+  // 2. Scalar `graph_degree` `$1` propagation + `referenced_table_ids`.
+  {
+    std::vector<LogicalType> ptypes;
+    auto res = bind_select("SELECT graph_degree('idx_g_int', $1)", &ptypes);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(ptypes.size(), 1u);
+    EXPECT_EQ(ptypes[0].id, TypeId::INT8);
+    auto* sel = static_cast<BoundSelect*>(res.value().get());
+    ASSERT_EQ(sel->select_list.size(), 1u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type.id, TypeId::INT8);
+    auto* sf =
+        static_cast<BoundScalarFuncExpr*>(sel->select_list[0].expr.get());
+    EXPECT_EQ(sf->referenced_table_ids, std::vector<uint32_t>{tbl->table_id});
+  }
+
+  // 3. Error SQLSTATEs: non-constant idx -> 0A000, missing -> 42704,
+  //    non-graph -> 22023, label on unlabeled -> 22023, wrong key -> 42883.
+  auto expect_err = [&](const char* sql, SqlState expected) {
+    auto res = bind_select(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    if (!res.ok()) {
+      EXPECT_EQ(res.status().sql_state(), expected)
+          << sql << " got: " << res.status().message();
+    }
+  };
+
+  expect_err("SELECT graph_degree(src_t, 1) FROM edges",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("SELECT * FROM graph_neighbors('no_such_idx', 1)",
+             SqlState::UNDEFINED_OBJECT);
+  expect_err("SELECT * FROM graph_neighbors('idx_bt', 1)",
+             SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "SELECT * FROM graph_neighbors('idx_g_uuid', "
+      "'550e8400-e29b-41d4-a716-446655440000', 'out', 'lbl')",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err("SELECT * FROM graph_neighbors('idx_g_int', 'not_an_int')",
+             SqlState::UNDEFINED_FUNCTION);
+}

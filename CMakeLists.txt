@@ -289,6 +289,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/datetime.cpp
   src/function/builtins/datetime_construct.cpp
   src/function/builtins/fulltext.cpp
+  src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
   src/function/builtins/math.cpp
   src/function/builtins/pg_catalog.cpp

@@ -25,6 +25,7 @@ void RegisterByteaUuidBuiltins(FunctionRegistry& registry);
 void RegisterDateTimeBuiltins(FunctionRegistry& registry);
 void RegisterDateTimeConstructBuiltins(FunctionRegistry& registry);
 void RegisterFullTextBuiltins(FunctionRegistry& registry);
+void RegisterGraphBuiltins(FunctionRegistry& registry);
 void RegisterJsonbBuiltins(FunctionRegistry& registry);
 void RegisterMathBuiltins(FunctionRegistry& registry);
 void RegisterPgCatalogBuiltins(FunctionRegistry& registry);

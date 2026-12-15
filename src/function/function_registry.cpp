@@ -45,6 +45,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterDateTimeBuiltins(*reg);
     function_detail::RegisterDateTimeConstructBuiltins(*reg);
     function_detail::RegisterFullTextBuiltins(*reg);
+    function_detail::RegisterGraphBuiltins(*reg);
     function_detail::RegisterJsonbBuiltins(*reg);
     function_detail::RegisterPgCatalogBuiltins(*reg);
     function_detail::RegisterSequenceBuiltins(*reg);

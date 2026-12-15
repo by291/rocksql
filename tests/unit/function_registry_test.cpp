@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 148 built-in scalar functions must be registered with valid metadata
+  // All 150 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 148u);
+  EXPECT_EQ(all.size(), 150u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -380,7 +380,7 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 137u);
+  EXPECT_EQ(user_facing_count, 139u);
 
   // Internal tokenizer-pinned BM25 helpers must NOT be callable directly from
   // user SQL.
@@ -546,4 +546,46 @@ TEST(FunctionRegistryTest, CatalogBindInputAndReferencedTableIdsContract) {
   const auto& pruned_tf =
       static_cast<const LogicalTableFunc&>(*root_proj.children[0]);
   EXPECT_EQ(pruned_tf.projected_columns, (std::vector<uint8_t>{1u, 0u}));
+}
+
+TEST(FunctionRegistryTest,
+     GraphBuiltinsVolatilityStrictnessAndTableDescriptors) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+
+  // Scalar traversal functions must be STABLE (never constant-folded in RBO)
+  // and non-strict (`label = NULL` matches all edges instead of yielding NULL).
+  const ScalarFunction* deg = reg.LookupScalar("graph_degree");
+  ASSERT_NE(deg, nullptr);
+  EXPECT_EQ(deg->volatility, FunctionVolatility::STABLE);
+  EXPECT_FALSE(deg->is_strict);
+  EXPECT_EQ(deg->min_args, 2u);
+  EXPECT_EQ(deg->max_args, 4u);
+
+  const ScalarFunction* reach = reg.LookupScalar("graph_reachable");
+  ASSERT_NE(reach, nullptr);
+  EXPECT_EQ(reach->volatility, FunctionVolatility::STABLE);
+  EXPECT_FALSE(reach->is_strict);
+  EXPECT_EQ(reach->min_args, 3u);
+  EXPECT_EQ(reach->max_args, 6u);
+
+  // All 4 traversal TVFs registered with exact arity bounds.
+  const TableFunction* nb = reg.LookupTable("graph_neighbors");
+  ASSERT_NE(nb, nullptr);
+  EXPECT_EQ(nb->min_args, 2u);
+  EXPECT_EQ(nb->max_args, 4u);
+
+  const TableFunction* bfs = reg.LookupTable("graph_bfs");
+  ASSERT_NE(bfs, nullptr);
+  EXPECT_EQ(bfs->min_args, 3u);
+  EXPECT_EQ(bfs->max_args, 5u);
+
+  const TableFunction* sp = reg.LookupTable("graph_shortest_path");
+  ASSERT_NE(sp, nullptr);
+  EXPECT_EQ(sp->min_args, 3u);
+  EXPECT_EQ(sp->max_args, 6u);
+
+  const TableFunction* dijk = reg.LookupTable("graph_dijkstra");
+  ASSERT_NE(dijk, nullptr);
+  EXPECT_EQ(dijk->min_args, 3u);
+  EXPECT_EQ(dijk->max_args, 6u);
 }
