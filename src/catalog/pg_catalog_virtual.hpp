@@ -26,7 +26,7 @@
 //                                         `pg_statistic_ext`, `pg_stats_ext`,
 //                                         and `rocksql_*` telemetry views
 //       * `static_tables.cpp` — `pg_am`, `pg_collation`, `pg_roles`
-//       * `empty_views.cpp`   — 12 schema-only PostgreSQL compatibility views
+//       * `empty_views.cpp`   — 9 schema-only PostgreSQL compatibility views
 //       * `pg_formatters.cpp` — `FormatPgTypeName`, `LookupPgTypeOidByName`,
 //                               `FormatPgIndexDef`, `IsPgRelationPublishable`
 // =============================================================================

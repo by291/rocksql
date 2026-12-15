@@ -2693,7 +2693,7 @@ def check_index_am_and_sidecar_lifecycle(g: DepGraph, failures: list[str]) -> No
         if found:
             display_path = (
                 rel.relative_to(SRC_ROOT.parent)
-                if isinstance(rel, Path) and rel.is_absolute()
+                if isinstance(rel, pathlib.Path) and rel.is_absolute()
                 else rel
             )
             retired_sidecar_hits.append(f"{display_path}: {', '.join(found)}")

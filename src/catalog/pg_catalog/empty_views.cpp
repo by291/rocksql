@@ -2,7 +2,7 @@
 // catalog/pg_catalog/empty_views.cpp — Empty PostgreSQL Compatibility Views
 // =============================================================================
 //
-// Registers the 12 schema-only `pg_catalog` relations queried by `psql`
+// Registers the 9 schema-only `pg_catalog` relations queried by `psql`
 // meta-commands (`\d`, `\dt`, `\di`) for PostgreSQL features not present in
 // RockSQL (column defaults, constraints, inheritance, tablespaces, extended
 // stats, publications, RLS policies, rewrite rules, triggers).
