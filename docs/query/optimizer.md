@@ -2,7 +2,7 @@
 
 RockSQL compiles SQL statements through a strictly layered, cost-based compilation pipeline that separates semantic analysis, logical normalization, hypergraph join enumeration, property-enforced physical lowering, and session-level plan caching. The same optimizer serves single-row OLTP lookups (via a zero-pipeline `PointPlanner` fast path and Parameter-Sensitive Plan Cache) and complex analytical star/snowflake queries over both primary RocksDB row stores (`ROW_ROCKSDB`) and native PAX columnar replicas (`COLUMNAR_PAX`).
 
-See also: [System Architecture](architecture.md), [Execution Engine](execution-engine.md), [Columnar Engine](columnar-engine.md), [Catalog and DDL](catalog-and-ddl.md), [Server and Wire Protocol](server-and-wire-protocol.md).
+See also: [System Architecture](../architecture/overview.md), [Execution Engine](./execution-engine.md), [Native PAX Columnar Replicas](../indexes/columnar-pax.md), [Transactional Catalog](../storage/catalog.md), [Server Lifecycle](../server/server-lifecycle.md).
 
 ---
 
@@ -50,7 +50,7 @@ See also: [System Architecture](architecture.md), [Execution Engine](execution-e
      PointExecutor / DML Operators              Binder-Free PhysicalPlanNode Tree
 ```
 
-All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](architecture.md): `LogicalPlanner` and `PhysicalOptimizer` live together in `src/optimizer/` (`rocksql_frontend`, zero `execution/` dependencies) and emit a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`src/plan/` in `rocksql_core`).
+All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](../architecture/overview.md): `LogicalPlanner` and `PhysicalOptimizer` live together in `src/optimizer/` (`rocksql_frontend`, zero `execution/` dependencies) and emit a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`src/plan/` in `rocksql_core`).
 
 ---
 
@@ -276,7 +276,7 @@ RocksDB LSM point lookups and range seeks exhibit fundamentally different I/O co
 
 ### Runtime Filter Pushdown (`src/optimizer/rewrites/runtime_filter_pushdown.cpp`)
 
-After physical lowering, a dedicated pass traces non-null-safe equi-join probe keys from probe-filtering `PhysicalHashJoinNode`s (`INNER`, `SEMI`, Build-outer `LEFT`) strictly downward to Probe-side `PhysicalSeqScanNode`, `PhysicalIndexScanNode`, and `PhysicalMultiIndexScanNode` leaves. Traversal passes through `Filter`, `Projection`, `Sort`, `Distinct`, `SortedDistinct`, `HashAgg`, `StreamAgg`, `Window`, `PartitionedTopN`, `MergeJoin`, and transitive `INNER`/`SEMI` `HashJoin`s while strictly enforcing nullability safety, volatility/subquery side-effect barriers, and `MARK`/`SINGLE`/`FULL` join stops. Eligible leaves receive `RuntimeFilterProbeSpec` descriptors for Bloom + Min/Max pruning at execution time (see [Execution Engine](execution-engine.md)).
+After physical lowering, a dedicated pass traces non-null-safe equi-join probe keys from probe-filtering `PhysicalHashJoinNode`s (`INNER`, `SEMI`, Build-outer `LEFT`) strictly downward to Probe-side `PhysicalSeqScanNode`, `PhysicalIndexScanNode`, and `PhysicalMultiIndexScanNode` leaves. Traversal passes through `Filter`, `Projection`, `Sort`, `Distinct`, `SortedDistinct`, `HashAgg`, `StreamAgg`, `Window`, `PartitionedTopN`, `MergeJoin`, and transitive `INNER`/`SEMI` `HashJoin`s while strictly enforcing nullability safety, volatility/subquery side-effect barriers, and `MARK`/`SINGLE`/`FULL` join stops. Eligible leaves receive `RuntimeFilterProbeSpec` descriptors for Bloom + Min/Max pruning at execution time (see [Execution Engine](./execution-engine.md)).
 
 ### Cost Parameters & Planner Toggles (`src/optimizer/optimizer_context.hpp`)
 
@@ -329,7 +329,7 @@ When a parameterized prepared statement's optimal plan depends on runtime parame
 
 `PointPlanner` bypasses `LogicalPlanner`, the 4-stage `Optimizer`, and `PhysicalOptimizer` completely for single-row OLTP operations sharing one `MatchUniquePointKey()` helper (primary key or MVCC-visible unique secondary index):
 
-- **`TryBuildPointSelectPlan`**: Lowers single-table PK or unique-index equality `SELECT` (with optional projection, residual filter, and `LIMIT`) into a compact, binder-free `PointPlan` executed directly by `PointExecutor` with zero pipeline construction (see [Execution Engine](execution-engine.md)).
+- **`TryBuildPointSelectPlan`**: Lowers single-table PK or unique-index equality `SELECT` (with optional projection, residual filter, and `LIMIT`) into a compact, binder-free `PointPlan` executed directly by `PointExecutor` with zero pipeline construction (see [Execution Engine](./execution-engine.md)).
 - **`TryBuildPointDmlPhysicalPlan`**: Lowers single-table `INSERT ... VALUES` and PK/unique-index equality `UPDATE`/`DELETE` (including optional `RETURNING`) directly into minimal standard `PhysicalPlanNode` trees (`PhysicalValuesNode -> PhysicalInsert` or `PhysicalIndexScanNode -> [PhysicalFilter] -> PhysicalUpdate/Delete`), reusing all standard constraint, index-maintenance, and EPQ mutation operators without duplicating DML semantics.
 
 ### Plan Cache, PSP, and Point Fast-Path Dispatch Flow

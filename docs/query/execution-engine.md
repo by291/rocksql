@@ -2,7 +2,7 @@
 
 RockSQL executes physical plans on a push-based, vectorized, morsel-parallel execution engine (`rocksql_common` vector primitives + `rocksql_execution`) designed for both low-latency OLTP point queries and memory-bounded, spill-capable analytical workloads. Every execution path—from single-row `PointExecutor` lookups to multi-pipeline parallel DAGs—runs under one unified memory pool (`RootMemoryPool`), one temporary-spill engine (`SpillEngine`), one cooperative MLFQ scheduler (`CooperativeScheduler`), and strict compile-firewall isolation from `parser/`, `binder/`, `optimizer/`, `server/`, and RocksDB internals.
 
-See also: [System Architecture](architecture.md), [Query Optimizer](query-optimizer.md), [Columnar Engine](columnar-engine.md), [HTAP Governance and Scheduling](htap-governance-and-scheduling.md), [Transactions and Concurrency](transactions-and-concurrency.md), [Benchmarking and Profiling](benchmarking-and-profiling.md).
+See also: [System Architecture](../architecture/overview.md), [Query Optimizer](./optimizer.md), [Native PAX Columnar Replicas](../indexes/columnar-pax.md), [Hierarchical Memory Governance](../runtime/memory-governance.md), [MVCC Transaction Engine](../storage/transactions.md), [Benchmarking](../development/benchmarking.md).
 
 ---
 
@@ -110,11 +110,11 @@ Shared across `HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RecursiveCTE`, `Strea
 
 ## Zero-Pipeline `PointExecutor` (`src/execution/point_executor.{hpp,cpp}`)
 
-For OLTP single-table primary-key or unique-index equality `SELECT`s compiled by `PointPlanner` (see [Query Optimizer](query-optimizer.md)), `ExecutePointSelect(plan, txn, exec_ctx, &out_row)` bypasses `PipelineBuilder`, `PipelineDriver`, `QueryMemoryPool`, and `DataChunk` construction completely:
+For OLTP single-table primary-key or unique-index equality `SELECT`s compiled by `PointPlanner` (see [Query Optimizer](./optimizer.md)), `ExecutePointSelect(plan, txn, exec_ctx, &out_row)` bypasses `PipelineBuilder`, `PipelineDriver`, `QueryMemoryPool`, and `DataChunk` construction completely:
 
 1. Checks `exec_ctx.CheckCancelled()`, validates MVCC table snapshot compatibility (`40001`), and evaluates `LIMIT`/`OFFSET` bounds (`22003`).
 2. Evaluates key expressions into a canonical MemComparable key and issues a direct `Transaction::Get()` lookup (following secondary-index-to-PK indirection when non-covering).
-3. Decodes strictly the projected columns via `DecodeTableRow()`, evaluates any optional residual filter and output projections, and writes the single row directly into `*out_row` (or straight into `PgWireBatchSink` on the fused wire path; see [Server and Wire Protocol](server-and-wire-protocol.md)).
+3. Decodes strictly the projected columns via `DecodeTableRow()`, evaluates any optional residual filter and output projections, and writes the single row directly into `*out_row` (or straight into `PgWireBatchSink` on the fused wire path; see [PostgreSQL v3 Wire Protocol](../server/wire-protocol.md)).
 
 ---
 
@@ -203,7 +203,7 @@ RockSQL separates aggregate metadata (`AggregateFunction` / `FunctionRegistry` i
   - **Two's-complement `SumState` & 256-bit `AvgState`**: `SumState::num_sum` stores a single 16-byte-aligned signed `Int128` updated via `CheckedAddNumeric128` against `kPow10[38] - 1` across register-hoisted ungrouped and grouped `FLAT && all_valid` fast paths. `AvgState` stores a branchless 256-bit two's-complement accumulator `(Int128 num_sum_hi, UInt128 num_sum_lo)` updated via `AccumulateSigned256TwosComp` and merged via `CombineSigned256TwosComp`, converting to sign-magnitude with a single 256-bit negation inside `FinalizeNumericAvg`.
 - **`HashAgg` execution, growth-gated spill checks, & deterministic spill policy**:
   - Supports `GROUPING SETS`/`ROLLUP`/`CUBE`, `FILTER (WHERE ...)`, and `agg(DISTINCT ...)`. Lazily pre-sizes `group_ht` via `ReserveBounded`, unpacks `key_fmts_` once per key view for unified `HashVectorTupleBatchUnified` / `EqualCompactRowRangeToUnified` / `AppendRowFromUnified`, shares `unfiltered_arg_exec_` + `BeginBatch()` DAG CSE across unfiltered aggregate arguments, and harvests worker hashes via zero-rehash `ForEachEntry` during parallel/serial combine.
-  - **Growth-gated spill checks (shared pattern with `HashJoinBuildSink`)**: Instead of polling `OperatorMemoryPool::ShouldSpill` twice per row/group, `HashAgg` computes exact impending growth via `NextNewGroupGrowthBytes` (`group_ht.NextGrowthBytes()` + `AggStateArena` next block + `groups` doubling + `group_keys->NextDataBlockGrowthBytes()`) and `HashJoinBuildSink` via `NextJoinBuildGrowthBytes` (`build_ht.NextGrowthBytes()` + `build_tuples->NextDataBlockGrowthBytes()` + `next_in_chain` + `key_buckets` doubling). Pre-insert checks run only on `(growth > 0 || (counter & 255) == 0)` (`256`-stride), and post-insert checks run only when `tracker.UsedBytes() != used_before` (backed by precomputed `RootMemoryPool::olap_soft_cap_` and single-load `OperatorMemoryPool::ShouldSpill`; see [HTAP Governance and Scheduling](htap-governance-and-scheduling.md)).
+  - **Growth-gated spill checks (shared pattern with `HashJoinBuildSink`)**: Instead of polling `OperatorMemoryPool::ShouldSpill` twice per row/group, `HashAgg` computes exact impending growth via `NextNewGroupGrowthBytes` (`group_ht.NextGrowthBytes()` + `AggStateArena` next block + `groups` doubling + `group_keys->NextDataBlockGrowthBytes()`) and `HashJoinBuildSink` via `NextJoinBuildGrowthBytes` (`build_ht.NextGrowthBytes()` + `build_tuples->NextDataBlockGrowthBytes()` + `next_in_chain` + `key_buckets` doubling). Pre-insert checks run only on `(growth > 0 || (counter & 255) == 0)` (`256`-stride), and post-insert checks run only when `tracker.UsedBytes() != used_before` (backed by precomputed `RootMemoryPool::olap_soft_cap_` and single-load `OperatorMemoryPool::ShouldSpill`; see [Hierarchical Memory Governance](../runtime/memory-governance.md)).
   - **Deterministic post-Stage-3 spill policy & Case 2b combine guard**: After Stage 3 finishes on non-empty resident groups and `tracker.ShouldSpill()` holds, `HashAggSink::Consume` computes `dyn_flush_threshold = (eff_wm > 0) ? (eff_wm / 2) : (UsedBytes() / 2)`:
     1. If `!has_distinct_agg && chunk_dynamic_delta > 0 && tracked_agg_dynamic_bytes >= dyn_flush_threshold`: flushes resident groups to `partial_agg_partitions` (`SpillResidentGroupsToPartialPartitions` + `DestroyActiveGroups`) so large varlen/composite `BOUNDED_PER_GROUP` payloads reclaim RAM immediately.
     2. Otherwise (when group-key cardinality drove the spill): enters single-pass Partition-Freeze (`init_sink_partitions()`), avoiding redundant partial-state flushes.
@@ -225,7 +225,7 @@ RockSQL separates aggregate metadata (`AggregateFunction` / `FunctionRegistry` i
 
 ### Unified Single-FD Partitioned Spill Operator Topologies (`src/execution/spill_partition_set.hpp`)
 
-All six Grace-Hash partitioned spill operators share the single-fd primitives in `src/runtime/spill_engine.{hpp,cpp}` (`SpillBackingFile`, `PartitionedSpillWriter` with `16 KiB`/slot staging and idempotent `FlushPartitionAndRecord`, and extent-indexed `SpillPartitionHandle`; see [HTAP Governance and Scheduling](htap-governance-and-scheduling.md) for `SpillEngine` framing, disk quota `53100`, and throttling internals). Partition routing uses `SpillHashSeedForDepth(depth)` and upper-bit `SpillPartitionOfHash(hash, 16)` (orthogonal to `SwissTable`'s lower bucket mask).
+All six Grace-Hash partitioned spill operators share the single-fd primitives in `src/runtime/spill_engine.{hpp,cpp}` (`SpillBackingFile`, `PartitionedSpillWriter` with `16 KiB`/slot staging and idempotent `FlushPartitionAndRecord`, and extent-indexed `SpillPartitionHandle`; see [Hierarchical Memory Governance](../runtime/memory-governance.md) for `SpillEngine` framing, disk quota `53100`, and throttling internals). Partition routing uses `SpillHashSeedForDepth(depth)` and upper-bit `SpillPartitionOfHash(hash, 16)` (orthogonal to `SwissTable`'s lower bucket mask).
 
 ```
   Parallel Worker 0..W-1 (1 OS fd each via shared SpillBackingFile):
@@ -262,7 +262,7 @@ RockSQL eliminates static scan skew across `CooperativeScheduler` workers via th
    - **Single-SST Mode A**: When fewer than `W - 1` SST splits exist (e.g., memtable or single-SST table) and `estimated_rows >= max(min_parallel_rows, 8192)`, probes exact `first_key`/`last_key` (`ProbeRangeFirstLastKeys`) and synthesizes balanced interior splits via `BuildBalancedInteriorSplitKeys` + prefix-free `ComputeMidpointKey(lo, hi)` (guaranteeing every proper prefix of `mid` is already a proper prefix of `lo` or `hi` so `TxnIterator`'s `iterate_upper_bound` invariant never drops adjacent keys).
    - **Victim-owned midpoint work stealing**: At clean chunk boundaries once `rows_in_range >= kMinRowsBeforeSteal (2048)`, `MaybeSplitActive()` checks relaxed steal requests or queue starvation (`pending_count < effective_workers`), splits `[next_key, local_end)` via `ComputeMidpointKey`, shrinks `local_end` in place, and enqueues `{mid, old_end}` (up to `kMaxDynamicSplitsPerWorker = 8` splits per worker). With `allow_wait = false` (Yield-on-Full `ParallelGather`), exhausted workers exit immediately without blocking on a condition variable.
    - **Mode B fallback**: Falls back to a shared mutex-protected iterator feeding parallel decode/operator workers on unsplittable or tiny ranges.
-2. **Columnar RowGroup Morsels (`ColumnarScanSession`)**: Dispatches immutable PAX RowGroups plus the merged MVCC DeltaStore slice as dynamic work-stealing morsels (see [Columnar Engine](columnar-engine.md)).
+2. **Columnar RowGroup Morsels (`ColumnarScanSession`)**: Dispatches immutable PAX RowGroups plus the merged MVCC DeltaStore slice as dynamic work-stealing morsels (see [Native PAX Columnar Replicas](../indexes/columnar-pax.md)).
 3. **Materialized & Partition-Aligned Morsels**: `SortSource`, `CteScanSource`, `HashAggSource`, and `DistinctSource` slice materialized row ranges across workers; `SortSource` directly feeding `Window` snaps worker boundaries strictly to complete `PARTITION BY` groups (`SupportsPartitionAlignedParallel`).
 
 ---
@@ -304,7 +304,7 @@ Long-running scans, joins, sorts, window frames, spills, and DML loops check can
 
 - **`ExecContext::CheckCancelled()`**: Delegates to `SessionActivity::CheckCancelled()`, performing **lock-free atomic loads only** (zero syscalls when `statement_timeout == 0`). Returns `57014` (`QUERY_CANCELED`) on `CancelRequest` / `statement_timeout` or `57P01` (`ADMIN_SHUTDOWN`) on server shutdown / `pg_terminate_backend`.
 - **Bounded check stride**: Polled before every `PipelineDriver` step and inside inner operator/spill loops every `1024`–`4096` rows (`kCancelCheckStride`), triggering deterministic `Close()`, iterator release, `.spill` file unlinking, and `OperatorMemoryPool` release.
-- **MLFQ cooperative yielding**: `PipelineDriver` and `StatsAnalyzer` invoke `QueryExecutionBudget::OnBatchCheckpoint()` at amortized intervals so demoted `L1_INTERACTIVE` / `L2_OLAP` queries yield CPU slices cleanly to waiting `L0_OLTP` queries (see [HTAP Governance and Scheduling](htap-governance-and-scheduling.md)).
+- **MLFQ cooperative yielding**: `PipelineDriver` and `StatsAnalyzer` invoke `QueryExecutionBudget::OnBatchCheckpoint()` at amortized intervals so demoted `L1_INTERACTIVE` / `L2_OLAP` queries yield CPU slices cleanly to waiting `L0_OLTP` queries (see [Cooperative MLFQ Scheduler](../runtime/scheduler.md)).
 
 ---
 

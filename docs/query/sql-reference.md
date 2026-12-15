@@ -1,16 +1,19 @@
-# SQL Dialect, Data Types & Function Reference
+# SQL Reference
 
 RockSQL embeds PostgreSQL 16's C SQL parser (`libpg-query`) behind a protocol-agnostic internal AST (`src/parser/`) and speaks the PostgreSQL v3 wire protocol (`server_version = 16.0 (RockSQL)`). This reference specifies every supported data type, implicit coercion rule, DDL and DML statement, analytical SQL construct, built-in function, `EXPLAIN` annotation, and PostgreSQL `SQLSTATE` error code implemented at HEAD.
 
 Related documentation:
-- [Architecture Overview](./architecture.md)
-- [Catalog & Transactional DDL](./catalog-and-ddl.md)
-- [Query Optimizer](./query-optimizer.md)
+- [Architecture Overview](../architecture/overview.md)
+- [Transactional DDL](../storage/ddl.md)
+- [Query Optimizer](./optimizer.md)
 - [Execution Engine](./execution-engine.md)
-- [Columnar Engine](./columnar-engine.md)
-- [Transactions & Concurrency](./transactions-and-concurrency.md)
-- [Server & Wire Protocol](./server-and-wire-protocol.md)
-- [Operations & Observability](./operations-and-observability.md)
+- [Native PAX Columnar Replicas](../indexes/columnar-pax.md)
+- [Native HNSW Vector Index](../indexes/vector-hnsw.md)
+- [Native BM25 Full-Text Index](../indexes/fulltext-bm25.md)
+- [Native Trigram Inverted Index](../indexes/trigram-index.md)
+- [MVCC Transaction Engine](../storage/transactions.md)
+- [PostgreSQL v3 Wire Protocol](../server/wire-protocol.md)
+- [Observability](../operations/observability.md)
 
 ---
 
@@ -69,7 +72,7 @@ Two internal sentinel tags also exist in `TypeId`: `INVALID` (PG OID `0`, unreso
 
 ## 2. Data Definition Language (DDL)
 
-All DDL in RockSQL executes **transactionally** inside `TxnWriteBuffer` + `TxnDdlJournal` (UDT `cf_meta` `0x03` keys) and supports multi-statement `BEGIN ... CREATE/ALTER/DROP ... SAVEPOINT ... ROLLBACK`, with one exception: online non-blocking `ALTER TABLE ... SET/RESET (columnar_replica ...)` must run outside explicit transaction blocks (`SQLSTATE 25001`). See [Catalog & Transactional DDL](./catalog-and-ddl.md) for commit-time metadata locking and MVCC catalog snapshot semantics.
+All DDL in RockSQL executes **transactionally** inside `TxnWriteBuffer` + `TxnDdlJournal` (UDT `cf_meta` `0x03` keys) and supports multi-statement `BEGIN ... CREATE/ALTER/DROP ... SAVEPOINT ... ROLLBACK`, with one exception: online non-blocking `ALTER TABLE ... SET/RESET (columnar_replica ...)` must run outside explicit transaction blocks (`SQLSTATE 25001`). See [Transactional DDL](../storage/ddl.md) for commit-time metadata locking and MVCC catalog snapshot semantics.
 
 ### 2.1 Tables, Constraints & Columnar Storage Options
 
@@ -102,7 +105,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **`SERIAL` pseudo-types**: `SMALLSERIAL`/`SERIAL2`/`SERIAL`/`SERIAL4` expand to `INT4 NOT NULL DEFAULT nextval(...)` backed by an owned sequence; `BIGSERIAL`/`SERIAL8` expand to `INT8 NOT NULL DEFAULT nextval(...)`.
 - **`IDENTITY` columns**: Supported on `INT4` and `INT8`. `GENERATED ALWAYS` rejects explicit user values with `428C9` unless `OVERRIDING SYSTEM VALUE` is specified.
 - **Foreign key actions**: `NO ACTION` (default), `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT` for both `ON DELETE` and `ON UPDATE` (`MATCH SIMPLE`; self-referencing FKs are supported). Referenced columns must match a `PRIMARY KEY` or `UNIQUE` constraint on the parent table, and each `(child, parent)` column pair must share a valid `CommonSuperType`.
-- **Columnar storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](./columnar-engine.md).
+- **Columnar storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md).
 - **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, declarative `PARTITION BY`, `OF type`, `TABLESPACE`, `USING access_method`, `ON COMMIT`, `GENERATED ALWAYS AS (expr) STORED`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`.
 
 ### 2.2 `ALTER TABLE` — O(1) Metadata vs. Streaming Rewrite Matrix
@@ -238,7 +241,7 @@ COMMIT [WORK | TRANSACTION] [AND [NO] CHAIN];
 ROLLBACK [WORK | TRANSACTION] [AND [NO] CHAIN];
 ```
 
-- Default session isolation level is `REPEATABLE READ` (snapshot isolation); `READ COMMITTED` refreshes the snapshot at every statement boundary; `SERIALIZABLE` enforces full PostgreSQL-compatible Serializable Snapshot Isolation (SSI) including `READ ONLY DEFERRABLE` safe snapshots and automatic `RO_SAFE` promotion. See [Transactions & Concurrency](./transactions-and-concurrency.md).
+- Default session isolation level is `REPEATABLE READ` (snapshot isolation); `READ COMMITTED` refreshes the snapshot at every statement boundary; `SERIALIZABLE` enforces full PostgreSQL-compatible Serializable Snapshot Isolation (SSI) including `READ ONLY DEFERRABLE` safe snapshots and automatic `RO_SAFE` promotion. See [MVCC Transaction Engine](../storage/transactions.md).
 - `SET TRANSACTION` must execute before any snapshot-consuming query and outside active savepoints (`25001` otherwise).
 
 ---
@@ -575,7 +578,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 ## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`), `COPY` & `LISTEN`/`NOTIFY`
 
 ### 8.1 Vector Type & HNSW ANN Search
-- **Type**: `VECTOR(d)` (fixed-dimension float32 vectors, `1 <= d <= 4096`).
+- **Type**: `VECTOR(d)` (fixed-dimension float32 vectors, `1 <= d <= 16000`).
 - **Distance operators & functions**: `<->` (`l2_distance`), `<=>` (`cosine_distance`), `<#>` (`neg_inner_product`).
 - **Index DDL**:
   ```sql
@@ -627,5 +630,5 @@ Notifications buffer transactionally until `COMMIT` (discarded on `ROLLBACK` or 
   ```python
   cur.execute("SELECT id, name FROM users WHERE id = %t", (42,))
   ```
-- **`psql` support**: Interactive meta-commands (`\dt`, `\d <table>`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\bind`) work out of the box via the live `pg_catalog` virtual tables described in [Operations & Observability](./operations-and-observability.md).
-- For full wire state-machine details (extended query pipelining, `PortalSuspended` streaming backpressure, `CancelRequest`, and Asio coroutine I/O), see [Server & Wire Protocol](./server-and-wire-protocol.md).
+- **`psql` support**: Interactive meta-commands (`\dt`, `\d <table>`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\bind`) work out of the box via the live `pg_catalog` virtual tables described in [Observability](../operations/observability.md).
+- For full wire state-machine details (extended query pipelining, `PortalSuspended` streaming backpressure, `CancelRequest`, and Asio coroutine I/O), see [PostgreSQL v3 Wire Protocol](../server/wire-protocol.md).
