@@ -14,78 +14,15 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/obs/session_activity.hpp"
+#include "graph_index/graph_op_guard_internal.hpp"
 #include "runtime/memory_pool.hpp"
-#include "runtime/workload_budget.hpp"
 
 namespace rocksql {
 
 namespace {
 
-inline constexpr uint64_t kCoopCheckStride = 4096u;
-
-// Amortized cooperative cancellation and MLFQ yielding helper.
-struct TraversalGuard {
-  const GraphExecContext& ctx;
-  uint64_t ops_since_check = 0;
-  int64_t last_clock_ns = 0;
-  uint32_t chunk_counter = 0;
-
-  explicit TraversalGuard(const GraphExecContext& exec_ctx) noexcept
-      : ctx(exec_ctx) {}
-
-  [[nodiscard]] Status CheckImmediate() const {
-    if (ctx.cancel_flag != nullptr &&
-        ctx.cancel_flag->load(std::memory_order_relaxed)) {
-      return Status::Error(SqlState::QUERY_CANCELED,
-                           "graph traversal canceled");
-    }
-    if (ctx.activity != nullptr) {
-      if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-    return Status::Ok();
-  }
-
-  [[nodiscard]] Status Step(uint64_t delta = 1u) {
-    ops_since_check += delta;
-    if (ops_since_check < kCoopCheckStride) {
-      return Status::Ok();
-    }
-    const uint64_t batch = ops_since_check;
-    ops_since_check = 0;
-    if (ctx.cancel_flag != nullptr &&
-        ctx.cancel_flag->load(std::memory_order_relaxed)) {
-      return Status::Error(SqlState::QUERY_CANCELED,
-                           "graph traversal canceled");
-    }
-    if (ctx.activity != nullptr) {
-      if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-    if (ctx.budget != nullptr) {
-      ctx.budget->OnBatchCheckpoint(batch, /*spilled_now=*/false,
-                                    &last_clock_ns, &chunk_counter);
-    }
-    return Status::Ok();
-  }
-};
-
-[[nodiscard]] Status ReserveOrOom(TrackedReservation* res, uint64_t bytes,
-                                  std::string_view op_name) {
-  if (bytes == 0u || res == nullptr) {
-    return Status::Ok();
-  }
-  Status st = res->TryAdd(bytes);
-  if (!st.ok()) {
-    return Status::Errorf(SqlState::OUT_OF_MEMORY,
-                          "{}: memory budget exceeded while reserving {} bytes",
-                          op_name, bytes);
-  }
-  return Status::Ok();
-}
+using graph_detail::GraphOpGuard;
+using graph_detail::ReserveOrOom;
 
 [[nodiscard]] Status ValidateLabelAndKey(
     const GraphReadView& view, GraphNodeKeyView key,
@@ -175,7 +112,7 @@ Result<int64_t> GraphDegree(const GraphReadView& view,
   if (!st.ok()) {
     return st;
   }
-  TraversalGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -208,7 +145,7 @@ Result<std::vector<GraphNeighborRow>> GraphNeighbors(
   if (!st.ok()) {
     return st;
   }
-  TraversalGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -308,7 +245,7 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
     return st;
   }
 
-  TraversalGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -505,7 +442,7 @@ struct BiBfsState {
     return st;
   }
 
-  TraversalGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -810,7 +747,7 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
     }
   }
 
-  TraversalGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;

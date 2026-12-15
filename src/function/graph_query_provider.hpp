@@ -107,7 +107,23 @@ class GraphQueryProvider {
                GraphDirection dir, std::optional<std::string_view> label,
                const FunctionContext& ctx) = 0;
 
-  // --- Scalar Traversal Queries ----------------------------------------------
+  // --- Table-Valued Analytics Cursors ----------------------------------------
+
+  [[nodiscard]] virtual Result<std::unique_ptr<GraphTableFuncState>>
+  OpenPageRank(const GraphTableFuncBindData& bind, double damping,
+               int32_t max_iters, double tolerance, bool weighted,
+               const FunctionContext& ctx) = 0;
+
+  [[nodiscard]] virtual Result<std::unique_ptr<GraphTableFuncState>> OpenWcc(
+      const GraphTableFuncBindData& bind, const FunctionContext& ctx) = 0;
+
+  [[nodiscard]] virtual Result<std::unique_ptr<GraphTableFuncState>>
+  OpenCommonNeighbors(const GraphTableFuncBindData& bind, const Value& node_a,
+                      const Value& node_b, GraphDirection dir,
+                      std::optional<std::string_view> label,
+                      const FunctionContext& ctx) = 0;
+
+  // --- Scalar Traversal & Analytics Queries ----------------------------------
 
   // Returns exact live degree of `node_id` (`std::nullopt` when `node_id` is
   // SQL `NULL`, `0` when `node_id` is non-NULL but absent from all live edges).
@@ -121,6 +137,14 @@ class GraphQueryProvider {
       std::string_view raw_index_name, const Value& src_id, const Value& dst_id,
       int32_t max_hops, GraphDirection dir,
       std::optional<std::string_view> label, const FunctionContext& ctx) = 0;
+
+  // Returns exact distinct-neighbor Jaccard similarity in `[0.0, 1.0]`
+  // (`std::nullopt` when either endpoint is SQL `NULL`; `0.0` when either
+  // non-NULL node is absent or has zero matching neighbors).
+  [[nodiscard]] virtual Result<std::optional<double>> EvalJaccard(
+      std::string_view raw_index_name, const Value& node_a, const Value& node_b,
+      GraphDirection dir, std::optional<std::string_view> label,
+      const FunctionContext& ctx) = 0;
 
   // --- Observability ---------------------------------------------------------
 

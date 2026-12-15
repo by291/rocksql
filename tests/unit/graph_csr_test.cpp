@@ -38,6 +38,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/graph_query_adapter.hpp"
 #include "function/graph_query_provider.hpp"
+#include "graph_index/graph_algorithms.hpp"
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
 #include "graph_index/graph_index.hpp"
@@ -1623,6 +1624,118 @@ TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
     ASSERT_FALSE(cancel_res.ok());
     EXPECT_EQ(cancel_res.status().sql_state(), SqlState::QUERY_CANCELED);
     act.EndStatementExecution();
+
+    // 4d. Analytics provider methods: `OpenPageRank`, `OpenWcc`,
+    //     `OpenCommonNeighbors`, `EvalJaccard`, plus `SessionActivity`
+    //     cancellation propagating through unified `GraphOpGuard` into
+    //     `GraphPageRank` and `GraphWcc`.
+    ectx.services.activity = nullptr;
+    FunctionContext af = ectx.AsFunctionContext();
+    OperatorMemoryPool analytics_pool(ectx.state.query_memory_pool, 0, false);
+    af.operator_pool = &analytics_pool;
+
+    {
+      auto pr_res = ectx.state.graph_provider->OpenPageRank(
+          bind_data, /*damping=*/0.85, /*max_iters=*/20, /*tolerance=*/1e-6,
+          /*weighted=*/false, af);
+      ASSERT_TRUE(pr_res.ok()) << pr_res.status().message();
+      DataChunk chunk;
+      const std::vector<LogicalType> pr_types = {LogicalType{TypeId::INT8},
+                                                 LogicalType{TypeId::FLOAT8}};
+      chunk.Initialize(pr_types, kStandardVectorSize);
+      auto has = pr_res.value()->NextChunk(&chunk);
+      ASSERT_TRUE(has.ok() && has.value());
+      EXPECT_EQ(chunk.size(), 2u);
+      double total_rank = 0.0;
+      for (size_t i = 0; i < chunk.size(); ++i) {
+        total_rank += chunk.data(1).GetValue(i).GetFloat8();
+      }
+      EXPECT_NEAR(total_rank, 1.0, 1e-4);
+    }
+
+    {
+      auto wcc_res = ectx.state.graph_provider->OpenWcc(bind_data, af);
+      ASSERT_TRUE(wcc_res.ok()) << wcc_res.status().message();
+      DataChunk chunk;
+      const std::vector<LogicalType> wcc_types = {LogicalType{TypeId::INT8},
+                                                  LogicalType{TypeId::INT8}};
+      chunk.Initialize(wcc_types, kStandardVectorSize);
+      auto has = wcc_res.value()->NextChunk(&chunk);
+      ASSERT_TRUE(has.ok() && has.value());
+      EXPECT_EQ(chunk.size(), 2u);
+      // Nodes 1 and 2 are in the same component with canonical min id = 1.
+      EXPECT_EQ(chunk.data(1).GetValue(0).GetInt8(), 1);
+      EXPECT_EQ(chunk.data(1).GetValue(1).GetInt8(), 1);
+    }
+
+    {
+      auto cn_res = ectx.state.graph_provider->OpenCommonNeighbors(
+          bind_data, Value::MakeInt8(1), Value::MakeInt8(2),
+          GraphDirection::OUT, std::nullopt, af);
+      ASSERT_TRUE(cn_res.ok()) << cn_res.status().message();
+      DataChunk chunk;
+      const std::vector<LogicalType> cn_types = {LogicalType{TypeId::INT8}};
+      chunk.Initialize(cn_types, kStandardVectorSize);
+      auto has = cn_res.value()->NextChunk(&chunk);
+      ASSERT_TRUE(has.ok());
+      EXPECT_FALSE(has.value());
+
+      auto cn_null = ectx.state.graph_provider->OpenCommonNeighbors(
+          bind_data, Value::Null(TypeId::INT8), Value::MakeInt8(2),
+          GraphDirection::OUT, std::nullopt, af);
+      ASSERT_TRUE(cn_null.ok());
+      auto has_null = cn_null.value()->NextChunk(&chunk);
+      ASSERT_TRUE(has_null.ok());
+      EXPECT_FALSE(has_null.value());
+    }
+
+    {
+      auto j_same = ectx.state.graph_provider->EvalJaccard(
+          "idx_edges_g", Value::MakeInt8(1), Value::MakeInt8(1),
+          GraphDirection::OUT, std::nullopt, af);
+      ASSERT_TRUE(j_same.ok()) << j_same.status().message();
+      ASSERT_TRUE(j_same.value().has_value());
+      EXPECT_DOUBLE_EQ(*j_same.value(), 1.0);
+
+      auto j_null = ectx.state.graph_provider->EvalJaccard(
+          "idx_edges_g", Value::MakeInt8(1), Value::Null(TypeId::INT8),
+          GraphDirection::OUT, std::nullopt, af);
+      ASSERT_TRUE(j_null.ok());
+      EXPECT_FALSE(j_null.value().has_value());
+
+      auto j_missing = ectx.state.graph_provider->EvalJaccard(
+          "idx_edges_g", Value::MakeInt8(999), Value::MakeInt8(1),
+          GraphDirection::OUT, std::nullopt, af);
+      ASSERT_TRUE(j_missing.ok());
+      ASSERT_TRUE(j_missing.value().has_value());
+      EXPECT_DOUBLE_EQ(*j_missing.value(), 0.0);
+    }
+
+    // Verify `GraphPageRank` and `GraphWcc` directly honor `GraphExecContext::activity`
+    // cancellation via unified `GraphOpGuard`.
+    {
+      auto gidx_direct = mgr.GetIndex(meta.index_id);
+      ASSERT_NE(gidx_direct, nullptr);
+      auto view_opt = gidx_direct->PinReadView(txn->read_ts());
+      ASSERT_TRUE(view_opt.has_value());
+
+      SessionActivity cancel_act(/*pid=*/2);
+      cancel_act.BeginStatementExecution(/*statement_timeout_ms=*/0);
+      cancel_act.RequestCancel();
+
+      GraphExecContext gctx;
+      gctx.memory_pool = &analytics_pool;
+      gctx.activity = &cancel_act;
+
+      auto pr_c = GraphPageRank(*view_opt, 0.85, 20, 1e-6, false, gctx);
+      ASSERT_FALSE(pr_c.ok());
+      EXPECT_EQ(pr_c.status().sql_state(), SqlState::QUERY_CANCELED);
+
+      auto wcc_c = GraphWcc(*view_opt, gctx);
+      ASSERT_FALSE(wcc_c.ok());
+      EXPECT_EQ(wcc_c.status().sql_state(), SqlState::QUERY_CANCELED);
+      cancel_act.EndStatementExecution();
+    }
 
     txn_mgr->Abort(txn.get());
   }

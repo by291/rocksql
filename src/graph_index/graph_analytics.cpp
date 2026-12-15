@@ -14,66 +14,15 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "graph_index/graph_op_guard_internal.hpp"
 #include "runtime/memory_pool.hpp"
-#include "runtime/workload_budget.hpp"
 
 namespace rocksql {
 
 namespace {
 
-inline constexpr uint64_t kCoopCheckStride = 4096u;
-
-struct AnalyticsGuard {
-  const GraphExecContext& ctx;
-  uint64_t ops_since_check = 0;
-  int64_t last_clock_ns = 0;
-  uint32_t chunk_counter = 0;
-
-  explicit AnalyticsGuard(const GraphExecContext& exec_ctx) noexcept
-      : ctx(exec_ctx) {}
-
-  [[nodiscard]] Status CheckImmediate() const {
-    if (ctx.cancel_flag != nullptr &&
-        ctx.cancel_flag->load(std::memory_order_relaxed)) {
-      return Status::Error(SqlState::QUERY_CANCELED,
-                           "graph analytics query canceled");
-    }
-    return Status::Ok();
-  }
-
-  [[nodiscard]] Status Step(uint64_t delta = 1u) {
-    ops_since_check += delta;
-    if (ops_since_check < kCoopCheckStride) {
-      return Status::Ok();
-    }
-    const uint64_t batch = ops_since_check;
-    ops_since_check = 0;
-    if (ctx.cancel_flag != nullptr &&
-        ctx.cancel_flag->load(std::memory_order_relaxed)) {
-      return Status::Error(SqlState::QUERY_CANCELED,
-                           "graph analytics query canceled");
-    }
-    if (ctx.budget != nullptr) {
-      ctx.budget->OnBatchCheckpoint(batch, /*spilled_now=*/false,
-                                    &last_clock_ns, &chunk_counter);
-    }
-    return Status::Ok();
-  }
-};
-
-[[nodiscard]] Status ReserveOrOom(TrackedReservation* res, uint64_t bytes,
-                                  std::string_view op_name) {
-  if (bytes == 0u || res == nullptr) {
-    return Status::Ok();
-  }
-  Status st = res->TryAdd(bytes);
-  if (!st.ok()) {
-    return Status::Errorf(SqlState::OUT_OF_MEMORY,
-                          "{}: memory budget exceeded while reserving {} bytes",
-                          op_name, bytes);
-  }
-  return Status::Ok();
-}
+using graph_detail::GraphOpGuard;
+using graph_detail::ReserveOrOom;
 
 [[nodiscard]] Status ValidatePairInputs(const GraphReadView& view,
                                         GraphNodeKeyView key_a,
@@ -107,7 +56,7 @@ struct AnalyticsGuard {
 // with full `OperatorMemoryPool` tracking.
 [[nodiscard]] Status CollectDistinctNeighbors(
     const GraphReadView& view, GraphVid u, GraphDirection dir,
-    const GraphLabelFilter& filter, AnalyticsGuard* guard,
+    const GraphLabelFilter& filter, GraphOpGuard* guard,
     TrackedReservation* res, std::vector<GraphVid>* out,
     GraphTraversalCounters* counters, std::string_view op_name) {
   out->clear();
@@ -163,7 +112,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
                          "graph_pagerank: tolerance must be >= 0.0");
   }
 
-  AnalyticsGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   Status st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -348,7 +297,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
 
 Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
                                           const GraphExecContext& ctx) {
-  AnalyticsGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   Status st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -477,7 +426,7 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
     return st;
   }
 
-  AnalyticsGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;
@@ -577,7 +526,7 @@ Result<double> GraphJaccard(const GraphReadView& view, GraphNodeKeyView key_a,
     return st;
   }
 
-  AnalyticsGuard guard(ctx);
+  GraphOpGuard guard(ctx);
   st = guard.CheckImmediate();
   if (!st.ok()) {
     return st;

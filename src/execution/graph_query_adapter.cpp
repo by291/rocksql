@@ -86,19 +86,26 @@ namespace {
 // into `EXPLAIN (ANALYZE, BUFFERS)` (`OperatorTelemetry::custom_note`).
 [[nodiscard]] std::string FormatGraphTelemetryNote(
     std::string_view index_name, bool used_ephemeral_fallback,
-    const GraphTraversalCounters& c) {
+    const GraphTraversalCounters& c, uint64_t ephemeral_peak_bytes = 0) {
+  std::string out;
   if (used_ephemeral_fallback) {
-    return fmt::format(
+    out = fmt::format(
         "index={}, fallback=ephemeral_mvcc, visited_nodes={}, "
         "expanded_edges={}, csr_hits={}, delta_hits={}, ryow_edges={}",
         index_name, c.visited_nodes, c.expanded_edges, c.csr_hits, c.delta_hits,
         c.ryow_edges);
+  } else {
+    out = fmt::format(
+        "index={}, visited_nodes={}, expanded_edges={}, csr_hits={}, "
+        "delta_hits={}, ryow_edges={}",
+        index_name, c.visited_nodes, c.expanded_edges, c.csr_hits, c.delta_hits,
+        c.ryow_edges);
   }
-  return fmt::format(
-      "index={}, visited_nodes={}, expanded_edges={}, csr_hits={}, "
-      "delta_hits={}, ryow_edges={}",
-      index_name, c.visited_nodes, c.expanded_edges, c.csr_hits, c.delta_hits,
-      c.ryow_edges);
+  if (ephemeral_peak_bytes > 0u) {
+    fmt::format_to(std::back_inserter(out), ", ephemeral_bytes={}",
+                   ephemeral_peak_bytes);
+  }
+  return out;
 }
 
 // One immutable pinned graph snapshot cached per `index_id` for the duration
@@ -394,6 +401,171 @@ class GraphDijkstraCursor final : public GraphTableFuncState {
   size_t cursor_ = 0;
 };
 
+// Streaming cursor for `graph_pagerank` emitting `(node_id <NodeT>, score
+// FLOAT8)` in `kStandardVectorSize`-row batches.
+class GraphPageRankCursor final : public GraphTableFuncState {
+ public:
+  GraphPageRankCursor(std::string index_name, bool used_ephemeral_fallback,
+                      uint64_t ephemeral_peak_bytes,
+                      std::vector<GraphPageRankRow> rows,
+                      GraphTraversalCounters counters,
+                      const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_node = chunk->data(0);
+    Vector& c_score = chunk->data(1);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphPageRankRow& r = rows_[cursor_ + i];
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_score.SetValue(i, Value::MakeFloat8(r.score));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_, ephemeral_peak_bytes_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_peak_bytes_ = 0;
+  std::vector<GraphPageRankRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+// Streaming cursor for `graph_wcc` emitting `(node_id <NodeT>, component_id
+// <NodeT>)` in `kStandardVectorSize`-row batches.
+class GraphWccCursor final : public GraphTableFuncState {
+ public:
+  GraphWccCursor(std::string index_name, bool used_ephemeral_fallback,
+                 uint64_t ephemeral_peak_bytes, std::vector<GraphWccRow> rows,
+                 GraphTraversalCounters counters,
+                 const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_node = chunk->data(0);
+    Vector& c_comp = chunk->data(1);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphWccRow& r = rows_[cursor_ + i];
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_comp.SetValue(i, GraphNodeKeyToSqlValue(r.component_id.AsView()));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_, ephemeral_peak_bytes_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_peak_bytes_ = 0;
+  std::vector<GraphWccRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+// Streaming cursor for `graph_common_neighbors` emitting `(node_id <NodeT>)`
+// in deterministic ascending order.
+class GraphCommonNeighborsCursor final : public GraphTableFuncState {
+ public:
+  GraphCommonNeighborsCursor(std::string index_name,
+                             bool used_ephemeral_fallback,
+                             uint64_t ephemeral_peak_bytes,
+                             std::vector<GraphNodeKey> rows,
+                             GraphTraversalCounters counters,
+                             const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_node = chunk->data(0);
+
+    for (size_t i = 0; i < n; ++i) {
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(rows_[cursor_ + i].AsView()));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_, ephemeral_peak_bytes_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_peak_bytes_ = 0;
+  std::vector<GraphNodeKey> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
 // -----------------------------------------------------------------------------
 // Statement-Scoped `ExecGraphQueryAdapter`
 // -----------------------------------------------------------------------------
@@ -638,7 +810,121 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
         std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
-  // --- Scalar Traversal Evaluators -------------------------------------------
+  // --- Table-Valued Analytics Cursors ----------------------------------------
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenPageRank(
+      const GraphTableFuncBindData& bind, double damping, int32_t max_iters,
+      double tolerance, bool weighted, const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/false, &counters);
+
+    auto rows_res = GraphPageRank(*pinned->view, damping, max_iters, tolerance,
+                                  weighted, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphPageRankCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
+        EffectiveActivity(ctx));
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenWcc(
+      const GraphTableFuncBindData& bind, const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/false, &counters);
+
+    auto rows_res = GraphWcc(*pinned->view, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphWccCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
+        EffectiveActivity(ctx));
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>>
+  OpenCommonNeighbors(const GraphTableFuncBindData& bind, const Value& node_a,
+                      const Value& node_b, GraphDirection dir,
+                      std::optional<std::string_view> label,
+                      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (node_a.IsNull() || node_b.IsNull()) {
+      return std::make_unique<EmptyGraphCursor>(
+          pinned->index_name, pinned->used_ephemeral_fallback);
+    }
+
+    auto key_a = GraphNodeKeyFromSqlValue(node_a, pinned->schema.key_kind);
+    if (!key_a.ok()) {
+      return key_a.status();
+    }
+    auto key_b = GraphNodeKeyFromSqlValue(node_b, pinned->schema.key_kind);
+    if (!key_b.ok()) {
+      return key_b.status();
+    }
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/false, &counters);
+
+    auto rows_res =
+        GraphCommonNeighbors(*pinned->view, key_a.value().AsView(),
+                             key_b.value().AsView(), dir, label, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphCommonNeighborsCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
+        EffectiveActivity(ctx));
+  }
+
+  // --- Scalar Traversal & Analytics Evaluators -------------------------------
 
   [[nodiscard]] Result<std::optional<int64_t>> EvalDegree(
       std::string_view raw_index_name, const Value& node_id, GraphDirection dir,
@@ -730,6 +1016,49 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       return reach.status();
     }
     return std::optional<bool>{reach.value()};
+  }
+
+  [[nodiscard]] Result<std::optional<double>> EvalJaccard(
+      std::string_view raw_index_name, const Value& node_a, const Value& node_b,
+      GraphDirection dir, std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (node_a.IsNull() || node_b.IsNull()) {
+      return std::optional<double>{std::nullopt};
+    }
+
+    auto key_a = GraphNodeKeyFromSqlValue(node_a, pinned->schema.key_kind);
+    if (!key_a.ok()) {
+      return key_a.status();
+    }
+    auto key_b = GraphNodeKeyFromSqlValue(node_b, pinned->schema.key_kind);
+    if (!key_b.ok()) {
+      return key_b.status();
+    }
+
+    OperatorMemoryPool scalar_pool = MakeScopedOperatorPool();
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &scalar_pool, /*materialize_path=*/false, /*counters=*/nullptr);
+
+    auto score = GraphJaccard(*pinned->view, key_a.value().AsView(),
+                              key_b.value().AsView(), dir, label, gctx);
+    if (!score.ok()) {
+      return score.status();
+    }
+    return std::optional<double>{score.value()};
   }
 
   [[nodiscard]] GraphProviderCacheStats GetCacheStats()
@@ -1166,6 +1495,12 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       return Status::Errorf(SqlState::OUT_OF_MEMORY,
                             "graph index \"{}\" could not be reloaded within "
                             "graph_index_memory_budget_bytes",
+                            entry.index_name);
+    }
+    if (cur->state() == SidecarResidencyState::FAILED) {
+      return Status::Errorf(SqlState::QUERY_CANCELED,
+                            "graph index \"{}\" is unavailable (residency "
+                            "state=FAILED); rebuild or drop the index",
                             entry.index_name);
     }
     return Status::Errorf(SqlState::QUERY_CANCELED,
