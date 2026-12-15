@@ -598,6 +598,7 @@ if(BUILD_TESTING)
   #            (links strictly `rocksql_storage` — zero frontend/exec/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_storage_txn_tests
+    tests/unit/atomic_file_test.cpp
     tests/unit/common_test.cpp
     tests/unit/common_utils_test.cpp
     tests/unit/cooperative_scheduler_test.cpp

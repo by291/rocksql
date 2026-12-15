@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -198,6 +199,133 @@ Status WriteFileAtomically(const fs::path& dest_path, std::string_view bytes) {
   }
 
   return FsyncDirectory(parent_dir);
+}
+
+size_t SweepTempFiles(const fs::path& dir_path) noexcept {
+  if (dir_path.empty()) {
+    return 0u;
+  }
+
+  std::error_code ec;
+  if (!fs::exists(dir_path, ec) || ec || !fs::is_directory(dir_path, ec) ||
+      ec) {
+    return 0u;
+  }
+
+  size_t removed = 0;
+  fs::directory_iterator it(dir_path, ec);
+  if (ec) {
+    return 0u;
+  }
+
+  for (; it != fs::directory_iterator(); it.increment(ec)) {
+    if (ec) {
+      break;
+    }
+
+    const fs::directory_entry& entry = *it;
+    std::error_code entry_ec;
+    if (entry.is_symlink(entry_ec) || entry_ec) {
+      continue;
+    }
+    if (!entry.is_regular_file(entry_ec) || entry_ec) {
+      continue;
+    }
+
+    const std::string fname = entry.path().filename().string();
+    if (fname.find(".tmp") == std::string::npos) {
+      continue;
+    }
+
+    std::error_code rm_ec;
+    if (fs::remove(entry.path(), rm_ec) && !rm_ec) {
+      ++removed;
+    }
+  }
+
+  if (removed > 0u) {
+    (void)FsyncDirectory(dir_path);
+  }
+  return removed;
+}
+
+size_t SweepOrphanPrefixDirs(
+    const fs::path& root_dir, std::string_view prefix,
+    const std::function<bool(uint64_t)>& is_live_id) noexcept {
+  if (root_dir.empty() || prefix.empty() || !is_live_id) {
+    return 0u;
+  }
+
+  std::error_code ec;
+  if (!fs::exists(root_dir, ec) || ec || !fs::is_directory(root_dir, ec) ||
+      ec) {
+    return 0u;
+  }
+
+  size_t removed = 0;
+  fs::directory_iterator it(root_dir, ec);
+  if (ec) {
+    return 0u;
+  }
+
+  for (; it != fs::directory_iterator(); it.increment(ec)) {
+    if (ec) {
+      break;
+    }
+
+    const fs::directory_entry& entry = *it;
+    std::error_code entry_ec;
+    if (entry.is_symlink(entry_ec) || entry_ec) {
+      // Never follow or delete symlinks when sweeping artifact roots.
+      continue;
+    }
+
+    const std::string fname = entry.path().filename().string();
+    if (fname.find(".tmp") != std::string::npos) {
+      std::error_code rm_ec;
+      const std::uintmax_t n = fs::remove_all(entry.path(), rm_ec);
+      if (!rm_ec && n > 0u) {
+        ++removed;
+      }
+      continue;
+    }
+
+    if (!entry.is_directory(entry_ec) || entry_ec) {
+      continue;
+    }
+
+    const std::string_view sv(fname);
+    if (!sv.starts_with(prefix)) {
+      continue;
+    }
+
+    const std::string_view suffix = sv.substr(prefix.size());
+    if (suffix.empty() || suffix.front() < '0' || suffix.front() > '9') {
+      continue;
+    }
+
+    uint64_t parsed_id = 0;
+    const auto [ptr, parse_ec] =
+        std::from_chars(suffix.data(), suffix.data() + suffix.size(), parsed_id);
+    if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+      continue;
+    }
+
+    if (is_live_id(parsed_id)) {
+      continue;
+    }
+
+    std::error_code rm_ec;
+    const std::uintmax_t n = fs::remove_all(entry.path(), rm_ec);
+    if (!rm_ec && n > 0u) {
+      ++removed;
+    }
+  }
+
+  if (removed > 0u) {
+    (void)FsyncDirectory(root_dir);
+  }
+  return removed;
 }
 
 }  // namespace rocksql::atomic_file
