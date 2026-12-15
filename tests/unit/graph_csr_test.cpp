@@ -111,10 +111,12 @@ TEST(GraphCsrTest, EnumsAndNodeKeyCanonicalOrdering) {
 
 TEST(GraphCsrTest, NodeDictImmutableAndMutableTextPointerStability) {
   // Immutable sorted INT64 dictionary deduplicates and assigns canonical vids.
-  auto i_dict = GraphNodeDict::BuildImmutableSorted(
+  auto i_dict_res = GraphNodeDict::BuildImmutableSorted(
       GraphNodeKeyKind::INT64,
       {GraphNodeKey::Int64(30), GraphNodeKey::Int64(10),
        GraphNodeKey::Int64(20), GraphNodeKey::Int64(10)});
+  ASSERT_TRUE(i_dict_res.ok());
+  const GraphNodeDict& i_dict = i_dict_res.value();
   ASSERT_EQ(i_dict.size(), 3u);
   EXPECT_TRUE(i_dict.is_immutable());
   EXPECT_EQ(i_dict.Find(GraphNodeKeyView::Int64(10)), 0u);
@@ -126,18 +128,22 @@ TEST(GraphCsrTest, NodeDictImmutableAndMutableTextPointerStability) {
   // Immutable sorted UUID dictionary.
   const PgUuid u1 = MakeTestUuid(0x00, 0x05);
   const PgUuid u2 = MakeTestUuid(0xFF, 0x01);
-  auto u_dict = GraphNodeDict::BuildImmutableSorted(
+  auto u_dict_res = GraphNodeDict::BuildImmutableSorted(
       GraphNodeKeyKind::UUID, {GraphNodeKey::Uuid(u2), GraphNodeKey::Uuid(u1)});
+  ASSERT_TRUE(u_dict_res.ok());
+  const GraphNodeDict& u_dict = u_dict_res.value();
   ASSERT_EQ(u_dict.size(), 2u);
   EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(u1)), 0u);
   EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(u2)), 1u);
   EXPECT_EQ(u_dict.Resolve(0u), GraphNodeKeyView::Uuid(u1));
 
   // Immutable sorted TEXT dictionary.
-  auto t_dict = GraphNodeDict::BuildImmutableSorted(
+  auto t_dict_res = GraphNodeDict::BuildImmutableSorted(
       GraphNodeKeyKind::TEXT,
       {GraphNodeKey::Text("charlie"), GraphNodeKey::Text("alice"),
        GraphNodeKey::Text("bob")});
+  ASSERT_TRUE(t_dict_res.ok());
+  const GraphNodeDict& t_dict = t_dict_res.value();
   ASSERT_EQ(t_dict.size(), 3u);
   EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("alice")), 0u);
   EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("bob")), 1u);
@@ -188,7 +194,9 @@ TEST(GraphCsrTest, LabelDictNullSentinelAndRoundTrip) {
   EXPECT_EQ(dict.LabelOf(2u), std::optional<std::string_view>("WORKS_AT"));
   EXPECT_EQ(dict.LabelOf(99u), std::nullopt);
 
-  auto imm = GraphLabelDict::BuildImmutableSorted({"Z", "A", "A", "M"});
+  auto imm_res = GraphLabelDict::BuildImmutableSorted({"Z", "A", "A", "M"});
+  ASSERT_TRUE(imm_res.ok());
+  const GraphLabelDict& imm = imm_res.value();
   EXPECT_EQ(imm.size(), 3u);
   EXPECT_EQ(imm.Find("A"), 1u);
   EXPECT_EQ(imm.Find("M"), 2u);
@@ -843,6 +851,139 @@ TEST(GraphCsrTest, ReadViewDirectedBothSelfLoopDeduplicationAndCleanFastPath) {
   GraphReadView v_old(base, nullptr, nullptr, nullptr, /*read_ts=*/4);
   EXPECT_FALSE(v_old.IsCleanDenseSegment());
   EXPECT_EQ(v_old.Degree(v1, GraphDirection::OUT, no_filter), 0u);
+}
+
+TEST(GraphCsrTest, PruneAtOrBelowPreservesPostCompactDeleteBeforeReinsert) {
+  // Regression for MVCC tombstone loss:
+  //   base e1 [10, INF) -> ApplyDelete(28) -> ApplyPut(30, 1->9)
+  //   -> Compact(compact_ts=25, safe_gc_ts=15) -> PruneAtOrBelow(25)
+  // Snapshots at read_ts=27 see (1->2), [28, 30) see NOTHING (not zombie 1->2!),
+  // and >=30 see (1->9).
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
+  GraphSegmentBuilder b(schema);
+  ASSERT_TRUE(
+      b.AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                 std::nullopt, 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg0 = b.Build();
+  ASSERT_TRUE(seg0.ok());
+  auto base0 = std::make_shared<GraphSegment>(std::move(seg0.value()));
+
+  GraphDeltaStore delta(schema, base0.get());
+  ASSERT_TRUE(delta.ApplyDelete("e1", 28).ok());
+  ASSERT_TRUE(delta
+                  .ApplyPut("e1", 30, GraphNodeKeyView::Int64(1),
+                            GraphNodeKeyView::Int64(9), 1.0, std::nullopt)
+                  .ok());
+
+  auto tombs0 = delta.BuildTombstoneSnapshot();
+  auto compacted =
+      CompactGraphSegment(*base0, tombs0.get(), &delta, /*compact_ts=*/25,
+                          /*safe_gc_ts=*/15);
+  ASSERT_TRUE(compacted.ok()) << compacted.status().message();
+  auto base1 = std::make_shared<GraphSegment>(std::move(compacted.value()));
+
+  delta.PruneAtOrBelow(/*compact_ts=*/25, base1.get());
+  auto snap1 = delta.BuildSnapshot();
+  auto tombs1 = delta.BuildTombstoneSnapshot();
+
+  auto out_neighbors_at = [&](uint64_t read_ts) -> std::vector<int64_t> {
+    GraphReadView view(base1, tombs1, snap1, nullptr, read_ts);
+    const auto u = view.LookupNode(GraphNodeKeyView::Int64(1));
+    if (!u.has_value()) {
+      return {};
+    }
+    const auto no_lbl = view.PrepareLabelFilter(std::nullopt);
+    std::vector<int64_t> nbs;
+    view.ForEachNeighbor(
+        *u, GraphDirection::OUT, no_lbl, [&](const GraphNeighborEdge& e) {
+          nbs.push_back(view.ResolveNode(e.neighbor).as_int64());
+          return true;
+        });
+    return nbs;
+  };
+
+  EXPECT_EQ(out_neighbors_at(27), (std::vector<int64_t>{2}));
+  EXPECT_TRUE(out_neighbors_at(28).empty());
+  EXPECT_TRUE(out_neighbors_at(29).empty());
+  EXPECT_EQ(out_neighbors_at(30), (std::vector<int64_t>{9}));
+
+  // Also verify CompactGraphSegment clamps `safe_gc_ts > compact_ts` so passing
+  // `UINT64_MAX` does NOT purge live edges.
+  auto clamped =
+      CompactGraphSegment(*base1, tombs1.get(), &delta, /*compact_ts=*/25,
+                          /*safe_gc_ts=*/std::numeric_limits<uint64_t>::max());
+  ASSERT_TRUE(clamped.ok());
+  EXPECT_EQ(clamped.value().live_edge_count(), 1u);
+}
+
+TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
+  // 1. Duplicate live logical_pk rejected in FromRawParts / Builder.
+  {
+    GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
+    GraphSegmentBuilder b(schema);
+    ASSERT_TRUE(
+        b.AddEdge({"dup", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                   std::nullopt, 1, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    ASSERT_TRUE(
+        b.AddEdge({"dup", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 1.0,
+                   std::nullopt, 2, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    auto res = b.Build();
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 2. Mutable node_dict rejected by FromRawParts.
+  {
+    GraphSegmentRawParts parts;
+    parts.schema =
+        GraphSchemaConfig{GraphNodeKeyKind::INT64, true, false, false};
+    parts.node_dict = GraphNodeDict(GraphNodeKeyKind::INT64, 0);  // mutable!
+    parts.label_dict = GraphLabelDict();                          // mutable!
+    parts.out_offsets = {0};
+    parts.in_offsets = {0};
+    parts.pk_offsets = {0};
+    auto res = GraphSegment::FromRawParts(std::move(parts));
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 3. Non-zero reserved header byte [17..23] rejected in LoadSegmentFromFile.
+  {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / "rocksql_graph_reserved_hdr_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
+    GraphSegmentBuilder b(schema);
+    ASSERT_TRUE(
+        b.AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                   std::nullopt, 1, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    auto seg = b.Build();
+    ASSERT_TRUE(seg.ok());
+    const fs::path p = graph_format::SegmentFilePath(tmp_dir, 1);
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(p, seg.value(), 1, 1).ok());
+
+    std::string raw;
+    ASSERT_TRUE(atomic_file::ReadEntireFile(p, &raw).ok());
+    raw[20] = 0x01;  // Non-zero reserved byte.
+    const uint64_t crc =
+        XXH3_64bits(raw.data(), raw.size() - graph_format::kSegmentFooterBytes);
+    std::memcpy(raw.data() + raw.size() - graph_format::kSegmentFooterBytes,
+                &crc, sizeof(crc));
+    ASSERT_TRUE(atomic_file::WriteFileAtomically(p, raw).ok());
+
+    auto loaded = graph_format::LoadSegmentFromFile(p);
+    ASSERT_FALSE(loaded.ok());
+    EXPECT_EQ(loaded.status().sql_state(), SqlState::INTERNAL_ERROR);
+    fs::remove_all(tmp_dir, ec);
+  }
 }
 
 }  // namespace

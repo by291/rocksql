@@ -64,7 +64,7 @@ GraphNodeDict::GraphNodeDict(GraphNodeKeyKind kind,
                              GraphVid base_vid_offset) noexcept
     : key_kind_(kind), base_vid_offset_(base_vid_offset) {}
 
-GraphNodeDict GraphNodeDict::BuildImmutableSorted(
+Result<GraphNodeDict> GraphNodeDict::BuildImmutableSorted(
     GraphNodeKeyKind kind, std::vector<GraphNodeKey> keys) {
   GraphNodeDict dict(kind, /*base_vid_offset=*/0);
   dict.immutable_ = true;
@@ -81,6 +81,11 @@ GraphNodeDict GraphNodeDict::BuildImmutableSorted(
               return CompareGraphNodeKeys(a.AsView(), b.AsView()) < 0;
             });
   keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+  if (keys.size() >= static_cast<size_t>(kInvalidGraphVid)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "GraphNodeDict: node count exceeds uint32_t limit");
+  }
 
   dict.count_ = static_cast<uint32_t>(keys.size());
 
@@ -102,12 +107,18 @@ GraphNodeDict GraphNodeDict::BuildImmutableSorted(
     }
 
     case GraphNodeKeyKind::TEXT: {
-      size_t total_chars = 0;
+      uint64_t total_chars = 0;
       for (const auto& k : keys) {
-        total_chars += k.as_text().size();
+        total_chars += static_cast<uint64_t>(k.as_text().size());
+        if (total_chars >
+            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "GraphNodeDict: TEXT node arena exceeds 4 GiB uint32_t limit");
+        }
       }
       dict.imm_text_offsets_.reserve(keys.size() + 1);
-      dict.imm_text_arena_.reserve(total_chars);
+      dict.imm_text_arena_.reserve(static_cast<size_t>(total_chars));
       dict.imm_text_offsets_.push_back(0u);
       for (const auto& k : keys) {
         const std::string& s = k.as_text();
@@ -347,7 +358,7 @@ uint64_t GraphNodeDict::EstimatedMemoryBytes() const noexcept {
 // GraphLabelDict
 // -----------------------------------------------------------------------------
 
-GraphLabelDict GraphLabelDict::BuildImmutableSorted(
+Result<GraphLabelDict> GraphLabelDict::BuildImmutableSorted(
     std::vector<std::string> labels) {
   GraphLabelDict dict;
   dict.immutable_ = true;
@@ -360,14 +371,25 @@ GraphLabelDict GraphLabelDict::BuildImmutableSorted(
   std::sort(labels.begin(), labels.end());
   labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
 
+  if (labels.size() > static_cast<size_t>(kMaxGraphLabelId)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "GraphLabelDict: label count exceeds 30-bit limit");
+  }
+
   dict.count_ = static_cast<uint32_t>(labels.size());
-  size_t total_chars = 0;
+  uint64_t total_chars = 0;
   for (const auto& s : labels) {
-    total_chars += s.size();
+    total_chars += static_cast<uint64_t>(s.size());
+    if (total_chars >
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "GraphLabelDict: label arena exceeds 4 GiB uint32_t limit");
+    }
   }
 
   dict.imm_offsets_.reserve(labels.size() + 1);
-  dict.imm_arena_.reserve(total_chars);
+  dict.imm_arena_.reserve(static_cast<size_t>(total_chars));
   dict.imm_offsets_.push_back(0u);
   for (const auto& s : labels) {
     dict.imm_arena_.insert(dict.imm_arena_.end(), s.begin(), s.end());

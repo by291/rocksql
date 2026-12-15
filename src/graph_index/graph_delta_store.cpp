@@ -283,8 +283,28 @@ GraphDeltaStore::BuildTombstoneSnapshot() const {
 
 void GraphDeltaStore::PruneAtOrBelow(uint64_t compact_ts,
                                      const GraphSegment* new_base_segment) {
+  // Snapshot any post-compact base tombstones (`delete_ts > compact_ts`)
+  // BEFORE clearing `base_tombstones_` or overwriting `base_segment_`. Without
+  // this step, a sequence `base(10) -> Delete(28) -> Put(30)` compacted at
+  // `compact_ts = 25` would lose `28` and re-anchor tombstone `30`, exposing a
+  // phantom zombie edge for snapshots in `[28, 30)`.
+  std::vector<std::pair<std::string, uint64_t>> preserved_base_tombstones;
+  if (base_segment_ != nullptr && !base_tombstones_.empty()) {
+    preserved_base_tombstones.reserve(base_tombstones_.size());
+    for (const auto& [eid, dts] : base_tombstones_) {
+      if (dts > compact_ts) {
+        preserved_base_tombstones.emplace_back(
+            std::string(base_segment_->LogicalPkOf(eid)), dts);
+      }
+    }
+  }
+
   base_segment_ = new_base_segment;
   base_tombstones_.clear();
+
+  for (const auto& [pk, dts] : preserved_base_tombstones) {
+    MarkBaseEdgeTombstone(pk, dts);
+  }
 
   // Retain only delta versions strictly newer than `compact_ts`; any version
   // created at or before `compact_ts` whose `delete_ts > compact_ts` is already
@@ -532,6 +552,13 @@ uint64_t GraphRyowOverlay::EstimatedMemoryBytes() const noexcept {
 Result<GraphSegment> CompactGraphSegment(
     const GraphSegment& base, const GraphTombstoneMap* base_tombstones,
     const GraphDeltaStore* delta, uint64_t compact_ts, uint64_t safe_gc_ts) {
+  // Clamp `safe_gc_ts` to `compact_ts` so a caller passing `safe_gc_ts >
+  // compact_ts` (e.g. `UINT64_MAX`) can never purge live edges promoted to
+  // `kLiveDeleteTs` at `compact_ts`.
+  if (safe_gc_ts > compact_ts) {
+    safe_gc_ts = compact_ts;
+  }
+
   const GraphSchemaConfig& schema = base.schema();
   GraphSegmentBuilder builder(schema);
 

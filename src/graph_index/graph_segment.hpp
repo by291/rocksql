@@ -208,7 +208,7 @@ class GraphSegment {
   }
 
  private:
-  void RebuildPkMapsAndStats();
+  [[nodiscard]] Status RebuildPkMapsAndStats();
 
   GraphSchemaConfig schema_{};
   GraphNodeDict node_dict_{};

@@ -31,6 +31,10 @@ GraphReadView::GraphReadView(
   const uint32_t ryow_nodes =
       (ryow_ != nullptr) ? ryow_->extra_nodes().size() : 0u;
   delta_node_end_ = base_node_count_ + delta_nodes;
+  // RYOW overlays MUST be constructed against the same `(base_, delta_)` pair
+  // so their extra `vid` range starts contiguously at `delta_node_end_`.
+  assert(ryow_ == nullptr ||
+         ryow_->extra_nodes().base_vid_offset() == delta_node_end_);
   max_vid_exclusive_ = delta_node_end_ + ryow_nodes;
 
   const bool no_tombstones = (tombstones_ == nullptr || tombstones_->empty());

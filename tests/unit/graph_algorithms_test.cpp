@@ -523,6 +523,21 @@ TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
     ASSERT_FALSE(pr_oom.ok());
     EXPECT_EQ(pr_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
     EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    // Dijkstra output path reconstruction (`rev_path` + `out`) must also be
+    // governed by `OperatorMemoryPool`: give enough budget for the search
+    // states + heap (~150 KiB on 2,000 nodes) so search finishes, yet strictly
+    // below states + heap + 2,000-step `out` vector!
+    OperatorMemoryPool dijk_pool(&root, /*work_mem_bytes=*/180ULL * 1024,
+                                 /*is_spillable=*/false);
+    GraphExecContext dijk_ctx;
+    dijk_ctx.memory_pool = &dijk_pool;
+    auto dijk_oom = GraphDijkstra(view, GraphNodeKeyView::Int64(0),
+                                  GraphNodeKeyView::Int64(1999), std::nullopt,
+                                  GraphDirection::OUT, std::nullopt, dijk_ctx);
+    ASSERT_FALSE(dijk_oom.ok());
+    EXPECT_EQ(dijk_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
   }
 
   // (b) `max_visited_nodes = 50` stops BFS with 53200 OUT_OF_MEMORY.

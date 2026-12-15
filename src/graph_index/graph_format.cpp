@@ -496,6 +496,13 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
 
   const uint32_t flags = ReadU32LE(bytes + 12);
   const uint8_t key_kind_raw = bytes[16];
+  for (size_t i = 17; i < 24; ++i) {
+    if (bytes[i] != 0u) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "graph_format: non-zero reserved header byte at offset {}", i);
+    }
+  }
   auto schema_res = DecodeSchema(flags, key_kind_raw);
   if (!schema_res.ok()) {
     return schema_res.status();
@@ -777,6 +784,13 @@ Result<GraphIndexManifest> LoadManifest(
                           version, path.string());
   }
 
+  for (size_t i = 17; i < 24; ++i) {
+    if (bytes[i] != 0u) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "graph_format: non-zero reserved manifest byte at offset {}", i);
+    }
+  }
   auto schema_res = DecodeSchema(ReadU32LE(bytes + 12), bytes[16]);
   if (!schema_res.ok()) {
     return schema_res.status();

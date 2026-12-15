@@ -85,7 +85,8 @@ class GraphNodeDict {
 
   // Builds a compact, immutable dictionary by deduplicating `keys` and sorting
   // them in canonical ascending `CompareGraphNodeKeys` order (`vid = 0..N-1`).
-  [[nodiscard]] static GraphNodeDict BuildImmutableSorted(
+  // Rejects `uint32_t` node-count or 4 GiB text-arena overflow cleanly.
+  [[nodiscard]] static Result<GraphNodeDict> BuildImmutableSorted(
       GraphNodeKeyKind kind, std::vector<GraphNodeKey> keys);
 
   // Reconstructs an immutable `INT64` dictionary from deserialized arrays.
@@ -184,8 +185,9 @@ class GraphLabelDict {
   GraphLabelDict& operator=(GraphLabelDict&&) noexcept = default;
 
   // Builds a compact, immutable dictionary by deduplicating and sorting
-  // `labels` lexicographically (`1 .. N`).
-  [[nodiscard]] static GraphLabelDict BuildImmutableSorted(
+  // `labels` lexicographically (`1 .. N`). Rejects 30-bit label-count or
+  // 4 GiB text-arena overflow cleanly.
+  [[nodiscard]] static Result<GraphLabelDict> BuildImmutableSorted(
       std::vector<std::string> labels);
 
   // Reconstructs an immutable label dictionary from deserialized arena arrays

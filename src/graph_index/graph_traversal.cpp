@@ -944,10 +944,20 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   std::vector<GraphVid> rev_path;
   GraphVid cur = *dst_vid;
   while (cur != kInvalidGraphVid) {
+    st = ReserveOrOom(&res, sizeof(GraphVid), "graph_dijkstra");
+    if (!st.ok()) {
+      return st;
+    }
     rev_path.push_back(cur);
     cur = states.at(cur).parent;
   }
   std::reverse(rev_path.begin(), rev_path.end());
+
+  st = ReserveOrOom(&res, rev_path.size() * sizeof(GraphDijkstraStepRow),
+                    "graph_dijkstra");
+  if (!st.ok()) {
+    return st;
+  }
 
   std::vector<GraphDijkstraStepRow> out;
   out.reserve(rev_path.size());

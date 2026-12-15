@@ -88,6 +88,10 @@ inline constexpr uint64_t kLiveDeleteTs = std::numeric_limits<uint64_t>::max();
                             "GraphSegment {}: edge_id {} >= num_edges {}", name,
                             edge_ids[i], num_edges);
     }
+    if (schema.has_weights && std::isnan(weights[i])) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "GraphSegment {}: NaN weight at entry {}", name, i);
+    }
     if (schema.has_labels && label_ids[i] > num_labels) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
                             "GraphSegment {}: label_id {} > num_labels {}",
@@ -189,6 +193,14 @@ void SortCsrSlices(uint32_t num_nodes, const std::vector<uint64_t>& offsets,
 // -----------------------------------------------------------------------------
 
 Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
+  if (!parts.node_dict.is_immutable() ||
+      parts.node_dict.base_vid_offset() != 0u ||
+      !parts.label_dict.is_immutable()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "GraphSegment::FromRawParts: dictionaries must be immutable with "
+        "base_vid_offset == 0");
+  }
   if (parts.node_dict.key_kind() != parts.schema.key_kind) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -254,6 +266,15 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
           SqlState::INTERNAL_ERROR,
           "GraphSegment::FromRawParts: undirected segment must omit CSC");
     }
+    const uint64_t fwd_n = static_cast<uint64_t>(parts.out_dst_vids.size());
+    if (fwd_n < static_cast<uint64_t>(num_edges) ||
+        fwd_n > 2ULL * static_cast<uint64_t>(num_edges)) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "GraphSegment::FromRawParts: undirected CSR entry count {} outside "
+          "[{}, {}]",
+          fwd_n, num_edges, 2ULL * static_cast<uint64_t>(num_edges));
+    }
   }
 
   GraphSegment seg;
@@ -275,7 +296,10 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
   seg.pk_offsets_ = std::move(parts.pk_offsets);
   seg.pk_arena_ = std::move(parts.pk_arena);
 
-  seg.RebuildPkMapsAndStats();
+  st = seg.RebuildPkMapsAndStats();
+  if (!st.ok()) {
+    return st;
+  }
   return seg;
 }
 
@@ -298,7 +322,7 @@ std::optional<GraphEdgeId> GraphSegment::FindLiveEdgeByPk(
              : std::nullopt;
 }
 
-void GraphSegment::RebuildPkMapsAndStats() {
+Status GraphSegment::RebuildPkMapsAndStats() {
   live_pk_to_edge_id_.clear();
   historical_pk_to_edge_ids_.clear();
   live_edge_count_ = 0;
@@ -316,7 +340,13 @@ void GraphSegment::RebuildPkMapsAndStats() {
     const std::string_view pk = LogicalPkOf(eid);
     if (edge_delete_ts_[eid] == kLiveDeleteTs) {
       ++live_edge_count_;
-      live_pk_to_edge_id_.emplace(pk, eid);
+      auto [it, inserted] = live_pk_to_edge_id_.emplace(pk, eid);
+      (void)it;
+      if (!inserted) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "GraphSegment: duplicate live logical_pk in segment");
+      }
     } else {
       ++deleted_edge_count_;
       historical_pk_to_edge_ids_[pk].push_back(eid);
@@ -348,6 +378,7 @@ void GraphSegment::RebuildPkMapsAndStats() {
              vec.capacity() * sizeof(GraphEdgeId) + 8u;
   }
   estimated_bytes_ = bytes;
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -397,12 +428,21 @@ Result<GraphSegment> GraphSegmentBuilder::Build() {
     }
   }
 
-  GraphNodeDict node_dict = GraphNodeDict::BuildImmutableSorted(
-      schema_.key_kind, std::move(all_keys));
-  GraphLabelDict label_dict =
+  auto node_dict_res = GraphNodeDict::BuildImmutableSorted(schema_.key_kind,
+                                                           std::move(all_keys));
+  if (!node_dict_res.ok()) {
+    return node_dict_res.status();
+  }
+  GraphNodeDict node_dict = std::move(node_dict_res.value());
+
+  auto label_dict_res =
       schema_.has_labels
           ? GraphLabelDict::BuildImmutableSorted(std::move(all_labels))
           : GraphLabelDict::BuildImmutableSorted({});
+  if (!label_dict_res.ok()) {
+    return label_dict_res.status();
+  }
+  GraphLabelDict label_dict = std::move(label_dict_res.value());
 
   const uint32_t num_nodes = node_dict.size();
   const uint32_t num_edges = static_cast<uint32_t>(edges_.size());
