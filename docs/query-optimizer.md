@@ -133,7 +133,7 @@ pending_modifications >= threshold + floor(scale_factor * baseline_row_count)
 
 Background `AUTO-ANALYZE` calls `UpdateTableStats(..., force_bump_version = false)`. It bumps `stats_versions_[tid]` (triggering prepared-plan invalidation) **only** when `TableStatsChangedMaterially()` detects a real distribution shift: `row_count` crossed `0` or shifted by `>= 20%`, column/extended-stat count changed, any column `ndv` shifted by `>= 2x`, or `null_frac` / top-1 MCV frequency shifted by `>= 0.05`. Manual `ANALYZE` passes `force_bump_version = true` to refresh cached plans unconditionally.
 
-### Selectivity Estimation (`src/optimizer/selectivity_{scalar,extended,join_index}.cpp`)
+### Selectivity Estimation (`src/optimizer/cbo/selectivity_{scalar,extended,join_index}.cpp`)
 
 A single templated selectivity engine serves both logical (`LogicalColumnStatMap` keyed by `ColumnBinding`) and physical (`std::vector<ColumnStatSource>` slot-indexed) plans:
 
@@ -161,7 +161,7 @@ A single templated selectivity engine serves both logical (`LogicalColumnStatMap
 | **2.1** | Outer Join Simplification | `src/optimizer/rewrites/outer_join_simplify.cpp` | `has_outer_join` | Null-rejecting `LEFT`/`RIGHT`/`FULL` → `INNER`/`LEFT` conversion |
 | **2.2** | Predicate Pushdown | `src/optimizer/rewrites/predicate_pushdown.cpp` | `has_join \|\| (has_filter && has_non_get_filter)` | Push filters across joins, projections, subqueries, and CTE consumers |
 | **2.3** | Equivalence Classes | `src/optimizer/analysis/equivalence_class.cpp` | `has_join \|\| has_filter` | Transitive closure (`a = b AND b = c`), `ValueDomain` bound propagation & contradiction folding |
-| **2.4** | Constraint Rewrites | `src/optimizer/rewrites/constraint_rewrites.cpp` | `enable_constraint_rewrites && (filter\|join\|distinct\|agg)` | Redundant outer/FK-inner join elimination, `DISTINCT` elimination, `GROUP BY` FD pruning (`any_value`), 3VL `CHECK` pruning |
+| **2.4** | Constraint Rewrites | `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp` | `enable_constraint_rewrites && (filter\|join\|distinct\|agg)` | Redundant outer/FK-inner join elimination, `DISTINCT` elimination, `GROUP BY` FD pruning (`any_value`), 3VL `CHECK` pruning |
 | **2.5** | Partitioned Top-N | `src/optimizer/rewrites/partitioned_topn.cpp` | `enable_partitioned_topn && has_window && has_filter` | Rewrites `ROW_NUMBER`/`RANK`/`DENSE_RANK` + `rn <= K` filter into `LogicalPartitionedTopN` |
 | **2.6** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | `iter_changed \|\| force_fold` | Collapses newly exposed constants/contradictions from Passes 2.1–2.5 |
 | **2.5a** | CTE Cost Optimizer | `src/optimizer/rewrites/cte_cost_optimizer.cpp` | `has_cte` | Symmetric post-lowering cost comparison of CTE materialization vs consumer inlining |
@@ -175,7 +175,7 @@ A single templated selectivity engine serves both logical (`LogicalColumnStatMap
 
 Stage 2 iterates `RunStage2RewriteIteration()` up to `clamp(max_rewrite_iterations, 1, 16)` rounds (default `4`), stopping immediately when every gated pass reports `changed == false`.
 
-`ValueDomain` (`src/optimizer/analysis/value_domain.{hpp,cpp}`) is the shared constant-interval and contradiction solver powering both `equivalence_class.cpp` and `constraint_rewrites.cpp`. Using direct `CompareNonNullPgValues` (zero `KeyCodec` allocations), it tracks:
+`ValueDomain` (`src/optimizer/analysis/value_domain.{hpp,cpp}`) is the shared constant-interval and contradiction solver powering both `equivalence_class.cpp` and `constraint_rewrites_check.cpp`. Using direct `CompareNonNullPgValues` (zero `KeyCodec` allocations), it tracks:
 - Lower/upper `ScalarBound`s with optional singleton pinning (`a >= 5 AND a <= 5` → `a = 5`),
 - Exact equality pin (`eq_const_`), exclusion list (`<>`), and finite `IN`-set intersection (`IntersectInSet`),
 - 3VL nullability (`is_known_null_`, `is_known_not_null_`),
@@ -214,11 +214,11 @@ For any non-root (`!preserve_all`) `LogicalProjection` node whose `expressions`,
 
 ---
 
-## Property-Enforced `PhysicalOptimizer` (`src/optimizer/physical_optimizer.{hpp,cpp}`)
+## Property-Enforced `PhysicalOptimizer` (`src/optimizer/physical/physical_optimizer.{hpp,cpp}`)
 
 `PhysicalOptimizer::Optimize` lowers a logical plan top-down into a binder-free `PhysicalPlanNode` tree while enforcing physical properties and competing all legal access paths and join/aggregation algorithms under a unified cost model.
 
-### Physical Properties & Order Enforcement (`src/optimizer/physical_properties.{hpp,cpp}`)
+### Physical Properties & Order Enforcement (`src/optimizer/analysis/physical_properties.{hpp,cpp}`)
 
 `OrderSpec` represents a required or provided ordering in logical `ColumnBinding` space:
 - **`strict_prefix_count`**: Leading keys `[0, strict_prefix_count)` require exact key sequence, direction (`ASC`/`DESC`), and NULL placement (`NULLS FIRST`/`NULLS LAST`, relaxed on provably non-NULL bindings). Trailing keys `[strict_prefix_count, size)` represent grouping requirements (pushed by `StreamAgg`, `SortedDistinct`, and `Window` `PARTITION BY`) satisfied by **any** permutation, direction, or NULL placement on the immediately following provided keys.
@@ -314,7 +314,7 @@ All 12 boolean toggles (`enable_seqscan`, `enable_columnar_scan`, `enable_indexs
   - `force_custom_plan`: Always binds fresh with substituted parameter values; still permits `PointPlanner` fast paths.
   - `force_generic_plan` (or `auto` with 0 parameters): Compiles and caches a Generic or Point plan from execution #1.
   - `auto` with parameters: Tries `PointPlanner` on execution #1 (zero warmup, `table_stats_versions` empty so point plans are immune to `AUTO-ANALYZE` invalidation). Otherwise runs `PspDispatcher` if sensitive, or collects `kCustomPlanWarmupCount = 5` custom executions before promoting to a Generic Plan when generic cost is competitive or plan shapes are uniform.
-- **Bounded session LRU (`Session::EvictPlanCacheLruIfNeeded`)**: Tracks resident cached plan payloads across a session's prepared statements, evicting least-recently-used plan payloads when exceeding `max_cached_plans_per_session` (default `256`) or `max_plan_cache_bytes_per_session` (default `8 MiB`).
+- **Bounded session LRU (`ExtendedQueryRegistry::EvictPlanCacheLruIfNeeded`)**: Tracks resident cached plan payloads across a session's prepared statements, evicting least-recently-used plan payloads when exceeding `max_cached_plans_per_session` (default `256`) or `max_plan_cache_bytes_per_session` (default `8 MiB`).
 
 ### `PspDispatcher` (`src/optimizer/psp_dispatcher.{hpp,cpp}`)
 
@@ -380,7 +380,7 @@ All four physical scan candidate TUs share `BoundExprHasLocalColumnRef`, `BoundE
 | **Parser & Binder** | `src/parser/{parse_stmt,parse_dml,parse_utility,parse_ddl,parse_expr,ast_format}.cpp`, `src/binder/{binder,bind_select,bind_dml,bind_ddl,bind_ddl_index,bind_ddl_alter,bind_expr,bind_expr_ops,bind_from_join,bind_cte,bind_functions,parsed_expr_cache}.cpp` |
 | **Logical Planner & Physical IR** | `src/optimizer/logical_planner.{hpp,cpp}`, `src/optimizer/logical_plan.hpp`, `src/plan/physical_plan.{hpp,cpp}`, `src/plan/physical_expr.{hpp,cpp}`, `src/plan/point_plan.hpp`, `src/plan/explain.{hpp,cpp}` |
 | **Statistics & Sampling** | `src/catalog/stats_manager.{hpp,cpp}`, `src/common/base/table_stats_delta.hpp`, `src/execution/stats/stats_analyzer.{hpp,cpp}` |
-| **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/cbo/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cbo/cost_model_{logical,physical}.cpp`, `src/optimizer/analysis/{logical_properties,predicate_properties}.{hpp,cpp}` |
+| **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/cbo/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cbo/cost_model_{logical,physical}.cpp`, `src/optimizer/analysis/logical_properties.{hpp,cpp}`, `src/optimizer/analysis/predicate_properties.cpp` |
 | **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/{subquery_extract,dependent_join_unnest,dependent_join_pushdown}.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/predicate_pushdown.cpp`, `src/optimizer/analysis/{equivalence_class,value_domain,expr_properties}.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp`, `src/optimizer/rewrites/{partitioned_topn,cte_cost_optimizer,eager_aggregation}.{hpp,cpp}`, `src/optimizer/rewrites/{in_list_rewrite,column_pruning}.cpp` |
 | **DPhyp Hypergraph Join Order** | `src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_{pricing,dphyp}.cpp` |
 | **Physical Optimizer & Lowering** | `src/optimizer/physical/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical/physical_{scan,vector,bm25,trigram}_candidates.cpp`, `src/optimizer/analysis/physical_properties.{hpp,cpp}`, `src/optimizer/physical/{index_selection,inlj_selection,physical_join_lowering,physical_ordered_agg,physical_dml_lowering}.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical/physical_expr_lowering.{hpp,cpp}` |

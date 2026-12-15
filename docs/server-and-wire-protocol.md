@@ -39,8 +39,8 @@ See also: [System Architecture](architecture.md), [Query Optimizer](query-optimi
   └────────────────────────────────────────────┬──────────────────────────────────────┘
                                                ▼
   ┌───────────────────────────────────────────────────────────────────────────────────┐
-  │  Database (RocksEngine, RootMemoryPool, SpillEngine, TxnManager, Catalog,         │
-  │            ColumnarManager, SessionRegistry, EngineTelemetryProvider)             │
+  │  Database (RocksEngine, RootMemoryPool, SpillEngine, TxnManager, SessionRegistry, │
+  │            NotificationBroker, Catalog, SidecarCoordinator, ResourceScheduler)    │
   └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,10 +58,10 @@ See also: [System Architecture](architecture.md), [Query Optimizer](query-optimi
    - Opens `RocksEngine` (4-CF UDT storage), `RootMemoryPool` (with elastic BlockCache resize hook), `SpillEngine` (`<data_dir>/tmp`), and `TxnManager` (recovers `global_ts_`, 3-stage group commit, `ChangeStream`, `LockManager`, `SsiManager`).
    - Loads `Catalog::Load()` from MVCC `cf_meta` and `StatsManager::LoadFromDisk()` from `cf_sys`.
    - Instantiates `SessionRegistry` and binds `SessionRegistry*`, `LockManager*`, and `SsiManager*` onto `Catalog` for virtual `pg_stat_activity` and `pg_locks`.
-3. **Scheduler & columnar recovery**:
-   - Resolves `ConcurrencyPolicy::Resolve()` and creates `ResourceScheduler` (constructs `CooperativeScheduler` with `lazy_start = true`, spawning zero OS threads yet).
-   - Instantiates `ColumnarManager`, wires cross-subsystem callbacks (`SetColumnarDropCallback`, `SetOldestActiveReadTsCallback`, `SetPostCommitMutationCallback` driving `StatsManager` + `ColumnarManager::WakeSync()`, `SetPostCommitColumnarDdlCallback` coalescing multi-DDL replica transitions per `table_id`, and `SetPostAbortCallback`), and runs `ColumnarManager::RecoverOnOpen()`.
-4. **Thread-safe maintenance launch**: Emits `spdlog::info("database_opened ...")` **strictly before** calling `ResourceScheduler::StartMaintenance()` so `spdlog`'s default logger initializes happens-before `pthread_create` for the periodic MVCC GC (`gc_thread_`) and `AUTO-ANALYZE` (`auto_analyze_thread_`) loops (TSan-clean).
+3. **Scheduler, pub/sub & sidecar recovery**:
+   - Instantiates `NotificationBroker` (`src/notify/notification_broker.{hpp,cpp}`), resolves `ConcurrencyPolicy::Resolve()`, and creates `ResourceScheduler` (constructs `CooperativeScheduler` with `lazy_start = true`, spawning zero OS threads yet).
+   - Instantiates `SidecarCoordinator` (`src/server/sidecar_coordinator.{hpp,cpp}`, owning `ColumnarManager`, `VectorIndexManager`, and `TextIndexManager`), wires cross-subsystem callbacks (`SetSidecarDropCallback`, `SetOldestActiveReadTsCallback`, `SetPostCommitMutationCallback` driving `StatsManager` + `SidecarCoordinator::WakeAllSync()`, `SetPostCommitSidecarDdlCallback` forwarding `SidecarDdlOp` batches to `SidecarCoordinator::OnDdlOpsCommitted()`, and `SetPostAbortCallback`), and runs `SidecarCoordinator::RecoverAllOnOpen()`.
+4. **Thread-safe maintenance launch**: Emits `RSQL_LOG(OPS, INFO, "database_opened", ...)` **strictly before** calling `ResourceScheduler::StartMaintenance()` so RockSQL's logging runtime initializes happens-before `pthread_create` for the periodic MVCC GC (`gc_thread_`) and `AUTO-ANALYZE` (`auto_analyze_thread_`) loops (TSan-clean).
 
 ### Graceful Teardown & Member Destruction Invariant (`~Database`)
 
@@ -69,13 +69,13 @@ Member declaration order in `Database` enforces reverse-order lifetime safety:
 
 ```
   engine_ ─▶ memory_pool_ ─▶ spill_engine_ ─▶ txn_manager_ ─▶ session_registry_
-         ─▶ catalog_ ─▶ columnar_manager_ ─▶ resource_scheduler_ (destroyed FIRST)
+         ─▶ notify_broker_ ─▶ catalog_ ─▶ sidecars_ ─▶ resource_scheduler_ (destroyed FIRST)
 ```
 
 `~Database()` executes four ordered shutdown phases before member destructors run:
 1. Calls `resource_scheduler_->Stop()` (signals `gc_cancel_requested_` and `auto_analyze_stop_`, joins `auto_analyze_thread_` and `gc_thread_`, then stops `CooperativeScheduler`).
 2. Clears all post-commit/abort/telemetry callbacks on `txn_manager_` and `catalog_`, and calls `catalog_->FlushDirtyMutationCounters()` to persist dirty `cf_sys["stats_mut:<tid>"]` records.
-3. Calls `columnar_manager_->FlushAllReplicas()` and `columnar_manager_->Stop()` strictly before closing `ChangeStream`.
+3. Calls `sidecars_->FlushAndStopAll()` strictly before closing `ChangeStream`.
 4. Closes `ChangeStream` and clears `memory_pool_->ClearElasticCacheHook()`.
 
 ---
@@ -357,7 +357,7 @@ RockSQL supports interactive `psql` inspection commands (`\dt`, `\d <table>`, `\
 | Subsystem | Source Files |
 | :--- | :--- |
 | **Database, Sidecars & Scheduling** | `src/server/database.{hpp,cpp}`, `src/server/sidecar_coordinator.{hpp,cpp}`, `src/server/resource_scheduler.{hpp,cpp}`, `src/server/concurrency_policy.hpp`, `src/server/cli_config.{hpp,cpp}`, `src/notify/notification_broker.{hpp,cpp}` |
-| **Session, Collaborators & GUCs** | `src/server/session.{hpp,cpp}`, `src/server/session_{txn,extended_state,stream_runner,utility}.{hpp,cpp}`, `src/server/session_config.hpp`, `src/server/guc_registry.{hpp,cpp}`, `src/server/txn_statement_scope.{hpp,cpp}`, `src/common/obs/session_activity.{hpp,cpp}` |
+| **Session, Collaborators & GUCs** | `src/server/session.{hpp,cpp}`, `src/server/session_{txn,extended_state,stream_runner}.{hpp,cpp}`, `src/server/session_utility.cpp`, `src/server/session_config.hpp`, `src/server/guc_registry.{hpp,cpp}`, `src/server/txn_statement_scope.{hpp,cpp}`, `src/common/obs/session_activity.{hpp,cpp}` |
 | **COPY Import / Export** | `src/server/copy/{session_copy_coordinator,copy_executor,copy_options,copy_text_csv,copy_jsonl,copy_xlsx}.{hpp,cpp}` |
 | **Metadata Locks & Plan Cache** | `src/server/mdl_extractor.{hpp,cpp}`, `src/server/metadata_lock_planner.{hpp,cpp}`, `src/server/plan_cache_manager.{hpp,cpp}` |
 | **Asio PG v3 Wire Server** | `src/server/wire/pg_server.{hpp,cpp}`, `src/server/wire/pg_connection.{hpp,cpp}`, `src/server/wire/pg_connection_copy_notify.cpp`, `src/server/wire/pg_connection_internal.hpp`, `src/server/wire/pg_wire.{hpp,cpp}`, `src/server/wire/pg_wire_async.hpp`, `src/server/wire/wire_codec.{hpp,cpp}` |

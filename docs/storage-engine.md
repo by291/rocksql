@@ -206,7 +206,7 @@ Metadata-only `ALTER TABLE ADD COLUMN` (with constant/NULL default) and `ALTER T
 
 ---
 
-## 5. Binary JSONB Format (`src/common/jsonb_utils.{hpp,cpp}`)
+## 5. Binary JSONB Format (`src/common/types/jsonb_utils.hpp`, `src/common/types/jsonb_{codec,ops,key_codec}.cpp`)
 
 RockSQL parses RFC 8259 JSON text via `simdjson` On-Demand directly into a self-contained, offset-indexed binary format (`ParseTextToBinary`) whose leading `BinaryTag` bytes match PostgreSQL `compareJsonbContainers` type rank (`null < string < number < false < true < array < object`):
 

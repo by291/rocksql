@@ -114,6 +114,8 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | `--auto-analyze-interval-ms` | `ROCKSQL_AUTO_ANALYZE_INTERVAL_MS` | `5000` | `0..3600000` | Background `AUTO-ANALYZE` polling interval (`0` disables). |
 | `--auto-analyze-threshold` | `ROCKSQL_AUTO_ANALYZE_THRESHOLD` | `50` | `1..100000000` | Base committed row modifications before a table is due for `AUTO-ANALYZE`. |
 | `--auto-analyze-scale-factor` | `ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR` | `0.1` | `0.0..10.0` | Fraction of table rows added to threshold: `threshold + floor(scale_factor * rows)`. |
+| `--copy-dir` | `ROCKSQL_COPY_DIR` | `""` (disabled) | Existing directory path | Allowed root directory for server-side `COPY TO/FROM '<path>'` file access (wire `STDIN`/`STDOUT` `COPY` is always enabled). |
+| `--copy-max-xlsx-bytes` | `ROCKSQL_COPY_MAX_XLSX_BYTES` | `128MiB` | `1MiB..4GiB` | Maximum staged Excel `.xlsx` `COPY` payload / decompressed XML bytes. |
 
 #### Example TOML Configuration (`rocksql.toml`)
 
@@ -142,9 +144,9 @@ log-file = "/var/log/rocksql/server.log"
 
 ---
 
-## 3. Complete GUC Reference (All 52 Parameters)
+## 3. Complete GUC Reference (All 60 Parameters)
 
-`GucRegistry` (`src/server/guc_registry.cpp`) registers **52 configuration parameters** (53 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
+`GucRegistry` (`src/server/guc_registry.cpp`) registers **60 configuration parameters** (61 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
 
 **Transactional GUC semantics**:
 - `SET` updates both `session` and `effective` values (persisting past `COMMIT`).
@@ -153,7 +155,7 @@ log-file = "/var/log/rocksql/server.log"
 - `GLOBAL_ADMIN` parameters (`rocksql.log_level`, `rocksql.log_components`) apply process-wide immediately on `SET`/`RESET`, reject `SET LOCAL` with `55P02`, and are preserved across `RESET ALL` so connection pooler resets never clobber live operator debug verbosity.
 - Unknown GUC names return `42704`; `SET` on `POSTMASTER_RO` returns `55P02`; `SET` on `INTERNAL_RO` returns `0A000`.
 
-### 3.1 Writable `USERSET` Parameters (31 + `"time zone"` alias)
+### 3.1 Writable `USERSET` Parameters (39 + `"time zone"` alias)
 
 | Parameter | Default | Accepted Values / Range | Description |
 | :--- | :--- | :--- | :--- |
@@ -189,13 +191,13 @@ log-file = "/var/log/rocksql/server.log"
 | `search_path` | `"$user", public` | Comma-separated identifiers (empty `''` allowed) | Schema resolution order for unqualified relation/type names. |
 | `plan_cache_mode` | `auto` | `auto \| force_generic_plan \| force_custom_plan` | Controls prepared-statement Generic vs. Custom plan selection. |
 | `timezone` (alias `time zone`) | `UTC` (or startup) | IANA name (`America/New_York`), `UTC`, or fixed offset (`+08:00`) | Active session timezone for `TIMESTAMPTZ` formatting, casts, `current_date`, and `date_trunc`. |
-| `hnsw.ef_search` | `40` | Integer `[1, 4096]` | HNSW search candidate beam width (`PhysicalVectorIndexScan`). |
+| `hnsw.ef_search` | `40` | Integer `[1, 1000]` | HNSW search candidate beam width (`PhysicalVectorIndexScan`). |
 | `hnsw.iterative_scan` | `relaxed_order` | `off \| relaxed_order \| strict_order` | Iterative filtered HNSW expansion mode when a `WHERE` filter rejects ANN candidates. |
 | `hnsw.max_scan_tuples` | `20000` | Integer `[1, 1000000]` | Maximum HNSW candidates visited during iterative filtered scan before exact fallback. |
-| `hnsw.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for HNSW `visible_ts` catch-up before falling back to exact row-store scan. |
-| `hnsw.rerank_factor` | `4` | Integer `[0, 64]` | Exact re-ranking oversampling multiplier for quantized (`fp16`/`sq8`/`bq`) HNSW graphs (`0` disables rerank). |
-| `bm25.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for BM25 `visible_ts` catch-up before exact row-store fallback. |
-| `trigram.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for Trigram `visible_ts` catch-up before exact row-store fallback. |
+| `hnsw.catchup_timeout_ms` | `200` | Integer `[0, 60000]` | Max wait for HNSW `visible_ts` catch-up before falling back to exact row-store scan. |
+| `hnsw.rerank_factor` | `0` (auto) | Integer `[0, 64]` | Exact re-ranking oversampling multiplier for quantized HNSW graphs (`0` = automatic per-quantization default: `none=1`, `fp16=1`, `sq8=2`, `bq=4`; `1..64` = explicit multiplier). |
+| `bm25.catchup_timeout_ms` | `200` | Integer `[0, 60000]` | Max wait for BM25 `visible_ts` catch-up before exact row-store fallback. |
+| `trigram.catchup_timeout_ms` | `200` | Integer `[0, 60000]` | Max wait for Trigram `visible_ts` catch-up before exact row-store fallback. |
 
 ### 3.2 Process-Global Runtime `GLOBAL_ADMIN` Parameters (2)
 
@@ -272,16 +274,16 @@ Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 | `mode` | `TEXT` | Tuple: `ShareLock`, `ExclusiveLock`. Relation/Object MDL: `AccessShareLock`, `RowExclusiveLock`, `ShareUpdateExclusiveLock`, `ShareLock`, `ShareRowExclusiveLock`, `AccessExclusiveLock`. SSI: `SIReadLock`. |
 | `granted` / `waitstart` | `BOOLEAN` / `TIMESTAMP` | `true` for held locks; `false` with wait enqueue timestamp for blocked waiters. |
 
-### 4.4 `pg_catalog.rocksql_memory_pools` (6 Columns, 6 Rows)
+### 4.4 `pg_catalog.rocksql_memory_pools` (6 Columns, 8 Rows)
 
-Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`):
+Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`):
 
 | Column | Type | Meaning |
 | :--- | :--- | :--- |
-| `pool_name` | `TEXT` | Tier name: `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`. |
-| `used_bytes` | `INT8` | Current live tracked bytes in this tier (`root` = unified total across all 5 tiers). |
+| `pool_name` | `TEXT` | Tier name: `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`. |
+| `used_bytes` | `INT8` | Current live tracked bytes in this tier (`root` = unified total across all 7 tiers). |
 | `peak_bytes` | `INT8` | High-water mark since startup. |
-| `limit_bytes` | `INT8` | Effective ceiling (`global_limit` for `root`/`txn_write`/`columnar_cache`; `oltp_shield` for `oltp_shielded`; `global_limit - oltp_shield` for `olap_spillable`/`non_spillable`; `0` = unlimited). |
+| `limit_bytes` | `INT8` | Effective ceiling (`global_limit` for `root`/`txn_write`/`columnar_cache`; `oltp_shield` for `oltp_shielded`; `global_limit - oltp_shield` for `olap_spillable`/`non_spillable`; configured sub-caps for `vector_index`/`text_index`; `0` = unlimited). |
 | `active_spillable_groups` | `INT4` | Number of active spillable operator stages currently sharing fair-share memory arbitration. |
 | `elastic_block_cache_bytes` | `INT8` | Current dynamically sized RocksDB BlockCache capacity (`0` when elastic cache is disabled). |
 
@@ -366,14 +368,21 @@ Lock-free SQL view over RockSQL's 2 MiB sharded in-memory Flight Recorder ring b
 | Column | Type | Meaning |
 | :--- | :--- | :--- |
 | `seq` | `INT8` | Per-shard monotonic committed slot sequence number. |
-| `ts` | `TIMESTAMPTZ` | UTC wall-clock timestamp of the recorded transition (microsecond precision). |
+| `ts` | `TIMESTAMP` | UTC wall-clock timestamp of the recorded transition (microsecond precision). |
 | `tid` | `INT8` | OS thread identifier (`GetCurrentOsTid()`). |
 | `comp` | `TEXT` | Engine logging component (`ops`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`). |
 | `event` | `TEXT` | Canonical snake_case Flight Recorder event code (e.g., `aqe_inlj_to_hj`, `op_spill_start`, `hj_skew_slice`, `dphyp_budget_exceeded`, `join_goo_fallback`, `psp_variant_evict`, `plan_cache_invalidate`, `wal_sync_slow`, `deadlock_detected`, `mem_pool_exhausted`). |
-| `conn_id` | `INT8` | Active session connection ID from `CurrentLogContext()` (`0` for background threads). |
+| `conn_id` | `INT4` | Active session connection ID from `CurrentLogContext()` (`0` for background threads). |
 | `txn_id` | `INT8` | Active transaction ID (`0` when outside a transaction). |
 | `query_id` | `INT8` | Active query ID (`0` for background tasks). |
 | `arg0`, `arg1`, `arg2` | `INT8` | Event-specific compact numeric telemetry payload (e.g., row counts, elapsed µs, partition depth, join leaf counts, bucket keys). |
+
+### 4.11 Sidecar Index, Pub/Sub & `COPY` Telemetry Views (`rocksql_telemetry_views.cpp`)
+
+- **`pg_catalog.rocksql_vector_indexes`**: Per-index HNSW state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `metric`, `dim`, `m`, `ef_construction`, `applied_ts`, `visible_ts`, `lag_ts`, `live_vectors`, `deleted_vectors`, `delta_vectors`, `graph_bytes`, `compaction_count`, `quantization`, `reload_count`).
+- **`pg_catalog.rocksql_text_indexes`**: Per-index BM25/Trigram state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `tokenizer`, `k1`, `b`, `weights`, `applied_ts`, `visible_ts`, `lag_ts`, `live_docs`, `deleted_docs`, `delta_docs`, `num_terms`, segment/memory fields).
+- **`pg_catalog.rocksql_notify_stats`** (1 Row): `active_listeners`, `active_channels`, `total_subscriptions`, `pending_notifications`, `pending_bytes`, `total_published`, `total_delivered`, `total_dropped`.
+- **`pg_catalog.rocksql_copy_stats`** (1 Row): `active_copy_sessions`, `total_copy_in`, `total_copy_out`, `total_rows_imported`, `total_rows_exported`, `total_rows_skipped`, `total_bytes_in`, `total_bytes_out`.
 
 ---
 
@@ -462,20 +471,13 @@ Lock-free SQL view over RockSQL's 2 MiB sharded in-memory Flight Recorder ring b
   ```
   - Cancel a blocked/blocking query (`SELECT pg_cancel_backend(<pid>);`) or sever an idle-in-transaction holder (`SELECT pg_terminate_backend(<pid>);`). Set `--lock-timeout-ms` and `--idle-in-transaction-timeout-ms` to prevent indefinite piling.
 
-### 4.11 Sidecar Index, Pub/Sub & `COPY` Telemetry Views (`rocksql_telemetry_views.cpp`)
-
-- **`pg_catalog.rocksql_vector_indexes`**: Per-index HNSW state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `metric`, `dim`, `m`, `ef_construction`, `applied_ts`, `visible_ts`, `lag_ts`, `live_vectors`, `deleted_vectors`, `delta_vectors`, `graph_bytes`, quantization & residency fields).
-- **`pg_catalog.rocksql_text_indexes`**: Per-index BM25/Trigram state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `tokenizer`, `k1`, `b`, `weights`, `applied_ts`, `visible_ts`, `lag_ts`, `live_docs`, `deleted_docs`, `delta_docs`, `num_terms`, segment/memory fields).
-- **`pg_catalog.rocksql_notify_stats`** (1 Row): `active_listeners`, `active_channels`, `total_subscriptions`, `pending_notifications`, `pending_bytes`, `total_published`, `total_delivered`, `total_dropped`.
-- **`pg_catalog.rocksql_copy_stats`** (1 Row): `active_copy_sessions`, `total_copy_in`, `total_copy_out`, `total_rows_imported`, `total_rows_exported`, `total_rows_skipped`, `total_bytes_in`, `total_bytes_out`.
-
 ### 5.4 Graceful Shutdown & Crash Recovery
 
 #### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 `PgServer::Stop()` cancels active sessions, closes both TCP and UDS acceptors on Reactor 0, FIFO-drains and closes client connections across all reactor shards `0..N-1`, joins every reactor thread, waits for all in-flight `CooperativeScheduler` wire tasks (`InflightWireTaskTracker::WaitDrained()`), unlinks `<unix_socket_dir>/.s.PGSQL.<port>`, and then tears down `Database::~Database()` in a strict 4-step order (`src/server/database.cpp`):
 1. Stops `ResourceScheduler` (`CooperativeScheduler`, MVCC GC loop, and `AUTO-ANALYZE` loop) and joins all worker threads.
 2. Detaches all cross-subsystem callbacks and flushes dirty `AUTO-ANALYZE` mutation counters to `cf_sys`.
-3. Calls `SidecarCoordinator::FlushAll()` (flushing Columnar PAX, HNSW Vector, and BM25/Trigram Text sidecars cleanly) and `SidecarCoordinator::Stop()`.
+3. Calls `SidecarCoordinator::FlushAndStopAll()` (flushing and stopping Columnar PAX, HNSW Vector, and BM25/Trigram Text sidecars cleanly).
 4. Closes `ChangeStream`, detaches the elastic BlockCache hook, and closes RocksDB cleanly.
 
 #### Automatic Crash Recovery (Post-`SIGKILL` / Power Loss)

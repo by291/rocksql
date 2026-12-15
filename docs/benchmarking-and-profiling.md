@@ -25,7 +25,9 @@ All three layers are orchestrated by a single zero-dependency Python 3 CLI (`ben
  │ • storage_runtime   │           │ • Embedded Database   │          │ • Live rocksql-server │
  │ • columnar_exec     │           │   + Session + MLFQ    │          │ • TCP (--port 0) &    │
  │ • txn_engine        │           │ • OLTP / OLAP / HTAP  │          │   UDS (/tmp/rsql_*)   │
- │ (3 DAG binaries)    │           │ • External .sql files │          │ • pgbench + psycopg3  │
+ │ • vector_hnsw       │           │ • External .sql files │          │ • pgbench + psycopg3  │
+ │ • bm25_search       │           │                       │          │                       │
+ │ (5 DAG binaries)    │           │                       │          │                       │
  └──────────┬──────────┘           └───────────┬───────────┘          └───────────┬───────────┘
             │                                  │                                  │
             └──────────────────────────────────┼──────────────────────────────────┘
@@ -55,10 +57,12 @@ benchmarks/
 │   ├── wire_runner.py                 # rocksql-server lifecycle, SQL init & pgbench/psycopg runner
 │   ├── profiler.py                    # EXPLAIN (ANALYZE, BUFFERS) + macOS sample / Linux perf
 │   └── supervisor.py                  # POSIX process-group isolation, timeouts & 1 Hz watchdog
-├── micro/                             # Layer 1: Google Benchmark suites (3 DAG-layered binaries)
+├── micro/                             # Layer 1: Google Benchmark suites (5 DAG-layered binaries)
 │   ├── bench_storage_runtime.cpp      # RowCodec, KeyCodec, TupleDataCollection, SwissTable
 │   ├── bench_columnar_exec.cpp        # PaxCodec matrix, PaxSegment scans, VectorExpr kernels
-│   └── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
+│   ├── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
+│   ├── bench_vector_hnsw.cpp          # HNSW graph build/search & FP16/SQ8/BQ quantized kernels
+│   └── bench_bm25_search.cpp          # BM25/BM25F segment postings, WAND & Jieba tokenization
 ├── macro/                             # Layer 2: Embedded C++ SQL & HTAP harness
 │   ├── main.cpp                       # CLI11 entrypoint, signal handling, summary & JSON output
 │   ├── macro_harness.hpp/.cpp         # Timing, warmup, percentiles, EXPLAIN parser, guardrails
@@ -91,15 +95,17 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
   - `default` preset (`build/`): `ROCKSQL_BUILD_BENCHMARKS=ON` (`-O2 -g`). When `--preset` is omitted and `build-bench/` has not been built yet, `bench.py` falls back to `build/` with a warning (or pass `--build` to configure and compile `build-bench/` automatically).
   - `asan-ubsan` (`build-asan/`) and `tsan` (`build-tsan/`): Explicitly set `ROCKSQL_BUILD_BENCHMARKS=OFF` to keep sanitizer loops fast and prevent ABI/instrumentation mismatches against prebuilt vcpkg `libbenchmark.a`.
 - **Targets & Compile Isolation**:
-  - Four benchmark executables plus the `rocksql_benchmarks` convenience meta-target (which also depends on `rocksql-server` for Layer 3 Wire):
+  - Six benchmark executables (`5` micro + `1` macro) plus the `rocksql_benchmarks` convenience meta-target (which also depends on `rocksql-server` for Layer 3 Wire):
 
 | Target | Source(s) | Link Boundary | Extra Definitions / Notes |
 | :--- | :--- | :--- | :--- |
 | `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Fast leaf rebuilds; `-Wall -Wextra -Wpedantic` |
 | `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/columnar/` + vectorized exprs |
 | `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Embedded engine, lock/txn/cache hot paths |
+| `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/vector_index/` HNSW & quantization |
+| `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/text/` + `src/text_index/` BM25 |
 | `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Defines `ROCKSQL_BENCH_SQL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro/sql"` |
-| `rocksql_benchmarks` | Custom meta-target | Depends on all 4 binaries + `rocksql-server` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j` |
+| `rocksql_benchmarks` | Custom meta-target | Depends on core benchmark binaries + `rocksql-server` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j` |
 
 - **Zero Test or DAG Pollution**: None of the benchmark binaries are registered with `add_test()` / `ctest`. Because all benchmark code lives strictly under `benchmarks/` outside `src/`, `python3 scripts/check_layer_deps.py` remains completely unaffected (0 SCCs, 0 public-header isolation regressions).
 
@@ -241,7 +247,7 @@ Layer 3 measures end-to-end PostgreSQL v3 wire framing, Multi-Reactor `PgServer`
 ### Orchestration Invariants (`benchmarks/lib/wire_runner.py`)
 
 1. **Ephemeral Server Startup**: Launches `rocksql-server` on `--host 127.0.0.1 --port 0` (OS-assigned ephemeral port) with a non-blocking background stderr reader waiting for the structured `server_started ... port=<N>` line, ensuring zero port collisions and guaranteed `SIGTERM` teardown in `finally`.
-2. **Bypassing `pgbench -i`**: RockSQL does not support `COPY ... FROM STDIN` or `CREATE TABLE ... WITH (fillfactor=...)`, so `pgbench -i` is never used. Instead, `wire_runner.py` initializes `wire_accounts` via standard SQL (`benchmarks/wire/init_oltp.sql`: `CREATE TABLE` + `INSERT INTO ... SELECT ... FROM generate_series(...)` + `ANALYZE`, guarded by `.wire_bench_fingerprint` for `--reuse-data`) and invokes `pgbench -n -f <script.sql>` (custom script mode, no auto-vacuum). If `pgbench` is absent from `PATH` and `/opt/homebrew/bin`, `pgbench_*` cases are skipped cleanly with an install hint while `wire/streaming_fetch_100k` still runs.
+2. **Bypassing `pgbench -i`**: RockSQL does not support PostgreSQL `CREATE TABLE ... WITH (fillfactor=...)` storage parameters used by `pgbench -i`, so `pgbench -i` is never used. Instead, `wire_runner.py` initializes `wire_accounts` via standard SQL (`benchmarks/wire/init_oltp.sql`: `CREATE TABLE` + `INSERT INTO ... SELECT ... FROM generate_series(...)` + `ANALYZE`, guarded by `.wire_bench_fingerprint` for `--reuse-data`) and invokes `pgbench -n -f <script.sql>` (custom script mode, no auto-vacuum). If `pgbench` is absent from `PATH` and `/opt/homebrew/bin`, `pgbench_*` cases are skipped cleanly with an install hint while `wire/streaming_fetch_100k` still runs.
 3. **Explicit `READ COMMITTED` & `:client_id` Striping**: Because RockSQL defaults to `REPEATABLE READ`, `benchmarks/wire/pgbench_oltp_rw.sql` begins every transaction with `BEGIN ISOLATION LEVEL READ COMMITTED;` (matching PostgreSQL's native `pgbench` default) and partitions updates across disjoint `:client_id` stripes with canonical ID ordering to maintain zero `40001`/`40P01` retries.
 4. **Two-Pass WAL Strategy**: Pass 1 runs all async TCP, UDS, and streaming cases against `--sync-wal false` so macOS APFS `F_FULLFSYNC` latency does not mask wire-layer or reactor regressions. Pass 2 cleanly stops and reopens `rocksql-server` once against the **same preloaded data directory** with `--sync-wal true` (~100 ms reopen) to capture durable TCP group-commit TPS in `wire/pgbench_oltp_rw_sync_c16`.
 5. **Short `/tmp/rsql_uds_*` UDS Path**: On macOS, `sizeof(sockaddr_un::sun_path)` is strictly 104 bytes (108 on Linux). Whenever any UDS case is selected, `wire_runner.py` allocates a short directory via `tempfile.mkdtemp(prefix="rsql_uds_")` (~20 chars) passed as `--unix-socket-dir <uds_dir>` so `<uds_dir>/.s.PGSQL.<port>` never overflows `sun_path` (passing `--unix-socket-dir ""` when no UDS case is selected), and removes it in `finally`.

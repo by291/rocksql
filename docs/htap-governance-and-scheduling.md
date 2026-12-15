@@ -26,7 +26,7 @@ Memory accounting is organized as a strict 3-level tree (`src/runtime/memory_poo
 
 ### 1.1 Unified Atomic Ceiling & OLTP Memory Shield
 
-- **Single Atomic Ceiling (`total_tracked_bytes_`)**: Every reservation across all 5 tiers increments `total_tracked_bytes_` via CAS (or `ForceReserve` for forward-progress scratch / `TXN_WRITE`), preventing cross-tier non-spillable overshoot races. On reservation, `total_tracked_bytes_` is updated before the tier counter; on release, the tier counter is decremented before `total_tracked_bytes_` using the exact saturating delta removed.
+- **Single Atomic Ceiling (`total_tracked_bytes_`)**: Every reservation across all 7 tiers (`oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`) increments `total_tracked_bytes_` via CAS (or `ForceReserve` for forward-progress scratch / `TXN_WRITE`), preventing cross-tier non-spillable overshoot races. On reservation, `total_tracked_bytes_` is updated before the tier counter; on release, the tier counter is decremented before `total_tracked_bytes_` using the exact saturating delta removed.
 - **OLTP Shield (`oltp_shield_bytes_`)**: Computed in `Database::Open()` (`src/server/database.cpp`) as:
   $$\text{oltp\_shield} = \min\!\left(\left\lfloor\frac{\text{max\_query\_memory\_bytes}}{4}\right\rfloor,\ 16\ \text{MiB}\right)$$
   (`RootMemoryPool::kMaxOltpShieldReserveBytes = 16 MiB`, further clamped to `<= global_limit_ / 2`).
@@ -365,7 +365,7 @@ RockSQL exposes real-time, lock-safe snapshots of all four governance layers via
 
 | Virtual Relation | Rows | Key Columns |
 |---|---|---|
-| `pg_catalog.rocksql_memory_pools` | 6 (`root` + 5 tiers) | `pool_name`, `used_bytes`, `peak_bytes`, `limit_bytes`, `active_spillable_groups`, `elastic_block_cache_bytes` |
+| `pg_catalog.rocksql_memory_pools` | 8 (`root` + 7 tiers) | `pool_name`, `used_bytes`, `peak_bytes`, `limit_bytes`, `active_spillable_groups`, `elastic_block_cache_bytes` |
 | `pg_catalog.rocksql_storage_stats` | 1 | `block_cache_{capacity,min,max,usage}_bytes`, `block_cache_{hits,misses}`, `write_buffer_{capacity,usage}_bytes`, `l0_file_count`, `pending_compaction_bytes`, `is_write_stopped`, `delayed_write_rate_bps`, `total_sst_bytes`, `current_ts`, `oldest_active_read_ts`, `full_history_ts_low`, `pending_deferred_drops` |
 | `pg_catalog.rocksql_spill_stats` | 1 | `active_blocks`, `resident_blocks`, `pinned_blocks`, `resident_bytes`, `live_disk_bytes`, `max_disk_bytes`, `total_spilled_bytes_{disk,raw}`, `eviction_count`, `reload_count`, `active_{stream,sorted}_files`, `write_rate_limit_bps` |
 | `pg_catalog.rocksql_scheduler_stats` | 1 | `compute_cores`, `olap_max_cores`, `interactive_max_cores`, `max_threads`, `active_{compute,l1,l2}_threads`, `blocked_threads`, `{live,peak}_os_threads`, `{l0_control,l0_oltp,l1,l2}_queued`, `demotions_{l0_to_l1,l1_to_l2}`, `cooperative_yields`, `rejected_submissions`, `{gc,auto_analyze}_thread_running` |

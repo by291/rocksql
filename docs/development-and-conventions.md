@@ -21,7 +21,7 @@ Related documentation:
 
 - **C++20 Compiler**: Apple Clang 15+, Clang 16+, or GCC 12+ (`-Wall -Wextra -Wpedantic`, `CMAKE_CXX_EXTENSIONS OFF`).
 - **Build System**: CMake 3.22+ and Ninja.
-- **Dependencies**: `vcpkg` with `VCPKG_ROOT` exported in your environment (manifest dependencies in `vcpkg.json`: `RocksDB`, `lz4`, `zstd`, `simdjson`, `xxHash`, `unordered_dense`, `re2`, `unofficial-libpg-query`, `protobuf`, `spdlog`, `fmt`, `CLI11`, `asio`, `GTest`, `benchmark`).
+- **Dependencies**: `vcpkg` with `VCPKG_ROOT` exported in your environment (manifest dependencies in `vcpkg.json`: `RocksDB`, `lz4`, `zstd`, `simdjson`, `xxHash`, `unordered_dense`, `re2`, `unofficial-libpg-query`, `protobuf`, `spdlog`, `fmt`, `CLI11`, `asio`, `zlib`, `expat`, `libzip`, `GTest`, `benchmark`).
 - **Optional E2E Tooling**: Python 3.10+ (provisioned via `bash scripts/setup-e2e-venv.sh` into `.venv/` with `psycopg`, `pytest`, `ruff`) and PostgreSQL `psql` client (e.g., `brew install postgresql@18`).
 
 ### 1.2 CMake Presets (`CMakePresets.json`)
@@ -54,12 +54,14 @@ cmake --preset tsan && cmake --build build-tsan -j
 Fine-grained 18-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (0 strongly connected components), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
 
 ```text
-rocksql_common          (src/common/; PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
+rocksql_common          (src/common/ + src/text/ + src/notify/ + src/runtime/;
+                         PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: spdlog, simdjson, re2, lz4, zstd)
   └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/; PRIVATE: RocksDB, protobuf)
         └── rocksql_core (src/function/ + src/plan/; self-contained builtins + binder-free IR)
-              ├── rocksql_execution (src/columnar/ + src/execution/; PRIVATE: protobuf, lz4, zstd)
+              ├── rocksql_execution (src/columnar/ + src/vector_index/ + src/text_index/ + src/execution/;
+              │                      PRIVATE: protobuf, lz4, zstd)
               └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/; PRIVATE: libpg-query)
-                    └── rocksql_server (src/ddl/ + src/server/; PRIVATE: CLI11, asio)
+                    └── rocksql_server (src/ddl/ + src/server/; PRIVATE: CLI11, asio, zlib, expat, libzip)
                           └── rocksql-server (executable)
 ```
 
@@ -78,9 +80,9 @@ All C++ GoogleTest binaries use `gtest_discover_tests(... DISCOVERY_MODE PRE_TES
 | **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_frontend` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |
 | **Tier 1a-4 (Unit)** | `rocksql_server_wire_tests` | `rocksql_server` + `asio` (sole unit binary linking Asio) | `unit;server_wire` | CLI/logging, MDL extractor, PG v3 wire codec/extended protocol, Asio server, `ResourceScheduler`, MVCC GC, `pg_catalog`, `RootMemoryPool`, HTAP isolation, point executor. |
 | **Tier 1a-5 (Unit)** | `rocksql_engine_unit_tests` | `rocksql_server` (zero `asio`) | `unit;engine_unit` | Whitebox optimizer passes (DPhyp, RBO, constraint rewrites, extended stats, eager agg, PartitionedTopN, AQE, PSP, Range/AsOf join, PAX columnar manager). |
-| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | 72 embedded `Database`/`Session` integration files covering full SQL lifecycle, concurrency, spilling, columnar replicas, `SIGKILL` crash recovery, and HTAP benchmarks. |
+| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | 78 embedded `Database`/`Session` integration files covering full SQL lifecycle, concurrency, spilling, columnar/vector/text sidecars, `COPY`, `LISTEN`/`NOTIFY`, `SIGKILL` crash recovery, and HTAP benchmarks. |
 | **Tier 2 (SLT)** | `sqllogictest_suite` | `rocksql_server` | `slt` | **11 SQL Logic Test suites** under `tests/sqllogictest/suites/*.test`: `agg_sort_limit`, `basic_types_expr`, `joins`, `mvcc_indexes_dml`, `pg_catalog`, `row_locks_for_update`, `serializable_ssi`, `session_timeouts_activity`, `subqueries_ctes`, `transactional_ddl`, `txn_savepoint_readonly`. Running `./build/sqllogictest_suite` directly auto-discovers new `.test` files with zero recompile. |
-| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP | `e2e` | **47 pytest modules / 104 tests** under `tests/e2e/` exercising `psycopg` (psycopg3 with `%t` text format), `psql`, wire framing, concurrency, spilling, and columnar replicas. |
+| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP | `e2e` | **47 pytest modules / 111 tests** under `tests/e2e/` exercising `psycopg` (psycopg3 with `%t` text format), `psql`, wire framing, `COPY`, `LISTEN`/`NOTIFY`, concurrency, spilling, and sidecar indexes. |
 
 ### 2.2 Common Test Commands
 
@@ -103,7 +105,7 @@ ctest --test-dir build -L engine_unit --output-on-failure -j
 ctest --preset asan-ubsan -LE e2e -j
 ctest --preset tsan -LE e2e -j
 
-# Provision and run live TCP Python E2E tests (47 modules / 104 tests)
+# Provision and run live TCP Python E2E tests (47 modules / 111 tests)
 bash scripts/setup-e2e-venv.sh
 ctest --test-dir build -L e2e --timeout 60 --output-on-failure
 # Or directly:
@@ -175,7 +177,7 @@ Representative verified measurements (`RelWithDebInfo`, Apple Silicon):
 
 While the GTest suites above remain fast `ctest` regression gates, longitudinal performance measurement, noise-aware commit diffs, and hotspot profiling live in the dedicated 3-layer benchmark framework (`benchmarks/`), built with the `bench` preset (`build-bench/`, `-O3 -g -fno-omit-frame-pointer`) and excluded from `ctest` and sanitizer presets:
 
-- **Layer 1 (Micro)**: `rocksql_bench_storage_runtime`, `rocksql_bench_columnar_exec`, and `rocksql_bench_txn_engine` (Google Benchmark, DAG-layered).
+- **Layer 1 (Micro)**: `rocksql_bench_storage_runtime`, `rocksql_bench_columnar_exec`, `rocksql_bench_txn_engine`, `rocksql_bench_vector_hnsw`, and `rocksql_bench_bm25_search` (Google Benchmark, DAG-layered).
 - **Layer 2 (Macro)**: `rocksql_bench_macro` (embedded OLTP, zero-recompile external `.sql` OLAP with Row vs. Columnar parity checks, spill, and HTAP isolation).
 - **Layer 3 (Wire)**: Managed `rocksql-server` + `pgbench` + `psycopg3` streaming over loopback TCP & Unix Domain Sockets (`c4`/`c16`/`c32`), plus native `bench.py profile wire` reactor/worker attribution.
 
@@ -233,7 +235,7 @@ flowchart TD
 3. **`TxnManager` 3-stage pipelined commit DAG (`src/txn/txn_manager.hpp`)**:
    - Strictly `commit_queue_mu_` -> `[Stage 1 Leader Role]` -> `wal_sync_mu_` -> `publish_mu_` -> `{SsiManager::graph_mu, ChangeStream::State::mu, TableWriteTsTracker, CommitWatermarkTracker::mu_}`.
    - `commit_queue_mu_` is never held across MVCC validation, SSI calls, `CommitRequest::mu`, or RocksDB I/O.
-   - Post-commit callbacks (`PostCommitMutationCallback`, `PostCommitColumnarDdlCallback`) execute strictly *after* `ReleaseOrHandoffLeader()`.
+   - Post-commit callbacks (`PostCommitMutationCallback`, `PostCommitSidecarDdlCallback`) execute strictly *after* `ReleaseOrHandoffLeader()`.
 4. **`CatalogStore` leaf locks (`src/catalog/catalog_store.hpp`)**:
    - `snapshot_stripes_[0..63]`, `ryow_cache_mu_`, `replica_id_mu_`, and `oldest_active_read_ts_mu_` are never nested with each other (writers lock `snapshot_stripes_` in ascending `0..63` order). `oldest_active_read_ts_fn_` is copied and invoked strictly outside `oldest_active_read_ts_mu_`.
    - `pg_locks` snapshots `LockManager` and `SsiManager` independently so their mutexes are never nested with each other or with `Catalog`.

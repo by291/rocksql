@@ -16,7 +16,7 @@ Related documentation:
 
 ## 1. Data Types & Type System
 
-All 15 concrete SQL types (`TypeId` in `src/common/types/type.hpp`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX columnar replicas, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
+All 16 concrete SQL types (`TypeId` in `src/common/types/type.hpp`, including `VECTOR(d)`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX columnar replicas, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
 
 ### 1.1 Supported Types, Physical Layouts & PostgreSQL OIDs
 
@@ -129,18 +129,19 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 
 ### 2.3 `DROP TABLE`, `TRUNCATE`, `CTAS` & Other DDL Objects
 
-- **`DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`**: Transactional; enqueues physical `cf_data`, `cf_index`, and retired columnar replica directories into `DeferredDropQueue` for safe post-snapshot GC.
+- **`DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`**: Transactional; enqueues physical `cf_data`, `cf_index`, and retired columnar, HNSW vector, and BM25/Trigram text sidecar directories into `DeferredDropQueue` for safe post-snapshot GC.
 - **`TRUNCATE [TABLE] t1 [, t2 ...] [RESTART IDENTITY | CONTINUE IDENTITY] [RESTRICT | CASCADE]`**: **O(1)** physical `storage_id` swap. Appends the prior generation to `TableCatalogEntry::storage_history` so in-flight `REPEATABLE READ`/`SERIALIZABLE` readers continue seeing pre-truncate rows while new snapshots see an empty table.
 - **`CREATE TABLE [IF NOT EXISTS] [schema.]t [(c1, ...)] AS <SELECT> [WITH [NO] DATA]`**: Creates table with inferred column types and populates atomically inside the same transaction (unless `WITH NO DATA`). `SELECT ... INTO` and `WITH (...)` options on CTAS return `0A000`.
 - **Indexes**:
   ```sql
   CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx_name
-      ON [schema.]table_name [USING btree] (col1 [ASC | DESC], col2 [ASC | DESC], ...);
+      ON [schema.]table_name [USING {btree | hnsw | bm25 | trigram}]
+      (col1 [opclass] [ASC | DESC], ...) [WITH (option = value, ...)];
   DROP INDEX [IF EXISTS] [schema.]idx_name [CASCADE | RESTRICT];
   ```
-  - Explicit index names are required. Only default / `USING btree` is supported.
-  - Covering index-only scans are selected automatically by the optimizer whenever all referenced columns appear in the index key plus primary key columns.
-  - Explicitly rejected with `0A000`: `INCLUDE (...)`, partial `WHERE`, explicit `NULLS FIRST`/`LAST`, expression indexes, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)`, and non-`btree` methods (`hash`, `gin`, `gist`).
+  - Explicit index names are required. Four access methods are supported: default `btree` (exact ordered/unique B-Tree in `cf_index`), plus sidecar `hnsw` (vector ANN), `bm25` (full-text BM25/BM25F), and `trigram` (substring/regex/similarity) indexes with `WITH (...)` options (see [§8](#8-vector-hnsw-full-text-bm25-trigram-copy--listennotify)).
+  - Covering index-only scans are selected automatically by the optimizer whenever all referenced columns appear in a B-Tree index key plus primary key columns.
+  - Explicitly rejected with `0A000`: `INCLUDE (...)`, partial `WHERE`, explicit `NULLS FIRST`/`LAST`, expression indexes, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)` on `btree` indexes, and unsupported methods (`hash`, `gin`, `gist`).
 - **Schemas**: `CREATE SCHEMA [IF NOT EXISTS] name`, `ALTER SCHEMA old RENAME TO new`, `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`. Schema names starting with `pg_` are rejected with `42939`.
 - **Views**: `CREATE [OR REPLACE] VIEW [schema.]v [(c1, ...)] AS <SELECT>`, `ALTER VIEW [IF EXISTS] v RENAME TO new_name`, `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`. Views capture `created_search_path` and are expanded at bind time.
 - **Sequences**:
@@ -166,7 +167,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
   Supports 2 to 8 table columns (`kMaxExtendedStatColumns = 8`). Omitting `(kinds)` collects all three (`ndistinct`, `dependencies`, `mcv`). Anonymous `CREATE STATISTICS ON c1, c2 FROM t` synthesizes a unique name automatically. Expressions are rejected with `0A000`.
 - **Statistics & Maintenance**:
   - `ANALYZE [schema.table]`: Analyzes one table or all tables. Collects row count, `null_frac`, `ndv`, `min`/`max`, `avg_width`, up to `100` MCVs, up to `100`-bucket equi-depth histograms (reservoir size `30,000` rows), and all attached extended statistics. Automatically switches from exact full scan to bounded multi-bucket range sampling when approximate table footprint exceeds `4 MiB`.
-  - `VACUUM`: Bare command only (table arguments and options like `FULL`/`FREEZE`/`ANALYZE` return `0A000`). Triggers an immediate synchronous MVCC GC pass (`full_history_ts_low` advancement), reclaims eligible `DeferredDropQueue` physical key ranges and retired columnar directories, flushes `DeltaStore` buffers to `.pax` segments, and runs columnar compaction.
+  - `VACUUM`: Bare command only (table arguments and options like `FULL`/`FREEZE`/`ANALYZE` return `0A000`). Triggers an immediate synchronous MVCC GC pass (`full_history_ts_low` advancement), reclaims eligible `DeferredDropQueue` physical key ranges and retired sidecar directories, and flushes/compacts columnar, vector, and text sidecars via `SidecarCoordinator`.
 
 ---
 
@@ -587,7 +588,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 - **Index DDL**:
   ```sql
   CREATE INDEX idx_fts ON articles USING bm25 (title, body)
-  WITH (tokenizer = 'jieba', k1 = 1.2, b = 0.75, field_weights = '2.0,1.0');  -- tokenizer: standard | jieba
+  WITH (tokenizer = 'jieba', k1 = 1.2, b = 0.75, weights = '2.0,1.0');  -- tokenizer: standard | english | simple | jieba
   ```
 - **Operators & Functions**: `col @@@ 'query'`, `bm25_match(c1 [, ...], 'query')`, `bm25_score(c1 [, ...], 'query')` (supports boolean `AND`/`OR`/`NOT`, `"phrase"`, and multi-column BM25F scoring; tuned via `SET bm25.catchup_timeout_ms`).
 
@@ -607,7 +608,7 @@ COPY table_name [(col1, col2)] FROM { STDIN | '/sandbox/path.csv' }
 COPY { table_name [(col1, col2)] | (SELECT ...) } TO { STDOUT | '/sandbox/out.xlsx' }
   WITH (FORMAT xlsx, HEADER true);
 ```
-Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed file paths (`--copy-root-dir`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
+Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed server-side file paths (`--copy-dir` / `ROCKSQL_COPY_DIR`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
 
 ### 8.5 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
 ```sql
