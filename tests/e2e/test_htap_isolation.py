@@ -238,6 +238,8 @@ def test_bare_cli_safe_defaults_and_telemetry_views_wire(
                 "non_spillable",
                 "txn_write",
                 "columnar_cache",
+                "vector_index",
+                "text_index",
             ]
             assert pool_rows[0][3] > 0
             assert pool_rows[0][5] > 0
