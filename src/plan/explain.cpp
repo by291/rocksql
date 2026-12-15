@@ -1948,6 +1948,10 @@ void AppendPlanLines(
               tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
         }
       }
+
+      if (!tel->custom_note.empty()) {
+        fmt::format_to(out, " ({})", tel->custom_note);
+      }
     }
   }
 

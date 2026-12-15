@@ -434,6 +434,7 @@ struct BoundTableFuncRef : BoundTableRef {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   bool is_lateral = false;
   std::vector<ColumnBinding> lateral_outer_bindings;
+  std::vector<uint32_t> referenced_table_ids;
 
   BoundTableFuncRef(const TableFunction* fn,
                     std::vector<std::unique_ptr<BoundExpr>> fn_args,
@@ -442,7 +443,8 @@ struct BoundTableFuncRef : BoundTableRef {
                     std::vector<TableFuncColumn> out_columns,
                     uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                     bool lateral = false,
-                    std::vector<ColumnBinding> lateral_bindings = {})
+                    std::vector<ColumnBinding> lateral_bindings = {},
+                    std::vector<uint32_t> ref_table_ids = {})
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
         func(fn),
         args(std::move(fn_args)),
@@ -451,7 +453,8 @@ struct BoundTableFuncRef : BoundTableRef {
         columns(std::move(out_columns)),
         table_index(tbl_idx),
         is_lateral(lateral),
-        lateral_outer_bindings(std::move(lateral_bindings)) {}
+        lateral_outer_bindings(std::move(lateral_bindings)),
+        referenced_table_ids(std::move(ref_table_ids)) {}
 };
 
 // Reference to a bound CTE (`WITH name AS (...)`) inside a `FROM` tree.

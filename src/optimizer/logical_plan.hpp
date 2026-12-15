@@ -208,18 +208,22 @@ struct LogicalTableFunc : LogicalPlanNode {
   const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
   std::shared_ptr<const TableFuncBindData> bind_data;
+  // Optional 0/1 output column projection mask (`empty()` = all columns).
+  std::vector<uint8_t> projected_columns;
 
   LogicalTableFunc(const TableFunction* fn,
                    std::vector<std::unique_ptr<BoundExpr>> fn_args,
                    std::shared_ptr<const TableFuncBindData> bdata,
                    std::vector<ColumnSchema> out_schema,
-                   uint64_t tbl_idx = AllocateTableIndex())
+                   uint64_t tbl_idx = AllocateTableIndex(),
+                   std::vector<uint8_t> proj_cols = {})
       : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema),
                         MakeSequentialBindings(tbl_idx, 0)),
         table_index(tbl_idx),
         func(fn),
         args(std::move(fn_args)),
-        bind_data(std::move(bdata)) {
+        bind_data(std::move(bdata)),
+        projected_columns(std::move(proj_cols)) {
     bindings = MakeSequentialBindings(table_index, schema.size());
   }
 };

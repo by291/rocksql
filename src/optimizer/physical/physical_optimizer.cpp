@@ -239,7 +239,8 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
       }
 
       phys = std::make_unique<PhysicalTableFuncNode>(
-          tf.func, std::move(args_res).value(), tf.bind_data, tf.schema);
+          tf.func, std::move(args_res).value(), tf.bind_data, tf.schema,
+          tf.projected_columns);
       break;
     }
 

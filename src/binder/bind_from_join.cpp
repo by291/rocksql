@@ -549,18 +549,20 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     std::vector<std::unique_ptr<BoundExpr>> bound_args;
     std::vector<TableFuncColumn> columns;
     std::shared_ptr<const TableFuncBindData> bind_data;
+    std::vector<uint32_t> referenced_table_ids;
   };
 
   // Binds `tf.args` and resolves `TableFunction` via its AST-free `resolve`
   // callback.
   auto invoke_table_bind =
-      [fn,
-       &tf](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
+      [fn, &tf,
+       &catalog](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
     std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 
     FunctionBindInput input;
     input.func_name = tf.func_name;
+    input.catalog = &catalog;
     input.args.resize(nargs);
 
     for (size_t i = 0; i < nargs; ++i) {
@@ -595,6 +597,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     out.bound_args = std::move(bound_args);
     out.columns = std::move(resolved.columns);
     out.bind_data = std::move(resolved.bind_data);
+    out.referenced_table_ids = std::move(resolved.referenced_table_ids);
     return out;
   };
 
@@ -717,10 +720,19 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     return st;
   }
 
+  if (view_state != nullptr && view_state->collect_deps &&
+      view_state->depth == 0) {
+    for (uint32_t tid : bound.referenced_table_ids) {
+      if (tid != 0u) {
+        view_state->direct_dep_table_ids.push_back(tid);
+      }
+    }
+  }
+
   return std::make_unique<BoundTableFuncRef>(
       fn, std::move(bound.bound_args), std::move(bound.bind_data), eff_alias,
       std::move(bound.columns), table_index, eff_is_lateral,
-      std::move(lateral_outer_bindings));
+      std::move(lateral_outer_bindings), std::move(bound.referenced_table_ids));
 }
 
 // Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`

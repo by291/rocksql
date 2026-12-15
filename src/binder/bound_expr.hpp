@@ -419,12 +419,15 @@ struct BoundCoalesceExpr : BoundExpr {
 struct BoundScalarFuncExpr : BoundExpr {
   const ScalarFunction* func;
   std::vector<std::unique_ptr<BoundExpr>> args;
+  std::vector<uint32_t> referenced_table_ids;
 
   BoundScalarFuncExpr(const ScalarFunction* fn, LogicalType ret_type,
-                      std::vector<std::unique_ptr<BoundExpr>> operands)
+                      std::vector<std::unique_ptr<BoundExpr>> operands,
+                      std::vector<uint32_t> ref_table_ids = {})
       : BoundExpr(BoundExprKind::SCALAR_FUNC, std::move(ret_type)),
         func(fn),
-        args(std::move(operands)) {}
+        args(std::move(operands)),
+        referenced_table_ids(std::move(ref_table_ids)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     std::vector<std::unique_ptr<BoundExpr>> cloned;
@@ -432,8 +435,8 @@ struct BoundScalarFuncExpr : BoundExpr {
     for (const auto& a : args) {
       cloned.push_back(a ? a->Clone() : nullptr);
     }
-    return std::make_unique<BoundScalarFuncExpr>(func, return_type,
-                                                 std::move(cloned));
+    return std::make_unique<BoundScalarFuncExpr>(
+        func, return_type, std::move(cloned), referenced_table_ids);
   }
 };
 

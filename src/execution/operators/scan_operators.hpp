@@ -882,7 +882,12 @@ class PhysicalTableFuncSource final : public PhysicalSource {
                           std::vector<std::unique_ptr<PhysicalExpr>> args,
                           std::shared_ptr<const TableFuncBindData> bind_data,
                           std::vector<LogicalType> output_types,
-                          const ExecContext* exec_ctx = nullptr);
+                          const ExecContext* exec_ctx = nullptr,
+                          std::vector<uint8_t> projected_columns = {},
+                          detail::PipelineTelemetryTable* telemetry = nullptr,
+                          const PhysicalPlanNode* plan_node = nullptr);
+
+  ~PhysicalTableFuncSource() noexcept override;
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -892,13 +897,23 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
 
  private:
+  void FlushTelemetryOnce() noexcept;
+
+  // Declared FIRST so C++ reverse member destruction destroys `state_`
+  // strictly BEFORE `~OperatorMemoryPool()` (critical lifetime invariant).
+  OperatorMemoryPool tracker_;
+
   const TableFunction* func_ = nullptr;
   std::vector<std::unique_ptr<PhysicalExpr>> args_;
   std::shared_ptr<const TableFuncBindData> bind_data_;
   std::vector<LogicalType> output_types_;
+  std::vector<uint8_t> projected_columns_;
   const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
   DataChunk one_row_dummy_;
   bool initialized_ = false;
+  bool telemetry_flushed_ = false;
   std::optional<Status> init_error_;
   std::unique_ptr<TableFuncState> state_;
   int64_t budget_last_clock_ns_ = 0;

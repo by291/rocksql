@@ -91,6 +91,10 @@ struct OperatorTelemetry {
   uint64_t bm25_mvcc_filtered = 0;
   uint64_t bm25_filter_rejected = 0;
   bool bm25_fallback_exact = false;
+
+  // Generic operator-specific note emitted in `EXPLAIN (ANALYZE, BUFFERS)`
+  // (e.g., table-valued function counters via `TableFuncState::FormatTelemetry`).
+  std::string custom_note;
 };
 
 // Discriminator for physical plan nodes.
@@ -495,15 +499,19 @@ struct PhysicalTableFuncNode : PhysicalPlanNode {
   const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<PhysicalExpr>> args;
   std::shared_ptr<const TableFuncBindData> bind_data;
+  // Optional 0/1 output column projection mask (`empty()` = all columns).
+  std::vector<uint8_t> projected_columns;
 
   PhysicalTableFuncNode(const TableFunction* fn,
                         std::vector<std::unique_ptr<PhysicalExpr>> fn_args,
                         std::shared_ptr<const TableFuncBindData> bdata,
-                        std::vector<ColumnSchema> out_schema)
+                        std::vector<ColumnSchema> out_schema,
+                        std::vector<uint8_t> proj_cols = {})
       : PhysicalPlanNode(PhysicalPlanKind::TABLE_FUNC, std::move(out_schema)),
         func(fn),
         args(std::move(fn_args)),
-        bind_data(std::move(bdata)) {}
+        bind_data(std::move(bdata)),
+        projected_columns(std::move(proj_cols)) {}
 };
 
 // Bag-union physical breaker concatenating `children[0]` and `children[1]`.

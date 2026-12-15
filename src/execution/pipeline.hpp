@@ -102,6 +102,7 @@ struct PipelineTelemetryTable {
                          uint64_t blocks_skipped, uint64_t docs_scored,
                          uint64_t delta_scanned, uint64_t mvcc_filtered,
                          uint64_t filter_rejected, bool fallback_exact);
+  void SetCustomNote(const PhysicalPlanNode* node, std::string note);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);

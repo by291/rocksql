@@ -227,6 +227,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
   FunctionBindInput input;
   input.func_name = fc.func_name;
   input.expected_type = expected_type;
+  input.catalog = &ctx.catalog;
   input.args.resize(nargs);
   for (size_t i = 0; i < nargs; ++i) {
     if (i < fc.arg_names.size()) {
@@ -278,8 +279,19 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     }
   }
 
-  return std::make_unique<BoundScalarFuncExpr>(target_fn, resolved.return_type,
-                                               std::move(bound_args));
+  if (ctx.view_expand_state != nullptr &&
+      ctx.view_expand_state->collect_deps &&
+      ctx.view_expand_state->depth == 0) {
+    for (uint32_t tid : resolved.referenced_table_ids) {
+      if (tid != 0u) {
+        ctx.view_expand_state->direct_dep_table_ids.push_back(tid);
+      }
+    }
+  }
+
+  return std::make_unique<BoundScalarFuncExpr>(
+      target_fn, resolved.return_type, std::move(bound_args),
+      std::move(resolved.referenced_table_ids));
 }
 
 // Generic binder driver for any `AggregateFunction` with an AST-free `resolve`
@@ -325,6 +337,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
   FunctionBindInput input;
   input.func_name = fc.func_name;
   input.expected_type = expected_type;
+  input.catalog = &ctx.catalog;
   input.args.resize(nargs);
   for (size_t i = 0; i < nargs; ++i) {
     if (i < fc.arg_names.size()) {

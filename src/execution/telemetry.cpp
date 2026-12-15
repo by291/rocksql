@@ -212,6 +212,17 @@ void PipelineTelemetryTable::AddBm25IndexStats(
       records[idx].bm25_fallback_exact || fallback_exact;
 }
 
+void PipelineTelemetryTable::SetCustomNote(const PhysicalPlanNode* node,
+                                           std::string note) {
+  if (node == nullptr || note.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].custom_note = std::move(note);
+}
+
 void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
                          const PhysicalPlanNode* source_plan,
                          std::span<const PhysicalPlanNode* const> op_plans,

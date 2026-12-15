@@ -32,6 +32,7 @@
 namespace rocksql {
 
 struct AggregateFunction;
+class CatalogView;
 struct ScalarFunction;
 
 // Per-argument type and syntactic metadata collected by `Binder` after binding
@@ -73,6 +74,11 @@ struct FunctionBindInput {
 
   // True for aggregate `func(*)` invocations (e.g. `COUNT(*)`).
   bool is_star = false;
+
+  // Optional non-owning catalog snapshot view supplied by `Binder` so
+  // catalog-aware functions (e.g., index-backed table/scalar functions) can
+  // resolve schema objects and polymorphic return types at bind time.
+  const CatalogView* catalog = nullptr;
 };
 
 // Coercion or constant-replacement instruction returned for a single argument
@@ -135,6 +141,11 @@ struct FunctionBindResult {
   // the `BoundScalarFuncExpr` against instead of `self` (e.g., `struct_pack`
   // -> `__make_struct`, `__struct_field_by_name` -> `__struct_field`).
   std::optional<std::string_view> redirect_scalar;
+
+  // Optional catalog table IDs resolved during `resolve` that this function
+  // invocation depends on (propagated automatically into `CREATE VIEW`
+  // `dep_table_ids` and `PlanCacheManager` invalidation dependencies).
+  std::vector<uint32_t> referenced_table_ids;
 };
 
 // Optional pre-bind callback invoked by `Binder` before binding argument

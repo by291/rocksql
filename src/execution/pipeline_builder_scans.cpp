@@ -243,7 +243,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       }
       out.source = std::make_unique<PhysicalTableFuncSource>(
           tf.func, ClonePhysicalExprs(tf.args), tf.bind_data,
-          ExtractSchemaTypes(tf.schema), ctx.exec_ctx);
+          ExtractSchemaTypes(tf.schema), ctx.exec_ctx, tf.projected_columns,
+          ctx.telemetry, &node);
       out.source_plan = &node;
       return out;
     }

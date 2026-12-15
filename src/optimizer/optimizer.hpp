@@ -189,6 +189,14 @@ class Optimizer {
 [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
 CollectBoundStatementTables(const BoundStatement& stmt);
 
+// Collects every catalog `table_id` referenced implicitly by catalog-aware
+// built-in functions (`BoundTableFuncRef::referenced_table_ids` and
+// `BoundScalarFuncExpr::referenced_table_ids`) anywhere inside `stmt`, sorted
+// and deduplicated. Used by `PlanCacheManager` so DDL on a table backing an
+// index-backed function invalidates cached plans automatically.
+[[nodiscard]] std::vector<uint32_t> CollectBoundFunctionTableIds(
+    const BoundStatement& stmt);
+
 void PruneColumnsInPlan(LogicalPlanNode* root, const CatalogView& catalog = {});
 
 // -----------------------------------------------------------------------------

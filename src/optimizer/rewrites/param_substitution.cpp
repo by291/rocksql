@@ -245,17 +245,34 @@ Status SubstituteInCheckConstraints(std::vector<BoundCheckConstraint>& checks,
 using TableByIdMap =
     ankerl::unordered_dense::map<uint32_t,
                                  std::shared_ptr<const TableCatalogEntry>>;
+using TableIdSet = ankerl::unordered_dense::set<uint32_t>;
+
+struct TableCollectSink {
+  TableByIdMap* tables = nullptr;
+  TableIdSet* func_table_ids = nullptr;
+};
 
 void RecordTable(const std::shared_ptr<const TableCatalogEntry>& tbl,
-                 TableByIdMap* out) {
-  if (tbl != nullptr) {
-    out->try_emplace(tbl->table_id, tbl);
+                 TableCollectSink* out) {
+  if (out->tables != nullptr && tbl != nullptr) {
+    out->tables->try_emplace(tbl->table_id, tbl);
   }
 }
 
-void CollectTablesInSelect(const BoundSelect& sel, TableByIdMap* out);
+void RecordFuncTableIds(std::span<const uint32_t> tids, TableCollectSink* out) {
+  if (out->func_table_ids == nullptr) {
+    return;
+  }
+  for (uint32_t tid : tids) {
+    if (tid != 0u) {
+      out->func_table_ids->insert(tid);
+    }
+  }
+}
 
-void CollectTablesInExpr(const BoundExpr* expr, TableByIdMap* out) {
+void CollectTablesInSelect(const BoundSelect& sel, TableCollectSink* out);
+
+void CollectTablesInExpr(const BoundExpr* expr, TableCollectSink* out) {
   if (expr == nullptr) {
     return;
   }
@@ -266,11 +283,14 @@ void CollectTablesInExpr(const BoundExpr* expr, TableByIdMap* out) {
       if (sub.subquery != nullptr) {
         CollectTablesInSelect(*sub.subquery, out);
       }
+    } else if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& fn = static_cast<const BoundScalarFuncExpr&>(node);
+      RecordFuncTableIds(fn.referenced_table_ids, out);
     }
   });
 }
 
-void CollectTablesInTableRef(const BoundTableRef* ref, TableByIdMap* out) {
+void CollectTablesInTableRef(const BoundTableRef* ref, TableCollectSink* out) {
   if (ref == nullptr) {
     return;
   }
@@ -303,6 +323,7 @@ void CollectTablesInTableRef(const BoundTableRef* ref, TableByIdMap* out) {
 
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      RecordFuncTableIds(tf.referenced_table_ids, out);
       for (const auto& arg : tf.args) {
         CollectTablesInExpr(arg.get(), out);
       }
@@ -312,7 +333,7 @@ void CollectTablesInTableRef(const BoundTableRef* ref, TableByIdMap* out) {
 }
 
 void CollectTablesInCtes(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
-                         TableByIdMap* out) {
+                         TableCollectSink* out) {
   for (const auto& cte : ctes) {
     if (cte == nullptr) {
       continue;
@@ -334,7 +355,7 @@ void CollectTablesInCtes(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
   }
 }
 
-void CollectTablesInSelect(const BoundSelect& sel, TableByIdMap* out) {
+void CollectTablesInSelect(const BoundSelect& sel, TableCollectSink* out) {
   CollectTablesInCtes(sel.ctes, out);
 
   if (sel.set_left != nullptr) {
@@ -354,7 +375,8 @@ void CollectTablesInSelect(const BoundSelect& sel, TableByIdMap* out) {
       sel, [&](const BoundExpr& expr) { CollectTablesInExpr(&expr, out); });
 }
 
-void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
+void CollectTablesInStatement(const BoundStatement& stmt,
+                              TableCollectSink* out) {
   switch (stmt.kind) {
     case BoundStmtKind::SELECT:
       CollectTablesInSelect(static_cast<const BoundSelect&>(stmt), out);
@@ -544,7 +566,8 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
 std::vector<std::shared_ptr<const TableCatalogEntry>>
 CollectBoundStatementTables(const BoundStatement& stmt) {
   TableByIdMap by_id;
-  CollectTablesInStatement(stmt, &by_id);
+  TableCollectSink sink{.tables = &by_id, .func_table_ids = nullptr};
+  CollectTablesInStatement(stmt, &sink);
 
   std::vector<std::shared_ptr<const TableCatalogEntry>> out;
   out.reserve(by_id.size());
@@ -558,6 +581,16 @@ CollectBoundStatementTables(const BoundStatement& stmt) {
                const std::shared_ptr<const TableCatalogEntry>& b) {
               return a->table_id < b->table_id;
             });
+  return out;
+}
+
+std::vector<uint32_t> CollectBoundFunctionTableIds(const BoundStatement& stmt) {
+  TableIdSet ids;
+  TableCollectSink sink{.tables = nullptr, .func_table_ids = &ids};
+  CollectTablesInStatement(stmt, &sink);
+
+  std::vector<uint32_t> out(ids.begin(), ids.end());
+  std::sort(out.begin(), out.end());
   return out;
 }
 

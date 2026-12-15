@@ -483,3 +483,44 @@ TEST(FunctionRegistryTest,
               "abc");
   }
 }
+
+TEST(FunctionRegistryTest, CatalogBindInputAndReferencedTableIdsContract) {
+  FunctionBindInput input;
+  EXPECT_EQ(input.catalog, nullptr);
+
+  FunctionBindResult scalar_res;
+  EXPECT_TRUE(scalar_res.referenced_table_ids.empty());
+  scalar_res.referenced_table_ids = {7u, 11u};
+  EXPECT_EQ(scalar_res.referenced_table_ids.size(), 2u);
+
+  TableFuncResolveResult tvf_res;
+  EXPECT_TRUE(tvf_res.referenced_table_ids.empty());
+  tvf_res.referenced_table_ids = {19u};
+  EXPECT_EQ(tvf_res.referenced_table_ids[0], 19u);
+
+  // Verify `CollectBoundFunctionTableIds` collects and deduplicates table IDs
+  // from both `BoundTableFuncRef` and `BoundScalarFuncExpr`.
+  const ScalarFunction* lower_fn =
+      FunctionRegistry::Instance().LookupScalar("lower");
+  const TableFunction* gs_fn =
+      FunctionRegistry::Instance().LookupTable("generate_series");
+  ASSERT_NE(lower_fn, nullptr);
+  ASSERT_NE(gs_fn, nullptr);
+
+  BoundSelect sel;
+  sel.from_ref = std::make_unique<BoundTableFuncRef>(
+      gs_fn, std::vector<std::unique_ptr<BoundExpr>>{}, nullptr, "g",
+      std::vector<TableFuncColumn>{}, /*tbl_idx=*/1u, /*lateral=*/false,
+      std::vector<ColumnBinding>{}, std::vector<uint32_t>{42u, 10u});
+  std::vector<std::unique_ptr<BoundExpr>> sargs;
+  sargs.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText("a")));
+  sel.select_list.push_back(BoundSelectItem{
+      "v",
+      std::make_unique<BoundScalarFuncExpr>(
+          lower_fn, LogicalType{TypeId::TEXT}, std::move(sargs),
+          std::vector<uint32_t>{10u, 7u}),
+  });
+
+  const std::vector<uint32_t> tids = CollectBoundFunctionTableIds(sel);
+  EXPECT_EQ(tids, (std::vector<uint32_t>{7u, 10u, 42u}));
+}

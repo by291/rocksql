@@ -237,7 +237,8 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       }
       return std::make_unique<BoundTableFuncRef>(
           tf.func, std::move(cloned_args), tf.bind_data, tf.alias, tf.columns,
-          tf.table_index, tf.is_lateral, tf.lateral_outer_bindings);
+          tf.table_index, tf.is_lateral, tf.lateral_outer_bindings,
+          tf.referenced_table_ids);
     }
 
     case BoundTableRefKind::CTE_SCAN: {

@@ -1019,6 +1019,9 @@ PlanDependencySet PlanCacheManager::BuildPlanDependencySet(
         collector.AddTableId(tbl->table_id);
       }
     }
+    for (uint32_t func_tid : CollectBoundFunctionTableIds(*bound)) {
+      collector.AddTableId(func_tid);
+    }
 
     const bool is_dml = (bound->kind == BoundStmtKind::INSERT ||
                          bound->kind == BoundStmtKind::UPDATE ||

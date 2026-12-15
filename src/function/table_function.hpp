@@ -48,6 +48,10 @@ struct TableFuncBindData {
 // advanced batch-by-batch by `TableFunction::scan`.
 struct TableFuncState {
   virtual ~TableFuncState() = default;
+
+  // Optional structured telemetry summary appended to `EXPLAIN (ANALYZE,
+  // BUFFERS)` output by `PhysicalTableFuncSource` on EOF or early close.
+  [[nodiscard]] virtual std::string FormatTelemetry() const { return {}; }
 };
 
 // Single output column produced by a bound table-valued function.
@@ -63,6 +67,7 @@ struct TableFuncResolveResult {
   std::vector<TableFuncColumn> columns;
   std::vector<BoundArgAction> arg_actions;
   std::shared_ptr<const TableFuncBindData> bind_data;
+  std::vector<uint32_t> referenced_table_ids;
 };
 
 // -----------------------------------------------------------------------------

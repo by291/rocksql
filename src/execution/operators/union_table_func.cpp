@@ -73,17 +73,54 @@ void GatherContiguousRows(const TupleDataCollection& tuples, uint64_t start_row,
 PhysicalTableFuncSource::PhysicalTableFuncSource(
     const TableFunction* func, std::vector<std::unique_ptr<PhysicalExpr>> args,
     std::shared_ptr<const TableFuncBindData> bind_data,
-    std::vector<LogicalType> output_types, const ExecContext* exec_ctx)
-    : func_(func),
+    std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
+    std::vector<uint8_t> projected_columns,
+    detail::PipelineTelemetryTable* telemetry,
+    const PhysicalPlanNode* plan_node)
+    : tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                /*is_spillable=*/false)),
+      func_(func),
       args_(std::move(args)),
       bind_data_(std::move(bind_data)),
       output_types_(std::move(output_types)),
-      exec_ctx_(exec_ctx) {
+      projected_columns_(std::move(projected_columns)),
+      exec_ctx_(exec_ctx),
+      telemetry_(telemetry),
+      plan_node_(plan_node) {
   // Prepare a 1-row, 0-column dummy chunk used to evaluate scan-invariant
   // argument expressions (constants, `$n` parameters, pure scalar expressions)
   // once at execution startup.
   one_row_dummy_.Initialize(std::vector<LogicalType>{}, 1);
   one_row_dummy_.SetCardinality(1);
+}
+
+PhysicalTableFuncSource::~PhysicalTableFuncSource() noexcept {
+  FlushTelemetryOnce();
+  // Destroy `state_` explicitly while `tracker_` is guaranteed alive.
+  state_.reset();
+}
+
+void PhysicalTableFuncSource::FlushTelemetryOnce() noexcept {
+  if (telemetry_flushed_) {
+    return;
+  }
+  telemetry_flushed_ = true;
+
+  if (telemetry_ == nullptr || plan_node_ == nullptr) {
+    return;
+  }
+
+  const uint64_t peak = tracker_.PeakBytes();
+  if (peak > 0u) {
+    telemetry_->RecordMemoryStats(plan_node_, peak, /*spilled_bytes_delta=*/0,
+                                  /*spill_runs_delta=*/0);
+  }
+  if (state_ != nullptr) {
+    std::string note = state_->FormatTelemetry();
+    if (!note.empty()) {
+      telemetry_->SetCustomNote(plan_node_, std::move(note));
+    }
+  }
 }
 
 Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
@@ -137,14 +174,18 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
       evaluated_args.push_back(vec.GetValue(0));
     }
 
-    const FunctionContext fctx = (exec_ctx_ != nullptr)
-                                     ? exec_ctx_->AsFunctionContext()
-                                     : FunctionContext{};
+    FunctionContext fctx = (exec_ctx_ != nullptr)
+                               ? exec_ctx_->AsFunctionContext()
+                               : FunctionContext{};
+    fctx.operator_pool = &tracker_;
+    fctx.projected_columns = projected_columns_;
+
     auto state_res =
         func_->init(*func_, evaluated_args, bind_data_.get(), output_types_,
                     (exec_ctx_ != nullptr) ? &fctx : nullptr);
     if (!state_res.ok()) {
       init_error_ = state_res.status();
+      FlushTelemetryOnce();
       return *init_error_;
     }
     if (state_res.value() == nullptr) {
@@ -152,6 +193,7 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
           SqlState::INTERNAL_ERROR,
           "PhysicalTableFuncSource::GetData: TableFunction::init returned "
           "null state");
+      FlushTelemetryOnce();
       return *init_error_;
     }
 
@@ -161,16 +203,22 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 
   auto res = func_->scan(state_.get(), chunk);
   if (!res.ok()) {
+    FlushTelemetryOnce();
     return res.status();
   }
 
-  if (res.value() && chunk->size() > 0 && exec_ctx_ != nullptr &&
+  if (!res.value()) {
+    FlushTelemetryOnce();
+    return SourceResult::FINISHED;
+  }
+
+  if (chunk->size() > 0 && exec_ctx_ != nullptr &&
       exec_ctx_->state.workload_budget != nullptr) {
     exec_ctx_->state.workload_budget->OnBatchCheckpoint(
         chunk->size(), /*spilled_now=*/false, &budget_last_clock_ns_,
         &budget_chunk_counter_);
   }
-  return res.value() ? SourceResult::HAVE_MORE_OUTPUT : SourceResult::FINISHED;
+  return SourceResult::HAVE_MORE_OUTPUT;
 }
 
 // -----------------------------------------------------------------------------

@@ -37,6 +37,7 @@
 namespace rocksql {
 
 class Catalog;
+class OperatorMemoryPool;
 class SessionNotifyState;
 class Transaction;
 
@@ -85,6 +86,15 @@ struct FunctionContext {
   // microseconds (`0` falls back to current system clock in unit tests).
   int64_t txn_start_pg_usecs = 0;
   int64_t stmt_start_pg_usecs = 0;
+
+  // Optional per-operator memory pool owned by `PhysicalTableFuncSource`
+  // (declared strictly before `TableFuncState` so child reservations release
+  // while the pool is still alive).
+  OperatorMemoryPool* operator_pool = nullptr;
+
+  // Optional 0/1 output column projection mask threaded into
+  // `TableFunction::init` (`empty()` means all output columns are needed).
+  std::span<const uint8_t> projected_columns;
 
   // Returns the active `const TimeZoneSpec*` (never null; defaults to UTC).
   [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {
