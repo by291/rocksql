@@ -136,13 +136,35 @@ TEST(TableFuncExtTest, OperatorMemoryPoolTrackingAndOomEnforcement) {
   EXPECT_EQ(tel.records[0].peak_memory_bytes, 16ULL * 1024);
   EXPECT_EQ(tel.records[0].custom_note, "custom_key=42");
 
-  // Case 2: Reservation exceeding global cap returns 53200 OUT_OF_MEMORY.
+  // Case 2: Reservation exceeding per-operator `work_mem_bytes` (even when
+  // well below the 4 MiB global cap) returns 53200 OUT_OF_MEMORY.
   {
+    ExecContext bounded_ctx = exec_ctx;
+    bounded_ctx.config.work_mem_bytes = 64ULL * 1024;  // 64 KiB < 4 MiB global
+
+    auto bd = std::make_shared<SharedTestBindData>();
+    bd->reserve_bytes = 128ULL * 1024;  // > 64 KiB work_mem, < 4 MiB global
+    bd->total_batches = 1;
+    PhysicalTableFuncSource src(&fn, {}, bd, {LogicalType{TypeId::INT8}},
+                                &bounded_ctx, {}, &tel, &plan_node);
+    DataChunk chunk;
+    chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}}, 4);
+    auto r = src.GetData(&chunk);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.status().sql_state(), SqlState::OUT_OF_MEMORY);
+  }
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+  // Case 3: Reservation exceeding global cap returns 53200 OUT_OF_MEMORY.
+  {
+    ExecContext large_wm_ctx = exec_ctx;
+    large_wm_ctx.config.work_mem_bytes = 16ULL * 1024 * 1024;  // > 4 MiB global
+
     auto bd = std::make_shared<SharedTestBindData>();
     bd->reserve_bytes = 8ULL * 1024 * 1024;  // > 4 MiB global cap
     bd->total_batches = 1;
     PhysicalTableFuncSource src(&fn, {}, bd, {LogicalType{TypeId::INT8}},
-                                &exec_ctx, {}, &tel, &plan_node);
+                                &large_wm_ctx, {}, &tel, &plan_node);
     DataChunk chunk;
     chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}}, 4);
     auto r = src.GetData(&chunk);
@@ -152,10 +174,11 @@ TEST(TableFuncExtTest, OperatorMemoryPoolTrackingAndOomEnforcement) {
   EXPECT_EQ(root.QueryCurrentBytes(), 0u);
 }
 
-TEST(TableFuncExtTest, EarlyDestructionAndProjectedColumnsMaskThreaded) {
+TEST(TableFuncExtTest, CloseFlushesTelemetryAndDestroysStateBeforeDestructor) {
   RootMemoryPool root(/*max_query_memory_bytes=*/4ULL * 1024 * 1024);
   ExecContext exec_ctx;
   exec_ctx.services.memory_pool = &root;
+  exec_ctx.config.work_mem_bytes = 1ULL * 1024 * 1024;
 
   std::vector<uint8_t> observed_proj;
   bool state_destroyed = false;
@@ -180,12 +203,22 @@ TEST(TableFuncExtTest, EarlyDestructionAndProjectedColumnsMaskThreaded) {
     auto r1 = src.GetData(&chunk);
     ASSERT_TRUE(r1.ok()) << r1.status().message();
     EXPECT_EQ(r1.value(), SourceResult::HAVE_MORE_OUTPUT);
-    // Destroy `src` early before EOF!
+
+    // `Pipeline::Execute()` / `Pipeline::CloseStream()` invoke `Close()` while
+    // `PhysicalTableFuncSource` is still owned by `PipelineExecutor`, BEFORE
+    // `EXPLAIN (ANALYZE, BUFFERS)` reads `PipelineTelemetryTable`.
+    src.Close();
+
+    EXPECT_TRUE(state_destroyed);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(observed_proj, (std::vector<uint8_t>{1, 0, 1}));
+    ASSERT_EQ(tel.records.size(), 1u);
+    EXPECT_EQ(tel.records[0].peak_memory_bytes, 8ULL * 1024);
+    EXPECT_EQ(tel.records[0].custom_note, "custom_key=42");
   }
 
-  EXPECT_TRUE(state_destroyed);
+  // Destructor after `Close()` must be idempotent.
   EXPECT_EQ(root.QueryCurrentBytes(), 0u);
-  EXPECT_EQ(observed_proj, (std::vector<uint8_t>{1, 0, 1}));
   ASSERT_EQ(tel.records.size(), 1u);
   EXPECT_EQ(tel.records[0].peak_memory_bytes, 8ULL * 1024);
   EXPECT_EQ(tel.records[0].custom_note, "custom_key=42");

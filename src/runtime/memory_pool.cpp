@@ -1229,6 +1229,16 @@ bool OperatorMemoryPool::TryReserveNonSpillable(uint64_t bytes) noexcept {
   const MemoryClass cls =
       (query_pool_ != nullptr) ? query_pool_->mem_class() : static_class_;
 
+  // Enforce per-operator `work_mem_bytes_` for explicitly bounded non-spillable
+  // operators (e.g. `PhysicalTableFuncSource` executing in-memory graph/TVF
+  // traversals). Spillable operators calling `TryReserveNonSpillable()` for
+  // auxiliary spill I/O scratch remain governed solely by the global cap.
+  if (!is_spillable_ && work_mem_bytes_ > 0u) {
+    if (cur_total > work_mem_bytes_ || bytes > (work_mem_bytes_ - cur_total)) {
+      return false;
+    }
+  }
+
   if (root_ != nullptr &&
       !root_->TryReserve(bytes, cls, /*is_spillable=*/false)) {
     return false;

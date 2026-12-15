@@ -523,4 +523,27 @@ TEST(FunctionRegistryTest, CatalogBindInputAndReferencedTableIdsContract) {
 
   const std::vector<uint32_t> tids = CollectBoundFunctionTableIds(sel);
   EXPECT_EQ(tids, (std::vector<uint32_t>{7u, 10u, 42u}));
+
+  // Verify `PruneColumnsInPlan` populates `LogicalTableFunc::projected_columns`
+  // when a query projects a strict subset of a multi-column TVF's outputs.
+  auto tf_node = std::make_unique<LogicalTableFunc>(
+      gs_fn, std::vector<std::unique_ptr<BoundExpr>>{}, nullptr,
+      std::vector<ColumnSchema>{
+          ColumnSchema{"key", LogicalType{TypeId::TEXT}},
+          ColumnSchema{"value", LogicalType{TypeId::INT8}},
+      });
+  const ColumnBinding key_binding = tf_node->bindings[0];
+  std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+  proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      key_binding, LogicalType{TypeId::TEXT}, "key"));
+  LogicalProjection root_proj(
+      std::move(proj_exprs),
+      std::vector<ColumnSchema>{ColumnSchema{"key", LogicalType{TypeId::TEXT}}},
+      std::move(tf_node));
+
+  PruneColumnsInPlan(&root_proj);
+  ASSERT_EQ(root_proj.children.size(), 1u);
+  const auto& pruned_tf =
+      static_cast<const LogicalTableFunc&>(*root_proj.children[0]);
+  EXPECT_EQ(pruned_tf.projected_columns, (std::vector<uint8_t>{1u, 0u}));
 }

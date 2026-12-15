@@ -164,7 +164,8 @@ class LogicalPlanCloner {
           args_copy.push_back(CloneAndRemapExpr(a.get()));
         }
         auto out = std::make_unique<LogicalTableFunc>(
-            tf.func, std::move(args_copy), tf.bind_data, tf.schema, new_tbl);
+            tf.func, std::move(args_copy), tf.bind_data, tf.schema, new_tbl,
+            tf.projected_columns);
         RecordBindingPairs(tf.bindings, out->bindings, out->schema);
         return out;
       }

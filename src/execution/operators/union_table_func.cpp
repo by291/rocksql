@@ -77,8 +77,10 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
     std::vector<uint8_t> projected_columns,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
-                                /*is_spillable=*/false)),
+    : tracker_(MakeOperatorPool(
+          exec_ctx,
+          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes : 0u,
+          /*is_spillable=*/false)),
       func_(func),
       args_(std::move(args)),
       bind_data_(std::move(bind_data)),
@@ -95,8 +97,20 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
 }
 
 PhysicalTableFuncSource::~PhysicalTableFuncSource() noexcept {
+  Close();
+}
+
+void PhysicalTableFuncSource::Close() noexcept {
+  // Flush peak memory and custom EXPLAIN note BEFORE destroying `state_` and
+  // releasing tracked reservations — `Pipeline::Execute()` and
+  // `Pipeline::CloseStream()` invoke `Close()` while `PipelineExecutor` still
+  // owns this source, strictly before `EXPLAIN (ANALYZE, BUFFERS)` reads
+  // `PipelineTelemetryTable`.
   FlushTelemetryOnce();
-  // Destroy `state_` explicitly while `tracker_` is guaranteed alive.
+
+  // Destroy `state_` explicitly while `tracker_` is guaranteed alive so any
+  // `TrackedReservation` / `TrackedByteBuffer` owned by `state_` releases
+  // cleanly back to `RootMemoryPool` on early `LIMIT` / cancellation / EOF.
   state_.reset();
 }
 

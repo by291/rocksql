@@ -277,7 +277,32 @@ struct ColumnPruner {
         return;
       }
 
-      case LogicalPlanKind::TABLE_FUNC:
+      case LogicalPlanKind::TABLE_FUNC: {
+        // Record a 0/1 output column projection mask on `LogicalTableFunc`
+        // without altering `schema` or `bindings` so the TVF's fixed output
+        // `DataChunk` layout stays intact while `TableFunction::init` can skip
+        // materializing unreferenced expensive columns (e.g. `path` arrays).
+        auto& tf = static_cast<LogicalTableFunc&>(*node);
+        if (!preserve_all && !tf.bindings.empty() &&
+            tf.bindings.size() == tf.schema.size()) {
+          std::vector<uint8_t> mask(tf.bindings.size(), 0u);
+          bool any_pruned = false;
+          for (size_t i = 0; i < tf.bindings.size(); ++i) {
+            if (needed_bindings.contains(tf.bindings[i])) {
+              mask[i] = 1u;
+            } else {
+              any_pruned = true;
+            }
+          }
+          if (any_pruned) {
+            tf.projected_columns = std::move(mask);
+          } else {
+            tf.projected_columns.clear();
+          }
+        }
+        return;
+      }
+
       case LogicalPlanKind::VALUES:
       case LogicalPlanKind::WORK_TABLE_SCAN:
         return;

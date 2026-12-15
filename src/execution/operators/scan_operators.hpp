@@ -895,6 +895,7 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
  private:
   void FlushTelemetryOnce() noexcept;
