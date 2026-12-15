@@ -346,6 +346,7 @@ add_library(rocksql_execution STATIC
   src/text_index/trigram_cursor.cpp
   # graph_index
   src/graph_index/graph_node_dict.cpp
+  src/graph_index/graph_segment.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp

@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -26,6 +27,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "graph_index/graph_node_dict.hpp"
+#include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
 
 namespace rocksql {
@@ -186,6 +188,154 @@ TEST(GraphCsrTest, LabelDictNullSentinelAndRoundTrip) {
   EXPECT_EQ(imm.LabelOf(kNullGraphLabelId), std::nullopt);
   EXPECT_EQ(imm.LabelOf(2u), std::optional<std::string_view>("M"));
   EXPECT_GT(imm.EstimatedMemoryBytes(), 0u);
+}
+
+TEST(GraphCsrTest, SegmentBuilderDirectedCsrCscParallelAndMultiVersionPk) {
+  GraphSchemaConfig schema{
+      .key_kind = GraphNodeKeyKind::INT64,
+      .directed = true,
+      .has_weights = true,
+      .has_labels = true,
+  };
+  GraphSegmentBuilder builder(schema);
+
+  // Historical version of `e1` deleted at ts=50, plus live version at ts=50,
+  // plus parallel edge `e2` with NaN weight (must normalize to 1.0) & NULL label.
+  ASSERT_TRUE(builder
+                  .AddEdge(GraphEdgeInput{
+                      .logical_pk = "e1",
+                      .src = GraphNodeKey::Int64(10),
+                      .dst = GraphNodeKey::Int64(30),
+                      .weight = 4.0,
+                      .label = "OLD",
+                      .create_ts = 10,
+                      .delete_ts = 50,
+                  })
+                  .ok());
+  ASSERT_TRUE(builder
+                  .AddEdge(GraphEdgeInput{
+                      .logical_pk = "e1",
+                      .src = GraphNodeKey::Int64(10),
+                      .dst = GraphNodeKey::Int64(20),
+                      .weight = 2.5,
+                      .label = "KNOWS",
+                      .create_ts = 50,
+                      .delete_ts = std::numeric_limits<uint64_t>::max(),
+                  })
+                  .ok());
+  ASSERT_TRUE(builder
+                  .AddEdge(GraphEdgeInput{
+                      .logical_pk = "e2",
+                      .src = GraphNodeKey::Int64(10),
+                      .dst = GraphNodeKey::Int64(20),
+                      .weight = std::numeric_limits<double>::quiet_NaN(),
+                      .label = std::nullopt,
+                      .create_ts = 12,
+                      .delete_ts = std::numeric_limits<uint64_t>::max(),
+                  })
+                  .ok());
+
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok()) << seg_res.status().message();
+  const GraphSegment& seg = seg_res.value();
+
+  EXPECT_EQ(seg.num_nodes(), 3u);
+  EXPECT_EQ(seg.num_edges(), 3u);
+  EXPECT_EQ(seg.num_fwd_entries(), 3u);
+  EXPECT_EQ(seg.live_edge_count(), 2u);
+  EXPECT_EQ(seg.deleted_edge_count(), 1u);
+  EXPECT_FALSE(seg.all_edges_always_live());
+  EXPECT_EQ(seg.max_create_ts(), 50u);
+  EXPECT_GT(seg.EstimatedMemoryBytes(), 0u);
+
+  // Canonical ascending vid assignment: 10->0, 20->1, 30->2.
+  const GraphVid v10 = *seg.node_dict().Find(GraphNodeKeyView::Int64(10));
+  const GraphVid v20 = *seg.node_dict().Find(GraphNodeKeyView::Int64(20));
+  const GraphVid v30 = *seg.node_dict().Find(GraphNodeKeyView::Int64(30));
+  EXPECT_EQ(v10, 0u);
+  EXPECT_EQ(v20, 1u);
+  EXPECT_EQ(v30, 2u);
+
+  // Forward CSR slice for v10 is sorted ascending by `(dst_vid, edge_id)`:
+  // two edges to v20 (1), then one historical edge to v30 (2).
+  ASSERT_EQ(seg.out_offsets()[v10], 0u);
+  ASSERT_EQ(seg.out_offsets()[v10 + 1], 3u);
+  EXPECT_EQ(seg.out_dst_vids()[0], v20);
+  EXPECT_EQ(seg.out_dst_vids()[1], v20);
+  EXPECT_EQ(seg.out_dst_vids()[2], v30);
+  EXPECT_LT(seg.out_edge_ids()[0], seg.out_edge_ids()[1]);
+  EXPECT_DOUBLE_EQ(seg.out_weights()[0], 2.5);
+  EXPECT_DOUBLE_EQ(seg.out_weights()[1], 1.0);  // NaN normalized to 1.0
+  EXPECT_EQ(seg.label_dict().LabelOf(seg.out_label_ids()[0]),
+            std::optional<std::string_view>("KNOWS"));
+  EXPECT_EQ(seg.out_label_ids()[1], kNullGraphLabelId);
+
+  // Reverse CSC slice for v20 has 2 incoming edges from v10.
+  ASSERT_EQ(seg.in_offsets()[v20 + 1] - seg.in_offsets()[v20], 2u);
+  EXPECT_EQ(seg.in_src_vids()[seg.in_offsets()[v20]], v10);
+
+  // PK lookup distinguishes live version vs all historical versions of `e1`.
+  const auto live_e1 = seg.FindLiveEdgeByPk("e1");
+  ASSERT_TRUE(live_e1.has_value());
+  EXPECT_EQ(seg.edge_create_ts()[*live_e1], 50u);
+
+  std::vector<GraphEdgeId> all_e1;
+  seg.ForEachEdgeByPk("e1", [&](GraphEdgeId eid) { all_e1.push_back(eid); });
+  EXPECT_EQ(all_e1.size(), 2u);
+}
+
+TEST(GraphCsrTest, SegmentBuilderUndirectedSymmetryAndSingleSelfLoop) {
+  GraphSchemaConfig schema{
+      .key_kind = GraphNodeKeyKind::TEXT,
+      .directed = false,
+      .has_weights = false,
+      .has_labels = false,
+  };
+  GraphSegmentBuilder builder(schema);
+
+  ASSERT_TRUE(builder
+                  .AddEdge(GraphEdgeInput{
+                      .logical_pk = "u1",
+                      .src = GraphNodeKey::Text("b"),
+                      .dst = GraphNodeKey::Text("a"),
+                      .create_ts = 5,
+                  })
+                  .ok());
+  ASSERT_TRUE(builder
+                  .AddEdge(GraphEdgeInput{
+                      .logical_pk = "u2",
+                      .src = GraphNodeKey::Text("a"),
+                      .dst = GraphNodeKey::Text("a"),
+                      .create_ts = 6,
+                  })
+                  .ok());
+
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok()) << seg_res.status().message();
+  const GraphSegment& seg = seg_res.value();
+
+  EXPECT_EQ(seg.num_nodes(), 2u);
+  EXPECT_EQ(seg.num_edges(), 2u);
+  // (b, a) emits 2 symmetric entries; self-loop (a, a) emits strictly 1 entry.
+  EXPECT_EQ(seg.num_fwd_entries(), 3u);
+  EXPECT_TRUE(seg.in_offsets().empty());
+  EXPECT_TRUE(seg.out_weights().empty());
+  EXPECT_TRUE(seg.out_label_ids().empty());
+  EXPECT_TRUE(seg.all_edges_always_live());
+
+  const GraphVid va = *seg.node_dict().Find(GraphNodeKeyView::Text("a"));
+  const GraphVid vb = *seg.node_dict().Find(GraphNodeKeyView::Text("b"));
+  EXPECT_EQ(va, 0u);
+  EXPECT_EQ(vb, 1u);
+
+  // `a`'s CSR slice has exactly `[a, b]` (self-loop once, then neighbor `b`).
+  ASSERT_EQ(seg.out_offsets()[va + 1] - seg.out_offsets()[va], 2u);
+  EXPECT_EQ(seg.out_dst_vids()[seg.out_offsets()[va]], va);
+  EXPECT_EQ(seg.out_dst_vids()[seg.out_offsets()[va] + 1], vb);
+
+  // `b`'s CSR slice has `[a]`.
+  ASSERT_EQ(seg.out_offsets()[vb + 1] - seg.out_offsets()[vb], 1u);
+  EXPECT_EQ(seg.out_dst_vids()[seg.out_offsets()[vb]], va);
 }
 
 }  // namespace
