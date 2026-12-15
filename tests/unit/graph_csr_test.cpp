@@ -34,6 +34,7 @@
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
 #include "graph_index/graph_node_dict.hpp"
+#include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
 
@@ -691,6 +692,157 @@ TEST(GraphCsrTest, CompactionPreservesActiveSnapshotHistoryAndPurgesOrphans) {
   ASSERT_EQ(post_snap->edges.size(), 1u);
   EXPECT_EQ(post_snap->edges[0].logical_pk, "e3");
   EXPECT_EQ(post_snap->edges[0].create_ts, 50u);
+}
+
+TEST(GraphCsrTest, ReadViewMvccAndRyowVisibilityParity) {
+  GraphSchemaConfig schema{GraphNodeKeyKind::TEXT, true, true, true};
+  GraphSegmentBuilder builder(schema);
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"e1", GraphNodeKey::Text("a"), GraphNodeKey::Text("b"), 1.0,
+                    "KNOWS", 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"e2", GraphNodeKey::Text("a"), GraphNodeKey::Text("c"), 2.0,
+                    "LIKES", 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok());
+  auto base = std::make_shared<GraphSegment>(std::move(seg_res.value()));
+
+  GraphDeltaStore delta(schema, base.get());
+  // At ts=20: UPDATE e1 (a->b) to (a->d, weight=3.0, label="WORKS").
+  ASSERT_TRUE(delta
+                  .ApplyPut("e1", 20, GraphNodeKeyView::Text("a"),
+                            GraphNodeKeyView::Text("d"), 3.0, "WORKS")
+                  .ok());
+  // At ts=30: INSERT e3 (a->e, weight=4.0, label="KNOWS").
+  ASSERT_TRUE(delta
+                  .ApplyPut("e3", 30, GraphNodeKeyView::Text("a"),
+                            GraphNodeKeyView::Text("e"), 4.0, "KNOWS")
+                  .ok());
+
+  auto delta_snap = delta.BuildSnapshot();
+  auto tombs = delta.BuildTombstoneSnapshot();
+
+  auto collect_out_names = [](const GraphReadView& view,
+                              std::string_view src_name,
+                              std::optional<std::string_view> lbl =
+                                  std::nullopt) -> std::vector<std::string> {
+    const auto u = view.LookupNode(GraphNodeKeyView::Text(src_name));
+    if (!u.has_value()) {
+      return {};
+    }
+    const auto filter = view.PrepareLabelFilter(lbl);
+    std::vector<std::string> out;
+    view.ForEachNeighbor(
+        *u, GraphDirection::OUT, filter, [&](const GraphNeighborEdge& e) {
+          out.emplace_back(view.ResolveNode(e.neighbor).as_text());
+          return true;
+        });
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  // Snapshot at ts=15 sees original base edges {b, c}.
+  {
+    GraphReadView v15(base, tombs, delta_snap, nullptr, /*read_ts=*/15);
+    EXPECT_FALSE(v15.IsCleanDenseSegment());
+    EXPECT_EQ(collect_out_names(v15, "a"),
+              (std::vector<std::string>{"b", "c"}));
+    EXPECT_EQ(collect_out_names(v15, "a", "KNOWS"),
+              (std::vector<std::string>{"b"}));
+    EXPECT_TRUE(v15.PrepareLabelFilter("NO_SUCH_LABEL").matches_nothing());
+  }
+
+  // Snapshot at ts=25 sees updated e1 (d) + base e2 (c).
+  {
+    GraphReadView v25(base, tombs, delta_snap, nullptr, /*read_ts=*/25);
+    EXPECT_EQ(collect_out_names(v25, "a"),
+              (std::vector<std::string>{"c", "d"}));
+    EXPECT_EQ(collect_out_names(v25, "a", "WORKS"),
+              (std::vector<std::string>{"d"}));
+  }
+
+  // Snapshot at ts=35 without RYOW sees {c, d, e}.
+  {
+    GraphReadView v35(base, tombs, delta_snap, nullptr, /*read_ts=*/35);
+    EXPECT_EQ(collect_out_names(v35, "a"),
+              (std::vector<std::string>{"c", "d", "e"}));
+  }
+
+  // Snapshot at ts=35 WITH RYOW: uncommitted DELETE of base `e2` (c),
+  // uncommitted UPDATE of delta `e3` (a->e -> a->z), and uncommitted INSERT
+  // introducing brand-new node `ryow_node`.
+  {
+    auto ryow = std::make_shared<GraphRyowOverlay>(schema, base.get(),
+                                                   delta_snap.get());
+    ryow->SuppressPk("e2");
+    ryow->SuppressPk("e3");
+    ASSERT_TRUE(ryow->AddUncommittedEdge("e3", GraphNodeKeyView::Text("a"),
+                                         GraphNodeKeyView::Text("z"), 9.0,
+                                         "RYOW_LBL")
+                    .ok());
+    ASSERT_TRUE(ryow->AddUncommittedEdge("e4", GraphNodeKeyView::Text("a"),
+                                         GraphNodeKeyView::Text("ryow_node"),
+                                         1.5, "KNOWS")
+                    .ok());
+
+    GraphReadView v_ryow(base, tombs, delta_snap, ryow, /*read_ts=*/35);
+    EXPECT_EQ(collect_out_names(v_ryow, "a"),
+              (std::vector<std::string>{"d", "ryow_node", "z"}));
+    EXPECT_EQ(collect_out_names(v_ryow, "a", "RYOW_LBL"),
+              (std::vector<std::string>{"z"}));
+    EXPECT_EQ(collect_out_names(v_ryow, "a", "KNOWS"),
+              (std::vector<std::string>{"ryow_node"}));
+  }
+}
+
+TEST(GraphCsrTest, ReadViewDirectedBothSelfLoopDeduplicationAndCleanFastPath) {
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
+  GraphSegmentBuilder builder(schema);
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"s", GraphNodeKey::Int64(1), GraphNodeKey::Int64(1), 1.0,
+                    std::nullopt, 5, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"o", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                    std::nullopt, 5, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"i", GraphNodeKey::Int64(2), GraphNodeKey::Int64(1), 1.0,
+                    std::nullopt, 5, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto seg_res = builder.Build();
+  ASSERT_TRUE(seg_res.ok());
+  auto base = std::make_shared<GraphSegment>(std::move(seg_res.value()));
+
+  // Read at ts=10 >= max_create_ts=5 activates the clean dense CSR fast path.
+  GraphReadView view(base, nullptr, nullptr, nullptr, /*read_ts=*/10);
+  EXPECT_TRUE(view.IsCleanDenseSegment());
+
+  const GraphVid v1 = *view.LookupNode(GraphNodeKeyView::Int64(1));
+  const GraphVid v2 = *view.LookupNode(GraphNodeKeyView::Int64(2));
+
+  const auto clean_out = view.TryGetCleanCsrSlice(v1, GraphDirection::OUT);
+  ASSERT_EQ(clean_out.size(), 2u);
+  EXPECT_EQ(clean_out[0], v1);
+  EXPECT_EQ(clean_out[1], v2);
+
+  const GraphLabelFilter no_filter = view.PrepareLabelFilter(std::nullopt);
+  EXPECT_EQ(view.Degree(v1, GraphDirection::OUT, no_filter), 2u);
+  EXPECT_EQ(view.Degree(v1, GraphDirection::IN, no_filter), 2u);
+  // Directed `BOTH` must count self-loop (1->1) strictly ONCE: {1->1, 1->2, 2->1} = 3.
+  EXPECT_EQ(view.Degree(v1, GraphDirection::BOTH, no_filter), 3u);
+
+  // Read at ts=4 (< max_create_ts=5) disables the clean fast path and sees 0 edges.
+  GraphReadView v_old(base, nullptr, nullptr, nullptr, /*read_ts=*/4);
+  EXPECT_FALSE(v_old.IsCleanDenseSegment());
+  EXPECT_EQ(v_old.Degree(v1, GraphDirection::OUT, no_filter), 0u);
 }
 
 }  // namespace

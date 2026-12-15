@@ -348,6 +348,7 @@ add_library(rocksql_execution STATIC
   src/graph_index/graph_delta_store.cpp
   src/graph_index/graph_format.cpp
   src/graph_index/graph_node_dict.cpp
+  src/graph_index/graph_read_view.cpp
   src/graph_index/graph_segment.cpp
   # execution
   src/execution/expression_executor.cpp
