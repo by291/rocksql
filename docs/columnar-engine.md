@@ -336,7 +336,7 @@ Pure reloption `ALTER TABLE ... SET/RESET (columnar_replica ...)` acquires only 
   6. Stage `TableCatalogEntry::columnar_replica` with `flags.replica_only = true`
      • Zero `schema_epoch` bump -> concurrent `REPEATABLE READ` OLTP writers experience ZERO `40001` aborts!
      • Enqueue `old_replica_id` (if reconfiguring) into `DeferredDropQueue`
-  7. Commit DDL transaction (on commit failure, RAII `PrebuiltColumnarBackfill` deletes staging dir)
+  7. Commit DDL transaction (on commit failure, RAII `PrebuiltSidecarBackfill` deletes staging dir)
   8. Post-commit (`Session::ExecuteDdl`): `ColumnarManager::ActivatePrebuiltReplica(...)`
      • Loads prebuilt segments from `r_<new_rid>/`
      • Drains `(backfill_read_ts, commit_ts]` from `pre_backfill_sub`

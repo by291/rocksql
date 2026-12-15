@@ -1,6 +1,6 @@
 # Operations, Configuration, GUCs & Observability
 
-This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, all 52 runtime GUCs, all 31 `pg_catalog` virtual relations (including the 7 `rocksql_*` live HTAP, logging, and Flight Recorder telemetry views), structured logging / `SIGHUP` log rotation, the lock-free in-memory Flight Recorder (`rocksql_dump_diagnostics()`), and production runbooks for memory sizing, columnar replicas, write stalls, lock contention, graceful shutdown, and crash recovery.
+This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, runtime GUCs (including `hnsw.*`, `bm25.*`, and `trigram.*`), all 37 `pg_catalog` virtual relations (including all 11 `rocksql_*` live HTAP, sidecar index, pub/sub, `COPY`, logging, and Flight Recorder telemetry views), structured logging / `SIGHUP` log rotation, the lock-free in-memory Flight Recorder (`rocksql_dump_diagnostics()`), and production runbooks for memory sizing, sidecar sync, write stalls, lock contention, graceful shutdown, and crash recovery.
 
 Related documentation:
 - [Architecture Overview](./architecture.md)
@@ -189,6 +189,13 @@ log-file = "/var/log/rocksql/server.log"
 | `search_path` | `"$user", public` | Comma-separated identifiers (empty `''` allowed) | Schema resolution order for unqualified relation/type names. |
 | `plan_cache_mode` | `auto` | `auto \| force_generic_plan \| force_custom_plan` | Controls prepared-statement Generic vs. Custom plan selection. |
 | `timezone` (alias `time zone`) | `UTC` (or startup) | IANA name (`America/New_York`), `UTC`, or fixed offset (`+08:00`) | Active session timezone for `TIMESTAMPTZ` formatting, casts, `current_date`, and `date_trunc`. |
+| `hnsw.ef_search` | `40` | Integer `[1, 4096]` | HNSW search candidate beam width (`PhysicalVectorIndexScan`). |
+| `hnsw.iterative_scan` | `relaxed_order` | `off \| relaxed_order \| strict_order` | Iterative filtered HNSW expansion mode when a `WHERE` filter rejects ANN candidates. |
+| `hnsw.max_scan_tuples` | `20000` | Integer `[1, 1000000]` | Maximum HNSW candidates visited during iterative filtered scan before exact fallback. |
+| `hnsw.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for HNSW `visible_ts` catch-up before falling back to exact row-store scan. |
+| `hnsw.rerank_factor` | `4` | Integer `[0, 64]` | Exact re-ranking oversampling multiplier for quantized (`fp16`/`sq8`/`bq`) HNSW graphs (`0` disables rerank). |
+| `bm25.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for BM25 `visible_ts` catch-up before exact row-store fallback. |
+| `trigram.catchup_timeout_ms` | `100` | Integer `[0, 60000]` | Max wait for Trigram `visible_ts` catch-up before exact row-store fallback. |
 
 ### 3.2 Process-Global Runtime `GLOBAL_ADMIN` Parameters (2)
 
@@ -229,16 +236,16 @@ Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 
 ## 4. `pg_catalog` Virtual Tables & Live Telemetry Views
 
-`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **31 virtual relations** under `pg_catalog`: **19 live** relations, **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
+`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **37 virtual relations** under `pg_catalog`: **25 live** relations (`10` schema relations in `pg_live_catalog_tables.cpp` + `15` runtime/telemetry views in `rocksql_telemetry_views.cpp`), **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
 
-### 4.1 Complete Inventory of All 31 Virtual Relations
+### 4.1 Complete Inventory of All 37 Virtual Relations
 
 | Category | Count | Relations |
 | :--- | :---: | :--- |
-| **Live Metadata** | 10 | `pg_namespace`, `pg_type` (31 built-in + user composite types), `pg_class` (tables `'r'`, indexes `'i'`, sequences `'S'`, views `'v'`), `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint` (`'p'`, `'u'`, `'c'`, `'f'`), `pg_views`, `pg_statistic_ext`, `pg_stats_ext` |
+| **Live Metadata** | 12 | `pg_namespace`, `pg_type`, `pg_class` (tables `'r'`, indexes `'i'`, sequences `'S'`, views `'v'`), `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint` (`'p'`, `'u'`, `'c'`, `'f'`), `pg_views`, `pg_sequence`, `pg_depend`, `pg_statistic_ext`, `pg_stats_ext` |
 | **Live Activity & Locks** | 2 | `pg_stat_activity`, `pg_locks` |
-| **Live RockSQL Telemetry** | 7 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_log_stats`, `rocksql_flight_recorder` |
-| **Static Built-Ins** | 3 | `pg_am` (`heap`=2, `btree`=403), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10 superuser) |
+| **Live RockSQL Telemetry** | 11 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder` |
+| **Static Built-Ins** | 3 | `pg_am` (`heap`=2, `btree`=403, `hnsw`=600, `bm25`=601, `trigram`=602), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10 superuser) |
 | **Empty Compatibility Views** | 9 | `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules` |
 
 ### 4.2 `pg_catalog.pg_stat_activity` (17 Columns)
@@ -455,13 +462,20 @@ Lock-free SQL view over RockSQL's 2 MiB sharded in-memory Flight Recorder ring b
   ```
   - Cancel a blocked/blocking query (`SELECT pg_cancel_backend(<pid>);`) or sever an idle-in-transaction holder (`SELECT pg_terminate_backend(<pid>);`). Set `--lock-timeout-ms` and `--idle-in-transaction-timeout-ms` to prevent indefinite piling.
 
+### 4.11 Sidecar Index, Pub/Sub & `COPY` Telemetry Views (`rocksql_telemetry_views.cpp`)
+
+- **`pg_catalog.rocksql_vector_indexes`**: Per-index HNSW state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `metric`, `dim`, `m`, `ef_construction`, `applied_ts`, `visible_ts`, `lag_ts`, `live_vectors`, `deleted_vectors`, `delta_vectors`, `graph_bytes`, quantization & residency fields).
+- **`pg_catalog.rocksql_text_indexes`**: Per-index BM25/Trigram state (`table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `tokenizer`, `k1`, `b`, `weights`, `applied_ts`, `visible_ts`, `lag_ts`, `live_docs`, `deleted_docs`, `delta_docs`, `num_terms`, segment/memory fields).
+- **`pg_catalog.rocksql_notify_stats`** (1 Row): `active_listeners`, `active_channels`, `total_subscriptions`, `pending_notifications`, `pending_bytes`, `total_published`, `total_delivered`, `total_dropped`.
+- **`pg_catalog.rocksql_copy_stats`** (1 Row): `active_copy_sessions`, `total_copy_in`, `total_copy_out`, `total_rows_imported`, `total_rows_exported`, `total_rows_skipped`, `total_bytes_in`, `total_bytes_out`.
+
 ### 5.4 Graceful Shutdown & Crash Recovery
 
 #### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 `PgServer::Stop()` cancels active sessions, closes both TCP and UDS acceptors on Reactor 0, FIFO-drains and closes client connections across all reactor shards `0..N-1`, joins every reactor thread, waits for all in-flight `CooperativeScheduler` wire tasks (`InflightWireTaskTracker::WaitDrained()`), unlinks `<unix_socket_dir>/.s.PGSQL.<port>`, and then tears down `Database::~Database()` in a strict 4-step order (`src/server/database.cpp`):
 1. Stops `ResourceScheduler` (`CooperativeScheduler`, MVCC GC loop, and `AUTO-ANALYZE` loop) and joins all worker threads.
 2. Detaches all cross-subsystem callbacks and flushes dirty `AUTO-ANALYZE` mutation counters to `cf_sys`.
-3. Calls `ColumnarManager::FlushAllReplicas()` (persisting buffered `DeltaStore` rows and `.del` maps into durable `.pax` segments + atomic `manifest.pb`) and stops `ColumnarManager`.
+3. Calls `SidecarCoordinator::FlushAll()` (flushing Columnar PAX, HNSW Vector, and BM25/Trigram Text sidecars cleanly) and `SidecarCoordinator::Stop()`.
 4. Closes `ChangeStream`, detaches the elastic BlockCache hook, and closes RocksDB cleanly.
 
 #### Automatic Crash Recovery (Post-`SIGKILL` / Power Loss)
@@ -470,11 +484,11 @@ On `Database::Open()`, recovery runs deterministically with zero manual interven
 2. **Stale spill cleanup**: After acquiring RocksDB's exclusive directory `LOCK`, `CleanupStaleSpillFiles()` sweeps all orphaned `.spill` files under `<data_dir>/tmp`.
 3. **Large-transaction rollback**: `TxnManager` recovers `meta:last_commit_ts` (harmonized with `FullHistoryTsLow()`) and idempotently rolls back any uncommitted `cf_sys["pending_large_txn:<ts>:*"]` streaming chunks back to exact `pending_ts - 1` state (safe across repeated crashes mid-recovery).
 4. **Catalog & sequence recovery**: `Catalog::Load()` reloads UDT `cf_meta` definitions and restores durable sequence leases (advancing past any pre-crash lease boundary so `nextval()` / `_rowid` never collide).
-5. **Zero-WAL columnar recovery**: `ColumnarManager::RecoverOnOpen()` cleans up stray `.tmp*` files and unowned `r_<id>` directories, validates `manifest.pb` and `.pax`/`.del` checksums, and replays `(applied_ts, recovered_ts]` directly from RocksDB UDT `cf_data` (`ForEachRawDataDeltaInRange`) when `applied_ts + 1 >= FullHistoryTsLow()` — or rebuilds cleanly from a live snapshot otherwise.
+5. **Zero-WAL sidecar recovery**: `SidecarCoordinator::RecoverOnOpen()` recovers Columnar PAX, HNSW Vector, and BM25/Trigram Text sidecars in deterministic order — sweeping stray staging dirs, validating checksums, and replaying `(applied_ts, recovered_ts]` from RocksDB UDT `cf_data` when `applied_ts + 1 >= FullHistoryTsLow()` (or rebuilding cleanly otherwise).
 
 ### 5.5 Structured Logging, Runtime Verbosity Tuning & `SIGHUP` Log Rotation
 
-RockSQL emits all diagnostics through a single unified structured pipeline (`RSQL_LOG`, `src/common/logging.hpp`) across 9 components (`ops`, `audit`, `sql`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`) with automatic thread-local correlation (`conn_id`, `txn_id`, `qid`, `tier`) propagated across `CooperativeScheduler` parallel workers:
+RockSQL emits all diagnostics through a single unified structured pipeline (`RSQL_LOG`, `src/common/obs/logging.hpp`; `spdlog` strictly `PRIVATE` inside `src/common/obs/logging.cpp`) across 9 components (`ops`, `audit`, `sql`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`) with automatic thread-local correlation (`conn_id`, `txn_id`, `qid`, `tier`) propagated across `CooperativeScheduler` parallel workers:
 
 - **Dual-track pipeline**: In standalone mode (`log_async = true`), `TRACE..WARN` records dispatch through a bounded 8192-message `overrun_oldest` async queue so disk/stderr stalls never block OLTP commits, while `ERROR` and `CRITICAL` bypass synchronously with immediate flush so fatal diagnostics survive abrupt crashes.
 - **SQLSTATE severity classification**: Internal invariants (`XX000`) emit `ERROR`; operational contention, timeouts, and resource pressure (`40001`, `40P01`, `53100`, `53200`, `53300`, `53400`, `55P03`, `57014`, `57P01`, `25P03`, `08P01`, `2200H`) emit `WARN` at default `INFO`; routine application/syntax errors remain at `DEBUG`.
@@ -507,7 +521,7 @@ RockSQL emits all diagnostics through a single unified structured pipeline (`RSQ
   }
   ```
 - **Active-only 60s `health_summary` heartbeat**: Standalone servers emit one `OPS INFO health_summary` line every `--health-log-interval-ms` (`60000` ms) summarizing `active_conns`, `mem_used_bytes`, `block_cache_bytes`, `l0_files`, `pending_compaction_bytes`, `write_stopped`, `gc_ts_lag`, `pending_drops`, `spill_disk_bytes`, `sched_queued`, `columnar_max_lag_ts`, and `dropped_logs` whenever activity or any backlog exists, and stay completely silent when idle and healthy.
-- **Lock-free in-memory Flight Recorder & on-demand diagnostics dump**: RockSQL maintains an always-on 2 MiB lock-free 16-shard ring buffer (`src/common/flight_recorder.{hpp,cpp}`, ~10–15 ns write cost, zero heap allocations, zero `thread_local` state) capturing recent high-signal internal transitions across storage, transactions, governance, columnar sync, execution (AQE adaptations, spill activations, hash-join skew slicing, sort multi-pass compaction, parallel gather fallbacks, DAG cycles), and optimizer/plan cache (DPhyp budget exhaustion, GOO/AST fallbacks, Stage 2 non-convergence, PSP variant evictions, plan cache invalidations).
+- **Lock-free in-memory Flight Recorder & on-demand diagnostics dump**: RockSQL maintains an always-on 2 MiB lock-free 16-shard ring buffer (`src/common/obs/flight_recorder.{hpp,cpp}`, ~10–15 ns write cost, zero heap allocations, zero `thread_local` state) capturing recent high-signal internal transitions across storage, transactions, governance, sidecar sync, execution (AQE adaptations, spill activations, hash-join skew slicing, sort multi-pass compaction, parallel gather fallbacks, DAG cycles), and optimizer/plan cache (DPhyp budget exhaustion, GOO/AST fallbacks, Stage 2 non-convergence, PSP variant evictions, plan cache invalidations).
   - **Automatic crash/fail-stop dump**: Any `CRITICAL` log event synchronously flushes up to 64 newest Flight Recorder records (`flight_recorder_dump_begin` / `flight_recorder_event` / `flight_recorder_dump_end`) via the emergency sync track with re-entrancy protection.
   - **On-demand SQL inspection (lock-free)**:
     ```sql

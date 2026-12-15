@@ -107,7 +107,7 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 
 ## 3. Layer 1: Microbenchmarks (Google Benchmark)
 
-Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across three binaries aligned to RockSQL's 13-library acyclic DAG so optimizing a leaf codec does not require relinking `rocksql_server`.
+Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across layer-isolated binaries aligned to RockSQL's 6-library / 18-module acyclic DAG so optimizing a leaf codec does not require relinking `rocksql_server`.
 
 ### Curated Microbenchmark Matrix
 

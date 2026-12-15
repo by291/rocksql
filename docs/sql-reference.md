@@ -571,7 +571,56 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 
 ---
 
-## 8. Wire Protocol Compatibility Notes
+## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`), `COPY` & `LISTEN`/`NOTIFY`
+
+### 8.1 Vector Type & HNSW ANN Search
+- **Type**: `VECTOR(d)` (fixed-dimension float32 vectors, `1 <= d <= 4096`).
+- **Distance operators & functions**: `<->` (`l2_distance`), `<=>` (`cosine_distance`), `<#>` (`neg_inner_product`).
+- **Index DDL**:
+  ```sql
+  CREATE INDEX idx_emb ON docs USING hnsw (emb vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64, quantization = 'fp16');  -- opclasses: vector_l2_ops, vector_cosine_ops, vector_ip_ops; quantization: none|fp16|sq8|bq
+  ```
+- **Top-K Query**: `SELECT id, emb <=> '[0.1, 0.2, ...]'::vector(3) AS dist FROM docs ORDER BY dist ASC LIMIT 10;` (tuned via `SET hnsw.ef_search`, `hnsw.iterative_scan`, `hnsw.max_scan_tuples`, `hnsw.rerank_factor`, `hnsw.catchup_timeout_ms`).
+
+### 8.2 BM25 / BM25F Full-Text Search & Jieba Chinese Tokenization
+- **Index DDL**:
+  ```sql
+  CREATE INDEX idx_fts ON articles USING bm25 (title, body)
+  WITH (tokenizer = 'jieba', k1 = 1.2, b = 0.75, field_weights = '2.0,1.0');  -- tokenizer: standard | jieba
+  ```
+- **Operators & Functions**: `col @@@ 'query'`, `bm25_match(c1 [, ...], 'query')`, `bm25_score(c1 [, ...], 'query')` (supports boolean `AND`/`OR`/`NOT`, `"phrase"`, and multi-column BM25F scoring; tuned via `SET bm25.catchup_timeout_ms`).
+
+### 8.3 Trigram Inverted Indexes
+- **Index DDL**:
+  ```sql
+  CREATE INDEX idx_trgm ON logs USING trigram (msg)
+  WITH (gram_size = 3, cjk_bigram = true);  -- gram_size: 2 | 3
+  ```
+- **Accelerated Predicates & Functions**: `LIKE`, `ILIKE`, `~`, `~*`, and exact Jaccard `similarity(col, 'query')` filters / `ORDER BY similarity(...) DESC LIMIT k` (tuned via `SET trigram.catchup_timeout_ms`).
+
+### 8.4 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
+```sql
+COPY table_name [(col1, col2)] FROM { STDIN | '/sandbox/path.csv' }
+  WITH (FORMAT csv, HEADER true, DELIMITER ',', ON_ERROR 'ignore') WHERE cond;
+
+COPY { table_name [(col1, col2)] | (SELECT ...) } TO { STDOUT | '/sandbox/out.xlsx' }
+  WITH (FORMAT xlsx, HEADER true);
+```
+Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed file paths (`--copy-root-dir`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
+
+### 8.5 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
+```sql
+LISTEN orders_channel;
+NOTIFY orders_channel, '{"order_id": 42}';
+SELECT pg_notify('orders_channel', 'hello');
+UNLISTEN orders_channel;   -- or UNLISTEN *;
+```
+Notifications buffer transactionally until `COMMIT` (discarded on `ROLLBACK` or `ROLLBACK TO SAVEPOINT`) and deliver asynchronously over PostgreSQL v3 `NotificationResponse` (`'A'`) frames.
+
+---
+
+## 9. Wire Protocol Compatibility Notes
 
 - **Wire format**: RockSQL implements PostgreSQL v3 **text format (`format = 0`)** for parameters and result columns. With `psycopg` (psycopg3), use `%t` (`PyFormat.TEXT`) instead of `%s` (`PyFormat.AUTO`, which sends binary format for `int`/`bool`/`float` and is rejected with `0A000`):
   ```python

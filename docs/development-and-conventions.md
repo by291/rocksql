@@ -51,7 +51,7 @@ cmake --preset tsan && cmake --build build-tsan -j
 
 ### 1.3 Acyclic 6-Library Static Build DAG (`CMakeLists.txt`)
 
-Fine-grained 13-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (0 strongly connected components), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
+Fine-grained 18-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (0 strongly connected components), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
 
 ```text
 rocksql_common          (src/common/; PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
@@ -251,15 +251,16 @@ flowchart TD
 2. **Zero-Exception Module Boundaries (`Status` / `Result<T>`)**:
    Engine modules never throw C++ exceptions across boundaries. Every fallible function returns `[[nodiscard]] Status` or `[[nodiscard]] Result<T>` carrying a standard `SqlState` (`src/common/base/status.hpp`). `Status::Error` guards against accidental `SqlState::OK`; third-party exceptions (`CLI11`, `std::bad_alloc`) are caught at narrow boundary wrappers.
 3. **Zero Session/Query `thread_local` Globals**:
-   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `check_layer_deps.py` to 6 mechanical files: `common/blocking_wait_scope.cpp`, `common/cooperative_scheduler.cpp`, `common/logging.cpp`, `common/types/jsonb_codec.cpp`, `function/builtins/bytea_uuid.cpp`, and `function/builtins/math.cpp`.
+   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `check_layer_deps.py` to 6 mechanical files: `common/obs/blocking_wait_scope.cpp`, `runtime/cooperative_scheduler.cpp`, `common/obs/logging.cpp`, `common/types/jsonb_codec.cpp`, `function/builtins/bytea_uuid.cpp`, and `function/builtins/math.cpp`.
 4. **Zero RTTI `dynamic_cast<...>`**:
    `dynamic_cast` is forbidden across `src/`. Use explicit `kind` enum switches (`PhysicalPlanKind`, `PhysicalExprKind`, `ExtraTypeInfoKind`), virtual hooks, or CRTP (`ParallelSinkBase<Derived, SinkKind>`).
 5. **Strict Third-Party Pimpl Isolation & Pure Logical IR**:
    - `<rocksdb/...>` is confined strictly to `storage/rocks_engine{,_io,_range}.cpp`, `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and test-only `storage/rocks_engine_test_access.hpp` (`<= 2.5%` `.cpp` fan-in; zero `src/execution/` includes of `storage/rocks_engine.hpp`).
    - `.pb.h` / `<google/protobuf/...>` is confined strictly to `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`.
-   - `<asio/...>` is confined strictly to 5 async wire files under `src/server/wire/` (`pg_wire_async.hpp`, `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_server.cpp`).
+   - `<asio/...>` is confined strictly to the async wire files under `src/server/wire/` (`pg_wire_async.hpp`, `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_connection_internal.hpp`, `pg_connection_copy_notify.cpp`, `pg_server.cpp`).
+   - `<spdlog/...>` is confined strictly to `src/common/obs/logging.cpp`; `<zip.h>`/`<expat.h>`/`<zlib.h>` are confined strictly to `src/server/copy/copy_xlsx.cpp`.
    - `src/ddl/` and `src/execution/` must never invoke raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` (all spill I/O routes through `SpillEngine`).
-   - `src/columnar/` has zero upward includes into `parser`/`binder`/`function`/`plan`/`optimizer`/`execution`/`ddl`/`server`, `<rocksdb/...>`, or `<asio/...>`; `seq_scan.cpp` has zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` calls (delegates to `TableScanSession`).
+   - `src/columnar/`, `src/vector_index/`, and `src/text_index/` are mutually isolated and free of upward/RocksDB/Asio includes; `seq_scan.cpp` delegates all decoding to `TableScanSession`.
    - `nlohmann-json` is completely removed (use `simdjson` / Protobuf).
 6. **ISO C++20 `-Wpedantic` 128-bit Integers**:
    Always use `rocksql::Int128` and `rocksql::UInt128` (`__extension__` typedefs in `src/common/types/type.hpp`), never bare `__int128`.
@@ -274,16 +275,16 @@ flowchart TD
 
    | Firewall Rule | Enforcement Boundary |
    | :--- | :--- |
-   | Module DAG | `0` strongly connected components across all 13 domain modules. |
-   | Heavy header fan-in | `<= 20.0%` `.cpp` fan-in for `txn/txn.hpp`, `txn/lock_manager.hpp`, and `txn/ssi_manager.hpp`; `<= 2.5%` for `<rocksdb/...>`. |
+   | Module DAG | `0` strongly connected components across all 18 logical modules (6 coarse CMake libraries). |
+   | Heavy header fan-in | `<= 20.0%` for `txn/txn.hpp`; `<= 8.0%` for `txn/lock_manager.hpp`, `txn/ssi_manager.hpp`, and `text/text_tokenizer.hpp`; `<= 2.5%` for `<rocksdb/...>`. |
    | RocksDB isolation | `<rocksdb/...>` allowed only in `storage/rocks_engine{,_io,_range}.cpp`, `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and test-only `storage/rocks_engine_test_access.hpp`; zero `execution/` includes of `storage/rocks_engine.hpp`. |
    | Protobuf isolation | `.pb.h` / `<google/protobuf/...>` allowed only in `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`. |
-   | Asio & Wire isolation | `server/wire/*` confined to `src/server/wire/` and `src/main.cpp`; `<asio/...>` confined to the 5 async wire files; `server/session_internal.hpp` private to non-wire `src/server/`. |
-   | Lower-layer boundaries | `common/` has zero upward includes (5-tier internal boundary); `storage/` -> `common/`; `txn/` -> `common/, storage/`; `catalog/` -> `common/, storage/, txn/`; `columnar/` isolated from upper/RocksDB/Asio layers. |
+   | Asio, Wire & `server/copy/` | `server/wire/*` confined to `src/server/wire/` and `src/main.cpp`; `<asio/...>` confined to wire async files; `server/session_internal.hpp` private to non-wire `src/server/`; inside `server/copy/`, only `copy_executor.cpp` may include `txn/txn.hpp` or `session_internal.hpp`. |
+   | Lower-layer & sidecar bounds | `common/` is a zero-root 4-tier leaf (`base -> types -> obs -> vector`); `runtime/`, `notify/`, `text/` are standalone foundation modules; `storage/`, `txn/`, `catalog/` have zero upward includes; `columnar/`, `vector_index/`, `text_index/` are mutually isolated. |
    | Plan, Execution & DDL isolation | `plan/` & `execution/` have zero `parser/`, `binder/`, or `optimizer/` includes; zero raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `execution/`/`ddl/`; zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` in `seq_scan.cpp`. |
-   | Internal header privacy (Rule 2ac) | All module-private `*_internal.hpp` headers (`catalog_store`, `txn_manager`, `rocks_engine`, `pax_codec`, `tuple_data`, `spill`, `jsonb`, `scheduler`, `alter_table`, `expr`, `binder`, `decorrelate`, `index_scan`, `join_order`, `physical_optimizer`, `logical_properties`, `pipeline_builder`, `window`, `hash_join`, `hash_agg`) are strictly confined to their sibling `.cpp` TUs; `pipeline.hpp`/`pipeline_driver.hpp` never include `operator.hpp` or `operators/*`. |
-   | Zero TLS / RTTI / Legacy | Zero session/query `thread_local` outside the 6-file mechanical allowlist; zero `dynamic_cast<...>` across `src/`; zero `nlohmann-json`; zero retired physical-in-logical IR nodes or legacy memory/scheduler headers. |
-   | Non-blocking TU size advisory | Emits `[WARN]` for any `src/**/*.cpp` exceeding 2,500 lines (exit code unaffected; baseline 0 warnings). |
+   | Internal header privacy (Rule 2ac) | All module-private `*_internal.hpp` headers (incl. `pg_catalog_live`, `parser`, `constraint_rewrites`, `physical_optimizer`, `bm25_segment`, `pg_connection`, `tuple_data`, `spill`, `scheduler`, etc.) are strictly confined to their sibling `.cpp` TUs; `pipeline.hpp`/`pipeline_driver.hpp` never include `operator.hpp` or `operators/*`. |
+   | Zero TLS / RTTI / Legacy | Zero session/query `thread_local` outside the 6-file mechanical allowlist; zero `dynamic_cast<...>` across `src/`; zero `nlohmann-json`; zero retired physical-in-logical IR nodes, legacy memory/scheduler headers, or concrete AM specs in `catalog_types.hpp`. |
+   | Non-blocking TU size advisory | Emits `[WARN]` for any human-authored `src/**/*.cpp` exceeding 2,500 lines (explicitly excluding generated `src/text/assets/jieba_dict_data.cpp`; baseline 0 warnings). |
 
 ---
 
@@ -306,8 +307,8 @@ RockSQL uses a **self-contained single-site registration architecture** inside `
 
 ### 6.3 Adding a Virtual `pg_catalog` View
 
-1. **Telemetry contract (if exposing live engine stats)**: Add a snapshot struct and virtual method to `EngineTelemetryProvider` (`src/common/engine_telemetry.hpp`) and implement it on `Database` (`src/server/database.cpp`).
-2. **Schema & Materializer**: Define `kMyViewCols[]` (`VirtualColumnDef`), `EstimateMyViewRows(...)`, and `MaterializeMyView(...)` (always projecting through `ProjectVirtualRow(full_row, projected_col_indices)`) in `src/catalog/pg_catalog/live_tables.cpp` (or `static_tables.cpp` / `empty_views.cpp`), and register it in `RegisterLivePgCatalogTables(*reg)`. `VirtualCatalogRegistry::TryRegisterTable()` enforces non-empty unique table and column names in all build modes.
+1. **Telemetry contract (if exposing live engine stats)**: Add a snapshot struct and virtual method to `EngineTelemetryProvider` (`src/common/obs/engine_telemetry.hpp`) and implement it on `Database` (`src/server/database.cpp`).
+2. **Schema & Materializer**: Define `kMyViewCols[]` (`VirtualColumnDef`), `EstimateMyViewRows(...)`, and `MaterializeMyView(...)` (always projecting through `ProjectVirtualRow(full_row, projected_col_indices)`) in `src/catalog/pg_catalog/rocksql_telemetry_views.cpp` (for runtime/telemetry views, registered in `RegisterRocksqlTelemetryViews`) or `pg_live_catalog_tables.cpp` (for schema metadata, registered in `RegisterLivePgCatalogTables`). `VirtualCatalogRegistry::TryRegisterTable()` enforces non-empty unique table and column names in all build modes.
 3. **Verify**: Add coverage in `tests/unit/virtual_catalog_test.cpp` and `tests/integration/pg_catalog_test.cpp`.
 
 ### 6.4 Adding a Physical Execution Operator

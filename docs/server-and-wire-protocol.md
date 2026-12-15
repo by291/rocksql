@@ -102,7 +102,22 @@ On session disconnect or destruction, `~Session()` explicitly calls `Catalog::Ab
 - **`session()` (`gucs_.session`)**: Persistent `SET` values surviving `COMMIT`.
 - **`effective()` (`gucs_.effective`)**: Active values read by `BuildExecContext()` and `PlanCacheManager`. `SET LOCAL` updates only `effective`; `OnCommit()` promotes `effective = session`; `OnRollback()` restores the pre-`BEGIN` `GucFrame` (reverting both `SET` and `SET LOCAL`); `OnSavepoint()` / `OnRollbackToSavepoint(idx)` / `OnReleaseSavepoint(idx)` maintain `savepoint_gucs_` and `savepoint_session_chars_` in lockstep with `Transaction`.
 - **Immutable snapshots**: `search_path_snapshot` and `timezone_spec` are maintained as `std::shared_ptr<const ...>` so `ExecContext` copies into suspended portals and parallel worker threads allocate zero memory and stay isolated if session GUCs mutate mid-portal.
-- **Table-driven `GucRegistry`**: Declaratively indexes **49 GUC descriptors** (30 writable `USERSET`, 12 startup-read-only `POSTMASTER_RO` rejecting `SET` with `55P02`, and 7 `INTERNAL_RO` rejecting `SET` with `0A000`, plus `"time zone"` alias = 50 map keys) in an `ankerl::unordered_dense` map.
+- **Table-driven `GucRegistry`**: Declaratively indexes all runtime GUCs (`USERSET` incl. `hnsw.*`, `bm25.catchup_timeout_ms`, `trigram.catchup_timeout_ms`, process-global `GLOBAL_ADMIN`, startup-read-only `POSTMASTER_RO` rejecting `SET` with `55P02`, and `INTERNAL_RO` rejecting `SET` with `0A000`) in an `ankerl::unordered_dense` map.
+
+### Multi-Layer `Session` Facade & Reverse-Order Teardown (`src/server/session*.{hpp,cpp}`)
+
+`Session` preserves a single stable public API for `PgConnection` and embedded callers while delegating internal state to four focused collaborators declared in strict reverse-destruction order (`activity_` -> `notify_state_` -> `txn_ctrl_` -> `extended_reg_` -> `stream_runner_` -> `copy_coord_`):
+
+- **`SessionTxnController`** (`src/server/session_txn.{hpp,cpp}`): owns `active_txn_`, `txn_state_`, `MetadataLockPlanner`, `idle_in_txn_since_ns_`, explicit `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`, safe-snapshot ordering, idle timeout, and `AbortForTermination()`.
+- **`ExtendedQueryRegistry`** (`src/server/session_extended_state.{hpp,cpp}`): owns `prepared_statements_`, per-session plan-cache LRU (`max_cached_plans_per_session` / `max_plan_cache_bytes_per_session`), `portals_`, `Parse`/`Bind`/`Describe`/`Close`, and suspended-portal chunk materialization.
+- **`QueryStreamRunner`** (`src/server/session_stream_runner.{hpp,cpp}`): owns `SimpleQueryStream`, `StreamingQueryState`, `PointDirectSink`, `OpenStreamingQuery()`, `PullStreamingBatch()`, and finish/abort lifecycle.
+- **`SessionCopyCoordinator`** (`src/server/copy/session_copy_coordinator.{hpp,cpp}`): owns active streaming `COPY IN`/`COPY OUT` sessions, file-mode COPY dispatch (`TEXT`/`CSV`/`JSONL`/`XLSX`), and portal COPY status tracking (strictly free of `txn/txn.hpp` and `session_internal.hpp` under Rule 3i).
+
+### `PgConnection` COPY & Async `NOTIFY` Loops (`src/server/wire/pg_connection_copy_notify.cpp`)
+
+`PgConnection` splits its wire coroutine state machine cleanly into core startup/Simple/Extended query handling (`pg_connection.cpp`) and dedicated `COPY` / async `NOTIFY` loops (`pg_connection_copy_notify.cpp`, sharing coroutine-to-scheduler bridges privately via `pg_connection_internal.hpp` under Rule 2ac):
+- **`RunCopyInLoop` / `RunCopyOutLoop`**: Streams PostgreSQL v3 `CopyInResponse` (`'G'`), `CopyOutResponse` (`'H'`), `CopyData` (`'d'`), `CopyDone` (`'c'`), and `CopyFail` (`'f'`) frames back-pressured through `SessionCopyCoordinator`.
+- **Async `NotificationResponse` (`'A'`) Delivery**: Subscribes the session's `SessionNotifyState` to `NotificationBroker` (`src/notify/notification_broker.{hpp,cpp}`); committed `NOTIFY` payloads wake idle connections asynchronously and drain `'A'` frames cleanly between query cycles.
 
 ### `TxnStatementScope` (`src/server/txn_statement_scope.{hpp,cpp}`)
 
@@ -114,7 +129,7 @@ On session disconnect or destruction, `~Session()` explicitly calls `Catalog::Ab
 4. **Streaming destruction invariant**: Inside `StreamingQueryState`, `TxnStatementScope` is declared **before** `std::unique_ptr<PipelineExecutor> executor` so reverse-order destruction closes all `TxnIterator`s before the owning `Transaction` commits or aborts.
 5. **Safe `ADMIN_SHUTDOWN` (`57P01`) handling**: `Commit()` and `Fail()` copy needed pointers to the stack and disarm `*this` before calling `Session::AbortForTermination()` (which may erase `portals_` or `simple_stream_` and destroy the enclosing `StreamingQueryState`).
 
-### `SessionActivity` (`src/common/session_activity.hpp`)
+### `SessionActivity` (`src/common/obs/session_activity.hpp`)
 
 Each `Session` registers a shared `SessionActivity` entry in `Database::session_registry()` exposing backend PID, `secret_key`, user, database, `application_name`, client address, active query text, state (`active`/`idle`/`idle in transaction`), `txn_id`, `read_ts`, MLFQ `workload_tier`, and lock-free atomic flags driving `CancelRequest` / `pg_cancel_backend` (`57014`), `statement_timeout` (`57014`), `idle_in_transaction_session_timeout` (`25P03`), and `pg_terminate_backend` / server shutdown (`57P01`).
 
@@ -317,10 +332,11 @@ Whenever `Session`'s effective `TimeZone` changes (via `SET`, `RESET`, `ROLLBACK
 
 ### `psql` Meta-Command Support (`src/catalog/pg_catalog/`)
 
-RockSQL supports interactive `psql` inspection commands (`\dt`, `\d <table>`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\du`, `\dX`, etc.) via **29 virtual `pg_catalog` relations** registered in `VirtualCatalogRegistry` (`src/catalog/pg_catalog/registry.cpp`) and built-in formatter functions (`src/catalog/pg_catalog/pg_formatters.cpp`, e.g., `format_type`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_expr`, `pg_table_is_visible`, `regtype` casts):
+RockSQL supports interactive `psql` inspection commands (`\dt`, `\d <table>`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\du`, `\dX`, etc.) via **37 virtual `pg_catalog` relations** registered in `VirtualCatalogRegistry` (`src/catalog/pg_catalog/registry.cpp`) and built-in formatter functions (`src/catalog/pg_catalog/pg_formatters.cpp`, e.g., `format_type`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_expr`, `pg_table_is_visible`, `regtype` casts):
 
-- **17 live catalog-backed relations** (`live_tables.cpp`): `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint`, `pg_stat_activity`, `pg_locks`, `pg_views`, `pg_statistic_ext`, `pg_stats_ext`, plus RockSQL telemetry views (`rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`).
-- **3 static compatibility tables** (`static_tables.cpp`): `pg_am`, `pg_collation`, `pg_roles`.
+- **10 live schema catalog relations** (`pg_live_catalog_tables.cpp`): `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint`, `pg_views`, `pg_sequence`, `pg_depend`.
+- **15 live runtime & telemetry relations** (`rocksql_telemetry_views.cpp`): `pg_stat_activity`, `pg_locks`, `pg_statistic_ext`, `pg_stats_ext`, plus 11 `rocksql_*` views (`rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder`).
+- **3 static compatibility tables** (`static_tables.cpp`): `pg_am` (`heap`, `btree`, `hnsw`, `bm25`, `trigram`), `pg_collation`, `pg_roles`.
 - **9 empty schema-only compatibility views** (`empty_views.cpp`): `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules`.
 
 ### `psycopg3` Wire Format & `%t` Interoperability Notes (`src/server/wire/wire_codec.cpp`)
@@ -340,8 +356,9 @@ RockSQL supports interactive `psql` inspection commands (`\dt`, `\d <table>`, `\
 
 | Subsystem | Source Files |
 | :--- | :--- |
-| **Database & Scheduling** | `src/server/database.{hpp,cpp}`, `src/server/resource_scheduler.{hpp,cpp}`, `src/server/concurrency_policy.hpp`, `src/server/cli_config.{hpp,cpp}` |
-| **Session, GUCs & Txn Scope** | `src/server/session.{hpp,cpp}`, `src/server/session_{extended,streaming,utility}.cpp`, `src/server/session_config.hpp`, `src/server/guc_registry.{hpp,cpp}`, `src/server/txn_statement_scope.{hpp,cpp}`, `src/common/session_activity.hpp` |
+| **Database, Sidecars & Scheduling** | `src/server/database.{hpp,cpp}`, `src/server/sidecar_coordinator.{hpp,cpp}`, `src/server/resource_scheduler.{hpp,cpp}`, `src/server/concurrency_policy.hpp`, `src/server/cli_config.{hpp,cpp}`, `src/notify/notification_broker.{hpp,cpp}` |
+| **Session, Collaborators & GUCs** | `src/server/session.{hpp,cpp}`, `src/server/session_{txn,extended_state,stream_runner,utility}.{hpp,cpp}`, `src/server/session_config.hpp`, `src/server/guc_registry.{hpp,cpp}`, `src/server/txn_statement_scope.{hpp,cpp}`, `src/common/obs/session_activity.{hpp,cpp}` |
+| **COPY Import / Export** | `src/server/copy/{session_copy_coordinator,copy_executor,copy_options,copy_text_csv,copy_jsonl,copy_xlsx}.{hpp,cpp}` |
 | **Metadata Locks & Plan Cache** | `src/server/mdl_extractor.{hpp,cpp}`, `src/server/metadata_lock_planner.{hpp,cpp}`, `src/server/plan_cache_manager.{hpp,cpp}` |
-| **Asio PG v3 Wire Server** | `src/server/wire/pg_server.{hpp,cpp}`, `src/server/wire/pg_connection.{hpp,cpp}`, `src/server/wire/pg_wire.{hpp,cpp}`, `src/server/wire/pg_wire_async.hpp`, `src/server/wire/wire_codec.{hpp,cpp}` |
-| **Virtual `pg_catalog` (`psql`)** | `src/catalog/pg_catalog/{registry,live_tables,static_tables,empty_views,pg_formatters}.cpp` |
+| **Asio PG v3 Wire Server** | `src/server/wire/pg_server.{hpp,cpp}`, `src/server/wire/pg_connection.{hpp,cpp}`, `src/server/wire/pg_connection_copy_notify.cpp`, `src/server/wire/pg_connection_internal.hpp`, `src/server/wire/pg_wire.{hpp,cpp}`, `src/server/wire/pg_wire_async.hpp`, `src/server/wire/wire_codec.{hpp,cpp}` |
+| **Virtual `pg_catalog` (`psql`)** | `src/catalog/pg_catalog/{registry,pg_live_catalog_tables,rocksql_telemetry_views,static_tables,empty_views,pg_formatters}.cpp` |
