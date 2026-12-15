@@ -25,14 +25,6 @@ namespace rocksql {
 
 struct ExecContext;
 
-// Returns `true` iff `name` (canonical lowercase SQL function name) is one of
-// the 10 built-in native CSR/CSC graph table or scalar functions (6 Stage 3
-// traversal functions + 4 Stage 4 analytics functions). Used by
-// `PipelineBuilder::ScanPlanRegistryNeedsRec` to lazily allocate
-// `ExecContext::QueryState::graph_provider` with zero overhead on non-graph
-// OLTP queries.
-[[nodiscard]] bool IsGraphQueryBuiltinName(std::string_view name) noexcept;
-
 // Constructs a thread-safe, statement-scoped `GraphQueryProvider` backed by
 // `exec_ctx`'s `GraphIndexManager`, `Catalog`, `Transaction`, `QueryMemoryPool`,
 // `QueryExecutionBudget`, `SessionActivity`, and `graph.*` GUC snapshots.

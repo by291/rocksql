@@ -31,6 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "common/base/atomic_file.hpp"
 #include "common/base/index_enums.hpp"
+#include "common/obs/session_activity.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -1568,6 +1569,62 @@ TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
     EXPECT_EQ(octx.state.graph_provider->GetCacheStats().ephemeral_fallbacks,
               1u);
     txn_mgr->Abort(old_txn.get());
+  }
+
+  // 4b. Single-flight cold-miss coordination across 4 concurrent scalar
+  //     workers: strictly ONE build (`cache_misses == 1`) and 3 shared hits.
+  {
+    auto txn = txn_mgr->Begin();
+    ExecContext ectx = make_ctx(txn.get());
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&]() {
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        FunctionContext lf = ectx.AsFunctionContext();
+        auto r = ectx.state.graph_provider->EvalDegree(
+            "idx_edges_g", Value::MakeInt8(1), GraphDirection::OUT,
+            std::nullopt, lf);
+        if (r.ok() && r.value() == std::optional<int64_t>(1)) {
+          ++ok_count;
+        }
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : workers) {
+      th.join();
+    }
+
+    EXPECT_EQ(ok_count.load(), 4);
+    const GraphProviderCacheStats stats =
+        ectx.state.graph_provider->GetCacheStats();
+    EXPECT_EQ(stats.cache_misses, 1u);
+    EXPECT_EQ(stats.cache_hits, 3u);
+
+    // 4c. `SessionActivity` cancellation propagates into `GraphExecContext`
+    //     and returns `57014 QUERY_CANCELED`.
+    SessionActivity act(/*pid=*/1);
+    act.BeginStatementExecution(/*statement_timeout_ms=*/0);
+    act.RequestCancel();
+    ectx.services.activity = &act;
+    FunctionContext cf = ectx.AsFunctionContext();
+    auto cancel_res = ectx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(1), GraphDirection::OUT, std::nullopt,
+        cf);
+    ASSERT_FALSE(cancel_res.ok());
+    EXPECT_EQ(cancel_res.status().sql_state(), SqlState::QUERY_CANCELED);
+    act.EndStatementExecution();
+
+    txn_mgr->Abort(txn.get());
   }
 
   // 5. Un-reloadable EVICTED index fails fast with `53200 OUT_OF_MEMORY`.

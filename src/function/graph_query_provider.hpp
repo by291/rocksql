@@ -129,4 +129,21 @@ class GraphQueryProvider {
   }
 };
 
+// Returns `true` iff `name` (canonical lowercase SQL function name) is one of
+// the 10 built-in native CSR/CSC graph table or scalar functions (6 core
+// traversal functions + 4 analytics functions).
+//
+// Single canonical predicate shared across `optimizer` (`PointPlanner`),
+// `execution` (`PipelineBuilder`), and `server` (`MdlExtractor`,
+// `PlanCacheManager`, `IsLockFreeAdminSelect`) so every layer stays in strict
+// lockstep with zero duplicate name lists.
+[[nodiscard]] inline constexpr bool IsGraphQueryBuiltinName(
+    std::string_view name) noexcept {
+  return name == "graph_neighbors" || name == "graph_bfs" ||
+         name == "graph_shortest_path" || name == "graph_dijkstra" ||
+         name == "graph_pagerank" || name == "graph_wcc" ||
+         name == "graph_common_neighbors" || name == "graph_degree" ||
+         name == "graph_reachable" || name == "graph_jaccard";
+}
+
 }  // namespace rocksql

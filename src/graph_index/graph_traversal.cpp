@@ -14,6 +14,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/obs/session_activity.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/workload_budget.hpp"
 
@@ -39,6 +40,11 @@ struct TraversalGuard {
       return Status::Error(SqlState::QUERY_CANCELED,
                            "graph traversal canceled");
     }
+    if (ctx.activity != nullptr) {
+      if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
     return Status::Ok();
   }
 
@@ -53,6 +59,11 @@ struct TraversalGuard {
         ctx.cancel_flag->load(std::memory_order_relaxed)) {
       return Status::Error(SqlState::QUERY_CANCELED,
                            "graph traversal canceled");
+    }
+    if (ctx.activity != nullptr) {
+      if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
     }
     if (ctx.budget != nullptr) {
       ctx.budget->OnBatchCheckpoint(batch, /*spilled_now=*/false,
@@ -789,10 +800,14 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   if (!st.ok()) {
     return st;
   }
-  if (max_weight.has_value() &&
-      (!std::isfinite(*max_weight) || *max_weight < 0.0)) {
-    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                         "graph_dijkstra: max_weight must be non-negative");
+  if (max_weight.has_value()) {
+    if (std::isnan(*max_weight) || *max_weight < 0.0) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_dijkstra: max_weight must be non-negative");
+    }
+    if (std::isinf(*max_weight)) {
+      max_weight.reset();
+    }
   }
 
   TraversalGuard guard(ctx);

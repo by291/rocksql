@@ -36,6 +36,7 @@ namespace rocksql {
 
 class OperatorMemoryPool;
 class QueryExecutionBudget;
+class SessionActivity;
 
 // Dense internal vertex identifier (`0 .. N-1` in base segments, monotonic
 // `>= base_node_count` in delta/RYOW overlays). `UINT32_MAX` is reserved as
@@ -300,6 +301,11 @@ struct GraphExecContext {
 
   // Optional session cancellation flag polled periodically (`57014`).
   const std::atomic<bool>* cancel_flag = nullptr;
+
+  // Optional `SessionActivity` polled alongside `cancel_flag` so both
+  // `pg_cancel_backend()` / `pg_terminate_backend()` and deadline-based
+  // `statement_timeout` interrupt long traversals mid-algorithm with `57014`.
+  const SessionActivity* activity = nullptr;
 
   // Hard ceiling from `graph.max_hops` GUC (default 32).
   uint32_t max_hops_limit = 32;

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -782,6 +783,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
         (ctx.operator_pool != nullptr) ? ctx.operator_pool : fallback_pool;
     gctx.budget = workload_budget_.get();
     gctx.cancel_flag = nullptr;
+    gctx.activity = EffectiveActivity(ctx);
     gctx.max_hops_limit = graph_max_hops_;
     gctx.max_visited_nodes = graph_max_visited_nodes_;
     gctx.materialize_path = materialize_path;
@@ -928,6 +930,47 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
           SqlState::INTERNAL_ERROR,
           "graph query requires an active Transaction and GraphIndexManager");
     }
+
+    // Single-flight per-`index_id` coordination under parallel scalar
+    // evaluation: if multiple worker threads miss `view_cache_` concurrently on
+    // the same `index_id`, only ONE leader performs sidecar catch-up /
+    // ephemeral MVCC build / RYOW overlay scan while peers wait on `cache_cv_`
+    // and share the resulting `PinnedGraphEntry` (preventing W-way redundant
+    // `ephemeral_pool_` reservations and spurious `53200` OOM under tight
+    // `work_mem`).
+    {
+      std::unique_lock<std::mutex> lk(cache_mu_);
+      cache_cv_.wait(lk,
+                     [&]() { return !building_ids_.contains(entry.index_id); });
+      const auto vit = view_cache_.find(entry.index_id);
+      if (vit != view_cache_.end() && vit->second != nullptr) {
+        if (!raw_name_key.empty()) {
+          name_to_index_id_[std::string(raw_name_key)] = entry.index_id;
+        }
+        cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return vit->second;
+      }
+      building_ids_.insert(entry.index_id);
+    }
+
+    // Release the single-flight slot and wake waiting peers on EVERY exit path
+    // (success or error).
+    struct InFlightReleaseGuard {
+      std::mutex* mu = nullptr;
+      std::condition_variable* cv = nullptr;
+      ankerl::unordered_dense::set<uint32_t>* building = nullptr;
+      uint32_t index_id = 0;
+
+      ~InFlightReleaseGuard() {
+        if (mu != nullptr) {
+          {
+            std::lock_guard<std::mutex> lk(*mu);
+            building->erase(index_id);
+          }
+          cv->notify_all();
+        }
+      }
+    } release_guard{&cache_mu_, &cache_cv_, &building_ids_, entry.index_id};
 
     const GraphIndexSpec* spec = entry.SpecAs<GraphIndexSpec>();
     if (spec == nullptr || entry.sidecar_artifact_id == 0) {
@@ -1150,6 +1193,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
   OperatorMemoryPool ephemeral_pool_;
 
   mutable std::mutex cache_mu_;
+  std::condition_variable cache_cv_;
+  ankerl::unordered_dense::set<uint32_t> building_ids_;
   ankerl::unordered_dense::map<uint32_t,
                                std::shared_ptr<const PinnedGraphEntry>>
       view_cache_;
@@ -1161,14 +1206,6 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 };
 
 }  // namespace
-
-bool IsGraphQueryBuiltinName(std::string_view name) noexcept {
-  return name == "graph_neighbors" || name == "graph_bfs" ||
-         name == "graph_shortest_path" || name == "graph_dijkstra" ||
-         name == "graph_pagerank" || name == "graph_wcc" ||
-         name == "graph_common_neighbors" || name == "graph_degree" ||
-         name == "graph_reachable" || name == "graph_jaccard";
-}
 
 std::shared_ptr<GraphQueryProvider> MakeExecGraphQueryAdapter(
     const ExecContext& exec_ctx) {
