@@ -1991,6 +1991,12 @@ def main() -> int:
                 r"predicate_properties)\.cpp"
             ),
         ),
+        (
+            "text_index/bm25_segment_internal.hpp",
+            re.compile(
+                r"text_index/(?:bm25_segment|bm25_cursor|trigram_cursor)\.cpp"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:

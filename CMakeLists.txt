@@ -336,11 +336,13 @@ add_library(rocksql_execution STATIC
   src/vector_index/vector_index_manager.cpp
   src/vector_index/vector_quant.cpp
   # text_index
+  src/text_index/bm25_cursor.cpp
   src/text_index/bm25_format.cpp
   src/text_index/bm25_segment.cpp
   src/text_index/text_delta_store.cpp
   src/text_index/text_index.cpp
   src/text_index/text_index_manager.cpp
+  src/text_index/trigram_cursor.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
