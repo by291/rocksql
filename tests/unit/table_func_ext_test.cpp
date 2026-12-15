@@ -62,14 +62,13 @@ TableFunction MakeTestTableFunc() {
   fn.name = "test_tracked_tvf";
   fn.min_args = 0;
   fn.max_args = 0;
-  fn.resolve = [](const TableFunction&, const FunctionBindInput&)
-      -> Result<TableFuncResolveResult> {
+  fn.resolve = [](const TableFunction&,
+                  const FunctionBindInput&) -> Result<TableFuncResolveResult> {
     return TableFuncResolveResult{};
   };
   fn.init = [](const TableFunction&, const std::vector<Value>&,
                const TableFuncBindData* raw_bind,
-               const std::vector<LogicalType>&,
-               const FunctionContext* ctx)
+               const std::vector<LogicalType>&, const FunctionContext* ctx)
       -> Result<std::unique_ptr<TableFuncState>> {
     const auto* bd = static_cast<const SharedTestBindData*>(raw_bind);
     if (ctx == nullptr || ctx->operator_pool == nullptr) {
@@ -108,8 +107,8 @@ TEST(TableFuncExtTest, OperatorMemoryPoolTrackingAndOomEnforcement) {
   exec_ctx.config.work_mem_bytes = 64ULL * 1024;
 
   TableFunction fn = MakeTestTableFunc();
-  PhysicalTableFuncNode plan_node(&fn, {}, nullptr,
-                                  {ColumnSchema{"c", LogicalType{TypeId::INT8}}});
+  PhysicalTableFuncNode plan_node(
+      &fn, {}, nullptr, {ColumnSchema{"c", LogicalType{TypeId::INT8}}});
   detail::PipelineTelemetryTable tel;
   tel.Register(&plan_node);
 
@@ -161,8 +160,8 @@ TEST(TableFuncExtTest, EarlyDestructionAndProjectedColumnsMaskThreaded) {
   std::vector<uint8_t> observed_proj;
   bool state_destroyed = false;
   TableFunction fn = MakeTestTableFunc();
-  PhysicalTableFuncNode plan_node(&fn, {}, nullptr,
-                                  {ColumnSchema{"c", LogicalType{TypeId::INT8}}});
+  PhysicalTableFuncNode plan_node(
+      &fn, {}, nullptr, {ColumnSchema{"c", LogicalType{TypeId::INT8}}});
   detail::PipelineTelemetryTable tel;
   tel.Register(&plan_node);
 

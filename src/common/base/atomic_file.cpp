@@ -305,8 +305,8 @@ size_t SweepOrphanPrefixDirs(
     }
 
     uint64_t parsed_id = 0;
-    const auto [ptr, parse_ec] =
-        std::from_chars(suffix.data(), suffix.data() + suffix.size(), parsed_id);
+    const auto [ptr, parse_ec] = std::from_chars(
+        suffix.data(), suffix.data() + suffix.size(), parsed_id);
     if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
       continue;
     }

@@ -279,8 +279,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     }
   }
 
-  if (ctx.view_expand_state != nullptr &&
-      ctx.view_expand_state->collect_deps &&
+  if (ctx.view_expand_state != nullptr && ctx.view_expand_state->collect_deps &&
       ctx.view_expand_state->depth == 0) {
     for (uint32_t tid : resolved.referenced_table_ids) {
       if (tid != 0u) {

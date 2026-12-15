@@ -92,8 +92,8 @@ TEST(AtomicFileTest, SweepOrphanPrefixDirsStrictParsingAndSafety) {
   fs::create_directory_symlink(root / "g_10", root / "g_40", ec);
   ASSERT_FALSE(ec) << ec.message();
 
-  const size_t removed = SweepOrphanPrefixDirs(
-      root, "g_", [](uint64_t id) { return id == 10u; });
+  const size_t removed =
+      SweepOrphanPrefixDirs(root, "g_", [](uint64_t id) { return id == 10u; });
   EXPECT_EQ(removed, 2u);
 
   EXPECT_TRUE(fs::exists(root / "g_10" / "manifest.bin"));
@@ -108,10 +108,9 @@ TEST(AtomicFileTest, SweepOrphanPrefixDirsStrictParsingAndSafety) {
   EXPECT_TRUE(fs::is_symlink(root / "g_40"));
 
   // Missing root dir or null predicate is safe.
-  EXPECT_EQ(
-      SweepOrphanPrefixDirs(root / "missing", "g_",
-                            [](uint64_t) { return false; }),
-      0u);
+  EXPECT_EQ(SweepOrphanPrefixDirs(root / "missing", "g_",
+                                  [](uint64_t) { return false; }),
+            0u);
   EXPECT_EQ(SweepOrphanPrefixDirs(root, "g_", nullptr), 0u);
 }
 

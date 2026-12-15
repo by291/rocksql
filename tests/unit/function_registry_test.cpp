@@ -516,9 +516,9 @@ TEST(FunctionRegistryTest, CatalogBindInputAndReferencedTableIdsContract) {
   sargs.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText("a")));
   sel.select_list.push_back(BoundSelectItem{
       "v",
-      std::make_unique<BoundScalarFuncExpr>(
-          lower_fn, LogicalType{TypeId::TEXT}, std::move(sargs),
-          std::vector<uint32_t>{10u, 7u}),
+      std::make_unique<BoundScalarFuncExpr>(lower_fn, LogicalType{TypeId::TEXT},
+                                            std::move(sargs),
+                                            std::vector<uint32_t>{10u, 7u}),
   });
 
   const std::vector<uint32_t> tids = CollectBoundFunctionTableIds(sel);

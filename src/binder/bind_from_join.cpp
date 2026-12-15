@@ -555,8 +555,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   // Binds `tf.args` and resolves `TableFunction` via its AST-free `resolve`
   // callback.
   auto invoke_table_bind =
-      [fn, &tf,
-       &catalog](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
+      [fn, &tf, &catalog](
+          const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
     std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 

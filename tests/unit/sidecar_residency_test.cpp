@@ -141,11 +141,26 @@ TEST(SidecarResidencyTest, WaitWhileReloadingHonorsTimeoutAndCancel) {
 
 TEST(SidecarResidencyTest, SelectLruEvictionVictimsOrderingAndExclusion) {
   const std::vector<LruEvictionCandidate> candidates = {
-      {.id = 1, .resident_bytes = 500, .last_access_ns = 300, .evictable = true},
-      {.id = 2, .resident_bytes = 400, .last_access_ns = 100, .evictable = false},
-      {.id = 3, .resident_bytes = 300, .last_access_ns = 200, .evictable = true},
-      {.id = 4, .resident_bytes = 300, .last_access_ns = 200, .evictable = true},
-      {.id = 5, .resident_bytes = 600, .last_access_ns = 150, .evictable = true},
+      {.id = 1,
+       .resident_bytes = 500,
+       .last_access_ns = 300,
+       .evictable = true},
+      {.id = 2,
+       .resident_bytes = 400,
+       .last_access_ns = 100,
+       .evictable = false},
+      {.id = 3,
+       .resident_bytes = 300,
+       .last_access_ns = 200,
+       .evictable = true},
+      {.id = 4,
+       .resident_bytes = 300,
+       .last_access_ns = 200,
+       .evictable = true},
+      {.id = 5,
+       .resident_bytes = 600,
+       .last_access_ns = 150,
+       .evictable = true},
       {.id = 6, .resident_bytes = 0, .last_access_ns = 50, .evictable = true},
   };
 

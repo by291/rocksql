@@ -39,10 +39,9 @@ std::string SidecarResidencyGate::last_error() const {
 
 void SidecarResidencyGate::TouchLru(uint64_t now_ns) noexcept {
   uint64_t prev = last_access_ns_.load(std::memory_order_relaxed);
-  while (now_ns > prev &&
-         !last_access_ns_.compare_exchange_weak(
-             prev, now_ns, std::memory_order_relaxed,
-             std::memory_order_relaxed)) {}
+  while (now_ns > prev && !last_access_ns_.compare_exchange_weak(
+                              prev, now_ns, std::memory_order_relaxed,
+                              std::memory_order_relaxed)) {}
 }
 
 bool SidecarResidencyGate::TryMarkEvicted(uint64_t expected_epoch,
@@ -198,8 +197,8 @@ Status SidecarResidencyGate::WaitWhileReloading(
     return Status::Ok();
   }
 
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   constexpr auto kPollSlice = std::chrono::milliseconds(10);
 
   for (;;) {

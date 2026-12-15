@@ -533,9 +533,9 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   ASSERT_EQ(mem_rows.size(), 9u);
 
   const std::vector<std::string> expected_tiers = {
-      "root",       "oltp_shielded",  "olap_spillable",
-      "non_spillable", "txn_write",   "columnar_cache",
-      "vector_index",  "text_index",  "graph_index",
+      "root",          "oltp_shielded", "olap_spillable",
+      "non_spillable", "txn_write",     "columnar_cache",
+      "vector_index",  "text_index",    "graph_index",
   };
   for (size_t i = 0; i < expected_tiers.size(); ++i) {
     ASSERT_EQ(mem_rows[i].size(), 6u);
