@@ -1032,6 +1032,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   target_compile_options(rocksql_bench_bm25_search PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Native CSR/CSC Graph Index & ACID GraphRAG
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_graph_csr
+    benchmarks/micro/bench_graph_csr.cpp
+  )
+  target_link_libraries(rocksql_bench_graph_csr
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_graph_csr PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
   # ---------------------------------------------------------------------------
   add_executable(rocksql_bench_macro
@@ -1059,6 +1072,9 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_storage_runtime
     rocksql_bench_columnar_exec
     rocksql_bench_txn_engine
+    rocksql_bench_vector_hnsw
+    rocksql_bench_bm25_search
+    rocksql_bench_graph_csr
     rocksql_bench_macro
   )
 endif()
