@@ -23,6 +23,7 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_store.hpp"
 #include "catalog/deferred_drop_queue.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/obs/session_activity.hpp"
@@ -3620,4 +3621,100 @@ TEST(CatalogTest, StripedSnapshotLockConcurrentReadersAndDdlWriters) {
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
   std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, GraphIndexSpecDescriptorCodecAndExtraColHooks) {
+  // 1. Access method descriptor & parser registration (`pg_am.oid = 603`).
+  EXPECT_EQ(ParseIndexAccessMethod("graph"), IndexAccessMethod::GRAPH);
+  EXPECT_EQ(ParseIndexAccessMethod("GRAPH"), IndexAccessMethod::GRAPH);
+
+  const IndexAmDescriptor& desc =
+      GetIndexAmDescriptor(IndexAccessMethod::GRAPH);
+  EXPECT_EQ(desc.method, IndexAccessMethod::GRAPH);
+  EXPECT_EQ(desc.sql_name, "graph");
+  EXPECT_EQ(desc.pg_am_oid, kIndexAmOidGraph);
+  EXPECT_EQ(desc.pg_am_oid, 603);
+  EXPECT_EQ(desc.sidecar_kind, SidecarKind::GRAPH_INDEX);
+  EXPECT_FALSE(desc.supports_unique);
+  EXPECT_FALSE(desc.supports_ordering);
+  EXPECT_TRUE(desc.supports_with_options);
+  EXPECT_FALSE(desc.supports_opclass);
+  EXPECT_EQ(desc.min_key_columns, 2u);
+  EXPECT_EQ(desc.max_key_columns, 2u);
+
+  // 2. Open-closed `IndexAmSpec` extra-column hooks (`DROP`/`RENAME COLUMN`).
+  auto spec = std::make_shared<GraphIndexSpec>(
+      GraphNodeKeyKind::UUID, /*directed=*/false,
+      /*weight_col_id=*/3u, /*label_col_id=*/4u, "w", "lbl");
+  EXPECT_TRUE(spec->ReferencesExtraColumnId(3u));
+  EXPECT_TRUE(spec->ReferencesExtraColumnId(4u));
+  EXPECT_FALSE(spec->ReferencesExtraColumnId(1u));
+
+  auto renamed_w = spec->WithRenamedColumn(3u, "edge_weight");
+  ASSERT_NE(renamed_w, nullptr);
+  EXPECT_EQ(static_cast<const GraphIndexSpec&>(*renamed_w).weight_col_name,
+            "edge_weight");
+  EXPECT_EQ(static_cast<const GraphIndexSpec&>(*renamed_w).label_col_name,
+            "lbl");
+  EXPECT_EQ(spec->WithRenamedColumn(99u, "unused"), nullptr);
+
+  // 3. `format_with_clause` & `format_reloptions` formatting.
+  IndexCatalogEntry idx(10, 1, "public", "idx_edges_g", false,
+                        {IndexColumnDef{0, false}, IndexColumnDef{1, false}},
+                        /*created_ts=*/12, /*constraint=*/false,
+                        IndexAccessMethod::GRAPH, /*artifact_id=*/888,
+                        renamed_w);
+  EXPECT_TRUE(idx.IsGraph());
+  EXPECT_EQ(idx.SidecarKindOpt(), SidecarKind::GRAPH_INDEX);
+  EXPECT_EQ(desc.format_with_clause(idx),
+            "directed=false, weight_col='edge_weight', label_col='lbl'");
+  EXPECT_EQ(desc.format_reloptions(idx),
+            (std::vector<std::string>{
+                "directed=false", "weight_col=edge_weight", "label_col=lbl"}));
+
+  // 4. Protobuf TableCatalogEntry round-trip (with & without optional cols).
+  TableCatalogEntry tbl;
+  tbl.table_id = 1;
+  tbl.schema_name = "public";
+  tbl.table_name = "edges";
+  tbl.schema_version = 1;
+  tbl.columns = {
+      ColumnDef{1, "src", LogicalType{TypeId::UUID}, false},
+      ColumnDef{2, "dst", LogicalType{TypeId::UUID}, false},
+      ColumnDef{3, "edge_weight", LogicalType{TypeId::FLOAT8}, true},
+      ColumnDef{4, "lbl", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl.pk_col_indices = {0, 1};
+  tbl.indexes.push_back(idx);
+
+  auto simple_spec =
+      std::make_shared<GraphIndexSpec>(GraphNodeKeyKind::INT64, true);
+  IndexCatalogEntry idx_simple(
+      11, 1, "public", "idx_edges_simple", false,
+      {IndexColumnDef{0, false}, IndexColumnDef{1, false}}, 13, false,
+      IndexAccessMethod::GRAPH, 889, simple_spec);
+  tbl.indexes.push_back(idx_simple);
+
+  auto raw_tbl = catalog_detail::SerializeTableProto(tbl);
+  ASSERT_TRUE(raw_tbl.ok()) << raw_tbl.status().message();
+  auto dec_tbl = catalog_detail::DeserializeTableProto(raw_tbl.value(), 1);
+  ASSERT_TRUE(dec_tbl.ok()) << dec_tbl.status().message();
+  ASSERT_EQ(dec_tbl.value().indexes.size(), 2u);
+  EXPECT_EQ(dec_tbl.value().indexes[0], idx);
+  EXPECT_EQ(dec_tbl.value().indexes[1], idx_simple);
+
+  // 5. Protobuf DeferredDropEntry round-trip with `SidecarKind::GRAPH_INDEX`.
+  DeferredDropEntry drop;
+  drop.drop_id = 55;
+  drop.drop_ts = 100;
+  drop.retired_sidecars.push_back(
+      RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, 999});
+  auto raw_drop = catalog_detail::SerializeDeferredDropProto(drop);
+  ASSERT_TRUE(raw_drop.ok()) << raw_drop.status().message();
+  auto dec_drop =
+      catalog_detail::DeserializeDeferredDropProto(raw_drop.value(), 55);
+  ASSERT_TRUE(dec_drop.ok()) << dec_drop.status().message();
+  ASSERT_EQ(dec_drop.value().retired_sidecars.size(), 1u);
+  EXPECT_EQ(dec_drop.value().retired_sidecars[0],
+            (RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, 999}));
 }

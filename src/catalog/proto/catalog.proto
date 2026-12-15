@@ -171,12 +171,14 @@ message IndexColumnDefPb {
 }
 
 // Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index,
-// `2` = BM25 full-text inverted index, `3` = Trigram inverted index).
+// `2` = BM25 full-text inverted index, `3` = Trigram inverted index,
+// `4` = Native CSR/CSC graph index).
 enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_BTREE = 0;
   INDEX_ACCESS_METHOD_HNSW = 1;
   INDEX_ACCESS_METHOD_BM25 = 2;
   INDEX_ACCESS_METHOD_TRIGRAM = 3;
+  INDEX_ACCESS_METHOD_GRAPH = 4;
 }
 
 // Distance metric for an HNSW vector index.
@@ -230,6 +232,27 @@ message TrigramIndexSpecPb {
   uint64 artifact_id = 3;
 }
 
+// Node key storage family for a native CSR/CSC graph index (`USING graph`).
+enum GraphNodeKeyKindPb {
+  GRAPH_NODE_KEY_INT64 = 0;
+  GRAPH_NODE_KEY_UUID = 1;
+  GRAPH_NODE_KEY_TEXT = 2;
+}
+
+// Persistent native CSR/CSC graph index parameters and sidecar artifact binding
+// (`USING graph`).
+message GraphIndexSpecPb {
+  GraphNodeKeyKindPb key_kind = 1;
+  bool directed = 2;
+  bool has_weight_col = 3;
+  uint32 weight_col_id = 4;
+  string weight_col_name = 5;
+  bool has_label_col = 6;
+  uint32 label_col_id = 7;
+  string label_col_name = 8;
+  uint64 artifact_id = 9;
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -245,6 +268,7 @@ message IndexCatalogEntryPb {
   HnswIndexSpecPb hnsw_spec = 11;
   Bm25IndexSpecPb bm25_spec = 12;
   TrigramIndexSpecPb trigram_spec = 13;
+  GraphIndexSpecPb graph_spec = 14;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -470,4 +494,5 @@ message DeferredDropEntryPb {
   repeated uint64 columnar_replica_ids = 4;
   repeated uint64 vector_artifact_ids = 5;
   repeated uint64 text_artifact_ids = 6;
+  repeated uint64 graph_artifact_ids = 7;
 }

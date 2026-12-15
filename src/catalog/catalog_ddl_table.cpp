@@ -9,6 +9,7 @@
 #include "catalog/catalog_store.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -605,8 +606,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   uint32_t dropped_committed_tid = 0;
   uint32_t committed_sid = 0;
   std::vector<RetiredSidecarArtifact> retired_sidecars;
-  bool had_deferred_vector_ids = false;
-  bool had_deferred_text_ids = false;
+  std::array<bool, kSidecarKindCount> had_deferred_sidecar_ids{};
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
     dropped_committed_tid = tid;
@@ -631,11 +631,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
       if (kind.has_value()) {
         retired_sidecars.push_back(
             RetiredSidecarArtifact{*kind, idx.sidecar_artifact_id});
-        if (*kind == SidecarKind::VECTOR_INDEX) {
-          had_deferred_vector_ids = true;
-        } else if (*kind == SidecarKind::TEXT_INDEX) {
-          had_deferred_text_ids = true;
-        }
+        had_deferred_sidecar_ids[static_cast<size_t>(*kind)] = true;
       }
     }
   }
@@ -677,19 +673,14 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
       cit->second->columnar_replica.has_value()) {
     committed_rid = cit->second->columnar_replica->replica_id;
   }
-  if (had_deferred_vector_ids) {
-    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::VECTOR_INDEX,
-        .action = SidecarDdlAction::DROP_TABLE,
-        .table_id = tid,
-    });
-  }
-  if (had_deferred_text_ids) {
-    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::TEXT_INDEX,
-        .action = SidecarDdlAction::DROP_TABLE,
-        .table_id = tid,
-    });
+  for (SidecarKind kind : kSecondaryIndexSidecarKinds) {
+    if (had_deferred_sidecar_ids[static_cast<size_t>(kind)]) {
+      txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+          .kind = kind,
+          .action = SidecarDdlAction::DROP_TABLE,
+          .table_id = tid,
+      });
+    }
   }
   if (committed_rid != 0) {
     txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
@@ -792,8 +783,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   // `new_storage_id` so post-commit initializes clean empty artifacts for the
   // truncated table, while pre-truncate artifact directories are reclaimed once
   // older snapshots finish.
-  bool rotated_any_vector = false;
-  bool rotated_any_text = false;
+  std::array<bool, kSidecarKindCount> rotated_any_sidecar{};
   for (IndexCatalogEntry& idx : updated.indexes) {
     const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
     if (!kind.has_value()) {
@@ -804,11 +794,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       return new_aid_res.status();
     }
     idx.SetSidecarArtifactId(new_aid_res.value());
-    if (*kind == SidecarKind::VECTOR_INDEX) {
-      rotated_any_vector = true;
-    } else if (*kind == SidecarKind::TEXT_INDEX) {
-      rotated_any_text = true;
-    }
+    rotated_any_sidecar[static_cast<size_t>(*kind)] = true;
   }
 
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
@@ -883,23 +869,16 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         .old_artifact_id = old_replica_id,
     });
   }
-  if (rotated_any_vector) {
-    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::VECTOR_INDEX,
-        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
-        .table_id = table_id,
-        .preserves_existing = false,
-        .rotates_all = true,
-    });
-  }
-  if (rotated_any_text) {
-    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::TEXT_INDEX,
-        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
-        .table_id = table_id,
-        .preserves_existing = false,
-        .rotates_all = true,
-    });
+  for (SidecarKind kind : kSecondaryIndexSidecarKinds) {
+    if (rotated_any_sidecar[static_cast<size_t>(kind)]) {
+      txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+          .kind = kind,
+          .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+          .table_id = table_id,
+          .preserves_existing = false,
+          .rotates_all = true,
+      });
+    }
   }
   txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
   txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
@@ -1089,18 +1068,13 @@ Status CatalogStore::StageTableMutationInTxn(
     }
   }
   std::vector<RetiredSidecarArtifact> retired_sidecars;
-  bool had_retired_vector_artifacts = false;
-  bool had_retired_text_artifacts = false;
+  std::array<bool, kSidecarKindCount> had_retired_sidecar_artifacts{};
   for (const RetiredSidecarArtifact& artifact : flags.retired_sidecars) {
     if (artifact.artifact_id == 0) {
       continue;
     }
     retired_sidecars.push_back(artifact);
-    if (artifact.kind == SidecarKind::VECTOR_INDEX) {
-      had_retired_vector_artifacts = true;
-    } else if (artifact.kind == SidecarKind::TEXT_INDEX) {
-      had_retired_text_artifacts = true;
-    }
+    had_retired_sidecar_artifacts[static_cast<size_t>(artifact.kind)] = true;
   }
   if (!deferred_ranges.empty() || !retired_sidecars.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
@@ -1122,73 +1096,60 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
-  // Track whether surviving sidecar indexes kept their existing
-  // `sidecar_artifact_id`s (O(1) instant DDL, which MUST keep `ChangeStream`
-  // capture enabled for same-txn DML) or rotated all artifacts (full-table
-  // rewrite, which rebuilds fresh artifacts from the committed snapshot
-  // post-commit).
-  ankerl::unordered_dense::map<uint32_t, uint64_t> old_vector_artifacts;
-  ankerl::unordered_dense::map<uint32_t, uint64_t> old_text_artifacts;
+  // Track per-sidecar-kind whether surviving secondary indexes kept their
+  // existing `sidecar_artifact_id`s (O(1) instant DDL, which MUST keep
+  // `ChangeStream` capture enabled for same-txn DML) or rotated all artifacts
+  // (full-table rewrite, which rebuilds fresh artifacts from the committed
+  // snapshot post-commit).
+  std::array<ankerl::unordered_dense::map<uint32_t, uint64_t>,
+             kSidecarKindCount>
+      old_sidecar_artifacts;
   for (const IndexCatalogEntry& old_idx : cur->indexes) {
     const std::optional<SidecarKind> kind = old_idx.SidecarKindOpt();
-    if (kind == SidecarKind::VECTOR_INDEX) {
-      old_vector_artifacts.emplace(old_idx.index_id,
-                                   old_idx.sidecar_artifact_id);
-    } else if (kind == SidecarKind::TEXT_INDEX) {
-      old_text_artifacts.emplace(old_idx.index_id, old_idx.sidecar_artifact_id);
+    if (kind.has_value()) {
+      old_sidecar_artifacts[static_cast<size_t>(*kind)].emplace(
+          old_idx.index_id, old_idx.sidecar_artifact_id);
     }
   }
 
-  bool touches_vector = had_retired_vector_artifacts;
-  bool touches_text = had_retired_text_artifacts;
-  bool preserves_vector = false;
-  bool rotates_vector = false;
-  bool preserves_text = false;
-  bool rotates_text = false;
+  std::array<bool, kSidecarKindCount> touches_sidecar =
+      had_retired_sidecar_artifacts;
+  std::array<bool, kSidecarKindCount> preserves_sidecar{};
+  std::array<bool, kSidecarKindCount> rotates_sidecar{};
   for (const IndexCatalogEntry& idx : updated->indexes) {
     const std::optional<SidecarKind> kind = idx.SidecarKindOpt();
-    if (kind == SidecarKind::VECTOR_INDEX) {
-      touches_vector = true;
-      const auto it = old_vector_artifacts.find(idx.index_id);
-      if (it != old_vector_artifacts.end() &&
-          it->second == idx.sidecar_artifact_id) {
-        preserves_vector = true;
-      } else if (it != old_vector_artifacts.end()) {
-        rotates_vector = true;
-      }
-    } else if (kind == SidecarKind::TEXT_INDEX) {
-      touches_text = true;
-      const auto it = old_text_artifacts.find(idx.index_id);
-      if (it != old_text_artifacts.end() &&
-          it->second == idx.sidecar_artifact_id) {
-        preserves_text = true;
-      } else if (it != old_text_artifacts.end()) {
-        rotates_text = true;
-      }
+    if (!kind.has_value()) {
+      continue;
+    }
+    const size_t kidx = static_cast<size_t>(*kind);
+    touches_sidecar[kidx] = true;
+    const auto& old_map = old_sidecar_artifacts[kidx];
+    const auto it = old_map.find(idx.index_id);
+    if (it != old_map.end() && it->second == idx.sidecar_artifact_id) {
+      preserves_sidecar[kidx] = true;
+    } else if (it != old_map.end()) {
+      rotates_sidecar[kidx] = true;
     }
   }
+
   // Full-table rewrites allocate brand-new `index_id`s and retire all prior
-  // artifact IDs (`had_retired_*_artifacts = true`, `preserves_* = false`),
-  // so treat either explicit in-place rotation or full retirement without any
-  // surviving preserved index as `rotates_all = true`.
-  if (touches_vector) {
+  // artifact IDs (`had_retired_sidecar_artifacts[k] = true`,
+  // `preserves_sidecar[k] = false`), so treat either explicit in-place
+  // rotation or full retirement without any surviving preserved index as
+  // `rotates_all = true`.
+  for (SidecarKind kind : kSecondaryIndexSidecarKinds) {
+    const size_t kidx = static_cast<size_t>(kind);
+    if (!touches_sidecar[kidx]) {
+      continue;
+    }
     txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::VECTOR_INDEX,
+        .kind = kind,
         .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
         .table_id = tid,
-        .preserves_existing = preserves_vector,
-        .rotates_all = (rotates_vector || had_retired_vector_artifacts) &&
-                       !preserves_vector,
-    });
-  }
-  if (touches_text) {
-    txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
-        .kind = SidecarKind::TEXT_INDEX,
-        .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
-        .table_id = tid,
-        .preserves_existing = preserves_text,
+        .preserves_existing = preserves_sidecar[kidx],
         .rotates_all =
-            (rotates_text || had_retired_text_artifacts) && !preserves_text,
+            (rotates_sidecar[kidx] || had_retired_sidecar_artifacts[kidx]) &&
+            !preserves_sidecar[kidx],
     });
   }
 

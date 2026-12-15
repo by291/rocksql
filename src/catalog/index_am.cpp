@@ -193,6 +193,61 @@ namespace {
 }
 
 // -----------------------------------------------------------------------------
+// Native CSR/CSC Graph Index Formatters
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string EscapeSqlSingleQuotesLocal(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (char ch : raw) {
+    if (ch == '\'') {
+      out.push_back('\'');
+    }
+    out.push_back(ch);
+  }
+  return out;
+}
+
+[[nodiscard]] std::string FormatGraphWithClause(const IndexCatalogEntry& idx) {
+  const GraphIndexSpec* spec = idx.SpecAs<GraphIndexSpec>();
+  if (spec == nullptr) {
+    return {};
+  }
+
+  std::string out =
+      fmt::format("directed={}", spec->directed ? "true" : "false");
+  if (spec->weight_col_id.has_value() && !spec->weight_col_name.empty()) {
+    out += fmt::format(", weight_col='{}'",
+                       EscapeSqlSingleQuotesLocal(spec->weight_col_name));
+  }
+  if (spec->label_col_id.has_value() && !spec->label_col_name.empty()) {
+    out += fmt::format(", label_col='{}'",
+                       EscapeSqlSingleQuotesLocal(spec->label_col_name));
+  }
+  return out;
+}
+
+[[nodiscard]] std::vector<std::string> FormatGraphRelOptions(
+    const IndexCatalogEntry& idx) {
+  const GraphIndexSpec* spec = idx.SpecAs<GraphIndexSpec>();
+  if (spec == nullptr) {
+    return {};
+  }
+
+  std::vector<std::string> opts;
+  opts.reserve(3u);
+  opts.push_back(spec->directed ? std::string("directed=true")
+                                : std::string("directed=false"));
+  if (spec->weight_col_id.has_value() && !spec->weight_col_name.empty()) {
+    opts.push_back(fmt::format("weight_col={}", spec->weight_col_name));
+  }
+  if (spec->label_col_id.has_value() && !spec->label_col_name.empty()) {
+    opts.push_back(fmt::format("label_col={}", spec->label_col_name));
+  }
+  return opts;
+}
+
+// -----------------------------------------------------------------------------
 // Static Descriptor Table (Indexed Directly by `IndexAccessMethod`)
 // -----------------------------------------------------------------------------
 
@@ -200,7 +255,7 @@ namespace {
 constexpr uint32_t kBtreeMaxKeyColumns = 32;
 constexpr uint32_t kBm25MaxKeyColumns = 8;
 
-constexpr std::array<IndexAmDescriptor, 4> kIndexAmDescriptors = {{
+constexpr std::array<IndexAmDescriptor, 5> kIndexAmDescriptors = {{
     IndexAmDescriptor{
         .method = IndexAccessMethod::BTREE,
         .sql_name = "btree",
@@ -265,12 +320,29 @@ constexpr std::array<IndexAmDescriptor, 4> kIndexAmDescriptors = {{
         .format_with_clause = &FormatTrigramWithClause,
         .format_reloptions = &FormatTrigramRelOptions,
     },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::GRAPH,
+        .sql_name = "graph",
+        .display_name = "graph",
+        .pg_am_oid = kIndexAmOidGraph,
+        .sidecar_kind = SidecarKind::GRAPH_INDEX,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = true,
+        .supports_opclass = false,
+        .min_key_columns = 2,
+        .max_key_columns = 2,
+        .format_key_column_suffix = &FormatNoSuffix,
+        .format_with_clause = &FormatGraphWithClause,
+        .format_reloptions = &FormatGraphRelOptions,
+    },
 }};
 
 static_assert(kIndexAmDescriptors[0].method == IndexAccessMethod::BTREE);
 static_assert(kIndexAmDescriptors[1].method == IndexAccessMethod::HNSW);
 static_assert(kIndexAmDescriptors[2].method == IndexAccessMethod::BM25);
 static_assert(kIndexAmDescriptors[3].method == IndexAccessMethod::TRIGRAM);
+static_assert(kIndexAmDescriptors[4].method == IndexAccessMethod::GRAPH);
 
 }  // namespace
 

@@ -37,6 +37,20 @@ enum class SidecarKind : uint8_t {
   COLUMNAR_REPLICA = 0,
   VECTOR_INDEX = 1,
   TEXT_INDEX = 2,
+  GRAPH_INDEX = 3,
+};
+
+// Total number of sidecar subsystems (`SidecarKind` values `0 .. N-1`).
+inline constexpr size_t kSidecarKindCount = 4;
+
+// All secondary-index sidecar subsystems (excludes `COLUMNAR_REPLICA`, which is
+// a table-level HTAP replica rather than an index access method). Used to drive
+// array-indexed loops in catalog DDL and barrier commit without per-kind
+// boolean duplication.
+inline constexpr SidecarKind kSecondaryIndexSidecarKinds[3] = {
+    SidecarKind::VECTOR_INDEX,
+    SidecarKind::TEXT_INDEX,
+    SidecarKind::GRAPH_INDEX,
 };
 
 // Returns the canonical lowercase log/telemetry name for a sidecar subsystem.
@@ -49,6 +63,8 @@ enum class SidecarKind : uint8_t {
       return "vector_index";
     case SidecarKind::TEXT_INDEX:
       return "text_index";
+    case SidecarKind::GRAPH_INDEX:
+      return "graph_index";
   }
 
   return "columnar";
@@ -100,6 +116,7 @@ enum class IndexAccessMethod : uint8_t {
   HNSW = 1,
   BM25 = 2,
   TRIGRAM = 3,
+  GRAPH = 4,
 };
 
 // -----------------------------------------------------------------------------

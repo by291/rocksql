@@ -254,6 +254,24 @@ struct IndexAmSpec {
   [[nodiscard]] virtual IndexAccessMethod method() const noexcept = 0;
   [[nodiscard]] virtual bool Equals(
       const IndexAmSpec& other) const noexcept = 0;
+
+  // Returns true if this AM spec references non-key payload column `col_id`
+  // (e.g., `weight_col_id` / `label_col_id` on a graph index, or future
+  // `INCLUDE` columns). Used by `ALTER TABLE DROP COLUMN` (`RESTRICT`/`CASCADE`)
+  // without AM-specific downcasts.
+  [[nodiscard]] virtual bool ReferencesExtraColumnId(
+      uint32_t /*col_id*/) const noexcept {
+    return false;
+  }
+
+  // Returns a cloned spec with any stored column name for `col_id` updated to
+  // `new_name`, or `nullptr` if this spec does not record a column name for
+  // `col_id`. Enables O(1) metadata-only `ALTER TABLE RENAME COLUMN` without
+  // AM-specific downcasts.
+  [[nodiscard]] virtual std::shared_ptr<const IndexAmSpec> WithRenamedColumn(
+      uint32_t /*col_id*/, std::string_view /*new_name*/) const {
+    return nullptr;
+  }
 };
 
 // Persistent catalog metadata for one secondary or unique index on a table.
@@ -343,6 +361,11 @@ struct IndexCatalogEntry {
 
   [[nodiscard]] bool IsTextInverted() const noexcept {
     return IsBm25() || IsTrigram();
+  }
+
+  [[nodiscard]] bool IsGraph() const noexcept {
+    return access_method == IndexAccessMethod::GRAPH && am_spec != nullptr &&
+           am_spec->method() == IndexAccessMethod::GRAPH;
   }
 
   // Defined out-of-line in `catalog/index_am.cpp` via `GetIndexAmDescriptor`

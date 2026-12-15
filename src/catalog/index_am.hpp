@@ -151,6 +151,77 @@ struct TrigramIndexSpec final : public IndexAmSpec {
   }
 };
 
+// Persistent configuration for a native CSR/CSC graph index covering two
+// endpoint columns `(src_col, dst_col)` plus optional edge weight and label
+// payload columns (`USING graph`).
+struct GraphIndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::GRAPH;
+
+  GraphNodeKeyKind key_kind = GraphNodeKeyKind::INT64;
+  bool directed = true;
+  std::optional<uint32_t> weight_col_id;
+  std::optional<uint32_t> label_col_id;
+  std::string weight_col_name;
+  std::string label_col_name;
+
+  GraphIndexSpec() = default;
+  GraphIndexSpec(GraphNodeKeyKind kind, bool is_directed = true,
+                 std::optional<uint32_t> weight_id = std::nullopt,
+                 std::optional<uint32_t> label_id = std::nullopt,
+                 std::string weight_name = {}, std::string label_name = {})
+      : key_kind(kind),
+        directed(is_directed),
+        weight_col_id(weight_id),
+        label_col_id(label_id),
+        weight_col_name(std::move(weight_name)),
+        label_col_name(std::move(label_name)) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const GraphIndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool ReferencesExtraColumnId(
+      uint32_t col_id) const noexcept override {
+    return (weight_col_id.has_value() && *weight_col_id == col_id) ||
+           (label_col_id.has_value() && *label_col_id == col_id);
+  }
+
+  [[nodiscard]] std::shared_ptr<const IndexAmSpec> WithRenamedColumn(
+      uint32_t col_id, std::string_view new_name) const override {
+    const bool match_weight =
+        weight_col_id.has_value() && *weight_col_id == col_id;
+    const bool match_label =
+        label_col_id.has_value() && *label_col_id == col_id;
+    if (!match_weight && !match_label) {
+      return nullptr;
+    }
+
+    auto copy = std::make_shared<GraphIndexSpec>(*this);
+    if (match_weight) {
+      copy->weight_col_name = std::string(new_name);
+    }
+    if (match_label) {
+      copy->label_col_name = std::string(new_name);
+    }
+    return copy;
+  }
+
+  [[nodiscard]] bool operator==(const GraphIndexSpec& other) const noexcept {
+    return key_kind == other.key_kind && directed == other.directed &&
+           weight_col_id == other.weight_col_id &&
+           label_col_id == other.label_col_id &&
+           weight_col_name == other.weight_col_name &&
+           label_col_name == other.label_col_name;
+  }
+};
+
 // -----------------------------------------------------------------------------
 // Static `IndexAmDescriptor` Registry
 // -----------------------------------------------------------------------------
@@ -161,6 +232,7 @@ inline constexpr int64_t kIndexAmOidBtree = 403;
 inline constexpr int64_t kIndexAmOidHnsw = 600;
 inline constexpr int64_t kIndexAmOidBm25 = 601;
 inline constexpr int64_t kIndexAmOidTrigram = 602;
+inline constexpr int64_t kIndexAmOidGraph = 603;
 
 // Static metadata and formatting contract for one secondary index access
 // method. Hot optimizer candidate generators and physical execution operators

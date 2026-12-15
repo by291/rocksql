@@ -497,6 +497,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       case IndexAccessMethod::TRIGRAM:
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_TRIGRAM);
         break;
+      case IndexAccessMethod::GRAPH:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GRAPH);
+        break;
     }
     if (idx.access_method == IndexAccessMethod::BTREE) {
       if (idx.am_spec != nullptr) {
@@ -566,6 +569,32 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       t_pb->set_gram_size(trigram_spec->gram_size);
       t_pb->set_cjk_bigram(trigram_spec->cjk_bigram);
       t_pb->set_artifact_id(idx.sidecar_artifact_id);
+    } else if (const GraphIndexSpec* graph_spec = idx.SpecAs<GraphIndexSpec>();
+               graph_spec != nullptr) {
+      pb::GraphIndexSpecPb* g_pb = i_pb->mutable_graph_spec();
+      switch (graph_spec->key_kind) {
+        case GraphNodeKeyKind::INT64:
+          g_pb->set_key_kind(pb::GRAPH_NODE_KEY_INT64);
+          break;
+        case GraphNodeKeyKind::UUID:
+          g_pb->set_key_kind(pb::GRAPH_NODE_KEY_UUID);
+          break;
+        case GraphNodeKeyKind::TEXT:
+          g_pb->set_key_kind(pb::GRAPH_NODE_KEY_TEXT);
+          break;
+      }
+      g_pb->set_directed(graph_spec->directed);
+      if (graph_spec->weight_col_id.has_value()) {
+        g_pb->set_has_weight_col(true);
+        g_pb->set_weight_col_id(*graph_spec->weight_col_id);
+        g_pb->set_weight_col_name(graph_spec->weight_col_name);
+      }
+      if (graph_spec->label_col_id.has_value()) {
+        g_pb->set_has_label_col(true);
+        g_pb->set_label_col_id(*graph_spec->label_col_id);
+        g_pb->set_label_col_name(graph_spec->label_col_name);
+      }
+      g_pb->set_artifact_id(idx.sidecar_artifact_id);
     } else {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -902,6 +931,9 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       case pb::INDEX_ACCESS_METHOD_TRIGRAM:
         idx.access_method = IndexAccessMethod::TRIGRAM;
         break;
+      case pb::INDEX_ACCESS_METHOD_GRAPH:
+        idx.access_method = IndexAccessMethod::GRAPH;
+        break;
       default:
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1036,6 +1068,65 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       spec.cjk_bigram = t_pb.cjk_bigram();
       idx.sidecar_artifact_id = t_pb.artifact_id();
       idx.am_spec = std::make_shared<TrigramIndexSpec>(spec);
+    } else if (idx.access_method == IndexAccessMethod::GRAPH) {
+      if (!i_pb.has_graph_spec()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: graph index missing graph_spec in Protobuf metadata");
+      }
+      if (i_pb.key_columns_size() != 2) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: graph index must have exactly 2 key columns in Protobuf "
+            "metadata");
+      }
+      const pb::GraphIndexSpecPb& g_pb = i_pb.graph_spec();
+      GraphIndexSpec spec;
+      switch (g_pb.key_kind()) {
+        case pb::GRAPH_NODE_KEY_INT64:
+          spec.key_kind = GraphNodeKeyKind::INT64;
+          break;
+        case pb::GRAPH_NODE_KEY_UUID:
+          spec.key_kind = GraphNodeKeyKind::UUID;
+          break;
+        case pb::GRAPH_NODE_KEY_TEXT:
+          spec.key_kind = GraphNodeKeyKind::TEXT;
+          break;
+        default:
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: unknown graph key_kind in Protobuf metadata");
+      }
+      spec.directed = g_pb.directed();
+      if (g_pb.has_weight_col()) {
+        if (g_pb.weight_col_name().empty() ||
+            !seen_col_ids.contains(g_pb.weight_col_id())) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid graph weight_col in Protobuf metadata");
+        }
+        spec.weight_col_id = g_pb.weight_col_id();
+        spec.weight_col_name = g_pb.weight_col_name();
+      }
+      if (g_pb.has_label_col()) {
+        if (g_pb.label_col_name().empty() ||
+            !seen_col_ids.contains(g_pb.label_col_id())) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid graph label_col in Protobuf metadata");
+        }
+        spec.label_col_id = g_pb.label_col_id();
+        spec.label_col_name = g_pb.label_col_name();
+      }
+      if (spec.weight_col_id.has_value() && spec.label_col_id.has_value() &&
+          *spec.weight_col_id == *spec.label_col_id) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: graph weight_col and label_col collide in Protobuf "
+            "metadata");
+      }
+      idx.sidecar_artifact_id = g_pb.artifact_id();
+      idx.am_spec = std::make_shared<GraphIndexSpec>(std::move(spec));
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
@@ -1781,6 +1872,9 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
       case SidecarKind::TEXT_INDEX:
         doc.add_text_artifact_ids(artifact.artifact_id);
         break;
+      case SidecarKind::GRAPH_INDEX:
+        doc.add_graph_artifact_ids(artifact.artifact_id);
+        break;
     }
   }
 
@@ -1808,11 +1902,11 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
   }
   if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0 &&
       doc.vector_artifact_ids_size() == 0 &&
-      doc.text_artifact_ids_size() == 0) {
+      doc.text_artifact_ids_size() == 0 && doc.graph_artifact_ids_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: empty ranges, columnar_replica_ids, vector_artifact_ids, and "
-        "text_artifact_ids in Protobuf DeferredDropEntry");
+        "Catalog: empty ranges and sidecar artifact lists in Protobuf "
+        "DeferredDropEntry");
   }
 
   DeferredDropEntry entry;
@@ -1822,7 +1916,8 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
   entry.retired_sidecars.reserve(
       static_cast<size_t>(doc.columnar_replica_ids_size()) +
       static_cast<size_t>(doc.vector_artifact_ids_size()) +
-      static_cast<size_t>(doc.text_artifact_ids_size()));
+      static_cast<size_t>(doc.text_artifact_ids_size()) +
+      static_cast<size_t>(doc.graph_artifact_ids_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -1862,6 +1957,16 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
     }
     entry.retired_sidecars.push_back(
         RetiredSidecarArtifact{SidecarKind::TEXT_INDEX, aid});
+  }
+
+  for (uint64_t aid : doc.graph_artifact_ids()) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero graph_artifact_id in Protobuf DeferredDropEntry");
+    }
+    entry.retired_sidecars.push_back(
+        RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, aid});
   }
 
   return entry;

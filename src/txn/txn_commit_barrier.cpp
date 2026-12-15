@@ -14,6 +14,7 @@
 #include "txn/txn_manager.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -851,35 +852,26 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   };
 
   std::unordered_map<uint32_t, CoalescedReplicaTransition> replica_transitions;
-  std::unordered_map<uint32_t, CoalescedIndexPreservation> vector_preservation;
-  std::unordered_map<uint32_t, CoalescedIndexPreservation> text_preservation;
+  std::array<std::unordered_map<uint32_t, CoalescedIndexPreservation>,
+             kSidecarKindCount>
+      index_preservation_by_kind;
 
   for (const SidecarDdlOp& op : journal.sidecar_ops()) {
     if (op.table_id == 0) {
       continue;
     }
-    switch (op.kind) {
-      case SidecarKind::COLUMNAR_REPLICA: {
-        auto& tr = replica_transitions[op.table_id];
-        if (!tr.initialized) {
-          tr.first_old_rid = op.old_artifact_id;
-          tr.initialized = true;
-        }
-        tr.final_new_rid = op.new_artifact_id;
-        break;
+    if (op.kind == SidecarKind::COLUMNAR_REPLICA) {
+      auto& tr = replica_transitions[op.table_id];
+      if (!tr.initialized) {
+        tr.first_old_rid = op.old_artifact_id;
+        tr.initialized = true;
       }
-      case SidecarKind::VECTOR_INDEX: {
-        auto& st = vector_preservation[op.table_id];
-        st.any_preserved = st.any_preserved || op.preserves_existing;
-        st.any_rotated_all = st.any_rotated_all || op.rotates_all;
-        break;
-      }
-      case SidecarKind::TEXT_INDEX: {
-        auto& st = text_preservation[op.table_id];
-        st.any_preserved = st.any_preserved || op.preserves_existing;
-        st.any_rotated_all = st.any_rotated_all || op.rotates_all;
-        break;
-      }
+      tr.final_new_rid = op.new_artifact_id;
+    } else {
+      auto& st =
+          index_preservation_by_kind[static_cast<size_t>(op.kind)][op.table_id];
+      st.any_preserved = st.any_preserved || op.preserves_existing;
+      st.any_rotated_all = st.any_rotated_all || op.rotates_all;
     }
   }
 
@@ -897,18 +889,18 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
            trit->second.first_old_rid != 0 &&
            trit->second.first_old_rid == trit->second.final_new_rid);
 
-      const auto vit = vector_preservation.find(tid);
-      const bool vector_preserved_across_txn =
-          (vit != vector_preservation.end() && vit->second.any_preserved &&
-           !vit->second.any_rotated_all);
+      bool any_index_sidecar_preserved = false;
+      for (SidecarKind kind : kSecondaryIndexSidecarKinds) {
+        const auto& map = index_preservation_by_kind[static_cast<size_t>(kind)];
+        const auto it = map.find(tid);
+        if (it != map.end() && it->second.any_preserved &&
+            !it->second.any_rotated_all) {
+          any_index_sidecar_preserved = true;
+          break;
+        }
+      }
 
-      const auto xit = text_preservation.find(tid);
-      const bool text_preserved_across_txn =
-          (xit != text_preservation.end() && xit->second.any_preserved &&
-           !xit->second.any_rotated_all);
-
-      if (!replica_preserved_across_txn && !vector_preserved_across_txn &&
-          !text_preserved_across_txn) {
+      if (!replica_preserved_across_txn && !any_index_sidecar_preserved) {
         suppress_change_capture_tids.insert(tid);
       }
     }
