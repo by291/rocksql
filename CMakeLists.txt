@@ -344,6 +344,8 @@ add_library(rocksql_execution STATIC
   src/text_index/text_index.cpp
   src/text_index/text_index_manager.cpp
   src/text_index/trigram_cursor.cpp
+  # graph_index
+  src/graph_index/graph_node_dict.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
@@ -662,6 +664,7 @@ if(BUILD_TESTING)
     tests/unit/table_func_ext_test.cpp
     tests/unit/native_parallel_exec_test.cpp
     tests/unit/sidecar_scan_helper_test.cpp
+    tests/unit/graph_csr_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE

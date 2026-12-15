@@ -247,4 +247,79 @@ enum class VectorQuantization : uint8_t {
   return 1;
 }
 
+// -----------------------------------------------------------------------------
+// Native Graph CSR Index Key Family & Traversal Direction Selectors
+// -----------------------------------------------------------------------------
+
+// External SQL node-key family mapped by a graph index onto dense internal
+// `uint32_t` vertex IDs (`0 .. N-1`).
+enum class GraphNodeKeyKind : uint8_t {
+  INT64 = 0,  // Canonical BIGINT (widens INT2/INT4/INT8)
+  UUID = 1,   // 16-byte RFC 4122 big-endian PgUuid
+  TEXT = 2,   // UTF-8 TEXT / VARCHAR
+};
+
+// Returns the canonical lowercase SQL/telemetry name for a graph node key kind.
+[[nodiscard]] inline constexpr std::string_view GraphNodeKeyKindName(
+    GraphNodeKeyKind kind) noexcept {
+  switch (kind) {
+    case GraphNodeKeyKind::INT64:
+      return "bigint";
+    case GraphNodeKeyKind::UUID:
+      return "uuid";
+    case GraphNodeKeyKind::TEXT:
+      return "text";
+  }
+
+  return "bigint";
+}
+
+// Edge traversal direction for graph queries over directed CSR/CSC indexes.
+// On undirected indexes (`directed == false`), `OUT`, `IN`, and `BOTH` all
+// traverse the symmetric adjacency list once per edge.
+enum class GraphDirection : uint8_t {
+  OUT = 0,
+  IN = 1,
+  BOTH = 2,
+};
+
+// Returns the canonical lowercase SQL/telemetry name for a traversal direction.
+[[nodiscard]] inline constexpr std::string_view GraphDirectionName(
+    GraphDirection dir) noexcept {
+  switch (dir) {
+    case GraphDirection::OUT:
+      return "out";
+    case GraphDirection::IN:
+      return "in";
+    case GraphDirection::BOTH:
+      return "both";
+  }
+
+  return "out";
+}
+
+// Parses a case-insensitive SQL traversal direction (`out`, `in`, `both`).
+// Returns `false` if `out` is null or `raw` is unrecognized.
+[[nodiscard]] inline constexpr bool ParseGraphDirection(
+    std::string_view raw, GraphDirection* out) noexcept {
+  if (out == nullptr) {
+    return false;
+  }
+
+  if (detail::EqualsAsciiIgnoreCase(raw, "out")) {
+    *out = GraphDirection::OUT;
+    return true;
+  }
+  if (detail::EqualsAsciiIgnoreCase(raw, "in")) {
+    *out = GraphDirection::IN;
+    return true;
+  }
+  if (detail::EqualsAsciiIgnoreCase(raw, "both")) {
+    *out = GraphDirection::BOTH;
+    return true;
+  }
+
+  return false;
+}
+
 }  // namespace rocksql

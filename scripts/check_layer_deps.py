@@ -33,6 +33,7 @@ DOMAIN_MODULES = {
     "columnar",
     "vector_index",
     "text_index",
+    "graph_index",
     "parser",
     "binder",
     "function",
@@ -111,6 +112,7 @@ PARSER_FORBIDDEN_MODULES = {
     "columnar",
     "vector_index",
     "text_index",
+    "graph_index",
     "function",
     "binder",
     "plan",
@@ -126,6 +128,7 @@ BINDER_FORBIDDEN_MODULES = {
     "columnar",
     "vector_index",
     "text_index",
+    "graph_index",
     "plan",
     "optimizer",
     "execution",
@@ -142,6 +145,7 @@ UNIT_TARGET_RULES: dict[str, tuple[set[str], set[str], bool]] = {
             "columnar",
             "vector_index",
             "text_index",
+            "graph_index",
             "function",
             "parser",
             "binder",
@@ -2417,7 +2421,7 @@ def check_columnar_engine_firewall(g: DepGraph, failures: list[str]) -> None:
     #     - Zero remaining `TableCatalogEntry::storage_format` (or
     #       `.storage_format` / `->storage_format`) references in non-comment
     #       code across `src/**/*.{hpp,cpp}`.
-    columnar_forbidden_mods = COLUMNAR_FORBIDDEN_MODS
+    columnar_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {"graph_index"}
     columnar_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2516,7 +2520,11 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
     #       `{parser, binder, function, plan, optimizer, execution, columnar,
     #       text_index, ddl, server}`, `storage/rocks_engine.hpp`,
     #       `<rocksdb/...>`, or `<asio/...>`.
-    vec_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {"columnar", "text_index"}
+    vec_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {
+        "columnar",
+        "text_index",
+        "graph_index",
+    }
     vec_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2557,6 +2565,7 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
     text_forbidden_mods = (COLUMNAR_FORBIDDEN_MODS - {"text"}) | {
         "columnar",
         "vector_index",
+        "graph_index",
     }
     text_mod_leaks = sorted(
         f"{rel} -> {inc}"
@@ -2587,7 +2596,53 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
     else:
         print(
             "  [OK]   Text index engine firewall (Rule 3e) enforced "
-            "(src/text_index/ isolated from upper/columnar/vector_index/rocksdb/asio layers)"
+            "(src/text_index/ isolated from upper/columnar/vector_index/graph_index/rocksdb/asio layers)"
+        )
+
+    # 3j. Graph Index Engine Firewall (`src/graph_index/`):
+    #     - `src/graph_index/` must have ZERO transitive includes from
+    #       `{parser, binder, function, plan, optimizer, execution, columnar,
+    #       vector_index, text_index, notify, text, ddl, server}`,
+    #       `storage/rocks_engine.hpp`, `<rocksdb/...>`, `<asio/...>`, or
+    #       Protobuf headers (`<google/protobuf/...>`, `*.pb.h`).
+    graph_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {
+        "columnar",
+        "vector_index",
+        "text_index",
+    }
+    graph_mod_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("graph_index/")
+        for inc in incs
+        if module_of(inc) in graph_forbidden_mods
+        or inc == "storage/rocks_engine.hpp"
+        or inc.endswith(".pb.h")
+    )
+    graph_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, sys_incs in memo_sys.items()
+        if rel.startswith("graph_index/")
+        for inc in sys_incs
+        if inc.startswith("rocksdb/")
+        or inc == "asio.hpp"
+        or inc.startswith("asio/")
+        or inc.startswith("google/protobuf/")
+        or inc.endswith(".pb.h")
+    )
+    if graph_mod_leaks or graph_sys_leaks:
+        failures.append(
+            "Graph index firewall (Rule 3j) violations: "
+            f"mod_leaks={graph_mod_leaks}, sys_leaks={graph_sys_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3j graph index firewall violations: "
+            f"mod_leaks={graph_mod_leaks}, sys_leaks={graph_sys_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Graph index engine firewall (Rule 3j) enforced "
+            "(src/graph_index/ isolated from upper/columnar/vector_index/text_index/rocksdb/asio/protobuf layers)"
         )
 
 
@@ -2767,6 +2822,7 @@ def check_sidecar_scan_and_server_copy(g: DepGraph, failures: list[str]) -> None
     sidecar_helper_forbidden_mods = {
         "vector_index",
         "text_index",
+        "graph_index",
         "columnar",
         "server",
         "ddl",
