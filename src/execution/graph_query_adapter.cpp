@@ -1,0 +1,1163 @@
+// =============================================================================
+// execution/graph_query_adapter.cpp — Statement-Scoped Graph Query Provider
+// =============================================================================
+//
+// Implements `GraphQueryProvider` by unifying:
+//   1. Shared `SidecarScanHelper` primitives (`PrepareSidecarScanPrefix`,
+//      `TryCatchUpSidecar`, `ScanUncommittedTableRows`) — zero parallel MVCC /
+//      SSI / RYOW plumbing.
+//   2. Thread-safe statement-scoped pinned `GraphReadView` + `GraphRyowOverlay`
+//      cache (`view_cache_`) so `LATERAL` GraphRAG queries (10–1,000 seed rows)
+//      and parallel scalar scans pin the graph index strictly ONCE per
+//      statement.
+//   3. Exact runtime fallback contract (Design Spec §5.5):
+//        - Historical `TRUNCATE` generation or `read_ts < min_visible_snapshot_ts`
+//          -> transparent `BuildEphemeralSegmentAtSnapshot` (still layering
+//          same-transaction RYOW!) reported as `fallback=ephemeral_mvcc`.
+//        - Un-reloadable `EVICTED` index (exceeds `GRAPH_INDEX` sub-cap) ->
+//          fail fast with `53200 OUT_OF_MEMORY` (never amplifies RAM).
+//        - Catch-up timeout / `RESYNCING` -> fail fast with `57014`.
+//        - Dropped / missing index -> fail fast with `42704 UNDEFINED_OBJECT`.
+//   4. Memory-governed streaming `GraphTableFuncState` cursors with `path`
+//      column pruning (`projected_columns`) and structured `FormatTelemetry()`
+//      for `EXPLAIN (ANALYZE, BUFFERS)`.
+// =============================================================================
+
+#include "execution/graph_query_adapter.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+#include <fmt/format.h>
+
+#include "catalog/catalog.hpp"
+#include "catalog/catalog_types.hpp"
+#include "catalog/index_am.hpp"
+#include "common/base/index_enums.hpp"
+#include "common/base/sql_ident.hpp"
+#include "common/base/status.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/operators/sidecar_scan_helper.hpp"
+#include "function/function_context.hpp"
+#include "graph_index/graph_algorithms.hpp"
+#include "graph_index/graph_delta_store.hpp"
+#include "graph_index/graph_index.hpp"
+#include "graph_index/graph_index_manager.hpp"
+#include "graph_index/graph_read_view.hpp"
+#include "graph_index/graph_segment.hpp"
+#include "graph_index/graph_types.hpp"
+#include "runtime/memory_pool.hpp"
+#include "runtime/sidecar_residency.hpp"
+#include "txn/txn.hpp"
+
+namespace rocksql {
+namespace {
+
+// Maps `GraphNodeKeyKind` to its canonical SQL output `LogicalType`.
+[[nodiscard]] LogicalType NodeKeySqlType(GraphNodeKeyKind kind) noexcept {
+  switch (kind) {
+    case GraphNodeKeyKind::INT64:
+      return LogicalType{TypeId::INT8};
+    case GraphNodeKeyKind::UUID:
+      return LogicalType{TypeId::UUID};
+    case GraphNodeKeyKind::TEXT:
+      return LogicalType{TypeId::TEXT};
+  }
+  return LogicalType{TypeId::INT8};
+}
+
+// Formats structured operator telemetry surfaced by `PhysicalTableFuncSource`
+// into `EXPLAIN (ANALYZE, BUFFERS)` (`OperatorTelemetry::custom_note`).
+[[nodiscard]] std::string FormatGraphTelemetryNote(
+    std::string_view index_name, bool used_ephemeral_fallback,
+    const GraphTraversalCounters& c) {
+  if (used_ephemeral_fallback) {
+    return fmt::format(
+        "index={}, fallback=ephemeral_mvcc, visited_nodes={}, "
+        "expanded_edges={}, csr_hits={}, delta_hits={}, ryow_edges={}",
+        index_name, c.visited_nodes, c.expanded_edges, c.csr_hits, c.delta_hits,
+        c.ryow_edges);
+  }
+  return fmt::format(
+      "index={}, visited_nodes={}, expanded_edges={}, csr_hits={}, "
+      "delta_hits={}, ryow_edges={}",
+      index_name, c.visited_nodes, c.expanded_edges, c.csr_hits, c.delta_hits,
+      c.ryow_edges);
+}
+
+// One immutable pinned graph snapshot cached per `index_id` for the duration
+// of a single statement execution.
+struct PinnedGraphEntry {
+  uint32_t index_id = 0;
+  uint64_t artifact_id = 0;
+  std::string index_name;
+  GraphSchemaConfig schema{};
+  bool used_ephemeral_fallback = false;
+
+  // Holds the `OperatorMemoryPool` reservation for `ryow_overlay` when present
+  // (ephemeral `GraphSegment` reservations are held inside the aliasing
+  // `std::shared_ptr<const GraphSegment>` returned by
+  // `BuildEphemeralSegmentAtSnapshot`).
+  TrackedReservation ryow_reservation;
+
+  // Immutable lock-free read view pinning `(base, tombstones, delta, ryow)`.
+  std::shared_ptr<const GraphReadView> view;
+};
+
+// -----------------------------------------------------------------------------
+// Streaming `GraphTableFuncState` Cursors
+// -----------------------------------------------------------------------------
+
+// Empty 0-row cursor returned cleanly when a TVF receives a SQL `NULL` node
+// endpoint (preserving exact telemetry without invoking traversal loops).
+class EmptyGraphCursor final : public GraphTableFuncState {
+ public:
+  EmptyGraphCursor(std::string index_name, bool used_ephemeral_fallback)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (chunk != nullptr) {
+      chunk->Reset();
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    GraphTraversalCounters{});
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+};
+
+class GraphNeighborsCursor final : public GraphTableFuncState {
+ public:
+  GraphNeighborsCursor(std::string index_name, bool used_ephemeral_fallback,
+                       std::vector<GraphNeighborRow> rows,
+                       GraphTraversalCounters counters,
+                       const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_node = chunk->data(0);
+    Vector& c_lbl = chunk->data(1);
+    Vector& c_w = chunk->data(2);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphNeighborRow& r = rows_[cursor_ + i];
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
+                                            : Value::Null(TypeId::TEXT));
+      c_w.SetValue(i, Value::MakeFloat8(r.weight));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  std::vector<GraphNeighborRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+class GraphBfsCursor final : public GraphTableFuncState {
+ public:
+  GraphBfsCursor(std::string index_name, bool used_ephemeral_fallback,
+                 GraphNodeKeyKind key_kind, bool emit_path,
+                 std::vector<GraphBfsRow> rows, GraphTraversalCounters counters,
+                 const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        node_sql_type_(NodeKeySqlType(key_kind)),
+        path_array_type_(LogicalType::Array(node_sql_type_)),
+        emit_path_(emit_path),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_node = chunk->data(0);
+    Vector& c_hop = chunk->data(1);
+    Vector& c_parent = chunk->data(2);
+    Vector& c_path = chunk->data(3);
+    Vector& c_weight = chunk->data(4);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphBfsRow& r = rows_[cursor_ + i];
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_hop.SetValue(i, Value::MakeInt4(r.hop));
+      c_parent.SetValue(i, r.parent_id.has_value()
+                               ? GraphNodeKeyToSqlValue(r.parent_id->AsView())
+                               : Value::Null(node_sql_type_));
+
+      if (emit_path_) {
+        std::vector<Value> elems;
+        elems.reserve(r.path.size());
+        for (const GraphNodeKey& k : r.path) {
+          elems.push_back(GraphNodeKeyToSqlValue(k.AsView()));
+        }
+        c_path.SetValue(i,
+                        Value::MakeArray(path_array_type_, std::move(elems)));
+      } else {
+        c_path.SetValue(i, Value::Null(path_array_type_));
+      }
+
+      c_weight.SetValue(i, Value::MakeFloat8(r.path_weight));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  LogicalType node_sql_type_;
+  LogicalType path_array_type_;
+  bool emit_path_ = true;
+  std::vector<GraphBfsRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+class GraphShortestPathCursor final : public GraphTableFuncState {
+ public:
+  GraphShortestPathCursor(std::string index_name, bool used_ephemeral_fallback,
+                          std::vector<GraphPathStepRow> rows,
+                          GraphTraversalCounters counters,
+                          const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_step = chunk->data(0);
+    Vector& c_node = chunk->data(1);
+    Vector& c_lbl = chunk->data(2);
+    Vector& c_w = chunk->data(3);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphPathStepRow& r = rows_[cursor_ + i];
+      c_step.SetValue(i, Value::MakeInt4(r.step));
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
+                                            : Value::Null(TypeId::TEXT));
+      c_w.SetValue(i, Value::MakeFloat8(r.weight));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  std::vector<GraphPathStepRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+class GraphDijkstraCursor final : public GraphTableFuncState {
+ public:
+  GraphDijkstraCursor(std::string index_name, bool used_ephemeral_fallback,
+                      std::vector<GraphDijkstraStepRow> rows,
+                      GraphTraversalCounters counters,
+                      const SessionActivity* activity)
+      : index_name_(std::move(index_name)),
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        rows_(std::move(rows)),
+        counters_(counters),
+        activity_(activity) {}
+
+  [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
+    if (activity_ != nullptr) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+
+    const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
+    Vector& c_step = chunk->data(0);
+    Vector& c_node = chunk->data(1);
+    Vector& c_lbl = chunk->data(2);
+    Vector& c_ew = chunk->data(3);
+    Vector& c_cw = chunk->data(4);
+
+    for (size_t i = 0; i < n; ++i) {
+      const GraphDijkstraStepRow& r = rows_[cursor_ + i];
+      c_step.SetValue(i, Value::MakeInt4(r.step));
+      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
+      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
+                                            : Value::Null(TypeId::TEXT));
+      c_ew.SetValue(i, Value::MakeFloat8(r.edge_weight));
+      c_cw.SetValue(i, Value::MakeFloat8(r.cum_weight));
+    }
+
+    chunk->SetCardinality(n);
+    cursor_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string FormatTelemetry() const override {
+    return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
+                                    counters_);
+  }
+
+ private:
+  std::string index_name_;
+  bool used_ephemeral_fallback_ = false;
+  std::vector<GraphDijkstraStepRow> rows_;
+  GraphTraversalCounters counters_{};
+  const SessionActivity* activity_ = nullptr;
+  size_t cursor_ = 0;
+};
+
+// -----------------------------------------------------------------------------
+// Statement-Scoped `ExecGraphQueryAdapter`
+// -----------------------------------------------------------------------------
+
+class ExecGraphQueryAdapter final : public GraphQueryProvider {
+ public:
+  explicit ExecGraphQueryAdapter(const ExecContext& exec_ctx)
+      : mgr_(exec_ctx.services.graph_index_manager),
+        catalog_(exec_ctx.services.catalog),
+        memory_pool_(exec_ctx.services.memory_pool),
+        activity_(exec_ctx.services.activity),
+        txn_(exec_ctx.config.txn),
+        search_path_(exec_ctx.config.search_path),
+        query_memory_pool_(exec_ctx.state.query_memory_pool),
+        workload_budget_(exec_ctx.state.workload_budget),
+        work_mem_bytes_(exec_ctx.config.work_mem_bytes),
+        sync_wait_timeout_ms_(exec_ctx.config.graph_sync_wait_timeout_ms),
+        graph_max_hops_(exec_ctx.config.graph_max_hops),
+        graph_max_visited_nodes_(exec_ctx.config.graph_max_visited_nodes),
+        ephemeral_pool_(MakeOperatorPool(&exec_ctx, work_mem_bytes_,
+                                         /*is_spillable=*/false)) {}
+
+  ~ExecGraphQueryAdapter() override {
+    // Release every cached ephemeral `GraphSegment` / `GraphRyowOverlay`
+    // reservation strictly BEFORE `ephemeral_pool_` is destroyed.
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    view_cache_.clear();
+    name_to_index_id_.clear();
+  }
+
+  // --- Table-Valued Traversal Openers ----------------------------------------
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenNeighbors(
+      const GraphTableFuncBindData& bind, const Value& node_id,
+      GraphDirection dir, std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (node_id.IsNull()) {
+      return std::make_unique<EmptyGraphCursor>(
+          pinned->index_name, pinned->used_ephemeral_fallback);
+    }
+
+    auto key_res = GraphNodeKeyFromSqlValue(node_id, pinned->schema.key_kind);
+    if (!key_res.ok()) {
+      return key_res.status();
+    }
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/true, &counters);
+
+    auto rows_res = GraphNeighbors(*pinned->view, key_res.value().AsView(), dir,
+                                   label, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphNeighborsCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenBfs(
+      const GraphTableFuncBindData& bind, const Value& start_id,
+      int32_t max_hops, GraphDirection dir,
+      std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (max_hops < 0 || static_cast<uint32_t>(max_hops) > graph_max_hops_) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "graph_bfs: max_hops {} out of allowed range [0, {}]", max_hops,
+          graph_max_hops_);
+    }
+    if (start_id.IsNull()) {
+      return std::make_unique<EmptyGraphCursor>(
+          pinned->index_name, pinned->used_ephemeral_fallback);
+    }
+
+    auto key_res = GraphNodeKeyFromSqlValue(start_id, pinned->schema.key_kind);
+    if (!key_res.ok()) {
+      return key_res.status();
+    }
+
+    // Honor `PhysicalTableFuncNode::projected_columns`: skip constructing
+    // per-row `path <NodeT>[]` arrays when column 3 (`path`) is not selected.
+    const bool materialize_path = ctx.projected_columns.empty() ||
+                                  ctx.projected_columns.size() < 4u ||
+                                  ctx.projected_columns[3] != 0u;
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx =
+        MakeGraphExecContext(ctx, &fallback_pool, materialize_path, &counters);
+
+    auto rows_res = GraphBfs(*pinned->view, key_res.value().AsView(), max_hops,
+                             dir, label, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphBfsCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        pinned->schema.key_kind, materialize_path, std::move(rows_res).value(),
+        counters, EffectiveActivity(ctx));
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenShortestPath(
+      const GraphTableFuncBindData& bind, const Value& src_id,
+      const Value& dst_id, int32_t max_hops, GraphDirection dir,
+      std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (max_hops < 0 || static_cast<uint32_t>(max_hops) > graph_max_hops_) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "graph_shortest_path: max_hops {} out of allowed range [0, {}]",
+          max_hops, graph_max_hops_);
+    }
+    if (src_id.IsNull() || dst_id.IsNull()) {
+      return std::make_unique<EmptyGraphCursor>(
+          pinned->index_name, pinned->used_ephemeral_fallback);
+    }
+
+    auto src_key = GraphNodeKeyFromSqlValue(src_id, pinned->schema.key_kind);
+    if (!src_key.ok()) {
+      return src_key.status();
+    }
+    auto dst_key = GraphNodeKeyFromSqlValue(dst_id, pinned->schema.key_kind);
+    if (!dst_key.ok()) {
+      return dst_key.status();
+    }
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/true, &counters);
+
+    auto rows_res =
+        GraphShortestPath(*pinned->view, src_key.value().AsView(),
+                          dst_key.value().AsView(), max_hops, dir, label, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphShortestPathCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenDijkstra(
+      const GraphTableFuncBindData& bind, const Value& src_id,
+      const Value& dst_id, std::optional<double> max_weight, GraphDirection dir,
+      std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryById(bind.table_id, bind.index_id,
+                                            bind.index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (src_id.IsNull() || dst_id.IsNull()) {
+      return std::make_unique<EmptyGraphCursor>(
+          pinned->index_name, pinned->used_ephemeral_fallback);
+    }
+
+    auto src_key = GraphNodeKeyFromSqlValue(src_id, pinned->schema.key_kind);
+    if (!src_key.ok()) {
+      return src_key.status();
+    }
+    auto dst_key = GraphNodeKeyFromSqlValue(dst_id, pinned->schema.key_kind);
+    if (!dst_key.ok()) {
+      return dst_key.status();
+    }
+
+    OperatorMemoryPool fallback_pool = MakeScopedOperatorPool();
+    GraphTraversalCounters counters{};
+    GraphExecContext gctx = MakeGraphExecContext(
+        ctx, &fallback_pool, /*materialize_path=*/true, &counters);
+
+    auto rows_res =
+        GraphDijkstra(*pinned->view, src_key.value().AsView(),
+                      dst_key.value().AsView(), max_weight, dir, label, gctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+
+    return std::make_unique<GraphDijkstraCursor>(
+        pinned->index_name, pinned->used_ephemeral_fallback,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
+  }
+
+  // --- Scalar Traversal Evaluators -------------------------------------------
+
+  [[nodiscard]] Result<std::optional<int64_t>> EvalDegree(
+      std::string_view raw_index_name, const Value& node_id, GraphDirection dir,
+      std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (node_id.IsNull()) {
+      return std::optional<int64_t>{std::nullopt};
+    }
+
+    auto key_res = GraphNodeKeyFromSqlValue(node_id, pinned->schema.key_kind);
+    if (!key_res.ok()) {
+      return key_res.status();
+    }
+
+    OperatorMemoryPool scalar_pool = MakeScopedOperatorPool();
+    GraphExecContext gctx =
+        MakeGraphExecContext(ctx, &scalar_pool, /*materialize_path=*/false,
+                             /*counters=*/nullptr);
+
+    auto deg =
+        GraphDegree(*pinned->view, key_res.value().AsView(), dir, label, gctx);
+    if (!deg.ok()) {
+      return deg.status();
+    }
+    return std::optional<int64_t>{deg.value()};
+  }
+
+  [[nodiscard]] Result<std::optional<bool>> EvalReachable(
+      std::string_view raw_index_name, const Value& src_id, const Value& dst_id,
+      int32_t max_hops, GraphDirection dir,
+      std::optional<std::string_view> label,
+      const FunctionContext& ctx) override {
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema, label);
+        !st.ok()) {
+      return st;
+    }
+    if (max_hops < 0 || static_cast<uint32_t>(max_hops) > graph_max_hops_) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "graph_reachable: max_hops {} out of allowed range [0, {}]", max_hops,
+          graph_max_hops_);
+    }
+    if (src_id.IsNull() || dst_id.IsNull()) {
+      return std::optional<bool>{std::nullopt};
+    }
+
+    auto src_key = GraphNodeKeyFromSqlValue(src_id, pinned->schema.key_kind);
+    if (!src_key.ok()) {
+      return src_key.status();
+    }
+    auto dst_key = GraphNodeKeyFromSqlValue(dst_id, pinned->schema.key_kind);
+    if (!dst_key.ok()) {
+      return dst_key.status();
+    }
+
+    OperatorMemoryPool scalar_pool = MakeScopedOperatorPool();
+    GraphExecContext gctx =
+        MakeGraphExecContext(ctx, &scalar_pool, /*materialize_path=*/false,
+                             /*counters=*/nullptr);
+
+    auto reach =
+        GraphReachable(*pinned->view, src_key.value().AsView(),
+                       dst_key.value().AsView(), max_hops, dir, label, gctx);
+    if (!reach.ok()) {
+      return reach.status();
+    }
+    return std::optional<bool>{reach.value()};
+  }
+
+  [[nodiscard]] GraphProviderCacheStats GetCacheStats()
+      const noexcept override {
+    return GraphProviderCacheStats{
+        .cache_hits = cache_hits_.load(std::memory_order_relaxed),
+        .cache_misses = cache_misses_.load(std::memory_order_relaxed),
+        .ephemeral_fallbacks =
+            ephemeral_fallbacks_.load(std::memory_order_relaxed),
+    };
+  }
+
+ private:
+  [[nodiscard]] const SessionActivity* EffectiveActivity(
+      const FunctionContext& ctx) const noexcept {
+    return (ctx.activity != nullptr) ? ctx.activity : activity_;
+  }
+
+  [[nodiscard]] Status CheckCancelled(
+      const FunctionContext& ctx) const noexcept {
+    const SessionActivity* act = EffectiveActivity(ctx);
+    return (act != nullptr) ? act->CheckCancelled() : Status::Ok();
+  }
+
+  [[nodiscard]] static Status ValidateLabelArg(
+      std::string_view index_name, const GraphSchemaConfig& schema,
+      std::optional<std::string_view> label) {
+    if (label.has_value() && !schema.has_labels) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "graph index \"{}\" does not have a label_col configured",
+          index_name);
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] OperatorMemoryPool MakeScopedOperatorPool() const noexcept {
+    if (query_memory_pool_ != nullptr) {
+      return OperatorMemoryPool(query_memory_pool_, work_mem_bytes_,
+                                /*is_spillable=*/false);
+    }
+    return OperatorMemoryPool(memory_pool_, work_mem_bytes_,
+                              /*is_spillable=*/false, MemoryClass::STANDARD);
+  }
+
+  [[nodiscard]] GraphExecContext MakeGraphExecContext(
+      const FunctionContext& ctx, OperatorMemoryPool* fallback_pool,
+      bool materialize_path, GraphTraversalCounters* counters) const noexcept {
+    GraphExecContext gctx;
+    gctx.memory_pool =
+        (ctx.operator_pool != nullptr) ? ctx.operator_pool : fallback_pool;
+    gctx.budget = workload_budget_.get();
+    gctx.cancel_flag = nullptr;
+    gctx.max_hops_limit = graph_max_hops_;
+    gctx.max_visited_nodes = graph_max_visited_nodes_;
+    gctx.materialize_path = materialize_path;
+    gctx.counters = counters;
+    return gctx;
+  }
+
+  [[nodiscard]] CatalogView EffectiveCatalogView(
+      const FunctionContext& ctx) const noexcept {
+    if (ctx.catalog != nullptr) {
+      return ctx.CatalogView();
+    }
+    const std::span<const std::string> sp =
+        (search_path_ != nullptr) ? std::span<const std::string>(*search_path_)
+                                  : CatalogReadContext::DefaultSearchPath();
+    return CatalogView(catalog_, txn_, sp);
+  }
+
+  // Fast-path resolution for TVFs using bind-time `(table_id, index_id)`.
+  [[nodiscard]] Result<std::shared_ptr<const PinnedGraphEntry>>
+  AcquirePinnedEntryById(uint32_t table_id, uint32_t index_id,
+                         std::string_view fallback_name,
+                         const FunctionContext& ctx) {
+    {
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      const auto it = view_cache_.find(index_id);
+      if (it != view_cache_.end() && it->second != nullptr) {
+        cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return it->second;
+      }
+    }
+
+    const CatalogView cat = EffectiveCatalogView(ctx);
+    if (!static_cast<bool>(cat)) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph query missing Catalog service");
+    }
+
+    auto tbl_res = cat.GetTableById(table_id);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist", fallback_name);
+    }
+    const auto table = std::move(tbl_res).value();
+
+    const IndexCatalogEntry* entry = nullptr;
+    for (const IndexCatalogEntry& idx : table->indexes) {
+      if (idx.index_id == index_id) {
+        entry = &idx;
+        break;
+      }
+    }
+    if (entry == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist", fallback_name);
+    }
+    if (!entry->IsGraph() || entry->SpecAs<GraphIndexSpec>() == nullptr) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "index \"{}\" is not a graph index",
+                            entry->index_name);
+    }
+
+    return BuildAndCachePinnedEntry(table, *entry, /*raw_name_key=*/{}, ctx);
+  }
+
+  // Resolution for scalar calls (`graph_degree`, `graph_reachable`) keyed by
+  // static `raw_index_name` (cached after first lookup in the statement).
+  [[nodiscard]] Result<std::shared_ptr<const PinnedGraphEntry>>
+  AcquirePinnedEntryByName(std::string_view raw_index_name,
+                           const FunctionContext& ctx) {
+    {
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      const auto name_it = name_to_index_id_.find(std::string(raw_index_name));
+      if (name_it != name_to_index_id_.end()) {
+        const auto vit = view_cache_.find(name_it->second);
+        if (vit != view_cache_.end() && vit->second != nullptr) {
+          cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+          return vit->second;
+        }
+      }
+    }
+
+    const CatalogView cat = EffectiveCatalogView(ctx);
+    if (!static_cast<bool>(cat)) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph query missing Catalog service");
+    }
+
+    std::string schema_name;
+    std::string idx_name;
+    if (!ParseQualifiedIdentifier(raw_index_name, &schema_name, &idx_name)) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "invalid graph index name \"{}\"", raw_index_name);
+    }
+
+    auto resolved_res = cat.ResolveIndex(schema_name, idx_name);
+    if (!resolved_res.ok()) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist",
+                            raw_index_name);
+    }
+
+    auto tbl_res = cat.GetTableById(resolved_res.value().table_id);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist",
+                            raw_index_name);
+    }
+    const auto table = std::move(tbl_res).value();
+
+    const IndexCatalogEntry* entry = nullptr;
+    for (const IndexCatalogEntry& idx : table->indexes) {
+      if (idx.index_id == resolved_res.value().index_id) {
+        entry = &idx;
+        break;
+      }
+    }
+    if (entry == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist",
+                            raw_index_name);
+    }
+    if (!entry->IsGraph() || entry->SpecAs<GraphIndexSpec>() == nullptr) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "index \"{}\" is not a graph index",
+                            entry->index_name);
+    }
+
+    return BuildAndCachePinnedEntry(table, *entry, raw_index_name, ctx);
+  }
+
+  // Pins `(base, tombstones, delta)` (or builds an ephemeral MVCC segment when
+  // `read_ts` predates compaction or an O(1) `TRUNCATE`), layers any O(W)
+  // uncommitted RYOW mutations via `sidecar_scan::ScanUncommittedTableRows`,
+  // and caches the immutable `PinnedGraphEntry` under `cache_mu_`.
+  [[nodiscard]] Result<std::shared_ptr<const PinnedGraphEntry>>
+  BuildAndCachePinnedEntry(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      const IndexCatalogEntry& entry, std::string_view raw_name_key,
+      const FunctionContext& ctx) {
+    Transaction* txn = (ctx.txn != nullptr) ? ctx.txn : txn_;
+    if (txn == nullptr || mgr_ == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "graph query requires an active Transaction and GraphIndexManager");
+    }
+
+    const GraphIndexSpec* spec = entry.SpecAs<GraphIndexSpec>();
+    if (spec == nullptr || entry.sidecar_artifact_id == 0) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "index \"{}\" is not a valid graph index",
+                            entry.index_name);
+    }
+
+    auto dec_res = GraphEdgeRowDecoder::Create(*table, entry, *spec);
+    if (!dec_res.ok()) {
+      return dec_res.status();
+    }
+    const GraphEdgeRowDecoder decoder = std::move(dec_res).value();
+
+    // Reuse `SidecarScanHelper::PrepareSidecarScanPrefix` for effective
+    // `storage_id` resolution, historical `TRUNCATE` detection, and
+    // `SERIALIZABLE` SSI prefix locking.
+    auto prefix_res = sidecar_scan::PrepareSidecarScanPrefix(
+        *txn, *table, /*record_ssi_if_serializable=*/true);
+    if (!prefix_res.ok()) {
+      return prefix_res.status();
+    }
+    const sidecar_scan::SidecarTablePrefix& prefix = prefix_res.value();
+    const uint64_t read_ts = txn->read_ts();
+
+    std::shared_ptr<const GraphSegment> base_seg;
+    std::shared_ptr<const GraphTombstoneMap> base_tombstones;
+    std::shared_ptr<const GraphDeltaSnapshot> delta_snap;
+    bool used_ephemeral = false;
+
+    auto build_ephemeral = [&]() -> Status {
+      auto eph = mgr_->BuildEphemeralSegmentAtSnapshot(*table, entry, read_ts,
+                                                       &ephemeral_pool_);
+      if (!eph.ok()) {
+        return eph.status();
+      }
+      base_seg = std::move(eph).value();
+      base_tombstones.reset();
+      delta_snap.reset();
+      used_ephemeral = true;
+      return Status::Ok();
+    };
+
+    if (prefix.is_historical_generation) {
+      if (Status st = build_ephemeral(); !st.ok()) {
+        return st;
+      }
+    } else {
+      auto catchup_res =
+          sidecar_scan::TryCatchUpSidecar<GraphIndexManager, GraphIndex>(
+              mgr_, entry.index_id, entry.sidecar_artifact_id, read_ts,
+              sync_wait_timeout_ms_, EffectiveActivity(ctx));
+      if (!catchup_res.ok()) {
+        return catchup_res.status();
+      }
+
+      std::shared_ptr<GraphIndex> gidx = std::move(catchup_res).value();
+      if (gidx == nullptr) {
+        return ClassifyUnavailableIndex(entry);
+      }
+
+      auto pinned_handles = gidx->PinHandles(read_ts);
+      if (!pinned_handles.has_value()) {
+        if (!gidx->is_dropping() &&
+            gidx->state() == SidecarResidencyState::READY &&
+            read_ts < gidx->min_visible_snapshot_ts()) {
+          if (Status st = build_ephemeral(); !st.ok()) {
+            return st;
+          }
+        } else {
+          return ClassifyUnavailableIndex(entry);
+        }
+      } else {
+        base_seg = std::move(pinned_handles->base);
+        base_tombstones = std::move(pinned_handles->tombstones);
+        delta_snap = std::move(pinned_handles->delta);
+      }
+    }
+
+    // Build O(W) RYOW overlay (short-circuits in O(1) when the transaction has
+    // zero uncommitted writes on `prefix.tbl_prefix`).
+    std::shared_ptr<const GraphRyowOverlay> ryow_ptr;
+    TrackedReservation ryow_res(&ephemeral_pool_);
+
+    auto has_writes_res = txn->HasWritesInPrefix(prefix.tbl_prefix);
+    if (!has_writes_res.ok()) {
+      return has_writes_res.status();
+    }
+    if (has_writes_res.value()) {
+      auto overlay = std::make_shared<GraphRyowOverlay>(
+          decoder.schema(), base_seg.get(), delta_snap.get());
+
+      struct PkSuppressSink {
+        GraphRyowOverlay* target = nullptr;
+        void insert(const std::string& pk) const { target->SuppressPk(pk); }
+      } pk_sink{overlay.get()};
+
+      Status scan_st = sidecar_scan::ScanUncommittedTableRows(
+          *txn, *table, prefix.tbl_prefix, prefix.tbl_upper,
+          decoder.full_schema(), decoder.projected_col_indices(), &pk_sink,
+          [&](std::string&& pk, std::vector<Value>&& row_vals) -> Status {
+            auto edge_res = decoder.DecodeProjectedValues(row_vals);
+            if (!edge_res.ok()) {
+              return edge_res.status();
+            }
+            if (!edge_res.value().has_value()) {
+              // Endpoint updated to NULL: old edge already suppressed by
+              // `pk_sink.insert(pk)`.
+              return Status::Ok();
+            }
+            const DecodedGraphEdge& edge = *edge_res.value();
+            std::optional<std::string_view> lbl_view;
+            if (edge.label.has_value()) {
+              lbl_view = std::string_view(*edge.label);
+            }
+            return overlay->AddUncommittedEdge(pk, edge.src.AsView(),
+                                               edge.dst.AsView(), edge.weight,
+                                               lbl_view);
+          });
+      if (!scan_st.ok()) {
+        return scan_st;
+      }
+
+      if (!overlay->empty()) {
+        const uint64_t ryow_bytes = overlay->EstimatedMemoryBytes();
+        if (Status mem_st = ryow_res.TryAdd(ryow_bytes); !mem_st.ok()) {
+          return mem_st;
+        }
+        ryow_ptr = std::move(overlay);
+      }
+    }
+
+    auto built = std::make_shared<PinnedGraphEntry>();
+    built->index_id = entry.index_id;
+    built->artifact_id = entry.sidecar_artifact_id;
+    built->index_name = entry.index_name;
+    built->schema = decoder.schema();
+    built->used_ephemeral_fallback = used_ephemeral;
+    built->ryow_reservation = std::move(ryow_res);
+    built->view = std::make_shared<GraphReadView>(
+        std::move(base_seg), std::move(base_tombstones), std::move(delta_snap),
+        std::move(ryow_ptr), read_ts);
+
+    // Publish into statement-scoped cache (deduplicating concurrent first-access
+    // racers cleanly).
+    {
+      std::lock_guard<std::mutex> lk(cache_mu_);
+      auto [it, inserted] = view_cache_.emplace(entry.index_id, built);
+      if (!raw_name_key.empty()) {
+        name_to_index_id_[std::string(raw_name_key)] = entry.index_id;
+      }
+      if (!inserted && it->second != nullptr) {
+        cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return it->second;
+      }
+    }
+
+    cache_misses_.fetch_add(1u, std::memory_order_relaxed);
+    if (used_ephemeral) {
+      ephemeral_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return built;
+  }
+
+  // Maps a failed sidecar catch-up/pin into the exact SQLSTATE mandated by
+  // Design Spec §5.5 (`53200` for un-reloadable EVICTED, `42704` for dropped,
+  // `57014` for catch-up timeout or `RESYNCING`).
+  [[nodiscard]] Status ClassifyUnavailableIndex(
+      const IndexCatalogEntry& entry) const {
+    auto cur = mgr_->GetIndex(entry.index_id);
+    if (cur == nullptr || cur->is_dropping() ||
+        cur->artifact_id() != entry.sidecar_artifact_id) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "graph index \"{}\" does not exist",
+                            entry.index_name);
+    }
+    if (cur->state() == SidecarResidencyState::EVICTED) {
+      return Status::Errorf(SqlState::OUT_OF_MEMORY,
+                            "graph index \"{}\" could not be reloaded within "
+                            "graph_index_memory_budget_bytes",
+                            entry.index_name);
+    }
+    return Status::Errorf(SqlState::QUERY_CANCELED,
+                          "graph index \"{}\" catch-up timed out after {} ms",
+                          entry.index_name, sync_wait_timeout_ms_);
+  }
+
+  GraphIndexManager* const mgr_ = nullptr;
+  Catalog* const catalog_ = nullptr;
+  RootMemoryPool* const memory_pool_ = nullptr;
+  SessionActivity* const activity_ = nullptr;
+  Transaction* const txn_ = nullptr;
+  std::shared_ptr<const std::vector<std::string>> search_path_;
+  std::shared_ptr<QueryMemoryPool> query_memory_pool_;
+  std::shared_ptr<QueryExecutionBudget> workload_budget_;
+
+  uint64_t work_mem_bytes_ = kDefaultWorkMemBytes;
+  uint64_t sync_wait_timeout_ms_ = kDefaultGraphSyncWaitTimeoutMs;
+  uint32_t graph_max_hops_ = kDefaultGraphMaxHops;
+  uint64_t graph_max_visited_nodes_ = kDefaultGraphMaxVisitedNodes;
+
+  // Declared strictly BEFORE `view_cache_` so every cached ephemeral
+  // `GraphSegment` and `GraphRyowOverlay` reservation releases back to
+  // `ephemeral_pool_` while the pool is still alive.
+  OperatorMemoryPool ephemeral_pool_;
+
+  mutable std::mutex cache_mu_;
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const PinnedGraphEntry>>
+      view_cache_;
+  ankerl::unordered_dense::map<std::string, uint32_t> name_to_index_id_;
+
+  std::atomic<uint64_t> cache_hits_{0};
+  std::atomic<uint64_t> cache_misses_{0};
+  std::atomic<uint64_t> ephemeral_fallbacks_{0};
+};
+
+}  // namespace
+
+bool IsGraphQueryBuiltinName(std::string_view name) noexcept {
+  return name == "graph_neighbors" || name == "graph_bfs" ||
+         name == "graph_shortest_path" || name == "graph_dijkstra" ||
+         name == "graph_pagerank" || name == "graph_wcc" ||
+         name == "graph_common_neighbors" || name == "graph_degree" ||
+         name == "graph_reachable" || name == "graph_jaccard";
+}
+
+std::shared_ptr<GraphQueryProvider> MakeExecGraphQueryAdapter(
+    const ExecContext& exec_ctx) {
+  return std::make_shared<ExecGraphQueryAdapter>(exec_ctx);
+}
+
+}  // namespace rocksql

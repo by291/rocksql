@@ -355,6 +355,7 @@ add_library(rocksql_execution STATIC
   src/graph_index/graph_segment.cpp
   src/graph_index/graph_traversal.cpp
   # execution
+  src/execution/graph_query_adapter.cpp
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
   src/execution/expr/expr_scalar_helpers.cpp

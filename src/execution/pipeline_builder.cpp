@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/graph_query_adapter.hpp"
 #include "execution/runtime_filter.hpp"
 #include "plan/physical_expr_visitor.hpp"
 #include "txn/txn.hpp"
@@ -39,13 +40,14 @@ namespace {
 
 // Bitmask of optional statement-scoped `ExecContext` registries actually
 // referenced by a compiled `PhysicalPlanNode` tree. Simple OLTP plans leave
-// all four flags false, keeping `MakeEffectiveExecContext` down to 1 heap
-// allocation instead of 5.
+// all flags false, keeping `MakeEffectiveExecContext` down to 1 heap
+// allocation.
 struct PlanRegistryNeeds {
   bool subquery_cache = false;
   bool cte_registry = false;
   bool work_table_registry = false;
   bool runtime_filters = false;
+  bool graph_provider = false;
 };
 
 void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
@@ -91,20 +93,40 @@ void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
       }
       break;
     }
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(*node);
+      if (tf.func != nullptr && IsGraphQueryBuiltinName(tf.func->name)) {
+        needs->graph_provider = true;
+      }
+      break;
+    }
     default:
       break;
   }
 
-  if (!needs->subquery_cache) {
+  if (!needs->subquery_cache || !needs->graph_provider) {
     ForEachPhysicalNodeExpr(
         *node,
         [&](const PhysicalExpr& root_expr) {
-          if (needs->subquery_cache) {
+          if (needs->subquery_cache && needs->graph_provider) {
             return;
           }
           VisitPhysicalExpr(root_expr, [&](const PhysicalExpr& expr) {
             if (expr.kind == PhysicalExprKind::SUBQUERY) {
               needs->subquery_cache = true;
+              if (!needs->graph_provider) {
+                const auto& sub =
+                    static_cast<const PhysicalSubqueryExpr&>(expr);
+                if (sub.compiled_plan != nullptr) {
+                  ScanPlanRegistryNeedsRec(sub.compiled_plan.get(), needs);
+                }
+              }
+            } else if (expr.kind == PhysicalExprKind::SCALAR_FUNC) {
+              const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(expr);
+              if (sf.func != nullptr &&
+                  IsGraphQueryBuiltinName(sf.func->name)) {
+                needs->graph_provider = true;
+              }
             }
           });
         },
@@ -197,6 +219,9 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   if (needs.runtime_filters) {
     effective->state.runtime_filters =
         std::make_shared<RuntimeFilterRegistry>();
+  }
+  if (needs.graph_provider && effective->state.graph_provider == nullptr) {
+    effective->state.graph_provider = MakeExecGraphQueryAdapter(*effective);
   }
 
   return effective;

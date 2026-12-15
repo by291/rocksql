@@ -2792,6 +2792,7 @@ def check_sidecar_scan_and_server_copy(g: DepGraph, failures: list[str]) -> None
         "execution/operators/vector_index_scan.cpp",
         "execution/operators/bm25_index_scan.cpp",
         "execution/operators/trigram_index_scan.cpp",
+        "execution/graph_query_adapter.cpp",
     }
     sidecar_helper_privacy_leaks = sorted(
         f"src/{rel}"

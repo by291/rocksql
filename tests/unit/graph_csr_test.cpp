@@ -23,14 +23,19 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <xxhash.h>
 
+#include "catalog/catalog.hpp"
 #include "common/base/atomic_file.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/graph_query_adapter.hpp"
 #include "function/graph_query_provider.hpp"
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
@@ -41,7 +46,11 @@
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -1288,6 +1297,302 @@ TEST(GraphCsrTest, GraphEdgeRowDecoderProjectedValuesAndProviderHeaderSeam) {
   auto e4 = dec.DecodeProjectedValues(row4);
   ASSERT_TRUE(e4.ok());
   EXPECT_FALSE(e4.value().has_value());
+}
+
+TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / "rocksql_graph_query_adapter_unit_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+
+  auto eng_res = RocksEngine::Open(dir.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  auto txn_mgr = std::make_unique<TxnManager>(engine.get());
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto catalog = std::move(cat_res).value();
+
+  RootMemoryPool pool(64ULL * 1024ULL * 1024ULL);
+  GraphIndexManager mgr(engine.get(), txn_mgr.get(), catalog.get(), &pool,
+                        /*scheduler=*/nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  // 1. Create edge table `(id INT PRIMARY KEY, src BIGINT, dst BIGINT, w
+  //    FLOAT8, lbl TEXT)` and populate committed edges:
+  //      id=1: 1->2 (w=2.0, lbl='a')
+  //      id=2: 2->3 (w=3.0, lbl='b')
+  {
+    auto txn = txn_mgr->Begin();
+    CreateTableRequest req;
+    req.schema_name = "public";
+    req.table_name = "edges";
+    req.columns = {
+        ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+        ColumnDef{2, "src", LogicalType{TypeId::INT8}, true},
+        ColumnDef{3, "dst", LogicalType{TypeId::INT8}, true},
+        ColumnDef{4, "w", LogicalType{TypeId::FLOAT8}, true},
+        ColumnDef{5, "lbl", LogicalType{TypeId::TEXT}, true},
+    };
+    req.pk_column_names = {"id"};
+    ASSERT_TRUE(catalog->CreateTableInTxn(req, txn.get()).ok());
+    ASSERT_TRUE(txn_mgr->Commit(txn.get(), catalog.get()).ok());
+  }
+
+  auto tbl = catalog->GetTable("public", "edges").value();
+  auto put_edge = [&](Transaction& txn, int32_t id, std::optional<int64_t> src,
+                      std::optional<int64_t> dst, double w,
+                      std::optional<std::string> lbl) {
+    const std::vector<Value> pk_vals = {Value::MakeInt4(id)};
+    const std::string key =
+        KeyCodec::EncodeTableLogicalKey(tbl->effective_storage_id(), pk_vals);
+    const std::vector<Value> vals = {
+        Value::MakeInt4(id),
+        src.has_value() ? Value::MakeInt8(*src) : Value::Null(TypeId::INT8),
+        dst.has_value() ? Value::MakeInt8(*dst) : Value::Null(TypeId::INT8),
+        Value::MakeFloat8(w),
+        lbl.has_value() ? Value::MakeText(*lbl) : Value::Null(TypeId::TEXT),
+    };
+    ASSERT_TRUE(
+        txn.BufferPut(key, RowCodec::EncodeLiveRow(tbl->schema_version, vals),
+                      WriteIntent::INSERT)
+            .ok());
+  };
+  auto del_edge = [&](Transaction& txn, int32_t id) {
+    const std::vector<Value> pk_vals = {Value::MakeInt4(id)};
+    const std::string key =
+        KeyCodec::EncodeTableLogicalKey(tbl->effective_storage_id(), pk_vals);
+    ASSERT_TRUE(txn.BufferDelete(key).ok());
+  };
+
+  {
+    auto txn = txn_mgr->Begin();
+    put_edge(*txn, 1, 1, 2, 2.0, "a");
+    put_edge(*txn, 2, 2, 3, 3.0, "b");
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr->Commit(txn.get()).ok());
+  }
+
+  // Create & activate graph index `idx_edges_g`.
+  {
+    auto txn = txn_mgr->Begin();
+    CreateIndexRequest ireq;
+    ireq.schema_name = "public";
+    ireq.index_name = "idx_edges_g";
+    ireq.table_name = "edges";
+    ireq.key_columns = {IndexColumnDef{1, false}, IndexColumnDef{2, false}};
+    ireq.access_method = IndexAccessMethod::GRAPH;
+    ireq.sidecar_artifact_id = catalog->AllocateSidecarArtifactId().value();
+    ireq.am_spec = std::make_shared<GraphIndexSpec>(
+        GraphNodeKeyKind::INT64, /*directed=*/true,
+        /*weight_col_id=*/tbl->columns[3].col_id,
+        /*label_col_id=*/tbl->columns[4].col_id, "w", "lbl");
+    auto ci = catalog->CreateIndexInTxn(ireq, txn.get());
+    ASSERT_TRUE(ci.ok()) << ci.status().message();
+    auto cm = txn_mgr->Commit(txn.get(), catalog.get());
+    ASSERT_TRUE(cm.ok()) << cm.message();
+  }
+
+  tbl = catalog->GetTable("public", "edges").value();
+  ASSERT_EQ(tbl->indexes.size(), 1u);
+  const IndexCatalogEntry& meta = tbl->indexes[0];
+  ASSERT_TRUE(mgr.OnTableCommitted(tbl, txn_mgr->CurrentTimestamp()).ok());
+
+  GraphTableFuncBindData bind_data;
+  bind_data.table_id = tbl->table_id;
+  bind_data.index_id = meta.index_id;
+  bind_data.artifact_id = meta.sidecar_artifact_id;
+  bind_data.schema_name = meta.schema_name;
+  bind_data.index_name = meta.index_name;
+  bind_data.key_kind = GraphNodeKeyKind::INT64;
+  bind_data.directed = true;
+  bind_data.has_weights = true;
+  bind_data.has_labels = true;
+
+  auto make_ctx = [&](Transaction* txn) {
+    ExecContext ectx;
+    ectx.services.catalog = catalog.get();
+    ectx.services.graph_index_manager = &mgr;
+    ectx.services.memory_pool = &pool;
+    ectx.config.txn = txn;
+    ectx.state.query_memory_pool =
+        std::make_shared<QueryMemoryPool>(&pool, MemoryClass::STANDARD);
+    ectx.state.graph_provider = MakeExecGraphQueryAdapter(ectx);
+    return ectx;
+  };
+
+  // 2. Statement-scoped view cache reuse + column-pruned `OpenBfs` + telemetry.
+  {
+    auto txn = txn_mgr->Begin();
+    ExecContext ectx = make_ctx(txn.get());
+    FunctionContext fctx = ectx.AsFunctionContext();
+    OperatorMemoryPool op_pool(ectx.state.query_memory_pool, 0, false);
+    fctx.operator_pool = &op_pool;
+
+    auto d1 = ectx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(1), GraphDirection::OUT, std::nullopt,
+        fctx);
+    ASSERT_TRUE(d1.ok()) << d1.status().message();
+    EXPECT_EQ(d1.value(), std::optional<int64_t>(1));
+
+    auto d2 = ectx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(2), GraphDirection::OUT, std::nullopt,
+        fctx);
+    ASSERT_TRUE(d2.ok());
+    EXPECT_EQ(d2.value(), std::optional<int64_t>(1));
+
+    // Path-pruned BFS (`projected_columns = {1, 1, 0, 0, 0}`).
+    const std::vector<uint8_t> pruned_mask = {1, 1, 0, 0, 0};
+    fctx.projected_columns = pruned_mask;
+    auto cur_res = ectx.state.graph_provider->OpenBfs(
+        bind_data, Value::MakeInt8(1), 2, GraphDirection::OUT, std::nullopt,
+        fctx);
+    ASSERT_TRUE(cur_res.ok()) << cur_res.status().message();
+
+    const std::vector<LogicalType> bfs_types = {
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT8},
+        LogicalType::Array(LogicalType{TypeId::INT8}),
+        LogicalType{TypeId::FLOAT8}};
+    DataChunk chunk;
+    chunk.Initialize(bfs_types, kStandardVectorSize);
+    auto has_rows = cur_res.value()->NextChunk(&chunk);
+    ASSERT_TRUE(has_rows.ok() && has_rows.value());
+    ASSERT_EQ(chunk.size(), 3u);
+    // Column 3 (`path`) must be NULL when pruned.
+    for (size_t r = 0; r < chunk.size(); ++r) {
+      EXPECT_TRUE(chunk.data(3).GetValue(r).IsNull());
+    }
+    const std::string tel = cur_res.value()->FormatTelemetry();
+    EXPECT_NE(tel.find("index=idx_edges_g"), std::string::npos) << tel;
+    EXPECT_NE(tel.find("visited_nodes=3"), std::string::npos) << tel;
+
+    const GraphProviderCacheStats stats =
+        ectx.state.graph_provider->GetCacheStats();
+    EXPECT_EQ(stats.cache_misses, 1u);
+    EXPECT_GE(stats.cache_hits, 2u);
+    EXPECT_EQ(stats.ephemeral_fallbacks, 0u);
+
+    // 4-thread concurrent scalar evaluation on the same adapter.
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&]() {
+        FunctionContext lf = ectx.AsFunctionContext();
+        auto r = ectx.state.graph_provider->EvalReachable(
+            "idx_edges_g", Value::MakeInt8(1), Value::MakeInt8(3), 4,
+            GraphDirection::OUT, std::nullopt, lf);
+        if (r.ok() && r.value() == std::optional<bool>(true)) {
+          ++ok_count;
+        }
+      });
+    }
+    for (auto& th : workers) {
+      th.join();
+    }
+    EXPECT_EQ(ok_count.load(), 4);
+    txn_mgr->Abort(txn.get());
+  }
+
+  // 3. Uncommitted RYOW overlay: INSERT (3->4), UPDATE (1->2 to src=NULL),
+  //    DELETE (2->3) visible inside same txn, invisible to clean peer txn.
+  {
+    auto dirty_txn = txn_mgr->Begin();
+    put_edge(*dirty_txn, 3, 3, 4, 1.5, "c");
+    put_edge(*dirty_txn, 1, std::nullopt, 2, 2.0, "a");
+    del_edge(*dirty_txn, 2);
+    ASSERT_TRUE(dirty_txn->CommitStatement().ok());
+
+    ExecContext dctx = make_ctx(dirty_txn.get());
+    FunctionContext dfctx = dctx.AsFunctionContext();
+    auto d1 = dctx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(1), GraphDirection::OUT, std::nullopt,
+        dfctx);
+    ASSERT_TRUE(d1.ok());
+    EXPECT_EQ(d1.value(), std::optional<int64_t>(0));
+
+    auto d2 = dctx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(2), GraphDirection::OUT, std::nullopt,
+        dfctx);
+    ASSERT_TRUE(d2.ok());
+    EXPECT_EQ(d2.value(), std::optional<int64_t>(0));
+
+    auto r34 = dctx.state.graph_provider->EvalReachable(
+        "idx_edges_g", Value::MakeInt8(3), Value::MakeInt8(4), 2,
+        GraphDirection::OUT, "c", dfctx);
+    ASSERT_TRUE(r34.ok());
+    EXPECT_EQ(r34.value(), std::optional<bool>(true));
+
+    // Clean peer transaction still sees committed graph (1->2->3).
+    auto clean_txn = txn_mgr->Begin();
+    ExecContext cctx = make_ctx(clean_txn.get());
+    FunctionContext cfctx = cctx.AsFunctionContext();
+    auto r13 = cctx.state.graph_provider->EvalReachable(
+        "idx_edges_g", Value::MakeInt8(1), Value::MakeInt8(3), 2,
+        GraphDirection::OUT, std::nullopt, cfctx);
+    ASSERT_TRUE(r13.ok());
+    EXPECT_EQ(r13.value(), std::optional<bool>(true));
+
+    txn_mgr->Abort(clean_txn.get());
+    txn_mgr->Abort(dirty_txn.get());
+  }
+
+  // 4. Historical MVCC ephemeral fallback after compaction advances
+  //    `min_visible_snapshot_ts` past `old_txn->read_ts()`.
+  {
+    auto old_txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+    {
+      auto mut = txn_mgr->Begin();
+      del_edge(*mut, 2);
+      ASSERT_TRUE(mut->CommitStatement().ok());
+      ASSERT_TRUE(txn_mgr->Commit(mut.get()).ok());
+    }
+    ASSERT_TRUE(mgr.SyncAllNow().ok());
+    ASSERT_TRUE(
+        mgr.CompactIndex(meta.index_id, txn_mgr->CurrentTimestamp(), true)
+            .ok());
+
+    ExecContext octx = make_ctx(old_txn.get());
+    FunctionContext ofctx = octx.AsFunctionContext();
+    OperatorMemoryPool op_pool(octx.state.query_memory_pool, 0, false);
+    ofctx.operator_pool = &op_pool;
+
+    auto cur_res = octx.state.graph_provider->OpenShortestPath(
+        bind_data, Value::MakeInt8(1), Value::MakeInt8(3), 4,
+        GraphDirection::OUT, std::nullopt, ofctx);
+    ASSERT_TRUE(cur_res.ok()) << cur_res.status().message();
+    EXPECT_NE(
+        cur_res.value()->FormatTelemetry().find("fallback=ephemeral_mvcc"),
+        std::string::npos);
+    EXPECT_EQ(octx.state.graph_provider->GetCacheStats().ephemeral_fallbacks,
+              1u);
+    txn_mgr->Abort(old_txn.get());
+  }
+
+  // 5. Un-reloadable EVICTED index fails fast with `53200 OUT_OF_MEMORY`.
+  {
+    auto gidx = mgr.GetIndex(meta.index_id);
+    ASSERT_NE(gidx, nullptr);
+    ASSERT_TRUE(gidx->TryEvictFromMemory(gidx->residency_epoch()));
+    pool.SetGraphIndexMemoryBudget(64u);  // Strictly smaller than segment.
+
+    auto txn = txn_mgr->Begin();
+    ExecContext ectx = make_ctx(txn.get());
+    FunctionContext fctx = ectx.AsFunctionContext();
+    auto res = ectx.state.graph_provider->EvalDegree(
+        "idx_edges_g", Value::MakeInt8(1), GraphDirection::OUT, std::nullopt,
+        fctx);
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    txn_mgr->Abort(txn.get());
+  }
+
+  mgr.Stop();
+  catalog.reset();
+  txn_mgr.reset();
+  engine.reset();
+  fs::remove_all(dir, ec);
 }
 
 }  // namespace
