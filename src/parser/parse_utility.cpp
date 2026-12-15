@@ -11,7 +11,6 @@
 
 #include <fmt/format.h>
 
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -325,19 +324,6 @@ Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
       fmt::format("non-constant expression '{}' in SET", PbNodeTypeName(arg)));
 }
 
-// Parses `VariableSetStmt`:
-//   - `VAR_SET_MULTI`:
-//       `SET TRANSACTION ...` (`name == "transaction"`, `!is_local`) and
-//       `SET SESSION CHARACTERISTICS AS TRANSACTION ...` (`name == "session
-//       characteristics"`, `!is_local`); rejects `SET LOCAL TRANSACTION` and
-//       unknown multi-option forms with `0A000`.
-//   - `VAR_SET_VALUE`:
-//       `SET [SESSION | LOCAL] <name> = <const>` -> `ast::SetGucStmt` with
-//       single `A_Const` formatted into `value_text`. Rejects multi-argument
-//       lists (e.g. `SET search_path = a, b`) and non-constant expressions.
-//   - `VAR_SET_DEFAULT`:
-//       `SET [SESSION | LOCAL] <name> TO DEFAULT` -> `ast::SetGucStmt` with
-
 Result<bool> ParseBooleanKeyword(std::string_view text) {
   const std::string low = ToLowerAscii(text);
   if (low == "true" || low == "t" || low == "on" || low == "yes" ||
@@ -480,6 +466,18 @@ Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
       PbEnumName(pg_query__transaction_stmt_kind__descriptor, stmt.kind)));
 }
 
+// Parses `VariableSetStmt`:
+//   - `VAR_SET_MULTI`:
+//       `SET TRANSACTION ...` (`name == "transaction"`, `!is_local`) and
+//       `SET SESSION CHARACTERISTICS AS TRANSACTION ...` (`name == "session
+//       characteristics"`, `!is_local`); rejects `SET LOCAL TRANSACTION` and
+//       unknown multi-option forms with `0A000`.
+//   - `VAR_SET_VALUE`:
+//       `SET [SESSION | LOCAL] <name> = <const>` -> `ast::SetGucStmt` with
+//       single `A_Const` formatted into `value_text`. Rejects multi-argument
+//       lists (e.g. `SET search_path = a, b`) and non-constant expressions.
+//   - `VAR_SET_DEFAULT`:
+//       `SET [SESSION | LOCAL] <name> TO DEFAULT` -> `ast::SetGucStmt` with
 //       `is_default = true`.
 //   - `VAR_RESET` / `VAR_RESET_ALL`:
 //       `RESET <name>` / `RESET ALL` -> `ast::SetGucStmt` with `is_reset = true`
@@ -614,11 +612,11 @@ Result<std::unique_ptr<ast::Statement>> ParseVariableShowStmt(
   return std::make_unique<ast::ShowGucStmt>(std::move(lower_name));
 }
 
-// non-DML/non-query inner statements with `0A000`.
 // Parses `ExplainStmt` (`EXPLAIN [(ANALYZE, BUFFERS)] <SELECT | INSERT |
 // UPDATE | DELETE>`). Allows `"analyze"` and `"buffers"` boolean options,
 // rejects duplicate options with `42601`, rejects `BUFFERS` without `ANALYZE`
-// with `0A000`, and rejects all other options (`VERBOSE`, `FORMAT`, etc.).
+// with `0A000`, and rejects all other options (`VERBOSE`, `FORMAT`, etc.) or
+// non-DML/non-query inner statements with `0A000`.
 Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
     const PgQuery__ExplainStmt& stmt) {
   bool analyze = false;

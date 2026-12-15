@@ -11,7 +11,6 @@
 
 #include "optimizer/rewrites/constraint_rewrites_internal.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>

@@ -10,19 +10,14 @@
 
 #include "optimizer/rewrites/constraint_rewrites_internal.hpp"
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
 
-#include "binder/bound_expr_visitor.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/value_domain.hpp"
 #include "optimizer/optimizer_internal.hpp"

@@ -12,7 +12,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -23,7 +25,6 @@
 #include <vector>
 
 #include "catalog/index_am.hpp"
-#include "common/base/text_utils.hpp"
 
 namespace rocksql::binder_detail {
 

@@ -17,10 +17,8 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -30,7 +28,6 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
-#include "parser/parser.hpp"
 
 namespace rocksql {
 namespace binder_detail {

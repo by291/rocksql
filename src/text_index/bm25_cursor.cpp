@@ -12,13 +12,11 @@
 #include "text_index/bm25_segment_internal.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace rocksql {

@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -135,8 +134,9 @@ void CollectAndConjuncts(const BoundExpr* expr,
   out->push_back(expr);
 }
 
-// Rewrites any `bm25_match(c1, ..., q)` matching an MVCC-visible BM25 index
-
+// Walks unary pass-through wrappers (`FILTER`/`SORT`/`LIMIT`/`LOCK_ROWS`) to
+// locate an underlying single base-table `LogicalGet`, returning `nullptr` if
+// any multi-input or non-passthrough operator intervenes.
 [[nodiscard]] const LogicalGet* FindUnderlyingSingleGet(
     const LogicalPlanNode* node) noexcept {
   const LogicalPlanNode* cur = node;
@@ -245,10 +245,9 @@ void CollectAndConjuncts(const BoundExpr* expr,
 // BM25 Tokenizer-Invariance Rewriters & CBO Candidate Builders
 // -----------------------------------------------------------------------------
 
-// with a non-`STANDARD` tokenizer on `table` into internal
 // Rewrites `bm25_match(c1, ..., q)` and `bm25_score(c1, ..., q)` calls
-// targeting columns covered by a non-`STANDARD` BM25 index into internal
-// `__bm25_match_tok` / `__bm25_score_tok` so non-BM25 fallback plans
+// targeting columns covered by an MVCC-visible non-`STANDARD` BM25 index into
+// internal `__bm25_match_tok` / `__bm25_score_tok` so non-BM25 fallback plans
 // (`SeqScan`, `B-Tree + Filter`, `VectorIndexScan`, `Projection`, `Sort`/`TopN`)
 // preserve exact tokenizer plan invariance. Returns `nullptr` when no rewrite
 // is needed.

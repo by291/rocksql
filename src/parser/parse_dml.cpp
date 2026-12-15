@@ -9,8 +9,6 @@
 
 #include "parser/parser_internal.hpp"
 
-#include <fmt/format.h>
-
 #include <cstddef>
 #include <memory>
 #include <span>

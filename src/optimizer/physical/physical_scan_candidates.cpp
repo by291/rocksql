@@ -16,8 +16,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,7 +32,6 @@
 #include "optimizer/physical/index_selection_internal.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "optimizer/physical/physical_lowering_helpers.hpp"
-#include "optimizer/planner_internal.hpp"
 #include "plan/physical_expr.hpp"
 
 namespace rocksql::physical_opt_detail {

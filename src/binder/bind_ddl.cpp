@@ -15,15 +15,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#include "common/base/text_utils.hpp"
 
 namespace rocksql::binder_detail {
 
