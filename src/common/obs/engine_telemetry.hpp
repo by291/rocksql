@@ -168,6 +168,32 @@ struct TextIndexTelemetryRow {
   std::string access_method = "bm25";
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_graph_indexes` for each
+// active persistent native CSR/CSC graph index (21 columns).
+struct GraphIndexTelemetryRow {
+  uint32_t index_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::string index_name;
+  std::string state;
+  std::string key_type;
+  bool directed = true;
+  bool has_weights = false;
+  bool has_labels = false;
+  uint64_t node_count = 0;
+  uint64_t live_edge_count = 0;
+  uint64_t deleted_edge_count = 0;
+  uint64_t delta_edge_count = 0;
+  uint64_t segment_gen = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t applied_ts = 0;
+  uint64_t durable_applied_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t evict_count = 0;
+  uint64_t reload_count = 0;
+  std::string last_error;
+};
+
 // Point-in-time summary row exposed by `pg_catalog.rocksql_notify_stats`.
 struct NotifyStatsSnapshot {
   uint64_t active_listeners = 0;
@@ -219,6 +245,11 @@ class EngineTelemetryProvider {
   }
 
   [[nodiscard]] virtual std::vector<TextIndexTelemetryRow> GetTextIndexStats()
+      const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::vector<GraphIndexTelemetryRow> GetGraphIndexStats()
       const {
     return {};
   }

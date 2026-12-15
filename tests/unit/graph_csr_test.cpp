@@ -33,10 +33,13 @@
 #include "common/types/value.hpp"
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
+#include "graph_index/graph_index.hpp"
 #include "graph_index/graph_node_dict.hpp"
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
+#include "runtime/memory_pool.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -984,6 +987,194 @@ TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
     EXPECT_EQ(loaded.status().sql_state(), SqlState::INTERNAL_ERROR);
     fs::remove_all(tmp_dir, ec);
   }
+}
+
+TEST(GraphCsrTest, GraphIndexLifecycleEvictionCompactionAndRowDecoder) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / "rocksql_graph_index_runtime_unit_test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  // 1. Build a table schema with INT4 src, INT8 dst, NUMERIC weight, TEXT label.
+  TableCatalogEntry tbl;
+  tbl.table_id = 42;
+  tbl.schema_name = "public";
+  tbl.table_name = "edges";
+  tbl.schema_version = 1;
+  tbl.columns = {
+      ColumnDef{10, "src", LogicalType{TypeId::INT4}, true},
+      ColumnDef{11, "dst", LogicalType{TypeId::INT8}, true},
+      ColumnDef{12, "w", LogicalType::Numeric(10, 2), true},
+      ColumnDef{13, "lbl", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl.pk_col_indices = {0, 1};
+
+  GraphIndexSpec spec(GraphNodeKeyKind::INT64, /*directed=*/true,
+                      /*weight_col_id=*/12u, /*label_col_id=*/13u, "w", "lbl");
+  IndexCatalogEntry idx_entry(
+      100, 42, "public", "idx_edges_g", false,
+      {IndexColumnDef{0, false}, IndexColumnDef{1, false}}, /*created_ts=*/1,
+      /*constraint=*/false, IndexAccessMethod::GRAPH, /*artifact_id=*/777,
+      std::make_shared<GraphIndexSpec>(spec));
+
+  auto dec_res = GraphEdgeRowDecoder::Create(tbl, idx_entry, spec);
+  ASSERT_TRUE(dec_res.ok()) << dec_res.status().message();
+  const GraphEdgeRowDecoder decoder = std::move(dec_res).value();
+
+  auto encode_row = [&](const Value& s, const Value& d, const Value& w,
+                        const Value& l) {
+    const std::vector<Value> vals = {s, d, w, l};
+    return RowCodec::EncodeLiveRow(tbl.schema_version, vals);
+  };
+
+  // Row with NUMERIC weight and TEXT label.
+  {
+    const std::string raw = encode_row(
+        Value::MakeInt4(1), Value::MakeInt8(2),
+        Value::ParseFromText(LogicalType::Numeric(10, 2), "3.25").value(),
+        Value::MakeText("follows"));
+    auto edge = decoder.DecodeRow(tbl, raw);
+    ASSERT_TRUE(edge.ok()) << edge.status().message();
+    ASSERT_TRUE(edge.value().has_value());
+    EXPECT_EQ(edge.value()->src, GraphNodeKey::Int64(1));
+    EXPECT_EQ(edge.value()->dst, GraphNodeKey::Int64(2));
+    EXPECT_DOUBLE_EQ(edge.value()->weight, 3.25);
+    ASSERT_TRUE(edge.value()->label.has_value());
+    EXPECT_EQ(*edge.value()->label, "follows");
+  }
+
+  // Row with NULL weight -> normalized to 1.0, NULL label -> std::nullopt.
+  {
+    const std::string raw = encode_row(Value::MakeInt4(2), Value::MakeInt8(3),
+                                       Value::Null(LogicalType::Numeric(10, 2)),
+                                       Value::Null(TypeId::TEXT));
+    auto edge = decoder.DecodeRow(tbl, raw);
+    ASSERT_TRUE(edge.ok());
+    ASSERT_TRUE(edge.value().has_value());
+    EXPECT_DOUBLE_EQ(edge.value()->weight, 1.0);
+    EXPECT_FALSE(edge.value()->label.has_value());
+  }
+
+  // Row with NULL src or dst -> skipped (`std::nullopt`).
+  {
+    const std::string raw = encode_row(
+        Value::Null(TypeId::INT4), Value::MakeInt8(3),
+        Value::Null(LogicalType::Numeric(10, 2)), Value::Null(TypeId::TEXT));
+    auto edge = decoder.DecodeRow(tbl, raw);
+    ASSERT_TRUE(edge.ok());
+    EXPECT_FALSE(edge.value().has_value());
+  }
+
+  // 2. Construct `GraphIndex` with initial segment gen=1 on disk + memory pool.
+  RootMemoryPool pool(64ULL * 1024ULL * 1024ULL);
+  pool.SetGraphIndexMemoryBudget(32ULL * 1024ULL * 1024ULL);
+
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, true};
+  GraphSegmentBuilder builder(schema);
+  ASSERT_TRUE(
+      builder
+          .AddEdge({"pk1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 2.5,
+                    "follows", 10, std::numeric_limits<uint64_t>::max()})
+          .ok());
+  auto init_seg = std::make_shared<const GraphSegment>(builder.Build().value());
+  ASSERT_TRUE(graph_format::SaveSegmentToFile(
+                  graph_format::SegmentFilePath(tmp_dir, 1), *init_seg, 777, 10)
+                  .ok());
+  const uint64_t init_bytes = init_seg->EstimatedMemoryBytes();
+  ASSERT_TRUE(pool.ReserveGraphIndex(init_bytes));
+
+  GraphIndex gidx(std::make_shared<const TableCatalogEntry>(tbl), idx_entry,
+                  spec, decoder, tmp_dir, &pool, init_seg,
+                  /*initial_durable_applied_ts=*/10, /*initial_visible_ts=*/10,
+                  /*initial_gen=*/1, init_bytes, /*initial_delta_bytes=*/0,
+                  ChangeStream::Subscription{},
+                  /*initial_min_visible_snapshot_ts=*/0);
+  EXPECT_EQ(pool.GraphIndexBytes(), gidx.tracked_bytes());
+  EXPECT_EQ(gidx.state(), SidecarResidencyState::READY);
+
+  // 3. Multi-event batch atomicity: `ApplySingleEvent` must NOT advance
+  //    `visible_ts` until `AdvanceVisibleTs` is called.
+  ChangeEvent ev_put;
+  ev_put.table_id = 42;
+  ev_put.commit_ts = 20;
+  ev_put.op = ChangeOp::PUT;
+  ev_put.logical_pk = "pk2";
+  ev_put.row_payload = encode_row(
+      Value::MakeInt4(2), Value::MakeInt8(3),
+      Value::ParseFromText(LogicalType::Numeric(10, 2), "4.50").value(),
+      Value::MakeText("likes"));
+  ASSERT_TRUE(gidx.ApplySingleEvent(ev_put).ok());
+  EXPECT_EQ(gidx.visible_ts(), 10u);
+
+  ChangeEvent ev_del;
+  ev_del.table_id = 42;
+  ev_del.commit_ts = 20;
+  ev_del.op = ChangeOp::DELETE;
+  ev_del.logical_pk = "pk1";
+  ASSERT_TRUE(gidx.ApplySingleEvent(ev_del).ok());
+  EXPECT_EQ(gidx.visible_ts(), 10u);
+
+  // Publish batch atomically at ts=20.
+  gidx.AdvanceVisibleTs(20);
+  EXPECT_EQ(gidx.visible_ts(), 20u);
+  EXPECT_EQ(pool.GraphIndexBytes(), gidx.tracked_bytes());
+
+  // Pin read view at ts=15 (sees pk1, not pk2) vs ts=20 (sees pk2, not pk1).
+  {
+    auto v15 = gidx.PinReadView(15);
+    ASSERT_TRUE(v15.has_value());
+    auto u1 = v15->LookupNode(GraphNodeKeyView::Int64(1));
+    ASSERT_TRUE(u1.has_value());
+    EXPECT_EQ(v15->Degree(*u1, GraphDirection::OUT, GraphLabelFilter{}), 1u);
+
+    auto v20 = gidx.PinReadView(20);
+    ASSERT_TRUE(v20.has_value());
+    auto u1_20 = v20->LookupNode(GraphNodeKeyView::Int64(1));
+    if (u1_20.has_value()) {
+      EXPECT_EQ(v20->Degree(*u1_20, GraphDirection::OUT, GraphLabelFilter{}),
+                0u);
+    }
+    auto u2_20 = v20->LookupNode(GraphNodeKeyView::Int64(2));
+    ASSERT_TRUE(u2_20.has_value());
+    EXPECT_EQ(v20->Degree(*u2_20, GraphDirection::OUT, GraphLabelFilter{}), 1u);
+  }
+
+  // 4. `CompactAndCheckpoint` persists `seg_2.graph` + `manifest.bin` and
+  //    unlinks `seg_1.graph`.
+  ASSERT_TRUE(
+      gidx.CompactAndCheckpoint(/*safe_gc_ts=*/20, /*force=*/true).ok());
+  EXPECT_EQ(gidx.active_gen(), 2u);
+  EXPECT_EQ(gidx.durable_applied_ts(), 20u);
+  EXPECT_TRUE(fs::exists(graph_format::SegmentFilePath(tmp_dir, 2)));
+  EXPECT_TRUE(fs::exists(graph_format::ManifestFilePath(tmp_dir)));
+  EXPECT_FALSE(fs::exists(graph_format::SegmentFilePath(tmp_dir, 1)));
+  EXPECT_EQ(pool.GraphIndexBytes(), gidx.tracked_bytes());
+
+  // 5. Epoch-guarded eviction: stale epoch fails, matching epoch evicts & frees.
+  const uint64_t cur_epoch = gidx.residency_epoch();
+  EXPECT_FALSE(gidx.TryEvictFromMemory(cur_epoch + 99));
+  EXPECT_EQ(gidx.state(), SidecarResidencyState::READY);
+  EXPECT_TRUE(gidx.TryEvictFromMemory(cur_epoch));
+  EXPECT_EQ(gidx.state(), SidecarResidencyState::EVICTED);
+  EXPECT_EQ(gidx.tracked_bytes(), 0u);
+  EXPECT_EQ(pool.GraphIndexBytes(), 0u);
+  EXPECT_FALSE(gidx.PinReadView(20).has_value());
+
+  const GraphIndexTelemetryRow trow = gidx.GetTelemetryRow(25);
+  EXPECT_EQ(trow.index_id, 100u);
+  EXPECT_EQ(trow.state, "EVICTED");
+  EXPECT_EQ(trow.key_type, "bigint");
+  EXPECT_EQ(trow.evict_count, 1u);
+  EXPECT_EQ(trow.resident_bytes, 0u);
+  EXPECT_EQ(trow.lag_ts, 5u);
+
+  // 6. `MarkDroppingAndClose` leaves zero leaked bytes.
+  gidx.MarkDroppingAndClose();
+  EXPECT_TRUE(gidx.is_dropping());
+  EXPECT_EQ(pool.GraphIndexBytes(), 0u);
+  fs::remove_all(tmp_dir, ec);
 }
 
 }  // namespace
