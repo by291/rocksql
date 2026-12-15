@@ -959,8 +959,11 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
     bool used_ephemeral = false;
 
     auto build_ephemeral = [&]() -> Status {
-      auto eph = mgr_->BuildEphemeralSegmentAtSnapshot(*table, entry, read_ts,
-                                                       &ephemeral_pool_);
+      auto cancel_check = [this, &ctx]() -> Status {
+        return CheckCancelled(ctx);
+      };
+      auto eph = mgr_->BuildEphemeralSegmentAtSnapshot(
+          *table, entry, read_ts, &ephemeral_pool_, cancel_check);
       if (!eph.ok()) {
         return eph.status();
       }
@@ -986,14 +989,13 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
       std::shared_ptr<GraphIndex> gidx = std::move(catchup_res).value();
       if (gidx == nullptr) {
-        return ClassifyUnavailableIndex(entry);
-      }
-
-      auto pinned_handles = gidx->PinHandles(read_ts);
-      if (!pinned_handles.has_value()) {
-        if (!gidx->is_dropping() &&
-            gidx->state() == SidecarResidencyState::READY &&
-            read_ts < gidx->min_visible_snapshot_ts()) {
+        // Distinguish a historical MVCC snapshot (or uncommitted same-txn
+        // `TRUNCATE` / `ALTER TABLE` rewrite) whose `TableCatalogEntry` holds a
+        // rotated `sidecar_artifact_id` for the SAME live `index_id` from a
+        // dropped, un-reloadable `EVICTED`, or timed-out sidecar.
+        auto cur = mgr_->GetIndex(entry.index_id);
+        if (cur != nullptr && !cur->is_dropping() &&
+            cur->artifact_id() != entry.sidecar_artifact_id) {
           if (Status st = build_ephemeral(); !st.ok()) {
             return st;
           }
@@ -1001,9 +1003,22 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
           return ClassifyUnavailableIndex(entry);
         }
       } else {
-        base_seg = std::move(pinned_handles->base);
-        base_tombstones = std::move(pinned_handles->tombstones);
-        delta_snap = std::move(pinned_handles->delta);
+        auto pinned_handles = gidx->PinHandles(read_ts);
+        if (!pinned_handles.has_value()) {
+          if (!gidx->is_dropping() &&
+              gidx->state() == SidecarResidencyState::READY &&
+              read_ts < gidx->min_visible_snapshot_ts()) {
+            if (Status st = build_ephemeral(); !st.ok()) {
+              return st;
+            }
+          } else {
+            return ClassifyUnavailableIndex(entry);
+          }
+        } else {
+          base_seg = std::move(pinned_handles->base);
+          base_tombstones = std::move(pinned_handles->tombstones);
+          delta_snap = std::move(pinned_handles->delta);
+        }
       }
     }
 
