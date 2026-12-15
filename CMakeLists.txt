@@ -345,11 +345,13 @@ add_library(rocksql_execution STATIC
   src/text_index/text_index_manager.cpp
   src/text_index/trigram_cursor.cpp
   # graph_index
+  src/graph_index/graph_analytics.cpp
   src/graph_index/graph_delta_store.cpp
   src/graph_index/graph_format.cpp
   src/graph_index/graph_node_dict.cpp
   src/graph_index/graph_read_view.cpp
   src/graph_index/graph_segment.cpp
+  src/graph_index/graph_traversal.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
@@ -669,6 +671,7 @@ if(BUILD_TESTING)
     tests/unit/native_parallel_exec_test.cpp
     tests/unit/sidecar_scan_helper_test.cpp
     tests/unit/graph_csr_test.cpp
+    tests/unit/graph_algorithms_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE

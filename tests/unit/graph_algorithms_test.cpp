@@ -1,0 +1,553 @@
+// =============================================================================
+// tests/unit/graph_algorithms_test.cpp — Native Graph Algorithms Unit Tests
+// =============================================================================
+//
+// Exercises all 10 memory-governed, cooperative graph operations over
+// `GraphReadView`:
+//   - Traversal: `GraphDegree`, `GraphNeighbors`, `GraphBfs`,
+//     `GraphShortestPath`, `GraphDijkstra`, `GraphReachable`
+//   - Analytics: `GraphPageRank` (unweighted & weighted), `GraphWcc`,
+//     `GraphCommonNeighbors`, `GraphJaccard`
+//   - Governance & Edge Cases: `OperatorMemoryPool` / `work_mem` OOM (`53200`),
+//     `max_visited_nodes` (`53200`), `max_hops` / negative-weight / invalid
+//     label filter (`22023`), and `cancel_flag` (`57014`).
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "common/base/index_enums.hpp"
+#include "graph_index/graph_algorithms.hpp"
+#include "graph_index/graph_delta_store.hpp"
+#include "graph_index/graph_read_view.hpp"
+#include "graph_index/graph_segment.hpp"
+#include "runtime/memory_pool.hpp"
+
+namespace rocksql {
+namespace {
+
+PgUuid MakeAlgoUuid(uint8_t hi, uint8_t lo) noexcept {
+  PgUuid u{};
+  u.bytes[0] = hi;
+  u.bytes[15] = lo;
+  return u;
+}
+
+std::shared_ptr<const GraphSegment> BuildInt64Segment(
+    bool directed, bool has_weights, bool has_labels,
+    std::vector<GraphEdgeInput> edges) {
+  GraphSchemaConfig schema{GraphNodeKeyKind::INT64, directed, has_weights,
+                           has_labels};
+  GraphSegmentBuilder builder(schema);
+  for (auto& e : edges) {
+    auto st = builder.AddEdge(std::move(e));
+    EXPECT_TRUE(st.ok()) << st.message();
+  }
+  auto seg = builder.Build();
+  EXPECT_TRUE(seg.ok()) << seg.status().message();
+  return std::make_shared<GraphSegment>(std::move(seg.value()));
+}
+
+TEST(GraphAlgorithmsTest, DegreeAndNeighborsDeterminismAndLabelValidation) {
+  // Directed labeled weighted graph with parallel edges (1->2).
+  auto seg = BuildInt64Segment(
+      /*directed=*/true, /*has_weights=*/true, /*has_labels=*/true,
+      {
+          {"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 5.0, "Z", 1},
+          {"e2", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 2.0, "A", 1},
+          {"e3", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0, "A", 1},
+          {"e4", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 3.0,
+           std::nullopt, 1},
+          {"e5", GraphNodeKey::Int64(3), GraphNodeKey::Int64(1), 4.0, "A", 1},
+      });
+  GraphReadView view(seg, nullptr, nullptr, nullptr, /*read_ts=*/10);
+  GraphExecContext ctx;
+
+  auto deg_out = GraphDegree(view, GraphNodeKeyView::Int64(1),
+                             GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(deg_out.ok());
+  EXPECT_EQ(deg_out.value(), 4);
+
+  auto deg_lbl = GraphDegree(view, GraphNodeKeyView::Int64(1),
+                             GraphDirection::OUT, "A", ctx);
+  ASSERT_TRUE(deg_lbl.ok());
+  EXPECT_EQ(deg_lbl.value(), 2);
+
+  auto deg_missing = GraphDegree(view, GraphNodeKeyView::Int64(999),
+                                 GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(deg_missing.ok());
+  EXPECT_EQ(deg_missing.value(), 0);
+
+  // `GraphNeighbors` preserves parallel edges sorted by `(node_id, label, weight)`
+  // (NULL label sorts before non-NULL, or deterministically consistent).
+  auto nbs = GraphNeighbors(view, GraphNodeKeyView::Int64(1),
+                            GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(nbs.ok());
+  ASSERT_EQ(nbs.value().size(), 4u);
+  EXPECT_EQ(nbs.value()[0].label, std::nullopt);
+  EXPECT_EQ(nbs.value()[1].label, std::optional<std::string>("A"));
+  EXPECT_DOUBLE_EQ(nbs.value()[1].weight, 1.0);
+  EXPECT_EQ(nbs.value()[2].label, std::optional<std::string>("A"));
+  EXPECT_DOUBLE_EQ(nbs.value()[2].weight, 2.0);
+  EXPECT_EQ(nbs.value()[3].label, std::optional<std::string>("Z"));
+
+  // Non-NULL label filter on an UNLABELED index must fail with 22023.
+  auto unlab_seg =
+      BuildInt64Segment(true, false, false,
+                        {{"u1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2),
+                          1.0, std::nullopt, 1}});
+  GraphReadView unlab_view(unlab_seg, nullptr, nullptr, nullptr, 10);
+  auto bad_deg = GraphDegree(unlab_view, GraphNodeKeyView::Int64(1),
+                             GraphDirection::OUT, "ANY", ctx);
+  ASSERT_FALSE(bad_deg.ok());
+  EXPECT_EQ(bad_deg.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST(GraphAlgorithmsTest, BfsDeterministicTieBreakingAndPathPruning) {
+  // Diamond: 1 -> {2, 3} -> 4, with parallel edges (1->2) weights 5.0 and 1.5.
+  auto seg =
+      BuildInt64Segment(true, true, false,
+                        {
+                            {"e1a", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(2), 5.0, std::nullopt, 1},
+                            {"e1b", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(2), 1.5, std::nullopt, 1},
+                            {"e2", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(3), 1.0, std::nullopt, 1},
+                            {"e3", GraphNodeKey::Int64(3),
+                             GraphNodeKey::Int64(4), 0.5, std::nullopt, 1},
+                            {"e4", GraphNodeKey::Int64(2),
+                             GraphNodeKey::Int64(4), 2.0, std::nullopt, 1},
+                        });
+  GraphReadView view(seg, nullptr, nullptr, nullptr, 10);
+
+  GraphExecContext ctx;
+  ctx.materialize_path = true;
+  auto res = GraphBfs(view, GraphNodeKeyView::Int64(1), /*max_hops=*/2,
+                      GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const auto& rows = res.value();
+  ASSERT_EQ(rows.size(), 4u);
+
+  // Ordered strictly by `(hop, node_id)`: (0, 1), (1, 2), (1, 3), (2, 4).
+  EXPECT_EQ(rows[0].node_id, GraphNodeKey::Int64(1));
+  EXPECT_EQ(rows[0].hop, 0);
+  EXPECT_EQ(rows[0].parent_id, std::nullopt);
+  EXPECT_EQ(rows[0].path, (std::vector<GraphNodeKey>{GraphNodeKey::Int64(1)}));
+  EXPECT_DOUBLE_EQ(rows[0].path_weight, 0.0);
+
+  EXPECT_EQ(rows[1].node_id, GraphNodeKey::Int64(2));
+  EXPECT_EQ(rows[1].hop, 1);
+  EXPECT_EQ(rows[1].parent_id, GraphNodeKey::Int64(1));
+  EXPECT_DOUBLE_EQ(rows[1].path_weight, 1.5);  // Min parallel edge weight!
+
+  EXPECT_EQ(rows[2].node_id, GraphNodeKey::Int64(3));
+  EXPECT_EQ(rows[2].hop, 1);
+
+  // Node 4 is reachable via both 2 and 3 at hop 2 -> smallest parent_id (2) wins!
+  EXPECT_EQ(rows[3].node_id, GraphNodeKey::Int64(4));
+  EXPECT_EQ(rows[3].hop, 2);
+  EXPECT_EQ(rows[3].parent_id, GraphNodeKey::Int64(2));
+  EXPECT_DOUBLE_EQ(rows[3].path_weight, 3.5);
+  EXPECT_EQ(rows[3].path, (std::vector<GraphNodeKey>{GraphNodeKey::Int64(1),
+                                                     GraphNodeKey::Int64(2),
+                                                     GraphNodeKey::Int64(4)}));
+
+  // Column pruning (`materialize_path = false`) skips building `path` vectors.
+  ctx.materialize_path = false;
+  auto pruned = GraphBfs(view, GraphNodeKeyView::Int64(1), 2,
+                         GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(pruned.ok());
+  ASSERT_EQ(pruned.value().size(), 4u);
+  for (const auto& r : pruned.value()) {
+    EXPECT_TRUE(r.path.empty());
+  }
+
+  // Unknown start node emits closed 0-hop ball: 1 row `(start, 0, NULL, [start], 0)`.
+  ctx.materialize_path = true;
+  auto unknown = GraphBfs(view, GraphNodeKeyView::Int64(999), 2,
+                          GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(unknown.ok());
+  ASSERT_EQ(unknown.value().size(), 1u);
+  EXPECT_EQ(unknown.value()[0].node_id, GraphNodeKey::Int64(999));
+  EXPECT_EQ(unknown.value()[0].hop, 0);
+  EXPECT_EQ(unknown.value()[0].path,
+            (std::vector<GraphNodeKey>{GraphNodeKey::Int64(999)}));
+
+  // Out-of-bounds `max_hops` -> 22023.
+  EXPECT_EQ(GraphBfs(view, GraphNodeKeyView::Int64(1), -1, GraphDirection::OUT,
+                     std::nullopt, ctx)
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(GraphBfs(view, GraphNodeKeyView::Int64(1), 33, GraphDirection::OUT,
+                     std::nullopt, ctx)
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST(GraphAlgorithmsTest, ShortestPathBidirectionalAndReachable) {
+  // Chain 1 -> 2 -> 3 -> 4 -> 5 with parallel edges on (2->3):
+  //   weight 4.0 "Z", weight 1.0 "B", weight 1.0 "A" -> must pick (1.0, "A").
+  auto seg = BuildInt64Segment(
+      true, true, true,
+      {
+          {"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0, "E1", 1},
+          {"e2a", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 4.0, "Z", 1},
+          {"e2b", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 1.0, "B", 1},
+          {"e2c", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 1.0, "A", 1},
+          {"e3", GraphNodeKey::Int64(3), GraphNodeKey::Int64(4), 2.0, "E3", 1},
+          {"e4", GraphNodeKey::Int64(4), GraphNodeKey::Int64(5), 3.0, "E4", 1},
+      });
+  GraphReadView view(seg, nullptr, nullptr, nullptr, 10);
+  GraphExecContext ctx;
+
+  auto sp = GraphShortestPath(view, GraphNodeKeyView::Int64(1),
+                              GraphNodeKeyView::Int64(5), 10,
+                              GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(sp.ok()) << sp.status().message();
+  ASSERT_EQ(sp.value().size(), 5u);
+  EXPECT_EQ(sp.value()[0].step, 0);
+  EXPECT_EQ(sp.value()[0].node_id, GraphNodeKey::Int64(1));
+  EXPECT_EQ(sp.value()[0].label, std::nullopt);
+  EXPECT_DOUBLE_EQ(sp.value()[0].weight, 0.0);
+
+  EXPECT_EQ(sp.value()[2].step, 2);
+  EXPECT_EQ(sp.value()[2].node_id, GraphNodeKey::Int64(3));
+  EXPECT_DOUBLE_EQ(sp.value()[2].weight, 1.0);
+  EXPECT_EQ(sp.value()[2].label, std::optional<std::string>("A"));
+
+  EXPECT_EQ(sp.value()[4].step, 4);
+  EXPECT_EQ(sp.value()[4].node_id, GraphNodeKey::Int64(5));
+
+  // Reverse direction `IN` finds path 5 -> 4 -> 3 -> 2 -> 1.
+  auto sp_in = GraphShortestPath(view, GraphNodeKeyView::Int64(5),
+                                 GraphNodeKeyView::Int64(1), 10,
+                                 GraphDirection::IN, std::nullopt, ctx);
+  ASSERT_TRUE(sp_in.ok());
+  ASSERT_EQ(sp_in.value().size(), 5u);
+  EXPECT_EQ(sp_in.value()[0].node_id, GraphNodeKey::Int64(5));
+  EXPECT_EQ(sp_in.value()[4].node_id, GraphNodeKey::Int64(1));
+
+  // Hop cutoff 3 cannot reach 4-hop target.
+  auto sp_short = GraphShortestPath(view, GraphNodeKeyView::Int64(1),
+                                    GraphNodeKeyView::Int64(5), 3,
+                                    GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(sp_short.ok());
+  EXPECT_TRUE(sp_short.value().empty());
+
+  EXPECT_TRUE(GraphReachable(view, GraphNodeKeyView::Int64(1),
+                             GraphNodeKeyView::Int64(5), 4, GraphDirection::OUT,
+                             std::nullopt, ctx)
+                  .value());
+  EXPECT_FALSE(GraphReachable(view, GraphNodeKeyView::Int64(1),
+                              GraphNodeKeyView::Int64(5), 3,
+                              GraphDirection::OUT, std::nullopt, ctx)
+                   .value());
+
+  // `src == dst` (even for unknown node): 1 step `(0, src, NULL, 0.0)` and
+  // `GraphReachable == true`.
+  auto self_sp = GraphShortestPath(view, GraphNodeKeyView::Int64(777),
+                                   GraphNodeKeyView::Int64(777), 0,
+                                   GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(self_sp.ok());
+  ASSERT_EQ(self_sp.value().size(), 1u);
+  EXPECT_EQ(self_sp.value()[0].node_id, GraphNodeKey::Int64(777));
+  EXPECT_TRUE(GraphReachable(view, GraphNodeKeyView::Int64(777),
+                             GraphNodeKeyView::Int64(777), 0,
+                             GraphDirection::OUT, std::nullopt, ctx)
+                  .value());
+}
+
+TEST(GraphAlgorithmsTest, DijkstraWeightsCutoffAndNegativeRejection) {
+  auto seg = BuildInt64Segment(true, true, true,
+                               {
+                                   {"e1", GraphNodeKey::Int64(1),
+                                    GraphNodeKey::Int64(2), 1.0, "FAST", 1},
+                                   {"e2", GraphNodeKey::Int64(2),
+                                    GraphNodeKey::Int64(4), 2.0, "FAST", 1},
+                                   {"e3", GraphNodeKey::Int64(1),
+                                    GraphNodeKey::Int64(3), 1.5, "SLOW", 1},
+                                   {"e4", GraphNodeKey::Int64(3),
+                                    GraphNodeKey::Int64(4), 3.5, "SLOW", 1},
+                                   {"e5", GraphNodeKey::Int64(4),
+                                    GraphNodeKey::Int64(5), -0.5, "NEG", 1},
+                               });
+  GraphReadView view(seg, nullptr, nullptr, nullptr, 10);
+  GraphExecContext ctx;
+
+  // 1 -> 2 -> 4 (cum_weight = 3.0) beats 1 -> 3 -> 4 (cum_weight = 5.0).
+  auto res = GraphDijkstra(view, GraphNodeKeyView::Int64(1),
+                           GraphNodeKeyView::Int64(4), std::nullopt,
+                           GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  ASSERT_EQ(res.value().size(), 3u);
+  EXPECT_EQ(res.value()[0].node_id, GraphNodeKey::Int64(1));
+  EXPECT_DOUBLE_EQ(res.value()[0].cum_weight, 0.0);
+  EXPECT_EQ(res.value()[1].node_id, GraphNodeKey::Int64(2));
+  EXPECT_DOUBLE_EQ(res.value()[1].edge_weight, 1.0);
+  EXPECT_DOUBLE_EQ(res.value()[1].cum_weight, 1.0);
+  EXPECT_EQ(res.value()[2].node_id, GraphNodeKey::Int64(4));
+  EXPECT_DOUBLE_EQ(res.value()[2].edge_weight, 2.0);
+  EXPECT_DOUBLE_EQ(res.value()[2].cum_weight, 3.0);
+
+  // `max_weight = 2.5` prunes 4 (cum_weight 3.0).
+  auto cut = GraphDijkstra(view, GraphNodeKeyView::Int64(1),
+                           GraphNodeKeyView::Int64(4), 2.5, GraphDirection::OUT,
+                           std::nullopt, ctx);
+  ASSERT_TRUE(cut.ok());
+  EXPECT_TRUE(cut.value().empty());
+
+  // Negative `max_weight` -> 22023.
+  auto bad_mw = GraphDijkstra(view, GraphNodeKeyView::Int64(1),
+                              GraphNodeKeyView::Int64(4), -1.0,
+                              GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_FALSE(bad_mw.ok());
+  EXPECT_EQ(bad_mw.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+  // Traversing into negative edge (4 -> 5, weight = -0.5) -> 22023.
+  auto neg = GraphDijkstra(view, GraphNodeKeyView::Int64(1),
+                           GraphNodeKeyView::Int64(5), std::nullopt,
+                           GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_FALSE(neg.ok());
+  EXPECT_EQ(neg.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST(GraphAlgorithmsTest,
+     PageRankUnweightedWeightedDanglingAndOrphanExclusion) {
+  // 1 -> 2 (w=9.0), 1 -> 3 (w=1.0), 2 -> 1 (w=1.0), 3 is a dangling sink.
+  // Also edge (4 -> 5) deleted at ts=5 so nodes 4 & 5 are dead orphans at ts=10.
+  auto seg = BuildInt64Segment(
+      true, true, false,
+      {
+          {"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 9.0,
+           std::nullopt, 1, std::numeric_limits<uint64_t>::max()},
+          {"e2", GraphNodeKey::Int64(1), GraphNodeKey::Int64(3), 1.0,
+           std::nullopt, 1, std::numeric_limits<uint64_t>::max()},
+          {"e3", GraphNodeKey::Int64(2), GraphNodeKey::Int64(1), 1.0,
+           std::nullopt, 1, std::numeric_limits<uint64_t>::max()},
+          {"dead", GraphNodeKey::Int64(4), GraphNodeKey::Int64(5), 1.0,
+           std::nullopt, 1, 5},
+      });
+  GraphReadView view(seg, nullptr, nullptr, nullptr, /*read_ts=*/10);
+  GraphExecContext ctx;
+
+  // Unweighted PageRank: nodes 4 & 5 excluded; scores sum to 1.0; 2 & 3 receive
+  // equal share from node 1 so rank(2) == rank(3).
+  auto pr_unw = GraphPageRank(view, 0.85, 100, 1e-9, /*weighted=*/false, ctx);
+  ASSERT_TRUE(pr_unw.ok()) << pr_unw.status().message();
+  ASSERT_EQ(pr_unw.value().size(), 3u);
+  EXPECT_EQ(pr_unw.value()[0].node_id, GraphNodeKey::Int64(1));
+  EXPECT_EQ(pr_unw.value()[1].node_id, GraphNodeKey::Int64(2));
+  EXPECT_EQ(pr_unw.value()[2].node_id, GraphNodeKey::Int64(3));
+  const double sum_unw = pr_unw.value()[0].score + pr_unw.value()[1].score +
+                         pr_unw.value()[2].score;
+  EXPECT_NEAR(sum_unw, 1.0, 1e-6);
+  EXPECT_NEAR(pr_unw.value()[1].score, pr_unw.value()[2].score, 1e-6);
+
+  // Weighted PageRank: node 1 sends 90% to node 2 and 10% to node 3 ->
+  // rank(2) >> rank(3), still summing to 1.0.
+  auto pr_w = GraphPageRank(view, 0.85, 100, 1e-9, /*weighted=*/true, ctx);
+  ASSERT_TRUE(pr_w.ok()) << pr_w.status().message();
+  ASSERT_EQ(pr_w.value().size(), 3u);
+  const double sum_w =
+      pr_w.value()[0].score + pr_w.value()[1].score + pr_w.value()[2].score;
+  EXPECT_NEAR(sum_w, 1.0, 1e-6);
+  EXPECT_GT(pr_w.value()[1].score, pr_w.value()[2].score * 2.0);
+
+  // Weighted PageRank rejects `w <= 0.0` with 22023.
+  auto zero_seg =
+      BuildInt64Segment(true, true, false,
+                        {{"z", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2),
+                          0.0, std::nullopt, 1}});
+  GraphReadView zero_view(zero_seg, nullptr, nullptr, nullptr, 10);
+  EXPECT_EQ(GraphPageRank(zero_view, 0.85, 20, 1e-6, /*weighted=*/true, ctx)
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Invalid damping / max_iters / tolerance -> 22023.
+  EXPECT_EQ(GraphPageRank(view, 1.0, 20, 1e-6, false, ctx).status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(GraphPageRank(view, 0.85, 0, 1e-6, false, ctx).status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      GraphPageRank(view, 0.85, 20, -1e-6, false, ctx).status().sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST(GraphAlgorithmsTest, WccCommonNeighborsAndJaccard) {
+  // UUID graph with 2 components: {u1, u2, u3} and {u4, u5}, directed edges
+  // treated undirected by WCC; canonical component_id = min UUID in component.
+  const PgUuid u1 = MakeAlgoUuid(0x01, 0x01);
+  const PgUuid u2 = MakeAlgoUuid(0x02, 0x01);
+  const PgUuid u3 = MakeAlgoUuid(0x03, 0x01);
+  const PgUuid u4 = MakeAlgoUuid(0x10, 0x01);
+  const PgUuid u5 = MakeAlgoUuid(0x20, 0x01);
+
+  GraphSchemaConfig uuid_schema{GraphNodeKeyKind::UUID, true, false, false};
+  GraphSegmentBuilder ub(uuid_schema);
+  ASSERT_TRUE(ub.AddEdge({"a", GraphNodeKey::Uuid(u3), GraphNodeKey::Uuid(u1),
+                          1.0, std::nullopt, 1})
+                  .ok());
+  ASSERT_TRUE(ub.AddEdge({"b", GraphNodeKey::Uuid(u2), GraphNodeKey::Uuid(u3),
+                          1.0, std::nullopt, 1})
+                  .ok());
+  ASSERT_TRUE(ub.AddEdge({"c", GraphNodeKey::Uuid(u5), GraphNodeKey::Uuid(u4),
+                          1.0, std::nullopt, 1})
+                  .ok());
+  auto useg_res = ub.Build();
+  ASSERT_TRUE(useg_res.ok());
+  auto useg = std::make_shared<GraphSegment>(std::move(useg_res.value()));
+  GraphReadView uview(useg, nullptr, nullptr, nullptr, 10);
+
+  GraphExecContext ctx;
+  auto wcc = GraphWcc(uview, ctx);
+  ASSERT_TRUE(wcc.ok()) << wcc.status().message();
+  ASSERT_EQ(wcc.value().size(), 5u);
+  EXPECT_EQ(wcc.value()[0].node_id, GraphNodeKey::Uuid(u1));
+  EXPECT_EQ(wcc.value()[0].component_id, GraphNodeKey::Uuid(u1));
+  EXPECT_EQ(wcc.value()[1].component_id, GraphNodeKey::Uuid(u1));
+  EXPECT_EQ(wcc.value()[2].component_id, GraphNodeKey::Uuid(u1));
+  EXPECT_EQ(wcc.value()[3].node_id, GraphNodeKey::Uuid(u4));
+  EXPECT_EQ(wcc.value()[3].component_id, GraphNodeKey::Uuid(u4));
+  EXPECT_EQ(wcc.value()[4].component_id, GraphNodeKey::Uuid(u4));
+
+  // Common neighbors & Jaccard with parallel edges (must deduplicate sets!).
+  // Node 1 out: {10, 10, 20, 30} -> distinct {10, 20, 30}
+  // Node 2 out: {20, 30, 30, 40} -> distinct {20, 30, 40}
+  // Intersection = {20, 30} (size 2), Union = {10, 20, 30, 40} (size 4) -> 0.5.
+  auto cseg =
+      BuildInt64Segment(true, false, false,
+                        {
+                            {"p1", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(10), 1.0, std::nullopt, 1},
+                            {"p2", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(10), 1.0, std::nullopt, 1},
+                            {"p3", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(20), 1.0, std::nullopt, 1},
+                            {"p4", GraphNodeKey::Int64(1),
+                             GraphNodeKey::Int64(30), 1.0, std::nullopt, 1},
+                            {"p5", GraphNodeKey::Int64(2),
+                             GraphNodeKey::Int64(20), 1.0, std::nullopt, 1},
+                            {"p6", GraphNodeKey::Int64(2),
+                             GraphNodeKey::Int64(30), 1.0, std::nullopt, 1},
+                            {"p7", GraphNodeKey::Int64(2),
+                             GraphNodeKey::Int64(30), 1.0, std::nullopt, 1},
+                            {"p8", GraphNodeKey::Int64(2),
+                             GraphNodeKey::Int64(40), 1.0, std::nullopt, 1},
+                        });
+  GraphReadView clean_view(cseg, nullptr, nullptr, nullptr, 10);
+  EXPECT_TRUE(clean_view.IsCleanDenseSegment());
+
+  auto cn_clean = GraphCommonNeighbors(clean_view, GraphNodeKeyView::Int64(1),
+                                       GraphNodeKeyView::Int64(2),
+                                       GraphDirection::OUT, std::nullopt, ctx);
+  ASSERT_TRUE(cn_clean.ok());
+  EXPECT_EQ(cn_clean.value(),
+            (std::vector<GraphNodeKey>{GraphNodeKey::Int64(20),
+                                       GraphNodeKey::Int64(30)}));
+
+  auto jac_clean = GraphJaccard(clean_view, GraphNodeKeyView::Int64(1),
+                                GraphNodeKeyView::Int64(2), GraphDirection::OUT,
+                                std::nullopt, ctx);
+  ASSERT_TRUE(jac_clean.ok());
+  EXPECT_DOUBLE_EQ(jac_clean.value(), 0.5);
+
+  // Also test general (non-clean) RYOW path: add uncommitted 1->40 so
+  // intersection becomes {20, 30, 40} (3) and union {10, 20, 30, 40} (4) -> 0.75.
+  auto ryow =
+      std::make_shared<GraphRyowOverlay>(cseg->schema(), cseg.get(), nullptr);
+  ASSERT_TRUE(ryow->AddUncommittedEdge("r1", GraphNodeKeyView::Int64(1),
+                                       GraphNodeKeyView::Int64(40), 1.0,
+                                       std::nullopt)
+                  .ok());
+  GraphReadView dirty_view(cseg, nullptr, nullptr, ryow, 10);
+  EXPECT_FALSE(dirty_view.IsCleanDenseSegment());
+  auto jac_dirty = GraphJaccard(dirty_view, GraphNodeKeyView::Int64(1),
+                                GraphNodeKeyView::Int64(2), GraphDirection::OUT,
+                                std::nullopt, ctx);
+  ASSERT_TRUE(jac_dirty.ok());
+  EXPECT_DOUBLE_EQ(jac_dirty.value(), 0.75);
+
+  // Unknown node -> 0.0 Jaccard, empty common neighbors.
+  EXPECT_DOUBLE_EQ(GraphJaccard(clean_view, GraphNodeKeyView::Int64(1),
+                                GraphNodeKeyView::Int64(999),
+                                GraphDirection::OUT, std::nullopt, ctx)
+                       .value(),
+                   0.0);
+}
+
+TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
+  // Build a 2,000-node chain 0 -> 1 -> ... -> 1999.
+  std::vector<GraphEdgeInput> edges;
+  edges.reserve(1999);
+  for (int64_t i = 0; i < 1999; ++i) {
+    edges.push_back(GraphEdgeInput{
+        .logical_pk = "c" + std::to_string(i),
+        .src = GraphNodeKey::Int64(i),
+        .dst = GraphNodeKey::Int64(i + 1),
+        .weight = 1.0,
+        .create_ts = 1,
+    });
+  }
+  auto seg = BuildInt64Segment(true, false, false, std::move(edges));
+  GraphReadView view(seg, nullptr, nullptr, nullptr, 10);
+
+  // (a) Tight OperatorMemoryPool `work_mem = 4 KiB` triggers 53200 OUT_OF_MEMORY
+  //     and releases 100% of reserved bytes cleanly on error exit.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/4ULL * 1024 * 1024);
+    OperatorMemoryPool op_pool(&root, /*work_mem_bytes=*/4096u,
+                               /*is_spillable=*/false);
+    GraphExecContext ctx;
+    ctx.memory_pool = &op_pool;
+    ctx.max_hops_limit = 2000;
+
+    auto bfs_oom = GraphBfs(view, GraphNodeKeyView::Int64(0), 2000,
+                            GraphDirection::OUT, std::nullopt, ctx);
+    ASSERT_FALSE(bfs_oom.ok());
+    EXPECT_EQ(bfs_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    auto pr_oom = GraphPageRank(view, 0.85, 20, 1e-6, false, ctx);
+    ASSERT_FALSE(pr_oom.ok());
+    EXPECT_EQ(pr_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  }
+
+  // (b) `max_visited_nodes = 50` stops BFS with 53200 OUT_OF_MEMORY.
+  {
+    GraphExecContext ctx;
+    ctx.max_hops_limit = 2000;
+    ctx.max_visited_nodes = 50;
+    auto res = GraphBfs(view, GraphNodeKeyView::Int64(0), 500,
+                        GraphDirection::OUT, std::nullopt, ctx);
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+  }
+
+  // (c) `cancel_flag = true` aborts with 57014 QUERY_CANCELED.
+  {
+    std::atomic<bool> cancel{true};
+    GraphExecContext ctx;
+    ctx.cancel_flag = &cancel;
+    ctx.max_hops_limit = 2000;
+    auto res = GraphBfs(view, GraphNodeKeyView::Int64(0), 500,
+                        GraphDirection::OUT, std::nullopt, ctx);
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::QUERY_CANCELED);
+  }
+}
+
+}  // namespace
+}  // namespace rocksql
