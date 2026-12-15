@@ -1,8 +1,13 @@
-# RockSQL Row Storage Engine
+# RocksDB Row Store
 
 RockSQL's authoritative transactional row store (`rocksql_storage`, `src/storage/`) is built on a single RocksDB instance configured with native 64-bit User-Defined Timestamps (UDT). All `<rocksdb/...>` headers are strictly isolated behind a Pimpl boundary (`RocksEngine::Impl`, `StorageWriteBatch::Impl`, and `storage_perf.cpp`) so upper engine layers interact exclusively through the format-agnostic `StorageAccess`, `StorageIterator`, and `StorageWriteBatch` APIs.
 
-See [architecture.md](architecture.md) for the compile-firewall rules, [transactions-and-concurrency.md](transactions-and-concurrency.md) for MVCC commit protocols, and [columnar-engine.md](columnar-engine.md) for the native PAX columnar replica engine.
+Related documentation:
+- [System Architecture Overview](../architecture/overview.md)
+- [Compile-Time Architecture Firewalls](../architecture/compile-firewalls.md)
+- [MVCC Transaction Engine](./transactions.md)
+- [Transactional Catalog](./catalog.md)
+- [Native PAX Columnar Replicas](../indexes/columnar-pax.md)
 
 ---
 
@@ -10,7 +15,7 @@ See [architecture.md](architecture.md) for the compile-firewall rules, [transact
 
 A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **4 active Column Families** alongside RocksDB's required sentinel `default` CF (`src/storage/rocks_engine.hpp`, `src/storage/rocks_engine.cpp`):
 
-```
+```text
                         RocksEngine (Pimpl: RocksEngine::Impl)
   ┌────────────────────────────────────────────────────────────────────────────┐
   │ Shared LRU Block Cache (default 128 MiB, elastic via RootMemoryPool)       │
@@ -53,6 +58,7 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **4 a
   - `bytes_per_sync = 1 MiB`, `wal_bytes_per_sync = 1 MiB` to smooth OS page-cache writeback latency.
   - Optional background write rate limiter (`rocksdb_rate_limit_bytes_per_sec`, up to `10 GiB/s`): `NewGenericRateLimiter(..., refill_period_us = 100'000, fairness = 10, Mode::kWritesOnly, auto_tuned = true)`.
 - **Compression Capability Check**: `RocksEngine::Open` verifies at startup via `rocksdb::GetSupportedCompressions()` that both `kLZ4Compression` and `kZSTD` are compiled in.
+- **Diagnostics Bridge**: `RocksEngine::Open` attaches `RocksSpdlogLogger` (bridging `WARN`/`ERROR`/`FATAL` into `LogComp::STORAGE`) and `RocksEventListener` (bridging write stalls, background errors, flushes, and compactions; see [Observability](../operations/observability.md)).
 - **Teardown & `full_history_ts_low` Harmonization**:
   - `RocksEngine::Impl::~Impl()` destroys every `ColumnFamilyHandle*` (`cf_sys`, `cf_index`, `cf_data`, `cf_meta`, `cf_default`) strictly before calling `db->Close()` and destroying `db`, and declares `block_cache`, `write_buffer_manager`, and `statistics` before `db` so C++ reverse member destruction keeps them alive until `db` closes.
   - On `Open()`, RocksDB's MANIFEST-persisted `full_history_ts_low` is loaded from `cf_data`, `cf_index`, and `cf_meta`. If a prior crash occurred mid-advancement, `recovered_ts_low = max(data_ts_low, index_ts_low, meta_ts_low)` is harmonized across all three UDT CFs.
@@ -63,7 +69,7 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **4 a
 
 To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four RocksDB-free abstractions:
 
-1. **`StorageAccess` (`src/storage/storage_access.hpp`)**: Narrow virtual interface implemented by `RocksEngine` (`StorageFormat::ROW_ROCKSDB`) exposing `data_dir()`, `FullHistoryTsLow()`, `NewStorageIterator(...)`, `CollectTableSplitKeys(...)`, `CollectRangeSplitKeys(...)`, `EstimateRangesApproximateBytes(...)`, `PlanTableSampleRanges(...)`, `ForEachRawDataDeltaInRange(...)`, and `NotifyDataRangeDeleted()`. `src/execution/` and `src/columnar/` depend exclusively on `StorageAccess`, never `RocksEngine`.
+1. **`StorageAccess` (`src/storage/storage_access.hpp`)**: Narrow virtual interface implemented by `RocksEngine` (`StorageFormat::ROW_ROCKSDB`) exposing `data_dir()`, `FullHistoryTsLow()`, `NewStorageIterator(...)`, `CollectTableSplitKeys(...)`, `CollectRangeSplitKeys(...)`, `EstimateRangesApproximateBytes(...)`, `PlanTableSampleRanges(...)`, `ForEachRawDataDeltaInRange(...)`, and `NotifyDataRangeDeleted()`. `src/execution/`, `src/columnar/`, `src/vector_index/`, and `src/text_index/` depend exclusively on `StorageAccess`, never `RocksEngine`.
 2. **`StorageWriteBatch` (`src/storage/rocks_engine.hpp`)**: Opaque atomic write batch with automatic key-prefix CF routing (`0x01 -> cf_data`, `0x02 -> cf_index`, `0x03 -> cf_meta`):
    - `PutUdt(logical_key, ts, value)` / `DeleteUdt(logical_key, ts)` / `DeleteRangeUdt(start, end, ts)` encode 8-byte UDT timestamps via `rocksdb::EncodeU64Ts`.
    - `PutSys(key, value)` / `DeleteSys(key)` target non-UDT `cf_sys`.
@@ -72,7 +78,7 @@ To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four
 3. **UDT Point & Batched Reads (`RocksEngine`)**:
    - `GetAtTimestamp(logical_key, read_ts, value_out, commit_ts_out, read_opts)`: Direct `DB::Get` with `PinnableSlice` (zero iterator allocation, probes Whole-Key Full Bloom Filters).
    - `MultiGetAtTimestamp(sorted_keys, read_ts, ...)`: Partitions ascending `sorted_keys` into contiguous same-CF runs (at most 3 native `DB::MultiGet(..., sorted_input = true)` calls because `0x01 < 0x02 < 0x03`). Pass `values_out = nullptr` during conflict validation to skip copying row payloads.
-   - `HasPutInTimestampRange(key, start_ts, end_ts)` & `BatchHasPutInTimestampRange(sorted_keys, start_ts_per_key, end_ts, out)`: Opens at most one UDT range iterator per CF run with `iter_start_ts = max(min_start_ts, FullHistoryTsLow())` (clamped so RocksDB never rejects with `InvalidArgument`) and `timestamp = end_ts`. Because `ReadOptions::iter_start_ts` exposes raw RocksDB `InternalKey` bytes (`[logical_key][8B UDT ts][8B seqno|type]`, 16-byte trailer) in descending timestamp order per key, a single `Seek(logical_key)` lands on the newest committed write (Put or Delete) in `[eff_start_ts, end_ts]` and checks `entry_ts >= key_start_ts`.
+   - `HasPutInTimestampRange(key, start_ts, end_ts)` & `BatchHasPutInTimestampRange(sorted_keys, start_ts_per_key, end_ts, out)`: Opens at most one UDT range iterator per CF run with `iter_start_ts = max(min_start_ts, FullHistoryTsLow())` and `timestamp = end_ts`. Because `ReadOptions::iter_start_ts` exposes raw RocksDB `InternalKey` bytes (`[logical_key][8B UDT ts][8B seqno|type]`, 16-byte trailer) in descending timestamp order per key, a single `Seek(logical_key)` lands on the newest committed write (Put or Delete) in `[eff_start_ts, end_ts]` and checks `entry_ts >= key_start_ts`.
 4. **`StorageIterator` (`RocksStorageIterator` / `RocksPlainStorageIterator`)**:
    - **Buffer Lifetime Invariant**: `ts_buf_`, `lower_bound_buf_`, `upper_bound_buf_`, and their `rocksdb::Slice` views are declared strictly before `std::unique_ptr<rocksdb::Iterator> iter_` so `iter_` is destroyed before any `ReadOptions` backing string is freed.
    - **Prefix-Bloom vs. Total-Order Seek (`ShouldUsePrefixSeek`)**: Enables `prefix_same_as_start = true, total_order_seek = false` strictly for `ScanDirection::FORWARD` scans on `cf_data` (`prefix_len = 6`) or `cf_index` (`prefix_len = 9`) when `lower_bound.size() >= prefix_len`, `upper_bound` is non-empty, and `upper_bound` either starts with `lower_prefix` or equals `KeyCodec::PrefixUpperBound(lower_prefix)`. Backward scans (`SeekToLast()`/`Prev()`), unbounded scans, and cross-prefix spans always use `total_order_seek = true`.
@@ -107,10 +113,10 @@ To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four
 | `seq:next_{table,index,seq,schema,view,type,stat}_id` | `SequenceManager` | ASCII decimal high-water marks for monotonic object IDs |
 | `seq:rowid:<table_id>` | `SequenceManager` | ASCII decimal `_rowid` lease high-water mark (leased in `1024`-ID chunks) |
 | `seq_val:<seq_id>` | `SequenceManager` | Protobuf sequence runtime state `(last_value, is_called)` (leased in `>= 256`-step chunks) |
-| `next_columnar_replica_id` | `CatalogStore` | Monotonic `uint64_t` allocator watermark for `ColumnarReplicaSpec::replica_id` |
+| `next_columnar_replica_id` | `CatalogStore` | Monotonic `uint64_t` allocator watermark for sidecar artifact / replica IDs |
 | `stats:<table_id>` | `StatsManager` | Protobuf table/column/extended statistics (`ANALYZE` / `AUTO-ANALYZE`) |
 | `stats_mut:<table_id>` | `StatsManager` | Sharded committed mutation counter deltas driving `AUTO-ANALYZE` |
-| `gc_drop:<20-digit zero-padded drop_id>` | `DeferredDropQueue` | Protobuf deferred physical drop entry (storage key ranges + retired `columnar_replica_ids`) |
+| `gc_drop:<20-digit zero-padded drop_id>` | `DeferredDropQueue` | Protobuf deferred physical drop entry (storage key ranges + retired columnar/vector/text sidecar artifact IDs) |
 
 ### 3.2 MemComparable Per-Type Encoding
 
@@ -134,30 +140,30 @@ Every column cell begins with a **1-byte nullability prefix**:
 
 #### Worked Binary Key Examples
 
-```
+```text
 1. Table Row Key (storage_id = 7, PK = (INT4 -1, TEXT "hi")):
-   [01] [00 00 00 07] [00]          -- 6B table prefix
-   [00] [7F FF FF FF]               -- non-NULL INT4 (-1 ^ 0x80000000)
-   [00] [68 69 00 00 00 00 00 00 F9]-- non-NULL TEXT "hi" + 6 pad bytes (0xFF - 6 = 0xF9)
+   [01] [00 00 00 07] [00]           -- 6B table prefix
+   [00] [7F FF FF FF]                -- non-NULL INT4 (-1 ^ 0x80000000)
+   [00] [68 69 00 00 00 00 00 00 F9] -- non-NULL TEXT "hi" + 6 pad bytes (0xFF - 6 = 0xF9)
 
 2. Unique Index Entry (sid = 7, iid = 3, idx = (INT4 42 DESC), PK = (INT4 10)):
-   Key: [02] [00 00 00 07] [00 00 00 03] [01]          -- 9B prefix + 0x01 non-NULL marker
-        [FF] [7F FF FF D5]                             -- ~(0x00, 0x8000002A)
-   Val: [00] [80 00 00 0A]                             -- ASC PK payload
+   Key: [02] [00 00 00 07] [00 00 00 03] [01]  -- 9B prefix + 0x01 non-NULL marker
+        [FF] [7F FF FF D5]                     -- ~(0x00, 0x8000002A)
+   Val: [00] [80 00 00 0A]                     -- ASC PK payload
 
 3. Unique Index Entry with NULL (sid = 7, iid = 3, idx = (NULL DESC), PK = (INT4 10)):
-   Key: [02] [00 00 00 07] [00 00 00 03] [00]          -- 9B prefix + 0x00 NULL marker
-        [FE]                                           -- ~(0x01) NULLS FIRST in DESC
-        [00] [80 00 00 0A]                             -- PK appended so NULLs remain distinct
-   Val: ""                                             -- 0-byte value
+   Key: [02] [00 00 00 07] [00 00 00 03] [00]  -- 9B prefix + 0x00 NULL marker
+        [FE]                                   -- ~(0x01) NULLS FIRST in DESC
+        [00] [80 00 00 0A]                     -- PK appended so NULLs remain distinct
+   Val: ""                                     -- 0-byte value
 
 4. Transactional Catalog Key (Table ID = 7):
-   Key: [03] [54 ('T')] [00 00 00 07]                  -- 6B fixed cf_meta key
+   Key: [03] [54 ('T')] [00 00 00 07]          -- 6B fixed cf_meta key
 ```
 
 ### 3.3 Unboxed Hot Paths, `PrefixUpperBound` & `ComputeMidpointKey`
 
-- **Zero-Boxing Helpers**: `KeyCodec::KeyBuilder` encodes keys directly from raw C++ scalars without `Value` allocation. `SkipKeyCell`, `ExtractEncodedPkFromIndexEntry`, `BuildTableLogicalKeyFromIndexEntry`, and `ForEachKeyCell` / `UnboxedKeyCell` extract primary keys and index columns in `O(cols)` with zero heap allocations for all 13 scalar types.
+- **Zero-Boxing Helpers**: `KeyCodec::KeyBuilder` encodes keys directly from raw C++ scalars without `Value` allocation. `SkipKeyCell`, `ExtractEncodedPkFromIndexEntry`, `BuildTableLogicalKeyFromIndexEntry`, and `ForEachKeyCell` / `UnboxedKeyCell` extract primary keys and index columns in `O(cols)` with zero heap allocations for scalar types.
 - **`PrefixUpperBound(prefix)`**: Scans backwards for the rightmost byte `< 0xFF`, truncates there, and increments it by `1` (returns `""` for empty or all-`0xFF` prefixes).
 - **`ComputeMidpointKey(lo, hi)`**: Computes a strictly prefix-free separator `mid` (`lo < mid < hi`) where every proper prefix of `mid` is already a proper prefix of `lo` or `hi` (preserving `TxnIterator`'s `iterate_upper_bound` invariant for parallel range morsels and `ANALYZE` bisection):
   - **Case A (`lo` and `hi` diverge at `diff_idx < min(lo.size(), hi.size())`, bytes `a < b`)**:
@@ -175,7 +181,7 @@ Every column cell begins with a **1-byte nullability prefix**:
 
 `RowCodec` (`src/storage/row_codec.hpp`, `src/storage/row_codec.cpp`) stores live MVCC row payloads in `cf_data` without any live/tombstone tag byte (deletions use native RocksDB UDT `WriteBatch::Delete`):
 
-```
+```text
 Byte Offset
  0          2          4                 4 + B                       4 + B + 4*N              End
 ┌──────────┬──────────┬─────────────────┬───────────────────────────┬──────────────────────────┐
@@ -188,7 +194,7 @@ Byte Offset
 ### Per-Column Cell Payload Representation (`src/common/types/composite_codec.hpp`)
 
 - **Fixed-width scalars (little-endian)**: `BOOLEAN` (1B `0x00`/`0x01`), `INT4`/`DATE` (4B), `INT8`/`TIMESTAMP`/`TIMESTAMPTZ` (8B), `FLOAT8` (8B `std::bit_cast<uint64_t>` preserving `-0.0`/NaN bits), `NUMERIC` (16B `UInt128` LE), `INTERVAL` (16B: `months: u32 LE | days: u32 LE | usecs: i64 LE`), `UUID` (16B raw bytes).
-- **Variable-length scalars**: Raw UTF-8 (`TEXT`), raw bytes (`BYTEA`), or self-contained Binary JSONB (`JSONB`) with no inner length prefix (bounds come directly from `[start_off, end_off)` in `col_offsets`, enabling **O(1) random projection** without decoding skipped columns).
+- **Variable-length scalars**: Raw UTF-8 (`TEXT`), raw bytes (`BYTEA`), self-contained Binary JSONB (`JSONB`), or packed IEEE-754 little-endian `float32[dim]` (`VECTOR(d)`) with no inner length prefix (bounds come directly from `[start_off, end_off)` in `col_offsets`, enabling **O(1) random projection** without decoding skipped columns).
 - **Composite cells (`ARRAY` / `STRUCT`)**: Self-contained recursive layout shared with runtime tuple buffers:
   `[count: u32 LE][null_bitmap: ceil(count / 8) B][end_offsets: count * u32 LE][non-NULL item payloads...]`.
 - **Zero-Boxing Streaming Encoder (`RowCodec::LiveRowBuilder`)**: `Begin(schema_version, col_count, &out)` -> `col_count` typed `Append*()` calls -> `Finish()`. Re-indexes `(*out_)[offsets_pos_ + cur_col_ * 4]` after each payload append so string reallocations never dangle pointers. Produces byte-for-byte identical output to `EncodeLiveRow`.
@@ -247,11 +253,11 @@ inline constexpr ScanReadOptions kOltpScanReadOptions{true, false, 0};
 inline constexpr ScanReadOptions kOlapScanReadOptions{false, true, 0};
 ```
 
-OLAP sequential scans, `ANALYZE`, `AUTO-ANALYZE`, index backfills, and columnar replica backfills pass `kOlapScanReadOptions` so cold full-table scans bypass the shared LRU Block Cache while engaging RocksDB adaptive sequential readahead. If a query starts on `kOltpScanReadOptions` and trips runtime MLFQ workload demotion (`ExecContext::IsWorkloadDemoted()`), `RowStoreScanSession` seamlessly reopens its iterator at the next unread key with `kOlapScanReadOptions` across all three scan modes (`SERIAL`, `PARALLEL_MODE_A`, and `PARALLEL_MODE_B`).
+OLAP sequential scans, `ANALYZE`, `AUTO-ANALYZE`, index backfills, and sidecar backfills pass `kOlapScanReadOptions` so cold full-table scans bypass the shared LRU Block Cache while engaging RocksDB adaptive sequential readahead. If a query starts on `kOltpScanReadOptions` and trips runtime MLFQ workload demotion (`ExecContext::IsWorkloadDemoted()`), `RowStoreScanSession` seamlessly reopens its iterator at the next unread key with `kOlapScanReadOptions` across all three scan modes (`SERIAL`, `PARALLEL_MODE_A`, and `PARALLEL_MODE_B`).
 
 ### 6.2 `ForEachRawDataDeltaInRange` (`src/storage/rocks_engine.cpp`)
 
-Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`) in `[start_key, end_key)` with commit timestamps in `[min_ts, max_ts]` for Zero-WAL columnar recovery and tail catch-up:
+Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`) in `[start_key, end_key)` with commit timestamps in `[min_ts, max_ts]` for Zero-WAL sidecar recovery and tail catch-up:
 - Rejects `min_ts < FullHistoryTsLow()` with `INTERNAL_ERROR` rather than silently skipping GC-purged deltas.
 - Opens a `cf_data` iterator with `iter_start_ts = min_ts`, `timestamp = max_ts`, `fill_cache = false`, `total_order_seek = true`, and `iterate_upper_bound = end_key`.
 - Parses each internal key via `rocksdb::ParseEntry()`. Because `BytewiseComparatorWithU64Ts` returns versions per `logical_key` in strictly descending timestamp order, it invokes `cb(logical_key, commit_ts, is_delete, value)` strictly once for the **first (newest)** version per distinct `logical_key` in `[min_ts, max_ts]`, skipping older shadowed versions.
@@ -259,8 +265,8 @@ Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`)
 ### 6.3 MVCC Watermark Advancement & Compaction APIs
 
 - **`AdvanceFullHistoryTsLow(ts_low)`**: Lock-free fast path when `ts_low <= last_ts_low_`; otherwise acquires `ts_low_mu_` and advances `cf_data`, `cf_index`, and `cf_meta` monotonically (tracking per-CF `data_ts_low_`, `index_ts_low_`, `meta_ts_low_` so a transient failure on a later CF never trips RocksDB's monotonicity assertion on retry).
-- **`CompactData(canceled)`**: Non-exclusive manual full compaction across `cf_data`, `cf_index`, and `cf_meta` (`bottommost_level_compaction = kForceOptimized`, `max_subcompactions = 4`, serialized by `compact_mu_`, cooperatively abortable with `QUERY_CANCELED`). Increments `manual_full_compactions_`.
-- **`CompactKeyRanges(ranges, canceled)`**: Targeted non-exclusive manual compaction strictly over half-open `[start, end)` dropped key ranges (routed per prefix to `cf_data`/`cf_index`/`cf_meta`, `kForceOptimized`). Used by background GC to physically reclaim `DeferredDropQueue` `DeleteRange` tombstones without compacting unrelated tables. Increments `targeted_range_compactions_`.
+- **`CompactData(canceled)`**: Non-exclusive manual full compaction across `cf_data`, `cf_index`, and `cf_meta` (`bottommost_level_compaction = kForceOptimized`, `max_subcompactions = 4`, serialized by `compact_mu_`, cooperatively abortable with `QUERY_CANCELED`).
+- **`CompactKeyRanges(ranges, canceled)`**: Targeted non-exclusive manual compaction strictly over half-open `[start, end)` dropped key ranges (routed per prefix to `cf_data`/`cf_index`/`cf_meta`, `kForceOptimized`). Used by background GC to physically reclaim `DeferredDropQueue` `DeleteRange` tombstones without compacting unrelated tables.
 
 ### 6.4 Parallel Split Discovery & `ANALYZE` Sampling
 
@@ -276,7 +282,7 @@ Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`)
 
 ### 7.1 Execution Modes & Leading-PK Range Narrowing
 
-```
+```text
                       TableScanRequest (+ Pushed RFs & Predicates)
                                            │
                1. Intersect leading-PK Min/Max RFs -> [narrowed_start, narrowed_end)
@@ -308,7 +314,7 @@ Streams committed `cf_data` writes (`kEntryPut` and `kEntryDeleteWithTimestamp`)
 `ExtractPushedAndResidualPredicates` (`src/execution/operators/seq_scan.cpp`) flattens top-level `AND` conjuncts and extracts single-column `PushedColumnPredicate`s (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `IS_NULL`, `IS_NOT_NULL`, `IN_LIST` from homogeneous `OR`-of-`EQ`, and coalesced `(GE, LE)` pairs merged into `BETWEEN`) with strict exact-type validation (including `NUMERIC(precision, scale)`).
 
 To preserve PostgreSQL's strict left-to-right three-valued logic (3VL) runtime error semantics (for example, `WHERE a = 1 AND 1 / b > 0` where a row has `a IS NULL` and `b = 0`):
-1. `MayPhysicalExprFault(expr)` conservatively flags any expression containing `UNARY`, `CAST`, `SCALAR_FUNC`, `SUBQUERY`, or non-comparison `BINARY` operators (such as `/`, `%`, `+`, `-`, `*`).
+1. `MayPhysicalExprFault(expr)` conservatively flags any expression containing `UNARY`, `CAST`, `SCALAR_FUNC`, `SUBQUERY`, or non-comparison `BINARY` operators (`/`, `%`, `+`, `-`, `*`).
 2. A backward suffix pass computes `has_trailing_faulting[i]` (`true` iff any later conjunct `j > i` may fault).
 3. **Barrier Rule 1 (After a Faulting Conjunct)**: Once any potentially-faulting conjunct is encountered (`seen_potentially_faulting = true`), **no** later conjunct may be pushed ahead of it into Stage 1.
 4. **Barrier Rule 2 (Ahead of a Faulting Conjunct)**: Because `FALSE AND <fault>` short-circuits cleanly while `NULL AND <fault>` **must** evaluate `<fault>` (raising division-by-zero), any conjunct `i` with `has_trailing_faulting[i] == true` may be pushed **only** if it can never evaluate to SQL `NULL`:
