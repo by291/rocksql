@@ -37,6 +37,7 @@
 namespace rocksql {
 
 class Catalog;
+class GraphQueryProvider;
 class OperatorMemoryPool;
 class SessionNotifyState;
 class Transaction;
@@ -95,6 +96,11 @@ struct FunctionContext {
   // Optional 0/1 output column projection mask threaded into
   // `TableFunction::init` (`empty()` means all output columns are needed).
   std::span<const uint8_t> projected_columns;
+
+  // Statement-scoped native graph query provider (owned by
+  // `ExecContext::QueryState::graph_provider`; non-owning here so
+  // `src/function/` stays isolated from `src/graph_index/` & `src/execution/`).
+  GraphQueryProvider* graph_provider = nullptr;
 
   // Returns the active `const TimeZoneSpec*` (never null; defaults to UTC).
   [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {

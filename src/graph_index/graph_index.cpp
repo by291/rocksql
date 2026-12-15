@@ -206,8 +206,18 @@ Result<std::optional<DecodedGraphEdge>> GraphEdgeRowDecoder::DecodeRow(
   if (!row_res.ok()) {
     return row_res.status();
   }
+  return DecodeProjectedValues(row_res.value());
+}
 
-  const std::vector<Value>& cells = row_res.value();
+Result<std::optional<DecodedGraphEdge>>
+GraphEdgeRowDecoder::DecodeProjectedValues(std::span<const Value> cells) const {
+  if (cells.size() < projected_col_indices_.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "GraphEdgeRowDecoder: projected cell count {} < expected {}",
+        cells.size(), projected_col_indices_.size());
+  }
+
   const Value& src_val = cells[src_slot_];
   const Value& dst_val = cells[dst_slot_];
   if (src_val.IsNull() || dst_val.IsNull()) {

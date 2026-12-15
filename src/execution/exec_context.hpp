@@ -43,6 +43,7 @@ class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
+class GraphQueryProvider;
 class TextIndexManager;
 class Transaction;
 class VectorIndexManager;
@@ -225,6 +226,12 @@ struct QueryState {
   // time, and spill signals across operators, parallel helpers, nested
   // subqueries/CTEs, and suspended streaming portals.
   std::shared_ptr<QueryExecutionBudget> workload_budget;
+
+  // Statement-scoped native graph query provider and pinned `GraphReadView` /
+  // RYOW cache. Lazily created once per root statement in
+  // `PipelineBuilder` when a plan invokes graph built-ins and inherited across
+  // `LATERAL` `DependentJoinOp` outer rows and nested subplans.
+  std::shared_ptr<GraphQueryProvider> graph_provider;
 };
 
 // Per-execution runtime state threaded into `PipelineBuilder`, physical
@@ -290,6 +297,7 @@ struct ExecContext {
     fctx.session_registry = services.session_registry;
     fctx.txn_start_pg_usecs = config.txn_start_pg_usecs;
     fctx.stmt_start_pg_usecs = config.stmt_start_pg_usecs;
+    fctx.graph_provider = state.graph_provider.get();
     return fctx;
   }
 

@@ -101,8 +101,23 @@ class GraphEdgeRowDecoder {
   [[nodiscard]] Result<std::optional<DecodedGraphEdge>> DecodeRow(
       const TableCatalogEntry& table, std::string_view raw_row_val) const;
 
+  // Extracts a `DecodedGraphEdge` from already-decoded projected cells aligned
+  // 1-to-1 with `projected_col_indices()`. Shared with `ExecGraphQueryAdapter`
+  // when building `GraphRyowOverlay` via `sidecar_scan::ScanUncommittedTableRows`
+  // so row decoding, weight normalization, and NULL-endpoint suppression live
+  // in one single source of truth.
+  [[nodiscard]] Result<std::optional<DecodedGraphEdge>> DecodeProjectedValues(
+      std::span<const Value> projected_vals) const;
+
   [[nodiscard]] const GraphSchemaConfig& schema() const noexcept {
     return schema_;
+  }
+  [[nodiscard]] std::span<const LogicalType> full_schema() const noexcept {
+    return full_schema_;
+  }
+  [[nodiscard]] std::span<const uint32_t> projected_col_indices()
+      const noexcept {
+    return projected_col_indices_;
   }
 
  private:

@@ -31,6 +31,7 @@
 #include "common/base/index_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "function/graph_query_provider.hpp"
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_format.hpp"
 #include "graph_index/graph_index.hpp"
@@ -1196,6 +1197,97 @@ TEST(GraphCsrTest, GraphIndexManagerPathConfigAndEmptyLifecycle) {
       mgr.CompactEligible(/*safe_gc_ts=*/0, /*schedule_async=*/false).ok());
   EXPECT_EQ(mgr.GetIndex(1), nullptr);
   mgr.Stop();
+}
+
+TEST(GraphCsrTest, GraphEdgeRowDecoderProjectedValuesAndProviderHeaderSeam) {
+  // Verify `GraphTableFuncBindData` & `GraphProviderCacheStats` live cleanly
+  // in `src/function/graph_query_provider.hpp` with zero `execution/` deps.
+  GraphTableFuncBindData bind_data;
+  bind_data.table_id = 7;
+  bind_data.index_id = 42;
+  bind_data.artifact_id = 9;
+  bind_data.schema_name = "public";
+  bind_data.index_name = "idx_edges";
+  bind_data.key_kind = GraphNodeKeyKind::INT64;
+  bind_data.directed = true;
+  bind_data.has_weights = true;
+  bind_data.has_labels = true;
+  EXPECT_EQ(bind_data.index_id, 42u);
+
+  const GraphProviderCacheStats zero_stats{};
+  EXPECT_EQ(zero_stats.cache_hits, 0u);
+  EXPECT_EQ(zero_stats.cache_misses, 0u);
+  EXPECT_EQ(zero_stats.ephemeral_fallbacks, 0u);
+
+  // Build a table whose immutable `col_id`s are shifted relative to physical
+  // slots (simulating an O(1) `ALTER TABLE DROP COLUMN` of a leading column).
+  TableCatalogEntry tbl;
+  tbl.table_id = 7;
+  tbl.schema_name = "public";
+  tbl.table_name = "edges";
+  tbl.schema_version = 2;
+  tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{3, "src", LogicalType{TypeId::INT8}, true},
+      ColumnDef{4, "dst", LogicalType{TypeId::INT4}, true},
+      ColumnDef{5, "w", LogicalType{TypeId::FLOAT8}, true},
+      ColumnDef{6, "lbl", LogicalType{TypeId::TEXT}, true},
+  };
+
+  auto spec = std::make_shared<GraphIndexSpec>(
+      GraphNodeKeyKind::INT64, /*directed=*/true, /*weight_col_id=*/5u,
+      /*label_col_id=*/6u, "w", "lbl");
+
+  IndexCatalogEntry idx_entry(
+      42, 7, "public", "idx_edges", /*unique=*/false,
+      {IndexColumnDef{1, false}, IndexColumnDef{2, false}},
+      /*created_ts=*/1, /*constraint=*/false, IndexAccessMethod::GRAPH,
+      /*artifact_id=*/9, spec);
+
+  auto dec_res = GraphEdgeRowDecoder::Create(tbl, idx_entry, *spec);
+  ASSERT_TRUE(dec_res.ok()) << dec_res.status().message();
+  const GraphEdgeRowDecoder& dec = dec_res.value();
+
+  EXPECT_EQ(dec.full_schema().size(), 5u);
+  EXPECT_EQ(dec.projected_col_indices().size(), 4u);
+
+  // 1. Valid weighted + labeled edge (`INT4` dst widens to `INT64`).
+  std::vector<Value> row1 = {Value::MakeInt8(10), Value::MakeInt4(20),
+                             Value::MakeFloat8(3.25), Value::MakeText("knows")};
+  auto e1 = dec.DecodeProjectedValues(row1);
+  ASSERT_TRUE(e1.ok()) << e1.status().message();
+  ASSERT_TRUE(e1.value().has_value());
+  EXPECT_EQ(e1.value()->src, GraphNodeKey::Int64(10));
+  EXPECT_EQ(e1.value()->dst, GraphNodeKey::Int64(20));
+  EXPECT_DOUBLE_EQ(e1.value()->weight, 3.25);
+  EXPECT_EQ(e1.value()->label, std::optional<std::string>("knows"));
+
+  // 2. SQL NULL and NaN weights normalize to `1.0`; SQL NULL label -> nullopt.
+  std::vector<Value> row2 = {
+      Value::MakeInt8(10), Value::MakeInt4(30),
+      Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()),
+      Value::Null(TypeId::TEXT)};
+  auto e2 = dec.DecodeProjectedValues(row2);
+  ASSERT_TRUE(e2.ok());
+  ASSERT_TRUE(e2.value().has_value());
+  EXPECT_DOUBLE_EQ(e2.value()->weight, 1.0);
+  EXPECT_FALSE(e2.value()->label.has_value());
+
+  std::vector<Value> row3 = {Value::MakeInt8(10), Value::MakeInt4(40),
+                             Value::Null(TypeId::FLOAT8),
+                             Value::MakeText("likes")};
+  auto e3 = dec.DecodeProjectedValues(row3);
+  ASSERT_TRUE(e3.ok());
+  ASSERT_TRUE(e3.value().has_value());
+  EXPECT_DOUBLE_EQ(e3.value()->weight, 1.0);
+  EXPECT_EQ(e3.value()->label, std::optional<std::string>("likes"));
+
+  // 3. NULL endpoint returns `std::nullopt` (skipped/deleted edge).
+  std::vector<Value> row4 = {Value::Null(TypeId::INT8), Value::MakeInt4(20),
+                             Value::MakeFloat8(1.0), Value::MakeText("x")};
+  auto e4 = dec.DecodeProjectedValues(row4);
+  ASSERT_TRUE(e4.ok());
+  EXPECT_FALSE(e4.value().has_value());
 }
 
 }  // namespace
