@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Verify RockSQL compile-firewall invariants, header fan-in, and module SCCs.
 
-Scans `src/**/*.{hpp,cpp}` to compute exact transitive include closures and
-module-level dependency graphs, failing with a non-zero exit code if any
-compile-firewall boundary regresses.
+Scans `src/**/*.{hpp,cpp}` (plus `tests/` and `benchmarks/` where noted) to
+compute exact transitive `#include` closures and module-level dependency graphs,
+failing with a non-zero exit code if any compile-firewall boundary regresses.
 """
 
 from __future__ import annotations
@@ -12,11 +12,14 @@ import pathlib
 import re
 import sys
 from collections import defaultdict
+from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
+TESTS_ROOT = REPO_ROOT / "tests"
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
 DOMAIN_MODULES = {
     "common/obs",
@@ -63,6 +66,246 @@ PROTOBUF_CPP_ALLOWLIST = {
     "columnar/pax_encoder.cpp",
     "columnar/columnar_manifest.cpp",
 }
+COLUMNAR_FORBIDDEN_MODS = {
+    "notify",
+    "text",
+    "parser",
+    "binder",
+    "function",
+    "plan",
+    "optimizer",
+    "execution",
+    "ddl",
+    "server",
+}
+
+# Declarative module isolation & private-header tables (Rules 2u, 2w, 2ac).
+FUNCTION_PRIVATE_RULES = [
+    (
+        "function/builtins/builtin_registration.hpp",
+        re.compile(r"(function/function_registry\.cpp|function/builtins/[^/]+\.cpp)"),
+    ),
+    (
+        "function/builtins/datetime_internal.hpp",
+        re.compile(r"function/builtins/datetime[^/]*\.cpp"),
+    ),
+    (
+        "function/builtins/array_internal.hpp",
+        re.compile(r"function/builtins/array_[^/]+\.cpp"),
+    ),
+    (
+        "function/builtins/agg_internal.hpp",
+        re.compile(r"function/builtins/agg_[^/]+\.cpp"),
+    ),
+]
+
+PARSER_FORBIDDEN_MODULES = {
+    "common/obs",
+    "common/vector",
+    "notify",
+    "text",
+    "runtime",
+    "storage",
+    "txn",
+    "catalog",
+    "columnar",
+    "vector_index",
+    "text_index",
+    "function",
+    "binder",
+    "plan",
+    "optimizer",
+    "execution",
+    "ddl",
+    "server",
+}
+
+BINDER_FORBIDDEN_MODULES = {
+    "notify",
+    "text",
+    "columnar",
+    "vector_index",
+    "text_index",
+    "plan",
+    "optimizer",
+    "execution",
+    "ddl",
+    "server",
+}
+
+UNIT_TARGET_RULES: dict[str, tuple[set[str], set[str], bool]] = {
+    "rocksql_storage_txn_tests": (
+        {
+            "common/vector",
+            "notify",
+            "text",
+            "columnar",
+            "vector_index",
+            "text_index",
+            "function",
+            "parser",
+            "binder",
+            "plan",
+            "optimizer",
+            "execution",
+            "ddl",
+            "server",
+        },
+        set(),
+        True,
+    ),
+    "rocksql_execution_tests": (
+        {"parser", "binder", "optimizer", "ddl", "server"},
+        set(),
+        True,
+    ),
+    "rocksql_frontend_opt_tests": (
+        {"ddl", "server"},
+        set(),
+        True,
+    ),
+    "rocksql_engine_unit_tests": (
+        set(),
+        set(),
+        True,
+    ),
+}
+
+CORE_PRIVATE_HEADER_RULES = [
+    (
+        "catalog/catalog_store_internal.hpp",
+        re.compile(
+            r"catalog/catalog_(?:store|snapshot|ddl_table|ddl_index_seq|"
+            r"ddl_schema_view_type|ddl_commit)\.cpp"
+        ),
+    ),
+    (
+        "catalog/pg_catalog/pg_catalog_live_internal.hpp",
+        re.compile(
+            r"catalog/pg_catalog/(?:pg_live_catalog_tables|"
+            r"rocksql_telemetry_views)\.cpp"
+        ),
+    ),
+    (
+        "txn/txn_manager_internal.hpp",
+        re.compile(r"txn/txn_(?:manager|commit_pipeline|commit_barrier)\.cpp"),
+    ),
+    (
+        "storage/rocks_engine_internal.hpp",
+        re.compile(r"storage/rocks_engine(?:|_io|_range)\.cpp"),
+    ),
+    (
+        "columnar/pax_codec_internal.hpp",
+        re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
+    ),
+    (
+        "runtime/tuple_data_internal.hpp",
+        re.compile(
+            r"runtime/(?:row_layout|row_layout_codec|"
+            r"tuple_data_collection)\.cpp"
+        ),
+    ),
+    (
+        "runtime/spill_internal.hpp",
+        re.compile(r"runtime/spill_(?:io_helpers|engine|stream)\.cpp"),
+    ),
+    (
+        "common/types/jsonb_internal.hpp",
+        re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
+    ),
+    (
+        "runtime/scheduler_internal.hpp",
+        re.compile(r"runtime/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
+    ),
+    (
+        "ddl/alter_table_internal.hpp",
+        re.compile(
+            r"ddl/alter_table_(?:helpers|rewrite|columns|executor)\.cpp"
+        ),
+    ),
+    (
+        "execution/expr/expr_internal.hpp",
+        re.compile(
+            r"execution/(?:expression_executor\.cpp|"
+            r"expr/[^/]+\.(?:cpp|hpp))"
+        ),
+    ),
+    (
+        "binder/binder_internal.hpp",
+        re.compile(r"binder/[^/]+\.cpp"),
+    ),
+    (
+        "parser/parser_internal.hpp",
+        re.compile(r"parser/[^/]+\.cpp"),
+    ),
+    (
+        "optimizer/rewrites/decorrelate_internal.hpp",
+        re.compile(
+            r"optimizer/rewrites/(?:subquery_extract|"
+            r"dependent_join_unnest|dependent_join_pushdown)\.cpp"
+        ),
+    ),
+    (
+        "optimizer/rewrites/constraint_rewrites_internal.hpp",
+        re.compile(
+            r"optimizer/rewrites/constraint_rewrites(?:|_joins|_check)\.cpp"
+        ),
+    ),
+    (
+        "execution/operators/index_scan_internal.hpp",
+        re.compile(
+            r"execution/operators/index_scan(?:|_bounds|_parallel)\.cpp"
+        ),
+    ),
+    (
+        "optimizer/cbo/join_order_internal.hpp",
+        re.compile(r"optimizer/cbo/join_order_(?:pricing|dphyp)\.cpp"),
+    ),
+    (
+        "server/wire/pg_connection_internal.hpp",
+        re.compile(
+            r"server/wire/pg_connection(?:|_copy_notify)\.cpp"
+        ),
+    ),
+    (
+        "optimizer/physical/physical_optimizer_internal.hpp",
+        re.compile(
+            r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
+            r"vector_candidates|bm25_candidates|trigram_candidates|"
+            r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
+            r"rewrites/runtime_filter_pushdown\.cpp)"
+        ),
+    ),
+    (
+        "optimizer/analysis/logical_properties_internal.hpp",
+        re.compile(
+            r"optimizer/analysis/(?:logical_properties|"
+            r"predicate_properties)\.cpp"
+        ),
+    ),
+    (
+        "text_index/bm25_segment_internal.hpp",
+        re.compile(
+            r"text_index/(?:bm25_segment|bm25_cursor|trigram_cursor)\.cpp"
+        ),
+    ),
+]
+
+
+@dataclass(frozen=True)
+class DepGraph:
+    """Precomputed include graph and transitive closures across `src/`."""
+
+    hpp_files: list[pathlib.Path]
+    cpp_files: list[pathlib.Path]
+    all_files: list[pathlib.Path]
+    cpp_rels: list[str]
+    known_headers: set[str]
+    direct_local: dict[str, list[str]]
+    direct_sys: dict[str, list[str]]
+    memo_local: dict[str, set[str]]
+    memo_sys: dict[str, set[str]]
+    test_paths: list[pathlib.Path]
 
 
 def parse_includes(path: pathlib.Path) -> tuple[list[str], list[str]]:
@@ -166,7 +409,9 @@ def parse_cmake_executable_sources(
     ]
 
 
-def main() -> int:
+
+def build_dep_graph() -> DepGraph:
+    """Scan `src/` and `tests/` and compute transitive `#include` closures."""
     hpp_files = sorted(SRC_ROOT.rglob("*.hpp"))
     cpp_files = sorted(SRC_ROOT.rglob("*.cpp"))
     all_files = hpp_files + cpp_files
@@ -183,11 +428,12 @@ def main() -> int:
         direct_local[rel] = local_incs
         direct_sys[rel] = sys_incs
 
-    # Compute transitive closure for every file in `src/`.
     memo_local: dict[str, set[str]] = {}
     memo_sys: dict[str, set[str]] = {}
 
-    def closure(rel: str, visiting: set[str] | None = None) -> tuple[set[str], set[str]]:
+    def closure(
+        rel: str, visiting: set[str] | None = None
+    ) -> tuple[set[str], set[str]]:
         if rel in memo_local:
             return memo_local[rel], memo_sys[rel]
         if visiting is None:
@@ -214,11 +460,69 @@ def main() -> int:
     for rel in list(direct_local.keys()):
         closure(rel)
 
-    failures: list[str] = []
+    test_paths: list[pathlib.Path] = []
+    if TESTS_ROOT.exists():
+        test_paths.extend(sorted(TESTS_ROOT.rglob("*.hpp")))
+        test_paths.extend(sorted(TESTS_ROOT.rglob("*.cpp")))
+
+    cpp_rels = [p.relative_to(SRC_ROOT).as_posix() for p in cpp_files]
+    return DepGraph(
+        hpp_files=hpp_files,
+        cpp_files=cpp_files,
+        all_files=all_files,
+        cpp_rels=cpp_rels,
+        known_headers=known_headers,
+        direct_local=direct_local,
+        direct_sys=direct_sys,
+        memo_local=memo_local,
+        memo_sys=memo_sys,
+        test_paths=test_paths,
+    )
+
+
+def _collect_test_tu_closures(
+    src_path: pathlib.Path, g: DepGraph
+) -> tuple[set[str], set[str]]:
+    """Compute transitive local & system include closures for one test TU."""
+    tu_closure: set[str] = set()
+    tu_sys_closure: set[str] = set()
+    visited_test_files: set[pathlib.Path] = {src_path.resolve()}
+    worklist: list[pathlib.Path] = [src_path]
+
+    while worklist:
+        cur_file = worklist.pop()
+        direct_incs, sys_incs = parse_includes(cur_file)
+        tu_sys_closure.update(sys_incs)
+        for inc in direct_incs:
+            tu_closure.add(inc)
+            if inc in g.memo_local:
+                tu_closure.update(g.memo_local[inc])
+                tu_sys_closure.update(g.memo_sys.get(inc, ()))
+                continue
+
+            for candidate in (cur_file.parent / inc, REPO_ROOT / inc):
+                resolved = candidate.resolve()
+                if (
+                    resolved.is_file()
+                    and resolved not in visited_test_files
+                    and TESTS_ROOT.resolve() in resolved.parents
+                ):
+                    visited_test_files.add(resolved)
+                    worklist.append(resolved)
+                    break
+
+    return tu_closure, tu_sys_closure
+
+
+def check_fan_in(g: DepGraph, failures: list[str]) -> None:
+    """Rule 1: Enforce transitive `.cpp` fan-in ceilings for heavy headers."""
+    hpp_files = g.hpp_files
+    cpp_rels = g.cpp_rels
+    total_cpps = len(g.cpp_rels)
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
 
     # 1. Compute transitive `.cpp` fan-in for heavy headers and `<rocksdb/...>`.
-    cpp_rels = [p.relative_to(SRC_ROOT).as_posix() for p in cpp_files]
-    total_cpps = len(cpp_rels)
     print(f"Scanned {len(hpp_files)} headers and {total_cpps} translation units under src/.")
     print("\nHeader fan-in across src/**/*.cpp:")
 
@@ -251,6 +555,14 @@ def main() -> int:
 
     # 2. Enforce specific compile-firewall invariants.
     print("\nCompile-firewall invariants:")
+
+
+
+def check_ast_pipeline_and_foundation(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2a-2d: Enforce pure AST, perf_profiler, pipeline, and src/common/ leaf."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    direct_local = g.direct_local
 
     # 2a. `parser/ast.hpp` must stay strictly decoupled from storage/txn/catalog/rocksdb.
     ast_forbidden_mods = {"storage", "txn", "catalog"}
@@ -334,6 +646,14 @@ def main() -> int:
             "  [OK]   src/common/ zero-root 4-tier acyclic leaf enforced "
             "(base -> types -> obs -> vector; zero root files; zero outgoing deps)"
         )
+
+
+
+def check_runtime_notify_text_modules(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2d-runtime, 2d-notify, 2d-text: Enforce standalone foundation modules."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    direct_local = g.direct_local
 
     # 2d-runtime. `src/runtime/` stateful resource-governance firewall:
     #             - `src/runtime/` (memory pools, spill engine, cooperative
@@ -450,6 +770,17 @@ def main() -> int:
             "  [OK]   src/text/ firewall enforced "
             "(depends only on common/base; isolated from common/types, storage/txn/catalog, columnar/vector_index, parser/binder)"
         )
+
+
+
+def check_storage_txn_catalog(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2e-2g: Enforce RocksDB Pimpl, lower-layer DAG, and Protobuf/JSON isolation."""
+    cpp_rels = g.cpp_rels
+    known_headers = g.known_headers
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    direct_local = g.direct_local
+    tests_root = TESTS_ROOT
 
     # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine{,_io,_range}.cpp`,
     #     `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and
@@ -589,6 +920,13 @@ def main() -> int:
     else:
         print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
+
+
+def check_dead_headers_and_module_bounds(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2h-2j: Ban deleted dead headers and isolate ddl/, stats/, and wire/."""
+    memo_local = g.memo_local
+    direct_local = g.direct_local
+
     # 2h. Removed dead headers must not reappear in includes (across src/,
     #     tests/, and benchmarks/) or on disk.
     dead_headers = {
@@ -689,6 +1027,14 @@ def main() -> int:
     else:
         print("  [OK]   server/wire/* is strictly confined to src/server/wire/ and src/main.cpp")
 
+
+
+def check_wire_session_and_exec_bounds(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2k-2m: Confine <asio/...>, session_internal.hpp, and exec frontend bans."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    direct_local = g.direct_local
+
     # 2k. `<asio/...>` strict confinement:
     #     Transitive `<asio/...>` includes are confined strictly to the async
     #     wire runtime files inside `src/server/wire/` (`pg_wire_async.hpp`,
@@ -777,6 +1123,13 @@ def main() -> int:
             "  [OK]   src/execution/ has zero transitive parser/parser.hpp or "
             "binder/binder.hpp includes"
         )
+
+
+
+def check_tls_posix_and_rtti_hygiene(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2n-2p: Enforce zero session TLS, SpillEngine POSIX firewall, and zero RTTI."""
+    all_files = g.all_files
+    tests_root = TESTS_ROOT
 
     # 2n. Zero session/query `thread_local` globals across `src/`:
     #     - Deleted TLS RAII guards (`ScopedCatalogTxnView`, `ScopedSearchPath`,
@@ -890,6 +1243,13 @@ def main() -> int:
     else:
         print("  [OK]   zero dynamic_cast<...> uses across src/")
 
+
+
+def check_pipeline_and_window_firewalls(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2q-2s: Isolate pipeline_builder, pipeline headers, and window internals."""
+    memo_local = g.memo_local
+    direct_local = g.direct_local
+
     # 2q. `execution/pipeline_builder_internal.hpp` is strictly private to
     #     `src/execution/pipeline_builder*.cpp`.
     pb_internal_leaks = sorted(
@@ -974,6 +1334,15 @@ def main() -> int:
             "window_operator.hpp / window*.cpp have zero txn/spill_store.hpp includes"
         )
 
+
+
+def check_hash_operator_and_spill_firewalls(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2t: Isolate HashJoin/HashAgg internals and ban SequentialSpillFile."""
+    all_files = g.all_files
+    direct_local = g.direct_local
+    memo_local = g.memo_local
+    test_paths = g.test_paths
+
     # 2t. HashJoin / HashAgg internal header privacy, SequentialSpillFile
     #     retirement, and non-txn execution isolation from `txn/spill_store.hpp`:
     #     - `execution/operators/hash_join_internal.hpp` is strictly private to
@@ -1001,12 +1370,6 @@ def main() -> int:
         if "execution/operators/hash_agg_internal.hpp" in incs
         and not ha_owner_re.fullmatch(rel)
     )
-
-    tests_root = REPO_ROOT / "tests"
-    test_paths: list[pathlib.Path] = []
-    if tests_root.exists():
-        test_paths.extend(sorted(tests_root.rglob("*.hpp")))
-        test_paths.extend(sorted(tests_root.rglob("*.cpp")))
 
     for path in test_paths:
         rel = path.relative_to(REPO_ROOT).as_posix()
@@ -1072,6 +1435,15 @@ def main() -> int:
             "has zero txn/spill_store.hpp leaks"
         )
 
+
+
+def check_modular_isolation_2u(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2u: Enforce function/, parser/, binder/, optimizer/, and value_internal bounds."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    direct_local = g.direct_local
+    test_paths = g.test_paths
+
     # 2u. Function, Parser, Binder & Optimizer modular isolation:
     #     - `src/function/`: zero transitive includes outside
     #       `{common/*, storage, txn, catalog, function}`, and zero `<rocksdb/...>`
@@ -1121,50 +1493,14 @@ def main() -> int:
         )
         if (SRC_ROOT / p).exists()
     )
-    fn_private_rules = [
-        (
-            "function/builtins/builtin_registration.hpp",
-            re.compile(r"(function/function_registry\.cpp|function/builtins/[^/]+\.cpp)"),
-        ),
-        (
-            "function/builtins/datetime_internal.hpp",
-            re.compile(r"function/builtins/datetime[^/]*\.cpp"),
-        ),
-        (
-            "function/builtins/array_internal.hpp",
-            re.compile(r"function/builtins/array_[^/]+\.cpp"),
-        ),
-        (
-            "function/builtins/agg_internal.hpp",
-            re.compile(r"function/builtins/agg_[^/]+\.cpp"),
-        ),
-    ]
+    fn_private_rules = FUNCTION_PRIVATE_RULES
     function_private_leaks = sorted(
         f"{rel} -> {hdr}"
         for hdr, owner_re in fn_private_rules
         for rel, incs in memo_local.items()
         if hdr in incs and rel != hdr and not owner_re.fullmatch(rel)
     )
-    parser_forbidden = {
-        "common/obs",
-        "common/vector",
-        "notify",
-        "text",
-        "runtime",
-        "storage",
-        "txn",
-        "catalog",
-        "columnar",
-        "vector_index",
-        "text_index",
-        "function",
-        "binder",
-        "plan",
-        "optimizer",
-        "execution",
-        "ddl",
-        "server",
-    }
+    parser_forbidden = PARSER_FORBIDDEN_MODULES
     parser_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -1183,18 +1519,7 @@ def main() -> int:
             for inc in (memo_sys.get(rel, set()) | memo_local.get(rel, set()))
         )
     )
-    binder_forbidden = {
-        "notify",
-        "text",
-        "columnar",
-        "vector_index",
-        "text_index",
-        "plan",
-        "optimizer",
-        "execution",
-        "ddl",
-        "server",
-    }
+    binder_forbidden = BINDER_FORBIDDEN_MODULES
     binder_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -1260,6 +1585,12 @@ def main() -> int:
             "isolation + value_internal.hpp privacy enforced"
         )
 
+
+
+def check_plan_and_execution_firewalls(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2v: Enforce pure src/plan/ IR and src/execution/ compile firewall."""
+    memo_local = g.memo_local
+
     # 2v. Pure Plan IR (`src/plan/`) & execution compile firewall:
     #     - Retired `src/planner/` directory must not exist on disk.
     #     - `src/execution/`: zero transitive includes of `binder/`, `parser/`,
@@ -1308,6 +1639,13 @@ def main() -> int:
             "  [OK]   src/plan/ (pure binder-free IR) and src/execution/ compile "
             "firewall enforced (src/planner/ retired; zero binder/parser/optimizer leaks)"
         )
+
+
+
+def check_test_hygiene(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2w: Enforce test naming hygiene and subsystem unit-binary isolation."""
+    tests_root = TESTS_ROOT
+    comment_re = COMMENT_RE
 
     # 2w. Test hygiene & subsystem unit-binary header isolation:
     #     - Zero `phase\d` (case-insensitive) source filenames under
@@ -1373,43 +1711,7 @@ def main() -> int:
     # newly added TUs are automatically checked and missing/empty targets fail.
     # Each entry maps target_name -> (forbidden_modules, forbidden_headers, forbid_asio).
     cmake_path = REPO_ROOT / "CMakeLists.txt"
-    unit_target_rules: dict[str, tuple[set[str], set[str], bool]] = {
-        "rocksql_storage_txn_tests": (
-            {
-                "common/vector",
-                "notify",
-                "text",
-                "columnar",
-                "vector_index",
-                "text_index",
-                "function",
-                "parser",
-                "binder",
-                "plan",
-                "optimizer",
-                "execution",
-                "ddl",
-                "server",
-            },
-            set(),
-            True,
-        ),
-        "rocksql_execution_tests": (
-            {"parser", "binder", "optimizer", "ddl", "server"},
-            set(),
-            True,
-        ),
-        "rocksql_frontend_opt_tests": (
-            {"ddl", "server"},
-            set(),
-            True,
-        ),
-        "rocksql_engine_unit_tests": (
-            set(),
-            set(),
-            True,
-        ),
-    }
+    unit_target_rules = UNIT_TARGET_RULES
 
     unit_target_missing: list[str] = []
     unit_target_header_leaks: list[str] = []
@@ -1430,39 +1732,7 @@ def main() -> int:
                 unit_target_missing.append(f"{target_name}:{rel_src}")
                 continue
 
-            # Compute full transitive local and system include closures for
-            # this test TU, traversing both `src/` headers (via `memo_local` /
-            # `memo_sys`) and any nested test-local `.hpp` helpers under
-            # `tests/` so indirect leaks through helper headers (e.g.,
-            # `wire_test_utils.hpp`) cannot bypass Rule 2w.
-            tu_closure: set[str] = set()
-            tu_sys_closure: set[str] = set()
-            visited_test_files: set[pathlib.Path] = {src_path.resolve()}
-            worklist: list[pathlib.Path] = [src_path]
-
-            while worklist:
-                cur_file = worklist.pop()
-                direct_incs, sys_incs = parse_includes(cur_file)
-                tu_sys_closure.update(sys_incs)
-                for inc in direct_incs:
-                    tu_closure.add(inc)
-                    if inc in memo_local:
-                        tu_closure.update(memo_local[inc])
-                        tu_sys_closure.update(memo_sys.get(inc, ()))
-                        continue
-
-                    # Resolve sibling or repo-relative test-local headers.
-                    for candidate in (cur_file.parent / inc, REPO_ROOT / inc):
-                        resolved = candidate.resolve()
-                        if (
-                            resolved.is_file()
-                            and resolved not in visited_test_files
-                            and tests_root.resolve() in resolved.parents
-                        ):
-                            visited_test_files.add(resolved)
-                            worklist.append(resolved)
-                            break
-
+            tu_closure, tu_sys_closure = _collect_test_tu_closures(src_path, g)
             for inc in sorted(tu_closure):
                 if module_of(inc) in forbidden_mods or inc in forbidden_hdrs:
                     unit_target_header_leaks.append(
@@ -1502,6 +1772,13 @@ def main() -> int:
             "(zero phase-numbered tests; storage_txn/execution/frontend_opt/"
             "engine_unit binaries isolated)"
         )
+
+
+
+def check_optimizer_hygiene(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2x: Enforce private optimizer analysis headers and container hygiene."""
+    memo_local = g.memo_local
+    comment_re = COMMENT_RE
 
     # 2x. Optimizer private analysis headers & rewrite hygiene:
     #     - `optimizer/value_domain.hpp` and `optimizer/expr_properties.hpp`
@@ -1604,6 +1881,12 @@ def main() -> int:
             "all hash containers unified on ankerl::unordered_dense)"
         )
 
+
+
+def check_cost_model_hygiene(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2y: Enforce cost-model hygiene and single HTAP access-path definitions."""
+    comment_re = COMMENT_RE
+
     # 2y. Cost-model hygiene, exclusive physical cost annotation & HTAP access
     #     path single-definition firewall:
     #     - Zero non-comment references to retired `EstimateLegacyRangeFraction`
@@ -1699,6 +1982,12 @@ def main() -> int:
             "estimated_* patches, single StorageFormat/StorageAccessPath defs)"
         )
 
+
+
+def check_pure_logical_ir(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2z: Enforce pure Logical IR and retired physical-pass bans."""
+    comment_re = COMMENT_RE
+
     # 2z. Pure Logical IR & retired Stage 3 physical-pass firewall:
     #     - Zero non-comment occurrences of retired physical logical-plan
     #       structs/hints (`LogicalIndexScan`, `LogicalMultiIndexScan`,
@@ -1758,6 +2047,16 @@ def main() -> int:
             "(zero LogicalIndexScan/MultiIndexScan/INLJ/hints in src/, zero "
             "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
         )
+
+
+
+def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
+    """Rules 2aa-2ab: Enforce structured logging gateway and third-party confinement."""
+    all_files = g.all_files
+    known_headers = g.known_headers
+    direct_local = g.direct_local
+    direct_sys = g.direct_sys
+    memo_sys = g.memo_sys
 
     # 2aa. Structured logging v2 firewall (`common/obs/logging.hpp` single gateway):
     #      - `<spdlog/spdlog.h>` and raw `spdlog::(trace|debug|info|warn|error|
@@ -1875,129 +2174,17 @@ def main() -> int:
             "simdjson/re2 strictly confined)"
         )
 
+
+
+def check_private_internals(g: DepGraph, failures: list[str]) -> None:
+    """Rule 2ac: Confine core engine *_internal.hpp headers to sibling TUs."""
+    memo_local = g.memo_local
+
     # 2ac. Core engine private `*_internal.hpp` header confinement:
     #      Every decomposed core-engine private internal header may only be
     #      included by its exact sibling `.cpp` translation units — zero leaks
     #      into public headers, other modules, or `tests/`.
-    core_private_header_rules = [
-        (
-            "catalog/catalog_store_internal.hpp",
-            re.compile(
-                r"catalog/catalog_(?:store|snapshot|ddl_table|ddl_index_seq|"
-                r"ddl_schema_view_type|ddl_commit)\.cpp"
-            ),
-        ),
-        (
-            "catalog/pg_catalog/pg_catalog_live_internal.hpp",
-            re.compile(
-                r"catalog/pg_catalog/(?:pg_live_catalog_tables|"
-                r"rocksql_telemetry_views)\.cpp"
-            ),
-        ),
-        (
-            "txn/txn_manager_internal.hpp",
-            re.compile(r"txn/txn_(?:manager|commit_pipeline|commit_barrier)\.cpp"),
-        ),
-        (
-            "storage/rocks_engine_internal.hpp",
-            re.compile(r"storage/rocks_engine(?:|_io|_range)\.cpp"),
-        ),
-        (
-            "columnar/pax_codec_internal.hpp",
-            re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
-        ),
-        (
-            "runtime/tuple_data_internal.hpp",
-            re.compile(
-                r"runtime/(?:row_layout|row_layout_codec|"
-                r"tuple_data_collection)\.cpp"
-            ),
-        ),
-        (
-            "runtime/spill_internal.hpp",
-            re.compile(r"runtime/spill_(?:io_helpers|engine|stream)\.cpp"),
-        ),
-        (
-            "common/types/jsonb_internal.hpp",
-            re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
-        ),
-        (
-            "runtime/scheduler_internal.hpp",
-            re.compile(r"runtime/(?:cooperative_scheduler|scheduler_workers)\.cpp"),
-        ),
-        (
-            "ddl/alter_table_internal.hpp",
-            re.compile(
-                r"ddl/alter_table_(?:helpers|rewrite|columns|executor)\.cpp"
-            ),
-        ),
-        (
-            "execution/expr/expr_internal.hpp",
-            re.compile(
-                r"execution/(?:expression_executor\.cpp|"
-                r"expr/[^/]+\.(?:cpp|hpp))"
-            ),
-        ),
-        (
-            "binder/binder_internal.hpp",
-            re.compile(r"binder/[^/]+\.cpp"),
-        ),
-        (
-            "parser/parser_internal.hpp",
-            re.compile(r"parser/[^/]+\.cpp"),
-        ),
-        (
-            "optimizer/rewrites/decorrelate_internal.hpp",
-            re.compile(
-                r"optimizer/rewrites/(?:subquery_extract|"
-                r"dependent_join_unnest|dependent_join_pushdown)\.cpp"
-            ),
-        ),
-        (
-            "optimizer/rewrites/constraint_rewrites_internal.hpp",
-            re.compile(
-                r"optimizer/rewrites/constraint_rewrites(?:|_joins|_check)\.cpp"
-            ),
-        ),
-        (
-            "execution/operators/index_scan_internal.hpp",
-            re.compile(
-                r"execution/operators/index_scan(?:|_bounds|_parallel)\.cpp"
-            ),
-        ),
-        (
-            "optimizer/cbo/join_order_internal.hpp",
-            re.compile(r"optimizer/cbo/join_order_(?:pricing|dphyp)\.cpp"),
-        ),
-        (
-            "server/wire/pg_connection_internal.hpp",
-            re.compile(
-                r"server/wire/pg_connection(?:|_copy_notify)\.cpp"
-            ),
-        ),
-        (
-            "optimizer/physical/physical_optimizer_internal.hpp",
-            re.compile(
-                r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
-                r"vector_candidates|bm25_candidates|trigram_candidates|"
-                r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
-                r"rewrites/runtime_filter_pushdown\.cpp)"
-            ),
-        ),
-        (
-            "optimizer/analysis/logical_properties_internal.hpp",
-            re.compile(
-                r"optimizer/analysis/(?:logical_properties|"
-                r"predicate_properties)\.cpp"
-            ),
-        ),
-        (
-            "text_index/bm25_segment_internal.hpp",
-            re.compile(
-                r"text_index/(?:bm25_segment|bm25_cursor|trigram_cursor)\.cpp"
-            ),
-        ),
-    ]
+    core_private_header_rules = CORE_PRIVATE_HEADER_RULES
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
         for rel, incs in memo_local.items():
@@ -2037,6 +2224,12 @@ def main() -> int:
             "  [OK]   Core engine private *_internal.hpp headers (Rule 2ac) "
             "strictly confined to their sibling implementation TUs"
         )
+
+
+
+def check_memory_and_spill_unification(g: DepGraph, failures: list[str]) -> None:
+    """Rule 3a: Enforce MemoryPool/SpillEngine unification and ban retired headers."""
+    scan_roots = [SRC_ROOT] + ([TESTS_ROOT] if TESTS_ROOT.exists() else [])
 
     # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill
     #     firewall:
@@ -2118,6 +2311,13 @@ def main() -> int:
             "7 legacy paths absent)"
         )
 
+
+
+def check_scheduler_unification(g: DepGraph, failures: list[str]) -> None:
+    """Rule 3b: Enforce CooperativeScheduler unification and ban retired headers."""
+    scan_roots = [SRC_ROOT] + ([TESTS_ROOT] if TESTS_ROOT.exists() else [])
+    source_suffixes = {".hpp", ".cpp", ".h", ".cc"}
+
     # 3b. CooperativeScheduler unification & retired legacy scheduling firewall:
     #     - Zero `#include` of retired headers (`server/worker_pool.hpp`,
     #       `execution/parallel_executor.hpp`,
@@ -2197,6 +2397,15 @@ def main() -> int:
             "7 legacy paths absent)"
         )
 
+
+
+def check_columnar_engine_firewall(g: DepGraph, failures: list[str]) -> None:
+    """Rule 3c: Enforce src/columnar/ and execution/scan/ TableScanSession firewall."""
+    all_files = g.all_files
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+    comment_re = COMMENT_RE
+
     # 3c. Columnar Engine & Unified `execution/scan/` Firewall:
     #     - `src/columnar/` must have ZERO transitive includes from
     #       `{parser, binder, function, planner, optimizer, execution, ddl,
@@ -2208,18 +2417,7 @@ def main() -> int:
     #     - Zero remaining `TableCatalogEntry::storage_format` (or
     #       `.storage_format` / `->storage_format`) references in non-comment
     #       code across `src/**/*.{hpp,cpp}`.
-    columnar_forbidden_mods = {
-        "notify",
-        "text",
-        "parser",
-        "binder",
-        "function",
-        "plan",
-        "optimizer",
-        "execution",
-        "ddl",
-        "server",
-    }
+    columnar_forbidden_mods = COLUMNAR_FORBIDDEN_MODS
     columnar_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2306,12 +2504,19 @@ def main() -> int:
             "zero TableCatalogEntry::storage_format references in src/)"
         )
 
+
+
+def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> None:
+    """Rules 3d-3e: Enforce src/vector_index/ and src/text_index/ isolation."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
+
     # 3d. Vector Index Engine Firewall (`src/vector_index/`):
     #     - `src/vector_index/` must have ZERO transitive includes from
     #       `{parser, binder, function, plan, optimizer, execution, columnar,
     #       text_index, ddl, server}`, `storage/rocks_engine.hpp`,
     #       `<rocksdb/...>`, or `<asio/...>`.
-    vec_forbidden_mods = columnar_forbidden_mods | {"columnar", "text_index"}
+    vec_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {"columnar", "text_index"}
     vec_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2349,7 +2554,7 @@ def main() -> int:
     #       `{parser, binder, function, plan, optimizer, execution, columnar,
     #       vector_index, ddl, server}`, `storage/rocks_engine.hpp`,
     #       `<rocksdb/...>`, or `<asio/...>`.
-    text_forbidden_mods = (columnar_forbidden_mods - {"text"}) | {
+    text_forbidden_mods = (COLUMNAR_FORBIDDEN_MODS - {"text"}) | {
         "columnar",
         "vector_index",
     }
@@ -2384,6 +2589,13 @@ def main() -> int:
             "  [OK]   Text index engine firewall (Rule 3e) enforced "
             "(src/text_index/ isolated from upper/columnar/vector_index/rocksdb/asio layers)"
         )
+
+
+
+def check_index_am_and_sidecar_lifecycle(g: DepGraph, failures: list[str]) -> None:
+    """Rules 3f-3g: Enforce open-closed IndexAmSpec and unified sidecar lifecycle."""
+    all_files = g.all_files
+    comment_re = COMMENT_RE
 
     # 3f. Open-Closed Index AM Spec Firewall (`src/catalog/catalog_types.hpp`):
     #     - `catalog_types.hpp` defines only the abstract `IndexAmSpec` base and
@@ -2501,6 +2713,13 @@ def main() -> int:
             "  [OK]   Sidecar lifecycle unification firewall (Rule 3g) enforced "
             "(zero retired triplicated sidecar DDL/drop/backfill symbols across src/)"
         )
+
+
+
+def check_sidecar_scan_and_server_copy(g: DepGraph, failures: list[str]) -> None:
+    """Rules 3h-3i: Enforce SidecarScanHelper and server/copy + Session firewalls."""
+    memo_local = g.memo_local
+    memo_sys = g.memo_sys
 
     # 3h. SidecarScanHelper Compile-Firewall (`src/execution/operators/`):
     #     - `execution/operators/sidecar_scan_helper.hpp` is strictly private to
@@ -2638,6 +2857,12 @@ def main() -> int:
             "Session collaborator headers free of txn.hpp/session_internal/wire)"
         )
 
+
+
+def check_scc(g: DepGraph, failures: list[str]) -> None:
+    """Enforce zero strongly connected components (0 cycles) in the module DAG."""
+    direct_local = g.direct_local
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
@@ -2665,6 +2890,10 @@ def main() -> int:
             f"Module SCC ceiling exceeded (limit 0 cycles): {sccs}"
         )
 
+
+
+def check_tu_sizes(g: DepGraph) -> None:
+    """Emit non-blocking advisory warnings for human-authored TUs > 2,500 lines."""
     # 4. Non-blocking translation-unit size advisory (warning only, exit code
     #    unaffected): flag any human-authored `src/**/*.cpp` exceeding 2,500
     #    lines so future file bloat stays visible without maintaining a brittle
@@ -2698,6 +2927,39 @@ def main() -> int:
             )
     else:
         print(f"  [OK]   zero translation units exceed {soft_loc_limit} lines")
+
+
+
+def main() -> int:
+    """Run all RockSQL compile-firewall, SCC, and TU-size checks."""
+    graph = build_dep_graph()
+    failures: list[str] = []
+
+    check_fan_in(graph, failures)
+    check_ast_pipeline_and_foundation(graph, failures)
+    check_runtime_notify_text_modules(graph, failures)
+    check_storage_txn_catalog(graph, failures)
+    check_dead_headers_and_module_bounds(graph, failures)
+    check_wire_session_and_exec_bounds(graph, failures)
+    check_tls_posix_and_rtti_hygiene(graph, failures)
+    check_pipeline_and_window_firewalls(graph, failures)
+    check_hash_operator_and_spill_firewalls(graph, failures)
+    check_modular_isolation_2u(graph, failures)
+    check_plan_and_execution_firewalls(graph, failures)
+    check_test_hygiene(graph, failures)
+    check_optimizer_hygiene(graph, failures)
+    check_cost_model_hygiene(graph, failures)
+    check_pure_logical_ir(graph, failures)
+    check_logging_and_third_party(graph, failures)
+    check_private_internals(graph, failures)
+    check_memory_and_spill_unification(graph, failures)
+    check_scheduler_unification(graph, failures)
+    check_columnar_engine_firewall(graph, failures)
+    check_vector_and_text_index_firewalls(graph, failures)
+    check_index_am_and_sidecar_lifecycle(graph, failures)
+    check_sidecar_scan_and_server_copy(graph, failures)
+    check_scc(graph, failures)
+    check_tu_sizes(graph)
 
     if failures:
         print("\nLAYER DEPENDENCY CHECK FAILED:")
