@@ -461,6 +461,112 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       req.am_spec = std::make_shared<TrigramIndexSpec>(spec);
       break;
     }
+
+    case IndexAccessMethod::GRAPH: {
+      const ColumnDef& src_col = table->columns[req.key_columns[0].col_idx];
+      const ColumnDef& dst_col = table->columns[req.key_columns[1].col_idx];
+
+      auto is_int_key = [](TypeId id) noexcept {
+        return id == TypeId::INT4 || id == TypeId::INT8;
+      };
+      auto is_numeric_weight = [](TypeId id) noexcept {
+        return id == TypeId::INT4 || id == TypeId::INT8 ||
+               id == TypeId::FLOAT8 || id == TypeId::NUMERIC;
+      };
+
+      GraphIndexSpec spec;
+      if (is_int_key(src_col.type.id) && is_int_key(dst_col.type.id)) {
+        spec.key_kind = GraphNodeKeyKind::INT64;
+      } else if (src_col.type.id == TypeId::UUID &&
+                 dst_col.type.id == TypeId::UUID) {
+        spec.key_kind = GraphNodeKeyKind::UUID;
+      } else if (src_col.type.id == TypeId::TEXT &&
+                 dst_col.type.id == TypeId::TEXT) {
+        spec.key_kind = GraphNodeKeyKind::TEXT;
+      } else {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "graph index endpoint columns (\"{}\": {}, \"{}\": {}) must share "
+            "a supported key family (INT4/INT8, UUID, or TEXT)",
+            src_col.name, src_col.type.Name(), dst_col.name,
+            dst_col.type.Name());
+      }
+
+      for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+        std::string k = opt_key_raw;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        if (k == "directed") {
+          std::string v = opt_val;
+          std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+          });
+          if (v == "true" || v == "on" || v == "1" || v == "t" || v == "yes") {
+            spec.directed = true;
+          } else if (v == "false" || v == "off" || v == "0" || v == "f" ||
+                     v == "no") {
+            spec.directed = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid boolean value \"{}\" for graph option \"directed\"",
+                opt_val);
+          }
+          continue;
+        }
+
+        if (k == "weight_col") {
+          const std::optional<uint32_t> w_idx = table->FindColumnIndex(opt_val);
+          if (!w_idx.has_value() || *w_idx >= user_col_count) {
+            return Status::Errorf(
+                SqlState::UNDEFINED_COLUMN,
+                "graph option \"weight_col\" references unknown column \"{}\"",
+                opt_val);
+          }
+          const ColumnDef& w_col = table->columns[*w_idx];
+          if (!is_numeric_weight(w_col.type.id)) {
+            return Status::Errorf(
+                SqlState::DATATYPE_MISMATCH,
+                "graph option \"weight_col\" requires a numeric column "
+                "(INT4, INT8, FLOAT8, or NUMERIC; column \"{}\" has type {})",
+                w_col.name, w_col.type.Name());
+          }
+          spec.weight_col_id = w_col.col_id;
+          spec.weight_col_name = w_col.name;
+          continue;
+        }
+
+        if (k == "label_col") {
+          const std::optional<uint32_t> l_idx = table->FindColumnIndex(opt_val);
+          if (!l_idx.has_value() || *l_idx >= user_col_count) {
+            return Status::Errorf(
+                SqlState::UNDEFINED_COLUMN,
+                "graph option \"label_col\" references unknown column \"{}\"",
+                opt_val);
+          }
+          const ColumnDef& l_col = table->columns[*l_idx];
+          if (l_col.type.id != TypeId::TEXT) {
+            return Status::Errorf(
+                SqlState::DATATYPE_MISMATCH,
+                "graph option \"label_col\" requires a TEXT or VARCHAR column "
+                "(column \"{}\" has type {})",
+                l_col.name, l_col.type.Name());
+          }
+          spec.label_col_id = l_col.col_id;
+          spec.label_col_name = l_col.name;
+          continue;
+        }
+
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized graph index option \"{}\"",
+                              opt_key_raw);
+      }
+
+      req.am_spec = std::make_shared<GraphIndexSpec>(std::move(spec));
+      break;
+    }
   }
 
   return std::make_unique<BoundCreateIndex>(std::move(req));

@@ -1949,12 +1949,13 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   const std::string access_method = ToLowerAscii(PbStr(stmt.access_method));
   if (!access_method.empty() && access_method != "btree" &&
       access_method != "hnsw" && access_method != "bm25" &&
-      access_method != "trigram") {
+      access_method != "trigram" && access_method != "graph") {
     return Unsupported(fmt::format("index access method '{}'", access_method));
   }
   const bool is_hnsw = (access_method == "hnsw");
   const bool is_bm25 = (access_method == "bm25");
   const bool is_trigram = (access_method == "trigram");
+  const bool is_graph = (access_method == "graph");
 
   if (!PbStr(stmt.table_space).empty()) {
     return Unsupported("TABLESPACE in CREATE INDEX");
@@ -1965,7 +1966,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   }
 
   const auto with_nodes = PbNodes(stmt.options, stmt.n_options);
-  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram) {
+  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram && !is_graph) {
     return Unsupported("WITH storage options in CREATE INDEX");
   }
 
@@ -2007,8 +2008,11 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   out->table_name = std::move(rel.value().table_name);
   out->index_name = std::string(idxname);
   out->access_method =
-      is_hnsw ? "hnsw"
-              : (is_bm25 ? "bm25" : (is_trigram ? "trigram" : "btree"));
+      is_hnsw
+          ? "hnsw"
+          : (is_bm25
+                 ? "bm25"
+                 : (is_trigram ? "trigram" : (is_graph ? "graph" : "btree")));
   out->is_unique = (stmt.unique != 0);
   out->if_not_exists = (stmt.if_not_exists != 0);
   out->columns.reserve(params.size());

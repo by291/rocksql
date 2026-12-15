@@ -27,6 +27,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
 #include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
@@ -1130,4 +1131,125 @@ TEST(DmlIndexParserBinderTest,
     db.reset();
     std::filesystem::remove_all(db_dir);
   }
+}
+
+TEST(DmlIndexParserBinderTest, CreateGraphIndexBindingAndValidation) {
+  TempCatalogEnv env("rocksql_graph_bind_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "edges";
+  treq.columns = {
+      {0, "src_i4", {TypeId::INT4}, false},
+      {1, "dst_i8", {TypeId::INT8}, false},
+      {2, "src_u", {TypeId::UUID}, true},
+      {3, "dst_u", {TypeId::UUID}, true},
+      {4, "src_t", {TypeId::TEXT}, true},
+      {5, "dst_t", {TypeId::TEXT}, true},
+      {6, "w", LogicalType::Numeric(10, 2), true},
+      {7, "lbl", {TypeId::TEXT}, true},
+      {8, "flag", {TypeId::BOOLEAN}, true},
+  };
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
+
+  auto bind_sql = [&](const char* sql) {
+    auto p = Parser::Parse(sql);
+    EXPECT_TRUE(p.ok()) << sql << ": " << p.status().message();
+    return Binder::Bind(*p.value()[0], env.catalog->View());
+  };
+
+  // 1. Valid INT4+INT8 widening -> GraphNodeKeyKind::INT64, default directed=true.
+  {
+    auto res = bind_sql(
+        "CREATE INDEX idx_g_int ON edges USING graph (src_i4, dst_i8)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
+    EXPECT_EQ(ci->request.access_method, IndexAccessMethod::GRAPH);
+    ASSERT_EQ(ci->request.key_columns.size(), 2u);
+    ASSERT_NE(ci->request.am_spec, nullptr);
+    const auto* spec =
+        static_cast<const GraphIndexSpec*>(ci->request.am_spec.get());
+    EXPECT_EQ(spec->key_kind, GraphNodeKeyKind::INT64);
+    EXPECT_TRUE(spec->directed);
+    EXPECT_FALSE(spec->weight_col_id.has_value());
+    EXPECT_FALSE(spec->label_col_id.has_value());
+  }
+
+  // 2. Valid UUID+UUID with directed=false, weight_col, label_col.
+  {
+    auto res = bind_sql(
+        "CREATE INDEX idx_g_uuid ON edges USING graph (src_u, dst_u) "
+        "WITH (directed = false, weight_col = 'w', label_col = 'lbl')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
+    const auto* spec =
+        static_cast<const GraphIndexSpec*>(ci->request.am_spec.get());
+    EXPECT_EQ(spec->key_kind, GraphNodeKeyKind::UUID);
+    EXPECT_FALSE(spec->directed);
+    ASSERT_TRUE(spec->weight_col_id.has_value());
+    EXPECT_EQ(*spec->weight_col_id, 6u);
+    EXPECT_EQ(spec->weight_col_name, "w");
+    ASSERT_TRUE(spec->label_col_id.has_value());
+    EXPECT_EQ(*spec->label_col_id, 7u);
+    EXPECT_EQ(spec->label_col_name, "lbl");
+  }
+
+  // 3. Valid TEXT+TEXT.
+  {
+    auto res =
+        bind_sql("CREATE INDEX idx_g_text ON edges USING graph (src_t, dst_t)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
+    const auto* spec =
+        static_cast<const GraphIndexSpec*>(ci->request.am_spec.get());
+    EXPECT_EQ(spec->key_kind, GraphNodeKeyKind::TEXT);
+    EXPECT_TRUE(spec->directed);
+  }
+
+  // 4. Rejections: arity, UNIQUE, DESC, mismatched key types, bad WITH options.
+  auto expect_err = [&](const char* sql, SqlState expected) {
+    auto res = bind_sql(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    if (!res.ok()) {
+      EXPECT_EQ(res.status().sql_state(), expected)
+          << sql << " got: " << res.status().message();
+    }
+  };
+
+  expect_err("CREATE INDEX idx_bad1 ON edges USING graph (src_i4)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad2 ON edges USING graph (src_i4, dst_i8, w)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err(
+      "CREATE UNIQUE INDEX idx_bad3 ON edges USING graph (src_i4, dst_i8)",
+      SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad4 ON edges USING graph (src_i4 DESC, dst_i8)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad5 ON edges USING graph (src_i4, dst_t)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err(
+      "CREATE INDEX idx_bad6 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (unknown_opt = 1)",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "CREATE INDEX idx_bad7 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (directed = 'maybe')",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "CREATE INDEX idx_bad8 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (weight_col = 'no_such_col')",
+      SqlState::UNDEFINED_COLUMN);
+  expect_err(
+      "CREATE INDEX idx_bad9 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (weight_col = 'lbl')",
+      SqlState::DATATYPE_MISMATCH);
+  expect_err(
+      "CREATE INDEX idx_bad10 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (label_col = 'w')",
+      SqlState::DATATYPE_MISMATCH);
+  expect_err(
+      "CREATE INDEX idx_bad11 ON edges USING graph (src_i4, dst_i8) "
+      "WITH (weight_col = 'flag')",
+      SqlState::DATATYPE_MISMATCH);
 }

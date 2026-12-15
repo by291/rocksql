@@ -862,14 +862,20 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
           act.col_name, cur.table_name, cur.EffectivePkName());
     }
     for (const IndexCatalogEntry& idx : cur.indexes) {
+      bool depends = (idx.am_spec != nullptr &&
+                      idx.am_spec->ReferencesExtraColumnId(drop_col_id));
       for (const IndexColumnDef& kc : idx.key_columns) {
         if (kc.col_idx == drop_idx) {
-          return Status::Errorf(
-              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-              "cannot drop column \"{}\" of table \"{}\" because index \"{}\" "
-              "depends on it",
-              act.col_name, cur.table_name, idx.index_name);
+          depends = true;
+          break;
         }
+      }
+      if (depends) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop column \"{}\" of table \"{}\" because index \"{}\" "
+            "depends on it",
+            act.col_name, cur.table_name, idx.index_name);
       }
     }
     for (const CheckConstraintDef& chk : cur.check_constraints) {
@@ -925,7 +931,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   std::vector<uint32_t> dropped_index_ids;
   std::vector<RetiredSidecarArtifact> retired_sidecars;
   for (IndexCatalogEntry idx : updated.indexes) {
-    bool touches = false;
+    bool touches = (idx.am_spec != nullptr &&
+                    idx.am_spec->ReferencesExtraColumnId(drop_col_id));
     for (IndexColumnDef& kc : idx.key_columns) {
       if (kc.col_idx == drop_idx) {
         touches = true;
@@ -1155,6 +1162,49 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
               "cannot alter type of column \"{}\" to \"{}\" because {} index "
               "\"{}\" requires TEXT or VARCHAR columns",
               old_col.name, new_type.Name(), kind_label, idx.index_name);
+        }
+      }
+    } else if (const GraphIndexSpec* gspec = idx.SpecAs<GraphIndexSpec>();
+               gspec != nullptr) {
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (kc.col_idx != col_idx) {
+          continue;
+        }
+        const bool ok_key =
+            (gspec->key_kind == GraphNodeKeyKind::INT64 &&
+             (new_type.id == TypeId::INT4 || new_type.id == TypeId::INT8)) ||
+            (gspec->key_kind == GraphNodeKeyKind::UUID &&
+             new_type.id == TypeId::UUID) ||
+            (gspec->key_kind == GraphNodeKeyKind::TEXT &&
+             new_type.id == TypeId::TEXT);
+        if (!ok_key) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot alter type of column \"{}\" to \"{}\" because graph "
+              "index \"{}\" requires endpoint key family {}",
+              old_col.name, new_type.Name(), idx.index_name,
+              GraphNodeKeyKindName(gspec->key_kind));
+        }
+      }
+      if (gspec->weight_col_id.has_value() && *gspec->weight_col_id == col_id) {
+        const bool ok_weight =
+            (new_type.id == TypeId::INT4 || new_type.id == TypeId::INT8 ||
+             new_type.id == TypeId::FLOAT8 || new_type.id == TypeId::NUMERIC);
+        if (!ok_weight) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot alter type of column \"{}\" to \"{}\" because graph "
+              "index \"{}\" uses it as weight_col (requires numeric type)",
+              old_col.name, new_type.Name(), idx.index_name);
+        }
+      }
+      if (gspec->label_col_id.has_value() && *gspec->label_col_id == col_id) {
+        if (new_type.id != TypeId::TEXT) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot alter type of column \"{}\" to \"{}\" because graph "
+              "index \"{}\" uses it as label_col (requires TEXT/VARCHAR)",
+              old_col.name, new_type.Name(), idx.index_name);
         }
       }
     }

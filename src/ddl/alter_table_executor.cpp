@@ -151,6 +151,20 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
   TableCatalogEntry updated = cur;
   updated.columns[*old_idx].name = act.new_name;
 
+  // Update any access-method specs recording payload column names (e.g.,
+  // `GraphIndexSpec::weight_col_name` / `label_col_name`) in O(1) without
+  // AM-specific downcasts.
+  const uint32_t renamed_col_id = updated.columns[*old_idx].col_id;
+  for (IndexCatalogEntry& idx : updated.indexes) {
+    if (idx.am_spec != nullptr) {
+      if (auto updated_spec =
+              idx.am_spec->WithRenamedColumn(renamed_col_id, act.new_name);
+          updated_spec != nullptr) {
+        idx.am_spec = std::move(updated_spec);
+      }
+    }
+  }
+
   // Rewrite column identifiers inside persisted `CHECK` expression SQL strings
   // via full AST round-trip so renaming a column never breaks future inserts.
   for (CheckConstraintDef& chk : updated.check_constraints) {
