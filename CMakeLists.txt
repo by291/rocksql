@@ -447,6 +447,8 @@ add_library(rocksql_frontend STATIC
   src/binder/binder.cpp
   src/binder/bind_cte.cpp
   src/binder/bind_ddl.cpp
+  src/binder/bind_ddl_alter.cpp
+  src/binder/bind_ddl_index.cpp
   src/binder/bind_dml.cpp
   src/binder/bind_expr.cpp
   src/binder/bind_expr_ops.cpp

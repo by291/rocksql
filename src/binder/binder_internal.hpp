@@ -17,7 +17,11 @@
 //   - `bind_from_join.cpp` (`FROM` relations, views, table funcs & joins)
 //   - `bind_cte.cpp`       (`WITH` / `WITH RECURSIVE` CTEs & `FOR UPDATE/SHARE`)
 //   - `bind_dml.cpp`       (`INSERT`, `UPDATE`, `DELETE` & `RETURNING`)
-//   - `bind_ddl.cpp`       (DDL statement binding)
+//   - `bind_ddl.cpp`       (`CREATE/DROP TABLE/SEQUENCE/SCHEMA/VIEW/STATS/TYPE`,
+//                           `TRUNCATE`)
+//   - `bind_ddl_index.cpp` (`CREATE/DROP INDEX` across B-Tree/HNSW/BM25/Trigram)
+//   - `bind_ddl_alter.cpp` (`ALTER SEQUENCE/SCHEMA/VIEW`, `ALTER TABLE` FK,
+//                           default, CHECK, COPY WHERE, USING & storage options)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/binder/binder.hpp` or any file

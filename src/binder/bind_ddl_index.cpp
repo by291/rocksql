@@ -1,0 +1,492 @@
+// =============================================================================
+// binder/bind_ddl_index.cpp — CREATE / DROP INDEX DDL Binder
+// =============================================================================
+//
+// Binds `CREATE [UNIQUE] INDEX` and `DROP INDEX` across all four access methods
+// (`B-Tree`, `HNSW`, `BM25`, `Trigram`), dispatching AM capability checks and
+// option validation through `catalog/index_am.hpp` (`IndexAmDescriptor`).
+// =============================================================================
+
+#include "binder/binder_internal.hpp"
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "catalog/index_am.hpp"
+#include "common/base/text_utils.hpp"
+
+namespace rocksql::binder_detail {
+
+// -----------------------------------------------------------------------------
+// Index DDL Statement Binders (`CREATE INDEX`, `DROP INDEX`)
+// -----------------------------------------------------------------------------
+
+// Binds `CREATE [UNIQUE] INDEX` against `catalog`:
+//   - Resolves target table (`42P01` if absent).
+//   - Resolves every index column name to a 0-based user column index,
+//     rejecting unknown columns and hidden `_rowid` (`42703`).
+//   - Rejects duplicate column names within a single index definition (`42601`).
+Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
+    const ast::CreateIndexStmt& stmt, const CatalogView& catalog) {
+  if (stmt.index_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
+  }
+  if (stmt.table_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+  }
+  if (stmt.columns.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "index \"" + stmt.index_name + "\" must specify at least one column");
+  }
+
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.schema_name,
+                                            stmt.table_name, "create index on");
+      !st.ok()) {
+    return st;
+  }
+
+  auto table_res = catalog.ResolveTable(stmt.schema_name, stmt.table_name);
+  if (!table_res.ok()) {
+    return table_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& table = table_res.value();
+  const uint32_t user_col_count = UserColumnCount(*table);
+
+  const std::optional<IndexAccessMethod> parsed_am =
+      ParseIndexAccessMethod(stmt.access_method);
+  if (!parsed_am.has_value()) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "access method \"{}\" is not supported",
+                          stmt.access_method);
+  }
+  const IndexAmDescriptor& am = GetIndexAmDescriptor(*parsed_am);
+
+  CreateIndexRequest req;
+  req.schema_name = table->schema_name;
+  req.index_name = stmt.index_name;
+  req.table_name = table->table_name;
+  req.is_unique = stmt.is_unique;
+  req.if_not_exists = stmt.if_not_exists;
+  req.access_method = am.method;
+  req.key_columns.reserve(stmt.columns.size());
+
+  std::unordered_set<uint32_t> seen_cols;
+  seen_cols.reserve(stmt.columns.size());
+
+  for (const ast::IndexColumnSpec& col : stmt.columns) {
+    const std::optional<uint32_t> col_idx =
+        table->FindColumnIndex(col.col_name);
+    if (!col_idx.has_value() || *col_idx >= user_col_count) {
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + col.col_name + "\" does not exist");
+    }
+    if (!seen_cols.insert(*col_idx).second) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "index \"" + stmt.index_name +
+                               "\" contains duplicate column \"" +
+                               col.col_name + "\"");
+    }
+    req.key_columns.push_back(IndexColumnDef{*col_idx, col.is_desc});
+  }
+
+  // Uniform capability validation driven by `IndexAmDescriptor` before
+  // per-AM column-type checks and `WITH`-option parsing.
+  if (stmt.is_unique && !am.supports_unique) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "{} indexes do not support UNIQUE", am.display_name);
+  }
+  if (stmt.columns.size() < am.min_key_columns ||
+      stmt.columns.size() > am.max_key_columns) {
+    if (am.min_key_columns == am.max_key_columns) {
+      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                            "{} indexes support exactly {} column{}",
+                            am.display_name, am.max_key_columns,
+                            am.max_key_columns == 1u ? "" : "s");
+    }
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "{} indexes support between {} and {} columns",
+                          am.display_name, am.min_key_columns,
+                          am.max_key_columns);
+  }
+  for (const ast::IndexColumnSpec& col : stmt.columns) {
+    if (col.is_desc && !am.supports_ordering) {
+      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                            "{} indexes do not support DESC column order",
+                            am.display_name);
+    }
+    if (!col.opclass.empty() && !am.supports_opclass) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_OBJECT,
+          "operator class \"{}\" does not exist for access method \"{}\"",
+          col.opclass, am.sql_name);
+    }
+  }
+  if (!stmt.with_options.empty() && !am.supports_with_options) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "WITH options are not supported for {} indexes",
+                          am.display_name);
+  }
+
+  switch (am.method) {
+    case IndexAccessMethod::BTREE:
+      break;
+
+    case IndexAccessMethod::HNSW: {
+      const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];
+      if (target_col.type.id != TypeId::VECTOR ||
+          target_col.type.vector_dim == 0) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "HNSW index requires a fixed-dimension VECTOR(dim) column (column "
+            "\"{}\" has type {})",
+            target_col.name, target_col.type.Name());
+      }
+
+      HnswIndexSpec spec;
+      std::string opclass = stmt.columns[0].opclass;
+      std::transform(
+          opclass.begin(), opclass.end(), opclass.begin(),
+          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      constexpr std::string_view kPgCatalogPrefix = "pg_catalog.";
+      if (opclass.starts_with(kPgCatalogPrefix)) {
+        opclass.erase(0, kPgCatalogPrefix.size());
+      }
+      if (opclass.empty() || opclass == "vector_l2_ops") {
+        spec.metric = VectorDistanceMetric::L2;
+      } else if (opclass == "vector_cosine_ops") {
+        spec.metric = VectorDistanceMetric::COSINE;
+      } else if (opclass == "vector_ip_ops") {
+        spec.metric = VectorDistanceMetric::IP;
+      } else {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "operator class \"{}\" does not exist for access method \"hnsw\"",
+            stmt.columns[0].opclass);
+      }
+
+      for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+        std::string k = opt_key_raw;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        // Handle string-valued HNSW options before integer parsing.
+        if (k == "quantization") {
+          std::string v = opt_val;
+          std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+          });
+          if (v == "none" || v == "f32" || v == "float32") {
+            spec.quantization = VectorQuantization::NONE;
+          } else if (v == "fp16" || v == "f16") {
+            spec.quantization = VectorQuantization::FP16;
+          } else if (v == "sq8" || v == "int8") {
+            spec.quantization = VectorQuantization::SQ8;
+          } else if (v == "bq" || v == "binary") {
+            spec.quantization = VectorQuantization::BQ;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for HNSW option \"quantization\" "
+                "(expected none, fp16, sq8, or bq)",
+                opt_val);
+          }
+          continue;
+        }
+
+        if (k != "m" && k != "ef_construction") {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "unrecognized HNSW index option \"{}\"",
+                                opt_key_raw);
+        }
+
+        int64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(
+            opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+        if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size()) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid integer value \"{}\" for HNSW option "
+                                "\"{}\"",
+                                opt_val, opt_key_raw);
+        }
+        if (k == "m") {
+          if (parsed < 2 || parsed > 100) {
+            return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                  "HNSW option \"m\" must be between 2 and 100 "
+                                  "(got {})",
+                                  parsed);
+          }
+          spec.m = static_cast<uint16_t>(parsed);
+        } else {
+          if (parsed < 4 || parsed > 1000) {
+            return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                  "HNSW option \"ef_construction\" must be "
+                                  "between 4 and 1000 (got {})",
+                                  parsed);
+          }
+          spec.ef_construction = static_cast<uint16_t>(parsed);
+        }
+      }
+
+      req.am_spec = std::make_shared<HnswIndexSpec>(spec);
+      break;
+    }
+
+    case IndexAccessMethod::BM25: {
+      for (size_t i = 0; i < stmt.columns.size(); ++i) {
+        const ColumnDef& target_col =
+            table->columns[req.key_columns[i].col_idx];
+        if (target_col.type.id != TypeId::TEXT) {
+          return Status::Errorf(
+              SqlState::DATATYPE_MISMATCH,
+              "BM25 index requires TEXT or VARCHAR columns (column \"{}\" has "
+              "type {})",
+              target_col.name, target_col.type.Name());
+        }
+      }
+
+      Bm25IndexSpec spec;
+      spec.field_weights.assign(stmt.columns.size(), 1.0f);
+
+      for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+        std::string k = opt_key_raw;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        if (k == "tokenizer") {
+          if (!ParseTextTokenizerKind(opt_val, &spec.tokenizer)) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for BM25 option \"tokenizer\" "
+                "(expected standard, english, simple, or jieba)",
+                opt_val);
+          }
+          continue;
+        }
+
+        if (k == "k1" || k == "b") {
+          double parsed = 0.0;
+          const auto [ptr, ec] = std::from_chars(
+              opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+          if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size() ||
+              !std::isfinite(parsed)) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid floating-point value \"{}\" for BM25 option \"{}\"",
+                opt_val, opt_key_raw);
+          }
+          if (k == "k1") {
+            if (parsed < 0.0 || parsed > 10.0) {
+              return Status::Errorf(
+                  SqlState::INVALID_PARAMETER_VALUE,
+                  "BM25 option \"k1\" must be between 0.0 and 10.0 (got {})",
+                  opt_val);
+            }
+            spec.k1 = static_cast<float>(parsed);
+          } else {
+            if (parsed < 0.0 || parsed > 1.0) {
+              return Status::Errorf(
+                  SqlState::INVALID_PARAMETER_VALUE,
+                  "BM25 option \"b\" must be between 0.0 and 1.0 (got {})",
+                  opt_val);
+            }
+            spec.b = static_cast<float>(parsed);
+          }
+          continue;
+        }
+
+        if (k == "weights") {
+          std::vector<float> parsed_weights;
+          size_t pos = 0;
+          while (pos <= opt_val.size()) {
+            const size_t comma = opt_val.find(',', pos);
+            std::string_view token =
+                (comma == std::string::npos)
+                    ? std::string_view(opt_val).substr(pos)
+                    : std::string_view(opt_val).substr(pos, comma - pos);
+            while (!token.empty() && std::isspace(static_cast<unsigned char>(
+                                         token.front())) != 0) {
+              token.remove_prefix(1);
+            }
+            while (!token.empty() && std::isspace(static_cast<unsigned char>(
+                                         token.back())) != 0) {
+              token.remove_suffix(1);
+            }
+            double w = 0.0;
+            const auto [ptr, ec] =
+                std::from_chars(token.data(), token.data() + token.size(), w);
+            const float wf = static_cast<float>(w);
+            if (token.empty() || ec != std::errc{} ||
+                ptr != token.data() + token.size() || !std::isfinite(w) ||
+                w <= 0.0 || w > 100.0 || !std::isfinite(wf) || !(wf > 0.0f) ||
+                wf > 100.0f) {
+              return Status::Errorf(
+                  SqlState::INVALID_PARAMETER_VALUE,
+                  "invalid weight \"{}\" in BM25 option \"weights\" "
+                  "(must be in (0.0, 100.0])",
+                  token);
+            }
+            parsed_weights.push_back(wf);
+            if (comma == std::string::npos) {
+              break;
+            }
+            pos = comma + 1;
+          }
+          if (parsed_weights.size() != stmt.columns.size()) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "BM25 option \"weights\" count ({}) must match indexed column "
+                "count ({})",
+                parsed_weights.size(), stmt.columns.size());
+          }
+          spec.field_weights = std::move(parsed_weights);
+          continue;
+        }
+
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized BM25 index option \"{}\"",
+                              opt_key_raw);
+      }
+
+      // Tokenizer plan invariance: forbid two BM25 indexes on the exact same
+      // ordered column list with conflicting tokenizers so non-BM25 fallback
+      // plans (`SeqScan`, `B-Tree + Filter`) always agree identically with
+      // `Bm25IndexScan`.
+      for (const IndexCatalogEntry& existing : table->indexes) {
+        const Bm25IndexSpec* existing_spec = existing.SpecAs<Bm25IndexSpec>();
+        if (existing_spec == nullptr ||
+            existing.key_columns != req.key_columns) {
+          continue;
+        }
+        if (existing_spec->tokenizer != spec.tokenizer) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot create BM25 index \"{}\" with tokenizer '{}' because "
+              "existing BM25 index \"{}\" on the same column list uses "
+              "tokenizer '{}'",
+              stmt.index_name, TextTokenizerName(spec.tokenizer),
+              existing.index_name, TextTokenizerName(existing_spec->tokenizer));
+        }
+      }
+
+      req.am_spec = std::make_shared<Bm25IndexSpec>(std::move(spec));
+      break;
+    }
+
+    case IndexAccessMethod::TRIGRAM: {
+      const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];
+      if (target_col.type.id != TypeId::TEXT) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "trigram index requires a TEXT or VARCHAR column (column \"{}\" "
+            "has type {})",
+            target_col.name, target_col.type.Name());
+      }
+
+      TrigramIndexSpec spec;
+      bool cjk_bigram_specified = false;
+      bool cjk_bigram_val = true;
+
+      for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+        std::string k = opt_key_raw;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        if (k == "gram_size") {
+          int64_t parsed = 0;
+          const auto [ptr, ec] = std::from_chars(
+              opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+          if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size() ||
+              (parsed != 2 && parsed != 3)) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "trigram option \"gram_size\" must be 2 or 3 (got \"{}\")",
+                opt_val);
+          }
+          spec.gram_size = static_cast<uint8_t>(parsed);
+          continue;
+        }
+
+        if (k == "cjk_bigram") {
+          std::string v = opt_val;
+          std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+          });
+          if (v == "true" || v == "on" || v == "1" || v == "t" || v == "yes") {
+            cjk_bigram_val = true;
+          } else if (v == "false" || v == "off" || v == "0" || v == "f" ||
+                     v == "no") {
+            cjk_bigram_val = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid boolean value \"{}\" for trigram option "
+                "\"cjk_bigram\"",
+                opt_val);
+          }
+          cjk_bigram_specified = true;
+          continue;
+        }
+
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized trigram index option \"{}\"",
+                              opt_key_raw);
+      }
+
+      if (spec.gram_size == 2u) {
+        if (cjk_bigram_specified && cjk_bigram_val) {
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "trigram option \"cjk_bigram\" is redundant when gram_size = 2");
+        }
+        spec.cjk_bigram = false;
+      } else {
+        spec.cjk_bigram = cjk_bigram_specified ? cjk_bigram_val : true;
+      }
+
+      req.am_spec = std::make_shared<TrigramIndexSpec>(spec);
+      break;
+    }
+  }
+
+  return std::make_unique<BoundCreateIndex>(std::move(req));
+}
+
+Result<std::unique_ptr<BoundStatement>> BindDropIndex(
+    const ast::DropIndexStmt& stmt, const CatalogView& catalog) {
+  if (stmt.index_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
+  }
+  if (stmt.schema_name == "pg_catalog") {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot drop system catalog index \"pg_catalog." +
+                             stmt.index_name + "\"");
+  }
+
+  std::string schema = stmt.schema_name;
+  if (schema.empty()) {
+    if (auto idx_res = catalog.ResolveIndex("", stmt.index_name);
+        idx_res.ok()) {
+      schema = idx_res.value().schema_name;
+    } else {
+      schema = std::string(Catalog::kDefaultSchema);
+    }
+  }
+  return std::make_unique<BoundDropIndex>(std::move(schema), stmt.index_name,
+                                          stmt.if_exists, stmt.cascade);
+}
+
+}  // namespace rocksql::binder_detail
