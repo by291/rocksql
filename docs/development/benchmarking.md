@@ -1,14 +1,19 @@
-# RockSQL Benchmarking and Profiling
+# Benchmarking Architecture
 
-RockSQL includes a local, three-layer benchmarking, noise-aware regression diffing, and native CPU/operator profiling framework rooted under [`benchmarks/`](../benchmarks/README.md). It is designed for longitudinal commit-to-commit regression tracking, internal architectural comparisons (`ROW_ROCKSDB` vs. `COLUMNAR_PAX`, `READ COMMITTED` vs. `SERIALIZABLE` SSI, TCP vs. Unix Domain Sockets, sync vs. async WAL), and repeatable hotspot discovery across C++ micro-kernels, embedded SQL/HTAP workloads, and live PostgreSQL v3 wire concurrency.
+RockSQL includes a local, three-layer benchmarking and noise-aware regression diffing framework rooted under [`benchmarks/`](../../benchmarks/README.md). It is designed for longitudinal commit-to-commit regression tracking and internal architectural comparisons (`ROW_ROCKSDB` vs. `COLUMNAR_PAX`, `READ COMMITTED` vs. `SERIALIZABLE` SSI, TCP vs. Unix Domain Sockets, sync vs. async WAL) across C++ micro-kernels, embedded SQL/HTAP workloads, and live PostgreSQL v3 wire concurrency.
 
-See also: [System Architecture](architecture.md), [Development and Conventions](development-and-conventions.md), [Operations and Observability](operations-and-observability.md), [Server and Wire Protocol](server-and-wire-protocol.md), [Benchmarks Quickstart](../benchmarks/README.md).
+Related documentation:
+- [CPU & Query Profiling](./profiling.md)
+- [Build System & Testing](./testing.md)
+- [Benchmarks Quickstart Cookbook](../../benchmarks/README.md)
+- [Wire Protocol](../server/wire-protocol.md)
+- [SQL Reference](../query/sql-reference.md)
 
 ---
 
 ## 1. Three-Layer Benchmark Architecture
 
-All three layers are orchestrated by a single zero-dependency Python 3 CLI (`benchmarks/bench.py`) that normalizes Google Benchmark JSON, embedded C++ Macro JSON, and live `pgbench`/`psycopg3` outputs into one unified Schema v1 document for baseline comparison and profiling.
+All three layers are orchestrated by a single zero-dependency Python 3 CLI (`benchmarks/bench.py`) that normalizes Google Benchmark JSON, embedded C++ Macro JSON, and live `pgbench`/`psycopg3` outputs into one unified Schema v1 document for baseline comparison.
 
 ```text
                         ┌──────────────────────────────────────────────┐
@@ -25,9 +30,8 @@ All three layers are orchestrated by a single zero-dependency Python 3 CLI (`ben
  │ • storage_runtime   │           │ • Embedded Database   │          │ • Live rocksql-server │
  │ • columnar_exec     │           │   + Session + MLFQ    │          │ • TCP (--port 0) &    │
  │ • txn_engine        │           │ • OLTP / OLAP / HTAP  │          │   UDS (/tmp/rsql_*)   │
- │ • vector_hnsw       │           │ • External .sql files │          │ • pgbench + psycopg3  │
- │ • bm25_search       │           │                       │          │                       │
- │ (5 DAG binaries)    │           │                       │          │                       │
+ │ + standalone sidecar│           │ • External .sql files │          │ • pgbench + psycopg3  │
+ │   vector_hnsw/bm25  │           │                       │          │                       │
  └──────────┬──────────┘           └───────────┬───────────┘          └───────────┬───────────┘
             │                                  │                                  │
             └──────────────────────────────────┼──────────────────────────────────┘
@@ -61,8 +65,8 @@ benchmarks/
 │   ├── bench_storage_runtime.cpp      # RowCodec, KeyCodec, TupleDataCollection, SwissTable
 │   ├── bench_columnar_exec.cpp        # PaxCodec matrix, PaxSegment scans, VectorExpr kernels
 │   ├── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
-│   ├── bench_vector_hnsw.cpp          # HNSW graph build/search & FP16/SQ8/BQ quantized kernels
-│   └── bench_bm25_search.cpp          # BM25/BM25F segment postings, WAND & Jieba tokenization
+│   ├── bench_vector_hnsw.cpp          # SIMD distance, HNSW build/search & 3-way hybrid SQL
+│   └── bench_bm25_search.cpp          # Tokenizers, BM25 segment build, WAND & Hybrid RRF SQL
 ├── macro/                             # Layer 2: Embedded C++ SQL & HTAP harness
 │   ├── main.cpp                       # CLI11 entrypoint, signal handling, summary & JSON output
 │   ├── macro_harness.hpp/.cpp         # Timing, warmup, percentiles, EXPLAIN parser, guardrails
@@ -85,7 +89,7 @@ benchmarks/
 
 ---
 
-## 2. Build System & CMake Integration
+## 2. Build System & CMake Targets
 
 Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD_BENCHMARKS` (`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`):
 
@@ -93,27 +97,25 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 - **Preset Matrix**:
   - `bench` preset (`build-bench/`): `RelWithDebInfo` with `CMAKE_CXX_FLAGS="-O3 -g -fno-omit-frame-pointer"` and `ROCKSQL_BUILD_BENCHMARKS=ON`. Frame pointers (`-fno-omit-frame-pointer`) and DWARF debug info (`-g`) guarantee accurate stack unwinding in macOS `/usr/bin/sample` and Linux `perf` without sacrificing `-O3` peak codegen.
   - `default` preset (`build/`): `ROCKSQL_BUILD_BENCHMARKS=ON` (`-O2 -g`). When `--preset` is omitted and `build-bench/` has not been built yet, `bench.py` falls back to `build/` with a warning (or pass `--build` to configure and compile `build-bench/` automatically).
-  - `asan-ubsan` (`build-asan/`) and `tsan` (`build-tsan/`): Explicitly set `ROCKSQL_BUILD_BENCHMARKS=OFF` to keep sanitizer loops fast and prevent ABI/instrumentation mismatches against prebuilt vcpkg `libbenchmark.a`.
-- **Targets & Compile Isolation**:
-  - Six benchmark executables (`5` micro + `1` macro) plus the `rocksql_benchmarks` convenience meta-target (which also depends on `rocksql-server` for Layer 3 Wire):
+  - `asan-ubsan` (`build-asan/`) and `tsan` (`build-tsan/`): Explicitly set `ROCKSQL_BUILD_BENCHMARKS=OFF` to keep sanitizer loops fast and avoid ABI mismatches against prebuilt vcpkg `libbenchmark.a`.
 
-| Target | Source(s) | Link Boundary | Extra Definitions / Notes |
+| Target | Source(s) | Link Boundary | Orchestration / Notes |
 | :--- | :--- | :--- | :--- |
-| `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Fast leaf rebuilds; `-Wall -Wextra -Wpedantic` |
-| `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/columnar/` + vectorized exprs |
-| `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Embedded engine, lock/txn/cache hot paths |
-| `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/vector_index/` HNSW & quantization |
-| `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/text/` + `src/text_index/` BM25 |
-| `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Defines `ROCKSQL_BENCH_SQL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro/sql"` |
-| `rocksql_benchmarks` | Custom meta-target | Depends on core benchmark binaries + `rocksql-server` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j` |
+| `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Fast leaf rebuilds. |
+| `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Covers `src/columnar/` + vectorized exprs. |
+| `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Lock/txn/PointExecutor/PlanCache. |
+| `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded 3-way SQL benchmark (built and run directly). |
+| `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded Hybrid RRF SQL benchmark (built and run directly). |
+| `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Layer 2 (`bench.py` + `rocksql_benchmarks`). Defines `ROCKSQL_BENCH_SQL_DIR`. |
+| `rocksql_benchmarks` | Custom meta-target | Depends on `rocksql-server`, the 3 core micro binaries, and `rocksql_bench_macro` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j`. |
 
-- **Zero Test or DAG Pollution**: None of the benchmark binaries are registered with `add_test()` / `ctest`. Because all benchmark code lives strictly under `benchmarks/` outside `src/`, `python3 scripts/check_layer_deps.py` remains completely unaffected (0 SCCs, 0 public-header isolation regressions).
+- **Zero Test or DAG Pollution**: None of the benchmark binaries are registered with `add_test()` / `ctest`. Because all benchmark code lives strictly under `benchmarks/` outside `src/`, `python3 scripts/check_layer_deps.py` stays unaffected.
 
 ---
 
 ## 3. Layer 1: Microbenchmarks (Google Benchmark)
 
-Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across layer-isolated binaries aligned to RockSQL's 6-library / 18-module acyclic DAG so optimizing a leaf codec does not require relinking `rocksql_server`.
+Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google Benchmark (`<benchmark/benchmark.h>`), partitioned across layer-isolated binaries so optimizing a leaf codec does not require relinking `rocksql_server`.
 
 ### Curated Microbenchmark Matrix
 
@@ -130,10 +132,12 @@ Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google 
 | `rocksql_bench_txn_engine` | `LockManager` | `LockManagerFixture/WeakMdlAndRowLock` (`Threads(1)`, `Threads(4)`, `Threads(8)`) |
 | `rocksql_bench_txn_engine` | `PointExecutor` | `PointExecutorFixture/PkLookupFastPath` vs. `PointExecutorFixture/PkLookupPipeline` (warm in-memory RocksDB block cache) |
 | `rocksql_bench_txn_engine` | `PlanCache` / `Optimizer` | `PlanCacheJoinFixture/PreparedHit` vs. `PlanCacheJoinFixture/ColdJoinPlan` |
+| `rocksql_bench_vector_hnsw` | Vector / HNSW | `BM_SimdL2`, `BM_SimdCosine`, `BM_SimdIp` (`dim=128, 768`), `HnswBuild/*`, `HnswSearchEf/*` (`ef_search` sweep + `recall_at_10`), `SqlThreeWayHybrid/*` (`100%`, `10%`, `1%`, `0.1%` selectivity) |
+| `rocksql_bench_bm25_search` | Full-Text / Hybrid | `BM_TokenizerStandard`, `BM_TokenizerEnglish`, `BM_Bm25SegmentBuild`, `BM_Bm25BlockMaxWandTopK` (with `wand_skip_rate`), `BM_SqlBm25TopK`, `BM_SqlHybridRrf` |
 
 ### Invocation Flags & Steady-State Discipline
 
-`bench.py` drives each Layer 1 binary with standardized statistical repetition flags:
+`bench.py` drives the three core Layer 1 binaries with standardized statistical repetition flags:
 
 ```text
 <binary> --benchmark_format=json --benchmark_out=<tmp.json> \
@@ -145,13 +149,13 @@ Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google 
 - **Steady-state scratch & barrier discipline**:
   - Deterministic input buffers are built strictly outside `for (auto _ : state)`.
   - Hot loops guard outputs with `benchmark::DoNotOptimize(...)` / `benchmark::ClobberMemory()` and publish throughput via `state.SetItemsProcessed(...)` and `state.SetBytesProcessed(...)`.
-  - In `benchmarks/micro/bench_columnar_exec.cpp`, `BM_PaxCodec_Decode` and `PaxSegmentFixture/{FullScan,ZoneMapPruned,LateMaterialize}` allocate a persistent `PaxDecodeScratch` outside the timed loop (reusing `zstd_dctx`, `raw_io_buf`, `decompressed_buf`, and `dict_views_buf`), and `LateMaterialize` hoists `SelectionVector sel` outside the Mini-Block loop so micro numbers match steady-state `ColumnarScanSession` execution rather than cold scratch allocation.
+  - In `benchmarks/micro/bench_columnar_exec.cpp`, `PaxCodec` decode and `PaxSegmentFixture/{FullScan,ZoneMapPruned,LateMaterialize}` allocate a persistent `PaxDecodeScratch` outside the timed loop (reusing `zstd_dctx`, `raw_io_buf`, `decompressed_buf`, and `dict_views_buf`), and `LateMaterialize` hoists `SelectionVector sel` outside the Mini-Block loop so micro numbers match steady-state `ColumnarScanSession` execution.
 
 ---
 
 ## 4. Layer 2: Macro Engine Benchmarks (`rocksql_bench_macro`)
 
-`rocksql_bench_macro` embeds `Database`, `Session`, `RootMemoryPool`, `ColumnarManager`, and `CooperativeScheduler` directly in-process. This eliminates network jitter, enables direct internal telemetry inspection (`pax_bytes`, `storage_read_bytes`, `spill_bytes`, `peak_mem_bytes`, `QueryCurrentBytes()`), and produces clean single-process CPU profiles.
+`rocksql_bench_macro` embeds `Database`, `Session`, `RootMemoryPool`, `ColumnarManager`, and `CooperativeScheduler` directly in-process, eliminating network jitter and exposing internal telemetry (`pax_bytes`, `storage_read_bytes`, `spill_bytes`, `peak_mem_bytes`, `QueryCurrentBytes()`).
 
 ### CLI Contract (`rocksql_bench_macro`)
 
@@ -187,12 +191,12 @@ Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google 
 
 Measures throughput (`ops_per_sec`, higher is better) alongside `p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `error_count`, and `block_cache_hit_ratio`:
 
-- **`oltp/pk_point_select_1t`, `_4t`, `_8t`**: Prepared primary-key point lookups exercising zero-pipeline `PointExecutor` and `PlanCacheManager`.
+- **`oltp/pk_point_select_1t`, `_4t`, `_8t`**: Prepared PK lookups exercising zero-pipeline `PointExecutor` and `PlanCacheManager`.
 - **`oltp/secondary_index_range_4t`**: Selective range scans over a secondary index across 4 concurrent sessions.
-- **`oltp/pk_update_sync_wal_1t`, `_8t`**: Durable `sync_wal = true` primary-key updates exercising the 3-stage Leader-Follower WAL group commit pipeline.
-- **`oltp/pk_update_async_wal_8t`**: `sync_wal = false` primary-key updates isolating MVCC, lock manager, and memtable CPU cost from storage `fsync`.
+- **`oltp/pk_update_sync_wal_1t`, `_8t`**: Durable `sync_wal = true` PK updates exercising the 3-stage Leader-Follower WAL group commit pipeline.
+- **`oltp/pk_update_async_wal_8t`**: `sync_wal = false` PK updates isolating MVCC, lock manager, and memtable CPU cost from storage `fsync`.
 - **`oltp/txn_transfer_rc_4t` & `oltp/txn_transfer_ssi_4t`**: Multi-statement `BEGIN; SELECT; UPDATE; UPDATE; COMMIT;` balance transfers comparing `READ COMMITTED` against `SERIALIZABLE` SSI.
-- **Disjoint Stripe Contention Model**: Multi-threaded write and transfer cases partition account IDs into strictly disjoint per-thread stripes (`thread_id * stride + local_id`) and lock/update source/destination pairs in canonical ascending ID order. This enforces `error_count == 0` with zero `40001` (serialization failure) or `40P01` (deadlock) retry jitter, cleanly isolating RC vs. SSI `SIREAD` tracking and commit-validation CPU cost.
+- **Disjoint Stripe Contention Model**: Multi-threaded write and transfer cases partition account IDs into strictly disjoint per-thread stripes (`thread_id * stride + local_id`) and lock/update source/destination pairs in canonical ascending ID order. This enforces `error_count == 0` with zero `40001` or `40P01` retry jitter, cleanly isolating RC vs. SSI `SIREAD` tracking and commit-validation CPU cost.
 
 ### OLAP Suite (`benchmarks/macro/workload_olap.cpp`, `benchmarks/macro/sql/`)
 
@@ -200,14 +204,14 @@ OLAP queries live in standalone `.sql` files discovered dynamically at runtime (
 
 | Category | Directory & Files | Queries & Analytical Coverage |
 | :--- | :--- | :--- |
-| **TPC-H (9 queries)** | `benchmarks/macro/sql/tpch/` | `tpch_q01` (full scan + arithmetic + multi-agg), `tpch_q03` (3-way join + filter + TopN), `tpch_q04` (correlated `EXISTS` semi-join), `tpch_q05` (5-way DPhyp join), `tpch_q06` (selective range ZoneMap pruning), `tpch_q10` (4-way join + string/numeric agg + TopN), `tpch_q17` (correlated scalar subquery decorrelation), `tpch_q18` (large hash agg + `HAVING` + join), `tpch_window_topn` (`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` / `PartitionedTopN`) |
+| **TPC-H (9 queries)** | `benchmarks/macro/sql/tpch/` | `tpch_q01` (full scan + multi-agg), `tpch_q03` (3-way join + TopN), `tpch_q04` (correlated `EXISTS` semi-join), `tpch_q05` (5-way DPhyp join), `tpch_q06` (selective ZoneMap pruning), `tpch_q10` (4-way join + string/numeric agg + TopN), `tpch_q17` (correlated scalar subquery decorrelation), `tpch_q18` (large hash agg + `HAVING` + join), `tpch_window_topn` (`ROW_NUMBER()` / `PartitionedTopN`) |
 | **Wide Table (2 queries)** | `benchmarks/macro/sql/wide_table/` | `wide_selective_agg`, `wide_full_narrow_agg` over a 50-column table (4 narrow + 46 `TEXT`), measuring PAX late-materialization speedup and `storage_read_bytes` vs. `pax_bytes` I/O reduction |
 | **Spill (2 queries)** | `benchmarks/macro/sql/spill/` | `spill_hash_agg`, `spill_external_sort` executed under `SET work_mem = '2MB'`, measuring `median_ms`, `spill_bytes`, and `peak_mem_bytes` |
 
 **Parity & Dialect Invariants**:
 - All OLAP tables are created `WITH (columnar_replica = on, columnar_compression = 'zstd')` and flushed/analyzed via `VACUUM` + `ANALYZE` prior to timed execution.
 - When `--storage both` (default), every query executes under both `SET enable_columnar_scan = off` (`olap/<stem>/row`) and `SET enable_columnar_scan = on` (`olap/<stem>/columnar`) and enforces deterministic row-count and result-checksum parity (`parity_failed > 0` fails the run with non-zero exit code).
-- External `.sql` queries use standard RockSQL-supported PostgreSQL 16 syntax (see [SQL Reference](sql-reference.md)): avoid `NATURAL JOIN`, `SELECT DISTINCT ON`, `CREATE TABLE ... PARTITION BY`, and `COPY`, and include an explicit `ORDER BY` on multi-row outputs so Row vs. Columnar parity hashing is deterministic.
+- External `.sql` queries use standard RockSQL-supported PostgreSQL 16 syntax (see [SQL Reference](../query/sql-reference.md)): avoid `NATURAL JOIN`, `SELECT DISTINCT ON`, and `CREATE TABLE ... PARTITION BY`, and include an explicit `ORDER BY` on multi-row outputs so parity hashing is deterministic.
 
 ### HTAP Mixed Isolation Suite (`benchmarks/macro/workload_htap.cpp`)
 
@@ -246,17 +250,17 @@ Layer 3 measures end-to-end PostgreSQL v3 wire framing, Multi-Reactor `PgServer`
 
 ### Orchestration Invariants (`benchmarks/lib/wire_runner.py`)
 
-1. **Ephemeral Server Startup**: Launches `rocksql-server` on `--host 127.0.0.1 --port 0` (OS-assigned ephemeral port) with a non-blocking background stderr reader waiting for the structured `server_started ... port=<N>` line, ensuring zero port collisions and guaranteed `SIGTERM` teardown in `finally`.
-2. **Bypassing `pgbench -i`**: RockSQL does not support PostgreSQL `CREATE TABLE ... WITH (fillfactor=...)` storage parameters used by `pgbench -i`, so `pgbench -i` is never used. Instead, `wire_runner.py` initializes `wire_accounts` via standard SQL (`benchmarks/wire/init_oltp.sql`: `CREATE TABLE` + `INSERT INTO ... SELECT ... FROM generate_series(...)` + `ANALYZE`, guarded by `.wire_bench_fingerprint` for `--reuse-data`) and invokes `pgbench -n -f <script.sql>` (custom script mode, no auto-vacuum). If `pgbench` is absent from `PATH` and `/opt/homebrew/bin`, `pgbench_*` cases are skipped cleanly with an install hint while `wire/streaming_fetch_100k` still runs.
-3. **Explicit `READ COMMITTED` & `:client_id` Striping**: Because RockSQL defaults to `REPEATABLE READ`, `benchmarks/wire/pgbench_oltp_rw.sql` begins every transaction with `BEGIN ISOLATION LEVEL READ COMMITTED;` (matching PostgreSQL's native `pgbench` default) and partitions updates across disjoint `:client_id` stripes with canonical ID ordering to maintain zero `40001`/`40P01` retries.
-4. **Two-Pass WAL Strategy**: Pass 1 runs all async TCP, UDS, and streaming cases against `--sync-wal false` so macOS APFS `F_FULLFSYNC` latency does not mask wire-layer or reactor regressions. Pass 2 cleanly stops and reopens `rocksql-server` once against the **same preloaded data directory** with `--sync-wal true` (~100 ms reopen) to capture durable TCP group-commit TPS in `wire/pgbench_oltp_rw_sync_c16`.
-5. **Short `/tmp/rsql_uds_*` UDS Path**: On macOS, `sizeof(sockaddr_un::sun_path)` is strictly 104 bytes (108 on Linux). Whenever any UDS case is selected, `wire_runner.py` allocates a short directory via `tempfile.mkdtemp(prefix="rsql_uds_")` (~20 chars) passed as `--unix-socket-dir <uds_dir>` so `<uds_dir>/.s.PGSQL.<port>` never overflows `sun_path` (passing `--unix-socket-dir ""` when no UDS case is selected), and removes it in `finally`.
-6. **`pgbench -j` Thread Scaling at `c32`**: Client worker threads scale as `min(case.clients, max(4, min(8, cpu_count)))` in `full` mode (bounded in `safe` mode) so `pgbench` client threads do not artificially bottleneck Multi-Reactor `PgServer` scaling at `c32`.
-7. **`psycopg3` `%t` Text Binding**: Because RockSQL implements PG v3 text wire format (`format = 0`), `benchmarks/wire/streaming_bench.py` binds parameters explicitly with `%t` (`PyFormat.TEXT`) when measuring `wire/streaming_fetch_100k` sustained serialization throughput (`100K` rows × 2/3/5 runs by scale).
+1. **Ephemeral Server Startup**: Launches `rocksql-server` on `--host 127.0.0.1 --port 0` with a non-blocking background stderr reader waiting for `server_started ... port=<N>`, guaranteeing zero port collisions and `SIGTERM` teardown in `finally`.
+2. **Bypassing `pgbench -i`**: RockSQL does not support PostgreSQL `CREATE TABLE ... WITH (fillfactor=...)` used by `pgbench -i`. Instead, `wire_runner.py` initializes `wire_accounts` via `benchmarks/wire/init_oltp.sql` (guarded by `.wire_bench_fingerprint` for `--reuse-data`) and invokes `pgbench -n -f <script.sql>`. If `pgbench` is absent from `PATH` and `/opt/homebrew/bin`, `pgbench_*` cases are skipped cleanly while `wire/streaming_fetch_100k` still runs.
+3. **Explicit `READ COMMITTED` & `:client_id` Striping**: Because RockSQL defaults to `REPEATABLE READ`, `benchmarks/wire/pgbench_oltp_rw.sql` starts each transaction with `BEGIN ISOLATION LEVEL READ COMMITTED;` and partitions updates across disjoint `:client_id` stripes with canonical ID ordering to maintain zero `40001`/`40P01` retries.
+4. **Two-Pass WAL Strategy**: Pass 1 runs all async TCP, UDS, and streaming cases with `--sync-wal false` so macOS APFS `F_FULLFSYNC` latency does not mask wire/reactor regressions. Pass 2 cleanly reopens `rocksql-server` once against the same preloaded data directory with `--sync-wal true` (~100 ms reopen) for `wire/pgbench_oltp_rw_sync_c16`.
+5. **Short `/tmp/rsql_uds_*` UDS Path**: On macOS, `sizeof(sockaddr_un::sun_path)` is 104 bytes (108 on Linux). For UDS runs, `wire_runner.py` allocates a short directory via `tempfile.mkdtemp(prefix="rsql_uds_")` passed as `--unix-socket-dir <uds_dir>` (or `""` when no UDS case is selected) and removes it in `finally`.
+6. **`pgbench -j` Thread Scaling at `c32`**: Client worker threads scale as `min(case.clients, max(4, min(8, cpu_count)))` in `full` mode (bounded in `safe` mode) so `pgbench` does not artificially bottleneck Multi-Reactor `PgServer` scaling.
+7. **`psycopg3` `%t` Text Binding**: `benchmarks/wire/streaming_bench.py` binds parameters explicitly with `%t` (`PyFormat.TEXT`) when measuring `wire/streaming_fetch_100k` (`100K` rows × 2/3/5 runs by scale).
 
 ---
 
-## 6. Unified JSON Schema v1, Regression Diffing, & Native Profiling
+## 6. Unified JSON Schema v1 & Noise-Aware Regression Diffing
 
 ### Unified JSON Schema v1 (`benchmarks/lib/schema.py`)
 
@@ -305,64 +309,51 @@ Every `bench.py run` writes a self-contained artifact to `benchmarks/results/<YY
 }
 ```
 
-For Google Benchmark Micro entries, `adapt_google_benchmark()` extracts the `aggregate_name == "median"`, `"mean"`, `"stddev"`, and `"cv"` records produced by `--benchmark_repetitions`, normalizes timing units, and copies `bytes_per_second`, `items_per_second`, and custom counters into `counters`.
+For Google Benchmark Micro entries, `adapt_google_benchmark()` extracts the `median`, `mean`, `stddev`, and `cv` aggregate records produced by `--benchmark_repetitions`, normalizes timing units, and copies `bytes_per_second`, `items_per_second`, and custom counters into `counters`.
 
 ### `bench.py` Subcommand Reference
 
 | Subcommand | Key Flags | Behavior |
 | :--- | :--- | :--- |
-| `run` | `--suite`, `--scale`, `--filter`, `--preset`, `--build`, `--repeat`, `--reuse-data`, `--explain`/`--no-explain`, `--safe`, `--resource-profile`, `--max-cores`, `--max-memory-mb`, `--timeout`, `--min-free-disk-gb`, `--save <NAME>`, `--compare <REF>` | Runs selected layers, saves Schema v1 JSON to `benchmarks/results/`, optionally promotes to a named baseline and prints an immediate diff |
-| `list` | — | Lists named baselines in `benchmarks/baselines/` and recent runs in `benchmarks/results/` with timestamp, git SHA, scale, and benchmark count |
-| `save-baseline` | `<name> [ref]` (default `ref = latest`) | Copies a resolved run (`latest`, `prev`, baseline name, or JSON path) to `benchmarks/baselines/<name>.json` |
-| `compare` | `<base> <cand> [--threshold 5.0] [--noise-cv 10.0] [--filter <regex>] [--markdown <file>] [--fail-on-regression]` | Noise-aware directional diff with ANSI terminal table, optional GFM Markdown export, and exit code `1` on regression when `--fail-on-regression` is set |
-| `profile` | `<micro\|macro\|wire> <filter> [--duration 5] [--scale standard] [--preset bench]` | Runs operator `EXPLAIN` (Macro) or `pgbench` TPS summary (Wire) plus steady-state OS CPU sampling (`sample` / `perf`) |
-| `clean` | `[--all]` | Removes `.tmp_*` scratch dirs and `.data_cache/`; `--all` also deletes historical run JSONs and `profiles/` (never touches `benchmarks/baselines/`) |
+| `run` | `--suite`, `--scale`, `--filter`, `--preset`, `--build`, `--repeat`, `--reuse-data`, `--explain`/`--no-explain`, `--safe`, `--resource-profile`, `--max-cores`, `--max-memory-mb`, `--timeout`, `--min-free-disk-gb`, `--save <NAME>`, `--compare <REF>` | Runs selected layers, saves Schema v1 JSON to `benchmarks/results/`, optionally promotes to a named baseline and prints an immediate diff. |
+| `list` | — | Lists named baselines in `benchmarks/baselines/` and recent runs in `benchmarks/results/`. |
+| `save-baseline` | `<name> [ref]` (default `ref = latest`) | Copies a resolved run (`latest`, `prev`, baseline name, or JSON path) to `benchmarks/baselines/<name>.json`. |
+| `compare` | `<base> <cand> [--threshold 5.0] [--noise-cv 10.0] [--filter <regex>] [--markdown <file>] [--fail-on-regression]` | Noise-aware directional diff with ANSI terminal table, optional GFM Markdown export, and exit code `1` on regression when `--fail-on-regression` is set. |
+| `profile` | `<micro\|macro\|wire> <filter> [--duration 5] [--scale standard] [--preset bench]` | Runs operator `EXPLAIN` (Macro) or `pgbench` TPS summary (Wire) plus steady-state OS CPU sampling (see [CPU & Query Profiling](./profiling.md)). |
+| `clean` | `[--all]` | Removes `.tmp_*` scratch dirs and `.data_cache/`; `--all` also deletes historical run JSONs and `profiles/` (never touches `benchmarks/baselines/`). |
 
 ### Noise-Aware Regression Diffing (`benchmarks/lib/compare.py`)
 
 `compare_runs(base_doc, cand_doc, threshold_pct=5.0, noise_cv_pct=10.0)` guards against noisy false positives and silent I/O regressions:
 
-- **Metadata Comparability Warnings**: Emits prominent header warnings whenever any of `build_preset`, `scale`, `resource_profile`, `cpu_brand`, `os`, `arch`, or `cpu_cores` differ between `<base>` and `<cand>`.
+- **Metadata Comparability Warnings**: Warns prominently whenever any of `build_preset`, `scale`, `resource_profile`, `cpu_brand`, `os`, `arch`, or `cpu_cores` differ between `<base>` and `<cand>`.
 - **4-State Status Classification** (with `delta_pct = ((cand - base) / abs(base)) * 100`):
-  - **`NOISY`**: `base_cv > noise_cv_pct` or `cand_cv > noise_cv_pct` (still prints delta, suppresses false regression alarm).
+  - **`NOISY`**: `base_cv > noise_cv_pct` or `cand_cv > noise_cv_pct` (prints delta without false regression alarm).
   - **`REGRESSION`**: `delta_pct > +threshold_pct` when `lower_is_better == true`, or `delta_pct < -threshold_pct` when `lower_is_better == false`.
   - **`IMPROVEMENT`**: `delta_pct < -threshold_pct` when `lower_is_better == true`, or `delta_pct > +threshold_pct` when `lower_is_better == false`.
   - **`UNCHANGED`**: within `±threshold_pct`.
-- **Secondary Counter Regression Alerts** (appended as inline notes even when primary wall-clock latency looks flat):
+- **Secondary Counter Regression Alerts** (appended even when wall-clock latency looks flat):
   - Resource/I/O counters (`pax_bytes`, `storage_read_bytes`, `spill_bytes`, `peak_mem_bytes`): increase **`> 10%`**, or `spill_bytes` jumping from `0` to `> 0`.
   - Tail-latency / wait counters (`p99_ms`, `p99`, `io_wait_ms`, and `stats.p99` for latency-oriented benchmarks): increase **`> 15%`**.
   - Cache hit ratios (`cache_hit_ratio`, `block_cache_hit_ratio`): drop **`> 0.10`** (10 percentage points).
   - Correctness counter: any increase in `error_count > 0`.
 
-### Native Profiling (`benchmarks/lib/profiler.py`)
-
-`bench.py profile <micro|macro|wire> <filter>` pairs SQL/protocol telemetry with native OS stack sampling (raw traces archived under `benchmarks/results/profiles/<ts>_<slug>.txt`):
-
-- **`profile macro`**: First executes one `--explain --warmup 1 --runs 1 --reuse-data` pass to print the full `EXPLAIN (ANALYZE, BUFFERS)` plan and **Top-5 slowest operators** sorted by wall time, then launches `rocksql_bench_macro --steady-seconds <duration + 2>` and attaches macOS `/usr/bin/sample <pid> <duration> -file <out>` (or Linux `perf record` / `perf report --stdio -n --no-children`) to print the **Top-15 self-sampled hot C++ frames** highlighting `[rocksql]` symbols.
-- **`profile micro`**: Probes the three Layer 1 binaries via `--benchmark_list_tests`, runs the matching binary with `--benchmark_min_time=<duration + 2>s`, and samples the steady-state loop.
-- **`profile wire`**: Resolves the matching `_WireCaseSpec` from `wire_runner.py`, starts `_ManagedWireServer` (with `.data_cache/wire` reuse and a short `/tmp/rsql_uds_*` directory for UDS cases), drives background `pgbench` load for `duration + 2` seconds, waits `1.0s` for steady state, and samples `rocksql-server`'s PID. In addition to `pgbench` TPS/latency and Top-15 `[rocksql]` frames, macOS `/usr/bin/sample` output is parsed for a **top-down per-thread role CPU breakdown**:
-  - Classifies each thread into **`Reactor / io_thread`**, **`Worker / CooperativeScheduler`**, **`rocksdb_bg`**, **`main`**, or **`other`** by inspecting only the thread's **root/entry frames** (within `_ENTRY_FRAME_DEPTH_LIMIT = 8`, distinguishing `PgServer` / `asio::detail::scheduler::run` from `CooperativeScheduler`) rather than leaf frames — preventing worker-thread lambdas calling `asio::post` from being misclassified as reactor threads.
-  - Filters out idle synchronization/wait frames (`__psynch_cvwait`, `kevent`, `mach_msg`, etc.) to report active CPU share per role.
-  - On Linux (`perf`), prints TPS + Top-15 self-sampled frames and gracefully omits the macOS call-graph role table; when neither `sample` nor `perf` is available/permitted, `profile` degrades gracefully while preserving `EXPLAIN (ANALYZE, BUFFERS)` and `pgbench` summaries.
-
 ---
 
 ## 7. Two-Tier Resource Isolation & Safety Guardrails
 
-To preserve unthrottled peak measurements by default while guaranteeing local developer hosts can never hang, swap-storm, fill disk, or leak orphaned servers, safety enforcement is split cleanly into two tiers (`benchmarks/lib/supervisor.py`, `benchmarks/macro/macro_harness.cpp`).
+Safety enforcement is split into two tiers (`benchmarks/lib/supervisor.py`, `benchmarks/macro/macro_harness.cpp`) to preserve unthrottled peak measurements by default while ensuring local developer machines cannot hang, swap-storm, or leak orphaned servers.
 
 ### Tier 1: Always-On Zero-Overhead Safety Nets
 
-These mechanisms add zero overhead to normal throughput or latency and activate strictly on abort, timeout, or runaway resource leaks:
-
 | Mechanism | Enforcement Details | Abort Code / Exit |
 | :--- | :--- | :--- |
-| **Isolated POSIX Process Groups** | Every child (`rocksql_bench_*`, `rocksql-server`, `pgbench`, `sample`, `perf`) spawns with `start_new_session=True`; active PGIDs are tracked in `_ACTIVE_PGIDS` with an `atexit` failsafe. | 0 orphaned processes guaranteed |
-| **Two-Stage `Ctrl-C` / Signal Teardown** | `rocksql_bench_macro` installs async-signal-safe `SIGINT`/`SIGTERM` handlers that flip an atomic stop flag and cancel active `Session` queries immediately. On first `SIGINT`/`SIGTERM`, `supervisor.py` sends `SIGTERM` via `os.killpg()`, waits up to **3 seconds**, then escalates to `SIGKILL` (a second `Ctrl-C` escalates to `SIGKILL` immediately). | `ABORTED_SIGINT` / `ABORTED_SIGTERM` (`128 + sig`) |
+| **Isolated POSIX Process Groups** | Every child (`rocksql_bench_*`, `rocksql-server`, `pgbench`, `sample`, `perf`) spawns with `start_new_session=True`; active PGIDs are tracked in `_ACTIVE_PGIDS` with an `atexit` failsafe. | 0 orphaned processes |
+| **Two-Stage `Ctrl-C` / Signal Teardown** | `rocksql_bench_macro` installs async-signal-safe `SIGINT`/`SIGTERM` handlers that flip an atomic stop flag and cancel active `Session` queries immediately. `supervisor.py` sends `SIGTERM` via `os.killpg()`, waits up to **3 seconds**, then escalates to `SIGKILL` (a second `Ctrl-C` escalates immediately). | `ABORTED_SIGINT` / `ABORTED_SIGTERM` (`128 + sig`) |
 | **Statement & Suite Timeouts** | Macro sessions set runaway `statement_timeout_ms` (`60,000 ms` for `quick`/`standard`, `180,000 ms` for `large`). `supervisor.py` enforces per-process wall-clock limits (`180s` `quick`, `600s` `standard`, `1800s` `large`; overridable via `--timeout`). | `ABORTED_TIMEOUT` |
 | **Pre-Flight Disk Space Check** | Checks `shutil.disk_usage()` before launch and fails fast if free space is `< 5 GiB` (`quick`/`standard`) or `< 10 GiB` (`large`; overridable via `--min-free-disk-gb`). | `ABORTED_LOW_DISK` |
-| **1 Hz Emergency RSS & Scratch Watchdog** | Background 1 Hz poller monitors aggregate process-group RSS (`> 75%` of host physical RAM sustained for 2s) and scratch directory usage (`> 16 GiB` for `quick`/`standard`, `> 32 GiB` for `large`), backed by engine `temp_file_limit_bytes = 8 GiB` (`2 GiB` in `--safe`). | `ABORTED_RSS_LIMIT` / `ABORTED_DISK_LIMIT` |
-| **Unconditional Scratch Cleanup** | Non-reused runs write DB files into `benchmarks/results/.tmp_run_<pid>_*/` managed by `ManagedScratchDir`, unconditionally deleted in `finally` and `atexit`. Reusable `--reuse-data` directories live under `benchmarks/results/.data_cache/` and are wiped anytime via `bench.py clean`. | 100% temp cleanup |
+| **1 Hz Emergency RSS & Scratch Watchdog** | Polls aggregate process-group RSS (`> 75%` host RAM sustained for 2s) and scratch dir usage (`> 16 GiB` `quick`/`standard`, `> 32 GiB` `large`), backed by engine `temp_file_limit_bytes = 8 GiB` (`2 GiB` in `--safe`). | `ABORTED_RSS_LIMIT` / `ABORTED_DISK_LIMIT` |
+| **Unconditional Scratch Cleanup** | Non-reused runs write DB files into `benchmarks/results/.tmp_run_<pid>_*/` managed by `ManagedScratchDir`, unconditionally deleted in `finally` and `atexit`. Reusable `--reuse-data` directories live under `benchmarks/results/.data_cache/`. | 100% temp cleanup |
 
 ### Tier 2: Resource Profiles — `full` (Default) vs. `--safe`
 
@@ -370,22 +361,9 @@ These mechanisms add zero overhead to normal throughput or latency and activate 
 | :--- | :--- | :--- |
 | **Process Scheduling (`nice`)** | `0` (no priority penalty) | `+10` |
 | **Compute Worker Cores (`worker_threads`)** | `0` (auto = full hardware concurrency; `olap_max_cores = 0` auto = `compute_cores / 2`) | `clamp(hw_cores / 2, 2, 8)` (`olap_max_cores` & parallel gather capped to `max(1, safe_cores / 2)`, `rocksdb_max_background_jobs <= min(4, safe_cores)`) |
-| **Memory Budget (`total_memory_budget_bytes`)** | `RAM / 2` (matching standalone `rocksql-server` production default) | `min(2 GiB, RAM / 4)` |
+| **Memory Budget (`total_memory_budget_bytes`)** | `RAM / 2` | `min(2 GiB, RAM / 4)` |
 | **RocksDB Compaction Rate Limit** | `0` (unthrottled) | `200 MiB/s` (`rocksdb_rate_limit_bytes_per_sec`) |
 | **Temp File Spill Ceiling** | `8 GiB` | `2 GiB` |
 | **Diff Comparability** | Recorded as `"resource_profile": "full"` | Recorded as `"resource_profile": "safe"`; `bench.py compare` warns if comparing `full` against `safe` |
 
-Individual overrides (`--max-cores`, `--max-memory-mb`, `--timeout`, `--min-free-disk-gb`) remain available on top of either profile for controlled scaling experiments.
-
----
-
-## 8. Source File Reference
-
-| Subsystem | Source Files |
-| :--- | :--- |
-| **Build & Presets** | `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json` |
-| **CLI & Libraries** | `benchmarks/bench.py`, `benchmarks/lib/schema.py`, `benchmarks/lib/compare.py`, `benchmarks/lib/wire_runner.py`, `benchmarks/lib/profiler.py`, `benchmarks/lib/supervisor.py` |
-| **Layer 1 Micro** | `benchmarks/micro/bench_storage_runtime.cpp`, `benchmarks/micro/bench_columnar_exec.cpp`, `benchmarks/micro/bench_txn_engine.cpp` |
-| **Layer 2 Macro** | `benchmarks/macro/main.cpp`, `benchmarks/macro/macro_harness.{hpp,cpp}`, `benchmarks/macro/workload_{oltp,olap,htap}.cpp`, `benchmarks/macro/sql/{tpch,wide_table,spill}/*.sql` |
-| **Layer 3 Wire** | `benchmarks/wire/init_oltp.sql`, `benchmarks/wire/pgbench_pk_select.sql`, `benchmarks/wire/pgbench_oltp_rw.sql`, `benchmarks/wire/streaming_bench.py` |
-| **Framework Tests & Guide** | `benchmarks/tests/test_schema_and_compare.py`, `benchmarks/tests/test_supervisor_and_wire.py`, `benchmarks/README.md` |
+Individual overrides (`--max-cores`, `--max-memory-mb`, `--timeout`, `--min-free-disk-gb`) remain available on top of either profile.
