@@ -439,8 +439,10 @@ add_library(rocksql_frontend STATIC
   # parser
   src/parser/ast_format.cpp
   src/parser/parse_ddl.cpp
+  src/parser/parse_dml.cpp
   src/parser/parse_expr.cpp
   src/parser/parse_stmt.cpp
+  src/parser/parse_utility.cpp
   # binder
   src/binder/binder.cpp
   src/binder/bind_cte.cpp

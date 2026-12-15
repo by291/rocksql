@@ -7,12 +7,18 @@
 // Declares null-safe `protobuf-c` AST inspection helpers, shared type/relation/
 // cloning routines, and cross-translation-unit parse entry points shared
 // strictly among the parser implementation files in `src/parser/`:
-//   - `parse_expr.cpp` (`TypeName`/`RangeVar` normalization, AST deep cloning,
-//                       `ParseExpr` `node_case` switch dispatch, and all
-//                       scalar / subquery expression converters)
-//   - `parse_stmt.cpp` (`FROM`-clause `ParseTableExpr`, `WITH` CTEs,
-//                       `ParseSelectStmtNode`, DDL/DML/txn/`EXPLAIN`/`VACUUM`/
-//                       `ANALYZE` converters, and public `Parser::Parse`)
+//   - `parse_expr.cpp`    (`TypeName`/`RangeVar` normalization, AST deep
+//                          cloning, `ParseExpr` `node_case` switch dispatch,
+//                          and all scalar / subquery expression converters)
+//   - `parse_stmt.cpp`    (`FROM`-clause `ParseTableExpr`, `WITH` CTEs,
+//                          `VALUES`, `ParseSelectStmtNode`, statement dispatch,
+//                          and public `Parser::Parse` / `Parser::ParseExpr`)
+//   - `parse_dml.cpp`     (`INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and
+//                          `ON CONFLICT` converters)
+//   - `parse_utility.cpp` (transaction, GUC `SET`/`SHOW`, `EXPLAIN`, `VACUUM`,
+//                          `ANALYZE`, `COPY`, and `LISTEN`/`UNLISTEN`/`NOTIFY`)
+//   - `parse_ddl.cpp`     (table, index, sequence, schema, view, type,
+//                          statistics, `ALTER`, `RENAME`, `DROP`, `TRUNCATE`)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/parser/parser.hpp`,
@@ -205,6 +211,53 @@ struct PgQualifiedName {
 // queries).
 [[nodiscard]] Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     const PgQuery__SelectStmt& stmt, bool allow_locking_clause = true);
+
+// Shared `FROM`-clause, `VALUES`, `WITH` CTE, and top-level statement node
+// entry points (defined in `parse_stmt.cpp`, consumed by `parse_dml.cpp` and
+// `parse_utility.cpp`).
+[[nodiscard]] Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(
+    const PgQuery__Node* node);
+[[nodiscard]] Result<std::vector<std::vector<std::unique_ptr<ast::Expr>>>>
+ParseValuesLists(std::span<PgQuery__Node* const> values_lists);
+[[nodiscard]] Status ParseWithClause(const PgQuery__WithClause& with_clause,
+                                     std::vector<ast::CteDef>* out_ctes,
+                                     bool* out_with_recursive);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
+    const PgQuery__Node* node);
+
+// -----------------------------------------------------------------------------
+// DML Statement Converters (defined in parse_dml.cpp)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
+    const PgQuery__InsertStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
+    const PgQuery__UpdateStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
+    const PgQuery__DeleteStmt& stmt);
+
+// -----------------------------------------------------------------------------
+// Transaction & Utility Statement Converters (defined in parse_utility.cpp)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
+    const PgQuery__TransactionStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
+    const PgQuery__VariableSetStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseVariableShowStmt(
+    const PgQuery__VariableShowStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
+    const PgQuery__ExplainStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(
+    const PgQuery__VacuumStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCopyStmt(
+    const PgQuery__CopyStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseListenStmt(
+    const PgQuery__ListenStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseUnlistenStmt(
+    const PgQuery__UnlistenStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseNotifyStmt(
+    const PgQuery__NotifyStmt& stmt);
 
 // -----------------------------------------------------------------------------
 // DDL Statement Converters (defined in parse_ddl.cpp)

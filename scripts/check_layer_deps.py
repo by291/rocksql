@@ -1940,6 +1940,10 @@ def main() -> int:
             re.compile(r"binder/[^/]+\.cpp"),
         ),
         (
+            "parser/parser_internal.hpp",
+            re.compile(r"parser/[^/]+\.cpp"),
+        ),
+        (
             "optimizer/rewrites/decorrelate_internal.hpp",
             re.compile(
                 r"optimizer/rewrites/(?:subquery_extract|"
