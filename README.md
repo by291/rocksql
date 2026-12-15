@@ -21,7 +21,7 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
   - Vectorized `DataChunk` pipelines, SIMD `SwissTable` HashJoin with spill, Radix HashAgg & External Merge Sort, Paged/Spillable Window engine, `PartitionedTopN`, `RangeJoin`/`AsOfJoin`, Runtime Filter pushdown (incl. BKA-INLJ), morsel-driven parallelism, and Adaptive Query Execution (AQE).
   - Zero-copy online `StatsManager`, SST midpoint range sampling `StatsAnalyzer` (Haas-Stokes NDV), multi-column extended statistics (`CREATE STATISTICS`), and background `AUTO-ANALYZE`.
 - **Built-In HTAP Resource Governance**
-  - Hierarchical `RootMemoryPool` (`OLTP_SHIELDED`, `OLAP_SPILLABLE`, `NON_SPILLABLE`, `TXN_WRITE`, `COLUMNAR_CACHE`) with elastic RocksDB `BlockCache` coordination.
+  - Hierarchical `RootMemoryPool` (7 tiers: `OLTP_SHIELDED`, `OLAP_SPILLABLE`, `NON_SPILLABLE`, `TXN_WRITE`, `COLUMNAR_CACHE`, `VECTOR_INDEX`, `TEXT_INDEX`) with elastic RocksDB `BlockCache` coordination.
   - Unified `SpillEngine` (LZ4/ZSTD/NONE, `temp_file_limit`, write I/O rate limiting) and RocksDB compaction rate limiting + `fill_cache=false` OLAP scan isolation.
   - Core-aligned 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) with dynamic `QueryExecutionBudget` demotion, DRR fairness, and `ScopedBlockingWait` elastic thread compensation.
 - **Multi-Modal Sidecar Search, Bulk `COPY` & `LISTEN`/`NOTIFY`**
@@ -104,7 +104,7 @@ SELECT pool_name, used_bytes, peak_bytes, limit_bytes
 FROM pg_catalog.rocksql_memory_pools;
 ```
 
-> **Hands-on examples**: See [`examples/README.md`](examples/README.md) for 9 progressive, ready-to-run demos (`00_quickstart_crud.sql` through dual-engine HTAP, CBO/Runtime Filters/ASOF Join, recursive/window analytics, JSONB/ARRAY/STRUCT, transactional DDL, `pg_catalog` observability, and a zero-dependency dual-connection SSI + `SKIP LOCKED` concurrency script).
+> **Hands-on examples**: See [`examples/README.md`](examples/README.md) for 14 progressive, ready-to-run demos (`00_quickstart_crud.sql` through dual-engine HTAP, CBO/Runtime Filters/ASOF Join, analytics, JSONB/ARRAY/STRUCT, transactional DDL, `pg_catalog` observability, dual-connection SSI + `SKIP LOCKED`, HNSW vector & Hybrid BM25F RRF RAG, `LISTEN`/`NOTIFY`, extended `COPY`, and Trigram search).
 
 > **Note for `psycopg` (psycopg3) users**: RockSQL currently implements PostgreSQL v3 text wire format (`format = 0`). Use `%t` (`PyFormat.TEXT`) instead of `%s` for parameterized queries (e.g., `cur.execute("SELECT * FROM orders WHERE order_id = %t", (12345,))`).
 
@@ -132,23 +132,16 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
 
 ## Documentation
 
-Detailed engineering documentation is organized into 13 focused reference guides under [`docs/`](docs/) (plus the quick-start cookbook in [`benchmarks/README.md`](benchmarks/README.md)):
+Full technical documentation is organized by topic under [`docs/`](docs/README.md) (28 single-topic guides across 8 areas):
 
-| Document | Topics Covered |
-| :--- | :--- |
-| [System Architecture](docs/architecture.md) | Dual-engine HTAP & multi-sidecar dataflow, 18-module / 6-library acyclic CMake DAG (`0` SCCs), compile-firewall rules (`check_layer_deps.py`), request & recovery lifecycles, dependency stack |
-| [Storage Engine (RocksDB Row Store)](docs/storage-engine.md) | 4-CF UDT layout (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`), Pimpl `StorageAccess` / `StorageWriteBatch`, MemComparable `KeyCodec`, `RowCodec` v2 & O(1) schema evolution, binary JSONB, `RowStoreScanSession` |
-| [Native PAX Columnar Replica Engine](docs/columnar-engine.md) | Manual DDL opt-in & online non-blocking backfill, `TableScanSession`, `.pax` binary format (64K RowGroups / 4K Mini-Blocks), 5 adaptive encodings, 128B ZoneMaps, Late Materialization, `.del` & `DeltaStore`, `ReplicaSyncWorker`, 3-step lock-free Compactor, atomic `manifest.pb` & Zero-WAL recovery |
-| [Transactions, Concurrency & Crash Recovery](docs/transactions-and-concurrency.md) | MVCC & `CommitWatermarkTracker`, `TxnWriteBuffer` & bounded-RAM chunked pre-write, 3-stage pipelined Group Commit & `ChangeStream`, 64-shard `LockManager` (fast-path MDL, row locks, escalation, deadlock DFS), table-sharded `SsiManager` (`SERIALIZABLE`, `RO_SAFE`, `DEFERRABLE`), `MvccGc` & `SIGKILL` recovery |
-| [Catalog, Schema Evolution & DDL Engine](docs/catalog-and-ddl.md) | MVCC `cf_meta` Protobuf `CatalogStore`, `committed_history_` ring & `ApplyObjectDelta`, `TableEpochPair`, RYOW overlay cache, `DdlExecutor` & `AlterTableExecutor` (O(1) vs. full-table rewrites), `FkEnforcer`, `DeferredDropQueue`, lock-free `SequenceManager`, `VirtualCatalogRegistry` |
-| [Query Optimizer, Statistics & Plan Cache](docs/query-optimizer.md) | `Binder` & `ParsedExprCache`, online `StatsManager` & SST midpoint sampling `StatsAnalyzer` (Haas-Stokes NDV, extended stats, `AUTO-ANALYZE`), 4-stage logical optimizer, DPhyp hypergraph join ordering, dual-path property-enforced `PhysicalOptimizer`, `PlanCacheManager`, `PspDispatcher`, `PointPlanner` |
-| [Vectorized Execution Engine & Runtime](docs/execution-engine.md) | `DataChunk` (`1024`-row batches), `Vector` encodings, `RowLayout` / `CompactStringSlot`, 16-way SIMD `SwissTable`, `ExpressionExecutor` & kernels, zero-pipeline `PointExecutor`, `PipelineDriver` & `DagScheduler`, HashJoin/HashAgg/Sort/Window/Range/AsOf/BKA-INLJ, Morsel parallelism, Runtime Filters & AQE |
-| [HTAP Resource Governance & Scheduling](docs/htap-governance-and-scheduling.md) | Hierarchical `RootMemoryPool` (5 tiers, `OLTP_SHIELDED` floor, `ReparentToOlap`, `SpillableStageGroup`), elastic `BlockCache` hysteresis, unified `SpillEngine` state machine (`temp_file_limit`, I/O rate limiting), RocksDB I/O isolation, 4-tier MLFQ `CooperativeScheduler`, `QueryExecutionBudget`, `ScopedBlockingWait` |
-| [Server, Session & Wire Protocol](docs/server-and-wire-protocol.md) | `Database` & `Session` lifecycles, `TxnStatementScope` & `MetadataLockPlanner`, `ResourceScheduler` offload, Multi-Reactor Asio C++20 coroutine PG v3 server (TCP + UDS), lazy idle timers, Simple & Extended Query state machines, streaming `PortalSuspended` backpressure, fused point-query wire I/O, `psql`/`psycopg3` interoperability |
-| [SQL Dialect, Types & Error Reference](docs/sql-reference.md) | All 15 data types & PG OIDs, coercion lattices, complete DDL/DML/analytical SQL syntax, 111 scalar + aggregate + table functions, `EXPLAIN (ANALYZE, BUFFERS)` telemetry guide, `SQLSTATE` error codes |
-| [Operations, GUCs & Observability](docs/operations-and-observability.md) | Safe standalone vs. embedded defaults, complete CLI flags / `ROCKSQL_*` env vars / TOML config, GUCs, `pg_catalog` & 11 live `rocksql_*` telemetry views, operational runbooks |
-| [Development, Testing & Engineering Conventions](docs/development-and-conventions.md) | Build presets (`default`, `debug`, `asan-ubsan`, `tsan`, `bench`), 3-tier CTest architecture, `SIGKILL` recovery & HTAP benchmarks, Global Lock Hierarchy DAG, C++20/firewall invariants, contributor extension recipes |
-| [Benchmarking & Profiling Architecture](docs/benchmarking-and-profiling.md) | 3-layer local benchmark framework (Micro / Embedded Macro / Live TCP & UDS Wire), CMake `bench` preset, JSON Schema v1, noise-aware regression diffing, two-tier safety guardrails, `EXPLAIN` + `sample`/`perf` & `profile wire` diagnostics (quick-start cookbook: [`benchmarks/README.md`](benchmarks/README.md)) |
+- **Architecture**: [Overview](docs/architecture/overview.md) · [Compile Firewalls](docs/architecture/compile-firewalls.md) · [Sidecar & Index AM Framework](docs/architecture/sidecar-framework.md)
+- **Storage & DDL**: [Row Store](docs/storage/row-store.md) · [Transactions & Recovery](docs/storage/transactions.md) · [Concurrency Control](docs/storage/concurrency-control.md) · [Catalog](docs/storage/catalog.md) · [DDL & Evolution](docs/storage/ddl.md)
+- **Columnar & Sidecar Indexes**: [PAX Columnar](docs/indexes/columnar-pax.md) · [Vector HNSW](docs/indexes/vector-hnsw.md) · [Full-Text BM25 & Jieba](docs/indexes/fulltext-bm25.md) · [Trigram Indexes](docs/indexes/trigram-index.md)
+- **Query Processing**: [SQL Reference](docs/query/sql-reference.md) · [Query Optimizer](docs/query/optimizer.md) · [Execution Engine](docs/query/execution-engine.md)
+- **Runtime Governance**: [Memory & Spilling](docs/runtime/memory-governance.md) · [MLFQ Scheduler](docs/runtime/scheduler.md)
+- **Server & Wire**: [Server & Session Lifecycle](docs/server/server-lifecycle.md) · [PG v3 Wire Protocol](docs/server/wire-protocol.md) · [Extended COPY](docs/server/copy-protocol.md) · [LISTEN / NOTIFY](docs/server/listen-notify.md)
+- **Operations**: [Configuration & GUCs](docs/operations/configuration.md) · [Observability & Flight Recorder](docs/operations/observability.md) · [Runbooks](docs/operations/runbooks.md)
+- **Development**: [Build & Testing](docs/development/testing.md) · [Conventions & Recipes](docs/development/conventions.md) · [Benchmarking](docs/development/benchmarking.md) · [Profiling](docs/development/profiling.md) · [Benchmarks Quickstart](benchmarks/README.md)
 
 ---
 

@@ -2,7 +2,7 @@
 
 Local three-layer benchmarking, noise-aware regression diffing, and CPU/EXPLAIN hotspot profiling for RockSQL, orchestrated by [`benchmarks/bench.py`](bench.py).
 
-For the complete architecture reference (JSON Schema v1, Layer 1 Micro matrix, Layer 2 Macro CLI contract & contention/parity model, `pgbench -i` bypass rationale, `compare` counter thresholds, two-tier safety guardrails, and `profile wire` thread-role classification), see [`docs/benchmarking-and-profiling.md`](../docs/benchmarking-and-profiling.md).
+For the complete architecture reference (JSON Schema v1, Layer 1 Micro matrix, Layer 2 Macro CLI contract & contention/parity model, `pgbench -i` bypass rationale, `compare` counter thresholds, two-tier safety guardrails, and `profile wire` thread-role classification), see [`docs/development/benchmarking.md`](../docs/development/benchmarking.md) and [`docs/development/profiling.md`](../docs/development/profiling.md).
 
 > **Note:** Benchmarks are local-only engineering tools (`ROCKSQL_BUILD_BENCHMARKS=ON` in `default`/`bench`, `OFF` in `asan-ubsan`/`tsan`) and are intentionally excluded from `ctest` so regular test loops stay fast.
 
@@ -12,7 +12,7 @@ For the complete architecture reference (JSON Schema v1, Layer 1 Micro matrix, L
 
 | Layer | Target(s) | Scope |
 | :--- | :--- | :--- |
-| **Layer 1: Micro** | `rocksql_bench_storage_runtime`<br>`rocksql_bench_columnar_exec`<br>`rocksql_bench_txn_engine` | Google Benchmark C++ suites aligned to the 15-library DAG: `RowCodec`, `KeyCodec`, `TupleDataCollection`, `SwissTable`, `PaxCodec`, `PaxSegment`, `VectorExpr`, `TxnWriteBuffer`, `LockManager`, `PointExecutor`, and `PlanCache`/`Optimizer`. |
+| **Layer 1: Micro** | `rocksql_bench_storage_runtime`<br>`rocksql_bench_columnar_exec`<br>`rocksql_bench_txn_engine`<br>*(plus standalone `rocksql_bench_vector_hnsw`, `rocksql_bench_bm25_search`)* | Google Benchmark C++ suites aligned to the 18-module / 6-library DAG: `RowCodec`, `KeyCodec`, `TupleDataCollection`, `SwissTable`, `PaxCodec`, `PaxSegment`, `VectorExpr`, `TxnWriteBuffer`, `LockManager`, `PointExecutor`, `PlanCache`/`Optimizer`, HNSW vector search, and BM25/Hybrid RRF. |
 | **Layer 2: Macro** | `rocksql_bench_macro` | Embedded `Database` + `Session` + `CooperativeScheduler` workloads: OLTP (`oltp/*`), zero-recompile external `.sql` OLAP (`olap/*` covering TPC-H, 50-col wide table, and `work_mem=2MB` spill with Row vs. Columnar parity checks), and concurrent HTAP P99 isolation (`htap/*`). |
 | **Layer 3: Wire** | `rocksql-server` + `pgbench` + `streaming_bench.py` | Live loopback TCP (`127.0.0.1`, `--port 0`) & Unix Domain Socket (`--unix-socket-dir /tmp/rsql_uds_*`) PG v3 wire workloads: `pgbench -n -f` (`simple`, `prepared` `c4`/`c16`/`c32`, UDS `c4`/`c16`, `READ COMMITTED` RW async `c4`/`c16`/`c32`, UDS RW `c16`, & `--sync-wal true` `c16`) plus `psycopg3` `%t` result streaming (`wire/streaming_fetch_100k`). |
 
@@ -113,7 +113,7 @@ python3 benchmarks/bench.py clean --all
 
 `rocksql_bench_macro` auto-discovers sorted `.sql` files under `benchmarks/macro/sql/{tpch,wide_table,spill}/` at runtime:
 
-1. Create a new `.sql` file in the appropriate category directory using RockSQL-supported PostgreSQL 16 syntax (`docs/sql-reference.md`; avoid `NATURAL JOIN` and `SELECT DISTINCT ON`).
+1. Create a new `.sql` file in the appropriate category directory using RockSQL-supported PostgreSQL 16 syntax (`docs/query/sql-reference.md`; avoid `NATURAL JOIN` and `SELECT DISTINCT ON`).
 2. Add an explicit `ORDER BY` on multi-row outputs so RowStore (`enable_columnar_scan = off`) vs. PAX Columnar (`enable_columnar_scan = on`) parity validation is deterministic.
 3. Run it immediately with zero C++ rebuild:
    ```bash
