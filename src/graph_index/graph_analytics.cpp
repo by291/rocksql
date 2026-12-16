@@ -128,11 +128,14 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
 
   BufferedGraphReservation res(ctx.memory_pool);
 
-  // Zero-copy fast path on clean dense segments: iterates `base_->out_*`
-  // directly (skipping the `O(E)` `pr_edges` copy and `vid_to_active` remap),
-  // hoists `contrib[u] = damping * rank[u] / denom[u]` once per vertex per
-  // iteration (`O(V)` divisions instead of `O(E)`), and emits output directly
-  // in canonical `GraphVid = 0 .. N-1` order without sorting.
+  // Zero-copy fast path on clean dense segments: iterates `base_->out_*` /
+  // `base_->in_*` directly (skipping the `O(E)` `pr_edges` copy and
+  // `vid_to_active` remap), hoists `contrib[u] = damping * rank[u] / denom[u]`
+  // once per vertex per iteration (`O(V)` divisions instead of `O(E)`), and
+  // emits output directly in canonical `GraphVid = 0 .. N-1` order without
+  // sorting. When `ResolveGraphParallelWorkers > 1`, dispatches a single fused
+  // CSC-pull `CooperativeScheduler::RunParallel` pass per iteration with zero
+  // atomic writes.
   if (const GraphSegment* clean_seg = view.TryGetCleanBaseSegment();
       clean_seg != nullptr) {
     const size_t n = clean_seg->num_nodes();
@@ -140,13 +143,28 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
       return std::vector<GraphPageRankRow>{};
     }
 
+    const bool directed = clean_seg->schema().directed;
     const auto out_offsets = clean_seg->out_offsets();
     const auto out_dst = clean_seg->out_dst_vids();
     const bool use_weights = weighted && clean_seg->schema().has_weights;
     const auto out_weights = clean_seg->out_weights();
 
+    const uint32_t workers = graph_detail::ResolveGraphParallelWorkers(
+        ctx, clean_seg->num_fwd_entries());
+    const bool use_parallel = (workers > 1u);
+
+    // Parallel CSC pull maintains a double-buffered `next_contrib` vector so
+    // each iteration executes BOTH the O(E) pull and the O(V) next-iteration
+    // `contrib`/`dangling_mass`/`l1_delta` update inside ONE `RunParallel`
+    // barrier with zero atomic writes.
+    const uint64_t dbl_arrays =
+        (use_parallel ? 4u : 3u) + (use_weights ? 1u : 0u);
     const uint64_t scratch_bytes =
-        static_cast<uint64_t>(n) * (use_weights ? 4u : 3u) * sizeof(double);
+        static_cast<uint64_t>(n) * dbl_arrays * sizeof(double) +
+        (use_parallel
+             ? static_cast<uint64_t>(workers) *
+                   (2u * sizeof(double) + sizeof(uint64_t) + sizeof(uint8_t))
+             : uint64_t{0});
     st = res.Reserve(scratch_bytes, "graph_pagerank");
     if (!st.ok()) {
       return st;
@@ -156,38 +174,91 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
       return st;
     }
 
+    const auto check_cancelled = [&]() -> Status {
+      return guard.CheckImmediate();
+    };
+
     std::vector<double> out_w_sum;
     if (use_weights) {
       out_w_sum.assign(n, 0.0);
-      for (size_t u = 0; u < n; ++u) {
-        const uint64_t begin = out_offsets[u];
-        const uint64_t end = out_offsets[u + 1];
-        double sum = 0.0;
-        for (uint64_t pos = begin; pos < end;) {
-          const uint64_t chunk_end =
-              std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
-          for (uint64_t idx = pos; idx < chunk_end; ++idx) {
-            const double w = out_weights[idx];
-            if (!std::isfinite(w) || w <= 0.0) {
-              return Status::Error(
-                  SqlState::INVALID_PARAMETER_VALUE,
-                  "graph_pagerank(weighted=true) requires strictly positive "
-                  "edge weights (> 0.0)");
-            }
-            sum += w;
-          }
-          st = guard.Step(chunk_end - pos);
-          if (!st.ok()) {
-            return st;
-          }
-          pos = chunk_end;
+      if (use_parallel) {
+        const std::vector<size_t> out_ranges =
+            graph_detail::BuildEdgeBalancedRanges(out_offsets, n, workers);
+        const WorkloadTier tier = (ctx.budget != nullptr)
+                                      ? ctx.budget->tier()
+                                      : WorkloadTier::L0_OLTP;
+        st = ctx.scheduler->RunParallel(
+            workers, tier, check_cancelled, [&](uint32_t wid) -> Status {
+              GraphOpGuard worker_guard(ctx);
+              const size_t u_begin = out_ranges[wid];
+              const size_t u_end = out_ranges[wid + 1];
+              for (size_t u = u_begin; u < u_end; ++u) {
+                const uint64_t begin = out_offsets[u];
+                const uint64_t end = out_offsets[u + 1];
+                double sum = 0.0;
+                for (uint64_t pos = begin; pos < end;) {
+                  const uint64_t chunk_end = std::min<uint64_t>(
+                      end, pos + graph_detail::kCoopCheckStride);
+                  for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                    const double w = out_weights[idx];
+                    if (!std::isfinite(w) || w <= 0.0) {
+                      return Status::Error(
+                          SqlState::INVALID_PARAMETER_VALUE,
+                          "graph_pagerank(weighted=true) requires strictly "
+                          "positive edge weights (> 0.0)");
+                    }
+                    sum += w;
+                  }
+                  if (Status step_st = worker_guard.Step(chunk_end - pos);
+                      !step_st.ok()) {
+                    return step_st;
+                  }
+                  pos = chunk_end;
+                }
+                if (begin == end) {
+                  if (Status step_st = worker_guard.Step(1u); !step_st.ok()) {
+                    return step_st;
+                  }
+                }
+                out_w_sum[u] = sum;
+              }
+              return Status::Ok();
+            });
+        if (!st.ok()) {
+          return st;
         }
-        out_w_sum[u] = sum;
+      } else {
+        for (size_t u = 0; u < n; ++u) {
+          const uint64_t begin = out_offsets[u];
+          const uint64_t end = out_offsets[u + 1];
+          double sum = 0.0;
+          for (uint64_t pos = begin; pos < end;) {
+            const uint64_t chunk_end =
+                std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
+            for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+              const double w = out_weights[idx];
+              if (!std::isfinite(w) || w <= 0.0) {
+                return Status::Error(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "graph_pagerank(weighted=true) requires strictly positive "
+                    "edge weights (> 0.0)");
+              }
+              sum += w;
+            }
+            st = guard.Step(chunk_end - pos);
+            if (!st.ok()) {
+              return st;
+            }
+            pos = chunk_end;
+          }
+          out_w_sum[u] = sum;
+        }
       }
     }
 
     if (ctx.counters != nullptr) {
       ctx.counters->visited_nodes += n;
+      ctx.counters->parallel_workers = workers;
     }
 
     const double inv_n = 1.0 / static_cast<double>(n);
@@ -195,73 +266,255 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     std::vector<double> next_rank(n, 0.0);
     std::vector<double> contrib(n, 0.0);
 
-    for (int32_t iter = 0; iter < max_iters; ++iter) {
-      st = guard.CheckImmediate();
-      if (!st.ok()) {
-        return st;
-      }
+    if (use_parallel) {
+      // Directed segments expose reverse CSC in `in_*`; undirected segments
+      // store symmetric adjacency (with single self-loops) directly in `out_*`.
+      const auto pull_offsets =
+          directed ? clean_seg->in_offsets() : clean_seg->out_offsets();
+      const auto pull_src =
+          directed ? clean_seg->in_src_vids() : clean_seg->out_dst_vids();
+      const auto pull_weights =
+          directed ? clean_seg->in_weights() : clean_seg->out_weights();
 
+      const std::vector<size_t> pull_ranges =
+          graph_detail::BuildEdgeBalancedRanges(pull_offsets, n, workers);
+      std::vector<double> next_contrib(n, 0.0);
+
+      // Initialize iteration-0 `contrib[u]` and `dangling_mass` for uniform
+      // `rank[u] = 1/n` so every subsequent iteration runs in ONE barrier.
       double dangling_mass = 0.0;
+      bool has_nonfinite_contrib = false;
       for (size_t u = 0; u < n; ++u) {
+        if ((u & (graph_detail::kCoopCheckStride - 1u)) == 0u && u > 0u) {
+          st = guard.Step(graph_detail::kCoopCheckStride);
+          if (!st.ok()) {
+            return st;
+          }
+        }
         const uint64_t deg = out_offsets[u + 1] - out_offsets[u];
         if (deg == 0u) {
-          dangling_mass += rank[u];
+          dangling_mass += inv_n;
           contrib[u] = 0.0;
         } else {
           const double denom =
               use_weights ? out_w_sum[u] : static_cast<double>(deg);
-          contrib[u] = (damping * rank[u]) / denom;
+          const double c = (damping * inv_n) / denom;
+          contrib[u] = c;
+          if (!std::isfinite(c)) {
+            has_nonfinite_contrib = true;
+          }
         }
       }
 
-      const double base_mass =
-          (1.0 - damping) * inv_n + damping * dangling_mass * inv_n;
-      std::fill(next_rank.begin(), next_rank.end(), base_mass);
+      std::vector<double> worker_l1(workers, 0.0);
+      std::vector<double> worker_next_dangling(workers, 0.0);
+      std::vector<uint64_t> worker_edges(workers, 0u);
+      std::vector<uint8_t> worker_nonfinite(workers, 0u);
 
-      for (size_t u = 0; u < n; ++u) {
-        const uint64_t begin = out_offsets[u];
-        const uint64_t end = out_offsets[u + 1];
-        if (begin == end) {
-          continue;
+      for (int32_t iter = 0; iter < max_iters; ++iter) {
+        st = guard.CheckImmediate();
+        if (!st.ok()) {
+          return st;
         }
 
-        const double c = contrib[u];
+        const double base_mass =
+            (1.0 - damping) * inv_n + damping * dangling_mass * inv_n;
+        const WorkloadTier tier = (ctx.budget != nullptr)
+                                      ? ctx.budget->tier()
+                                      : WorkloadTier::L0_OLTP;
+
+        st = ctx.scheduler->RunParallel(
+            workers, tier, check_cancelled, [&](uint32_t wid) -> Status {
+              GraphOpGuard worker_guard(ctx);
+              const size_t v_begin = pull_ranges[wid];
+              const size_t v_end = pull_ranges[wid + 1];
+
+              double local_l1 = 0.0;
+              double local_next_dangling = 0.0;
+              uint64_t local_edges = 0u;
+              bool local_nonfinite = false;
+
+              for (size_t v = v_begin; v < v_end; ++v) {
+                const uint64_t begin = pull_offsets[v];
+                const uint64_t end = pull_offsets[v + 1];
+
+                // Start at `base_mass` and accumulate incoming edges in
+                // canonical ascending `(src_vid, edge_id)` order, matching the
+                // exact left-to-right IEEE-754 summation order of serial push.
+                double acc = base_mass;
+                if (begin == end) {
+                  if (Status step_st = worker_guard.Step(1u); !step_st.ok()) {
+                    return step_st;
+                  }
+                } else {
+                  local_edges += (end - begin);
+                  for (uint64_t pos = begin; pos < end;) {
+                    const uint64_t chunk_end = std::min<uint64_t>(
+                        end, pos + graph_detail::kCoopCheckStride);
+                    if (!use_weights) {
+                      for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                        acc += contrib[pull_src[idx]];
+                      }
+                    } else if (!has_nonfinite_contrib) {
+                      for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                        acc += contrib[pull_src[idx]] * pull_weights[idx];
+                      }
+                    } else {
+                      // Subnormal-weight fallback (`out_w_sum[u] < ~1e-309`):
+                      // compute `(damping * rank[u]) * (w / denom)` without
+                      // overflowing intermediate `contrib[u]` to `+inf`.
+                      for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                        const GraphVid u = pull_src[idx];
+                        const double c = contrib[u];
+                        if (std::isfinite(c)) {
+                          acc += c * pull_weights[idx];
+                        } else {
+                          acc += (damping * rank[u]) *
+                                 (pull_weights[idx] / out_w_sum[u]);
+                        }
+                      }
+                    }
+                    if (Status step_st = worker_guard.Step(chunk_end - pos);
+                        !step_st.ok()) {
+                      return step_st;
+                    }
+                    pos = chunk_end;
+                  }
+                }
+
+                next_rank[v] = acc;
+                local_l1 += std::abs(acc - rank[v]);
+
+                const uint64_t out_deg = out_offsets[v + 1] - out_offsets[v];
+                if (out_deg == 0u) {
+                  local_next_dangling += acc;
+                  next_contrib[v] = 0.0;
+                } else {
+                  const double denom =
+                      use_weights ? out_w_sum[v] : static_cast<double>(out_deg);
+                  const double nc = (damping * acc) / denom;
+                  next_contrib[v] = nc;
+                  if (!std::isfinite(nc)) {
+                    local_nonfinite = true;
+                  }
+                }
+              }
+
+              worker_l1[wid] = local_l1;
+              worker_next_dangling[wid] = local_next_dangling;
+              worker_edges[wid] = local_edges;
+              worker_nonfinite[wid] = local_nonfinite ? 1u : 0u;
+              return Status::Ok();
+            });
+        if (!st.ok()) {
+          return st;
+        }
+
+        // Deterministic worker-order reduction (`0 .. workers - 1`).
+        double l1_delta = 0.0;
+        double next_dangling = 0.0;
+        bool next_nonfinite = false;
+        uint64_t iter_edges = 0u;
+        for (uint32_t w = 0; w < workers; ++w) {
+          l1_delta += worker_l1[w];
+          next_dangling += worker_next_dangling[w];
+          iter_edges += worker_edges[w];
+          if (worker_nonfinite[w] != 0u) {
+            next_nonfinite = true;
+          }
+        }
         if (ctx.counters != nullptr) {
-          const uint64_t deg = end - begin;
-          ctx.counters->expanded_edges += deg;
-          ctx.counters->csr_hits += deg;
+          ctx.counters->expanded_edges += iter_edges;
+          ctx.counters->csr_hits += iter_edges;
         }
 
-        // Chunked edge loop keeps super-hubs responsive to cancellation while
-        // letting normal vertices execute a tight straight-line inner loop.
-        for (uint64_t pos = begin; pos < end;) {
-          const uint64_t chunk_end =
-              std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
-          if (use_weights) {
-            for (uint64_t idx = pos; idx < chunk_end; ++idx) {
-              next_rank[out_dst[idx]] += c * out_weights[idx];
-            }
+        rank.swap(next_rank);
+        contrib.swap(next_contrib);
+        dangling_mass = next_dangling;
+        has_nonfinite_contrib = next_nonfinite;
+
+        if (l1_delta <= tolerance) {
+          break;
+        }
+      }
+    } else {
+      for (int32_t iter = 0; iter < max_iters; ++iter) {
+        st = guard.CheckImmediate();
+        if (!st.ok()) {
+          return st;
+        }
+
+        double dangling_mass = 0.0;
+        for (size_t u = 0; u < n; ++u) {
+          const uint64_t deg = out_offsets[u + 1] - out_offsets[u];
+          if (deg == 0u) {
+            dangling_mass += rank[u];
+            contrib[u] = 0.0;
           } else {
-            for (uint64_t idx = pos; idx < chunk_end; ++idx) {
-              next_rank[out_dst[idx]] += c;
-            }
+            const double denom =
+                use_weights ? out_w_sum[u] : static_cast<double>(deg);
+            contrib[u] = (damping * rank[u]) / denom;
           }
-          st = guard.Step(chunk_end - pos);
-          if (!st.ok()) {
-            return st;
-          }
-          pos = chunk_end;
         }
-      }
 
-      double l1_delta = 0.0;
-      for (size_t i = 0; i < n; ++i) {
-        l1_delta += std::abs(next_rank[i] - rank[i]);
-      }
-      rank.swap(next_rank);
+        const double base_mass =
+            (1.0 - damping) * inv_n + damping * dangling_mass * inv_n;
+        std::fill(next_rank.begin(), next_rank.end(), base_mass);
 
-      if (l1_delta <= tolerance) {
-        break;
+        for (size_t u = 0; u < n; ++u) {
+          const uint64_t begin = out_offsets[u];
+          const uint64_t end = out_offsets[u + 1];
+          if (begin == end) {
+            continue;
+          }
+
+          const double c = contrib[u];
+          const bool c_finite = std::isfinite(c);
+          if (ctx.counters != nullptr) {
+            const uint64_t deg = end - begin;
+            ctx.counters->expanded_edges += deg;
+            ctx.counters->csr_hits += deg;
+          }
+
+          // Chunked edge loop keeps super-hubs responsive to cancellation while
+          // letting normal vertices execute a tight straight-line inner loop.
+          for (uint64_t pos = begin; pos < end;) {
+            const uint64_t chunk_end =
+                std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
+            if (use_weights) {
+              if (c_finite) {
+                for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                  next_rank[out_dst[idx]] += c * out_weights[idx];
+                }
+              } else {
+                const double num = damping * rank[u];
+                const double denom = out_w_sum[u];
+                for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                  next_rank[out_dst[idx]] += num * (out_weights[idx] / denom);
+                }
+              }
+            } else {
+              for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                next_rank[out_dst[idx]] += c;
+              }
+            }
+            st = guard.Step(chunk_end - pos);
+            if (!st.ok()) {
+              return st;
+            }
+            pos = chunk_end;
+          }
+        }
+
+        double l1_delta = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+          l1_delta += std::abs(next_rank[i] - rank[i]);
+        }
+        rank.swap(next_rank);
+
+        if (l1_delta <= tolerance) {
+          break;
+        }
       }
     }
 
@@ -436,7 +689,13 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
         return st;
       }
       if (weighted) {
-        next_rank[e.dst_idx] += contrib[e.src_idx] * e.weight;
+        const double c = contrib[e.src_idx];
+        if (std::isfinite(c)) {
+          next_rank[e.dst_idx] += c * e.weight;
+        } else {
+          next_rank[e.dst_idx] +=
+              (damping * rank[e.src_idx]) * (e.weight / out_w_sum[e.src_idx]);
+        }
       } else {
         next_rank[e.dst_idx] += contrib[e.src_idx];
       }

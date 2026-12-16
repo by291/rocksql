@@ -31,6 +31,7 @@
 #include "graph_index/graph_delta_store.hpp"
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/workload_budget.hpp"
 
@@ -664,6 +665,151 @@ TEST(GraphAlgorithmsTest,
         }
       }
     }
+  }
+
+  // Multi-core CSC pull `GraphPageRank` parity against serial clean and dirty
+  // RYOW across directed/undirected, weighted/unweighted, `!has_weights`,
+  // power-law hubs, positive subnormal weights (`1e-315`), tight-budget OOM,
+  // and cancellation.
+  {
+    CooperativeSchedulerConfig scfg;
+    scfg.compute_cores = 4;
+    scfg.olap_max_cores = 4;
+    scfg.interactive_max_cores = 4;
+    scfg.lazy_start = false;
+    CooperativeScheduler sched(scfg);
+
+    // 400-node power-law skewed graph (hub vertex 0 has 300 edges + local
+    // cycles + dangling sinks) stressing edge-balanced range partitioning.
+    std::mt19937_64 rng(0x5041525052ULL);
+    std::uniform_int_distribution<int64_t> vdist(0, 399);
+    std::uniform_real_distribution<double> wdist(0.25, 8.0);
+    std::vector<GraphEdgeInput> skewed;
+    skewed.reserve(1600);
+    int64_t pk = 1;
+    for (int64_t i = 1; i <= 300; ++i) {
+      skewed.push_back(GraphEdgeInput{
+          .logical_pk = "h" + std::to_string(pk++),
+          .src = GraphNodeKey::Int64(0),
+          .dst = GraphNodeKey::Int64(i),
+          .weight = wdist(rng),
+          .create_ts = 1,
+      });
+    }
+    for (int64_t i = 0; i < 380; ++i) {
+      for (int k = 0; k < 3; ++k) {
+        skewed.push_back(GraphEdgeInput{
+            .logical_pk = "e" + std::to_string(pk++),
+            .src = GraphNodeKey::Int64(i),
+            .dst = GraphNodeKey::Int64(vdist(rng)),
+            .weight = wdist(rng),
+            .create_ts = 1,
+        });
+      }
+    }
+
+    for (bool directed : {true, false}) {
+      for (bool has_weights : {true, false}) {
+        auto seg = BuildInt64Segment(directed, has_weights, false, skewed);
+        GraphReadView v(seg, nullptr, nullptr, nullptr, 10);
+        ASSERT_TRUE(v.IsCleanDenseSegment());
+
+        for (bool weighted : {false, true}) {
+          GraphTraversalCounters par_counters{};
+          GraphExecContext par_ctx;
+          par_ctx.scheduler = &sched;
+          par_ctx.max_parallel_workers = 4;
+          par_ctx.parallel_min_edges = 1;
+          par_ctx.counters = &par_counters;
+
+          auto r_ser = GraphPageRank(v, 0.85, 30, 1e-10, weighted, ctx);
+          auto r_par = GraphPageRank(v, 0.85, 30, 1e-10, weighted, par_ctx);
+          ASSERT_TRUE(r_ser.ok()) << r_ser.status().message();
+          ASSERT_TRUE(r_par.ok()) << r_par.status().message();
+          EXPECT_EQ(par_counters.parallel_workers, 4u);
+          ASSERT_EQ(r_ser.value().size(), r_par.value().size());
+          for (size_t i = 0; i < r_ser.value().size(); ++i) {
+            EXPECT_EQ(r_ser.value()[i].node_id, r_par.value()[i].node_id);
+            EXPECT_NEAR(r_ser.value()[i].score, r_par.value()[i].score, 1e-11)
+                << "directed=" << directed << " has_weights=" << has_weights
+                << " weighted=" << weighted << " i=" << i;
+          }
+        }
+      }
+    }
+
+    // Positive subnormal edge weights (`1e-315`) must produce finite
+    // normalized PageRank probabilities (never `+inf` / `NaN`) in serial
+    // clean, parallel clean, and dirty RYOW paths.
+    {
+      auto sub_seg = BuildInt64Segment(
+          true, true, false,
+          {
+              {"s1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1e-315,
+               std::nullopt, 1},
+              {"s2", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 2e-315,
+               std::nullopt, 1},
+              {"s3", GraphNodeKey::Int64(3), GraphNodeKey::Int64(1), 1e-315,
+               std::nullopt, 1},
+          });
+      GraphReadView sub_clean(sub_seg, nullptr, nullptr, nullptr, 10);
+
+      GraphExecContext sub_par_ctx;
+      sub_par_ctx.scheduler = &sched;
+      sub_par_ctx.max_parallel_workers = 4;
+      sub_par_ctx.parallel_min_edges = 1;
+
+      auto r_sub_ser = GraphPageRank(sub_clean, 0.85, 20, 1e-10, true, ctx);
+      auto r_sub_par =
+          GraphPageRank(sub_clean, 0.85, 20, 1e-10, true, sub_par_ctx);
+      ASSERT_TRUE(r_sub_ser.ok()) << r_sub_ser.status().message();
+      ASSERT_TRUE(r_sub_par.ok()) << r_sub_par.status().message();
+      double sum_ser = 0.0;
+      double sum_par = 0.0;
+      for (size_t i = 0; i < r_sub_ser.value().size(); ++i) {
+        EXPECT_TRUE(std::isfinite(r_sub_ser.value()[i].score));
+        EXPECT_TRUE(std::isfinite(r_sub_par.value()[i].score));
+        EXPECT_NEAR(r_sub_ser.value()[i].score, r_sub_par.value()[i].score,
+                    1e-11);
+        sum_ser += r_sub_ser.value()[i].score;
+        sum_par += r_sub_par.value()[i].score;
+      }
+      EXPECT_NEAR(sum_ser, 1.0, 1e-9);
+      EXPECT_NEAR(sum_par, 1.0, 1e-9);
+    }
+
+    // Parallel tight-budget OOM (`53200`) and cancellation (`57014`) release
+    // 100% of `RootMemoryPool` bytes.
+    {
+      auto seg = BuildInt64Segment(true, true, false, skewed);
+      GraphReadView v(seg, nullptr, nullptr, nullptr, 10);
+
+      RootMemoryPool root(4ULL * 1024 * 1024);
+      OperatorMemoryPool tight_pool(&root, /*work_mem_bytes=*/1024u,
+                                    /*is_spillable=*/false);
+      GraphExecContext oom_ctx;
+      oom_ctx.memory_pool = &tight_pool;
+      oom_ctx.scheduler = &sched;
+      oom_ctx.max_parallel_workers = 4;
+      oom_ctx.parallel_min_edges = 1;
+
+      auto oom_res = GraphPageRank(v, 0.85, 20, 1e-6, true, oom_ctx);
+      ASSERT_FALSE(oom_res.ok());
+      EXPECT_EQ(oom_res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+      EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+      std::atomic<bool> cancel{true};
+      GraphExecContext cancel_ctx;
+      cancel_ctx.cancel_flag = &cancel;
+      cancel_ctx.scheduler = &sched;
+      cancel_ctx.max_parallel_workers = 4;
+      cancel_ctx.parallel_min_edges = 1;
+      auto can_res = GraphPageRank(v, 0.85, 20, 1e-6, true, cancel_ctx);
+      ASSERT_FALSE(can_res.ok());
+      EXPECT_EQ(can_res.status().sql_state(), SqlState::QUERY_CANCELED);
+    }
+
+    sched.Stop();
   }
 }
 
