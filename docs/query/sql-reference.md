@@ -38,6 +38,7 @@ All 16 concrete SQL types (`TypeId` in `src/common/types/type.hpp`, including `V
 | `INTERVAL` | `INTERVAL` | `1186` | `1187` (`_interval`) | 16 B | 16-byte `PgInterval{int32_t months; int32_t days; int64_t usecs;}` (DST-aware `days` on `TIMESTAMPTZ` addition). |
 | `UUID` | `UUID` | `2950` | `2951` (`_uuid`) | 16 B | 16-byte `PgUuid` in canonical big-endian RFC 4122 byte order; unsigned lexicographical compare matches `uuid_cmp`. |
 | `JSONB` | `JSONB` | `3802` | `3807` (`_jsonb`) | 32 B | Canonical binary JSON parsed via `simdjson`; rejects `\u0000` with `22P05`. |
+| `JSONPATH` | `JSONPATH` | `4072` | `4073` (`_jsonpath`) | 32 B | Validated canonical PostgreSQL 16/17 SQL/JSON Path expression; non-orderable and non-hashable (`ORDER BY`, `GROUP BY`, `DISTINCT`, `=`, `<`, `PK`/`UNIQUE`/B-Tree rejected recursively across `jsonpath`, `jsonpath[]`, and structs containing `jsonpath`). |
 | `T[]`, `T ARRAY` (recursive) | `ARRAY` | *(see Array OID)* | *(innermost elem OID; `2277` `anyarray` fallback)* | 64 B | First-class recursive `ARRAY<T>` backed by `ArrayTypeInfo`. Nested `T[][]` reports the innermost element's PG array OID (`int[][]` -> `1007`). |
 | Named `CREATE TYPE ... AS (...)` / anonymous `ROW(...)`, `struct_pack(...)` | `STRUCT` | Named `type_id` (`>= 20000`) or `2249` (`record`) | `2287` (`_record`) | 64 B | First-class recursive `STRUCT<f1: T1, ...>` backed by `StructTypeInfo`. |
 
@@ -47,7 +48,7 @@ Two internal sentinel tags also exist in `TypeId`: `INVALID` (PG OID `0`, unreso
 - **Composite nesting limit**: `LogicalType::kMaxNestingDepth = 16` (`0` for scalars, `1` for 1D arrays or flat structs, `1 + max(child)` recursively).
 - **128-bit `INTERVAL` comparison**: Structural `PgInterval::operator==` checks field-by-field identity, whereas SQL equality, ordering, `GROUP BY`, and `KeyCodec` compare via `IntervalTotalUsecs(iv) = Int128(months) * 30 * 86_400_000_000 + Int128(days) * 86_400_000_000 + Int128(usecs)` (`1 day = 24 hours`, `1 month = 30 days`), preventing 64-bit overflow across extreme ranges.
 - **Storage-class distinction**:
-  - `LogicalType::IsVarLenBytes()` is strictly `TEXT | BYTEA | JSONB` (stored in `VectorBuffer`'s `StringHeap`).
+  - `LogicalType::IsVarLenBytes()` is strictly `TEXT | BYTEA | JSONB | VECTOR | JSONPATH` (stored in `VectorBuffer`'s `StringHeap`).
   - `LogicalType::UsesCompactSlot()` is `IsVarLenBytes() || ARRAY || STRUCT` (stored in 16-byte `CompactStringSlot` entries inside `RowLayout` / `TupleDataCollection`).
 - **Timezone-sensitivity guard**: `LogicalType::TypeContains(TypeId::TIMESTAMPTZ)` recursively checks scalar, array, and struct members so the optimizer never folds timezone-sensitive expressions into cached generic plans.
 
@@ -340,7 +341,7 @@ RockSQL registers **132 built-in functions** in `src/function/builtins/`: **111 
 | Boolean & Conditional | `AND`, `OR`, `NOT`, `CASE [arg] WHEN ... THEN ... [ELSE ...] END`, `COALESCE(...)`, `NULLIF(a, b)` |
 | String & Pattern | `\|\|` (concat), `[NOT] LIKE`, `[NOT] ILIKE`, `~` (regex match), `!~`, `~*` (case-insensitive regex), `!~*` (powered by Google `RE2`; invalid regex returns `2201B`) |
 | Date/Time | `DATE +/- INT4`, `DATE - DATE`, `TIMESTAMP +/- INTERVAL`, `TIMESTAMP - TIMESTAMP`, `TIMESTAMPTZ +/- INTERVAL`, `TIMESTAMPTZ - TIMESTAMPTZ`, `INTERVAL +/- INTERVAL`, `INTERVAL * num`, `ts AT TIME ZONE zone` |
-| JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index/`text[]`), `doc['k'][i]` (chained subscript read & batched `UPDATE` / `ON CONFLICT DO UPDATE` path assignment), `IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` |
+| JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `@?` (JSONPath exists, `silent = true`), `@@` (JSONPath match, `silent = true`), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index/`text[]`), `doc['k'][i]` (chained subscript read & batched `UPDATE` / `ON CONFLICT DO UPDATE` path assignment), `IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` |
 | Array & Composite | `ARRAY[...]`, `arr[i]` (1-based), `arr[lo:hi]` (slice), `arr1 \|\| arr2` / `elem \|\| arr` / `arr \|\| elem`, `arr1 @> arr2`, `arr1 <@ arr2`, `arr1 && arr2`, `ROW(...)`, `(struct_expr).field`, `(struct_expr).*` |
 
 ### 5.2 Scalar Functions (111 Public)
@@ -427,6 +428,10 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `jsonb_object(arr [, vals])` | 1–2 | I | Build JSONB object from even-length `TEXT[]` or paired `(keys TEXT[], vals TEXT[])`. |
 | `jsonb_populate_record(base, j)` | 2 | S | Populate a `STRUCT` composite value from JSONB object `j` (also usable as a `FROM` table function). |
 | `jsonb_strip_nulls(j)` | 1 | I | Recursively remove object fields whose value is JSON `null`. |
+| `jsonb_path_exists(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Return `BOOLEAN` indicating whether SQL/JSON Path `p` emits any item (`_tz` enables session timezone in `.datetime()`). |
+| `jsonb_path_match(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Return 3VL `BOOLEAN` (`true`/`false`/`NULL`) of a SQL/JSON Path predicate expression. |
+| `jsonb_path_query_array(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Collect all SQL/JSON Path result items into a `JSONB` array (`[]` when empty). |
+| `jsonb_path_query_first(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Return the first SQL/JSON Path result item as `JSONB` (or SQL `NULL` when empty). |
 
 #### Array & Struct (21 public functions)
 | Function | Args | Vol | Description |
@@ -488,11 +493,12 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 - **Core Table-Valued Functions** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
-- **JSONB Table-Valued Functions (9)** (valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
+- **JSONB Table-Valued Functions (11)** (valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
   - `jsonb_array_elements(j)` / `jsonb_array_elements_text(j)`: Stream JSONB array elements as `JSONB` or `TEXT`.
   - `jsonb_each(j)` / `jsonb_each_text(j)` / `jsonb_object_keys(j)`: Stream JSONB object entries or keys in canonical PG order.
   - `jsonb_to_record(j)` / `jsonb_to_recordset(j)`: Expand JSONB object or array of objects into typed rows defined by `AS alias(c1 t1, ...)` (`coldeflist`).
   - `jsonb_populate_record(base, j)` / `jsonb_populate_recordset(base, j)`: Expand JSONB object or array of objects using a `STRUCT` composite base value for column schema and defaults.
+  - `jsonb_path_query(j, p [, vars [, silent]])` / `jsonb_path_query_tz(...)`: Stream all matched SQL/JSON Path items as `SETOF JSONB` with full `lax`/`strict` semantics, `$var` bindings, RE2 `like_regex` flags (`i/m/s/q/x`), `starts with`, `.**{m to n}`, and all PostgreSQL 16/17 item methods (`.type()`, `.size()`, `.double()`, `.ceiling()`, `.floor()`, `.abs()`, `.keyvalue()`, `.datetime([tmpl])`, `.bigint()`, `.boolean()`, `.date()`, `.decimal([p,s])`, `.integer()`, `.number()`, `.string()`, `.time*()`, `.timestamp*()`).
 - **Graph Table-Valued Functions (7)** (valid in `FROM` and `LATERAL`, backed by `USING graph` CSR/CSC indexes; see §8.4 and [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)):
   - `graph_neighbors`, `graph_bfs`, `graph_shortest_path`, `graph_dijkstra`, `graph_pagerank`, `graph_wcc`, `graph_common_neighbors`.
 
@@ -649,9 +655,9 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
   ```
 - **Storage & ACID Semantics**: Stored inline in `cf_index` (not a sidecar) with full MVCC snapshot visibility, RYOW, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, SSI predicate locking, and transactional `CREATE/DROP INDEX` inside `BEGIN ... COMMIT`.
 - **Operator Coverage**:
-  - `jsonb_ops` (default): accelerates `@>`, `<@`, `?`, `?|`, and `?&`.
-  - `jsonb_path_ops`: accelerates `@>` and `<@` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment queries.
-- **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'` or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing and unindexed `doc->>'k' = 'v'` selectivity estimation.
+  - `jsonb_ops` (default): accelerates `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `jsonb_path_exists[_tz]`, and `jsonb_path_match[_tz]` (including `lax` array auto-unwrap and `$1` `path`/`vars`).
+  - `jsonb_path_ops`: accelerates `@>`, `<@`, `@?`, `@@`, `jsonb_path_exists[_tz]`, and `jsonb_path_match[_tz]` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment and path-equality queries.
+- **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'`, error-capable `silent = false` `strict` SQL/JSON Path queries preserving exact `2203*` error parity, or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing for `@>`, `?`, `@?`, `@@`, `jsonb_path_exists`/`match`, and unindexed `doc->>'k' = 'v'` selectivity estimation.
 
 ### 8.6 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
 ```sql
