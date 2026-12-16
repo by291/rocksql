@@ -88,6 +88,61 @@ std::string EncodePathOpsHashKey(uint64_t h) {
 // Static Error-Capability Check for `silent == false` Error Parity
 // -----------------------------------------------------------------------------
 
+// Returns true iff evaluating `node_idx` could raise a HARD runtime error
+// (`22023` missing `$var` or non-`_tz` `.datetime()` TZ conversion error)
+// that propagates EVEN when `silent == true`.
+bool SubtreeMayThrowHardError(const CompiledJsonPath::Impl& impl,
+                              uint32_t node_idx,
+                              std::optional<std::string_view> vars_jsonb) {
+  if (node_idx == kInvalidNodeIdx) {
+    return false;
+  }
+  const JsonPathNode& n = impl.nodes[node_idx];
+
+  switch (n.op) {
+    case JsonPathOp::ROOT:
+    case JsonPathOp::CURRENT:
+    case JsonPathOp::LAST:
+    case JsonPathOp::LIT_NULL:
+    case JsonPathOp::LIT_BOOL:
+    case JsonPathOp::LIT_NUMBER:
+    case JsonPathOp::LIT_STRING:
+      return false;
+
+    case JsonPathOp::VARIABLE: {
+      // Missing variable raises `22023` even when `silent == true`!
+      if (!vars_jsonb.has_value() || vars_jsonb->empty()) {
+        return true;
+      }
+      return !jsonb::BinaryGetField(*vars_jsonb, n.string_val).has_value();
+    }
+
+    // `.datetime()` can raise a hard `22023` TZ-immutability error when
+    // comparing TZ-aware vs TZ-naive datetimes under non-`_tz` functions even
+    // when `silent == true`.
+    case JsonPathOp::METHOD_DATETIME:
+      return true;
+
+    case JsonPathOp::INDEX_ARRAY: {
+      if (SubtreeMayThrowHardError(impl, n.left, vars_jsonb)) {
+        return true;
+      }
+      for (uint32_t i = 0; i < n.sub_count; ++i) {
+        const JsonPathSubscript& sub = impl.subscripts[n.sub_begin + i];
+        if (SubtreeMayThrowHardError(impl, sub.from_idx, vars_jsonb) ||
+            SubtreeMayThrowHardError(impl, sub.to_idx, vars_jsonb)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    default:
+      return SubtreeMayThrowHardError(impl, n.left, vars_jsonb) ||
+             SubtreeMayThrowHardError(impl, n.right, vars_jsonb);
+  }
+}
+
 // Returns true iff evaluating `node_idx` in `lax` mode with `silent == false`
 // could raise a runtime error on any valid JSONB document.
 bool SubtreeMayThrowWhenNotSilent(const CompiledJsonPath::Impl& impl,
@@ -279,6 +334,13 @@ std::optional<ResolvedScalar> TryResolveConstantScalar(
 // Path Chain Analysis (`$` / `@` -> `.key` / `[*]` / `[i]` / `.*` / `.**`)
 // -----------------------------------------------------------------------------
 
+struct ExtractedFilter {
+  std::vector<std::string_view> rel_keys;
+  bool path_exact = true;
+  bool after_array_step = false;
+  uint32_t pred_idx = kInvalidNodeIdx;
+};
+
 struct ExtractedPathInfo {
   bool valid_doc_path = false;
   // True iff the path is rooted at `$` (not `@`).
@@ -293,9 +355,7 @@ struct ExtractedPathInfo {
   // literal keys MUST exist somewhere in any matching document!).
   std::vector<std::string_view> keys;
   // Nested filter predicates attached along this path chain (`?(...)`).
-  std::vector<std::pair<std::vector<std::string_view>,
-                        std::pair<bool, uint32_t>>>
-      filters;
+  std::vector<ExtractedFilter> filters;
 };
 
 // Peels an accessor chain into its base (`ROOT` or `CURRENT`), traversed keys,
@@ -351,8 +411,12 @@ ExtractedPathInfo AnalyzePathChain(const CompiledJsonPath::Impl& impl,
         info.path_exact = false;
         break;
       case JsonPathOp::FILTER:
-        info.filters.push_back(
-            {info.keys, {info.path_exact, step.right}});
+        info.filters.push_back(ExtractedFilter{
+            info.keys,
+            info.path_exact,
+            info.array_step_after_last_key,
+            step.right,
+        });
         break;
       default:
         info.valid_doc_path = false;
@@ -376,7 +440,7 @@ class GinExtractor {
   // `@?` / `jsonb_path_exists` and `exists(...)`).
   GinQueryNode ExtractPathExpr(uint32_t node_idx,
                                const std::vector<std::string_view>& ctx_path,
-                               bool ctx_exact) {
+                               bool ctx_exact, bool ctx_after_array_step) {
     const ExtractedPathInfo info = AnalyzePathChain(impl_, node_idx);
     if (!info.valid_doc_path) {
       return MakeFullScan();
@@ -385,6 +449,8 @@ class GinExtractor {
     std::vector<std::string_view> base_path =
         info.rooted_at_dollar ? std::vector<std::string_view>{} : ctx_path;
     const bool base_exact = info.rooted_at_dollar ? true : ctx_exact;
+    const bool base_after_array =
+        info.rooted_at_dollar ? false : ctx_after_array_step;
 
     std::vector<GinQueryNode> terms;
 
@@ -397,12 +463,15 @@ class GinExtractor {
     }
 
     // Extract required terms from every `?(predicate)` attached along the chain.
-    for (const auto& [rel_keys, exact_and_pred] : info.filters) {
+    for (const ExtractedFilter& f : info.filters) {
       std::vector<std::string_view> f_path = base_path;
-      f_path.insert(f_path.end(), rel_keys.begin(), rel_keys.end());
-      const bool f_exact = base_exact && exact_and_pred.first;
+      f_path.insert(f_path.end(), f.rel_keys.begin(), f.rel_keys.end());
+      const bool f_exact = base_exact && f.path_exact;
+      const bool f_after_array = !f.rel_keys.empty()
+                                     ? f.after_array_step
+                                     : (base_after_array || f.after_array_step);
       GinQueryNode p_node =
-          ExtractPredicate(exact_and_pred.second, f_path, f_exact);
+          ExtractPredicate(f.pred_idx, f_path, f_exact, f_after_array);
       if (p_node.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
         terms.push_back(std::move(p_node));
       }
@@ -421,12 +490,14 @@ class GinExtractor {
   // `jsonb_path_match`, and `? (...)`).
   GinQueryNode ExtractPredicate(uint32_t pred_idx,
                                 const std::vector<std::string_view>& ctx_path,
-                                bool ctx_exact) {
+                                bool ctx_exact, bool ctx_after_array_step) {
     const JsonPathNode& n = impl_.nodes[pred_idx];
     switch (n.op) {
       case JsonPathOp::AND: {
-        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact);
-        GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact);
+        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact,
+                                          ctx_after_array_step);
+        GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact,
+                                          ctx_after_array_step);
         if (l.kind == GinQueryNodeKind::FULL_SCAN_REQUIRED) {
           return r;
         }
@@ -437,8 +508,10 @@ class GinExtractor {
       }
 
       case JsonPathOp::OR: {
-        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact);
-        GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact);
+        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact,
+                                          ctx_after_array_step);
+        GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact,
+                                          ctx_after_array_step);
         if (l.kind == GinQueryNodeKind::FULL_SCAN_REQUIRED ||
             r.kind == GinQueryNodeKind::FULL_SCAN_REQUIRED) {
           return MakeFullScan();
@@ -447,10 +520,12 @@ class GinExtractor {
       }
 
       case JsonPathOp::EXISTS:
-        return ExtractPathExpr(n.left, ctx_path, ctx_exact);
+        return ExtractPathExpr(n.left, ctx_path, ctx_exact,
+                               ctx_after_array_step);
 
       case JsonPathOp::EQ:
-        return ExtractEquality(n.left, n.right, ctx_path, ctx_exact);
+        return ExtractEquality(n.left, n.right, ctx_path, ctx_exact,
+                               ctx_after_array_step);
 
       // Non-equality predicates still require their LHS path keys to exist in
       // `jsonb_ops`!
@@ -462,12 +537,14 @@ class GinExtractor {
       case JsonPathOp::STARTS_WITH:
       case JsonPathOp::LIKE_REGEX: {
         std::vector<GinQueryNode> terms;
-        GinQueryNode l = ExtractPathExpr(n.left, ctx_path, ctx_exact);
+        GinQueryNode l = ExtractPathExpr(n.left, ctx_path, ctx_exact,
+                                         ctx_after_array_step);
         if (l.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
           terms.push_back(std::move(l));
         }
         if (n.op != JsonPathOp::LIKE_REGEX && n.right != kInvalidNodeIdx) {
-          GinQueryNode r = ExtractPathExpr(n.right, ctx_path, ctx_exact);
+          GinQueryNode r = ExtractPathExpr(n.right, ctx_path, ctx_exact,
+                                           ctx_after_array_step);
           if (r.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
             terms.push_back(std::move(r));
           }
@@ -489,7 +566,7 @@ class GinExtractor {
  private:
   GinQueryNode ExtractEquality(uint32_t lhs_idx, uint32_t rhs_idx,
                                const std::vector<std::string_view>& ctx_path,
-                               bool ctx_exact) {
+                               bool ctx_exact, bool ctx_after_array_step) {
     // Support both `<path> == <const>` and `<const> == <path>`.
     uint32_t path_idx = kInvalidNodeIdx;
     std::optional<ResolvedScalar> scalar =
@@ -507,8 +584,10 @@ class GinExtractor {
       // Path-to-path equality (`$.a == $.b`): still extract key presence on
       // both sides under `jsonb_ops`.
       std::vector<GinQueryNode> terms;
-      GinQueryNode l = ExtractPathExpr(lhs_idx, ctx_path, ctx_exact);
-      GinQueryNode r = ExtractPathExpr(rhs_idx, ctx_path, ctx_exact);
+      GinQueryNode l = ExtractPathExpr(lhs_idx, ctx_path, ctx_exact,
+                                       ctx_after_array_step);
+      GinQueryNode r = ExtractPathExpr(rhs_idx, ctx_path, ctx_exact,
+                                       ctx_after_array_step);
       if (l.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
         terms.push_back(std::move(l));
       }
@@ -532,11 +611,18 @@ class GinExtractor {
     full_path.insert(full_path.end(), info.keys.begin(), info.keys.end());
     const bool full_exact =
         (info.rooted_at_dollar ? true : ctx_exact) && info.path_exact;
+    const bool full_after_array =
+        info.rooted_at_dollar
+            ? info.array_step_after_last_key
+            : (!info.keys.empty()
+                   ? info.array_step_after_last_key
+                   : (ctx_after_array_step || info.array_step_after_last_key));
 
     std::vector<GinQueryNode> terms;
 
     // Include any nested filter predicates along `path_idx`.
-    GinQueryNode path_terms = ExtractPathExpr(path_idx, ctx_path, ctx_exact);
+    GinQueryNode path_terms = ExtractPathExpr(path_idx, ctx_path, ctx_exact,
+                                              ctx_after_array_step);
     if (path_terms.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
       terms.push_back(std::move(path_terms));
     }
@@ -596,8 +682,8 @@ class GinExtractor {
           // step), ONLY `kValString` can match; in `lax` mode (auto-unwrap of
           // `{"a": ["x"]}`), emit the sound 2-term `OR(kValString, kKeyOrElem)`.
           const bool strict_direct_member =
-              impl_.is_strict && !full_path.empty() &&
-              !info.array_step_after_last_key && full_exact;
+              impl_.is_strict && !full_path.empty() && !full_after_array &&
+              full_exact;
           if (strict_direct_member) {
             terms.push_back(
                 MakeTerm(jsonb::EncodeGinObjectValueString(scalar->string_or_bin)));
@@ -653,12 +739,10 @@ class CboProbeExtractor {
     std::vector<JsonPathCboProbeNode> children;
 
     // Extract probes from filters first (more selective than key presence).
-    for (const auto& [rel_keys, exact_and_pred] : info.filters) {
+    for (const ExtractedFilter& f : info.filters) {
       std::vector<std::string_view> f_path = base_path;
-      f_path.insert(f_path.end(), rel_keys.begin(), rel_keys.end());
-      auto p =
-          ExtractPredicate(exact_and_pred.second, f_path,
-                           base_exact && exact_and_pred.first);
+      f_path.insert(f_path.end(), f.rel_keys.begin(), f.rel_keys.end());
+      auto p = ExtractPredicate(f.pred_idx, f_path, base_exact && f.path_exact);
       if (p.kind != JsonPathCboProbeKind::UNKNOWN) {
         children.push_back(std::move(p));
       }
@@ -822,6 +906,13 @@ jsonb::GinQueryNode ExtractJsonPathGinQueryPlan(
     return MakeFullScan();
   }
 
+  // Unconditional hard-error parity guard: unresolved `$var` and `.datetime()`
+  // TZ-immutability errors raise `22023` EVEN when `silent == true`, so rows
+  // must never be pruned before `residual_filter` can observe them.
+  if (SubtreeMayThrowHardError(impl, impl.root_idx, vars_jsonb)) {
+    return MakeFullScan();
+  }
+
   // Exact error-parity guard when `silent == false`: rows pruned by GIN term
   // cursors never execute `residual_filter`, so any error-capable path MUST
   // fall back to `FULL_SCAN_REQUIRED`.
@@ -848,8 +939,8 @@ jsonb::GinQueryNode ExtractJsonPathGinQueryPlan(
   GinExtractor ex(opclass, impl, vars_jsonb);
   GinQueryNode raw =
       impl.is_predicate_root
-          ? ex.ExtractPredicate(impl.root_idx, {}, true)
-          : ex.ExtractPathExpr(impl.root_idx, {}, true);
+          ? ex.ExtractPredicate(impl.root_idx, {}, true, false)
+          : ex.ExtractPathExpr(impl.root_idx, {}, true, false);
   return jsonb::SimplifyGinQueryNode(std::move(raw));
 }
 

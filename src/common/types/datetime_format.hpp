@@ -106,8 +106,12 @@ struct CompiledDatetimeTemplate {
     std::string_view input);
 
 // Formats a `ParsedDatetime` back to canonical ISO-8601 text (used when a
-// `.datetime()` item is returned directly by `jsonb_path_query`).
-[[nodiscard]] std::string FormatJsonPathDatetimeIso(const ParsedDatetime& dt);
+// `.datetime()` item is returned directly by `jsonb_path_query` or `.string()`).
+// When `use_tz` is true and `tz != nullptr`, `TIMESTAMPTZ` values are rendered
+// in the session timezone rather than UTC (`+00:00`).
+[[nodiscard]] std::string FormatJsonPathDatetimeIso(
+    const ParsedDatetime& dt, bool use_tz = false,
+    const TimeZoneSpec* tz = nullptr);
 
 // Compares two SQL/JSON datetime items. Returns:
 //   - `std::optional<int>` (`<0`, `0`, `>0`) when comparable,

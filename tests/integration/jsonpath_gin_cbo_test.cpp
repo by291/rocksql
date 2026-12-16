@@ -371,5 +371,58 @@ TEST_F(JsonPathGinCboTest, CboRareVsCommonCrossoverAndSerializableSsi) {
       << " c2=" << (c2.ok() ? "OK" : c2.status().message());
 }
 
+TEST_F(JsonPathGinCboTest, StrictArrayFilterAndHardErrorParityOnGinIndex) {
+  Session s(db_.get());
+
+  ExecOk(s,
+         "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb);"
+         "CREATE INDEX idx_docs_gin ON docs USING gin (doc);");
+
+  std::string ins = "INSERT INTO docs VALUES (1, '{\"a\": [\"x\"]}'), (2, '{}')";
+  for (int i = 3; i <= 150; ++i) {
+    ins += ", (" + std::to_string(i) + ", '{\"other\": " + std::to_string(i) +
+           "}')";
+  }
+  ins += ";";
+  ExecOk(s, ins);
+  ExecOk(s, "ANALYZE docs;");
+
+  // C3: `strict $.a[*] ? (@ == "x")` must return row 1 via `jsonb_ops` GIN.
+  {
+    const std::string plan = ExplainText(
+        s, R"(SELECT id FROM docs WHERE doc @? 'strict $.a[*] ? (@ == "x")')");
+    EXPECT_NE(plan.find("GinIndexScan"), std::string::npos) << plan;
+
+    auto r = ExecOk(
+        s, R"(SELECT id FROM docs WHERE doc @? 'strict $.a[*] ? (@ == "x")')");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
+  }
+
+  // I1.1: Missing `$var` raises `22023` even when `silent = true` (falls back
+  // from GIN to SeqScan so `{}` is not pruned before raising `22023`).
+  {
+    const std::string sql =
+        "SELECT id FROM docs "
+        "WHERE jsonb_path_match(doc, '$.a == $missing', '{}'::jsonb, true)";
+    const std::string plan = ExplainText(s, sql);
+    EXPECT_EQ(plan.find("GinIndexScan"), std::string::npos) << plan;
+    auto err = s.Execute(sql);
+    ASSERT_FALSE(err.ok());
+    EXPECT_EQ(err.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+  }
+
+  // I1.2: Argument-evaluation fault parity (`1/0` in `vars` when `path` is NULL).
+  {
+    const std::string sql =
+        "SELECT id FROM docs "
+        "WHERE jsonb_path_exists(doc, NULL::jsonpath, "
+        "                        (1 / 0)::text::jsonb, false)";
+    auto err = s.Execute(sql);
+    ASSERT_FALSE(err.ok());
+    EXPECT_EQ(err.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

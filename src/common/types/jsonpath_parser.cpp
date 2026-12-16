@@ -237,7 +237,9 @@ class JsonPathLexer {
   [[nodiscard]] Result<std::vector<Token>> Tokenize() {
     std::vector<Token> tokens;
     while (pos_ < input_.size()) {
-      SkipWhitespaceAndComments();
+      if (Status st = SkipWhitespaceAndComments(); !st.ok()) {
+        return st;
+      }
       if (pos_ >= input_.size()) {
         break;
       }
@@ -471,7 +473,7 @@ class JsonPathLexer {
     }
   }
 
-  void SkipWhitespaceAndComments() noexcept {
+  Status SkipWhitespaceAndComments() {
     while (pos_ < input_.size()) {
       const char c = input_[pos_];
       if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
@@ -482,17 +484,24 @@ class JsonPathLexer {
       // PostgreSQL jsonpath supports C-style `/* ... */` block comments.
       if (c == '/' && pos_ + 1 < input_.size() && input_[pos_ + 1] == '*') {
         pos_ += 2;
-        while (pos_ + 1 < input_.size() &&
-               !(input_[pos_] == '*' && input_[pos_ + 1] == '/')) {
+        bool closed = false;
+        while (pos_ + 1 < input_.size()) {
+          if (input_[pos_] == '*' && input_[pos_ + 1] == '/') {
+            pos_ += 2;
+            closed = true;
+            break;
+          }
           ++pos_;
         }
-        if (pos_ + 1 < input_.size()) {
-          pos_ += 2;
+        if (!closed) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "unterminated /* comment in jsonpath");
         }
         continue;
       }
       break;
     }
+    return Status::Ok();
   }
 
   [[nodiscard]] Result<std::string> ScanQuotedString() {
@@ -672,9 +681,9 @@ class JsonPathLexer {
         while (pos_ < input_.size()) {
           const char ch = input_[pos_];
           if (ch == '_') {
-            if (prev_underscore) {
+            if (digit_count == 0 || prev_underscore) {
               return Status::Error(SqlState::SYNTAX_ERROR,
-                                   "invalid consecutive '_' in jsonpath number");
+                                   "invalid '_' placement in jsonpath number");
             }
             prev_underscore = true;
             ++pos_;
@@ -744,14 +753,23 @@ class JsonPathLexer {
     }
 
     if (pos_ < input_.size() && input_[pos_] == '.') {
-      // Distinguish `1.5` (float) from `1.type()` (method call on literal).
+      // Distinguish `1.5` / `1.e2` (float) from `1.type()` (method call on
+      // literal).
       const bool next_is_digit =
           (pos_ + 1 < input_.size() &&
            std::isdigit(static_cast<unsigned char>(input_[pos_ + 1])));
+      const bool next_is_exp =
+          (pos_ + 1 < input_.size() &&
+           (input_[pos_ + 1] == 'e' || input_[pos_ + 1] == 'E') &&
+           ((pos_ + 2 < input_.size() &&
+             std::isdigit(static_cast<unsigned char>(input_[pos_ + 2]))) ||
+            (pos_ + 3 < input_.size() &&
+             (input_[pos_ + 2] == '+' || input_[pos_ + 2] == '-') &&
+             std::isdigit(static_cast<unsigned char>(input_[pos_ + 3])))));
       const bool next_is_ident =
           (pos_ + 1 < input_.size() &&
            IsIdentStart(static_cast<unsigned char>(input_[pos_ + 1])));
-      if (!has_int || next_is_digit || !next_is_ident) {
+      if (!has_int || next_is_digit || next_is_exp || !next_is_ident) {
         if (!has_int) {
           clean.push_back('0');
         }
@@ -811,15 +829,37 @@ class JsonPathParser {
   explicit JsonPathParser(std::vector<Token> tokens)
       : tokens_(std::move(tokens)), impl_(std::make_unique<CompiledJsonPath::Impl>()) {}
 
+  [[nodiscard]] static bool EqualsAsciiIgnoreCase(std::string_view a,
+                                                  std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      unsigned char ca = static_cast<unsigned char>(a[i]);
+      unsigned char cb = static_cast<unsigned char>(b[i]);
+      if (ca >= 'A' && ca <= 'Z') {
+        ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      }
+      if (cb >= 'A' && cb <= 'Z') {
+        cb = static_cast<unsigned char>(cb - 'A' + 'a');
+      }
+      if (ca != cb) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   [[nodiscard]] Result<std::shared_ptr<const CompiledJsonPath>> Parse() {
-    // Optional leading mode (`lax` default | `strict`).
+    // Optional leading mode (`lax` default | `strict`, ASCII case-insensitive).
     if (Peek().kind == TokKind::IDENT &&
-        (Peek().text == "lax" || Peek().text == "strict")) {
+        (EqualsAsciiIgnoreCase(Peek().text, "lax") ||
+         EqualsAsciiIgnoreCase(Peek().text, "strict"))) {
       // Only treat as mode keyword when followed by another token (not EOF
       // bare identifier, which is a syntax error anyway).
       if (tokens_.size() > pos_ + 1 &&
           tokens_[pos_ + 1].kind != TokKind::END_OF_INPUT) {
-        impl_->is_strict = (Peek().text == "strict");
+        impl_->is_strict = EqualsAsciiIgnoreCase(Peek().text, "strict");
         ++pos_;
       }
     }
@@ -860,7 +900,8 @@ class JsonPathParser {
   }
 
   bool MatchKeyword(std::string_view kw) noexcept {
-    if (Peek().kind == TokKind::IDENT && Peek().text == kw) {
+    if (Peek().kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek().text, kw)) {
       ++pos_;
       return true;
     }
@@ -875,7 +916,12 @@ class JsonPathParser {
     return false;
   }
 
-  uint32_t AddNode(JsonPathNode node) {
+  Result<uint32_t> AddNode(JsonPathNode node) {
+    if (impl_->nodes.size() >= kMaxJsonPathNodes) {
+      return Status::Error(
+          SqlState::PROGRAM_LIMIT_EXCEEDED,
+          "jsonpath expression exceeds maximum node count of 16384");
+    }
     const uint32_t idx = static_cast<uint32_t>(impl_->nodes.size());
     impl_->nodes.push_back(std::move(node));
     return idx;
@@ -917,7 +963,11 @@ class JsonPathParser {
       n.op = JsonPathOp::OR;
       n.left = cur;
       n.right = rhs.value();
-      cur = AddNode(std::move(n));
+      auto added = AddNode(std::move(n));
+      if (!added.ok()) {
+        return added.status();
+      }
+      cur = added.value();
     }
     return cur;
   }
@@ -948,7 +998,11 @@ class JsonPathParser {
       n.op = JsonPathOp::AND;
       n.left = cur;
       n.right = rhs.value();
-      cur = AddNode(std::move(n));
+      auto added = AddNode(std::move(n));
+      if (!added.ok()) {
+        return added.status();
+      }
+      cur = added.value();
     }
     return cur;
   }
@@ -956,6 +1010,11 @@ class JsonPathParser {
   // Level 3: `!`
   Result<uint32_t> ParseNot() {
     if (Match(TokKind::BANG)) {
+      if (depth_ >= kMaxJsonPathNestingDepth) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "jsonpath nesting depth exceeds maximum of 256");
+      }
+      DepthGuard guard(depth_);
       auto sub = ParseNot();
       if (!sub.ok()) {
         return sub.status();
@@ -975,7 +1034,8 @@ class JsonPathParser {
 
   // Level 4: `exists(...)`, `(pred) is unknown`, or `<expr> <cmp|starts with|like_regex> <rhs>`.
   Result<uint32_t> ParseComparisonOrDelimitedPred() {
-    if (Peek().kind == TokKind::IDENT && Peek().text == "exists" &&
+    if (Peek().kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek().text, "exists") &&
         Peek(1).kind == TokKind::LPAREN) {
       ++pos_;  // `exists`
       ++pos_;  // `(`
@@ -991,8 +1051,11 @@ class JsonPathParser {
       JsonPathNode n;
       n.op = JsonPathOp::EXISTS;
       n.left = inner.value();
-      uint32_t cur = AddNode(std::move(n));
-      return MaybeParseIsUnknown(cur);
+      auto added = AddNode(std::move(n));
+      if (!added.ok()) {
+        return added.status();
+      }
+      return MaybeParseIsUnknown(added.value());
     }
 
     // Parenthesized expression could be EITHER a delimited predicate
@@ -1011,6 +1074,14 @@ class JsonPathParser {
       if (maybe_pred.ok() && IsPredicateOp(impl_->nodes[maybe_pred.value()].op) &&
           Match(TokKind::RPAREN)) {
         return MaybeParseIsUnknown(maybe_pred.value());
+      }
+      // Propagate non-syntax semantic/limit errors (e.g. invalid regex `2201B`,
+      // unknown regex flag `22023`, invalid datetime template `22031`, NUL
+      // escape `22P05`, depth/node limit `54000`) immediately instead of
+      // masking them as a `42601` syntax error on rollback.
+      if (!maybe_pred.ok() &&
+          maybe_pred.status().sql_state() != SqlState::SYNTAX_ERROR) {
+        return maybe_pred.status();
       }
 
       // Roll back arena and parse as a normal value expression (which may still
@@ -1072,8 +1143,10 @@ class JsonPathParser {
     }
 
     // `starts with <string | $var>`
-    if (Peek().kind == TokKind::IDENT && Peek().text == "starts" &&
-        Peek(1).kind == TokKind::IDENT && Peek(1).text == "with") {
+    if (Peek().kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek().text, "starts") &&
+        Peek(1).kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek(1).text, "with")) {
       pos_ += 2;
       if (Peek().kind != TokKind::STRING && Peek().kind != TokKind::VARIABLE) {
         return Status::Error(SqlState::SYNTAX_ERROR,
@@ -1156,8 +1229,10 @@ class JsonPathParser {
   }
 
   Result<uint32_t> MaybeParseIsUnknown(uint32_t pred_idx) {
-    if (Peek().kind == TokKind::IDENT && Peek().text == "is" &&
-        Peek(1).kind == TokKind::IDENT && Peek(1).text == "unknown") {
+    if (Peek().kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek().text, "is") &&
+        Peek(1).kind == TokKind::IDENT &&
+        EqualsAsciiIgnoreCase(Peek(1).text, "unknown")) {
       pos_ += 2;
       JsonPathNode n;
       n.op = JsonPathOp::IS_UNKNOWN;
@@ -1185,7 +1260,11 @@ class JsonPathParser {
       n.op = op;
       n.left = cur;
       n.right = rhs.value();
-      cur = AddNode(std::move(n));
+      auto added = AddNode(std::move(n));
+      if (!added.ok()) {
+        return added.status();
+      }
+      cur = added.value();
     }
     return cur;
   }
@@ -1212,7 +1291,11 @@ class JsonPathParser {
       n.op = op;
       n.left = cur;
       n.right = rhs.value();
-      cur = AddNode(std::move(n));
+      auto added = AddNode(std::move(n));
+      if (!added.ok()) {
+        return added.status();
+      }
+      cur = added.value();
     }
     return cur;
   }
@@ -1220,6 +1303,11 @@ class JsonPathParser {
   // Arithmetic Level 3: unary `+`, `-`
   Result<uint32_t> ParseUnary() {
     if (Peek().kind == TokKind::PLUS || Peek().kind == TokKind::MINUS) {
+      if (depth_ >= kMaxJsonPathNestingDepth) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "jsonpath nesting depth exceeds maximum of 256");
+      }
+      DepthGuard guard(depth_);
       const JsonPathOp op = (Advance().kind == TokKind::PLUS)
                                 ? JsonPathOp::PLUS
                                 : JsonPathOp::MINUS;
@@ -1250,7 +1338,11 @@ class JsonPathParser {
           JsonPathNode n;
           n.op = JsonPathOp::ANY_KEY;
           n.left = cur;
-          cur = AddNode(std::move(n));
+          auto added = AddNode(std::move(n));
+          if (!added.ok()) {
+            return added.status();
+          }
+          cur = added.value();
           continue;
         }
         if (Match(TokKind::STAR_STAR)) {
@@ -1259,13 +1351,19 @@ class JsonPathParser {
           n.left = cur;
           n.any_min_level = 0;
           n.any_max_level = std::numeric_limits<uint32_t>::max();
+          n.any_min_is_last = false;
+          n.any_max_is_last = true;
           if (Match(TokKind::LBRACE)) {
             auto st = ParseAnyLevelBounds(&n);
             if (!st.ok()) {
               return st;
             }
           }
-          cur = AddNode(std::move(n));
+          auto added = AddNode(std::move(n));
+          if (!added.ok()) {
+            return added.status();
+          }
+          cur = added.value();
           continue;
         }
         if (Peek().kind == TokKind::STRING) {
@@ -1273,7 +1371,11 @@ class JsonPathParser {
           n.op = JsonPathOp::KEY;
           n.left = cur;
           n.string_val = Advance().text;
-          cur = AddNode(std::move(n));
+          auto added = AddNode(std::move(n));
+          if (!added.ok()) {
+            return added.status();
+          }
+          cur = added.value();
           continue;
         }
         if (Peek().kind == TokKind::IDENT) {
@@ -1290,7 +1392,11 @@ class JsonPathParser {
           n.op = JsonPathOp::KEY;
           n.left = cur;
           n.string_val = std::move(name);
-          cur = AddNode(std::move(n));
+          auto added = AddNode(std::move(n));
+          if (!added.ok()) {
+            return added.status();
+          }
+          cur = added.value();
           continue;
         }
         return Status::Error(SqlState::SYNTAX_ERROR,
@@ -1308,7 +1414,11 @@ class JsonPathParser {
           JsonPathNode n;
           n.op = JsonPathOp::ANY_ARRAY;
           n.left = cur;
-          cur = AddNode(std::move(n));
+          auto added = AddNode(std::move(n));
+          if (!added.ok()) {
+            return added.status();
+          }
+          cur = added.value();
           continue;
         }
 
@@ -1351,7 +1461,11 @@ class JsonPathParser {
         n.left = cur;
         n.sub_begin = begin;
         n.sub_count = static_cast<uint32_t>(subs.size());
-        cur = AddNode(std::move(n));
+        auto added = AddNode(std::move(n));
+        if (!added.ok()) {
+          return added.status();
+        }
+        cur = added.value();
         continue;
       }
 
@@ -1381,7 +1495,11 @@ class JsonPathParser {
         n.op = JsonPathOp::FILTER;
         n.left = cur;
         n.right = pred.value();
-        cur = AddNode(std::move(n));
+        auto added = AddNode(std::move(n));
+        if (!added.ok()) {
+          return added.status();
+        }
+        cur = added.value();
         continue;
       }
 
@@ -1412,7 +1530,9 @@ class JsonPathParser {
 
     if (MatchKeyword("last")) {
       node->any_min_level = std::numeric_limits<uint32_t>::max();
+      node->any_min_is_last = true;
     } else {
+      node->any_min_is_last = false;
       if (Status st = parse_nonneg_u32(&node->any_min_level); !st.ok()) {
         return st;
       }
@@ -1421,13 +1541,16 @@ class JsonPathParser {
     if (MatchKeyword("to")) {
       if (MatchKeyword("last")) {
         node->any_max_level = std::numeric_limits<uint32_t>::max();
+        node->any_max_is_last = true;
       } else {
+        node->any_max_is_last = false;
         if (Status st = parse_nonneg_u32(&node->any_max_level); !st.ok()) {
           return st;
         }
       }
     } else {
       node->any_max_level = node->any_min_level;
+      node->any_max_is_last = node->any_min_is_last;
     }
 
     if (!Match(TokKind::RBRACE)) {
@@ -1609,7 +1732,7 @@ class JsonPathParser {
           n.bool_val = (Advance().text == "true");
           return AddNode(std::move(n));
         }
-        if (tok.text == "last") {
+        if (EqualsAsciiIgnoreCase(tok.text, "last")) {
           if (subscript_depth_ == 0) {
             return Status::Error(
                 SqlState::SYNTAX_ERROR,
@@ -1691,287 +1814,338 @@ int NodePrecedence(JsonPathOp op) noexcept {
   }
 }
 
-void FormatNodeRec(const CompiledJsonPath::Impl& impl, uint32_t idx,
-                   int parent_prec, std::string* out) {
-  const JsonPathNode& n = impl.nodes[idx];
-  const int my_prec = NodePrecedence(n.op);
-  const bool need_parens = (my_prec < parent_prec);
-  if (need_parens) {
-    out->push_back('(');
+// Iterative heap-stack formatter: guarantees O(1) C++ call-stack usage even
+// on long left-leaning accessor chains (`$.a.a.a...`) without recursion risk.
+struct FormatWorkItem {
+  bool is_text = false;
+  uint32_t node_idx = 0;
+  int parent_prec = 0;
+  std::string text;
+
+  static FormatWorkItem MakeNode(uint32_t idx, int prec) noexcept {
+    FormatWorkItem w;
+    w.is_text = false;
+    w.node_idx = idx;
+    w.parent_prec = prec;
+    return w;
   }
 
-  switch (n.op) {
-    case JsonPathOp::ROOT:
-      out->push_back('$');
-      break;
-    case JsonPathOp::CURRENT:
-      out->push_back('@');
-      break;
-    case JsonPathOp::VARIABLE:
-      out->push_back('$');
-      if (IsBareJsonPathIdent(n.string_val)) {
-        *out += n.string_val;
-      } else {
-        AppendQuotedJsonPathString(n.string_val, out);
-      }
-      break;
-    case JsonPathOp::LAST:
-      *out += "last";
-      break;
-    case JsonPathOp::LIT_NULL:
-      *out += "null";
-      break;
-    case JsonPathOp::LIT_BOOL:
-      *out += (n.bool_val ? "true" : "false");
-      break;
-    case JsonPathOp::LIT_NUMBER:
-      *out += n.string_val;
-      break;
-    case JsonPathOp::LIT_STRING:
-      AppendQuotedJsonPathString(n.string_val, out);
-      break;
+  static FormatWorkItem MakeText(std::string s) noexcept {
+    FormatWorkItem w;
+    w.is_text = true;
+    w.text = std::move(s);
+    return w;
+  }
+};
 
-    case JsonPathOp::KEY:
-      FormatNodeRec(impl, n.left, 9, out);
-      out->push_back('.');
-      if (IsBareJsonPathIdent(n.string_val)) {
-        *out += n.string_val;
-      } else {
-        AppendQuotedJsonPathString(n.string_val, out);
-      }
-      break;
-    case JsonPathOp::ANY_KEY:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".*";
-      break;
-    case JsonPathOp::ANY_ARRAY:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += "[*]";
-      break;
-    case JsonPathOp::INDEX_ARRAY:
-      FormatNodeRec(impl, n.left, 9, out);
-      out->push_back('[');
-      for (uint32_t i = 0; i < n.sub_count; ++i) {
-        if (i > 0) {
-          *out += ",";
-        }
-        const JsonPathSubscript& sub = impl.subscripts[n.sub_begin + i];
-        FormatNodeRec(impl, sub.from_idx, 0, out);
-        if (sub.to_idx != kInvalidNodeIdx) {
-          *out += " to ";
-          FormatNodeRec(impl, sub.to_idx, 0, out);
-        }
-      }
-      out->push_back(']');
-      break;
-    case JsonPathOp::ANY:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".**";
-      if (!(n.any_min_level == 0 &&
-            n.any_max_level == std::numeric_limits<uint32_t>::max())) {
-        out->push_back('{');
-        if (n.any_min_level == std::numeric_limits<uint32_t>::max()) {
-          *out += "last";
+void FormatNodeIterative(const CompiledJsonPath::Impl& impl, uint32_t root_idx,
+                         std::string* out) {
+  std::vector<FormatWorkItem> stack;
+  stack.reserve(32);
+  stack.push_back(FormatWorkItem::MakeNode(root_idx, 0));
+
+  while (!stack.empty()) {
+    FormatWorkItem item = std::move(stack.back());
+    stack.pop_back();
+
+    if (item.is_text) {
+      *out += item.text;
+      continue;
+    }
+
+    const JsonPathNode& n = impl.nodes[item.node_idx];
+    const int my_prec = NodePrecedence(n.op);
+    const bool need_parens = (my_prec < item.parent_prec);
+
+    // Push items in reverse emission order onto `stack`.
+    if (need_parens) {
+      stack.push_back(FormatWorkItem::MakeText(")"));
+    }
+
+    switch (n.op) {
+      case JsonPathOp::ROOT:
+        stack.push_back(FormatWorkItem::MakeText("$"));
+        break;
+      case JsonPathOp::CURRENT:
+        stack.push_back(FormatWorkItem::MakeText("@"));
+        break;
+      case JsonPathOp::VARIABLE: {
+        std::string s = "$";
+        if (IsBareJsonPathIdent(n.string_val)) {
+          s += n.string_val;
         } else {
-          *out += std::to_string(n.any_min_level);
+          AppendQuotedJsonPathString(n.string_val, &s);
         }
-        if (n.any_max_level != n.any_min_level) {
-          *out += " to ";
-          if (n.any_max_level == std::numeric_limits<uint32_t>::max()) {
-            *out += "last";
-          } else {
-            *out += std::to_string(n.any_max_level);
+        stack.push_back(FormatWorkItem::MakeText(std::move(s)));
+        break;
+      }
+      case JsonPathOp::LAST:
+        stack.push_back(FormatWorkItem::MakeText("last"));
+        break;
+      case JsonPathOp::LIT_NULL:
+        stack.push_back(FormatWorkItem::MakeText("null"));
+        break;
+      case JsonPathOp::LIT_BOOL:
+        stack.push_back(FormatWorkItem::MakeText(n.bool_val ? "true" : "false"));
+        break;
+      case JsonPathOp::LIT_NUMBER:
+        stack.push_back(FormatWorkItem::MakeText(n.string_val));
+        break;
+      case JsonPathOp::LIT_STRING: {
+        std::string s;
+        AppendQuotedJsonPathString(n.string_val, &s);
+        stack.push_back(FormatWorkItem::MakeText(std::move(s)));
+        break;
+      }
+
+      case JsonPathOp::KEY: {
+        std::string suffix = ".";
+        if (IsBareJsonPathIdent(n.string_val)) {
+          suffix += n.string_val;
+        } else {
+          AppendQuotedJsonPathString(n.string_val, &suffix);
+        }
+        stack.push_back(FormatWorkItem::MakeText(std::move(suffix)));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      }
+      case JsonPathOp::ANY_KEY:
+        stack.push_back(FormatWorkItem::MakeText(".*"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::ANY_ARRAY:
+        stack.push_back(FormatWorkItem::MakeText("[*]"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::INDEX_ARRAY:
+        stack.push_back(FormatWorkItem::MakeText("]"));
+        for (uint32_t rev = n.sub_count; rev > 0; --rev) {
+          const uint32_t i = rev - 1;
+          const JsonPathSubscript& sub = impl.subscripts[n.sub_begin + i];
+          if (sub.to_idx != kInvalidNodeIdx) {
+            stack.push_back(FormatWorkItem::MakeNode(sub.to_idx, 0));
+            stack.push_back(FormatWorkItem::MakeText(" to "));
+          }
+          stack.push_back(FormatWorkItem::MakeNode(sub.from_idx, 0));
+          if (i > 0) {
+            stack.push_back(FormatWorkItem::MakeText(","));
           }
         }
-        out->push_back('}');
-      }
-      break;
-    case JsonPathOp::FILTER:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += "?(";
-      FormatNodeRec(impl, n.right, 0, out);
-      out->push_back(')');
-      break;
-
-    case JsonPathOp::METHOD_TYPE:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".type()";
-      break;
-    case JsonPathOp::METHOD_SIZE:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".size()";
-      break;
-    case JsonPathOp::METHOD_DOUBLE:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".double()";
-      break;
-    case JsonPathOp::METHOD_CEILING:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".ceiling()";
-      break;
-    case JsonPathOp::METHOD_FLOOR:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".floor()";
-      break;
-    case JsonPathOp::METHOD_ABS:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".abs()";
-      break;
-    case JsonPathOp::METHOD_KEYVALUE:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".keyvalue()";
-      break;
-    case JsonPathOp::METHOD_DATETIME:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".datetime(";
-      if (n.aux_idx != kInvalidNodeIdx) {
-        AppendQuotedJsonPathString(
-            impl.datetime_templates[n.aux_idx].template_text, out);
-      }
-      out->push_back(')');
-      break;
-    case JsonPathOp::METHOD_STRING:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".string()";
-      break;
-    case JsonPathOp::METHOD_BIGINT:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".bigint()";
-      break;
-    case JsonPathOp::METHOD_INTEGER:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".integer()";
-      break;
-    case JsonPathOp::METHOD_NUMBER:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".number()";
-      break;
-    case JsonPathOp::METHOD_BOOLEAN:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".boolean()";
-      break;
-    case JsonPathOp::METHOD_DECIMAL:
-      FormatNodeRec(impl, n.left, 9, out);
-      *out += ".decimal(";
-      if (n.has_dec_prec) {
-        *out += std::to_string(n.dec_prec);
-        if (n.has_dec_scale) {
-          *out += ",";
-          *out += std::to_string(n.dec_scale);
+        stack.push_back(FormatWorkItem::MakeText("["));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::ANY: {
+        std::string suffix = ".**";
+        const bool is_default_all =
+            (!n.any_min_is_last && n.any_min_level == 0 && n.any_max_is_last);
+        if (!is_default_all) {
+          suffix.push_back('{');
+          suffix += n.any_min_is_last ? "last" : std::to_string(n.any_min_level);
+          const bool same_bounds = (n.any_min_is_last == n.any_max_is_last &&
+                                    n.any_min_level == n.any_max_level);
+          if (!same_bounds) {
+            suffix += " to ";
+            suffix +=
+                n.any_max_is_last ? "last" : std::to_string(n.any_max_level);
+          }
+          suffix.push_back('}');
         }
+        stack.push_back(FormatWorkItem::MakeText(std::move(suffix)));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
       }
-      out->push_back(')');
-      break;
+      case JsonPathOp::FILTER:
+        stack.push_back(FormatWorkItem::MakeText(")"));
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 0));
+        stack.push_back(FormatWorkItem::MakeText("?("));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
 
-    case JsonPathOp::PLUS:
-      out->push_back('+');
-      FormatNodeRec(impl, n.left, 8, out);
-      break;
-    case JsonPathOp::MINUS:
-      out->push_back('-');
-      FormatNodeRec(impl, n.left, 8, out);
-      break;
-    case JsonPathOp::ADD:
-      FormatNodeRec(impl, n.left, 6, out);
-      *out += " + ";
-      FormatNodeRec(impl, n.right, 7, out);
-      break;
-    case JsonPathOp::SUB:
-      FormatNodeRec(impl, n.left, 6, out);
-      *out += " - ";
-      FormatNodeRec(impl, n.right, 7, out);
-      break;
-    case JsonPathOp::MUL:
-      FormatNodeRec(impl, n.left, 7, out);
-      *out += " * ";
-      FormatNodeRec(impl, n.right, 8, out);
-      break;
-    case JsonPathOp::DIV:
-      FormatNodeRec(impl, n.left, 7, out);
-      *out += " / ";
-      FormatNodeRec(impl, n.right, 8, out);
-      break;
-    case JsonPathOp::MOD:
-      FormatNodeRec(impl, n.left, 7, out);
-      *out += " % ";
-      FormatNodeRec(impl, n.right, 8, out);
-      break;
-
-    case JsonPathOp::AND:
-      FormatNodeRec(impl, n.left, 2, out);
-      *out += " && ";
-      FormatNodeRec(impl, n.right, 2, out);
-      break;
-    case JsonPathOp::OR:
-      FormatNodeRec(impl, n.left, 1, out);
-      *out += " || ";
-      FormatNodeRec(impl, n.right, 1, out);
-      break;
-    case JsonPathOp::NOT:
-      *out += "!(";
-      FormatNodeRec(impl, n.left, 0, out);
-      out->push_back(')');
-      break;
-    case JsonPathOp::IS_UNKNOWN:
-      out->push_back('(');
-      FormatNodeRec(impl, n.left, 0, out);
-      *out += ") is unknown";
-      break;
-    case JsonPathOp::EXISTS:
-      *out += "exists (";
-      FormatNodeRec(impl, n.left, 0, out);
-      out->push_back(')');
-      break;
-    case JsonPathOp::EQ:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " == ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::NEQ:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " != ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::LT:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " < ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::LTE:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " <= ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::GT:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " > ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::GTE:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " >= ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::STARTS_WITH:
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " starts with ";
-      FormatNodeRec(impl, n.right, 6, out);
-      break;
-    case JsonPathOp::LIKE_REGEX: {
-      FormatNodeRec(impl, n.left, 5, out);
-      *out += " like_regex ";
-      const CompiledRegexEntry& re = impl.regexes[n.aux_idx];
-      AppendQuotedJsonPathString(re.pattern, out);
-      if (!re.flags_text.empty()) {
-        *out += " flag ";
-        AppendQuotedJsonPathString(re.flags_text, out);
+      case JsonPathOp::METHOD_TYPE:
+        stack.push_back(FormatWorkItem::MakeText(".type()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_SIZE:
+        stack.push_back(FormatWorkItem::MakeText(".size()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_DOUBLE:
+        stack.push_back(FormatWorkItem::MakeText(".double()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_CEILING:
+        stack.push_back(FormatWorkItem::MakeText(".ceiling()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_FLOOR:
+        stack.push_back(FormatWorkItem::MakeText(".floor()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_ABS:
+        stack.push_back(FormatWorkItem::MakeText(".abs()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_KEYVALUE:
+        stack.push_back(FormatWorkItem::MakeText(".keyvalue()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_DATETIME: {
+        std::string suffix = ".datetime(";
+        if (n.aux_idx != kInvalidNodeIdx) {
+          AppendQuotedJsonPathString(
+              impl.datetime_templates[n.aux_idx].template_text, &suffix);
+        }
+        suffix.push_back(')');
+        stack.push_back(FormatWorkItem::MakeText(std::move(suffix)));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
       }
-      break;
+      case JsonPathOp::METHOD_STRING:
+        stack.push_back(FormatWorkItem::MakeText(".string()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_BIGINT:
+        stack.push_back(FormatWorkItem::MakeText(".bigint()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_INTEGER:
+        stack.push_back(FormatWorkItem::MakeText(".integer()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_NUMBER:
+        stack.push_back(FormatWorkItem::MakeText(".number()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_BOOLEAN:
+        stack.push_back(FormatWorkItem::MakeText(".boolean()"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      case JsonPathOp::METHOD_DECIMAL: {
+        std::string suffix = ".decimal(";
+        if (n.has_dec_prec) {
+          suffix += std::to_string(n.dec_prec);
+          if (n.has_dec_scale) {
+            suffix.push_back(',');
+            suffix += std::to_string(n.dec_scale);
+          }
+        }
+        suffix.push_back(')');
+        stack.push_back(FormatWorkItem::MakeText(std::move(suffix)));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 9));
+        break;
+      }
+
+      case JsonPathOp::PLUS:
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 8));
+        stack.push_back(FormatWorkItem::MakeText("+"));
+        break;
+      case JsonPathOp::MINUS:
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 8));
+        stack.push_back(FormatWorkItem::MakeText("-"));
+        break;
+      case JsonPathOp::ADD:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 7));
+        stack.push_back(FormatWorkItem::MakeText(" + "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 6));
+        break;
+      case JsonPathOp::SUB:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 7));
+        stack.push_back(FormatWorkItem::MakeText(" - "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 6));
+        break;
+      case JsonPathOp::MUL:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 8));
+        stack.push_back(FormatWorkItem::MakeText(" * "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 7));
+        break;
+      case JsonPathOp::DIV:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 8));
+        stack.push_back(FormatWorkItem::MakeText(" / "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 7));
+        break;
+      case JsonPathOp::MOD:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 8));
+        stack.push_back(FormatWorkItem::MakeText(" % "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 7));
+        break;
+
+      case JsonPathOp::AND:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 2));
+        stack.push_back(FormatWorkItem::MakeText(" && "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 2));
+        break;
+      case JsonPathOp::OR:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 1));
+        stack.push_back(FormatWorkItem::MakeText(" || "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 1));
+        break;
+      case JsonPathOp::NOT:
+        stack.push_back(FormatWorkItem::MakeText(")"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 0));
+        stack.push_back(FormatWorkItem::MakeText("!("));
+        break;
+      case JsonPathOp::IS_UNKNOWN:
+        stack.push_back(FormatWorkItem::MakeText(") is unknown"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 0));
+        stack.push_back(FormatWorkItem::MakeText("("));
+        break;
+      case JsonPathOp::EXISTS:
+        stack.push_back(FormatWorkItem::MakeText(")"));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 0));
+        stack.push_back(FormatWorkItem::MakeText("exists ("));
+        break;
+      case JsonPathOp::EQ:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" == "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::NEQ:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" != "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::LT:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" < "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::LTE:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" <= "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::GT:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" > "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::GTE:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" >= "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::STARTS_WITH:
+        stack.push_back(FormatWorkItem::MakeNode(n.right, 6));
+        stack.push_back(FormatWorkItem::MakeText(" starts with "));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      case JsonPathOp::LIKE_REGEX: {
+        const CompiledRegexEntry& re = impl.regexes[n.aux_idx];
+        std::string suffix = " like_regex ";
+        AppendQuotedJsonPathString(re.pattern, &suffix);
+        if (!re.flags_text.empty()) {
+          suffix += " flag ";
+          AppendQuotedJsonPathString(re.flags_text, &suffix);
+        }
+        stack.push_back(FormatWorkItem::MakeText(std::move(suffix)));
+        stack.push_back(FormatWorkItem::MakeNode(n.left, 5));
+        break;
+      }
     }
-  }
 
-  if (need_parens) {
-    out->push_back(')');
+    if (need_parens) {
+      stack.push_back(FormatWorkItem::MakeText("("));
+    }
   }
 }
 
@@ -1993,7 +2167,7 @@ std::string FormatCanonicalJsonPath(const CompiledJsonPath& path) {
   if (path.is_strict()) {
     out += "strict ";
   }
-  FormatNodeRec(path.impl(), path.impl().root_idx, 0, &out);
+  FormatNodeIterative(path.impl(), path.impl().root_idx, &out);
   return out;
 }
 

@@ -733,6 +733,11 @@ Result<ParsedDatetime> ParseDatetimeWithTemplate(
         SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION,
         "conflicting HH12 and HH24 fields in datetime template");
   }
+  if (has_hh24 && has_ampm) {
+    return Status::Error(
+        SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION,
+        "conflicting HH24 and AM/PM fields in datetime template");
+  }
   if (has_hh12) {
     if (hour < 1 || hour > 12) {
       return Status::Error(SqlState::DATETIME_FIELD_OVERFLOW,
@@ -760,6 +765,9 @@ Result<ParsedDatetime> ParseDatetimeWithTemplate(
   if (tmpl.has_date) {
     if (!has_year) {
       year = 1;
+    } else if (year == 0) {
+      return Status::Error(SqlState::DATETIME_FIELD_OVERFLOW,
+                           "year 0 does not exist in Gregorian calendar");
     }
     if (has_doy) {
       const int64_t max_doy = IsLeapYear(year) ? 366 : 365;
@@ -869,7 +877,8 @@ Result<ParsedDatetime> ParseAutoIsoDatetime(std::string_view input) {
       "datetime format is not recognized: \"" + std::string(s) + "\"");
 }
 
-std::string FormatJsonPathDatetimeIso(const ParsedDatetime& dt) {
+std::string FormatJsonPathDatetimeIso(const ParsedDatetime& dt, bool use_tz,
+                                      const TimeZoneSpec* tz) {
   switch (dt.kind) {
     case JsonPathDatetimeKind::DATE:
       return datetime_utils::FormatIsoDate(dt.value);
@@ -886,6 +895,14 @@ std::string FormatJsonPathDatetimeIso(const ParsedDatetime& dt) {
     }
 
     case JsonPathDatetimeKind::TIMESTAMPTZ: {
+      if (use_tz && tz != nullptr) {
+        const LocalTimeInfo local = tz->UtcToLocal(dt.value);
+        const auto [days, tod] =
+            datetime_utils::FloorDivTimestamp(local.local_pg_usecs);
+        return datetime_utils::FormatIsoDate(days) + "T" +
+               FormatTimeOfDay(tod) +
+               FormatTzOffsetSuffix(local.utc_offset_sec);
+      }
       const auto [days, tod] = datetime_utils::FloorDivTimestamp(dt.value);
       return datetime_utils::FormatIsoDate(days) + "T" + FormatTimeOfDay(tod) +
              "+00:00";
@@ -909,10 +926,12 @@ Result<std::optional<int>> CompareJsonPathDatetimes(
           lhs.value - static_cast<int64_t>(lhs.tz_offset_sec) * kUsecsPerSec;
       const int64_t r_utc =
           rhs.value - static_cast<int64_t>(rhs.tz_offset_sec) * kUsecsPerSec;
+      // PostgreSQL `timetz_cmp` compares UTC instants first, then breaks ties
+      // by `zone` (seconds WEST of UTC), which is `-tz_offset_sec`.
       if (l_utc != r_utc) {
         return std::optional<int>(cmp_i64(l_utc, r_utc));
       }
-      return std::optional<int>(cmp_i64(lhs.tz_offset_sec, rhs.tz_offset_sec));
+      return std::optional<int>(cmp_i64(rhs.tz_offset_sec, lhs.tz_offset_sec));
     }
     return std::optional<int>(cmp_i64(lhs.value, rhs.value));
   }

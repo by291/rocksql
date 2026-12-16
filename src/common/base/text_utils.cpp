@@ -525,6 +525,28 @@ std::string PreprocessFreeSpacingRegex(std::string_view pattern) {
     }
 
     if (in_char_class) {
+      // Preserve nested POSIX bracket expressions (`[:alpha:]`, `[.ch.]`,
+      // `[=a=]`) intact so their inner `]` does not prematurely close the
+      // outer `[...]` character class.
+      if (ch == '[' && i + 1 < pattern.size() &&
+          (pattern[i + 1] == ':' || pattern[i + 1] == '.' ||
+           pattern[i + 1] == '=')) {
+        const char delim = pattern[i + 1];
+        out.push_back(ch);
+        out.push_back(delim);
+        i += 2;
+        while (i < pattern.size()) {
+          out.push_back(pattern[i]);
+          if (pattern[i] == delim && i + 1 < pattern.size() &&
+              pattern[i + 1] == ']') {
+            out.push_back(pattern[++i]);
+            break;
+          }
+          ++i;
+        }
+        continue;
+      }
+
       out.push_back(ch);
       if (ch == ']') {
         in_char_class = false;

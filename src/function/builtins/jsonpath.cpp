@@ -463,6 +463,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kExists>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kExists, false>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -475,6 +476,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kExists>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kExists, true>,
+      .is_strict = true,
   });
 
   // 2. jsonb_path_match[_tz]
@@ -488,6 +490,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kMatch>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kMatch, false>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -500,6 +503,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kMatch>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kMatch, true>,
+      .is_strict = true,
   });
 
   // 3. jsonb_path_query_array[_tz]
@@ -513,6 +517,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kQueryArray>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kQueryArray, false>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -525,6 +530,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kQueryArray>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kQueryArray, true>,
+      .is_strict = true,
   });
 
   // 4. jsonb_path_query_first[_tz]
@@ -538,6 +544,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kQueryFirst>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kQueryFirst, false>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -550,6 +557,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonPathFuncArgs,
       .resolve = &ResolveJsonPathScalar<JsonPathScalarKind::kQueryFirst>,
       .eval = &EvalJsonPathScalar<JsonPathScalarKind::kQueryFirst, true>,
+      .is_strict = true,
   });
 
   // 5. jsonb_path_query[_tz] (Set-Returning TableFunctions)

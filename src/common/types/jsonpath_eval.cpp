@@ -204,9 +204,11 @@ struct EvalItem {
                       : static_cast<BinaryTag>(static_cast<uint8_t>(bv[0]));
   }
 
-  [[nodiscard]] std::string ToSerializedJsonb() const {
+  [[nodiscard]] std::string ToSerializedJsonb(bool use_tz,
+                                              const TimeZoneSpec* tz) const {
     if (kind == Kind::DATETIME) {
-      return MakeBinaryString(datetime_fmt::FormatJsonPathDatetimeIso(dt));
+      return MakeBinaryString(
+          datetime_fmt::FormatJsonPathDatetimeIso(dt, use_tz, tz));
     }
     const std::string_view bv = BinaryView();
     return std::string(bv.data(), bv.size());
@@ -237,8 +239,18 @@ struct ExactDec {
 
 constexpr uint8_t kWorkScale = 12;
 
-bool TryParseExactDecimal(std::string_view num_text, ExactDec* out) noexcept {
-  // Trim whitespace.
+bool TryParseExactDecimal(const BinaryNumberView& nv, ExactDec* out) noexcept {
+  // Reject values whose least-significant non-zero digit lies beyond
+  // `10^-kWorkScale` so sub-1e-12 magnitudes (e.g. `1e-13`, `1.0000000000001`)
+  // fall back to `double` instead of silently rounding or underflowing to 0.
+  if (!nv.sig_digits.empty()) {
+    const int64_t lsd_exp = static_cast<int64_t>(nv.exp10) -
+                            static_cast<int64_t>(nv.sig_digits.size()) + 1;
+    if (lsd_exp < -static_cast<int64_t>(kWorkScale)) {
+      return false;
+    }
+  }
+  std::string_view num_text = nv.raw;
   while (!num_text.empty() &&
          (num_text.front() == ' ' || num_text.front() == '\t')) {
     num_text.remove_prefix(1);
@@ -253,6 +265,9 @@ bool TryParseExactDecimal(std::string_view num_text, ExactDec* out) noexcept {
   auto res =
       scalar_cast::ParseNumericRaw(LogicalType::Numeric(38, kWorkScale), num_text);
   if (!res.ok()) {
+    return false;
+  }
+  if (!nv.sig_digits.empty() && res.value() == 0) {
     return false;
   }
   out->raw = res.value();
@@ -304,7 +319,7 @@ Result<std::string> EvalBinaryNumericOp(JsonPathOp op, std::string_view lhs_bin,
 
   ExactDec ld;
   ExactDec rd;
-  if (TryParseExactDecimal(lnv.raw, &ld) && TryParseExactDecimal(rnv.raw, &rd)) {
+  if (TryParseExactDecimal(lnv, &ld) && TryParseExactDecimal(rnv, &rd)) {
     const Int128 kScaleFactor = Pow10I128(kWorkScale);
     __int128 out_raw = 0;
     bool exact_ok = true;
@@ -413,10 +428,7 @@ class JsonPathEvaluator {
   JsonPathEvaluator(std::string_view root_jsonb,
                     const CompiledJsonPath::Impl& impl,
                     const JsonPathEvalOptions& opts)
-      : root_jsonb_(root_jsonb),
-        impl_(impl),
-        opts_(opts),
-        stop_early_internal_(opts.stop_after_first) {}
+      : root_jsonb_(root_jsonb), impl_(impl), opts_(opts) {}
 
   [[nodiscard]] Status ValidateVars() const {
     if (!opts_.vars_jsonb.empty() &&
@@ -428,8 +440,13 @@ class JsonPathEvaluator {
     return Status::Ok();
   }
 
-  [[nodiscard]] Status EvalNode(uint32_t node_idx,
-                                std::vector<EvalItem>* out) {
+  // Evaluates `node_idx` into `*out`. When `stop_early` is true (outermost
+  // `jsonb_path_exists` / `jsonb_path_query_first` / `exists(...)` step ONLY),
+  // the outermost step may return as soon as it emits its first output item;
+  // child `EvalNode` calls always pass `stop_early = false` so intermediate
+  // sequences are never prematurely truncated.
+  [[nodiscard]] Status EvalNode(uint32_t node_idx, std::vector<EvalItem>* out,
+                                bool stop_early = false) {
     if (Status st = CheckCancelledAndDepth(); !st.ok()) {
       return st;
     }
@@ -511,22 +528,22 @@ class JsonPathEvaluator {
       }
 
       case JsonPathOp::KEY:
-        return EvalKeyAccess(n, out);
+        return EvalKeyAccess(n, out, stop_early);
 
       case JsonPathOp::ANY_KEY:
-        return EvalAnyKeyAccess(n, out);
+        return EvalAnyKeyAccess(n, out, stop_early);
 
       case JsonPathOp::ANY_ARRAY:
-        return EvalAnyArrayAccess(n, out);
+        return EvalAnyArrayAccess(n, out, stop_early);
 
       case JsonPathOp::INDEX_ARRAY:
-        return EvalIndexArrayAccess(n, out);
+        return EvalIndexArrayAccess(n, out, stop_early);
 
       case JsonPathOp::ANY:
-        return EvalAnyRecursiveAccess(n, out);
+        return EvalAnyRecursiveAccess(n, out, stop_early);
 
       case JsonPathOp::FILTER:
-        return EvalFilter(n, out);
+        return EvalFilter(n, out, stop_early);
 
       case JsonPathOp::METHOD_TYPE:
       case JsonPathOp::METHOD_SIZE:
@@ -542,11 +559,11 @@ class JsonPathEvaluator {
       case JsonPathOp::METHOD_NUMBER:
       case JsonPathOp::METHOD_BOOLEAN:
       case JsonPathOp::METHOD_DECIMAL:
-        return EvalMethod(n, out);
+        return EvalMethod(n, out, stop_early);
 
       case JsonPathOp::PLUS:
       case JsonPathOp::MINUS:
-        return EvalUnaryArithmetic(n, out);
+        return EvalUnaryArithmetic(n, out, stop_early);
 
       case JsonPathOp::ADD:
       case JsonPathOp::SUB:
@@ -644,13 +661,12 @@ class JsonPathEvaluator {
       }
 
       case JsonPathOp::IS_UNKNOWN: {
+        // Predicate evaluators already map soft structural/type errors into
+        // `JsonPathBool::UNKNOWN`; any non-OK status returned here is a hard
+        // runtime error (missing `$var`, TZ error, cancellation, limit) and
+        // MUST propagate unchanged.
         auto s = EvalPredicate(n.left);
         if (!s.ok()) {
-          // Structural error inside `(...) is unknown` in lax/silent maps to
-          // UNKNOWN -> TRUE!
-          if (!impl_.is_strict || opts_.silent) {
-            return JsonPathBool::TRUE_VAL;
-          }
           return s.status();
         }
         return (s.value() == JsonPathBool::UNKNOWN) ? JsonPathBool::TRUE_VAL
@@ -661,10 +677,7 @@ class JsonPathEvaluator {
         // Inside `exists(...)`, structural errors in `strict` mode map to
         // `UNKNOWN` (NOT an uncaught exception!), matching PG `executePredicate`.
         std::vector<EvalItem> items;
-        const bool prev_stop = stop_early_internal_;
-        stop_early_internal_ = true;
-        Status st = EvalNode(n.left, &items);
-        stop_early_internal_ = prev_stop;
+        Status st = EvalNode(n.left, &items, /*stop_early=*/true);
         if (!st.ok()) {
           if (IsHardRuntimeError(st)) {
             return st;
@@ -728,15 +741,13 @@ class JsonPathEvaluator {
   }
 
   // Unwraps nested arrays in `lax` mode (e.g., before `.key`, `.*`, comparisons,
-  // arithmetic, and scalar item methods). In `strict` mode, passes `item` as-is.
-  Status UnwrapArrayIfLax(const EvalItem& item, bool recursive,
-                          std::vector<EvalItem>* out) {
-    if (impl_.is_strict || item.IsDatetime() ||
-        item.Tag() != BinaryTag::kArray) {
-      return Emit(item, out);
-    }
+  // arithmetic, and scalar item methods). Preserves `OWNED` backing across all
+  // recursive levels so nested elements of synthesized arrays never alias freed
+  // temporary buffers.
+  Status UnwrapArrayView(std::string_view arr_bin, bool is_slice_backing,
+                         bool recursive, std::vector<EvalItem>* out) {
     BinaryArrayView arr;
-    if (!ReadBinaryArrayView(item.BinaryView(), &arr)) {
+    if (!ReadBinaryArrayView(arr_bin, &arr)) {
       return Status::Ok();
     }
     for (uint32_t i = 0; i < arr.count; ++i) {
@@ -747,27 +758,41 @@ class JsonPathEvaluator {
       if (recursive &&
           static_cast<BinaryTag>(static_cast<uint8_t>(elem[0])) ==
               BinaryTag::kArray) {
-        if (Status st = UnwrapArrayIfLax(EvalItem::FromSlice(elem), true, out);
+        if (Status st = CheckCancelledAndDepth(); !st.ok()) {
+          return st;
+        }
+        ++eval_depth_;
+        struct DGuard {
+          uint32_t& d;
+          ~DGuard() { --d; }
+        } dg{eval_depth_};
+        if (Status st =
+                UnwrapArrayView(elem, is_slice_backing, /*recursive=*/true, out);
             !st.ok()) {
           return st;
         }
+      } else if (is_slice_backing) {
+        if (Status st = Emit(EvalItem::FromSlice(elem), out); !st.ok()) {
+          return st;
+        }
       } else {
-        // When `item` is OWNED, copy slices into OWNED so lifetimes stay safe
-        // after `item` goes out of scope.
-        if (item.kind == EvalItem::Kind::SLICE) {
-          if (Status st = Emit(EvalItem::FromSlice(elem), out); !st.ok()) {
-            return st;
-          }
-        } else {
-          if (Status st =
-                  Emit(EvalItem::FromOwned(std::string(elem)), out);
-              !st.ok()) {
-            return st;
-          }
+        if (Status st = Emit(EvalItem::FromOwned(std::string(elem)), out);
+            !st.ok()) {
+          return st;
         }
       }
     }
     return Status::Ok();
+  }
+
+  Status UnwrapArrayIfLax(const EvalItem& item, bool recursive,
+                          std::vector<EvalItem>* out) {
+    if (impl_.is_strict || item.IsDatetime() ||
+        item.Tag() != BinaryTag::kArray) {
+      return Emit(item, out);
+    }
+    return UnwrapArrayView(item.BinaryView(),
+                           item.kind == EvalItem::Kind::SLICE, recursive, out);
   }
 
   // Preserves zero-copy `SLICE` when `parent` is `SLICE`, or copies into
@@ -779,7 +804,8 @@ class JsonPathEvaluator {
     return EvalItem::FromOwned(std::string(child));
   }
 
-  Status EvalKeyAccess(const JsonPathNode& n, std::vector<EvalItem>* out) {
+  Status EvalKeyAccess(const JsonPathNode& n, std::vector<EvalItem>* out,
+                       bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
@@ -821,14 +847,15 @@ class JsonPathEvaluator {
       if (Status st = Emit(ChildItem(it, *val), out); !st.ok()) {
         return st;
       }
-      if (stop_early_internal_ && !out->empty()) {
+      if (stop_early && !out->empty()) {
         return Status::Ok();
       }
     }
     return Status::Ok();
   }
 
-  Status EvalAnyKeyAccess(const JsonPathNode& n, std::vector<EvalItem>* out) {
+  Status EvalAnyKeyAccess(const JsonPathNode& n, std::vector<EvalItem>* out,
+                          bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
@@ -865,7 +892,7 @@ class JsonPathEvaluator {
           if (Status st = Emit(ChildItem(it, v), out); !st.ok()) {
             return st;
           }
-          if (stop_early_internal_ && !out->empty()) {
+          if (stop_early && !out->empty()) {
             return Status::Ok();
           }
         }
@@ -874,7 +901,8 @@ class JsonPathEvaluator {
     return Status::Ok();
   }
 
-  Status EvalAnyArrayAccess(const JsonPathNode& n, std::vector<EvalItem>* out) {
+  Status EvalAnyArrayAccess(const JsonPathNode& n, std::vector<EvalItem>* out,
+                            bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
@@ -895,6 +923,9 @@ class JsonPathEvaluator {
         if (Status st = Emit(it, out); !st.ok()) {
           return st;
         }
+        if (stop_early && !out->empty()) {
+          return Status::Ok();
+        }
         continue;
       }
       BinaryArrayView arr;
@@ -907,7 +938,7 @@ class JsonPathEvaluator {
           if (Status st = Emit(ChildItem(it, elem), out); !st.ok()) {
             return st;
           }
-          if (stop_early_internal_ && !out->empty()) {
+          if (stop_early && !out->empty()) {
             return Status::Ok();
           }
         }
@@ -919,10 +950,7 @@ class JsonPathEvaluator {
   // Evaluates a single subscript expression into a checked integer index.
   Result<int64_t> EvalSubscriptBound(uint32_t expr_idx) {
     std::vector<EvalItem> vals;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
     Status st = EvalNode(expr_idx, &vals);
-    stop_early_internal_ = prev_stop;
     if (!st.ok()) {
       return st;
     }
@@ -937,12 +965,9 @@ class JsonPathEvaluator {
       return Status::Error(SqlState::INVALID_SQL_JSON_SUBSCRIPT,
                            "invalid jsonpath array subscript");
     }
-    // PostgreSQL truncates fractional numeric subscripts toward zero? No:
-    // PG rounds/truncates to int4 via `numeric_int4` or rejects overflow;
-    // integers parse cleanly, fractional truncates toward zero per PG
-    // `getArrayIndexFromNumeric` (actually PG truncates toward zero!).
+    // PostgreSQL truncates fractional numeric subscripts toward zero.
     ExactDec dec;
-    if (TryParseExactDecimal(nv.raw, &dec)) {
+    if (TryParseExactDecimal(nv, &dec)) {
       const Int128 whole = dec.raw / Pow10I128(kWorkScale);
       if (whole < std::numeric_limits<int32_t>::min() ||
           whole > std::numeric_limits<int32_t>::max()) {
@@ -961,8 +986,8 @@ class JsonPathEvaluator {
     return static_cast<int64_t>(std::trunc(d_res.value()));
   }
 
-  Status EvalIndexArrayAccess(const JsonPathNode& n,
-                              std::vector<EvalItem>* out) {
+  Status EvalIndexArrayAccess(const JsonPathNode& n, std::vector<EvalItem>* out,
+                              bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
@@ -998,7 +1023,8 @@ class JsonPathEvaluator {
         const JsonPathSubscript& sub = impl_.subscripts[n.sub_begin + si];
         auto from_res = EvalSubscriptBound(sub.from_idx);
         if (!from_res.ok()) {
-          if (!impl_.is_strict || opts_.silent) {
+          if (!IsHardRuntimeError(from_res.status()) &&
+              (!impl_.is_strict || opts_.silent)) {
             continue;
           }
           return from_res.status();
@@ -1008,7 +1034,8 @@ class JsonPathEvaluator {
         if (sub.to_idx != kInvalidNodeIdx) {
           auto to_res = EvalSubscriptBound(sub.to_idx);
           if (!to_res.ok()) {
-            if (!impl_.is_strict || opts_.silent) {
+            if (!IsHardRuntimeError(to_res.status()) &&
+                (!impl_.is_strict || opts_.silent)) {
               continue;
             }
             return to_res.status();
@@ -1049,7 +1076,7 @@ class JsonPathEvaluator {
               }
             }
           }
-          if (stop_early_internal_ && !out->empty()) {
+          if (stop_early && !out->empty()) {
             return Status::Ok();
           }
         }
@@ -1059,7 +1086,8 @@ class JsonPathEvaluator {
   }
 
   Status TraverseAnyRec(const EvalItem& cur, uint32_t level, uint32_t min_lvl,
-                        uint32_t max_lvl, std::vector<EvalItem>* out) {
+                        uint32_t max_lvl, std::vector<EvalItem>* out,
+                        bool stop_early) {
     if (Status st = CheckCancelledAndDepth(); !st.ok()) {
       return st;
     }
@@ -1067,7 +1095,7 @@ class JsonPathEvaluator {
       if (Status st = Emit(cur, out); !st.ok()) {
         return st;
       }
-      if (stop_early_internal_ && !out->empty()) {
+      if (stop_early && !out->empty()) {
         return Status::Ok();
       }
     }
@@ -1090,11 +1118,11 @@ class JsonPathEvaluator {
         std::string_view elem;
         if (arr.TryElem(i, &elem)) {
           if (Status st = TraverseAnyRec(ChildItem(cur, elem), level + 1,
-                                         min_lvl, max_lvl, out);
+                                         min_lvl, max_lvl, out, stop_early);
               !st.ok()) {
             return st;
           }
-          if (stop_early_internal_ && !out->empty()) {
+          if (stop_early && !out->empty()) {
             return Status::Ok();
           }
         }
@@ -1113,11 +1141,11 @@ class JsonPathEvaluator {
         std::string_view val;
         if (obj.TryVal(i, &val)) {
           if (Status st = TraverseAnyRec(ChildItem(cur, val), level + 1,
-                                         min_lvl, max_lvl, out);
+                                         min_lvl, max_lvl, out, stop_early);
               !st.ok()) {
             return st;
           }
-          if (stop_early_internal_ && !out->empty()) {
+          if (stop_early && !out->empty()) {
             return Status::Ok();
           }
         }
@@ -1127,33 +1155,37 @@ class JsonPathEvaluator {
   }
 
   Status EvalAnyRecursiveAccess(const JsonPathNode& n,
-                                std::vector<EvalItem>* out) {
+                                std::vector<EvalItem>* out, bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
     }
-    if (n.any_min_level > n.any_max_level) {
+    const uint32_t min_lvl = n.any_min_is_last
+                                 ? std::numeric_limits<uint32_t>::max()
+                                 : n.any_min_level;
+    const uint32_t max_lvl = n.any_max_is_last
+                                 ? std::numeric_limits<uint32_t>::max()
+                                 : n.any_max_level;
+    if (min_lvl > max_lvl) {
       return Status::Ok();
     }
     for (const EvalItem& it : inputs) {
       if (Status st =
-              TraverseAnyRec(it, 0, n.any_min_level, n.any_max_level, out);
+              TraverseAnyRec(it, 0, min_lvl, max_lvl, out, stop_early);
           !st.ok()) {
         return st;
       }
-      if (stop_early_internal_ && !out->empty()) {
+      if (stop_early && !out->empty()) {
         return Status::Ok();
       }
     }
     return Status::Ok();
   }
 
-  Status EvalFilter(const JsonPathNode& n, std::vector<EvalItem>* out) {
+  Status EvalFilter(const JsonPathNode& n, std::vector<EvalItem>* out,
+                    bool stop_early) {
     std::vector<EvalItem> inputs;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
     Status st_in = EvalNode(n.left, &inputs);
-    stop_early_internal_ = prev_stop;
     if (!st_in.ok()) {
       return st_in;
     }
@@ -1198,7 +1230,7 @@ class JsonPathEvaluator {
         if (Status st = Emit(cand, out); !st.ok()) {
           return st;
         }
-        if (stop_early_internal_ && !out->empty()) {
+        if (stop_early && !out->empty()) {
           return Status::Ok();
         }
       }
@@ -1357,18 +1389,14 @@ class JsonPathEvaluator {
   Result<JsonPathBool> EvalComparisonPredicate(const JsonPathNode& n) {
     std::vector<EvalItem> lhs_raw;
     std::vector<EvalItem> rhs_raw;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
     Status st_l = EvalNode(n.left, &lhs_raw);
     if (!st_l.ok()) {
-      stop_early_internal_ = prev_stop;
       if (IsHardRuntimeError(st_l)) {
         return st_l;
       }
       return JsonPathBool::UNKNOWN;
     }
     Status st_r = EvalNode(n.right, &rhs_raw);
-    stop_early_internal_ = prev_stop;
     if (!st_r.ok()) {
       if (IsHardRuntimeError(st_r)) {
         return st_r;
@@ -1415,16 +1443,12 @@ class JsonPathEvaluator {
   Result<JsonPathBool> EvalStartsWithPredicate(const JsonPathNode& n) {
     std::vector<EvalItem> lhs_raw;
     std::vector<EvalItem> rhs_raw;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
     Status st_l = EvalNode(n.left, &lhs_raw);
     if (!st_l.ok()) {
-      stop_early_internal_ = prev_stop;
       return IsHardRuntimeError(st_l) ? Result<JsonPathBool>(st_l)
                                       : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
     }
     Status st_r = EvalNode(n.right, &rhs_raw);
-    stop_early_internal_ = prev_stop;
     if (!st_r.ok()) {
       return IsHardRuntimeError(st_r) ? Result<JsonPathBool>(st_r)
                                       : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
@@ -1459,10 +1483,7 @@ class JsonPathEvaluator {
 
   Result<JsonPathBool> EvalLikeRegexPredicate(const JsonPathNode& n) {
     std::vector<EvalItem> lhs_raw;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
     Status st_l = EvalNode(n.left, &lhs_raw);
-    stop_early_internal_ = prev_stop;
     if (!st_l.ok()) {
       return IsHardRuntimeError(st_l) ? Result<JsonPathBool>(st_l)
                                       : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
@@ -1491,8 +1512,8 @@ class JsonPathEvaluator {
     return saw_unknown ? JsonPathBool::UNKNOWN : JsonPathBool::FALSE_VAL;
   }
 
-  Status EvalUnaryArithmetic(const JsonPathNode& n,
-                             std::vector<EvalItem>* out) {
+  Status EvalUnaryArithmetic(const JsonPathNode& n, std::vector<EvalItem>* out,
+                             bool stop_early) {
     std::vector<EvalItem> inputs;
     if (Status st = EvalNode(n.left, &inputs); !st.ok()) {
       return st;
@@ -1537,25 +1558,40 @@ class JsonPathEvaluator {
           return st;
         }
       }
+      if (stop_early && !out->empty()) {
+        return Status::Ok();
+      }
     }
     return Status::Ok();
   }
 
   Status EvalBinaryArithmetic(const JsonPathNode& n,
                               std::vector<EvalItem>* out) {
-    std::vector<EvalItem> lhs;
-    std::vector<EvalItem> rhs;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
-    Status st_l = EvalNode(n.left, &lhs);
-    if (!st_l.ok()) {
-      stop_early_internal_ = prev_stop;
+    std::vector<EvalItem> lhs_raw;
+    std::vector<EvalItem> rhs_raw;
+    if (Status st_l = EvalNode(n.left, &lhs_raw); !st_l.ok()) {
       return st_l;
     }
-    Status st_r = EvalNode(n.right, &rhs);
-    stop_early_internal_ = prev_stop;
-    if (!st_r.ok()) {
+    if (Status st_r = EvalNode(n.right, &rhs_raw); !st_r.ok()) {
       return st_r;
+    }
+
+    // Per PostgreSQL `executeBinaryArithmExpr`: unwrap 1-level arrays in `lax`
+    // mode before enforcing singleton numeric operands (`lax $.a + 3` on
+    // `{"a": [2]}` yields `5`).
+    std::vector<EvalItem> lhs;
+    std::vector<EvalItem> rhs;
+    for (const EvalItem& it : lhs_raw) {
+      if (Status st = UnwrapArrayIfLax(it, /*recursive=*/false, &lhs);
+          !st.ok()) {
+        return st;
+      }
+    }
+    for (const EvalItem& it : rhs_raw) {
+      if (Status st = UnwrapArrayIfLax(it, /*recursive=*/false, &rhs);
+          !st.ok()) {
+        return st;
+      }
     }
 
     if (lhs.size() != 1u || rhs.size() != 1u) {
@@ -1585,13 +1621,10 @@ class JsonPathEvaluator {
     return Emit(EvalItem::FromOwned(std::move(res).value()), out);
   }
 
-  Status EvalMethod(const JsonPathNode& n, std::vector<EvalItem>* out) {
+  Status EvalMethod(const JsonPathNode& n, std::vector<EvalItem>* out,
+                    bool stop_early) {
     std::vector<EvalItem> inputs;
-    const bool prev_stop = stop_early_internal_;
-    stop_early_internal_ = false;
-    Status st_in = EvalNode(n.left, &inputs);
-    stop_early_internal_ = prev_stop;
-    if (!st_in.ok()) {
+    if (Status st_in = EvalNode(n.left, &inputs); !st_in.ok()) {
       return st_in;
     }
 
@@ -1731,7 +1764,7 @@ class JsonPathEvaluator {
                 "value");
           }
           ExactDec dec;
-          if (TryParseExactDecimal(nv.raw, &dec)) {
+          if (TryParseExactDecimal(nv, &dec)) {
             const Int128 sf = Pow10I128(kWorkScale);
             Int128 out_raw = dec.raw;
             if (n.op == JsonPathOp::METHOD_ABS) {
@@ -1820,7 +1853,7 @@ class JsonPathEvaluator {
                   !st.ok()) {
                 return st;
               }
-              if (stop_early_internal_ && !out->empty()) {
+              if (stop_early && !out->empty()) {
                 return Status::Ok();
               }
             }
@@ -1859,10 +1892,11 @@ class JsonPathEvaluator {
 
         case JsonPathOp::METHOD_STRING: {
           if (it.IsDatetime()) {
-            if (Status st = Emit(EvalItem::FromOwned(MakeBinaryString(
-                                     datetime_fmt::FormatJsonPathDatetimeIso(
-                                         it.dt))),
-                                 out);
+            if (Status st = Emit(
+                    EvalItem::FromOwned(MakeBinaryString(
+                        datetime_fmt::FormatJsonPathDatetimeIso(
+                            it.dt, opts_.use_tz, opts_.tz))),
+                    out);
                 !st.ok()) {
               return st;
             }
@@ -1953,7 +1987,7 @@ class JsonPathEvaluator {
             BinaryNumberView nv;
             (void)ReadBinaryNumberView(it.BinaryView(), &nv);
             ExactDec dec;
-            if (TryParseExactDecimal(nv.raw, &dec)) {
+            if (TryParseExactDecimal(nv, &dec)) {
               auto ir = is_i4
                             ? Result<int64_t>(scalar_cast::NumericToInt4(
                                                   dec.raw, kWorkScale)
@@ -2102,7 +2136,7 @@ class JsonPathEvaluator {
                                "unexpected method in EvalMethod");
       }
 
-      if (stop_early_internal_ && !out->empty()) {
+      if (stop_early && !out->empty()) {
         return Status::Ok();
       }
     }
@@ -2115,7 +2149,6 @@ class JsonPathEvaluator {
   uint32_t eval_depth_ = 0;
   uint64_t step_counter_ = 0;
   int64_t next_keyvalue_obj_id_ = 0;
-  bool stop_early_internal_ = false;
   std::vector<const EvalItem*> current_stack_;
   std::vector<int64_t> last_index_stack_;
 };
@@ -2134,7 +2167,8 @@ JsonPathQueryResult EvalJsonPathQueryCore(std::string_view target_jsonb,
   }
 
   std::vector<EvalItem> items;
-  Status st = ev.EvalNode(path.impl().root_idx, &items);
+  Status st =
+      ev.EvalNode(path.impl().root_idx, &items, opts.stop_after_first);
   if (!st.ok()) {
     out.outcome = JsonPathOutcome::ERROR;
     out.error_status = std::move(st);
@@ -2149,7 +2183,7 @@ JsonPathQueryResult EvalJsonPathQueryCore(std::string_view target_jsonb,
   out.outcome = JsonPathOutcome::FOUND;
   out.items_jsonb.reserve(items.size());
   for (const EvalItem& it : items) {
-    out.items_jsonb.push_back(it.ToSerializedJsonb());
+    out.items_jsonb.push_back(it.ToSerializedJsonb(opts.use_tz, opts.tz));
   }
   return out;
 }
@@ -2165,7 +2199,7 @@ Result<bool> EvalJsonPathExists(std::string_view target_jsonb,
   }
 
   std::vector<EvalItem> items;
-  Status st = ev.EvalNode(path.impl().root_idx, &items);
+  Status st = ev.EvalNode(path.impl().root_idx, &items, /*stop_early=*/true);
   if (!st.ok()) {
     if (opts.silent &&
         st.sql_state() != SqlState::QUERY_CANCELED &&

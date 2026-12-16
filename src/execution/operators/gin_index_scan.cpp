@@ -498,18 +498,13 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
 
     if (expr.op == BinaryOp::JSON_PATH_EXISTS ||
         expr.op == BinaryOp::JSON_PATH_MATCH) {
+      // Evaluate ALL scan-invariant arguments left-to-right BEFORE checking
+      // NULLs so argument-evaluation errors (e.g. `1/0`) match `SeqScan` /
+      // `ExpressionExecutor` argument-fault parity even when an earlier
+      // argument is NULL.
       const Value path_val = rhs_vec.GetValue(0);
-      if (path_val.IsNull()) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
-      }
-      if (path_val.Type().id != TypeId::JSONPATH) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
-                                   {},
-                                   {}};
-      }
 
       std::optional<Value> vars_val;
-      std::optional<std::string_view> vars_sv;
       if (expr.vars_expr != nullptr) {
         Vector vars_vec(expr.vars_expr->return_type, 1);
         if (Status st = ExpressionExecutor::Evaluate(
@@ -518,18 +513,9 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
           return st;
         }
         vars_val = vars_vec.GetValue(0);
-        if (vars_val->IsNull()) {
-          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
-                                     {}};
-        }
-        if (vars_val->Type().id != TypeId::JSONB) {
-          return jsonb::GinQueryNode{
-              jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
-        }
-        vars_sv = vars_val->GetJsonb();
       }
 
-      bool silent = expr.default_silent;
+      std::optional<Value> silent_val;
       if (expr.silent_expr != nullptr) {
         Vector silent_vec(expr.silent_expr->return_type, 1);
         if (Status st = ExpressionExecutor::Evaluate(
@@ -537,13 +523,30 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
             !st.ok()) {
           return st;
         }
-        const Value silent_val = silent_vec.GetValue(0);
-        if (silent_val.IsNull()) {
-          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
-                                     {}};
-        }
-        silent = silent_val.GetBool();
+        silent_val = silent_vec.GetValue(0);
       }
+
+      if (path_val.IsNull() || (vars_val.has_value() && vars_val->IsNull()) ||
+          (silent_val.has_value() && silent_val->IsNull())) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
+      }
+      if (path_val.Type().id != TypeId::JSONPATH) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+                                   {},
+                                   {}};
+      }
+
+      std::optional<std::string_view> vars_sv;
+      if (vars_val.has_value()) {
+        if (vars_val->Type().id != TypeId::JSONB) {
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
+        }
+        vars_sv = vars_val->GetJsonb();
+      }
+
+      const bool silent =
+          silent_val.has_value() ? silent_val->GetBool() : expr.default_silent;
 
       return jsonpath::ExtractJsonPathGinQueryPlan(
           opclass, expr.op == BinaryOp::JSON_PATH_MATCH,

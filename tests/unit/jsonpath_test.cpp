@@ -588,5 +588,241 @@ TEST(JsonPathTypeTest, OidSizeRecursiveOrderabilityCastsAndVectorRoundTrip) {
   EXPECT_FALSE(Value::MakeInt4(1).CastTo(jp).ok());
 }
 
+TEST(JsonPathReviewHardeningTest,
+     StopEarlyUafParserLimitsArithmeticDatetimeAndGinParity) {
+  // C1: `stop_early` must never leak into non-leaf steps (`$[*].b`, etc.).
+  {
+    const std::string d = ParseJsonbOrDie(R"([{"k": 1}, {"k": 2, "b": 99}])");
+    const std::string nested = ParseJsonbOrDie(R"({"x": {"a": 1}, "y": {"z": {"b": 42}}})");
+    jsonpath::JsonPathEvalOptions opts;
+
+    for (std::string_view p : {"$[*].b", "$[0, 1].b", "$.**.b"}) {
+      auto cp = jsonpath::ParseJsonPath(p);
+      ASSERT_TRUE(cp.ok()) << p;
+      auto ex = jsonpath::EvalJsonPathExists(d, *cp.value(), opts);
+      ASSERT_TRUE(ex.ok()) << p;
+      EXPECT_TRUE(ex.value()) << p;
+      auto first = jsonpath::EvalJsonPathQueryFirst(d, *cp.value(), opts);
+      ASSERT_TRUE(first.ok()) << p;
+      ASSERT_TRUE(first.value().has_value()) << p;
+      EXPECT_EQ(jsonb::FormatBinaryToText(*first.value()), "99") << p;
+    }
+
+    auto cp_star = jsonpath::ParseJsonPath("$.*.*.b");
+    ASSERT_TRUE(cp_star.ok());
+    auto ex_star = jsonpath::EvalJsonPathExists(nested, *cp_star.value(), opts);
+    ASSERT_TRUE(ex_star.ok());
+    EXPECT_TRUE(ex_star.value());
+    auto first_star =
+        jsonpath::EvalJsonPathQueryFirst(nested, *cp_star.value(), opts);
+    ASSERT_TRUE(first_star.ok());
+    ASSERT_TRUE(first_star.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*first_star.value()), "42");
+  }
+
+  // C2: Recursive `UnwrapArrayIfLax` over `OWNED` `.keyvalue()` output must
+  // never dangle (`SLICE` into freed temporary `OWNED` buffer).
+  {
+    const std::string d = ParseJsonbOrDie(R"({"a": [[{"b": {"c": 1}}]]})");
+    auto cp = jsonpath::ParseJsonPath("lax $.keyvalue().value.b");
+    ASSERT_TRUE(cp.ok());
+    auto q = jsonpath::EvalJsonPathQueryCore(d, *cp.value(), {});
+    ASSERT_EQ(q.outcome, jsonpath::JsonPathOutcome::FOUND);
+    ASSERT_EQ(q.items_jsonb.size(), 1u);
+    EXPECT_EQ(jsonb::FormatBinaryToText(q.items_jsonb[0]), R"({"c": 1})");
+  }
+
+  // C3 & I1.1: `strict $.a[*] ? (@ == "x")` must NOT false-negative under
+  // `jsonb_ops`, and missing `$var` must force `FULL_SCAN_REQUIRED` even when
+  // `silent = true`.
+  {
+    const std::string d = ParseJsonbOrDie(R"({"a": ["x"]})");
+    std::vector<std::string> ops_keys;
+    jsonb::ExtractGinKeys(GinOpClassKind::JSONB_OPS, d, &ops_keys);
+
+    for (std::string_view p :
+         {R"(strict $.a[*] ? (@ == "x"))", R"(strict $.a[0] ? (@ == "x"))"}) {
+      auto cp = jsonpath::ParseJsonPath(p);
+      ASSERT_TRUE(cp.ok()) << p;
+      auto plan = jsonpath::ExtractJsonPathGinQueryPlan(
+          GinOpClassKind::JSONB_OPS, /*is_match=*/false, *cp.value(),
+          std::string_view{}, /*silent=*/true);
+      EXPECT_TRUE(GinPlanMatchesKeys(plan, ops_keys)) << p;
+    }
+
+    auto cp_missing = jsonpath::ParseJsonPath("$.a == $missing");
+    ASSERT_TRUE(cp_missing.ok());
+    auto plan_missing = jsonpath::ExtractJsonPathGinQueryPlan(
+        GinOpClassKind::JSONB_OPS, /*is_match=*/true, *cp_missing.value(),
+        ParseJsonbOrDie("{}"), /*silent=*/true);
+    EXPECT_EQ(plan_missing.kind, jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
+  }
+
+  // C4 & N4: Iterative formatter handles long chains without stack overflow;
+  // excessive `!`, `-`, or node counts reject cleanly with `54000`;
+  // `.**{4294967295}` does not collide with `last`.
+  {
+    std::string long_ok = "$";
+    for (int i = 0; i < 1000; ++i) {
+      long_ok += ".a";
+    }
+    auto ok_res = jsonpath::ParseAndCanonicalizeJsonPath(long_ok);
+    ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
+    EXPECT_EQ(ok_res.value(), long_ok);
+
+    std::string too_many = "$";
+    for (int i = 0; i < 17000; ++i) {
+      too_many += ".a";
+    }
+    auto lim_nodes = jsonpath::ParseJsonPath(too_many);
+    ASSERT_FALSE(lim_nodes.ok());
+    EXPECT_EQ(lim_nodes.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+
+    std::string many_not(300, '!');
+    many_not += "$.a == 1";
+    auto lim_not = jsonpath::ParseJsonPath(many_not);
+    ASSERT_FALSE(lim_not.ok());
+    EXPECT_EQ(lim_not.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+
+    std::string many_neg(300, '-');
+    many_neg += "1";
+    auto lim_neg = jsonpath::ParseJsonPath(many_neg);
+    ASSERT_FALSE(lim_neg.ok());
+    EXPECT_EQ(lim_neg.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+
+    auto u32_max_single =
+        jsonpath::ParseAndCanonicalizeJsonPath("$.**{4294967295}");
+    ASSERT_TRUE(u32_max_single.ok());
+    EXPECT_EQ(u32_max_single.value(), "$.**{4294967295}");
+
+    auto u32_max_range =
+        jsonpath::ParseAndCanonicalizeJsonPath("$.**{0 to 4294967295}");
+    ASSERT_TRUE(u32_max_range.ok());
+    EXPECT_EQ(u32_max_range.value(), "$.**{0 to 4294967295}");
+  }
+
+  // I2: Hard errors (`22023` missing `$var`) propagate in `IS_UNKNOWN` and
+  // `EvalIndexArrayAccess` even in `lax` mode.
+  {
+    const std::string d = ParseJsonbOrDie(R"({"a": 1})");
+    const std::string arr = ParseJsonbOrDie("[1, 2]");
+    auto cp_unk = jsonpath::ParseJsonPath("($missing == 1) is unknown");
+    ASSERT_TRUE(cp_unk.ok());
+    auto r_unk = jsonpath::EvalJsonPathMatch(d, *cp_unk.value(), {});
+    ASSERT_FALSE(r_unk.ok());
+    EXPECT_EQ(r_unk.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+    auto cp_sub = jsonpath::ParseJsonPath("$[$missing]");
+    ASSERT_TRUE(cp_sub.ok());
+    auto r_sub = jsonpath::EvalJsonPathQueryCore(arr, *cp_sub.value(), {});
+    EXPECT_EQ(r_sub.outcome, jsonpath::JsonPathOutcome::ERROR);
+    EXPECT_EQ(r_sub.error_status.sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+  }
+
+  // I3: `lax` binary arithmetic unwraps 1-element arrays, and sub-1e-12
+  // numbers do not silently round/underflow to 0.
+  {
+    const std::string d =
+        ParseJsonbOrDie(R"({"a": [2], "x": 1e-13, "y": -1e-13, "z": 1.0000000000001})");
+    auto q_unwrap = jsonpath::EvalJsonPathQueryFirst(
+        d, *jsonpath::ParseJsonPath("lax $.a + 3").value(), {});
+    ASSERT_TRUE(q_unwrap.ok() && q_unwrap.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*q_unwrap.value()), "5");
+
+    auto q_ceil = jsonpath::EvalJsonPathQueryFirst(
+        d, *jsonpath::ParseJsonPath("$.x.ceiling()").value(), {});
+    ASSERT_TRUE(q_ceil.ok() && q_ceil.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*q_ceil.value()), "1");
+
+    auto q_floor = jsonpath::EvalJsonPathQueryFirst(
+        d, *jsonpath::ParseJsonPath("$.y.floor()").value(), {});
+    ASSERT_TRUE(q_floor.ok() && q_floor.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*q_floor.value()), "-1");
+
+    auto q_ceil_tiny_frac = jsonpath::EvalJsonPathQueryFirst(
+        d, *jsonpath::ParseJsonPath("$.z.ceiling()").value(), {});
+    ASSERT_TRUE(q_ceil_tiny_frac.ok() && q_ceil_tiny_frac.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*q_ceil_tiny_frac.value()), "2");
+
+    auto q_add = jsonpath::EvalJsonPathQueryFirst(
+        d, *jsonpath::ParseJsonPath("$.x + 1e-13").value(), {});
+    ASSERT_TRUE(q_add.ok() && q_add.value().has_value());
+    EXPECT_NE(jsonb::FormatBinaryToText(*q_add.value()), "0");
+  }
+
+  // I4: Datetime fixes (`TIMETZ` tie-break sign, `HH24 AM`, year `0`,
+  // `TIMESTAMPTZ` session TZ formatting).
+  {
+    auto t1 = datetime_fmt::ParseAutoIsoDatetime("12:00:00+02:00");
+    auto t2 = datetime_fmt::ParseAutoIsoDatetime("10:00:00+00:00");
+    ASSERT_TRUE(t1.ok() && t2.ok());
+    auto cmp = datetime_fmt::CompareJsonPathDatetimes(t1.value(), t2.value(),
+                                                      false, nullptr);
+    ASSERT_TRUE(cmp.ok() && cmp.value().has_value());
+    // PG `timetz_cmp`: `+02:00` has west-of-UTC zone `-7200` < `0` (`+00:00`).
+    EXPECT_LT(*cmp.value(), 0);
+
+    auto tmpl_hh24_ampm = datetime_fmt::ParseDatetimeTemplate("HH24 AM");
+    ASSERT_TRUE(tmpl_hh24_ampm.ok());
+    auto bad_hh24 =
+        datetime_fmt::ParseDatetimeWithTemplate("13 PM", tmpl_hh24_ampm.value());
+    ASSERT_FALSE(bad_hh24.ok());
+    EXPECT_EQ(bad_hh24.status().sql_state(),
+              SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION);
+
+    auto tmpl_ymd = datetime_fmt::ParseDatetimeTemplate("YYYY-MM-DD");
+    ASSERT_TRUE(tmpl_ymd.ok());
+    auto bad_y0 =
+        datetime_fmt::ParseDatetimeWithTemplate("0000-01-01", tmpl_ymd.value());
+    ASSERT_FALSE(bad_y0.ok());
+    EXPECT_EQ(bad_y0.status().sql_state(), SqlState::DATETIME_FIELD_OVERFLOW);
+
+    auto sh = ResolveTimeZone("Asia/Shanghai");
+    ASSERT_TRUE(sh.ok());
+    auto ts = datetime_fmt::ParseAutoIsoDatetime("2026-01-15T00:00:00Z");
+    ASSERT_TRUE(ts.ok());
+    EXPECT_EQ(datetime_fmt::FormatJsonPathDatetimeIso(ts.value(), true,
+                                                      sh.value().get()),
+              "2026-01-15T08:00:00+08:00");
+  }
+
+  // I5: Lexer / parser compliance & POSIX bracket class in free-spacing regex.
+  {
+    auto unterm = jsonpath::ParseJsonPath("$ /* ");
+    ASSERT_FALSE(unterm.ok());
+    EXPECT_EQ(unterm.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+    auto unterm2 = jsonpath::ParseJsonPath("$ /*x");
+    ASSERT_FALSE(unterm2.ok());
+    EXPECT_EQ(unterm2.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+    auto bad_re_paren = jsonpath::ParseJsonPath(R"($ ? ((@ like_regex "(")))");
+    ASSERT_FALSE(bad_re_paren.ok());
+    EXPECT_EQ(bad_re_paren.status().sql_state(),
+              SqlState::INVALID_REGULAR_EXPRESSION);
+
+    auto bad_hex_us = jsonpath::ParseJsonPath("0x_1");
+    ASSERT_FALSE(bad_hex_us.ok());
+    EXPECT_EQ(bad_hex_us.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+    auto sci = jsonpath::ParseJsonPath("1.e2");
+    ASSERT_TRUE(sci.ok()) << sci.status().message();
+    auto sci_val =
+        jsonpath::EvalJsonPathQueryFirst(ParseJsonbOrDie("{}"), *sci.value(), {});
+    ASSERT_TRUE(sci_val.ok() && sci_val.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*sci_val.value()), "1.0e2");
+
+    auto upper_kw = jsonpath::ParseAndCanonicalizeJsonPath(
+        R"(STRICT $.**{0 TO LAST} ? (EXISTS(@.a) && @.b STARTS WITH "x" && (@.c == 1) IS UNKNOWN))");
+    ASSERT_TRUE(upper_kw.ok()) << upper_kw.status().message();
+
+    auto re_posix = text_utils::CompiledPosixRegex::CompileJsonPathRegex(
+        "^[[:digit:] ]+$", text_utils::kJsonPathRegexX);
+    ASSERT_TRUE(re_posix.ok()) << re_posix.status().message();
+    EXPECT_TRUE(re_posix.value().PartialMatch("1 2 3"));
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -24,6 +24,10 @@ namespace rocksql::jsonpath {
 
 constexpr uint32_t kInvalidNodeIdx = std::numeric_limits<uint32_t>::max();
 
+// Maximum total IR nodes permitted in a single compiled SQL/JSON Path (`54000`),
+// bounding memory and execution work for pathological chained inputs.
+constexpr uint32_t kMaxJsonPathNodes = 16384;
+
 // Every AST/IR operation in PostgreSQL 16/17 SQL/JSON Path.
 enum class JsonPathOp : uint8_t {
   // Primaries & Literals
@@ -120,9 +124,12 @@ struct JsonPathNode {
   uint32_t sub_begin = 0;
   uint32_t sub_count = 0;
 
-  // For `ANY` (`.**{m to n}`): `any_max_level == UINT32_MAX` means unbounded (`last`).
+  // For `ANY` (`.**{m to n}`): explicit `last` flags avoid colliding with the
+  // literal integer `4294967295` (`UINT32_MAX`).
   uint32_t any_min_level = 0;
   uint32_t any_max_level = std::numeric_limits<uint32_t>::max();
+  bool any_min_is_last = false;
+  bool any_max_is_last = true;
 
   // For `METHOD_DECIMAL`: optional precision & scale arguments.
   bool has_dec_prec = false;

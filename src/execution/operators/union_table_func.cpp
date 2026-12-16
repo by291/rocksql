@@ -217,9 +217,8 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 
       inner_chunk_.Initialize(base_types, chunk->capacity());
 
-      auto state_res =
-          func_->init(*func_, evaluated_args, bind_data_.get(), base_types,
-                      (exec_ctx_ != nullptr) ? &fctx : nullptr);
+      auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
+                                   base_types, &fctx);
       if (!state_res.ok()) {
         init_error_ = state_res.status();
         FlushTelemetryOnce();
@@ -239,9 +238,8 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
     } else {
       fctx.projected_columns = projected_columns_;
 
-      auto state_res =
-          func_->init(*func_, evaluated_args, bind_data_.get(), output_types_,
-                      (exec_ctx_ != nullptr) ? &fctx : nullptr);
+      auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
+                                   output_types_, &fctx);
       if (!state_res.ok()) {
         init_error_ = state_res.status();
         FlushTelemetryOnce();
