@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 #include "common/base/status.hpp"
@@ -109,6 +110,13 @@ class BufferedGraphReservation {
       return Status::Ok();
     }
 
+    if (bytes > std::numeric_limits<uint64_t>::max() - pending_bytes_) {
+      return Status::Errorf(
+          SqlState::OUT_OF_MEMORY,
+          "{}: memory reservation overflow while reserving {} bytes", op_name,
+          bytes);
+    }
+
     pending_bytes_ += bytes;
     if (pending_bytes_ < flush_threshold_) {
       return Status::Ok();
@@ -144,14 +152,18 @@ class BufferedGraphReservation {
       return kDefaultBatchBytes;
     }
 
-    const uint64_t wm = pool->WorkMemBytes();
-    if (wm == 0u) {
+    uint64_t cap = pool->WorkMemBytes();
+    if (cap == 0u && pool->Root() != nullptr) {
+      cap = pool->Root()->MaxQueryMemoryBytes();
+    }
+    if (cap == 0u) {
       return kDefaultBatchBytes;
     }
 
-    const uint64_t eighth = std::max<uint64_t>(kMinAdaptiveBatchBytes, wm / 8u);
+    const uint64_t eighth =
+        std::max<uint64_t>(kMinAdaptiveBatchBytes, cap / 8u);
     return std::min<uint64_t>(kDefaultBatchBytes,
-                              std::min<uint64_t>(wm, eighth));
+                              std::min<uint64_t>(cap, eighth));
   }
 
   OperatorMemoryPool* pool_ = nullptr;

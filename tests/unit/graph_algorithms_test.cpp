@@ -1060,6 +1060,23 @@ TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
     ASSERT_FALSE(pr_empty_oom.ok());
     EXPECT_EQ(pr_empty_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
     EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    // Root-capped (`work_mem_bytes = 0`, `RootMemoryPool = 4 KiB`):
+    // `BufferedGraphReservation` must fall back to `Root()->MaxQueryMemoryBytes()`
+    // so tight query-wide caps trigger `53200 OUT_OF_MEMORY` promptly with
+    // zero leaked bytes.
+    RootMemoryPool tight_root(/*max_query_memory_bytes=*/4096u);
+    OperatorMemoryPool root_only_pool(&tight_root, /*work_mem_bytes=*/0u,
+                                      /*is_spillable=*/false);
+    GraphExecContext root_only_ctx;
+    root_only_ctx.memory_pool = &root_only_pool;
+    root_only_ctx.max_hops_limit = 2000;
+    auto root_bfs_oom =
+        GraphBfs(view, GraphNodeKeyView::Int64(0), 2000, GraphDirection::OUT,
+                 std::nullopt, root_only_ctx);
+    ASSERT_FALSE(root_bfs_oom.ok());
+    EXPECT_EQ(root_bfs_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(tight_root.QueryCurrentBytes(), 0u);
   }
 }
 

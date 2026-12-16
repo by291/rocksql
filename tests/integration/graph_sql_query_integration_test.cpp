@@ -1772,6 +1772,30 @@ TEST_F(GraphSqlQueryIntegrationTest,
     EXPECT_NE(mc_line.find("ephemeral_bytes="), std::string::npos) << mc_line;
     EXPECT_EQ(vec_line.find("ephemeral_bytes="), std::string::npos) << vec_line;
     ExecOk(*sess, "ROLLBACK");
+
+    // Out-of-range `INT8` literals and dynamic `BIGINT` columns for `max_hops`
+    // and `max_iters` must consistently report `22023 INVALID_PARAMETER_VALUE`
+    // (never `22003 NUMERIC_VALUE_OUT_OF_RANGE` from implicit `INT4` casting).
+    ExpectSqlState(*sess,
+                   "SELECT * FROM graph_bfs('idx_mc_g', 1, 999999999999)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(
+        *sess,
+        "SELECT * FROM graph_shortest_path('idx_mc_g', 1, 2, 999999999999)",
+        SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess,
+                   "SELECT graph_reachable('idx_mc_g', 1, 2, 999999999999)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(
+        *sess, "SELECT * FROM graph_pagerank('idx_mc_g', 0.85, 999999999999)",
+        SqlState::INVALID_PARAMETER_VALUE);
+
+    ExecOk(*sess,
+           "CREATE TABLE big_hops (id INT PRIMARY KEY, h BIGINT NOT NULL)");
+    ExecOk(*sess, "INSERT INTO big_hops VALUES (1, 999999999999)");
+    ExpectSqlState(*sess,
+                   "SELECT graph_reachable('idx_mc_g', 1, 2, h) FROM big_hops",
+                   SqlState::INVALID_PARAMETER_VALUE);
   }
 }
 

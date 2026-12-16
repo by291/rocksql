@@ -264,12 +264,17 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
       const int64_t v = (arg.const_value->Type().id == TypeId::INT8)
                             ? arg.const_value->GetInt8()
                             : static_cast<int64_t>(arg.const_value->GetInt4());
-      if (v < 0) {
+      if (v < 0 ||
+          v > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
         return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
-                              "{}: max_hops must be >= 0, got {}", fn_name, v);
+                              "{}: max_hops {} is out of range", fn_name, v);
       }
     }
-    return BoundArgAction::Cast(target);
+    // Keep `INT8` uncast so out-of-range runtime `BIGINT` values reach
+    // `ExtractMaxHopsValue` / `ExtractMaxHopsFromUnified` and report `22023`
+    // rather than failing earlier with `22003` (`integer out of range`).
+    return (arg.type.id == TypeId::INT8) ? BoundArgAction::Keep()
+                                         : BoundArgAction::Cast(target);
   }
   return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                         "{}: max_hops expects integer type, got {}", fn_name,
@@ -334,7 +339,21 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
                           "{}: {} must not be NULL", fn_name, param_name);
   }
   if (arg.type.id == TypeId::INT4 || arg.type.id == TypeId::INT8) {
-    return BoundArgAction::Cast(target);
+    if (arg.const_value.has_value() && !arg.const_value->IsNull()) {
+      const int64_t v = (arg.const_value->Type().id == TypeId::INT8)
+                            ? arg.const_value->GetInt8()
+                            : static_cast<int64_t>(arg.const_value->GetInt4());
+      if (v < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+          v > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "{}: {} {} is out of range", fn_name, param_name,
+                              v);
+      }
+    }
+    // Keep `INT8` uncast so runtime `BIGINT` bounds violations report `22023`
+    // instead of `22003` cast overflow.
+    return (arg.type.id == TypeId::INT8) ? BoundArgAction::Keep()
+                                         : BoundArgAction::Cast(target);
   }
   return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                         "{}: {} expects integer type, got {}", fn_name,
@@ -1259,7 +1278,22 @@ Result<std::unique_ptr<TableFuncState>> InitGraphPageRank(
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "graph_pagerank: max_iters must not be NULL");
     }
-    max_iters = evaluated_args[2].GetInt4();
+    int64_t raw = 0;
+    if (evaluated_args[2].Type().id == TypeId::INT4) {
+      raw = static_cast<int64_t>(evaluated_args[2].GetInt4());
+    } else if (evaluated_args[2].Type().id == TypeId::INT8) {
+      raw = evaluated_args[2].GetInt8();
+    } else {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_pagerank: max_iters must be an integer");
+    }
+    if (raw < 1 ||
+        raw > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "graph_pagerank: max_iters {} is out of range",
+                            raw);
+    }
+    max_iters = static_cast<int32_t>(raw);
   }
 
   double tolerance = kDefaultPageRankTolerance;
