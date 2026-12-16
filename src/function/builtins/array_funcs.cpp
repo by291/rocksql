@@ -717,6 +717,11 @@ Result<FunctionBindResult> ResolveArrayPosition(
   }
 
   const LogicalType& elem_t = unified_res.value();
+  if (elem_t.id != TypeId::SQL_NULL && !elem_t.IsHashable()) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "could not identify an equality operator for type {}", elem_t.Name());
+  }
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool prop_arr = (input.args[0].type.id == TypeId::SQL_NULL &&
                          input.args[1].type.id != TypeId::SQL_NULL);
@@ -801,6 +806,11 @@ Result<FunctionBindResult> ResolveArrayElemSearchOrRemove(
   }
 
   const LogicalType& elem_t = unified_res.value();
+  if (elem_t.id != TypeId::SQL_NULL && !elem_t.IsHashable()) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "could not identify an equality operator for type {}", elem_t.Name());
+  }
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool prop_arr = (input.args[0].type.id == TypeId::SQL_NULL &&
                          input.args[1].type.id != TypeId::SQL_NULL);
@@ -894,6 +904,11 @@ Result<FunctionBindResult> ResolveArrayReplace(const ScalarFunction& /*self*/,
   }
 
   const LogicalType& elem_t = u2.value();
+  if (elem_t.id != TypeId::SQL_NULL && !elem_t.IsHashable()) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "could not identify an equality operator for type {}", elem_t.Name());
+  }
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool has_concrete = (input.args[0].type.id != TypeId::SQL_NULL) ||
                             (input.args[1].type.id != TypeId::SQL_NULL) ||

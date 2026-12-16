@@ -456,6 +456,56 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
               "CREATE INDEX idx_orders_tz_bad ON orders (id) "
               "WHERE jsonb_path_exists_tz(payload, '$.items[*]');",
               SqlState::INVALID_OBJECT_DEFINITION);
+
+  // 7. `_tz` `.string()` formatting in session timezone (`Asia/Shanghai`).
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT jsonb_path_query_first_tz("
+        "  '\"2026-01-15T00:00:00Z\"'::jsonb, '$.datetime().string()')");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].ToPgText(), "\"2026-01-15T08:00:00+08:00\"");
+  }
+
+  // 8. Non-hashable / non-orderable `JSONPATH` rejected in array ops & funcs (`42883`).
+  ExpectError(s, "SELECT '$.a'::jsonpath = ANY(ARRAY['$.b'::jsonpath])",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT '$.a'::jsonpath < ALL(ARRAY['$.b'::jsonpath])",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT ARRAY['$.a'::jsonpath] @> ARRAY['$.b'::jsonpath]",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT ARRAY['$.a'::jsonpath] <@ ARRAY['$.b'::jsonpath]",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT ARRAY['$.a'::jsonpath] && ARRAY['$.b'::jsonpath]",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(
+      s, "SELECT array_position(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+      SqlState::UNDEFINED_FUNCTION);
+  ExpectError(
+      s, "SELECT array_positions(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+      SqlState::UNDEFINED_FUNCTION);
+  ExpectError(
+      s, "SELECT array_remove(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+      SqlState::UNDEFINED_FUNCTION);
+  ExpectError(
+      s,
+      "SELECT array_replace(ARRAY['$.a'::jsonpath], '$.b'::jsonpath, '$.c'::jsonpath)",
+      SqlState::UNDEFINED_FUNCTION);
+
+  // 9. End-to-end SQL regression for stop-early (`$[*].b`) and `.keyvalue()` UAF fix.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT "
+        "  '[{\"k\":1},{\"k\":2,\"b\":99}]'::jsonb @? '$[*].b', "
+        "  jsonb_path_query_first('[{\"k\":1},{\"k\":2,\"b\":99}]'::jsonb, '$[*].b'), "
+        "  jsonb_path_query_first('{\"a\":[{\"b\":{\"c\":1}}]}'::jsonb, "
+        "                         'lax $.keyvalue().value.b')");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_TRUE(r.rows[0][0].GetBool());
+    EXPECT_EQ(r.rows[0][1].ToPgText(), "99");
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "{\"c\": 1}");
+  }
 }
 
 }  // namespace

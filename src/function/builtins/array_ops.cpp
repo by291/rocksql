@@ -523,8 +523,10 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
     rhs_t = arr_t;
   }
 
+  LogicalType cmp_elem_t = lhs_t;
   if (rhs_t.id == TypeId::ARRAY) {
     const LogicalType& elem_t = rhs_t.ArrayElemType();
+    cmp_elem_t = elem_t;
     if (lhs_t.id == TypeId::TEXT && input.args[1].is_string_literal &&
         elem_t.id != TypeId::TEXT) {
       lhs_act = BoundArgAction::Cast(elem_t);
@@ -538,6 +540,7 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
       }
       lhs_act.target_type = common;
       rhs_act.target_type = LogicalType::Array(common);
+      cmp_elem_t = common;
     }
   } else if (rhs_t.id == TypeId::TEXT || rhs_t.id == TypeId::SQL_NULL) {
     // Legacy `TEXT`-encoded array fallback.
@@ -546,6 +549,27 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
     return Status::Error(
         SqlState::DATATYPE_MISMATCH,
         "op ANY/ALL (array) requires array on right side, got " + rhs_t.Name());
+  }
+
+  // Guard non-hashable / non-orderable element types (e.g. `JSONPATH`,
+  // `JSONPATH[]`, or `STRUCT` containing `JSONPATH`) so runtime never calls
+  // `CompareNonNullPgValues` on them.
+  if (cmp_elem_t.id != TypeId::SQL_NULL && cmp_elem_t.id != TypeId::INVALID) {
+    bool is_order_op = false;
+    std::string op_sym = "=";
+    if (input.args[0].const_value.has_value() &&
+        !input.args[0].const_value->IsNull() &&
+        input.args[0].const_value->Type().id == TypeId::TEXT) {
+      op_sym = input.args[0].const_value->GetText();
+      is_order_op =
+          (op_sym == "<" || op_sym == "<=" || op_sym == ">" || op_sym == ">=");
+    }
+    if (!cmp_elem_t.IsHashable() ||
+        (is_order_op && !cmp_elem_t.IsOrderable())) {
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "operator does not exist: " + lhs_t.Name() + " " +
+                               op_sym + " ANY/ALL(" + rhs_t.Name() + ")");
+    }
   }
 
   return FunctionBindResult{
@@ -696,6 +720,13 @@ Result<FunctionBindResult> ResolveArraySetPredicate(
   auto unified_res = UnifyArrayElementType(input.func_name, ea, eb, false);
   if (!unified_res.ok()) {
     return unified_res.status();
+  }
+  if (unified_res.value().id != TypeId::SQL_NULL &&
+      !unified_res.value().IsHashable()) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "could not identify an equality operator for type {}",
+        unified_res.value().Name());
   }
 
   const LogicalType arr_t = LogicalType::Array(unified_res.value());

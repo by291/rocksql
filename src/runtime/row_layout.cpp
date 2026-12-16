@@ -752,7 +752,8 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR ||
+        tid == TypeId::JSONPATH) {
       const std::string_view rhs_sv =
           tuple_data_detail::ReadVectorVarLen(vec, vec_row);
       const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
@@ -825,7 +826,8 @@ bool RowLayout::EqualCompactRowRangeToUnified(
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR ||
+        tid == TypeId::JSONPATH) {
       const std::string_view rhs_sv = fmt.GetData<std::string_view>()[phys];
       const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
       if (lhs_len != rhs_sv.size()) {
@@ -900,7 +902,8 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
       continue;
     }
 
-    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR) {
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA || tid == TypeId::VECTOR ||
+        tid == TypeId::JSONPATH) {
       const uint32_t lhs_len = CompactStringSlot::ReadLength(lhs_slot);
       const uint32_t rhs_len = CompactStringSlot::ReadLength(rhs_slot);
       if (lhs_len != rhs_len) {

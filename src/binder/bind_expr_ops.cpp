@@ -986,7 +986,7 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     }
     const LogicalType common =
         CommonSuperType(lhs->return_type, rhs->return_type);
-    if (common.id != TypeId::ARRAY) {
+    if (common.id != TypeId::ARRAY || !common.ArrayElemType().IsHashable()) {
       return Status::Error(
           SqlState::UNDEFINED_FUNCTION,
           "operator does not exist: " + lhs->return_type.Name() + " " +
