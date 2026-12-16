@@ -334,7 +334,7 @@ RockSQL registers **132 built-in functions** in `src/function/builtins/`: **111 
 | Boolean & Conditional | `AND`, `OR`, `NOT`, `CASE [arg] WHEN ... THEN ... [ELSE ...] END`, `COALESCE(...)`, `NULLIF(a, b)` |
 | String & Pattern | `\|\|` (concat), `[NOT] LIKE`, `[NOT] ILIKE`, `~` (regex match), `!~`, `~*` (case-insensitive regex), `!~*` (powered by Google `RE2`; invalid regex returns `2201B`) |
 | Date/Time | `DATE +/- INT4`, `DATE - DATE`, `TIMESTAMP +/- INTERVAL`, `TIMESTAMP - TIMESTAMP`, `TIMESTAMPTZ +/- INTERVAL`, `TIMESTAMPTZ - TIMESTAMPTZ`, `INTERVAL +/- INTERVAL`, `INTERVAL * num`, `ts AT TIME ZONE zone` |
-| JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index) |
+| JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index/`text[]`), `doc['k'][i]` (chained subscript read & batched `UPDATE` / `ON CONFLICT DO UPDATE` path assignment), `IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` |
 | Array & Composite | `ARRAY[...]`, `arr[i]` (1-based), `arr[lo:hi]` (slice), `arr1 \|\| arr2` / `elem \|\| arr` / `arr \|\| elem`, `arr1 @> arr2`, `arr1 <@ arr2`, `arr1 && arr2`, `ROW(...)`, `(struct_expr).field`, `(struct_expr).*` |
 
 ### 5.2 Scalar Functions (111 Public)
@@ -401,7 +401,7 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `make_interval([years, months, weeks, days, hours, mins, secs])` | 0–7 | I | Construct `INTERVAL` from positional/named components. |
 | `to_char(val, fmt)` | 2 | S | Format `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`INTERVAL` or numbers using PostgreSQL template patterns. |
 
-#### JSONB (10 functions)
+#### JSONB (17 functions)
 | Function | Args | Vol | Description |
 | :--- | :---: | :---: | :--- |
 | `jsonb_typeof(j)` | 1 | I | Returns `'object'`, `'array'`, `'string'`, `'number'`, `'boolean'`, or `'null'`. |
@@ -412,7 +412,14 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `jsonb_pretty(j)` | 1 | I | Indented multi-line JSON text formatting. |
 | `jsonb_extract_path(j, p1, ...)` | 1+ | I | Traverse nested path returning `JSONB` (functional form of `#>`). |
 | `jsonb_extract_path_text(j, p1, ...)` | 1+ | I | Traverse nested path returning `TEXT` (functional form of `#>>`). |
-| `jsonb_set(target, path, new_val [, create_missing])` | 3–4 | I | Replace or insert `new_val` at `TEXT[]` `path` (`create_missing` defaults `true`). |
+| `jsonb_set(target, path, new_val [, create_missing])` | 3–4 | I | Zero-DOM replace or insert `new_val` at `TEXT[]` `path` (`create_missing` defaults `true`). |
+| `jsonb_set_lax(target, path, new_val [, create_missing [, null_treatment]])` | 3–5 | I | Non-strict `jsonb_set` with `use_json_null`, `raise_exception` (`22004`), `return_target`, or `delete_key`. |
+| `jsonb_insert(target, path, new_val [, insert_after])` | 3–4 | I | Zero-DOM insert into object (without overwriting existing key) or array before/after index. |
+| `jsonb_concat(a, b)` | 2 | I | Functional form of `\|\|` (zero-DOM merge/concat). |
+| `jsonb_delete(j, key \| idx \| keys[])` | 2 | I | Functional form of `-` (`TEXT`, `INT4`, or `TEXT[]`). |
+| `jsonb_delete_path(j, path[])` | 2 | I | Functional form of `#-`. |
+| `jsonb_object(arr [, vals])` | 1–2 | I | Build JSONB object from even-length `TEXT[]` or paired `(keys TEXT[], vals TEXT[])`. |
+| `jsonb_populate_record(base, j)` | 2 | S | Populate a `STRUCT` composite value from JSONB object `j` (also usable as a `FROM` table function). |
 | `jsonb_strip_nulls(j)` | 1 | I | Recursively remove object fields whose value is JSON `null`. |
 
 #### Array & Struct (21 public functions)
@@ -469,12 +476,17 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `pg_terminate_backend(pid)` | 1 | V | Requests connection termination (`57P01`) on `pid`. |
 | `pg_sleep(seconds)` | 1 | V | Zero-polling interruptible sleep honoring `statement_timeout`, `pg_cancel_backend`, and `ScopedBlockingWait`. |
 
-### 5.3 Aggregate Functions (10) & Table-Valued Functions (9)
+### 5.3 Aggregate Functions (12) & Table-Valued Functions (18)
 
-- **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`. All 10 support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), and window `OVER (...)` evaluation.
-- **Core Table-Valued Functions** (valid in `FROM` including `LATERAL`):
+- **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`, `jsonb_agg(x)`, `jsonb_object_agg(k, v)`. All 12 support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), and window `OVER (...)` evaluation.
+- **Core Table-Valued Functions** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
+- **JSONB Table-Valued Functions (9)** (valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
+  - `jsonb_array_elements(j)` / `jsonb_array_elements_text(j)`: Stream JSONB array elements as `JSONB` or `TEXT`.
+  - `jsonb_each(j)` / `jsonb_each_text(j)` / `jsonb_object_keys(j)`: Stream JSONB object entries or keys in canonical PG order.
+  - `jsonb_to_record(j)` / `jsonb_to_recordset(j)`: Expand JSONB object or array of objects into typed rows defined by `AS alias(c1 t1, ...)` (`coldeflist`).
+  - `jsonb_populate_record(base, j)` / `jsonb_populate_recordset(base, j)`: Expand JSONB object or array of objects using a `STRUCT` composite base value for column schema and defaults.
 - **Graph Table-Valued Functions (7)** (valid in `FROM` and `LATERAL`, backed by `USING graph` CSR/CSC indexes; see §8.4 and [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)):
   - `graph_neighbors`, `graph_bfs`, `graph_shortest_path`, `graph_dijkstra`, `graph_pagerank`, `graph_wcc`, `graph_common_neighbors`.
 
