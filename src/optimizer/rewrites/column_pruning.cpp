@@ -33,7 +33,6 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "optimizer/analysis/expr_properties.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 

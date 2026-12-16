@@ -249,7 +249,8 @@ Result<std::unique_ptr<BoundJsonTablePlanNode>> BindJsonTablePlanLevel(
       }
       if ((bound_col.wrapper == JsonWrapperKind::CONDITIONAL ||
            bound_col.wrapper == JsonWrapperKind::UNCONDITIONAL) &&
-          col.quotes == JsonQuotesKind::OMIT) {
+          (col.quotes == JsonQuotesKind::KEEP ||
+           col.quotes == JsonQuotesKind::OMIT)) {
         return Status::Error(
             SqlState::SYNTAX_ERROR,
             "SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER "
