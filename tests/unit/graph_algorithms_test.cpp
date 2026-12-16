@@ -21,6 +21,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <queue>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -411,6 +413,127 @@ TEST(GraphAlgorithmsTest, DijkstraWeightsCutoffAndNegativeRejection) {
                            GraphDirection::OUT, std::nullopt, ctx);
   ASSERT_FALSE(neg.ok());
   EXPECT_EQ(neg.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+  // Randomized differential verification of Bidirectional Dijkstra against an
+  // independent unidirectional reference implementation across directed
+  // (`OUT`/`IN`/`BOTH`) and undirected graphs with parallel edges, zero-weight
+  // edges, self-loops, `max_weight` cutoffs, and RYOW overlays.
+  auto ref_dijkstra_dist = [](const GraphReadView& v, int64_t src, int64_t dst,
+                              std::optional<double> mw,
+                              GraphDirection d) -> std::optional<double> {
+    if (src == dst) {
+      return 0.0;
+    }
+    const auto sv = v.LookupNode(GraphNodeKeyView::Int64(src));
+    const auto dv = v.LookupNode(GraphNodeKeyView::Int64(dst));
+    if (!sv.has_value() || !dv.has_value()) {
+      return std::nullopt;
+    }
+    const GraphLabelFilter no_filter;
+    std::vector<double> dist(v.MaxVidExclusive(),
+                             std::numeric_limits<double>::infinity());
+    using Item = std::pair<double, GraphVid>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<>> pq;
+    dist[*sv] = 0.0;
+    pq.emplace(0.0, *sv);
+    while (!pq.empty()) {
+      const auto [du, u] = pq.top();
+      pq.pop();
+      if (du > dist[u]) {
+        continue;
+      }
+      if (u == *dv) {
+        return du;
+      }
+      v.ForEachNeighbor(u, d, no_filter, [&](const GraphNeighborEdge& e) {
+        const double cand = du + e.weight;
+        if (mw.has_value() && cand > *mw) {
+          return true;
+        }
+        if (cand < dist[e.neighbor]) {
+          dist[e.neighbor] = cand;
+          pq.emplace(cand, e.neighbor);
+        }
+        return true;
+      });
+    }
+    return std::nullopt;
+  };
+
+  std::mt19937_64 rng(0xD14B57AA12345678ULL);
+  constexpr int64_t kNodes = 40;
+  std::uniform_int_distribution<int64_t> node_d(1, kNodes);
+  std::uniform_int_distribution<int> w_kind(0, 9);
+  std::uniform_real_distribution<double> w_real(0.1, 5.0);
+
+  for (bool directed : {true, false}) {
+    std::vector<GraphEdgeInput> base_edges;
+    int pk = 1;
+    // Generate 160 edges including parallel edges, zero-weight edges, and
+    // self-loops.
+    for (int i = 0; i < 160; ++i) {
+      const int64_t u = node_d(rng);
+      const int64_t v = (i % 15 == 0) ? u : node_d(rng);
+      const double w =
+          (w_kind(rng) == 0) ? 0.0 : (std::round(w_real(rng) * 10.0) / 10.0);
+      base_edges.push_back(GraphEdgeInput{
+          .logical_pk = "d" + std::to_string(pk++),
+          .src = GraphNodeKey::Int64(u),
+          .dst = GraphNodeKey::Int64(v),
+          .weight = w,
+          .label = std::nullopt,
+          .create_ts = 1,
+      });
+    }
+    auto rseg = BuildInt64Segment(directed, true, false, std::move(base_edges));
+
+    // Also layer 10 RYOW edges to verify dirty bidirectional search parity.
+    auto ryow =
+        std::make_shared<GraphRyowOverlay>(rseg->schema(), rseg.get(), nullptr);
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_TRUE(ryow->AddUncommittedEdge("ry" + std::to_string(i),
+                                           GraphNodeKeyView::Int64(node_d(rng)),
+                                           GraphNodeKeyView::Int64(node_d(rng)),
+                                           (i == 0) ? 0.0 : 0.7, std::nullopt)
+                      .ok());
+    }
+
+    GraphReadView clean_rv(rseg, nullptr, nullptr, nullptr, 10);
+    GraphReadView dirty_rv(rseg, nullptr, nullptr, ryow, 10);
+
+    for (const GraphReadView* rv : {&clean_rv, &dirty_rv}) {
+      for (GraphDirection d :
+           {GraphDirection::OUT, GraphDirection::IN, GraphDirection::BOTH}) {
+        for (int trial = 0; trial < 20; ++trial) {
+          const int64_t s = node_d(rng);
+          const int64_t t = node_d(rng);
+          const std::optional<double> mw =
+              (trial % 3 == 0) ? std::optional<double>{3.5} : std::nullopt;
+
+          auto got = GraphDijkstra(*rv, GraphNodeKeyView::Int64(s),
+                                   GraphNodeKeyView::Int64(t), mw, d,
+                                   std::nullopt, ctx);
+          ASSERT_TRUE(got.ok()) << got.status().message();
+          const auto ref = ref_dijkstra_dist(*rv, s, t, mw, d);
+
+          ASSERT_EQ(!got.value().empty(), ref.has_value())
+              << "directed=" << directed << " s=" << s << " t=" << t;
+          if (ref.has_value()) {
+            const auto& path = got.value();
+            EXPECT_EQ(path.front().node_id, GraphNodeKey::Int64(s));
+            EXPECT_EQ(path.back().node_id, GraphNodeKey::Int64(t));
+            EXPECT_NEAR(path.back().cum_weight, *ref, 1e-9);
+            double running = 0.0;
+            for (size_t i = 0; i < path.size(); ++i) {
+              EXPECT_EQ(path[i].step, static_cast<int32_t>(i));
+              running += path[i].edge_weight;
+              EXPECT_NEAR(path[i].cum_weight, running, 1e-9);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(GraphAlgorithmsTest,

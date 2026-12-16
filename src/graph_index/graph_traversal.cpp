@@ -803,42 +803,113 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
     GraphVid parent = kInvalidGraphVid;
     double edge_weight = 0.0;
     uint32_t edge_label_tag = 0;
+    bool settled = false;
   };
 
   BufferedGraphReservation res(ctx.memory_pool);
   constexpr uint64_t kStateBytes = sizeof(GraphVid) + sizeof(DijkState) + 16u;
-  st = res.Reserve(kStateBytes + sizeof(HeapItem), "graph_dijkstra");
+  st = res.Reserve(2u * (kStateBytes + sizeof(HeapItem)), "graph_dijkstra");
   if (!st.ok()) {
     return st;
   }
 
-  ankerl::unordered_dense::map<GraphVid, DijkState> states;
-  std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>>
-      pq;
+  using DijkMap = ankerl::unordered_dense::map<GraphVid, DijkState>;
+  using DijkHeap =
+      std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<>>;
 
-  states.emplace(*src_vid, DijkState{0.0, kInvalidGraphVid, 0.0, 0u});
-  pq.push(HeapItem{0.0, *src_vid});
+  DijkMap fwd_states;
+  DijkMap bwd_states;
+  DijkHeap pq_f;
+  DijkHeap pq_b;
 
+  fwd_states.emplace(*src_vid,
+                     DijkState{0.0, kInvalidGraphVid, 0.0, 0u, false});
+  bwd_states.emplace(*dst_vid,
+                     DijkState{0.0, kInvalidGraphVid, 0.0, 0u, false});
+  pq_f.push(HeapItem{0.0, *src_vid});
+  pq_b.push(HeapItem{0.0, *dst_vid});
+
+  const GraphDirection bwd_dir = ReverseDir(dir);
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+
+  // Best complete `src -> ... -> meet_u -> meet_v -> ... -> dst` path found so
+  // far. Storing the bridging edge `(meet_u -> meet_v, meet_w, meet_tag)` keeps
+  // forward (`src -> meet_u`) and backward (`meet_v -> dst`) parent trees
+  // cleanly decoupled across parallel edges and zero-weight plateaus.
   bool found = false;
-  while (!pq.empty()) {
-    const HeapItem top = pq.top();
-    pq.pop();
+  double best_mu = kInf;
+  GraphVid meet_u = kInvalidGraphVid;
+  GraphVid meet_v = kInvalidGraphVid;
+  double meet_w = 0.0;
+  uint32_t meet_tag = 0u;
 
-    const auto sit = states.find(top.vid);
-    if (sit == states.end() || top.dist > sit->second.dist) {
-      continue;  // Stale heap entry.
+  auto consider_bridge = [&](GraphVid u, GraphVid v, double w, uint32_t tag,
+                             double cand_total) noexcept {
+    if (max_weight.has_value() && cand_total > *max_weight) {
+      return;
     }
+    if (!found || cand_total < best_mu ||
+        (cand_total == best_mu && u == meet_u && v == meet_v &&
+         IsBetterEdge(view, w, tag, meet_w, meet_tag))) {
+      found = true;
+      best_mu = cand_total;
+      meet_u = u;
+      meet_v = v;
+      meet_w = w;
+      meet_tag = tag;
+    }
+  };
+
+  auto prune_stale = [](DijkHeap& pq, const DijkMap& states) noexcept {
+    while (!pq.empty()) {
+      const HeapItem& top = pq.top();
+      const auto it = states.find(top.vid);
+      if (it == states.end() || it->second.settled ||
+          top.dist > it->second.dist) {
+        pq.pop();
+        continue;
+      }
+      break;
+    }
+  };
+
+  while (true) {
+    prune_stale(pq_f, fwd_states);
+    prune_stale(pq_b, bwd_states);
+    if (pq_f.empty() || pq_b.empty()) {
+      break;
+    }
+
+    const double top_f = pq_f.top().dist;
+    const double top_b = pq_b.top().dist;
+
+    // Optimality stopping criterion for non-negative weights: any path through
+    // unsettled vertices has length `>= top_f + top_b`.
+    if (max_weight.has_value() && (top_f + top_b) > *max_weight) {
+      break;
+    }
+    if (found && (top_f + top_b) >= best_mu) {
+      break;
+    }
+
+    const bool expand_fwd =
+        (top_f != top_b) ? (top_f < top_b) : (pq_f.size() <= pq_b.size());
+    DijkHeap& active_pq = expand_fwd ? pq_f : pq_b;
+    DijkMap& active_states = expand_fwd ? fwd_states : bwd_states;
+    const DijkMap& other_states = expand_fwd ? bwd_states : fwd_states;
+    const GraphDirection step_dir = expand_fwd ? dir : bwd_dir;
+
+    const HeapItem top = active_pq.top();
+    active_pq.pop();
+
+    active_states.at(top.vid).settled = true;
     if (ctx.counters != nullptr) {
       ++ctx.counters->visited_nodes;
-    }
-    if (top.vid == *dst_vid) {
-      found = true;
-      break;
     }
 
     Status loop_status = Status::Ok();
     view.ForEachNeighbor(
-        top.vid, dir, filter,
+        top.vid, step_dir, filter,
         [&](const GraphNeighborEdge& e) {
           if (ctx.counters != nullptr) {
             ++ctx.counters->expanded_edges;
@@ -861,9 +932,24 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
             return true;
           }
 
-          const auto it = states.find(e.neighbor);
-          if (it == states.end()) {
-            if (states.size() >= ctx.max_visited_nodes) {
+          // Check whether relaxing this edge bridges into the opposite
+          // frontier (`u -> v` in forward direction).
+          if (const auto oit = other_states.find(e.neighbor);
+              oit != other_states.end()) {
+            const double cand_total = cand_dist + oit->second.dist;
+            if (expand_fwd) {
+              consider_bridge(top.vid, e.neighbor, e.weight, e.raw_label_tag,
+                              cand_total);
+            } else {
+              consider_bridge(e.neighbor, top.vid, e.weight, e.raw_label_tag,
+                              cand_total);
+            }
+          }
+
+          const auto it = active_states.find(e.neighbor);
+          if (it == active_states.end()) {
+            if ((fwd_states.size() + bwd_states.size()) >=
+                ctx.max_visited_nodes) {
               loop_status = Status::Errorf(
                   SqlState::OUT_OF_MEMORY,
                   "graph_dijkstra exceeded graph.max_visited_nodes ({})",
@@ -875,15 +961,17 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
             if (!loop_status.ok()) {
               return false;
             }
-            states.emplace(e.neighbor, DijkState{cand_dist, top.vid, e.weight,
-                                                 e.raw_label_tag});
-            pq.push(HeapItem{cand_dist, e.neighbor});
-          } else if (cand_dist < it->second.dist ||
-                     (cand_dist == it->second.dist &&
-                      it->second.parent == top.vid &&
-                      IsBetterEdge(view, e.weight, e.raw_label_tag,
-                                   it->second.edge_weight,
-                                   it->second.edge_label_tag))) {
+            active_states.emplace(e.neighbor,
+                                  DijkState{cand_dist, top.vid, e.weight,
+                                            e.raw_label_tag, false});
+            active_pq.push(HeapItem{cand_dist, e.neighbor});
+          } else if (!it->second.settled &&
+                     (cand_dist < it->second.dist ||
+                      (cand_dist == it->second.dist &&
+                       it->second.parent == top.vid &&
+                       IsBetterEdge(view, e.weight, e.raw_label_tag,
+                                    it->second.edge_weight,
+                                    it->second.edge_label_tag)))) {
             const bool improved_dist = (cand_dist < it->second.dist);
             it->second.dist = cand_dist;
             it->second.parent = top.vid;
@@ -894,7 +982,7 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
               if (!loop_status.ok()) {
                 return false;
               }
-              pq.push(HeapItem{cand_dist, e.neighbor});
+              active_pq.push(HeapItem{cand_dist, e.neighbor});
             }
           }
           return true;
@@ -910,19 +998,46 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
     return std::vector<GraphDijkstraStepRow>{};
   }
 
-  std::vector<GraphVid> rev_path;
-  GraphVid cur = *dst_vid;
+  // Reconstruct forward prefix `src_vid -> ... -> meet_u`.
+  struct RawStep {
+    GraphVid vid = kInvalidGraphVid;
+    double edge_weight = 0.0;
+    uint32_t edge_label_tag = 0u;
+  };
+  std::vector<RawStep> prefix;
+  GraphVid cur = meet_u;
   while (cur != kInvalidGraphVid) {
-    st = res.Reserve(sizeof(GraphVid), "graph_dijkstra");
+    const DijkState& s = fwd_states.at(cur);
+    st = res.Reserve(sizeof(RawStep), "graph_dijkstra");
     if (!st.ok()) {
       return st;
     }
-    rev_path.push_back(cur);
-    cur = states.at(cur).parent;
+    prefix.push_back(RawStep{cur, s.edge_weight, s.edge_label_tag});
+    cur = s.parent;
   }
-  std::reverse(rev_path.begin(), rev_path.end());
+  std::reverse(prefix.begin(), prefix.end());
 
-  st = res.Reserve(rev_path.size() * sizeof(GraphDijkstraStepRow),
+  // Append bridging edge `(meet_u -> meet_v)` and backward suffix
+  // `meet_v -> ... -> dst_vid`.
+  st = res.Reserve(sizeof(RawStep), "graph_dijkstra");
+  if (!st.ok()) {
+    return st;
+  }
+  prefix.push_back(RawStep{meet_v, meet_w, meet_tag});
+
+  cur = meet_v;
+  while (cur != *dst_vid) {
+    const DijkState& s = bwd_states.at(cur);
+    const GraphVid next_v = s.parent;
+    st = res.Reserve(sizeof(RawStep), "graph_dijkstra");
+    if (!st.ok()) {
+      return st;
+    }
+    prefix.push_back(RawStep{next_v, s.edge_weight, s.edge_label_tag});
+    cur = next_v;
+  }
+
+  st = res.Reserve(prefix.size() * sizeof(GraphDijkstraStepRow),
                    "graph_dijkstra");
   if (!st.ok()) {
     return st;
@@ -933,16 +1048,19 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   }
 
   std::vector<GraphDijkstraStepRow> out;
-  out.reserve(rev_path.size());
-  for (size_t i = 0; i < rev_path.size(); ++i) {
-    const DijkState& s = states.at(rev_path[i]);
+  out.reserve(prefix.size());
+  double cum_w = 0.0;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    const double ew = (i == 0u) ? 0.0 : prefix[i].edge_weight;
+    cum_w += ew;
     out.push_back(GraphDijkstraStepRow{
         .step = static_cast<int32_t>(i),
-        .node_id = GraphNodeKey::FromView(view.ResolveNode(rev_path[i])),
-        .label = (i == 0u) ? std::nullopt
-                           : MaterializeOptLabel(view, s.edge_label_tag),
-        .edge_weight = (i == 0u) ? 0.0 : s.edge_weight,
-        .cum_weight = s.dist,
+        .node_id = GraphNodeKey::FromView(view.ResolveNode(prefix[i].vid)),
+        .label = (i == 0u)
+                     ? std::nullopt
+                     : MaterializeOptLabel(view, prefix[i].edge_label_tag),
+        .edge_weight = ew,
+        .cum_weight = cum_w,
     });
   }
   return out;
