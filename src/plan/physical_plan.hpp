@@ -501,17 +501,20 @@ struct PhysicalTableFuncNode : PhysicalPlanNode {
   std::shared_ptr<const TableFuncBindData> bind_data;
   // Optional 0/1 output column projection mask (`empty()` = all columns).
   std::vector<uint8_t> projected_columns;
+  bool with_ordinality = false;
 
   PhysicalTableFuncNode(const TableFunction* fn,
                         std::vector<std::unique_ptr<PhysicalExpr>> fn_args,
                         std::shared_ptr<const TableFuncBindData> bdata,
                         std::vector<ColumnSchema> out_schema,
-                        std::vector<uint8_t> proj_cols = {})
+                        std::vector<uint8_t> proj_cols = {},
+                        bool ordinality = false)
       : PhysicalPlanNode(PhysicalPlanKind::TABLE_FUNC, std::move(out_schema)),
         func(fn),
         args(std::move(fn_args)),
         bind_data(std::move(bdata)),
-        projected_columns(std::move(proj_cols)) {}
+        projected_columns(std::move(proj_cols)),
+        with_ordinality(ordinality) {}
 };
 
 // Bag-union physical breaker concatenating `children[0]` and `children[1]`.

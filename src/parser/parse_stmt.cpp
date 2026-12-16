@@ -86,13 +86,9 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
 Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     const PgQuery__RangeFunction& rf) {
   const bool is_lateral = (rf.lateral != 0);
-  if (rf.ordinality)
-    return Unsupported("WITH ORDINALITY table function");
+  const bool with_ordinality = (rf.ordinality != 0);
   if (rf.is_rowsfrom)
     return Unsupported("ROWS FROM table function");
-  if (!PbNodes(rf.coldeflist, rf.n_coldeflist).empty()) {
-    return Unsupported("column definition list on table function");
-  }
 
   const auto funcs = PbNodes(rf.functions, rf.n_functions);
   if (funcs.size() != 1) {
@@ -102,6 +98,15 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: null RangeFunction item");
   }
+
+  // Extract the `(func_expr, func_coldeflist)` pair emitted by `libpg-query`.
+  // PostgreSQL attaches column definition lists either on the inner item pair
+  // (`FROM fn(...) AS (a int, b text)`) or on the outer `RangeFunction`
+  // (`FROM fn(...) AS alias(a int, b text)`).
+  std::vector<const PgQuery__Node*> raw_coldefs;
+  const auto outer_coldefs = PbNodes(rf.coldeflist, rf.n_coldeflist);
+  raw_coldefs.insert(raw_coldefs.end(), outer_coldefs.begin(),
+                     outer_coldefs.end());
 
   const PgQuery__Node* fc_node = funcs[0];
   if (fc_node->node_case == PG_QUERY__NODE__NODE_LIST &&
@@ -113,6 +118,21 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
                            "Parser: empty RangeFunction item list");
     }
     fc_node = pair_items[0];
+    if (pair_items.size() >= 2 && pair_items[1] != nullptr &&
+        pair_items[1]->node_case == PG_QUERY__NODE__NODE_LIST &&
+        pair_items[1]->list != nullptr) {
+      const auto inner_coldefs =
+          PbNodes(pair_items[1]->list->items, pair_items[1]->list->n_items);
+      if (!inner_coldefs.empty()) {
+        if (!raw_coldefs.empty()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "column definition list cannot be specified multiple times");
+        }
+        raw_coldefs.insert(raw_coldefs.end(), inner_coldefs.begin(),
+                           inner_coldefs.end());
+      }
+    }
   }
 
   if (fc_node->node_case != PG_QUERY__NODE__NODE_FUNC_CALL ||
@@ -153,6 +173,33 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     args.push_back(std::move(a_res.value()));
   }
 
+  // Parse optional typed column definition list (`ColumnDef` nodes).
+  std::vector<ast::TableFuncColDef> col_defs;
+  col_defs.reserve(raw_coldefs.size());
+  for (const PgQuery__Node* cd_node : raw_coldefs) {
+    if (cd_node == nullptr ||
+        cd_node->node_case != PG_QUERY__NODE__NODE_COLUMN_DEF ||
+        cd_node->column_def == nullptr) {
+      return Unsupported("unexpected node in table function column definition");
+    }
+    const PgQuery__ColumnDef& cd = *cd_node->column_def;
+    const std::string_view col_name = PbStr(cd.colname);
+    if (col_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "column definition missing column name");
+    }
+    if (cd.type_name == nullptr) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "column definition missing data type");
+    }
+    auto type_ref = ParseTypeRef(*cd.type_name);
+    if (!type_ref.ok()) {
+      return type_ref.status();
+    }
+    col_defs.push_back(
+        ast::TableFuncColDef{std::string(col_name), std::move(type_ref.value())});
+  }
+
   // Leave `alias_name` empty when no explicit `AS alias` clause was written so
   // `Binder::BindTableFuncExpr` can distinguish unaliased 1-column table
   // functions (which keep their bind-defined column name) from aliased ones
@@ -174,9 +221,15 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     }
   }
 
+  if (!col_defs.empty() && !col_aliases.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "cannot specify both a column alias list and a column definition list");
+  }
+
   return std::make_unique<ast::TableFuncExpr>(
       func_name, std::move(args), std::move(alias_name), std::move(col_aliases),
-      is_lateral);
+      is_lateral, with_ordinality, std::move(col_defs));
 }
 
 Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(

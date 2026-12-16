@@ -121,6 +121,10 @@ struct TableFunction {
   // Non-null init and batch-scan callbacks.
   TableFuncInitFn init = nullptr;
   TableFuncScanFn scan = nullptr;
+
+  // True iff this table function accepts a PostgreSQL `AS alias(c1 t1, ...)`
+  // column definition list (`coldeflist`, e.g., `jsonb_to_record(set)`).
+  bool accepts_coldeflist = false;
 };
 
 }  // namespace rocksql

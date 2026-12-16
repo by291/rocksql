@@ -545,6 +545,26 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
                              "' missing resolve handler");
   }
 
+  if (!tf.col_defs.empty() && !fn->accepts_coldeflist) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "a column definition list is only allowed for functions returning "
+        "\"record\"");
+  }
+
+  // Resolve any `AS alias(c1 t1, ...)` column definitions upfront against the
+  // catalog so every `resolve` invocation sees concrete `LogicalType`s.
+  std::vector<BoundColDef> resolved_col_defs;
+  resolved_col_defs.reserve(tf.col_defs.size());
+  for (const ast::TableFuncColDef& cd : tf.col_defs) {
+    auto resolved_t = Binder::ResolveTypeRef(cd.type_ref, catalog);
+    if (!resolved_t.ok()) {
+      return resolved_t.status();
+    }
+    resolved_col_defs.push_back(
+        BoundColDef{cd.name, std::move(resolved_t.value())});
+  }
+
   struct BoundTableFuncOutcome {
     std::vector<std::unique_ptr<BoundExpr>> bound_args;
     std::vector<TableFuncColumn> columns;
@@ -555,7 +575,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   // Binds `tf.args` and resolves `TableFunction` via its AST-free `resolve`
   // callback.
   auto invoke_table_bind =
-      [fn, &tf, &catalog](
+      [fn, &tf, &catalog, &resolved_col_defs](
           const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
     std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
@@ -563,6 +583,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     FunctionBindInput input;
     input.func_name = tf.func_name;
     input.catalog = &catalog;
+    input.col_defs = resolved_col_defs;
     input.args.resize(nargs);
 
     for (size_t i = 0; i < nargs; ++i) {
@@ -683,6 +704,14 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     }
   }
 
+  // When `WITH ORDINALITY` is requested, append the synthetic 1-based `INT8`
+  // `"ordinality"` column BEFORE applying `AS alias(c1, c2, ...)` renames so
+  // callers can alias both the base columns and the ordinality column per PG.
+  if (tf.with_ordinality) {
+    bound.columns.push_back(
+        TableFuncColumn{"ordinality", LogicalType{TypeId::INT8}});
+  }
+
   const std::string eff_alias =
       !tf.alias.empty() ? tf.alias : std::string(fn->name);
 
@@ -701,7 +730,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     for (size_t i = 0; i < tf.col_aliases.size(); ++i) {
       bound.columns[i].name = tf.col_aliases[i];
     }
-  } else if (bound.columns.size() == 1 && !tf.alias.empty()) {
+  } else if (bound.columns.size() == 1 && !tf.alias.empty() &&
+             tf.col_defs.empty()) {
     bound.columns[0].name = eff_alias;
   }
 
@@ -732,7 +762,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   return std::make_unique<BoundTableFuncRef>(
       fn, std::move(bound.bound_args), std::move(bound.bind_data), eff_alias,
       std::move(bound.columns), table_index, eff_is_lateral,
-      std::move(lateral_outer_bindings), std::move(bound.referenced_table_ids));
+      std::move(lateral_outer_bindings), std::move(bound.referenced_table_ids),
+      tf.with_ordinality);
 }
 
 // Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`

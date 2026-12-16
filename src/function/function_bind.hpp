@@ -59,6 +59,13 @@ struct BoundArgInfo {
   std::string_view arg_name;
 };
 
+// One resolved column definition from a table function's `AS alias(c1 t1, ...)`
+// column definition list (`coldeflist`).
+struct BoundColDef {
+  std::string name;
+  LogicalType type;
+};
+
 // Complete AST-free input passed by `Binder` to a built-in function's
 // `resolve` callback.
 struct FunctionBindInput {
@@ -79,6 +86,10 @@ struct FunctionBindInput {
   // catalog-aware functions (e.g., index-backed table/scalar functions) can
   // resolve schema objects and polymorphic return types at bind time.
   const CatalogView* catalog = nullptr;
+
+  // Optional resolved column definition list supplied to record-returning
+  // table functions (`FROM jsonb_to_record(j) AS t(id int, name text)`).
+  std::vector<BoundColDef> col_defs;
 };
 
 // Coercion or constant-replacement instruction returned for a single argument

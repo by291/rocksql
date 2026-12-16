@@ -885,7 +885,8 @@ class PhysicalTableFuncSource final : public PhysicalSource {
                           const ExecContext* exec_ctx = nullptr,
                           std::vector<uint8_t> projected_columns = {},
                           detail::PipelineTelemetryTable* telemetry = nullptr,
-                          const PhysicalPlanNode* plan_node = nullptr);
+                          const PhysicalPlanNode* plan_node = nullptr,
+                          bool with_ordinality = false);
 
   ~PhysicalTableFuncSource() noexcept override;
 
@@ -912,6 +913,9 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
+  bool with_ordinality_ = false;
+  int64_t next_ordinality_ = 1;
+  DataChunk inner_chunk_;
   DataChunk one_row_dummy_;
   bool initialized_ = false;
   bool telemetry_flushed_ = false;

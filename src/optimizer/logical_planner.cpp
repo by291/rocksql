@@ -639,7 +639,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
             : AllocateTableIndex();
     return std::make_unique<LogicalTableFunc>(tf.func, CloneExprList(tf.args),
                                               tf.bind_data,
-                                              std::move(out_schema), tbl_idx);
+                                              std::move(out_schema), tbl_idx,
+                                              std::vector<uint8_t>{},
+                                              tf.with_ordinality);
   }
 
   return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,

@@ -76,7 +76,7 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
     std::vector<uint8_t> projected_columns,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node)
+    const PhysicalPlanNode* plan_node, bool with_ordinality)
     : tracker_(MakeOperatorPool(
           exec_ctx,
           (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes : 0u,
@@ -88,7 +88,8 @@ PhysicalTableFuncSource::PhysicalTableFuncSource(
       projected_columns_(std::move(projected_columns)),
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
-      plan_node_(plan_node) {
+      plan_node_(plan_node),
+      with_ordinality_(with_ordinality) {
   // Prepare a 1-row, 0-column dummy chunk used to evaluate scan-invariant
   // argument expressions (constants, `$n` parameters, pure scalar expressions)
   // once at execution startup.
@@ -192,38 +193,110 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
                                ? exec_ctx_->AsFunctionContext()
                                : FunctionContext{};
     fctx.operator_pool = &tracker_;
-    fctx.projected_columns = projected_columns_;
 
-    auto state_res =
-        func_->init(*func_, evaluated_args, bind_data_.get(), output_types_,
-                    (exec_ctx_ != nullptr) ? &fctx : nullptr);
-    if (!state_res.ok()) {
-      init_error_ = state_res.status();
-      FlushTelemetryOnce();
-      return *init_error_;
-    }
-    if (state_res.value() == nullptr) {
-      init_error_ = Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalTableFuncSource::GetData: TableFunction::init returned "
-          "null state");
-      FlushTelemetryOnce();
-      return *init_error_;
-    }
+    if (with_ordinality_) {
+      if (output_types_.size() < 2u ||
+          output_types_.back().id != TypeId::INT8) {
+        init_error_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalTableFuncSource: WITH ORDINALITY requires trailing INT8 "
+            "output column");
+        return *init_error_;
+      }
 
-    state_ = std::move(state_res.value());
-    initialized_ = true;
+      const size_t base_cols = output_types_.size() - 1u;
+      std::vector<LogicalType> base_types(output_types_.begin(),
+                                          output_types_.begin() +
+                                              static_cast<ptrdiff_t>(base_cols));
+      if (!projected_columns_.empty() &&
+          projected_columns_.size() >= base_cols) {
+        fctx.projected_columns =
+            std::span<const uint8_t>(projected_columns_.data(), base_cols);
+      }
+
+      inner_chunk_.Initialize(base_types, chunk->capacity());
+
+      auto state_res =
+          func_->init(*func_, evaluated_args, bind_data_.get(), base_types,
+                      (exec_ctx_ != nullptr) ? &fctx : nullptr);
+      if (!state_res.ok()) {
+        init_error_ = state_res.status();
+        FlushTelemetryOnce();
+        return *init_error_;
+      }
+      if (state_res.value() == nullptr) {
+        init_error_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalTableFuncSource::GetData: TableFunction::init returned "
+            "null state");
+        FlushTelemetryOnce();
+        return *init_error_;
+      }
+
+      state_ = std::move(state_res.value());
+      initialized_ = true;
+    } else {
+      fctx.projected_columns = projected_columns_;
+
+      auto state_res =
+          func_->init(*func_, evaluated_args, bind_data_.get(), output_types_,
+                      (exec_ctx_ != nullptr) ? &fctx : nullptr);
+      if (!state_res.ok()) {
+        init_error_ = state_res.status();
+        FlushTelemetryOnce();
+        return *init_error_;
+      }
+      if (state_res.value() == nullptr) {
+        init_error_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalTableFuncSource::GetData: TableFunction::init returned "
+            "null state");
+        FlushTelemetryOnce();
+        return *init_error_;
+      }
+
+      state_ = std::move(state_res.value());
+      initialized_ = true;
+    }
   }
 
-  auto res = func_->scan(state_.get(), chunk);
-  if (!res.ok()) {
-    FlushTelemetryOnce();
-    return res.status();
-  }
+  if (with_ordinality_) {
+    // Scan the underlying `N` base columns into `inner_chunk_`, transfer
+    // buffer ownership in O(1) via `std::swap`, and populate the trailing
+    // 1-based `INT8` ordinality column.
+    inner_chunk_.Reset();
+    auto res = func_->scan(state_.get(), &inner_chunk_);
+    if (!res.ok()) {
+      FlushTelemetryOnce();
+      return res.status();
+    }
+    if (!res.value()) {
+      FlushTelemetryOnce();
+      return SourceResult::FINISHED;
+    }
 
-  if (!res.value()) {
-    FlushTelemetryOnce();
-    return SourceResult::FINISHED;
+    const size_t base_cols = output_types_.size() - 1u;
+    const size_t n_rows = inner_chunk_.size();
+    for (size_t c = 0; c < base_cols; ++c) {
+      std::swap(chunk->data(c), inner_chunk_.data(c));
+    }
+
+    Vector& ord_vec = chunk->data(base_cols);
+    for (size_t r = 0; r < n_rows; ++r) {
+      ord_vec.SetInt8(r, next_ordinality_++);
+    }
+    chunk->SetCardinality(n_rows);
+  } else {
+    auto res = func_->scan(state_.get(), chunk);
+    if (!res.ok()) {
+      FlushTelemetryOnce();
+      return res.status();
+    }
+
+    if (!res.value()) {
+      FlushTelemetryOnce();
+      return SourceResult::FINISHED;
+    }
   }
 
   if (chunk->size() > 0 && exec_ctx_ != nullptr &&

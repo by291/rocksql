@@ -1443,6 +1443,8 @@ std::string FormatNodeLine(
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
       const std::string_view fn_name =
           (tf.func != nullptr) ? tf.func->name : std::string_view{"<unknown>"};
+      const std::string_view ord_suffix =
+          tf.with_ordinality ? " WITH ORDINALITY" : "";
       if (subplan_labels != nullptr && !subplan_labels->empty() &&
           !tf.args.empty()) {
         std::vector<std::string> arg_strs;
@@ -1451,10 +1453,10 @@ std::string FormatNodeLine(
           arg_strs.push_back(
               FormatPhysicalExpr(arg.get(), nullptr, false, subplan_labels));
         }
-        return fmt::format("FunctionScan on {} (args=[{}])", fn_name,
-                           fmt::join(arg_strs, ", "));
+        return fmt::format("FunctionScan on {}{} (args=[{}])", fn_name,
+                           ord_suffix, fmt::join(arg_strs, ", "));
       }
-      return fmt::format("FunctionScan on {}", fn_name);
+      return fmt::format("FunctionScan on {}{}", fn_name, ord_suffix);
     }
 
     case PhysicalPlanKind::UNION:

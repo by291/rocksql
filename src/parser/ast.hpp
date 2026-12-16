@@ -835,23 +835,35 @@ struct JoinTableExpr : TableExpr {
 };
 
 // Table-valued function in `FROM` (`[LATERAL] fn(args...) [AS alias[(c1, ...)]]`).
+// One typed column definition inside a table-function column definition list
+// (`FROM jsonb_to_record(...) AS t(col1 INT, col2 TEXT)`).
+struct TableFuncColDef {
+  std::string name;
+  TypeRef type_ref;
+};
+
 struct TableFuncExpr : TableExpr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
   std::string alias;
   std::vector<std::string> col_aliases;
   bool is_lateral = false;
+  bool with_ordinality = false;
+  std::vector<TableFuncColDef> col_defs;
 
   TableFuncExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
                 std::string tbl_alias,
                 std::vector<std::string> column_aliases = {},
-                bool lateral = false)
+                bool lateral = false, bool ordinality = false,
+                std::vector<TableFuncColDef> column_defs = {})
       : TableExpr(TableExprKind::TABLE_FUNC),
         func_name(std::move(name)),
         args(std::move(arguments)),
         alias(std::move(tbl_alias)),
         col_aliases(std::move(column_aliases)),
-        is_lateral(lateral) {}
+        is_lateral(lateral),
+        with_ordinality(ordinality),
+        col_defs(std::move(column_defs)) {}
 };
 
 // Optional materialization hint on a CTE (`AS [NOT] MATERIALIZED (...)`).

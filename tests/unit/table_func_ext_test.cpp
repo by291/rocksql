@@ -224,5 +224,51 @@ TEST(TableFuncExtTest, CloseFlushesTelemetryAndDestroysStateBeforeDestructor) {
   EXPECT_EQ(tel.records[0].custom_note, "custom_key=42");
 }
 
+TEST(TableFuncExtTest, WithOrdinalityAppendsSequentialInt8AndSlicesProjection) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/4ULL * 1024 * 1024);
+  ExecContext exec_ctx;
+  exec_ctx.services.memory_pool = &root;
+  exec_ctx.config.work_mem_bytes = 1ULL * 1024 * 1024;
+
+  std::vector<uint8_t> observed_proj;
+  bool state_destroyed = false;
+  TableFunction fn = MakeTestTableFunc();
+  auto bd = std::make_shared<SharedTestBindData>();
+  bd->reserve_bytes = 1024u;
+  bd->total_batches = 3;
+  bd->observed_proj_out = &observed_proj;
+  bd->destroyed_flag = &state_destroyed;
+
+  // Base function produces 1 column (INT8); `with_ordinality = true` appends
+  // trailing INT8 ordinality column. Projection mask has 2 entries; the
+  // underlying function must receive only the prefix `[1]`.
+  const std::vector<LogicalType> out_types = {LogicalType{TypeId::INT8},
+                                              LogicalType{TypeId::INT8}};
+  const std::vector<uint8_t> proj_mask = {1, 1};
+
+  PhysicalTableFuncSource src(&fn, {}, bd, out_types, &exec_ctx, proj_mask,
+                              nullptr, nullptr, /*with_ordinality=*/true);
+  DataChunk chunk;
+  chunk.Initialize(out_types, 4);
+
+  for (int64_t expected_ord = 1; expected_ord <= 3; ++expected_ord) {
+    auto r = src.GetData(&chunk);
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value(), SourceResult::HAVE_MORE_OUTPUT);
+    ASSERT_EQ(chunk.size(), 1u);
+    EXPECT_EQ(chunk.data(0).GetInt8(0), 1);
+    EXPECT_EQ(chunk.data(1).GetInt8(0), expected_ord);
+  }
+
+  auto eof = src.GetData(&chunk);
+  ASSERT_TRUE(eof.ok());
+  EXPECT_EQ(eof.value(), SourceResult::FINISHED);
+  EXPECT_EQ(observed_proj, (std::vector<uint8_t>{1}));
+
+  src.Close();
+  EXPECT_TRUE(state_destroyed);
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

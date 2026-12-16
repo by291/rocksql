@@ -238,7 +238,7 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       return std::make_unique<BoundTableFuncRef>(
           tf.func, std::move(cloned_args), tf.bind_data, tf.alias, tf.columns,
           tf.table_index, tf.is_lateral, tf.lateral_outer_bindings,
-          tf.referenced_table_ids);
+          tf.referenced_table_ids, tf.with_ordinality);
     }
 
     case BoundTableRefKind::CTE_SCAN: {
@@ -437,7 +437,9 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
           (ta.func == tb.func) || (ta.func != nullptr && tb.func != nullptr &&
                                    ta.func->name == tb.func->name);
       if (!same_func || ta.alias != tb.alias || ta.columns != tb.columns ||
-          ta.is_lateral != tb.is_lateral || ta.args.size() != tb.args.size()) {
+          ta.is_lateral != tb.is_lateral ||
+          ta.with_ordinality != tb.with_ordinality ||
+          ta.args.size() != tb.args.size()) {
         return false;
       }
       if (!env->BindPair(ta.table_index, tb.table_index)) {
