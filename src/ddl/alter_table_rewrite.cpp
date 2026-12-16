@@ -22,14 +22,17 @@
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/ddl_context.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/spill_telemetry.hpp"
+#include "optimizer/physical/physical_expr_lowering.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "storage/key_codec.hpp"
@@ -401,6 +404,25 @@ Status StreamRewriteNonPkTable(
   std::vector<LogicalType> old_user_types;
   BuildTableTypes(old_tbl, &old_full_types, &old_full_indices, &old_user_types);
 
+  std::vector<LogicalType> new_full_types;
+  std::vector<uint32_t> new_full_indices;
+  std::vector<LogicalType> new_user_types;
+  BuildTableTypes(new_tbl, &new_full_types, &new_full_indices, &new_user_types);
+
+  std::vector<CompiledInlineIndex> new_inline_idxs;
+  if (!new_tbl.indexes.empty()) {
+    auto bound_res = Binder::BindTableInlineIndexes(
+        new_tbl, ColumnBinding::kInvalidTableIndex, exec_ctx->CatalogView());
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    auto phys_res = LowerSimpleInlineIndexes(bound_res.value());
+    if (!phys_res.ok()) {
+      return phys_res.status();
+    }
+    new_inline_idxs = std::move(phys_res).value();
+  }
+
   const uint32_t read_sid =
       old_tbl.effective_storage_id_for_read_ts(txn->read_ts());
   const uint32_t write_sid = new_tbl.effective_storage_id();
@@ -455,12 +477,31 @@ Status StreamRewriteNonPkTable(
 
       if (!new_tbl.indexes.empty()) {
         (void)detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
+        DataChunk reusable_idx_chunk;
         for (const IndexCatalogEntry& idx : new_tbl.indexes) {
-          if (!idx.IsBtree()) {
+          if (!idx.IsInlineIndex()) {
             continue;
           }
-          detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-              write_sid, idx, new_row, pk_vals);
+          std::optional<detail::EncodedIndexRecord> rec_opt;
+          if (const CompiledInlineIndex* compiled =
+                  FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
+              compiled != nullptr && !compiled->IsPlainBtree()) {
+            auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                                 new_user_types, new_row,
+                                                 pk_vals, exec_ctx,
+                                                 &reusable_idx_chunk);
+            if (!eval_res.ok()) {
+              return eval_res.status();
+            }
+            rec_opt = std::move(eval_res).value();
+          } else {
+            rec_opt = detail::EncodeIndexRecordFromRow(write_sid, idx, new_row,
+                                                       pk_vals);
+          }
+          if (!rec_opt.has_value()) {
+            continue;
+          }
+          detail::EncodedIndexRecord rec = std::move(*rec_opt);
           if (rec.is_unique_non_null) {
             auto dup_res = txn->HasPendingStatementWrite(rec.key);
             if (!dup_res.ok()) {
@@ -536,6 +577,20 @@ Status StreamRewritePkChangingTable(
   std::vector<uint32_t> new_full_indices;
   std::vector<LogicalType> new_user_types;
   BuildTableTypes(new_tbl, &new_full_types, &new_full_indices, &new_user_types);
+
+  std::vector<CompiledInlineIndex> new_inline_idxs;
+  if (!new_tbl.indexes.empty()) {
+    auto bound_res = Binder::BindTableInlineIndexes(
+        new_tbl, ColumnBinding::kInvalidTableIndex, exec_ctx->CatalogView());
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    auto phys_res = LowerSimpleInlineIndexes(bound_res.value());
+    if (!phys_res.ok()) {
+      return phys_res.status();
+    }
+    new_inline_idxs = std::move(phys_res).value();
+  }
 
   SpillableRowStream row_stream(exec_ctx);
 
@@ -659,12 +714,30 @@ Status StreamRewritePkChangingTable(
       const std::vector<Value>& row = dec.value();
       (void)detail::EncodePkFromRowValues(new_tbl, row, &pk_vals);
 
+      DataChunk reusable_idx_chunk;
       for (const IndexCatalogEntry& idx : new_tbl.indexes) {
-        if (!idx.IsBtree()) {
+        if (!idx.IsInlineIndex()) {
           continue;
         }
-        detail::EncodedIndexRecord rec =
-            detail::EncodeIndexRecordFromRow(write_sid, idx, row, pk_vals);
+        std::optional<detail::EncodedIndexRecord> rec_opt;
+        if (const CompiledInlineIndex* compiled =
+                FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
+            compiled != nullptr && !compiled->IsPlainBtree()) {
+          auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                               new_user_types, row, pk_vals,
+                                               exec_ctx, &reusable_idx_chunk);
+          if (!eval_res.ok()) {
+            return eval_res.status();
+          }
+          rec_opt = std::move(eval_res).value();
+        } else {
+          rec_opt =
+              detail::EncodeIndexRecordFromRow(write_sid, idx, row, pk_vals);
+        }
+        if (!rec_opt.has_value()) {
+          continue;
+        }
+        detail::EncodedIndexRecord rec = std::move(*rec_opt);
         if (rec.is_unique_non_null) {
           auto dup_res = txn->HasPendingStatementWrite(rec.key);
           if (!dup_res.ok()) {

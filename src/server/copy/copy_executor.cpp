@@ -651,6 +651,22 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
     }
   }
 
+  // Compile synchronous inline indexes (plain, expression, and partial) for
+  // `PhysicalInsert`.
+  std::vector<CompiledInlineIndex> inline_indexes;
+  {
+    auto bound_idx_res = Binder::BindTableInlineIndexes(
+        *impl->table, ColumnBinding::kInvalidTableIndex, cat_view);
+    if (!bound_idx_res.ok()) {
+      return fail_open(bound_idx_res.status());
+    }
+    auto phys_idx_res = LowerSimpleInlineIndexes(bound_idx_res.value());
+    if (!phys_idx_res.ok()) {
+      return fail_open(phys_idx_res.status());
+    }
+    inline_indexes = std::move(phys_idx_res).value();
+  }
+
   // Compile table `CHECK` constraints for `PhysicalInsert`.
   std::vector<PhysicalCheckConstraint> check_constraints;
   check_constraints.reserve(impl->table->check_constraints.size());
@@ -702,7 +718,8 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
       impl->table, impl->txn_scope.txn(), impl->db->catalog(),
       /*returning_state=*/nullptr, /*on_conflict=*/std::nullopt,
       &impl->exec_ctx, std::move(check_constraints),
-      /*fk_cascade_exprs=*/nullptr);
+      /*fk_cascade_exprs=*/nullptr, /*generated_cols=*/
+      std::vector<CompiledGeneratedCol>{}, std::move(inline_indexes));
 
   impl->batch_chunk.Initialize(impl->user_col_types, kCopyInsertBatchRows);
   if (impl->where_expr != nullptr) {

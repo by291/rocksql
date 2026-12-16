@@ -168,7 +168,8 @@ class PhysicalInsert final : public PhysicalSink {
                  std::vector<PhysicalCheckConstraint> check_constraints = {},
                  std::shared_ptr<const PhysicalFkCascadeExprMap>
                      fk_cascade_exprs = nullptr,
-                 std::vector<CompiledGeneratedCol> generated_cols = {});
+                 std::vector<CompiledGeneratedCol> generated_cols = {},
+                 std::vector<CompiledInlineIndex> inline_indexes = {});
   ~PhysicalInsert() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -191,6 +192,7 @@ class PhysicalInsert final : public PhysicalSink {
   std::optional<PhysicalOnConflict> on_conflict_;
   std::vector<PhysicalCheckConstraint> check_constraints_;
   std::vector<CompiledGeneratedCol> generated_cols_;
+  std::vector<CompiledInlineIndex> inline_indexes_;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   std::vector<LogicalType> user_schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
@@ -245,7 +247,8 @@ class PhysicalUpdate final : public PhysicalSink {
       Catalog* catalog = nullptr,
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
           nullptr,
-      std::vector<CompiledGeneratedCol> generated_cols = {});
+      std::vector<CompiledGeneratedCol> generated_cols = {},
+      std::vector<CompiledInlineIndex> inline_indexes = {});
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -307,6 +310,8 @@ class PhysicalUpdate final : public PhysicalSink {
   std::vector<PhysicalCheckConstraint> check_constraints_;
   std::vector<CompiledGeneratedCol> generated_cols_;
   std::vector<CompiledGeneratedCol> affected_generated_cols_;
+  std::vector<CompiledInlineIndex> inline_indexes_;
+  bool any_affected_non_plain_index_ = false;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   std::vector<uint32_t> all_col_indices_;
   std::vector<uint32_t> user_col_indices_;
@@ -339,7 +344,8 @@ class PhysicalDelete final : public PhysicalSink {
       std::vector<uint32_t> extra_returning_col_slots = {},
       Catalog* catalog = nullptr,
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
-          nullptr);
+          nullptr,
+      std::vector<CompiledInlineIndex> inline_indexes = {});
   ~PhysicalDelete() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -367,7 +373,9 @@ class PhysicalDelete final : public PhysicalSink {
   std::unique_ptr<DmlTargetPkSet> seen_target_pks_;
 
   std::vector<LogicalType> full_schema_types_;
+  std::vector<LogicalType> user_schema_types_;
   std::vector<uint32_t> all_col_indices_;
+  std::vector<CompiledInlineIndex> inline_indexes_;
   size_t user_col_count_ = 0;
   Catalog* catalog_ = nullptr;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;

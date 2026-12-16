@@ -919,11 +919,14 @@ struct ColumnPruner {
             child_needed.insert(ColumnBinding{del.table_index, pk_col});
           }
           for (const IndexCatalogEntry& idx : del.table->indexes) {
-            if (!idx.IsBtree()) {
+            if (!idx.IsInlineIndex()) {
               continue;
             }
-            for (const IndexColumnDef& kc : idx.key_columns) {
-              child_needed.insert(ColumnBinding{del.table_index, kc.col_idx});
+            for (uint32_t ref_cid : idx.AllReferencedColumnIds(*del.table)) {
+              if (const auto cidx = del.table->FindColumnIndexById(ref_cid);
+                  cidx.has_value()) {
+                child_needed.insert(ColumnBinding{del.table_index, *cidx});
+              }
             }
           }
           for (const auto& [child_tbl, fk] :

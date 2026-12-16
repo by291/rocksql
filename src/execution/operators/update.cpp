@@ -19,6 +19,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -222,7 +223,8 @@ PhysicalUpdate::PhysicalUpdate(
     std::vector<uint32_t> extra_returning_col_slots,
     std::vector<PhysicalCheckConstraint> check_constraints, Catalog* catalog,
     std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
-    std::vector<CompiledGeneratedCol> generated_cols)
+    std::vector<CompiledGeneratedCol> generated_cols,
+    std::vector<CompiledInlineIndex> inline_indexes)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       assignment_exec_(exec_ctx),
@@ -235,6 +237,7 @@ PhysicalUpdate::PhysicalUpdate(
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       check_constraints_(std::move(check_constraints)),
       generated_cols_(std::move(generated_cols)),
+      inline_indexes_(std::move(inline_indexes)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       catalog_(
           catalog != nullptr
@@ -248,8 +251,9 @@ PhysicalUpdate::PhysicalUpdate(
     user_col_count_ =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
     user_col_indices_.reserve(user_col_count_);
-    const bool need_user_schema_types =
-        !check_constraints_.empty() || !generated_cols_.empty();
+    const bool need_user_schema_types = !check_constraints_.empty() ||
+                                        !generated_cols_.empty() ||
+                                        !inline_indexes_.empty();
     if (need_user_schema_types) {
       user_schema_types_.reserve(user_col_count_);
     }
@@ -338,13 +342,14 @@ PhysicalUpdate::PhysicalUpdate(
 
     for (size_t idx_i = 0; idx_i < table_->indexes.size(); ++idx_i) {
       const IndexCatalogEntry& idx = table_->indexes[idx_i];
-      if (!idx.IsBtree()) {
+      if (!idx.IsInlineIndex()) {
         continue;
       }
       bool idx_col_modified = false;
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        if (kc.col_idx < assigned_col_mask.size() &&
-            assigned_col_mask[kc.col_idx]) {
+      for (uint32_t ref_cid : idx.AllReferencedColumnIds(*table_)) {
+        const auto cidx = table_->FindColumnIndexById(ref_cid);
+        if (cidx.has_value() && *cidx < assigned_col_mask.size() &&
+            assigned_col_mask[*cidx]) {
           idx_col_modified = true;
           break;
         }
@@ -355,9 +360,13 @@ PhysicalUpdate::PhysicalUpdate(
       // Modifying the primary key changes every index's embedded `pk_vals`
       // (both key suffix on non-unique / NULL-unique entries and value payload
       // on non-NULL unique entries), so untouched indexes can be skipped ONLY
-      // when neither PK nor that index's columns are updated.
+      // when neither PK nor any column referenced by the index's keys or
+      // partial predicate is updated.
       if (modifies_pk_ || idx_col_modified) {
         affected_index_indices_.push_back(idx_i);
+        if (!idx.IsPlainBtree()) {
+          any_affected_non_plain_index_ = true;
+        }
       }
     }
 
@@ -367,7 +376,7 @@ PhysicalUpdate::PhysicalUpdate(
                                  : SpillCompressionCodec::LZ4;
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
           table_.get(), txn_, modifies_pk_, affected_index_indices_,
-          spill_codec, exec_ctx_);
+          spill_codec, exec_ctx_, inline_indexes_, user_schema_types_);
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least
@@ -485,27 +494,69 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
   const uint32_t write_sid = table_->effective_storage_id();
   txn_->RecordStorageTableMapping(write_sid, table_->table_id);
 
+  DataChunk reusable_idx_chunk;
   for (size_t idx_i : affected_index_indices_) {
     const IndexCatalogEntry& idx = table_->indexes[idx_i];
-    detail::EncodedIndexRecord old_rec =
-        detail::EncodeIndexRecordFromRow(write_sid, idx, old_row, *pk_vals);
-    detail::EncodedIndexRecord new_rec =
-        detail::EncodeIndexRecordFromRow(write_sid, idx, new_row, *pk_vals);
+    std::optional<detail::EncodedIndexRecord> old_opt;
+    std::optional<detail::EncodedIndexRecord> new_opt;
 
-    if (old_rec.key != new_rec.key) {
-      if (Status st = txn_->BufferDelete(std::move(old_rec.key)); !st.ok()) {
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      auto old_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                          user_schema_types_, old_row, *pk_vals,
+                                          exec_ctx_, &reusable_idx_chunk);
+      if (!old_res.ok()) {
+        return old_res.status();
+      }
+      auto new_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                          user_schema_types_, new_row, *pk_vals,
+                                          exec_ctx_, &reusable_idx_chunk);
+      if (!new_res.ok()) {
+        return new_res.status();
+      }
+      old_opt = std::move(old_res).value();
+      new_opt = std::move(new_res).value();
+    } else {
+      old_opt =
+          detail::EncodeIndexRecordFromRow(write_sid, idx, old_row, *pk_vals);
+      new_opt =
+          detail::EncodeIndexRecordFromRow(write_sid, idx, new_row, *pk_vals);
+    }
+
+    if (!old_opt.has_value() && !new_opt.has_value()) {
+      continue;
+    }
+    if (old_opt.has_value() && !new_opt.has_value()) {
+      if (Status st = txn_->BufferDelete(std::move(old_opt->key)); !st.ok()) {
         return st;
       }
-      if (Status st =
-              txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
-                              WriteIntent::INSERT);
+      continue;
+    }
+    if (!old_opt.has_value() && new_opt.has_value()) {
+      if (Status st = txn_->BufferPut(std::move(new_opt->key),
+                                      std::move(new_opt->val),
+                                      WriteIntent::INSERT);
           !st.ok()) {
         return st;
       }
-    } else if (old_rec.val != new_rec.val) {
-      if (Status st =
-              txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
-                              WriteIntent::UPDATE_OR_DELETE);
+      continue;
+    }
+
+    if (old_opt->key != new_opt->key) {
+      if (Status st = txn_->BufferDelete(std::move(old_opt->key)); !st.ok()) {
+        return st;
+      }
+      if (Status st = txn_->BufferPut(std::move(new_opt->key),
+                                      std::move(new_opt->val),
+                                      WriteIntent::INSERT);
+          !st.ok()) {
+        return st;
+      }
+    } else if (old_opt->val != new_opt->val) {
+      if (Status st = txn_->BufferPut(std::move(new_opt->key),
+                                      std::move(new_opt->val),
+                                      WriteIntent::UPDATE_OR_DELETE);
           !st.ok()) {
         return st;
       }
@@ -750,7 +801,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
         }
         if (Status st = detail::RecordRowIndexConflictTs(
                 *table_, epq_res.value().fresh_row, pk_vals,
-                epq_res.value().commit_ts, txn_);
+                epq_res.value().commit_ts, txn_, inline_indexes_,
+                user_schema_types_, exec_ctx_);
             !st.ok()) {
           return st;
         }
@@ -802,8 +854,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     const bool can_use_unboxed_fast_path =
         !has_from_clause_ && !modifies_pk_ && !modifies_unique_index_ &&
         check_constraints_.empty() && affected_generated_cols_.empty() &&
-        !modifies_outgoing_fk_ && !has_incoming_fks_ &&
-        returning_state_ == nullptr;
+        !any_affected_non_plain_index_ && !modifies_outgoing_fk_ &&
+        !has_incoming_fks_ && returning_state_ == nullptr;
 
     if (can_use_unboxed_fast_path) {
       std::vector<UnifiedVectorFormat> chunk_fmts(total_cols);
@@ -1128,25 +1180,30 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           }
 
           for (size_t j : sorted_unique_pos) {
-            const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
-            const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
-            if (!new_rec.is_unique_non_null || old_rec.key == new_rec.key) {
+            const std::optional<detail::EncodedIndexRecord>& old_opt =
+                plan.old_idx[j];
+            const std::optional<detail::EncodedIndexRecord>& new_opt =
+                plan.new_idx[j];
+            if (!new_opt.has_value() || !new_opt->is_unique_non_null) {
+              continue;
+            }
+            if (old_opt.has_value() && old_opt->key == new_opt->key) {
               continue;
             }
 
             auto dst_idx_lock = txn_->AcquireRowLock(
-                new_rec.key, table_->table_id, RowLockMode::EXCLUSIVE,
+                new_opt->key, table_->table_id, RowLockMode::EXCLUSIVE,
                 LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
             if (!dst_idx_lock.ok()) {
               return dst_idx_lock.status();
             }
 
-            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
+            auto vac_res = slow_path_buffer_->VacatedContains(new_opt->key);
             if (!vac_res.ok()) {
               return vac_res.status();
             }
             if (!vac_res.value()) {
-              auto exists = key_exists_for_unique_check(new_rec.key);
+              auto exists = key_exists_for_unique_check(new_opt->key);
               if (!exists.ok()) {
                 return exists.status();
               }
@@ -1222,8 +1279,13 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           }
         }
         for (size_t j = 0; j < plan.old_idx.size(); ++j) {
-          if (plan.old_idx[j].key != plan.new_idx[j].key) {
-            if (Status st = txn_->BufferDelete(plan.old_idx[j].key); !st.ok()) {
+          const std::optional<detail::EncodedIndexRecord>& old_opt =
+              plan.old_idx[j];
+          const std::optional<detail::EncodedIndexRecord>& new_opt =
+              plan.new_idx[j];
+          if (old_opt.has_value() &&
+              (!new_opt.has_value() || old_opt->key != new_opt->key)) {
+            if (Status st = txn_->BufferDelete(old_opt->key); !st.ok()) {
               return st;
             }
           }
@@ -1285,29 +1347,34 @@ Status PhysicalUpdate::FinalizeSlowPath() {
         }
 
         for (size_t j = 0; j < plan.old_idx.size(); ++j) {
-          const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
-          detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
+          const std::optional<detail::EncodedIndexRecord>& old_opt =
+              plan.old_idx[j];
+          std::optional<detail::EncodedIndexRecord>& new_opt = plan.new_idx[j];
 
-          if (old_rec.key == new_rec.key) {
-            if (old_rec.val == new_rec.val) {
+          if (!new_opt.has_value()) {
+            continue;
+          }
+
+          if (old_opt.has_value() && old_opt->key == new_opt->key) {
+            if (old_opt->val == new_opt->val) {
               continue;
             }
-            if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                            std::move(new_rec.val),
+            if (Status st = txn_->BufferPut(std::move(new_opt->key),
+                                            std::move(new_opt->val),
                                             WriteIntent::UPDATE_OR_DELETE);
                 !st.ok()) {
               return st;
             }
           } else {
-            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
+            auto vac_res = slow_path_buffer_->VacatedContains(new_opt->key);
             if (!vac_res.ok()) {
               return vac_res.status();
             }
             const WriteIntent idx_intent = vac_res.value()
                                                ? WriteIntent::UPDATE_OR_DELETE
                                                : WriteIntent::INSERT;
-            if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                            std::move(new_rec.val), idx_intent);
+            if (Status st = txn_->BufferPut(std::move(new_opt->key),
+                                            std::move(new_opt->val), idx_intent);
                 !st.ok()) {
               return st;
             }

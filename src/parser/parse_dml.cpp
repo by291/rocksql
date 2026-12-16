@@ -127,13 +127,17 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
     const PgQuery__InferClause& infer = *clause.infer;
 
     if (infer.where_clause != nullptr) {
-      return Unsupported("partial index predicate in ON CONFLICT");
+      auto aw = ParseExpr(infer.where_clause);
+      if (!aw.ok()) {
+        return aw.status();
+      }
+      out.arbiter_where = std::move(aw).value();
     }
 
     out.constraint_name = std::string(PbStr(infer.conname));
 
     const auto elems = PbNodes(infer.index_elems, infer.n_index_elems);
-    out.arbiter_columns.reserve(elems.size());
+    out.arbiter_elems.reserve(elems.size());
     for (const PgQuery__Node* elem_node : elems) {
       if (elem_node == nullptr ||
           elem_node->node_case != PG_QUERY__NODE__NODE_INDEX_ELEM ||
@@ -142,9 +146,6 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
       }
 
       const PgQuery__IndexElem& elem = *elem_node->index_elem;
-      if (elem.expr != nullptr) {
-        return Unsupported("expression arbiter in ON CONFLICT");
-      }
       if (!PbNodes(elem.collation, elem.n_collation).empty() ||
           !PbNodes(elem.opclass, elem.n_opclass).empty() ||
           !PbNodes(elem.opclassopts, elem.n_opclassopts).empty()) {
@@ -159,13 +160,34 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
         return Unsupported("explicit ordering in ON CONFLICT arbiter");
       }
 
-      const std::string_view col_name = PbStr(elem.name);
-      if (col_name.empty()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Parser: ON CONFLICT IndexElem missing column name");
+      ast::OnConflictArbiterElem target;
+      if (elem.expr != nullptr) {
+        auto ae = ParseExpr(elem.expr);
+        if (!ae.ok()) {
+          return ae.status();
+        }
+        target.expr = std::move(ae).value();
+        if (target.expr != nullptr &&
+            target.expr->kind == ast::ExprKind::COLUMN_REF) {
+          const auto& cref =
+              static_cast<const ast::ColumnRefExpr&>(*target.expr);
+          if (cref.schema_name.empty() && cref.table_name.empty() &&
+              !cref.column_name.empty()) {
+            target.col_name = cref.column_name;
+            target.expr.reset();
+          }
+        }
+      } else {
+        const std::string_view col_name = PbStr(elem.name);
+        if (col_name.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Parser: ON CONFLICT IndexElem missing column name");
+        }
+        target.col_name = std::string(col_name);
       }
-      out.arbiter_columns.emplace_back(col_name);
+
+      out.arbiter_elems.push_back(std::move(target));
     }
   }
 

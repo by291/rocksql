@@ -62,11 +62,16 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
     for (const CompiledGeneratedCol& gc : ins.generated_cols) {
       gen_cols.push_back(gc.Clone());
     }
+    std::vector<CompiledInlineIndex> inline_idxs;
+    inline_idxs.reserve(ins.inline_indexes.size());
+    for (const CompiledInlineIndex& idx : ins.inline_indexes) {
+      inline_idxs.push_back(idx.Clone());
+    }
 
     auto s = std::make_unique<PhysicalInsert>(
         ins.table, ctx.txn, effective_catalog, ret_state, std::move(oc),
         ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs,
-        std::move(gen_cols));
+        std::move(gen_cols), std::move(inline_idxs));
     if (!with_returning) {
       res.insert_sink = s.get();
     }
@@ -92,13 +97,18 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
     for (const CompiledGeneratedCol& gc : upd.generated_cols) {
       gen_cols.push_back(gc.Clone());
     }
+    std::vector<CompiledInlineIndex> inline_idxs;
+    inline_idxs.reserve(upd.inline_indexes.size());
+    for (const CompiledInlineIndex& idx : upd.inline_indexes) {
+      inline_idxs.push_back(idx.Clone());
+    }
 
     auto s = std::make_unique<PhysicalUpdate>(
         upd.table, std::move(assigns), ctx.txn,
         upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
         ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
         upd.extra_returning_col_slots, std::move(checks), effective_catalog,
-        upd.fk_cascade_exprs, std::move(gen_cols));
+        upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs));
     if (!with_returning) {
       res.update_sink = s.get();
     }
@@ -108,11 +118,17 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
 
   if (dml_node.kind == PhysicalPlanKind::DELETE) {
     const auto& del = static_cast<const PhysicalDeleteNode&>(dml_node);
+    std::vector<CompiledInlineIndex> inline_idxs;
+    inline_idxs.reserve(del.inline_indexes.size());
+    for (const CompiledInlineIndex& idx : del.inline_indexes) {
+      inline_idxs.push_back(idx.Clone());
+    }
     auto s = std::make_unique<PhysicalDelete>(
         del.table, ctx.txn,
         del.where_predicate ? del.where_predicate->Clone() : nullptr,
         ctx.exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
-        del.extra_returning_col_slots, effective_catalog, del.fk_cascade_exprs);
+        del.extra_returning_col_slots, effective_catalog, del.fk_cascade_exprs,
+        std::move(inline_idxs));
     if (!with_returning) {
       res.delete_sink = s.get();
     }

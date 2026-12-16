@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -50,15 +51,21 @@ struct PhysicalUpdate::UpdatePlanBuffer {
     // emitting `RETURNING` output in `FinalizeSlowPath()` Step C2. Empty for
     // plain single-table `UPDATE` or statements without `FROM` `RETURNING`.
     std::string returning_extra_encoded;
-    std::vector<detail::EncodedIndexRecord> old_idx;
-    std::vector<detail::EncodedIndexRecord> new_idx;
+    // Optional old/new encoded records for each affected inline index.
+    // `std::nullopt` represents a row excluded by a partial index `WHERE`
+    // predicate, supporting all 4 boundary transitions (`FALSE->FALSE`,
+    // `TRUE->FALSE`, `FALSE->TRUE`, `TRUE->TRUE`).
+    std::vector<std::optional<detail::EncodedIndexRecord>> old_idx;
+    std::vector<std::optional<detail::EncodedIndexRecord>> new_idx;
   };
 
   UpdatePlanBuffer(
       const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
       std::span<const size_t> affected_index_indices,
       SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4,
-      const ExecContext* exec_ctx = nullptr);
+      const ExecContext* exec_ctx = nullptr,
+      std::span<const CompiledInlineIndex> inline_indexes = {},
+      std::span<const LogicalType> user_schema_types = {});
 
   ~UpdatePlanBuffer() noexcept;
 
@@ -148,9 +155,12 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   OperatorMemoryPool spill_scratch_pool_;
   const TableCatalogEntry* table_ = nullptr;
   Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
   bool modifies_pk_ = false;
   std::vector<size_t> affected_index_indices_;
   std::vector<size_t> unique_affected_positions_;
+  std::span<const CompiledInlineIndex> inline_indexes_;
+  std::span<const LogicalType> user_schema_types_;
   uint64_t spill_bytes_ = 0;
   uint64_t max_write_bytes_ = 0;
 

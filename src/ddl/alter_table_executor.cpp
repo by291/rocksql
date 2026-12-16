@@ -113,6 +113,29 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
     }
   }
 
+  for (IndexCatalogEntry& idx : updated.indexes) {
+    for (IndexColumnDef& kc : idx.key_columns) {
+      if (kc.is_expression && !kc.expr_sql.empty()) {
+        auto expr_res = Parser::ParseExpr(kc.expr_sql);
+        if (!expr_res.ok()) {
+          return expr_res.status();
+        }
+        RenameTableInExpr(expr_res.value().get(), cur.schema_name,
+                          cur.table_name, act.new_name);
+        kc.expr_sql = ast::FormatExpr(*expr_res.value());
+      }
+    }
+    if (idx.HasPredicate()) {
+      auto expr_res = Parser::ParseExpr(*idx.predicate_sql);
+      if (!expr_res.ok()) {
+        return expr_res.status();
+      }
+      RenameTableInExpr(expr_res.value().get(), cur.schema_name, cur.table_name,
+                        act.new_name);
+      idx.predicate_sql = ast::FormatExpr(*expr_res.value());
+    }
+  }
+
   if (Status st = catalog->StageTableMutationInTxn(
           txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
           {});
@@ -198,6 +221,29 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
       RenameColumnInExpr(expr_res.value().get(), cur.table_name, act.col_name,
                          act.new_name);
       col.generated_expr_sql = ast::FormatExpr(*expr_res.value());
+    }
+  }
+
+  for (IndexCatalogEntry& idx : updated.indexes) {
+    for (IndexColumnDef& kc : idx.key_columns) {
+      if (kc.is_expression && !kc.expr_sql.empty()) {
+        auto expr_res = Parser::ParseExpr(kc.expr_sql);
+        if (!expr_res.ok()) {
+          return expr_res.status();
+        }
+        RenameColumnInExpr(expr_res.value().get(), cur.table_name, act.col_name,
+                           act.new_name);
+        kc.expr_sql = ast::FormatExpr(*expr_res.value());
+      }
+    }
+    if (idx.HasPredicate()) {
+      auto expr_res = Parser::ParseExpr(*idx.predicate_sql);
+      if (!expr_res.ok()) {
+        return expr_res.status();
+      }
+      RenameColumnInExpr(expr_res.value().get(), cur.table_name, act.col_name,
+                         act.new_name);
+      idx.predicate_sql = ast::FormatExpr(*expr_res.value());
     }
   }
 

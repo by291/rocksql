@@ -2019,8 +2019,13 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     return Unsupported("WITH storage options in CREATE INDEX");
   }
 
+  std::unique_ptr<ast::Expr> parsed_where;
   if (stmt.where_clause != nullptr) {
-    return Unsupported("partial index (WHERE) in CREATE INDEX");
+    auto w = ParseExpr(stmt.where_clause);
+    if (!w.ok()) {
+      return w.status();
+    }
+    parsed_where = std::move(w).value();
   }
   if (!PbNodes(stmt.exclude_op_names, stmt.n_exclude_op_names).empty()) {
     return Unsupported("exclusion index operators");
@@ -2064,6 +2069,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
                  : (is_trigram ? "trigram" : (is_graph ? "graph" : "btree")));
   out->is_unique = (stmt.unique != 0);
   out->if_not_exists = (stmt.if_not_exists != 0);
+  out->where_clause = std::move(parsed_where);
   out->columns.reserve(params.size());
 
   for (const PgQuery__Node* opt_node : with_nodes) {
@@ -2118,9 +2124,6 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     }
     const PgQuery__IndexElem& elem = *param_node->index_elem;
 
-    if (elem.expr != nullptr) {
-      return Unsupported("expression index in CREATE INDEX");
-    }
     if (!PbNodes(elem.collation, elem.n_collation).empty()) {
       return Unsupported("COLLATE in CREATE INDEX");
     }
@@ -2155,8 +2158,28 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
       opclass_name = ToLowerAscii(PbStr(name_node->string->sval));
     }
 
-    const std::string_view col_name = PbStr(elem.name);
-    if (col_name.empty()) {
+    std::string col_name(PbStr(elem.name));
+    std::unique_ptr<ast::Expr> key_expr;
+    if (elem.expr != nullptr) {
+      auto e = ParseExpr(elem.expr);
+      if (!e.ok()) {
+        return e.status();
+      }
+      key_expr = std::move(e).value();
+
+      // Normalize bare unqualified column reference `(col)` to plain column
+      // key so `(col)` and `col` produce identical plain B-Tree metadata.
+      if (key_expr != nullptr && key_expr->kind == ast::ExprKind::COLUMN_REF) {
+        const auto& cref = static_cast<const ast::ColumnRefExpr&>(*key_expr);
+        if (cref.schema_name.empty() && cref.table_name.empty() &&
+            !cref.column_name.empty()) {
+          col_name = cref.column_name;
+          key_expr.reset();
+        }
+      }
+    }
+
+    if (col_name.empty() && key_expr == nullptr) {
       return Unsupported("unnamed column in CREATE INDEX");
     }
 
@@ -2183,8 +2206,12 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
       return Unsupported("explicit NULLS FIRST/LAST ordering in CREATE INDEX");
     }
 
-    out->columns.push_back(ast::IndexColumnSpec{std::string(col_name), is_desc,
-                                                std::move(opclass_name)});
+    ast::IndexColumnSpec spec;
+    spec.col_name = std::move(col_name);
+    spec.expr = std::move(key_expr);
+    spec.is_desc = is_desc;
+    spec.opclass = std::move(opclass_name);
+    out->columns.push_back(std::move(spec));
   }
 
   return out;

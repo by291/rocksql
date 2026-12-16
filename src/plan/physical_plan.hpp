@@ -1149,6 +1149,7 @@ struct PhysicalInsertNode : PhysicalPlanNode {
   std::optional<PhysicalOnConflict> on_conflict;
   std::vector<PhysicalCheckConstraint> check_constraints;
   std::vector<CompiledGeneratedCol> generated_cols;
+  std::vector<CompiledInlineIndex> inline_indexes;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalInsertNode(
@@ -1159,7 +1160,8 @@ struct PhysicalInsertNode : PhysicalPlanNode {
       std::optional<PhysicalOnConflict> conflict_clause = std::nullopt,
       std::vector<PhysicalCheckConstraint> checks = {},
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr,
-      std::vector<CompiledGeneratedCol> gen_cols = {})
+      std::vector<CompiledGeneratedCol> gen_cols = {},
+      std::vector<CompiledInlineIndex> inline_idxs = {})
       : PhysicalPlanNode(PhysicalPlanKind::INSERT, std::move(out_schema)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
@@ -1167,6 +1169,7 @@ struct PhysicalInsertNode : PhysicalPlanNode {
         on_conflict(std::move(conflict_clause)),
         check_constraints(std::move(checks)),
         generated_cols(std::move(gen_cols)),
+        inline_indexes(std::move(inline_idxs)),
         fk_cascade_exprs(std::move(fk_cascades)) {
     children.push_back(std::move(child));
   }
@@ -1187,6 +1190,7 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
   std::vector<uint32_t> extra_returning_col_slots;
   std::vector<PhysicalCheckConstraint> check_constraints;
   std::vector<CompiledGeneratedCol> generated_cols;
+  std::vector<CompiledInlineIndex> inline_indexes;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalUpdateNode(
@@ -1199,7 +1203,8 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
       std::vector<uint32_t> extra_ret_slots = {},
       std::vector<PhysicalCheckConstraint> checks = {},
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr,
-      std::vector<CompiledGeneratedCol> gen_cols = {})
+      std::vector<CompiledGeneratedCol> gen_cols = {},
+      std::vector<CompiledInlineIndex> inline_idxs = {})
       : PhysicalPlanNode(PhysicalPlanKind::UPDATE, std::move(out_schema)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
@@ -1210,6 +1215,7 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
         extra_returning_col_slots(std::move(extra_ret_slots)),
         check_constraints(std::move(checks)),
         generated_cols(std::move(gen_cols)),
+        inline_indexes(std::move(inline_idxs)),
         fk_cascade_exprs(std::move(fk_cascades)) {
     children.push_back(std::move(child));
   }
@@ -1227,6 +1233,7 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
   bool has_from_clause = false;
   std::vector<uint32_t> target_col_slots;
   std::vector<uint32_t> extra_returning_col_slots;
+  std::vector<CompiledInlineIndex> inline_indexes;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalDeleteNode(
@@ -1236,7 +1243,8 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
       bool returning_flag = false, std::vector<ColumnSchema> out_schema = {},
       bool from_clause_flag = false, std::vector<uint32_t> target_slots = {},
       std::vector<uint32_t> extra_ret_slots = {},
-      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr)
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr,
+      std::vector<CompiledInlineIndex> inline_idxs = {})
       : PhysicalPlanNode(PhysicalPlanKind::DELETE, std::move(out_schema)),
         table(std::move(tbl)),
         where_predicate(std::move(where_pred)),
@@ -1244,6 +1252,7 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
         has_from_clause(from_clause_flag),
         target_col_slots(std::move(target_slots)),
         extra_returning_col_slots(std::move(extra_ret_slots)),
+        inline_indexes(std::move(inline_idxs)),
         fk_cascade_exprs(std::move(fk_cascades)) {
     children.push_back(std::move(child));
   }

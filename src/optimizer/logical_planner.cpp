@@ -1920,6 +1920,16 @@ std::vector<BoundGeneratedCol> CloneGeneratedCols(
   return out;
 }
 
+std::vector<BoundInlineIndex> CloneInlineIndexes(
+    const std::vector<BoundInlineIndex>& src) {
+  std::vector<BoundInlineIndex> out;
+  out.reserve(src.size());
+  for (const BoundInlineIndex& idx : src) {
+    out.push_back(idx.Clone());
+  }
+  return out;
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     const BoundInsert& ins) {
   PlannerCteMap local_cte_map;
@@ -2032,7 +2042,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
         ins.table, ins.column_indices, std::move(aligned_proj), has_returning,
         tbl_idx, std::move(cloned_conflict),
         CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs,
-        CloneGeneratedCols(ins.generated_cols));
+        CloneGeneratedCols(ins.generated_cols),
+        CloneInlineIndexes(ins.inline_indexes));
   } else {
     std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
     values_rows.reserve(ins.rows.size());
@@ -2046,7 +2057,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
         ins.table, ins.column_indices, std::move(values_node), has_returning,
         tbl_idx, std::move(cloned_conflict),
         CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs,
-        CloneGeneratedCols(ins.generated_cols));
+        CloneGeneratedCols(ins.generated_cols),
+        CloneInlineIndexes(ins.inline_indexes));
   }
 
   std::unique_ptr<LogicalPlanNode> root =
@@ -2120,7 +2132,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
       std::move(epq_where), has_returning, tbl_idx, has_from,
       std::move(extra_returning_schema), std::move(extra_returning_bindings),
       CloneCheckConstraints(upd.check_constraints), upd.fk_cascade_exprs,
-      CloneGeneratedCols(upd.generated_cols));
+      CloneGeneratedCols(upd.generated_cols),
+      CloneInlineIndexes(upd.inline_indexes));
   std::unique_ptr<LogicalPlanNode> root =
       WrapDmlReturning(std::move(dml_node), upd.returning_list);
   if (!upd.ctes.empty()) {
@@ -2185,7 +2198,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
   auto dml_node = std::make_unique<LogicalDelete>(
       del.table, std::move(cur), std::move(epq_where), has_returning, tbl_idx,
       has_using, std::move(extra_returning_schema),
-      std::move(extra_returning_bindings), del.fk_cascade_exprs);
+      std::move(extra_returning_bindings), del.fk_cascade_exprs,
+      CloneInlineIndexes(del.inline_indexes));
   std::unique_ptr<LogicalPlanNode> root =
       WrapDmlReturning(std::move(dml_node), del.returning_list);
   if (!del.ctes.empty()) {

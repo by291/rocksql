@@ -826,6 +826,50 @@ struct BoundGeneratedCol {
   }
 };
 
+// Bound key element for one position inside an inline index (`BTREE` / `GIN`).
+struct BoundInlineIndexKey {
+  bool is_expression = false;
+  uint32_t col_idx = 0;
+  bool is_desc = false;
+  LogicalType key_type{TypeId::SQL_NULL};
+  std::unique_ptr<BoundExpr> expr;
+
+  [[nodiscard]] BoundInlineIndexKey Clone() const {
+    return BoundInlineIndexKey{is_expression, col_idx, is_desc, key_type,
+                               expr ? expr->Clone() : nullptr};
+  }
+};
+
+// Bound specification for one synchronous inline index (`IsInlineIndex()`)
+// attached to a table. Lowered into `CompiledInlineIndex` at the physical
+// planning boundary so `src/execution/` remains 100% binder-free.
+struct BoundInlineIndex {
+  size_t index_pos = 0;
+  uint32_t index_id = 0;
+  IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  bool is_unique = false;
+  std::unique_ptr<BoundExpr> predicate;
+  std::vector<BoundInlineIndexKey> keys;
+  std::vector<uint32_t> referenced_col_indices;
+
+  [[nodiscard]] BoundInlineIndex Clone() const {
+    BoundInlineIndex out;
+    out.index_pos = index_pos;
+    out.index_id = index_id;
+    out.access_method = access_method;
+    out.is_unique = is_unique;
+    if (predicate != nullptr) {
+      out.predicate = predicate->Clone();
+    }
+    out.keys.reserve(keys.size());
+    for (const BoundInlineIndexKey& k : keys) {
+      out.keys.push_back(k.Clone());
+    }
+    out.referenced_col_indices = referenced_col_indices;
+    return out;
+  }
+};
+
 // Pre-bound runtime expressions for one referencing child table that may be
 // mutated by an FK referential action (`CASCADE`, `SET NULL`, `SET DEFAULT`).
 // Pre-bound once in `Binder::BindFkCascadeExprs` so `FkEnforcer` in
@@ -845,6 +889,12 @@ struct FkCascadeTableExprs {
   // / `SET NULL` / `SET DEFAULT` recomputes dependent generated columns before
   // `CHECK` and secondary index maintenance.
   std::vector<BoundGeneratedCol> generated_cols;
+
+  // All synchronous inline indexes (plain, expression, and partial) of this
+  // child table bound against physical user column slots `0..user_cols-1` so
+  // `ON DELETE CASCADE` and `ON UPDATE CASCADE`/`SET NULL`/`SET DEFAULT`
+  // maintain expression and partial indexes accurately.
+  std::vector<BoundInlineIndex> inline_indexes;
 };
 
 // Map from child `table_id` -> pre-bound cascade expressions, shared via
@@ -880,6 +930,7 @@ struct BoundInsert : BoundStatement {
   std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundGeneratedCol> generated_cols;
+  std::vector<BoundInlineIndex> inline_indexes;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
@@ -900,6 +951,7 @@ struct BoundUpdate : BoundStatement {
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundGeneratedCol> generated_cols;
+  std::vector<BoundInlineIndex> inline_indexes;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
@@ -916,6 +968,7 @@ struct BoundDelete : BoundStatement {
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundGeneratedCol> generated_cols;
+  std::vector<BoundInlineIndex> inline_indexes;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 

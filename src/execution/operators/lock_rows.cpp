@@ -17,6 +17,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
@@ -86,17 +87,43 @@ EncodedIndexRecord EncodeIndexRecordFromRow(uint32_t table_id,
   return rec;
 }
 
-Status RecordRowIndexConflictTs(const TableCatalogEntry& table,
-                                std::span<const Value> row,
-                                std::span<const Value> pk_vals,
-                                uint64_t conflict_ts, Transaction* txn) {
+Status RecordRowIndexConflictTs(
+    const TableCatalogEntry& table, std::span<const Value> row,
+    std::span<const Value> pk_vals, uint64_t conflict_ts, Transaction* txn,
+    std::span<const CompiledInlineIndex> inline_indexes,
+    std::span<const LogicalType> user_schema_types,
+    const ExecContext* exec_ctx) {
   if (txn == nullptr) {
     return Status::Ok();
   }
   const uint32_t sid = table.effective_storage_id();
   txn->RecordStorageTableMapping(sid, table.table_id);
+  DataChunk reusable_chunk;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsBtree()) {
+    if (!idx.IsInlineIndex()) {
+      continue;
+    }
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      auto rec_res = EvalBtreeIndexRecord(*compiled, sid, user_schema_types,
+                                          row, pk_vals, exec_ctx,
+                                          &reusable_chunk);
+      if (!rec_res.ok()) {
+        return rec_res.status();
+      }
+      if (!rec_res.value().has_value()) {
+        continue;
+      }
+      if (Status st = txn->RecordReadCommittedConflictTs(rec_res.value()->key,
+                                                         conflict_ts);
+          !st.ok()) {
+        return st;
+      }
+      continue;
+    }
+
+    if (!idx.IsPlainBtree()) {
       continue;
     }
     const EncodedIndexRecord rec =

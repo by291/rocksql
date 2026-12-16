@@ -24,7 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "binder/expr_immutability.hpp"
 #include "catalog/index_am.hpp"
+#include "parser/ast_visitor.hpp"
 
 namespace rocksql::binder_detail {
 
@@ -73,6 +75,23 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   }
   const IndexAmDescriptor& am = GetIndexAmDescriptor(*parsed_am);
 
+  bool has_expr_col = false;
+  for (const ast::IndexColumnSpec& col : stmt.columns) {
+    if (col.expr != nullptr) {
+      has_expr_col = true;
+      break;
+    }
+  }
+  const bool has_predicate = (stmt.where_clause != nullptr);
+
+  if ((has_expr_col || has_predicate) &&
+      am.method != IndexAccessMethod::BTREE) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "{} indexes do not support expression keys or partial WHERE predicates",
+        am.display_name);
+  }
+
   CreateIndexRequest req;
   req.schema_name = table->schema_name;
   req.index_name = stmt.index_name;
@@ -86,6 +105,35 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   seen_cols.reserve(stmt.columns.size());
 
   for (const ast::IndexColumnSpec& col : stmt.columns) {
+    if (col.expr != nullptr) {
+      std::vector<uint32_t> ref_col_ids;
+      auto bound_res = Binder::BindTableIndexExpr(
+          *table, ColumnBinding::kInvalidTableIndex, *col.expr, catalog,
+          /*require_boolean=*/false, &ref_col_ids);
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+      const LogicalType key_type = bound_res.value()->return_type;
+      if (key_type.id == TypeId::INVALID || key_type.id == TypeId::SQL_NULL ||
+          key_type.id == TypeId::VECTOR) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "data type {} has no default operator class for access method "
+            "\"{}\"",
+            key_type.Name(), am.sql_name);
+      }
+
+      IndexColumnDef kc;
+      kc.col_idx = 0;
+      kc.is_desc = col.is_desc;
+      kc.is_expression = true;
+      kc.expr_sql = ast::FormatExpr(*col.expr);
+      kc.expr_type = key_type;
+      kc.referenced_col_ids = std::move(ref_col_ids);
+      req.key_columns.push_back(std::move(kc));
+      continue;
+    }
+
     const std::optional<uint32_t> col_idx =
         table->FindColumnIndex(col.col_name);
     if (!col_idx.has_value() || *col_idx >= user_col_count) {
@@ -99,6 +147,18 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
                                col.col_name + "\"");
     }
     req.key_columns.push_back(IndexColumnDef{*col_idx, col.is_desc});
+  }
+
+  if (stmt.where_clause != nullptr) {
+    std::vector<uint32_t> pred_ref_col_ids;
+    auto pred_res = Binder::BindTableIndexExpr(
+        *table, ColumnBinding::kInvalidTableIndex, *stmt.where_clause, catalog,
+        /*require_boolean=*/true, &pred_ref_col_ids);
+    if (!pred_res.ok()) {
+      return pred_res.status();
+    }
+    req.predicate_sql = ast::FormatExpr(*stmt.where_clause);
+    req.predicate_ref_col_ids = std::move(pred_ref_col_ids);
   }
 
   // Uniform capability validation driven by `IndexAmDescriptor` before

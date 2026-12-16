@@ -865,7 +865,8 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     }
     if (!still_covered) {
       for (const IndexCatalogEntry& idx : cur.indexes) {
-        if (!idx.is_unique || idx.key_columns.size() != fk.ref_col_ids.size()) {
+        if (!idx.is_unique || !idx.IsPlainBtree() ||
+            idx.key_columns.size() != fk.ref_col_ids.size()) {
           continue;
         }
         bool touches_drop = false;
@@ -919,11 +920,10 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     for (const IndexCatalogEntry& idx : cur.indexes) {
       bool depends = (idx.am_spec != nullptr &&
                       idx.am_spec->ReferencesExtraColumnId(drop_col_id));
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        if (kc.col_idx == drop_idx) {
-          depends = true;
-          break;
-        }
+      if (!depends) {
+        const std::vector<uint32_t> ref_cids = idx.AllReferencedColumnIds(cur);
+        depends = (std::find(ref_cids.begin(), ref_cids.end(), drop_col_id) !=
+                   ref_cids.end());
       }
       if (depends) {
         return Status::Errorf(
@@ -1026,13 +1026,16 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   for (IndexCatalogEntry idx : updated.indexes) {
     bool touches = (idx.am_spec != nullptr &&
                     idx.am_spec->ReferencesExtraColumnId(drop_col_id));
-    for (IndexColumnDef& kc : idx.key_columns) {
-      if (kc.col_idx == drop_idx) {
-        touches = true;
-        break;
-      }
-      if (kc.col_idx > drop_idx) {
-        --kc.col_idx;
+    if (!touches) {
+      const std::vector<uint32_t> ref_cids = idx.AllReferencedColumnIds(cur);
+      touches = (std::find(ref_cids.begin(), ref_cids.end(), drop_col_id) !=
+                 ref_cids.end());
+    }
+    if (!touches) {
+      for (IndexColumnDef& kc : idx.key_columns) {
+        if (!kc.is_expression && kc.col_idx > drop_idx) {
+          --kc.col_idx;
+        }
       }
     }
     if (touches) {
@@ -1407,6 +1410,48 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   auto bound_checks_res = BindAllTableChecks(updated, cat_view);
   if (!bound_checks_res.ok()) {
     return bound_checks_res.status();
+  }
+
+  // Re-bind and re-validate every expression key and partial predicate on
+  // `updated` that references `col_id`, updating `kc.expr_type` to match the
+  // altered column type and rejecting types not orderable by B-Tree.
+  for (IndexCatalogEntry& idx : updated.indexes) {
+    if (!idx.IsInlineIndex() || idx.IsPlainBtree()) {
+      continue;
+    }
+    const std::vector<uint32_t> ref_cids = idx.AllReferencedColumnIds(updated);
+    if (std::find(ref_cids.begin(), ref_cids.end(), col_id) == ref_cids.end()) {
+      continue;
+    }
+    for (IndexColumnDef& kc : idx.key_columns) {
+      if (!kc.is_expression) {
+        continue;
+      }
+      auto key_res = Binder::BindTableIndexExprSql(
+          updated, ColumnBinding::kInvalidTableIndex, kc.expr_sql, cat_view,
+          /*require_boolean=*/false);
+      if (!key_res.ok()) {
+        return key_res.status();
+      }
+      const LogicalType kt = key_res.value()->return_type;
+      if (kt.id == TypeId::INVALID || kt.id == TypeId::SQL_NULL ||
+          kt.id == TypeId::VECTOR) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "expression in index \"{}\" produces non-indexable type {} after "
+            "ALTER COLUMN TYPE",
+            idx.index_name, kt.Name());
+      }
+      kc.expr_type = kt;
+    }
+    if (idx.HasPredicate()) {
+      auto pred_res = Binder::BindTableIndexExprSql(
+          updated, ColumnBinding::kInvalidTableIndex, *idx.predicate_sql,
+          cat_view, /*require_boolean=*/true);
+      if (!pred_res.ok()) {
+        return pred_res.status();
+      }
+    }
   }
 
   if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,

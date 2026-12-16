@@ -161,7 +161,9 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
 
   std::vector<PhysicalCheckConstraint> phys_checks;
   std::vector<CompiledGeneratedCol> phys_gen_cols;
-  if ((!ins.check_constraints.empty() || !ins.generated_cols.empty()) &&
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if ((!ins.check_constraints.empty() || !ins.generated_cols.empty() ||
+       !ins.inline_indexes.empty()) &&
       ins.table != nullptr) {
     const size_t total = ins.table->columns.size();
     const uint32_t user_cols = static_cast<uint32_t>(
@@ -186,6 +188,13 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
       }
       phys_gen_cols = std::move(gen_res).value();
     }
+    if (!ins.inline_indexes.empty()) {
+      auto idx_res = LowerInlineIndexes(ins.inline_indexes, row_slots, lctx);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      phys_inline_idxs = std::move(idx_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -202,7 +211,7 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
       ins.table, ins.column_indices, std::move(child.value().node),
       ins.has_returning, ins.schema, std::move(phys_conflict_res).value(),
       std::move(phys_checks), std::move(phys_fk_exprs),
-      std::move(phys_gen_cols));
+      std::move(phys_gen_cols), std::move(phys_inline_idxs));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(ins, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -272,7 +281,9 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
 
   std::vector<PhysicalCheckConstraint> phys_checks;
   std::vector<CompiledGeneratedCol> phys_gen_cols;
-  if ((!upd.check_constraints.empty() || !upd.generated_cols.empty()) &&
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if ((!upd.check_constraints.empty() || !upd.generated_cols.empty() ||
+       !upd.inline_indexes.empty()) &&
       upd.table != nullptr) {
     const size_t total = upd.table->columns.size();
     const uint32_t user_cols = static_cast<uint32_t>(
@@ -297,6 +308,13 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
       }
       phys_gen_cols = std::move(gen_res).value();
     }
+    if (!upd.inline_indexes.empty()) {
+      auto idx_res = LowerInlineIndexes(upd.inline_indexes, row_slots, lctx);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      phys_inline_idxs = std::move(idx_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -314,7 +332,8 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
       std::move(where_pred_res).value(), upd.has_returning, upd.schema,
       upd.has_from_clause, std::move(target_col_slots),
       std::move(extra_returning_col_slots), std::move(phys_checks),
-      std::move(phys_fk_exprs), std::move(phys_gen_cols));
+      std::move(phys_fk_exprs), std::move(phys_gen_cols),
+      std::move(phys_inline_idxs));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(upd, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -409,6 +428,23 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
     }
   }
 
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if (!del.inline_indexes.empty() && del.table != nullptr) {
+    const size_t total = del.table->columns.size();
+    const uint32_t user_cols = static_cast<uint32_t>(
+        (del.table->has_hidden_rowid && total > 0) ? (total - 1) : total);
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
+    for (uint32_t c = 0; c < user_cols; ++c) {
+      row_slots.emplace(ColumnBinding{del.table_index, c}, c);
+    }
+    auto idx_res = LowerInlineIndexes(del.inline_indexes, row_slots, lctx);
+    if (!idx_res.ok()) {
+      return idx_res.status();
+    }
+    phys_inline_idxs = std::move(idx_res).value();
+  }
+
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
   if (del.fk_cascade_exprs != nullptr) {
     auto fk_res = LowerFkCascadeExprMap(*del.fk_cascade_exprs);
@@ -423,7 +459,7 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
       del.table, std::move(child.value().node), std::move(where_pred),
       del.has_returning, del.schema, del.has_from_clause,
       std::move(target_col_slots), std::move(extra_returning_col_slots),
-      std::move(phys_fk_exprs));
+      std::move(phys_fk_exprs), std::move(phys_inline_idxs));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(del, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }

@@ -226,6 +226,12 @@ class Catalog final : public TxnCommitParticipant {
       const CreateIndexRequest& req, Transaction* txn,
       SessionActivity* activity = nullptr);
 
+  [[nodiscard]] Result<BackfillIndexReservation> AllocateIndexIdForBackfill(
+      const CreateIndexRequest& req, Transaction* txn);
+
+  [[nodiscard]] Result<IndexCatalogEntry> CommitIndexMetadataInTxn(
+      const IndexCatalogEntry& new_index, Transaction* txn);
+
   [[nodiscard]] Status DropIndexInTxn(std::string_view schema,
                                       std::string_view index_name,
                                       bool if_exists, Transaction* txn);

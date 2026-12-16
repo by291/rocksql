@@ -71,10 +71,31 @@ namespace {
 
 [[nodiscard]] Status ValidateIndexKeyColumns(
     const TableCatalogEntry& table, std::string_view index_name,
-    const std::vector<IndexColumnDef>& key_columns) {
+    const std::vector<IndexColumnDef>& key_columns,
+    const std::vector<uint32_t>& predicate_ref_col_ids = {}) {
   std::unordered_set<uint32_t> seen_cols;
   seen_cols.reserve(key_columns.size());
   for (const IndexColumnDef& kc : key_columns) {
+    if (kc.is_expression) {
+      if (kc.expr_sql.empty() || kc.expr_type.id == TypeId::INVALID) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "expression key in index \"" + std::string(index_name) +
+                "\" is missing SQL or return type");
+      }
+      for (uint32_t ref_cid : kc.referenced_col_ids) {
+        const auto ref_idx = table.FindColumnIndexById(ref_cid);
+        if (!ref_idx.has_value() ||
+            catalog_detail::IsHiddenRowIdColumn(table, *ref_idx)) {
+          return Status::Error(
+              SqlState::UNDEFINED_COLUMN,
+              "expression key in index \"" + std::string(index_name) +
+                  "\" references unknown column id " + std::to_string(ref_cid));
+        }
+      }
+      continue;
+    }
+
     if (kc.col_idx >= table.columns.size() ||
         catalog_detail::IsHiddenRowIdColumn(table, kc.col_idx)) {
       return Status::Error(SqlState::UNDEFINED_COLUMN,
@@ -87,6 +108,17 @@ namespace {
                            "column \"" + table.columns[kc.col_idx].name +
                                "\" appears twice in index \"" +
                                std::string(index_name) + "\"");
+    }
+  }
+
+  for (uint32_t ref_cid : predicate_ref_col_ids) {
+    const auto ref_idx = table.FindColumnIndexById(ref_cid);
+    if (!ref_idx.has_value() ||
+        catalog_detail::IsHiddenRowIdColumn(table, *ref_idx)) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "predicate in index \"" + std::string(index_name) +
+              "\" references unknown column id " + std::to_string(ref_cid));
     }
   }
   return Status::Ok();
@@ -178,7 +210,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   }
 
   if (Status st = ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
-                                          req.key_columns);
+                                          req.key_columns,
+                                          req.predicate_ref_col_ids);
       !st.ok()) {
     return st;
   }
@@ -210,6 +243,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       /*constraint=*/false, req.access_method,       req.sidecar_artifact_id,
       req.am_spec,
   };
+  new_index.predicate_sql = req.predicate_sql;
+  new_index.predicate_ref_col_ids = req.predicate_ref_col_ids;
   new_index.pending_commit_ts_stamp = true;
 
   TableCatalogEntry updated_table = *old_table_ptr;
@@ -513,6 +548,141 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
                                               /*schema_mutated=*/true,
                                               /*replica_mutated=*/false);
 
+  return new_index;
+}
+
+Result<BackfillIndexReservation> CatalogStore::AllocateIndexIdForBackfill(
+    const CreateIndexRequest& req, Transaction* txn) {
+  if (engine_ == nullptr || txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "CatalogStore::AllocateIndexIdForBackfill null "
+                         "RocksEngine or Transaction");
+  }
+  if (txn->state() != Transaction::State::ACTIVE) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "CatalogStore::AllocateIndexIdForBackfill called on "
+                         "non-active transaction");
+  }
+  if (txn->is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute CREATE INDEX in a read-only transaction");
+  }
+  if (Status st = ValidateCreateIndexRequest(req); !st.ok()) {
+    return st;
+  }
+
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
+
+  const auto tbl_it = snap->table_id_by_name.find(
+      CatalogSchemaObjectView{norm_schema, req.table_name});
+  if (tbl_it == snap->table_id_by_name.end()) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "relation \"" + std::string(norm_schema) + "." +
+                             req.table_name + "\" does not exist");
+  }
+  const std::shared_ptr<const TableCatalogEntry> old_table_ptr =
+      snap->tables_by_id.at(tbl_it->second);
+
+  if (Status st = CheckTableWriteCompatible(old_table_ptr->table_id, *txn);
+      !st.ok()) {
+    return st;
+  }
+
+  if (const auto idx_it = snap->index_loc_by_name.find(
+          CatalogSchemaObjectView{norm_schema, req.index_name});
+      idx_it != snap->index_loc_by_name.end()) {
+    if (req.if_not_exists) {
+      const auto& owner = snap->tables_by_id.at(idx_it->second.table_id);
+      for (const IndexCatalogEntry& existing : owner->indexes) {
+        if (existing.index_id == idx_it->second.index_id) {
+          return BackfillIndexReservation{
+              /*already_exists=*/true, old_table_ptr, existing};
+        }
+      }
+    }
+    return Status::Error(SqlState::DUPLICATE_OBJECT,
+                         "relation \"" + req.index_name + "\" already exists");
+  }
+
+  if (snap->RelationNameExists(norm_schema, req.index_name)) {
+    return Status::Error(SqlState::DUPLICATE_TABLE,
+                         "relation \"" + req.index_name + "\" already exists");
+  }
+
+  if (Status st = ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
+                                          req.key_columns,
+                                          req.predicate_ref_col_ids);
+      !st.ok()) {
+    return st;
+  }
+
+  const bool is_created_in_txn =
+      !committed->tables_by_id.contains(old_table_ptr->table_id);
+  if (!is_created_in_txn &&
+      txn->isolation_level() != IsolationLevel::READ_COMMITTED &&
+      txn->HasTableWritesAfter(old_table_ptr->table_id)) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update on table "
+        "during CREATE INDEX");
+  }
+
+  auto iid_res = seq_mgr_->AllocateIndexId();
+  if (!iid_res.ok()) {
+    return iid_res.status();
+  }
+
+  IndexCatalogEntry new_index{
+      iid_res.value(),      old_table_ptr->table_id, old_table_ptr->schema_name,
+      req.index_name,       req.is_unique,           req.key_columns,
+      /*created_ts=*/0,
+      /*constraint=*/false, req.access_method,       req.sidecar_artifact_id,
+      req.am_spec,
+  };
+  new_index.predicate_sql = req.predicate_sql;
+  new_index.predicate_ref_col_ids = req.predicate_ref_col_ids;
+  new_index.pending_commit_ts_stamp = true;
+
+  return BackfillIndexReservation{
+      /*already_exists=*/false, old_table_ptr, std::move(new_index)};
+}
+
+Result<IndexCatalogEntry> CatalogStore::CommitIndexMetadataInTxn(
+    const IndexCatalogEntry& new_index, Transaction* txn) {
+  if (txn == nullptr || txn->state() != Transaction::State::ACTIVE) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "CatalogStore::CommitIndexMetadataInTxn called on "
+                         "non-active transaction");
+  }
+
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
+  (void)committed;
+  const auto tbl_it = snap->tables_by_id.find(new_index.table_id);
+  if (tbl_it == snap->tables_by_id.end() || tbl_it->second == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "target table disappeared during CREATE INDEX");
+  }
+
+  TableCatalogEntry updated_table = *tbl_it->second;
+  updated_table.indexes.push_back(new_index);
+  auto tbl_pb = catalog_detail::SerializeTableProto(updated_table);
+  if (!tbl_pb.ok()) {
+    return tbl_pb.status();
+  }
+
+  if (Status st = txn->ApplyMetaPut(
+          KeyCodec::EncodeMetaTableKey(new_index.table_id),
+          std::move(tbl_pb).value());
+      !st.ok()) {
+    return st;
+  }
+
+  txn->ddl_journal().RecordTableEpochMutation(new_index.table_id,
+                                              /*schema_mutated=*/true,
+                                              /*replica_mutated=*/false);
   return new_index;
 }
 

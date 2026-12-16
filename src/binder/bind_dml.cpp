@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/expr_canonicalizer.hpp"
 #include "binder/parsed_expr_cache.hpp"
+#include "binder/predicate_implication.hpp"
 #include "common/base/text_utils.hpp"
 #include "function/function_registry.hpp"
 
@@ -397,7 +399,7 @@ Result<BoundOnConflict> BindOnConflictClause(
   out.action = oc.action;
 
   const bool has_conname = !oc.constraint_name.empty();
-  const bool has_cols = !oc.arbiter_columns.empty();
+  const bool has_cols = !oc.arbiter_elems.empty();
 
   if (oc.action == ast::OnConflictAction::DO_UPDATE && !has_conname &&
       !has_cols) {
@@ -422,7 +424,8 @@ Result<BoundOnConflict> BindOnConflictClause(
     } else {
       bool matched = false;
       for (const IndexCatalogEntry& idx : table.indexes) {
-        if (idx.is_unique && idx.index_name == oc.constraint_name) {
+        if (idx.is_unique && idx.IsPlainBtree() &&
+            idx.index_name == oc.constraint_name) {
           out.arbiter_kind = OnConflictArbiterKind::UNIQUE_INDEX;
           out.arbiter_index_id = idx.index_id;
           matched = true;
@@ -437,31 +440,71 @@ Result<BoundOnConflict> BindOnConflictClause(
       }
     }
   } else {
-    // Resolve column names to an unordered set of user-visible column indices.
-    std::unordered_set<uint32_t> arbiter_set;
-    arbiter_set.reserve(oc.arbiter_columns.size());
-    for (const std::string& col_name : oc.arbiter_columns) {
-      const std::optional<uint32_t> col_idx = table.FindColumnIndex(col_name);
-      if (!col_idx.has_value() || *col_idx >= user_col_count) {
-        return Status::Error(SqlState::UNDEFINED_COLUMN,
-                             "column \"" + col_name + "\" of relation \"" +
-                                 table.table_name + "\" does not exist");
+    // Bind arbiter elements (plain column names and/or expression keys) plus
+    // optional partial-index inference predicate `WHERE ...`.
+    struct BoundArbiterElem {
+      bool is_expression = false;
+      uint32_t col_idx = 0;
+      std::unique_ptr<BoundExpr> expr;
+    };
+
+    std::vector<BoundArbiterElem> arbiter_elems;
+    arbiter_elems.reserve(oc.arbiter_elems.size());
+    std::unordered_set<uint32_t> plain_arbiter_set;
+    bool has_expr_arbiter = false;
+
+    for (const ast::OnConflictArbiterElem& elem : oc.arbiter_elems) {
+      if (elem.expr != nullptr) {
+        has_expr_arbiter = true;
+        auto bound_res = Binder::BindTableIndexExpr(
+            table, target_table_index, *elem.expr, catalog,
+            /*require_boolean=*/false);
+        if (!bound_res.ok()) {
+          return bound_res.status();
+        }
+        std::unique_ptr<BoundExpr> canonical =
+            CanonicalizeExprForIndexMatch(*bound_res.value());
+        arbiter_elems.push_back(
+            BoundArbiterElem{true, 0, std::move(canonical)});
+      } else {
+        const std::optional<uint32_t> col_idx =
+            table.FindColumnIndex(elem.col_name);
+        if (!col_idx.has_value() || *col_idx >= user_col_count) {
+          return Status::Error(SqlState::UNDEFINED_COLUMN,
+                               "column \"" + elem.col_name +
+                                   "\" of relation \"" + table.table_name +
+                                   "\" does not exist");
+        }
+        if (!plain_arbiter_set.insert(*col_idx).second) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "ON CONFLICT arbiter specifies column \"" +
+                                   elem.col_name + "\" more than once");
+        }
+        arbiter_elems.push_back(BoundArbiterElem{false, *col_idx, nullptr});
       }
-      if (!arbiter_set.insert(*col_idx).second) {
-        return Status::Error(SqlState::SYNTAX_ERROR,
-                             "ON CONFLICT arbiter specifies column \"" +
-                                 col_name + "\" more than once");
+    }
+
+    std::unique_ptr<BoundExpr> bound_arbiter_where;
+    if (oc.arbiter_where != nullptr) {
+      auto aw_res = Binder::BindTableIndexExpr(
+          table, target_table_index, *oc.arbiter_where, catalog,
+          /*require_boolean=*/true);
+      if (!aw_res.ok()) {
+        return aw_res.status();
       }
+      bound_arbiter_where = CanonicalizeExprForIndexMatch(*aw_res.value());
     }
 
     bool matched = false;
 
-    // 1. Check explicit PRIMARY KEY (ignoring hidden `_rowid` on keyless tables).
-    if (!table.has_hidden_rowid &&
-        table.pk_col_indices.size() == arbiter_set.size()) {
+    // 1. Check explicit PRIMARY KEY (ignoring hidden `_rowid` on keyless
+    //    tables). Plain PK has unconditional predicate `TRUE`, which any
+    //    `arbiter_where` implies.
+    if (!has_expr_arbiter && !table.has_hidden_rowid &&
+        table.pk_col_indices.size() == plain_arbiter_set.size()) {
       bool pk_match = true;
       for (uint32_t pk_col : table.pk_col_indices) {
-        if (!arbiter_set.contains(pk_col)) {
+        if (!plain_arbiter_set.contains(pk_col)) {
           pk_match = false;
           break;
         }
@@ -472,19 +515,76 @@ Result<BoundOnConflict> BindOnConflictClause(
       }
     }
 
-    // 2. Otherwise search unique secondary indexes by column-index set.
+    // 2. Otherwise search unique inline indexes (plain, expression, and
+    //    partial) via unordered key-element matching + `PredicateImplies`.
     if (!matched) {
       for (const IndexCatalogEntry& idx : table.indexes) {
-        if (!idx.is_unique || idx.key_columns.size() != arbiter_set.size()) {
+        if (!idx.is_unique || !idx.IsInlineIndex() ||
+            idx.key_columns.size() != arbiter_elems.size()) {
           continue;
         }
+
+        // Partial-index predicate implication check: `arbiter_where` MUST
+        // imply `idx.predicate` (an absent `arbiter_where` means `TRUE`, which
+        // never implies a non-trivial partial index predicate).
+        if (idx.HasPredicate()) {
+          if (bound_arbiter_where == nullptr) {
+            continue;
+          }
+          auto idx_pred_res = Binder::BindTableIndexExprSql(
+              table, target_table_index, *idx.predicate_sql, catalog,
+              /*require_boolean=*/true);
+          if (!idx_pred_res.ok()) {
+            return idx_pred_res.status();
+          }
+          std::unique_ptr<BoundExpr> idx_pred =
+              CanonicalizeExprForIndexMatch(*idx_pred_res.value());
+          const BoundExpr* arbiter_conj[1] = {bound_arbiter_where.get()};
+          if (!PredicateImplies(arbiter_conj, *idx_pred)) {
+            continue;
+          }
+        }
+
+        // Unordered 1-to-1 key-element matching (plain cols and canonicalized
+        // expressions).
+        std::vector<bool> used_arbiter(arbiter_elems.size(), false);
         bool idx_match = true;
         for (const IndexColumnDef& kc : idx.key_columns) {
-          if (!arbiter_set.contains(kc.col_idx)) {
+          bool kc_matched = false;
+          if (!kc.is_expression) {
+            for (size_t a = 0; a < arbiter_elems.size(); ++a) {
+              if (!used_arbiter[a] && !arbiter_elems[a].is_expression &&
+                  arbiter_elems[a].col_idx == kc.col_idx) {
+                used_arbiter[a] = true;
+                kc_matched = true;
+                break;
+              }
+            }
+          } else {
+            auto idx_key_res = Binder::BindTableIndexExprSql(
+                table, target_table_index, kc.expr_sql, catalog,
+                /*require_boolean=*/false);
+            if (!idx_key_res.ok()) {
+              return idx_key_res.status();
+            }
+            std::unique_ptr<BoundExpr> idx_key =
+                CanonicalizeExprForIndexMatch(*idx_key_res.value());
+            for (size_t a = 0; a < arbiter_elems.size(); ++a) {
+              if (!used_arbiter[a] && arbiter_elems[a].is_expression &&
+                  arbiter_elems[a].expr != nullptr &&
+                  BoundExprEquals(*arbiter_elems[a].expr, *idx_key)) {
+                used_arbiter[a] = true;
+                kc_matched = true;
+                break;
+              }
+            }
+          }
+          if (!kc_matched) {
             idx_match = false;
             break;
           }
         }
+
         if (idx_match) {
           out.arbiter_kind = OnConflictArbiterKind::UNIQUE_INDEX;
           out.arbiter_index_id = idx.index_id;
@@ -839,6 +939,13 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
   }
   bound->generated_cols = std::move(gen_res.value());
 
+  auto idx_res =
+      Binder::BindTableInlineIndexes(*table, bound->table_index, catalog);
+  if (!idx_res.ok()) {
+    return idx_res.status();
+  }
+  bound->inline_indexes = std::move(idx_res.value());
+
   // Bind optional `ON CONFLICT` clause before `RETURNING` (`EXCLUDED` is only
   // visible inside `DO UPDATE`, never inside `RETURNING`).
   if (stmt.on_conflict.has_value()) {
@@ -991,6 +1098,13 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   }
   bound->generated_cols = std::move(gen_res.value());
 
+  auto idx_res =
+      Binder::BindTableInlineIndexes(*table, bound->table_index, catalog);
+  if (!idx_res.ok()) {
+    return idx_res.status();
+  }
+  bound->inline_indexes = std::move(idx_res.value());
+
   auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
                                            /*root_triggers_delete=*/false,
                                            /*root_triggers_update=*/true);
@@ -1106,6 +1220,13 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
   }
   bound->fk_cascade_exprs = std::move(fk_res).value();
 
+  auto idx_res =
+      Binder::BindTableInlineIndexes(*table, target_table_index, catalog);
+  if (!idx_res.ok()) {
+    return idx_res.status();
+  }
+  bound->inline_indexes = std::move(idx_res).value();
+
   if (Status ret_st =
           BindReturningClause(stmt.returning, ctx, &bound->returning_list);
       !ret_st.ok()) {
@@ -1122,6 +1243,7 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
     bool root_triggers_delete, bool root_triggers_update) {
   auto expr_map = std::make_shared<FkCascadeExprMap>();
   ankerl::unordered_dense::set<uint32_t> bound_checks_for_table;
+  ankerl::unordered_dense::set<uint32_t> bound_indexes_for_table;
   ankerl::unordered_dense::set<uint32_t> visited_delete;
   ankerl::unordered_dense::set<uint32_t> visited_update;
 
@@ -1151,6 +1273,20 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
       if (action == ForeignKeyAction::NO_ACTION ||
           action == ForeignKeyAction::RESTRICT) {
         continue;
+      }
+
+      // Bind every synchronous inline index on `child_table` (needed for BOTH
+      // `ON DELETE CASCADE` and `ON UPDATE CASCADE`/`SET NULL`/`SET DEFAULT`
+      // so expression and partial indexes on cascaded child rows stay exact).
+      if (bound_indexes_for_table.insert(child_tid).second) {
+        auto idx_res = Binder::BindTableInlineIndexes(
+            *child_table, ColumnBinding::kInvalidTableIndex, catalog);
+        if (!idx_res.ok()) {
+          return idx_res.status();
+        }
+        if (!idx_res.value().empty()) {
+          (*expr_map)[child_tid].inline_indexes = std::move(idx_res).value();
+        }
       }
 
       // `ON DELETE CASCADE` deletes child rows without mutating child columns

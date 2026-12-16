@@ -16,6 +16,7 @@
 #include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/spill_telemetry.hpp"
@@ -425,7 +426,8 @@ PhysicalInsert::PhysicalInsert(
     std::optional<PhysicalOnConflict> on_conflict, const ExecContext* exec_ctx,
     std::vector<PhysicalCheckConstraint> check_constraints,
     std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
-    std::vector<CompiledGeneratedCol> generated_cols)
+    std::vector<CompiledGeneratedCol> generated_cols,
+    std::vector<CompiledInlineIndex> inline_indexes)
     : table_(std::move(table)),
       txn_(txn),
       catalog_(catalog),
@@ -433,10 +435,12 @@ PhysicalInsert::PhysicalInsert(
       on_conflict_(std::move(on_conflict)),
       check_constraints_(std::move(check_constraints)),
       generated_cols_(std::move(generated_cols)),
+      inline_indexes_(std::move(inline_indexes)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       exec_ctx_(exec_ctx) {
-  if (table_ != nullptr &&
-      (!check_constraints_.empty() || !generated_cols_.empty())) {
+  if (table_ != nullptr && (!check_constraints_.empty() ||
+                            !generated_cols_.empty() ||
+                            !inline_indexes_.empty())) {
     const size_t total = table_->columns.size();
     const size_t user_cols =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
@@ -577,7 +581,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
   std::vector<size_t> sorted_unique_index_positions;
   for (size_t i = 0; i < table_->indexes.size(); ++i) {
-    if (table_->indexes[i].IsBtree() && table_->indexes[i].is_unique) {
+    if (table_->indexes[i].IsInlineIndex() && table_->indexes[i].is_unique) {
       sorted_unique_index_positions.push_back(i);
     }
   }
@@ -586,32 +590,39 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
               return table_->indexes[a].index_id < table_->indexes[b].index_id;
             });
 
+  DataChunk reusable_idx_chunk;
+  auto eval_inline_idx =
+      [&](const IndexCatalogEntry& idx, std::span<const Value> row,
+          std::span<const Value> pk_vals)
+      -> Result<std::optional<detail::EncodedIndexRecord>> {
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      return EvalBtreeIndexRecord(*compiled, write_sid, user_schema_types_, row,
+                                  pk_vals, exec_ctx_, &reusable_idx_chunk);
+    }
+    return std::optional<detail::EncodedIndexRecord>{
+        detail::EncodeIndexRecordFromRow(write_sid, idx, row, pk_vals)};
+  };
+
   for (size_t idx_pos : sorted_unique_index_positions) {
     const IndexCatalogEntry* idx = &table_->indexes[idx_pos];
-    std::vector<Value> idx_vals;
-    std::vector<bool> idx_desc;
-    idx_vals.reserve(idx->key_columns.size());
-    idx_desc.reserve(idx->key_columns.size());
-    for (const IndexColumnDef& kc : idx->key_columns) {
-      idx_vals.push_back(excluded_user_row[kc.col_idx]);
-      idx_desc.push_back(kc.is_desc);
-    }
-
     // For non-NULL unique index keys, PK is omitted from the key encoding, so
     // an empty `pk_vals` span is safe even on keyless tables before `_rowid`
-    // allocation; if `has_null` is true, PostgreSQL treats NULLs as distinct
-    // and no conflict can occur on this unique index.
-    bool has_null = false;
-    std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        write_sid, idx->index_id, idx_vals, idx_desc, std::span<const Value>{},
-        &has_null);
-    if (!has_null) {
+    // allocation; if a partial index predicate evaluates to FALSE/NULL or any
+    // key is NULL, no unique conflict can occur on this index.
+    auto rec_res =
+        eval_inline_idx(*idx, excluded_user_row, std::span<const Value>{});
+    if (!rec_res.ok()) {
+      return rec_res.status();
+    }
+    if (rec_res.value().has_value() && rec_res.value()->is_unique_non_null) {
       const bool is_arbiter =
           (on_conflict_->arbiter_kind == OnConflictArbiterKind::ANY_UNIQUE) ||
           (on_conflict_->arbiter_kind == OnConflictArbiterKind::UNIQUE_INDEX &&
            idx->index_id == on_conflict_->arbiter_index_id);
-      all_unique_keys.push_back(
-          UniqueKeyCandidate{false, is_arbiter, std::move(idx_key), idx});
+      all_unique_keys.push_back(UniqueKeyCandidate{
+          false, is_arbiter, std::move(rec_res.value()->key), idx});
     }
   }
 
@@ -773,7 +784,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           idx_types.reserve(idx.key_columns.size());
           idx_desc.reserve(idx.key_columns.size());
           for (const IndexColumnDef& kc : idx.key_columns) {
-            idx_types.push_back(table_->columns[kc.col_idx].type);
+            idx_types.push_back(kc.KeyType(*table_));
             idx_desc.push_back(kc.is_desc);
           }
 
@@ -824,11 +835,14 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           if (!dec_row.ok()) {
             return dec_row.status();
           }
-          const detail::EncodedIndexRecord verify_rec =
-              detail::EncodeIndexRecordFromRow(write_sid, idx, dec_row.value(),
-                                               dec_idx.value().pk_vals);
-          if (!verify_rec.is_unique_non_null ||
-              verify_rec.key != hit_arbiter->key) {
+          auto verify_res = eval_inline_idx(idx, dec_row.value(),
+                                            dec_idx.value().pk_vals);
+          if (!verify_res.ok()) {
+            return verify_res.status();
+          }
+          if (!verify_res.value().has_value() ||
+              !verify_res.value()->is_unique_non_null ||
+              verify_res.value()->key != hit_arbiter->key) {
             txn_->RollbackLocksToMark(row_lock_mark);
             continue;
           }
@@ -855,7 +869,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         idx_types.reserve(idx.key_columns.size());
         idx_desc.reserve(idx.key_columns.size());
         for (const IndexColumnDef& kc : idx.key_columns) {
-          idx_types.push_back(table_->columns[kc.col_idx].type);
+          idx_types.push_back(kc.KeyType(*table_));
           idx_desc.push_back(kc.is_desc);
         }
 
@@ -937,11 +951,14 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       // row STILL matches `hit_arbiter->key` (a concurrent UPDATE might have
       // moved its unique column to another value before we locked its PK).
       if (!hit_arbiter->is_pk) {
-        const detail::EncodedIndexRecord verify_rec =
-            detail::EncodeIndexRecordFromRow(write_sid, *hit_arbiter->idx,
-                                             existing_full_row, old_pk_vals);
-        if (!verify_rec.is_unique_non_null ||
-            verify_rec.key != hit_arbiter->key) {
+        auto verify_res = eval_inline_idx(*hit_arbiter->idx, existing_full_row,
+                                          old_pk_vals);
+        if (!verify_res.ok()) {
+          return verify_res.status();
+        }
+        if (!verify_res.value().has_value() ||
+            !verify_res.value()->is_unique_non_null ||
+            verify_res.value()->key != hit_arbiter->key) {
           txn_->RollbackLocksToMark(row_lock_mark);
           continue;
         }
@@ -1046,7 +1063,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       std::vector<size_t> sorted_all_index_positions;
       sorted_all_index_positions.reserve(table_->indexes.size());
       for (size_t i = 0; i < table_->indexes.size(); ++i) {
-        if (table_->indexes[i].IsBtree()) {
+        if (table_->indexes[i].IsInlineIndex()) {
           sorted_all_index_positions.push_back(i);
         }
       }
@@ -1058,21 +1075,35 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
       for (size_t idx_pos : sorted_all_index_positions) {
         const IndexCatalogEntry& idx = table_->indexes[idx_pos];
-        detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-            write_sid, idx, existing_full_row, old_pk_vals);
-        detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-            write_sid, idx, updated_full_row, new_pk_vals);
+        auto old_res = eval_inline_idx(idx, existing_full_row, old_pk_vals);
+        if (!old_res.ok()) {
+          return old_res.status();
+        }
+        auto new_res = eval_inline_idx(idx, updated_full_row, new_pk_vals);
+        if (!new_res.ok()) {
+          return new_res.status();
+        }
+        std::optional<detail::EncodedIndexRecord> old_opt =
+            std::move(old_res).value();
+        std::optional<detail::EncodedIndexRecord> new_opt =
+            std::move(new_res).value();
 
-        if (old_rec.key != new_rec.key) {
-          if (new_rec.is_unique_non_null) {
+        if (!old_opt.has_value() && !new_opt.has_value()) {
+          continue;
+        }
+
+        const bool key_changed = !old_opt.has_value() || !new_opt.has_value() ||
+                                 old_opt->key != new_opt->key;
+        if (key_changed) {
+          if (new_opt.has_value() && new_opt->is_unique_non_null) {
             auto dst_idx_lock = txn_->AcquireRowLock(
-                new_rec.key, table_->table_id, RowLockMode::EXCLUSIVE,
+                new_opt->key, table_->table_id, RowLockMode::EXCLUSIVE,
                 LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
             if (!dst_idx_lock.ok()) {
               return dst_idx_lock.status();
             }
 
-            auto exists = KeyExistsForInsertCheck(new_rec.key);
+            auto exists = KeyExistsForInsertCheck(new_opt->key);
             if (!exists.ok()) {
               return exists.status();
             }
@@ -1084,14 +1115,14 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             }
           }
           idx_muts.push_back(StagedIndexMutation{
-              /*delete_old=*/true,
-              /*put_new=*/true,
+              /*delete_old=*/old_opt.has_value(),
+              /*put_new=*/new_opt.has_value(),
               WriteIntent::INSERT,
-              std::move(old_rec.key),
-              std::move(new_rec.key),
-              std::move(new_rec.val),
+              old_opt.has_value() ? std::move(old_opt->key) : std::string{},
+              new_opt.has_value() ? std::move(new_opt->key) : std::string{},
+              new_opt.has_value() ? std::move(new_opt->val) : std::string{},
           });
-        } else if (old_rec.val != new_rec.val) {
+        } else if (old_opt->val != new_opt->val) {
           // PK changed while a non-NULL unique index's columns stayed
           // unchanged: rewrite the value so its embedded `pk_vals` points to
           // `new_pk_key` instead of the tombstoned `conflict_pk_key`.
@@ -1099,9 +1130,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
               /*delete_old=*/false,
               /*put_new=*/true,
               WriteIntent::UPDATE_OR_DELETE,
-              std::move(old_rec.key),
-              std::move(new_rec.key),
-              std::move(new_rec.val),
+              std::move(old_opt->key),
+              std::move(new_opt->key),
+              std::move(new_opt->val),
           });
         }
       }
@@ -1318,11 +1349,17 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     staged_index_puts.reserve(table_->indexes.size());
 
     for (const IndexCatalogEntry& idx : table_->indexes) {
-      if (!idx.IsBtree()) {
+      if (!idx.IsInlineIndex()) {
         continue;
       }
-      detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          write_sid, idx, full_row_values, pk_vals);
+      auto rec_res = eval_inline_idx(idx, full_row_values, pk_vals);
+      if (!rec_res.ok()) {
+        return rec_res.status();
+      }
+      if (!rec_res.value().has_value()) {
+        continue;
+      }
+      detail::EncodedIndexRecord rec = std::move(*rec_res.value());
       if (rec.is_unique_non_null) {
         auto idx_exists = KeyExistsForInsertCheck(rec.key);
         if (!idx_exists.ok()) {
@@ -1547,62 +1584,82 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     staged_index_puts.clear();
     staged_index_puts.reserve(table_->indexes.size());
 
+    DataChunk reusable_idx_chunk;
     for (const IndexCatalogEntry& idx : table_->indexes) {
-      if (!idx.IsBtree()) {
+      if (!idx.IsInlineIndex()) {
         continue;
       }
-      idx_values.clear();
-      idx_is_desc.clear();
-      idx_values.reserve(idx.key_columns.size());
-      idx_is_desc.reserve(idx.key_columns.size());
-
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        idx_values.push_back(full_row_values[kc.col_idx]);
-        idx_is_desc.push_back(kc.is_desc);
+      std::optional<detail::EncodedIndexRecord> rec_opt;
+      if (const CompiledInlineIndex* compiled =
+              FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+          compiled != nullptr && !compiled->IsPlainBtree()) {
+        auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                             user_schema_types_,
+                                             full_row_values, pk_values,
+                                             exec_ctx_, &reusable_idx_chunk);
+        if (!eval_res.ok()) {
+          return eval_res.status();
+        }
+        rec_opt = std::move(eval_res).value();
+      } else {
+        idx_values.clear();
+        idx_is_desc.clear();
+        idx_values.reserve(idx.key_columns.size());
+        idx_is_desc.reserve(idx.key_columns.size());
+        for (const IndexColumnDef& kc : idx.key_columns) {
+          idx_values.push_back(full_row_values[kc.col_idx]);
+          idx_is_desc.push_back(kc.is_desc);
+        }
+        detail::EncodedIndexRecord plain_rec;
+        if (idx.is_unique) {
+          bool has_null = false;
+          plain_rec.key = KeyCodec::EncodeUniqueIndexKey(
+              write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
+              &has_null);
+          plain_rec.is_unique_non_null = !has_null;
+          plain_rec.val =
+              KeyCodec::EncodeIndexValue(!has_null, pk_values);
+        } else {
+          plain_rec.key = KeyCodec::EncodeNonUniqueIndexKey(
+              write_sid, idx.index_id, idx_values, idx_is_desc, pk_values);
+          plain_rec.is_unique_non_null = false;
+          plain_rec.val =
+              KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false,
+                                         pk_values);
+        }
+        rec_opt = std::move(plain_rec);
       }
 
-      if (idx.is_unique) {
-        bool has_null = false;
-        std::string idx_key =
-            KeyCodec::EncodeUniqueIndexKey(write_sid, idx.index_id, idx_values,
-                                           idx_is_desc, pk_values, &has_null);
+      if (!rec_opt.has_value()) {
+        continue;
+      }
 
-        if (!has_null) {
-          auto pending_idx = txn_->HasPendingStatementWrite(idx_key);
-          if (!pending_idx.ok()) {
-            return pending_idx.status();
-          }
-          if (pending_idx.value()) {
-            return Status::Error(
-                SqlState::UNIQUE_VIOLATION,
-                "duplicate key value violates unique constraint \"" +
-                    idx.index_name + "\"");
-          }
-
-          auto existing_idx = txn_->Get(idx_key);
-          if (!existing_idx.ok()) {
-            return existing_idx.status();
-          }
-          if (existing_idx.value().has_value()) {
-            return Status::Error(
-                SqlState::UNIQUE_VIOLATION,
-                "duplicate key value violates unique constraint \"" +
-                    idx.index_name + "\"");
-          }
+      if (rec_opt->is_unique_non_null) {
+        auto pending_idx = txn_->HasPendingStatementWrite(rec_opt->key);
+        if (!pending_idx.ok()) {
+          return pending_idx.status();
+        }
+        if (pending_idx.value()) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"" +
+                  idx.index_name + "\"");
         }
 
-        std::string idx_val = KeyCodec::EncodeIndexValue(
-            /*is_unique_non_null=*/!has_null, pk_values);
-        staged_index_puts.push_back(
-            StagedIndexPut{std::move(idx_key), std::move(idx_val)});
-      } else {
-        std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
-            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values);
-        std::string idx_val =
-            KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_values);
-        staged_index_puts.push_back(
-            StagedIndexPut{std::move(idx_key), std::move(idx_val)});
+        auto existing_idx = txn_->Get(rec_opt->key);
+        if (!existing_idx.ok()) {
+          return existing_idx.status();
+        }
+        if (existing_idx.value().has_value()) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"" +
+                  idx.index_name + "\"");
+        }
       }
+
+      staged_index_puts.push_back(StagedIndexPut{std::move(rec_opt->key),
+                                                 std::move(rec_opt->val)});
     }
 
     // 5. Encode the live row payload and buffer PK + all index entries into

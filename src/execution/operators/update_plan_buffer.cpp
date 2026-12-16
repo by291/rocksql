@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -101,7 +102,9 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
 PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
     std::span<const size_t> affected_index_indices,
-    SpillCompressionCodec spill_compression, const ExecContext* exec_ctx)
+    SpillCompressionCodec spill_compression, const ExecContext* exec_ctx,
+    std::span<const CompiledInlineIndex> inline_indexes,
+    std::span<const LogicalType> user_schema_types)
     : tracker_(MakeOperatorPool(
           exec_ctx, (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
           (txn != nullptr && txn->spill_config().spill_bytes > 0u))),
@@ -109,9 +112,12 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
                                            /*is_spillable=*/false)),
       table_(table),
       txn_(txn),
+      exec_ctx_(exec_ctx),
       modifies_pk_(modifies_pk),
       affected_index_indices_(affected_index_indices.begin(),
-                              affected_index_indices.end()) {
+                              affected_index_indices.end()),
+      inline_indexes_(inline_indexes),
+      user_schema_types_(user_schema_types) {
   for (size_t j = 0; j < affected_index_indices_.size(); ++j) {
     if (table_->indexes[affected_index_indices_[j]].is_unique) {
       unique_affected_positions_.push_back(j);
@@ -169,25 +175,58 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   const size_t k = affected_index_indices_.size();
   plan.old_idx.reserve(k);
   plan.new_idx.reserve(k);
+  DataChunk reusable_chunk;
   for (size_t j = 0; j < k; ++j) {
     const IndexCatalogEntry& idx = table_->indexes[affected_index_indices_[j]];
-    detail::EncodedIndexRecord old_rec =
-        detail::EncodeIndexRecordFromRow(write_sid, idx, old_row, *old_pk_vals);
-    detail::EncodedIndexRecord new_rec =
-        detail::EncodeIndexRecordFromRow(write_sid, idx, new_row, *new_pk_vals);
+    std::optional<detail::EncodedIndexRecord> old_opt;
+    std::optional<detail::EncodedIndexRecord> new_opt;
 
-    if (old_rec.key != new_rec.key) {
-      delta_projected_bytes +=
-          old_rec.key.size() + kTombstoneValBytes + sizeof(uint64_t);
-      delta_projected_bytes +=
-          new_rec.key.size() + new_rec.val.size() + sizeof(uint64_t);
-    } else if (old_rec.val != new_rec.val) {
-      delta_projected_bytes +=
-          new_rec.key.size() + new_rec.val.size() + sizeof(uint64_t);
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      auto old_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                          user_schema_types_, old_row,
+                                          *old_pk_vals, exec_ctx_,
+                                          &reusable_chunk);
+      if (!old_res.ok()) {
+        return old_res.status();
+      }
+      auto new_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                          user_schema_types_, new_row,
+                                          *new_pk_vals, exec_ctx_,
+                                          &reusable_chunk);
+      if (!new_res.ok()) {
+        return new_res.status();
+      }
+      old_opt = std::move(old_res).value();
+      new_opt = std::move(new_res).value();
+    } else {
+      old_opt = detail::EncodeIndexRecordFromRow(write_sid, idx, old_row,
+                                                 *old_pk_vals);
+      new_opt = detail::EncodeIndexRecordFromRow(write_sid, idx, new_row,
+                                                 *new_pk_vals);
     }
 
-    plan.old_idx.push_back(std::move(old_rec));
-    plan.new_idx.push_back(std::move(new_rec));
+    if (old_opt.has_value() && !new_opt.has_value()) {
+      delta_projected_bytes +=
+          old_opt->key.size() + kTombstoneValBytes + sizeof(uint64_t);
+    } else if (!old_opt.has_value() && new_opt.has_value()) {
+      delta_projected_bytes +=
+          new_opt->key.size() + new_opt->val.size() + sizeof(uint64_t);
+    } else if (old_opt.has_value() && new_opt.has_value()) {
+      if (old_opt->key != new_opt->key) {
+        delta_projected_bytes +=
+            old_opt->key.size() + kTombstoneValBytes + sizeof(uint64_t);
+        delta_projected_bytes +=
+            new_opt->key.size() + new_opt->val.size() + sizeof(uint64_t);
+      } else if (old_opt->val != new_opt->val) {
+        delta_projected_bytes +=
+            new_opt->key.size() + new_opt->val.size() + sizeof(uint64_t);
+      }
+    }
+
+    plan.old_idx.push_back(std::move(old_opt));
+    plan.new_idx.push_back(std::move(new_opt));
   }
 
   // Fail fast in Consume() before spilling unbounded upd_*.spill files or
@@ -227,18 +266,18 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   }
 
   for (size_t j : unique_affected_positions_) {
-    const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
-    if (!new_rec.is_unique_non_null) {
+    const std::optional<detail::EncodedIndexRecord>& new_opt = plan.new_idx[j];
+    if (!new_opt.has_value() || !new_opt->is_unique_non_null) {
       continue;
     }
-    if (!target_mem_.insert(new_rec.key).second) {
+    if (!target_mem_.insert(new_opt->key).second) {
       const IndexCatalogEntry& idx =
           table_->indexes[affected_index_indices_[j]];
       return Status::Error(SqlState::UNIQUE_VIOLATION,
                            "duplicate key value violates unique constraint \"" +
                                idx.index_name + "\"");
     }
-    target_mem_bytes_ += kSetNodeOverheadBytes + new_rec.key.size();
+    target_mem_bytes_ += kSetNodeOverheadBytes + new_opt->key.size();
   }
 
   if (plan.old_pk_key != plan.new_pk_key) {
@@ -247,10 +286,12 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
     }
   }
   for (size_t j = 0; j < k; ++j) {
-    if (plan.old_idx[j].key != plan.new_idx[j].key) {
-      if (vacated_mem_.insert(plan.old_idx[j].key).second) {
-        vacated_mem_bytes_ +=
-            kSetNodeOverheadBytes + plan.old_idx[j].key.size();
+    const std::optional<detail::EncodedIndexRecord>& old_opt = plan.old_idx[j];
+    const std::optional<detail::EncodedIndexRecord>& new_opt = plan.new_idx[j];
+    if (old_opt.has_value() &&
+        (!new_opt.has_value() || old_opt->key != new_opt->key)) {
+      if (vacated_mem_.insert(old_opt->key).second) {
+        vacated_mem_bytes_ += kSetNodeOverheadBytes + old_opt->key.size();
       }
     }
   }
@@ -353,9 +394,13 @@ size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
                  plan.new_pk_key.size() + plan.new_encoded_row.size() +
                  plan.returning_extra_encoded.size();
   for (size_t j = 0; j < plan.old_idx.size(); ++j) {
-    bytes += kIndexRecPairOverheadBytes + plan.old_idx[j].key.size() +
-             plan.old_idx[j].val.size() + plan.new_idx[j].key.size() +
-             plan.new_idx[j].val.size();
+    bytes += kIndexRecPairOverheadBytes;
+    if (plan.old_idx[j].has_value()) {
+      bytes += plan.old_idx[j]->key.size() + plan.old_idx[j]->val.size();
+    }
+    if (plan.new_idx[j].has_value()) {
+      bytes += plan.new_idx[j]->key.size() + plan.new_idx[j]->val.size();
+    }
   }
   return bytes;
 }
@@ -428,22 +473,30 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
   }
   AppendU32Le(static_cast<uint32_t>(plan.old_idx.size()), out);
 
-  for (size_t j = 0; j < plan.old_idx.size(); ++j) {
-    if (Status st = AppendLengthPrefixed(plan.old_idx[j].key, out); !st.ok()) {
+  auto encode_opt_rec =
+      [&](const std::optional<detail::EncodedIndexRecord>& rec) -> Status {
+    if (!rec.has_value()) {
+      out->push_back('\x00');
+      return Status::Ok();
+    }
+    out->push_back('\x01');
+    if (Status st = AppendLengthPrefixed(rec->key, out); !st.ok()) {
       return st;
     }
-    if (Status st = AppendLengthPrefixed(plan.old_idx[j].val, out); !st.ok()) {
+    if (Status st = AppendLengthPrefixed(rec->val, out); !st.ok()) {
       return st;
     }
-    out->push_back(plan.old_idx[j].is_unique_non_null ? '\x01' : '\x00');
+    out->push_back(rec->is_unique_non_null ? '\x01' : '\x00');
+    return Status::Ok();
+  };
 
-    if (Status st = AppendLengthPrefixed(plan.new_idx[j].key, out); !st.ok()) {
+  for (size_t j = 0; j < plan.old_idx.size(); ++j) {
+    if (Status st = encode_opt_rec(plan.old_idx[j]); !st.ok()) {
       return st;
     }
-    if (Status st = AppendLengthPrefixed(plan.new_idx[j].val, out); !st.ok()) {
+    if (Status st = encode_opt_rec(plan.new_idx[j]); !st.ok()) {
       return st;
     }
-    out->push_back(plan.new_idx[j].is_unique_non_null ? '\x01' : '\x00');
   }
   return Status::Ok();
 }
@@ -481,50 +534,55 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
         "corrupted PhysicalUpdate plan spill record: index count mismatch");
   }
 
+  auto decode_opt_rec =
+      [&](std::optional<detail::EncodedIndexRecord>* dst) -> Status {
+    if (pos >= payload.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: missing presence flag");
+    }
+    const uint8_t present = static_cast<uint8_t>(payload[pos++]);
+    if (present == 0) {
+      dst->reset();
+      return Status::Ok();
+    }
+    if (present != 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: invalid presence flag");
+    }
+    detail::EncodedIndexRecord rec;
+    if (Status st = ReadLengthPrefixed(payload, &pos, &rec.key); !st.ok()) {
+      return st;
+    }
+    if (Status st = ReadLengthPrefixed(payload, &pos, &rec.val); !st.ok()) {
+      return st;
+    }
+    if (pos >= payload.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: missing unique flag");
+    }
+    const uint8_t uflag = static_cast<uint8_t>(payload[pos++]);
+    if (uflag > 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: invalid unique flag");
+    }
+    rec.is_unique_non_null = (uflag == 1);
+    *dst = std::move(rec);
+    return Status::Ok();
+  };
+
   out->old_idx.resize(count);
   out->new_idx.resize(count);
   for (uint32_t j = 0; j < count; ++j) {
-    if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_idx[j].key);
-        !st.ok()) {
+    if (Status st = decode_opt_rec(&out->old_idx[j]); !st.ok()) {
       return st;
     }
-    if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_idx[j].val);
-        !st.ok()) {
+    if (Status st = decode_opt_rec(&out->new_idx[j]); !st.ok()) {
       return st;
     }
-    if (pos >= payload.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "corrupted PhysicalUpdate plan spill record: missing old flag");
-    }
-    const uint8_t old_flag = static_cast<uint8_t>(payload[pos++]);
-    if (old_flag > 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "corrupted PhysicalUpdate plan spill record: invalid old flag");
-    }
-    out->old_idx[j].is_unique_non_null = (old_flag == 1);
-
-    if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_idx[j].key);
-        !st.ok()) {
-      return st;
-    }
-    if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_idx[j].val);
-        !st.ok()) {
-      return st;
-    }
-    if (pos >= payload.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "corrupted PhysicalUpdate plan spill record: missing new flag");
-    }
-    const uint8_t new_flag = static_cast<uint8_t>(payload[pos++]);
-    if (new_flag > 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "corrupted PhysicalUpdate plan spill record: invalid new flag");
-    }
-    out->new_idx[j].is_unique_non_null = (new_flag == 1);
   }
 
   if (pos != payload.size()) {

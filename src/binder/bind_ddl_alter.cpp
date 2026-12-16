@@ -742,6 +742,165 @@ Result<std::vector<BoundGeneratedCol>> Binder::BindTableGeneratedCols(
   return out;
 }
 
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableIndexExpr(
+    const TableCatalogEntry& table, uint64_t table_index, const ast::Expr& expr,
+    const CatalogView& catalog, bool require_boolean,
+    std::vector<uint32_t>* out_ref_col_ids) {
+  const uint32_t user_cols =
+      (table.has_hidden_rowid && !table.columns.empty())
+          ? static_cast<uint32_t>(table.columns.size() - 1)
+          : static_cast<uint32_t>(table.columns.size());
+
+  std::vector<binder_detail::BoundRelationColumn> cols;
+  cols.reserve(user_cols);
+  for (uint32_t c = 0; c < user_cols; ++c) {
+    cols.push_back(binder_detail::BoundRelationColumn{table.columns[c].name,
+                                                      table.columns[c].type});
+  }
+
+  const bool resolve_physical_slots =
+      (table_index == ColumnBinding::kInvalidTableIndex);
+  const uint64_t eff_table_index =
+      resolve_physical_slots ? AllocateTableIndex() : table_index;
+
+  binder_detail::BindContext ctx;
+  ctx.allow_aggregates = false;
+  ctx.catalog = catalog;
+  if (Status st = binder_detail::AddRelationBinding(
+          &ctx, binder_detail::TableBinding{table.schema_name, table.table_name,
+                                            "", std::move(cols),
+                                            eff_table_index});
+      !st.ok()) {
+    return st;
+  }
+
+  std::unique_ptr<BoundExpr> result;
+  if (require_boolean) {
+    auto pred_res =
+        binder_detail::BindBooleanPredicate(&expr, ctx, "index WHERE");
+    if (!pred_res.ok()) {
+      return pred_res.status();
+    }
+    result = std::move(pred_res).value();
+  } else {
+    auto expr_res = binder_detail::BindExpr(expr, ctx);
+    if (!expr_res.ok()) {
+      return expr_res.status();
+    }
+    result = std::move(expr_res).value();
+  }
+
+  auto valid_res = ValidateImmutableTableExpr(
+      *result, table,
+      require_boolean ? ExprConstraintContext::INDEX_PREDICATE
+                      : ExprConstraintContext::INDEX_KEY_EXPR);
+  if (!valid_res.ok()) {
+    return valid_res.status();
+  }
+  if (out_ref_col_ids != nullptr) {
+    *out_ref_col_ids = std::move(valid_res.value().referenced_col_ids);
+  }
+
+  if (resolve_physical_slots) {
+    TransformBoundExpr(result, [](std::unique_ptr<BoundExpr>& slot) {
+      if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
+        auto& ref = static_cast<BoundColumnRefExpr&>(*slot);
+        ref.col_idx = ref.binding.column_index;
+      }
+      return VisitControl::CONTINUE;
+    });
+  }
+
+  return result;
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableIndexExprSql(
+    const TableCatalogEntry& table, uint64_t table_index,
+    std::string_view expr_sql, const CatalogView& catalog, bool require_boolean,
+    std::vector<uint32_t>* out_ref_col_ids) {
+  auto ast_res = ParsedExprCache::Instance().GetOrParseExpr(expr_sql);
+  if (!ast_res.ok()) {
+    return ast_res.status();
+  }
+  return BindTableIndexExpr(table, table_index, *ast_res.value(), catalog,
+                            require_boolean, out_ref_col_ids);
+}
+
+Result<BoundInlineIndex> Binder::BindSingleInlineIndex(
+    const TableCatalogEntry& table, size_t index_pos,
+    const IndexCatalogEntry& idx, uint64_t table_index,
+    const CatalogView& catalog) {
+  BoundInlineIndex out;
+  out.index_pos = index_pos;
+  out.index_id = idx.index_id;
+  out.access_method = idx.access_method;
+  out.is_unique = idx.is_unique;
+
+  out.keys.reserve(idx.key_columns.size());
+  for (const IndexColumnDef& kc : idx.key_columns) {
+    BoundInlineIndexKey bk;
+    bk.is_expression = kc.is_expression;
+    bk.col_idx = kc.col_idx;
+    bk.is_desc = kc.is_desc;
+    if (kc.is_expression) {
+      auto expr_res = BindTableIndexExprSql(table, table_index, kc.expr_sql,
+                                            catalog, /*require_boolean=*/false);
+      if (!expr_res.ok()) {
+        return expr_res.status();
+      }
+      bk.key_type = expr_res.value()->return_type;
+      bk.expr = std::move(expr_res).value();
+    } else if (kc.col_idx < table.columns.size()) {
+      bk.key_type = table.columns[kc.col_idx].type;
+    }
+    out.keys.push_back(std::move(bk));
+  }
+
+  if (idx.HasPredicate()) {
+    auto pred_res = BindTableIndexExprSql(table, table_index,
+                                          *idx.predicate_sql, catalog,
+                                          /*require_boolean=*/true);
+    if (!pred_res.ok()) {
+      return pred_res.status();
+    }
+    out.predicate = std::move(pred_res).value();
+  }
+
+  const std::vector<uint32_t> ref_cids = idx.AllReferencedColumnIds(table);
+  out.referenced_col_indices.reserve(ref_cids.size());
+  for (uint32_t cid : ref_cids) {
+    if (auto cidx = table.FindColumnIndexById(cid); cidx.has_value()) {
+      out.referenced_col_indices.push_back(*cidx);
+    }
+  }
+  std::sort(out.referenced_col_indices.begin(),
+            out.referenced_col_indices.end());
+  out.referenced_col_indices.erase(
+      std::unique(out.referenced_col_indices.begin(),
+                  out.referenced_col_indices.end()),
+      out.referenced_col_indices.end());
+
+  return out;
+}
+
+Result<std::vector<BoundInlineIndex>> Binder::BindTableInlineIndexes(
+    const TableCatalogEntry& table, uint64_t table_index,
+    const CatalogView& catalog) {
+  std::vector<BoundInlineIndex> out;
+  for (size_t i = 0; i < table.indexes.size(); ++i) {
+    const IndexCatalogEntry& idx = table.indexes[i];
+    if (!idx.IsInlineIndex()) {
+      continue;
+    }
+    auto bound_res = BindSingleInlineIndex(table, i, idx, table_index, catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    out.push_back(std::move(bound_res).value());
+  }
+  return out;
+}
+
 Result<std::unique_ptr<BoundExpr>> Binder::BindCopyWhereExpr(
     const TableCatalogEntry& table, const ast::Expr& expr,
     const CatalogView& catalog) {

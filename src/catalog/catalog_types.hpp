@@ -1043,6 +1043,16 @@ struct CreateIndexRequest {
   [[nodiscard]] bool IsSidecarIndex() const noexcept;
 };
 
+// Reservation returned by `Catalog::AllocateIndexIdForBackfill` for non-plain
+// synchronous inline indexes (expression, partial `WHERE`, and future `GIN`)
+// whose `cf_index` backfill runs in `src/ddl/index_backfill.cpp` strictly
+// before persisting metadata via `Catalog::CommitIndexMetadataInTxn`.
+struct BackfillIndexReservation {
+  bool already_exists = false;
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+};
+
 // Maximum per-column sample rows retained via reservoir sampling during
 // `ANALYZE` for MCV and equi-depth histogram construction.
 inline constexpr size_t kAnalyzeSampleRows = 30000;

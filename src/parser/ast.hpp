@@ -1174,24 +1174,29 @@ struct ShowGucStmt : Statement {
       : Statement(StmtKind::SHOW_GUC), name(std::move(param_name)) {}
 };
 
-// Single key column entry inside `CREATE INDEX ... (col [ASC | DESC], ...)`.
+// Single key column or expression entry inside
+// `CREATE INDEX ... (col | (expr) [ASC | DESC], ...)`.
+// Exactly one of `col_name` (plain column) or `expr` (expression key) is set.
 struct IndexColumnSpec {
   std::string col_name;
+  std::unique_ptr<Expr> expr;
   bool is_desc = false;
   std::string opclass;
 };
 
 // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] index_name ON [schema.]table
-//  [USING btree | hnsw] (cols) [WITH (k = v, ...)]`.
+//  [USING btree | hnsw | bm25 | trigram | graph] (cols_or_exprs)
+//  [WITH (k = v, ...)] [WHERE predicate]`.
 struct CreateIndexStmt : Statement {
   std::string schema_name;
   std::string index_name;
   std::string table_name;
-  std::string access_method;  // "" or "btree" or "hnsw"
+  std::string access_method;  // "" or "btree" or "hnsw" / "bm25" / ...
   bool is_unique = false;
   bool if_not_exists = false;
   std::vector<IndexColumnSpec> columns;
   std::vector<std::pair<std::string, std::string>> with_options;
+  std::unique_ptr<Expr> where_clause;
 
   CreateIndexStmt() noexcept : Statement(StmtKind::CREATE_INDEX) {}
 };
@@ -1310,13 +1315,22 @@ struct UpdateAssignment {
   std::unique_ptr<Expr> value;
 };
 
-// Unbound `ON CONFLICT [ (arbiter_columns...) | ON CONSTRAINT constraint_name ]
+// Single arbiter target inside `ON CONFLICT (col | (expr), ...) [WHERE ...]`.
+// Exactly one of `col_name` (plain column) or `expr` (expression key) is set.
+struct OnConflictArbiterElem {
+  std::string col_name;
+  std::unique_ptr<Expr> expr;
+};
+
+// Unbound `ON CONFLICT [ (arbiter_elems...) [WHERE arbiter_where] |
+//  ON CONSTRAINT constraint_name ]
 //  DO { NOTHING | UPDATE SET assignments... [WHERE where_clause] }` clause.
 // (`OnConflictAction` is imported via `parser/ast_enums.hpp` from
 // `common/base/expr_enums.hpp`.)
 struct OnConflictClause {
   OnConflictAction action = OnConflictAction::NONE;
-  std::vector<std::string> arbiter_columns;
+  std::vector<OnConflictArbiterElem> arbiter_elems;
+  std::unique_ptr<Expr> arbiter_where;
   std::string constraint_name;
   std::vector<UpdateAssignment> assignments;
   std::unique_ptr<Expr> where_clause;

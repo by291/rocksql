@@ -223,6 +223,16 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
   return store_->CreateIndexInTxn(req, txn, activity);
 }
 
+Result<BackfillIndexReservation> Catalog::AllocateIndexIdForBackfill(
+    const CreateIndexRequest& req, Transaction* txn) {
+  return store_->AllocateIndexIdForBackfill(req, txn);
+}
+
+Result<IndexCatalogEntry> Catalog::CommitIndexMetadataInTxn(
+    const IndexCatalogEntry& new_index, Transaction* txn) {
+  return store_->CommitIndexMetadataInTxn(new_index, txn);
+}
+
 Status Catalog::DropIndexInTxn(std::string_view schema,
                                std::string_view index_name, bool if_exists,
                                Transaction* txn) {

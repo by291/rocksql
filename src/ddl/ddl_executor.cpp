@@ -34,6 +34,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "ddl/alter_table_executor.hpp"
+#include "ddl/index_backfill.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "graph_index/graph_index_manager.hpp"
@@ -529,8 +530,15 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       };
     }
 
-    auto idx_res = catalog->CreateIndexInTxn(create_idx.request, txn,
-                                             ctx.services.activity);
+    const bool needs_expr_partial_backfill =
+        create_idx.request.HasExpressions() ||
+        create_idx.request.HasPredicate();
+
+    auto idx_res =
+        needs_expr_partial_backfill
+            ? ddl::BackfillInlineIndexInTxn(create_idx.request, txn, ctx)
+            : catalog->CreateIndexInTxn(create_idx.request, txn,
+                                        ctx.services.activity);
     if (!idx_res.ok()) {
       return idx_res.status();
     }

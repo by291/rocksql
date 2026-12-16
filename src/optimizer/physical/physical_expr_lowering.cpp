@@ -715,6 +715,101 @@ Result<std::vector<CompiledGeneratedCol>> LowerGeneratedCols(
   return out;
 }
 
+Result<CompiledInlineIndex> LowerSimpleInlineIndex(
+    const BoundInlineIndex& src) {
+  CompiledInlineIndex out;
+  out.index_pos = src.index_pos;
+  out.index_id = src.index_id;
+  out.access_method = src.access_method;
+  out.is_unique = src.is_unique;
+  out.referenced_col_indices = src.referenced_col_indices;
+
+  if (src.predicate != nullptr) {
+    auto pred_res = LowerSimpleBoundExprToPhysical(*src.predicate);
+    if (!pred_res.ok()) {
+      return pred_res.status();
+    }
+    out.predicate = std::move(pred_res).value();
+  }
+
+  out.keys.reserve(src.keys.size());
+  for (const BoundInlineIndexKey& k : src.keys) {
+    CompiledIndexKey pk;
+    pk.is_expression = k.is_expression;
+    pk.col_idx = k.col_idx;
+    pk.is_desc = k.is_desc;
+    pk.key_type = k.key_type;
+    if (k.expr != nullptr) {
+      auto key_res = LowerSimpleBoundExprToPhysical(*k.expr);
+      if (!key_res.ok()) {
+        return key_res.status();
+      }
+      pk.expr = std::move(key_res).value();
+    }
+    out.keys.push_back(std::move(pk));
+  }
+  return out;
+}
+
+Result<std::vector<CompiledInlineIndex>> LowerSimpleInlineIndexes(
+    const std::vector<BoundInlineIndex>& src) {
+  std::vector<CompiledInlineIndex> out;
+  out.reserve(src.size());
+  for (const BoundInlineIndex& idx : src) {
+    auto lowered = LowerSimpleInlineIndex(idx);
+    if (!lowered.ok()) {
+      return lowered.status();
+    }
+    out.push_back(std::move(lowered).value());
+  }
+  return out;
+}
+
+Result<std::vector<CompiledInlineIndex>> LowerInlineIndexes(
+    const std::vector<BoundInlineIndex>& src,
+    const planner_detail::SlotMap& input_slots,
+    const planner_detail::LowerContext& lctx) {
+  std::vector<CompiledInlineIndex> out;
+  out.reserve(src.size());
+  for (const BoundInlineIndex& idx : src) {
+    CompiledInlineIndex phys_idx;
+    phys_idx.index_pos = idx.index_pos;
+    phys_idx.index_id = idx.index_id;
+    phys_idx.access_method = idx.access_method;
+    phys_idx.is_unique = idx.is_unique;
+    phys_idx.referenced_col_indices = idx.referenced_col_indices;
+
+    if (idx.predicate != nullptr) {
+      auto pred_res =
+          LowerBoundExprToPhysical(idx.predicate.get(), input_slots, lctx);
+      if (!pred_res.ok()) {
+        return pred_res.status();
+      }
+      phys_idx.predicate = std::move(pred_res).value();
+    }
+
+    phys_idx.keys.reserve(idx.keys.size());
+    for (const BoundInlineIndexKey& k : idx.keys) {
+      CompiledIndexKey pk;
+      pk.is_expression = k.is_expression;
+      pk.col_idx = k.col_idx;
+      pk.is_desc = k.is_desc;
+      pk.key_type = k.key_type;
+      if (k.expr != nullptr) {
+        auto key_res =
+            LowerBoundExprToPhysical(k.expr.get(), input_slots, lctx);
+        if (!key_res.ok()) {
+          return key_res.status();
+        }
+        pk.expr = std::move(key_res).value();
+      }
+      phys_idx.keys.push_back(std::move(pk));
+    }
+    out.push_back(std::move(phys_idx));
+  }
+  return out;
+}
+
 Result<std::vector<PhysicalUpdateAssignment>> LowerUpdateAssignments(
     const std::vector<BoundUpdateAssignment>& src,
     const planner_detail::SlotMap& input_slots,
@@ -860,6 +955,12 @@ Result<PhysicalFkCascadeExprMap> LowerFkCascadeExprMap(
       phys_gc.expr = std::move(phys_expr);
       phys_entry.generated_cols.push_back(std::move(phys_gc));
     }
+
+    auto inline_idx_res = LowerSimpleInlineIndexes(entry.inline_indexes);
+    if (!inline_idx_res.ok()) {
+      return inline_idx_res.status();
+    }
+    phys_entry.inline_indexes = std::move(inline_idx_res).value();
 
     out.emplace(table_id, std::move(phys_entry));
   }

@@ -98,6 +98,21 @@ LowerCheckConstraints(const std::vector<BoundCheckConstraint>& src,
     const planner_detail::SlotMap& input_slots,
     const planner_detail::LowerContext& lctx);
 
+// Lowers a single `BoundInlineIndex` whose column references already hold
+// resolved physical `col_idx` slots (`0..user_cols-1`).
+[[nodiscard]] Result<CompiledInlineIndex> LowerSimpleInlineIndex(
+    const BoundInlineIndex& src);
+
+// Lowers a list of `BoundInlineIndex` entries using `LowerSimpleInlineIndex`.
+[[nodiscard]] Result<std::vector<CompiledInlineIndex>> LowerSimpleInlineIndexes(
+    const std::vector<BoundInlineIndex>& src);
+
+// Lowers a list of `BoundInlineIndex` entries using `input_slots` and `lctx`.
+[[nodiscard]] Result<std::vector<CompiledInlineIndex>> LowerInlineIndexes(
+    const std::vector<BoundInlineIndex>& src,
+    const planner_detail::SlotMap& input_slots,
+    const planner_detail::LowerContext& lctx);
+
 // Lowers a list of `BoundUpdateAssignment` entries using `input_slots`.
 [[nodiscard]] Result<std::vector<PhysicalUpdateAssignment>>
 LowerUpdateAssignments(const std::vector<BoundUpdateAssignment>& src,

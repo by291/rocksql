@@ -34,6 +34,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "common/base/expr_enums.hpp"
+#include "common/base/index_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "function/aggregate_function.hpp"
@@ -575,6 +576,81 @@ struct CompiledGeneratedCol {
   }
 };
 
+// Compiled physical key element for one position inside a synchronous inline
+// index (`BTREE`, and `GIN` in Part 2B). Plain columns read directly from
+// `row[col_idx]` with zero expression overhead; expression keys evaluate `expr`
+// over the full table user row.
+struct CompiledIndexKey {
+  bool is_expression = false;
+  uint32_t col_idx = 0;
+  bool is_desc = false;
+  LogicalType key_type{TypeId::SQL_NULL};
+  std::unique_ptr<PhysicalExpr> expr;
+
+  [[nodiscard]] CompiledIndexKey Clone() const {
+    CompiledIndexKey copy;
+    copy.is_expression = is_expression;
+    copy.col_idx = col_idx;
+    copy.is_desc = is_desc;
+    copy.key_type = key_type;
+    if (expr != nullptr) {
+      copy.expr = expr->Clone();
+    }
+    return copy;
+  }
+};
+
+// Compiled physical specification for one synchronous inline index (`BTREE`,
+// and `GIN` in Part 2B) attached to a table.
+struct CompiledInlineIndex {
+  size_t index_pos = 0;
+  uint32_t index_id = 0;
+  IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  bool is_unique = false;
+  std::unique_ptr<PhysicalExpr> predicate;
+  std::vector<CompiledIndexKey> keys;
+
+  // Sorted, deduplicated 0-based table column indices referenced by any plain
+  // key, expression key, or partial predicate (used for dirty tracking and
+  // `DELETE`/`UPDATE` column-slot verification).
+  std::vector<uint32_t> referenced_col_indices;
+
+  [[nodiscard]] bool HasExpressions() const noexcept {
+    for (const CompiledIndexKey& k : keys) {
+      if (k.is_expression) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool HasPredicate() const noexcept {
+    return predicate != nullptr;
+  }
+
+  [[nodiscard]] bool IsPlainBtree() const noexcept {
+    return access_method == IndexAccessMethod::BTREE && !HasExpressions() &&
+           !HasPredicate();
+  }
+
+  [[nodiscard]] CompiledInlineIndex Clone() const {
+    CompiledInlineIndex copy;
+    copy.index_pos = index_pos;
+    copy.index_id = index_id;
+    copy.access_method = access_method;
+    copy.is_unique = is_unique;
+    if (predicate != nullptr) {
+      copy.predicate = predicate->Clone();
+    }
+    copy.keys.reserve(keys.size());
+    for (const CompiledIndexKey& k : keys) {
+      copy.keys.push_back(k.Clone());
+    }
+    copy.referenced_col_indices = referenced_col_indices;
+    return copy;
+  }
+};
+
 // Pre-lowered physical expressions for one referencing child table mutated by
 // an FK referential action (`CASCADE`, `SET NULL`, `SET DEFAULT`).
 struct PhysicalFkCascadeTableExprs {
@@ -582,6 +658,7 @@ struct PhysicalFkCascadeTableExprs {
   ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalExpr>>
       col_defaults;
   std::vector<CompiledGeneratedCol> generated_cols;
+  std::vector<CompiledInlineIndex> inline_indexes;
 
   [[nodiscard]] PhysicalFkCascadeTableExprs Clone() const {
     PhysicalFkCascadeTableExprs out;
@@ -596,6 +673,10 @@ struct PhysicalFkCascadeTableExprs {
     out.generated_cols.reserve(generated_cols.size());
     for (const CompiledGeneratedCol& gc : generated_cols) {
       out.generated_cols.push_back(gc.Clone());
+    }
+    out.inline_indexes.reserve(inline_indexes.size());
+    for (const CompiledInlineIndex& idx : inline_indexes) {
+      out.inline_indexes.push_back(idx.Clone());
     }
     return out;
   }

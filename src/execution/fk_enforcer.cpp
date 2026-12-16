@@ -27,6 +27,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "plan/physical_expr.hpp"
@@ -468,7 +469,7 @@ FkEnforcer::FindParentRowPkIncludingStatement(
   // Fast path 2: parent UNIQUE index matches `ref_col_ids` set (all probe
   // values are guaranteed non-NULL under `MATCH SIMPLE`).
   for (const IndexCatalogEntry& idx : parent_table.indexes) {
-    if (!idx.IsBtree() || !idx.is_unique || idx.key_columns.size() != n) {
+    if (!idx.IsPlainBtree() || !idx.is_unique || idx.key_columns.size() != n) {
       continue;
     }
     if (idx.created_commit_ts > 0 && idx.created_commit_ts > txn_->read_ts()) {
@@ -626,8 +627,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
   const IndexCatalogEntry* best_idx = nullptr;
   size_t best_prefix_len = 0;
   for (const IndexCatalogEntry& idx : child_table.indexes) {
-    if (!idx.IsBtree() || (idx.created_commit_ts > 0 &&
-                           idx.created_commit_ts > txn_->read_ts())) {
+    if (!idx.IsPlainBtree() || (idx.created_commit_ts > 0 &&
+                                idx.created_commit_ts > txn_->read_ts())) {
       continue;
     }
     size_t matched_len = 0;
@@ -969,13 +970,51 @@ Status FkEnforcer::ApplyChildWaveDelete(
     }
     const uint32_t csid = child_table->effective_storage_id();
     txn_->RecordStorageTableMapping(csid, child_table->table_id);
+    std::span<const CompiledInlineIndex> child_inline_idxs;
+    std::vector<LogicalType> child_user_types;
+    if (fk_cascade_exprs_ != nullptr) {
+      if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
+          cit != fk_cascade_exprs_->end() &&
+          !cit->second.inline_indexes.empty()) {
+        child_inline_idxs = cit->second.inline_indexes;
+        const size_t c_user_cols =
+            (child_table->has_hidden_rowid && !child_table->columns.empty())
+                ? (child_table->columns.size() - 1)
+                : child_table->columns.size();
+        child_user_types.reserve(c_user_cols);
+        for (size_t c = 0; c < c_user_cols; ++c) {
+          child_user_types.push_back(child_table->columns[c].type);
+        }
+      }
+    }
+    DataChunk reusable_idx_chunk;
     for (const IndexCatalogEntry& idx : child_table->indexes) {
-      if (!idx.IsBtree()) {
+      if (!idx.IsInlineIndex()) {
         continue;
       }
-      detail::EncodedIndexRecord rec =
-          detail::EncodeIndexRecordFromRow(csid, idx, eff_row, pk_vals);
-      if (Status st = txn_->BufferDelete(rec.key); !st.ok()) {
+      std::optional<detail::EncodedIndexRecord> rec_opt;
+      if (const CompiledInlineIndex* compiled =
+              FindCompiledInlineIndex(child_inline_idxs, idx.index_id);
+          compiled != nullptr && !compiled->IsPlainBtree()) {
+        auto eval_res = EvalBtreeIndexRecord(*compiled, csid, child_user_types,
+                                             eff_row, pk_vals, exec_ctx_,
+                                             &reusable_idx_chunk);
+        if (!eval_res.ok()) {
+          deleted_tokens_res_.Release(tok_bytes);
+          if (next_wave_res != nullptr) {
+            next_wave_res->Release(ev_bytes);
+          }
+          return eval_res.status();
+        }
+        rec_opt = std::move(eval_res).value();
+      } else {
+        rec_opt =
+            detail::EncodeIndexRecordFromRow(csid, idx, eff_row, pk_vals);
+      }
+      if (!rec_opt.has_value()) {
+        continue;
+      }
+      if (Status st = txn_->BufferDelete(rec_opt->key); !st.ok()) {
         deleted_tokens_res_.Release(tok_bytes);
         if (next_wave_res != nullptr) {
           next_wave_res->Release(ev_bytes);
@@ -1282,6 +1321,38 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   // collide with each other.
   const uint32_t csid = child_table->effective_storage_id();
   txn_->RecordStorageTableMapping(csid, child_table->table_id);
+  std::span<const CompiledInlineIndex> child_inline_idxs;
+  std::vector<LogicalType> child_idx_user_types;
+  if (fk_cascade_exprs_ != nullptr) {
+    if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
+        cit != fk_cascade_exprs_->end() &&
+        !cit->second.inline_indexes.empty()) {
+      child_inline_idxs = cit->second.inline_indexes;
+      const size_t c_user_cols =
+          (child_table->has_hidden_rowid && !child_table->columns.empty())
+              ? (child_table->columns.size() - 1)
+              : child_table->columns.size();
+      child_idx_user_types.reserve(c_user_cols);
+      for (size_t c = 0; c < c_user_cols; ++c) {
+        child_idx_user_types.push_back(child_table->columns[c].type);
+      }
+    }
+  }
+  DataChunk reusable_idx_chunk;
+  auto eval_child_idx =
+      [&](const IndexCatalogEntry& idx, std::span<const Value> row,
+          std::span<const Value> pk_vals)
+      -> Result<std::optional<detail::EncodedIndexRecord>> {
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(child_inline_idxs, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      return EvalBtreeIndexRecord(*compiled, csid, child_idx_user_types, row,
+                                  pk_vals, exec_ctx_, &reusable_idx_chunk);
+    }
+    return std::optional<detail::EncodedIndexRecord>{
+        detail::EncodeIndexRecordFromRow(csid, idx, row, pk_vals)};
+  };
+
   for (size_t idx = 0; idx < plan.size(); ++idx) {
     if (exec_ctx_ != nullptr && (idx & 255u) == 0u) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -1294,13 +1365,18 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         return st;
       }
     }
-    for (const IndexCatalogEntry& idx : child_table->indexes) {
-      if (!idx.IsBtree()) {
+    for (const IndexCatalogEntry& cidx : child_table->indexes) {
+      if (!cidx.IsInlineIndex()) {
         continue;
       }
-      detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-          csid, idx, pm.old_row, pm.old_pk_vals);
-      if (Status st = txn_->BufferDelete(old_rec.key); !st.ok()) {
+      auto old_res = eval_child_idx(cidx, pm.old_row, pm.old_pk_vals);
+      if (!old_res.ok()) {
+        return old_res.status();
+      }
+      if (!old_res.value().has_value()) {
+        continue;
+      }
+      if (Status st = txn_->BufferDelete(old_res.value()->key); !st.ok()) {
         return st;
       }
     }
@@ -1397,15 +1473,21 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       std::string name;
     };
     std::vector<UniqueDstCheck> unique_dsts;
-    for (const IndexCatalogEntry& idx : child_table->indexes) {
-      if (!idx.IsBtree()) {
+    for (const IndexCatalogEntry& cidx : child_table->indexes) {
+      if (!cidx.IsInlineIndex()) {
         continue;
       }
-      detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-          csid, idx, pm.new_row, pm.new_pk_vals);
+      auto new_res = eval_child_idx(cidx, pm.new_row, pm.new_pk_vals);
+      if (!new_res.ok()) {
+        return new_res.status();
+      }
+      if (!new_res.value().has_value()) {
+        continue;
+      }
+      detail::EncodedIndexRecord new_rec = std::move(*new_res.value());
       if (new_rec.is_unique_non_null) {
         unique_dsts.push_back(
-            UniqueDstCheck{idx.index_id, new_rec.key, idx.index_name});
+            UniqueDstCheck{cidx.index_id, new_rec.key, cidx.index_name});
       }
       new_idx_recs.push_back(std::move(new_rec));
     }

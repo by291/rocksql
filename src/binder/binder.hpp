@@ -125,6 +125,35 @@ class Binder {
   BindTableGeneratedCols(const TableCatalogEntry& table, uint64_t table_index,
                          const CatalogView& catalog);
 
+  // Binds an index key expression or partial-index predicate AST against
+  // `table`, validating immutability (`ValidateImmutableTableExpr`). When
+  // `require_boolean` is true, enforces boolean predicate typing; when
+  // `table_index == ColumnBinding::kInvalidTableIndex`, resolves physical
+  // `col_idx = binding.column_index` directly.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindTableIndexExpr(
+      const TableCatalogEntry& table, uint64_t table_index,
+      const ast::Expr& expr, const CatalogView& catalog, bool require_boolean,
+      std::vector<uint32_t>* out_ref_col_ids = nullptr);
+
+  // Parses (via `ParsedExprCache`) and binds a persisted index key or
+  // partial-index predicate SQL string against `table`.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindTableIndexExprSql(
+      const TableCatalogEntry& table, uint64_t table_index,
+      std::string_view expr_sql, const CatalogView& catalog,
+      bool require_boolean, std::vector<uint32_t>* out_ref_col_ids = nullptr);
+
+  // Binds a single synchronous inline index (`idx` at `index_pos`) against
+  // `table`, producing a `BoundInlineIndex` ready for physical lowering.
+  [[nodiscard]] static Result<BoundInlineIndex> BindSingleInlineIndex(
+      const TableCatalogEntry& table, size_t index_pos,
+      const IndexCatalogEntry& idx, uint64_t table_index,
+      const CatalogView& catalog);
+
+  // Binds every synchronous inline index (`idx.IsInlineIndex()`) on `table`.
+  [[nodiscard]] static Result<std::vector<BoundInlineIndex>>
+  BindTableInlineIndexes(const TableCatalogEntry& table, uint64_t table_index,
+                         const CatalogView& catalog);
+
   // Binds a `COPY tbl FROM ... WHERE <expr>` row filter predicate against
   // `table`'s user columns with physical `col_idx = 0..user_cols-1` resolved.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindCopyWhereExpr(

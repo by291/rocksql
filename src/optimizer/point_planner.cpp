@@ -349,7 +349,7 @@ struct UniquePointMatch {
   std::optional<UniquePointMatch> best_unique;
   std::vector<uint32_t> idx_cols;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsBtree() || !idx.is_unique || idx.key_columns.empty()) {
+    if (!idx.IsPlainBtree() || !idx.is_unique || idx.key_columns.empty()) {
       continue;
     }
     // MVCC index visibility invariant: never scan an index whose backfill
@@ -513,7 +513,9 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
 
   std::vector<PhysicalCheckConstraint> phys_checks;
   std::vector<CompiledGeneratedCol> phys_gen_cols;
-  if (!ins.check_constraints.empty() || !ins.generated_cols.empty()) {
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if (!ins.check_constraints.empty() || !ins.generated_cols.empty() ||
+      !ins.inline_indexes.empty()) {
     SlotMap row_slots;
     row_slots.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
@@ -534,6 +536,13 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
       }
       phys_gen_cols = std::move(gen_res).value();
     }
+    if (!ins.inline_indexes.empty()) {
+      auto idx_res = LowerInlineIndexes(ins.inline_indexes, row_slots, lctx);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      phys_inline_idxs = std::move(idx_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -551,7 +560,7 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
       ins.table, ins.column_indices, std::move(values_node), has_returning,
       BuildDmlReturningSchema(*ins.table, has_returning), std::nullopt,
       std::move(phys_checks), std::move(phys_fk_exprs),
-      std::move(phys_gen_cols));
+      std::move(phys_gen_cols), std::move(phys_inline_idxs));
   insert_node->estimated_rows = est_rows;
   insert_node->estimated_cost = est_cost;
 
@@ -693,7 +702,9 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
 
   std::vector<PhysicalCheckConstraint> phys_checks;
   std::vector<CompiledGeneratedCol> phys_gen_cols;
-  if (!upd.check_constraints.empty() || !upd.generated_cols.empty()) {
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if (!upd.check_constraints.empty() || !upd.generated_cols.empty() ||
+      !upd.inline_indexes.empty()) {
     const uint32_t user_cols = UserColumnCount(*upd.table);
     SlotMap row_slots;
     row_slots.reserve(user_cols);
@@ -715,6 +726,13 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
       }
       phys_gen_cols = std::move(gen_res).value();
     }
+    if (!upd.inline_indexes.empty()) {
+      auto idx_res = LowerInlineIndexes(upd.inline_indexes, row_slots, lctx);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      phys_inline_idxs = std::move(idx_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -735,7 +753,8 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
       BuildDmlReturningSchema(*upd.table, has_returning),
       /*from_clause_flag=*/false, /*target_slots=*/std::vector<uint32_t>{},
       /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_checks),
-      std::move(phys_fk_exprs), std::move(phys_gen_cols));
+      std::move(phys_fk_exprs), std::move(phys_gen_cols),
+      std::move(phys_inline_idxs));
   update_node->estimated_rows = 1.0;
   update_node->estimated_cost = child_cost;
 
@@ -796,6 +815,21 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
     return epq_where_res.status();
   }
 
+  std::vector<CompiledInlineIndex> phys_inline_idxs;
+  if (!del.inline_indexes.empty()) {
+    const uint32_t user_cols = UserColumnCount(*del.table);
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
+    for (uint32_t c = 0; c < user_cols; ++c) {
+      row_slots.emplace(ColumnBinding{del.table_index, c}, c);
+    }
+    auto idx_res = LowerInlineIndexes(del.inline_indexes, row_slots, lctx);
+    if (!idx_res.ok()) {
+      return idx_res.status();
+    }
+    phys_inline_idxs = std::move(idx_res).value();
+  }
+
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
   if (del.fk_cascade_exprs != nullptr) {
     auto fk_res = LowerFkCascadeExprMap(*del.fk_cascade_exprs);
@@ -812,7 +846,8 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
       del.table, std::move(child), std::move(epq_where_res).value(),
       has_returning, BuildDmlReturningSchema(*del.table, has_returning),
       /*from_clause_flag=*/false, std::move(target_col_slots),
-      /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_fk_exprs));
+      /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_fk_exprs),
+      std::move(phys_inline_idxs));
   delete_node->estimated_rows = 1.0;
   delete_node->estimated_cost = child_cost;
 

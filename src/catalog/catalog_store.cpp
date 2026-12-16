@@ -729,7 +729,8 @@ bool CatalogStore::HasCoveringUniqueKey(
   }
 
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.is_unique || idx.index_id == excluded_index_id ||
+    if (!idx.is_unique || !idx.IsPlainBtree() ||
+        idx.index_id == excluded_index_id ||
         idx.key_columns.size() != target.size()) {
       continue;
     }

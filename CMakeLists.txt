@@ -361,6 +361,7 @@ add_library(rocksql_execution STATIC
   # execution
   src/execution/graph_query_adapter.cpp
   src/execution/expression_executor.cpp
+  src/execution/inline_index_eval.cpp
   src/execution/expr/expr_eval_nodes.cpp
   src/execution/expr/expr_scalar_helpers.cpp
   src/execution/expr/numeric_ops.cpp
@@ -544,6 +545,7 @@ add_library(rocksql_server STATIC
   src/ddl/alter_table_executor.cpp
   src/ddl/alter_table_helpers.cpp
   src/ddl/alter_table_rewrite.cpp
+  src/ddl/index_backfill.cpp
   src/ddl/ddl_executor.cpp
   # server
   src/server/cli_config.cpp
@@ -919,6 +921,7 @@ if(BUILD_TESTING)
     tests/integration/trigram_index_integration_test.cpp
     tests/integration/listen_notify_integration_test.cpp
     tests/integration/copy_integration_test.cpp
+    tests/integration/expr_partial_index_dml_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

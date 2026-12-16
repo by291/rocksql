@@ -14,6 +14,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/fk_enforcer.hpp"
+#include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
@@ -26,7 +27,8 @@ PhysicalDelete::PhysicalDelete(
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
     std::vector<uint32_t> extra_returning_col_slots, Catalog* catalog,
-    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
+    std::vector<CompiledInlineIndex> inline_indexes)
     : table_(std::move(table)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
@@ -35,6 +37,7 @@ PhysicalDelete::PhysicalDelete(
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
+      inline_indexes_(std::move(inline_indexes)),
       catalog_(
           catalog != nullptr
               ? catalog
@@ -46,6 +49,12 @@ PhysicalDelete::PhysicalDelete(
     const size_t total = table_->columns.size();
     user_col_count_ =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
+    if (!inline_indexes_.empty()) {
+      user_schema_types_.reserve(user_col_count_);
+      for (size_t c = 0; c < user_col_count_; ++c) {
+        user_schema_types_.push_back(table_->columns[c].type);
+      }
+    }
 
     // Default to identity column mapping `[0 .. total-1]` for plain single-table
     // `DELETE` so joined `DELETE ... USING` and plain `DELETE` share one slot
@@ -129,15 +138,16 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     }
   }
 
-  bool has_btree_indexes = false;
+  bool has_inline_indexes = false;
   for (const IndexCatalogEntry& idx : table_->indexes) {
-    if (!idx.IsBtree()) {
+    if (!idx.IsInlineIndex()) {
       continue;
     }
-    has_btree_indexes = true;
-    for (const IndexColumnDef& kc : idx.key_columns) {
-      if (kc.col_idx >= total_cols ||
-          target_col_slots_[kc.col_idx] == kPrunedSlot) {
+    has_inline_indexes = true;
+    for (uint32_t ref_cid : idx.AllReferencedColumnIds(*table_)) {
+      const auto cidx = table_->FindColumnIndexById(ref_cid);
+      if (!cidx.has_value() || *cidx >= total_cols ||
+          target_col_slots_[*cidx] == kPrunedSlot) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalDelete::Consume: missing required index column slot");
@@ -189,7 +199,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   // ONLY the primary key values directly from `target_col_slots_` without
   // allocating or populating a `total_cols`-wide `std::vector<Value>`.
   const bool pk_only_fast_path =
-      !has_btree_indexes && !has_incoming_fks_ && returning_state_ == nullptr;
+      !has_inline_indexes && !has_incoming_fks_ && returning_state_ == nullptr;
 
   const uint32_t write_sid = table_->effective_storage_id();
   txn_->RecordStorageTableMapping(write_sid, table_->table_id);
@@ -300,19 +310,37 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       continue;
     }
 
-    // Buffer tombstones for every attached secondary and unique index entry
+    // Buffer tombstones for every attached synchronous inline index entry
     // derived from the authoritative (possibly EPQ-refreshed) `row_vals`.
+    DataChunk reusable_idx_chunk;
     for (const IndexCatalogEntry& idx : table_->indexes) {
-      if (!idx.IsBtree()) {
+      if (!idx.IsInlineIndex()) {
         continue;
       }
-      const detail::EncodedIndexRecord idx_rec =
-          detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals, pk_vals);
-      if (Status st = txn_->BufferDelete(idx_rec.key); !st.ok()) {
+      std::optional<detail::EncodedIndexRecord> idx_opt;
+      if (const CompiledInlineIndex* compiled =
+              FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+          compiled != nullptr && !compiled->IsPlainBtree()) {
+        auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                             user_schema_types_, row_vals,
+                                             pk_vals, exec_ctx_,
+                                             &reusable_idx_chunk);
+        if (!eval_res.ok()) {
+          return eval_res.status();
+        }
+        idx_opt = std::move(eval_res).value();
+      } else {
+        idx_opt = detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals,
+                                                   pk_vals);
+      }
+      if (!idx_opt.has_value()) {
+        continue;
+      }
+      if (Status st = txn_->BufferDelete(idx_opt->key); !st.ok()) {
         return st;
       }
       if (epq_conflict_ts.has_value()) {
-        if (Status st = txn_->RecordReadCommittedConflictTs(idx_rec.key,
+        if (Status st = txn_->RecordReadCommittedConflictTs(idx_opt->key,
                                                             *epq_conflict_ts);
             !st.ok()) {
           return st;
