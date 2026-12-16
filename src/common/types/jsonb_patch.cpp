@@ -977,6 +977,27 @@ struct ActiveSubscriptPatch {
 
       ObjectKeyPending& target = pending[slot_idx];
       if (p.IsLeaf()) {
+        // Preserve strict left-to-right error semantics: if earlier patches
+        // targeted children under `k`, validate them against the existing slot
+        // value before letting this leaf overwrite supersede them.
+        if (!target.sub_patches.empty()) {
+          const ObjectFindResult existing = FindObjectSlot(ov, target.key);
+          std::optional<std::string_view> child_bin;
+          if (existing.found) {
+            std::string_view existing_val;
+            if (!ov.TryVal(existing.slot, &existing_val)) {
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "corrupt binary JSONB object value");
+            }
+            child_bin = existing_val;
+          }
+          auto validate_res = ApplySubscriptBatchRec(
+              child_bin, target.sub_patches, depth + 1u);
+          if (!validate_res.ok()) {
+            return validate_res.status();
+          }
+        }
+
         // A later leaf assignment on `k` supersedes any earlier edits under `k`.
         const std::string_view repl = p.ReplacementSlice();
         if (Status st = CheckSpliceDepth(depth + 1u, repl); !st.ok()) {
@@ -1956,12 +1977,12 @@ Result<Value> ConvertJsonbSliceToValue(std::string_view bin,
             return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                                  "vector cannot contain NULL elements");
           }
-          const double d = f_val.value().GetFloat8();
-          if (!std::isfinite(d)) {
+          const float f = static_cast<float>(f_val.value().GetFloat8());
+          if (!std::isfinite(f)) {
             return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                                  "vector cannot contain NaN or Infinity");
           }
-          floats.push_back(static_cast<float>(d));
+          floats.push_back(f);
         }
 
         auto encoded = vector_codec::EncodeFloats(floats, expected_dim);
@@ -1987,10 +2008,21 @@ Result<Value> ConvertJsonbSliceToValue(std::string_view bin,
   }
 }
 
+Status CheckBinaryJsonbMaxDepth(std::string_view bin, size_t max_depth) {
+  if (ComputeBinarySubtreeDepth(bin, 0u) > max_depth) {
+    return Status::Errorf(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "jsonb nesting depth exceeds maximum allowed depth of {}",
+        kMaxNestingDepth);
+  }
+  return Status::Ok();
+}
+
 Result<Value> PopulateStructFromJsonb(const Value& base_struct,
                                       const LogicalType& struct_type,
                                       std::string_view obj_bin,
-                                      const TimeZoneSpec* tz) {
+                                      const TimeZoneSpec* tz,
+                                      bool allow_json_null) {
   if (struct_type.id != TypeId::STRUCT) {
     return Status::Error(SqlState::DATATYPE_MISMATCH,
                          "first argument of jsonb_populate_record must be a "
@@ -2021,7 +2053,7 @@ Result<Value> PopulateStructFromJsonb(const Value& base_struct,
   }
 
   const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(obj_bin[0]));
-  if (tag == BinaryTag::kNull) {
+  if (tag == BinaryTag::kNull && allow_json_null) {
     return Value::MakeStruct(struct_type, std::move(fields));
   }
   if (tag != BinaryTag::kObject) {

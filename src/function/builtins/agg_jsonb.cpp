@@ -115,6 +115,11 @@ Status UpdateJsonbAggState(const AggregateExecSpec& /*spec*/,
 
   if (arg_vecs[0]->type().id == TypeId::JSONB) {
     const std::string_view bin = arg_vecs[0]->GetJsonb(row_idx);
+    if (Status st_depth =
+            jsonb::CheckBinaryJsonbMaxDepth(bin, jsonb::kMaxNestingDepth - 1u);
+        !st_depth.ok()) {
+      return st_depth;
+    }
     st->payload.append(bin);
     st->end_offsets.push_back(static_cast<uint32_t>(st->payload.size()));
     return Status::Ok();
@@ -124,6 +129,11 @@ Status UpdateJsonbAggState(const AggregateExecSpec& /*spec*/,
                                            /*tz=*/nullptr);
   if (!bin_res.ok()) {
     return bin_res.status();
+  }
+  if (Status st_depth = jsonb::CheckBinaryJsonbMaxDepth(
+          bin_res.value(), jsonb::kMaxNestingDepth - 1u);
+      !st_depth.ok()) {
+    return st_depth;
   }
 
   st->payload.append(bin_res.value());
@@ -314,11 +324,21 @@ Status UpdateJsonbObjectAggState(const AggregateExecSpec& /*spec*/,
     val_sv = std::string_view(&kJsonbNullByte, 1);
   } else if (arg_vecs[1]->type().id == TypeId::JSONB) {
     val_sv = arg_vecs[1]->GetJsonb(row_idx);
+    if (Status st_depth = jsonb::CheckBinaryJsonbMaxDepth(
+            val_sv, jsonb::kMaxNestingDepth - 1u);
+        !st_depth.ok()) {
+      return st_depth;
+    }
   } else {
     auto bin_res = jsonb::ValueToJsonbBinary(arg_vecs[1]->GetValue(row_idx),
                                              /*tz=*/nullptr);
     if (!bin_res.ok()) {
       return bin_res.status();
+    }
+    if (Status st_depth = jsonb::CheckBinaryJsonbMaxDepth(
+            bin_res.value(), jsonb::kMaxNestingDepth - 1u);
+        !st_depth.ok()) {
+      return st_depth;
     }
     val_owned = std::move(bin_res.value());
     val_sv = val_owned;

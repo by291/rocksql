@@ -366,7 +366,7 @@ Result<std::unique_ptr<TableFuncState>> InitJsonbToRecord(
   if (!st->bin.empty()) {
     const auto tag =
         static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(st->bin[0]));
-    if (tag != jsonb::BinaryTag::kObject && tag != jsonb::BinaryTag::kNull) {
+    if (tag != jsonb::BinaryTag::kObject) {
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "cannot call jsonb_to_record on a non-object");
     }
@@ -534,7 +534,7 @@ Result<std::unique_ptr<TableFuncState>> InitJsonbPopulateRecord(
   if (!st->bin.empty()) {
     const auto tag =
         static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(st->bin[0]));
-    if (tag != jsonb::BinaryTag::kObject && tag != jsonb::BinaryTag::kNull) {
+    if (tag != jsonb::BinaryTag::kObject) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "cannot call jsonb_populate_record on a non-object");
@@ -624,7 +624,8 @@ Result<bool> ScanJsonbPopulateRecordset(TableFuncState* raw_state,
     }
 
     auto populated = jsonb::PopulateStructFromJsonb(
-        st->base_struct, st->struct_type, elem, st->tz);
+        st->base_struct, st->struct_type, elem, st->tz,
+        /*allow_json_null=*/true);
     if (!populated.ok()) {
       return populated.status();
     }

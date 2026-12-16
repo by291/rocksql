@@ -677,5 +677,88 @@ TEST_F(JsonbLanguageTest, SpillableJsonbAggregatesAndEdgeCases) {
   ExecOk(sess, "RESET work_mem");
 }
 
+TEST_F(JsonbLanguageTest, ReviewEdgeCasesAndMultiChunkStreaming) {
+  Session sess(db_.get());
+
+  // 1. Multi-chunk streaming (> kStandardVectorSize = 1024 rows) with
+  //    `WITH ORDINALITY` continuity across chunk boundaries.
+  {
+    QueryResult qr = ExecOk(sess, R"(
+      WITH big AS (
+        SELECT jsonb_agg(g) AS arr FROM generate_series(1, 2500) AS g
+      )
+      SELECT COUNT(*), MIN(ord), MAX(ord), SUM(val::int)
+      FROM big,
+           LATERAL jsonb_array_elements_text(big.arr)
+             WITH ORDINALITY AS e(val, ord)
+    )");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt8(), 2500);
+    EXPECT_EQ(qr.rows[0][1].GetInt8(), 1);
+    EXPECT_EQ(qr.rows[0][2].GetInt8(), 2500);
+    EXPECT_EQ(qr.rows[0][3].GetInt8(), 3126250);
+  }
+
+  // 2. `jsonb_set_lax` NULL 5th arg (`null_value_treatment`) raises `22023`
+  //    even when `new_val` is non-NULL; NULL 4th arg returns SQL NULL.
+  EXPECT_EQ(ExecErr(sess,
+                    "SELECT jsonb_set_lax('{\"a\":1}'::jsonb, '{a}', '2', "
+                    "true, NULL)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_set_lax('{\"a\":1}'::jsonb, '{a}', '2', "
+                       "NULL)"),
+            "<NULL>");
+
+  // 3. Top-level `'null'::jsonb` rejected with `22023` by `jsonb_to_record`
+  //    and `jsonb_populate_record` (SQL `NULL::jsonb` still returns 1 row).
+  EXPECT_EQ(ExecErr(sess,
+                    "SELECT * FROM jsonb_to_record('null'::jsonb) AS t(a INT)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT a FROM jsonb_to_record(NULL::jsonb) AS t(a INT)"),
+            "<NULL>");
+
+  ExecOk(sess, "CREATE TYPE edge_rec AS (a INT, b TEXT)");
+  EXPECT_EQ(ExecErr(sess,
+                    "SELECT * FROM jsonb_populate_record(NULL::edge_rec, "
+                    "'null'::jsonb)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ExecErr(sess,
+                    "SELECT jsonb_populate_record(NULL::edge_rec, "
+                    "'null'::jsonb)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // 4. Duplicate column names in `coldeflist` rejected with `42701`.
+  EXPECT_EQ(ExecErr(sess,
+                    "SELECT * FROM jsonb_to_record('{\"a\":1}'::jsonb) "
+                    "AS t(a INT, a TEXT)")
+                .sql_state(),
+            SqlState::DUPLICATE_COLUMN);
+
+  // 5. Simultaneous swap + left-to-right error validation on scalar ancestor
+  //    even when superseded by a later parent assignment.
+  ExecOk(sess, "CREATE TABLE swap_t (id INT PRIMARY KEY, doc JSONB)");
+  ExecOk(sess, R"(INSERT INTO swap_t VALUES (1, '{"a": 1, "b": 2}'), (2, '{"a": 42}'))");
+  ExecOk(sess, "UPDATE swap_t SET doc['a'] = doc['b'], doc['b'] = doc['a'] WHERE id = 1");
+  EXPECT_EQ(ScalarText(sess, "SELECT doc FROM swap_t WHERE id = 1"),
+            R"({"a": 2, "b": 1})");
+  EXPECT_EQ(
+      ExecErr(sess,
+              "UPDATE swap_t SET doc['a']['x'] = '1', doc['a'] = '99' WHERE id = 2")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+
+  // 6. `IS JSON` unicode-escaped duplicate key detection + `jsonb_agg(NULL)`.
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT '{"\u0061": 1, "a": 2}' IS JSON WITH UNIQUE KEYS)"),
+            "f");
+  EXPECT_EQ(ScalarText(sess, "SELECT jsonb_agg(NULL)"), "[null]");
+}
+
 }  // namespace
 }  // namespace rocksql

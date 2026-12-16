@@ -881,11 +881,12 @@ Status EvalJsonbSetLaxRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const FunctionContext* /*ctx*/) {
-  // Non-STRICT on `new_val` (arg 2) ONLY; SQL NULL in target/path/flag/mode
-  // returns SQL NULL per PostgreSQL `jsonb_set_lax`.
+  // Per PostgreSQL `jsonb_set_lax`: args 0 (`target`), 1 (`path`), and 3
+  // (`create_if_missing`) return SQL NULL on NULL input; arg 4
+  // (`null_value_treatment`) raises `22023` when NULL (even if `new_val` is
+  // non-NULL).
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
-      (arg_vecs.size() >= 4 && arg_vecs[3].IsNull(in_idx)) ||
-      (arg_vecs.size() >= 5 && arg_vecs[4].IsNull(in_idx))) {
+      (arg_vecs.size() >= 4 && arg_vecs[3].IsNull(in_idx))) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
@@ -900,6 +901,12 @@ Status EvalJsonbSetLaxRow(const LogicalType& /*return_type*/,
 
   jsonb::JsonbNullTreatment treatment = jsonb::JsonbNullTreatment::kUseJsonNull;
   if (arg_vecs.size() == 5) {
+    if (arg_vecs[4].IsNull(in_idx)) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "null_value_treatment must be \"delete_key\", \"return_target\", "
+          "\"use_json_null\", or \"raise_exception\"");
+    }
     const std::string_view mode_str = arg_vecs[4].GetText(in_idx);
     if (mode_str == "use_json_null") {
       treatment = jsonb::JsonbNullTreatment::kUseJsonNull;

@@ -386,11 +386,21 @@ struct JsonbSubscriptPatch {
     std::string_view bin, const LogicalType& target,
     const TimeZoneSpec* tz = nullptr);
 
+// Verifies that `bin` has nesting depth `<= max_depth`, returning `54000`
+// (`PROGRAM_LIMIT_EXCEEDED`) otherwise. Used by `jsonb_agg` / `jsonb_object_agg`
+// before wrapping a binary JSONB value inside a new outer container.
+[[nodiscard]] Status CheckBinaryJsonbMaxDepth(std::string_view bin,
+                                              size_t max_depth);
+
 // Populates a `STRUCT` value from `base_struct` (which may be SQL `NULL`,
 // starting all fields as SQL `NULL`) overridden by matching keys in `obj_bin`.
+// When `allow_json_null == false` (top-level `jsonb_populate_record`), JSON
+// `'null'::jsonb` is rejected with `22023`; when `true` (array elements inside
+// `jsonb_populate_recordset`), JSON `null` preserves `base_struct` defaults.
 [[nodiscard]] Result<Value> PopulateStructFromJsonb(
     const Value& base_struct, const LogicalType& struct_type,
-    std::string_view obj_bin, const TimeZoneSpec* tz = nullptr);
+    std::string_view obj_bin, const TimeZoneSpec* tz = nullptr,
+    bool allow_json_null = false);
 
 // -----------------------------------------------------------------------------
 // PostgreSQL JSONB Mutating Operators & Builders (Legacy DOM Helpers)

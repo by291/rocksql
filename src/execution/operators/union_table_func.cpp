@@ -261,6 +261,16 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
   }
 
   if (with_ordinality_) {
+    // Re-initialize `inner_chunk_` defensively if a caller passes a chunk
+    // with a different capacity across `GetData()` calls.
+    const size_t base_cols = output_types_.size() - 1u;
+    if (inner_chunk_.capacity() != chunk->capacity()) {
+      std::vector<LogicalType> base_types(
+          output_types_.begin(),
+          output_types_.begin() + static_cast<ptrdiff_t>(base_cols));
+      inner_chunk_.Initialize(base_types, chunk->capacity());
+    }
+
     // Scan the underlying `N` base columns into `inner_chunk_`, transfer
     // buffer ownership in O(1) via `std::swap`, and populate the trailing
     // 1-based `INT8` ordinality column.
@@ -275,7 +285,6 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
       return SourceResult::FINISHED;
     }
 
-    const size_t base_cols = output_types_.size() - 1u;
     const size_t n_rows = inner_chunk_.size();
     for (size_t c = 0; c < base_cols; ++c) {
       std::swap(chunk->data(c), inner_chunk_.data(c));

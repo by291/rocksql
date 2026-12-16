@@ -553,10 +553,19 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   }
 
   // Resolve any `AS alias(c1 t1, ...)` column definitions upfront against the
-  // catalog so every `resolve` invocation sees concrete `LogicalType`s.
+  // catalog so every `resolve` invocation sees concrete `LogicalType`s,
+  // rejecting duplicate column names with PostgreSQL `42701`.
   std::vector<BoundColDef> resolved_col_defs;
   resolved_col_defs.reserve(tf.col_defs.size());
+  std::unordered_set<std::string_view> seen_coldef_names;
+  seen_coldef_names.reserve(tf.col_defs.size());
   for (const ast::TableFuncColDef& cd : tf.col_defs) {
+    if (!seen_coldef_names.insert(cd.name).second) {
+      return Status::Error(
+          SqlState::DUPLICATE_COLUMN,
+          "column name \"" + cd.name +
+              "\" specified more than once in column definition list");
+    }
     auto resolved_t = Binder::ResolveTypeRef(cd.type_ref, catalog);
     if (!resolved_t.ok()) {
       return resolved_t.status();

@@ -1301,10 +1301,10 @@ Result<std::string> ParseTextToBinary(std::string_view text) {
 
       const std::string_view trimmed = TrimTrailingJsonWs(raw_tok);
       const size_t tok_end_off =
-          static_cast<size_t>(trimmed.data() - tls_padded.data()) +
+          static_cast<size_t>(trimmed.data() - padded_buf.data()) +
           trimmed.size();
       for (size_t i = tok_end_off; i < text.size(); ++i) {
-        if (!IsJsonWs(tls_padded[i])) {
+        if (!IsJsonWs(padded_buf[i])) {
           return Status::Error(
               SqlState::INVALID_TEXT_REPRESENTATION,
               "invalid input syntax for type jsonb: unexpected trailing token");

@@ -221,7 +221,11 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     }
   }
 
-  if (!col_defs.empty() && !col_aliases.empty()) {
+  // Note: PostgreSQL permits combining an inner `coldeflist` with an outer
+  // column alias list (e.g., `FROM jsonb_to_recordset(j) AS (a INT) WITH
+  // ORDINALITY AS t(x, ord)`), while `col_defs` and `col_aliases` on the outer
+  // `RangeFunction` are mutually exclusive in the grammar.
+  if (!outer_coldefs.empty() && !col_aliases.empty()) {
     return Status::Error(
         SqlState::SYNTAX_ERROR,
         "cannot specify both a column alias list and a column definition list");
