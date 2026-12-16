@@ -454,34 +454,51 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         out->SetJsonb(out_idx, lhs_bin);
         return Status::Ok();
       }
-      auto lhs_res = jsonb::DecodeBinaryToNode(lhs_bin);
-      if (!lhs_res.ok()) {
-        return lhs_res.status();
+      auto res = jsonb::BinaryJsonbDeletePath(lhs_bin, path);
+      if (!res.ok()) {
+        return res.status();
       }
-      const jsonb::JsonbNode res =
-          jsonb::JsonbDeletePath(lhs_res.value(), path);
-      out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res));
+      out->SetJsonb(out_idx, res.value());
       return Status::Ok();
     }
 
     if (op == BinaryOp::SUB) {
-      auto lhs_res = jsonb::DecodeBinaryToNode(lhs_bin);
-      if (!lhs_res.ok()) {
-        return lhs_res.status();
-      }
       if (r_tid == TypeId::TEXT) {
-        const jsonb::JsonbNode res =
-            jsonb::JsonbDeleteKey(lhs_res.value(), right_vec.GetText(row_idx));
-        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res));
-        return Status::Ok();
-      }
-      if (r_tid == TypeId::INT4) {
-        auto res = jsonb::JsonbDeleteIndex(lhs_res.value(),
-                                           right_vec.GetInt4(row_idx));
+        auto res =
+            jsonb::BinaryJsonbDeleteKey(lhs_bin, right_vec.GetText(row_idx));
         if (!res.ok()) {
           return res.status();
         }
-        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res.value()));
+        out->SetJsonb(out_idx, res.value());
+        return Status::Ok();
+      }
+      if (r_tid == TypeId::INT4) {
+        auto res =
+            jsonb::BinaryJsonbDeleteIndex(lhs_bin, right_vec.GetInt4(row_idx));
+        if (!res.ok()) {
+          return res.status();
+        }
+        out->SetJsonb(out_idx, res.value());
+        return Status::Ok();
+      }
+      if (r_tid == TypeId::ARRAY) {
+        std::vector<std::string> keys;
+        bool has_null = false;
+        if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &keys,
+                                            &has_null)) {
+          return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                               "malformed array literal for jsonb delete");
+        }
+        std::vector<std::string_view> key_views;
+        key_views.reserve(keys.size());
+        for (const std::string& k : keys) {
+          key_views.push_back(k);
+        }
+        auto res = jsonb::BinaryJsonbDeleteKeys(lhs_bin, key_views);
+        if (!res.ok()) {
+          return res.status();
+        }
+        out->SetJsonb(out_idx, res.value());
         return Status::Ok();
       }
     }
@@ -829,17 +846,11 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       const std::string_view l_sv = left_vec.GetJsonb(row_idx);
       const std::string_view r_sv = right_vec.GetJsonb(row_idx);
       if (op == BinaryOp::CONCAT) {
-        auto ln = jsonb::DecodeBinaryToNode(l_sv);
-        if (!ln.ok()) {
-          return ln.status();
+        auto merged = jsonb::BinaryJsonbConcat(l_sv, r_sv);
+        if (!merged.ok()) {
+          return merged.status();
         }
-        auto rn = jsonb::DecodeBinaryToNode(r_sv);
-        if (!rn.ok()) {
-          return rn.status();
-        }
-        const jsonb::JsonbNode merged =
-            jsonb::JsonbConcat(ln.value(), rn.value());
-        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(merged));
+        out->SetJsonb(out_idx, merged.value());
         return Status::Ok();
       }
       if (!expr_detail::IsComparisonOp(op)) {

@@ -215,7 +215,7 @@ CORE_PRIVATE_HEADER_RULES = [
     ),
     (
         "common/types/jsonb_internal.hpp",
-        re.compile(r"common/types/jsonb_(?:codec|key_codec|ops)\.cpp"),
+        re.compile(r"common/types/jsonb_(?:codec|key_codec|ops|patch)\.cpp"),
     ),
     (
         "runtime/scheduler_internal.hpp",

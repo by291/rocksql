@@ -166,12 +166,91 @@ Result<FunctionBindResult> ResolveJsonbExtractPath(
   };
 }
 
+// Hints `(JSONB, TEXT[], JSONB, BOOLEAN, TEXT)` for `jsonb_set`,
+// `jsonb_set_lax`, and `jsonb_insert`.
+LogicalType HintJsonbSetLax(size_t arg_idx, size_t /*total_args*/,
+                            const std::vector<BoundArgInfo>& /*bound_so_far*/,
+                            const LogicalType& /*expected_type*/) noexcept {
+  switch (arg_idx) {
+    case 0:
+    case 2:
+      return LogicalType{TypeId::JSONB};
+    case 1:
+      return LogicalType::Array(LogicalType{TypeId::TEXT});
+    case 3:
+      return LogicalType{TypeId::BOOLEAN};
+    case 4:
+      return LogicalType{TypeId::TEXT};
+    default:
+      return LogicalType{TypeId::SQL_NULL};
+  }
+}
+
+// Hints `(JSONB, JSONB)` for `jsonb_concat`.
+LogicalType HintJsonbConcat(size_t arg_idx, size_t /*total_args*/,
+                            const std::vector<BoundArgInfo>& /*bound_so_far*/,
+                            const LogicalType& /*expected_type*/) noexcept {
+  if (arg_idx == 0 || arg_idx == 1) {
+    return LogicalType{TypeId::JSONB};
+  }
+  return LogicalType{TypeId::SQL_NULL};
+}
+
+// Hints `(JSONB, TEXT[])` for `jsonb_delete_path`.
+LogicalType HintJsonbDeletePath(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound_so_far*/,
+    const LogicalType& /*expected_type*/) noexcept {
+  if (arg_idx == 0) {
+    return LogicalType{TypeId::JSONB};
+  }
+  if (arg_idx == 1) {
+    return LogicalType::Array(LogicalType{TypeId::TEXT});
+  }
+  return LogicalType{TypeId::SQL_NULL};
+}
+
+// Hints `(TEXT[], TEXT[])` for `jsonb_object`.
+LogicalType HintJsonbObject(size_t arg_idx, size_t /*total_args*/,
+                            const std::vector<BoundArgInfo>& /*bound_so_far*/,
+                            const LogicalType& /*expected_type*/) noexcept {
+  if (arg_idx == 0 || arg_idx == 1) {
+    return LogicalType::Array(LogicalType{TypeId::TEXT});
+  }
+  return LogicalType{TypeId::SQL_NULL};
+}
+
+// Shared path-argument validation helper (`TEXT[]` or PostgreSQL array-literal
+// `TEXT`, plus `SQL_NULL` propagation to `TEXT[]`).
+Result<BoundArgAction> CheckTextArrayOrLiteralArg(std::string_view func_name,
+                                                  const BoundArgInfo& arg) {
+  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
+  if (arg.type.id == TypeId::SQL_NULL) {
+    return BoundArgAction::CastAndPropagate(text_arr_t, /*allow_widen=*/false);
+  }
+  if (arg.type.id == TypeId::ARRAY) {
+    const LogicalType& elem_t = arg.type.ArrayElemType();
+    if (elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function {} does not accept argument type {}",
+                            func_name, arg.type.Name());
+    }
+    return BoundArgAction::Cast(text_arr_t);
+  }
+  if (arg.type.id == TypeId::TEXT) {
+    return BoundArgAction::Keep();
+  }
+  return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                        "function {} does not accept argument type {}",
+                        func_name, arg.type.Name());
+}
+
 Result<FunctionBindResult> ResolveJsonbSet(const ScalarFunction& /*self*/,
                                            const FunctionBindInput& input) {
   if (input.args.size() < 3 || input.args.size() > 4) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function jsonb_set expects 3 or 4 arguments, got {}",
-                          input.args.size());
+                          "function {} expects 3 or 4 arguments, got {}",
+                          input.func_name, input.args.size());
   }
 
   auto target_res = CheckJsonbArg(input.func_name, input.args[0]);
@@ -179,25 +258,9 @@ Result<FunctionBindResult> ResolveJsonbSet(const ScalarFunction& /*self*/,
     return target_res.status();
   }
 
-  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
-  const LogicalType& path_t = input.args[1].type;
-  BoundArgAction path_action = BoundArgAction::Keep();
-
-  if (path_t.id == TypeId::SQL_NULL) {
-    path_action = BoundArgAction::CastAndPropagate(text_arr_t,
-                                                   /*allow_widen=*/false);
-  } else if (path_t.id == TypeId::ARRAY) {
-    const LogicalType& elem_t = path_t.ArrayElemType();
-    if (elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
-      return Status::Errorf(
-          SqlState::UNDEFINED_FUNCTION,
-          "function jsonb_set(jsonb, {}, jsonb) does not exist", path_t.Name());
-    }
-    path_action = BoundArgAction::Cast(text_arr_t);
-  } else if (path_t.id != TypeId::TEXT) {
-    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function jsonb_set(jsonb, {}, jsonb) does not exist",
-                          path_t.Name());
+  auto path_res = CheckTextArrayOrLiteralArg(input.func_name, input.args[1]);
+  if (!path_res.ok()) {
+    return path_res.status();
   }
 
   auto new_val_res = CheckJsonbArg(input.func_name, input.args[2]);
@@ -208,15 +271,182 @@ Result<FunctionBindResult> ResolveJsonbSet(const ScalarFunction& /*self*/,
   std::vector<BoundArgAction> actions;
   actions.reserve(input.args.size());
   actions.push_back(std::move(target_res.value()));
-  actions.push_back(std::move(path_action));
+  actions.push_back(std::move(path_res.value()));
   actions.push_back(std::move(new_val_res.value()));
 
   if (input.args.size() == 4) {
+    auto flag_res = CheckBoolArg(input.func_name, input.args[3]);
+    if (!flag_res.ok()) {
+      return flag_res.status();
+    }
+    actions.push_back(std::move(flag_res.value()));
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbSetLax(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (input.args.size() < 3 || input.args.size() > 5) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function jsonb_set_lax expects 3 to 5 arguments, "
+                          "got {}",
+                          input.args.size());
+  }
+
+  auto target_res = CheckJsonbArg(input.func_name, input.args[0]);
+  if (!target_res.ok()) {
+    return target_res.status();
+  }
+  auto path_res = CheckTextArrayOrLiteralArg(input.func_name, input.args[1]);
+  if (!path_res.ok()) {
+    return path_res.status();
+  }
+  auto new_val_res = CheckJsonbArg(input.func_name, input.args[2]);
+  if (!new_val_res.ok()) {
+    return new_val_res.status();
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(input.args.size());
+  actions.push_back(std::move(target_res.value()));
+  actions.push_back(std::move(path_res.value()));
+  actions.push_back(std::move(new_val_res.value()));
+
+  if (input.args.size() >= 4) {
     auto create_res = CheckBoolArg(input.func_name, input.args[3]);
     if (!create_res.ok()) {
       return create_res.status();
     }
     actions.push_back(std::move(create_res.value()));
+  }
+
+  if (input.args.size() == 5) {
+    const LogicalType& t = input.args[4].type;
+    if (t.id == TypeId::SQL_NULL) {
+      actions.push_back(BoundArgAction::CastAndPropagate(
+          LogicalType{TypeId::TEXT}, /*allow_widen=*/false));
+    } else if (t.id == TypeId::TEXT) {
+      actions.push_back(BoundArgAction::Keep());
+    } else {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function jsonb_set_lax null_value_treatment must be TEXT, got {}",
+          t.Name());
+    }
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbConcat(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function jsonb_concat expects 2 arguments, got {}",
+                          input.args.size());
+  }
+
+  auto lhs_res = CheckJsonbArg(input.func_name, input.args[0]);
+  if (!lhs_res.ok()) {
+    return lhs_res.status();
+  }
+  auto rhs_res = CheckJsonbArg(input.func_name, input.args[1]);
+  if (!rhs_res.ok()) {
+    return rhs_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = {std::move(lhs_res.value()), std::move(rhs_res.value())},
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbDelete(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function jsonb_delete expects 2 arguments, got {}",
+                          input.args.size());
+  }
+
+  auto lhs_res = CheckJsonbArg(input.func_name, input.args[0]);
+  if (!lhs_res.ok()) {
+    return lhs_res.status();
+  }
+
+  const LogicalType& rt = input.args[1].type;
+  BoundArgAction rhs_action = BoundArgAction::Keep();
+  if (rt.id == TypeId::SQL_NULL) {
+    rhs_action = BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT},
+                                                  /*allow_widen=*/false);
+  } else if (rt.id == TypeId::INT8) {
+    rhs_action = BoundArgAction::Cast(LogicalType{TypeId::INT4});
+  } else if (rt.id == TypeId::ARRAY &&
+             rt.ArrayElemType().id == TypeId::SQL_NULL) {
+    rhs_action =
+        BoundArgAction::Cast(LogicalType::Array(LogicalType{TypeId::TEXT}));
+  } else if (rt.id != TypeId::TEXT && rt.id != TypeId::INT4 &&
+             !(rt.id == TypeId::ARRAY &&
+               rt.ArrayElemType().id == TypeId::TEXT)) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function jsonb_delete(jsonb, {}) does not exist",
+                          rt.Name());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = {std::move(lhs_res.value()), std::move(rhs_action)},
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbDeletePath(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function jsonb_delete_path expects 2 arguments, got {}",
+        input.args.size());
+  }
+
+  auto lhs_res = CheckJsonbArg(input.func_name, input.args[0]);
+  if (!lhs_res.ok()) {
+    return lhs_res.status();
+  }
+  auto path_res = CheckTextArrayOrLiteralArg(input.func_name, input.args[1]);
+  if (!path_res.ok()) {
+    return path_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = {std::move(lhs_res.value()), std::move(path_res.value())},
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbObject(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (input.args.size() < 1 || input.args.size() > 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function jsonb_object expects 1 or 2 arguments, got {}",
+        input.args.size());
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(input.args.size());
+  for (const BoundArgInfo& arg : input.args) {
+    auto a_res = CheckTextArrayOrLiteralArg(input.func_name, arg);
+    if (!a_res.ok()) {
+      return a_res.status();
+    }
+    actions.push_back(std::move(a_res.value()));
   }
 
   return FunctionBindResult{
@@ -449,6 +679,58 @@ Status EvalJsonbExtractPathRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// Extracts a strict non-NULL `TEXT[]` path vector from either an `ARRAY<TEXT>`
+// vector or a braced PostgreSQL array literal `TEXT` vector.
+Status ExtractStrictPathArg(const Vector& path_vec, size_t in_idx,
+                            std::vector<std::string>* out_path) {
+  if (path_vec.type().id == TypeId::ARRAY) {
+    const Value arr_val = path_vec.GetValue(in_idx);
+    const auto& elems = arr_val.GetArray();
+    out_path->clear();
+    out_path->reserve(elems.size());
+    for (size_t i = 0; i < elems.size(); ++i) {
+      if (elems[i].IsNull()) {
+        return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
+                              "path element at position {} is null", i + 1);
+      }
+      out_path->emplace_back(elems[i].GetText());
+    }
+    return Status::Ok();
+  }
+  return ParseStrictJsonbPathArray(path_vec.GetText(in_idx), out_path);
+}
+
+// Extracts an optional-element `TEXT[]` vector (allowing NULL elements) from
+// either an `ARRAY<TEXT>` vector or a braced PostgreSQL array literal `TEXT`.
+Status ExtractOptionalTextArrayArg(
+    const Vector& arr_vec, size_t in_idx,
+    std::vector<std::optional<std::string>>* out_elems) {
+  out_elems->clear();
+  if (arr_vec.type().id == TypeId::ARRAY) {
+    const Value arr_val = arr_vec.GetValue(in_idx);
+    const auto& elems = arr_val.GetArray();
+    out_elems->reserve(elems.size());
+    for (const Value& e : elems) {
+      if (e.IsNull()) {
+        out_elems->push_back(std::nullopt);
+      } else {
+        out_elems->push_back(e.GetText());
+      }
+    }
+    return Status::Ok();
+  }
+
+  bool braced = false;
+  text_utils::ParsePgArrayText(arr_vec.GetText(in_idx), out_elems, &braced);
+  if (!braced) {
+    return Status::Error(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        "malformed array literal: \"" + std::string(arr_vec.GetText(in_idx)) +
+            "\"");
+  }
+  return Status::Ok();
+}
+
 Status EvalJsonbSetRow(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
@@ -461,42 +743,308 @@ Status EvalJsonbSetRow(const LogicalType& /*return_type*/,
     }
   }
 
-  auto target_res = jsonb::DecodeBinaryToNode(arg_vecs[0].GetJsonb(in_idx));
-  if (!target_res.ok()) {
-    return target_res.status();
-  }
-
   std::vector<std::string> path;
-  if (arg_vecs[1].type().id == TypeId::ARRAY) {
-    const Value arr_val = arg_vecs[1].GetValue(in_idx);
-    const auto& elems = arr_val.GetArray();
-    path.reserve(elems.size());
-    for (size_t i = 0; i < elems.size(); ++i) {
-      if (elems[i].IsNull()) {
-        return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
-                              "path element at position {} is null", i + 1);
-      }
-      path.emplace_back(elems[i].GetText());
-    }
-  } else {
-    Status path_st =
-        ParseStrictJsonbPathArray(arg_vecs[1].GetText(in_idx), &path);
-    if (!path_st.ok()) {
-      return path_st;
-    }
-  }
-
-  auto new_val_res = jsonb::DecodeBinaryToNode(arg_vecs[2].GetJsonb(in_idx));
-  if (!new_val_res.ok()) {
-    return new_val_res.status();
+  if (Status st = ExtractStrictPathArg(arg_vecs[1], in_idx, &path); !st.ok()) {
+    return st;
   }
 
   const bool create_if_missing =
       (arg_vecs.size() >= 4) ? arg_vecs[3].GetBool(in_idx) : true;
 
-  const jsonb::JsonbNode updated = jsonb::JsonbSet(
-      target_res.value(), path, new_val_res.value(), create_if_missing);
-  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(updated));
+  auto res = jsonb::BinaryJsonbSet(arg_vecs[0].GetJsonb(in_idx), path,
+                                   arg_vecs[2].GetJsonb(in_idx),
+                                   create_if_missing);
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbSetLaxRow(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const FunctionContext* /*ctx*/) {
+  // Non-STRICT on `new_val` (arg 2) ONLY; SQL NULL in target/path/flag/mode
+  // returns SQL NULL per PostgreSQL `jsonb_set_lax`.
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
+      (arg_vecs.size() >= 4 && arg_vecs[3].IsNull(in_idx)) ||
+      (arg_vecs.size() >= 5 && arg_vecs[4].IsNull(in_idx))) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  std::vector<std::string> path;
+  if (Status st = ExtractStrictPathArg(arg_vecs[1], in_idx, &path); !st.ok()) {
+    return st;
+  }
+
+  const bool create_if_missing =
+      (arg_vecs.size() >= 4) ? arg_vecs[3].GetBool(in_idx) : true;
+
+  jsonb::JsonbNullTreatment treatment = jsonb::JsonbNullTreatment::kUseJsonNull;
+  if (arg_vecs.size() == 5) {
+    const std::string_view mode_str = arg_vecs[4].GetText(in_idx);
+    if (mode_str == "use_json_null") {
+      treatment = jsonb::JsonbNullTreatment::kUseJsonNull;
+    } else if (mode_str == "raise_exception") {
+      treatment = jsonb::JsonbNullTreatment::kRaiseException;
+    } else if (mode_str == "return_target") {
+      treatment = jsonb::JsonbNullTreatment::kReturnTarget;
+    } else if (mode_str == "delete_key") {
+      treatment = jsonb::JsonbNullTreatment::kDeleteKey;
+    } else {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "null_value_treatment must be \"delete_key\", \"return_target\", "
+          "\"use_json_null\", or \"raise_exception\"");
+    }
+  }
+
+  std::optional<std::string_view> new_val;
+  if (!arg_vecs[2].IsNull(in_idx)) {
+    new_val = arg_vecs[2].GetJsonb(in_idx);
+  }
+
+  auto res = jsonb::BinaryJsonbSetLax(arg_vecs[0].GetJsonb(in_idx), path,
+                                      new_val, create_if_missing, treatment);
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbInsertRow(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const FunctionContext* /*ctx*/) {
+  for (const Vector& vec : arg_vecs) {
+    if (vec.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+
+  std::vector<std::string> path;
+  if (Status st = ExtractStrictPathArg(arg_vecs[1], in_idx, &path); !st.ok()) {
+    return st;
+  }
+
+  const bool insert_after =
+      (arg_vecs.size() >= 4) ? arg_vecs[3].GetBool(in_idx) : false;
+
+  auto res = jsonb::BinaryJsonbInsert(arg_vecs[0].GetJsonb(in_idx), path,
+                                      arg_vecs[2].GetJsonb(in_idx),
+                                      insert_after);
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbConcatRow(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  auto res = jsonb::BinaryJsonbConcat(arg_vecs[0].GetJsonb(in_idx),
+                                      arg_vecs[1].GetJsonb(in_idx));
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbDeleteRow(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const std::string_view lhs_bin = arg_vecs[0].GetJsonb(in_idx);
+  const TypeId rt = arg_vecs[1].type().id;
+
+  if (rt == TypeId::TEXT) {
+    auto res =
+        jsonb::BinaryJsonbDeleteKey(lhs_bin, arg_vecs[1].GetText(in_idx));
+    if (!res.ok()) {
+      return res.status();
+    }
+    dst->SetJsonb(out_idx, res.value());
+    return Status::Ok();
+  }
+
+  if (rt == TypeId::INT4) {
+    auto res =
+        jsonb::BinaryJsonbDeleteIndex(lhs_bin, arg_vecs[1].GetInt4(in_idx));
+    if (!res.ok()) {
+      return res.status();
+    }
+    dst->SetJsonb(out_idx, res.value());
+    return Status::Ok();
+  }
+
+  std::vector<std::optional<std::string>> elems;
+  if (Status st = ExtractOptionalTextArrayArg(arg_vecs[1], in_idx, &elems);
+      !st.ok()) {
+    return st;
+  }
+
+  std::vector<std::string_view> keys;
+  keys.reserve(elems.size());
+  for (const auto& e : elems) {
+    if (e.has_value()) {
+      keys.push_back(*e);
+    }
+  }
+
+  auto res = jsonb::BinaryJsonbDeleteKeys(lhs_bin, keys);
+  if (!res.ok()) {
+    return res.status();
+  }
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbDeletePathRow(const LogicalType& /*return_type*/,
+                              const std::vector<Vector>& arg_vecs,
+                              size_t in_idx, Vector* dst, size_t out_idx,
+                              const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  std::vector<std::optional<std::string>> raw_elems;
+  if (Status st = ExtractOptionalTextArrayArg(arg_vecs[1], in_idx, &raw_elems);
+      !st.ok()) {
+    return st;
+  }
+
+  std::vector<std::string> path;
+  path.reserve(raw_elems.size());
+  for (auto& e : raw_elems) {
+    if (!e.has_value()) {
+      // PG `jsonb_delete_path`: NULL path element makes it a no-op.
+      dst->SetJsonb(out_idx, arg_vecs[0].GetJsonb(in_idx));
+      return Status::Ok();
+    }
+    path.push_back(std::move(*e));
+  }
+
+  auto res = jsonb::BinaryJsonbDeletePath(arg_vecs[0].GetJsonb(in_idx), path);
+  if (!res.ok()) {
+    return res.status();
+  }
+  dst->SetJsonb(out_idx, res.value());
+  return Status::Ok();
+}
+
+Status EvalJsonbObjectRow(const LogicalType& /*return_type*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const FunctionContext* /*ctx*/) {
+  for (const Vector& vec : arg_vecs) {
+    if (vec.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+
+  std::vector<jsonb::JsonbNode::ObjectEntry> entries;
+
+  if (arg_vecs.size() == 1u) {
+    std::vector<std::optional<std::string>> elems;
+    if (Status st = ExtractOptionalTextArrayArg(arg_vecs[0], in_idx, &elems);
+        !st.ok()) {
+      return st;
+    }
+
+    if (elems.size() % 2u != 0u) {
+      return Status::Error(
+          SqlState::ARRAY_SUBSCRIPT_ERROR,
+          "array must have even number of elements");
+    }
+
+    entries.reserve(elems.size() / 2u);
+    for (size_t i = 0; i < elems.size(); i += 2u) {
+      if (!elems[i].has_value()) {
+        return Status::Error(SqlState::NULL_VALUE_NOT_ALLOWED,
+                             "field name must not be null");
+      }
+      if (elems[i]->find('\0') != std::string::npos) {
+        return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
+                             "unsupported Unicode escape sequence: \\u0000 "
+                             "cannot be converted to jsonb");
+      }
+      jsonb::JsonbNode val_node = jsonb::JsonbNode::MakeNull();
+      if (elems[i + 1u].has_value()) {
+        if (elems[i + 1u]->find('\0') != std::string::npos) {
+          return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
+                               "unsupported Unicode escape sequence: \\u0000 "
+                               "cannot be converted to jsonb");
+        }
+        val_node = jsonb::JsonbNode::MakeString(std::move(*elems[i + 1u]));
+      }
+      entries.emplace_back(std::move(*elems[i]), std::move(val_node));
+    }
+  } else {
+    std::vector<std::optional<std::string>> keys;
+    std::vector<std::optional<std::string>> vals;
+    if (Status st = ExtractOptionalTextArrayArg(arg_vecs[0], in_idx, &keys);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = ExtractOptionalTextArrayArg(arg_vecs[1], in_idx, &vals);
+        !st.ok()) {
+      return st;
+    }
+
+    if (keys.size() != vals.size()) {
+      return Status::Error(SqlState::ARRAY_SUBSCRIPT_ERROR,
+                           "mismatched array dimensions");
+    }
+
+    entries.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!keys[i].has_value()) {
+        return Status::Error(SqlState::NULL_VALUE_NOT_ALLOWED,
+                             "field name must not be null");
+      }
+      if (keys[i]->find('\0') != std::string::npos) {
+        return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
+                             "unsupported Unicode escape sequence: \\u0000 "
+                             "cannot be converted to jsonb");
+      }
+      jsonb::JsonbNode val_node = jsonb::JsonbNode::MakeNull();
+      if (vals[i].has_value()) {
+        if (vals[i]->find('\0') != std::string::npos) {
+          return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
+                               "unsupported Unicode escape sequence: \\u0000 "
+                               "cannot be converted to jsonb");
+        }
+        val_node = jsonb::JsonbNode::MakeString(std::move(*vals[i]));
+      }
+      entries.emplace_back(std::move(*keys[i]), std::move(val_node));
+    }
+  }
+
+  const jsonb::JsonbNode obj = jsonb::JsonbNode::MakeObject(std::move(entries));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(obj));
   return Status::Ok();
 }
 
@@ -608,6 +1156,85 @@ void RegisterJsonbBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonbSet,
       .resolve = &ResolveJsonbSet,
       .eval = &RunScalarRowLoop<&EvalJsonbSetRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_set_lax",
+      .explain_name = "jsonb_set_lax",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 5,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbSetLax,
+      .resolve = &ResolveJsonbSetLax,
+      .eval = &RunScalarRowLoop<&EvalJsonbSetLaxRow>,
+      .is_strict = false,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_insert",
+      .explain_name = "jsonb_insert",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 4,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbSet,
+      .resolve = &ResolveJsonbSet,
+      .eval = &RunScalarRowLoop<&EvalJsonbInsertRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_concat",
+      .explain_name = "jsonb_concat",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbConcat,
+      .resolve = &ResolveJsonbConcat,
+      .eval = &RunScalarRowLoop<&EvalJsonbConcatRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_delete",
+      .explain_name = "jsonb_delete",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbArg0,
+      .resolve = &ResolveJsonbDelete,
+      .eval = &RunScalarRowLoop<&EvalJsonbDeleteRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_delete_path",
+      .explain_name = "jsonb_delete_path",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbDeletePath,
+      .resolve = &ResolveJsonbDeletePath,
+      .eval = &RunScalarRowLoop<&EvalJsonbDeletePathRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_object",
+      .explain_name = "jsonb_object",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintJsonbObject,
+      .resolve = &ResolveJsonbObject,
+      .eval = &RunScalarRowLoop<&EvalJsonbObjectRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

@@ -1271,16 +1271,23 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
   }
 
   if (bin.op == ast::BinaryOp::SUB && lhs->return_type.id == TypeId::JSONB) {
-    // `jsonb - text` (remove key / matching array strings) and `jsonb - int4`
-    // (remove array element at index).
+    // `jsonb - text` (remove key / matching array strings), `jsonb - int4`
+    // (remove array element at index), and `jsonb - text[]` (remove all listed
+    // keys or matching array strings).
     if (rhs->return_type.id == TypeId::SQL_NULL) {
       PropagateParamType(rhs.get(), LogicalType{TypeId::TEXT}, ctx.params,
                          false);
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::TEXT});
     } else if (rhs->return_type.id == TypeId::INT8) {
       rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
+    } else if (rhs->return_type.id == TypeId::ARRAY &&
+               rhs->return_type.ArrayElemType().id == TypeId::SQL_NULL) {
+      rhs = EnsureCast(std::move(rhs),
+                       LogicalType::Array(LogicalType{TypeId::TEXT}));
     } else if (rhs->return_type.id != TypeId::TEXT &&
-               rhs->return_type.id != TypeId::INT4) {
+               rhs->return_type.id != TypeId::INT4 &&
+               !(rhs->return_type.id == TypeId::ARRAY &&
+                 rhs->return_type.ArrayElemType().id == TypeId::TEXT)) {
       return Status::Error(
           SqlState::UNDEFINED_FUNCTION,
           "operator does not exist: JSONB - " + rhs->return_type.Name());

@@ -2,7 +2,7 @@
 // common/types/jsonb_internal.hpp — Private Zero-Copy Binary JSONB View Helpers
 // =============================================================================
 //
-// Strictly private to `src/common/types/jsonb_{codec,key_codec,ops}.cpp`
+// Strictly private to `src/common/types/jsonb_{codec,key_codec,ops,patch}.cpp`
 // (enforced by `scripts/check_layer_deps.py` Rule 2ac). Never included by
 // `jsonb_utils.hpp`, upper layers, or tests.
 //

@@ -52,6 +52,7 @@
 
 namespace rocksql {
 
+struct LogicalType;
 class TimeZoneSpec;
 class Value;
 
@@ -60,6 +61,11 @@ namespace jsonb {
 // Maximum allowed JSONB container nesting depth (protects against stack
 // overflow from adversarial deeply nested inputs; reports SQLSTATE `54000`).
 inline constexpr size_t kMaxNestingDepth = 256;
+
+// Upper bound on array auto-extension during PostgreSQL 14+ JSONB subscript
+// assignment (`SET doc[idx] = val` with `idx >= len`). Rejects adversarial
+// giant indices with SQLSTATE `54000` before allocating padding bytes.
+inline constexpr size_t kMaxSubscriptArrayExpand = 1'000'000;
 
 // Leading tag byte of every self-contained Binary JSONB slice, ordered to
 // match PostgreSQL `compareJsonbContainers` rank (`null < string < number <
@@ -231,7 +237,147 @@ void EncodeJsonbAsc(std::string_view binary_jsonb, std::string* out);
     std::string_view inverted_payload);
 
 // -----------------------------------------------------------------------------
-// PostgreSQL JSONB Mutating Operators & Builders
+// Zero-Copy Binary Container Inspection Helpers (For Streaming TVFs / Codecs)
+// -----------------------------------------------------------------------------
+
+// Returns the element count of a binary `kArray` slice (`22023` on non-array).
+[[nodiscard]] Result<uint32_t> BinaryArrayCount(std::string_view bin);
+
+// Extracts element `idx` from a binary `kArray` slice without DOM allocation.
+[[nodiscard]] bool BinaryArrayElementAt(std::string_view bin, uint32_t idx,
+                                        std::string_view* elem_out) noexcept;
+
+// Returns the entry count of a binary `kObject` slice (`22023` on non-object).
+[[nodiscard]] Result<uint32_t> BinaryObjectCount(std::string_view bin);
+
+// Extracts `(key, value)` entry `idx` from a binary `kObject` slice in
+// canonical PostgreSQL `(len, lex)` key order without DOM allocation.
+[[nodiscard]] bool BinaryObjectEntryAt(std::string_view bin, uint32_t idx,
+                                       std::string_view* key_out,
+                                       std::string_view* val_out) noexcept;
+
+// -----------------------------------------------------------------------------
+// Zero-DOM Binary JSONB Mutation Kernel (`jsonb_patch.cpp`)
+// -----------------------------------------------------------------------------
+
+// `null_value_treatment` modes accepted by PostgreSQL `jsonb_set_lax`.
+enum class JsonbNullTreatment : uint8_t {
+  kUseJsonNull = 0,     // 'use_json_null' (default)
+  kRaiseException = 1,  // 'raise_exception' -> SQLSTATE 22004
+  kReturnTarget = 2,    // 'return_target'
+  kDeleteKey = 3,       // 'delete_key'
+};
+
+// One resolved subscript step in a JSONB DML path assignment
+// (`UPDATE t SET doc[k1][k2] = val`).
+struct JsonbPathStep {
+  // Canonical UTF-8 key text (for integer-typed steps, decimal text of
+  // `int_val` so it can index into existing objects as a string key).
+  std::string key;
+
+  // True iff the SQL subscript expression had static integer type (`INT4` /
+  // `INT8`). Used to distinguish `[]` vs `{}` auto-creation when initializing
+  // SQL `NULL` targets or missing intermediate containers.
+  bool is_int_typed = false;
+
+  // Signed 64-bit integer value when `is_int_typed == true`.
+  int64_t int_val = 0;
+};
+
+// One subscript assignment item in a batched column update
+// (`SET doc[p1] = v1, doc[p2] = v2`).
+struct JsonbSubscriptPatch {
+  // Non-empty subscript path steps from root to leaf.
+  std::vector<JsonbPathStep> path;
+
+  // True iff any subscript expression in `path` evaluated to SQL `NULL`
+  // (PostgreSQL 14+ treats such an assignment as a no-op).
+  bool has_null_step = false;
+
+  // Replacement binary JSONB slice (ignored when `val_is_sql_null == true`).
+  std::string_view new_val_bin;
+
+  // True iff the RHS expression evaluated to SQL `NULL`. Under PostgreSQL 14+
+  // `jsonb_subscript_assign`, SQL `NULL` RHS stores JSON `null` (`[0x01]`).
+  bool val_is_sql_null = false;
+};
+
+// Zero-DOM `jsonb_set(target, path, new_val, create_if_missing)`: rebuilds
+// only containers along `path` (`O(depth)`) and bulk-copies untouched sibling
+// subtrees. Enforces `kMaxNestingDepth` (`54000`).
+[[nodiscard]] Result<std::string> BinaryJsonbSet(
+    std::string_view target_bin, std::span<const std::string> path,
+    std::string_view new_val_bin, bool create_if_missing);
+
+// Zero-DOM `jsonb_set_lax(target, path, new_val, create_if_missing,
+// null_treatment)`. When `new_val_bin` is `std::nullopt` (SQL `NULL`), applies
+// `null_treatment` per PostgreSQL 13+ semantics.
+[[nodiscard]] Result<std::string> BinaryJsonbSetLax(
+    std::string_view target_bin, std::span<const std::string> path,
+    std::optional<std::string_view> new_val_bin, bool create_if_missing,
+    JsonbNullTreatment null_treatment);
+
+// Zero-DOM `jsonb_insert(target, path, new_val, insert_after)`: inserts a new
+// object key (without overwriting existing keys) or splices an array element
+// before/after the resolved index. Enforces `kMaxNestingDepth` (`54000`).
+[[nodiscard]] Result<std::string> BinaryJsonbInsert(
+    std::string_view target_bin, std::span<const std::string> path,
+    std::string_view new_val_bin, bool insert_after);
+
+// Zero-DOM `lhs || rhs` (`jsonb_concat`): two-pointer sorted merge for object
+// || object, bulk slice concatenation for arrays/scalars.
+[[nodiscard]] Result<std::string> BinaryJsonbConcat(std::string_view lhs_bin,
+                                                    std::string_view rhs_bin);
+
+// Zero-DOM `target - key`: removes object key or all matching string elements
+// from a top-level array.
+[[nodiscard]] Result<std::string> BinaryJsonbDeleteKey(
+    std::string_view target_bin, std::string_view key);
+
+// Zero-DOM `target - text[]`: removes all listed keys from a top-level object
+// or all matching string elements from a top-level array in a single pass.
+[[nodiscard]] Result<std::string> BinaryJsonbDeleteKeys(
+    std::string_view target_bin, std::span<const std::string_view> keys);
+
+// Zero-DOM `target - idx`: removes element at signed index `idx` from a
+// top-level array (`22023` on non-array, unchanged if out of bounds).
+[[nodiscard]] Result<std::string> BinaryJsonbDeleteIndex(
+    std::string_view target_bin, int64_t idx);
+
+// Zero-DOM `target #- path`: removes key/element at nested `path` if present.
+[[nodiscard]] Result<std::string> BinaryJsonbDeletePath(
+    std::string_view target_bin, std::span<const std::string> path);
+
+// Zero-DOM batched PostgreSQL 14+ subscript assignment: applies `patches` in
+// exact left-to-right semantic order while coalescing sibling edits so each
+// affected container is rebuilt at most once.
+// Returns `std::nullopt` iff `target_bin` is SQL `NULL` and every patch is a
+// no-op (`has_null_step == true`), preserving the column's SQL `NULL`.
+[[nodiscard]] Result<std::optional<std::string>> BinaryJsonbSubscriptAssignBatch(
+    std::optional<std::string_view> target_bin,
+    std::span<const JsonbSubscriptPatch> patches);
+
+// Converts any RockSQL `Value` directly into a canonical Binary JSONB buffer
+// (rejects embedded NUL bytes with `22P05`; SQL `NULL` encodes as `[0x01]`).
+[[nodiscard]] Result<std::string> ValueToJsonbBinary(
+    const Value& val, const TimeZoneSpec* tz = nullptr);
+
+// Converts a Binary JSONB slice directly into a strongly typed RockSQL `Value`
+// of `target` type (supporting scalars, `JSONB`, `ARRAY`, `STRUCT`, `VECTOR`).
+// Used by `jsonb_to_record(set)`, `jsonb_populate_record(set)`, and Stage 4
+// SQL/JSON `RETURNING` conversions.
+[[nodiscard]] Result<Value> ConvertJsonbSliceToValue(
+    std::string_view bin, const LogicalType& target,
+    const TimeZoneSpec* tz = nullptr);
+
+// Populates a `STRUCT` value from `base_struct` (which may be SQL `NULL`,
+// starting all fields as SQL `NULL`) overridden by matching keys in `obj_bin`.
+[[nodiscard]] Result<Value> PopulateStructFromJsonb(
+    const Value& base_struct, const LogicalType& struct_type,
+    std::string_view obj_bin, const TimeZoneSpec* tz = nullptr);
+
+// -----------------------------------------------------------------------------
+// PostgreSQL JSONB Mutating Operators & Builders (Legacy DOM Helpers)
 // -----------------------------------------------------------------------------
 
 // `lhs || rhs`: PostgreSQL `jsonb_concat` (object shallow merge, array concat,
