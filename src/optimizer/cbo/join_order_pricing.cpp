@@ -617,7 +617,7 @@ void HypergraphDpSolver::SeedLeaves() {
     for (const IndexCatalogEntry& idx : tbl.indexes) {
       // Strictly enforce MVCC index visibility (`created_commit_ts <=
       // snapshot_read_ts`).
-      if (idx.IsBtree() && idx.created_commit_ts <= ctx.snapshot_read_ts) {
+      if (idx.IsPlainBtree() && idx.created_commit_ts <= ctx.snapshot_read_ts) {
         candidate_indexes.emplace_back(idx);
       }
     }

@@ -76,7 +76,7 @@ bool IsIndexedColumnWithBoundPrefix(
     }
   }
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsBtree() || idx.created_commit_ts > snapshot_read_ts ||
+    if (!idx.IsPlainBtree() || idx.created_commit_ts > snapshot_read_ts ||
         idx.key_columns.empty()) {
       continue;
     }

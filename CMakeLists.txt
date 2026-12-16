@@ -922,6 +922,7 @@ if(BUILD_TESTING)
     tests/integration/listen_notify_integration_test.cpp
     tests/integration/copy_integration_test.cpp
     tests/integration/expr_partial_index_dml_test.cpp
+    tests/integration/expr_partial_index_opt_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

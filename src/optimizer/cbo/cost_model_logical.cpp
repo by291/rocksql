@@ -723,7 +723,7 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
   if (spec.index.has_value()) {
     key_cols.reserve(spec.index->key_columns.size());
     for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
+      key_cols.push_back(kc.is_expression ? UINT32_MAX : kc.col_idx);
     }
   } else {
     key_cols = table.pk_col_indices;
@@ -798,7 +798,8 @@ template <typename ExprT>
     return !table.has_hidden_rowid && !table.pk_col_indices.empty() &&
            rng.eq_prefix_exprs.size() == table.pk_col_indices.size();
   }
-  return spec.index->is_unique && !spec.index->key_columns.empty() &&
+  return spec.index->IsPlainBtree() && spec.index->is_unique &&
+         !spec.index->key_columns.empty() &&
          rng.eq_prefix_exprs.size() == spec.index->key_columns.size();
 }
 
@@ -2176,10 +2177,15 @@ double EstimateIndexEntryWidthBytes(
 
   // Secondary RocksDB index entries store `(index key columns, distinct PK
   // columns)` without wide non-indexed payload columns.
+  double expr_width = 0.0;
   std::vector<uint32_t> entry_cols;
   entry_cols.reserve(index_opt->key_columns.size() +
                      table.pk_col_indices.size());
   for (const IndexColumnDef& kc : index_opt->key_columns) {
+    if (kc.is_expression) {
+      expr_width += static_cast<double>(DefaultTypeWidthBytes(kc.expr_type));
+      continue;
+    }
     if (std::find(entry_cols.begin(), entry_cols.end(), kc.col_idx) ==
         entry_cols.end()) {
       entry_cols.push_back(kc.col_idx);
@@ -2192,7 +2198,7 @@ double EstimateIndexEntryWidthBytes(
     }
   }
 
-  double width = CostModel::kTupleHeaderOverheadBytes;
+  double width = CostModel::kTupleHeaderOverheadBytes + expr_width;
   for (uint32_t col_idx : entry_cols) {
     if (col_idx >= table.columns.size()) {
       width += 8.0;

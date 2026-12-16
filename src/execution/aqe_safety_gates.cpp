@@ -475,6 +475,9 @@ bool IsAdaptiveInljEligible(const PhysicalIndexNestedLoopJoinNode& inlj,
   const size_t num_keys = rng.eq_prefix_exprs.size();
   const auto& table = *inner_scan_node.table;
   if (inner_scan_node.spec.index.has_value()) {
+    if (!inner_scan_node.spec.index->IsPlainBtree()) {
+      return false;
+    }
     const auto& key_cols = inner_scan_node.spec.index->key_columns;
     if (num_keys > key_cols.size()) {
       return false;

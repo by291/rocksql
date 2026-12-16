@@ -151,7 +151,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
                     !inner_table_->pk_col_indices.empty() &&
                     rng.eq_prefix_exprs.size() ==
                         inner_table_->pk_col_indices.size())
-                 : (inner_spec_.index->is_unique &&
+                 : (inner_spec_.index->IsPlainBtree() &&
+                    inner_spec_.index->is_unique &&
                     !inner_spec_.index->key_columns.empty() &&
                     rng.eq_prefix_exprs.size() ==
                         inner_spec_.index->key_columns.size()));

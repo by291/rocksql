@@ -31,15 +31,43 @@ namespace rocksql::index_selection_detail {
 }
 
 struct ExtractedPredicate {
-  uint32_t table_col_idx = 0;
+  // Plain base-table column index (`UINT32_MAX` when `canonical_lhs != nullptr`
+  // represents an expression-key predicate).
+  uint32_t table_col_idx = UINT32_MAX;
+  std::unique_ptr<BoundExpr> canonical_lhs;
   bool is_prefix_like = false;
   BinaryOp op = BinaryOp::EQ;
   std::unique_ptr<BoundExpr> bound_expr;
   std::optional<std::unique_ptr<BoundExpr>> like_upper_expr;
   bool exact_consumable = true;
+
+  [[nodiscard]] ExtractedPredicate Clone() const {
+    ExtractedPredicate copy;
+    copy.table_col_idx = table_col_idx;
+    if (canonical_lhs != nullptr) {
+      copy.canonical_lhs = canonical_lhs->Clone();
+    }
+    copy.is_prefix_like = is_prefix_like;
+    copy.op = op;
+    if (bound_expr != nullptr) {
+      copy.bound_expr = bound_expr->Clone();
+    }
+    if (like_upper_expr.has_value() && *like_upper_expr != nullptr) {
+      copy.like_upper_expr = (*like_upper_expr)->Clone();
+    }
+    copy.exact_consumable = exact_consumable;
+    return copy;
+  }
 };
 
+// Extracts a plain-column predicate (`col <op> invariant_bound` or `col LIKE
+// 'prefix%'`) for legacy plain-B-Tree callers (`inlj_selection.cpp`).
 [[nodiscard]] std::optional<ExtractedPredicate> TryExtractColPredicate(
+    const BoundExpr& expr, const LogicalGet& get);
+
+// Generalized extractor matching both plain column refs AND deterministic
+// single-table expressions (`CanonicalizeExprForIndexMatch(lhs) <op> bound`).
+[[nodiscard]] std::optional<ExtractedPredicate> TryExtractKeyPredicate(
     const BoundExpr& expr, const LogicalGet& get);
 
 struct SingleRangeExtraction {

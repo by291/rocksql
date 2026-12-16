@@ -104,11 +104,7 @@ PhysicalIndexScan::PhysicalIndexScan(
     idx_is_desc_.reserve(idx.key_columns.size());
 
     for (const IndexColumnDef& kc : idx.key_columns) {
-      if (kc.col_idx < table_->columns.size()) {
-        idx_types_.push_back(table_->columns[kc.col_idx].type);
-      } else {
-        idx_types_.push_back(LogicalType{TypeId::INVALID});
-      }
+      idx_types_.push_back(kc.KeyType(*table_));
       idx_is_desc_.push_back(kc.is_desc);
     }
 
@@ -119,7 +115,8 @@ PhysicalIndexScan::PhysicalIndexScan(
       for (uint32_t col_idx : projected_col_indices_) {
         bool found = false;
         for (size_t k = 0; k < idx.key_columns.size(); ++k) {
-          if (idx.key_columns[k].col_idx == col_idx) {
+          if (!idx.key_columns[k].is_expression &&
+              idx.key_columns[k].col_idx == col_idx) {
             covering_slots_.push_back(CoveringSlot{true, k});
             found = true;
             break;

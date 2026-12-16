@@ -200,7 +200,7 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
       }
     }
     for (const IndexCatalogEntry& idx : get.table->indexes) {
-      if (!idx.IsBtree() || idx.created_commit_ts > ctx.snapshot_read_ts) {
+      if (!idx.IsPlainBtree() || idx.created_commit_ts > ctx.snapshot_read_ts) {
         continue;
       }
       if (check_full_index(idx)) {
@@ -398,7 +398,7 @@ bool CanIndexAbsorbInList(
 
   // Check every snapshot-visible secondary index.
   for (const IndexCatalogEntry& idx : get.table->indexes) {
-    if (!idx.IsBtree() || idx.created_commit_ts > ctx.snapshot_read_ts ||
+    if (!idx.IsPlainBtree() || idx.created_commit_ts > ctx.snapshot_read_ts ||
         idx.key_columns.empty()) {
       continue;
     }

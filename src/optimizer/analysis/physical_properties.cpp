@@ -863,7 +863,7 @@ PhysicalProperties DeriveIndexScanProperties(
     if (idx.is_unique && index_key_count > 1) {
       bool all_catalog_not_null = true;
       for (const IndexColumnDef& kc : idx.key_columns) {
-        if (kc.col_idx >= table.columns.size() ||
+        if (kc.is_expression || kc.col_idx >= table.columns.size() ||
             table.columns[kc.col_idx].nullable) {
           all_catalog_not_null = false;
           break;
@@ -891,6 +891,9 @@ PhysicalProperties DeriveIndexScanProperties(
           const IndexScanRange& rng = spec.ranges[0];
           for (size_t i = 0;
                i < rng.eq_prefix_exprs.size() && i < index_key_count; ++i) {
+            if (idx.key_columns[i].is_expression) {
+              continue;
+            }
             if (const auto it = col_to_binding.find(idx.key_columns[i].col_idx);
                 it != col_to_binding.end()) {
               props.constant_bindings.insert(it->second);
@@ -899,7 +902,8 @@ PhysicalProperties DeriveIndexScanProperties(
           }
           if ((rng.range_low.has_value() || rng.range_high.has_value() ||
                rng.exclude_range_col_nulls) &&
-              rng.eq_prefix_exprs.size() < index_key_count) {
+              rng.eq_prefix_exprs.size() < index_key_count &&
+              !idx.key_columns[rng.eq_prefix_exprs.size()].is_expression) {
             const uint32_t rcol =
                 idx.key_columns[rng.eq_prefix_exprs.size()].col_idx;
             if (const auto it = col_to_binding.find(rcol);
@@ -915,8 +919,14 @@ PhysicalProperties DeriveIndexScanProperties(
     ankerl::unordered_dense::set<uint32_t> seen_cols;
     key_cols.reserve(index_key_count + table.pk_col_indices.size());
     for (const IndexColumnDef& kc : idx.key_columns) {
-      key_cols.push_back(KeyColMeta{kc.col_idx, kc.is_desc});
-      seen_cols.insert(kc.col_idx);
+      if (kc.is_expression) {
+        // Expression keys do not correspond to any base-table ColumnBinding;
+        // use `UINT32_MAX` so `col_to_binding.find` never aliases column 0.
+        key_cols.push_back(KeyColMeta{UINT32_MAX, kc.is_desc});
+      } else {
+        key_cols.push_back(KeyColMeta{kc.col_idx, kc.is_desc});
+        seen_cols.insert(kc.col_idx);
+      }
     }
 
     // Non-unique secondary indexes always append user PK columns in ascending

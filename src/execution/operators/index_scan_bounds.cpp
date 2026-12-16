@@ -664,7 +664,9 @@ void ApplyRuntimeFiltersToRangesShared(
   } else {
     key_cols.reserve(spec.index->key_columns.size());
     for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
+      // Expression keys do not map directly to a base table column; use a
+      // sentinel so single-column Runtime Filters never mis-prune them.
+      key_cols.push_back(kc.is_expression ? UINT32_MAX : kc.col_idx);
     }
   }
 
@@ -991,7 +993,7 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
       return true;
     }
     for (const IndexColumnDef& kc : spec.index->key_columns) {
-      if (kc.col_idx >= table.columns.size() ||
+      if (kc.is_expression || kc.col_idx >= table.columns.size() ||
           table.columns[kc.col_idx].nullable) {
         return false;
       }

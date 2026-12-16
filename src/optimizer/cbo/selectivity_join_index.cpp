@@ -255,7 +255,7 @@ void ApplyIndexSpecPinnedConstantsT(
   if (spec.index.has_value()) {
     key_cols.reserve(spec.index->key_columns.size());
     for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
+      key_cols.push_back(kc.is_expression ? UINT32_MAX : kc.col_idx);
     }
   } else {
     key_cols = table.pk_col_indices;

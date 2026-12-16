@@ -433,7 +433,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     candidates.emplace_back(std::nullopt);
   }
   for (const IndexCatalogEntry& idx : table->indexes) {
-    if (!idx.IsBtree() ||
+    if (!idx.IsPlainBtree() ||
         idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
       continue;
     }

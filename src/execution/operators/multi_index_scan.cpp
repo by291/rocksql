@@ -489,7 +489,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
         idx_types.reserve(spec.index->key_columns.size());
         idx_is_desc.reserve(spec.index->key_columns.size());
         for (const IndexColumnDef& kc : spec.index->key_columns) {
-          idx_types.push_back(table_->columns[kc.col_idx].type);
+          idx_types.push_back(kc.KeyType(*table_));
           idx_is_desc.push_back(kc.is_desc);
         }
       }

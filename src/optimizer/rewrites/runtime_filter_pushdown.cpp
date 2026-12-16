@@ -687,7 +687,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
 
             uint32_t inner_tbl_col = UINT32_MAX;
             if (inner_scan.spec.index.has_value()) {
-              if (k < inner_scan.spec.index->key_columns.size()) {
+              if (k < inner_scan.spec.index->key_columns.size() &&
+                  !inner_scan.spec.index->key_columns[k].is_expression) {
                 inner_tbl_col = inner_scan.spec.index->key_columns[k].col_idx;
               }
             } else if (k < inner_scan.table->pk_col_indices.size()) {

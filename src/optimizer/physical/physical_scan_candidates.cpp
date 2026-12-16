@@ -21,7 +21,10 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/expr_canonicalizer.hpp"
+#include "binder/predicate_implication.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -830,6 +833,297 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   return best_plan;
 }
 
+// Localized expression `ORDER BY` sort-elision candidate builder for
+// single-table `LogicalSort([LogicalProjection]([LogicalFilter](LogicalGet)))`.
+// Matches canonicalized sort-key expressions against snapshot-visible
+// expression B-Tree indexes (including partial indexes whose predicate is
+// implied by the leaf filter), keeping core `OrderKey` strictly
+// `ColumnBinding`-only.
+Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
+    const LogicalSort& sort, std::optional<double> enclosing_limit_rows,
+    const LowerContext& lctx) {
+  if (!lctx.opt_ctx.config.toggles.enable_indexscan ||
+      sort.order_by.empty() || sort.children.size() != 1 ||
+      sort.children[0] == nullptr || !lctx.opt_ctx.catalog) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  const LogicalPlanNode* cur = sort.children[0].get();
+  const LogicalProjection* inner_proj = nullptr;
+  const LogicalFilter* leaf_filter = nullptr;
+  const LogicalGet* get = nullptr;
+
+  if (cur->kind == LogicalPlanKind::PROJECTION) {
+    inner_proj = static_cast<const LogicalProjection*>(cur);
+    if (inner_proj->children.size() != 1 || inner_proj->children[0] == nullptr) {
+      return std::optional<LoweredPlan>{std::nullopt};
+    }
+    cur = inner_proj->children[0].get();
+  }
+  if (cur->kind == LogicalPlanKind::FILTER) {
+    leaf_filter = static_cast<const LogicalFilter*>(cur);
+    if (leaf_filter->children.size() != 1 ||
+        leaf_filter->children[0] == nullptr) {
+      return std::optional<LoweredPlan>{std::nullopt};
+    }
+    cur = leaf_filter->children[0].get();
+  }
+  if (cur->kind != LogicalPlanKind::GET) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+  get = static_cast<const LogicalGet*>(cur);
+  if (get->table == nullptr) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  // Resolve each `ORDER BY` item through `inner_proj` (if any) back to a
+  // base-table `BoundExpr` on `get`. Require at least one non-column
+  // expression key (plain-column sorts already use standard `OrderSpec`).
+  struct ResolvedSortItem {
+    const BoundExpr* raw_expr = nullptr;
+    std::unique_ptr<BoundExpr> canonical_expr;
+    bool is_plain_col = false;
+    uint32_t plain_col_idx = 0;
+    bool is_desc = false;
+    bool nulls_first = false;
+  };
+  std::vector<ResolvedSortItem> sort_items;
+  sort_items.reserve(sort.order_by.size());
+  bool any_expr_key = false;
+
+  for (const BoundOrderByItem& ob : sort.order_by) {
+    if (ob.expr == nullptr) {
+      return std::optional<LoweredPlan>{std::nullopt};
+    }
+    const BoundExpr* resolved = ob.expr.get();
+    if (inner_proj != nullptr && resolved->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*resolved);
+      bool mapped = false;
+      for (size_t p = 0;
+           p < inner_proj->bindings.size() && p < inner_proj->expressions.size();
+           ++p) {
+        if (inner_proj->bindings[p] == ref.binding &&
+            inner_proj->expressions[p] != nullptr) {
+          resolved = inner_proj->expressions[p].get();
+          mapped = true;
+          break;
+        }
+      }
+      if (!mapped) {
+        return std::optional<LoweredPlan>{std::nullopt};
+      }
+    }
+
+    ResolvedSortItem item;
+    item.raw_expr = resolved;
+    item.is_desc = ob.is_desc;
+    item.nulls_first = ob.nulls_first;
+    if (resolved->kind == BoundExprKind::COLUMN_REF) {
+      const auto& cref = static_cast<const BoundColumnRefExpr&>(*resolved);
+      if (!cref.binding.IsValid() ||
+          cref.binding.table_index != get->table_index) {
+        return std::optional<LoweredPlan>{std::nullopt};
+      }
+      item.is_plain_col = true;
+      item.plain_col_idx = cref.binding.column_index;
+    } else {
+      any_expr_key = true;
+      item.canonical_expr = CanonicalizeExprForIndexMatch(*resolved);
+    }
+    sort_items.push_back(std::move(item));
+  }
+
+  if (!any_expr_key) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  const BoundExpr* filter_pred =
+      (leaf_filter != nullptr) ? leaf_filter->predicate.get() : nullptr;
+
+  std::optional<LoweredPlan> best_plan;
+  double best_cost = std::numeric_limits<double>::infinity();
+  std::optional<SlotMap> get_slots;
+
+  for (const IndexCatalogEntry& idx : get->table->indexes) {
+    if (!idx.IsBtree() || !idx.HasExpressions() ||
+        idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
+      continue;
+    }
+
+    // `BuildIndexCandidateForOrder` validates partial-index predicate
+    // implication and extracts any tight filter bounds for `idx`.
+    auto base_cand = BuildIndexCandidateForOrder(
+        *get, filter_pred, idx, ScanDirection::FORWARD, std::nullopt,
+        lctx.opt_ctx.catalog, lctx.opt_ctx.config.cost,
+        SelectivityConfigFrom(lctx.opt_ctx));
+    if (!base_cand.has_value() || base_cand->spec.ranges.size() != 1) {
+      continue;
+    }
+
+    const size_t eq_prefix_len =
+        base_cand->spec.ranges[0].eq_prefix_exprs.size();
+    if (eq_prefix_len + sort_items.size() > idx.key_columns.size()) {
+      continue;
+    }
+
+    // Multi-column unique indexes split NULL-containing entries into `0x00`
+    // and non-NULL entries into `0x01`, which can interleave leading keys
+    // unless all keys are constrained. Conservatively skip multi-col unique
+    // expression indexes for sort elision unless full prefix is matched.
+    if (idx.is_unique && idx.key_columns.size() > 1) {
+      continue;
+    }
+
+    // Pre-bind and canonicalize the candidate index's expression keys at
+    // `[eq_prefix_len .. eq_prefix_len + sort_items.size() - 1]`.
+    bool key_match = true;
+    for (size_t k = 0; k < sort_items.size(); ++k) {
+      const IndexColumnDef& kc = idx.key_columns[eq_prefix_len + k];
+      const ResolvedSortItem& si = sort_items[k];
+      if (!kc.is_expression) {
+        if (!si.is_plain_col || si.plain_col_idx != kc.col_idx) {
+          key_match = false;
+          break;
+        }
+      } else {
+        if (si.is_plain_col || si.canonical_expr == nullptr) {
+          key_match = false;
+          break;
+        }
+        auto idx_key_res = Binder::BindTableIndexExprSql(
+            *get->table, get->table_index, kc.expr_sql, lctx.opt_ctx.catalog,
+            /*require_boolean=*/false);
+        if (!idx_key_res.ok()) {
+          key_match = false;
+          break;
+        }
+        std::unique_ptr<BoundExpr> canon_idx_key =
+            CanonicalizeExprForIndexMatch(*idx_key_res.value());
+        if (!BoundExprEquals(*si.canonical_expr, *canon_idx_key)) {
+          key_match = false;
+          break;
+        }
+      }
+    }
+    if (!key_match) {
+      continue;
+    }
+
+    const bool is_single_col_unique =
+        idx.is_unique && idx.key_columns.size() == 1;
+    std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
+    if (is_single_col_unique) {
+      variants.emplace_back(ScanDirection::FORWARD, false);
+      variants.emplace_back(ScanDirection::BACKWARD, false);
+      variants.emplace_back(ScanDirection::FORWARD, true);
+      variants.emplace_back(ScanDirection::BACKWARD, true);
+    } else {
+      variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
+      variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
+    }
+
+    for (const auto& [dir, unf] : variants) {
+      const bool is_backward = (dir == ScanDirection::BACKWARD);
+      bool dir_ok = true;
+      for (size_t k = 0; k < sort_items.size(); ++k) {
+        const IndexColumnDef& kc = idx.key_columns[eq_prefix_len + k];
+        const ResolvedSortItem& si = sort_items[k];
+        const bool eff_is_desc = kc.is_desc ^ is_backward;
+        bool eff_nulls_first = eff_is_desc;
+        if (is_single_col_unique && eq_prefix_len + k == 0 && unf.has_value()) {
+          eff_nulls_first = *unf;
+        }
+        if (eff_is_desc != si.is_desc || eff_nulls_first != si.nulls_first) {
+          dir_ok = false;
+          break;
+        }
+      }
+      if (!dir_ok) {
+        continue;
+      }
+
+      base_cand->spec.scan_direction = dir;
+      base_cand->spec.unique_nulls_first = unf;
+
+      auto phys_spec_res = LowerIndexScanSpec(base_cand->spec, SlotMap{}, lctx);
+      if (!phys_spec_res.ok()) {
+        return phys_spec_res.status();
+      }
+
+      auto cand_scan = std::make_unique<PhysicalIndexScanNode>(
+          get->table, std::move(phys_spec_res).value(),
+          get->projected_col_indices, get->schema);
+      cand_scan->preserve_order = true;
+      std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
+      PhysicalProperties cand_props = DeriveIndexScanProperties(
+          *get->table, base_cand->spec, get->projected_col_indices,
+          get->bindings);
+      if (filter_pred != nullptr) {
+        cand_props = PropagateFilterProperties(cand_props, filter_pred);
+      }
+
+      const LogicalProperties* scan_lp =
+          (leaf_filter == nullptr)
+              ? LookupLogicalProps(*get, lctx)
+              : (base_cand->residual_predicate == nullptr
+                     ? LookupLogicalProps(*leaf_filter, lctx)
+                     : nullptr);
+      AnnotateNodeCost(cand_node.get(), lctx, scan_lp);
+
+      if (base_cand->residual_predicate != nullptr) {
+        if (!get_slots.has_value()) {
+          auto slots_res = BuildSlotMap(get->bindings, "LogicalFilter");
+          if (!slots_res.ok()) {
+            return slots_res.status();
+          }
+          get_slots = std::move(slots_res).value();
+        }
+        auto res_pred_res = LowerBoundExprToPhysical(
+            base_cand->residual_predicate.get(), *get_slots, lctx);
+        if (!res_pred_res.ok()) {
+          return res_pred_res.status();
+        }
+        auto res_filter = std::make_unique<PhysicalFilterNode>(
+            std::move(res_pred_res).value(), leaf_filter->schema,
+            std::move(cand_node));
+        AnnotateNodeCost(res_filter.get(), lctx,
+                         LookupLogicalProps(*leaf_filter, lctx));
+        cand_node = std::move(res_filter);
+      }
+
+      if (inner_proj != nullptr) {
+        auto proj_slots_res =
+            BuildSlotMap(inner_proj->children[0]->bindings, "LogicalProjection");
+        if (!proj_slots_res.ok()) {
+          return proj_slots_res.status();
+        }
+        auto exprs_res = LowerBoundExprListToPhysical(
+            inner_proj->expressions, proj_slots_res.value(), lctx);
+        if (!exprs_res.ok()) {
+          return exprs_res.status();
+        }
+        cand_props = PropagateProjectionProperties(cand_props, *inner_proj);
+        auto proj_node = std::make_unique<PhysicalProjectionNode>(
+            std::move(exprs_res).value(), inner_proj->schema,
+            std::move(cand_node));
+        AnnotateNodeCost(proj_node.get(), lctx,
+                         LookupLogicalProps(*inner_proj, lctx));
+        cand_node = std::move(proj_node);
+      }
+
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *cand_node, /*satisfies_order=*/true, enclosing_limit_rows, lctx);
+      if (cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_plan = LoweredPlan{std::move(cand_node), std::move(cand_props)};
+      }
+      break;
+    }
+  }
+
+  return best_plan;
+}
+
 Result<LoweredPlan> LowerSortNode(const LogicalSort& sort,
                                   std::optional<double> enclosing_limit_rows,
                                   const LowerContext& lctx) {
@@ -896,7 +1190,25 @@ Result<LoweredPlan> LowerSortNode(const LogicalSort& sort,
   phys = std::make_unique<PhysicalSortNode>(std::move(order_by_res).value(),
                                             std::move(child.value().node));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(sort, lctx));
-  return LoweredPlan{std::move(phys), std::move(out_props)};
+  LoweredPlan sort_plan{std::move(phys), std::move(out_props)};
+
+  // Compete localized expression `ORDER BY` sort-elided `IndexScan` against
+  // the standard `Sort` plan using unified CBO pricing.
+  auto expr_ord_res =
+      TryBuildExprOrderIndexScanPlan(sort, enclosing_limit_rows, lctx);
+  if (!expr_ord_res.ok()) {
+    return expr_ord_res.status();
+  }
+  if (expr_ord_res.value().has_value() && expr_ord_res.value()->node != nullptr &&
+      sort_plan.node != nullptr) {
+    const double elided_cost = ComputeEffectiveOrderedCost(
+        *expr_ord_res.value()->node, /*satisfies_order=*/true,
+        enclosing_limit_rows, lctx);
+    if (elided_cost < sort_plan.node->estimated_cost) {
+      return std::move(*expr_ord_res.value());
+    }
+  }
+  return sort_plan;
 }
 
 Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
@@ -1066,6 +1378,53 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
         return LoweredPlan{std::move(lim_node), std::move(lim_props)};
       }
 
+      // Otherwise compete localized expression `ORDER BY` sort-elided streaming
+      // `PhysicalLimitNode` against `PhysicalTopNNode` below.
+      auto expr_ord_res =
+          TryBuildExprOrderIndexScanPlan(*fused_sort, child_limit_rows, lctx);
+      if (!expr_ord_res.ok()) {
+        return expr_ord_res.status();
+      }
+      std::optional<LoweredPlan> expr_elided_limit_plan;
+      if (expr_ord_res.value().has_value() &&
+          expr_ord_res.value()->node != nullptr) {
+        std::unique_ptr<PhysicalPlanNode> elided_child =
+            std::move(expr_ord_res.value()->node);
+        PhysicalProperties elided_props =
+            std::move(expr_ord_res.value()->props);
+        if (strip_proj != nullptr) {
+          auto slots_res =
+              BuildSlotMap(fused_sort->bindings, "LogicalProjection");
+          if (!slots_res.ok()) {
+            return slots_res.status();
+          }
+          auto exprs_res = LowerBoundExprListToPhysical(
+              strip_proj->expressions, slots_res.value(), lctx);
+          if (!exprs_res.ok()) {
+            return exprs_res.status();
+          }
+          elided_props =
+              PropagateProjectionProperties(elided_props, *strip_proj);
+          auto proj_node = std::make_unique<PhysicalProjectionNode>(
+              std::move(exprs_res).value(), strip_proj->schema,
+              std::move(elided_child));
+          AnnotateNodeCost(proj_node.get(), lctx,
+                           LookupLogicalProps(*strip_proj, lctx));
+          elided_child = std::move(proj_node);
+        }
+        auto lim_node = std::make_unique<PhysicalLimitNode>(
+            limit_expr ? limit_expr->Clone() : nullptr,
+            offset_expr ? offset_expr->Clone() : nullptr,
+            std::move(elided_child));
+        if (small_batch_cap > 0 && !lim_node->children.empty()) {
+          PropagateSmallLimitBatchCap(lim_node->children[0].get(),
+                                      small_batch_cap);
+        }
+        AnnotateNodeCost(lim_node.get(), lctx, LookupLogicalProps(lim, lctx));
+        expr_elided_limit_plan =
+            LoweredPlan{std::move(lim_node), std::move(elided_props)};
+      }
+
       // Otherwise fuse `Limit + Sort` into bounded `PhysicalTopNNode`,
       // pulling any hidden-sort-column `StripProjection` above `TopN`!
       auto sort_slots_res =
@@ -1136,6 +1495,14 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
         AnnotateNodeCost(proj_node.get(), lctx, LookupLogicalProps(lim, lctx));
         standard_plan =
             LoweredPlan{std::move(proj_node), std::move(proj_props)};
+      }
+
+      if (expr_elided_limit_plan.has_value() &&
+          expr_elided_limit_plan->node != nullptr &&
+          standard_plan.node != nullptr &&
+          expr_elided_limit_plan->node->estimated_cost <
+              standard_plan.node->estimated_cost) {
+        standard_plan = std::move(*expr_elided_limit_plan);
       }
 
       // 3-way CBO hybrid competition: compete `PhysicalVectorIndexScanNode`
