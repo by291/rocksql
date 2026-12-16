@@ -509,7 +509,9 @@ Result<GraphSegment> GraphSegmentBuilder::Build(
   //    `(logical_pk, create_ts, delete_ts)` order so immutable segments serve
   //    `FindLiveEdgeByPk` / `ForEachEdgeByPk` via zero-hash binary search.
   //    RocksDB `cf_data` scans arrive already PK-sorted, so check `is_sorted`
-  //    first to skip O(E log E) sorting on the common snapshot-build path.
+  //    first; when unsorted, sort lightweight `uint32_t` indices instead of
+  //    moving `GraphEdgeInput` structs.
+  const uint32_t num_edges = static_cast<uint32_t>(edges_.size());
   auto edge_pk_order = [](const GraphEdgeInput& a,
                           const GraphEdgeInput& b) noexcept {
     const int pk_cmp = a.logical_pk.compare(b.logical_pk);
@@ -521,9 +523,20 @@ Result<GraphSegment> GraphSegmentBuilder::Build(
     }
     return a.delete_ts < b.delete_ts;
   };
+  std::vector<uint32_t> pk_order;
   if (!std::is_sorted(edges_.begin(), edges_.end(), edge_pk_order)) {
-    std::sort(edges_.begin(), edges_.end(), edge_pk_order);
+    pk_order.resize(num_edges);
+    for (uint32_t i = 0; i < num_edges; ++i) {
+      pk_order[i] = i;
+    }
+    std::sort(pk_order.begin(), pk_order.end(),
+              [&](uint32_t a, uint32_t b) noexcept {
+                return edge_pk_order(edges_[a], edges_[b]);
+              });
   }
+  auto edge_at = [&](uint32_t eid) noexcept -> const GraphEdgeInput& {
+    return pk_order.empty() ? edges_[eid] : edges_[pk_order[eid]];
+  };
 
   // 1. Collect all unique endpoint keys & non-NULL labels and build canonical
   //    sorted immutable dictionaries (`vid = 0 .. N-1`, `label_id = 1 .. L`).
@@ -559,7 +572,6 @@ Result<GraphSegment> GraphSegmentBuilder::Build(
   GraphLabelDict label_dict = std::move(label_dict_res.value());
 
   const uint32_t num_nodes = node_dict.size();
-  const uint32_t num_edges = static_cast<uint32_t>(edges_.size());
 
   // 2. Resolve `(src_vid, dst_vid, label_id)` per edge and count degrees.
   struct ResolvedEdge {
@@ -572,7 +584,7 @@ Result<GraphSegment> GraphSegmentBuilder::Build(
   std::vector<uint64_t> in_deg(schema_.directed ? num_nodes : 0u, 0u);
 
   for (uint32_t eid = 0; eid < num_edges; ++eid) {
-    const auto& e = edges_[eid];
+    const auto& e = edge_at(eid);
     const GraphVid u = *node_dict.Find(e.src.AsView());
     const GraphVid v = *node_dict.Find(e.dst.AsView());
     GraphLabelId lid = kNullGraphLabelId;
@@ -678,7 +690,7 @@ Result<GraphSegment> GraphSegmentBuilder::Build(
   parts.pk_arena.reserve(total_pk_bytes);
 
   for (uint32_t eid = 0; eid < num_edges; ++eid) {
-    const auto& e = edges_[eid];
+    const auto& e = edge_at(eid);
     const auto [u, v, lid] = resolved[eid];
 
     const uint64_t pos_out = out_cursor[u]++;
