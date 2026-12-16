@@ -223,6 +223,7 @@ size_t CountWorkTableRefs(const BoundTableRef* ref, uint64_t cte_id) noexcept {
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::JSON_TABLE:
     case BoundTableRefKind::CTE_SCAN:
       return 0;
   }
@@ -591,6 +592,18 @@ void CollectFromLockLeaves(const BoundTableRef& ref,
       const std::string fn_label =
           (tf.func != nullptr) ? std::string(tf.func->name) : std::string{};
       std::string eff = !tf.alias.empty() ? tf.alias : fn_label;
+      out->push_back(FromLockLeaf{
+          std::move(eff),
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
+      std::string eff = !jt.alias.empty() ? jt.alias : std::string("json_table");
       out->push_back(FromLockLeaf{
           std::move(eff),
           /*is_base_table=*/false,

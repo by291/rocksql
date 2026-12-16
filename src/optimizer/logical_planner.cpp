@@ -124,6 +124,28 @@ void CountCteRefsInTableRef(const BoundTableRef* ref, bool in_subquery,
       }
       return;
     }
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(*ref);
+      CountCteRefsInExpr(jt.context_expr.get(), in_subquery, out);
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        CountCteRefsInExpr(p.expr.get(), in_subquery, out);
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          CountCteRefsInExpr(col.on_empty_expr.get(), in_subquery, out);
+          CountCteRefsInExpr(col.on_error_expr.get(), in_subquery, out);
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      return;
+    }
     case BoundTableRefKind::BASE_TABLE:
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::WORK_TABLE:
@@ -642,6 +664,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
                                               std::move(out_schema), tbl_idx,
                                               std::vector<uint8_t>{},
                                               tf.with_ordinality);
+  }
+
+  if (ref.kind == BoundTableRefKind::JSON_TABLE) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "JSON_TABLE logical planner lowering not yet implemented");
   }
 
   return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,

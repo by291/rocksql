@@ -600,6 +600,33 @@ void CollectViewTableRefDeps(
       }
       return;
     }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(*ref);
+      CollectViewExprDeps(jt.context_expr.get(), view_state, out_cols,
+                          out_type_ids);
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        CollectViewExprDeps(p.expr.get(), view_state, out_cols, out_type_ids);
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          binder_detail::CollectTypeOidsFromType(col.type, out_type_ids);
+          CollectViewExprDeps(col.on_empty_expr.get(), view_state, out_cols,
+                              out_type_ids);
+          CollectViewExprDeps(col.on_error_expr.get(), view_state, out_cols,
+                              out_type_ids);
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      return;
+    }
   }
 }
 

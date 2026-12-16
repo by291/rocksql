@@ -329,6 +329,29 @@ void CollectTablesInTableRef(const BoundTableRef* ref, TableCollectSink* out) {
       }
       return;
     }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(*ref);
+      CollectTablesInExpr(jt.context_expr.get(), out);
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        CollectTablesInExpr(p.expr.get(), out);
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          CollectTablesInExpr(col.on_empty_expr.get(), out);
+          CollectTablesInExpr(col.on_error_expr.get(), out);
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      return;
+    }
   }
 }
 

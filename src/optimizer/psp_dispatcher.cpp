@@ -169,6 +169,7 @@ void CollectScopeBaseTables(const BoundTableRef* ref, ScopeContext* scope) {
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::JSON_TABLE:
     case BoundTableRefKind::CTE_SCAN:
     case BoundTableRefKind::WORK_TABLE:
       break;
@@ -576,6 +577,32 @@ void AnalyzeTableRefTree(const BoundTableRef* ref, const ScopeContext& scope,
         ScanExprForNestedSubqueries(arg.get(), catalog, snapshot_read_ts,
                                     out_candidates);
       }
+      break;
+    }
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(*ref);
+      ScanExprForNestedSubqueries(jt.context_expr.get(), catalog,
+                                  snapshot_read_ts, out_candidates);
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        ScanExprForNestedSubqueries(p.expr.get(), catalog, snapshot_read_ts,
+                                    out_candidates);
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          ScanExprForNestedSubqueries(col.on_empty_expr.get(), catalog,
+                                      snapshot_read_ts, out_candidates);
+          ScanExprForNestedSubqueries(col.on_error_expr.get(), catalog,
+                                      snapshot_read_ts, out_candidates);
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
       break;
     }
     case BoundTableRefKind::BASE_TABLE:

@@ -304,6 +304,7 @@ enum class BoundTableRefKind {
   VIRTUAL_TABLE,
   JOIN,
   TABLE_FUNC,
+  JSON_TABLE,
   CTE_SCAN,
   WORK_TABLE
 };
@@ -458,6 +459,103 @@ struct BoundTableFuncRef : BoundTableRef {
         lateral_outer_bindings(std::move(lateral_bindings)),
         referenced_table_ids(std::move(ref_table_ids)),
         with_ordinality(ordinality) {}
+};
+
+// Bound leaf column definition inside one scan level of `JSON_TABLE`.
+struct BoundJsonTableColumn {
+  JsonTableColKind kind = JsonTableColKind::REGULAR;
+  std::string name;
+  LogicalType type{TypeId::INVALID};
+  size_t output_col_idx = 0;   // 0-based index in flattened output schema
+  std::string path_canonical;  // empty only for `ORDINALITY`
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  JsonWrapperKind wrapper = JsonWrapperKind::NONE;
+  JsonQuotesKind quotes = JsonQuotesKind::KEEP;
+  JsonBehaviorKind on_empty = JsonBehaviorKind::UNSPEC;
+  std::unique_ptr<BoundExpr> on_empty_expr;
+  JsonBehaviorKind on_error = JsonBehaviorKind::UNSPEC;
+  std::unique_ptr<BoundExpr> on_error_expr;
+
+  [[nodiscard]] BoundJsonTableColumn Clone() const {
+    return BoundJsonTableColumn{
+        .kind = kind,
+        .name = name,
+        .type = type,
+        .output_col_idx = output_col_idx,
+        .path_canonical = path_canonical,
+        .format = format,
+        .wrapper = wrapper,
+        .quotes = quotes,
+        .on_empty = on_empty,
+        .on_empty_expr = on_empty_expr ? on_empty_expr->Clone() : nullptr,
+        .on_error = on_error,
+        .on_error_expr = on_error_expr ? on_error_expr->Clone() : nullptr,
+    };
+  }
+};
+
+// Recursive scan-level plan tree for `JSON_TABLE` (root path + `NESTED PATH`
+// child branches). Parent-child relationship has `LEFT OUTER` semantics and
+// sibling `nested_children` have `UNION` semantics per PostgreSQL 17/18.
+struct BoundJsonTablePlanNode {
+  std::string path_canonical;
+  std::string path_name;
+  std::vector<BoundJsonTableColumn> columns;
+  std::vector<std::unique_ptr<BoundJsonTablePlanNode>> nested_children;
+
+  [[nodiscard]] std::unique_ptr<BoundJsonTablePlanNode> Clone() const {
+    auto out = std::make_unique<BoundJsonTablePlanNode>();
+    out->path_canonical = path_canonical;
+    out->path_name = path_name;
+    out->columns.reserve(columns.size());
+    for (const BoundJsonTableColumn& col : columns) {
+      out->columns.push_back(col.Clone());
+    }
+    out->nested_children.reserve(nested_children.size());
+    for (const auto& child : nested_children) {
+      out->nested_children.push_back(child ? child->Clone() : nullptr);
+    }
+    return out;
+  }
+};
+
+// Bound SQL/JSON `FROM [LATERAL] JSON_TABLE(...)` relation.
+// Implicitly `LATERAL` whenever preceding sibling `FROM` relations are in scope:
+// when `is_lateral == true`, `context_expr`, `passing`, and column `DEFAULT`
+// expressions reference sibling `FROM` columns at `outer_depth == 1`
+// (`lateral_outer_bindings`) and enclosing queries at `outer_depth >= 2`.
+struct BoundJsonTableRef : BoundTableRef {
+  std::unique_ptr<BoundExpr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::vector<BoundJsonPassingArg> passing;
+  std::unique_ptr<BoundJsonTablePlanNode> root_plan;
+  JsonBehaviorKind on_error = JsonBehaviorKind::EMPTY_ARRAY;
+  std::string alias;
+  std::vector<TableFuncColumn> columns;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  bool is_lateral = false;
+  std::vector<ColumnBinding> lateral_outer_bindings;
+
+  BoundJsonTableRef(std::unique_ptr<BoundExpr> ctx_expr,
+                    JsonFormatKind ctx_format,
+                    std::vector<BoundJsonPassingArg> pass_args,
+                    std::unique_ptr<BoundJsonTablePlanNode> plan,
+                    JsonBehaviorKind top_on_error, std::string tbl_alias,
+                    std::vector<TableFuncColumn> out_columns,
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                    bool lateral = false,
+                    std::vector<ColumnBinding> lateral_bindings = {})
+      : BoundTableRef(BoundTableRefKind::JSON_TABLE),
+        context_expr(std::move(ctx_expr)),
+        context_format(ctx_format),
+        passing(std::move(pass_args)),
+        root_plan(std::move(plan)),
+        on_error(top_on_error),
+        alias(std::move(tbl_alias)),
+        columns(std::move(out_columns)),
+        table_index(tbl_idx),
+        is_lateral(lateral),
+        lateral_outer_bindings(std::move(lateral_bindings)) {}
 };
 
 // Reference to a bound CTE (`WITH name AS (...)`) inside a `FROM` tree.

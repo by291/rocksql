@@ -419,6 +419,7 @@ bool TableRefHasTableFunc(const BoundTableRef* ref) noexcept {
   }
   switch (ref->kind) {
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::JSON_TABLE:
       return true;
     case BoundTableRefKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryTableRef&>(*ref);

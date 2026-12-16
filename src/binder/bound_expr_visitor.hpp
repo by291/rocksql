@@ -461,6 +461,7 @@ bool ForEachChildTableRef(const BoundTableRef& ref, Fn&& fn) {
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::JSON_TABLE:
     case BoundTableRefKind::CTE_SCAN:
     case BoundTableRefKind::WORK_TABLE:
       return true;
@@ -490,6 +491,7 @@ bool ForEachChildTableRefMut(BoundTableRef& ref, Fn&& fn) {
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::JSON_TABLE:
     case BoundTableRefKind::CTE_SCAN:
     case BoundTableRefKind::WORK_TABLE:
       return true;
@@ -574,6 +576,44 @@ bool VisitBoundTableRefAtDepth(const BoundTableRef& ref, uint32_t depth,
       }
       return true;
     }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
+      const uint32_t arg_depth = jt.is_lateral ? (depth + 1) : depth;
+      if (jt.context_expr != nullptr &&
+          !detail::InvokeDepthBool(fn, *jt.context_expr, arg_depth)) {
+        return false;
+      }
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        if (p.expr != nullptr &&
+            !detail::InvokeDepthBool(fn, *p.expr, arg_depth)) {
+          return false;
+        }
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> bool {
+        if (plan == nullptr) {
+          return true;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          if (col.on_empty_expr != nullptr &&
+              !detail::InvokeDepthBool(fn, *col.on_empty_expr, arg_depth)) {
+            return false;
+          }
+          if (col.on_error_expr != nullptr &&
+              !detail::InvokeDepthBool(fn, *col.on_error_expr, arg_depth)) {
+            return false;
+          }
+        }
+        for (const auto& child : plan->nested_children) {
+          if (!self(self, child.get())) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return walk_plan(walk_plan, jt.root_plan.get());
+    }
   }
 
   return true;
@@ -625,6 +665,43 @@ bool VisitBoundTableRefAtDepthMut(BoundTableRef& ref, uint32_t depth,
         }
       }
       return true;
+    }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      auto& jt = static_cast<BoundJsonTableRef&>(ref);
+      const uint32_t arg_depth = jt.is_lateral ? (depth + 1) : depth;
+      if (jt.context_expr != nullptr &&
+          !detail::InvokeDepthBool(fn, jt.context_expr, arg_depth)) {
+        return false;
+      }
+      for (BoundJsonPassingArg& p : jt.passing) {
+        if (p.expr != nullptr &&
+            !detail::InvokeDepthBool(fn, p.expr, arg_depth)) {
+          return false;
+        }
+      }
+      auto walk_plan = [&](auto& self, BoundJsonTablePlanNode* plan) -> bool {
+        if (plan == nullptr) {
+          return true;
+        }
+        for (BoundJsonTableColumn& col : plan->columns) {
+          if (col.on_empty_expr != nullptr &&
+              !detail::InvokeDepthBool(fn, col.on_empty_expr, arg_depth)) {
+            return false;
+          }
+          if (col.on_error_expr != nullptr &&
+              !detail::InvokeDepthBool(fn, col.on_error_expr, arg_depth)) {
+            return false;
+          }
+        }
+        for (auto& child : plan->nested_children) {
+          if (!self(self, child.get())) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return walk_plan(walk_plan, jt.root_plan.get());
     }
   }
 
@@ -898,6 +975,42 @@ bool VisitBoundTableRefExprs(const BoundTableRef& ref, ExprFn&& fn) {
       }
       return true;
     }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
+      if (jt.context_expr != nullptr &&
+          !detail::InvokeChildBool(fn, *jt.context_expr)) {
+        return false;
+      }
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        if (p.expr != nullptr && !detail::InvokeChildBool(fn, *p.expr)) {
+          return false;
+        }
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> bool {
+        if (plan == nullptr) {
+          return true;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          if (col.on_empty_expr != nullptr &&
+              !detail::InvokeChildBool(fn, *col.on_empty_expr)) {
+            return false;
+          }
+          if (col.on_error_expr != nullptr &&
+              !detail::InvokeChildBool(fn, *col.on_error_expr)) {
+            return false;
+          }
+        }
+        for (const auto& child : plan->nested_children) {
+          if (!self(self, child.get())) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return walk_plan(walk_plan, jt.root_plan.get());
+    }
   }
 
   return true;
@@ -946,6 +1059,41 @@ bool VisitBoundTableRefExprsMut(BoundTableRef& ref, ExprFn&& fn) {
         }
       }
       return true;
+    }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      auto& jt = static_cast<BoundJsonTableRef&>(ref);
+      if (jt.context_expr != nullptr &&
+          !detail::InvokeChildBool(fn, jt.context_expr)) {
+        return false;
+      }
+      for (BoundJsonPassingArg& p : jt.passing) {
+        if (p.expr != nullptr && !detail::InvokeChildBool(fn, p.expr)) {
+          return false;
+        }
+      }
+      auto walk_plan = [&](auto& self, BoundJsonTablePlanNode* plan) -> bool {
+        if (plan == nullptr) {
+          return true;
+        }
+        for (BoundJsonTableColumn& col : plan->columns) {
+          if (col.on_empty_expr != nullptr &&
+              !detail::InvokeChildBool(fn, col.on_empty_expr)) {
+            return false;
+          }
+          if (col.on_error_expr != nullptr &&
+              !detail::InvokeChildBool(fn, col.on_error_expr)) {
+            return false;
+          }
+        }
+        for (auto& child : plan->nested_children) {
+          if (!self(self, child.get())) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return walk_plan(walk_plan, jt.root_plan.get());
     }
   }
 

@@ -431,14 +431,15 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
           "\" does not exist");
 }
 
-namespace {
-
 // Decrements every `BoundOuterColRefExpr::outer_depth >= min_depth` by `1`
 // inside `expr` (depth-aware across nested `BoundSubqueryExpr`s and `LATERAL`
-// table refs). Used when a `LATERAL` derived table or table function binds
-// against a sibling `lateral_ctx` frame without actually referencing any
-// sibling columns, collapsing the unused frame so ancestor depths stay exact.
+// table refs). Used when a `LATERAL` derived table, table function, or
+// `JSON_TABLE` binds against a sibling `lateral_ctx` frame without actually
+// referencing any sibling columns, collapsing the unused frame so ancestor
+// depths stay exact.
+namespace {
 void DecrementOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth);
+}  // namespace
 
 void DecrementOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth) {
   if (expr == nullptr) {
@@ -460,6 +461,7 @@ void DecrementOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth) {
   });
 }
 
+namespace {
 void DecrementOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth) {
   if (sel == nullptr) {
     return;
@@ -471,6 +473,7 @@ void DecrementOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth) {
         DecrementOuterDepthsInExpr(expr.get(), cur_min_depth);
       });
 }
+}  // namespace
 
 // Collects `BoundOuterColRefExpr::binding` values at `target_depth` inside an
 // expression (including nested subqueries at `target_depth + 1`).
@@ -524,6 +527,8 @@ void AppendLateralScopeBindings(const BindContext& src, BindContext* dst) {
     dst->columns.push_back(col);
   }
 }
+
+namespace {
 
 Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     const ast::TableFuncExpr& tf, const CatalogView& catalog,
@@ -1141,6 +1146,12 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
 
   if (node.kind == ast::TableExprKind::TABLE_FUNC) {
     return BindTableFuncExpr(static_cast<const ast::TableFuncExpr&>(node),
+                             catalog, params, cte_scope, parent_ctx, out_ctx,
+                             lateral_ctx, forbidden_lateral_ctx, view_state);
+  }
+
+  if (node.kind == ast::TableExprKind::JSON_TABLE) {
+    return BindJsonTableExpr(static_cast<const ast::JsonTableExpr&>(node),
                              catalog, params, cte_scope, parent_ctx, out_ctx,
                              lateral_ctx, forbidden_lateral_ctx, view_state);
   }

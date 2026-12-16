@@ -487,6 +487,7 @@ add_library(rocksql_frontend STATIC
   src/binder/bind_from_join.cpp
   src/binder/bind_functions.cpp
   src/binder/bind_json.cpp
+  src/binder/bind_json_table.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
   src/binder/expr_canonicalizer.cpp
@@ -744,6 +745,7 @@ if(BUILD_TESTING)
     tests/unit/window_parser_props_test.cpp
     tests/unit/expr_immutability_and_implication_test.cpp
     tests/unit/sql_json_parser_test.cpp
+    tests/unit/json_table_plan_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

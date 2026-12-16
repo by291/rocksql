@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -606,8 +607,39 @@ void RecordUniqueAggregate(const BoundAggExpr& agg,
                            std::vector<std::unique_ptr<BoundAggExpr>>* out);
 
 // -----------------------------------------------------------------------------
-// Standard SQL/JSON Expression Binders (`src/binder/bind_json.cpp`)
+// Standard SQL/JSON Expression & Table Binders (`bind_json.cpp`,
+// `bind_json_table.cpp`)
 // -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonContextExpr(
+    const ast::Expr& context_ast, JsonFormatKind context_format,
+    std::string_view fn_label, const BindContext& ctx);
+[[nodiscard]] Result<std::vector<BoundJsonPassingArg>> BindJsonPassingArgs(
+    const std::vector<ast::JsonPassingArg>& passing_ast,
+    std::string_view fn_label, const BindContext& ctx);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonDefaultExpr(
+    const ast::JsonBehaviorClause& clause, const LogicalType& target_type,
+    const BindContext& ctx);
+[[nodiscard]] Status ValidateJsonQueryEmptyBehavior(
+    JsonBehaviorKind beh, const LogicalType& target_type);
+
+// Shared `LATERAL` scoping helpers defined in `bind_from_join.cpp` and reused
+// by `bind_json_table.cpp`.
+void DecrementOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth);
+void CollectExprOuterBindingsAtDepth(const BoundExpr* expr,
+                                     uint32_t target_depth,
+                                     std::set<ColumnBinding>* out_bindings);
+[[nodiscard]] bool IsLateralScopeMissingError(const Status& err) noexcept;
+[[nodiscard]] Status MakeForbiddenLateralJoinError();
+void AppendLateralScopeBindings(const BindContext& src, BindContext* dst);
+
+[[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindJsonTableExpr(
+    const ast::JsonTableExpr& jt, const CatalogView& catalog,
+    ParamBindState* params, const CteScope* cte_scope,
+    const BindContext* parent_ctx, BindContext* out_ctx,
+    const BindContext* lateral_ctx = nullptr,
+    const BindContext* forbidden_lateral_ctx = nullptr,
+    ViewExpandState* view_state = nullptr);
 
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
     const ast::JsonQueryExpr& expr, const BindContext& ctx,

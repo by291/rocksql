@@ -244,6 +244,24 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
           tf.referenced_table_ids, tf.with_ordinality);
     }
 
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
+      std::vector<BoundJsonPassingArg> cloned_passing;
+      cloned_passing.reserve(jt.passing.size());
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        cloned_passing.push_back(BoundJsonPassingArg{
+            .name = p.name,
+            .expr = p.expr ? p.expr->Clone() : nullptr,
+            .format = p.format,
+        });
+      }
+      return std::make_unique<BoundJsonTableRef>(
+          jt.context_expr ? jt.context_expr->Clone() : nullptr,
+          jt.context_format, std::move(cloned_passing),
+          jt.root_plan ? jt.root_plan->Clone() : nullptr, jt.on_error, jt.alias,
+          jt.columns, jt.table_index, jt.is_lateral, jt.lateral_outer_bindings);
+    }
+
     case BoundTableRefKind::CTE_SCAN: {
       const auto& cs = static_cast<const BoundCteScanRef&>(ref);
       return std::make_unique<BoundCteScanRef>(cs.cte_id, cs.cte_name, cs.alias,
@@ -455,6 +473,68 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
         }
       }
       return true;
+    }
+
+    case BoundTableRefKind::JSON_TABLE: {
+      const auto& ja = static_cast<const BoundJsonTableRef&>(*a);
+      const auto& jb = static_cast<const BoundJsonTableRef&>(*b);
+      if (ja.context_format != jb.context_format || ja.on_error != jb.on_error ||
+          ja.alias != jb.alias || ja.columns != jb.columns ||
+          ja.is_lateral != jb.is_lateral ||
+          ja.passing.size() != jb.passing.size()) {
+        return false;
+      }
+      if (!env->BindPair(ja.table_index, jb.table_index)) {
+        return false;
+      }
+      if (!NullableBoundExprEqualsImpl(ja.context_expr.get(),
+                                       jb.context_expr.get(), *env)) {
+        return false;
+      }
+      for (size_t i = 0; i < ja.passing.size(); ++i) {
+        if (ja.passing[i].name != jb.passing[i].name ||
+            ja.passing[i].format != jb.passing[i].format ||
+            !NullableBoundExprEqualsImpl(ja.passing[i].expr.get(),
+                                         jb.passing[i].expr.get(), *env)) {
+          return false;
+        }
+      }
+      auto plan_eq = [&](auto& self, const BoundJsonTablePlanNode* pa,
+                         const BoundJsonTablePlanNode* pb) -> bool {
+        if (pa == nullptr || pb == nullptr) {
+          return pa == pb;
+        }
+        if (pa->path_canonical != pb->path_canonical ||
+            pa->path_name != pb->path_name ||
+            pa->columns.size() != pb->columns.size() ||
+            pa->nested_children.size() != pb->nested_children.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < pa->columns.size(); ++i) {
+          const auto& ca = pa->columns[i];
+          const auto& cb = pb->columns[i];
+          if (ca.kind != cb.kind || ca.name != cb.name || ca.type != cb.type ||
+              ca.output_col_idx != cb.output_col_idx ||
+              ca.path_canonical != cb.path_canonical ||
+              ca.format != cb.format || ca.wrapper != cb.wrapper ||
+              ca.quotes != cb.quotes || ca.on_empty != cb.on_empty ||
+              ca.on_error != cb.on_error ||
+              !NullableBoundExprEqualsImpl(ca.on_empty_expr.get(),
+                                           cb.on_empty_expr.get(), *env) ||
+              !NullableBoundExprEqualsImpl(ca.on_error_expr.get(),
+                                           cb.on_error_expr.get(), *env)) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < pa->nested_children.size(); ++i) {
+          if (!self(self, pa->nested_children[i].get(),
+                    pb->nested_children[i].get())) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return plan_eq(plan_eq, ja.root_plan.get(), jb.root_plan.get());
     }
 
     case BoundTableRefKind::CTE_SCAN: {
