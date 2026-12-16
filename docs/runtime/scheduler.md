@@ -1,6 +1,6 @@
 # Cooperative MLFQ Scheduler
 
-`CooperativeScheduler` (`src/runtime/cooperative_scheduler.{hpp,cpp}`, `src/runtime/scheduler_workers.cpp`) is a single core-aligned thread pool in `rocksql_common` shared across PostgreSQL wire sessions (`PgServer`), intra-query parallel pipelines and gathers (`RunParallel` / `SubmitAsync`), background `AUTO-ANALYZE` (`ResourceScheduler`), and all three sidecar engines via `SidecarSyncDriver` (Dekker lost-wakeup-free `L1_INTERACTIVE` sync and coalesced `L2_OLAP` compaction).
+`CooperativeScheduler` (`src/runtime/cooperative_scheduler.{hpp,cpp}`, `src/runtime/scheduler_workers.cpp`) is a single core-aligned thread pool in `rocksql_common` shared across PostgreSQL wire sessions (`PgServer`), intra-query parallel pipelines, gathers, and large-graph analytics (`RunParallel` / `SubmitAsync`), background `AUTO-ANALYZE` (`ResourceScheduler`), and all four sidecar engines via `SidecarSyncDriver` (Dekker lost-wakeup-free `L1_INTERACTIVE` sync and coalesced `L2_OLAP` compaction).
 
 Related documentation:
 - [Hierarchical Memory Governance](./memory-governance.md)
@@ -18,7 +18,7 @@ Related documentation:
 | `L0_TXN_CONTROL` | `COMMIT`, `ROLLBACK`, `SAVEPOINT`, session teardown/abort | Isolated reserved lane (`l0_control_reserved = max(2, compute_cores / 2)`), elastic compensation up to `4x` | Always bypasses `max_queued_tasks` (`4096`); never starved by saturated OLTP/OLAP |
 | `L0_OLTP` | Default entry for all queries & DML | Up to `100%` of `compute_cores` (`max(4, hw_threads)`) | Lock-free direct core-worker handoff (`CoreWorkerSlot` + `spinning_mask`) with FIFO `l0_oltp_queue_` slow path; preempts demoted `L1`/`L2` cooperatively |
 | `L1_INTERACTIVE` | Mid-flight demoted medium queries & sidecar `WakeSync` | `interactive_max_cores` (default `max(olap_max_cores, ceil(0.75 * compute_cores))`, shared with `L2`) | Per-`fair_key` round-robin `FairRing` (DRR); yields to waiting `L0` or over-cap |
-| `L2_OLAP` | Heavy analytical queries, `AUTO-ANALYZE`, sidecar backfills & compaction | Hard cap `olap_max_cores` (default `max(1, compute_cores / 2)`, clamped `[1, compute_cores]`) | Per-`fair_key` round-robin `FairRing` (DRR); yields to waiting `L0` or over-cap |
+| `L2_OLAP` | Heavy analytical queries, parallel graph analytics (`GraphPageRank`/`GraphWcc`), `AUTO-ANALYZE`, sidecar backfills & compaction | Hard cap `olap_max_cores` (default `max(1, compute_cores / 2)`, clamped `[1, compute_cores]`) | Per-`fair_key` round-robin `FairRing` (DRR); yields to waiting `L0` or over-cap |
 
 Intra-query parallel fanout (`RecommendedParallelWorkers`) is clamped to `[1, min(requested_max, olap_max_cores)]` across all tiers so stage-1 parallel scans never saturate `L0_OLTP` headroom. `RunParallel()` uses caller-participates dispatch (`worker_id = 0` runs inline) and wraps helper waits in `ScopedBlockingWait`.
 

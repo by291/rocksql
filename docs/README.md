@@ -38,7 +38,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 | [Vector Search & HNSW Indexes](./indexes/vector-hnsw.md) | `VECTOR(dim)` (`1..16000`), NEON/AVX2 SIMD distance kernels, `HnswGraph`, FP16/SQ8/BQ quantization, iterative filtered ANN, `VECTOR_INDEX` budget + cold reload, and 3-way CBO. |
 | [Full-Text BM25 & Jieba Tokenization](./indexes/fulltext-bm25.md) | `USING bm25`, multi-column Okapi BM25F (`@@@`, `bm25_score`, `bm25_snippet`, Hybrid RRF), built-in C++20 Jieba Chinese tokenizer (DAG + HMM + zstd dictionary), `.bm25` segments, and Block-Max WAND. |
 | [Trigram Inverted Indexes](./indexes/trigram-index.md) | `USING trigram`, UTF-8 4-namespace tagged grams + CJK bigrams, DNF extraction for `LIKE`/`ILIKE`/POSIX regex (`~`, `~*`), Leapfrog/Galloping intersection, and WAND Top-K `similarity()`. |
-| [Native CSR/CSC Graph Indexes](./indexes/graph-csr.md) | `USING graph`, polymorphic `INT64`/`UUID`/`TEXT` CSR+CSC segments, `GraphDeltaStore` + RYOW + ephemeral MVCC fallback, all 10 traversal & analytics SQL functions, `rocksql_graph_indexes`, and single-snapshot ACID GraphRAG. |
+| [Native CSR/CSC Graph Indexes](./indexes/graph-csr.md) | `USING graph`, zero-hash Format v2 CSR+CSC segments (`~44 B/edge`), `GraphDeltaStore` + RYOW + ephemeral MVCC fallback, all 10 traversal & parallel analytics SQL functions, `rocksql_graph_indexes`, and single-snapshot ACID GraphRAG. |
 
 ### 4. Query Processing (`docs/query/`)
 | Guide | Summary |
@@ -50,7 +50,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 ### 5. Runtime Governance (`docs/runtime/`)
 | Guide | Summary |
 | :--- | :--- |
-| [Memory Governance & Spill Engine](./runtime/memory-governance.md) | 7-tier hierarchical `RootMemoryPool` (`OLTP_SHIELDED` floor, `ReparentToOlap`, `SpillableStageGroup`), elastic `BlockCache` hysteresis, unified single-fd `SpillEngine`, and RocksDB I/O isolation. |
+| [Memory Governance & Spill Engine](./runtime/memory-governance.md) | 8-tier hierarchical `RootMemoryPool` (`OLTP_SHIELDED` floor, `GRAPH_INDEX` sub-cap, `ReparentToOlap`, `SpillableStageGroup`), elastic `BlockCache` hysteresis, unified single-fd `SpillEngine`, and RocksDB I/O isolation. |
 | [Cooperative MLFQ Scheduler](./runtime/scheduler.md) | 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`), `QueryExecutionBudget` demotion, lock-free direct handoff, `ScopedBlockingWait`, and `ConcurrencyPolicy`. |
 
 ### 6. Server, Session & Wire Protocols (`docs/server/`)
@@ -64,7 +64,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 ### 7. Operations (`docs/operations/`)
 | Guide | Summary |
 | :--- | :--- |
-| [Configuration, CLI & GUCs](./operations/configuration.md) | Safe standalone vs. embedded defaults, `--total-memory-budget` sizing, all 44 CLI flags / `ROCKSQL_*` env vars / TOML options, and all 60 GUCs. |
+| [Configuration, CLI & GUCs](./operations/configuration.md) | Safe standalone vs. embedded defaults, `--total-memory-budget` sizing, all 45 CLI flags / `ROCKSQL_*` env vars / TOML options, and all 63 GUCs. |
 | [Observability, Logging & Flight Recorder](./operations/observability.md) | 3-plane observability, Logging v2 (`LogComp`, `RSQL_LOG*`, dual-track JSON/kv, `SIGHUP` logrotate), 2 MiB lock-free Flight Recorder (`rocksql_dump_diagnostics()`), and all `pg_catalog` / `rocksql_*` views. |
 | [Operational Runbooks](./operations/runbooks.md) | Step-by-step diagnosis and recovery playbooks for memory pressure (`53200`), sidecar lag, RocksDB write stalls, MVCC GC lag, spill exhaustion (`53100`), lock contention, and post-`SIGKILL` recovery. |
 

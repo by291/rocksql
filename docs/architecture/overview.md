@@ -32,7 +32,7 @@ RockSQL serves low-latency OLTP transactions, vectorized OLAP analytics, ANN vec
 ┌──────────────────────────────────────────────────────────┐  ┌──────────────────────────┐
 │  src/parser/ (libpg-query) -> src/binder/ -> optimizer/  │  │  NotificationBroker      │
 │   • LogicalPlanner + RBO + DPhyp CBO + PhysicalOptimizer │  │   • Transactional NOTIFY │
-│   • 4-AM scan candidates: Seq/PAX/B-Tree/HNSW/BM25/Trgm  │  │   • Async wire wakeups   │
+│   • Scan & AM stack: Seq/PAX/B-Tree/HNSW/BM25/Trgm/Graph │  │   • Async wire wakeups   │
 │   • Emits binder-free src/plan/ IR (`rocksql_core`)      │  └──────────────────────────┘
 └──────────────────┬───────────────────────┬───────────────┘
                    │ Simple OLTP PK Point  │ General Vectorized DAG

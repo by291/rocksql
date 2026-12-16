@@ -1,6 +1,6 @@
 # Server Configuration
 
-This reference covers standalone `rocksql-server` vs. embedded `DbConfig{}` defaults, unified memory budget partitioning, every CLI flag / `ROCKSQL_*` environment variable / TOML config key, and all **60 runtime GUC parameters** registered in `GucRegistry`.
+This reference covers standalone `rocksql-server` vs. embedded `DbConfig{}` defaults, unified memory budget partitioning, every CLI flag / `ROCKSQL_*` environment variable / TOML config key (45 flags), and all **63 runtime GUC parameters** registered in `GucRegistry`.
 
 Related documentation:
 - [Observability](./observability.md)
@@ -37,7 +37,7 @@ When `--total-memory-budget` (`B`, clamped to `[32 MiB, 144 GiB]`) is active in 
   - `max_query_memory = clamp(0.50 * B, 4 MiB, 64 GiB)` (capped to `usable_budget - wbm - min_oltp_block_cache`)
   - **Auto-derived `work_mem`**: When `work_mem` is not explicitly overridden, `Database::Open()` sets default session `work_mem = floor_1MiB(clamp(max_query_memory / 16, 4 MiB, 64 MiB))`.
   - **OLTP shield reserve**: `eff_oltp_shield = min(max_query_memory / 4, 16 MiB)` reserved for `MemoryClass::OLTP_SHIELDED`.
-  - **Sidecar index sub-caps**: Both `VECTOR_INDEX` and `TEXT_INDEX` default to `25%` of `OlapCapBytes()` each (`50%` combined ceiling).
+  - **Sidecar index sub-caps**: `VECTOR_INDEX`, `TEXT_INDEX`, and `GRAPH_INDEX` each default to `25%` of `OlapCapBytes()` (`--graph-index-memory-limit` overrides `GRAPH_INDEX` explicitly).
 
 **Manual sub-budget suppression**: Passing `--block-cache-bytes`, `--rocksdb-write-buffer-bytes`, or `--max-query-memory` *without* `--total-memory-budget` sets `total_memory_budget_bytes = 0` automatically. Passing `--total-memory-budget` alongside explicit sub-budgets validates `block_cache + wbm + max_query_memory <= 0.90 * B`, failing fast with `22023` otherwise.
 
@@ -87,6 +87,7 @@ When `--total-memory-budget` (`B`, clamped to `[32 MiB, 144 GiB]`) is active in 
 | `--total-memory-budget` | `ROCKSQL_TOTAL_MEMORY_BUDGET` | `RAM/2` (`512MiB..144GiB`) | `0` or `32MiB..144GiB` | Unified instance memory budget; `0` selects independent sub-knobs. |
 | `--work-mem` | `ROCKSQL_WORK_MEM` | `4MiB` (auto `4MiB..64MiB`) | `64KiB..1GiB` | Default per-operator spill threshold. |
 | `--max-query-memory` | `ROCKSQL_MAX_QUERY_MEMORY` | `0` (derived if budget set) | `0..64GiB` | Instance-wide `RootMemoryPool` resident ceiling (`0` = unlimited). |
+| `--graph-index-memory-limit` | `ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT` | `0` (`25%` of OLAP cap if budget set) | `0..144GiB` | Hard memory sub-cap for resident CSR/CSC graph indexes (`GRAPH_INDEX` tier). |
 | `--block-cache-bytes` | `ROCKSQL_BLOCK_CACHE_BYTES` | `128MiB` (derived if budget set) | `0` or `1MiB..64GiB` | RocksDB shared LRU BlockCache size (`0` = `128MiB`). |
 | `--rocksdb-write-buffer-bytes` | `ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES` | `64MiB` (derived if budget set) | `0` or `4MiB..16GiB` | RocksDB shared `WriteBufferManager` capacity (`0` = `64MiB`). |
 | `--rocksdb-background-jobs` | `ROCKSQL_ROCKSDB_BACKGROUND_JOBS` | `0` (`clamp(hw, 4, 8)`) | `0..64` | RocksDB background flush + compaction thread count. |
@@ -135,15 +136,15 @@ log-file = "/var/log/rocksql/server.log"
 
 ---
 
-## 3. Complete GUC Reference (All 60 Parameters)
+## 3. Complete GUC Reference (All 63 Parameters)
 
-`GucRegistry` (`src/server/guc_registry.cpp`) registers **60 configuration parameters** (61 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
+`GucRegistry` (`src/server/guc_registry.cpp`) registers **63 configuration parameters** (64 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
 
 - `SET` updates both `session` and `effective`; `SET LOCAL` updates only `effective` inside an active transaction; `ROLLBACK` and `ROLLBACK TO SAVEPOINT` unwind GUC changes atomically.
 - `GLOBAL_ADMIN` parameters apply process-wide immediately, reject `SET LOCAL` (`55P02`), and survive `RESET ALL` and `SIGHUP` log reopens.
 - Unknown names return `42704`; `SET` on `POSTMASTER_RO` returns `55P02`; `SET` on `INTERNAL_RO` returns `0A000`.
 
-### 3.1 Writable `USERSET` Parameters (39 + `"time zone"` alias)
+### 3.1 Writable `USERSET` Parameters (42 + `"time zone"` alias)
 
 | Parameter | Default | Accepted Values / Range | Description |
 | :--- | :--- | :--- | :--- |
@@ -186,6 +187,9 @@ log-file = "/var/log/rocksql/server.log"
 | `hnsw.rerank_factor` | `0` (auto) | Integer `[0, 64]` | Exact `float32` reranking oversampling multiplier (`0` = auto: `none=1`, `fp16=1`, `sq8=2`, `bq=4`). |
 | `bm25.catchup_timeout_ms` | `200` | Integer `[0, 60000]` | Max wait for BM25 `visible_ts` catch-up / cold reload before exact fallback. |
 | `trigram.catchup_timeout_ms` | `200` | Integer `[0, 60000]` | Max wait for Trigram `visible_ts` catch-up / cold reload before exact fallback. |
+| `graph.sync_wait_timeout_ms` | `5000` | Integer `[0, 300000]` | Max wait for graph index `visible_ts` catch-up / cold reload before `57014`. |
+| `graph.max_hops` | `32` | Integer `[1, 1024]` | Safety hop ceiling for `graph_bfs`, `graph_shortest_path`, and `graph_reachable` (`22023`). |
+| `graph.max_visited_nodes` | `1000000` | Integer `[1000, 100000000]` | Safety frontier-node cap for graph traversals (`53200`). |
 
 ### 3.2 Process-Global Runtime `GLOBAL_ADMIN` Parameters (2)
 

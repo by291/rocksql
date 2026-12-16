@@ -22,7 +22,7 @@ Keys in `cf_meta` have fixed 6-byte logical length (`KeyCodec::kMetaKeyBytes = 6
 
 | Tag (`KeyCodec`) | Object Kind | Protobuf Message (`catalog.proto`) | Contents |
 |---|---|---|---|
-| `'T'` (`kMetaTableKind`) | Table | `TableCatalogEntryPb` | Columns (`missing_default_value`, `default_seq_refs`), PK, indexes (`B-Tree`, `HNSW`, `BM25`, `Trigram`), `CHECK`, `FOREIGN KEY`, extended stats, `schema_history[]`, `storage_id` / `storage_history[]`, `columnar_replica` |
+| `'T'` (`kMetaTableKind`) | Table | `TableCatalogEntryPb` | Columns (`missing_default_value`, `default_seq_refs`), PK, indexes (`B-Tree`, `HNSW`, `BM25`, `Trigram`, `Graph`), `CHECK`, `FOREIGN KEY`, extended stats, `schema_history[]`, `storage_id` / `storage_history[]`, `columnar_replica` |
 | `'S'` (`kMetaSchemaKind`) | Schema | `SchemaCatalogEntryPb` | `schema_id` (`public` = `1`), `schema_name` |
 | `'V'` (`kMetaViewKind`) | View | `ViewCatalogEntryPb` | `query_sql`, output columns, `created_search_path`, dependency graph (`dep_table_ids`, `dep_view_ids`, `dep_table_cols`, `dep_type_ids`) |
 | `'Y'` (`kMetaTypeKind`) | Composite Type | `CompositeTypeEntryPb` | `type_id` (`>= 20000`), `schema_name`, `type_name`, recursive `StructFieldPb[]` |
@@ -85,12 +85,12 @@ On commit, `ValidateStageAndCommitDdl()` erases `txn_id` from `ryow_cache_`. On 
 
 ---
 
-## 3. Open-Closed 4-AM Index Metadata (`src/catalog/index_am.{hpp,cpp}`)
+## 3. Open-Closed 5-AM Index Metadata (`src/catalog/index_am.{hpp,cpp}`)
 
-RockSQL supports four index access methods — `B-Tree` (`403`), `HNSW` (`600`), `BM25` (`601`), and `Trigram` (`602`) — while keeping `src/catalog/catalog_types.hpp` closed for modification (Rule 3f):
+RockSQL supports five index access methods — `B-Tree` (`403`), `HNSW` (`600`), `BM25` (`601`), `Trigram` (`602`), and `Graph` (`603`) — while keeping `src/catalog/catalog_types.hpp` closed for modification (Rule 3f):
 
-- **`IndexCatalogEntry` & `CreateIndexRequest`**: Lift `uint64_t sidecar_artifact_id = 0` directly onto the catalog entry and hold AM-specific parameters behind an immutable `std::shared_ptr<const IndexAmSpec> am_spec` (`nullptr` for B-Tree), accessed via zero-`dynamic_cast` `SpecAs<T>()` (`HnswIndexSpec`, `Bm25IndexSpec`, `TrigramIndexSpec` live in `src/catalog/index_am.hpp`). Protobuf `catalog.proto` fields 11–13 stay 100% wire/disk-compatible via `CatalogCodec`.
-- **`IndexAmDescriptor` Registry**: Static lookup table (`GetIndexAmDescriptor`, `ParseIndexAccessMethod`, `AllIndexAmDescriptors`) centralizing SQL/display names, `pg_am.oid`, optional `SidecarKind`, capability flags (`supports_unique`, `supports_ordering`, `supports_with_options`, `supports_opclass`, key arity), and `pg_get_indexdef` / `reloptions` formatters across `pg_catalog`, `bind_ddl_index.cpp`, `catalog_ddl_*`, `ddl_executor.cpp`, and `alter_table_*`.
+- **`IndexCatalogEntry` & `CreateIndexRequest`**: Lift `uint64_t sidecar_artifact_id = 0` directly onto the catalog entry and hold AM-specific parameters behind an immutable `std::shared_ptr<const IndexAmSpec> am_spec` (`nullptr` for B-Tree), accessed via zero-`dynamic_cast` `SpecAs<T>()` (`HnswIndexSpec`, `Bm25IndexSpec`, `TrigramIndexSpec`, `GraphIndexSpec` live in `src/catalog/index_am.hpp`). Protobuf `catalog.proto` fields stay 100% wire/disk-compatible via `CatalogCodec`.
+- **`IndexAmDescriptor` Registry**: Static lookup table (`GetIndexAmDescriptor`, `ParseIndexAccessMethod`, `AllIndexAmDescriptors`) centralizing SQL/display names, `pg_am.oid`, optional `SidecarKind`, capability flags (`supports_unique`, `supports_ordering`, `supports_with_options`, `supports_opclass`, key arity), extra-referenced-column dependency hooks (for `weight_col`/`label_col`), and `pg_get_indexdef` / `reloptions` formatters across `pg_catalog`, `bind_ddl_index.cpp`, `catalog_ddl_*`, `ddl_executor.cpp`, and `alter_table_*`.
 
 ---
 
@@ -162,7 +162,7 @@ Persists binary Protobuf `TableStatsPb` (`cf_sys["stats:<tid>"]`) alongside 64 c
 ### 5.2 `DeferredDropQueue` (`src/catalog/deferred_drop_queue.{hpp,cpp}`)
 
 Prevents `DROP TABLE`, `DROP INDEX`, `TRUNCATE`, and `ALTER TABLE` rewrites from destroying data needed by active MVCC snapshots:
-- At DDL commit, `StageDeferredDrop()` serializes a `DeferredDropEntryPb` (`drop_id`, `drop_ts = effective_commit_ts`, `ranges[]`, and retired sidecar artifact IDs across Columnar, HNSW Vector, and BM25/Trigram Text engines) into `cf_sys["gc_drop:<20-digit drop_id>"]` in the **same atomic WAL batch** as the `cf_meta` mutation.
+- At DDL commit, `StageDeferredDrop()` serializes a `DeferredDropEntryPb` (`drop_id`, `drop_ts = effective_commit_ts`, `ranges[]`, and retired sidecar artifact IDs across Columnar, HNSW Vector, BM25/Trigram Text, and CSR/CSC Graph engines) into `cf_sys["gc_drop:<20-digit drop_id>"]` in the **same atomic WAL batch** as the `cf_meta` mutation.
 - During background GC / `VACUUM`, `Reclaim(safe_gc_ts)` executes in 4 lock-safe phases (`mu_` is never held across RocksDB I/O):
   1. Snapshot entries with `drop_ts <= safe_gc_ts` under shared `mu_`.
   2. Release `mu_` and execute one atomic `WriteBatch` containing `DeleteRangeUdt(start, end, max(safe_gc_ts, FullHistoryTsLow()))` plus `DeleteSys("gc_drop:<id>")`.
@@ -195,7 +195,7 @@ Manages all non-transactional monotonic IDs and sequence runtimes in `cf_sys`:
 |---|---|
 | `pg_live_catalog_tables.cpp` (10 live schema tables) | `pg_namespace`, `pg_type`, `pg_class`, `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint`, `pg_views`, `pg_sequence`, `pg_depend` |
 | `rocksql_telemetry_views.cpp` (15 live runtime & telemetry views) | `pg_stat_activity`, `pg_locks`, `pg_statistic_ext`, `pg_stats_ext`, plus 11 `rocksql_*` views: `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder` |
-| `static_tables.cpp` (3 static tables) | `pg_am` (`heap`=2, `btree`=403, `hnsw`=600, `bm25`=601, `trigram`=602 via `AllIndexAmDescriptors()`), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10) |
+| `static_tables.cpp` (3 static tables) | `pg_am` (`heap`=2, `btree`=403, `hnsw`=600, `bm25`=601, `trigram`=602, `graph`=603 via `AllIndexAmDescriptors()`), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10) |
 | `empty_views.cpp` (9 schema-only views) | `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules` |
 | `pg_formatters.cpp` | `FormatPgTypeName`, `LookupPgTypeOidByName`, `FormatPgIndexDef`, `FormatPgConstraintDef`, `FormatPgViewDef`, `IsPgRelationVisible`, `IsPgRelationPublishable`, `EncodeNumericTypmod` |
 
@@ -203,7 +203,7 @@ Manages all non-transactional monotonic IDs and sequence runtimes in `cf_sys`:
 
 | Object Kind | Helper Function | OID Formula / Range |
 |---|---|---|
-| Static system schemas / AM / owner | Constants | `pg_catalog = 11`, `public = 2200`, `owner = 10`, `heap = 2`, `btree = 403`, `hnsw = 600`, `bm25 = 601`, `trigram = 602`, `default collation = 100` |
+| Static system schemas / AM / owner | Constants | `pg_catalog = 11`, `public = 2200`, `owner = 10`, `heap = 2`, `btree = 403`, `hnsw = 600`, `bm25 = 601`, `trigram = 602`, `graph = 603`, `default collation = 100` |
 | User Table | `PgTableOid(table_id)` | `16,384 + table_id` |
 | Explicit Primary Key Index | `PgPkIndexOid(table_id)` | `100,000,000 + table_id` |
 | View | `PgViewOid(view_id)` | `200,000,000 + view_id` (reversible via `DecodePgViewOid`) |

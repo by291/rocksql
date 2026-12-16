@@ -218,7 +218,7 @@ When `txn_commit_chunk_bytes > 0` (default `16 MiB`, range `[64 KiB, 1 GiB]`) an
 
 ## 5. Post-Commit `ChangeStream`
 
-`ChangeStream` (`src/txn/change_stream.{hpp,cpp}`) delivers committed `0x01` table row mutations (`ChangeOp::PUT`, `ChangeOp::DELETE`, and `ChangeOp::TRUNCATE`) to all three sidecar engines (`ColumnarManager`, `VectorIndexManager`, `TextIndexManager`):
+`ChangeStream` (`src/txn/change_stream.{hpp,cpp}`) delivers committed `0x01` table row mutations (`ChangeOp::PUT`, `ChangeOp::DELETE`, and `ChangeOp::TRUNCATE`) to all four sidecar engines (`ColumnarManager`, `VectorIndexManager`, `TextIndexManager`, `GraphIndexManager`):
 
 - **Zero-Overhead Disabled Fast Path**: `HasAnySubscriber()` is a single acquire atomic load (`active_subscribers`). When `0`, `TxnManager` allocates zero `ChangeEvent`s and takes zero `ChangeStream` locks. `IsTableSubscribed(table_id)` checks `all_table_subscribers` and a 64-bit bloom mask (`1ULL << (table_id & 63)`).
 - **Dekker Gap-Free Subscription Attachment**: `Subscribe(table_ids)` updates the subscriber registry, rebuilds masks (`release`), increments `subscription_epoch` (`seq_cst`), and then samples `VisibleTs()` (`seq_cst`). Symmetrically, `TxnManager` samples `stage1_sub_epoch = SubscriptionEpoch()` (`seq_cst`) before Stage 1 capture, and in Stage 3 (after `watermark_->Complete()`'s `seq_cst` store) checks whether `batch_has_uncaptured_table_writes && SubscriptionEpoch() != stage1_sub_epoch`. If a new subscriber attached mid-commit, Stage 3 emits `PublishOversized()` so the subscriber cleanly receives `RESYNC_REQUIRED` instead of a silent delta gap.

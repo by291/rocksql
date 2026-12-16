@@ -31,7 +31,7 @@ All three layers are orchestrated by a single zero-dependency Python 3 CLI (`ben
  │ • columnar_exec     │           │   + Session + MLFQ    │          │ • TCP (--port 0) &    │
  │ • txn_engine        │           │ • OLTP / OLAP / HTAP  │          │   UDS (/tmp/rsql_*)   │
  │ + standalone sidecar│           │ • External .sql files │          │ • pgbench + psycopg3  │
- │   vector_hnsw/bm25  │           │                       │          │                       │
+ │   vector/bm25/graph │           │                       │          │                       │
  └──────────┬──────────┘           └───────────┬───────────┘          └───────────┬───────────┘
             │                                  │                                  │
             └──────────────────────────────────┼──────────────────────────────────┘
@@ -61,12 +61,13 @@ benchmarks/
 │   ├── wire_runner.py                 # rocksql-server lifecycle, SQL init & pgbench/psycopg runner
 │   ├── profiler.py                    # EXPLAIN (ANALYZE, BUFFERS) + macOS sample / Linux perf
 │   └── supervisor.py                  # POSIX process-group isolation, timeouts & 1 Hz watchdog
-├── micro/                             # Layer 1: Google Benchmark suites (5 DAG-layered binaries)
+├── micro/                             # Layer 1: Google Benchmark suites (6 DAG-layered binaries)
 │   ├── bench_storage_runtime.cpp      # RowCodec, KeyCodec, TupleDataCollection, SwissTable
 │   ├── bench_columnar_exec.cpp        # PaxCodec matrix, PaxSegment scans, VectorExpr kernels
 │   ├── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
 │   ├── bench_vector_hnsw.cpp          # SIMD distance, HNSW build/search & 3-way hybrid SQL
-│   └── bench_bm25_search.cpp          # Tokenizers, BM25 segment build, WAND & Hybrid RRF SQL
+│   ├── bench_bm25_search.cpp          # Tokenizers, BM25 segment build, WAND & Hybrid RRF SQL
+│   └── bench_graph_csr.cpp            # Format v2 reload/density, zero-hash dict, BFS/Dijkstra, multi-core PageRank/WCC & GraphRAG SQL
 ├── macro/                             # Layer 2: Embedded C++ SQL & HTAP harness
 │   ├── main.cpp                       # CLI11 entrypoint, signal handling, summary & JSON output
 │   ├── macro_harness.hpp/.cpp         # Timing, warmup, percentiles, EXPLAIN parser, guardrails
@@ -106,6 +107,7 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 | `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Lock/txn/PointExecutor/PlanCache. |
 | `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded 3-way SQL benchmark (built and run directly). |
 | `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded Hybrid RRF SQL benchmark (built and run directly). |
+| `rocksql_bench_graph_csr` | `benchmarks/micro/bench_graph_csr.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + 50K/500K Format v2 reload/density, multi-core PageRank/WCC, and single-snapshot GraphRAG SQL benchmark. |
 | `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Layer 2 (`bench.py` + `rocksql_benchmarks`). Defines `ROCKSQL_BENCH_SQL_DIR`. |
 | `rocksql_benchmarks` | Custom meta-target | Depends on `rocksql-server`, the 3 core micro binaries, and `rocksql_bench_macro` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j`. |
 

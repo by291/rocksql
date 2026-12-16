@@ -67,9 +67,9 @@ RockSQL maintains an always-on **2 MiB** sharded ring buffer (`16` shards × `2,
 
 ---
 
-## 3. `pg_catalog` & 11 Live `rocksql_*` Telemetry Views
+## 3. `pg_catalog` & 12 Live `rocksql_*` Telemetry Views
 
-`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **37 virtual relations**: **10** live schema relations (`pg_live_catalog_tables.cpp`), **15** live runtime & telemetry relations (`rocksql_telemetry_views.cpp`, incl. 11 `rocksql_*` views), **3** static built-ins (`pg_am`, `pg_collation`, `pg_roles`), and **9** empty compatibility views.
+`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **38 virtual relations**: **10** live schema relations (`pg_live_catalog_tables.cpp`), **16** live runtime & telemetry relations (`rocksql_telemetry_views.cpp`, incl. 12 `rocksql_*` views), **3** static built-ins (`pg_am`, `pg_collation`, `pg_roles`), and **9** empty compatibility views.
 
 ### 3.1 `pg_catalog.pg_stat_activity` (17 Columns)
 
@@ -95,9 +95,9 @@ RockSQL maintains an always-on **2 MiB** sharded ring buffer (`16` shards × `2,
 | `mode` | `TEXT` | `ShareLock`, `ExclusiveLock`, `AccessShareLock`, `RowExclusiveLock`, `ShareUpdateExclusiveLock`, `ShareRowExclusiveLock`, `AccessExclusiveLock`, `SIReadLock`. |
 | `granted` / `waitstart` | `BOOLEAN` / `TIMESTAMP` | `true` for held locks; `false` with wait timestamp for blocked waiters. |
 
-### 3.3 `pg_catalog.rocksql_memory_pools` (6 Columns, 8 Rows)
+### 3.3 `pg_catalog.rocksql_memory_pools` (6 Columns, 9 Rows)
 
-Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`:
+Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`, `graph_index`:
 `pool_name (TEXT)`, `used_bytes (INT8)`, `peak_bytes (INT8)`, `limit_bytes (INT8)`, `active_spillable_groups (INT4)`, `elastic_block_cache_bytes (INT8)`.
 
 ### 3.4 `pg_catalog.rocksql_storage_stats` (17 Columns, 1 Row)
@@ -112,11 +112,13 @@ Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `
 
 `compute_cores (INT4)`, `olap_max_cores (INT4)`, `interactive_max_cores (INT4)`, `max_threads (INT4)`, `active_compute_threads (INT4)`, `active_l1_threads (INT4)`, `active_l2_threads (INT4)`, `blocked_threads (INT4)`, `live_os_threads (INT4)`, `peak_os_threads (INT4)`, `l0_control_queued (INT8)`, `l0_oltp_queued (INT8)`, `l1_queued (INT8)`, `l2_queued (INT8)`, `demotions_l0_to_l1 (INT8)`, `demotions_l1_to_l2 (INT8)`, `cooperative_yields (INT8)`, `rejected_submissions (INT8)`, `gc_thread_running (BOOLEAN)`, `auto_analyze_thread_running (BOOLEAN)`.
 
-### 3.7 Sidecar Views (`rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`)
+### 3.7 Sidecar Views (`rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_graph_indexes`)
 
 - **`pg_catalog.rocksql_columnar_replicas`** (18 Columns): `table_id`, `schema_name`, `table_name`, `replica_id`, `state`, `compression`, `row_group_target_rows`, `applied_ts`, `visible_ts`, `lag_ts`, `segment_count`, `row_group_count`, `live_rows`, `deleted_rows`, `delta_rows`, `compressed_bytes`, `uncompressed_bytes`, `compaction_count`.
 - **`pg_catalog.rocksql_vector_indexes`** (21 Columns): `table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `metric`, `dim`, `m`, `ef_construction`, `applied_ts`, `visible_ts`, `lag_ts`, `live_vectors`, `deleted_vectors`, `delta_vectors`, `graph_bytes`, `compaction_count`, `quantization`, `reload_count`.
 - **`pg_catalog.rocksql_text_indexes`** (22 Columns): `table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `tokenizer`, `k1`, `b`, `weights`, `applied_ts`, `visible_ts`, `lag_ts`, `live_docs`, `deleted_docs`, `delta_docs`, `num_terms`, `segment_bytes`, `compaction_count`, `reload_count`, `access_method`.
+- **`pg_catalog.rocksql_graph_indexes`** (21 Columns): `index_id`, `schema_name`, `table_name`, `index_name`, `state`, `key_type`, `directed`, `has_weights`, `has_labels`, `node_count`, `live_edge_count`, `deleted_edge_count`, `delta_edge_count`, `segment_gen`, `resident_bytes`, `applied_ts`, `durable_applied_ts`, `lag_ts`, `evict_count`, `reload_count`, `last_error`.
+  - Graph TVF `FunctionScan` nodes under `EXPLAIN (ANALYZE, BUFFERS)` additionally emit structured counters: `(index=..., visited_nodes=..., expanded_edges=..., csr_hits=..., delta_hits=..., ryow_edges=...)` plus `workers=...`, `fallback=ephemeral_mvcc`, and `ephemeral_bytes=...` when active.
 
 ### 3.8 Protocol, Logging & Diagnostics Views (`rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder`)
 

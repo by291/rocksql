@@ -13,7 +13,7 @@ Related documentation:
 ## 1. Memory Sizing & Diagnosing Pressure (`53200`)
 
 1. **Default production sizing**: Prefer `--total-memory-budget` (50%–70% of container RAM) over tuning individual sub-budgets so elastic BlockCache resizing shifts idle OLAP RAM into OLTP read caching and shrinks cleanly during analytical bursts.
-2. **Inspect tier distribution across all 8 rows**:
+2. **Inspect tier distribution across all 9 rows**:
    ```sql
    SELECT pool_name,
           used_bytes / 1048576 AS used_mb,
@@ -26,7 +26,7 @@ Related documentation:
 3. **If queries fail with `53200` (`out_of_memory`)**:
    - Check `non_spillable` and `txn_write`: high `txn_write` indicates oversized uncommitted transactions — lower `--txn-buffer-spill-bytes` (default `16MiB`) or set `--txn-max-write-bytes`.
    - Lower session `work_mem` when many concurrent analytical queries hold high `active_spillable_groups`.
-   - Inspect `columnar_cache`, `vector_index`, and `text_index`: if HNSW graphs consume too much RAM, consider recreating indexes with `quantization = 'fp16'` (2×), `'sq8'` (~3.8×), or `'bq'` (32×) with automatic exact reranking.
+   - Inspect `columnar_cache`, `vector_index`, `text_index`, and `graph_index`: if HNSW graphs consume too much RAM, consider recreating indexes with `quantization = 'fp16'` (2×), `'sq8'` (~3.8×), or `'bq'` (32×) with automatic exact reranking; if CSR/CSC graph indexes hit `53200`, raise `--graph-index-memory-limit` or run `VACUUM;` to compact delta/tombstone overhead into zero-hash Format v2 segments (`~44 B/edge`).
 
 ---
 
@@ -62,6 +62,17 @@ SELECT schema_name || '.' || table_name || '.' || index_name AS idx,
 FROM pg_catalog.rocksql_text_indexes;
 ```
 - **`state = 'EVICTED'` with rising `reload_count`**: Indicates the index sub-cap (`25%` of `OlapCapBytes()` by default) is smaller than the active working set. Increase `--total-memory-budget` or switch HNSW indexes to `quantization = 'sq8'` / `'bq'`.
+
+### 2.3 Native CSR/CSC Graph Indexes
+```sql
+SELECT schema_name || '.' || table_name || '.' || index_name AS idx,
+       state, key_type, directed, node_count, live_edge_count,
+       deleted_edge_count, delta_edge_count, lag_ts,
+       resident_bytes / 1048576 AS ram_mb, evict_count, reload_count, last_error
+FROM pg_catalog.rocksql_graph_indexes;
+```
+- **Query fails with `53200` on `EVICTED` graph or traversal cap**: An evicted graph larger than `--graph-index-memory-limit` fails fast rather than amplifying RAM via ephemeral fallback—raise `--graph-index-memory-limit` or `--total-memory-budget`. If a deep traversal hits `graph.max_visited_nodes`, raise it per-session (`SET graph.max_visited_nodes = ...`) or tighten `max_hops`/label filters.
+- **Query fails with `57014` (`sync_wait_timeout_ms` / `RESYNCING`)**: Check `lag_ts` and `rocksql_scheduler_stats` (`l1_queued`), raise `SET graph.sync_wait_timeout_ms`, or run `VACUUM;` to flush and compact stale deltas/tombstones.
 
 ---
 

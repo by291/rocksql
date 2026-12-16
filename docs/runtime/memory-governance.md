@@ -1,6 +1,6 @@
 # Hierarchical Memory Governance
 
-RockSQL isolates latency-sensitive OLTP queries from memory-intensive analytical bursts and resident sidecar indexes through three coordinated mechanisms: a **7-tier hierarchical `RootMemoryPool`** with elastic RocksDB `BlockCache` resizing, a unified disk-quota- and rate-limited **`SpillEngine`**, and RocksDB I/O isolation.
+RockSQL isolates latency-sensitive OLTP queries from memory-intensive analytical bursts and resident sidecar indexes through three coordinated mechanisms: an **8-tier hierarchical `RootMemoryPool`** with elastic RocksDB `BlockCache` resizing, a unified disk-quota- and rate-limited **`SpillEngine`**, and RocksDB I/O isolation.
 
 Related documentation:
 - [Cooperative MLFQ Scheduler](./scheduler.md)
@@ -28,12 +28,13 @@ Memory accounting is organized as a strict 3-level hierarchy backed by independe
    ├── TXN_WRITE       (txn_write_bytes_      — live TxnWriteBuffer resident RAM)
    ├── COLUMNAR_CACHE  (columnar_cache_bytes_ — PAX columnar segments & DeltaStore)
    ├── VECTOR_INDEX    (vector_index_bytes_   — HNSW graphs & VectorDeltaStore; sub-capped)
-   └── TEXT_INDEX      (text_index_bytes_     — BM25/Trigram segments & TextDeltaStore; sub-capped)
+   ├── TEXT_INDEX      (text_index_bytes_     — BM25/Trigram segments & TextDeltaStore; sub-capped)
+   └── GRAPH_INDEX     (graph_index_bytes_    — CSR/CSC Format v2 segments & GraphDeltaStore; sub-capped)
 ```
 
 ### 1.1 Unified Atomic Ceiling, OLTP Shield & Sidecar Sub-Caps
 
-- **Single Atomic Ceiling (`total_tracked_bytes_`)**: Every reservation across all 7 tiers increments `total_tracked_bytes_` via CAS (or `ForceReserve` for forward-progress spill scratch / `TXN_WRITE`), preventing cross-tier overshoot races. On reservation, `total_tracked_bytes_` updates before the tier counter; on release, the tier counter decrements before `total_tracked_bytes_` using the exact saturating delta removed.
+- **Single Atomic Ceiling (`total_tracked_bytes_`)**: Every reservation across all 8 tiers increments `total_tracked_bytes_` via CAS (or `ForceReserve` for forward-progress spill scratch / `TXN_WRITE`), preventing cross-tier overshoot races. On reservation, `total_tracked_bytes_` updates before the tier counter; on release, the tier counter decrements before `total_tracked_bytes_` using the exact saturating delta removed.
 - **OLTP Shield (`oltp_shield_bytes_`)**: Computed in `Database::Open()` (`src/server/database.cpp`) as:
   $$\text{oltp\_shield} = \min\!\left(\left\lfloor\frac{\text{max\_query\_memory\_bytes}}{4}\right\rfloor,\ 16\ \text{MiB}\right)$$
   (`RootMemoryPool::kMaxOltpShieldReserveBytes = 16 MiB`, clamped `<= global_limit_ / 2`).
@@ -41,7 +42,7 @@ Memory accounting is organized as a strict 3-level hierarchy backed by independe
   - `STANDARD` (OLAP) allocations enforce `total_tracked_bytes_ + bytes <= olap_cap` where `olap_cap = global_limit_ - oltp_shield_bytes_`.
   - `OLTP_SHIELDED` allocations serialize fast-path vs. shield-bypass checks under `oltp_reserve_mu_`: they succeed whenever `total_tracked_bytes_ + bytes <= global_limit_`, **or** via shield bypass whenever `oltp_bytes_ + bytes <= oltp_shield_bytes_`—guaranteeing short OLTP queries never OOM even if OLAP or `TXN_WRITE` bursts saturate `olap_cap`.
   - Per-operator OLTP protected floor: `kMaxOltpProtectedFloorBytes = 512 KiB`, bounded by `min(work_mem_bytes, max(64 KiB, oltp_shield_bytes_))`.
-- **Sidecar Index Sub-Caps (`VECTOR_INDEX` & `TEXT_INDEX`)**: When `max_query_memory_bytes > 0` and no explicit per-index budget is set, both `VectorIndexLimitBytes()` and `TextIndexLimitBytes()` default to `25%` of `OlapCapBytes()` (`50%` combined sidecar ceiling) so resident HNSW and BM25/Trigram indexes never starve OLAP spillable operators or `OLTP_SHIELDED`. Both tiers are excluded from `QueryCurrentBytes()` and included in `ComputeArbitratedBudget()`'s `non_spill_pressure`.
+- **Sidecar Index Sub-Caps (`VECTOR_INDEX`, `TEXT_INDEX` & `GRAPH_INDEX`)**: When `max_query_memory_bytes > 0` and no explicit per-index budget is set, `VectorIndexLimitBytes()`, `TextIndexLimitBytes()`, and `GraphIndexLimitBytes()` (overridable via `--graph-index-memory-limit` / `ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT`) each default to `25%` of `OlapCapBytes()` (`75%` combined sidecar ceiling across all three tiers) so resident HNSW, BM25/Trigram, and CSR/CSC graph indexes never starve OLAP spillable operators or `OLTP_SHIELDED`. All three tiers are excluded from `QueryCurrentBytes()` and included in `ComputeArbitratedBudget()`'s `non_spill_pressure`. Under pressure, `src/runtime/sidecar_residency.{hpp,cpp}` drives LRU eviction (`READY -> EVICTED`) with anti-thrash protection and single-flight cold disk reload (`EVICTED -> RELOADING -> READY`).
 
 ### 1.2 Runtime Demotion (`ReparentToOlap()`) & `SpillableStageGroup`
 
@@ -52,7 +53,7 @@ Memory accounting is organized as a strict 3-level hierarchy backed by independe
 
 `RootMemoryPool::ComputeArbitratedBudget(work_mem_bytes, self_used_bytes, cls)` dynamically tightens spillable operator budgets under concurrency:
 - **85% Soft Cushion & Precomputed `olap_soft_cap_`**: For `STANDARD`, `eff_cap = floor(olap_cap * 85 / 100)` (precomputed once in the constructor with exact overflow-safe integer arithmetic), reserving 15% headroom inside `olap_cap` for small non-spillable buffers and spill I/O scratch.
-- **Pressure Accounting**: `pool = max(0, eff_cap - pool_pressure)`, where `pool_pressure = non_spillable + txn_write + columnar_cache + vector_index + text_index` (+ `oltp_used` for `STANDARD`).
+- **Pressure Accounting**: `pool = max(0, eff_cap - pool_pressure)`, where `pool_pressure = non_spillable + txn_write + columnar_cache + vector_index + text_index + graph_index` (+ `oltp_used` for `STANDARD`).
 - **Elastic Fair Share**: For `N = max(1, active_spillable_groups_)`: when `N == 1`, `clamp(pool, eff_floor, work_mem_bytes)`; when `N >= 2`, `fair_share = clamp(pool / N, eff_floor, work_mem_bytes)` with elastic burst up to `pool / 2` while `total_used < eff_cap / 2`.
 - **Minimum Arbitrated Floor**: `kMinArbitratedWorkMemBytes = 64 KiB` (`STANDARD`) or `OltpProtectedFloor(work_mem_bytes)` up to `512 KiB` (`OLTP_SHIELDED`), preventing 1-row spill thrash.
 - **Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert checks on `UsedBytes() != used_before`.
@@ -144,7 +145,7 @@ All six Grace-Hash partitioned spill operators multiplex all `P` logical partiti
 ## 4. Telemetry Views
 
 Live memory, spill, and storage governance metrics are exposed lock-free via:
-- `pg_catalog.rocksql_memory_pools` (8 rows: `root` + 7 tiers)
+- `pg_catalog.rocksql_memory_pools` (9 rows: `root` + 8 tiers)
 - `pg_catalog.rocksql_spill_stats` (1 row: live blocks, disk usage, quota, evictions, reloads, write rate)
 - `pg_catalog.rocksql_storage_stats` (1 row: elastic BlockCache bounds/hits/misses, WBM, L0 files, compaction backlog, write stalls, MVCC GC lag)
 

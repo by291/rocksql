@@ -469,12 +469,14 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `pg_terminate_backend(pid)` | 1 | V | Requests connection termination (`57P01`) on `pid`. |
 | `pg_sleep(seconds)` | 1 | V | Zero-polling interruptible sleep honoring `statement_timeout`, `pg_cancel_backend`, and `ScopedBlockingWait`. |
 
-### 5.3 Aggregate Functions (10) & Table-Valued Functions (2)
+### 5.3 Aggregate Functions (10) & Table-Valued Functions (9)
 
 - **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`. All 10 support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), and window `OVER (...)` evaluation.
-- **Table-Valued Functions** (valid in `FROM` including `LATERAL`):
+- **Core Table-Valued Functions** (valid in `FROM` including `LATERAL`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
+- **Graph Table-Valued Functions (7)** (valid in `FROM` and `LATERAL`, backed by `USING graph` CSR/CSC indexes; see §8.4 and [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)):
+  - `graph_neighbors`, `graph_bfs`, `graph_shortest_path`, `graph_dijkstra`, `graph_pagerank`, `graph_wcc`, `graph_common_neighbors`.
 
 ---
 
@@ -575,7 +577,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 
 ---
 
-## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`), `COPY` & `LISTEN`/`NOTIFY`
+## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`, `Graph`), `COPY` & `LISTEN`/`NOTIFY`
 
 ### 8.1 Vector Type & HNSW ANN Search
 - **Type**: `VECTOR(d)` (fixed-dimension float32 vectors, `1 <= d <= 16000`).
@@ -603,7 +605,23 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
   ```
 - **Accelerated Predicates & Functions**: `LIKE`, `ILIKE`, `~`, `~*`, and exact Jaccard `similarity(col, 'query')` filters / `ORDER BY similarity(...) DESC LIMIT k` (tuned via `SET trigram.catchup_timeout_ms`).
 
-### 8.4 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
+### 8.4 Native CSR/CSC Graph Indexes (`USING graph`)
+- **Index DDL**:
+  ```sql
+  CREATE INDEX idx_edges_g ON entity_edges USING graph (src_id, dst_id)
+  WITH (directed = true, weight_col = 'weight', label_col = 'rel');  -- key types: INT4/INT8, UUID, TEXT/VARCHAR
+  ```
+- **7 Table-Valued Functions** (support `LATERAL` & single-snapshot GraphRAG):
+  - `graph_neighbors(idx, node_id [, dir [, label]])` -> `(node_id, label, weight)`
+  - `graph_bfs(idx, start_id, max_hops [, dir [, label]])` -> `(node_id, hop, parent_id, path, path_weight)`
+  - `graph_shortest_path(idx, src_id, dst_id [, max_hops [, dir [, label]]])` -> `(step, node_id, label, weight)`
+  - `graph_dijkstra(idx, src_id, dst_id [, max_weight [, dir [, label]]])` -> `(step, node_id, label, edge_weight, cum_weight)`
+  - `graph_pagerank(idx [, damping [, max_iters [, tolerance [, weighted]]]])` -> `(node_id, score)`
+  - `graph_wcc(idx)` -> `(node_id, component_id)`
+  - `graph_common_neighbors(idx, node_a, node_b [, dir [, label]])` -> `(node_id)`
+- **3 Vectorized Scalar Functions** (`STABLE`, non-strict): `graph_degree(...) -> BIGINT`, `graph_reachable(...) -> BOOLEAN`, `graph_jaccard(...) -> FLOAT8` (tuned via `SET graph.sync_wait_timeout_ms`, `graph.max_hops`, `graph.max_visited_nodes`; see [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)).
+
+### 8.5 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
 ```sql
 COPY table_name [(col1, col2)] FROM { STDIN | '/sandbox/path.csv' }
   WITH (FORMAT csv, HEADER true, DELIMITER ',', ON_ERROR 'ignore') WHERE cond;
@@ -613,7 +631,7 @@ COPY { table_name [(col1, col2)] | (SELECT ...) } TO { STDOUT | '/sandbox/out.xl
 ```
 Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed server-side file paths (`--copy-dir` / `ROCKSQL_COPY_DIR`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
 
-### 8.5 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
+### 8.6 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
 ```sql
 LISTEN orders_channel;
 NOTIFY orders_channel, '{"order_id": 42}';
