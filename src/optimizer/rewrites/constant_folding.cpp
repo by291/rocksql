@@ -841,6 +841,7 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
     case BoundExprKind::GROUPING_FUNC:
     case BoundExprKind::WINDOW:
     case BoundExprKind::SUBQUERY:
+    case BoundExprKind::JSON_EXPR:
       return expr;
 
     case BoundExprKind::UNARY: {

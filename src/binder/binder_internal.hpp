@@ -598,6 +598,9 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 // Standard SQL/JSON Expression Binders (`src/binder/bind_json.cpp`)
 // -----------------------------------------------------------------------------
 
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
+    const ast::JsonQueryExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonIsPredicate(
     const ast::JsonIsPredicateExpr& pred, const BindContext& ctx,
     const LogicalType& expected_type);

@@ -73,6 +73,7 @@ uint32_t ComputeExprProperties(const BoundExpr* expr) noexcept {
         break;
 
       case BoundExprKind::CAST:
+      case BoundExprKind::JSON_EXPR:
         props |= kExprPropMayFaultCore;
         break;
 
@@ -135,6 +136,7 @@ uint32_t ComputeExprProperties(const PhysicalExpr* expr) noexcept {
         break;
 
       case PhysicalExprKind::CAST:
+      case PhysicalExprKind::JSON_EXPR:
         props |= kExprPropMayFaultCore;
         break;
 

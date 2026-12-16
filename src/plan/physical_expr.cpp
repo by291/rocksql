@@ -295,6 +295,33 @@ bool PhysicalExprEquals(const PhysicalExpr& a, const PhysicalExpr& b) noexcept {
              sa.json_elem_format == sb.json_elem_format &&
              NullablePhysicalExprEquals(sa.test_expr.get(), sb.test_expr.get());
     }
+
+    case PhysicalExprKind::JSON_EXPR: {
+      const auto& ja = static_cast<const PhysicalJsonExpr&>(a);
+      const auto& jb = static_cast<const PhysicalJsonExpr&>(b);
+      if (ja.op != jb.op || ja.context_format != jb.context_format ||
+          ja.wrapper != jb.wrapper || ja.quotes != jb.quotes ||
+          ja.on_empty != jb.on_empty || ja.on_error != jb.on_error ||
+          ja.passing.size() != jb.passing.size() ||
+          !NullablePhysicalExprEquals(ja.context_expr.get(),
+                                      jb.context_expr.get()) ||
+          !NullablePhysicalExprEquals(ja.path_expr.get(), jb.path_expr.get()) ||
+          !NullablePhysicalExprEquals(ja.on_empty_expr.get(),
+                                      jb.on_empty_expr.get()) ||
+          !NullablePhysicalExprEquals(ja.on_error_expr.get(),
+                                      jb.on_error_expr.get())) {
+        return false;
+      }
+      for (size_t i = 0; i < ja.passing.size(); ++i) {
+        if (ja.passing[i].name != jb.passing[i].name ||
+            ja.passing[i].format != jb.passing[i].format ||
+            !NullablePhysicalExprEquals(ja.passing[i].expr.get(),
+                                        jb.passing[i].expr.get())) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
 
   return false;

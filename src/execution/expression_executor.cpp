@@ -124,6 +124,20 @@ std::unique_ptr<ExpressionState> InitExpressionState(const PhysicalExpr& expr) {
       }
       break;
     }
+    case PhysicalExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const PhysicalJsonExpr&>(expr);
+      const size_t n = 4u + je.passing.size();
+      state->children.reserve(n);
+      state->child_vecs.reserve(n);
+      add_child(je.context_expr.get());
+      add_child(je.path_expr.get());
+      for (const auto& p : je.passing) {
+        add_child(p.expr.get());
+      }
+      add_child(je.on_empty_expr.get());
+      add_child(je.on_error_expr.get());
+      break;
+    }
     case PhysicalExprKind::CONSTANT:
     case PhysicalExprKind::PARAM:
     case PhysicalExprKind::COLUMN_REF:
@@ -223,12 +237,13 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
       return CseWalkResult{true, 1, h};
     }
 
-    // Hard descent barriers: never collect or descend into short-circuiting or
-    // subquery expressions.
+    // Hard descent barriers: never collect or descend into short-circuiting,
+    // subquery, or lazy SQL/JSON expressions.
     case PhysicalExprKind::BOOL:
     case PhysicalExprKind::CASE:
     case PhysicalExprKind::COALESCE:
     case PhysicalExprKind::SUBQUERY:
+    case PhysicalExprKind::JSON_EXPR:
       return CseWalkResult{false, 0, 0};
 
     case PhysicalExprKind::UNARY: {

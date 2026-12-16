@@ -94,7 +94,8 @@ enum class BoundExprKind {
   AGGREGATE,
   GROUPING_FUNC,
   WINDOW,
-  SUBQUERY
+  SUBQUERY,
+  JSON_EXPR
 };
 
 struct BoundSelect;
@@ -656,6 +657,71 @@ struct BoundSubqueryExpr : BoundExpr {
   void ReassignSubqueryId() noexcept;
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override;
+};
+
+// Single bound `PASSING <expr> [FORMAT JSON] AS <name>` argument inside
+// `BoundJsonExpr`.
+struct BoundJsonPassingArg {
+  std::string name;
+  std::unique_ptr<BoundExpr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+};
+
+// First-class bound SQL/JSON query expression (`JSON_EXISTS`, `JSON_VALUE`,
+// `JSON_QUERY`) preserving lazy `ON EMPTY` / `ON ERROR` `DEFAULT <expr>`
+// evaluation, `PASSING` bindings, `WRAPPER`/`QUOTES` semantics, and native
+// optimizer visibility (GIN pushdown, CBO selectivity, immutability).
+struct BoundJsonExpr : BoundExpr {
+  JsonQueryOp op = JsonQueryOp::VALUE;
+  std::unique_ptr<BoundExpr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::unique_ptr<BoundExpr> path_expr;
+  std::vector<BoundJsonPassingArg> passing;
+  JsonWrapperKind wrapper = JsonWrapperKind::NONE;
+  JsonQuotesKind quotes = JsonQuotesKind::KEEP;
+  JsonBehaviorKind on_empty = JsonBehaviorKind::NULL_VAL;
+  std::unique_ptr<BoundExpr> on_empty_expr;
+  JsonBehaviorKind on_error = JsonBehaviorKind::NULL_VAL;
+  std::unique_ptr<BoundExpr> on_error_expr;
+
+  BoundJsonExpr(JsonQueryOp query_op, LogicalType ret_type,
+                std::unique_ptr<BoundExpr> ctx_expr, JsonFormatKind ctx_fmt,
+                std::unique_ptr<BoundExpr> path,
+                std::vector<BoundJsonPassingArg> pass_args,
+                JsonWrapperKind wrap, JsonQuotesKind q,
+                JsonBehaviorKind empty_beh,
+                std::unique_ptr<BoundExpr> empty_def, JsonBehaviorKind err_beh,
+                std::unique_ptr<BoundExpr> err_def)
+      : BoundExpr(BoundExprKind::JSON_EXPR, std::move(ret_type)),
+        op(query_op),
+        context_expr(std::move(ctx_expr)),
+        context_format(ctx_fmt),
+        path_expr(std::move(path)),
+        passing(std::move(pass_args)),
+        wrapper(wrap),
+        quotes(q),
+        on_empty(empty_beh),
+        on_empty_expr(std::move(empty_def)),
+        on_error(err_beh),
+        on_error_expr(std::move(err_def)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    std::vector<BoundJsonPassingArg> cloned_passing;
+    cloned_passing.reserve(passing.size());
+    for (const auto& p : passing) {
+      cloned_passing.push_back(BoundJsonPassingArg{
+          .name = p.name,
+          .expr = p.expr ? p.expr->Clone() : nullptr,
+          .format = p.format,
+      });
+    }
+    return std::make_unique<BoundJsonExpr>(
+        op, return_type, context_expr ? context_expr->Clone() : nullptr,
+        context_format, path_expr ? path_expr->Clone() : nullptr,
+        std::move(cloned_passing), wrapper, quotes, on_empty,
+        on_empty_expr ? on_empty_expr->Clone() : nullptr, on_error,
+        on_error_expr ? on_error_expr->Clone() : nullptr);
+  }
 };
 
 }  // namespace rocksql

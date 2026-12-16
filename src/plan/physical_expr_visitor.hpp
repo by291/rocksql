@@ -127,6 +127,19 @@ bool ForEachPhysicalChildExpr(const PhysicalExpr& expr, Fn&& fn) {
     case PhysicalExprKind::SUBQUERY:
       return invoke(
           static_cast<const PhysicalSubqueryExpr&>(expr).test_expr.get());
+
+    case PhysicalExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const PhysicalJsonExpr&>(expr);
+      if (!invoke(je.context_expr.get()) || !invoke(je.path_expr.get())) {
+        return false;
+      }
+      for (const auto& p : je.passing) {
+        if (!invoke(p.expr.get())) {
+          return false;
+        }
+      }
+      return invoke(je.on_empty_expr.get()) && invoke(je.on_error_expr.get());
+    }
   }
 
   return true;
@@ -204,6 +217,19 @@ bool ForEachPhysicalChildExprMut(PhysicalExpr& expr, Fn&& fn) {
 
     case PhysicalExprKind::SUBQUERY:
       return invoke(static_cast<PhysicalSubqueryExpr&>(expr).test_expr);
+
+    case PhysicalExprKind::JSON_EXPR: {
+      auto& je = static_cast<PhysicalJsonExpr&>(expr);
+      if (!invoke(je.context_expr) || !invoke(je.path_expr)) {
+        return false;
+      }
+      for (auto& p : je.passing) {
+        if (!invoke(p.expr)) {
+          return false;
+        }
+      }
+      return invoke(je.on_empty_expr) && invoke(je.on_error_expr);
+    }
   }
 
   return true;

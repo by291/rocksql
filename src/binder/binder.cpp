@@ -530,6 +530,22 @@ void CollectViewExprDeps(const BoundExpr* expr,
       }
       return;
     }
+
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(*expr);
+      CollectViewExprDeps(je.context_expr.get(), view_state, out_cols,
+                          out_type_ids);
+      CollectViewExprDeps(je.path_expr.get(), view_state, out_cols,
+                          out_type_ids);
+      for (const auto& p : je.passing) {
+        CollectViewExprDeps(p.expr.get(), view_state, out_cols, out_type_ids);
+      }
+      CollectViewExprDeps(je.on_empty_expr.get(), view_state, out_cols,
+                          out_type_ids);
+      CollectViewExprDeps(je.on_error_expr.get(), view_state, out_cols,
+                          out_type_ids);
+      return;
+    }
   }
 }
 

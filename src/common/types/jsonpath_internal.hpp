@@ -141,6 +141,7 @@ struct JsonPathNode {
 struct CompiledJsonPath::Impl {
   bool is_strict = false;
   bool is_predicate_root = false;
+  bool uses_datetime = false;
   uint32_t root_idx = kInvalidNodeIdx;
 
   std::vector<JsonPathNode> nodes;

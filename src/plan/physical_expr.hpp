@@ -70,6 +70,7 @@ enum class PhysicalExprKind {
   COALESCE,
   SCALAR_FUNC,
   SUBQUERY,
+  JSON_EXPR,
 };
 
 // Base class for all slot-indexed, binder-free physical expression trees.
@@ -379,6 +380,70 @@ struct PhysicalSubqueryExpr : PhysicalExpr {
   ~PhysicalSubqueryExpr() override;
 
   [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override;
+};
+
+// Single physical `PASSING <expr> [FORMAT JSON] AS <name>` argument inside
+// `PhysicalJsonExpr`.
+struct PhysicalJsonPassingArg {
+  std::string name;
+  std::unique_ptr<PhysicalExpr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+};
+
+// First-class physical SQL/JSON query expression (`JSON_EXISTS`, `JSON_VALUE`,
+// `JSON_QUERY`) executed lazily by `src/execution/expr/expr_eval_json.cpp`.
+struct PhysicalJsonExpr : PhysicalExpr {
+  JsonQueryOp op = JsonQueryOp::VALUE;
+  std::unique_ptr<PhysicalExpr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::unique_ptr<PhysicalExpr> path_expr;
+  std::vector<PhysicalJsonPassingArg> passing;
+  JsonWrapperKind wrapper = JsonWrapperKind::NONE;
+  JsonQuotesKind quotes = JsonQuotesKind::KEEP;
+  JsonBehaviorKind on_empty = JsonBehaviorKind::NULL_VAL;
+  std::unique_ptr<PhysicalExpr> on_empty_expr;
+  JsonBehaviorKind on_error = JsonBehaviorKind::NULL_VAL;
+  std::unique_ptr<PhysicalExpr> on_error_expr;
+
+  PhysicalJsonExpr(JsonQueryOp query_op, LogicalType ret_type,
+                   std::unique_ptr<PhysicalExpr> ctx_expr,
+                   JsonFormatKind ctx_fmt, std::unique_ptr<PhysicalExpr> path,
+                   std::vector<PhysicalJsonPassingArg> pass_args,
+                   JsonWrapperKind wrap, JsonQuotesKind q,
+                   JsonBehaviorKind empty_beh,
+                   std::unique_ptr<PhysicalExpr> empty_def,
+                   JsonBehaviorKind err_beh,
+                   std::unique_ptr<PhysicalExpr> err_def)
+      : PhysicalExpr(PhysicalExprKind::JSON_EXPR, std::move(ret_type)),
+        op(query_op),
+        context_expr(std::move(ctx_expr)),
+        context_format(ctx_fmt),
+        path_expr(std::move(path)),
+        passing(std::move(pass_args)),
+        wrapper(wrap),
+        quotes(q),
+        on_empty(empty_beh),
+        on_empty_expr(std::move(empty_def)),
+        on_error(err_beh),
+        on_error_expr(std::move(err_def)) {}
+
+  [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override {
+    std::vector<PhysicalJsonPassingArg> cloned_passing;
+    cloned_passing.reserve(passing.size());
+    for (const auto& p : passing) {
+      cloned_passing.push_back(PhysicalJsonPassingArg{
+          .name = p.name,
+          .expr = p.expr ? p.expr->Clone() : nullptr,
+          .format = p.format,
+      });
+    }
+    return std::make_unique<PhysicalJsonExpr>(
+        op, return_type, context_expr ? context_expr->Clone() : nullptr,
+        context_format, path_expr ? path_expr->Clone() : nullptr,
+        std::move(cloned_passing), wrapper, quotes, on_empty,
+        on_empty_expr ? on_empty_expr->Clone() : nullptr, on_error,
+        on_error_expr ? on_error_expr->Clone() : nullptr);
+  }
 };
 
 // -----------------------------------------------------------------------------

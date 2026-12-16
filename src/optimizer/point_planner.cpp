@@ -118,6 +118,7 @@ using planner_detail::SlotMap;
       case BoundExprKind::CAST:
       case BoundExprKind::CASE:
       case BoundExprKind::COALESCE:
+      case BoundExprKind::JSON_EXPR:
         return VisitControl::CONTINUE;
     }
 

@@ -313,6 +313,7 @@ void FlattenAndConjuncts(const PhysicalExpr* expr,
       case PhysicalExprKind::CAST:
       case PhysicalExprKind::SCALAR_FUNC:
       case PhysicalExprKind::SUBQUERY:
+      case PhysicalExprKind::JSON_EXPR:
         may_fault = true;
         return;
       case PhysicalExprKind::BINARY: {

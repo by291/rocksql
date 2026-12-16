@@ -616,6 +616,7 @@ template <typename IntT>
 
     case PhysicalExprKind::SCALAR_FUNC:
     case PhysicalExprKind::SUBQUERY:
+    case PhysicalExprKind::JSON_EXPR:
     case PhysicalExprKind::OUTER_COLUMN_REF:
       return EvalViaFallbackChunk(expr, row_vals, row_types, exec_ctx);
   }

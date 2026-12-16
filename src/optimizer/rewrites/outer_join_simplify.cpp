@@ -466,6 +466,17 @@ bool IsGuaranteedNullWhenNull(const BoundExpr& expr,
       return false;
     }
 
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(expr);
+      // `JSON_EXISTS`, `JSON_VALUE`, and `JSON_QUERY` strictly propagate SQL
+      // NULL from `context_expr` and `path_expr` regardless of `ON EMPTY` /
+      // `ON ERROR` clauses.
+      return (je.context_expr != nullptr &&
+              IsGuaranteedNullWhenNull(*je.context_expr, target_bindings)) ||
+             (je.path_expr != nullptr &&
+              IsGuaranteedNullWhenNull(*je.path_expr, target_bindings));
+    }
+
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
     case BoundExprKind::OUTER_COLUMN_REF:

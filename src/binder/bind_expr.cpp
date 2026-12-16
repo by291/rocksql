@@ -1454,6 +1454,9 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
           static_cast<const ast::JsonSerializeExpr&>(expr), ctx, expected_type);
 
     case ast::ExprKind::JSON_QUERY:
+      return BindJsonQueryExpr(static_cast<const ast::JsonQueryExpr&>(expr),
+                               ctx, expected_type);
+
     case ast::ExprKind::JSON_OBJECTAGG:
     case ast::ExprKind::JSON_ARRAYAGG:
       return Status::Error(

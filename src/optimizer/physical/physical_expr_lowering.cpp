@@ -388,6 +388,47 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
           sf.func, sf.return_type, std::move(args_res).value());
     }
 
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(expr);
+      auto ctx_res = lower_child(je.context_expr.get());
+      if (!ctx_res.ok()) {
+        return ctx_res.status();
+      }
+      auto path_res = lower_child(je.path_expr.get());
+      if (!path_res.ok()) {
+        return path_res.status();
+      }
+
+      std::vector<PhysicalJsonPassingArg> phys_passing;
+      phys_passing.reserve(je.passing.size());
+      for (const auto& p : je.passing) {
+        auto p_res = lower_child(p.expr.get());
+        if (!p_res.ok()) {
+          return p_res.status();
+        }
+        phys_passing.push_back(PhysicalJsonPassingArg{
+            .name = p.name,
+            .expr = std::move(p_res).value(),
+            .format = p.format,
+        });
+      }
+
+      auto empty_res = lower_child(je.on_empty_expr.get());
+      if (!empty_res.ok()) {
+        return empty_res.status();
+      }
+      auto err_res = lower_child(je.on_error_expr.get());
+      if (!err_res.ok()) {
+        return err_res.status();
+      }
+
+      return std::make_unique<PhysicalJsonExpr>(
+          je.op, je.return_type, std::move(ctx_res).value(), je.context_format,
+          std::move(path_res).value(), std::move(phys_passing), je.wrapper,
+          je.quotes, je.on_empty, std::move(empty_res).value(), je.on_error,
+          std::move(err_res).value());
+    }
+
     case BoundExprKind::SUBQUERY: {
       if (input_slots == nullptr || lctx == nullptr) {
         return Status::Error(

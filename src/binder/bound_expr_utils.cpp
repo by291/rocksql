@@ -903,6 +903,34 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       }
       return BoundSelectEqualsImpl(*sa.subquery, *sb.subquery, env);
     }
+
+    case BoundExprKind::JSON_EXPR: {
+      const auto& ja = static_cast<const BoundJsonExpr&>(a);
+      const auto& jb = static_cast<const BoundJsonExpr&>(b);
+      if (ja.op != jb.op || ja.context_format != jb.context_format ||
+          ja.wrapper != jb.wrapper || ja.quotes != jb.quotes ||
+          ja.on_empty != jb.on_empty || ja.on_error != jb.on_error ||
+          ja.passing.size() != jb.passing.size() ||
+          !NullableBoundExprEqualsImpl(ja.context_expr.get(),
+                                       jb.context_expr.get(), env) ||
+          !NullableBoundExprEqualsImpl(ja.path_expr.get(), jb.path_expr.get(),
+                                       env) ||
+          !NullableBoundExprEqualsImpl(ja.on_empty_expr.get(),
+                                       jb.on_empty_expr.get(), env) ||
+          !NullableBoundExprEqualsImpl(ja.on_error_expr.get(),
+                                       jb.on_error_expr.get(), env)) {
+        return false;
+      }
+      for (size_t i = 0; i < ja.passing.size(); ++i) {
+        if (ja.passing[i].name != jb.passing[i].name ||
+            ja.passing[i].format != jb.passing[i].format ||
+            !NullableBoundExprEqualsImpl(ja.passing[i].expr.get(),
+                                         jb.passing[i].expr.get(), env)) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
 
   return false;

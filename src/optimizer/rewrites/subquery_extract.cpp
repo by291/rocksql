@@ -476,6 +476,25 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
       return;
     }
 
+    case BoundExprKind::JSON_EXPR: {
+      auto& je = static_cast<BoundJsonExpr&>(*expr);
+      HoistSubqueriesInExpr(je.context_expr, current, in_conditional,
+                            after_prior_filter);
+      HoistSubqueriesInExpr(je.path_expr, current, in_conditional,
+                            after_prior_filter);
+      for (auto& p : je.passing) {
+        HoistSubqueriesInExpr(p.expr, current, in_conditional,
+                              after_prior_filter);
+      }
+      // `on_empty_expr` / `on_error_expr` are evaluated lazily only for rows
+      // hitting empty/error outcomes; always treat them as conditional.
+      HoistSubqueriesInExpr(je.on_empty_expr, current, /*in_conditional=*/true,
+                            after_prior_filter);
+      HoistSubqueriesInExpr(je.on_error_expr, current, /*in_conditional=*/true,
+                            after_prior_filter);
+      return;
+    }
+
     case BoundExprKind::AGGREGATE: {
       auto& agg = static_cast<BoundAggExpr&>(*expr);
       for (auto& a : agg.args) {

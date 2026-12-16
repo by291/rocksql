@@ -194,6 +194,19 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
       // Intentionally stop at `subquery` so callers control nested-scope
       // descent explicitly, while still visiting `test_expr` in this scope.
       return visit(static_cast<const BoundSubqueryExpr&>(expr).test_expr);
+
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(expr);
+      if (!visit(je.context_expr) || !visit(je.path_expr)) {
+        return false;
+      }
+      for (const auto& p : je.passing) {
+        if (!visit(p.expr)) {
+          return false;
+        }
+      }
+      return visit(je.on_empty_expr) && visit(je.on_error_expr);
+    }
   }
 
   return true;
@@ -313,6 +326,19 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
 
     case BoundExprKind::SUBQUERY:
       return visit(static_cast<BoundSubqueryExpr&>(expr).test_expr);
+
+    case BoundExprKind::JSON_EXPR: {
+      auto& je = static_cast<BoundJsonExpr&>(expr);
+      if (!visit(je.context_expr) || !visit(je.path_expr)) {
+        return false;
+      }
+      for (auto& p : je.passing) {
+        if (!visit(p.expr)) {
+          return false;
+        }
+      }
+      return visit(je.on_empty_expr) && visit(je.on_error_expr);
+    }
   }
 
   return true;

@@ -25,6 +25,7 @@
 
 #include "common/base/expr_enums.hpp"
 #include "common/base/status.hpp"
+#include "common/types/jsonpath.hpp"
 #include "function/function_registry.hpp"
 
 namespace rocksql::binder_detail {
@@ -323,6 +324,254 @@ Result<std::unique_ptr<BoundExpr>> BindJsonSerializeExpr(
 
   return FinalizeInternalScalar("__sql_json_serialize", std::move(bound_args),
                                 std::move(infos), ctx, expected_type);
+}
+
+Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
+    const ast::JsonQueryExpr& expr, const BindContext& ctx,
+    const LogicalType& /*expected_type*/) {
+  const std::string_view fn_label =
+      (expr.op == JsonQueryOp::EXISTS)
+          ? "JSON_EXISTS"
+          : ((expr.op == JsonQueryOp::VALUE) ? "JSON_VALUE" : "JSON_QUERY");
+
+  // 1. Bind `context_expr`.
+  const LogicalType ctx_hint = (expr.context_format == JsonFormatKind::JSON)
+                                   ? LogicalType{TypeId::TEXT}
+                                   : LogicalType{TypeId::JSONB};
+  auto ctx_res = BindExpr(*expr.context_expr, ctx, ctx_hint);
+  if (!ctx_res.ok()) {
+    return ctx_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_ctx = std::move(ctx_res).value();
+  const TypeId ctx_tid = bound_ctx->return_type.id;
+
+  if (expr.context_format == JsonFormatKind::JSON) {
+    if (ctx_tid == TypeId::SQL_NULL) {
+      PropagateParamType(bound_ctx.get(), LogicalType{TypeId::TEXT}, ctx.params,
+                         /*allow_widen=*/false);
+      bound_ctx = EnsureCast(std::move(bound_ctx), LogicalType{TypeId::TEXT});
+    } else if (ctx_tid != TypeId::JSONB && ctx_tid != TypeId::TEXT &&
+               ctx_tid != TypeId::BYTEA) {
+      return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                            "cannot use type {} with FORMAT JSON in {}",
+                            bound_ctx->return_type.Name(), fn_label);
+    }
+  } else {
+    if (ctx_tid == TypeId::SQL_NULL) {
+      PropagateParamType(bound_ctx.get(), LogicalType{TypeId::JSONB},
+                         ctx.params, /*allow_widen=*/false);
+      bound_ctx = EnsureCast(std::move(bound_ctx), LogicalType{TypeId::JSONB});
+    } else if (ctx_tid == TypeId::TEXT && IsStringLiteral(*expr.context_expr)) {
+      bound_ctx = EnsureCast(std::move(bound_ctx), LogicalType{TypeId::JSONB});
+    } else if (ctx_tid != TypeId::JSONB) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "context item for {} must be jsonb (or specify FORMAT JSON), got {}",
+          fn_label, bound_ctx->return_type.Name());
+    }
+  }
+
+  // 2. Bind `path_expr` (PG 17-compatible superset: string literals validated
+  //    at bind time, `$n` inferred as `JSONPATH` OID 4072, and `JSONPATH` /
+  //    `TEXT` expressions accepted).
+  auto path_res = BindExpr(*expr.path_expr, ctx, LogicalType{TypeId::JSONPATH});
+  if (!path_res.ok()) {
+    return path_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_path = std::move(path_res).value();
+  const TypeId path_tid = bound_path->return_type.id;
+
+  if (path_tid == TypeId::TEXT && IsStringLiteral(*expr.path_expr) &&
+      bound_path->kind == BoundExprKind::CONSTANT) {
+    const Value& lit = static_cast<const BoundConstantExpr&>(*bound_path).value;
+    if (lit.IsNull()) {
+      bound_path = std::make_unique<BoundConstantExpr>(
+          Value::Null(LogicalType{TypeId::JSONPATH}));
+    } else {
+      auto canon = jsonpath::ParseAndCanonicalizeJsonPath(lit.GetText());
+      if (!canon.ok()) {
+        return canon.status();
+      }
+      bound_path = std::make_unique<BoundConstantExpr>(
+          Value::MakeJsonpath(std::move(canon).value()));
+    }
+  } else if (path_tid == TypeId::SQL_NULL) {
+    PropagateParamType(bound_path.get(), LogicalType{TypeId::JSONPATH},
+                       ctx.params, /*allow_widen=*/false);
+    bound_path =
+        EnsureCast(std::move(bound_path), LogicalType{TypeId::JSONPATH});
+  } else if (path_tid == TypeId::TEXT) {
+    bound_path =
+        EnsureCast(std::move(bound_path), LogicalType{TypeId::JSONPATH});
+  } else if (path_tid != TypeId::JSONPATH) {
+    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                          "path expression for {} must be jsonpath or text, "
+                          "got {}",
+                          fn_label, bound_path->return_type.Name());
+  }
+
+  // 3. Bind `PASSING` arguments.
+  std::vector<BoundJsonPassingArg> bound_passing;
+  bound_passing.reserve(expr.passing.size());
+  for (const auto& p : expr.passing) {
+    const LogicalType p_hint = (p.format == JsonFormatKind::JSON)
+                                   ? LogicalType{TypeId::TEXT}
+                                   : LogicalType{TypeId::INVALID};
+    auto p_res = BindExpr(*p.expr, ctx, p_hint);
+    if (!p_res.ok()) {
+      return p_res.status();
+    }
+    std::unique_ptr<BoundExpr> bound_p = std::move(p_res).value();
+    const TypeId ptid = bound_p->return_type.id;
+
+    if (p.format == JsonFormatKind::JSON) {
+      if (ptid != TypeId::JSONB && ptid != TypeId::TEXT &&
+          ptid != TypeId::BYTEA && ptid != TypeId::SQL_NULL) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot use type {} with FORMAT JSON in {} PASSING",
+            bound_p->return_type.Name(), fn_label);
+      }
+    } else if (ptid == TypeId::JSONPATH) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "cannot pass type jsonpath in {} PASSING", fn_label);
+    }
+
+    bound_passing.push_back(BoundJsonPassingArg{
+        .name = p.name,
+        .expr = std::move(bound_p),
+        .format = p.format,
+    });
+  }
+
+  // 4. Resolve `RETURNING` type, `WRAPPER`, `QUOTES`, and default behaviors.
+  LogicalType return_type{TypeId::BOOLEAN};
+  JsonWrapperKind wrapper = JsonWrapperKind::NONE;
+  JsonQuotesKind quotes = JsonQuotesKind::KEEP;
+  JsonBehaviorKind on_empty = JsonBehaviorKind::UNSPEC;
+  JsonBehaviorKind on_error = JsonBehaviorKind::FALSE_VAL;
+
+  if (expr.op == JsonQueryOp::EXISTS) {
+    return_type = LogicalType{TypeId::BOOLEAN};
+    on_empty = JsonBehaviorKind::UNSPEC;
+    on_error = (expr.on_error.kind == JsonBehaviorKind::UNSPEC)
+                   ? JsonBehaviorKind::FALSE_VAL
+                   : expr.on_error.kind;
+  } else if (expr.op == JsonQueryOp::VALUE) {
+    if (expr.returning_type.has_value()) {
+      auto rt = Binder::ResolveTypeRef(*expr.returning_type, ctx.catalog);
+      if (!rt.ok()) {
+        return rt.status();
+      }
+      return_type = std::move(rt).value();
+      if (return_type.id == TypeId::ARRAY || return_type.id == TypeId::STRUCT) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot return non-scalar type {} from JSON_VALUE",
+            return_type.Name());
+      }
+    } else {
+      return_type = LogicalType{TypeId::TEXT};
+    }
+    on_empty = (expr.on_empty.kind == JsonBehaviorKind::UNSPEC)
+                   ? JsonBehaviorKind::NULL_VAL
+                   : expr.on_empty.kind;
+    on_error = (expr.on_error.kind == JsonBehaviorKind::UNSPEC)
+                   ? JsonBehaviorKind::NULL_VAL
+                   : expr.on_error.kind;
+  } else {
+    // `JSON_QUERY`
+    if (expr.returning_type.has_value()) {
+      auto rt = Binder::ResolveTypeRef(*expr.returning_type, ctx.catalog);
+      if (!rt.ok()) {
+        return rt.status();
+      }
+      return_type = std::move(rt).value();
+    } else {
+      return_type = LogicalType{TypeId::JSONB};
+    }
+
+    wrapper = (expr.wrapper == JsonWrapperKind::UNSPEC) ? JsonWrapperKind::NONE
+                                                        : expr.wrapper;
+    quotes = (expr.quotes == JsonQuotesKind::UNSPEC) ? JsonQuotesKind::KEEP
+                                                     : expr.quotes;
+
+    if ((expr.quotes == JsonQuotesKind::KEEP ||
+         expr.quotes == JsonQuotesKind::OMIT) &&
+        return_type.id == TypeId::JSONB) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "cannot specify QUOTES behavior for RETURNING jsonb");
+    }
+
+    on_empty = (expr.on_empty.kind == JsonBehaviorKind::UNSPEC)
+                   ? JsonBehaviorKind::NULL_VAL
+                   : expr.on_empty.kind;
+    on_error = (expr.on_error.kind == JsonBehaviorKind::UNSPEC)
+                   ? JsonBehaviorKind::NULL_VAL
+                   : expr.on_error.kind;
+
+    auto validate_empty_beh = [&](JsonBehaviorKind beh) -> Status {
+      if (beh == JsonBehaviorKind::EMPTY_ARRAY &&
+          return_type.id != TypeId::JSONB && return_type.id != TypeId::TEXT &&
+          return_type.id != TypeId::BYTEA && return_type.id != TypeId::ARRAY) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot return EMPTY ARRAY for RETURNING {}", return_type.Name());
+      }
+      if (beh == JsonBehaviorKind::EMPTY_OBJECT &&
+          return_type.id != TypeId::JSONB && return_type.id != TypeId::TEXT &&
+          return_type.id != TypeId::BYTEA && return_type.id != TypeId::STRUCT) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot return EMPTY OBJECT for RETURNING {}", return_type.Name());
+      }
+      return Status::Ok();
+    };
+    if (Status st = validate_empty_beh(on_empty); !st.ok()) {
+      return st;
+    }
+    if (Status st = validate_empty_beh(on_error); !st.ok()) {
+      return st;
+    }
+  }
+
+  // 5. Bind optional `DEFAULT <expr>` clauses and coerce to `return_type`.
+  auto bind_default = [&](const ast::JsonBehaviorClause& clause)
+      -> Result<std::unique_ptr<BoundExpr>> {
+    if (clause.kind != JsonBehaviorKind::DEFAULT_EXPR ||
+        clause.default_expr == nullptr) {
+      return std::unique_ptr<BoundExpr>{nullptr};
+    }
+    auto d_res = BindExpr(*clause.default_expr, ctx, return_type);
+    if (!d_res.ok()) {
+      return d_res.status();
+    }
+    std::unique_ptr<BoundExpr> bound_def = std::move(d_res).value();
+    if (bound_def->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(bound_def.get(), return_type, ctx.params,
+                         /*allow_widen=*/false);
+      return EnsureCast(std::move(bound_def), return_type);
+    }
+    return CoerceForAssignment(std::move(bound_def), *clause.default_expr,
+                               return_type);
+  };
+
+  auto empty_def_res = bind_default(expr.on_empty);
+  if (!empty_def_res.ok()) {
+    return empty_def_res.status();
+  }
+  auto err_def_res = bind_default(expr.on_error);
+  if (!err_def_res.ok()) {
+    return err_def_res.status();
+  }
+
+  return std::make_unique<BoundJsonExpr>(
+      expr.op, std::move(return_type), std::move(bound_ctx),
+      expr.context_format, std::move(bound_path), std::move(bound_passing),
+      wrapper, quotes, on_empty, std::move(empty_def_res).value(), on_error,
+      std::move(err_def_res).value());
 }
 
 }  // namespace rocksql::binder_detail

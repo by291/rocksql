@@ -43,6 +43,10 @@ bool CompiledJsonPath::is_predicate_root() const noexcept {
   return impl_ != nullptr && impl_->is_predicate_root;
 }
 
+bool CompiledJsonPath::uses_datetime() const noexcept {
+  return impl_ != nullptr && impl_->uses_datetime;
+}
+
 Result<std::shared_ptr<const CompiledJsonPath>>
 JsonPathCompileCache::GetOrCompile(std::string_view path_text) {
   if (compiled != nullptr && cached_src == path_text) {
@@ -1567,6 +1571,7 @@ class JsonPathParser {
 
     if (name == "datetime") {
       n.op = JsonPathOp::METHOD_DATETIME;
+      impl_->uses_datetime = true;
       if (Peek().kind == TokKind::STRING) {
         std::string tmpl_str = Advance().text;
         auto compiled_tmpl = datetime_fmt::ParseDatetimeTemplate(tmpl_str);

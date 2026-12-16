@@ -322,6 +322,7 @@ bool IsScanInvariantIndexBound(const BoundExpr& expr) noexcept {
       case BoundExprKind::CAST:
       case BoundExprKind::CASE:
       case BoundExprKind::COALESCE:
+      case BoundExprKind::JSON_EXPR:
         return VisitControl::CONTINUE;
     }
 

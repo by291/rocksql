@@ -418,5 +418,10 @@ struct WorkingChunkClearGuard {
                               ExpressionState* state, const DataChunk& chunk,
                               Vector* out, const ExecContext* ctx);
 
+[[nodiscard]] Status EvalJsonExpr(const PhysicalJsonExpr& json_expr,
+                                  ExpressionState* state,
+                                  const DataChunk& chunk, Vector* out,
+                                  const ExecContext* ctx);
+
 }  // namespace expr_detail
 }  // namespace rocksql

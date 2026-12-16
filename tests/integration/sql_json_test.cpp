@@ -288,5 +288,222 @@ TEST_F(SqlJsonTest, IsJsonByteaAndDdlPersistenceAndImmutability) {
   }
 }
 
+TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
+  Session s(db_.get());
+
+  // 1. `JSON_EXISTS` with PASSING, ON ERROR behaviors, and NULL propagation.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.a'), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.b'), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.a ? (@ == $v)' PASSING 10 AS v), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b'), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b' TRUE ON ERROR), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b' UNKNOWN ON ERROR), "
+        "  JSON_EXISTS(NULL::jsonb, '$.a'), "
+        "  JSON_EXISTS('{\"a\": 1}'::jsonb, NULL::jsonpath)");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_TRUE(r.rows[0][0].GetBool());
+    EXPECT_FALSE(r.rows[0][1].GetBool());
+    EXPECT_TRUE(r.rows[0][2].GetBool());
+    EXPECT_FALSE(r.rows[0][3].GetBool());
+    EXPECT_TRUE(r.rows[0][4].GetBool());
+    EXPECT_TRUE(r.rows[0][5].IsNull());
+    EXPECT_TRUE(r.rows[0][6].IsNull());
+    EXPECT_TRUE(r.rows[0][7].IsNull());
+  }
+  ExpectError(s,
+              "SELECT JSON_EXISTS('{\"a\": 1}'::jsonb, 'strict $.b' ERROR ON ERROR)",
+              SqlState::SQL_JSON_MEMBER_NOT_FOUND);
+
+  // 2. `JSON_VALUE`: scalar extraction, RETURNING types, JSON `null` -> SQL NULL
+  //    (must NOT trigger ON EMPTY / ON ERROR), and error SQLSTATEs.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT "
+        "  JSON_VALUE('{\"email\": \"a@b.c\"}'::jsonb, '$.email'), "
+        "  JSON_VALUE('{\"n\": 42}'::jsonb, '$.n' RETURNING int4), "
+        "  JSON_VALUE('{\"p\": \"12.34\"}'::jsonb, '$.p' RETURNING numeric(10, 2)), "
+        "  JSON_VALUE('{\"x\": null}'::jsonb, '$.x' RETURNING int4 DEFAULT 99 ON EMPTY DEFAULT -1 ON ERROR), "
+        "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.missing' RETURNING int4 DEFAULT 77 ON EMPTY), "
+        "  JSON_VALUE('{\"a\": \"oops\"}'::jsonb, '$.a' RETURNING int4 DEFAULT -5 ON ERROR), "
+        "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.a' RETURNING int4 DEFAULT (1/0) ON EMPTY DEFAULT (1/0) ON ERROR)");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].Type().id, TypeId::TEXT);
+    EXPECT_EQ(r.rows[0][0].GetText(), "a@b.c");
+    EXPECT_EQ(r.rows[0][1].GetInt4(), 42);
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "12.34");
+    EXPECT_TRUE(r.rows[0][3].IsNull());
+    EXPECT_EQ(r.rows[0][4].GetInt4(), 77);
+    EXPECT_EQ(r.rows[0][5].GetInt4(), -5);
+    EXPECT_EQ(r.rows[0][6].GetInt4(), 1);
+  }
+  ExpectError(s, "SELECT JSON_VALUE('{\"a\": 1}'::jsonb, '$.b' ERROR ON EMPTY)",
+              SqlState::NO_SQL_JSON_ITEM);
+  ExpectError(s, "SELECT JSON_VALUE('[1, 2]'::jsonb, '$[*]' ERROR ON ERROR)",
+              SqlState::MORE_THAN_ONE_SQL_JSON_ITEM);
+  ExpectError(s,
+              "SELECT JSON_VALUE('{\"a\": [1, 2]}'::jsonb, '$.a' ERROR ON ERROR)",
+              SqlState::SQL_JSON_SCALAR_REQUIRED);
+  // Malformed `TEXT FORMAT JSON` context raises `22032`, NOT caught by ON ERROR.
+  ExpectError(
+      s,
+      "SELECT JSON_VALUE('{bad' FORMAT JSON, '$.a' DEFAULT 'x' ON ERROR)",
+      SqlState::INVALID_JSON_TEXT);
+
+  // 3. `JSON_QUERY`: WRAPPER, QUOTES, JSON `null` preserved as `'null'::jsonb`,
+  //    EMPTY ARRAY / EMPTY OBJECT, and RETURNING array.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT "
+        "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a')::text, "
+        "  JSON_QUERY('{\"a\": null}'::jsonb, '$.a')::text, "
+        "  JSON_QUERY('[1, 2, 3]'::jsonb, '$[*]' WITH UNCONDITIONAL WRAPPER)::text, "
+        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' WITH UNCONDITIONAL WRAPPER)::text, "
+        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.a' WITH CONDITIONAL WRAPPER)::text, "
+        "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a' WITH CONDITIONAL WRAPPER)::text, "
+        "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING text KEEP QUOTES), "
+        "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING text OMIT QUOTES), "
+        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY ARRAY ON EMPTY)::text, "
+        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY OBJECT ON EMPTY)::text, "
+        "  JSON_QUERY('{\"nums\": [10, 20]}'::jsonb, '$.nums' RETURNING int4[])::text");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].ToPgText(), "[1, 2]");
+    ASSERT_FALSE(r.rows[0][1].IsNull());
+    EXPECT_EQ(r.rows[0][1].ToPgText(), "null");
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "[1, 2, 3]");
+    EXPECT_EQ(r.rows[0][3].ToPgText(), "[]");
+    EXPECT_EQ(r.rows[0][4].ToPgText(), "[1]");
+    EXPECT_EQ(r.rows[0][5].ToPgText(), "[1, 2]");
+    EXPECT_EQ(r.rows[0][6].GetText(), "\"hi\"");
+    EXPECT_EQ(r.rows[0][7].GetText(), "hi");
+    EXPECT_EQ(r.rows[0][8].ToPgText(), "[]");
+    EXPECT_EQ(r.rows[0][9].ToPgText(), "{}");
+    EXPECT_EQ(r.rows[0][10].ToPgText(), "{10,20}");
+  }
+  ExpectError(
+      s, "SELECT JSON_QUERY('{\"s\":\"a\"}'::jsonb, '$.s' RETURNING jsonb OMIT QUOTES)",
+      SqlState::SYNTAX_ERROR);
+
+  // 4. Mixed-chunk lazy `DEFAULT` evaluation: `on_empty_expr` ONLY runs on empty
+  //    rows, and `on_error_expr` ONLY runs on error rows.
+  ExecOk(s, "CREATE TABLE lazy_t (id INT PRIMARY KEY, doc JSONB, p JSONPATH)");
+  ExecOk(s,
+         "INSERT INTO lazy_t VALUES "
+         "(1, '{\"a\": 10}', '$.a'), "
+         "(2, '{\"b\": 20}', '$.a'), "
+         "(3, '{\"a\": \"bad\"}', '$.a')");
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT id, "
+        "       JSON_VALUE(doc, p RETURNING int4 "
+        "         DEFAULT (CASE WHEN id = 2 THEN -2 ELSE 1/0 END) ON EMPTY "
+        "         DEFAULT (CASE WHEN id = 3 THEN -3 ELSE 1/0 END) ON ERROR) "
+        "FROM lazy_t ORDER BY id");
+    ASSERT_EQ(r.rows.size(), 3u);
+    EXPECT_EQ(r.rows[0][1].GetInt4(), 10);
+    EXPECT_EQ(r.rows[1][1].GetInt4(), -2);
+    EXPECT_EQ(r.rows[2][1].GetInt4(), -3);
+  }
+
+  // 5. Prepared `$1` `JSONPATH` parameter inference (OID 4072) + `PASSING $2`.
+  {
+    auto parse_st = s.Parse(
+        "p_json_q",
+        "SELECT id, JSON_VALUE(doc, $1 PASSING $2 AS lim RETURNING int4) "
+        "FROM lazy_t WHERE JSON_EXISTS(doc, $1 PASSING $2 AS lim) ORDER BY id",
+        {0u, 23u});
+    ASSERT_TRUE(parse_st.ok()) << parse_st.message();
+    auto desc = s.DescribeStatement("p_json_q");
+    ASSERT_TRUE(desc.ok()) << desc.status().message();
+    ASSERT_EQ(desc.value().param_types.size(), 2u);
+    EXPECT_EQ(desc.value().param_types[0].PgOid(), 4072u);
+
+    auto bind_st = s.BindText(
+        "port_json_q", "p_json_q",
+        {std::optional<std::string>("$.a ? (@ >= $lim)"),
+         std::optional<std::string>("5")});
+    ASSERT_TRUE(bind_st.ok()) << bind_st.message();
+    auto exec_res = s.ExecutePortal("port_json_q", 0);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+    ASSERT_EQ(exec_res.value().rows.size(), 1u);
+    EXPECT_EQ(exec_res.value().rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(exec_res.value().rows[0][1].GetInt4(), 10);
+    ASSERT_TRUE(s.CloseStatement("p_json_q").ok());
+  }
+}
+
+TEST_F(SqlJsonTest, JsonQueryExprDdlPersistenceAndImmutability) {
+  {
+    Session s(db_.get());
+    ExecOk(s,
+           "CREATE TABLE orders_json ("
+           "  id INT PRIMARY KEY, "
+           "  doc JSONB CHECK (JSON_EXISTS(doc, '$.id')), "
+           "  code INT GENERATED ALWAYS AS "
+           "    (JSON_VALUE(doc, '$.code' RETURNING int4 DEFAULT 0 ON EMPTY)) STORED, "
+           "  ts TIMESTAMPTZ, "
+           "  p JSONPATH"
+           ")");
+    ExecOk(s,
+           "CREATE INDEX idx_orders_email ON orders_json "
+           "((JSON_VALUE(doc, '$.email')))");
+    ExecOk(s,
+           "INSERT INTO orders_json (id, doc) VALUES "
+           "(1, '{\"id\": 1, \"code\": 42, \"email\": \"a@x.io\"}'), "
+           "(2, '{\"id\": 2, \"email\": \"b@x.io\"}')");
+    ExpectError(s,
+                "INSERT INTO orders_json (id, doc) VALUES (3, '{\"no_id\": 1}')",
+                SqlState::CHECK_VIOLATION);
+
+    // Immutability rejections (`42P17` / `INVALID_OBJECT_DEFINITION`):
+    // TIMESTAMPTZ returning, `.datetime()` in path, TIMESTAMPTZ in PASSING,
+    // and non-constant path column.
+    ExpectError(
+        s,
+        "CREATE INDEX idx_bad_tz ON orders_json "
+        "((JSON_VALUE(doc, '$.ts' RETURNING timestamptz)))",
+        SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(
+        s,
+        "CREATE INDEX idx_bad_dt ON orders_json "
+        "((JSON_EXISTS(doc, '$.d.datetime()')))",
+        SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(
+        s,
+        "CREATE INDEX idx_bad_pass_tz ON orders_json "
+        "((JSON_EXISTS(doc, '$.a ? (@ == $v)' PASSING ts AS v)))",
+        SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(
+        s,
+        "CREATE INDEX idx_bad_dyn_path ON orders_json "
+        "((JSON_VALUE(doc, p)))",
+        SqlState::INVALID_OBJECT_DEFINITION);
+  }
+
+  // Reopen DB to verify persisted CHECK, GENERATED STORED, and expression index.
+  ReopenDb();
+  {
+    Session s(db_.get());
+    ExecOk(s,
+           "INSERT INTO orders_json (id, doc) VALUES "
+           "(4, '{\"id\": 4, \"code\": 99, \"email\": \"c@x.io\"}')");
+    ExpectError(s,
+                "INSERT INTO orders_json (id, doc) VALUES (5, '{}')",
+                SqlState::CHECK_VIOLATION);
+    auto r = ExecOk(s,
+                    "SELECT id, code FROM orders_json "
+                    "WHERE JSON_VALUE(doc, '$.email') = 'c@x.io'");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 4);
+    EXPECT_EQ(r.rows[0][1].GetInt4(), 99);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

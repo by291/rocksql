@@ -161,6 +161,31 @@ std::unique_ptr<BoundExpr> CanonicalizeExprForIndexMatch(
                                                  std::move(args));
     }
 
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(expr);
+      std::vector<BoundJsonPassingArg> canon_passing;
+      canon_passing.reserve(je.passing.size());
+      for (const auto& p : je.passing) {
+        canon_passing.push_back(BoundJsonPassingArg{
+            .name = p.name,
+            .expr = p.expr ? CanonicalizeExprForIndexMatch(*p.expr) : nullptr,
+            .format = p.format,
+        });
+      }
+      return std::make_unique<BoundJsonExpr>(
+          je.op, je.return_type,
+          je.context_expr ? CanonicalizeExprForIndexMatch(*je.context_expr)
+                          : nullptr,
+          je.context_format,
+          je.path_expr ? CanonicalizeExprForIndexMatch(*je.path_expr) : nullptr,
+          std::move(canon_passing), je.wrapper, je.quotes, je.on_empty,
+          je.on_empty_expr ? CanonicalizeExprForIndexMatch(*je.on_empty_expr)
+                           : nullptr,
+          je.on_error,
+          je.on_error_expr ? CanonicalizeExprForIndexMatch(*je.on_error_expr)
+                           : nullptr);
+    }
+
     case BoundExprKind::SCALAR_FUNC: {
       const auto& fn = static_cast<const BoundScalarFuncExpr&>(expr);
       std::vector<std::unique_ptr<BoundExpr>> args;

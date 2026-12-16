@@ -9,6 +9,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
+#include "common/types/jsonpath.hpp"
 
 namespace rocksql {
 namespace {
@@ -164,6 +165,37 @@ Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
             return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
                                  std::string(NonImmutableMessage(ctx)));
           }
+        }
+      }
+      break;
+    }
+
+    case BoundExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const BoundJsonExpr&>(expr);
+      if (TypeContainsTimestamptz(je.return_type)) {
+        return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                             std::string(NonImmutableMessage(ctx)));
+      }
+      for (const auto& p : je.passing) {
+        if (p.expr != nullptr && TypeContainsTimestamptz(p.expr->return_type)) {
+          return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                               std::string(NonImmutableMessage(ctx)));
+        }
+      }
+      // Match PostgreSQL 17 immutability rules: require a constant JSONPATH
+      // literal containing no timezone-sensitive `.datetime()` method call.
+      if (je.path_expr == nullptr ||
+          je.path_expr->kind != BoundExprKind::CONSTANT) {
+        return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                             std::string(NonImmutableMessage(ctx)));
+      }
+      const Value& path_val =
+          static_cast<const BoundConstantExpr&>(*je.path_expr).value;
+      if (!path_val.IsNull() && path_val.Type().id == TypeId::JSONPATH) {
+        auto parsed = jsonpath::ParseJsonPath(path_val.GetJsonpath());
+        if (!parsed.ok() || parsed.value()->uses_datetime()) {
+          return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                               std::string(NonImmutableMessage(ctx)));
         }
       }
       break;

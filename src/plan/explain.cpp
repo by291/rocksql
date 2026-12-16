@@ -373,6 +373,33 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
       }
       return "<unknown-subquery>";
     }
+
+    case PhysicalExprKind::JSON_EXPR: {
+      const auto& je = static_cast<const PhysicalJsonExpr&>(*expr);
+      const char* name =
+          (je.op == JsonQueryOp::EXISTS)
+              ? "JSON_EXISTS"
+              : ((je.op == JsonQueryOp::VALUE) ? "JSON_VALUE" : "JSON_QUERY");
+      std::string out = fmt::format(
+          "{}({}, {}", name,
+          FormatPhysicalExpr(je.context_expr.get(), input_schema, false,
+                             subplan_labels),
+          FormatPhysicalExpr(je.path_expr.get(), input_schema, false,
+                             subplan_labels));
+      if (!je.passing.empty()) {
+        out += " PASSING ";
+        for (size_t i = 0; i < je.passing.size(); ++i) {
+          if (i > 0) {
+            out += ", ";
+          }
+          out += FormatPhysicalExpr(je.passing[i].expr.get(), input_schema,
+                                    false, subplan_labels);
+          out += " AS " + je.passing[i].name;
+        }
+      }
+      out += ')';
+      return out;
+    }
   }
 
   return "<unknown>";

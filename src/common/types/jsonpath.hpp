@@ -59,6 +59,7 @@ class CompiledJsonPath {
 
   [[nodiscard]] bool is_strict() const noexcept;
   [[nodiscard]] bool is_predicate_root() const noexcept;
+  [[nodiscard]] bool uses_datetime() const noexcept;
   [[nodiscard]] const Impl& impl() const noexcept { return *impl_; }
 
  private:

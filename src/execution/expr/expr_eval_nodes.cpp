@@ -1171,6 +1171,10 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
       }
       return expr_detail::EvalSubquery(sub, chunk, out, ctx);
     }
+
+    case PhysicalExprKind::JSON_EXPR:
+      return expr_detail::EvalJsonExpr(
+          static_cast<const PhysicalJsonExpr&>(expr), state, chunk, out, ctx);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
