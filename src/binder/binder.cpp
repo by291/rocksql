@@ -487,6 +487,9 @@ void CollectViewExprDeps(const BoundExpr* expr,
       for (const auto& a : agg.args) {
         CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
+      for (const BoundOrderByItem& ob : agg.order_by) {
+        CollectViewExprDeps(ob.expr.get(), view_state, out_cols, out_type_ids);
+      }
       CollectViewExprDeps(agg.filter_expr.get(), view_state, out_cols,
                           out_type_ids);
       return;

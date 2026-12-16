@@ -447,26 +447,49 @@ struct BoundScalarFuncExpr : BoundExpr {
 // `BOOL_OR(x)`).
 //   - `is_star == true` represents `COUNT(*)` (`args` is empty).
 //   - `is_distinct == true` deduplicates `(arg_0, ..., arg_{m-1})` per group
+// Single bound `ORDER BY` sort key with resolved PostgreSQL `nulls_first`
+// default (`is_desc ? true : false`). Used by `BoundSelect::order_by`,
+// `LogicalSort`, `PhysicalSortNode`, `BoundAggExpr::order_by`, and
+// `BoundWindowExpr::order_by`.
+struct BoundOrderByItem {
+  std::unique_ptr<BoundExpr> expr;
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// Bound SQL aggregate invocation (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`,
+// `MAX`, `STRING_AGG`, `ARRAY_AGG`, `JSONB_AGG`, `JSON_ARRAYAGG`,
+// `JSON_OBJECTAGG`, etc.).
+//   - `is_star == true` marks `COUNT(*)`.
+//   - `is_distinct == true` marks per-aggregate `DISTINCT` deduplication
 //     using PG `IS NOT DISTINCT FROM` equality prior to `AggregateFunction::update`.
+//   - `order_by` holds optional per-aggregate `ORDER BY` sort keys.
 //   - `filter_expr` holds the optional `BOOL` predicate from `FILTER (WHERE ...)`;
 //     only rows where `filter_expr` evaluates to `TRUE` enter the aggregate.
+//   - `agg_flags` carries optional SQL/JSON aggregate modifiers (e.g.
+//     `ABSENT ON NULL`, `WITH UNIQUE KEYS`, `FORMAT JSON`).
 struct BoundAggExpr : BoundExpr {
   const AggregateFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
   bool is_star = false;
   bool is_distinct = false;
+  std::vector<BoundOrderByItem> order_by;
   std::unique_ptr<BoundExpr> filter_expr;
+  uint32_t agg_flags = 0;
 
   BoundAggExpr(const AggregateFunction* fn, LogicalType ret_type,
                std::vector<std::unique_ptr<BoundExpr>> operands,
                bool star = false, bool distinct = false,
-               std::unique_ptr<BoundExpr> filter = nullptr)
+               std::unique_ptr<BoundExpr> filter = nullptr,
+               std::vector<BoundOrderByItem> ord_by = {}, uint32_t flags = 0)
       : BoundExpr(BoundExprKind::AGGREGATE, std::move(ret_type)),
         func(fn),
         args(std::move(operands)),
         is_star(star),
         is_distinct(distinct),
-        filter_expr(std::move(filter)) {}
+        order_by(std::move(ord_by)),
+        filter_expr(std::move(filter)),
+        agg_flags(flags) {}
 
   [[nodiscard]] std::unique_ptr<BoundAggExpr> CloneAgg() const {
     std::vector<std::unique_ptr<BoundExpr>> cloned;
@@ -474,9 +497,19 @@ struct BoundAggExpr : BoundExpr {
     for (const auto& a : args) {
       cloned.push_back(a ? a->Clone() : nullptr);
     }
+    std::vector<BoundOrderByItem> cloned_order;
+    cloned_order.reserve(order_by.size());
+    for (const auto& ob : order_by) {
+      cloned_order.push_back(BoundOrderByItem{
+          ob.expr ? ob.expr->Clone() : nullptr,
+          ob.is_desc,
+          ob.nulls_first,
+      });
+    }
     return std::make_unique<BoundAggExpr>(
         func, return_type, std::move(cloned), is_star, is_distinct,
-        filter_expr ? filter_expr->Clone() : nullptr);
+        filter_expr ? filter_expr->Clone() : nullptr, std::move(cloned_order),
+        agg_flags);
   }
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
@@ -515,15 +548,6 @@ struct BoundGroupingExpr : BoundExpr {
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return CloneGrouping();
   }
-};
-
-// Single bound `ORDER BY` sort key with resolved PostgreSQL `nulls_first`
-// default (`is_desc ? true : false`). Used by `BoundSelect::order_by`,
-// `LogicalSort`, `PhysicalSortNode`, and `BoundWindowExpr::order_by`.
-struct BoundOrderByItem {
-  std::unique_ptr<BoundExpr> expr;
-  bool is_desc = false;
-  bool nulls_first = false;
 };
 
 // Bound start or end boundary of a window frame.

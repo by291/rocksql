@@ -31,8 +31,15 @@
 namespace rocksql {
 
 struct AggregateFunction;
+class TimeZoneSpec;
 class Value;
 class Vector;
+
+// Bitflags packed into `AggregateExecSpec::agg_flags` for SQL/JSON aggregates
+// (`JSON_ARRAYAGG`, `JSON_OBJECTAGG`).
+inline constexpr uint32_t kAggFlagJsonAbsentOnNull = 1u << 0;
+inline constexpr uint32_t kAggFlagJsonUniqueKeys = 1u << 1;
+inline constexpr uint32_t kAggFlagJsonValFormatJson = 1u << 2;
 
 // -----------------------------------------------------------------------------
 // Aggregate Dynamic Heap Growth Classification & Execution Specification
@@ -63,6 +70,9 @@ struct AggregateExecSpec {
   size_t state_offset = 0;
   bool is_distinct = false;
   bool has_filter = false;
+  bool has_order_by = false;
+  uint32_t agg_flags = 0;
+  const TimeZoneSpec* timezone = nullptr;
 };
 
 // -----------------------------------------------------------------------------

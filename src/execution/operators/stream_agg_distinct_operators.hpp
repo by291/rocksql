@@ -30,6 +30,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/ordered_agg_tracker.hpp"
 #include "function/aggregate_function.hpp"
 #include "plan/physical_expr.hpp"
 #include "runtime/hash_table.hpp"
@@ -120,9 +121,11 @@ class PhysicalStreamAgg final : public PhysicalOperator {
       size_t row_idx, uint8_t* slot);
   [[nodiscard]] Status UpdateActiveGroupAggregate(
       size_t agg_idx, const std::vector<Vector>& arg_vecs,
-      const std::vector<const Vector*>& arg_ptrs, const Vector* filter_vec,
+      const std::vector<const Vector*>& arg_ptrs,
+      std::span<const Vector* const> order_ptrs, const Vector* filter_vec,
       size_t row_idx, std::string* jsonb_scratch, std::string* spill_buf);
   [[nodiscard]] Status DrainSpilledDistinctTrackers();
+  [[nodiscard]] Status DrainOrderedTrackers();
   [[nodiscard]] Status FinalizeAndEmitActiveGroup(DataChunk* output,
                                                   size_t out_row);
 
@@ -145,11 +148,16 @@ class PhysicalStreamAgg final : public PhysicalOperator {
   struct AggExprSlots {
     ExpressionExecutor filter_exec;
     ExpressionExecutor arg_exec;
+    ExpressionExecutor order_exec;
     std::vector<size_t> unfiltered_arg_indices;
+    std::vector<size_t> unfiltered_order_indices;
     bool arg_exec_valid = true;
+    bool order_exec_valid = true;
     std::optional<Vector> filter_vec;
     std::vector<Vector> arg_vecs;
     std::vector<Vector> eval_vecs;
+    std::vector<Vector> order_vecs;
+    std::vector<Vector> order_eval_vecs;
   };
 
   ExpressionExecutor gb_exec_;
@@ -172,6 +180,7 @@ class PhysicalStreamAgg final : public PhysicalOperator {
   uint64_t tracked_dynamic_bytes_ = 0;
 
   std::vector<std::unique_ptr<StreamAggDistinctTracker>> distinct_trackers_;
+  std::vector<std::unique_ptr<OrderedAggTracker>> ordered_trackers_;
   uint64_t reported_spilled_bytes_ = 0;
   uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;

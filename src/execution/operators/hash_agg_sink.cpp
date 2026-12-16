@@ -10,6 +10,8 @@
 
 #include "execution/operators/hash_agg_internal.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -84,6 +86,7 @@ HashAggSink::HashAggSink(
     AggExprSlots& slot = agg_slots_[j];
     slot.filter_exec.SetContext(exec_ctx);
     slot.arg_exec.SetContext(exec_ctx);
+    slot.order_exec.SetContext(exec_ctx);
     const PhysicalAggSpec& agg = aggregates_[j];
 
     if (agg.filter_expr != nullptr) {
@@ -103,6 +106,22 @@ HashAggSink::HashAggSink(
         slot.arg_exec.AddExpression(*arg);
         slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
         slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+      }
+
+      slot.order_vecs.reserve(agg.order_by.size());
+      slot.order_eval_vecs.reserve(agg.order_by.size());
+      for (const PhysicalOrderByItem& ob : agg.order_by) {
+        if (ob.expr == nullptr) {
+          slot.order_exec_valid = false;
+          slot.order_exec.ClearExpressions();
+          slot.order_vecs.clear();
+          slot.order_eval_vecs.clear();
+          break;
+        }
+        slot.order_exec.AddExpression(*ob.expr);
+        slot.order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
+        slot.order_eval_vecs.emplace_back(ob.expr->return_type,
+                                          kStandardVectorSize);
       }
     } else {
       // Unfiltered aggregate: validate all argument pointers upfront before
@@ -125,6 +144,27 @@ HashAggSink::HashAggSink(
               unfiltered_arg_exec_.expression_count());
           unfiltered_arg_exec_.AddExpression(*arg);
           slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+        }
+      }
+
+      bool all_orders_valid = true;
+      for (const PhysicalOrderByItem& ob : agg.order_by) {
+        if (ob.expr == nullptr) {
+          all_orders_valid = false;
+          break;
+        }
+      }
+      if (!all_orders_valid) {
+        slot.order_exec_valid = false;
+      } else {
+        slot.unfiltered_order_indices.reserve(agg.order_by.size());
+        slot.order_vecs.reserve(agg.order_by.size());
+        for (const PhysicalOrderByItem& ob : agg.order_by) {
+          slot.unfiltered_order_indices.push_back(
+              unfiltered_arg_exec_.expression_count());
+          unfiltered_arg_exec_.AddExpression(*ob.expr);
+          slot.order_vecs.emplace_back(ob.expr->return_type,
+                                       kStandardVectorSize);
         }
       }
     }
@@ -190,23 +230,34 @@ HashAggSink::HashAggSink(
   std::vector<LogicalType> spill_types = group_types;
   state_->arg_col_offsets.clear();
   state_->arg_col_offsets.reserve(aggregates_.size());
+  state_->order_col_offsets.clear();
+  state_->order_col_offsets.reserve(aggregates_.size());
   state_->filter_col_offsets.clear();
   state_->filter_col_offsets.reserve(aggregates_.size());
+  state_->agg_order_keys.clear();
+  state_->agg_order_keys.reserve(aggregates_.size());
   state_->distinct_trackers.clear();
   state_->distinct_trackers.reserve(aggregates_.size());
+  state_->ordered_trackers.clear();
+  state_->ordered_trackers.reserve(aggregates_.size());
 
   size_t cur_offset = 0;
   size_t max_align = alignof(std::max_align_t);
 
-  for (const PhysicalAggSpec& agg : aggregates_) {
+  for (size_t j = 0; j < aggregates_.size(); ++j) {
+    const PhysicalAggSpec& agg = aggregates_[j];
     AggregateExecSpec spec;
     state_->arg_col_offsets.push_back(spill_types.size());
+    state_->order_col_offsets.push_back(HashAggState::kInvalidColOffset);
     state_->filter_col_offsets.push_back(HashAggState::kInvalidColOffset);
 
     spec.func = agg.func;
     spec.is_star = agg.is_star;
     spec.is_distinct = agg.is_distinct;
     spec.has_filter = (agg.filter_expr != nullptr);
+    spec.has_order_by = !agg.order_by.empty();
+    spec.agg_flags = agg.agg_flags;
+    spec.timezone = (exec_ctx_ != nullptr) ? exec_ctx_->TimeZone() : nullptr;
     spec.return_type = agg.return_type;
     spec.arg_types.reserve(agg.args.size());
     for (const auto& arg : agg.args) {
@@ -216,7 +267,18 @@ HashAggSink::HashAggSink(
       spill_types.push_back(arg_t);
     }
 
-    if (spec.is_distinct) {
+    std::vector<OrderedAggTracker::KeySpec> key_specs;
+    key_specs.reserve(agg.order_by.size());
+    for (const PhysicalOrderByItem& ob : agg.order_by) {
+      key_specs.push_back(OrderedAggTracker::KeySpec{
+          .type =
+              ob.expr ? ob.expr->return_type : LogicalType{TypeId::SQL_NULL},
+          .is_desc = ob.is_desc,
+          .nulls_first = ob.nulls_first,
+      });
+    }
+
+    if (spec.is_distinct && !spec.has_order_by) {
       std::vector<LogicalType> dist_key_types;
       dist_key_types.reserve(1 + spec.arg_types.size());
       dist_key_types.push_back(LogicalType{TypeId::INT8});
@@ -229,6 +291,16 @@ HashAggSink::HashAggSink(
     } else {
       state_->distinct_trackers.push_back(nullptr);
     }
+
+    if (spec.has_order_by) {
+      state_->ordered_trackers.push_back(std::make_unique<OrderedAggTracker>(
+          spec.arg_types, key_specs, spec.is_distinct, &state_->tracker,
+          &state_->spill_scratch_pool, state_->exec_ctx, state_->spill_dir,
+          fmt::format("hashagg_ord_a{}", j)));
+    } else {
+      state_->ordered_trackers.push_back(nullptr);
+    }
+    state_->agg_order_keys.push_back(std::move(key_specs));
 
     if (spec.func == nullptr) {
       layout_status_ = Status::Error(
@@ -247,6 +319,17 @@ HashAggSink::HashAggSink(
     }
 
     state_->agg_specs.push_back(std::move(spec));
+  }
+
+  // Append per-aggregate `ORDER BY` key columns to `spill_types` so raw
+  // Partition-Freeze spill preserves sort keys for `LoadSingleHashAggPartition`.
+  for (size_t j = 0; j < state_->agg_order_keys.size(); ++j) {
+    if (!state_->agg_order_keys[j].empty()) {
+      state_->order_col_offsets[j] = spill_types.size();
+      for (const OrderedAggTracker::KeySpec& ks : state_->agg_order_keys[j]) {
+        spill_types.push_back(ks.type);
+      }
+    }
   }
 
   // Append one `BOOLEAN` pass-flag column per filtered aggregate at the tail of
@@ -315,6 +398,12 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         for (Vector& v : slot.eval_vecs) {
           v.ReleaseSharedRef();
         }
+        for (Vector& v : slot.order_vecs) {
+          v.ReleaseSharedRef();
+        }
+        for (Vector& v : slot.order_eval_vecs) {
+          v.ReleaseSharedRef();
+        }
       }
       for (Vector& v : *gb_vecs) {
         v.ReleaseSharedRef();
@@ -346,6 +435,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   //    isolated per-slot evaluation over passing rows only.
   const size_t agg_count = aggregates_.size();
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(agg_count);
+  std::vector<std::vector<const Vector*>> agg_order_ptrs(agg_count);
   std::vector<const Vector*> agg_filter_ptrs(agg_count, nullptr);
 
   {
@@ -378,11 +468,31 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
             return st;
           }
         }
+
+        if (!agg.order_by.empty()) {
+          if (!slot.order_exec_valid ||
+              slot.unfiltered_order_indices.size() != agg.order_by.size()) {
+            state_->Cleanup();
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "HashAggSink: aggregate missing ORDER BY expr");
+          }
+          agg_order_ptrs[j].reserve(agg.order_by.size());
+          for (size_t k = 0; k < agg.order_by.size(); ++k) {
+            Vector& dst_vec = slot.order_vecs[k];
+            if (Status st = unfiltered_arg_exec_.EvaluateExpression(
+                    slot.unfiltered_order_indices[k], chunk, &dst_vec);
+                !st.ok()) {
+              state_->Cleanup();
+              return st;
+            }
+          }
+        }
       } else {
-        // Evaluate optional `FILTER (WHERE ...)` FIRST so argument expressions
-        // (which may divide by zero, cast invalid text, or invoke volatile
-        // functions like `nextval`) are NEVER evaluated on rows excluded by the
-        // filter (essential for Count-Bug-free `D LEFT JOIN` NULL-padded rows!).
+        // Evaluate optional `FILTER (WHERE ...)` FIRST so argument and
+        // `ORDER BY` expressions (which may divide by zero, cast invalid text,
+        // or invoke volatile functions like `nextval`) are NEVER evaluated on
+        // rows excluded by the filter (essential for Count-Bug-free
+        // `D LEFT JOIN` NULL-padded rows!).
         filter_sel_.indices.clear();
         if (Status st = slot.filter_exec.EvaluateExpression(
                 0, chunk, &(*slot.filter_vec));
@@ -455,13 +565,62 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
             }
           }
         }
+
+        if (!agg.order_by.empty()) {
+          if (!slot.order_exec_valid ||
+              slot.order_exec.expression_count() != agg.order_by.size()) {
+            state_->Cleanup();
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "HashAggSink: aggregate missing ORDER BY expr");
+          }
+
+          agg_order_ptrs[j].reserve(agg.order_by.size());
+          for (size_t k = 0; k < agg.order_by.size(); ++k) {
+            Vector& dst_vec = slot.order_vecs[k];
+            if (!has_selective_filter) {
+              if (Status st =
+                      slot.order_exec.EvaluateExpression(k, chunk, &dst_vec);
+                  !st.ok()) {
+                state_->Cleanup();
+                return st;
+              }
+            } else {
+              dst_vec.Reset(row_count);
+              for (size_t r = 0; r < row_count; ++r) {
+                dst_vec.SetNull(r);
+              }
+              if (pass_count > 0) {
+                Vector& eval_vec = slot.order_eval_vecs[k];
+                if (Status st = slot.order_exec.EvaluateExpression(
+                        k, filtered_chunk, &eval_vec);
+                    !st.ok()) {
+                  state_->Cleanup();
+                  return st;
+                }
+                for (size_t idx = 0; idx < pass_count; ++idx) {
+                  const size_t dst_row = filter_sel_.indices[idx];
+                  if (eval_vec.type().id == TypeId::SQL_NULL ||
+                      eval_vec.IsNull(idx)) {
+                    dst_vec.SetNull(dst_row);
+                  } else {
+                    dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+                  }
+                }
+                eval_vec.ReleaseSharedRef();
+              }
+            }
+          }
+        }
       }
       for (const Vector& v : slot.arg_vecs) {
         agg_arg_ptrs[j].push_back(&v);
       }
+      for (const Vector& v : slot.order_vecs) {
+        agg_order_ptrs[j].push_back(&v);
+      }
 
       slot.distinct_vecs.clear();
-      if (agg.is_distinct) {
+      if (agg.is_distinct && agg.order_by.empty()) {
         slot.distinct_vecs.reserve(1 + slot.arg_vecs.size());
         slot.distinct_vecs.emplace_back(Value::MakeInt8(0));
         for (const Vector& v : slot.arg_vecs) {
@@ -488,17 +647,18 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
   };
 
-  const bool has_distinct_agg = HasDistinctAgg();
+  const bool has_distinct_or_ordered_agg = HasDistinctOrOrderedAgg();
   const bool has_unbounded_dynamic_agg =
       HasUnboundedDynamicBytesAgg(state_->agg_specs);
 
   // 3. Ungrouped global aggregate fast path (`GROUP BY` absent and no explicit
-  //    grouping sets): single group; any `agg(DISTINCT ...)` spills
-  //    independently via `DistinctAggTracker`, while unbounded variable-size
-  //    accumulators (`array_agg`, `string_agg`) flush partial states to disk
-  //    whenever `work_mem` is exceeded. `BOUNDED_PER_GROUP` accumulators
-  //    (`min`, `max`, `any_value`) execute via `update_batch` and track
-  //    signed varlen/composite heap deltas for post-chunk spill flushing.
+  //    grouping sets): single group; any `agg(DISTINCT ...)` or `ORDER BY`
+  //    spills independently via `DistinctAggTracker` / `OrderedAggTracker`,
+  //    while unbounded variable-size accumulators (`array_agg`, `string_agg`)
+  //    flush partial states to disk whenever `work_mem` is exceeded.
+  //    `BOUNDED_PER_GROUP` accumulators (`min`, `max`, `any_value`) execute via
+  //    `update_batch` and track signed varlen/composite heap deltas for
+  //    post-chunk spill flushing.
   if (!state_->has_set_id_col && state_->num_group_cols == 0) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
@@ -510,7 +670,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     }
 
-    if (!has_distinct_agg && !has_unbounded_dynamic_agg) {
+    if (!has_distinct_or_ordered_agg && !has_unbounded_dynamic_agg) {
       uint8_t* single_state = state_->groups[0].state_buf;
       for (size_t j = 0; j < agg_count; ++j) {
         const AggregateExecSpec& spec = state_->agg_specs[j];
@@ -527,9 +687,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         } else {
           for (size_t r = 0; r < row_count; ++r) {
             if (Status st = UpdateGroupAggregate(
-                    state_.get(), j, 0, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                    &agg_slots_[j].distinct_vecs, r, &jsonb_scratch_,
-                    &spill_buf_);
+                    state_.get(), j, 0, agg_arg_ptrs[j], agg_order_ptrs[j],
+                    agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs, r,
+                    &jsonb_scratch_, &spill_buf_);
                 !st.ok()) {
               state_->Cleanup();
               return st;
@@ -564,15 +724,16 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     for (size_t r = 0; r < row_count; ++r) {
       for (size_t j = 0; j < agg_count; ++j) {
         if (Status st = UpdateGroupAggregate(
-                state_.get(), j, 0, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch_, &spill_buf_);
+                state_.get(), j, 0, agg_arg_ptrs[j], agg_order_ptrs[j],
+                agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs, r,
+                &jsonb_scratch_, &spill_buf_);
             !st.ok()) {
           state_->Cleanup();
           return st;
         }
       }
 
-      if (!has_distinct_agg && !state_->spill_dir.empty() &&
+      if (!has_distinct_or_ordered_agg && !state_->spill_dir.empty() &&
           state_->tracked_agg_dynamic_bytes > 0 &&
           state_->tracker.ShouldSpill()) {
         if (Status st = SpillUngroupedGlobalToPartial(
@@ -642,6 +803,11 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
       }
       for (size_t j = 0; j < agg_count; ++j) {
+        for (const Vector& v : agg_slots_[j].order_vecs) {
+          local_spill_cols.push_back(v);
+        }
+      }
+      for (size_t j = 0; j < agg_count; ++j) {
         if (agg_slots_[j].filter_vec.has_value()) {
           local_spill_cols.push_back(*agg_slots_[j].filter_vec);
         }
@@ -675,7 +841,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         // Hot-group dynamic-accumulator spill guard: when unbounded
         // accumulators (`array_agg`, `string_agg`) exceed `work_mem`, flush
         // resident groups into `partial_agg_partitions` and reclaim RAM.
-        if (!has_distinct_agg && !state_->spill_dir.empty() &&
+        if (!has_distinct_or_ordered_agg && !state_->spill_dir.empty() &&
             state_->tracked_agg_dynamic_bytes > 0 &&
             state_->group_keys->RowCount() > 0 &&
             state_->tracker.ShouldSpill()) {
@@ -767,8 +933,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         for (size_t j = 0; j < agg_count; ++j) {
           if (Status st = UpdateGroupAggregate(
                   state_.get(), j, group_idx, agg_arg_ptrs[j],
-                  agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs, r,
-                  &jsonb_scratch_, &spill_buf_);
+                  agg_order_ptrs[j], agg_filter_ptrs[j],
+                  &agg_slots_[j].distinct_vecs, r, &jsonb_scratch_,
+                  &spill_buf_);
               !st.ok()) {
             return st;
           }
@@ -883,7 +1050,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     int64_t chunk_dynamic_delta = 0;
     for (size_t j = 0; j < agg_count; ++j) {
       const AggregateExecSpec& spec = state_->agg_specs[j];
-      if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+      if (!spec.is_distinct && !spec.has_order_by &&
+          spec.func->update_batch != nullptr) {
         if (Status st = RunAggUpdateBatchWithTracking(
                 state_.get(), spec, agg_arg_ptrs[j], agg_filter_ptrs[j],
                 row_count, batch_active_rows_.data(), active_count,
@@ -897,8 +1065,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         for (size_t idx = 0; idx < active_count; ++idx) {
           if (Status st = UpdateGroupAggregate(
                   state_.get(), j, batch_group_ids_[idx], agg_arg_ptrs[j],
-                  agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs,
-                  batch_active_rows_[idx], &jsonb_scratch_, &spill_buf_);
+                  agg_order_ptrs[j], agg_filter_ptrs[j],
+                  &agg_slots_[j].distinct_vecs, batch_active_rows_[idx],
+                  &jsonb_scratch_, &spill_buf_);
               !st.ok()) {
             return st;
           }
@@ -912,14 +1081,14 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     //      past `dyn_flush_threshold` (`eff_wm / 2`, or `UsedBytes / 2` under
     //      global pool pressure) during this chunk, flush resident groups to
     //      `partial_agg_partitions` and destroy active groups to reclaim RAM.
-    //   2. Otherwise (cardinality-driven spill or `DISTINCT` tracker growth),
-    //      open `sink_partitions` once via Partition-Freeze.
+    //   2. Otherwise (cardinality-driven spill or `DISTINCT`/`ORDER BY` tracker
+    //      growth), open `sink_partitions` once via Partition-Freeze.
     if (!state_->spill_dir.empty() && state_->group_keys->RowCount() > 0 &&
         state_->tracker.ShouldSpill()) {
       const uint64_t eff_wm = state_->tracker.EffectiveWorkMemBytes();
       const uint64_t dyn_flush_threshold =
           (eff_wm > 0u) ? (eff_wm / 2u) : (state_->tracker.UsedBytes() / 2u);
-      if (!has_distinct_agg && chunk_dynamic_delta > 0 &&
+      if (!has_distinct_or_ordered_agg && chunk_dynamic_delta > 0 &&
           state_->tracked_agg_dynamic_bytes > 0 &&
           state_->tracked_agg_dynamic_bytes >= dyn_flush_threshold) {
         if (Status st = SpillResidentGroupsToPartialPartitions(
@@ -1178,6 +1347,22 @@ bool HashAggSink::HasDistinctAgg() const noexcept {
   if (state_ != nullptr) {
     for (const AggregateExecSpec& spec : state_->agg_specs) {
       if (spec.is_distinct) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HashAggSink::HasOrderedAgg() const noexcept {
+  for (const PhysicalAggSpec& agg : aggregates_) {
+    if (!agg.order_by.empty()) {
+      return true;
+    }
+  }
+  if (state_ != nullptr) {
+    for (const AggregateExecSpec& spec : state_->agg_specs) {
+      if (spec.has_order_by) {
         return true;
       }
     }

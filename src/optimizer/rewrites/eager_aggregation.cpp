@@ -285,7 +285,7 @@ std::optional<AggDecompPlan> ClassifyAggregate(
     const BoundAggExpr* agg_expr, bool is_nullable_rhs, bool all_f_rows_survive,
     const ankerl::unordered_dense::set<ColumnBinding>& f_bindings) {
   if (agg_expr == nullptr || agg_expr->func == nullptr ||
-      agg_expr->is_distinct) {
+      agg_expr->is_distinct || !agg_expr->order_by.empty()) {
     return std::nullopt;
   }
   if (agg_expr->return_type.id == TypeId::SQL_NULL ||

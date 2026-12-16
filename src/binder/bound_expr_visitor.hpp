@@ -154,6 +154,11 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
           return false;
         }
       }
+      for (const BoundOrderByItem& ob : agg.order_by) {
+        if (!visit(ob.expr)) {
+          return false;
+        }
+      }
       return visit(agg.filter_expr);
     }
 
@@ -285,6 +290,11 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
       auto& agg = static_cast<BoundAggExpr&>(expr);
       for (auto& arg : agg.args) {
         if (!visit(arg)) {
+          return false;
+        }
+      }
+      for (BoundOrderByItem& ob : agg.order_by) {
+        if (!visit(ob.expr)) {
           return false;
         }
       }

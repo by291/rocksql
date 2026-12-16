@@ -500,6 +500,10 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
       for (auto& a : agg.args) {
         HoistSubqueriesInExpr(a, current, in_conditional, after_prior_filter);
       }
+      for (BoundOrderByItem& ob : agg.order_by) {
+        HoistSubqueriesInExpr(ob.expr, current, in_conditional,
+                              after_prior_filter);
+      }
       HoistSubqueriesInExpr(agg.filter_expr, current, in_conditional,
                             after_prior_filter);
       return;

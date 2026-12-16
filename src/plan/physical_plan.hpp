@@ -1631,6 +1631,9 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
         for (const auto& arg : a.args) {
           visit(arg.get());
         }
+        for (const PhysicalOrderByItem& ob : a.order_by) {
+          visit(ob.expr.get());
+        }
         visit(a.filter_expr.get());
       }
       return;
@@ -1644,6 +1647,9 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const PhysicalAggSpec& a : agg.aggregates) {
         for (const auto& arg : a.args) {
           visit(arg.get());
+        }
+        for (const PhysicalOrderByItem& ob : a.order_by) {
+          visit(ob.expr.get());
         }
         visit(a.filter_expr.get());
       }

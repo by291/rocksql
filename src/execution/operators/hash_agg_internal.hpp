@@ -264,7 +264,9 @@ inline void CopyHashAggStateMetadata(const HashAggState& src,
   dst->group_layout = src.group_layout;
   dst->spill_layout = src.spill_layout;
   dst->arg_col_offsets = src.arg_col_offsets;
+  dst->order_col_offsets = src.order_col_offsets;
   dst->filter_col_offsets = src.filter_col_offsets;
+  dst->agg_order_keys = src.agg_order_keys;
 
   dst->group_keys =
       std::make_unique<TupleDataCollection>(dst->group_layout, &dst->tracker);
@@ -407,11 +409,14 @@ struct AlignedScratchBuf {
 
 [[nodiscard]] Status UpdateGroupAggregate(
     HashAggState* state, size_t agg_idx, size_t group_idx,
-    const std::vector<const Vector*>& arg_ptrs, const Vector* filter_vec,
+    const std::vector<const Vector*>& arg_ptrs,
+    std::span<const Vector* const> order_ptrs, const Vector* filter_vec,
     std::vector<Vector>* distinct_vecs, size_t r, std::string* jsonb_scratch,
     std::string* spill_buf);
 
 [[nodiscard]] Status DrainSpilledDistinctTrackers(HashAggState* state);
+
+[[nodiscard]] Status DrainOrderedTrackers(HashAggState* state);
 
 [[nodiscard]] Status FinalizeActiveGroupsToResults(HashAggState* state);
 

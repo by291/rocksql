@@ -93,7 +93,7 @@ bool CanProbeOrderedChild(const LogicalPlanNode* child,
 bool AggListHasDistinctExpr(
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept {
   for (const auto& a : aggs) {
-    if (a != nullptr && a->is_distinct) {
+    if (a != nullptr && (a->is_distinct || !a->order_by.empty())) {
       return true;
     }
   }
@@ -256,7 +256,8 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
 
   const BoundAggExpr& agg_expr = *agg.aggregates[0];
   if (agg_expr.func == nullptr || agg_expr.filter_expr != nullptr ||
-      agg_expr.args.size() != 1 || agg_expr.args[0] == nullptr) {
+      !agg_expr.order_by.empty() || agg_expr.args.size() != 1 ||
+      agg_expr.args[0] == nullptr) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
   const std::string_view fn_name = agg_expr.func->name;

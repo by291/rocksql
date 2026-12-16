@@ -474,19 +474,25 @@ struct PhysicalAggSpec {
   std::vector<std::unique_ptr<PhysicalExpr>> args;
   bool is_star = false;
   bool is_distinct = false;
+  std::vector<PhysicalOrderByItem> order_by;
   std::unique_ptr<PhysicalExpr> filter_expr;
+  uint32_t agg_flags = 0;
 
   PhysicalAggSpec() = default;
   PhysicalAggSpec(const AggregateFunction* fn, LogicalType ret_type,
                   std::vector<std::unique_ptr<PhysicalExpr>> operands,
                   bool star = false, bool distinct = false,
-                  std::unique_ptr<PhysicalExpr> filter = nullptr)
+                  std::unique_ptr<PhysicalExpr> filter = nullptr,
+                  std::vector<PhysicalOrderByItem> ord_by = {},
+                  uint32_t flags = 0)
       : func(fn),
         return_type(std::move(ret_type)),
         args(std::move(operands)),
         is_star(star),
         is_distinct(distinct),
-        filter_expr(std::move(filter)) {}
+        order_by(std::move(ord_by)),
+        filter_expr(std::move(filter)),
+        agg_flags(flags) {}
 
   PhysicalAggSpec(const PhysicalAggSpec&) = delete;
   PhysicalAggSpec& operator=(const PhysicalAggSpec&) = delete;
@@ -499,9 +505,15 @@ struct PhysicalAggSpec {
     for (const auto& a : args) {
       cloned_args.push_back(a ? a->Clone() : nullptr);
     }
+    std::vector<PhysicalOrderByItem> cloned_order;
+    cloned_order.reserve(order_by.size());
+    for (const auto& ob : order_by) {
+      cloned_order.push_back(ob.Clone());
+    }
     return PhysicalAggSpec(func, return_type, std::move(cloned_args), is_star,
                            is_distinct,
-                           filter_expr ? filter_expr->Clone() : nullptr);
+                           filter_expr ? filter_expr->Clone() : nullptr,
+                           std::move(cloned_order), agg_flags);
   }
 };
 

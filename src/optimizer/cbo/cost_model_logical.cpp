@@ -77,6 +77,11 @@ bool HasUnsafeAggExpr(
     if (HasUnsafeParallelExpr(a.filter_expr.get())) {
       return true;
     }
+    for (const auto& ob : a.order_by) {
+      if (HasUnsafeParallelExpr(ob.expr.get())) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -130,12 +135,12 @@ double AmdahlSpeedup(uint32_t dop, const CostParameters& params) noexcept {
   return 1.0 + static_cast<double>(dop - 1u) * eff;
 }
 
-// Returns `true` iff any aggregate expression in `aggs` uses `DISTINCT`
-// (matching `HashAggSink::HasDistinctAgg()` which disables parallel execution).
+// Returns `true` iff any aggregate expression in `aggs` uses `DISTINCT` or
+// per-aggregate `ORDER BY` (disabling parallel partial-agg combining).
 bool AggListHasDistinct(
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept {
   for (const auto& a : aggs) {
-    if (a != nullptr && a->is_distinct) {
+    if (a != nullptr && (a->is_distinct || !a->order_by.empty())) {
       return true;
     }
   }
@@ -144,7 +149,7 @@ bool AggListHasDistinct(
 
 bool AggListHasDistinct(const std::vector<PhysicalAggSpec>& aggs) noexcept {
   for (const PhysicalAggSpec& a : aggs) {
-    if (a.is_distinct) {
+    if (a.is_distinct || !a.order_by.empty()) {
       return true;
     }
   }

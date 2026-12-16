@@ -22,6 +22,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/ordered_agg_tracker.hpp"
 #include "plan/physical_expr.hpp"
 #include "runtime/hash_table.hpp"
 #include "runtime/memory_pool.hpp"
@@ -387,13 +388,16 @@ struct HashAggState {
   RowLayout group_layout;
   RowLayout spill_layout;
   std::vector<size_t> arg_col_offsets;
+  std::vector<size_t> order_col_offsets;
   std::vector<size_t> filter_col_offsets;
+  std::vector<std::vector<OrderedAggTracker::KeySpec>> agg_order_keys;
 
   std::unique_ptr<TupleDataCollection> group_keys;
   LinearProbingHashTable group_ht;
   AggStateArena state_arena;
   std::vector<HashAggGroupState> groups;
   std::vector<std::unique_ptr<DistinctAggTracker>> distinct_trackers;
+  std::vector<std::unique_ptr<OrderedAggTracker>> ordered_trackers;
   uint64_t tracked_group_vec_bytes = 0;
   uint64_t tracked_agg_dynamic_bytes = 0;
 
@@ -444,8 +448,12 @@ class HashAggSink final
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] bool HasDistinctAgg() const noexcept;
+  [[nodiscard]] bool HasOrderedAgg() const noexcept;
+  [[nodiscard]] bool HasDistinctOrOrderedAgg() const noexcept {
+    return HasDistinctAgg() || HasOrderedAgg();
+  }
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return !HasDistinctAgg();
+    return !HasDistinctOrOrderedAgg();
   }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
 
@@ -472,11 +480,16 @@ class HashAggSink final
   struct AggExprSlots {
     ExpressionExecutor filter_exec;
     ExpressionExecutor arg_exec;
+    ExpressionExecutor order_exec;
     std::vector<size_t> unfiltered_arg_indices;
+    std::vector<size_t> unfiltered_order_indices;
     bool arg_exec_valid = true;
+    bool order_exec_valid = true;
     std::optional<Vector> filter_vec;
     std::vector<Vector> arg_vecs;
     std::vector<Vector> eval_vecs;
+    std::vector<Vector> order_vecs;
+    std::vector<Vector> order_eval_vecs;
     std::vector<Vector> distinct_vecs;
   };
 

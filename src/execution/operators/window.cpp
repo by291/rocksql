@@ -92,7 +92,7 @@ constexpr uint32_t kRowCancelCheckStride = 256;
 
 // Builds an `AggregateExecSpec` for window expression `w`.
 [[nodiscard]] AggregateExecSpec BuildWindowAggSpec(
-    const PhysicalWindowSpec& w) {
+    const PhysicalWindowSpec& w, const ExecContext* exec_ctx) {
   AggregateExecSpec spec;
   spec.func = w.agg_func;
   spec.is_star = w.is_star;
@@ -101,6 +101,7 @@ constexpr uint32_t kRowCancelCheckStride = 256;
   spec.state_offset = 0;
   spec.is_distinct = false;
   spec.has_filter = (w.filter_expr != nullptr);
+  spec.timezone = (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
   return spec;
 }
 
@@ -374,7 +375,7 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
                            "PhysicalWindowOperator: missing AggregateFunction");
     }
 
-    AggregateExecSpec spec = BuildWindowAggSpec(w);
+    AggregateExecSpec spec = BuildWindowAggSpec(w, exec_ctx_);
     if (strat == AggStrategy::WHOLE_PARTITION) {
       whole_accs[wi] = std::make_unique<ScopedAggState>(std::move(spec));
     } else if (strat == AggStrategy::MONOTONIC_PREFIX) {
@@ -1279,7 +1280,7 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
               "PhysicalWindowOperator: missing AggregateFunction");
         }
 
-        AggregateExecSpec spec = BuildWindowAggSpec(w);
+        AggregateExecSpec spec = BuildWindowAggSpec(w, exec_ctx_);
 
         // Pre-evaluate `PRIMARY` page's aggregate args and optional `FILTER`.
         std::vector<const Vector*> cur_arg_ptrs;

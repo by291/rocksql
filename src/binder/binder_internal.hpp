@@ -594,6 +594,17 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
     std::vector<std::unique_ptr<BoundExpr>>* bound_args,
     const std::vector<BoundArgAction>& actions, ParamBindState* params);
 
+// Binds per-aggregate `ORDER BY` sort keys, enforcing orderability (`42883`)
+// and PostgreSQL's `DISTINCT` + `ORDER BY` argument-inclusion rule (`42P10`).
+[[nodiscard]] Result<std::vector<BoundOrderByItem>> BindAggOrderBy(
+    const std::vector<ast::OrderByItem>& order_ast,
+    const std::vector<std::unique_ptr<BoundExpr>>& agg_args, bool is_distinct,
+    const BindContext& ctx);
+
+// Records an aggregate into `ctx.collected_aggs` when not already present.
+void RecordUniqueAggregate(const BoundAggExpr& agg,
+                           std::vector<std::unique_ptr<BoundAggExpr>>* out);
+
 // -----------------------------------------------------------------------------
 // Standard SQL/JSON Expression Binders (`src/binder/bind_json.cpp`)
 // -----------------------------------------------------------------------------

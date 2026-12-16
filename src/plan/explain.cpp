@@ -422,8 +422,22 @@ std::string FormatPhysicalAggSpec(const PhysicalAggSpec& agg,
       args.push_back(
           FormatPhysicalExpr(arg.get(), input_schema, false, subplan_labels));
     }
-    out = fmt::format("{}({}{})", label, agg.is_distinct ? "DISTINCT " : "",
-                      fmt::join(args, ", "));
+    std::string order_suffix;
+    if (!agg.order_by.empty()) {
+      std::vector<std::string> obs;
+      obs.reserve(agg.order_by.size());
+      for (const PhysicalOrderByItem& ob : agg.order_by) {
+        obs.push_back(fmt::format(
+            "{} {} NULLS {}",
+            FormatPhysicalExpr(ob.expr.get(), input_schema, false,
+                               subplan_labels),
+            ob.is_desc ? "DESC" : "ASC",
+            ob.nulls_first ? "FIRST" : "LAST"));
+      }
+      order_suffix = fmt::format(" ORDER BY {}", fmt::join(obs, ", "));
+    }
+    out = fmt::format("{}({}{}{})", label, agg.is_distinct ? "DISTINCT " : "",
+                      fmt::join(args, ", "), order_suffix);
   }
 
   if (agg.filter_expr != nullptr) {

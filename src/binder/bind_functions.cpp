@@ -32,7 +32,6 @@
 #include "function/window_function.hpp"
 
 namespace rocksql::binder_detail {
-namespace {
 
 // -----------------------------------------------------------------------------
 // Aggregate Deduplication & Unresolved-Parameter Guard
@@ -52,6 +51,8 @@ void RecordUniqueAggregate(const BoundAggExpr& agg,
 
   out->push_back(agg.CloneAgg());
 }
+
+namespace {
 
 // Returns true when an aggregate returned `SQL_NULL` solely because one of its
 // arguments contains a still-unresolved `BoundParamExpr` (e.g. `SUM($1)` or
@@ -636,6 +637,11 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
   bool is_star = fc.agg_star;
 
   if (win_kind == WindowFuncKind::AGGREGATE) {
+    if (!fc.agg_order.empty()) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "aggregate ORDER BY is not implemented for window functions");
+    }
     if (agg_fn->resolve == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "AggregateFunction '" + std::string(agg_fn->name) +
@@ -934,6 +940,58 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
 // Function Call Dispatch Entry Point
 // -----------------------------------------------------------------------------
 
+Result<std::vector<BoundOrderByItem>> BindAggOrderBy(
+    const std::vector<ast::OrderByItem>& order_ast,
+    const std::vector<std::unique_ptr<BoundExpr>>& agg_args, bool is_distinct,
+    const BindContext& ctx) {
+  std::vector<BoundOrderByItem> out;
+  if (order_ast.empty()) {
+    return out;
+  }
+
+  BindContext order_ctx = MakeAggArgContext(ctx);
+  out.reserve(order_ast.size());
+  for (const ast::OrderByItem& ob : order_ast) {
+    auto o_res = BindExpr(*ob.expr, order_ctx);
+    if (!o_res.ok()) {
+      return o_res.status();
+    }
+    std::unique_ptr<BoundExpr> bound_ob = std::move(o_res).value();
+    if (bound_ob->return_type.id != TypeId::SQL_NULL &&
+        !bound_ob->return_type.IsOrderable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an ordering operator for type " +
+              bound_ob->return_type.Name());
+    }
+
+    if (is_distinct) {
+      bool found = false;
+      for (const auto& a : agg_args) {
+        if (a != nullptr && BoundExprEquals(*bound_ob, *a)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        return Status::Error(
+            SqlState::INVALID_COLUMN_REFERENCE,
+            "in an aggregate with DISTINCT, ORDER BY expressions must appear "
+            "in argument list");
+      }
+    }
+
+    const bool nulls_first =
+        ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
+    out.push_back(BoundOrderByItem{
+        std::move(bound_ob),
+        ob.is_desc,
+        nulls_first,
+    });
+  }
+  return out;
+}
+
 Result<std::unique_ptr<BoundExpr>> BindFuncCall(
     const ast::FuncCallExpr& fc, const BindContext& ctx,
     const LogicalType& expected_type) {
@@ -1018,7 +1076,13 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
           }
         }
       }
+      auto ord_res =
+          BindAggOrderBy(fc.agg_order, agg.args, fc.agg_distinct, ctx);
+      if (!ord_res.ok()) {
+        return ord_res.status();
+      }
       agg.is_distinct = fc.agg_distinct;
+      agg.order_by = std::move(ord_res).value();
       agg.filter_expr = std::move(bound_filter);
       if (!IsUnresolvedParamAggregate(agg)) {
         RecordUniqueAggregate(agg, ctx.collected_aggs);
@@ -1027,7 +1091,7 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
     return bound_res;
   }
 
-  // Non-aggregate calls never accept `func(*)`, `DISTINCT`, or `FILTER`.
+  // Non-aggregate calls never accept `func(*)`, `DISTINCT`, `ORDER BY`, or `FILTER`.
   if (fc.agg_star) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + fc.func_name + "(*) does not exist");
@@ -1040,6 +1104,11 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
   if (fc.agg_distinct) {
     return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                          "DISTINCT specified, but " + fc.func_name +
+                             " is not an aggregate function");
+  }
+  if (!fc.agg_order.empty()) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "ORDER BY specified, but " + fc.func_name +
                              " is not an aggregate function");
   }
 

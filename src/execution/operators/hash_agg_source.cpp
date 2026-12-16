@@ -72,6 +72,7 @@ Status LoadSingleHashAggPartition(
   batch.Initialize(spill_layout.types(), kStandardVectorSize);
 
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(agg_count);
+  std::vector<std::vector<const Vector*>> agg_order_ptrs(agg_count);
   std::vector<const Vector*> agg_filter_ptrs(agg_count, nullptr);
   for (size_t j = 0; j < agg_count; ++j) {
     const size_t base_col = state->arg_col_offsets[j];
@@ -79,6 +80,16 @@ Status LoadSingleHashAggPartition(
     agg_arg_ptrs[j].reserve(arity);
     for (size_t a = 0; a < arity; ++a) {
       agg_arg_ptrs[j].push_back(&batch.data(base_col + a));
+    }
+    if (j < state->order_col_offsets.size() &&
+        state->order_col_offsets[j] != HashAggState::kInvalidColOffset &&
+        j < state->agg_order_keys.size()) {
+      const size_t ord_base = state->order_col_offsets[j];
+      const size_t ord_arity = state->agg_order_keys[j].size();
+      agg_order_ptrs[j].reserve(ord_arity);
+      for (size_t k = 0; k < ord_arity; ++k) {
+        agg_order_ptrs[j].push_back(&batch.data(ord_base + k));
+      }
     }
     if (j < state->filter_col_offsets.size() &&
         state->filter_col_offsets[j] != HashAggState::kInvalidColOffset) {
@@ -301,7 +312,8 @@ Status LoadSingleHashAggPartition(
       batch.SetCardinality(batch_rows);
 
       for (size_t j = 0; j < agg_count; ++j) {
-        if (!state->agg_specs[j].is_distinct) {
+        if (!state->agg_specs[j].is_distinct ||
+            state->agg_specs[j].has_order_by) {
           continue;
         }
         const size_t base_col = state->arg_col_offsets[j];
@@ -383,8 +395,9 @@ Status LoadSingleHashAggPartition(
 
           for (size_t j = 0; j < agg_count; ++j) {
             if (Status st = UpdateGroupAggregate(
-                    state, j, group_idx, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                    &agg_distinct_vecs[j], r, &jsonb_scratch, &spill_buf);
+                    state, j, group_idx, agg_arg_ptrs[j], agg_order_ptrs[j],
+                    agg_filter_ptrs[j], &agg_distinct_vecs[j], r,
+                    &jsonb_scratch, &spill_buf);
                 !st.ok()) {
               return st;
             }
@@ -473,7 +486,8 @@ Status LoadSingleHashAggPartition(
       if (active_count > 0) {
         for (size_t j = 0; j < agg_count; ++j) {
           const AggregateExecSpec& spec = state->agg_specs[j];
-          if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+          if (!spec.is_distinct && !spec.has_order_by &&
+              spec.func->update_batch != nullptr) {
             if (Status st = RunAggUpdateBatchWithTracking(
                     state, spec, agg_arg_ptrs[j], agg_filter_ptrs[j],
                     batch_rows, batch_active_rows.data(), active_count,
@@ -486,8 +500,9 @@ Status LoadSingleHashAggPartition(
             for (size_t idx = 0; idx < active_count; ++idx) {
               if (Status st = UpdateGroupAggregate(
                       state, j, batch_group_ids[idx], agg_arg_ptrs[j],
-                      agg_filter_ptrs[j], &agg_distinct_vecs[j],
-                      batch_active_rows[idx], &jsonb_scratch, &spill_buf);
+                      agg_order_ptrs[j], agg_filter_ptrs[j],
+                      &agg_distinct_vecs[j], batch_active_rows[idx],
+                      &jsonb_scratch, &spill_buf);
                   !st.ok()) {
                 return st;
               }
@@ -740,8 +755,10 @@ class HashAggWorkerSource final : public PhysicalSource {
       CopyHashAggStateMetadata(parent, worker_state_.get());
 
       worker_state_->distinct_trackers.reserve(parent.agg_specs.size());
-      for (const AggregateExecSpec& spec : parent.agg_specs) {
-        if (spec.is_distinct) {
+      worker_state_->ordered_trackers.reserve(parent.agg_specs.size());
+      for (size_t j = 0; j < parent.agg_specs.size(); ++j) {
+        const AggregateExecSpec& spec = parent.agg_specs[j];
+        if (spec.is_distinct && !spec.has_order_by) {
           std::vector<LogicalType> dist_key_types;
           dist_key_types.reserve(1 + spec.arg_types.size());
           dist_key_types.push_back(LogicalType{TypeId::INT8});
@@ -754,6 +771,17 @@ class HashAggWorkerSource final : public PhysicalSource {
                   &worker_state_->tracker));
         } else {
           worker_state_->distinct_trackers.push_back(nullptr);
+        }
+
+        if (spec.has_order_by && j < parent.agg_order_keys.size()) {
+          worker_state_->ordered_trackers.push_back(
+              std::make_unique<OrderedAggTracker>(
+                  spec.arg_types, parent.agg_order_keys[j], spec.is_distinct,
+                  &worker_state_->tracker, &worker_state_->spill_scratch_pool,
+                  worker_state_->exec_ctx, worker_state_->spill_dir,
+                  fmt::format("hashagg_ord_w_a{}", j)));
+        } else {
+          worker_state_->ordered_trackers.push_back(nullptr);
         }
       }
 

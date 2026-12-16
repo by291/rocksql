@@ -79,15 +79,17 @@ Status UpdateAggSlotWithTracking(HashAggState* state,
 }
 
 // Updates a single aggregate `agg_idx` on active group `group_idx` for row `r`,
-// enforcing optional `FILTER (WHERE ...)` and spillable `DISTINCT`
-// deduplication (`DistinctAggTracker`).
+// enforcing optional `FILTER (WHERE ...)`, spillable per-aggregate `ORDER BY`
+// (`OrderedAggTracker`), and spillable `DISTINCT` deduplication
+// (`DistinctAggTracker`).
 //
-// `distinct_vecs` (when `spec.is_distinct`) must be `[CONSTANT INT8(gid),
-// arg_0, ..., arg_{m-1}]`; this helper updates slot 0's `int64_t` in place
-// with zero per-row heap allocation.
+// `distinct_vecs` (when `spec.is_distinct && !spec.has_order_by`) must be
+// `[CONSTANT INT8(gid), arg_0, ..., arg_{m-1}]`; this helper updates slot 0's
+// `int64_t` in place with zero per-row heap allocation.
 Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
                             size_t group_idx,
                             const std::vector<const Vector*>& arg_ptrs,
+                            std::span<const Vector* const> order_ptrs,
                             const Vector* filter_vec,
                             std::vector<Vector>* distinct_vecs, size_t r,
                             std::string* jsonb_scratch,
@@ -98,6 +100,21 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
 
   const AggregateExecSpec& spec = state->agg_specs[agg_idx];
   HashAggGroupState& grp = state->groups[group_idx];
+
+  // Per-aggregate `ORDER BY` path (handles both plain `ORDER BY` and combined
+  // `DISTINCT` + `ORDER BY` during external sorted merge in `DrainOrderedTrackers`).
+  if (spec.has_order_by) {
+    OrderedAggTracker* ot = (agg_idx < state->ordered_trackers.size())
+                                ? state->ordered_trackers[agg_idx].get()
+                                : nullptr;
+    if (ot == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "HashAgg: missing OrderedAggTracker for ORDER BY aggregate");
+    }
+    return ot->AppendRow(static_cast<int64_t>(group_idx), order_ptrs, arg_ptrs,
+                         r);
+  }
 
   if (!spec.is_distinct) {
     return UpdateAggSlotWithTracking(state, spec, arg_ptrs, r,
@@ -390,12 +407,45 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
   return Status::Ok();
 }
 
+// Drains all buffered/spilled per-aggregate `ORDER BY` trackers into active
+// `state->groups` in deterministic `(group_id, order_by..., seq_no)` order
+// strictly BEFORE `spec.func->finalize()`.
+Status DrainOrderedTrackers(HashAggState* state) {
+  for (size_t j = 0; j < state->ordered_trackers.size(); ++j) {
+    OrderedAggTracker* ot = state->ordered_trackers[j].get();
+    if (ot == nullptr || ot->Empty()) {
+      continue;
+    }
+
+    const AggregateExecSpec& spec = state->agg_specs[j];
+    if (Status st = ot->DrainInto(
+            [&](int64_t gid_i64, const std::vector<const Vector*>& arg_ptrs,
+                size_t batch_row_idx) -> Status {
+              if (gid_i64 < 0 ||
+                  static_cast<size_t>(gid_i64) >= state->groups.size()) {
+                return Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "HashAgg: ordered aggregate tuple references invalid group");
+              }
+              HashAggGroupState& grp =
+                  state->groups[static_cast<size_t>(gid_i64)];
+              return UpdateAggSlotWithTracking(
+                  state, spec, arg_ptrs, batch_row_idx,
+                  grp.state_buf + spec.state_offset);
+            });
+        !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
 // Finalizes all currently active groups (`state->group_keys` + `state->groups`)
 // into `state->active_results` (`TupleDataCollection(output_types)`), then
 // releases `group_ht` and destroys all active group aggregate buffers eagerly.
 Status FinalizeActiveGroupsToResults(HashAggState* state) {
-  // Drop hash-table buckets before draining spilled distinct partitions and
-  // materializing output rows to cut peak RAM.
+  // Drop hash-table buckets before draining spilled distinct/ordered trackers
+  // and materializing output rows to cut peak RAM.
   state->group_ht.Reset();
 
   if (Status st = DrainSpilledDistinctTrackers(state); !st.ok()) {
@@ -403,11 +453,17 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
     return st;
   }
 
-  // Release any remaining in-memory distinct hash tables before finalizing.
+  // Release any remaining in-memory distinct hash tables before draining
+  // ordered trackers and finalizing.
   for (auto& dt : state->distinct_trackers) {
     if (dt != nullptr) {
       dt->Reset();
     }
+  }
+
+  if (Status st = DrainOrderedTrackers(state); !st.ok()) {
+    state->DestroyActiveGroups();
+    return st;
   }
 
   if (state->active_results == nullptr) {
@@ -1055,6 +1111,12 @@ void HashAggState::DestroyActiveGroups() noexcept {
   for (auto& dt : distinct_trackers) {
     if (dt != nullptr) {
       dt->Reset();
+    }
+  }
+
+  for (auto& ot : ordered_trackers) {
+    if (ot != nullptr) {
+      ot->Reset();
     }
   }
 }

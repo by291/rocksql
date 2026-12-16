@@ -120,6 +120,7 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     AggExprSlots& slot = agg_slots_[j];
     slot.filter_exec.SetContext(exec_ctx);
     slot.arg_exec.SetContext(exec_ctx);
+    slot.order_exec.SetContext(exec_ctx);
     const PhysicalAggSpec& agg = aggregates_[j];
 
     if (agg.filter_expr != nullptr) {
@@ -139,6 +140,22 @@ PhysicalStreamAgg::PhysicalStreamAgg(
         slot.arg_exec.AddExpression(*arg);
         slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
         slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+      }
+
+      slot.order_vecs.reserve(agg.order_by.size());
+      slot.order_eval_vecs.reserve(agg.order_by.size());
+      for (const PhysicalOrderByItem& ob : agg.order_by) {
+        if (ob.expr == nullptr) {
+          slot.order_exec_valid = false;
+          slot.order_exec.ClearExpressions();
+          slot.order_vecs.clear();
+          slot.order_eval_vecs.clear();
+          break;
+        }
+        slot.order_exec.AddExpression(*ob.expr);
+        slot.order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
+        slot.order_eval_vecs.emplace_back(ob.expr->return_type,
+                                          kStandardVectorSize);
       }
     } else {
       // Unfiltered aggregate: validate all argument pointers upfront before
@@ -163,21 +180,47 @@ PhysicalStreamAgg::PhysicalStreamAgg(
           slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
         }
       }
+
+      bool all_orders_valid = true;
+      for (const PhysicalOrderByItem& ob : agg.order_by) {
+        if (ob.expr == nullptr) {
+          all_orders_valid = false;
+          break;
+        }
+      }
+      if (!all_orders_valid) {
+        slot.order_exec_valid = false;
+      } else {
+        slot.unfiltered_order_indices.reserve(agg.order_by.size());
+        slot.order_vecs.reserve(agg.order_by.size());
+        for (const PhysicalOrderByItem& ob : agg.order_by) {
+          slot.unfiltered_order_indices.push_back(
+              unfiltered_arg_exec_.expression_count());
+          unfiltered_arg_exec_.AddExpression(*ob.expr);
+          slot.order_vecs.emplace_back(ob.expr->return_type,
+                                       kStandardVectorSize);
+        }
+      }
     }
   }
 
   agg_specs_.reserve(aggregates_.size());
   distinct_trackers_.reserve(aggregates_.size());
+  ordered_trackers_.reserve(aggregates_.size());
 
   size_t cur_offset = 0;
   size_t max_align = alignof(std::max_align_t);
 
-  for (const PhysicalAggSpec& agg : aggregates_) {
+  for (size_t j = 0; j < aggregates_.size(); ++j) {
+    const PhysicalAggSpec& agg = aggregates_[j];
     AggregateExecSpec spec;
     spec.func = agg.func;
     spec.is_star = agg.is_star;
     spec.is_distinct = agg.is_distinct;
     spec.has_filter = (agg.filter_expr != nullptr);
+    spec.has_order_by = !agg.order_by.empty();
+    spec.agg_flags = agg.agg_flags;
+    spec.timezone = (exec_ctx_ != nullptr) ? exec_ctx_->TimeZone() : nullptr;
     spec.return_type = agg.return_type;
     spec.arg_types.reserve(agg.args.size());
     for (const auto& arg : agg.args) {
@@ -185,11 +228,20 @@ PhysicalStreamAgg::PhysicalStreamAgg(
                                    : LogicalType{TypeId::INVALID});
     }
 
-    if (spec.is_distinct) {
+    if (spec.is_distinct && !spec.has_order_by) {
       distinct_trackers_.push_back(std::make_unique<StreamAggDistinctTracker>(
           RowLayout(spec.arg_types), &tracker_));
     } else {
       distinct_trackers_.push_back(nullptr);
+    }
+
+    if (spec.has_order_by) {
+      ordered_trackers_.push_back(std::make_unique<OrderedAggTracker>(
+          spec.arg_types, agg.order_by, spec.is_distinct, &tracker_,
+          &spill_scratch_pool_, exec_ctx_, spill_dir_,
+          fmt::format("streamagg_ord_a{}", j)));
+    } else {
+      ordered_trackers_.push_back(nullptr);
     }
 
     if (spec.func == nullptr) {
@@ -285,6 +337,12 @@ void PhysicalStreamAgg::DestroyActiveGroupState() noexcept {
       dt->Reset();
     }
   }
+
+  for (auto& ot : ordered_trackers_) {
+    if (ot != nullptr) {
+      ot->Reset();
+    }
+  }
 }
 
 void PhysicalStreamAgg::Close() noexcept {
@@ -319,7 +377,8 @@ Status PhysicalStreamAgg::UpdateSlotWithTracking(
 
 Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
     size_t agg_idx, const std::vector<Vector>& arg_vecs,
-    const std::vector<const Vector*>& arg_ptrs, const Vector* filter_vec,
+    const std::vector<const Vector*>& arg_ptrs,
+    std::span<const Vector* const> order_ptrs, const Vector* filter_vec,
     size_t row_idx, std::string* jsonb_scratch, std::string* spill_buf) {
   if (!RowPassesAggFilter(filter_vec, row_idx)) {
     return Status::Ok();
@@ -328,6 +387,19 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   const AggregateExecSpec& spec = agg_specs_[agg_idx];
   uint8_t* slot =
       (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
+
+  if (spec.has_order_by) {
+    OrderedAggTracker* ot = (agg_idx < ordered_trackers_.size())
+                                ? ordered_trackers_[agg_idx].get()
+                                : nullptr;
+    if (ot == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalStreamAgg: missing OrderedAggTracker for ORDER BY "
+          "aggregate");
+    }
+    return ot->AppendRow(/*group_id=*/0, order_ptrs, arg_ptrs, row_idx);
+  }
 
   if (!spec.is_distinct) {
     return UpdateSlotWithTracking(spec, arg_ptrs, row_idx, slot);
@@ -593,12 +665,40 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
   return Status::Ok();
 }
 
+Status PhysicalStreamAgg::DrainOrderedTrackers() {
+  for (size_t j = 0; j < ordered_trackers_.size(); ++j) {
+    OrderedAggTracker* ot = ordered_trackers_[j].get();
+    if (ot == nullptr || ot->Empty()) {
+      continue;
+    }
+
+    const AggregateExecSpec& spec = agg_specs_[j];
+    uint8_t* slot =
+        (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
+    if (Status st = ot->DrainInto(
+            [&](int64_t /*group_id*/,
+                const std::vector<const Vector*>& arg_ptrs,
+                size_t batch_row_idx) -> Status {
+              return UpdateSlotWithTracking(spec, arg_ptrs, batch_row_idx,
+                                            slot);
+            });
+        !st.ok()) {
+      return st;
+    }
+    ReportTelemetry();
+  }
+  return Status::Ok();
+}
+
 Status PhysicalStreamAgg::FinalizeAndEmitActiveGroup(DataChunk* output,
                                                      size_t out_row) {
-  // Drain any spilled group-local `agg(DISTINCT ...)` partitions strictly
-  // BEFORE finalizing aggregate states so every distinct value updates `slot`
-  // exactly once.
+  // Drain any spilled group-local `agg(DISTINCT ...)` partitions and
+  // per-aggregate `ORDER BY` trackers strictly BEFORE finalizing aggregate
+  // states so every value updates `slot` in exact sorted/distinct order.
   if (Status st = DrainSpilledDistinctTrackers(); !st.ok()) {
+    return st;
+  }
+  if (Status st = DrainOrderedTrackers(); !st.ok()) {
     return st;
   }
 
@@ -672,6 +772,12 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
         for (Vector& v : slot.eval_vecs) {
           v.ReleaseSharedRef();
         }
+        for (Vector& v : slot.order_vecs) {
+          v.ReleaseSharedRef();
+        }
+        for (Vector& v : slot.order_eval_vecs) {
+          v.ReleaseSharedRef();
+        }
       }
       for (Vector& v : *gb_vecs) {
         v.ReleaseSharedRef();
@@ -704,6 +810,7 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   // execute once per chunk.
   const size_t num_aggs = aggregates_.size();
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(num_aggs);
+  std::vector<std::vector<const Vector*>> agg_order_ptrs(num_aggs);
 
   {
     auto arg_cse_batch = unfiltered_arg_exec_.BeginBatch();
@@ -726,6 +833,24 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
                   slot.unfiltered_arg_indices[a], input, &dst_vec);
               !st.ok()) {
             return st;
+          }
+        }
+
+        if (!agg.order_by.empty()) {
+          if (!slot.order_exec_valid ||
+              slot.unfiltered_order_indices.size() != agg.order_by.size()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "PhysicalStreamAgg: aggregate missing ORDER BY expression");
+          }
+          agg_order_ptrs[j].reserve(agg.order_by.size());
+          for (size_t k = 0; k < agg.order_by.size(); ++k) {
+            Vector& dst_vec = slot.order_vecs[k];
+            if (Status st = unfiltered_arg_exec_.EvaluateExpression(
+                    slot.unfiltered_order_indices[k], input, &dst_vec);
+                !st.ok()) {
+              return st;
+            }
           }
         }
       } else {
@@ -793,9 +918,55 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
             }
           }
         }
+
+        if (!agg.order_by.empty()) {
+          if (!slot.order_exec_valid ||
+              slot.order_exec.expression_count() != agg.order_by.size()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "PhysicalStreamAgg: aggregate missing ORDER BY expression");
+          }
+          agg_order_ptrs[j].reserve(agg.order_by.size());
+          for (size_t k = 0; k < agg.order_by.size(); ++k) {
+            Vector& dst_vec = slot.order_vecs[k];
+            if (!has_selective_filter) {
+              if (Status st =
+                      slot.order_exec.EvaluateExpression(k, input, &dst_vec);
+                  !st.ok()) {
+                return st;
+              }
+            } else {
+              dst_vec.Reset(row_count);
+              for (size_t r = 0; r < row_count; ++r) {
+                dst_vec.SetNull(r);
+              }
+              if (pass_count > 0) {
+                Vector& eval_vec = slot.order_eval_vecs[k];
+                if (Status st = slot.order_exec.EvaluateExpression(
+                        k, filtered_input, &eval_vec);
+                    !st.ok()) {
+                  return st;
+                }
+                for (size_t idx = 0; idx < pass_count; ++idx) {
+                  const size_t dst_row = filter_sel_.indices[idx];
+                  if (eval_vec.type().id == TypeId::SQL_NULL ||
+                      eval_vec.IsNull(idx)) {
+                    dst_vec.SetNull(dst_row);
+                  } else {
+                    dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+                  }
+                }
+                eval_vec.ReleaseSharedRef();
+              }
+            }
+          }
+        }
       }
       for (const Vector& v : slot.arg_vecs) {
         agg_arg_ptrs[j].push_back(&v);
+      }
+      for (const Vector& v : slot.order_vecs) {
+        agg_order_ptrs[j].push_back(&v);
       }
     }
   }
@@ -863,7 +1034,8 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
                                      ? &(*agg_slots_[j].filter_vec)
                                      : nullptr;
 
-      if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+      if (!spec.is_distinct && !spec.has_order_by &&
+          spec.func->update_batch != nullptr) {
         uint8_t* slot = (state_buf_ != nullptr)
                             ? (state_buf_ + spec.state_offset)
                             : nullptr;
@@ -902,8 +1074,8 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       } else {
         for (size_t r = run_start; r < run_end; ++r) {
           if (Status st = UpdateActiveGroupAggregate(
-                  j, agg_slots_[j].arg_vecs, agg_arg_ptrs[j], filter_ptr, r,
-                  &jsonb_scratch, &spill_buf);
+                  j, agg_slots_[j].arg_vecs, agg_arg_ptrs[j], agg_order_ptrs[j],
+                  filter_ptr, r, &jsonb_scratch, &spill_buf);
               !st.ok()) {
             return st;
           }

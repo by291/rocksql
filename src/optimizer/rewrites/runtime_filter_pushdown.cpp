@@ -66,6 +66,11 @@ bool AggListHasVolatileOrSubquery(
         return true;
       }
     }
+    for (const auto& ob : a.order_by) {
+      if (ExprIsVolatileOrHasSubquery(ob.expr.get())) {
+        return true;
+      }
+    }
   }
   return false;
 }

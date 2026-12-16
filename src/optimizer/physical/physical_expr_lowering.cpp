@@ -620,9 +620,24 @@ Result<PhysicalAggSpec> LowerAggSpec(const BoundAggExpr& agg,
     return filter_res.status();
   }
 
+  std::vector<PhysicalOrderByItem> phys_order;
+  phys_order.reserve(agg.order_by.size());
+  for (const BoundOrderByItem& ob : agg.order_by) {
+    auto ob_res = LowerBoundExprToPhysical(ob.expr.get(), input_slots, lctx);
+    if (!ob_res.ok()) {
+      return ob_res.status();
+    }
+    phys_order.push_back(PhysicalOrderByItem{
+        std::move(ob_res).value(),
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+
   return PhysicalAggSpec(agg.func, agg.return_type, std::move(args_res).value(),
                          agg.is_star, agg.is_distinct,
-                         std::move(filter_res).value());
+                         std::move(filter_res).value(), std::move(phys_order),
+                         agg.agg_flags);
 }
 
 Result<std::vector<PhysicalAggSpec>> LowerAggSpecList(

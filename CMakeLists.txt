@@ -421,6 +421,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/partitioned_topn.cpp
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg_state.cpp
+  src/execution/operators/ordered_agg_tracker.cpp
   src/execution/operators/hash_agg_sink.cpp
   src/execution/operators/hash_agg_combine.cpp
   src/execution/operators/hash_agg_source.cpp

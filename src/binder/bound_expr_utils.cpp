@@ -814,7 +814,9 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
                                    aa.func->name == ab.func->name);
       if (!same_func || aa.is_star != ab.is_star ||
           aa.is_distinct != ab.is_distinct ||
+          aa.agg_flags != ab.agg_flags ||
           aa.args.size() != ab.args.size() ||
+          aa.order_by.size() != ab.order_by.size() ||
           !NullableBoundExprEqualsImpl(aa.filter_expr.get(),
                                        ab.filter_expr.get(), env)) {
         return false;
@@ -822,6 +824,14 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       for (size_t i = 0; i < aa.args.size(); ++i) {
         if (!NullableBoundExprEqualsImpl(aa.args[i].get(), ab.args[i].get(),
                                          env)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < aa.order_by.size(); ++i) {
+        if (aa.order_by[i].is_desc != ab.order_by[i].is_desc ||
+            aa.order_by[i].nulls_first != ab.order_by[i].nulls_first ||
+            !NullableBoundExprEqualsImpl(aa.order_by[i].expr.get(),
+                                         ab.order_by[i].expr.get(), env)) {
           return false;
         }
       }
