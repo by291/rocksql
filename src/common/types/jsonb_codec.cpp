@@ -170,11 +170,12 @@ void AppendBinaryNumber(const JsonbNumber& num, std::string* out) {
   }
 }
 
-void AppendBinaryObjectFromEntries(
+Status AppendBinaryObjectFromEntries(
     std::vector<std::pair<std::string, std::string>>&& entries,
-    std::string* out) {
-  // Deduplicate keeping the LAST occurrence per key and sort in PG `(len, lex)`
-  // order so binary search on the resulting flat offset table is exact.
+    bool check_unique_keys, std::string* out) {
+  // Sort in PG `(len, lex)` order and either reject duplicate keys (`22030`)
+  // when `check_unique_keys` is true or deduplicate keeping the LAST occurrence
+  // per key so binary search on the flat offset table is exact.
   if (entries.size() > 1) {
     std::vector<size_t> order(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -198,6 +199,11 @@ void AppendBinaryObjectFromEntries(
     deduped.reserve(entries.size());
     for (size_t idx : order) {
       if (!deduped.empty() && deduped.back().first == entries[idx].first) {
+        if (check_unique_keys) {
+          return Status::Errorf(SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE,
+                                "duplicate JSON object key value: \"{}\"",
+                                entries[idx].first);
+        }
         continue;
       }
       deduped.push_back(std::move(entries[idx]));
@@ -229,6 +235,7 @@ void AppendBinaryObjectFromEntries(
     binary_codec::EncodeU32Le(
         val_end, &(*out)[val_offs_pos + static_cast<size_t>(i) * 4u]);
   }
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -248,10 +255,10 @@ Status MapSimdjsonError(simdjson::error_code ec) {
 }
 
 Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
-                           std::string* out);
+                           bool check_unique_keys, std::string* out);
 
 Status EncodeOnDemandArray(simdjson::ondemand::array& arr, size_t depth,
-                           std::string* out) {
+                           bool check_unique_keys, std::string* out) {
   if (depth >= kMaxNestingDepth) {
     return Status::Error(
         SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -267,7 +274,8 @@ Status EncodeOnDemandArray(simdjson::ondemand::array& arr, size_t depth,
       return MapSimdjsonError(ec);
     }
 
-    if (Status st = EncodeOnDemandValue(elem, depth + 1, &elems_buf);
+    if (Status st = EncodeOnDemandValue(elem, depth + 1, check_unique_keys,
+                                        &elems_buf);
         !st.ok()) {
       return st;
     }
@@ -286,7 +294,7 @@ Status EncodeOnDemandArray(simdjson::ondemand::array& arr, size_t depth,
 }
 
 Status EncodeOnDemandObject(simdjson::ondemand::object& obj, size_t depth,
-                            std::string* out) {
+                            bool check_unique_keys, std::string* out) {
   if (depth >= kMaxNestingDepth) {
     return Status::Error(
         SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -322,19 +330,21 @@ Status EncodeOnDemandObject(simdjson::ondemand::object& obj, size_t depth,
     simdjson::ondemand::value val = field.value();
 
     std::string val_bin;
-    if (Status st = EncodeOnDemandValue(val, depth + 1, &val_bin); !st.ok()) {
+    if (Status st =
+            EncodeOnDemandValue(val, depth + 1, check_unique_keys, &val_bin);
+        !st.ok()) {
       return st;
     }
 
     entries.emplace_back(std::move(key), std::move(val_bin));
   }
 
-  AppendBinaryObjectFromEntries(std::move(entries), out);
-  return Status::Ok();
+  return AppendBinaryObjectFromEntries(std::move(entries), check_unique_keys,
+                                       out);
 }
 
 Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
-                           std::string* out) {
+                           bool check_unique_keys, std::string* out) {
   simdjson::ondemand::json_type jtype;
   if (const auto ec = val.type().get(jtype); ec != simdjson::SUCCESS) {
     return MapSimdjsonError(ec);
@@ -396,7 +406,7 @@ Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
       if (const auto ec = val.get_array().get(arr); ec != simdjson::SUCCESS) {
         return MapSimdjsonError(ec);
       }
-      return EncodeOnDemandArray(arr, depth, out);
+      return EncodeOnDemandArray(arr, depth, check_unique_keys, out);
     }
 
     case simdjson::ondemand::json_type::object: {
@@ -404,7 +414,7 @@ Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
       if (const auto ec = val.get_object().get(obj); ec != simdjson::SUCCESS) {
         return MapSimdjsonError(ec);
       }
-      return EncodeOnDemandObject(obj, depth, out);
+      return EncodeOnDemandObject(obj, depth, check_unique_keys, out);
     }
 
     default:
@@ -1191,7 +1201,8 @@ bool ValidateJsonText(std::string_view text, JsonItemType item_type,
   }
 }
 
-Result<std::string> ParseTextToBinary(std::string_view text) {
+Result<std::string> ParseTextToBinary(std::string_view text,
+                                      bool check_unique_keys) {
   // Fast check for empty / whitespace-only input before touching `simdjson`.
   size_t first_non_ws = 0;
   while (first_non_ws < text.size() && IsJsonWs(text[first_non_ws])) {
@@ -1324,7 +1335,9 @@ Result<std::string> ParseTextToBinary(std::string_view text) {
       if (const auto ec = doc.get_array().get(arr); ec != simdjson::SUCCESS) {
         return MapSimdjsonError(ec);
       }
-      if (Status st = EncodeOnDemandArray(arr, /*depth=*/0, &out); !st.ok()) {
+      if (Status st =
+              EncodeOnDemandArray(arr, /*depth=*/0, check_unique_keys, &out);
+          !st.ok()) {
         return st;
       }
       if (!doc.at_end()) {
@@ -1340,7 +1353,9 @@ Result<std::string> ParseTextToBinary(std::string_view text) {
       if (const auto ec = doc.get_object().get(obj); ec != simdjson::SUCCESS) {
         return MapSimdjsonError(ec);
       }
-      if (Status st = EncodeOnDemandObject(obj, /*depth=*/0, &out); !st.ok()) {
+      if (Status st =
+              EncodeOnDemandObject(obj, /*depth=*/0, check_unique_keys, &out);
+          !st.ok()) {
         return st;
       }
       if (!doc.at_end()) {
@@ -1356,6 +1371,190 @@ Result<std::string> ParseTextToBinary(std::string_view text) {
           SqlState::INVALID_TEXT_REPRESENTATION,
           "invalid input syntax for type jsonb: unexpected token");
   }
+}
+
+Status ValidateUtf8Bytes(std::string_view bytes) noexcept {
+  // Reject embedded NUL bytes first (`22P05`), then validate RFC 3629 UTF-8
+  // byte sequences (`22021`).
+  size_t i = 0;
+  const size_t n = bytes.size();
+  while (i < n) {
+    const uint8_t b0 = static_cast<uint8_t>(bytes[i]);
+    if (b0 == 0x00u) {
+      return Status::Error(
+          SqlState::UNTRANSLATABLE_CHARACTER,
+          "invalid byte sequence for encoding \"UTF8\": 0x00");
+    }
+    if (b0 < 0x80u) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 >= n) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      const uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      if ((b1 & 0xC0u) != 0x80u) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      if (i + 2 >= n) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      const uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      const uint8_t b2 = static_cast<uint8_t>(bytes[i + 2]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      // Reject overlong 3-byte sequences (`E0 80..9F`) and UTF-16 surrogates
+      // (`ED A0..BF`).
+      if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      if (i + 3 >= n) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      const uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      const uint8_t b2 = static_cast<uint8_t>(bytes[i + 2]);
+      const uint8_t b3 = static_cast<uint8_t>(bytes[i + 3]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+          (b3 & 0xC0u) != 0x80u) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      // Reject overlong 4-byte sequences (`F0 80..8F`) and > U+10FFFF (`F4 90..`).
+      if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
+        return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                             "invalid byte sequence for encoding \"UTF8\"");
+      }
+      i += 4;
+      continue;
+    }
+    return Status::Error(SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                         "invalid byte sequence for encoding \"UTF8\"");
+  }
+  return Status::Ok();
+}
+
+Result<std::string> BuildBinaryJsonbObject(
+    std::span<const std::pair<std::string_view, std::string_view>> entries,
+    bool check_unique_keys) {
+  std::vector<size_t> order(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].first.find('\0') != std::string_view::npos) {
+      return Status::Error(
+          SqlState::UNTRANSLATABLE_CHARACTER,
+          "unsupported Unicode escape sequence: \\u0000 cannot be converted "
+          "to text");
+    }
+    order[i] = i;
+  }
+
+  if (order.size() > 1) {
+    std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+      const std::string_view ka = entries[ia].first;
+      const std::string_view kb = entries[ib].first;
+      if (PgJsonbKeyLess(ka, kb)) {
+        return true;
+      }
+      if (PgJsonbKeyLess(kb, ka)) {
+        return false;
+      }
+      // Put later insertion index first so last-wins deduplication retains it.
+      return ia > ib;
+    });
+  }
+
+  std::vector<size_t> selected;
+  selected.reserve(order.size());
+  size_t keys_bytes = 0;
+  size_t vals_bytes = 0;
+  for (size_t idx : order) {
+    if (!selected.empty() && entries[selected.back()].first == entries[idx].first) {
+      if (check_unique_keys) {
+        return Status::Errorf(SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE,
+                              "duplicate JSON object key value: \"{}\"",
+                              entries[idx].first);
+      }
+      continue;
+    }
+    selected.push_back(idx);
+    keys_bytes += entries[idx].first.size();
+    vals_bytes += entries[idx].second.size();
+  }
+
+  const uint32_t count = static_cast<uint32_t>(selected.size());
+  std::string out;
+  out.reserve(5u + static_cast<size_t>(count) * 8u + keys_bytes + vals_bytes);
+  out.push_back(static_cast<char>(BinaryTag::kObject));
+  binary_codec::AppendU32Le(&out, count);
+
+  const size_t key_offs_pos = out.size();
+  out.append(static_cast<size_t>(count) * 4u, '\0');
+  const size_t val_offs_pos = out.size();
+  out.append(static_cast<size_t>(count) * 4u, '\0');
+
+  const size_t keys_start = out.size();
+  for (uint32_t i = 0; i < count; ++i) {
+    out.append(entries[selected[i]].first);
+    const uint32_t key_end = static_cast<uint32_t>(out.size() - keys_start);
+    binary_codec::EncodeU32Le(
+        key_end, &out[key_offs_pos + static_cast<size_t>(i) * 4u]);
+  }
+
+  const size_t vals_start = out.size();
+  for (uint32_t i = 0; i < count; ++i) {
+    out.append(entries[selected[i]].second);
+    const uint32_t val_end = static_cast<uint32_t>(out.size() - vals_start);
+    binary_codec::EncodeU32Le(
+        val_end, &out[val_offs_pos + static_cast<size_t>(i) * 4u]);
+  }
+
+  if (Status st = CheckBinaryJsonbMaxDepth(out, kMaxNestingDepth); !st.ok()) {
+    return st;
+  }
+  return out;
+}
+
+Result<std::string> BuildBinaryJsonbArray(
+    std::span<const std::string_view> elems) {
+  size_t payload_bytes = 0;
+  for (std::string_view e : elems) {
+    payload_bytes += e.size();
+  }
+
+  const uint32_t count = static_cast<uint32_t>(elems.size());
+  std::string out;
+  out.reserve(5u + static_cast<size_t>(count) * 4u + payload_bytes);
+  out.push_back(static_cast<char>(BinaryTag::kArray));
+  binary_codec::AppendU32Le(&out, count);
+
+  uint32_t end_off = 0;
+  for (std::string_view e : elems) {
+    end_off += static_cast<uint32_t>(e.size());
+    binary_codec::AppendU32Le(&out, end_off);
+  }
+  for (std::string_view e : elems) {
+    out.append(e);
+  }
+
+  if (Status st = CheckBinaryJsonbMaxDepth(out, kMaxNestingDepth); !st.ok()) {
+    return st;
+  }
+  return out;
 }
 
 std::string FormatBinaryToText(std::string_view bin) {

@@ -161,8 +161,32 @@ enum class JsonItemType : uint8_t {
 // Parses raw UTF-8 JSON text via `simdjson` On-Demand with strict PostgreSQL
 // JSONB validation (`\u0000` -> `22P05`, depth > `kMaxNestingDepth` -> `54000`,
 // malformed JSON/UTF-8/trailing tokens -> `22P02`) directly into RockSQL's
-// canonical Binary JSONB buffer.
-[[nodiscard]] Result<std::string> ParseTextToBinary(std::string_view text);
+// canonical Binary JSONB buffer. When `check_unique_keys` is true (used by
+// SQL/JSON `JSON(... WITH UNIQUE KEYS)`), duplicate keys at any object depth
+// are rejected with `DUPLICATE_JSON_OBJECT_KEY_VALUE` (`22030`) instead of
+// last-wins deduplication.
+[[nodiscard]] Result<std::string> ParseTextToBinary(
+    std::string_view text, bool check_unique_keys = false);
+
+// Validates that `bytes` is well-formed UTF-8 with zero embedded NUL (`\0`)
+// bytes (for `BYTEA` inputs to `FORMAT JSON`, `JSON(...)`, `IS JSON`, and
+// `JSON_SERIALIZE`). Returns `22P05` on embedded NUL and `22021` on malformed
+// UTF-8 byte sequences.
+[[nodiscard]] Status ValidateUtf8Bytes(std::string_view bytes) noexcept;
+
+// Zero-DOM Binary JSONB object builder from `(key, binary_value_slice)` pairs.
+// Sorts keys in canonical PG `(len, lex)` order and verifies nesting depth
+// (`<= kMaxNestingDepth`). When `check_unique_keys` is true, duplicate keys
+// fail with `DUPLICATE_JSON_OBJECT_KEY_VALUE` (`22030`); otherwise last-wins
+// deduplication is applied deterministically.
+[[nodiscard]] Result<std::string> BuildBinaryJsonbObject(
+    std::span<const std::pair<std::string_view, std::string_view>> entries,
+    bool check_unique_keys = false);
+
+// Zero-DOM Binary JSONB array builder from pre-encoded Binary JSONB element
+// slices, verifying nesting depth (`<= kMaxNestingDepth`).
+[[nodiscard]] Result<std::string> BuildBinaryJsonbArray(
+    std::span<const std::string_view> elems);
 
 // Formats a Binary JSONB slice directly into PostgreSQL's canonical `jsonb_out`
 // text representation (spaces after `:` and `,`, keys in PG `(len, lex)` order)

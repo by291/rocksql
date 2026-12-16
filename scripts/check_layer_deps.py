@@ -217,7 +217,7 @@ CORE_PRIVATE_HEADER_RULES = [
         "common/types/jsonb_internal.hpp",
         re.compile(
             r"common/types/(?:jsonb_(?:codec|gin|key_codec|ops|patch)|"
-            r"jsonpath_(?:eval|gin))\.cpp"
+            r"jsonpath_(?:eval|gin)|sql_json_convert)\.cpp"
         ),
     ),
     (

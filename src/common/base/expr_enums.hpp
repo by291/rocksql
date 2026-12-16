@@ -92,6 +92,52 @@ enum class SubqueryKind {
 };
 
 // -----------------------------------------------------------------------------
+// Standard SQL/JSON Query, Behavior, Wrapper, Quotes & Format Enums
+// -----------------------------------------------------------------------------
+
+// SQL/JSON query function kind (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`).
+enum class JsonQueryOp : uint8_t {
+  EXISTS = 0,
+  VALUE = 1,
+  QUERY = 2,
+};
+
+// SQL/JSON `ON EMPTY` / `ON ERROR` behavior action shared by `JSON_EXISTS`,
+// `JSON_VALUE`, `JSON_QUERY`, and `JSON_TABLE`.
+enum class JsonBehaviorKind : uint8_t {
+  UNSPEC = 0,        // Resolved to op-specific default during binding
+  NULL_VAL = 1,      // NULL ON EMPTY / ON ERROR
+  ERROR_VAL = 2,     // ERROR ON EMPTY / ON ERROR
+  EMPTY_ARRAY = 3,   // EMPTY [ARRAY] ON EMPTY / ON ERROR (`JSON_QUERY` only)
+  EMPTY_OBJECT = 4,  // EMPTY OBJECT ON EMPTY / ON ERROR (`JSON_QUERY` only)
+  TRUE_VAL = 5,      // TRUE ON ERROR (`JSON_EXISTS` only)
+  FALSE_VAL = 6,     // FALSE ON ERROR (`JSON_EXISTS` only)
+  UNKNOWN_VAL = 7,   // UNKNOWN ON ERROR (`JSON_EXISTS` only -> SQL NULL)
+  DEFAULT_EXPR = 8,  // DEFAULT <expr> ON EMPTY / ON ERROR
+};
+
+// SQL/JSON `WRAPPER` mode for `JSON_QUERY` and `JSON_TABLE` formatted columns.
+enum class JsonWrapperKind : uint8_t {
+  UNSPEC = 0,         // Equivalent to NONE (`WITHOUT ARRAY WRAPPER`)
+  NONE = 1,           // WITHOUT [ARRAY] WRAPPER
+  CONDITIONAL = 2,    // WITH CONDITIONAL [ARRAY] WRAPPER
+  UNCONDITIONAL = 3,  // WITH [UNCONDITIONAL] [ARRAY] WRAPPER
+};
+
+// SQL/JSON `QUOTES` mode for `JSON_QUERY` and `JSON_TABLE` formatted columns.
+enum class JsonQuotesKind : uint8_t {
+  UNSPEC = 0,  // Equivalent to KEEP
+  KEEP = 1,    // KEEP QUOTES [ON SCALAR STRING]
+  OMIT = 2,    // OMIT QUOTES [ON SCALAR STRING]
+};
+
+// SQL/JSON `FORMAT JSON` input/output annotation.
+enum class JsonFormatKind : uint8_t {
+  DEFAULT = 0,  // No explicit FORMAT JSON clause
+  JSON = 1,     // Explicit FORMAT JSON [ENCODING UTF8]
+};
+
+// -----------------------------------------------------------------------------
 // DML & Query Clause Enums
 // -----------------------------------------------------------------------------
 

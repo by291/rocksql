@@ -94,6 +94,7 @@ enum class SqlState {
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
   BAD_COPY_FILE_FORMAT,         // 22P04: bad_copy_file_format
   UNTRANSLATABLE_CHARACTER,  // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
+  CHARACTER_NOT_IN_REPERTOIRE,  // 22021: character_not_in_repertoire (invalid UTF-8)
   DEPENDENT_OBJECTS_STILL_EXIST,        // 2BP01: dependent_objects_still_exist
   ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
   READ_ONLY_SQL_TRANSACTION,            // 25006: read_only_sql_transaction
@@ -262,6 +263,8 @@ enum class SqlState {
       return "22P04";
     case SqlState::UNTRANSLATABLE_CHARACTER:
       return "22P05";
+    case SqlState::CHARACTER_NOT_IN_REPERTOIRE:
+      return "22021";
     case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
       return "2BP01";
     case SqlState::ACTIVE_SQL_TRANSACTION:

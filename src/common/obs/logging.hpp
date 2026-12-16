@@ -213,6 +213,7 @@ struct ComponentLevelOverride {
     case SqlState::SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE:
     case SqlState::INVALID_TEXT_REPRESENTATION:
     case SqlState::UNTRANSLATABLE_CHARACTER:
+    case SqlState::CHARACTER_NOT_IN_REPERTOIRE:
     case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
     case SqlState::ACTIVE_SQL_TRANSACTION:
     case SqlState::READ_ONLY_SQL_TRANSACTION:
