@@ -206,12 +206,12 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
         SqlState::INTERNAL_ERROR,
         "GraphSegment::FromRawParts: node_dict key_kind mismatch");
   }
-  if (parts.edge_create_ts.size() != parts.edge_delete_ts.size()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "GraphSegment::FromRawParts: create_ts/delete_ts size mismatch");
+  if (parts.pk_offsets.empty() || parts.pk_offsets.front() != 0u ||
+      parts.pk_offsets.back() != parts.pk_arena.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "GraphSegment::FromRawParts: invalid pk_offsets");
   }
-  if (parts.edge_create_ts.size() >=
+  if ((parts.pk_offsets.size() - 1u) >=
       static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -219,15 +219,40 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
   }
 
   const uint32_t num_nodes = parts.node_dict.size();
-  const uint32_t num_edges = static_cast<uint32_t>(parts.edge_create_ts.size());
+  const uint32_t num_edges =
+      static_cast<uint32_t>(parts.pk_offsets.size() - 1u);
   const uint32_t num_labels = parts.label_dict.size();
 
-  if (parts.pk_offsets.size() != static_cast<size_t>(num_edges) + 1u ||
-      parts.pk_offsets.front() != 0u ||
-      parts.pk_offsets.back() != parts.pk_arena.size()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "GraphSegment::FromRawParts: invalid pk_offsets");
+  if (parts.omit_create_ts) {
+    if (!parts.edge_create_ts.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "GraphSegment::FromRawParts: omit_create_ts with non-empty array");
+    }
+    if (num_edges == 0u && parts.uniform_create_ts != 0u) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "GraphSegment::FromRawParts: non-zero uniform_create_ts on empty "
+          "segment");
+    }
+  } else if (parts.edge_create_ts.size() != num_edges) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "GraphSegment::FromRawParts: edge_create_ts size != num_edges");
   }
+
+  if (parts.omit_delete_ts) {
+    if (!parts.edge_delete_ts.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "GraphSegment::FromRawParts: omit_delete_ts with non-empty array");
+    }
+  } else if (parts.edge_delete_ts.size() != num_edges) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "GraphSegment::FromRawParts: edge_delete_ts size != num_edges");
+  }
+
   for (size_t i = 1; i < parts.pk_offsets.size(); ++i) {
     if (parts.pk_offsets[i] < parts.pk_offsets[i - 1]) {
       return Status::Error(
@@ -291,12 +316,16 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
   seg.in_edge_ids_ = std::move(parts.in_edge_ids);
   seg.in_weights_ = std::move(parts.in_weights);
   seg.in_label_ids_ = std::move(parts.in_label_ids);
+  seg.num_edges_ = num_edges;
+  seg.omit_create_ts_ = parts.omit_create_ts;
+  seg.uniform_create_ts_ = parts.omit_create_ts ? parts.uniform_create_ts : 0u;
+  seg.omit_delete_ts_ = parts.omit_delete_ts;
   seg.edge_create_ts_ = std::move(parts.edge_create_ts);
   seg.edge_delete_ts_ = std::move(parts.edge_delete_ts);
   seg.pk_offsets_ = std::move(parts.pk_offsets);
   seg.pk_arena_ = std::move(parts.pk_arena);
 
-  st = seg.RebuildPkMapsAndStats();
+  st = seg.ValidateAndComputeStats();
   if (!st.ok()) {
     return st;
   }
@@ -304,7 +333,7 @@ Result<GraphSegment> GraphSegment::FromRawParts(GraphSegmentRawParts parts) {
 }
 
 std::string_view GraphSegment::LogicalPkOf(GraphEdgeId edge_id) const noexcept {
-  assert(edge_id < edge_create_ts_.size());
+  assert(edge_id < num_edges_);
   const uint32_t start = pk_offsets_[edge_id];
   const uint32_t len = pk_offsets_[edge_id + 1] - start;
   if (len == 0u) {
@@ -314,42 +343,113 @@ std::string_view GraphSegment::LogicalPkOf(GraphEdgeId edge_id) const noexcept {
       reinterpret_cast<const char*>(pk_arena_.data() + start), len);
 }
 
-std::optional<GraphEdgeId> GraphSegment::FindLiveEdgeByPk(
+std::pair<GraphEdgeId, GraphEdgeId> GraphSegment::FindPkRangeSorted(
     std::string_view logical_pk) const noexcept {
-  const auto it = live_pk_to_edge_id_.find(logical_pk);
-  return (it != live_pk_to_edge_id_.end())
-             ? std::optional<GraphEdgeId>(it->second)
-             : std::nullopt;
+  if (num_edges_ == 0u) {
+    return {0u, 0u};
+  }
+
+  // Binary search for the first edge with `LogicalPkOf(eid) >= logical_pk`.
+  uint32_t lo = 0;
+  uint32_t hi = num_edges_;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1u);
+    if (LogicalPkOf(mid) < logical_pk) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+
+  if (lo >= num_edges_ || LogicalPkOf(lo) != logical_pk) {
+    return {lo, lo};
+  }
+
+  // Scan forward across all retained MVCC versions sharing `logical_pk`.
+  uint32_t end = lo + 1u;
+  while (end < num_edges_ && LogicalPkOf(end) == logical_pk) {
+    ++end;
+  }
+  return {lo, end};
 }
 
-Status GraphSegment::RebuildPkMapsAndStats() {
-  live_pk_to_edge_id_.clear();
-  historical_pk_to_edge_ids_.clear();
+std::optional<GraphEdgeId> GraphSegment::FindLiveEdgeByPk(
+    std::string_view logical_pk) const noexcept {
+  if (num_edges_ == 0u) {
+    return std::nullopt;
+  }
+
+  if (omit_delete_ts_) {
+    // All edges are live and PKs are strictly unique: exact binary search.
+    uint32_t lo = 0;
+    uint32_t hi = num_edges_;
+    while (lo < hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1u);
+      const int cmp = LogicalPkOf(mid).compare(logical_pk);
+      if (cmp < 0) {
+        lo = mid + 1u;
+      } else if (cmp > 0) {
+        hi = mid;
+      } else {
+        return mid;
+      }
+    }
+    return std::nullopt;
+  }
+
+  const auto [begin_eid, end_eid] = FindPkRangeSorted(logical_pk);
+  for (GraphEdgeId eid = begin_eid; eid < end_eid; ++eid) {
+    if (EdgeDeleteTs(eid) == kLiveDeleteTs) {
+      return eid;
+    }
+  }
+  return std::nullopt;
+}
+
+Status GraphSegment::ValidateAndComputeStats() {
   live_edge_count_ = 0;
   deleted_edge_count_ = 0;
-  max_create_ts_ = 0;
+  max_create_ts_ = omit_create_ts_ ? uniform_create_ts_ : 0u;
 
-  const uint32_t n = num_edges();
-  live_pk_to_edge_id_.reserve(n);
+  // Single O(E) pass enforcing non-decreasing `logical_pk` order and at most
+  // one live version per `logical_pk` with zero hash-table allocation.
+  std::string_view prev_pk;
+  bool prev_run_has_live = false;
 
-  for (uint32_t eid = 0; eid < n; ++eid) {
-    if (edge_create_ts_[eid] > max_create_ts_) {
+  for (uint32_t eid = 0; eid < num_edges_; ++eid) {
+    if (!omit_create_ts_ && edge_create_ts_[eid] > max_create_ts_) {
       max_create_ts_ = edge_create_ts_[eid];
     }
 
     const std::string_view pk = LogicalPkOf(eid);
-    if (edge_delete_ts_[eid] == kLiveDeleteTs) {
+    const bool is_live = (EdgeDeleteTs(eid) == kLiveDeleteTs);
+    if (is_live) {
       ++live_edge_count_;
-      auto [it, inserted] = live_pk_to_edge_id_.emplace(pk, eid);
-      (void)it;
-      if (!inserted) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "GraphSegment: duplicate live logical_pk in segment");
-      }
     } else {
       ++deleted_edge_count_;
-      historical_pk_to_edge_ids_[pk].push_back(eid);
+    }
+
+    if (eid > 0u) {
+      const int cmp = prev_pk.compare(pk);
+      if (cmp > 0) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "GraphSegment: logical_pk is not sorted ascending at edge {}", eid);
+      }
+      if (cmp == 0) {
+        if (is_live && prev_run_has_live) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "GraphSegment: duplicate live logical_pk in segment");
+        }
+        prev_run_has_live = prev_run_has_live || is_live;
+      } else {
+        prev_pk = pk;
+        prev_run_has_live = is_live;
+      }
+    } else {
+      prev_pk = pk;
+      prev_run_has_live = is_live;
     }
   }
 
@@ -370,13 +470,6 @@ Status GraphSegment::RebuildPkMapsAndStats() {
   bytes += edge_delete_ts_.capacity() * sizeof(uint64_t);
   bytes += pk_offsets_.capacity() * sizeof(uint32_t);
   bytes += pk_arena_.capacity() * sizeof(uint8_t);
-  bytes += live_pk_to_edge_id_.size() *
-           (sizeof(std::string_view) + sizeof(GraphEdgeId) + 8u);
-  for (const auto& [k, vec] : historical_pk_to_edge_ids_) {
-    (void)k;
-    bytes += sizeof(std::string_view) + sizeof(std::vector<GraphEdgeId>) +
-             vec.capacity() * sizeof(GraphEdgeId) + 8u;
-  }
   estimated_bytes_ = bytes;
   return Status::Ok();
 }
@@ -410,7 +503,28 @@ Status GraphSegmentBuilder::AddEdge(GraphEdgeInput edge) {
   return Status::Ok();
 }
 
-Result<GraphSegment> GraphSegmentBuilder::Build() {
+Result<GraphSegment> GraphSegmentBuilder::Build(
+    GraphSegmentBuildOptions options) {
+  // 0. Assign canonical `GraphEdgeId` (`0 .. E - 1`) in ascending
+  //    `(logical_pk, create_ts, delete_ts)` order so immutable segments serve
+  //    `FindLiveEdgeByPk` / `ForEachEdgeByPk` via zero-hash binary search.
+  //    RocksDB `cf_data` scans arrive already PK-sorted, so check `is_sorted`
+  //    first to skip O(E log E) sorting on the common snapshot-build path.
+  auto edge_pk_order = [](const GraphEdgeInput& a,
+                          const GraphEdgeInput& b) noexcept {
+    const int pk_cmp = a.logical_pk.compare(b.logical_pk);
+    if (pk_cmp != 0) {
+      return pk_cmp < 0;
+    }
+    if (a.create_ts != b.create_ts) {
+      return a.create_ts < b.create_ts;
+    }
+    return a.delete_ts < b.delete_ts;
+  };
+  if (!std::is_sorted(edges_.begin(), edges_.end(), edge_pk_order)) {
+    std::sort(edges_.begin(), edges_.end(), edge_pk_order);
+  }
+
   // 1. Collect all unique endpoint keys & non-NULL labels and build canonical
   //    sorted immutable dictionaries (`vid = 0 .. N-1`, `label_id = 1 .. L`).
   std::vector<GraphNodeKey> all_keys;
@@ -513,24 +627,54 @@ Result<GraphSegment> GraphSegmentBuilder::Build() {
     }
   }
 
-  // 4. Scatter edges into CSR/CSC arrays and pack Section 5 MVCC + PK arena.
+  // 4. Scatter edges into CSR/CSC arrays and pack Section 5 compact MVCC +
+  //    sorted PK arena.
   std::vector<uint64_t> out_cursor = parts.out_offsets;
   std::vector<uint64_t> in_cursor = parts.in_offsets;
 
-  parts.edge_create_ts.resize(num_edges);
-  parts.edge_delete_ts.resize(num_edges);
-  parts.pk_offsets.reserve(static_cast<size_t>(num_edges) + 1u);
-  parts.pk_offsets.push_back(0u);
-
+  uint64_t min_create_ts = std::numeric_limits<uint64_t>::max();
+  uint64_t max_create_ts = 0u;
+  bool has_deleted = false;
   size_t total_pk_bytes = 0;
+
   for (const auto& e : edges_) {
+    if (e.create_ts < min_create_ts) {
+      min_create_ts = e.create_ts;
+    }
+    if (e.create_ts > max_create_ts) {
+      max_create_ts = e.create_ts;
+    }
+    if (e.delete_ts != kLiveDeleteTs) {
+      has_deleted = true;
+    }
     total_pk_bytes += e.logical_pk.size();
   }
+
   if (total_pk_bytes >
       static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "GraphSegmentBuilder: pk_arena exceeds 4 GiB limit");
   }
+
+  // Losslessly omit `edge_delete_ts` whenever zero tombstones exist, and omit
+  // `edge_create_ts` whenever all edges share one creation timestamp or fall
+  // at/below the caller's guaranteed `freeze_create_ts_at` visibility floor.
+  parts.omit_delete_ts = !has_deleted;
+  parts.omit_create_ts = (num_edges == 0u) ||
+                         (min_create_ts == max_create_ts) ||
+                         (max_create_ts <= options.freeze_create_ts_at);
+  parts.uniform_create_ts =
+      (parts.omit_create_ts && num_edges > 0u) ? max_create_ts : 0u;
+
+  if (!parts.omit_create_ts) {
+    parts.edge_create_ts.resize(num_edges);
+  }
+  if (!parts.omit_delete_ts) {
+    parts.edge_delete_ts.resize(num_edges);
+  }
+
+  parts.pk_offsets.reserve(static_cast<size_t>(num_edges) + 1u);
+  parts.pk_offsets.push_back(0u);
   parts.pk_arena.reserve(total_pk_bytes);
 
   for (uint32_t eid = 0; eid < num_edges; ++eid) {
@@ -569,8 +713,12 @@ Result<GraphSegment> GraphSegmentBuilder::Build() {
       }
     }
 
-    parts.edge_create_ts[eid] = e.create_ts;
-    parts.edge_delete_ts[eid] = e.delete_ts;
+    if (!parts.omit_create_ts) {
+      parts.edge_create_ts[eid] = e.create_ts;
+    }
+    if (!parts.omit_delete_ts) {
+      parts.edge_delete_ts[eid] = e.delete_ts;
+    }
     parts.pk_arena.insert(parts.pk_arena.end(), e.logical_pk.begin(),
                           e.logical_pk.end());
     parts.pk_offsets.push_back(static_cast<uint32_t>(parts.pk_arena.size()));

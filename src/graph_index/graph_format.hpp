@@ -7,16 +7,18 @@
 // Defines the versioned, XXH3-64 checksum-verified little-endian binary disk
 // layout for persistent CSR/CSC graph index artifacts under
 // `<data_dir>/graph_index/g_<artifact_id>/`:
-//   - `seg_<gen>.graph`:
-//       * Fixed 104-byte header (`magic = "RSQLGRPH"`, `version = 1`, flags,
+//   - `seg_<gen>.graph` (Format v2):
+//       * Fixed 104-byte header (`magic = "RSQLGRPH"`, `version = 2`, flags:
+//         directed / has_weights / has_labels / omit_create_ts / omit_delete_ts,
 //         `key_kind`, `artifact_id`, `applied_ts`, counts, 5 section offsets)
-//       * Section 1: Node Dictionary (`INT64` / `UUID` / `TEXT` arena)
-//       * Section 2: Label Dictionary (`TEXT` offsets + UTF-8 arena)
+//       * Section 1: Strictly ascending Node Dictionary (`INT64`/`UUID`/`TEXT`)
+//       * Section 2: Strictly ascending Label Dictionary (`TEXT` offsets + arena)
 //       * Section 3: Forward CSR (`out_offsets`, `out_dst_vids`, `out_edge_ids`,
 //         optional `out_weights`, optional `out_label_ids`)
 //       * Section 4: Reverse CSC (`in_*`, present only when `directed == true`)
-//       * Section 5: Logical Edge MVCC (`create_ts`, `delete_ts`) + `logical_pk`
-//         offsets & byte arena
+//       * Section 5: Compact Logical Edge MVCC (`uniform_create_ts` 8B when
+//         `omit_create_ts`, else `edge_create_ts[E]`; 0B when `omit_delete_ts`,
+//         else `edge_delete_ts[E]`) + ascending `logical_pk` offsets & byte arena
 //       * Fixed 8-byte trailer: `XXH3-64` checksum over `[0 .. file_size - 8)`
 //   - `manifest.bin`:
 //       * Fixed 96-byte descriptor (`magic = "RSQLGMNF"`, `version = 1`,
@@ -71,7 +73,7 @@ namespace graph_format {
 inline constexpr size_t kSegmentHeaderBytes = 104;
 inline constexpr size_t kSegmentFooterBytes = 8;
 inline constexpr size_t kManifestBytes = 96;
-inline constexpr uint32_t kSegmentFormatVersion = 1;
+inline constexpr uint32_t kSegmentFormatVersion = 2;
 inline constexpr uint32_t kManifestFormatVersion = 1;
 
 // Returns `<artifact_dir>/seg_<gen>.graph`.

@@ -551,7 +551,8 @@ uint64_t GraphRyowOverlay::EstimatedMemoryBytes() const noexcept {
 
 Result<GraphSegment> CompactGraphSegment(
     const GraphSegment& base, const GraphTombstoneMap* base_tombstones,
-    const GraphDeltaStore* delta, uint64_t compact_ts, uint64_t safe_gc_ts) {
+    const GraphDeltaStore* delta, uint64_t compact_ts, uint64_t safe_gc_ts,
+    uint64_t min_visible_snapshot_ts) {
   // Clamp `safe_gc_ts` to `compact_ts` so a caller passing `safe_gc_ts >
   // compact_ts` (e.g. `UINT64_MAX`) can never purge live edges promoted to
   // `kLiveDeleteTs` at `compact_ts`.
@@ -570,8 +571,6 @@ Result<GraphSegment> CompactGraphSegment(
   const auto out_eids = base.out_edge_ids();
   const auto out_weights = base.out_weights();
   const auto out_labels = base.out_label_ids();
-  const auto create_ts_arr = base.edge_create_ts();
-  const auto delete_ts_arr = base.edge_delete_ts();
 
   for (uint32_t u = 0; u < num_nodes; ++u) {
     const uint64_t begin = out_offsets[u];
@@ -583,12 +582,12 @@ Result<GraphSegment> CompactGraphSegment(
       }
 
       const GraphEdgeId eid = out_eids[pos];
-      const uint64_t cts = create_ts_arr[eid];
+      const uint64_t cts = base.EdgeCreateTs(eid);
       if (cts > compact_ts) {
         continue;
       }
 
-      uint64_t dts = delete_ts_arr[eid];
+      uint64_t dts = base.EdgeDeleteTs(eid);
       if (base_tombstones != nullptr) {
         if (const auto tit = base_tombstones->find(eid);
             tit != base_tombstones->end() && tit->second < dts) {
@@ -659,7 +658,8 @@ Result<GraphSegment> CompactGraphSegment(
     }
   }
 
-  return builder.Build();
+  return builder.Build(
+      GraphSegmentBuildOptions{.freeze_create_ts_at = min_visible_snapshot_ts});
 }
 
 }  // namespace rocksql

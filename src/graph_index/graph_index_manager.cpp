@@ -438,7 +438,12 @@ Result<GraphSegment> GraphIndexManager::BuildSegmentFromSnapshot(
     }
   }
 
-  return builder.Build();
+  // Every caller of `BuildSegmentFromSnapshot` guarantees either
+  // `min_visible_snapshot_ts >= snapshot_ts` or read-only usage strictly at
+  // `read_ts == snapshot_ts`, so eliding `edge_create_ts_` at `snapshot_ts` is
+  // MVCC-exact and immediately saves 8 B/edge in RAM and on disk.
+  return builder.Build(
+      GraphSegmentBuildOptions{.freeze_create_ts_at = snapshot_ts});
 }
 
 Result<std::shared_ptr<const GraphSegment>>

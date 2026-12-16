@@ -259,10 +259,10 @@ class GraphReadView {
     if (clean_dense_segment_) {
       return true;
     }
-    if (base_->edge_create_ts()[eid] > read_ts_) {
+    if (base_->EdgeCreateTs(eid) > read_ts_) {
       return false;
     }
-    uint64_t dts = base_->edge_delete_ts()[eid];
+    uint64_t dts = base_->EdgeDeleteTs(eid);
     if (tombstones_ != nullptr && !tombstones_->empty()) {
       if (const auto it = tombstones_->find(eid);
           it != tombstones_->end() && it->second < dts) {

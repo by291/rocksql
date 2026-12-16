@@ -5,6 +5,7 @@
 #include "graph_index/graph_format.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -29,8 +30,15 @@ inline constexpr char kManifestMagic[8] = {'R', 'S', 'Q', 'L',
 inline constexpr uint32_t kFlagDirected = 1u << 0;
 inline constexpr uint32_t kFlagHasWeights = 1u << 1;
 inline constexpr uint32_t kFlagHasLabels = 1u << 2;
-inline constexpr uint32_t kValidFlagsMask =
+inline constexpr uint32_t kValidSchemaFlagsMask =
     kFlagDirected | kFlagHasWeights | kFlagHasLabels;
+
+// Segment Format v2 compact MVCC encoding flags (segment header only; forbidden
+// in `manifest.bin`).
+inline constexpr uint32_t kFlagOmitCreateTs = 1u << 3;
+inline constexpr uint32_t kFlagOmitDeleteTs = 1u << 4;
+inline constexpr uint32_t kValidSegmentFlagsMask =
+    kValidSchemaFlagsMask | kFlagOmitCreateTs | kFlagOmitDeleteTs;
 
 // --- Little-endian binary encoding helpers (alignment-safe via memcpy) -------
 
@@ -100,14 +108,14 @@ void WriteU64LEAt(std::string* out, size_t offset, uint64_t v) {
          (static_cast<uint64_t>(p[7]) << 56);
 }
 
-[[nodiscard]] int64_t ReadI64LE(const uint8_t* p) noexcept {
+[[maybe_unused]] [[nodiscard]] int64_t ReadI64LE(const uint8_t* p) noexcept {
   const uint64_t bits = ReadU64LE(p);
   int64_t v = 0;
   std::memcpy(&v, &bits, sizeof(v));
   return v;
 }
 
-[[nodiscard]] double ReadF64LE(const uint8_t* p) noexcept {
+[[maybe_unused]] [[nodiscard]] double ReadF64LE(const uint8_t* p) noexcept {
   const uint64_t bits = ReadU64LE(p);
   double v = 0.0;
   std::memcpy(&v, &bits, sizeof(v));
@@ -131,7 +139,7 @@ void WriteU64LEAt(std::string* out, size_t offset, uint64_t v) {
 
 [[nodiscard]] Result<GraphSchemaConfig> DecodeSchema(uint32_t flags,
                                                      uint8_t key_kind_raw) {
-  if ((flags & ~kValidFlagsMask) != 0u) {
+  if ((flags & ~kValidSchemaFlagsMask) != 0u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: unsupported reserved flags 0x{:x}",
                           flags);
@@ -168,6 +176,17 @@ class SectionReader {
     return count <= static_cast<uint64_t>(rem / elem_size);
   }
 
+  [[nodiscard]] Status ReadU64(uint64_t* out, std::string_view label) {
+    if (!HasBytes(1u, 8u)) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "graph_format: truncated uint64 scalar ({})",
+                            label);
+    }
+    *out = ReadU64LE(data_ + pos_);
+    pos_ += 8u;
+    return Status::Ok();
+  }
+
   [[nodiscard]] Status ReadU32Vec(uint64_t count, std::vector<uint32_t>* out,
                                   std::string_view label) {
     if (!HasBytes(count, 4u)) {
@@ -175,9 +194,17 @@ class SectionReader {
                             "graph_format: truncated uint32 array ({})", label);
     }
     out->resize(static_cast<size_t>(count));
-    for (size_t i = 0; i < out->size(); ++i) {
-      (*out)[i] = ReadU32LE(data_ + pos_);
-      pos_ += 4u;
+    if constexpr (std::endian::native == std::endian::little) {
+      if (!out->empty()) {
+        const size_t nbytes = out->size() * 4u;
+        std::memcpy(out->data(), data_ + pos_, nbytes);
+        pos_ += nbytes;
+      }
+    } else {
+      for (size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = ReadU32LE(data_ + pos_);
+        pos_ += 4u;
+      }
     }
     return Status::Ok();
   }
@@ -189,9 +216,17 @@ class SectionReader {
                             "graph_format: truncated uint64 array ({})", label);
     }
     out->resize(static_cast<size_t>(count));
-    for (size_t i = 0; i < out->size(); ++i) {
-      (*out)[i] = ReadU64LE(data_ + pos_);
-      pos_ += 8u;
+    if constexpr (std::endian::native == std::endian::little) {
+      if (!out->empty()) {
+        const size_t nbytes = out->size() * 8u;
+        std::memcpy(out->data(), data_ + pos_, nbytes);
+        pos_ += nbytes;
+      }
+    } else {
+      for (size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = ReadU64LE(data_ + pos_);
+        pos_ += 8u;
+      }
     }
     return Status::Ok();
   }
@@ -203,9 +238,17 @@ class SectionReader {
                             "graph_format: truncated int64 array ({})", label);
     }
     out->resize(static_cast<size_t>(count));
-    for (size_t i = 0; i < out->size(); ++i) {
-      (*out)[i] = ReadI64LE(data_ + pos_);
-      pos_ += 8u;
+    if constexpr (std::endian::native == std::endian::little) {
+      if (!out->empty()) {
+        const size_t nbytes = out->size() * 8u;
+        std::memcpy(out->data(), data_ + pos_, nbytes);
+        pos_ += nbytes;
+      }
+    } else {
+      for (size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = ReadI64LE(data_ + pos_);
+        pos_ += 8u;
+      }
     }
     return Status::Ok();
   }
@@ -217,9 +260,17 @@ class SectionReader {
                             "graph_format: truncated double array ({})", label);
     }
     out->resize(static_cast<size_t>(count));
-    for (size_t i = 0; i < out->size(); ++i) {
-      (*out)[i] = ReadF64LE(data_ + pos_);
-      pos_ += 8u;
+    if constexpr (std::endian::native == std::endian::little) {
+      if (!out->empty()) {
+        const size_t nbytes = out->size() * 8u;
+        std::memcpy(out->data(), data_ + pos_, nbytes);
+        pos_ += nbytes;
+      }
+    } else {
+      for (size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = ReadF64LE(data_ + pos_);
+        pos_ += 8u;
+      }
     }
     return Status::Ok();
   }
@@ -357,10 +408,18 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   buf.reserve(kSegmentHeaderBytes + kSegmentFooterBytes +
               static_cast<size_t>(segment.EstimatedMemoryBytes()));
 
+  uint32_t seg_flags = EncodeSchemaFlags(schema);
+  if (segment.omit_create_ts()) {
+    seg_flags |= kFlagOmitCreateTs;
+  }
+  if (segment.omit_delete_ts()) {
+    seg_flags |= kFlagOmitDeleteTs;
+  }
+
   // Reserve 104-byte header (section_offsets[0..4] patched once written).
   buf.append(kSegmentMagic, 8);
   AppendU32LE(&buf, kSegmentFormatVersion);
-  AppendU32LE(&buf, EncodeSchemaFlags(schema));
+  AppendU32LE(&buf, seg_flags);
   buf.push_back(static_cast<char>(schema.key_kind));
   buf.append(7, '\0');  // reserved
   AppendU64LE(&buf, artifact_id);
@@ -428,13 +487,19 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
                     segment.in_label_ids());
   }
 
-  // Section 5: Logical Edge MVCC & Primary Key Table.
+  // Section 5: Compact Logical Edge MVCC & Ascending Primary Key Table.
   sec_offsets[4] = static_cast<uint64_t>(buf.size());
-  for (uint64_t ts : segment.edge_create_ts()) {
-    AppendU64LE(&buf, ts);
+  if (segment.omit_create_ts()) {
+    AppendU64LE(&buf, segment.uniform_create_ts());
+  } else {
+    for (uint64_t ts : segment.edge_create_ts()) {
+      AppendU64LE(&buf, ts);
+    }
   }
-  for (uint64_t ts : segment.edge_delete_ts()) {
-    AppendU64LE(&buf, ts);
+  if (!segment.omit_delete_ts()) {
+    for (uint64_t ts : segment.edge_delete_ts()) {
+      AppendU64LE(&buf, ts);
+    }
   }
   for (uint32_t off : segment.pk_offsets()) {
     AppendU32LE(&buf, off);
@@ -495,6 +560,14 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
   }
 
   const uint32_t flags = ReadU32LE(bytes + 12);
+  if ((flags & ~kValidSegmentFlagsMask) != 0u) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "graph_format: unsupported reserved flags 0x{:x}",
+                          flags);
+  }
+  const bool omit_create_ts = (flags & kFlagOmitCreateTs) != 0u;
+  const bool omit_delete_ts = (flags & kFlagOmitDeleteTs) != 0u;
+
   const uint8_t key_kind_raw = bytes[16];
   for (size_t i = 17; i < 24; ++i) {
     if (bytes[i] != 0u) {
@@ -503,7 +576,7 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
           "graph_format: non-zero reserved header byte at offset {}", i);
     }
   }
-  auto schema_res = DecodeSchema(flags, key_kind_raw);
+  auto schema_res = DecodeSchema(flags & kValidSchemaFlagsMask, key_kind_raw);
   if (!schema_res.ok()) {
     return schema_res.status();
   }
@@ -677,18 +750,32 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
     }
   }
 
-  // Section 5: Logical Edge MVCC & Primary Key Table.
+  // Section 5: Compact Logical Edge MVCC & Ascending Primary Key Table.
   {
     SectionReader sr(bytes, static_cast<size_t>(bounds[4]),
                      static_cast<size_t>(bounds[5]));
-    st = sr.ReadU64Vec(num_edges, &parts.edge_create_ts, "edge_create_ts");
-    if (!st.ok()) {
-      return st;
+    parts.omit_create_ts = omit_create_ts;
+    parts.omit_delete_ts = omit_delete_ts;
+
+    if (omit_create_ts) {
+      st = sr.ReadU64(&parts.uniform_create_ts, "uniform_create_ts");
+      if (!st.ok()) {
+        return st;
+      }
+    } else {
+      st = sr.ReadU64Vec(num_edges, &parts.edge_create_ts, "edge_create_ts");
+      if (!st.ok()) {
+        return st;
+      }
     }
-    st = sr.ReadU64Vec(num_edges, &parts.edge_delete_ts, "edge_delete_ts");
-    if (!st.ok()) {
-      return st;
+
+    if (!omit_delete_ts) {
+      st = sr.ReadU64Vec(num_edges, &parts.edge_delete_ts, "edge_delete_ts");
+      if (!st.ok()) {
+        return st;
+      }
     }
+
     st = sr.ReadU32Vec(static_cast<uint64_t>(num_edges) + 1u, &parts.pk_offsets,
                        "pk_offsets");
     if (!st.ok()) {

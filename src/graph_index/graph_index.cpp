@@ -787,19 +787,19 @@ Status GraphIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   }
 
   // Phase 2: Off-lock CSR/CSC compaction folding `base + tombstones + delta`.
+  // Purging tombstones at `effective_gc_ts` means snapshots older than
+  // `new_min_visible` may no longer read this segment and must fall back to an
+  // ephemeral snapshot build; passing `new_min_visible` allows Format v2 to
+  // elide `edge_create_ts_` whenever all surviving edges are `<= new_min_visible`.
   const uint64_t effective_gc_ts = std::min(safe_gc_ts, compact_ts);
+  const uint64_t new_min_visible = std::max(cur_min_visible, effective_gc_ts);
   auto compacted_res =
       CompactGraphSegment(*base_seg, base_tombstones.get(), delta_copy.get(),
-                          compact_ts, effective_gc_ts);
+                          compact_ts, effective_gc_ts, new_min_visible);
   if (!compacted_res.ok()) {
     return compacted_res.status();
   }
   GraphSegment new_seg = std::move(compacted_res).value();
-
-  // Purging tombstones at `effective_gc_ts` means snapshots older than
-  // `effective_gc_ts` may no longer observe deleted edges in this segment and
-  // must fall back to an ephemeral snapshot build.
-  const uint64_t new_min_visible = std::max(cur_min_visible, effective_gc_ts);
 
   // Phase 3: Durably persist `seg_<next_gen>.graph` + atomic `manifest.bin`
   // BEFORE swapping in memory or unlinking `seg_<old_gen>.graph`. Hold a

@@ -19,24 +19,33 @@
 //       * Populated ONLY when `schema.directed == true`, storing incoming edges
 //         with inline `weights` and `label_ids` for L1/L2 cache-friendly
 //         reverse BFS, bidirectional shortest path, and incoming traversal.
-//   - Section 5 (Logical Edge MVCC & Primary Key Table):
-//       * `edge_create_ts[edge_id]` / `edge_delete_ts[edge_id]` (`UINT64_MAX`
-//         = live), contiguous `logical_pk` arena, plus O(1) `live_pk_to_edge_id_`
-//         and sparse `historical_pk_to_edge_ids_` for multi-version MVCC/RYOW.
+//   - Section 5 (Compact Logical Edge MVCC & Sorted Primary Key Table):
+//       * Logical edges `eid = 0 .. E - 1` are stored in canonical ascending
+//         `logical_pk` order so `FindLiveEdgeByPk()` and `ForEachEdgeByPk()`
+//         binary-search `(pk_offsets_, pk_arena_)` directly with ZERO in-memory
+//         PK hash tables.
+//       * Compact MVCC elision:
+//           - `omit_delete_ts_`: set whenever `deleted_edge_count_ == 0`
+//             (every edge has implicit `delete_ts == UINT64_MAX`), eliminating
+//             `edge_delete_ts_` in RAM and on disk (8 B/edge).
+//           - `omit_create_ts_`: set whenever all edges share one creation
+//             timestamp OR `max_create_ts <= freeze_create_ts_at` (guaranteed
+//             on snapshot builds and GC-clean compactions), storing only a
+//             single 8-byte `uniform_create_ts_` (8 B/edge saved).
+//       * Callers reading per-edge timestamps MUST use `EdgeCreateTs(eid)` /
+//         `EdgeDeleteTs(eid)` rather than indexing raw optional spans.
 //
 // Dependency Invariant (Rule 3j):
 //   Depends ONLY on `common/` and `graph_index/{graph_types,graph_node_dict}`.
 // =============================================================================
 
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
-
-#include <ankerl/unordered_dense.h>
 
 #include "common/base/status.hpp"
 #include "graph_index/graph_node_dict.hpp"
@@ -44,8 +53,20 @@
 
 namespace rocksql {
 
+// Optional build policy controlling lossless MVCC creation-timestamp elision.
+struct GraphSegmentBuildOptions {
+  // When every edge in the built segment satisfies `create_ts <=
+  // freeze_create_ts_at` (and the caller guarantees no reader with
+  // `read_ts < freeze_create_ts_at` will ever read this segment, e.g.
+  // `min_visible_snapshot_ts >= freeze_create_ts_at`), `GraphSegment` elides
+  // the per-edge `edge_create_ts_` array and stores only
+  // `uniform_create_ts_ = max_create_ts`. Default `0` elides only when all
+  // edges naturally share an identical `create_ts` (or the segment is empty).
+  uint64_t freeze_create_ts_at = 0;
+};
+
 // Raw deserialized arrays passed to `GraphSegment::FromRawParts` by
-// `graph_format::LoadSegmentFromFile`.
+// `graph_format::LoadSegmentFromFile` and `GraphSegmentBuilder::Build`.
 struct GraphSegmentRawParts {
   GraphSchemaConfig schema;
   GraphNodeDict node_dict;
@@ -63,27 +84,32 @@ struct GraphSegmentRawParts {
   std::vector<double> in_weights;
   std::vector<GraphLabelId> in_label_ids;
 
+  bool omit_create_ts = false;
+  uint64_t uniform_create_ts = 0;
+  bool omit_delete_ts = false;
   std::vector<uint64_t> edge_create_ts;
   std::vector<uint64_t> edge_delete_ts;
   std::vector<uint32_t> pk_offsets;
   std::vector<uint8_t> pk_arena;
 };
 
-// Immutable, thread-safe (read-only) CSR/CSC graph segment shared across
-// concurrent `GraphReadView` readers via `std::shared_ptr<const GraphSegment>`.
+// Immutable, thread-safe (read-only), zero-hash-table CSR/CSC graph segment
+// shared across concurrent `GraphReadView` readers via
+// `std::shared_ptr<const GraphSegment>`.
 class GraphSegment {
  public:
   GraphSegment() = default;
 
-  // Non-copyable because PK lookup maps hold `std::string_view` keys pointing
-  // into `pk_arena_`; movable because `std::vector` preserves data pointers.
+  // Non-copyable to avoid accidental multi-megabyte deep copies; movable in
+  // O(1) since every field is a flat `std::vector` or scalar.
   GraphSegment(const GraphSegment&) = delete;
   GraphSegment& operator=(const GraphSegment&) = delete;
   GraphSegment(GraphSegment&&) noexcept = default;
   GraphSegment& operator=(GraphSegment&&) noexcept = default;
 
-  // Validates all CSR/CSC offset bounds, array sizes, MVCC metadata, and PK
-  // offsets, then rebuilds the PK lookup maps and cached memory footprint.
+  // Validates all CSR/CSC offset bounds, array sizes, compact MVCC metadata,
+  // ascending `logical_pk` ordering, and live-PK uniqueness, then computes
+  // cached edge counts and memory footprint.
   [[nodiscard]] static Result<GraphSegment> FromRawParts(
       GraphSegmentRawParts parts);
 
@@ -95,9 +121,7 @@ class GraphSegment {
   [[nodiscard]] uint32_t num_nodes() const noexcept {
     return node_dict_.size();
   }
-  [[nodiscard]] uint32_t num_edges() const noexcept {
-    return static_cast<uint32_t>(edge_create_ts_.size());
-  }
+  [[nodiscard]] uint32_t num_edges() const noexcept { return num_edges_; }
   [[nodiscard]] uint64_t num_fwd_entries() const noexcept {
     return static_cast<uint64_t>(out_dst_vids_.size());
   }
@@ -167,6 +191,34 @@ class GraphSegment {
 
   // --- Logical Edge MVCC & Primary Keys --------------------------------------
 
+  [[nodiscard]] bool omit_create_ts() const noexcept { return omit_create_ts_; }
+  [[nodiscard]] bool omit_delete_ts() const noexcept { return omit_delete_ts_; }
+  [[nodiscard]] bool has_create_ts_column() const noexcept {
+    return !omit_create_ts_;
+  }
+  [[nodiscard]] bool has_delete_ts_column() const noexcept {
+    return !omit_delete_ts_;
+  }
+  [[nodiscard]] uint64_t uniform_create_ts() const noexcept {
+    return uniform_create_ts_;
+  }
+
+  // Returns the creation timestamp of `edge_id` in O(1), transparently
+  // honoring compact `omit_create_ts_` elision.
+  [[nodiscard]] uint64_t EdgeCreateTs(GraphEdgeId edge_id) const noexcept {
+    return omit_create_ts_ ? uniform_create_ts_ : edge_create_ts_[edge_id];
+  }
+
+  // Returns the deletion timestamp of `edge_id` in O(1) (`kLiveDeleteTs` =
+  // `UINT64_MAX` when live), transparently honoring `omit_delete_ts_` elision.
+  [[nodiscard]] uint64_t EdgeDeleteTs(GraphEdgeId edge_id) const noexcept {
+    return omit_delete_ts_ ? std::numeric_limits<uint64_t>::max()
+                           : edge_delete_ts_[edge_id];
+  }
+
+  // Raw per-edge timestamp arrays for `graph_format` persistence (empty when
+  // `omit_create_ts()` / `omit_delete_ts()` is true). Callers reading edge
+  // timestamps should use `EdgeCreateTs(eid)` / `EdgeDeleteTs(eid)`.
   [[nodiscard]] std::span<const uint64_t> edge_create_ts() const noexcept {
     return edge_create_ts_;
   }
@@ -185,7 +237,7 @@ class GraphSegment {
       GraphEdgeId edge_id) const noexcept;
 
   // Looks up the currently live (`delete_ts == UINT64_MAX`) edge matching
-  // `logical_pk`, if any.
+  // `logical_pk` via zero-hash binary search over sorted `(pk_offsets_, pk_arena_)`.
   [[nodiscard]] std::optional<GraphEdgeId> FindLiveEdgeByPk(
       std::string_view logical_pk) const noexcept;
 
@@ -193,22 +245,16 @@ class GraphSegment {
   // retained historical versions) sharing `logical_pk`.
   template <typename Fn>
   void ForEachEdgeByPk(std::string_view logical_pk, Fn&& fn) const {
-    if (const auto it = live_pk_to_edge_id_.find(logical_pk);
-        it != live_pk_to_edge_id_.end()) {
-      fn(it->second);
-    }
-    if (!historical_pk_to_edge_ids_.empty()) {
-      if (const auto hit = historical_pk_to_edge_ids_.find(logical_pk);
-          hit != historical_pk_to_edge_ids_.end()) {
-        for (const GraphEdgeId eid : hit->second) {
-          fn(eid);
-        }
-      }
+    const auto [begin_eid, end_eid] = FindPkRangeSorted(logical_pk);
+    for (GraphEdgeId eid = begin_eid; eid < end_eid; ++eid) {
+      fn(eid);
     }
   }
 
  private:
-  [[nodiscard]] Status RebuildPkMapsAndStats();
+  [[nodiscard]] Status ValidateAndComputeStats();
+  [[nodiscard]] std::pair<GraphEdgeId, GraphEdgeId> FindPkRangeSorted(
+      std::string_view logical_pk) const noexcept;
 
   GraphSchemaConfig schema_{};
   GraphNodeDict node_dict_{};
@@ -226,23 +272,14 @@ class GraphSegment {
   std::vector<double> in_weights_;
   std::vector<GraphLabelId> in_label_ids_;
 
+  uint32_t num_edges_ = 0;
+  bool omit_create_ts_ = false;
+  uint64_t uniform_create_ts_ = 0;
+  bool omit_delete_ts_ = false;
   std::vector<uint64_t> edge_create_ts_;
   std::vector<uint64_t> edge_delete_ts_;
   std::vector<uint32_t> pk_offsets_;
   std::vector<uint8_t> pk_arena_;
-
-  // O(1) lookup for live edges (`delete_ts == UINT64_MAX`).
-  ankerl::unordered_dense::map<std::string_view, GraphEdgeId,
-                               graph_detail::TransparentGraphStrHash,
-                               std::equal_to<>>
-      live_pk_to_edge_id_;
-
-  // Sparse multi-version lookup populated ONLY when retained historical
-  // (`delete_ts < UINT64_MAX`) edges exist in the segment.
-  ankerl::unordered_dense::map<std::string_view, std::vector<GraphEdgeId>,
-                               graph_detail::TransparentGraphStrHash,
-                               std::equal_to<>>
-      historical_pk_to_edge_ids_;
 
   uint64_t live_edge_count_ = 0;
   uint64_t deleted_edge_count_ = 0;
@@ -262,9 +299,11 @@ class GraphSegmentBuilder {
   // enabled by `schema_`.
   [[nodiscard]] Status AddEdge(GraphEdgeInput edge);
 
-  // Compiles all buffered edges into an immutable `GraphSegment`. Consumes
-  // internal staging buffers so repeated builds require a fresh builder.
-  [[nodiscard]] Result<GraphSegment> Build();
+  // Compiles all buffered edges into an immutable, PK-sorted `GraphSegment`
+  // with automatic compact MVCC column elision. Consumes internal staging
+  // buffers so repeated builds require a fresh builder.
+  [[nodiscard]] Result<GraphSegment> Build(
+      GraphSegmentBuildOptions options = {});
 
   [[nodiscard]] size_t edge_count() const noexcept { return edges_.size(); }
 

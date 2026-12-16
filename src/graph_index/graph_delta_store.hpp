@@ -298,8 +298,12 @@ class GraphRyowOverlay {
 //     strictly `> safe_gc_ts`.
 //   - Purges edges with `delete_ts <= safe_gc_ts` and automatically drops
 //     orphaned vertices and unused labels when rebuilding dense dictionaries.
+//   - When `min_visible_snapshot_ts > 0` and every surviving edge satisfies
+//     `create_ts <= min_visible_snapshot_ts`, elides the per-edge
+//     `edge_create_ts_` array via `GraphSegmentBuildOptions`.
 [[nodiscard]] Result<GraphSegment> CompactGraphSegment(
     const GraphSegment& base, const GraphTombstoneMap* base_tombstones,
-    const GraphDeltaStore* delta, uint64_t compact_ts, uint64_t safe_gc_ts);
+    const GraphDeltaStore* delta, uint64_t compact_ts, uint64_t safe_gc_ts,
+    uint64_t min_visible_snapshot_ts = 0);
 
 }  // namespace rocksql

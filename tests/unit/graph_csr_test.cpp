@@ -1087,6 +1087,242 @@ TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
   }
 }
 
+TEST(GraphCsrTest, FormatV2CompactMvccSortedPkAndVersionRejection) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / "rocksql_graph_format_v2_compact_test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  const GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
+
+  // 1. Both `edge_create_ts` and `edge_delete_ts` elided on snapshot-frozen
+  //    all-live segment, with unsorted builder PK inputs sorted canonically.
+  uint64_t compact_disk_bytes = 0;
+  uint64_t compact_ram_bytes = 0;
+  fs::path compact_path = graph_format::SegmentFilePath(tmp_dir, 1);
+  {
+    GraphSegmentBuilder b(schema);
+    // Insert edges in reverse PK order with distinct timestamps <= 100.
+    for (int i = 200; i >= 1; --i) {
+      ASSERT_TRUE(
+          b.AddEdge({fmt::format("pk_{:04d}", i), GraphNodeKey::Int64(i),
+                     GraphNodeKey::Int64((i % 200) + 1), 1.0, std::nullopt,
+                     static_cast<uint64_t>(i % 100) + 1u,
+                     std::numeric_limits<uint64_t>::max()})
+              .ok());
+    }
+    auto seg_res =
+        b.Build(GraphSegmentBuildOptions{.freeze_create_ts_at = 100u});
+    ASSERT_TRUE(seg_res.ok()) << seg_res.status().message();
+    const GraphSegment& seg = seg_res.value();
+
+    EXPECT_TRUE(seg.omit_create_ts());
+    EXPECT_TRUE(seg.omit_delete_ts());
+    EXPECT_EQ(seg.uniform_create_ts(), 100u);
+    EXPECT_EQ(seg.max_create_ts(), 100u);
+    EXPECT_TRUE(seg.edge_create_ts().empty());
+    EXPECT_TRUE(seg.edge_delete_ts().empty());
+    EXPECT_EQ(seg.num_edges(), 200u);
+    EXPECT_EQ(seg.live_edge_count(), 200u);
+    EXPECT_EQ(seg.deleted_edge_count(), 0u);
+    EXPECT_EQ(seg.LogicalPkOf(0u), "pk_0001");
+    EXPECT_EQ(seg.LogicalPkOf(199u), "pk_0200");
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_0001"), 0u);
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_0123"), 122u);
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_0200"), 199u);
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_9999"), std::nullopt);
+
+    ASSERT_TRUE(
+        graph_format::SaveSegmentToFile(compact_path, seg, 42, 100).ok());
+    compact_disk_bytes = fs::file_size(compact_path);
+    compact_ram_bytes = seg.EstimatedMemoryBytes();
+
+    auto loaded_res = graph_format::LoadSegmentFromFile(compact_path);
+    ASSERT_TRUE(loaded_res.ok()) << loaded_res.status().message();
+    const GraphSegment& loaded = loaded_res.value().segment;
+    EXPECT_TRUE(loaded.omit_create_ts());
+    EXPECT_TRUE(loaded.omit_delete_ts());
+    EXPECT_EQ(loaded.uniform_create_ts(), 100u);
+    EXPECT_EQ(loaded.EdgeCreateTs(0u), 100u);
+    EXPECT_EQ(loaded.EdgeDeleteTs(0u), std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(loaded.FindLiveEdgeByPk("pk_0042"), 41u);
+  }
+
+  // 2. Same 200 edges with distinct `create_ts` and 1 historical tombstone
+  //    retains BOTH MVCC arrays and occupies >= 200*16 - 8 more bytes on disk.
+  {
+    GraphSegmentBuilder b(schema);
+    for (int i = 1; i <= 200; ++i) {
+      const uint64_t dts =
+          (i == 1) ? 50u : std::numeric_limits<uint64_t>::max();
+      ASSERT_TRUE(
+          b.AddEdge({fmt::format("pk_{:04d}", i), GraphNodeKey::Int64(i),
+                     GraphNodeKey::Int64((i % 200) + 1), 1.0, std::nullopt,
+                     static_cast<uint64_t>(i), dts})
+              .ok());
+    }
+    auto seg_res = b.Build();
+    ASSERT_TRUE(seg_res.ok()) << seg_res.status().message();
+    const GraphSegment& seg = seg_res.value();
+    EXPECT_FALSE(seg.omit_create_ts());
+    EXPECT_FALSE(seg.omit_delete_ts());
+    EXPECT_EQ(seg.EdgeCreateTs(0u), 1u);
+    EXPECT_EQ(seg.EdgeDeleteTs(0u), 50u);
+    EXPECT_EQ(seg.EdgeDeleteTs(1u), std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_0001"), std::nullopt);
+    EXPECT_EQ(seg.FindLiveEdgeByPk("pk_0002"), 1u);
+
+    const fs::path full_path = graph_format::SegmentFilePath(tmp_dir, 2);
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(full_path, seg, 42, 200).ok());
+    const uint64_t full_disk_bytes = fs::file_size(full_path);
+    EXPECT_EQ(full_disk_bytes - compact_disk_bytes, 200u * 16u - 8u);
+    EXPECT_GT(seg.EstimatedMemoryBytes(), compact_ram_bytes);
+
+    auto loaded_res = graph_format::LoadSegmentFromFile(full_path);
+    ASSERT_TRUE(loaded_res.ok()) << loaded_res.status().message();
+    EXPECT_EQ(loaded_res.value().segment.EdgeCreateTs(99u), 100u);
+    EXPECT_EQ(loaded_res.value().segment.EdgeDeleteTs(0u), 50u);
+  }
+
+  // 3. Delete-only elision (all live, distinct create_ts without freeze).
+  {
+    GraphSegmentBuilder b(schema);
+    ASSERT_TRUE(
+        b.AddEdge({"a", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                   std::nullopt, 10u, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    ASSERT_TRUE(
+        b.AddEdge({"b", GraphNodeKey::Int64(2), GraphNodeKey::Int64(3), 1.0,
+                   std::nullopt, 20u, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    auto seg_res = b.Build();
+    ASSERT_TRUE(seg_res.ok());
+    const GraphSegment& seg = seg_res.value();
+    EXPECT_FALSE(seg.omit_create_ts());
+    EXPECT_TRUE(seg.omit_delete_ts());
+
+    const fs::path p = graph_format::SegmentFilePath(tmp_dir, 3);
+    ASSERT_TRUE(graph_format::SaveSegmentToFile(p, seg, 42, 20).ok());
+    auto loaded_res = graph_format::LoadSegmentFromFile(p);
+    ASSERT_TRUE(loaded_res.ok()) << loaded_res.status().message();
+    EXPECT_FALSE(loaded_res.value().segment.omit_create_ts());
+    EXPECT_TRUE(loaded_res.value().segment.omit_delete_ts());
+    EXPECT_EQ(loaded_res.value().segment.EdgeCreateTs(0u), 10u);
+    EXPECT_EQ(loaded_res.value().segment.EdgeCreateTs(1u), 20u);
+  }
+
+  // 4. Reject version 1 (legacy), version 3 (future), and unknown flag bit 5.
+  {
+    std::string raw;
+    ASSERT_TRUE(atomic_file::ReadEntireFile(compact_path, &raw).ok());
+
+    auto rewrite_and_expect_reject = [&](size_t off, uint32_t val,
+                                         const char* fname) {
+      std::string bad = raw;
+      std::memcpy(bad.data() + off, &val, sizeof(val));
+      const uint64_t crc = XXH3_64bits(
+          bad.data(), bad.size() - graph_format::kSegmentFooterBytes);
+      std::memcpy(bad.data() + bad.size() - graph_format::kSegmentFooterBytes,
+                  &crc, sizeof(crc));
+      const fs::path bp = tmp_dir / fname;
+      ASSERT_TRUE(atomic_file::WriteFileAtomically(bp, bad).ok());
+      auto r = graph_format::LoadSegmentFromFile(bp);
+      ASSERT_FALSE(r.ok()) << fname;
+      EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+    };
+
+    rewrite_and_expect_reject(8u, 1u, "legacy_v1.graph");
+    rewrite_and_expect_reject(8u, 3u, "future_v3.graph");
+    uint32_t cur_flags = 0;
+    std::memcpy(&cur_flags, raw.data() + 12u, sizeof(cur_flags));
+    rewrite_and_expect_reject(12u, cur_flags | (1u << 5), "unknown_flag.graph");
+  }
+
+  // 5. FromRawParts rejects unsorted PKs and non-zero uniform_create_ts on
+  //    empty segment.
+  {
+    GraphSegmentRawParts parts;
+    parts.schema = schema;
+    auto nd = GraphNodeDict::FromImmutableInt64({1, 2});
+    ASSERT_TRUE(nd.ok());
+    auto ld = GraphLabelDict::BuildImmutableSorted({});
+    ASSERT_TRUE(ld.ok());
+    parts.node_dict = std::move(nd.value());
+    parts.label_dict = std::move(ld.value());
+    parts.out_offsets = {0, 2, 2};
+    parts.out_dst_vids = {1, 1};
+    parts.out_edge_ids = {0, 1};
+    parts.in_offsets = {0, 0, 2};
+    parts.in_src_vids = {0, 0};
+    parts.in_edge_ids = {0, 1};
+    parts.omit_create_ts = true;
+    parts.uniform_create_ts = 10u;
+    parts.omit_delete_ts = true;
+    parts.pk_offsets = {0u, 1u, 2u};
+    parts.pk_arena = {'z', 'a'};  // Unsorted!
+    EXPECT_FALSE(GraphSegment::FromRawParts(std::move(parts)).ok());
+  }
+  {
+    GraphSegmentRawParts empty_bad;
+    empty_bad.schema = schema;
+    auto nd = GraphNodeDict::FromImmutableInt64({});
+    ASSERT_TRUE(nd.ok());
+    auto ld = GraphLabelDict::BuildImmutableSorted({});
+    ASSERT_TRUE(ld.ok());
+    empty_bad.node_dict = std::move(nd.value());
+    empty_bad.label_dict = std::move(ld.value());
+    empty_bad.out_offsets = {0};
+    empty_bad.in_offsets = {0};
+    empty_bad.omit_create_ts = true;
+    empty_bad.uniform_create_ts = 99u;  // Invalid on 0-edge segment!
+    empty_bad.omit_delete_ts = true;
+    empty_bad.pk_offsets = {0u};
+    EXPECT_FALSE(GraphSegment::FromRawParts(std::move(empty_bad)).ok());
+  }
+
+  // 6. Compaction with active snapshot keeps MVCC columns; GC-clean compaction
+  //    with `min_visible_snapshot_ts == compact_ts` elides BOTH arrays.
+  {
+    GraphSegmentBuilder b(schema);
+    ASSERT_TRUE(
+        b.AddEdge({"e1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1.0,
+                   std::nullopt, 10u, std::numeric_limits<uint64_t>::max()})
+            .ok());
+    auto base_res = b.Build();
+    ASSERT_TRUE(base_res.ok());
+    const GraphSegment& base = base_res.value();
+
+    GraphDeltaStore delta(schema, &base);
+    ASSERT_TRUE(delta
+                    .ApplyPut("e2", 30u, GraphNodeKeyView::Int64(2),
+                              GraphNodeKeyView::Int64(3), 1.0, std::nullopt)
+                    .ok());
+    ASSERT_TRUE(delta.ApplyDelete("e1", 25u).ok());
+    auto tombs = delta.BuildTombstoneSnapshot();
+
+    auto c_hist = CompactGraphSegment(base, tombs.get(), &delta,
+                                      /*compact_ts=*/40u, /*safe_gc_ts=*/15u,
+                                      /*min_visible_snapshot_ts=*/15u);
+    ASSERT_TRUE(c_hist.ok());
+    EXPECT_FALSE(c_hist.value().omit_create_ts());
+    EXPECT_FALSE(c_hist.value().omit_delete_ts());
+
+    auto c_clean = CompactGraphSegment(base, tombs.get(), &delta,
+                                       /*compact_ts=*/40u, /*safe_gc_ts=*/40u,
+                                       /*min_visible_snapshot_ts=*/40u);
+    ASSERT_TRUE(c_clean.ok());
+    EXPECT_TRUE(c_clean.value().omit_create_ts());
+    EXPECT_TRUE(c_clean.value().omit_delete_ts());
+    EXPECT_EQ(c_clean.value().uniform_create_ts(), 30u);
+    EXPECT_LT(c_clean.value().EstimatedMemoryBytes(),
+              c_hist.value().EstimatedMemoryBytes());
+  }
+
+  fs::remove_all(tmp_dir, ec);
+}
+
 TEST(GraphCsrTest, GraphIndexLifecycleEvictionCompactionAndRowDecoder) {
   namespace fs = std::filesystem;
   const fs::path tmp_dir =
