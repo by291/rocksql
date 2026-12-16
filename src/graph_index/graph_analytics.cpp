@@ -127,6 +127,167 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
   }
 
   BufferedGraphReservation res(ctx.memory_pool);
+
+  // Zero-copy fast path on clean dense segments: iterates `base_->out_*`
+  // directly (skipping the `O(E)` `pr_edges` copy and `vid_to_active` remap),
+  // hoists `contrib[u] = damping * rank[u] / denom[u]` once per vertex per
+  // iteration (`O(V)` divisions instead of `O(E)`), and emits output directly
+  // in canonical `GraphVid = 0 .. N-1` order without sorting.
+  if (const GraphSegment* clean_seg = view.TryGetCleanBaseSegment();
+      clean_seg != nullptr) {
+    const size_t n = clean_seg->num_nodes();
+    if (n == 0u) {
+      return std::vector<GraphPageRankRow>{};
+    }
+
+    const auto out_offsets = clean_seg->out_offsets();
+    const auto out_dst = clean_seg->out_dst_vids();
+    const bool use_weights = weighted && clean_seg->schema().has_weights;
+    const auto out_weights = clean_seg->out_weights();
+
+    const uint64_t scratch_bytes =
+        static_cast<uint64_t>(n) * (use_weights ? 4u : 3u) * sizeof(double);
+    st = res.Reserve(scratch_bytes, "graph_pagerank");
+    if (!st.ok()) {
+      return st;
+    }
+    st = res.Flush("graph_pagerank");
+    if (!st.ok()) {
+      return st;
+    }
+
+    std::vector<double> out_w_sum;
+    if (use_weights) {
+      out_w_sum.assign(n, 0.0);
+      for (size_t u = 0; u < n; ++u) {
+        const uint64_t begin = out_offsets[u];
+        const uint64_t end = out_offsets[u + 1];
+        double sum = 0.0;
+        for (uint64_t pos = begin; pos < end;) {
+          const uint64_t chunk_end =
+              std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
+          for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+            const double w = out_weights[idx];
+            if (!std::isfinite(w) || w <= 0.0) {
+              return Status::Error(
+                  SqlState::INVALID_PARAMETER_VALUE,
+                  "graph_pagerank(weighted=true) requires strictly positive "
+                  "edge weights (> 0.0)");
+            }
+            sum += w;
+          }
+          st = guard.Step(chunk_end - pos);
+          if (!st.ok()) {
+            return st;
+          }
+          pos = chunk_end;
+        }
+        out_w_sum[u] = sum;
+      }
+    }
+
+    if (ctx.counters != nullptr) {
+      ctx.counters->visited_nodes += n;
+    }
+
+    const double inv_n = 1.0 / static_cast<double>(n);
+    std::vector<double> rank(n, inv_n);
+    std::vector<double> next_rank(n, 0.0);
+    std::vector<double> contrib(n, 0.0);
+
+    for (int32_t iter = 0; iter < max_iters; ++iter) {
+      st = guard.CheckImmediate();
+      if (!st.ok()) {
+        return st;
+      }
+
+      double dangling_mass = 0.0;
+      for (size_t u = 0; u < n; ++u) {
+        const uint64_t deg = out_offsets[u + 1] - out_offsets[u];
+        if (deg == 0u) {
+          dangling_mass += rank[u];
+          contrib[u] = 0.0;
+        } else {
+          const double denom =
+              use_weights ? out_w_sum[u] : static_cast<double>(deg);
+          contrib[u] = (damping * rank[u]) / denom;
+        }
+      }
+
+      const double base_mass =
+          (1.0 - damping) * inv_n + damping * dangling_mass * inv_n;
+      std::fill(next_rank.begin(), next_rank.end(), base_mass);
+
+      for (size_t u = 0; u < n; ++u) {
+        const uint64_t begin = out_offsets[u];
+        const uint64_t end = out_offsets[u + 1];
+        if (begin == end) {
+          continue;
+        }
+
+        const double c = contrib[u];
+        if (ctx.counters != nullptr) {
+          const uint64_t deg = end - begin;
+          ctx.counters->expanded_edges += deg;
+          ctx.counters->csr_hits += deg;
+        }
+
+        // Chunked edge loop keeps super-hubs responsive to cancellation while
+        // letting normal vertices execute a tight straight-line inner loop.
+        for (uint64_t pos = begin; pos < end;) {
+          const uint64_t chunk_end =
+              std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
+          if (use_weights) {
+            for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+              next_rank[out_dst[idx]] += c * out_weights[idx];
+            }
+          } else {
+            for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+              next_rank[out_dst[idx]] += c;
+            }
+          }
+          st = guard.Step(chunk_end - pos);
+          if (!st.ok()) {
+            return st;
+          }
+          pos = chunk_end;
+        }
+      }
+
+      double l1_delta = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        l1_delta += std::abs(next_rank[i] - rank[i]);
+      }
+      rank.swap(next_rank);
+
+      if (l1_delta <= tolerance) {
+        break;
+      }
+    }
+
+    st = res.Reserve(n * sizeof(GraphPageRankRow), "graph_pagerank");
+    if (!st.ok()) {
+      return st;
+    }
+    st = res.Flush("graph_pagerank");
+    if (!st.ok()) {
+      return st;
+    }
+
+    // Clean segment `vid`s `0 .. n-1` are already sorted in canonical ascending
+    // external-key order, so no trailing `std::sort` is required.
+    std::vector<GraphPageRankRow> out;
+    out.reserve(n);
+    for (size_t u = 0; u < n; ++u) {
+      out.push_back(GraphPageRankRow{
+          .node_id = GraphNodeKey::FromView(
+              view.ResolveNode(static_cast<GraphVid>(u))),
+          .score = rank[u],
+      });
+    }
+    return out;
+  }
+
   st = res.Reserve(static_cast<uint64_t>(max_vid) * sizeof(uint32_t),
                    "graph_pagerank");
   if (!st.ok()) {
@@ -151,7 +312,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
       return vid_to_active[v];
     }
     const uint64_t per_active =
-        sizeof(GraphVid) + sizeof(uint32_t) + 3u * sizeof(double);
+        sizeof(GraphVid) + sizeof(uint32_t) + 4u * sizeof(double);
     Status rst = res.Reserve(per_active, "graph_pagerank");
     if (!rst.ok()) {
       return rst;
@@ -228,8 +389,10 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     ctx.counters->visited_nodes += n;
   }
 
-  std::vector<double> rank(n, 1.0 / static_cast<double>(n));
+  const double inv_n = 1.0 / static_cast<double>(n);
+  std::vector<double> rank(n, inv_n);
   std::vector<double> next_rank(n, 0.0);
+  std::vector<double> contrib(n, 0.0);
 
   for (int32_t iter = 0; iter < max_iters; ++iter) {
     st = guard.CheckImmediate();
@@ -241,11 +404,16 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     for (size_t i = 0; i < n; ++i) {
       if (out_deg[i] == 0u) {
         dangling_mass += rank[i];
+        contrib[i] = 0.0;
+      } else {
+        const double denom =
+            weighted ? out_w_sum[i] : static_cast<double>(out_deg[i]);
+        contrib[i] = (damping * rank[i]) / denom;
       }
     }
 
-    const double base_mass = (1.0 - damping) / static_cast<double>(n) +
-                             damping * dangling_mass / static_cast<double>(n);
+    const double base_mass =
+        (1.0 - damping) * inv_n + damping * dangling_mass * inv_n;
     std::fill(next_rank.begin(), next_rank.end(), base_mass);
 
     for (const auto& e : pr_edges) {
@@ -256,9 +424,11 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
       if (!st.ok()) {
         return st;
       }
-      const double denom = weighted ? out_w_sum[e.src_idx]
-                                    : static_cast<double>(out_deg[e.src_idx]);
-      next_rank[e.dst_idx] += damping * rank[e.src_idx] * (e.weight / denom);
+      if (weighted) {
+        next_rank[e.dst_idx] += contrib[e.src_idx] * e.weight;
+      } else {
+        next_rank[e.dst_idx] += contrib[e.src_idx];
+      }
     }
 
     double l1_delta = 0.0;

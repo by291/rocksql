@@ -474,6 +474,74 @@ TEST(GraphAlgorithmsTest,
   EXPECT_EQ(
       GraphPageRank(view, 0.85, 20, -1e-6, false, ctx).status().sql_state(),
       SqlState::INVALID_PARAMETER_VALUE);
+
+  // Clean-segment zero-copy PageRank vs. non-clean RYOW PageRank differential
+  // parity across directed/undirected, weighted/unweighted, `!has_weights`,
+  // parallel edges, self-loops, and dangling sinks.
+  for (bool directed : {true, false}) {
+    for (bool has_weights : {true, false}) {
+      auto clean_seg =
+          BuildInt64Segment(directed, has_weights, false,
+                            {
+                                {"p1", GraphNodeKey::Int64(1),
+                                 GraphNodeKey::Int64(2), 3.0, std::nullopt, 1},
+                                {"p2", GraphNodeKey::Int64(1),
+                                 GraphNodeKey::Int64(3), 1.5, std::nullopt, 1},
+                                {"p3", GraphNodeKey::Int64(1),
+                                 GraphNodeKey::Int64(3), 2.5, std::nullopt, 1},
+                                {"p4", GraphNodeKey::Int64(2),
+                                 GraphNodeKey::Int64(2), 0.5, std::nullopt, 1},
+                                {"p5", GraphNodeKey::Int64(2),
+                                 GraphNodeKey::Int64(4), 2.0, std::nullopt, 1},
+                                {"p6", GraphNodeKey::Int64(3),
+                                 GraphNodeKey::Int64(1), 4.0, std::nullopt, 1},
+                            });
+      GraphReadView clean_v(clean_seg, nullptr, nullptr, nullptr, 10);
+      ASSERT_TRUE(clean_v.IsCleanDenseSegment());
+
+      // Same logical graph split across base + RYOW overlay so `!clean`.
+      auto partial_seg =
+          BuildInt64Segment(directed, has_weights, false,
+                            {
+                                {"p1", GraphNodeKey::Int64(1),
+                                 GraphNodeKey::Int64(2), 3.0, std::nullopt, 1},
+                                {"p2", GraphNodeKey::Int64(1),
+                                 GraphNodeKey::Int64(3), 1.5, std::nullopt, 1},
+                                {"p4", GraphNodeKey::Int64(2),
+                                 GraphNodeKey::Int64(2), 0.5, std::nullopt, 1},
+                                {"p6", GraphNodeKey::Int64(3),
+                                 GraphNodeKey::Int64(1), 4.0, std::nullopt, 1},
+                            });
+      auto ryow = std::make_shared<GraphRyowOverlay>(
+          partial_seg->schema(), partial_seg.get(), nullptr);
+      ASSERT_TRUE(ryow->AddUncommittedEdge("p3", GraphNodeKeyView::Int64(1),
+                                           GraphNodeKeyView::Int64(3),
+                                           has_weights ? 2.5 : 1.0,
+                                           std::nullopt)
+                      .ok());
+      ASSERT_TRUE(ryow->AddUncommittedEdge("p5", GraphNodeKeyView::Int64(2),
+                                           GraphNodeKeyView::Int64(4),
+                                           has_weights ? 2.0 : 1.0,
+                                           std::nullopt)
+                      .ok());
+      GraphReadView dirty_v(partial_seg, nullptr, nullptr, ryow, 10);
+      ASSERT_FALSE(dirty_v.IsCleanDenseSegment());
+
+      for (bool weighted : {false, true}) {
+        auto r_clean = GraphPageRank(clean_v, 0.85, 50, 1e-10, weighted, ctx);
+        auto r_dirty = GraphPageRank(dirty_v, 0.85, 50, 1e-10, weighted, ctx);
+        ASSERT_TRUE(r_clean.ok()) << r_clean.status().message();
+        ASSERT_TRUE(r_dirty.ok()) << r_dirty.status().message();
+        ASSERT_EQ(r_clean.value().size(), r_dirty.value().size());
+        for (size_t i = 0; i < r_clean.value().size(); ++i) {
+          EXPECT_EQ(r_clean.value()[i].node_id, r_dirty.value()[i].node_id);
+          EXPECT_NEAR(r_clean.value()[i].score, r_dirty.value()[i].score, 1e-11)
+              << "directed=" << directed << " has_weights=" << has_weights
+              << " weighted=" << weighted << " idx=" << i;
+        }
+      }
+    }
+  }
 }
 
 TEST(GraphAlgorithmsTest, WccCommonNeighborsAndJaccard) {

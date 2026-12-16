@@ -104,6 +104,14 @@ class GraphReadView {
     return clean_dense_segment_;
   }
 
+  // Returns the underlying immutable `GraphSegment*` strictly when
+  // `IsCleanDenseSegment()` holds (zero tombstones, delta, RYOW, deleted, or
+  // future base edges), enabling zero-copy global analytics over raw CSR/CSC
+  // arrays; returns `nullptr` otherwise.
+  [[nodiscard]] const GraphSegment* TryGetCleanBaseSegment() const noexcept {
+    return clean_dense_segment_ ? base_.get() : nullptr;
+  }
+
   [[nodiscard]] std::optional<GraphVid> LookupNode(
       GraphNodeKeyView key) const noexcept;
   [[nodiscard]] GraphNodeKeyView ResolveNode(GraphVid vid) const noexcept;
