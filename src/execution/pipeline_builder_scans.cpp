@@ -22,6 +22,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/operators/bm25_index_scan.hpp"
 #include "execution/operators/gin_index_scan.hpp"
+#include "execution/operators/json_table_operator.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/trigram_index_scan.hpp"
 #include "execution/operators/vector_index_scan.hpp"
@@ -264,9 +265,15 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::JSON_TABLE: {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "JSON_TABLE execution operator not yet implemented");
+      const auto& jt = static_cast<const PhysicalJsonTableNode&>(node);
+      LoweredChain out;
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      out.source = std::make_unique<PhysicalJsonTableSource>(
+          &jt, ExtractSchemaTypes(jt.schema), ctx.exec_ctx, ctx.telemetry);
+      out.source_plan = &node;
+      return out;
     }
 
     case PhysicalPlanKind::FILTER: {

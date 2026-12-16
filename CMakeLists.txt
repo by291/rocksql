@@ -408,6 +408,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/multi_index_scan.cpp
   src/execution/operators/bm25_index_scan.cpp
   src/execution/operators/gin_index_scan.cpp
+  src/execution/operators/json_table.cpp
   src/execution/operators/sidecar_scan_helper.cpp
   src/execution/operators/trigram_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp
@@ -950,6 +951,7 @@ if(BUILD_TESTING)
     tests/integration/jsonpath_sql_test.cpp
     tests/integration/jsonpath_gin_cbo_test.cpp
     tests/integration/sql_json_test.cpp
+    tests/integration/json_table_test.cpp
     tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp
