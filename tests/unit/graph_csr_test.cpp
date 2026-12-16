@@ -222,6 +222,91 @@ TEST(GraphCsrTest, LabelDictNullSentinelAndRoundTrip) {
   EXPECT_GT(imm.EstimatedMemoryBytes(), 0u);
 }
 
+TEST(GraphCsrTest, ZeroHashImmutableDictBinarySearchAndValidation) {
+  // 1. Exercise branchless INT64 binary search across empty, 1, power-of-2,
+  //    and non-power-of-2 sizes including signed boundary extremes.
+  for (const uint32_t sz : {0u, 1u, 2u, 3u, 7u, 8u, 15u, 16u, 17u, 1024u}) {
+    std::vector<int64_t> keys;
+    keys.reserve(sz);
+    for (uint32_t i = 0; i < sz; ++i) {
+      if (i == 0u && sz >= 3u) {
+        keys.push_back(std::numeric_limits<int64_t>::min());
+      } else if (i + 1u == sz && sz >= 3u) {
+        keys.push_back(std::numeric_limits<int64_t>::max());
+      } else {
+        keys.push_back(static_cast<int64_t>(i) * 10 - 500);
+      }
+    }
+
+    auto res = GraphNodeDict::FromImmutableInt64(keys);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const GraphNodeDict& dict = res.value();
+    EXPECT_EQ(dict.size(), sz);
+
+    for (uint32_t i = 0; i < sz; ++i) {
+      EXPECT_EQ(dict.Find(GraphNodeKeyView::Int64(keys[i])), i);
+      EXPECT_EQ(dict.Resolve(i), GraphNodeKeyView::Int64(keys[i]));
+    }
+    EXPECT_EQ(dict.Find(GraphNodeKeyView::Int64(-499)), std::nullopt);
+    EXPECT_EQ(dict.Find(GraphNodeKeyView::Int64(99999999LL)), std::nullopt);
+
+    // Zero forward hash map: footprint is strictly header + `sz * 8` bytes.
+    EXPECT_LE(dict.EstimatedMemoryBytes(),
+              sizeof(GraphNodeDict) + static_cast<uint64_t>(sz) * 8u + 64u);
+  }
+
+  // 2. UUID branchless binary search across misses before/between/after keys.
+  const std::vector<PgUuid> uuids = {
+      MakeTestUuid(0x00, 0x01), MakeTestUuid(0x10, 0x05),
+      MakeTestUuid(0x7F, 0xFF), MakeTestUuid(0x80, 0x00),
+      MakeTestUuid(0xFE, 0x10),
+  };
+  auto u_res = GraphNodeDict::FromImmutableUuid(uuids);
+  ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+  const GraphNodeDict& u_dict = u_res.value();
+  for (uint32_t i = 0; i < uuids.size(); ++i) {
+    EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(uuids[i])), i);
+  }
+  EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(MakeTestUuid(0x00, 0x00))),
+            std::nullopt);
+  EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(MakeTestUuid(0x40, 0x00))),
+            std::nullopt);
+  EXPECT_EQ(u_dict.Find(GraphNodeKeyView::Uuid(MakeTestUuid(0xFF, 0xFF))),
+            std::nullopt);
+  EXPECT_LE(u_dict.EstimatedMemoryBytes(),
+            sizeof(GraphNodeDict) + uuids.size() * sizeof(PgUuid) + 64u);
+
+  // 3. TEXT and Label immutable binary search (including empty string key).
+  auto t_res = GraphNodeDict::BuildImmutableSorted(
+      GraphNodeKeyKind::TEXT,
+      {GraphNodeKey::Text("zeta"), GraphNodeKey::Text(""),
+       GraphNodeKey::Text("alpha"), GraphNodeKey::Text("beta")});
+  ASSERT_TRUE(t_res.ok());
+  const GraphNodeDict& t_dict = t_res.value();
+  EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("")), 0u);
+  EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("alpha")), 1u);
+  EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("beta")), 2u);
+  EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("zeta")), 3u);
+  EXPECT_EQ(t_dict.Find(GraphNodeKeyView::Text("gamma")), std::nullopt);
+
+  // 4. Unsorted and duplicate keys are rejected cleanly in O(N).
+  EXPECT_FALSE(GraphNodeDict::FromImmutableInt64({10, 5}).ok());
+  EXPECT_FALSE(GraphNodeDict::FromImmutableInt64({10, 10}).ok());
+  EXPECT_FALSE(GraphNodeDict::FromImmutableUuid(
+                   {MakeTestUuid(0x20, 0x00), MakeTestUuid(0x10, 0x00)})
+                   .ok());
+  EXPECT_FALSE(GraphNodeDict::FromImmutableUuid(
+                   {MakeTestUuid(0x10, 0x00), MakeTestUuid(0x10, 0x00)})
+                   .ok());
+  // TEXT: "b" then "a" (unsorted) and "a" then "a" (duplicate).
+  EXPECT_FALSE(GraphNodeDict::FromImmutableText({0u, 1u, 2u}, {'b', 'a'}).ok());
+  EXPECT_FALSE(GraphNodeDict::FromImmutableText({0u, 1u, 2u}, {'a', 'a'}).ok());
+  EXPECT_FALSE(
+      GraphLabelDict::FromImmutableText({0u, 1u, 2u}, {'b', 'a'}).ok());
+  EXPECT_FALSE(
+      GraphLabelDict::FromImmutableText({0u, 1u, 2u}, {'a', 'a'}).ok());
+}
+
 TEST(GraphCsrTest, SegmentBuilderDirectedCsrCscParallelAndMultiVersionPk) {
   GraphSchemaConfig schema{
       .key_kind = GraphNodeKeyKind::INT64,

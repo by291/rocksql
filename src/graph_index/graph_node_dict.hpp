@@ -11,6 +11,9 @@
 //         in a single contiguous array (`int64_t[]`, `PgUuid[]`, or UTF-8
 //         `offsets[] + char[]` arena) sorted in canonical SQL order so
 //         `vid = 0 .. N-1` naturally matches ascending SQL `node_id` order.
+//         Forward lookup (`Find`) uses zero-hash sorted binary search
+//         (branchless for `INT64`/`UUID`, contiguous arena search for `TEXT`)
+//         so immutable segments incur zero hash-table RAM or reload overhead.
 //       * Appendable mutable mode (used by `GraphDeltaStore` &
 //         `GraphRyowOverlay`): stores `TEXT` keys in a pointer-stable
 //         `std::deque<std::string>` so `std::string_view` entries in the
@@ -20,6 +23,8 @@
 //   - `GraphLabelDict`:
 //       * Reserves `0` (`kNullGraphLabelId`) for SQL NULL / unlabeled edges.
 //       * Assigns `1 .. size()` to distinct non-NULL UTF-8 label strings.
+//       * Immutable mode uses zero-hash sorted binary search over its
+//         contiguous arena; mutable mode maintains an O(1) hash map.
 //
 // Dependency Invariant (Rule 3j):
 //   Depends ONLY on `common/` and `graph_index/graph_types.hpp`.
@@ -74,10 +79,9 @@ class GraphNodeDict {
   explicit GraphNodeDict(GraphNodeKeyKind kind = GraphNodeKeyKind::INT64,
                          GraphVid base_vid_offset = 0) noexcept;
 
-  // Non-copyable because `text_to_vid_` stores `std::string_view` keys
-  // pointing into `imm_text_arena_` / `mut_text_storage_`; movable because
-  // `std::vector` and `std::deque` transfer chunk ownership without relocating
-  // elements.
+  // Non-copyable because mutable mode's `text_to_vid_` stores `std::string_view`
+  // keys pointing into `mut_text_storage_`; movable because `std::vector` and
+  // `std::deque` transfer chunk ownership without relocating elements.
   GraphNodeDict(const GraphNodeDict&) = delete;
   GraphNodeDict& operator=(const GraphNodeDict&) = delete;
   GraphNodeDict(GraphNodeDict&&) noexcept = default;
@@ -89,20 +93,24 @@ class GraphNodeDict {
   [[nodiscard]] static Result<GraphNodeDict> BuildImmutableSorted(
       GraphNodeKeyKind kind, std::vector<GraphNodeKey> keys);
 
-  // Reconstructs an immutable `INT64` dictionary from deserialized arrays.
+  // Reconstructs an immutable `INT64` dictionary from strictly ascending
+  // deserialized keys (rejects unsorted or duplicate keys in O(N)).
   [[nodiscard]] static Result<GraphNodeDict> FromImmutableInt64(
       std::vector<int64_t> keys);
 
-  // Reconstructs an immutable `UUID` dictionary from deserialized arrays.
+  // Reconstructs an immutable `UUID` dictionary from strictly ascending
+  // deserialized keys in canonical byte order (rejects unsorted/duplicates).
   [[nodiscard]] static Result<GraphNodeDict> FromImmutableUuid(
       std::vector<PgUuid> keys);
 
-  // Reconstructs an immutable `TEXT` dictionary from deserialized arena arrays
-  // (`offsets.size() == num_nodes + 1`, monotonic, `offsets.back() == arena.size()`).
+  // Reconstructs an immutable `TEXT` dictionary from strictly ascending
+  // deserialized arena arrays (`offsets.size() == num_nodes + 1`, monotonic,
+  // `offsets.back() == arena.size()`).
   [[nodiscard]] static Result<GraphNodeDict> FromImmutableText(
       std::vector<uint32_t> offsets, std::vector<char> arena);
 
-  // Looks up an existing key in O(1); returns `std::nullopt` if absent or if
+  // Looks up an existing key (O(log N) zero-hash sorted search when immutable,
+  // O(1) hash lookup when mutable); returns `std::nullopt` if absent or if
   // `key.kind() != key_kind_`.
   [[nodiscard]] std::optional<GraphVid> Find(
       GraphNodeKeyView key) const noexcept;
@@ -141,8 +149,6 @@ class GraphNodeDict {
   }
 
  private:
-  void RebuildForwardIndex();
-
   GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   GraphVid base_vid_offset_ = 0;
   bool immutable_ = false;
@@ -161,7 +167,8 @@ class GraphNodeDict {
   std::deque<std::string> mut_text_storage_;
   uint64_t mut_text_bytes_ = 0;
 
-  // Forward maps (only the active `key_kind_` map is populated).
+  // Forward hash maps populated ONLY in mutable mode (`immutable_ == false`).
+  // Immutable dictionaries binary-search the sorted contiguous arrays directly.
   ankerl::unordered_dense::map<int64_t, GraphVid> i64_to_vid_;
   ankerl::unordered_dense::map<PgUuid, GraphVid, graph_detail::GraphUuidHash>
       uuid_to_vid_;
@@ -177,8 +184,8 @@ class GraphLabelDict {
  public:
   GraphLabelDict() = default;
 
-  // Non-copyable because `label_to_id_` stores `std::string_view` keys into
-  // `imm_arena_` / `mut_storage_`.
+  // Non-copyable because mutable mode's `label_to_id_` stores `std::string_view`
+  // keys pointing into `mut_storage_`.
   GraphLabelDict(const GraphLabelDict&) = delete;
   GraphLabelDict& operator=(const GraphLabelDict&) = delete;
   GraphLabelDict(GraphLabelDict&&) noexcept = default;
@@ -190,12 +197,14 @@ class GraphLabelDict {
   [[nodiscard]] static Result<GraphLabelDict> BuildImmutableSorted(
       std::vector<std::string> labels);
 
-  // Reconstructs an immutable label dictionary from deserialized arena arrays
-  // (`offsets.size() == num_labels + 1`, monotonic, `offsets.back() == arena.size()`).
+  // Reconstructs an immutable label dictionary from strictly ascending
+  // deserialized arena arrays (`offsets.size() == num_labels + 1`, monotonic,
+  // `offsets.back() == arena.size()`).
   [[nodiscard]] static Result<GraphLabelDict> FromImmutableText(
       std::vector<uint32_t> offsets, std::vector<char> arena);
 
-  // Looks up a non-NULL label string in O(1); returns `std::nullopt` if absent.
+  // Looks up a non-NULL label string (O(log L) zero-hash sorted search when
+  // immutable, O(1) hash lookup when mutable); returns `std::nullopt` if absent.
   [[nodiscard]] std::optional<GraphLabelId> Find(
       std::string_view label) const noexcept;
 
@@ -221,8 +230,6 @@ class GraphLabelDict {
   }
 
  private:
-  void RebuildForwardIndex();
-
   bool immutable_ = false;
   uint32_t count_ = 0;
 
@@ -232,6 +239,7 @@ class GraphLabelDict {
   std::deque<std::string> mut_storage_;
   uint64_t mut_text_bytes_ = 0;
 
+  // Populated ONLY in mutable mode (`immutable_ == false`).
   ankerl::unordered_dense::map<std::string_view, GraphLabelId,
                                graph_detail::TransparentGraphStrHash,
                                std::equal_to<>>
