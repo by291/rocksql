@@ -329,6 +329,16 @@ using rocksql::LiveColumnRangeContext;
     const BoundBinaryExpr& bin, const LogicalColumnStatMap& sources,
     SelectivityConfig sel_cfg);
 
+[[nodiscard]] std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const PhysicalScalarFuncExpr& sf,
+    const std::vector<ColumnStatSource>& sources, SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg);
+
 // -----------------------------------------------------------------------------
 // Extended Stats Helper (defined in `selectivity_extended.cpp`)
 // -----------------------------------------------------------------------------

@@ -1512,6 +1512,16 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
           static_cast<const typename ET::Binary&>(*predicate), col_sources,
           sel_cfg);
 
+    case ET::Kind::SCALAR_FUNC: {
+      if (const auto jsonb_fn_sel = TryEstimateJsonbFuncSelectivity(
+              static_cast<const typename ET::ScalarFunc&>(*predicate),
+              col_sources, sel_cfg);
+          jsonb_fn_sel.has_value()) {
+        return *jsonb_fn_sel;
+      }
+      return CostModel::kDefaultOtherSelectivity;
+    }
+
     default:
       return CostModel::kDefaultOtherSelectivity;
   }

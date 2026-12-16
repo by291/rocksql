@@ -21,6 +21,7 @@
 
 #include "common/types/jsonb_gin.hpp"
 #include "common/types/jsonb_utils.hpp"
+#include "common/types/jsonpath.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql::optimizer_detail {
@@ -102,6 +103,106 @@ std::optional<Value> ResolveJsonbRhsValueT(
 
 // Estimates selectivity for JSONB GIN-eligible operators (`@>`, `<@`, `?`,
 // `?|`, `?&`) using `ColumnStats::jsonb_stats` when available, with sound
+// Recursively estimates selectivity for a `JsonPathCboProbeNode` tree using
+// `JsonbColumnStats::top_path_vals` and `top_keys` with exponential backoff on
+// `AND` and independence on `OR`.
+double EvalJsonPathCboProbeRec(const jsonpath::JsonPathCboProbeNode& node,
+                               const JsonbColumnStats* js) noexcept {
+  switch (node.kind) {
+    case jsonpath::JsonPathCboProbeKind::PATH_LEAF_HASH: {
+      if (js != nullptr) {
+        auto f = FindJsonbPathHashFreq(*js, node.path_leaf_hash);
+        return std::clamp(f.value_or(js->default_unseen_path_val_freq), 1e-6,
+                          1.0);
+      }
+      return 0.02;
+    }
+    case jsonpath::JsonPathCboProbeKind::TOP_KEY: {
+      const double f =
+          (js != nullptr) ? LookupJsonbTopKeyFreq(*js, node.top_key) : 0.10;
+      return std::clamp(f, 1e-6, 1.0);
+    }
+    case jsonpath::JsonPathCboProbeKind::RANGE_ON_KEY: {
+      const double f =
+          (js != nullptr) ? LookupJsonbTopKeyFreq(*js, node.top_key) : 0.20;
+      return std::clamp(f * 0.25, 1e-6, 1.0);
+    }
+    case jsonpath::JsonPathCboProbeKind::REGEX_ON_KEY: {
+      const double f =
+          (js != nullptr) ? LookupJsonbTopKeyFreq(*js, node.top_key) : 0.20;
+      return std::clamp(f * 0.10, 1e-6, 1.0);
+    }
+    case jsonpath::JsonPathCboProbeKind::AND: {
+      if (node.children.empty()) {
+        return 0.05;
+      }
+      std::vector<double> freqs;
+      freqs.reserve(node.children.size());
+      for (const auto& c : node.children) {
+        freqs.push_back(EvalJsonPathCboProbeRec(c, js));
+      }
+      return std::clamp(CombineWithExponentialBackoff(&freqs), 1e-6, 1.0);
+    }
+    case jsonpath::JsonPathCboProbeKind::OR: {
+      if (node.children.empty()) {
+        return 0.10;
+      }
+      double prod_miss = 1.0;
+      for (const auto& c : node.children) {
+        prod_miss *= (1.0 - std::clamp(EvalJsonPathCboProbeRec(c, js), 0.0, 1.0));
+      }
+      return std::clamp(1.0 - prod_miss, 1e-6, 1.0);
+    }
+    case jsonpath::JsonPathCboProbeKind::UNKNOWN:
+      return 0.10;
+  }
+  return 0.10;
+}
+
+double EstimateJsonPathPredicateSelectivity(
+    const JsonbColumnStats* js, double non_null, bool is_match,
+    const std::optional<Value>& path_val,
+    const std::optional<Value>& vars_val,
+    const std::optional<Value>& silent_val) {
+  if (!path_val.has_value()) {
+    return non_null * 0.05;
+  }
+  if (path_val->IsNull()) {
+    return 0.0;
+  }
+  if (vars_val.has_value() && vars_val->IsNull()) {
+    return 0.0;
+  }
+  if (silent_val.has_value() && silent_val->IsNull()) {
+    return 0.0;
+  }
+  if (path_val->Type().id != TypeId::JSONPATH) {
+    return non_null * 0.05;
+  }
+
+  auto parsed = jsonpath::ParseJsonPath(path_val->GetJsonpath());
+  if (!parsed.ok()) {
+    return non_null * 0.05;
+  }
+
+  // Predicate-root `@?` / `jsonb_path_exists` always emits 1 boolean/null item
+  // (`true` for every non-NULL document).
+  if (!is_match && parsed.value()->is_predicate_root()) {
+    return non_null;
+  }
+
+  std::optional<std::string_view> vars_sv;
+  if (vars_val.has_value() && vars_val->Type().id == TypeId::JSONB) {
+    vars_sv = vars_val->GetJsonb();
+  }
+
+  const jsonpath::JsonPathCboProbeNode probes =
+      jsonpath::ExtractJsonPathCboProbes(is_match, *parsed.value(), vars_sv);
+  return std::clamp(non_null * EvalJsonPathCboProbeRec(probes, js), 0.0, 1.0);
+}
+
+// Estimates selectivity for JSONB GIN-eligible operators (`@>`, `<@`, `?`,
+// `?|`, `?&`, `@?`, `@@`) using `ColumnStats::jsonb_stats`, falling back to
 // conservative defaults for unanalyzed columns or dynamic `$1` parameters.
 template <typename Traits>
 std::optional<double> TryEstimateJsonbOpSelectivityT(
@@ -114,7 +215,9 @@ std::optional<double> TryEstimateJsonbOpSelectivityT(
        bin.op == BinaryOp::JSON_CONTAINED_BY ||
        bin.op == BinaryOp::JSON_EXISTS ||
        bin.op == BinaryOp::JSON_EXISTS_ANY ||
-       bin.op == BinaryOp::JSON_EXISTS_ALL);
+       bin.op == BinaryOp::JSON_EXISTS_ALL ||
+       bin.op == BinaryOp::JSON_PATH_EXISTS ||
+       bin.op == BinaryOp::JSON_PATH_MATCH);
   if (!is_jsonb_op || bin.left == nullptr || bin.right == nullptr) {
     return std::nullopt;
   }
@@ -163,6 +266,14 @@ std::optional<double> TryEstimateJsonbOpSelectivityT(
        cs->jsonb_stats->sampled_docs > 0u)
           ? &(*cs->jsonb_stats)
           : nullptr;
+
+  if (norm_op == BinaryOp::JSON_PATH_EXISTS ||
+      norm_op == BinaryOp::JSON_PATH_MATCH) {
+    auto rhs_opt = ResolveJsonbRhsValueT(rhs_side, sel_cfg.sample_params);
+    return EstimateJsonPathPredicateSelectivity(
+        js, non_null, norm_op == BinaryOp::JSON_PATH_MATCH, rhs_opt,
+        std::nullopt, std::nullopt);
+  }
 
   auto rhs_opt = ResolveJsonbRhsValueT(rhs_side, sel_cfg.sample_params);
   if (!rhs_opt.has_value()) {
@@ -456,6 +567,70 @@ std::optional<double> TryEstimateJsonbPathEqSelectivityT(
   return std::nullopt;
 }
 
+template <typename Traits>
+std::optional<double> TryEstimateJsonbFuncSelectivityT(
+    const typename Traits::Expr::ScalarFunc& sf,
+    const typename Traits::Map& col_sources,
+    const SelectivityConfig& sel_cfg) {
+  using ET = typename Traits::Expr;
+  if (sf.func == nullptr || sf.args.size() < 2u || sf.args.size() > 4u ||
+      sf.args[0] == nullptr || sf.args[1] == nullptr ||
+      sf.args[0]->return_type.id != TypeId::JSONB ||
+      sf.args[1]->return_type.id != TypeId::JSONPATH) {
+    return std::nullopt;
+  }
+
+  bool is_match = false;
+  if (sf.func->name == "jsonb_path_exists" ||
+      sf.func->name == "jsonb_path_exists_tz") {
+    is_match = false;
+  } else if (sf.func->name == "jsonb_path_match" ||
+             sf.func->name == "jsonb_path_match_tz") {
+    is_match = true;
+  } else {
+    return std::nullopt;
+  }
+
+  if (HasLocalColumnRef(sf.args[1].get())) {
+    return std::nullopt;
+  }
+
+  const auto* col_ref = UnwrapCastColumnRefT<typename ET::Expr>(sf.args[0].get());
+  const ColumnStats* cs = nullptr;
+  if (col_ref != nullptr) {
+    typename Traits::Key key{};
+    if (Traits::ExtractKey(*col_ref, &key)) {
+      if (const ColumnStatSource* src = Traits::Find(key, col_sources);
+          src != nullptr && src->col_stats != nullptr) {
+        cs = src->col_stats.get();
+      }
+    }
+  }
+
+  const double non_null =
+      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
+  const JsonbColumnStats* js =
+      (cs != nullptr && cs->jsonb_stats.has_value() &&
+       cs->jsonb_stats->sampled_docs > 0u)
+          ? &(*cs->jsonb_stats)
+          : nullptr;
+
+  auto path_val = ResolveJsonbRhsValueT(sf.args[1].get(), sel_cfg.sample_params);
+  std::optional<Value> vars_val;
+  if (sf.args.size() >= 3u && sf.args[2] != nullptr &&
+      !HasLocalColumnRef(sf.args[2].get())) {
+    vars_val = ResolveJsonbRhsValueT(sf.args[2].get(), sel_cfg.sample_params);
+  }
+  std::optional<Value> silent_val;
+  if (sf.args.size() >= 4u && sf.args[3] != nullptr &&
+      !HasLocalColumnRef(sf.args[3].get())) {
+    silent_val = ResolveJsonbRhsValueT(sf.args[3].get(), sel_cfg.sample_params);
+  }
+
+  return EstimateJsonPathPredicateSelectivity(js, non_null, is_match, path_val,
+                                              vars_val, silent_val);
+}
+
 }  // namespace
 
 std::optional<double> TryEstimateJsonbOpSelectivity(
@@ -498,6 +673,27 @@ std::optional<double> TryEstimateJsonbPathEqSelectivity(
     SelectivityConfig sel_cfg) {
   return TryEstimateJsonbPathEqSelectivityT<LogicalColLookup>(bin, sources,
                                                               sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg) {
+  return TryEstimateJsonbFuncSelectivityT<PhysicalColLookup>(sf, sources,
+                                                             sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const PhysicalScalarFuncExpr& sf,
+    const std::vector<ColumnStatSource>& sources, SelectivityConfig sel_cfg) {
+  return TryEstimateJsonbFuncSelectivityT<PhysicalExprColLookup>(sf, sources,
+                                                                 sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonbFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg) {
+  return TryEstimateJsonbFuncSelectivityT<LogicalColLookup>(sf, sources,
+                                                            sel_cfg);
 }
 
 }  // namespace rocksql::optimizer_detail

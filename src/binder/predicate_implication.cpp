@@ -180,6 +180,20 @@ bool SingleAtomImplies(const BoundExpr& q, const BoundExpr& p) {
           }
         }
       }
+      if (q.kind == BoundExprKind::SCALAR_FUNC) {
+        const auto& q_sf = static_cast<const BoundScalarFuncExpr&>(q);
+        if (q_sf.func != nullptr &&
+            (q_sf.func->name == "jsonb_path_exists" ||
+             q_sf.func->name == "jsonb_path_match" ||
+             q_sf.func->name == "jsonb_path_exists_tz" ||
+             q_sf.func->name == "jsonb_path_match_tz")) {
+          for (const auto& arg : q_sf.args) {
+            if (arg != nullptr && BoundExprEquals(*arg, *p_nt.arg)) {
+              return true;
+            }
+          }
+        }
+      }
       // `E = true` / bare boolean column `E` implies `E IS NOT NULL`.
       if (q.return_type.id == TypeId::BOOLEAN && BoundExprEquals(q, *p_nt.arg)) {
         return true;

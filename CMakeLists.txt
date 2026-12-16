@@ -937,6 +937,7 @@ if(BUILD_TESTING)
     tests/integration/jsonb_gin_dml_ddl_test.cpp
     tests/integration/jsonb_gin_index_test.cpp
     tests/integration/jsonpath_sql_test.cpp
+    tests/integration/jsonpath_gin_cbo_test.cpp
     tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp

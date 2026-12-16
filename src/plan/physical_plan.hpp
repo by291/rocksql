@@ -502,9 +502,18 @@ enum class GinScanExprKind : uint8_t {
 struct GinScanExpr {
   GinScanExprKind kind = GinScanExprKind::PREDICATE;
   // Normalized operator: `JSON_CONTAINS` (including flipped `<@`),
-  // `JSON_EXISTS`, `JSON_EXISTS_ANY`, or `JSON_EXISTS_ALL`.
+  // `JSON_EXISTS`, `JSON_EXISTS_ANY`, `JSON_EXISTS_ALL`,
+  // `JSON_PATH_EXISTS` (`@?` / `jsonb_path_exists`), or
+  // `JSON_PATH_MATCH` (`@@` / `jsonb_path_match`).
   BinaryOp op = BinaryOp::JSON_CONTAINS;
   std::unique_ptr<PhysicalExpr> rhs_expr;
+  // Optional scan-invariant `vars` (`JSONB`) and `silent` (`BOOLEAN`)
+  // expressions for 3-arg / 4-arg `jsonb_path_exists` / `jsonb_path_match`.
+  std::unique_ptr<PhysicalExpr> vars_expr;
+  std::unique_ptr<PhysicalExpr> silent_expr;
+  // Effective default `silent` flag when `silent_expr == nullptr`:
+  // `true` for `@?` / `@@`, `false` for `jsonb_path_exists` / `jsonb_path_match`.
+  bool default_silent = true;
   std::vector<GinScanExpr> children;
 
   [[nodiscard]] GinScanExpr Clone() const {
@@ -514,6 +523,13 @@ struct GinScanExpr {
     if (rhs_expr != nullptr) {
       out.rhs_expr = rhs_expr->Clone();
     }
+    if (vars_expr != nullptr) {
+      out.vars_expr = vars_expr->Clone();
+    }
+    if (silent_expr != nullptr) {
+      out.silent_expr = silent_expr->Clone();
+    }
+    out.default_silent = default_silent;
     out.children.reserve(children.size());
     for (const GinScanExpr& child : children) {
       out.children.push_back(child.Clone());
@@ -1462,6 +1478,8 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       auto visit_gin = [&](auto& self, const GinScanExpr& ge) -> void {
         if (ge.kind == GinScanExprKind::PREDICATE) {
           visit(ge.rhs_expr.get());
+          visit(ge.vars_expr.get());
+          visit(ge.silent_expr.get());
           return;
         }
         for (const GinScanExpr& child : ge.children) {

@@ -41,6 +41,7 @@
 #include "catalog/index_am.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/types/jsonb_gin.hpp"
+#include "common/types/jsonpath.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -69,6 +70,9 @@ struct BoundGinMatchNode {
   GinScanExprKind kind = GinScanExprKind::PREDICATE;
   BinaryOp op = BinaryOp::JSON_CONTAINS;
   const BoundExpr* rhs_expr = nullptr;
+  const BoundExpr* vars_expr = nullptr;
+  const BoundExpr* silent_expr = nullptr;
+  bool default_silent = true;
   const BoundExpr* orig_pred = nullptr;
   std::vector<BoundGinMatchNode> children;
 };
@@ -146,11 +150,68 @@ bool IsGinRhsScanInvariant(const BoundExpr* expr) {
          !BoundExprHasVolatileOrSubquery(*expr);
 }
 
-// Matches a single leaf JSONB predicate against the canonical GIN target key.
+// Matches a single leaf JSONB predicate (`@>`, `<@`, `?`, `?|`, `?&`, `@?`,
+// `@@`, `jsonb_path_exists[_tz]`, `jsonb_path_match[_tz]`) against the
+// canonical GIN target key.
 std::optional<BoundGinMatchNode> MatchGinLeaf(
     const BoundExpr* expr, GinOpClassKind opclass,
     const BoundExpr& canon_target) {
-  if (expr == nullptr || expr->kind != BoundExprKind::BINARY) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+
+  // Match `jsonb_path_exists[_tz]` and `jsonb_path_match[_tz]` scalar calls
+  // (2..4 args) against both `jsonb_ops` and `jsonb_path_ops`.
+  if (expr->kind == BoundExprKind::SCALAR_FUNC) {
+    const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
+    if (sf.func == nullptr || sf.args.size() < 2u || sf.args.size() > 4u ||
+        sf.args[0] == nullptr || sf.args[1] == nullptr ||
+        sf.args[0]->return_type.id != TypeId::JSONB ||
+        sf.args[1]->return_type.id != TypeId::JSONPATH) {
+      return std::nullopt;
+    }
+
+    BinaryOp norm_op = BinaryOp::JSON_PATH_EXISTS;
+    if (sf.func->name == "jsonb_path_exists" ||
+        sf.func->name == "jsonb_path_exists_tz") {
+      norm_op = BinaryOp::JSON_PATH_EXISTS;
+    } else if (sf.func->name == "jsonb_path_match" ||
+               sf.func->name == "jsonb_path_match_tz") {
+      norm_op = BinaryOp::JSON_PATH_MATCH;
+    } else {
+      return std::nullopt;
+    }
+
+    const BoundExpr* path_expr = sf.args[1].get();
+    const BoundExpr* vars_expr =
+        (sf.args.size() >= 3u) ? sf.args[2].get() : nullptr;
+    const BoundExpr* silent_expr =
+        (sf.args.size() >= 4u) ? sf.args[3].get() : nullptr;
+
+    if (!IsGinRhsScanInvariant(path_expr) ||
+        (vars_expr != nullptr && !IsGinRhsScanInvariant(vars_expr)) ||
+        (silent_expr != nullptr && !IsGinRhsScanInvariant(silent_expr))) {
+      return std::nullopt;
+    }
+
+    auto canon_lhs = CanonicalizeExprForIndexMatch(*sf.args[0]);
+    if (canon_lhs == nullptr || !BoundExprEquals(*canon_lhs, canon_target)) {
+      return std::nullopt;
+    }
+
+    return BoundGinMatchNode{
+        .kind = GinScanExprKind::PREDICATE,
+        .op = norm_op,
+        .rhs_expr = path_expr,
+        .vars_expr = vars_expr,
+        .silent_expr = silent_expr,
+        .default_silent = false,
+        .orig_pred = expr,
+        .children = {},
+    };
+  }
+
+  if (expr->kind != BoundExprKind::BINARY) {
     return std::nullopt;
   }
   const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
@@ -179,6 +240,15 @@ std::optional<BoundGinMatchNode> MatchGinLeaf(
     norm_op = BinaryOp::JSON_CONTAINS;
     lhs_side = bin.right.get();
     rhs_side = bin.left.get();
+  } else if (bin.op == BinaryOp::JSON_PATH_EXISTS ||
+             bin.op == BinaryOp::JSON_PATH_MATCH) {
+    if (bin.left->return_type.id != TypeId::JSONB ||
+        bin.right->return_type.id != TypeId::JSONPATH) {
+      return std::nullopt;
+    }
+    norm_op = bin.op;
+    lhs_side = bin.left.get();
+    rhs_side = bin.right.get();
   } else if (opclass == GinOpClassKind::JSONB_OPS &&
              (bin.op == BinaryOp::JSON_EXISTS ||
               bin.op == BinaryOp::JSON_EXISTS_ANY ||
@@ -206,6 +276,9 @@ std::optional<BoundGinMatchNode> MatchGinLeaf(
       .kind = GinScanExprKind::PREDICATE,
       .op = norm_op,
       .rhs_expr = rhs_side,
+      .vars_expr = nullptr,
+      .silent_expr = nullptr,
+      .default_silent = true,
       .orig_pred = expr,
       .children = {},
   };
@@ -293,17 +366,102 @@ struct StaticPlanSummary {
 jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
                                           GinOpClassKind opclass,
                                           uint32_t* dyn_counter) {
-  if (node.kind == GinScanExprKind::PREDICATE) {
-    if (auto val = TryEvalStaticRhs(node.rhs_expr); val.has_value()) {
-      return jsonb::ExtractGinQueryPlan(opclass, node.op, *val);
-    }
-    // Dynamic `$1` placeholder: assume 1 selective term (distinct placeholder
-    // key so sibling dynamic predicates aren't falsely deduplicated).
+  auto make_dyn_term = [&]() {
     return jsonb::GinQueryNode{
         jsonb::GinQueryNodeKind::TERM,
         "__dyn_" + std::to_string((*dyn_counter)++),
         {},
     };
+  };
+
+  if (node.kind == GinScanExprKind::PREDICATE) {
+    if (node.op == BinaryOp::JSON_PATH_EXISTS ||
+        node.op == BinaryOp::JSON_PATH_MATCH) {
+      const bool is_match = (node.op == BinaryOp::JSON_PATH_MATCH);
+      auto path_val = TryEvalStaticRhs(node.rhs_expr);
+      if (!path_val.has_value()) {
+        // Dynamic `$1` path parameter: allow GIN candidate (runtime fallback
+        // handles non-prunable paths safely).
+        return make_dyn_term();
+      }
+      if (path_val->IsNull()) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
+      }
+      if (path_val->Type().id != TypeId::JSONPATH) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+                                   {},
+                                   {}};
+      }
+
+      std::optional<Value> vars_val;
+      std::optional<std::string_view> vars_sv;
+      bool vars_is_dynamic = false;
+      if (node.vars_expr != nullptr) {
+        vars_val = TryEvalStaticRhs(node.vars_expr);
+        if (!vars_val.has_value()) {
+          vars_is_dynamic = true;
+        } else if (vars_val->IsNull()) {
+          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
+                                     {}};
+        } else if (vars_val->Type().id == TypeId::JSONB) {
+          vars_sv = vars_val->GetJsonb();
+        }
+      }
+
+      bool silent = node.default_silent;
+      bool silent_is_dynamic = false;
+      if (node.silent_expr != nullptr) {
+        auto s_val = TryEvalStaticRhs(node.silent_expr);
+        if (!s_val.has_value()) {
+          silent_is_dynamic = true;
+          silent = true;  // Check whether pushdown is possible when silent=true.
+        } else if (s_val->IsNull()) {
+          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
+                                     {}};
+        } else {
+          silent = s_val->GetBool();
+        }
+      }
+
+      auto parsed = jsonpath::ParseJsonPath(path_val->GetJsonpath());
+      if (!parsed.ok()) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+                                   {},
+                                   {}};
+      }
+
+      // If `vars` is dynamic (`$1`), statically check error parity first; if
+      // the path itself is statically unpushable (`!is_match &&
+      // is_predicate_root`, or `strict` with static `silent == false`), reject
+      // immediately. Otherwise allow the candidate so runtime `$1` values can
+      // unlock `jsonb_path_ops` / `jsonb_ops` equality probes.
+      if (vars_is_dynamic) {
+        if (!is_match && parsed.value()->is_predicate_root()) {
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
+        }
+        if (!silent && !silent_is_dynamic && parsed.value()->is_strict()) {
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
+        }
+        jsonb::GinQueryNode static_plan = jsonpath::ExtractJsonPathGinQueryPlan(
+            opclass, is_match, *parsed.value(), std::nullopt, silent);
+        if (static_plan.kind != jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED) {
+          return static_plan;
+        }
+        return make_dyn_term();
+      }
+
+      return jsonpath::ExtractJsonPathGinQueryPlan(
+          opclass, is_match, *parsed.value(), vars_sv, silent);
+    }
+
+    if (auto val = TryEvalStaticRhs(node.rhs_expr); val.has_value()) {
+      return jsonb::ExtractGinQueryPlan(opclass, node.op, *val);
+    }
+    // Dynamic `$1` placeholder: assume 1 selective term (distinct placeholder
+    // key so sibling dynamic predicates aren't falsely deduplicated).
+    return make_dyn_term();
   }
 
   jsonb::GinQueryNode out;
@@ -347,7 +505,9 @@ double EstimateGinMatchSelectivity(
                                                 sel_cfg),
           1e-6, 1.0);
     }
-    if (node.op == BinaryOp::JSON_CONTAINS) {
+    if (node.op == BinaryOp::JSON_CONTAINS ||
+        node.op == BinaryOp::JSON_PATH_EXISTS ||
+        node.op == BinaryOp::JSON_PATH_MATCH) {
       return 0.05;
     }
     if (node.op == BinaryOp::JSON_EXISTS_ANY) {
@@ -394,6 +554,23 @@ Result<GinScanExpr> LowerGinMatchTree(const BoundGinMatchNode& node,
       return rhs_res.status();
     }
     out.rhs_expr = std::move(rhs_res).value();
+    if (node.vars_expr != nullptr) {
+      auto vars_res =
+          LowerBoundExprToPhysical(node.vars_expr, empty_slots, lctx);
+      if (!vars_res.ok()) {
+        return vars_res.status();
+      }
+      out.vars_expr = std::move(vars_res).value();
+    }
+    if (node.silent_expr != nullptr) {
+      auto silent_res =
+          LowerBoundExprToPhysical(node.silent_expr, empty_slots, lctx);
+      if (!silent_res.ok()) {
+        return silent_res.status();
+      }
+      out.silent_expr = std::move(silent_res).value();
+    }
+    out.default_silent = node.default_silent;
     return out;
   }
 

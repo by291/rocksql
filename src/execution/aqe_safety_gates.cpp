@@ -195,7 +195,9 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       }
       auto gin_pure = [](auto& self, const GinScanExpr& ge) -> bool {
         if (ge.kind == GinScanExprKind::PREDICATE) {
-          return PhysicalExprIsPureAndFaultFree(ge.rhs_expr.get());
+          return PhysicalExprIsPureAndFaultFree(ge.rhs_expr.get()) &&
+                 PhysicalExprIsPureAndFaultFree(ge.vars_expr.get()) &&
+                 PhysicalExprIsPureAndFaultFree(ge.silent_expr.get());
         }
         for (const GinScanExpr& child : ge.children) {
           if (!self(self, child)) {

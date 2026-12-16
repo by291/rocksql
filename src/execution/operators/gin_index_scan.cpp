@@ -30,6 +30,7 @@
 #include "catalog/table_row_codec.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/base/status.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
@@ -494,6 +495,61 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
         !st.ok()) {
       return st;
     }
+
+    if (expr.op == BinaryOp::JSON_PATH_EXISTS ||
+        expr.op == BinaryOp::JSON_PATH_MATCH) {
+      const Value path_val = rhs_vec.GetValue(0);
+      if (path_val.IsNull()) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
+      }
+      if (path_val.Type().id != TypeId::JSONPATH) {
+        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+                                   {},
+                                   {}};
+      }
+
+      std::optional<Value> vars_val;
+      std::optional<std::string_view> vars_sv;
+      if (expr.vars_expr != nullptr) {
+        Vector vars_vec(expr.vars_expr->return_type, 1);
+        if (Status st = ExpressionExecutor::Evaluate(
+                *expr.vars_expr, empty_one_row, &vars_vec, exec_ctx_);
+            !st.ok()) {
+          return st;
+        }
+        vars_val = vars_vec.GetValue(0);
+        if (vars_val->IsNull()) {
+          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
+                                     {}};
+        }
+        if (vars_val->Type().id != TypeId::JSONB) {
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
+        }
+        vars_sv = vars_val->GetJsonb();
+      }
+
+      bool silent = expr.default_silent;
+      if (expr.silent_expr != nullptr) {
+        Vector silent_vec(expr.silent_expr->return_type, 1);
+        if (Status st = ExpressionExecutor::Evaluate(
+                *expr.silent_expr, empty_one_row, &silent_vec, exec_ctx_);
+            !st.ok()) {
+          return st;
+        }
+        const Value silent_val = silent_vec.GetValue(0);
+        if (silent_val.IsNull()) {
+          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
+                                     {}};
+        }
+        silent = silent_val.GetBool();
+      }
+
+      return jsonpath::ExtractJsonPathGinQueryPlan(
+          opclass, expr.op == BinaryOp::JSON_PATH_MATCH,
+          path_val.GetJsonpath(), vars_sv, silent);
+    }
+
     return jsonb::ExtractGinQueryPlan(opclass, expr.op, rhs_vec.GetValue(0));
   }
 
