@@ -178,7 +178,7 @@ std::optional<Value> TryEvalStaticRhs(const BoundExpr* expr) {
           }
           owned.emplace_back(kv.GetText(), std::move(nb).value());
         } else {
-          if (vv.Type().id == TypeId::TIMESTAMPTZ) {
+          if (vv.Type().TypeContains(TypeId::TIMESTAMPTZ)) {
             return std::nullopt;
           }
           auto fmt = static_cast<JsonFormatKind>(fv.GetInt4());

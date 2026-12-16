@@ -348,6 +348,9 @@ class LogicalPlanCloner {
             arg = RemapOwnedExpr(std::move(arg));
           }
           ac->filter_expr = RemapOwnedExpr(std::move(ac->filter_expr));
+          for (BoundOrderByItem& ob : ac->order_by) {
+            ob.expr = RemapOwnedExpr(std::move(ob.expr));
+          }
           aggs.push_back(std::move(ac));
         }
         const uint64_t new_tbl = AllocateTableIndex();

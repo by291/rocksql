@@ -58,6 +58,11 @@ bool AggExprIsNonOverflowingAndPure(const BoundAggExpr* agg) noexcept {
       return false;
     }
   }
+  for (const auto& ob : agg->order_by) {
+    if (!ExprIsPureAndFaultFree(ob.expr.get())) {
+      return false;
+    }
+  }
   return true;
 }
 

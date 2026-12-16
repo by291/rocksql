@@ -1005,6 +1005,7 @@ std::string FormatExpr(const Expr& expr) {
       out += e.expr ? FormatExpr(*e.expr) : "NULL";
       out += FormatJsonFormatClause(e.format);
       out += e.unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS";
+      out += FormatJsonReturningClause(e.returning_type, e.returning_format);
       out += ')';
       return out;
     }
@@ -1060,6 +1061,9 @@ std::string FormatExpr(const Expr& expr) {
       out += ": ";
       out += e.val_expr ? FormatExpr(*e.val_expr) : "NULL";
       out += FormatJsonFormatClause(e.val_format);
+      if (!e.agg_order.empty()) {
+        out += ' ' + FormatOrderByClause(e.agg_order);
+      }
       out += e.absent_on_null ? " ABSENT ON NULL" : " NULL ON NULL";
       out += e.unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS";
       out += FormatJsonReturningClause(e.returning_type, e.returning_format);

@@ -492,6 +492,9 @@ PushedPlan PushDependentJoinIntoAggregate(
       }
       RewriteOuterRefsInExpr(a->filter_expr, cmap,
                              /*decrement_deeper=*/true);
+      for (BoundOrderByItem& ob : a->order_by) {
+        RewriteOuterRefsInExpr(ob.expr, cmap, /*decrement_deeper=*/true);
+      }
     }
 
     // Shift any `GROUPING(...)` group_by slot references by `d.size()`.
@@ -576,6 +579,9 @@ PushedPlan PushDependentJoinIntoAggregate(
       RewriteOuterRefsInExpr(arg, cmap, /*decrement_deeper=*/true);
     }
     RewriteOuterRefsInExpr(a->filter_expr, cmap, /*decrement_deeper=*/true);
+    for (BoundOrderByItem& ob : a->order_by) {
+      RewriteOuterRefsInExpr(ob.expr, cmap, /*decrement_deeper=*/true);
+    }
 
     auto present_ok = std::make_unique<BoundNullTestExpr>(
         NullTestOp::IS_NOT_NULL,

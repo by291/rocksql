@@ -103,6 +103,9 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
           visit(arg);
         }
         visit(a->filter_expr);
+        for (auto& ob : a->order_by) {
+          visit(ob.expr);
+        }
       }
       return;
     }
@@ -273,6 +276,9 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
           visit(arg);
         }
         visit(a->filter_expr);
+        for (const auto& ob : a->order_by) {
+          visit(ob.expr);
+        }
       }
       return;
     }

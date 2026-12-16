@@ -23,7 +23,8 @@ bool PhysicalExprIsPureAndFaultFree(const PhysicalExpr* expr) noexcept {
   return !AnyPhysicalExpr(*expr, [](const PhysicalExpr& node) {
     if (node.kind == PhysicalExprKind::SUBQUERY ||
         node.kind == PhysicalExprKind::CAST ||
-        node.kind == PhysicalExprKind::SCALAR_FUNC) {
+        node.kind == PhysicalExprKind::SCALAR_FUNC ||
+        node.kind == PhysicalExprKind::JSON_EXPR) {
       return true;
     }
     if (node.kind == PhysicalExprKind::UNARY) {
@@ -352,6 +353,11 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
             return false;
           }
         }
+        for (const auto& ob : ag.order_by) {
+          if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
+            return false;
+          }
+        }
       }
       break;
     }
@@ -369,6 +375,11 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
         }
         for (const auto& arg : ag.args) {
           if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
+            return false;
+          }
+        }
+        for (const auto& ob : ag.order_by) {
+          if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
             return false;
           }
         }

@@ -156,12 +156,11 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
   EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[11].expr.get())->op,
             ast::BinaryOp::IS_NOT_DISTINCT_FROM);
 
-  // Unsupported types (INET/CIDR) and unsupported function shapes -> 0A000
+  // Unsupported types (INET/CIDR) -> 0A000
   const char* unsup[] = {
       "CREATE TABLE bad (ip INET)",
       "CREATE TABLE bad (net CIDR)",
       "SELECT 'a'::INET",
-      "SELECT ABS(1 ORDER BY 1)",
   };
   for (const char* sql : unsup) {
     auto r = Parser::Parse(sql);
@@ -181,6 +180,15 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
     auto bound = Binder::Bind(*parsed.value()[0], CatalogView(cat.get()));
     EXPECT_FALSE(bound.ok());
     EXPECT_EQ(bound.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+    // Non-aggregate ORDER BY parses cleanly and is rejected in Binder -> 42809
+    auto ord_parsed = Parser::Parse("SELECT ABS(1 ORDER BY 1)");
+    ASSERT_TRUE(ord_parsed.ok());
+    ASSERT_EQ(ord_parsed.value().size(), 1u);
+    auto ord_bound =
+        Binder::Bind(*ord_parsed.value()[0], CatalogView(cat.get()));
+    EXPECT_FALSE(ord_bound.ok());
+    EXPECT_EQ(ord_bound.status().sql_state(), SqlState::WRONG_OBJECT_TYPE);
     cat.reset();
     eng.reset();
     std::filesystem::remove_all(tmp);

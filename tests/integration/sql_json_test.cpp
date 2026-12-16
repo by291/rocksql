@@ -778,5 +778,101 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
   }
 }
 
+TEST_F(SqlJsonTest, ReviewHardeningCorrelatedOrderByCteConstFoldAndSafetyGates) {
+  Session s(db_.get());
+
+  // 1. Correlated subqueries with outer refs inside aggregate `ORDER BY`
+  //    (tests `logical_plan_visitor.hpp` + `dependent_join_pushdown.cpp`).
+  ExecOk(s, "CREATE TABLE rh_orders (id INT PRIMARY KEY, grp INT, weight INT)");
+  ExecOk(s,
+         "CREATE TABLE rh_items (id INT PRIMARY KEY, grp INT, seq INT, v TEXT)");
+  ExecOk(s, "INSERT INTO rh_orders VALUES (1, 10, 1), (2, 10, -1), (3, 20, 1)");
+  ExecOk(s,
+         "INSERT INTO rh_items VALUES "
+         "(1, 10, 1, 'a'), (2, 10, 2, 'b'), (3, 10, 3, 'c')");
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT o.id, "
+        "       (SELECT JSON_ARRAYAGG(i.v ORDER BY i.seq * o.weight)::text "
+        "        FROM rh_items i WHERE i.grp = o.grp), "
+        "       (SELECT array_agg(i.v ORDER BY i.seq * o.weight)::text "
+        "        FROM rh_items i WHERE i.grp = o.grp) "
+        "FROM rh_orders o ORDER BY o.id");
+    ASSERT_EQ(r.rows.size(), 3u);
+    EXPECT_EQ(r.rows[0][1].GetText(), "[\"a\", \"b\", \"c\"]");
+    EXPECT_EQ(r.rows[0][2].GetText(), "{a,b,c}");
+    EXPECT_EQ(r.rows[1][1].GetText(), "[\"c\", \"b\", \"a\"]");
+    EXPECT_EQ(r.rows[1][2].GetText(), "{c,b,a}");
+    EXPECT_TRUE(r.rows[2][1].IsNull());
+    EXPECT_TRUE(r.rows[2][2].IsNull());
+  }
+
+  // 2. CTE inlining with ordered aggregate joined to itself (`cte_cost_optimizer`).
+  {
+    auto r = ExecOk(
+        s,
+        "WITH c AS ("
+        "  SELECT grp, JSON_ARRAYAGG(v ORDER BY seq DESC)::text AS arr "
+        "  FROM rh_items GROUP BY grp"
+        ") "
+        "SELECT c1.grp, c1.arr, c2.arr FROM c c1 JOIN c c2 ON c1.grp = c2.grp");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][1].GetText(), "[\"c\", \"b\", \"a\"]");
+    EXPECT_EQ(r.rows[0][2].GetText(), "[\"c\", \"b\", \"a\"]");
+  }
+
+  // 3. `ConstantFolding` must NOT fold SQL/JSON constructors with `TIMESTAMPTZ`
+  //    under UTC, and SHOULD fold timezone-independent constant `BoundJsonExpr`.
+  {
+    ExecOk(s, "SET TimeZone = 'Asia/Shanghai'");
+    auto r = ExecOk(
+        s,
+        "SELECT JSON_SCALAR(timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text, "
+        "       JSON_ARRAY(timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text, "
+        "       JSON_OBJECT('t': timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_NE(r.rows[0][0].GetText().find("08:00:00+08"), std::string::npos)
+        << r.rows[0][0].GetText();
+    EXPECT_NE(r.rows[0][1].GetText().find("08:00:00+08"), std::string::npos)
+        << r.rows[0][1].GetText();
+    EXPECT_NE(r.rows[0][2].GetText().find("08:00:00+08"), std::string::npos)
+        << r.rows[0][2].GetText();
+    ExecOk(s, "SET TimeZone = 'UTC'");
+
+    auto fold_r = ExecOk(
+        s,
+        "SELECT JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT), "
+        "       JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT "
+        "                  DEFAULT (1 / 0) ON EMPTY)");
+    ASSERT_EQ(fold_r.rows.size(), 1u);
+    EXPECT_EQ(fold_r.rows[0][0].GetInt4(), 42);
+    EXPECT_EQ(fold_r.rows[0][1].GetInt4(), 42);
+  }
+
+  // 4. AQE empty-build safety gates must NOT skip `JSON_EXPR` or faulting
+  //    aggregate `ORDER BY` on probe side.
+  ExecOk(s, "CREATE TABLE rh_empty (id INT PRIMARY KEY)");
+  ExecOk(s, "CREATE TABLE rh_probe (id INT PRIMARY KEY, doc JSONB)");
+  ExecOk(s, "INSERT INTO rh_probe VALUES (1, '{\"a\": [1, 2]}')");
+  ExpectError(s,
+              "SELECT p.id FROM rh_probe p JOIN rh_empty e ON p.id = e.id "
+              "WHERE JSON_VALUE(p.doc, '$.a[*]' ERROR ON ERROR) = '1'",
+              SqlState::MORE_THAN_ONE_SQL_JSON_ITEM);
+  ExpectError(s,
+              "SELECT p.id FROM ("
+              "  SELECT id, array_agg(id ORDER BY 1 / 0) AS arr "
+              "  FROM rh_probe GROUP BY id"
+              ") p JOIN rh_empty e ON p.id = e.id",
+              SqlState::DIVISION_BY_ZERO);
+
+  // 5. Outer-join elimination must NOT drop faulting `ORDER BY` on `min()`.
+  ExpectError(s,
+              "SELECT p.id, min(e.id ORDER BY 1 / 0) "
+              "FROM rh_probe p LEFT JOIN rh_empty e ON p.id = e.id "
+              "GROUP BY p.id",
+              SqlState::DIVISION_BY_ZERO);
+}
+
 }  // namespace
 }  // namespace rocksql

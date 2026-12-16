@@ -171,6 +171,11 @@ bool HasUnsafeAggParallelExpr(const LogicalAggregate& agg) {
     if (CostModel::ExprHasUnsafeParallel(a->filter_expr.get())) {
       return true;
     }
+    for (const auto& ob : a->order_by) {
+      if (CostModel::ExprHasUnsafeParallel(ob.expr.get())) {
+        return true;
+      }
+    }
   }
   return false;
 }

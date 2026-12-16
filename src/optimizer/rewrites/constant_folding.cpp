@@ -33,6 +33,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/obs/logging.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
@@ -841,8 +842,55 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
     case BoundExprKind::GROUPING_FUNC:
     case BoundExprKind::WINDOW:
     case BoundExprKind::SUBQUERY:
-    case BoundExprKind::JSON_EXPR:
       return expr;
+
+    case BoundExprKind::JSON_EXPR: {
+      // Fold strictly timezone-independent constant SQL/JSON query expressions
+      // (`JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY`): all children must be
+      // constants, no `TIMESTAMPTZ` anywhere in `return_type` or `PASSING`,
+      // and any non-null constant `JSONPATH` must not invoke `.datetime()`.
+      const auto& je = static_cast<const BoundJsonExpr&>(*expr);
+      if (je.context_expr == nullptr ||
+          je.context_expr->kind != BoundExprKind::CONSTANT ||
+          je.path_expr == nullptr ||
+          je.path_expr->kind != BoundExprKind::CONSTANT) {
+        return expr;
+      }
+      if (je.on_empty_expr != nullptr &&
+          je.on_empty_expr->kind != BoundExprKind::CONSTANT) {
+        return expr;
+      }
+      if (je.on_error_expr != nullptr &&
+          je.on_error_expr->kind != BoundExprKind::CONSTANT) {
+        return expr;
+      }
+      if (je.return_type.TypeContains(TypeId::TIMESTAMPTZ)) {
+        return expr;
+      }
+      for (const BoundJsonPassingArg& p : je.passing) {
+        if (p.expr == nullptr || p.expr->kind != BoundExprKind::CONSTANT ||
+            p.expr->return_type.TypeContains(TypeId::TIMESTAMPTZ)) {
+          return expr;
+        }
+      }
+      const Value& path_val =
+          static_cast<const BoundConstantExpr&>(*je.path_expr).value;
+      if (!path_val.IsNull()) {
+        if (path_val.Type().id != TypeId::JSONPATH) {
+          return expr;
+        }
+        auto compiled = jsonpath::ParseJsonPath(path_val.GetJsonpath());
+        if (!compiled.ok() || compiled.value() == nullptr ||
+            compiled.value()->uses_datetime()) {
+          return expr;
+        }
+      }
+      if (auto folded = TryFoldViaExecutor(je)) {
+        mark_changed();
+        return folded;
+      }
+      return expr;
+    }
 
     case BoundExprKind::UNARY: {
       if (auto folded =
@@ -973,11 +1021,29 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
       }
       // Fold only immutable functions; catalog-dependent (`CATALOG_DEPENDENT`)
       // and volatile (`VOLATILE`) functions must wait until execution time.
+      // SQL/JSON constructors format `TIMESTAMPTZ` (including nested values)
+      // using the session `TimeZone`, so defer folding when any argument
+      // contains `TIMESTAMPTZ`.
       if (all_const && sf.func != nullptr &&
           IsConstantFoldable(sf.func->volatility)) {
-        if (auto folded = TryFoldViaExecutor(sf)) {
-          mark_changed();
-          return folded;
+        const std::string_view fn_name = sf.func->name;
+        const bool is_sql_json_ctor = (fn_name == "__sql_json_object" ||
+                                       fn_name == "__sql_json_array" ||
+                                       fn_name == "__sql_json_scalar");
+        bool tz_sensitive = false;
+        if (is_sql_json_ctor) {
+          for (const auto& arg : sf.args) {
+            if (arg->return_type.TypeContains(TypeId::TIMESTAMPTZ)) {
+              tz_sensitive = true;
+              break;
+            }
+          }
+        }
+        if (!tz_sensitive) {
+          if (auto folded = TryFoldViaExecutor(sf)) {
+            mark_changed();
+            return folded;
+          }
         }
       }
       return expr;

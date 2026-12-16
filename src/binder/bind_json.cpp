@@ -247,6 +247,13 @@ Result<std::unique_ptr<BoundExpr>> BindJsonArrayExpr(
 Result<std::unique_ptr<BoundExpr>> BindJsonParseExpr(
     const ast::JsonParseExpr& expr, const BindContext& ctx,
     const LogicalType& expected_type) {
+  auto ret_res = ResolveJsonConstructorReturningType(
+      expr.returning_type, LogicalType{TypeId::JSONB},
+      /*allow_jsonb=*/true, "JSON()", ctx);
+  if (!ret_res.ok()) {
+    return ret_res.status();
+  }
+
   auto inner_res = BindExpr(*expr.expr, ctx, LogicalType{TypeId::TEXT});
   if (!inner_res.ok()) {
     return inner_res.status();
@@ -254,18 +261,22 @@ Result<std::unique_ptr<BoundExpr>> BindJsonParseExpr(
 
   const Value fmt_val = Value::MakeInt4(static_cast<int32_t>(expr.format));
   const Value uniq_val = Value::MakeBool(expr.unique_keys);
+  const Value ret_code =
+      Value::MakeInt4(EncodeReturningTypeCode(ret_res.value()));
 
   std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  bound_args.reserve(3u);
+  bound_args.reserve(4u);
   bound_args.push_back(std::move(inner_res.value()));
   bound_args.push_back(std::make_unique<BoundConstantExpr>(fmt_val));
   bound_args.push_back(std::make_unique<BoundConstantExpr>(uniq_val));
+  bound_args.push_back(std::make_unique<BoundConstantExpr>(ret_code));
 
   std::vector<BoundArgInfo> infos;
-  infos.reserve(3u);
+  infos.reserve(4u);
   infos.push_back(BuildBoundArgInfo(*expr.expr, *bound_args[0]));
   infos.push_back(MakeConstArgInfo(fmt_val));
   infos.push_back(MakeConstArgInfo(uniq_val));
+  infos.push_back(MakeConstArgInfo(ret_code));
 
   return FinalizeInternalScalar("__sql_json_parse", std::move(bound_args),
                                 std::move(infos), ctx, expected_type);

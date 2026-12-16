@@ -298,9 +298,18 @@ Status EvalSqlJsonArrayRow(const LogicalType& return_type,
 
 Result<FunctionBindResult> ResolveSqlJsonParse(const ScalarFunction& /*self*/,
                                                const FunctionBindInput& input) {
-  if (input.args.size() != 3u) {
+  if (input.args.size() != 4u) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "__sql_json_parse expects 3 arguments");
+                         "__sql_json_parse expects 4 arguments");
+  }
+  if (!input.args[3].const_value.has_value() ||
+      input.args[3].const_value->Type().id != TypeId::INT4) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "__sql_json_parse missing constant returning code");
+  }
+  auto ret_res = DecodeReturningType(input.args[3].const_value->GetInt4());
+  if (!ret_res.ok()) {
+    return ret_res.status();
   }
 
   const LogicalType& expr_t = input.args[0].type;
@@ -315,13 +324,13 @@ Result<FunctionBindResult> ResolveSqlJsonParse(const ScalarFunction& /*self*/,
   }
 
   return FunctionBindResult{
-      .return_type = LogicalType{TypeId::JSONB},
+      .return_type = std::move(ret_res).value(),
       .arg_actions = {std::move(expr_act), BoundArgAction::Keep(),
-                      BoundArgAction::Keep()},
+                      BoundArgAction::Keep(), BoundArgAction::Keep()},
   };
 }
 
-Status EvalSqlJsonParseRow(const LogicalType& /*return_type*/,
+Status EvalSqlJsonParseRow(const LogicalType& return_type,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* ctx) {
@@ -341,7 +350,12 @@ Status EvalSqlJsonParseRow(const LogicalType& /*return_type*/,
     return bin_res.status();
   }
 
-  dst->SetJsonb(out_idx, bin_res.value());
+  auto out_res =
+      sql_json::ConvertBinaryJsonbToReturning(bin_res.value(), return_type);
+  if (!out_res.ok()) {
+    return out_res.status();
+  }
+  dst->SetValue(out_idx, out_res.value());
   return Status::Ok();
 }
 
@@ -491,8 +505,8 @@ void RegisterSqlJsonBuiltins(FunctionRegistry& registry) {
       .name = "__sql_json_parse",
       .explain_name = "json",
       .aliases = {},
-      .min_args = 3,
-      .max_args = 3,
+      .min_args = 4,
+      .max_args = 4,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = nullptr,
       .resolve = &ResolveSqlJsonParse,
