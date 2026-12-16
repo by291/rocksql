@@ -194,6 +194,18 @@ bool SingleAtomImplies(const BoundExpr& q, const BoundExpr& p) {
           }
         }
       }
+      if (q.kind == BoundExprKind::JSON_EXPR) {
+        const auto& q_je = static_cast<const BoundJsonExpr&>(q);
+        // `JSON_EXISTS`, `JSON_VALUE`, and `JSON_QUERY` strictly return SQL
+        // NULL when `context_expr` or `path_expr` is NULL, so a truthy
+        // predicate implies both are NOT NULL.
+        if ((q_je.context_expr != nullptr &&
+             BoundExprEquals(*q_je.context_expr, *p_nt.arg)) ||
+            (q_je.path_expr != nullptr &&
+             BoundExprEquals(*q_je.path_expr, *p_nt.arg))) {
+          return true;
+        }
+      }
       // `E = true` / bare boolean column `E` implies `E IS NOT NULL`.
       if (q.return_type.id == TypeId::BOOLEAN && BoundExprEquals(q, *p_nt.arg)) {
         return true;

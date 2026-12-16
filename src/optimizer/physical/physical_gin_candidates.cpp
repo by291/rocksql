@@ -41,7 +41,11 @@
 #include "catalog/index_am.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/types/jsonb_gin.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
+#include "common/types/sql_json_convert.hpp"
+#include "common/types/timezone.hpp"
+#include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -71,6 +75,7 @@ struct BoundGinMatchNode {
   BinaryOp op = BinaryOp::JSON_CONTAINS;
   const BoundExpr* rhs_expr = nullptr;
   const BoundExpr* vars_expr = nullptr;
+  std::shared_ptr<BoundExpr> owned_vars_expr;
   const BoundExpr* silent_expr = nullptr;
   bool default_silent = true;
   const BoundExpr* orig_pred = nullptr;
@@ -137,6 +142,66 @@ std::optional<Value> TryEvalStaticRhs(const BoundExpr* expr) {
       return Value::MakeArray(expr->return_type, std::move(elems));
     }
   }
+
+  // Statically assemble synthesized `__sql_json_object` `PASSING` vars when
+  // all bound arguments are constants (enables static `jsonb_path_ops` /
+  // `jsonb_ops` equality probes without waiting for runtime evaluation).
+  if (expr->kind == BoundExprKind::SCALAR_FUNC &&
+      expr->return_type.id == TypeId::JSONB) {
+    const auto& fn = static_cast<const BoundScalarFuncExpr&>(*expr);
+    if (fn.func != nullptr && fn.func->name == "__sql_json_object" &&
+        fn.args.size() >= 3u && ((fn.args.size() - 3u) % 3u) == 0u) {
+      for (const auto& arg : fn.args) {
+        if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
+          return std::nullopt;
+        }
+      }
+      const size_t pair_count = (fn.args.size() - 3u) / 3u;
+      std::vector<std::pair<std::string, std::string>> owned;
+      owned.reserve(pair_count);
+      const TimeZoneSpec* utc = UtcTimeZone().get();
+      for (size_t i = 0; i < pair_count; ++i) {
+        const Value& kv =
+            static_cast<const BoundConstantExpr&>(*fn.args[3u + i * 3u]).value;
+        const Value& vv =
+            static_cast<const BoundConstantExpr&>(*fn.args[4u + i * 3u]).value;
+        const Value& fv =
+            static_cast<const BoundConstantExpr&>(*fn.args[5u + i * 3u]).value;
+        if (kv.IsNull() || kv.Type().id != TypeId::TEXT || fv.IsNull() ||
+            fv.Type().id != TypeId::INT4) {
+          return std::nullopt;
+        }
+        if (vv.IsNull()) {
+          auto nb = jsonb::ValueToJsonbBinary(Value::Null(), utc);
+          if (!nb.ok()) {
+            return std::nullopt;
+          }
+          owned.emplace_back(kv.GetText(), std::move(nb).value());
+        } else {
+          if (vv.Type().id == TypeId::TIMESTAMPTZ) {
+            return std::nullopt;
+          }
+          auto fmt = static_cast<JsonFormatKind>(fv.GetInt4());
+          auto vb =
+              sql_json::CoerceJsonInputToBinary(vv, fmt, false, false, utc);
+          if (!vb.ok()) {
+            return std::nullopt;
+          }
+          owned.emplace_back(kv.GetText(), std::move(vb).value());
+        }
+      }
+      std::vector<std::pair<std::string_view, std::string_view>> views;
+      views.reserve(owned.size());
+      for (const auto& [k, v] : owned) {
+        views.emplace_back(k, v);
+      }
+      auto obj = jsonb::BuildBinaryJsonbObject(views, false);
+      if (!obj.ok()) {
+        return std::nullopt;
+      }
+      return Value::MakeJsonb(std::move(obj).value());
+    }
+  }
   return std::nullopt;
 }
 
@@ -158,6 +223,81 @@ std::optional<BoundGinMatchNode> MatchGinLeaf(
     const BoundExpr& canon_target) {
   if (expr == nullptr) {
     return std::nullopt;
+  }
+
+  // Match first-class `JSON_EXISTS(doc, path [PASSING ...] [ON ERROR])`.
+  if (expr->kind == BoundExprKind::JSON_EXPR) {
+    const auto& je = static_cast<const BoundJsonExpr&>(*expr);
+    if (je.op != JsonQueryOp::EXISTS || je.context_expr == nullptr ||
+        je.path_expr == nullptr ||
+        je.context_expr->return_type.id != TypeId::JSONB ||
+        je.path_expr->return_type.id != TypeId::JSONPATH) {
+      return std::nullopt;
+    }
+
+    // Soundness guard: `TRUE ON ERROR` causes erroring rows to pass the WHERE
+    // filter, so GIN MUST NOT prune non-matching candidate rows.
+    if (je.on_error == JsonBehaviorKind::TRUE_VAL) {
+      return std::nullopt;
+    }
+
+    if (!IsGinRhsScanInvariant(je.path_expr.get())) {
+      return std::nullopt;
+    }
+    for (const auto& p : je.passing) {
+      if (p.expr == nullptr || !IsGinRhsScanInvariant(p.expr.get())) {
+        return std::nullopt;
+      }
+    }
+
+    auto canon_lhs = CanonicalizeExprForIndexMatch(*je.context_expr);
+    if (canon_lhs == nullptr || !BoundExprEquals(*canon_lhs, canon_target)) {
+      return std::nullopt;
+    }
+
+    std::shared_ptr<BoundExpr> synth_vars;
+    if (!je.passing.empty()) {
+      const ScalarFunction* obj_fn =
+          FunctionRegistry::Instance().LookupScalar("__sql_json_object");
+      if (obj_fn == nullptr) {
+        return std::nullopt;
+      }
+      std::vector<std::unique_ptr<BoundExpr>> obj_args;
+      obj_args.reserve(3u + je.passing.size() * 3u);
+      obj_args.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeBool(false)));
+      obj_args.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeBool(false)));
+      obj_args.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      for (const auto& p : je.passing) {
+        obj_args.push_back(
+            std::make_unique<BoundConstantExpr>(Value::MakeText(p.name)));
+        obj_args.push_back(p.expr->Clone());
+        obj_args.push_back(std::make_unique<BoundConstantExpr>(
+            Value::MakeInt4(static_cast<int32_t>(p.format))));
+      }
+      synth_vars = std::make_shared<BoundScalarFuncExpr>(
+          obj_fn, LogicalType{TypeId::JSONB}, std::move(obj_args));
+    }
+
+    // `FALSE ON ERROR` (default) and `UNKNOWN ON ERROR` both reject erroring
+    // rows in `WHERE`, matching `silent = true`; `ERROR ON ERROR` requires
+    // `silent = false` so `ExtractJsonPathGinQueryPlan` preserves exact error
+    // parity on `strict` / throwing paths.
+    const bool default_silent = (je.on_error != JsonBehaviorKind::ERROR_VAL);
+
+    return BoundGinMatchNode{
+        .kind = GinScanExprKind::PREDICATE,
+        .op = BinaryOp::JSON_PATH_EXISTS,
+        .rhs_expr = je.path_expr.get(),
+        .vars_expr = synth_vars.get(),
+        .owned_vars_expr = std::move(synth_vars),
+        .silent_expr = nullptr,
+        .default_silent = default_silent,
+        .orig_pred = expr,
+        .children = {},
+    };
   }
 
   // Match `jsonb_path_exists[_tz]` and `jsonb_path_match[_tz]` scalar calls

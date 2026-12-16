@@ -87,6 +87,7 @@ struct ExprTraits<BoundExpr> {
   using NullTest = BoundNullTestExpr;
   using Cast = BoundCastExpr;
   using ScalarFunc = BoundScalarFuncExpr;
+  using JsonExpr = BoundJsonExpr;
   using KeyBound = IndexKeyBound;
   using ScanRange = IndexScanRange;
   using ScanSpec = IndexScanSpec;
@@ -115,6 +116,7 @@ struct ExprTraits<PhysicalExpr> {
   using NullTest = PhysicalNullTestExpr;
   using Cast = PhysicalCastExpr;
   using ScalarFunc = PhysicalScalarFuncExpr;
+  using JsonExpr = PhysicalJsonExpr;
   using KeyBound = PhysicalIndexKeyBound;
   using ScanRange = PhysicalIndexScanRange;
   using ScanSpec = PhysicalIndexScanSpec;
@@ -337,6 +339,16 @@ using rocksql::LiveColumnRangeContext;
     const std::vector<ColumnStatSource>& sources, SelectivityConfig sel_cfg);
 [[nodiscard]] std::optional<double> TryEstimateJsonbFuncSelectivity(
     const BoundScalarFuncExpr& sf, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg);
+
+[[nodiscard]] std::optional<double> TryEstimateJsonExprSelectivity(
+    const BoundJsonExpr& je, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonExprSelectivity(
+    const PhysicalJsonExpr& je, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonExprSelectivity(
+    const BoundJsonExpr& je, const LogicalColumnStatMap& sources,
     SelectivityConfig sel_cfg);
 
 // -----------------------------------------------------------------------------

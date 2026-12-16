@@ -424,5 +424,104 @@ TEST_F(JsonPathGinCboTest, StrictArrayFilterAndHardErrorParityOnGinIndex) {
   }
 }
 
+TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
+  Session s(db_.get());
+
+  ExecOk(s, "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb);");
+
+  // 200 background rows + 2 rare rows + 1 NULL row.
+  std::string ins = "INSERT INTO docs VALUES ";
+  for (int i = 1; i <= 200; ++i) {
+    if (i > 1) {
+      ins += ",";
+    }
+    ins += "(" + std::to_string(i) +
+           ", '{\"kind\":\"bg\",\"tags\":[\"common\"],\"n\":" +
+           std::to_string(i) + "}')";
+  }
+  ins +=
+      ",(201, '{\"kind\":\"rare\",\"tags\":[\"vip\",\"cpp\"],\"n\":999}')"
+      ",(202, '{\"kind\":\"rare\",\"tags\":[\"rust\"],\"n\":1000}')"
+      ",(203, NULL);";
+  ExecOk(s, ins);
+
+  // 1. Test both `jsonb_ops` and `jsonb_path_ops` GIN opclasses.
+  for (const char* opclass : {"jsonb_ops", "jsonb_path_ops"}) {
+    ExecOk(s, "DROP INDEX IF EXISTS idx_docs_gin;");
+    ExecOk(s, std::string("CREATE INDEX idx_docs_gin ON docs USING GIN (doc ") +
+                  opclass + ") WHERE doc IS NOT NULL;");
+    ExecOk(s, "ANALYZE docs;");
+
+    // Basic literal `JSON_EXISTS` pushes down to partial GIN index (via strict
+    // `doc IS NOT NULL` implication) with exact differential parity.
+    AssertGinParity(
+        s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == "vip")'))",
+        /*expect_gin=*/true);
+
+    // `JSON_EXISTS` with static `PASSING` pushes down to GIN.
+    AssertGinParity(
+        s,
+        R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == $t)' PASSING 'vip' AS t))",
+        /*expect_gin=*/true);
+
+    // CBO selectivity crossover: rare value uses GIN, ubiquitous background
+    // value (>95% rows) stays on SeqScan.
+    {
+      const std::string rare_plan = ExplainText(
+          s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "rare")'))");
+      EXPECT_NE(rare_plan.find("GinIndexScan"), std::string::npos)
+          << "opclass=" << opclass << "\n"
+          << rare_plan;
+
+      const std::string common_plan = ExplainText(
+          s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "bg")'))");
+      EXPECT_EQ(common_plan.find("GinIndexScan"), std::string::npos)
+          << "opclass=" << opclass << "\n"
+          << common_plan;
+    }
+
+    // Soundness guard: `TRUE ON ERROR` MUST NOT prune rows via GIN.
+    {
+      const std::string sql =
+          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' TRUE ON ERROR)";
+      const std::string plan = ExplainText(s, sql);
+      EXPECT_EQ(plan.find("GinIndexScan"), std::string::npos) << plan;
+      AssertGinParity(s, sql, /*expect_gin=*/false);
+      EXPECT_EQ(CollectIds(s, sql).size(), 202u);
+    }
+
+    // Error-parity guard: `strict` + `ERROR ON ERROR` raises `2203A`.
+    {
+      const std::string sql =
+          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' ERROR ON ERROR)";
+      const std::string plan = ExplainText(s, sql);
+      EXPECT_EQ(plan.find("GinIndexScan"), std::string::npos) << plan;
+      auto err = s.Execute(sql);
+      ASSERT_FALSE(err.ok());
+      EXPECT_EQ(err.status().sql_state(), SqlState::SQL_JSON_MEMBER_NOT_FOUND);
+    }
+
+    // Prepared `$1` `PASSING` parameter pushdown.
+    {
+      ASSERT_TRUE(
+          s.Parse("p_je_gin",
+                  "SELECT id FROM docs "
+                  "WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == $t)' PASSING $1 AS t) "
+                  "ORDER BY id",
+                  {25u /* TEXT */})
+              .ok());
+      ASSERT_TRUE(
+          s.BindText("port_je_gin", "p_je_gin",
+                     {std::optional<std::string>("vip")})
+              .ok());
+      auto ex = s.ExecutePortal("port_je_gin", 0);
+      ASSERT_TRUE(ex.ok()) << ex.status().message();
+      ASSERT_EQ(ex.value().rows.size(), 1u);
+      EXPECT_EQ(ex.value().rows[0][0].GetInt4(), 201);
+      ASSERT_TRUE(s.CloseStatement("p_je_gin").ok());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

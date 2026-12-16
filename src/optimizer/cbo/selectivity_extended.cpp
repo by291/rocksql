@@ -1522,6 +1522,16 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
       return CostModel::kDefaultOtherSelectivity;
     }
 
+    case ET::Kind::JSON_EXPR: {
+      if (const auto json_expr_sel = TryEstimateJsonExprSelectivity(
+              static_cast<const typename ET::JsonExpr&>(*predicate),
+              col_sources, sel_cfg);
+          json_expr_sel.has_value()) {
+        return *json_expr_sel;
+      }
+      return CostModel::kDefaultOtherSelectivity;
+    }
+
     default:
       return CostModel::kDefaultOtherSelectivity;
   }

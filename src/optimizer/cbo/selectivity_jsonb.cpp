@@ -22,6 +22,8 @@
 #include "common/types/jsonb_gin.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
+#include "common/types/sql_json_convert.hpp"
+#include "common/types/timezone.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql::optimizer_detail {
@@ -631,6 +633,92 @@ std::optional<double> TryEstimateJsonbFuncSelectivityT(
                                               vars_val, silent_val);
 }
 
+template <typename Traits>
+std::optional<double> TryEstimateJsonExprSelectivityT(
+    const typename Traits::Expr::JsonExpr& je,
+    const typename Traits::Map& col_sources, SelectivityConfig sel_cfg) {
+  using ET = typename Traits::Expr;
+  if (je.op != JsonQueryOp::EXISTS || je.context_expr == nullptr ||
+      je.path_expr == nullptr ||
+      je.context_expr->return_type.id != TypeId::JSONB ||
+      je.path_expr->return_type.id != TypeId::JSONPATH ||
+      je.on_error == JsonBehaviorKind::TRUE_VAL) {
+    return std::nullopt;
+  }
+
+  const ColumnStats* cs = nullptr;
+  const auto* col_ref =
+      UnwrapCastColumnRefT<typename ET::Expr>(je.context_expr.get());
+  if (col_ref != nullptr) {
+    typename Traits::Key key{};
+    if (Traits::ExtractKey(*col_ref, &key)) {
+      if (const ColumnStatSource* src = Traits::Find(key, col_sources);
+          src != nullptr && src->col_stats != nullptr) {
+        cs = src->col_stats.get();
+      }
+    }
+  }
+
+  const double non_null =
+      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
+  const JsonbColumnStats* js =
+      (cs != nullptr && cs->jsonb_stats.has_value() &&
+       cs->jsonb_stats->sampled_docs > 0u)
+          ? &(*cs->jsonb_stats)
+          : nullptr;
+
+  auto path_val =
+      ResolveJsonbRhsValueT(je.path_expr.get(), sel_cfg.sample_params);
+
+  // Assemble statically-resolvable `PASSING` arguments into a JSONB `vars`
+  // object so `ExtractJsonPathCboProbes` can score `$var` equality predicates
+  // against `JsonbColumnStats::top_path_vals`.
+  std::optional<Value> vars_val;
+  if (!je.passing.empty()) {
+    std::vector<std::pair<std::string, std::string>> owned;
+    owned.reserve(je.passing.size());
+    const TimeZoneSpec* utc = UtcTimeZone().get();
+    bool all_resolved = true;
+    for (const auto& p : je.passing) {
+      auto pv = ResolveConstantOrSampleParam(p.expr.get(), sel_cfg.sample_params);
+      if (!pv.has_value()) {
+        all_resolved = false;
+        break;
+      }
+      if (pv->IsNull()) {
+        auto nb = jsonb::ValueToJsonbBinary(Value::Null(), utc);
+        if (!nb.ok()) {
+          all_resolved = false;
+          break;
+        }
+        owned.emplace_back(p.name, std::move(nb).value());
+      } else {
+        auto vb = sql_json::CoerceJsonInputToBinary(*pv, p.format, false, false,
+                                                    utc);
+        if (!vb.ok()) {
+          all_resolved = false;
+          break;
+        }
+        owned.emplace_back(p.name, std::move(vb).value());
+      }
+    }
+    if (all_resolved) {
+      std::vector<std::pair<std::string_view, std::string_view>> views;
+      views.reserve(owned.size());
+      for (const auto& [k, v] : owned) {
+        views.emplace_back(k, v);
+      }
+      auto obj = jsonb::BuildBinaryJsonbObject(views, false);
+      if (obj.ok()) {
+        vars_val = Value::MakeJsonb(std::move(obj).value());
+      }
+    }
+  }
+
+  return EstimateJsonPathPredicateSelectivity(
+      js, non_null, /*is_match=*/false, path_val, vars_val, std::nullopt);
+}
+
 }  // namespace
 
 std::optional<double> TryEstimateJsonbOpSelectivity(
@@ -694,6 +782,27 @@ std::optional<double> TryEstimateJsonbFuncSelectivity(
     SelectivityConfig sel_cfg) {
   return TryEstimateJsonbFuncSelectivityT<LogicalColLookup>(sf, sources,
                                                             sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonExprSelectivity(
+    const BoundJsonExpr& je, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg) {
+  return TryEstimateJsonExprSelectivityT<PhysicalColLookup>(je, sources,
+                                                            sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonExprSelectivity(
+    const PhysicalJsonExpr& je, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg) {
+  return TryEstimateJsonExprSelectivityT<PhysicalExprColLookup>(je, sources,
+                                                                sel_cfg);
+}
+
+std::optional<double> TryEstimateJsonExprSelectivity(
+    const BoundJsonExpr& je, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg) {
+  return TryEstimateJsonExprSelectivityT<LogicalColLookup>(je, sources,
+                                                           sel_cfg);
 }
 
 }  // namespace rocksql::optimizer_detail
