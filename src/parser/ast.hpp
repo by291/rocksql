@@ -95,15 +95,26 @@ enum class ExprKind {
   FUNC_CALL,
   GROUPING_FUNC,
   SUBQUERY,
-  DEFAULT_VALUE
+  DEFAULT_VALUE,
+  JSON_QUERY,
+  JSON_OBJECT,
+  JSON_ARRAY,
+  JSON_PARSE,
+  JSON_SCALAR,
+  JSON_SERIALIZE,
+  JSON_IS_PREDICATE,
+  JSON_OBJECTAGG,
+  JSON_ARRAYAGG
 };
 
-// Supported expression subquery forms parsed from PostgreSQL `SubLink`.
+// Supported expression subquery forms parsed from PostgreSQL `SubLink` or
+// SQL/JSON `JSON_ARRAY(SELECT ...)`.
 enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
   SCALAR,
   ARRAY,
+  JSON_ARRAY,
   ANY_SUBQUERY,
   ALL_SUBQUERY
 };
@@ -172,6 +183,16 @@ struct Expr {
   Expr& operator=(const Expr&) = delete;
   Expr(Expr&&) = delete;
   Expr& operator=(Expr&&) = delete;
+};
+
+// Single `ORDER BY` sort specification (shared by `SELECT ... ORDER BY`,
+// window `OVER (ORDER BY ...)`, and per-aggregate `ORDER BY`).
+// `nulls_first == std::nullopt` indicates PostgreSQL default (`DESC -> true`,
+// `ASC -> false`).
+struct OrderByItem {
+  std::unique_ptr<Expr> expr;
+  bool is_desc = false;
+  std::optional<bool> nulls_first;
 };
 
 // Scalar constant literal (`NULL`, boolean, integer, float, or string).
@@ -404,6 +425,7 @@ struct FuncCallExpr : Expr {
   std::vector<std::string> arg_names;
   bool agg_star = false;
   bool agg_distinct = false;
+  std::vector<OrderByItem> agg_order;
   std::unique_ptr<Expr> agg_filter;
   std::unique_ptr<WindowDef> over;
   // True strictly when synthesized by Parser from SQL syntax (`ARRAY[...]`,
@@ -417,7 +439,8 @@ struct FuncCallExpr : Expr {
                std::unique_ptr<Expr> filter = nullptr,
                std::unique_ptr<WindowDef> window_over = nullptr,
                std::vector<std::string> named_args = {},
-               bool internal_op = false);
+               bool internal_op = false,
+               std::vector<OrderByItem> order_by = {});
   ~FuncCallExpr() override;
 };
 
@@ -431,7 +454,8 @@ struct GroupingFuncExpr : Expr {
 };
 
 // Unbound expression subquery (`EXISTS (SELECT ...)`, `test IN (SELECT ...)`,
-// `test <op> ANY|ALL (SELECT ...)`, scalar `(SELECT ...)`, or `ARRAY(...)`).
+// `test <op> ANY|ALL (SELECT ...)`, scalar `(SELECT ...)`, `ARRAY(...)`, or
+// `JSON_ARRAY(SELECT ...)`).
 // `test_expr` is non-null for `IN_SUBQUERY`, `ANY_SUBQUERY`, and `ALL_SUBQUERY`;
 // `compare_op` specifies the quantified comparison operator (default `EQ`).
 struct SubqueryExpr : Expr {
@@ -439,6 +463,12 @@ struct SubqueryExpr : Expr {
   std::unique_ptr<Expr> test_expr;
   std::unique_ptr<SelectStmt> subquery;
   BinaryOp compare_op = BinaryOp::EQ;
+
+  // Additional options populated only when `sub_kind == SubqueryKind::JSON_ARRAY`.
+  bool json_absent_on_null = true;
+  JsonFormatKind json_elem_format = JsonFormatKind::DEFAULT;
+  std::optional<TypeRef> json_returning_type;
+  JsonFormatKind json_returning_format = JsonFormatKind::DEFAULT;
 
   SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
                std::unique_ptr<SelectStmt> sub, BinaryOp cmp_op = BinaryOp::EQ);
@@ -449,6 +479,148 @@ struct SubqueryExpr : Expr {
 // ONLY inside `INSERT ... VALUES (...)` cells and `UPDATE ... SET col = DEFAULT`).
 struct DefaultExpr : Expr {
   DefaultExpr() noexcept : Expr(ExprKind::DEFAULT_VALUE) {}
+};
+
+// -----------------------------------------------------------------------------
+// Standard SQL/JSON Expression AST Nodes (PostgreSQL 17/18)
+// -----------------------------------------------------------------------------
+
+// Single `PASSING <expr> [FORMAT JSON] AS <name>` argument.
+struct JsonPassingArg {
+  std::string name;
+  std::unique_ptr<Expr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+};
+
+// `ON EMPTY` / `ON ERROR` behavior clause (`NULL`, `ERROR`, `EMPTY ARRAY`,
+// `EMPTY OBJECT`, `TRUE`, `FALSE`, `UNKNOWN`, or `DEFAULT <expr>`).
+struct JsonBehaviorClause {
+  JsonBehaviorKind kind = JsonBehaviorKind::UNSPEC;
+  std::unique_ptr<Expr> default_expr;
+};
+
+// Unbound SQL/JSON query expression (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`).
+struct JsonQueryExpr : Expr {
+  JsonQueryOp op = JsonQueryOp::VALUE;
+  std::unique_ptr<Expr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::unique_ptr<Expr> path_expr;
+  std::vector<JsonPassingArg> passing;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+  JsonWrapperKind wrapper = JsonWrapperKind::UNSPEC;
+  JsonQuotesKind quotes = JsonQuotesKind::UNSPEC;
+  JsonBehaviorClause on_empty;
+  JsonBehaviorClause on_error;
+
+  JsonQueryExpr() noexcept : Expr(ExprKind::JSON_QUERY) {}
+};
+
+// Single `key : value [FORMAT JSON]` entry in `JSON_OBJECT(...)`.
+struct JsonKeyValueItem {
+  std::unique_ptr<Expr> key_expr;
+  std::unique_ptr<Expr> val_expr;
+  JsonFormatKind val_format = JsonFormatKind::DEFAULT;
+};
+
+// Unbound `JSON_OBJECT([k: v, ...] [NULL|ABSENT ON NULL] [WITH|WITHOUT UNIQUE]
+// [RETURNING ...])`.
+struct JsonObjectExpr : Expr {
+  std::vector<JsonKeyValueItem> pairs;
+  bool absent_on_null = false;
+  bool unique_keys = false;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+
+  JsonObjectExpr() noexcept : Expr(ExprKind::JSON_OBJECT) {}
+};
+
+// Single `expr [FORMAT JSON]` element in `JSON_ARRAY(...)`.
+struct JsonArrayElem {
+  std::unique_ptr<Expr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+};
+
+// Unbound `JSON_ARRAY([v1, v2, ...] [ABSENT|NULL ON NULL] [RETURNING ...])`.
+struct JsonArrayExpr : Expr {
+  std::vector<JsonArrayElem> elems;
+  bool absent_on_null = true;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+
+  JsonArrayExpr() noexcept : Expr(ExprKind::JSON_ARRAY) {}
+};
+
+// Unbound `JSON(expr [FORMAT JSON] [WITH|WITHOUT UNIQUE KEYS])`.
+struct JsonParseExpr : Expr {
+  std::unique_ptr<Expr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  bool unique_keys = false;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+
+  JsonParseExpr() noexcept : Expr(ExprKind::JSON_PARSE) {}
+};
+
+// Unbound `JSON_SCALAR(expr)`.
+struct JsonScalarExpr : Expr {
+  std::unique_ptr<Expr> expr;
+
+  explicit JsonScalarExpr(std::unique_ptr<Expr> arg) noexcept
+      : Expr(ExprKind::JSON_SCALAR), expr(std::move(arg)) {}
+};
+
+// Unbound `JSON_SERIALIZE(expr [FORMAT JSON] [RETURNING text|bytea])`.
+struct JsonSerializeExpr : Expr {
+  std::unique_ptr<Expr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  std::optional<TypeRef> returning_type;
+
+  JsonSerializeExpr() noexcept : Expr(ExprKind::JSON_SERIALIZE) {}
+};
+
+// Unbound `expr IS JSON [VALUE|ARRAY|OBJECT|SCALAR] [WITH|WITHOUT UNIQUE KEYS]`.
+// Preserved as a first-class AST node so `ast::FormatExpr` deparses `CHECK` /
+// partial index predicates back to canonical PostgreSQL SQL syntax.
+struct JsonIsPredicateExpr : Expr {
+  std::unique_ptr<Expr> expr;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  int32_t item_type = 0;  // Matches `jsonb::JsonItemType` (0..3)
+  bool unique_keys = false;
+
+  JsonIsPredicateExpr() noexcept : Expr(ExprKind::JSON_IS_PREDICATE) {}
+};
+
+// Unbound `JSON_OBJECTAGG(k: v [FORMAT JSON] [ORDER BY ...] [NULL|ABSENT ON NULL]
+// [WITH|WITHOUT UNIQUE KEYS] [RETURNING ...]) [FILTER (WHERE ...)]`.
+struct JsonObjectAggExpr : Expr {
+  std::unique_ptr<Expr> key_expr;
+  std::unique_ptr<Expr> val_expr;
+  JsonFormatKind val_format = JsonFormatKind::DEFAULT;
+  bool absent_on_null = false;
+  bool unique_keys = false;
+  std::vector<OrderByItem> agg_order;
+  std::unique_ptr<Expr> agg_filter;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+
+  JsonObjectAggExpr();
+  ~JsonObjectAggExpr() override;
+};
+
+// Unbound `JSON_ARRAYAGG(v [FORMAT JSON] [ORDER BY ...] [ABSENT|NULL ON NULL]
+// [RETURNING ...]) [FILTER (WHERE ...)]`.
+struct JsonArrayAggExpr : Expr {
+  std::unique_ptr<Expr> arg_expr;
+  JsonFormatKind arg_format = JsonFormatKind::DEFAULT;
+  bool absent_on_null = true;
+  std::vector<OrderByItem> agg_order;
+  std::unique_ptr<Expr> agg_filter;
+  std::optional<TypeRef> returning_type;
+  JsonFormatKind returning_format = JsonFormatKind::DEFAULT;
+
+  JsonArrayAggExpr();
+  ~JsonArrayAggExpr() override;
 };
 
 // Formats an unbound `ast::Expr` into canonical, unambiguously parenthesized
@@ -898,15 +1070,6 @@ struct CteDef {
   CteDef& operator=(CteDef&&) noexcept;
 };
 
-// Single `ORDER BY` sort specification.
-// `nulls_first == std::nullopt` indicates PostgreSQL default (`DESC -> true`,
-// `ASC -> false`).
-struct OrderByItem {
-  std::unique_ptr<Expr> expr;
-  bool is_desc = false;
-  std::optional<bool> nulls_first;
-};
-
 // Single start or end boundary of a window frame.
 struct WindowFrameBound {
   WindowFrameBoundKind kind = WindowFrameBoundKind::UNBOUNDED_PRECEDING;
@@ -1008,18 +1171,26 @@ inline FuncCallExpr::FuncCallExpr(std::string name,
                                   std::unique_ptr<Expr> filter,
                                   std::unique_ptr<WindowDef> window_over,
                                   std::vector<std::string> named_args,
-                                  bool internal_op)
+                                  bool internal_op,
+                                  std::vector<OrderByItem> order_by)
     : Expr(ExprKind::FUNC_CALL),
       func_name(std::move(name)),
       args(std::move(arguments)),
       arg_names(std::move(named_args)),
       agg_star(is_agg_star),
       agg_distinct(is_agg_distinct),
+      agg_order(std::move(order_by)),
       agg_filter(std::move(filter)),
       over(std::move(window_over)),
       is_internal_op(internal_op) {}
 
 inline FuncCallExpr::~FuncCallExpr() = default;
+
+inline JsonObjectAggExpr::JsonObjectAggExpr() : Expr(ExprKind::JSON_OBJECTAGG) {}
+inline JsonObjectAggExpr::~JsonObjectAggExpr() = default;
+
+inline JsonArrayAggExpr::JsonArrayAggExpr() : Expr(ExprKind::JSON_ARRAYAGG) {}
+inline JsonArrayAggExpr::~JsonArrayAggExpr() = default;
 
 inline CteDef::CteDef() noexcept = default;
 

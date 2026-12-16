@@ -982,31 +982,12 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
 
   // Order expressions (`ORDER BY ...`).
   const auto order_nodes = PbNodes(wd.order_clause, wd.n_order_clause);
-  out.order_by.reserve(order_nodes.size());
-  for (const PgQuery__Node* o_node : order_nodes) {
-    if (o_node == nullptr ||
-        o_node->node_case != PG_QUERY__NODE__NODE_SORT_BY ||
-        o_node->sort_by == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Parser: WindowDef order_clause expected SortBy");
+  if (!order_nodes.empty()) {
+    auto ord_res = ParseSortByList(order_nodes, "window");
+    if (!ord_res.ok()) {
+      return ord_res.status();
     }
-    const PgQuery__SortBy& sb = *o_node->sort_by;
-    if (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) {
-      return Unsupported("ORDER BY ... USING operator in window");
-    }
-    auto expr_res = ParseExpr(sb.node);
-    if (!expr_res.ok())
-      return expr_res.status();
-
-    ast::OrderByItem item;
-    item.expr = std::move(expr_res.value());
-    item.is_desc = (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC);
-    if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) {
-      item.nulls_first = true;
-    } else if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) {
-      item.nulls_first = false;
-    }
-    out.order_by.push_back(std::move(item));
+    out.order_by = std::move(ord_res.value());
   }
 
   // Frame options (`ROWS` / `RANGE` / `GROUPS`, bounds, and `EXCLUDE`).
@@ -1076,6 +1057,57 @@ Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
   return out;
 }
 
+Result<std::vector<ast::OrderByItem>> ParseSortByList(
+    std::span<PgQuery__Node* const> nodes, std::string_view context_label) {
+  std::vector<ast::OrderByItem> out;
+  out.reserve(nodes.size());
+
+  for (const PgQuery__Node* o_node : nodes) {
+    if (o_node == nullptr ||
+        o_node->node_case != PG_QUERY__NODE__NODE_SORT_BY ||
+        o_node->sort_by == nullptr) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "Parser: {} ORDER BY expected SortBy node",
+                            context_label);
+    }
+    const PgQuery__SortBy& sb = *o_node->sort_by;
+    if (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) {
+      return Unsupported(
+          fmt::format("ORDER BY ... USING operator in {}", context_label));
+    }
+    auto expr_res = ParseExpr(sb.node);
+    if (!expr_res.ok()) {
+      return expr_res.status();
+    }
+
+    ast::OrderByItem item;
+    item.expr = std::move(expr_res.value());
+    item.is_desc = (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC);
+    if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) {
+      item.nulls_first = true;
+    } else if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) {
+      item.nulls_first = false;
+    }
+    out.push_back(std::move(item));
+  }
+
+  return out;
+}
+
+std::vector<ast::OrderByItem> CloneOrderByList(
+    const std::vector<ast::OrderByItem>& src) {
+  std::vector<ast::OrderByItem> out;
+  out.reserve(src.size());
+  for (const auto& ob : src) {
+    out.push_back(ast::OrderByItem{
+        ob.expr ? CloneExpr(*ob.expr) : nullptr,
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+  return out;
+}
+
 namespace {
 
 ast::WindowDef CloneWindowDef(const ast::WindowDef& wd) {
@@ -1086,14 +1118,7 @@ ast::WindowDef CloneWindowDef(const ast::WindowDef& wd) {
   for (const auto& p : wd.partition_by) {
     copy.partition_by.push_back(p ? CloneExpr(*p) : nullptr);
   }
-  copy.order_by.reserve(wd.order_by.size());
-  for (const auto& ob : wd.order_by) {
-    copy.order_by.push_back(ast::OrderByItem{
-        ob.expr ? CloneExpr(*ob.expr) : nullptr,
-        ob.is_desc,
-        ob.nulls_first,
-    });
-  }
+  copy.order_by = CloneOrderByList(wd.order_by);
   if (wd.frame.has_value()) {
     ast::WindowFrame f;
     f.mode = wd.frame->mode;
@@ -1111,11 +1136,9 @@ ast::WindowDef CloneWindowDef(const ast::WindowDef& wd) {
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
-  // Reject unsupported aggregate modifiers (`ORDER BY` inside agg, `WITHIN
-  // GROUP`, `VARIADIC`) cleanly with SQLSTATE `0A000`.
-  if (!PbNodes(fc.agg_order, fc.n_agg_order).empty()) {
-    return Unsupported("ORDER BY in function call");
-  }
+  // Reject unsupported aggregate modifiers (`WITHIN GROUP`, `VARIADIC`)
+  // cleanly with SQLSTATE `0A000`. Per-aggregate `ORDER BY` is parsed below
+  // and validated by `Binder`.
   if (fc.agg_within_group)
     return Unsupported("WITHIN GROUP in function call");
   if (fc.func_variadic)
@@ -1196,6 +1219,16 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
     }
   }
 
+  std::vector<ast::OrderByItem> agg_order;
+  const auto order_nodes = PbNodes(fc.agg_order, fc.n_agg_order);
+  if (!order_nodes.empty()) {
+    auto ord_res = ParseSortByList(order_nodes, "aggregate");
+    if (!ord_res.ok()) {
+      return ord_res.status();
+    }
+    agg_order = std::move(ord_res.value());
+  }
+
   std::unique_ptr<ast::Expr> agg_filter;
   if (fc.agg_filter != nullptr) {
     auto f_res = ParseExpr(fc.agg_filter);
@@ -1214,7 +1247,8 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 
   return std::make_unique<ast::FuncCallExpr>(
       func_name, std::move(args), fc.agg_star != 0, fc.agg_distinct != 0,
-      std::move(agg_filter), std::move(over), std::move(arg_names));
+      std::move(agg_filter), std::move(over), std::move(arg_names),
+      /*internal_op=*/false, std::move(agg_order));
 }
 
 // -----------------------------------------------------------------------------
@@ -2109,7 +2143,7 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
           e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr,
           e.over ? std::make_unique<ast::WindowDef>(CloneWindowDef(*e.over))
                  : nullptr,
-          e.arg_names, e.is_internal_op);
+          e.arg_names, e.is_internal_op, CloneOrderByList(e.agg_order));
     }
     case ast::ExprKind::GROUPING_FUNC: {
       const auto& e = static_cast<const ast::GroupingFuncExpr&>(expr);
@@ -2122,12 +2156,27 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     }
     case ast::ExprKind::SUBQUERY: {
       const auto& e = static_cast<const ast::SubqueryExpr&>(expr);
-      return std::make_unique<ast::SubqueryExpr>(
+      auto out = std::make_unique<ast::SubqueryExpr>(
           e.sub_kind, e.test_expr ? CloneExpr(*e.test_expr) : nullptr,
           e.subquery ? CloneSelectStmt(*e.subquery) : nullptr, e.compare_op);
+      out->json_absent_on_null = e.json_absent_on_null;
+      out->json_elem_format = e.json_elem_format;
+      out->json_returning_type = e.json_returning_type;
+      out->json_returning_format = e.json_returning_format;
+      return out;
     }
     case ast::ExprKind::DEFAULT_VALUE:
       return std::make_unique<ast::DefaultExpr>();
+    case ast::ExprKind::JSON_QUERY:
+    case ast::ExprKind::JSON_OBJECT:
+    case ast::ExprKind::JSON_ARRAY:
+    case ast::ExprKind::JSON_PARSE:
+    case ast::ExprKind::JSON_SCALAR:
+    case ast::ExprKind::JSON_SERIALIZE:
+    case ast::ExprKind::JSON_IS_PREDICATE:
+    case ast::ExprKind::JSON_OBJECTAGG:
+    case ast::ExprKind::JSON_ARRAYAGG:
+      return CloneJsonExpr(expr);
   }
   return nullptr;
 }
@@ -2135,57 +2184,6 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
 // -----------------------------------------------------------------------------
 // Expression Dispatch Entry Point (`PgQuery__Node` -> `ast::Expr`)
 // -----------------------------------------------------------------------------
-
-// Lowers PostgreSQL 16+ `expr IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR]
-// [WITH|WITHOUT UNIQUE KEYS]` to internal `__is_json(expr, item_type, unique)`.
-Result<std::unique_ptr<ast::Expr>> ParseJsonIsPredicate(
-    const PgQuery__JsonIsPredicate& pred) {
-  if (pred.expr == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: JsonIsPredicate missing expr");
-  }
-
-  if (pred.format != nullptr &&
-      pred.format->encoding !=
-          PG_QUERY__JSON_ENCODING__JSON_ENCODING_UNDEFINED &&
-      pred.format->encoding != PG_QUERY__JSON_ENCODING__JS_ENC_DEFAULT &&
-      pred.format->encoding != PG_QUERY__JSON_ENCODING__JS_ENC_UTF8) {
-    return Unsupported("non-UTF8 JSON encoding in IS JSON");
-  }
-
-  auto inner = ParseExpr(pred.expr);
-  if (!inner.ok()) {
-    return inner.status();
-  }
-
-  int32_t item_type = 0;  // JsonItemType::kValue
-  switch (pred.item_type) {
-    case PG_QUERY__JSON_VALUE_TYPE__JSON_VALUE_TYPE_UNDEFINED:
-    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_ANY:
-      item_type = 0;
-      break;
-    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_ARRAY:
-      item_type = 1;
-      break;
-    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_OBJECT:
-      item_type = 2;
-      break;
-    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_SCALAR:
-      item_type = 3;
-      break;
-    default:
-      return Unsupported("unknown IS JSON item type");
-  }
-
-  std::vector<std::unique_ptr<ast::Expr>> args;
-  args.reserve(3);
-  args.push_back(std::move(inner.value()));
-  args.push_back(
-      std::make_unique<ast::LiteralExpr>(Value::MakeInt4(item_type)));
-  args.push_back(std::make_unique<ast::LiteralExpr>(
-      Value::MakeBool(pred.unique_keys != 0)));
-  return MakeInternalFuncCall("__is_json", std::move(args));
-}
 
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
   if (node == nullptr) {
@@ -2306,10 +2304,56 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
     case PG_QUERY__NODE__NODE_SET_TO_DEFAULT:
       return std::make_unique<ast::DefaultExpr>();
 
+    case PG_QUERY__NODE__NODE_JSON_FUNC_EXPR:
+      if (node->json_func_expr == nullptr)
+        break;
+      return ParseJsonFuncExpr(*node->json_func_expr);
+
+    case PG_QUERY__NODE__NODE_JSON_OBJECT_CONSTRUCTOR:
+      if (node->json_object_constructor == nullptr)
+        break;
+      return ParseJsonObjectConstructor(*node->json_object_constructor);
+
+    case PG_QUERY__NODE__NODE_JSON_ARRAY_CONSTRUCTOR:
+      if (node->json_array_constructor == nullptr)
+        break;
+      return ParseJsonArrayConstructor(*node->json_array_constructor);
+
+    case PG_QUERY__NODE__NODE_JSON_ARRAY_QUERY_CONSTRUCTOR:
+      if (node->json_array_query_constructor == nullptr)
+        break;
+      return ParseJsonArrayQueryConstructor(
+          *node->json_array_query_constructor);
+
+    case PG_QUERY__NODE__NODE_JSON_PARSE_EXPR:
+      if (node->json_parse_expr == nullptr)
+        break;
+      return ParseJsonParseExpr(*node->json_parse_expr);
+
+    case PG_QUERY__NODE__NODE_JSON_SCALAR_EXPR:
+      if (node->json_scalar_expr == nullptr)
+        break;
+      return ParseJsonScalarExpr(*node->json_scalar_expr);
+
+    case PG_QUERY__NODE__NODE_JSON_SERIALIZE_EXPR:
+      if (node->json_serialize_expr == nullptr)
+        break;
+      return ParseJsonSerializeExpr(*node->json_serialize_expr);
+
     case PG_QUERY__NODE__NODE_JSON_IS_PREDICATE:
       if (node->json_is_predicate == nullptr)
         break;
       return ParseJsonIsPredicate(*node->json_is_predicate);
+
+    case PG_QUERY__NODE__NODE_JSON_OBJECT_AGG:
+      if (node->json_object_agg == nullptr)
+        break;
+      return ParseJsonObjectAgg(*node->json_object_agg);
+
+    case PG_QUERY__NODE__NODE_JSON_ARRAY_AGG:
+      if (node->json_array_agg == nullptr)
+        break;
+      return ParseJsonArrayAgg(*node->json_array_agg);
 
     default:
       return Unsupported(

@@ -65,6 +65,25 @@ bool ForEachChildExprImpl(ExprRef& expr, Fn& fn) {
       std::conditional_t<kIsConst, const GroupingFuncExpr, GroupingFuncExpr>;
   using SubqueryT =
       std::conditional_t<kIsConst, const SubqueryExpr, SubqueryExpr>;
+  using JsonQueryT =
+      std::conditional_t<kIsConst, const JsonQueryExpr, JsonQueryExpr>;
+  using JsonObjectT =
+      std::conditional_t<kIsConst, const JsonObjectExpr, JsonObjectExpr>;
+  using JsonArrayT =
+      std::conditional_t<kIsConst, const JsonArrayExpr, JsonArrayExpr>;
+  using JsonParseT =
+      std::conditional_t<kIsConst, const JsonParseExpr, JsonParseExpr>;
+  using JsonScalarT =
+      std::conditional_t<kIsConst, const JsonScalarExpr, JsonScalarExpr>;
+  using JsonSerializeT =
+      std::conditional_t<kIsConst, const JsonSerializeExpr, JsonSerializeExpr>;
+  using JsonIsPredT =
+      std::conditional_t<kIsConst, const JsonIsPredicateExpr,
+                         JsonIsPredicateExpr>;
+  using JsonObjectAggT =
+      std::conditional_t<kIsConst, const JsonObjectAggExpr, JsonObjectAggExpr>;
+  using JsonArrayAggT =
+      std::conditional_t<kIsConst, const JsonArrayAggExpr, JsonArrayAggExpr>;
 
   switch (expr.kind) {
     case ExprKind::LITERAL:
@@ -130,6 +149,11 @@ bool ForEachChildExprImpl(ExprRef& expr, Fn& fn) {
           return false;
         }
       }
+      for (const auto& ob : fc.agg_order) {
+        if (!InvokeChild(ob.expr.get(), fn)) {
+          return false;
+        }
+      }
       if (!InvokeChild(fc.agg_filter.get(), fn)) {
         return false;
       }
@@ -166,6 +190,81 @@ bool ForEachChildExprImpl(ExprRef& expr, Fn& fn) {
 
     case ExprKind::SUBQUERY:
       return InvokeChild(static_cast<SubqueryT&>(expr).test_expr.get(), fn);
+
+    case ExprKind::JSON_QUERY: {
+      auto& jq = static_cast<JsonQueryT&>(expr);
+      if (!InvokeChild(jq.context_expr.get(), fn) ||
+          !InvokeChild(jq.path_expr.get(), fn)) {
+        return false;
+      }
+      for (const auto& p : jq.passing) {
+        if (!InvokeChild(p.expr.get(), fn)) {
+          return false;
+        }
+      }
+      return InvokeChild(jq.on_empty.default_expr.get(), fn) &&
+             InvokeChild(jq.on_error.default_expr.get(), fn);
+    }
+
+    case ExprKind::JSON_OBJECT: {
+      auto& jo = static_cast<JsonObjectT&>(expr);
+      for (const auto& kv : jo.pairs) {
+        if (!InvokeChild(kv.key_expr.get(), fn) ||
+            !InvokeChild(kv.val_expr.get(), fn)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case ExprKind::JSON_ARRAY: {
+      auto& ja = static_cast<JsonArrayT&>(expr);
+      for (const auto& el : ja.elems) {
+        if (!InvokeChild(el.expr.get(), fn)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case ExprKind::JSON_PARSE:
+      return InvokeChild(static_cast<JsonParseT&>(expr).expr.get(), fn);
+
+    case ExprKind::JSON_SCALAR:
+      return InvokeChild(static_cast<JsonScalarT&>(expr).expr.get(), fn);
+
+    case ExprKind::JSON_SERIALIZE:
+      return InvokeChild(static_cast<JsonSerializeT&>(expr).expr.get(), fn);
+
+    case ExprKind::JSON_IS_PREDICATE:
+      return InvokeChild(static_cast<JsonIsPredT&>(expr).expr.get(), fn);
+
+    case ExprKind::JSON_OBJECTAGG: {
+      auto& oa = static_cast<JsonObjectAggT&>(expr);
+      if (!InvokeChild(oa.key_expr.get(), fn) ||
+          !InvokeChild(oa.val_expr.get(), fn)) {
+        return false;
+      }
+      for (const auto& ob : oa.agg_order) {
+        if (!InvokeChild(ob.expr.get(), fn)) {
+          return false;
+        }
+      }
+      return InvokeChild(oa.agg_filter.get(), fn);
+    }
+
+    case ExprKind::JSON_ARRAYAGG: {
+      auto& aa = static_cast<JsonArrayAggT&>(expr);
+      if (!InvokeChild(aa.arg_expr.get(), fn)) {
+        return false;
+      }
+      for (const auto& ob : aa.agg_order) {
+        if (!InvokeChild(ob.expr.get(), fn)) {
+          return false;
+        }
+      }
+      return InvokeChild(aa.agg_filter.get(), fn);
+    }
   }
 
   return true;

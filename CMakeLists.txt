@@ -468,6 +468,7 @@ add_library(rocksql_frontend STATIC
   src/parser/parse_ddl.cpp
   src/parser/parse_dml.cpp
   src/parser/parse_expr.cpp
+  src/parser/parse_json.cpp
   src/parser/parse_stmt.cpp
   src/parser/parse_utility.cpp
   # binder
@@ -737,6 +738,7 @@ if(BUILD_TESTING)
     tests/unit/streaming_pipeline_test.cpp
     tests/unit/window_parser_props_test.cpp
     tests/unit/expr_immutability_and_implication_test.cpp
+    tests/unit/sql_json_parser_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

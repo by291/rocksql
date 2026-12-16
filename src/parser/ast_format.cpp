@@ -244,6 +244,82 @@ std::string FormatLogicalTypeSql(const LogicalType& t) {
   return "text";
 }
 
+std::string FormatTypeRefSql(const TypeRef& ref) {
+  if (ref.IsResolved()) {
+    return FormatLogicalTypeSql(*ref.resolved);
+  }
+  std::string type_sql;
+  if (!ref.schema_name.empty()) {
+    type_sql += FormatSqlIdentifier(ref.schema_name) + ".";
+  }
+  type_sql += FormatSqlIdentifier(ref.type_name);
+  for (uint8_t d = 0; d < ref.array_dims; ++d) {
+    type_sql += "[]";
+  }
+  return type_sql;
+}
+
+std::string FormatOrderByClause(const std::vector<OrderByItem>& order_by) {
+  std::string out = "ORDER BY ";
+  for (size_t i = 0; i < order_by.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += order_by[i].expr ? FormatExpr(*order_by[i].expr) : "NULL";
+    out += order_by[i].is_desc ? " DESC" : " ASC";
+    if (order_by[i].nulls_first.has_value()) {
+      out += *order_by[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+    }
+  }
+  return out;
+}
+
+std::string FormatJsonFormatClause(JsonFormatKind fmt) {
+  switch (fmt) {
+    case JsonFormatKind::JSON:
+      return " FORMAT JSON";
+    case JsonFormatKind::DEFAULT:
+      return "";
+  }
+  return "";
+}
+
+std::string FormatJsonReturningClause(const std::optional<TypeRef>& ret_type,
+                                      JsonFormatKind ret_fmt) {
+  if (!ret_type.has_value()) {
+    return "";
+  }
+  return " RETURNING " + FormatTypeRefSql(*ret_type) +
+         FormatJsonFormatClause(ret_fmt);
+}
+
+std::string FormatJsonBehaviorClause(const JsonBehaviorClause& beh,
+                                     std::string_view suffix) {
+  switch (beh.kind) {
+    case JsonBehaviorKind::UNSPEC:
+      return "";
+    case JsonBehaviorKind::NULL_VAL:
+      return " NULL " + std::string(suffix);
+    case JsonBehaviorKind::ERROR_VAL:
+      return " ERROR " + std::string(suffix);
+    case JsonBehaviorKind::EMPTY_ARRAY:
+      return " EMPTY ARRAY " + std::string(suffix);
+    case JsonBehaviorKind::EMPTY_OBJECT:
+      return " EMPTY OBJECT " + std::string(suffix);
+    case JsonBehaviorKind::TRUE_VAL:
+      return " TRUE " + std::string(suffix);
+    case JsonBehaviorKind::FALSE_VAL:
+      return " FALSE " + std::string(suffix);
+    case JsonBehaviorKind::UNKNOWN_VAL:
+      return " UNKNOWN " + std::string(suffix);
+    case JsonBehaviorKind::DEFAULT_EXPR:
+      return " DEFAULT " +
+             (beh.default_expr ? FormatExpr(*beh.default_expr) : "NULL") + " " +
+             std::string(suffix);
+  }
+  return "";
+}
+
 std::string FormatLiteralValue(const Value& val) {
   if (val.IsNull()) {
     if (val.Type().id == TypeId::SQL_NULL || val.Type().id == TypeId::INVALID) {
@@ -522,19 +598,7 @@ std::string FormatExpr(const Expr& expr) {
       if (e.is_regtype) {
         return "(" + inner + ")::regtype";
       }
-      std::string type_sql;
-      if (e.type_ref.IsResolved()) {
-        type_sql = FormatLogicalTypeSql(*e.type_ref.resolved);
-      } else {
-        if (!e.type_ref.schema_name.empty()) {
-          type_sql += FormatSqlIdentifier(e.type_ref.schema_name) + ".";
-        }
-        type_sql += FormatSqlIdentifier(e.type_ref.type_name);
-        for (uint8_t d = 0; d < e.type_ref.array_dims; ++d) {
-          type_sql += "[]";
-        }
-      }
-      return "CAST(" + inner + " AS " + type_sql + ")";
+      return "CAST(" + inner + " AS " + FormatTypeRefSql(e.type_ref) + ")";
     }
 
     case ExprKind::STAR: {
@@ -714,6 +778,12 @@ std::string FormatExpr(const Expr& expr) {
           }
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }
+        if (!e.agg_order.empty()) {
+          if (!e.args.empty()) {
+            out += ' ';
+          }
+          out += FormatOrderByClause(e.agg_order);
+        }
       }
       out += ')';
       if (e.agg_filter != nullptr) {
@@ -822,6 +892,200 @@ std::string FormatExpr(const Expr& expr) {
 
     case ExprKind::DEFAULT_VALUE:
       return "DEFAULT";
+
+    case ExprKind::JSON_QUERY: {
+      const auto& e = static_cast<const JsonQueryExpr&>(expr);
+      std::string out;
+      switch (e.op) {
+        case JsonQueryOp::EXISTS:
+          out = "JSON_EXISTS(";
+          break;
+        case JsonQueryOp::VALUE:
+          out = "JSON_VALUE(";
+          break;
+        case JsonQueryOp::QUERY:
+          out = "JSON_QUERY(";
+          break;
+      }
+      out += e.context_expr ? FormatExpr(*e.context_expr) : "NULL";
+      out += FormatJsonFormatClause(e.context_format);
+      out += ", ";
+      out += e.path_expr ? FormatExpr(*e.path_expr) : "''";
+
+      if (!e.passing.empty()) {
+        out += " PASSING ";
+        for (size_t i = 0; i < e.passing.size(); ++i) {
+          if (i > 0) {
+            out += ", ";
+          }
+          out += e.passing[i].expr ? FormatExpr(*e.passing[i].expr) : "NULL";
+          out += FormatJsonFormatClause(e.passing[i].format);
+          out += " AS " + FormatSqlIdentifier(e.passing[i].name);
+        }
+      }
+
+      if (e.op != JsonQueryOp::EXISTS) {
+        out += FormatJsonReturningClause(e.returning_type, e.returning_format);
+      }
+
+      if (e.op == JsonQueryOp::QUERY) {
+        switch (e.wrapper) {
+          case JsonWrapperKind::UNSPEC:
+            break;
+          case JsonWrapperKind::NONE:
+            out += " WITHOUT WRAPPER";
+            break;
+          case JsonWrapperKind::CONDITIONAL:
+            out += " WITH CONDITIONAL WRAPPER";
+            break;
+          case JsonWrapperKind::UNCONDITIONAL:
+            out += " WITH UNCONDITIONAL WRAPPER";
+            break;
+        }
+        switch (e.quotes) {
+          case JsonQuotesKind::UNSPEC:
+            break;
+          case JsonQuotesKind::KEEP:
+            out += " KEEP QUOTES";
+            break;
+          case JsonQuotesKind::OMIT:
+            out += " OMIT QUOTES";
+            break;
+        }
+      }
+
+      out += FormatJsonBehaviorClause(e.on_empty, "ON EMPTY");
+      out += FormatJsonBehaviorClause(e.on_error, "ON ERROR");
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_OBJECT: {
+      const auto& e = static_cast<const JsonObjectExpr&>(expr);
+      std::string out = "JSON_OBJECT(";
+      for (size_t i = 0; i < e.pairs.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += e.pairs[i].key_expr ? FormatExpr(*e.pairs[i].key_expr) : "NULL";
+        out += ": ";
+        out += e.pairs[i].val_expr ? FormatExpr(*e.pairs[i].val_expr) : "NULL";
+        out += FormatJsonFormatClause(e.pairs[i].val_format);
+      }
+      if (!e.pairs.empty()) {
+        out += e.absent_on_null ? " ABSENT ON NULL" : " NULL ON NULL";
+        out += e.unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS";
+      }
+      out += FormatJsonReturningClause(e.returning_type, e.returning_format);
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_ARRAY: {
+      const auto& e = static_cast<const JsonArrayExpr&>(expr);
+      std::string out = "JSON_ARRAY(";
+      for (size_t i = 0; i < e.elems.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += e.elems[i].expr ? FormatExpr(*e.elems[i].expr) : "NULL";
+        out += FormatJsonFormatClause(e.elems[i].format);
+      }
+      if (!e.elems.empty()) {
+        out += e.absent_on_null ? " ABSENT ON NULL" : " NULL ON NULL";
+      }
+      out += FormatJsonReturningClause(e.returning_type, e.returning_format);
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_PARSE: {
+      const auto& e = static_cast<const JsonParseExpr&>(expr);
+      std::string out = "JSON(";
+      out += e.expr ? FormatExpr(*e.expr) : "NULL";
+      out += FormatJsonFormatClause(e.format);
+      out += e.unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS";
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_SCALAR: {
+      const auto& e = static_cast<const JsonScalarExpr&>(expr);
+      return "JSON_SCALAR(" + (e.expr ? FormatExpr(*e.expr) : "NULL") + ")";
+    }
+
+    case ExprKind::JSON_SERIALIZE: {
+      const auto& e = static_cast<const JsonSerializeExpr&>(expr);
+      std::string out = "JSON_SERIALIZE(";
+      out += e.expr ? FormatExpr(*e.expr) : "NULL";
+      out += FormatJsonFormatClause(e.format);
+      if (e.returning_type.has_value()) {
+        out += " RETURNING " + FormatTypeRefSql(*e.returning_type);
+      }
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_IS_PREDICATE: {
+      const auto& e = static_cast<const JsonIsPredicateExpr&>(expr);
+      std::string out = "(";
+      out += e.expr ? FormatExpr(*e.expr) : "NULL";
+      out += FormatJsonFormatClause(e.format);
+      out += " IS JSON";
+      switch (e.item_type) {
+        case 1:
+          out += " ARRAY";
+          break;
+        case 2:
+          out += " OBJECT";
+          break;
+        case 3:
+          out += " SCALAR";
+          break;
+        default:
+          out += " VALUE";
+          break;
+      }
+      if (e.unique_keys) {
+        out += " WITH UNIQUE KEYS";
+      }
+      out += ')';
+      return out;
+    }
+
+    case ExprKind::JSON_OBJECTAGG: {
+      const auto& e = static_cast<const JsonObjectAggExpr&>(expr);
+      std::string out = "JSON_OBJECTAGG(";
+      out += e.key_expr ? FormatExpr(*e.key_expr) : "NULL";
+      out += ": ";
+      out += e.val_expr ? FormatExpr(*e.val_expr) : "NULL";
+      out += FormatJsonFormatClause(e.val_format);
+      out += e.absent_on_null ? " ABSENT ON NULL" : " NULL ON NULL";
+      out += e.unique_keys ? " WITH UNIQUE KEYS" : " WITHOUT UNIQUE KEYS";
+      out += FormatJsonReturningClause(e.returning_type, e.returning_format);
+      out += ')';
+      if (e.agg_filter != nullptr) {
+        out += " FILTER (WHERE " + FormatExpr(*e.agg_filter) + ")";
+      }
+      return out;
+    }
+
+    case ExprKind::JSON_ARRAYAGG: {
+      const auto& e = static_cast<const JsonArrayAggExpr&>(expr);
+      std::string out = "JSON_ARRAYAGG(";
+      out += e.arg_expr ? FormatExpr(*e.arg_expr) : "NULL";
+      out += FormatJsonFormatClause(e.arg_format);
+      if (!e.agg_order.empty()) {
+        out += ' ' + FormatOrderByClause(e.agg_order);
+      }
+      out += e.absent_on_null ? " ABSENT ON NULL" : " NULL ON NULL";
+      out += FormatJsonReturningClause(e.returning_type, e.returning_format);
+      out += ')';
+      if (e.agg_filter != nullptr) {
+        out += " FILTER (WHERE " + FormatExpr(*e.agg_filter) + ")";
+      }
+      return out;
+    }
   }
   return "NULL";
 }

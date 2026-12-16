@@ -532,7 +532,8 @@ Result<FunctionBindResult> ResolveIsJson(const ScalarFunction& /*self*/,
   if (expr_t.id == TypeId::SQL_NULL) {
     expr_act = BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT},
                                                 /*allow_widen=*/false);
-  } else if (expr_t.id != TypeId::TEXT && expr_t.id != TypeId::JSONB) {
+  } else if (expr_t.id != TypeId::TEXT && expr_t.id != TypeId::JSONB &&
+             expr_t.id != TypeId::BYTEA) {
     return Status::Errorf(SqlState::DATATYPE_MISMATCH,
                           "cannot test IS JSON on argument of type {}",
                           expr_t.Name());
@@ -1286,6 +1287,14 @@ Status EvalIsJsonRow(const LogicalType& /*return_type*/,
         break;
     }
     dst->SetBool(out_idx, matched);
+    return Status::Ok();
+  }
+
+  if (arg_vecs[0].type().id == TypeId::BYTEA) {
+    const std::string_view bytes = arg_vecs[0].GetBytea(in_idx);
+    const bool valid = jsonb::ValidateUtf8Bytes(bytes).ok() &&
+                       jsonb::ValidateJsonText(bytes, item_type, unique_keys);
+    dst->SetBool(out_idx, valid);
     return Status::Ok();
   }
 

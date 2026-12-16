@@ -199,10 +199,45 @@ struct PgQualifiedName {
 [[nodiscard]] Result<ast::WindowDef> ParseWindowDef(
     const PgQuery__WindowDef& wd);
 
+// Converts a span of PostgreSQL `SortBy` nodes into `ast::OrderByItem`s
+// (shared by `WindowDef`, `FuncCall::agg_order`, and SQL/JSON aggregates).
+[[nodiscard]] Result<std::vector<ast::OrderByItem>> ParseSortByList(
+    std::span<PgQuery__Node* const> nodes, std::string_view context_label);
+
+// Deep-copies a vector of `ast::OrderByItem`s.
+[[nodiscard]] std::vector<ast::OrderByItem> CloneOrderByList(
+    const std::vector<ast::OrderByItem>& src);
+
 // Converts a `PgQuery__Node` expression into `ast::Expr` via typed `node_case`
 // switch dispatch in `parse_expr.cpp`.
 [[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseExpr(
     const PgQuery__Node* node);
+
+// -----------------------------------------------------------------------------
+// Standard SQL/JSON Expression Parsers & Cloner (defined in parse_json.cpp)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonFuncExpr(
+    const PgQuery__JsonFuncExpr& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonObjectConstructor(
+    const PgQuery__JsonObjectConstructor& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonArrayConstructor(
+    const PgQuery__JsonArrayConstructor& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonArrayQueryConstructor(
+    const PgQuery__JsonArrayQueryConstructor& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonParseExpr(
+    const PgQuery__JsonParseExpr& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonScalarExpr(
+    const PgQuery__JsonScalarExpr& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonSerializeExpr(
+    const PgQuery__JsonSerializeExpr& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonIsPredicate(
+    const PgQuery__JsonIsPredicate& pred);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonObjectAgg(
+    const PgQuery__JsonObjectAgg& node);
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonArrayAgg(
+    const PgQuery__JsonArrayAgg& node);
+[[nodiscard]] std::unique_ptr<ast::Expr> CloneJsonExpr(const ast::Expr& expr);
 
 // Converts a `PgQuery__SelectStmt` into `ast::SelectStmt` via `parse_stmt.cpp`
 // (invoked for top-level `SELECT`, CTEs, `FROM` subqueries, and `SubLink`

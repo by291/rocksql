@@ -430,6 +430,11 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
         std::move(bound_sub), std::move(outer_bindings), is_correlated);
   }
 
+  if (sub_ast.sub_kind == ast::SubqueryKind::JSON_ARRAY) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "JSON_ARRAY(SELECT ...) binding not yet implemented");
+  }
+
   // Quantified subqueries (`IN_SUBQUERY`, `ANY_SUBQUERY`, `ALL_SUBQUERY`):
   // bind `test_expr` in `ctx`, propagate `$n` parameter types, coerce bare
   // string literals, and unify both sides to `CommonSuperType` so runtime
@@ -1401,6 +1406,66 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
 
     case ast::ExprKind::SUBQUERY:
       return BindSubqueryExpr(static_cast<const ast::SubqueryExpr&>(expr), ctx);
+
+    case ast::ExprKind::JSON_IS_PREDICATE: {
+      const auto& pred = static_cast<const ast::JsonIsPredicateExpr&>(expr);
+      auto bound_inner = BindExpr(*pred.expr, ctx);
+      if (!bound_inner.ok()) {
+        return bound_inner.status();
+      }
+      const ScalarFunction* fn =
+          FunctionRegistry::Instance().LookupScalar("__is_json");
+      if (fn == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Binder: built-in __is_json not registered");
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> bound_args;
+      bound_args.reserve(3);
+      bound_args.push_back(std::move(bound_inner.value()));
+      bound_args.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(pred.item_type)));
+      bound_args.push_back(std::make_unique<BoundConstantExpr>(
+          Value::MakeBool(pred.unique_keys)));
+
+      FunctionBindInput input;
+      input.func_name = "__is_json";
+      input.expected_type = expected_type;
+      input.catalog = &ctx.catalog;
+      input.args.push_back(BuildBoundArgInfo(*pred.expr, *bound_args[0]));
+      input.args.push_back(BoundArgInfo{
+          .type = LogicalType{TypeId::INT4},
+          .const_value = Value::MakeInt4(pred.item_type),
+      });
+      input.args.push_back(BoundArgInfo{
+          .type = LogicalType{TypeId::BOOLEAN},
+          .const_value = Value::MakeBool(pred.unique_keys),
+      });
+
+      auto resolved = fn->resolve(*fn, input);
+      if (!resolved.ok()) {
+        return resolved.status();
+      }
+      Status act_st = ApplyBoundArgActions(
+          &bound_args, resolved.value().arg_actions, ctx.params);
+      if (!act_st.ok()) {
+        return act_st;
+      }
+      return std::make_unique<BoundScalarFuncExpr>(
+          fn, resolved.value().return_type, std::move(bound_args));
+    }
+
+    case ast::ExprKind::JSON_QUERY:
+    case ast::ExprKind::JSON_OBJECT:
+    case ast::ExprKind::JSON_ARRAY:
+    case ast::ExprKind::JSON_PARSE:
+    case ast::ExprKind::JSON_SCALAR:
+    case ast::ExprKind::JSON_SERIALIZE:
+    case ast::ExprKind::JSON_OBJECTAGG:
+    case ast::ExprKind::JSON_ARRAYAGG:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "SQL/JSON expression binding not yet implemented");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
