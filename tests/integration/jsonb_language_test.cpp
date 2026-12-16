@@ -401,5 +401,144 @@ TEST_F(JsonbLanguageTest, JsonbToRecordAndPopulateRecordBothScalarAndTvf) {
   }
 }
 
+TEST_F(JsonbLanguageTest, SubscriptReadAndBatchedDmlPathAssignment) {
+  Session sess(db_.get());
+
+  // 1. Chained subscript reads (`doc['a'][0]['b']`, negative index, stringified
+  //    int key on object, text-int key on array, slice rejection).
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT ('{"a": [{"b": 42}, {"b": 99}]}'::jsonb)['a'][1]['b'])"),
+            "99");
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT ('{"a": [10, 20, 30]}'::jsonb)['a'][-1])"),
+            "30");
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT ('{"0": "zero"}'::jsonb)[0])"),
+            "\"zero\"");
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT ('[10, 20]'::jsonb)['0'])"),
+            "10");
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT ('{"a": 1}'::jsonb)['missing'])"),
+            "<NULL>");
+  EXPECT_EQ(ExecErr(sess, R"(SELECT ('[1,2,3]'::jsonb)[1:2])").sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecErr(sess, R"(SELECT ('{"a":1}'::jsonb)[true])").sql_state(),
+            SqlState::DATATYPE_MISMATCH);
+
+  // 2. `UPDATE` single-path, batched multi-path, overlapping paths, NULL base,
+  //    NULL RHS, NULL subscript, `RETURNING`, `CHECK`, and `PointExecutor`.
+  ExecOk(sess, R"(
+    CREATE TABLE profiles (
+      id INT PRIMARY KEY,
+      doc JSONB CHECK (doc IS NULL OR jsonb_typeof(doc) = 'object'),
+      tags TEXT[]
+    )
+  )");
+  ExecOk(sess, R"(
+    INSERT INTO profiles VALUES
+      (1, '{"user": {"name": "alice", "views": 10}, "flags": [true, false]}', ARRAY['x']),
+      (2, NULL, ARRAY['y'])
+  )");
+
+  // Multi-path batched update + overlapping descent + NULL RHS -> JSON `null`.
+  {
+    QueryResult qr = ExecOk(sess, R"(
+      UPDATE profiles
+      SET doc['user']['name'] = '"bob"',
+          doc['user']['views'] = to_jsonb((doc['user']['views'])::int + 5),
+          doc['meta'] = '{"tier": "pro"}',
+          doc['meta']['active'] = 'true',
+          doc['removed'] = NULL
+      WHERE id = 1
+      RETURNING doc['user']['name'], doc['user']['views'], doc['meta']['active'], doc['removed']
+    )");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].ToPgText(), "\"bob\"");
+    EXPECT_EQ(qr.rows[0][1].ToPgText(), "15");
+    EXPECT_EQ(qr.rows[0][2].ToPgText(), "true");
+    EXPECT_EQ(qr.rows[0][3].ToPgText(), "null");
+  }
+
+  // Later ancestor overwrite discards earlier child edit; NULL subscript is no-op.
+  ExecOk(sess, R"(
+    UPDATE profiles
+    SET doc['meta']['tier'] = '"free"',
+        doc['meta'] = '"reset"',
+        doc[NULL] = '"ignored"'
+    WHERE id = 1
+  )");
+  EXPECT_EQ(ScalarText(sess, "SELECT doc['meta'] FROM profiles WHERE id = 1"),
+            "\"reset\"");
+
+  // SQL NULL base initializes `{}` for text key and auto-creates nested `[]`
+  // for integer key with `null`-padding.
+  ExecOk(sess, R"(
+    UPDATE profiles
+    SET doc['scores'][2] = '100'
+    WHERE id = 2
+  )");
+  EXPECT_EQ(ScalarText(sess, "SELECT doc FROM profiles WHERE id = 2"),
+            R"({"scores": [null, null, 100]})");
+
+  // `CHECK` constraint enforced on post-update JSONB value.
+  ExecOk(sess, "INSERT INTO profiles VALUES (3, NULL, ARRAY['z'])");
+  EXPECT_EQ(
+      ExecErr(sess, "UPDATE profiles SET doc[0] = '1' WHERE id = 3").sql_state(),
+      SqlState::CHECK_VIOLATION);
+
+  // Mixing plain + subscript on the same column rejected with `42601`.
+  EXPECT_EQ(
+      ExecErr(sess, "UPDATE profiles SET doc = '{}', doc['a'] = '1' WHERE id = 1")
+          .sql_state(),
+      SqlState::SYNTAX_ERROR);
+
+  // Subscript target on non-JSONB (`TEXT[]`) column rejected with `0A000`.
+  EXPECT_EQ(
+      ExecErr(sess, "UPDATE profiles SET tags[1] = 'z' WHERE id = 1").sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Verify PK `UPDATE` with JSONB subscript assignment lowers cleanly to
+  // `jsonb_subscript_assign` over a PRIMARY point scan (zero intrusion into
+  // `PhysicalUpdate` / `PointExecutor`).
+  {
+    QueryResult qr = ExecOk(
+        sess,
+        "EXPLAIN UPDATE profiles SET doc['user']['views'] = '20' WHERE id = 1");
+    bool saw_assign = false;
+    bool saw_pk_point = false;
+    for (const auto& row : qr.rows) {
+      const std::string& line = row[0].GetText();
+      if (line.find("jsonb_subscript_assign") != std::string::npos) {
+        saw_assign = true;
+      }
+      if (line.find("using PRIMARY (point") != std::string::npos) {
+        saw_pk_point = true;
+      }
+    }
+    EXPECT_TRUE(saw_assign);
+    EXPECT_TRUE(saw_pk_point);
+  }
+
+  // 3. `INSERT ... ON CONFLICT DO UPDATE` referencing both target `profiles.doc`
+  //    and `EXCLUDED.doc` with batched subscript assignment.
+  ExecOk(sess, R"(
+    INSERT INTO profiles VALUES (1, '{"incoming": 77}', ARRAY['w'])
+    ON CONFLICT (id) DO UPDATE
+    SET doc['last_incoming'] = EXCLUDED.doc['incoming'],
+        doc['upsert_count'] = '1'
+  )");
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT doc['last_incoming'] FROM profiles WHERE id = 1"),
+      "77");
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT doc['upsert_count'] FROM profiles WHERE id = 1"),
+      "1");
+  // Existing sibling field preserved.
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT doc['user']['name'] FROM profiles WHERE id = 1"),
+      "\"bob\"");
+}
+
 }  // namespace
 }  // namespace rocksql

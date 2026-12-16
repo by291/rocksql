@@ -11,6 +11,7 @@
 
 #include "function/builtins/builtin_registration.hpp"
 
+#include <charconv>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -467,6 +468,55 @@ Result<FunctionBindResult> ResolveJsonbPopulateRecordScalar(
   return FunctionBindResult{
       .return_type = base_t,
       .arg_actions = {BoundArgAction::Keep(), std::move(jsonb_res.value())},
+  };
+}
+
+Result<FunctionBindResult> ResolveJsonbSubscript(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "__jsonb_subscript expects 2 arguments");
+  }
+
+  auto base_res = CheckJsonbArg(input.func_name, input.args[0]);
+  if (!base_res.ok()) {
+    return base_res.status();
+  }
+
+  const LogicalType& idx_t = input.args[1].type;
+  BoundArgAction idx_act = BoundArgAction::Keep();
+  if (idx_t.id == TypeId::SQL_NULL) {
+    idx_act = BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT},
+                                               /*allow_widen=*/false);
+  } else if (idx_t.id != TypeId::TEXT && idx_t.id != TypeId::INT4 &&
+             idx_t.id != TypeId::INT8) {
+    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                          "jsonb subscript type {} is not supported",
+                          idx_t.Name());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = {std::move(base_res.value()), std::move(idx_act)},
+  };
+}
+
+// Internal batched DML subscript assignment:
+//   `__jsonb_subscript_assign_batch(target_doc, len_1, k1_1, ..., v1, len_2, ...)`
+// Built directly by `Binder::BindUpdateAssignments`; always returns `JSONB`.
+Result<FunctionBindResult> ResolveJsonbSubscriptAssignBatch(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() < 4u) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "__jsonb_subscript_assign_batch expects at least 4 arguments");
+  }
+
+  std::vector<BoundArgAction> actions(input.args.size(),
+                                      BoundArgAction::Keep());
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::JSONB},
+      .arg_actions = std::move(actions),
   };
 }
 
@@ -1017,6 +1067,150 @@ Status EvalJsonbPopulateRecordScalarRow(const LogicalType& return_type,
   return Status::Ok();
 }
 
+// Zero-DOM PG 14+ JSONB subscript read:
+//   - On `kObject`: looks up key as UTF-8 text (decimal-stringifying integer
+//     subscripts so `'{"0":"a"}'::jsonb[0]` returns `"a"`).
+//   - On `kArray`: resolves signed integer index (parsing `TEXT` subscripts as
+//     strict signed int64 so `'[10,20]'::jsonb['0']` returns `10`, non-integer
+//     text returns SQL NULL).
+//   - On scalar/JSON-null/SQL-NULL: returns SQL NULL.
+Status EvalJsonbSubscriptRow(const LogicalType& /*return_type*/,
+                             const std::vector<Vector>& arg_vecs, size_t in_idx,
+                             Vector* dst, size_t out_idx,
+                             const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const std::string_view doc = arg_vecs[0].GetJsonb(in_idx);
+  if (doc.empty()) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const auto tag = static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(doc[0]));
+  const TypeId idx_tid = arg_vecs[1].type().id;
+  std::optional<std::string_view> found;
+
+  if (tag == jsonb::BinaryTag::kObject) {
+    if (idx_tid == TypeId::TEXT) {
+      found = jsonb::BinaryGetField(doc, arg_vecs[1].GetText(in_idx));
+    } else if (idx_tid == TypeId::INT4) {
+      const std::string key = std::to_string(arg_vecs[1].GetInt4(in_idx));
+      found = jsonb::BinaryGetField(doc, key);
+    } else if (idx_tid == TypeId::INT8) {
+      const std::string key = std::to_string(arg_vecs[1].GetInt8(in_idx));
+      found = jsonb::BinaryGetField(doc, key);
+    }
+  } else if (tag == jsonb::BinaryTag::kArray) {
+    if (idx_tid == TypeId::INT4) {
+      found = jsonb::BinaryGetIndex(doc, arg_vecs[1].GetInt4(in_idx));
+    } else if (idx_tid == TypeId::INT8) {
+      found = jsonb::BinaryGetIndex(doc, arg_vecs[1].GetInt8(in_idx));
+    } else if (idx_tid == TypeId::TEXT) {
+      const std::string_view sv = arg_vecs[1].GetText(in_idx);
+      int64_t parsed = 0;
+      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+      if (ec == std::errc{} && ptr == sv.data() + sv.size() && !sv.empty()) {
+        found = jsonb::BinaryGetIndex(doc, parsed);
+      }
+    }
+  }
+
+  if (!found.has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetJsonb(out_idx, *found);
+  }
+  return Status::Ok();
+}
+
+// Zero-DOM batched PG 14+ subscript assignment evaluator lowered by
+// `Binder::BindUpdateAssignments`.
+Status EvalJsonbSubscriptAssignBatchRow(const LogicalType& /*return_type*/,
+                                        const std::vector<Vector>& arg_vecs,
+                                        size_t in_idx, Vector* dst,
+                                        size_t out_idx,
+                                        const FunctionContext* /*ctx*/) {
+  std::optional<std::string_view> target_bin;
+  if (!arg_vecs[0].IsNull(in_idx)) {
+    target_bin = arg_vecs[0].GetJsonb(in_idx);
+  }
+
+  std::vector<jsonb::JsonbSubscriptPatch> patches;
+  size_t pos = 1u;
+
+  while (pos < arg_vecs.size()) {
+    if (arg_vecs[pos].IsNull(in_idx) ||
+        arg_vecs[pos].type().id != TypeId::INT4) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "__jsonb_subscript_assign_batch: invalid path length descriptor");
+    }
+
+    const int32_t path_len_i32 = arg_vecs[pos].GetInt4(in_idx);
+    ++pos;
+    if (path_len_i32 <= 0 ||
+        pos + static_cast<size_t>(path_len_i32) >= arg_vecs.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "__jsonb_subscript_assign_batch: malformed argument tuple");
+    }
+
+    const auto path_len = static_cast<size_t>(path_len_i32);
+    jsonb::JsonbSubscriptPatch patch;
+    patch.path.reserve(path_len);
+
+    for (size_t k = 0; k < path_len; ++k) {
+      const Vector& kvec = arg_vecs[pos + k];
+      if (kvec.IsNull(in_idx)) {
+        patch.has_null_step = true;
+        patch.path.push_back(jsonb::JsonbPathStep{});
+        continue;
+      }
+
+      jsonb::JsonbPathStep step;
+      if (kvec.type().id == TypeId::INT4) {
+        step.is_int_typed = true;
+        step.int_val = kvec.GetInt4(in_idx);
+        step.key = std::to_string(step.int_val);
+      } else if (kvec.type().id == TypeId::INT8) {
+        step.is_int_typed = true;
+        step.int_val = kvec.GetInt8(in_idx);
+        step.key = std::to_string(step.int_val);
+      } else {
+        step.is_int_typed = false;
+        step.key = std::string(kvec.GetText(in_idx));
+      }
+      patch.path.push_back(std::move(step));
+    }
+    pos += path_len;
+
+    const Vector& val_vec = arg_vecs[pos];
+    ++pos;
+    if (val_vec.IsNull(in_idx)) {
+      patch.val_is_sql_null = true;
+    } else {
+      patch.new_val_bin = val_vec.GetJsonb(in_idx);
+    }
+
+    patches.push_back(std::move(patch));
+  }
+
+  auto res = jsonb::BinaryJsonbSubscriptAssignBatch(target_bin, patches);
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  if (!res.value().has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetJsonb(out_idx, *res.value());
+  }
+  return Status::Ok();
+}
+
 Status EvalJsonbObjectRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
@@ -1297,6 +1491,34 @@ void RegisterJsonbBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintJsonbPopulateRecordScalar,
       .resolve = &ResolveJsonbPopulateRecordScalar,
       .eval = &RunScalarRowLoop<&EvalJsonbPopulateRecordScalarRow>,
+      .is_strict = false,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "__jsonb_subscript",
+      .explain_name = "jsonb_subscript",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = nullptr,
+      .resolve = &ResolveJsonbSubscript,
+      .eval = &RunScalarRowLoop<&EvalJsonbSubscriptRow>,
+      .is_internal = true,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "__jsonb_subscript_assign_batch",
+      .explain_name = "jsonb_subscript_assign",
+      .aliases = {},
+      .min_args = 4,
+      .max_args = kUnlimitedArgs,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = nullptr,
+      .resolve = &ResolveJsonbSubscriptAssignBatch,
+      .eval = &RunScalarRowLoop<&EvalJsonbSubscriptAssignBatchRow>,
+      .is_internal = true,
       .is_strict = false,
   });
 

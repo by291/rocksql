@@ -1299,6 +1299,9 @@ struct DropStatisticsStmt : Statement {
 // `INSERT ... ON CONFLICT DO UPDATE SET`.
 struct UpdateAssignment {
   std::string col_name;
+  // Empty for plain `SET col = val`. Non-empty for subscript path targets such
+  // as `SET doc['a'][0] = val` (each entry is one subscript expression).
+  std::vector<std::unique_ptr<Expr>> subscripts;
   std::unique_ptr<Expr> value;
 };
 

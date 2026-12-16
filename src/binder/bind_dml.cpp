@@ -26,6 +26,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/parsed_expr_cache.hpp"
 #include "common/base/text_utils.hpp"
+#include "function/function_registry.hpp"
 
 namespace rocksql {
 namespace binder_detail {
@@ -201,6 +202,178 @@ Status BindReturningClause(const std::vector<ast::TargetEntry>& returning_ast,
 //     unqualified columns present in both fail with `42702` (matching PG),
 //     target aliased `"excluded"` fails with `42712`, and `SET` / `WHERE`
 //     expressions (including subqueries) bind cleanly.
+// Shared `SET` assignment binder for both `UPDATE` and `ON CONFLICT DO UPDATE`.
+// Groups multiple subscript assignments targeting the same `JSONB` column in
+// exact left-to-right appearance order and lowers them into a single batched
+// `__jsonb_subscript_assign_batch(...)` scalar expression so `PhysicalUpdate`
+// and `PointExecutor` stay completely untouched.
+Status BindUpdateAssignments(
+    const TableCatalogEntry& table, uint64_t target_table_index,
+    const std::vector<ast::UpdateAssignment>& ast_assignments,
+    const BindContext& ctx, const CatalogView& catalog,
+    std::vector<BoundUpdateAssignment>* out_assignments) {
+  const uint32_t user_col_count = UserColumnCount(table);
+
+  struct ColumnAssignGroup {
+    uint32_t col_idx = 0;
+    bool has_plain = false;
+    std::vector<const ast::UpdateAssignment*> items;
+  };
+
+  std::unordered_map<uint32_t, size_t> col_to_group;
+  std::vector<ColumnAssignGroup> groups;
+  groups.reserve(ast_assignments.size());
+
+  for (const ast::UpdateAssignment& assign : ast_assignments) {
+    const std::optional<uint32_t> col_idx =
+        table.FindColumnIndex(assign.col_name);
+    if (!col_idx.has_value() || *col_idx >= user_col_count) {
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column \"" + assign.col_name + "\" of relation \"" +
+                               table.table_name + "\" does not exist");
+    }
+
+    const bool is_plain = assign.subscripts.empty();
+    auto it = col_to_group.find(*col_idx);
+    if (it == col_to_group.end()) {
+      col_to_group.emplace(*col_idx, groups.size());
+      ColumnAssignGroup grp;
+      grp.col_idx = *col_idx;
+      grp.has_plain = is_plain;
+      grp.items.push_back(&assign);
+      groups.push_back(std::move(grp));
+    } else {
+      ColumnAssignGroup& grp = groups[it->second];
+      // PostgreSQL allows multiple subscript assignments to the same column
+      // (`SET doc['a'] = '1', doc['b'] = '2'`), but rejects duplicate plain
+      // assignments OR mixing plain + subscript on the same column (`42601`).
+      if (is_plain || grp.has_plain) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "multiple assignments to same column \"" + assign.col_name + "\"");
+      }
+      grp.items.push_back(&assign);
+    }
+  }
+
+  out_assignments->clear();
+  out_assignments->reserve(groups.size());
+
+  for (const ColumnAssignGroup& grp : groups) {
+    const ColumnDef& target_col = table.columns[grp.col_idx];
+
+    if (grp.has_plain) {
+      const ast::UpdateAssignment& assign = *grp.items[0];
+      std::unique_ptr<BoundExpr> coerced_rhs;
+      if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
+        auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
+        if (!def_res.ok()) {
+          return def_res.status();
+        }
+        coerced_rhs = std::move(def_res.value());
+      } else if (target_col.identity == IdentityKind::ALWAYS) {
+        return Status::Errorf(SqlState::GENERATED_ALWAYS,
+                              "column \"{}\" can only be updated to DEFAULT",
+                              target_col.name);
+      } else {
+        auto rhs_res = BindExpr(*assign.value, ctx, target_col.type);
+        if (!rhs_res.ok()) {
+          return rhs_res.status();
+        }
+
+        auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
+                                               *assign.value, target_col.type);
+        if (!coerced_res.ok()) {
+          return coerced_res.status();
+        }
+        coerced_rhs = std::move(coerced_res.value());
+      }
+
+      out_assignments->push_back(
+          BoundUpdateAssignment{grp.col_idx, std::move(coerced_rhs)});
+      continue;
+    }
+
+    // Subscript path assignment group (`SET doc[k1][k2] = v1, ...`).
+    if (target_col.identity == IdentityKind::ALWAYS) {
+      return Status::Errorf(SqlState::GENERATED_ALWAYS,
+                            "column \"{}\" can only be updated to DEFAULT",
+                            target_col.name);
+    }
+    if (target_col.type.id != TypeId::JSONB) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "subscripted target in UPDATE is only supported for JSONB columns "
+          "(column \"{}\" has type {})",
+          target_col.name, target_col.type.Name());
+    }
+
+    const ScalarFunction* batch_fn = FunctionRegistry::Instance().LookupScalar(
+        "__jsonb_subscript_assign_batch");
+    if (batch_fn == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "__jsonb_subscript_assign_batch missing from FunctionRegistry");
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> batch_args;
+    batch_args.push_back(std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{target_table_index, grp.col_idx}, target_col.type,
+        target_col.name));
+
+    for (const ast::UpdateAssignment* assign : grp.items) {
+      if (assign->value->kind == ast::ExprKind::DEFAULT_VALUE) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "DEFAULT is not allowed in subscripted JSONB assignment");
+      }
+
+      batch_args.push_back(std::make_unique<BoundConstantExpr>(
+          Value::MakeInt4(static_cast<int32_t>(assign->subscripts.size()))));
+
+      for (const auto& sub_ast : assign->subscripts) {
+        auto key_res = BindExpr(*sub_ast, ctx, LogicalType{TypeId::INVALID});
+        if (!key_res.ok()) {
+          return key_res.status();
+        }
+        std::unique_ptr<BoundExpr> bound_key = std::move(key_res.value());
+        const TypeId ktid = bound_key->return_type.id;
+        if (ktid == TypeId::SQL_NULL) {
+          PropagateParamType(bound_key.get(), LogicalType{TypeId::TEXT},
+                             ctx.params, /*allow_widen=*/false);
+          bound_key = EnsureCast(std::move(bound_key),
+                                 LogicalType{TypeId::TEXT});
+        } else if (ktid != TypeId::TEXT && ktid != TypeId::INT4 &&
+                   ktid != TypeId::INT8) {
+          return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                                "jsonb subscript type {} is not supported",
+                                bound_key->return_type.Name());
+        }
+        batch_args.push_back(std::move(bound_key));
+      }
+
+      auto rhs_res =
+          BindExpr(*assign->value, ctx, LogicalType{TypeId::JSONB});
+      if (!rhs_res.ok()) {
+        return rhs_res.status();
+      }
+      auto coerced_rhs = CoerceForAssignment(
+          std::move(rhs_res.value()), *assign->value, LogicalType{TypeId::JSONB});
+      if (!coerced_rhs.ok()) {
+        return coerced_rhs.status();
+      }
+      batch_args.push_back(std::move(coerced_rhs.value()));
+    }
+
+    auto batch_expr = std::make_unique<BoundScalarFuncExpr>(
+        batch_fn, LogicalType{TypeId::JSONB}, std::move(batch_args));
+    out_assignments->push_back(
+        BoundUpdateAssignment{grp.col_idx, std::move(batch_expr)});
+  }
+
+  return Status::Ok();
+}
+
 Result<BoundOnConflict> BindOnConflictClause(
     const ast::OnConflictClause& oc, const TableCatalogEntry& table,
     std::string_view target_alias, uint64_t target_table_index,
@@ -350,52 +523,11 @@ Result<BoundOnConflict> BindOnConflictClause(
     return st;
   }
 
-  out.assignments.reserve(oc.assignments.size());
-  std::unordered_set<uint32_t> seen_cols;
-  seen_cols.reserve(oc.assignments.size());
-
-  for (const ast::UpdateAssignment& assign : oc.assignments) {
-    const std::optional<uint32_t> col_idx =
-        table.FindColumnIndex(assign.col_name);
-    if (!col_idx.has_value() || *col_idx >= user_col_count) {
-      return Status::Error(SqlState::UNDEFINED_COLUMN,
-                           "column \"" + assign.col_name + "\" of relation \"" +
-                               table.table_name + "\" does not exist");
-    }
-    if (!seen_cols.insert(*col_idx).second) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "multiple assignments to same column \"" + assign.col_name + "\"");
-    }
-
-    const ColumnDef& target_col = table.columns[*col_idx];
-    std::unique_ptr<BoundExpr> coerced_rhs;
-    if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
-      auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
-      if (!def_res.ok()) {
-        return def_res.status();
-      }
-      coerced_rhs = std::move(def_res.value());
-    } else if (target_col.identity == IdentityKind::ALWAYS) {
-      return Status::Errorf(SqlState::GENERATED_ALWAYS,
-                            "column \"{}\" can only be updated to DEFAULT",
-                            target_col.name);
-    } else {
-      auto rhs_res = BindExpr(*assign.value, conflict_ctx, target_col.type);
-      if (!rhs_res.ok()) {
-        return rhs_res.status();
-      }
-
-      auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
-                                             *assign.value, target_col.type);
-      if (!coerced_res.ok()) {
-        return coerced_res.status();
-      }
-      coerced_rhs = std::move(coerced_res.value());
-    }
-
-    out.assignments.push_back(
-        BoundUpdateAssignment{*col_idx, std::move(coerced_rhs)});
+  if (Status st = BindUpdateAssignments(table, target_table_index,
+                                        oc.assignments, conflict_ctx, catalog,
+                                        &out.assignments);
+      !st.ok()) {
+    return st;
   }
 
   auto where_res =
@@ -741,7 +873,6 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
-  const uint32_t user_col_count = UserColumnCount(*table);
 
   const uint64_t target_table_index = AllocateTableIndex();
 
@@ -802,53 +933,11 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     }
   }
 
-  bound->assignments.reserve(stmt.assignments.size());
-
-  std::unordered_set<uint32_t> seen_cols;
-  seen_cols.reserve(stmt.assignments.size());
-
-  for (const ast::UpdateAssignment& assign : stmt.assignments) {
-    const std::optional<uint32_t> col_idx =
-        table->FindColumnIndex(assign.col_name);
-    if (!col_idx.has_value() || *col_idx >= user_col_count) {
-      return Status::Error(SqlState::UNDEFINED_COLUMN,
-                           "column \"" + assign.col_name + "\" of relation \"" +
-                               table->table_name + "\" does not exist");
-    }
-    if (!seen_cols.insert(*col_idx).second) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "multiple assignments to same column \"" + assign.col_name + "\"");
-    }
-
-    const ColumnDef& target_col = table->columns[*col_idx];
-    std::unique_ptr<BoundExpr> coerced_rhs;
-    if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
-      auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
-      if (!def_res.ok()) {
-        return def_res.status();
-      }
-      coerced_rhs = std::move(def_res.value());
-    } else if (target_col.identity == IdentityKind::ALWAYS) {
-      return Status::Errorf(SqlState::GENERATED_ALWAYS,
-                            "column \"{}\" can only be updated to DEFAULT",
-                            target_col.name);
-    } else {
-      auto rhs_res = BindExpr(*assign.value, ctx, target_col.type);
-      if (!rhs_res.ok()) {
-        return rhs_res.status();
-      }
-
-      auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
-                                             *assign.value, target_col.type);
-      if (!coerced_res.ok()) {
-        return coerced_res.status();
-      }
-      coerced_rhs = std::move(coerced_res.value());
-    }
-
-    bound->assignments.push_back(
-        BoundUpdateAssignment{*col_idx, std::move(coerced_rhs)});
+  if (Status st = BindUpdateAssignments(*table, bound->table_index,
+                                        stmt.assignments, ctx, catalog,
+                                        &bound->assignments);
+      !st.ok()) {
+    return st;
   }
 
   auto checks_res =

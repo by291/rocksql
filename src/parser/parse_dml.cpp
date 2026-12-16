@@ -70,6 +70,44 @@ Result<std::vector<ast::TargetEntry>> ParseReturningClause(
 // and `DO UPDATE SET ... [WHERE ...]`. Rejects partial index arbiter
 // predicates (`infer->where_clause`) and expression/collation/opclass index
 // elements with `0A000`.
+// Parses optional non-slice `A_Indices` subscript chain on a DML `ResTarget`
+// (`SET col['a'][0] = val`). Rejects slices (`[lo:hi]`) and composite field
+// indirection (`(col).f = val`) with `SQLSTATE 0A000`.
+Result<std::vector<std::unique_ptr<ast::Expr>>> ParseDmlTargetSubscripts(
+    const PgQuery__ResTarget& rt, std::string_view context_label) {
+  std::vector<std::unique_ptr<ast::Expr>> subscripts;
+  const auto ind_nodes = PbNodes(rt.indirection, rt.n_indirection);
+  if (ind_nodes.empty()) {
+    return subscripts;
+  }
+
+  subscripts.reserve(ind_nodes.size());
+  for (const PgQuery__Node* step : ind_nodes) {
+    if (step == nullptr ||
+        step->node_case != PG_QUERY__NODE__NODE_A_INDICES ||
+        step->a_indices == nullptr) {
+      return Unsupported(
+          fmt::format("composite field target in {}", context_label));
+    }
+    const PgQuery__AIndices& idx = *step->a_indices;
+    if (idx.is_slice != 0) {
+      return Unsupported(
+          fmt::format("slice subscript target in {}", context_label));
+    }
+    if (idx.uidx == nullptr) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "missing subscript expression in DML target");
+    }
+    auto sub_expr = ParseExpr(idx.uidx);
+    if (!sub_expr.ok()) {
+      return sub_expr.status();
+    }
+    subscripts.push_back(std::move(sub_expr.value()));
+  }
+
+  return subscripts;
+}
+
 Result<ast::OnConflictClause> ParseOnConflictClause(
     const PgQuery__OnConflictClause& clause) {
   ast::OnConflictClause out;
@@ -156,9 +194,9 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
     }
 
     const PgQuery__ResTarget& rt = *t_node->res_target;
-    if (!PbNodes(rt.indirection, rt.n_indirection).empty()) {
-      return Unsupported(
-          "subscripted or composite field target in ON CONFLICT DO UPDATE");
+    auto subs_res = ParseDmlTargetSubscripts(rt, "ON CONFLICT DO UPDATE");
+    if (!subs_res.ok()) {
+      return subs_res.status();
     }
 
     const std::string_view col_name = PbStr(rt.name);
@@ -179,7 +217,8 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
     }
 
     out.assignments.push_back(ast::UpdateAssignment{
-        std::string(col_name), std::move(val_expr.value())});
+        std::string(col_name), std::move(subs_res.value()),
+        std::move(val_expr.value())});
   }
 
   if (clause.where_clause != nullptr) {
@@ -374,8 +413,9 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
     }
     const PgQuery__ResTarget& rt = *t_node->res_target;
 
-    if (!PbNodes(rt.indirection, rt.n_indirection).empty()) {
-      return Unsupported("subscripted or composite field target in UPDATE");
+    auto subs_res = ParseDmlTargetSubscripts(rt, "UPDATE");
+    if (!subs_res.ok()) {
+      return subs_res.status();
     }
     const std::string_view col_name = PbStr(rt.name);
     if (col_name.empty()) {
@@ -392,7 +432,8 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
       return val_expr.status();
 
     out->assignments.push_back(ast::UpdateAssignment{
-        std::string(col_name), std::move(val_expr.value())});
+        std::string(col_name), std::move(subs_res.value()),
+        std::move(val_expr.value())});
   }
 
   if (stmt.where_clause != nullptr) {

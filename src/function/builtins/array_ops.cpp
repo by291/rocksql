@@ -264,9 +264,15 @@ Status EvalMakeArray(const LogicalType& return_type,
 // 2. __array_subscript(arr, idx) & __array_slice(arr, lo, hi)
 // -----------------------------------------------------------------------------
 
-LogicalType HintInt4AfterArg0(size_t arg_idx, size_t /*total_args*/,
-                              const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                              const LogicalType& /*expected_type*/) noexcept {
+LogicalType HintArraySubscript(size_t arg_idx, size_t /*total_args*/,
+                               const std::vector<BoundArgInfo>& bound_so_far,
+                               const LogicalType& /*expected_type*/) noexcept {
+  if (arg_idx == 1 && !bound_so_far.empty() &&
+      bound_so_far[0].type.id == TypeId::JSONB) {
+    // Do not force `INT4` on JSONB subscripts so both string keys (`doc['a']`)
+    // and integer indices (`doc[0]`) keep their natural types.
+    return LogicalType{TypeId::INVALID};
+  }
   return (arg_idx >= 1) ? LogicalType{TypeId::INT4}
                         : LogicalType{TypeId::INVALID};
 }
@@ -278,13 +284,36 @@ Result<FunctionBindResult> ResolveArraySubscript(
                          "__array_subscript expects 2 arguments");
   }
 
+  const LogicalType& arr_type = input.args[0].type;
+
+  // Type-dispatched PostgreSQL 14+ JSONB subscripting (`doc['k']`, `doc[0]`):
+  // redirect cleanly to `__jsonb_subscript`.
+  if (arr_type.id == TypeId::JSONB) {
+    const LogicalType& idx_t = input.args[1].type;
+    BoundArgAction idx_act = BoundArgAction::Keep();
+    if (idx_t.id == TypeId::SQL_NULL) {
+      idx_act = BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT},
+                                                 /*allow_widen=*/false);
+    } else if (idx_t.id != TypeId::TEXT && idx_t.id != TypeId::INT4 &&
+               idx_t.id != TypeId::INT8) {
+      return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                            "jsonb subscript type {} is not supported",
+                            idx_t.Name());
+    }
+
+    return FunctionBindResult{
+        .return_type = LogicalType{TypeId::JSONB},
+        .arg_actions = {BoundArgAction::Keep(), std::move(idx_act)},
+        .redirect_scalar = std::string_view{"__jsonb_subscript"},
+    };
+  }
+
   auto idx_act =
       CheckIntArg(input.func_name, input.args[1], LogicalType{TypeId::INT4});
   if (!idx_act.ok()) {
     return idx_act.status();
   }
 
-  const LogicalType& arr_type = input.args[0].type;
   LogicalType elem_type{TypeId::TEXT};
   BoundArgAction arr_act = BoundArgAction::Keep();
 
@@ -377,6 +406,10 @@ Result<FunctionBindResult> ResolveArraySlice(const ScalarFunction& /*self*/,
   }
 
   const LogicalType& arr_type = input.args[0].type;
+  if (arr_type.id == TypeId::JSONB) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "jsonb subscripting does not support slices");
+  }
   if (arr_type.id != TypeId::ARRAY && arr_type.id != TypeId::SQL_NULL) {
     return Status::Error(SqlState::DATATYPE_MISMATCH,
                          "cannot subscript type " + arr_type.Name() +
@@ -760,7 +793,7 @@ void RegisterArrayOpsBuiltins(FunctionRegistry& registry) {
       .min_args = 2,
       .max_args = 2,
       .volatility = FunctionVolatility::IMMUTABLE,
-      .arg_hint = &HintInt4AfterArg0,
+      .arg_hint = &HintArraySubscript,
       .resolve = &ResolveArraySubscript,
       .eval = &RunScalarRowLoop<&EvalArraySubscriptRow>,
       .is_internal = true,
@@ -774,7 +807,7 @@ void RegisterArrayOpsBuiltins(FunctionRegistry& registry) {
       .min_args = 3,
       .max_args = 3,
       .volatility = FunctionVolatility::IMMUTABLE,
-      .arg_hint = &HintInt4AfterArg0,
+      .arg_hint = &HintArraySubscript,
       .resolve = &ResolveArraySlice,
       .eval = &RunScalarRowLoop<&EvalArraySliceRow>,
       .is_internal = true,
