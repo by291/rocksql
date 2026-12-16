@@ -1093,6 +1093,7 @@ void AssertPureLogicalIr(const LogicalPlanNode* node, int* get_count,
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::FILTER:
     case LogicalPlanKind::PROJECTION:
