@@ -936,8 +936,11 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
         return props;
       }
 
+      SelectivityConfig filter_sel_cfg = sel_cfg_;
+      filter_sel_cfg.catalog = &catalog_;
+      filter_sel_cfg.snapshot_read_ts = snapshot_read_ts_;
       const double sel = EstimateSelectivityLogical(
-          filter.predicate.get(), props.column_stats, sel_cfg_);
+          filter.predicate.get(), props.column_stats, filter_sel_cfg);
       props.estimated_rows = props.estimated_rows * sel;
       ApplyFilterPinnedConstantsLogical(filter.predicate.get(),
                                         &props.column_stats);

@@ -42,6 +42,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/physical/physical_expr_lowering.hpp"
 #include "optimizer/planner.hpp"
 #include "optimizer/psp_dispatcher.hpp"
 #include "parser/ast.hpp"
@@ -80,6 +81,60 @@ QueryResult WrapDdlResult(ddl::DdlResult res) {
 }
 
 }  // namespace
+
+namespace session_detail {
+
+Result<std::vector<CompiledAnalyzeIndexSpec>> CompileAnalyzeIndexSpecs(
+    const TableCatalogEntry& table, const CatalogView& catalog) {
+  std::vector<CompiledAnalyzeIndexSpec> specs;
+
+  // Fast exit when `table` has zero expression or partial B-Tree indexes.
+  bool any_needed = false;
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    if (idx.IsBtree() && (idx.HasPredicate() || idx.HasExpressions())) {
+      any_needed = true;
+      break;
+    }
+  }
+  if (!any_needed) {
+    return specs;
+  }
+
+  auto bound_res = Binder::BindTableInlineIndexes(
+      table, ColumnBinding::kInvalidTableIndex, catalog);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  auto compiled_res = LowerSimpleInlineIndexes(bound_res.value());
+  if (!compiled_res.ok()) {
+    return compiled_res.status();
+  }
+
+  specs.reserve(compiled_res.value().size());
+  for (CompiledInlineIndex& cidx : compiled_res.value()) {
+    if (cidx.access_method != IndexAccessMethod::BTREE ||
+        (!cidx.HasPredicate() && !cidx.HasExpressions())) {
+      continue;
+    }
+
+    CompiledAnalyzeIndexSpec spec;
+    spec.index_id = cidx.index_id;
+    spec.predicate = std::move(cidx.predicate);
+    for (uint32_t k = 0; k < cidx.keys.size(); ++k) {
+      if (cidx.keys[k].is_expression && cidx.keys[k].expr != nullptr) {
+        CompiledAnalyzeIndexSpec::ExprKey ek;
+        ek.key_pos = k;
+        ek.type = cidx.keys[k].expr->return_type;
+        ek.expr = std::move(cidx.keys[k].expr);
+        spec.expr_keys.push_back(std::move(ek));
+      }
+    }
+    specs.push_back(std::move(spec));
+  }
+  return specs;
+}
+
+}  // namespace session_detail
 
 ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
                                          const ExecContext* exec_ctx) noexcept {
@@ -228,10 +283,18 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   uint64_t total_rows = 0;
   size_t analyzed_tables = 0;
 
+  const CatalogView analyze_cat_view = MakeCatalogView(active_txn());
+
   auto analyze_one_table =
       [&](const std::shared_ptr<const TableCatalogEntry>& table) -> Status {
     if (!table) {
       return Status::Ok();
+    }
+
+    auto specs_res =
+        session_detail::CompileAnalyzeIndexSpecs(*table, analyze_cat_view);
+    if (!specs_res.ok()) {
+      return specs_res.status();
     }
 
     AnalyzeRunOptions opts;
@@ -242,6 +305,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     opts.out_txn_id = &last_txn_id_;
     opts.sampling_threshold_bytes =
         analyze_ctx.config.analyze_sampling_threshold_bytes;
+    opts.compiled_index_specs = std::move(specs_res).value();
 
     auto stats_res = RunTableAnalyzePass(*catalog, *txn_mgr, *table, opts);
     if (!stats_res.ok()) {
@@ -252,8 +316,6 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     ++analyzed_tables;
     return Status::Ok();
   };
-
-  const CatalogView analyze_cat_view = MakeCatalogView(active_txn());
 
   if (analyze_stmt.table.has_value()) {
     // Named `ANALYZE [schema.]tbl`: caller (`ExecuteInIdleState`) already

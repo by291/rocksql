@@ -23,6 +23,7 @@
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
+#include "server/session_internal.hpp"
 #include "server/sidecar_coordinator.hpp"
 #include "storage/rocks_engine.hpp"
 #include "text_index/text_index_manager.hpp"
@@ -1296,6 +1297,15 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     opts.session_pid = 0;
     opts.force_bump_version = false;
     opts.sampling_threshold_bytes = config_.analyze_sampling_threshold_bytes;
+    if (auto specs_res = session_detail::CompileAnalyzeIndexSpecs(
+            *table, CatalogView(catalog_.get()));
+        specs_res.ok()) {
+      opts.compiled_index_specs = std::move(specs_res).value();
+    } else {
+      RSQL_LOG(GOVERNANCE, WARN, "auto_analyze_compile_index_specs_failed",
+               KV("table_id", tid), KV("table", table->table_name),
+               KV("reason", specs_res.status().message()));
+    }
 
     auto stats_res =
         RunTableAnalyzePass(*catalog_, *txn_manager_, *table, opts);

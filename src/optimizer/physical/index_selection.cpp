@@ -168,14 +168,18 @@ bool IsIndexableSingleTableKeyExpr(const BoundExpr& expr,
 // Binds and canonicalizes an index's key targets and (when `idx.HasPredicate()`
 // is true) verifies `PredicateImplies(canon_conjuncts, idx_pred)`. Returns
 // `std::nullopt` when the partial predicate is NOT implied or binding fails.
+// When `out_canon_pred != nullptr`, receives the canonicalized partial
+// predicate so callers can eliminate query conjuncts implied by the index.
 std::optional<std::vector<IndexKeyTarget>> PrepareSecondaryIndexTargets(
     const TableCatalogEntry& table, uint64_t table_index,
     const IndexCatalogEntry& idx,
     std::span<const BoundExpr* const> canon_filter_conjuncts,
-    const CatalogView& catalog) {
+    const CatalogView& catalog,
+    std::unique_ptr<BoundExpr>* out_canon_pred = nullptr) {
   if (idx.key_columns.empty()) {
     return std::nullopt;
   }
+  std::unique_ptr<BoundExpr> canon_pred;
   if (idx.HasPredicate()) {
     if (canon_filter_conjuncts.empty() || !catalog) {
       return std::nullopt;
@@ -186,8 +190,7 @@ std::optional<std::vector<IndexKeyTarget>> PrepareSecondaryIndexTargets(
     if (!pred_res.ok()) {
       return std::nullopt;
     }
-    std::unique_ptr<BoundExpr> canon_pred =
-        CanonicalizeExprForIndexMatch(*pred_res.value());
+    canon_pred = CanonicalizeExprForIndexMatch(*pred_res.value());
     if (!PredicateImplies(canon_filter_conjuncts, *canon_pred)) {
       return std::nullopt;
     }
@@ -212,7 +215,39 @@ std::optional<std::vector<IndexKeyTarget>> PrepareSecondaryIndexTargets(
         CanonicalizeExprForIndexMatch(*key_res.value());
     targets.push_back(IndexKeyTarget{true, 0, std::move(canon_key)});
   }
+  if (out_canon_pred != nullptr) {
+    *out_canon_pred = std::move(canon_pred);
+  }
   return targets;
+}
+
+// Marks top-level filter conjuncts that are redundant given a partial index's
+// guaranteed `WHERE` predicate (`idx_pred => conjunct_i`) as consumed, provided
+// the conjunct cannot raise a runtime error when omitted.
+void ConsumeConjunctsImpliedByPartialIndex(
+    const BoundExpr* canon_index_pred,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<const BoundExpr*>& canon_conjunct_ptrs,
+    std::vector<bool>* consumed) {
+  if (canon_index_pred == nullptr || consumed == nullptr) {
+    return;
+  }
+  const BoundExpr* pred_arr[1] = {canon_index_pred};
+  const std::span<const BoundExpr* const> pred_span(pred_arr, 1);
+  const size_t n =
+      std::min({conjuncts.size(), canon_conjunct_ptrs.size(), consumed->size()});
+  for (size_t i = 0; i < n; ++i) {
+    if ((*consumed)[i] || conjuncts[i] == nullptr ||
+        canon_conjunct_ptrs[i] == nullptr) {
+      continue;
+    }
+    if (optimizer_detail::MayRaiseRuntimeError(conjuncts[i].get())) {
+      continue;
+    }
+    if (PredicateImplies(pred_span, *canon_conjunct_ptrs[i])) {
+      (*consumed)[i] = true;
+    }
+  }
 }
 
 std::vector<IndexKeyTarget> MakePlainKeyTargets(
@@ -912,6 +947,8 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const std::optional<IndexCatalogEntry>& index,
     const std::vector<IndexKeyTarget>& key_targets,
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<const BoundExpr*>& canon_conjunct_ptrs,
+    const BoundExpr* canon_index_pred,
     const std::vector<std::optional<ExtractedPredicate>>& extracted,
     const LogicalGet& get, const std::set<uint32_t>& parent_needed_table_cols,
     const std::shared_ptr<const TableStats>& tbl_stats,
@@ -928,6 +965,8 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
   eval.spec.index = index;
   eval.spec.ranges.push_back(std::move(ext.range));
   eval.consumed = std::move(ext.consumed);
+  ConsumeConjunctsImpliedByPartialIndex(canon_index_pred, conjuncts,
+                                        canon_conjunct_ptrs, &eval.consumed);
   eval.matched_prefix = ext.matched_prefix;
   eval.min_eq_prefix = ext.eq_prefix_len;
   eval.is_pk = !index.has_value();
@@ -957,6 +996,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const std::optional<IndexCatalogEntry>& index,
     const std::vector<IndexKeyTarget>& key_targets,
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<const BoundExpr*>& canon_conjunct_ptrs,
+    const BoundExpr* canon_index_pred,
     const std::vector<std::optional<ExtractedPredicate>>& top_extracted,
     const std::vector<size_t>& or_conjunct_indices,
     const std::vector<std::vector<const BoundExpr*>>& branch_combos,
@@ -1085,6 +1126,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
       eval.consumed[or_idx] = true;
     }
   }
+  ConsumeConjunctsImpliedByPartialIndex(canon_index_pred, conjuncts,
+                                        canon_conjunct_ptrs, &eval.consumed);
 
   eval.matched_prefix =
       (min_matched_prefix == std::numeric_limits<size_t>::max())
@@ -1243,16 +1286,17 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
   const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
 
   auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt,
-                            std::vector<IndexKeyTarget> key_targets) {
+                            std::vector<IndexKeyTarget> key_targets,
+                            const BoundExpr* canon_index_pred) {
     if (key_targets.empty()) {
       return;
     }
 
     // 1. Baseline single-range candidate from top-level non-OR predicates.
     auto single_cand = EvaluateSingleRangeCandidate(
-        *get.table, idx_opt, key_targets, conjuncts, extracted, get,
-        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg,
-        ctx.config.max_parallel_workers);
+        *get.table, idx_opt, key_targets, conjuncts, canon_conjunct_ptrs,
+        canon_index_pred, extracted, get, parent_needed_table_cols, tbl_stats,
+        catalog, cost_params, sel_cfg, ctx.config.max_parallel_workers);
     if (single_cand.has_value()) {
       if (allow_multi_index) {
         // Save a lightweight clone for `BITMAP_AND` intersection evaluation.
@@ -1277,9 +1321,10 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
         combos.push_back({d});
       }
       accept_if_better(EvaluateMultiRangeCandidate(
-          *get.table, idx_opt, key_targets, conjuncts, extracted,
-          {info.conjunct_idx}, combos, get, parent_needed_table_cols, tbl_stats,
-          catalog, cost_params, sel_cfg, ctx.config.max_parallel_workers));
+          *get.table, idx_opt, key_targets, conjuncts, canon_conjunct_ptrs,
+          canon_index_pred, extracted, {info.conjunct_idx}, combos, get,
+          parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg,
+          ctx.config.max_parallel_workers));
     }
 
     // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
@@ -1300,7 +1345,8 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
             }
           }
           accept_if_better(EvaluateMultiRangeCandidate(
-              *get.table, idx_opt, key_targets, conjuncts, extracted,
+              *get.table, idx_opt, key_targets, conjuncts, canon_conjunct_ptrs,
+              canon_index_pred, extracted,
               {top_ors[i].conjunct_idx, top_ors[j].conjunct_idx}, combos, get,
               parent_needed_table_cols, tbl_stats, catalog, cost_params,
               sel_cfg, ctx.config.max_parallel_workers));
@@ -1312,7 +1358,8 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
   };
 
   if (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty()) {
-    consider_index(std::nullopt, MakePlainKeyTargets(get.table->pk_col_indices));
+    consider_index(std::nullopt, MakePlainKeyTargets(get.table->pk_col_indices),
+                   nullptr);
   }
   for (const IndexCatalogEntry& idx : get.table->indexes) {
     // MVCC index snapshot safety (`created_commit_ts`): skip any secondary
@@ -1323,12 +1370,14 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     if (!idx.IsBtree() || idx.created_commit_ts > snapshot_read_ts) {
       continue;
     }
+    std::unique_ptr<BoundExpr> canon_pred;
     auto targets_opt = PrepareSecondaryIndexTargets(
-        *get.table, get.table_index, idx, canon_conjunct_ptrs, catalog);
+        *get.table, get.table_index, idx, canon_conjunct_ptrs, catalog,
+        &canon_pred);
     if (!targets_opt.has_value()) {
       continue;
     }
-    consider_index(idx, std::move(*targets_opt));
+    consider_index(idx, std::move(*targets_opt), canon_pred.get());
   }
 
   // ---------------------------------------------------------------------------
@@ -1468,11 +1517,12 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
         }
 
         std::optional<IndexCandidateEval> best_d;
+        const std::vector<const BoundExpr*> no_canon_conjs;
         for (const PreparedIndex& prep : visible_indexes) {
           auto cand = EvaluateSingleRangeCandidate(
-              *get.table, prep.index, prep.key_targets, sub_conjs, sub_ext, get,
-              parent_needed_table_cols, tbl_stats, catalog, cost_params,
-              sel_cfg);
+              *get.table, prep.index, prep.key_targets, sub_conjs,
+              no_canon_conjs, nullptr, sub_ext, get, parent_needed_table_cols,
+              tbl_stats, catalog, cost_params, sel_cfg);
           if (!cand.has_value()) {
             continue;
           }
@@ -1806,6 +1856,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
   }
 
   std::vector<IndexKeyTarget> key_targets;
+  std::unique_ptr<BoundExpr> canon_pred;
   if (!index.has_value()) {
     if (get.table->has_hidden_rowid || get.table->pk_col_indices.empty()) {
       return std::nullopt;
@@ -1813,7 +1864,8 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     key_targets = MakePlainKeyTargets(get.table->pk_col_indices);
   } else {
     auto targets_opt = PrepareSecondaryIndexTargets(
-        *get.table, get.table_index, *index, canon_conjunct_ptrs, catalog);
+        *get.table, get.table_index, *index, canon_conjunct_ptrs, catalog,
+        &canon_pred);
     if (!targets_opt.has_value()) {
       return std::nullopt;
     }
@@ -1862,8 +1914,9 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     };
 
     accept_if_better(EvaluateSingleRangeCandidate(
-        *get.table, index, key_targets, conjuncts, extracted, get,
-        needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg));
+        *get.table, index, key_targets, conjuncts, canon_conjunct_ptrs,
+        canon_pred.get(), extracted, get, needed_table_cols, tbl_stats, catalog,
+        cost_params, sel_cfg));
 
     for (const TopOrInfo& info : top_ors) {
       std::vector<std::vector<const BoundExpr*>> combos;
@@ -1872,9 +1925,9 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
         combos.push_back({d});
       }
       accept_if_better(EvaluateMultiRangeCandidate(
-          *get.table, index, key_targets, conjuncts, extracted,
-          {info.conjunct_idx}, combos, get, needed_table_cols, tbl_stats,
-          catalog, cost_params, sel_cfg));
+          *get.table, index, key_targets, conjuncts, canon_conjunct_ptrs,
+          canon_pred.get(), extracted, {info.conjunct_idx}, combos, get,
+          needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg));
     }
   }
 

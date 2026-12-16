@@ -23,6 +23,10 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/binder.hpp"
+#include "binder/bound_expr_visitor.hpp"
+#include "binder/expr_canonicalizer.hpp"
+#include "binder/predicate_implication.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
@@ -151,6 +155,267 @@ double EstimateEqualitySelectivityT(typename Traits::Key key,
   return CostModel::kDefaultEqSelectivity;
 }
 
+// Attempts to estimate selectivity for a comparison `<expr> <op> <const>`
+// (or flipped `<const> <op> <expr>`) over a single base table using collected
+// expression-index `IndexStats::expr_key_stats`.
+//
+// Partial-Index Safety Guard (Review Focus #5):
+//   A partial expression index's `expr_key_stats` describe ONLY the conditional
+//   distribution of rows satisfying `idx.predicate_sql`. Therefore a partial
+//   index is consulted ONLY when `PredicateImplies(enclosing_conjuncts, pred)`
+//   holds — preventing subset distributions from contaminating unrelated
+//   queries. When an implied partial index matches, it is preferred over an
+//   unconditional full expression index because `P(expr | pred)` yields more
+//   accurate conditional selectivity inside `WHERE pred AND expr <op> c`.
+template <typename Traits>
+std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
+    const BoundBinaryExpr& bin, const typename Traits::Map& col_sources,
+    const SelectivityConfig& sel_cfg) {
+  if (sel_cfg.catalog == nullptr || !(*sel_cfg.catalog)) {
+    return std::nullopt;
+  }
+
+  const bool supported_op =
+      (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+       bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+       bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE ||
+       bin.op == BinaryOp::LIKE);
+  if (!supported_op || bin.left == nullptr || bin.right == nullptr) {
+    return std::nullopt;
+  }
+
+  const BoundExpr* expr_side = nullptr;
+  BinaryOp op = bin.op;
+  std::optional<Value> const_val =
+      ResolveConstantOrSampleParam(bin.right.get(), sel_cfg.sample_params);
+  if (const_val.has_value()) {
+    expr_side = bin.left.get();
+  } else if (bin.op != BinaryOp::LIKE) {
+    const_val =
+        ResolveConstantOrSampleParam(bin.left.get(), sel_cfg.sample_params);
+    if (const_val.has_value()) {
+      expr_side = bin.right.get();
+      op = FlipComparisonOp(bin.op);
+    }
+  }
+  if (expr_side == nullptr || !const_val.has_value()) {
+    return std::nullopt;
+  }
+  if (const_val->IsNull()) {
+    return 0.0;
+  }
+
+  // Verify `expr_side` references at least one column of a single base scan
+  // whose `TableStats` has non-empty `index_stats`, with no outer/subquery/
+  // parameter/volatile constructs.
+  bool valid = true;
+  bool saw_col = false;
+  uint32_t table_id = 0;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  uint64_t scan_instance_id = 0;
+  const ColumnStatSource* sample_src = nullptr;
+
+  VisitBoundExpr(*expr_side, [&](const BoundExpr& node) -> VisitControl {
+    switch (node.kind) {
+      case BoundExprKind::COLUMN_REF: {
+        const auto& ref = static_cast<const BoundColumnRefExpr&>(node);
+        typename Traits::Key key{};
+        if (!Traits::ExtractKey(ref, &key)) {
+          valid = false;
+          return VisitControl::STOP;
+        }
+        const ColumnStatSource* src = Traits::Find(key, col_sources);
+        if (src == nullptr || src->table_id == 0 ||
+            src->table_stats == nullptr ||
+            src->table_stats->index_stats.empty()) {
+          valid = false;
+          return VisitControl::STOP;
+        }
+        const uint64_t cur_tidx = ref.binding.IsValid()
+                                      ? ref.binding.table_index
+                                      : ColumnBinding::kInvalidTableIndex;
+        if (!saw_col) {
+          saw_col = true;
+          table_id = src->table_id;
+          table_index = cur_tidx;
+          scan_instance_id = src->scan_instance_id;
+          sample_src = src;
+        } else if (src->table_id != table_id || cur_tidx != table_index ||
+                   src->scan_instance_id != scan_instance_id) {
+          valid = false;
+          return VisitControl::STOP;
+        }
+        return VisitControl::CONTINUE;
+      }
+
+      case BoundExprKind::SUBQUERY:
+      case BoundExprKind::OUTER_COLUMN_REF:
+      case BoundExprKind::AGGREGATE:
+      case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::WINDOW:
+      case BoundExprKind::PARAM:
+        valid = false;
+        return VisitControl::STOP;
+
+      default:
+        return VisitControl::CONTINUE;
+    }
+  });
+
+  if (!valid || !saw_col || sample_src == nullptr) {
+    return std::nullopt;
+  }
+
+  auto table_res = sel_cfg.catalog->GetTableById(table_id);
+  if (!table_res.ok() || table_res.value() == nullptr) {
+    return std::nullopt;
+  }
+  const TableCatalogEntry& table = *table_res.value();
+  const std::shared_ptr<const TableStats>& tbl_stats = sample_src->table_stats;
+  const double table_rows = InferTableRows(*sample_src);
+
+  std::unique_ptr<BoundExpr> canon_lhs =
+      CanonicalizeExprForIndexMatch(*expr_side);
+  std::unique_ptr<BoundExpr> canon_bin;
+  const BoundExpr* single_env_ptr = nullptr;
+
+  struct MatchedExprStat {
+    const ColumnStats* cs = nullptr;
+    LogicalType type{TypeId::SQL_NULL};
+    double pop_rows = 1.0;
+  };
+  std::optional<MatchedExprStat> matched_partial;
+  std::optional<MatchedExprStat> matched_full;
+
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    if (!idx.IsBtree() || !idx.HasExpressions() ||
+        idx.created_commit_ts > sel_cfg.snapshot_read_ts) {
+      continue;
+    }
+    const IndexStats* is = tbl_stats->FindIndexStats(idx.index_id);
+    if (is == nullptr || is->expr_key_stats.empty()) {
+      continue;
+    }
+
+    if (idx.HasPredicate()) {
+      auto pred_res = Binder::BindTableIndexExprSql(
+          table, table_index, *idx.predicate_sql, *sel_cfg.catalog,
+          /*require_boolean=*/true);
+      if (!pred_res.ok()) {
+        continue;
+      }
+      std::unique_ptr<BoundExpr> canon_pred =
+          CanonicalizeExprForIndexMatch(*pred_res.value());
+
+      std::span<const BoundExpr* const> env_span;
+      if (sel_cfg.enclosing_conjuncts != nullptr) {
+        env_span = *sel_cfg.enclosing_conjuncts;
+      } else {
+        if (!canon_bin) {
+          canon_bin = CanonicalizeExprForIndexMatch(bin);
+          single_env_ptr = canon_bin.get();
+        }
+        env_span = std::span<const BoundExpr* const>(&single_env_ptr, 1);
+      }
+
+      if (!PredicateImplies(env_span, *canon_pred)) {
+        continue;
+      }
+    }
+
+    for (uint32_t k = 0; k < idx.key_columns.size(); ++k) {
+      const IndexColumnDef& kc = idx.key_columns[k];
+      if (!kc.is_expression) {
+        continue;
+      }
+      const ColumnStats* expr_cs = is->FindExprKeyStats(k);
+      if (expr_cs == nullptr) {
+        continue;
+      }
+
+      auto key_res = Binder::BindTableIndexExprSql(
+          table, table_index, kc.expr_sql, *sel_cfg.catalog,
+          /*require_boolean=*/false);
+      if (!key_res.ok()) {
+        continue;
+      }
+      std::unique_ptr<BoundExpr> canon_key =
+          CanonicalizeExprForIndexMatch(*key_res.value());
+      if (!BoundExprEquals(*canon_lhs, *canon_key)) {
+        continue;
+      }
+
+      const double pop_rows =
+          idx.HasPredicate()
+              ? std::max<double>(1.0, static_cast<double>(is->indexed_row_count))
+              : table_rows;
+      MatchedExprStat m{expr_cs, kc.expr_type, pop_rows};
+      if (idx.HasPredicate()) {
+        if (!matched_partial.has_value()) {
+          matched_partial = m;
+        }
+      } else if (!matched_full.has_value()) {
+        matched_full = m;
+      }
+      break;
+    }
+  }
+
+  const std::optional<MatchedExprStat>& chosen =
+      matched_partial.has_value() ? matched_partial : matched_full;
+  if (!chosen.has_value() || chosen->cs == nullptr) {
+    return std::nullopt;
+  }
+
+  const ColumnStats& cs = *chosen->cs;
+  const LogicalType& key_type = chosen->type;
+  const double pop_rows = chosen->pop_rows;
+
+  switch (op) {
+    case BinaryOp::EQ:
+      return EstimateColumnEqualitySelectivity(cs, key_type, *const_val,
+                                               pop_rows);
+
+    case BinaryOp::NEQ: {
+      const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
+      return std::clamp(non_null - EstimateColumnEqualitySelectivity(
+                                       cs, key_type, *const_val, pop_rows),
+                        0.0, 1.0);
+    }
+
+    case BinaryOp::LT:
+    case BinaryOp::LTE:
+    case BinaryOp::GT:
+    case BinaryOp::GTE: {
+      ColumnStatSource syn;
+      syn.col_type = key_type;
+      syn.table_stats = tbl_stats;
+      syn.col_stats = std::shared_ptr<const ColumnStats>(tbl_stats, &cs);
+      ColumnIntervalAccum acc;
+      if (!AccumulateRangeBound(syn, op, *const_val, &acc)) {
+        return std::clamp(1.0 - cs.null_frac, 0.0, 1.0) *
+               CostModel::kDefaultRangeSelectivity;
+      }
+      if (acc.contradictory()) {
+        return 0.0;
+      }
+      return EstimateColumnRangeSelectivity(
+          cs, key_type, acc.low_val(), acc.low_inc(), acc.high_val(),
+          acc.high_inc(), pop_rows, LiveColumnRangeContext{});
+    }
+
+    case BinaryOp::LIKE:
+      if (bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
+          const_val->Type().id == TypeId::TEXT) {
+        return EstimatePrefixLikeSelectivity(const_val->GetText(), &cs);
+      }
+      return CostModel::kDefaultRangeSelectivity;
+
+    default:
+      return std::nullopt;
+  }
+}
+
 template <typename Traits>
 double EstimateSingleComparisonSelectivityT(
     const typename Traits::Expr::Binary& bin,
@@ -165,6 +430,13 @@ double EstimateSingleComparisonSelectivityT(
 
   auto cmp_opt = ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
   if (!cmp_opt.has_value()) {
+    if constexpr (std::is_same_v<typename ET::Expr, BoundExpr>) {
+      if (auto expr_sel = TryEstimateExprIndexComparisonSelectivityT<Traits>(
+              bin, col_sources, sel_cfg);
+          expr_sel.has_value()) {
+        return *expr_sel;
+      }
+    }
     const typename ET::ColumnRef* dyn_col = nullptr;
     BinaryOp dyn_op = bin.op;
     const auto* left_dyn_col =
@@ -1284,8 +1556,39 @@ double EstimateAndConjunctsSelectivityT(
 
   // 3. Classify remaining conjuncts into per-scan-instance groups vs
   //    cross-table / constant ungrouped conjuncts.
+  //    When evaluating `BoundExpr` conjuncts on tables that carry collected
+  //    `IndexStats`, canonicalize all enclosing conjuncts once so partial-index
+  //    expression stats can safely verify `PredicateImplies(enclosing, pred)`.
+  SelectivityConfig conjunct_sel_cfg = sel_cfg;
+  std::vector<std::unique_ptr<BoundExpr>> owned_canon_conjuncts;
+  std::vector<const BoundExpr*> canon_conjunct_ptrs;
+  if constexpr (std::is_same_v<typename ET::Expr, BoundExpr>) {
+    if (sel_cfg.enclosing_conjuncts == nullptr && sel_cfg.catalog != nullptr &&
+        *sel_cfg.catalog) {
+      bool any_index_stats = false;
+      Traits::ForEachSource(col_sources, [&](const ColumnStatSource& src) {
+        if (!any_index_stats && src.table_stats != nullptr &&
+            !src.table_stats->index_stats.empty()) {
+          any_index_stats = true;
+        }
+      });
+      if (any_index_stats) {
+        owned_canon_conjuncts.reserve(conjuncts.size());
+        canon_conjunct_ptrs.reserve(conjuncts.size());
+        for (const BoundExpr* c : conjuncts) {
+          if (c != nullptr) {
+            owned_canon_conjuncts.push_back(CanonicalizeExprForIndexMatch(*c));
+            canon_conjunct_ptrs.push_back(owned_canon_conjuncts.back().get());
+          }
+        }
+        conjunct_sel_cfg.enclosing_conjuncts = &canon_conjunct_ptrs;
+      }
+    }
+  }
+
   for (const typename ET::Expr* c : non_range_conjuncts) {
-    const double c_sel = EstimateSelectivityT<Traits>(c, col_sources, sel_cfg);
+    const double c_sel =
+        EstimateSelectivityT<Traits>(c, col_sources, conjunct_sel_cfg);
 
     uint64_t scan_id = 0;
     uint32_t tid = 0;
@@ -1375,7 +1678,8 @@ double EstimateSingleRangeSelectivityT(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRangeT<ExprT>& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats,
+    const IndexCatalogEntry* index = nullptr) {
   // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
   // covers 100% of the index regardless of whether table stats exist yet.
   if (!rng.is_point_lookup && rng.eq_prefix_exprs.empty() &&
@@ -1433,17 +1737,56 @@ double EstimateSingleRangeSelectivityT(
   const std::shared_ptr<const TableStats> filtered_stats =
       FilterExtendedStatsForTable(table, tbl_stats);
 
+  // Resolve per-index expression-key `IndexStats` when available. For a partial
+  // index, `expr_key_stats` describe the conditional distribution over
+  // `indexed_row_count`, whereas plain columns describe the full table.
+  const IndexStats* idx_stats =
+      (index != nullptr && filtered_stats != nullptr)
+          ? filtered_stats->FindIndexStats(index->index_id)
+          : nullptr;
+  const double expr_pop_rows =
+      (index != nullptr && index->HasPredicate() && idx_stats != nullptr)
+          ? static_cast<double>(std::max<uint64_t>(1, idx_stats->indexed_row_count))
+          : base_rows;
+
+  auto resolve_key_stats =
+      [&](size_t pos, const ColumnStats** out_cs, LogicalType* out_type,
+          double* out_pop_rows, bool* out_is_plain_col) {
+        const uint32_t col_idx = key_cols[pos];
+        if (col_idx < table.columns.size()) {
+          *out_is_plain_col = true;
+          *out_cs =
+              FindColumnStats(*filtered_stats, table.columns[col_idx].col_id);
+          *out_type = table.columns[col_idx].type;
+          *out_pop_rows = base_rows;
+          return;
+        }
+        *out_is_plain_col = false;
+        if (index != nullptr && pos < index->key_columns.size() &&
+            index->key_columns[pos].is_expression) {
+          *out_cs = (idx_stats != nullptr)
+                        ? idx_stats->FindExprKeyStats(static_cast<uint32_t>(pos))
+                        : nullptr;
+          *out_type = index->key_columns[pos].expr_type;
+          *out_pop_rows = expr_pop_rows;
+          return;
+        }
+        *out_cs = nullptr;
+        *out_type = LogicalType{TypeId::SQL_NULL};
+        *out_pop_rows = base_rows;
+      };
+
   std::vector<TableClauseItem> items;
   items.reserve(rng.eq_prefix_exprs.size() + 1);
 
   for (size_t i = 0; i < rng.eq_prefix_exprs.size() && i < key_cols.size();
        ++i) {
+    const ColumnStats* cs = nullptr;
+    LogicalType key_type{TypeId::SQL_NULL};
+    double key_pop_rows = base_rows;
+    bool valid_col = false;
+    resolve_key_stats(i, &cs, &key_type, &key_pop_rows, &valid_col);
     const uint32_t col_idx = key_cols[i];
-    const bool valid_col = (col_idx < table.columns.size());
-    const ColumnStats* cs =
-        valid_col
-            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
-            : nullptr;
 
     double eq_sel = CostModel::kDefaultEqSelectivity;
     TableClauseItem item;
@@ -1458,17 +1801,19 @@ double EstimateSingleRangeSelectivityT(
               ResolveConstantOrSampleParam(eq_expr, sel_cfg.sample_params);
           eq_val_opt.has_value()) {
         const Value& eq_val = *eq_val_opt;
-        eq_sel = EstimateColumnEqualitySelectivity(
-            *cs, table.columns[col_idx].type, eq_val, base_rows);
+        eq_sel = EstimateColumnEqualitySelectivity(*cs, key_type, eq_val,
+                                                   key_pop_rows);
         item.eq_const = eq_val;
 
-        ColumnStatSource syn;
-        syn.col_type = table.columns[col_idx].type;
-        syn.table_id = table.table_id;
-        syn.col_id = table.columns[col_idx].col_id;
-        if (auto atom = BuildMcvAtomForColConst(syn, BinaryOp::EQ, eq_val);
-            atom.has_value()) {
-          item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+        if (valid_col) {
+          ColumnStatSource syn;
+          syn.col_type = key_type;
+          syn.table_id = table.table_id;
+          syn.col_id = table.columns[col_idx].col_id;
+          if (auto atom = BuildMcvAtomForColConst(syn, BinaryOp::EQ, eq_val);
+              atom.has_value()) {
+            item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+          }
         }
       } else {
         // Dynamic non-constant equality (e.g., composite `INLJ` probe
@@ -1487,12 +1832,12 @@ double EstimateSingleRangeSelectivityT(
   const size_t range_pos = rng.eq_prefix_exprs.size();
   if ((rng.range_low.has_value() || rng.range_high.has_value()) &&
       range_pos < key_cols.size()) {
+    const ColumnStats* cs = nullptr;
+    LogicalType col_type{TypeId::SQL_NULL};
+    double key_pop_rows = base_rows;
+    bool valid_col = false;
+    resolve_key_stats(range_pos, &cs, &col_type, &key_pop_rows, &valid_col);
     const uint32_t col_idx = key_cols[range_pos];
-    const bool valid_col = (col_idx < table.columns.size());
-    const ColumnStats* cs =
-        valid_col
-            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
-            : nullptr;
     const bool has_hist_or_mcv =
         (cs != nullptr && (!cs->histogram_bounds.empty() || !cs->mcv.empty()));
 
@@ -1513,14 +1858,13 @@ double EstimateSingleRangeSelectivityT(
 
     if (!handled_text_prefix) {
       if (cs != nullptr) {
-        const LogicalType col_type = table.columns[col_idx].type;
         ColumnStatSource synthetic_src;
         synthetic_src.col_type = col_type;
         synthetic_src.table_stats = filtered_stats;
         synthetic_src.col_stats =
             std::shared_ptr<const ColumnStats>(filtered_stats, cs);
         synthetic_src.table_id = table.table_id;
-        synthetic_src.col_id = table.columns[col_idx].col_id;
+        synthetic_src.col_id = valid_col ? table.columns[col_idx].col_id : 0u;
 
         ColumnIntervalAccum acc;
         bool dynamic_or_uncoercible = false;
@@ -1537,10 +1881,11 @@ double EstimateSingleRangeSelectivityT(
             }
             if (!AccumulateRangeBound(synthetic_src, op, v, &acc)) {
               dynamic_or_uncoercible = true;
-            } else if (auto atom =
-                           BuildMcvAtomForColConst(synthetic_src, op, v);
-                       atom.has_value()) {
-              rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+            } else if (valid_col) {
+              if (auto atom = BuildMcvAtomForColConst(synthetic_src, op, v);
+                  atom.has_value()) {
+                rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+              }
             }
           } else {
             dynamic_or_uncoercible = true;
@@ -1559,10 +1904,11 @@ double EstimateSingleRangeSelectivityT(
             }
             if (!AccumulateRangeBound(synthetic_src, op, v, &acc)) {
               dynamic_or_uncoercible = true;
-            } else if (auto atom =
-                           BuildMcvAtomForColConst(synthetic_src, op, v);
-                       atom.has_value()) {
-              rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+            } else if (valid_col) {
+              if (auto atom = BuildMcvAtomForColConst(synthetic_src, op, v);
+                  atom.has_value()) {
+                rng_item.mcv_clauses.push_back(McvClause{{std::move(*atom)}});
+              }
             }
           } else {
             dynamic_or_uncoercible = true;
@@ -1579,11 +1925,12 @@ double EstimateSingleRangeSelectivityT(
           rng_item.mcv_clauses.clear();
         } else {
           LiveColumnRangeContext live_ctx;
-          if (filtered_stats != nullptr && filtered_stats->row_count > 0) {
+          if (valid_col && filtered_stats != nullptr &&
+              filtered_stats->row_count > 0) {
             live_ctx.base_table_rows =
                 static_cast<double>(filtered_stats->row_count);
           }
-          if (live_stats != nullptr) {
+          if (valid_col && live_stats != nullptr) {
             live_ctx.live_row_delta = live_stats->live_row_delta;
             const bool is_leading_pk = !table.has_hidden_rowid &&
                                        !table.pk_col_indices.empty() &&
@@ -1599,7 +1946,7 @@ double EstimateSingleRangeSelectivityT(
           }
           rng_item.single_sel = EstimateColumnRangeSelectivity(
               *cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-              acc.high_inc(), base_rows, live_ctx);
+              acc.high_inc(), key_pop_rows, live_ctx);
         }
       } else {
         rng_item.single_sel = CostModel::kDefaultRangeSelectivity;
@@ -1608,12 +1955,12 @@ double EstimateSingleRangeSelectivityT(
 
     items.push_back(std::move(rng_item));
   } else if (rng.exclude_range_col_nulls && range_pos < key_cols.size()) {
+    const ColumnStats* cs = nullptr;
+    LogicalType col_type{TypeId::SQL_NULL};
+    double key_pop_rows = base_rows;
+    bool valid_col = false;
+    resolve_key_stats(range_pos, &cs, &col_type, &key_pop_rows, &valid_col);
     const uint32_t col_idx = key_cols[range_pos];
-    const bool valid_col = (col_idx < table.columns.size());
-    const ColumnStats* cs =
-        valid_col
-            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
-            : nullptr;
     TableClauseItem nn_item;
     if (valid_col) {
       nn_item.col_ids = {table.columns[col_idx].col_id};
@@ -1645,18 +1992,20 @@ double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats,
+    const IndexCatalogEntry* index) {
   return EstimateSingleRangeSelectivityT<BoundExpr>(
-      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats);
+      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats, index);
 }
 
 double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const PhysicalIndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats,
+    const IndexCatalogEntry* index) {
   return EstimateSingleRangeSelectivityT<PhysicalExpr>(
-      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats);
+      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats, index);
 }
 
 double EstimateSelectivityPhysical(

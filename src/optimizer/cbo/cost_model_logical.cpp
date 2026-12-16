@@ -447,6 +447,17 @@ StorageAccessPath BuildIndexScanAccessPathImpl(
         CostModel::EstimateIndexKeyWidthBytes(table, spec, tbl_stats);
   }
 
+  // Record partial-index compactness (`IndexStats::indexed_frac`, or a
+  // conservative `0.25` pre-`ANALYZE` heuristic) so compact partial indexes
+  // incur lower B-Tree seek overhead than equivalent full indexes.
+  if (!is_pk && spec.index->HasPredicate()) {
+    const IndexStats* is = (tbl_stats != nullptr)
+                               ? tbl_stats->FindIndexStats(spec.index->index_id)
+                               : nullptr;
+    path.index_size_frac =
+        (is != nullptr) ? std::clamp(is->indexed_frac, 0.001, 1.0) : 0.25;
+  }
+
   return path;
 }
 
@@ -566,8 +577,17 @@ CostEstimate CostModel::EstimateAccessPathCost(
         row_cost = cf_index_scan_cost + cf_data_lookup_cost;
       }
 
-      const double scan_cost =
-          clamped * row_cost + params.index_seek_cost * seeks;
+      // Scale secondary-index seek overhead gently by `index_size_frac` for
+      // partial indexes (`1.0` for all full indexes so existing costs remain
+      // bit-identical), breaking ties cleanly in favor of compact partial
+      // indexes over wider full indexes.
+      const double seek_scale =
+          (path.kind != AccessPathKind::PK_RANGE_SCAN &&
+           path.index_size_frac < 1.0)
+              ? (0.5 + 0.5 * std::clamp(path.index_size_frac, 0.0, 1.0))
+              : 1.0;
+      const double eff_seek_cost = params.index_seek_cost * seeks * seek_scale;
+      const double scan_cost = clamped * row_cost + eff_seek_cost;
       double total_cost = scan_cost;
 
       // Apply the same Amdahl parallel speedup as `ROW_SEQ_SCAN` for eligible
@@ -582,8 +602,7 @@ CostEstimate CostModel::EstimateAccessPathCost(
         }
       }
 
-      const double startup_cost =
-          std::min(params.index_seek_cost * seeks, total_cost);
+      const double startup_cost = std::min(eff_seek_cost, total_cost);
       return CostEstimate{clamped, total_cost, startup_cost};
     }
 
@@ -729,14 +748,32 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
     key_cols = table.pk_col_indices;
   }
 
+  const IndexCatalogEntry* idx_ptr =
+      spec.index.has_value() ? &(*spec.index) : nullptr;
   double fail_prob = 1.0;
   for (const IndexScanRangeT<ExprT>& rng : spec.ranges) {
     const double rng_sel = optimizer_detail::EstimateSingleRangeSelectivity(
         table, key_cols, rng, live_stats.base, base_rows, sel_cfg,
-        live_stats.base != nullptr ? &live_stats : nullptr);
+        live_stats.base != nullptr ? &live_stats : nullptr, idx_ptr);
     fail_prob *= (1.0 - rng_sel);
   }
-  return std::clamp(1.0 - fail_prob, 0.0, 1.0);
+  double combined_sel = std::clamp(1.0 - fail_prob, 0.0, 1.0);
+
+  // Scale partial-index range selectivity by `IndexStats::indexed_frac` (or a
+  // conservative `0.25` pre-`ANALYZE` heuristic). For expression keys inside a
+  // partial index, `EstimateSingleRangeSelectivity` computes the conditional
+  // probability `P(key in range | pred)` over `indexed_row_count`, so
+  // multiplying by `indexed_frac = P(pred)` yields exact table-level
+  // selectivity `P(pred AND key in range)` without double-counting.
+  if (idx_ptr != nullptr && idx_ptr->HasPredicate()) {
+    const IndexStats* is = (live_stats.base != nullptr)
+                               ? live_stats.base->FindIndexStats(idx_ptr->index_id)
+                               : nullptr;
+    const double part_frac =
+        (is != nullptr) ? std::clamp(is->indexed_frac, 0.0, 1.0) : 0.25;
+    combined_sel = std::clamp(combined_sel * part_frac, 0.0, 1.0);
+  }
+  return combined_sel;
 }
 
 template <typename ExprT>

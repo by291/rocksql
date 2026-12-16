@@ -36,6 +36,7 @@
 
 namespace rocksql {
 
+struct BoundExpr;
 class LogicalPropertyDeriver;
 class Value;
 struct CteLogicalPropertiesMap;
@@ -144,6 +145,17 @@ struct SelectivityConfig {
   // `known_empty` pruning.
   const std::vector<Value>* sample_params = nullptr;
 
+  // Optional non-owning catalog + snapshot view enabling `BoundExpr`
+  // expression-index `IndexStats` selectivity lookups gated by MVCC visibility
+  // and partial-index `PredicateImplies`.
+  const CatalogView* catalog = nullptr;
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+
+  // Optional non-owning canonicalized enclosing AND-conjuncts populated by
+  // `EstimateAndConjunctsSelectivityT` so partial-index expression stats are
+  // consulted ONLY when the enclosing query implies the index predicate.
+  const std::vector<const BoundExpr*>* enclosing_conjuncts = nullptr;
+
   bool operator==(const SelectivityConfig&) const = default;
 };
 
@@ -235,7 +247,8 @@ struct OptimizerContext {
     const OptimizerContext& ctx) noexcept {
   return SelectivityConfig{ctx.config.enable_extended_stats,
                            ctx.config.enable_exponential_backoff,
-                           ctx.psp_sample_params};
+                           ctx.psp_sample_params, &ctx.catalog,
+                           ctx.snapshot_read_ts};
 }
 
 }  // namespace rocksql

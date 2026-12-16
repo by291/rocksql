@@ -121,6 +121,11 @@ struct StorageAccessPath {
 
   // Fraction of row groups pruned by columnar min/max zone maps (`[0.0, 1.0)`).
   double zone_map_skip_ratio = 0.0;
+
+  // Fraction of table rows indexed by a partial secondary index (`(0.0, 1.0]`,
+  // `1.0` for full indexes) used to reward compact partial index B-Trees.
+  double index_size_frac = 1.0;
+
   bool preserves_order = false;
   bool supports_parallel = true;
 };

@@ -33,6 +33,10 @@
 #include "common/base/hash_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
+#include "execution/expression_executor.hpp"
+#include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -977,13 +981,252 @@ void BuildMultiColMcv(
   }
 }
 
+// Feeds one evaluated `Value` (from either a base table column or an
+// expression index key) into `acc`, updating null/non-null counts, byte width,
+// canonical min/max, exact/capped NDV hash set, and Vitter Algorithm R
+// reservoir sample under `reservation`.
+[[nodiscard]] Status AccumulateSingleColumnValue(
+    const Value& val, ColumnStatsAccumulator* acc, std::string* encoded_key,
+    std::mt19937_64* rng, uint64_t reservoir_soft_budget,
+    TrackedReservation* reservation) {
+  if (val.IsNull()) {
+    ++acc->null_count;
+    return Status::Ok();
+  }
+
+  ++acc->non_null_count;
+  acc->total_width_bytes += EstimateValueByteWidth(val);
+  encoded_key->clear();
+  KeyCodec::EncodeValueAsc(val, encoded_key);
+
+  if (!acc->has_min_max) {
+    acc->min_key = *encoded_key;
+    acc->max_key = *encoded_key;
+    acc->min_val = val;
+    acc->max_val = val;
+    acc->has_min_max = true;
+    if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
+                                     &acc->tracked_minmax_bytes, reservation);
+        !st.ok()) {
+      return st;
+    }
+  } else {
+    bool mm_changed = false;
+    if (*encoded_key < acc->min_key) {
+      acc->min_key = *encoded_key;
+      acc->min_val = val;
+      mm_changed = true;
+    }
+    if (*encoded_key > acc->max_key) {
+      acc->max_key = *encoded_key;
+      acc->max_val = val;
+      mm_changed = true;
+    }
+    if (mm_changed) {
+      if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
+                                       &acc->tracked_minmax_bytes, reservation);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  if (!acc->distinct_capped) {
+    const uint64_t key_hash = HashBytes64(*encoded_key);
+    auto [it, inserted] = acc->distinct_keys.emplace(key_hash, uint8_t{1});
+    if (!inserted) {
+      if (it->second < 2u) {
+        it->second = 2u;
+      }
+    } else {
+      const size_t cur_cnt = acc->distinct_keys.size();
+      if (cur_cnt >= kMaxExactNdvSamples) {
+        acc->distinct_capped = true;
+        acc->distinct_at_cap = kMaxExactNdvSamples;
+        acc->non_null_at_cap = acc->non_null_count;
+        acc->distinct_keys.clear();
+        ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(
+            acc->distinct_keys);
+        (void)SyncTrackedDelta(0u, &acc->tracked_distinct_bytes, reservation);
+      } else {
+        Status st = SyncTrackedDelta(
+            EstimateDistinctMapBytes(acc->distinct_keys),
+            &acc->tracked_distinct_bytes, reservation);
+        if (!st.ok()) {
+          acc->distinct_capped = true;
+          acc->distinct_at_cap =
+              static_cast<uint64_t>(std::max<size_t>(1u, cur_cnt - 1u));
+          acc->non_null_at_cap = std::max<uint64_t>(1u, acc->non_null_count);
+          acc->distinct_keys.clear();
+          ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(
+              acc->distinct_keys);
+          (void)SyncTrackedDelta(0u, &acc->tracked_distinct_bytes, reservation);
+        }
+      }
+    }
+  }
+
+  // Feed eligible non-NULL values into Vitter's Algorithm R reservoir,
+  // adaptively freezing target sample size `M` if memory pool headroom runs
+  // tight while preserving uniform `M / summary_seen` sampling.
+  if (IsEligibleForValueSummary(val)) {
+    ++acc->summary_seen;
+    if (!acc->sample_capped && acc->sample.size() < kAnalyzeSampleRows) {
+      const uint64_t val_heap = EstimateValueHeapBytes(val);
+      bool capped = false;
+      bool oom = false;
+      if (TryPrepareSampleAppend(&acc->sample, val_heap, reservoir_soft_budget,
+                                 kAnalyzeSampleRows, reservation,
+                                 &acc->tracked_sample_bytes, &capped, &oom)) {
+        acc->sample.push_back(val);
+      } else if (oom) {
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "StatsAnalyzer memory pool exhausted buffering sample");
+      } else if (capped) {
+        acc->sample_capped = true;
+      }
+    } else if (acc->sample_capped || acc->sample.size() >= kAnalyzeSampleRows) {
+      const size_t cap_rows = acc->sample.size();
+      if (cap_rows > 0u) {
+        std::uniform_int_distribution<uint64_t> dist(0, acc->summary_seen - 1);
+        const uint64_t slot = dist(*rng);
+        if (slot < cap_rows) {
+          const size_t idx = static_cast<size_t>(slot);
+          const uint64_t old_heap = EstimateValueHeapBytes(acc->sample[idx]);
+          const uint64_t new_heap = EstimateValueHeapBytes(val);
+          bool replace_ok = true;
+          if (new_heap > old_heap) {
+            const uint64_t add = new_heap - old_heap;
+            if (reservation->TryAdd(add).ok()) {
+              acc->tracked_sample_bytes += add;
+            } else {
+              replace_ok = false;
+            }
+          } else if (old_heap > new_heap) {
+            const uint64_t sub = old_heap - new_heap;
+            const uint64_t rel = std::min(sub, acc->tracked_sample_bytes);
+            reservation->Release(rel);
+            acc->tracked_sample_bytes -= rel;
+          }
+          if (replace_ok) {
+            acc->sample[idx] = val;
+          }
+        }
+      }
+    }
+  }
+  return Status::Ok();
+}
+
+// Extracts an NDV estimate from `acc` and immediately releases its Phase 1
+// `distinct_keys` hash map so Phase 2 grouping can reuse that memory budget.
+[[nodiscard]] uint64_t ExtractAndReleaseNdv(ColumnStatsAccumulator* acc,
+                                            bool is_sampled,
+                                            double scale_factor,
+                                            TrackedReservation* reservation) {
+  const uint64_t est_non_null =
+      (is_sampled && acc->non_null_count > 0u)
+          ? std::max<uint64_t>(acc->non_null_count,
+                               static_cast<uint64_t>(std::llround(
+                                   static_cast<double>(acc->non_null_count) *
+                                   std::max(1.0, scale_factor))))
+          : acc->non_null_count;
+
+  uint64_t resolved_ndv = 0u;
+  if (!acc->distinct_capped) {
+    const uint64_t d = static_cast<uint64_t>(acc->distinct_keys.size());
+    if (is_sampled && acc->non_null_count > 0u && d > 0u) {
+      uint64_t f1 = 0u;
+      for (const auto& [hash, cnt] : acc->distinct_keys) {
+        (void)hash;
+        if (cnt == 1u) {
+          ++f1;
+        }
+      }
+      resolved_ndv =
+          ComputeHaasStokesNdv(acc->non_null_count, d, f1, est_non_null);
+    } else {
+      resolved_ndv = d;
+    }
+  } else {
+    const uint64_t cap_ndv =
+        (acc->distinct_at_cap > 0u) ? acc->distinct_at_cap : kMaxExactNdvSamples;
+    const double scaled =
+        static_cast<double>(cap_ndv) *
+        (static_cast<double>(est_non_null) /
+         static_cast<double>(std::max<uint64_t>(1u, acc->non_null_at_cap)));
+    const uint64_t est = (!std::isfinite(scaled) ||
+                          scaled >= static_cast<double>(est_non_null))
+                             ? est_non_null
+                             : static_cast<uint64_t>(std::llround(scaled));
+    resolved_ndv = std::clamp(est, cap_ndv, std::max(cap_ndv, est_non_null));
+  }
+
+  acc->distinct_keys.clear();
+  ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(acc->distinct_keys);
+  (void)SyncTrackedDelta(0u, &acc->tracked_distinct_bytes, reservation);
+  return resolved_ndv;
+}
+
+// Finalizes one `ColumnStats` summary from `acc` and eagerly releases all
+// remaining Phase 1 buffers on `acc`.
+[[nodiscard]] Result<ColumnStats> FinalizeColumnStatsFromAccum(
+    ColumnStatsAccumulator* acc, uint32_t col_id, LogicalType col_type,
+    uint64_t denom_rows, uint64_t resolved_ndv,
+    TrackedReservation* reservation) {
+  ColumnStats cs;
+  cs.col_id = col_id;
+  cs.null_frac = (denom_rows == 0u)
+                     ? 0.0
+                     : std::clamp(static_cast<double>(acc->null_count) /
+                                      static_cast<double>(denom_rows),
+                                  0.0, 1.0);
+  cs.ndv = resolved_ndv;
+  cs.min_val = std::move(acc->min_val);
+  cs.max_val = std::move(acc->max_val);
+
+  const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
+  if (Status st = BuildMcvAndHistogram(acc, non_null_frac, cs.ndv, &cs,
+                                       reservation);
+      !st.ok()) {
+    return st;
+  }
+
+  acc->distinct_keys.clear();
+  ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(acc->distinct_keys);
+  std::vector<Value>().swap(acc->sample);
+  acc->min_key.clear();
+  acc->min_key.shrink_to_fit();
+  acc->max_key.clear();
+  acc->max_key.shrink_to_fit();
+  (void)SyncTrackedDelta(0u, &acc->tracked_distinct_bytes, reservation);
+  if (acc->tracked_sample_bytes > 0u) {
+    reservation->Release(acc->tracked_sample_bytes);
+    acc->tracked_sample_bytes = 0u;
+  }
+  (void)SyncTrackedDelta(0u, &acc->tracked_minmax_bytes, reservation);
+
+  if (acc->non_null_count > 0) {
+    const double avg = static_cast<double>(acc->total_width_bytes) /
+                       static_cast<double>(acc->non_null_count);
+    cs.avg_width = static_cast<int32_t>(
+        std::clamp<int64_t>(std::llround(avg), 1, 1LL << 20));
+  } else {
+    cs.avg_width = DefaultTypeWidthBytes(col_type);
+  }
+
+  return cs;
+}
+
 }  // namespace
 
 Result<TableAnalyzeSample> ScanAndSampleTable(
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag,
     QueryExecutionBudget* workload_budget,
-    std::optional<uint64_t> sampling_threshold_bytes) {
+    std::optional<uint64_t> sampling_threshold_bytes,
+    std::span<const CompiledAnalyzeIndexSpec> compiled_index_specs) {
   QueryExecutionBudget* const effective_budget =
       (workload_budget != nullptr)
           ? workload_budget
@@ -1053,6 +1296,30 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     }
   }
   out.accs.resize(user_col_count);
+
+  // Initialize per-index accumulators for expression and partial indexes
+  // (1-to-1 with `compiled_index_specs`).
+  std::vector<LogicalType> user_schema_types;
+  DataChunk reusable_eval_chunk;
+  if (!compiled_index_specs.empty()) {
+    user_schema_types.reserve(user_col_count);
+    for (size_t i = 0; i < user_col_count; ++i) {
+      user_schema_types.push_back(table.columns[i].type);
+    }
+    out.index_accs.reserve(compiled_index_specs.size());
+    for (const CompiledAnalyzeIndexSpec& spec : compiled_index_specs) {
+      IndexStatsAccumulator iacc;
+      iacc.index_id = spec.index_id;
+      iacc.expr_keys.reserve(spec.expr_keys.size());
+      for (const CompiledAnalyzeIndexSpec::ExprKey& ek : spec.expr_keys) {
+        IndexStatsAccumulator::ExprKeyAccum eka;
+        eka.key_pos = ek.key_pos;
+        eka.type = ek.type;
+        iacc.expr_keys.push_back(std::move(eka));
+      }
+      out.index_accs.push_back(std::move(iacc));
+    }
+  }
 
   std::string encoded_key;
 
@@ -1196,141 +1463,55 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
       const std::vector<Value>& row_vals = decoded.value();
 
       for (size_t c = 0; c < user_col_count; ++c) {
-        const Value& val = row_vals[c];
-        ColumnStatsAccumulator& acc = out.accs[c];
-        if (val.IsNull()) {
-          ++acc.null_count;
-          continue;
+        if (Status st = AccumulateSingleColumnValue(
+                row_vals[c], &out.accs[c], &encoded_key, &rng,
+                reservoir_soft_budget, &out.reservation);
+            !st.ok()) {
+          return st;
         }
+      }
 
-        ++acc.non_null_count;
-        acc.total_width_bytes += EstimateValueByteWidth(val);
-        encoded_key.clear();
-        KeyCodec::EncodeValueAsc(val, &encoded_key);
-
-        if (!acc.has_min_max) {
-          acc.min_key = encoded_key;
-          acc.max_key = encoded_key;
-          acc.min_val = val;
-          acc.max_val = val;
-          acc.has_min_max = true;
-          if (Status st =
-                  SyncTrackedDelta(EstimateMinMaxBytes(acc),
-                                   &acc.tracked_minmax_bytes, &out.reservation);
-              !st.ok()) {
-            return st;
-          }
-        } else {
-          bool mm_changed = false;
-          if (encoded_key < acc.min_key) {
-            acc.min_key = encoded_key;
-            acc.min_val = val;
-            mm_changed = true;
-          }
-          if (encoded_key > acc.max_key) {
-            acc.max_key = encoded_key;
-            acc.max_val = val;
-            mm_changed = true;
-          }
-          if (mm_changed) {
-            if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(acc),
-                                             &acc.tracked_minmax_bytes,
-                                             &out.reservation);
+      // Evaluate expression and partial index specs over the same scanned row
+      // (zero extra table I/O). Partial predicates execute first so excluded
+      // rows never evaluate expression keys or skew conditional distributions.
+      if (!compiled_index_specs.empty()) {
+        detail::PopulateOneRowChunk(
+            user_schema_types,
+            std::span<const Value>(row_vals.data(), user_col_count),
+            &reusable_eval_chunk);
+        for (size_t ii = 0; ii < compiled_index_specs.size(); ++ii) {
+          const CompiledAnalyzeIndexSpec& spec = compiled_index_specs[ii];
+          IndexStatsAccumulator& iacc = out.index_accs[ii];
+          if (spec.predicate != nullptr) {
+            Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
+            if (Status st = ExpressionExecutor::Evaluate(
+                    *spec.predicate, reusable_eval_chunk, &pred_vec, exec_ctx);
                 !st.ok()) {
               return st;
             }
-          }
-        }
-
-        if (!acc.distinct_capped) {
-          const uint64_t key_hash = HashBytes64(encoded_key);
-          auto [it, inserted] = acc.distinct_keys.emplace(key_hash, uint8_t{1});
-          if (!inserted) {
-            if (it->second < 2u) {
-              it->second = 2u;
-            }
-          } else {
-            const size_t cur_cnt = acc.distinct_keys.size();
-            if (cur_cnt >= kMaxExactNdvSamples) {
-              acc.distinct_capped = true;
-              acc.distinct_at_cap = kMaxExactNdvSamples;
-              acc.non_null_at_cap = acc.non_null_count;
-              acc.distinct_keys.clear();
-              ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(
-                  acc.distinct_keys);
-              (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
-                                     &out.reservation);
-            } else {
-              Status st = SyncTrackedDelta(
-                  EstimateDistinctMapBytes(acc.distinct_keys),
-                  &acc.tracked_distinct_bytes, &out.reservation);
-              if (!st.ok()) {
-                acc.distinct_capped = true;
-                acc.distinct_at_cap =
-                    static_cast<uint64_t>(std::max<size_t>(1u, cur_cnt - 1u));
-                acc.non_null_at_cap =
-                    std::max<uint64_t>(1u, acc.non_null_count);
-                acc.distinct_keys.clear();
-                ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(
-                    acc.distinct_keys);
-                (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
-                                       &out.reservation);
-              }
+            if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
+              continue;
             }
           }
-        }
 
-        // Feed eligible non-NULL values into Vitter's Algorithm R reservoir,
-        // adaptively freezing target sample size `M` if memory pool headroom
-        // runs tight while preserving uniform `M / summary_seen` sampling.
-        if (IsEligibleForValueSummary(val)) {
-          ++acc.summary_seen;
-          if (!acc.sample_capped && acc.sample.size() < kAnalyzeSampleRows) {
-            const uint64_t val_heap = EstimateValueHeapBytes(val);
-            bool capped = false;
-            bool oom = false;
-            if (TryPrepareSampleAppend(
-                    &acc.sample, val_heap, reservoir_soft_budget,
-                    kAnalyzeSampleRows, &out.reservation,
-                    &acc.tracked_sample_bytes, &capped, &oom)) {
-              acc.sample.push_back(val);
-            } else if (oom) {
-              return Status::Error(
-                  SqlState::OUT_OF_MEMORY,
-                  "StatsAnalyzer memory pool exhausted buffering sample");
-            } else if (capped) {
-              acc.sample_capped = true;
+          ++iacc.matched_rows;
+          for (size_t ki = 0; ki < spec.expr_keys.size(); ++ki) {
+            const CompiledAnalyzeIndexSpec::ExprKey& ek = spec.expr_keys[ki];
+            if (ek.expr == nullptr) {
+              continue;
             }
-          } else if (acc.sample_capped ||
-                     acc.sample.size() >= kAnalyzeSampleRows) {
-            const size_t cap_rows = acc.sample.size();
-            if (cap_rows > 0u) {
-              std::uniform_int_distribution<uint64_t> dist(
-                  0, acc.summary_seen - 1);
-              const uint64_t slot = dist(rng);
-              if (slot < cap_rows) {
-                const size_t idx = static_cast<size_t>(slot);
-                const uint64_t old_heap =
-                    EstimateValueHeapBytes(acc.sample[idx]);
-                const uint64_t new_heap = EstimateValueHeapBytes(val);
-                bool replace_ok = true;
-                if (new_heap > old_heap) {
-                  const uint64_t add = new_heap - old_heap;
-                  if (out.reservation.TryAdd(add).ok()) {
-                    acc.tracked_sample_bytes += add;
-                  } else {
-                    replace_ok = false;
-                  }
-                } else if (old_heap > new_heap) {
-                  const uint64_t sub = old_heap - new_heap;
-                  const uint64_t rel = std::min(sub, acc.tracked_sample_bytes);
-                  out.reservation.Release(rel);
-                  acc.tracked_sample_bytes -= rel;
-                }
-                if (replace_ok) {
-                  acc.sample[idx] = val;
-                }
-              }
+            Vector key_vec(ek.type, 1);
+            if (Status st = ExpressionExecutor::Evaluate(
+                    *ek.expr, reusable_eval_chunk, &key_vec, exec_ctx);
+                !st.ok()) {
+              return st;
+            }
+            const Value key_val = key_vec.GetValue(0);
+            if (Status st = AccumulateSingleColumnValue(
+                    key_val, &iacc.expr_keys[ki].acc, &encoded_key, &rng,
+                    reservoir_soft_budget, &out.reservation);
+                !st.ok()) {
+              return st;
             }
           }
         }
@@ -1513,53 +1694,24 @@ Result<TableStats> BuildTableStatsFromSample(
     sample.reservation = TrackedReservation(sample.tracker.get());
   }
 
-  // Extract NDV estimates first and immediately release all per-column
-  // `distinct_keys` hash maps so Phase 2 MCV/histogram grouping reclaims 100%
-  // of NDV memory up front.
+  // Extract NDV estimates first and immediately release all per-column and
+  // per-expression-key `distinct_keys` hash maps so Phase 2 MCV/histogram
+  // grouping reclaims 100% of NDV memory up front.
   std::vector<uint64_t> resolved_ndvs(user_col_count, 0u);
   for (size_t c = 0; c < user_col_count; ++c) {
-    ColumnStatsAccumulator& acc = sample.accs[c];
-    const uint64_t est_non_null =
-        (sample.is_sampled && acc.non_null_count > 0u)
-            ? std::max<uint64_t>(acc.non_null_count,
-                                 static_cast<uint64_t>(std::llround(
-                                     static_cast<double>(acc.non_null_count) *
-                                     std::max(1.0, sample.scale_factor))))
-            : acc.non_null_count;
-
-    if (!acc.distinct_capped) {
-      const uint64_t d = static_cast<uint64_t>(acc.distinct_keys.size());
-      if (sample.is_sampled && acc.non_null_count > 0u && d > 0u) {
-        uint64_t f1 = 0u;
-        for (const auto& [hash, cnt] : acc.distinct_keys) {
-          (void)hash;
-          if (cnt == 1u) {
-            ++f1;
-          }
-        }
-        resolved_ndvs[c] =
-            ComputeHaasStokesNdv(acc.non_null_count, d, f1, est_non_null);
-      } else {
-        resolved_ndvs[c] = d;
-      }
-    } else {
-      const uint64_t cap_ndv = (acc.distinct_at_cap > 0u) ? acc.distinct_at_cap
-                                                          : kMaxExactNdvSamples;
-      const double scaled =
-          static_cast<double>(cap_ndv) *
-          (static_cast<double>(est_non_null) /
-           static_cast<double>(std::max<uint64_t>(1u, acc.non_null_at_cap)));
-      const uint64_t est = (!std::isfinite(scaled) ||
-                            scaled >= static_cast<double>(est_non_null))
-                               ? est_non_null
-                               : static_cast<uint64_t>(std::llround(scaled));
-      resolved_ndvs[c] =
-          std::clamp(est, cap_ndv, std::max(cap_ndv, est_non_null));
+    resolved_ndvs[c] = ExtractAndReleaseNdv(&sample.accs[c], sample.is_sampled,
+                                            sample.scale_factor,
+                                            &sample.reservation);
+  }
+  std::vector<std::vector<uint64_t>> resolved_idx_ndvs(sample.index_accs.size());
+  for (size_t ii = 0; ii < sample.index_accs.size(); ++ii) {
+    auto& iacc = sample.index_accs[ii];
+    resolved_idx_ndvs[ii].resize(iacc.expr_keys.size(), 0u);
+    for (size_t ki = 0; ki < iacc.expr_keys.size(); ++ki) {
+      resolved_idx_ndvs[ii][ki] = ExtractAndReleaseNdv(
+          &iacc.expr_keys[ki].acc, sample.is_sampled, sample.scale_factor,
+          &sample.reservation);
     }
-    acc.distinct_keys.clear();
-    ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(acc.distinct_keys);
-    (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
-                           &sample.reservation);
   }
 
   const uint64_t sample_denom_rows =
@@ -1570,53 +1722,54 @@ Result<TableStats> BuildTableStatsFromSample(
       return st;
     }
 
-    ColumnStatsAccumulator& acc = sample.accs[c];
-    ColumnStats cs;
-    cs.col_id = table.columns[c].col_id;
-    cs.null_frac = (sample_denom_rows == 0u)
-                       ? 0.0
-                       : std::clamp(static_cast<double>(acc.null_count) /
-                                        static_cast<double>(sample_denom_rows),
-                                    0.0, 1.0);
-    cs.ndv = resolved_ndvs[c];
+    auto cs_res = FinalizeColumnStatsFromAccum(
+        &sample.accs[c], table.columns[c].col_id, table.columns[c].type,
+        sample_denom_rows, resolved_ndvs[c], &sample.reservation);
+    if (!cs_res.ok()) {
+      return cs_res.status();
+    }
+    stats.column_stats.push_back(std::move(cs_res.value()));
+  }
 
-    cs.min_val = std::move(acc.min_val);
-    cs.max_val = std::move(acc.max_val);
-
-    const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
-    if (Status st = BuildMcvAndHistogram(&acc, non_null_frac, cs.ndv, &cs,
-                                         &sample.reservation);
-        !st.ok()) {
+  // Finalize per-index expression-key and partial-predicate statistics into
+  // `TableStats::index_stats`.
+  stats.index_stats.reserve(sample.index_accs.size());
+  for (size_t ii = 0; ii < sample.index_accs.size(); ++ii) {
+    if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
       return st;
     }
 
-    // Eagerly release per-column Phase 1 buffers and tracked bytes as each
-    // column summary completes.
-    acc.distinct_keys.clear();
-    ankerl::unordered_dense::map<uint64_t, uint8_t>().swap(acc.distinct_keys);
-    std::vector<Value>().swap(acc.sample);
-    acc.min_key.clear();
-    acc.min_key.shrink_to_fit();
-    acc.max_key.clear();
-    acc.max_key.shrink_to_fit();
-    (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
-                           &sample.reservation);
-    if (acc.tracked_sample_bytes > 0u) {
-      sample.reservation.Release(acc.tracked_sample_bytes);
-      acc.tracked_sample_bytes = 0u;
-    }
-    (void)SyncTrackedDelta(0u, &acc.tracked_minmax_bytes, &sample.reservation);
+    IndexStatsAccumulator& iacc = sample.index_accs[ii];
+    IndexStats is;
+    is.index_id = iacc.index_id;
+    is.indexed_frac =
+        (sample_denom_rows == 0u)
+            ? 1.0
+            : std::clamp(static_cast<double>(iacc.matched_rows) /
+                             static_cast<double>(sample_denom_rows),
+                         0.0, 1.0);
+    is.indexed_row_count =
+        (sample.is_sampled && iacc.matched_rows > 0u)
+            ? std::min(row_count,
+                       std::max<uint64_t>(
+                           iacc.matched_rows,
+                           static_cast<uint64_t>(std::llround(
+                               static_cast<double>(iacc.matched_rows) *
+                               std::max(1.0, sample.scale_factor)))))
+            : iacc.matched_rows;
 
-    if (acc.non_null_count > 0) {
-      const double avg = static_cast<double>(acc.total_width_bytes) /
-                         static_cast<double>(acc.non_null_count);
-      cs.avg_width = static_cast<int32_t>(
-          std::clamp<int64_t>(std::llround(avg), 1, 1LL << 20));
-    } else {
-      cs.avg_width = DefaultTypeWidthBytes(table.columns[c].type);
+    is.expr_key_stats.reserve(iacc.expr_keys.size());
+    for (size_t ki = 0; ki < iacc.expr_keys.size(); ++ki) {
+      auto& ek = iacc.expr_keys[ki];
+      auto cs_res = FinalizeColumnStatsFromAccum(
+          &ek.acc, ek.key_pos, ek.type, iacc.matched_rows,
+          resolved_idx_ndvs[ii][ki], &sample.reservation);
+      if (!cs_res.ok()) {
+        return cs_res.status();
+      }
+      is.expr_key_stats.push_back(std::move(cs_res.value()));
     }
-
-    stats.column_stats.push_back(std::move(cs));
+    stats.index_stats.push_back(std::move(is));
   }
 
   // Compute multi-column extended statistics (`ndistinct`, `dependencies`,
@@ -1737,10 +1890,11 @@ Result<TableStats> AnalyzeSingleTable(
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag,
     QueryExecutionBudget* workload_budget,
-    std::optional<uint64_t> sampling_threshold_bytes) {
+    std::optional<uint64_t> sampling_threshold_bytes,
+    std::span<const CompiledAnalyzeIndexSpec> compiled_index_specs) {
   auto sample_res =
       ScanAndSampleTable(txn, table, exec_ctx, stop_flag, workload_budget,
-                         sampling_threshold_bytes);
+                         sampling_threshold_bytes, compiled_index_specs);
   if (!sample_res.ok()) {
     return sample_res.status();
   }
@@ -1778,9 +1932,9 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
     *opts.out_txn_id = txn->txn_id();
   }
 
-  auto sample_res =
-      ScanAndSampleTable(*txn, table, opts.exec_ctx, opts.stop_flag,
-                         opts.workload_budget, opts.sampling_threshold_bytes);
+  auto sample_res = ScanAndSampleTable(
+      *txn, table, opts.exec_ctx, opts.stop_flag, opts.workload_budget,
+      opts.sampling_threshold_bytes, opts.compiled_index_specs);
   if (!sample_res.ok()) {
     txn_mgr.Abort(txn.get());
     txn.reset();

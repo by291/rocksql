@@ -37,6 +37,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/ast.hpp"
+#include "plan/inline_index_spec.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/session.hpp"
 #include "server/txn_statement_scope.hpp"
@@ -101,6 +102,15 @@ ExecutePhysicalPlanInTxn(const PhysicalPlanNode& physical_plan,
 // (defaults to `WorkloadTier::L0_OLTP` if null or uninitialized).
 [[nodiscard]] WorkloadTier StreamWorkloadTier(
     const StreamingQueryState* state) noexcept;
+
+// Pre-compiles expression-key and partial-index predicates for `table` into
+// binder-free `CompiledAnalyzeIndexSpec` entries so both manual `ANALYZE` and
+// background `AUTO-ANALYZE` populate `TableStats::index_stats` without
+// introducing `parser/`/`binder/`/`optimizer/` dependencies in
+// `src/execution/stats/`.
+[[nodiscard]] Result<std::vector<CompiledAnalyzeIndexSpec>>
+CompileAnalyzeIndexSpecs(const TableCatalogEntry& table,
+                         const CatalogView& catalog);
 
 }  // namespace session_detail
 

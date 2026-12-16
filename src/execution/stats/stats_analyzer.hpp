@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
+#include "plan/inline_index_spec.hpp"
 #include "runtime/memory_pool.hpp"
 #include "txn/txn.hpp"
 
@@ -99,6 +101,21 @@ struct RowReservoirEntry {
   std::vector<uint8_t> eligible;
 };
 
+// Per-index Phase 1 accumulator populated for expression and partial indexes
+// (`CompiledAnalyzeIndexSpec`) during `ScanAndSampleTable` and finalized into
+// `TableStats::index_stats` during `BuildTableStatsFromSample`.
+struct IndexStatsAccumulator {
+  struct ExprKeyAccum {
+    uint32_t key_pos = 0;
+    LogicalType type{TypeId::SQL_NULL};
+    ColumnStatsAccumulator acc;
+  };
+
+  uint32_t index_id = 0;
+  uint64_t matched_rows = 0;
+  std::vector<ExprKeyAccum> expr_keys;
+};
+
 // Self-contained output of Phase 1 (`ScanAndSampleTable`). Holds zero
 // references to `Transaction` or RocksDB iterators so callers can immediately
 // commit and destroy the MVCC snapshot before invoking Phase 2.
@@ -120,6 +137,7 @@ struct TableAnalyzeSample {
   double scale_factor = 1.0;
 
   std::vector<ColumnStatsAccumulator> accs;
+  std::vector<IndexStatsAccumulator> index_accs;
   std::vector<uint32_t> ext_col_indices;
   std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
   std::vector<RowReservoirEntry> row_sample;
@@ -148,6 +166,7 @@ struct TableAnalyzeSample {
     rows_scanned = other.rows_scanned;
     scale_factor = other.scale_factor;
     accs = std::move(other.accs);
+    index_accs = std::move(other.index_accs);
     ext_col_indices = std::move(other.ext_col_indices);
     col_idx_to_ext_slot = std::move(other.col_idx_to_ext_slot);
     row_sample = std::move(other.row_sample);
@@ -169,6 +188,8 @@ struct TableAnalyzeSample {
   void ReleaseTrackedMemory() noexcept {
     row_sample.clear();
     row_sample.shrink_to_fit();
+    index_accs.clear();
+    index_accs.shrink_to_fit();
     accs.clear();
     accs.shrink_to_fit();
     tracked_accs_bytes = 0;
@@ -194,7 +215,8 @@ struct TableAnalyzeSample {
     const ExecContext* exec_ctx = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
     QueryExecutionBudget* workload_budget = nullptr,
-    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt);
+    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt,
+    std::span<const CompiledAnalyzeIndexSpec> compiled_index_specs = {});
 
 // Phase 2: Pure-CPU MCV, equi-depth histogram, and multi-column extended
 // statistics construction from `sample` with zero `Transaction` or storage
@@ -215,7 +237,8 @@ struct TableAnalyzeSample {
     const ExecContext* exec_ctx = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
     QueryExecutionBudget* workload_budget = nullptr,
-    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt);
+    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt,
+    std::span<const CompiledAnalyzeIndexSpec> compiled_index_specs = {});
 
 // Execution options for `RunTableAnalyzePass()`, unifying manual `ANALYZE`
 // (`Session::ExecuteAnalyze`) and background `AUTO-ANALYZE`
@@ -243,6 +266,11 @@ struct AnalyzeRunOptions {
   // unset, inherits `exec_ctx->config.analyze_sampling_threshold_bytes` (or
   // `DbConfig::kDefaultAnalyzeSamplingThresholdBytes`).
   std::optional<uint64_t> sampling_threshold_bytes;
+
+  // Pre-compiled expression-key and partial-index predicates passed by
+  // `src/server/` so `ScanAndSampleTable` populates `TableStats::index_stats`
+  // without introducing any `parser/`/`binder/`/`optimizer/` dependency here.
+  std::vector<CompiledAnalyzeIndexSpec> compiled_index_specs;
 };
 
 // Executes the complete two-phase short-snapshot statistics refresh for one

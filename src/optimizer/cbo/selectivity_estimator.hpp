@@ -63,14 +63,16 @@ using SelectivityConfig = rocksql::SelectivityConfig;
     const IndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
     SelectivityConfig sel_cfg = {},
-    const LiveTableStatsView* live_stats = nullptr);
+    const LiveTableStatsView* live_stats = nullptr,
+    const IndexCatalogEntry* index = nullptr);
 
 [[nodiscard]] double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const PhysicalIndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
     SelectivityConfig sel_cfg = {},
-    const LiveTableStatsView* live_stats = nullptr);
+    const LiveTableStatsView* live_stats = nullptr,
+    const IndexCatalogEntry* index = nullptr);
 
 // Describes one equi-join key pair `(left_src, right_src)` for unified
 // FK-PK referential-integrity + MCV/NDV join selectivity estimation.
