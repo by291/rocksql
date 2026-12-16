@@ -1476,10 +1476,46 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
     return "grouping";
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
-    return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==
-            ast::SubqueryKind::EXISTS)
-               ? "exists"
-               : "?column?";
+    const auto sub_kind =
+        static_cast<const ast::SubqueryExpr*>(cur)->sub_kind;
+    if (sub_kind == ast::SubqueryKind::EXISTS) {
+      return "exists";
+    }
+    if (sub_kind == ast::SubqueryKind::JSON_ARRAY) {
+      return "json_array";
+    }
+    return "?column?";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_QUERY) {
+    switch (static_cast<const ast::JsonQueryExpr*>(cur)->op) {
+      case JsonQueryOp::EXISTS:
+        return "json_exists";
+      case JsonQueryOp::VALUE:
+        return "json_value";
+      case JsonQueryOp::QUERY:
+        return "json_query";
+    }
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_OBJECT) {
+    return "json_object";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_ARRAY) {
+    return "json_array";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_PARSE) {
+    return "json";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_SCALAR) {
+    return "json_scalar";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_SERIALIZE) {
+    return "json_serialize";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_OBJECTAGG) {
+    return "json_objectagg";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::JSON_ARRAYAGG) {
+    return "json_arrayagg";
   }
   return "?column?";
 }

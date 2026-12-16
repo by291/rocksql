@@ -33,6 +33,7 @@ void RegisterJsonPathBuiltins(FunctionRegistry& registry);
 void RegisterMathBuiltins(FunctionRegistry& registry);
 void RegisterPgCatalogBuiltins(FunctionRegistry& registry);
 void RegisterSequenceBuiltins(FunctionRegistry& registry);
+void RegisterSqlJsonBuiltins(FunctionRegistry& registry);
 void RegisterStringBuiltins(FunctionRegistry& registry);
 void RegisterStructBuiltins(FunctionRegistry& registry);
 void RegisterTableBuiltins(FunctionRegistry& registry);

@@ -595,6 +595,33 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
     const std::vector<BoundArgAction>& actions, ParamBindState* params);
 
 // -----------------------------------------------------------------------------
+// Standard SQL/JSON Expression Binders (`src/binder/bind_json.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonIsPredicate(
+    const ast::JsonIsPredicateExpr& pred, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonObjectExpr(
+    const ast::JsonObjectExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonArrayExpr(
+    const ast::JsonArrayExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonParseExpr(
+    const ast::JsonParseExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonScalarExpr(
+    const ast::JsonScalarExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonSerializeExpr(
+    const ast::JsonSerializeExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<LogicalType> ResolveJsonConstructorReturningType(
+    const std::optional<ast::TypeRef>& ret_type,
+    const LogicalType& default_type, bool allow_jsonb,
+    std::string_view context_name, const BindContext& ctx);
+
+// -----------------------------------------------------------------------------
 // DML Statement Binders (`src/binder/bind_dml.cpp`)
 // -----------------------------------------------------------------------------
 

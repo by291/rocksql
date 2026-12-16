@@ -443,9 +443,12 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
             ++lctx->opt_ctx.stats->subquery_memo_hits;
           }
           const uint64_t phys_subquery_id = AllocatePhysicalSubqueryId();
-          return std::make_unique<PhysicalSubqueryExpr>(
+          auto phys_sub = std::make_unique<PhysicalSubqueryExpr>(
               sub.sub_kind, sub.return_type, std::move(test_res).value(),
               sub.is_correlated, phys_subquery_id, hit->second, sub.compare_op);
+          phys_sub->json_absent_on_null = sub.json_absent_on_null;
+          phys_sub->json_elem_format = sub.json_elem_format;
+          return phys_sub;
         }
         ++memo->misses;
         if (lctx->opt_ctx.stats != nullptr) {
@@ -504,10 +507,13 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
       // Allocate a fresh `subquery_id` for each newly compiled physical
       // subplan so every distinct `compiled_plan` owns an isolated cache slot.
       const uint64_t phys_subquery_id = AllocatePhysicalSubqueryId();
-      return std::make_unique<PhysicalSubqueryExpr>(
+      auto phys_sub = std::make_unique<PhysicalSubqueryExpr>(
           sub.sub_kind, sub.return_type, std::move(test_res).value(),
           sub.is_correlated, phys_subquery_id, std::move(compiled_plan),
           sub.compare_op);
+      phys_sub->json_absent_on_null = sub.json_absent_on_null;
+      phys_sub->json_elem_format = sub.json_elem_format;
+      return phys_sub;
     }
 
     case BoundExprKind::AGGREGATE:

@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 169 built-in scalar functions must be registered with valid metadata
+  // All 174 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 169u);
+  EXPECT_EQ(all.size(), 174u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {

@@ -267,7 +267,8 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
 // Determines whether a `BoundSubqueryExpr` is eligible and fault-safe to hoist.
 [[nodiscard]] bool IsHoistSafe(const BoundSubqueryExpr& sub,
                                bool in_conditional, bool after_prior_filter) {
-  if (sub.subquery == nullptr || sub.sub_kind == SubqueryKind::ARRAY) {
+  if (sub.subquery == nullptr || sub.sub_kind == SubqueryKind::ARRAY ||
+      sub.sub_kind == SubqueryKind::JSON_ARRAY) {
     return false;
   }
 
@@ -620,7 +621,8 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
   }
 
   if (sub == nullptr || sub->sub_kind == SubqueryKind::SCALAR ||
-      sub->sub_kind == SubqueryKind::ARRAY) {
+      sub->sub_kind == SubqueryKind::ARRAY ||
+      sub->sub_kind == SubqueryKind::JSON_ARRAY) {
     return false;
   }
 

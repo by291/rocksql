@@ -47,6 +47,29 @@ bool IsTimezoneDependentCast(TypeId from, TypeId to) noexcept {
   return false;
 }
 
+// Returns true when `t` is `TIMESTAMPTZ` or recursively contains `TIMESTAMPTZ`
+// inside an `ARRAY` or `STRUCT` (JSON serialization of such values depends on
+// the session `TimeZone` GUC and is therefore `STABLE`, not `IMMUTABLE`).
+bool TypeContainsTimestamptz(const LogicalType& t) noexcept {
+  if (t.id == TypeId::TIMESTAMPTZ) {
+    return true;
+  }
+  if (t.id == TypeId::ARRAY && t.ArrayElemType().id != TypeId::INVALID) {
+    return TypeContainsTimestamptz(t.ArrayElemType());
+  }
+  if (t.id == TypeId::STRUCT) {
+    const auto* info = t.GetStructInfo();
+    if (info != nullptr) {
+      for (const auto& field : info->fields) {
+        if (TypeContainsTimestamptz(field.type)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
                    ExprConstraintContext ctx,
                    std::vector<uint32_t>* out_ref_col_ids) {
@@ -132,6 +155,16 @@ Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
           fn.func->volatility != FunctionVolatility::IMMUTABLE) {
         return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
                              std::string(NonImmutableMessage(ctx)));
+      }
+      if (fn.func->name == "__sql_json_object" ||
+          fn.func->name == "__sql_json_array" ||
+          fn.func->name == "__sql_json_scalar") {
+        for (const auto& arg : fn.args) {
+          if (arg != nullptr && TypeContainsTimestamptz(arg->return_type)) {
+            return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                                 std::string(NonImmutableMessage(ctx)));
+          }
+        }
       }
       break;
     }

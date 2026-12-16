@@ -639,6 +639,10 @@ struct BoundSubqueryExpr : BoundExpr {
   uint64_t subquery_id = 0;
   BinaryOp compare_op = BinaryOp::EQ;
 
+  // Options used only when `sub_kind == SubqueryKind::JSON_ARRAY`.
+  bool json_absent_on_null = true;
+  JsonFormatKind json_elem_format = JsonFormatKind::DEFAULT;
+
   BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                     std::unique_ptr<BoundExpr> test,
                     std::unique_ptr<BoundSelect> sub,

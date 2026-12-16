@@ -368,6 +368,8 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
           return fmt::format("SCALAR({})", sub_str);
         case SubqueryKind::ARRAY:
           return fmt::format("ARRAY({})", sub_str);
+        case SubqueryKind::JSON_ARRAY:
+          return fmt::format("JSON_ARRAY({})", sub_str);
       }
       return "<unknown-subquery>";
     }

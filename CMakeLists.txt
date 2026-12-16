@@ -300,6 +300,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
   src/function/builtins/jsonpath.cpp
+  src/function/builtins/sql_json.cpp
   src/function/builtins/math.cpp
   src/function/builtins/pg_catalog.cpp
   src/function/builtins/sequence.cpp
@@ -482,6 +483,7 @@ add_library(rocksql_frontend STATIC
   src/binder/bind_expr_ops.cpp
   src/binder/bind_from_join.cpp
   src/binder/bind_functions.cpp
+  src/binder/bind_json.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
   src/binder/expr_canonicalizer.cpp
@@ -942,6 +944,7 @@ if(BUILD_TESTING)
     tests/integration/jsonb_gin_index_test.cpp
     tests/integration/jsonpath_sql_test.cpp
     tests/integration/jsonpath_gin_cbo_test.cpp
+    tests/integration/sql_json_test.cpp
     tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp

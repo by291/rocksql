@@ -184,10 +184,13 @@ std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
   // Always assign a fresh logical `subquery_id` (`0`) when cloning a logical
   // `BoundSubqueryExpr` (e.g. during `PredicatePushdown` or `ORDER BY` alias
   // expansion).
-  return std::make_unique<BoundSubqueryExpr>(
+  auto cloned = std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_bindings,
       is_correlated, /*id=*/0, compare_op);
+  cloned->json_absent_on_null = json_absent_on_null;
+  cloned->json_elem_format = json_elem_format;
+  return cloned;
 }
 
 // -----------------------------------------------------------------------------
@@ -889,6 +892,8 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       const auto& sa = static_cast<const BoundSubqueryExpr&>(a);
       const auto& sb = static_cast<const BoundSubqueryExpr&>(b);
       if (sa.sub_kind != sb.sub_kind || sa.compare_op != sb.compare_op ||
+          sa.json_absent_on_null != sb.json_absent_on_null ||
+          sa.json_elem_format != sb.json_elem_format ||
           !NullableBoundExprEqualsImpl(sa.test_expr.get(), sb.test_expr.get(),
                                        env)) {
         return false;

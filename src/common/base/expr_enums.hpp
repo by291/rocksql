@@ -81,12 +81,13 @@ enum class NullTestOp {
 };
 
 // Supported expression subquery forms (`EXISTS`, `IN`, scalar `(SELECT ...)`,
-// `ARRAY(SELECT ...)`, `op ANY`, and `op ALL`).
+// `ARRAY(SELECT ...)`, `JSON_ARRAY(SELECT ...)`, `op ANY`, and `op ALL`).
 enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
   SCALAR,
   ARRAY,
+  JSON_ARRAY,
   ANY_SUBQUERY,
   ALL_SUBQUERY,
 };

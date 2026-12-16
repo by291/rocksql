@@ -367,6 +367,10 @@ struct PhysicalSubqueryExpr : PhysicalExpr {
   std::shared_ptr<const PhysicalPlanNode> compiled_plan;
   BinaryOp compare_op = BinaryOp::EQ;
 
+  // Options used only when `sub_kind == SubqueryKind::JSON_ARRAY`.
+  bool json_absent_on_null = true;
+  JsonFormatKind json_elem_format = JsonFormatKind::DEFAULT;
+
   PhysicalSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                        std::unique_ptr<PhysicalExpr> test,
                        bool correlated = false, uint64_t id = 0,

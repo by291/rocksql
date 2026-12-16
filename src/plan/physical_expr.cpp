@@ -44,9 +44,12 @@ PhysicalSubqueryExpr::~PhysicalSubqueryExpr() = default;
 
 std::unique_ptr<PhysicalExpr> PhysicalSubqueryExpr::Clone() const {
   // Preserve `subquery_id` and share the immutable `compiled_plan` in O(1).
-  return std::make_unique<PhysicalSubqueryExpr>(
+  auto out = std::make_unique<PhysicalSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       is_correlated, subquery_id, compiled_plan, compare_op);
+  out->json_absent_on_null = json_absent_on_null;
+  out->json_elem_format = json_elem_format;
+  return out;
 }
 
 // -----------------------------------------------------------------------------
@@ -288,6 +291,8 @@ bool PhysicalExprEquals(const PhysicalExpr& a, const PhysicalExpr& b) noexcept {
              sa.subquery_id == sb.subquery_id &&
              sa.compiled_plan.get() == sb.compiled_plan.get() &&
              sa.compare_op == sb.compare_op &&
+             sa.json_absent_on_null == sb.json_absent_on_null &&
+             sa.json_elem_format == sb.json_elem_format &&
              NullablePhysicalExprEquals(sa.test_expr.get(), sb.test_expr.get());
     }
   }

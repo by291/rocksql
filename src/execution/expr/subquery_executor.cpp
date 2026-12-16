@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "common/base/text_utils.hpp"
+#include "common/types/jsonb_utils.hpp"
+#include "common/types/sql_json_convert.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
@@ -61,7 +63,9 @@ Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
 // scalar queries and canonicalizing `IN` RHS keys via `KeyCodec::EncodeValueAsc`.
 Result<CachedSubqueryResult> MaterializeSubqueryResult(
     SubqueryKind kind, const LogicalType& expected_scalar_type,
-    const std::vector<std::vector<Value>>& rows, const TimeZoneSpec* tz) {
+    const std::vector<std::vector<Value>>& rows, const TimeZoneSpec* tz,
+    bool json_absent_on_null = true,
+    JsonFormatKind json_elem_format = JsonFormatKind::DEFAULT) {
   CachedSubqueryResult res;
   switch (kind) {
     case SubqueryKind::EXISTS:
@@ -191,6 +195,55 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         }
       }
       res.scalar_value = Value::MakeArray(arr_type, std::move(elems));
+      return res;
+    }
+
+    case SubqueryKind::JSON_ARRAY: {
+      std::vector<std::string> owned_elems;
+      owned_elems.reserve(rows.size());
+      for (const auto& row : rows) {
+        if (row.size() != 1) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: JSON_ARRAY subquery returned wrong column "
+              "count");
+        }
+        if (row[0].IsNull()) {
+          if (json_absent_on_null) {
+            continue;
+          }
+          auto null_bin = jsonb::ValueToJsonbBinary(Value::Null(), tz);
+          if (!null_bin.ok()) {
+            return null_bin.status();
+          }
+          owned_elems.push_back(std::move(null_bin).value());
+          continue;
+        }
+        auto bin_res = sql_json::CoerceJsonInputToBinary(
+            row[0], json_elem_format, /*check_unique_keys=*/false,
+            /*is_context_item=*/false, tz);
+        if (!bin_res.ok()) {
+          return bin_res.status();
+        }
+        owned_elems.push_back(std::move(bin_res).value());
+      }
+
+      std::vector<std::string_view> elem_views;
+      elem_views.reserve(owned_elems.size());
+      for (const auto& s : owned_elems) {
+        elem_views.emplace_back(s);
+      }
+
+      auto arr_res = jsonb::BuildBinaryJsonbArray(elem_views);
+      if (!arr_res.ok()) {
+        return arr_res.status();
+      }
+      auto out_res = sql_json::ConvertBinaryJsonbToReturning(
+          arr_res.value(), expected_scalar_type);
+      if (!out_res.ok()) {
+        return out_res.status();
+      }
+      res.scalar_value = std::move(out_res).value();
       return res;
     }
   }
@@ -455,7 +508,8 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
                                                 : sub.return_type;
       auto mat_res = MaterializeSubqueryResult(
           sub.sub_kind, expected_rhs_type, rows_res.value(),
-          ctx != nullptr ? ctx->TimeZone() : nullptr);
+          ctx != nullptr ? ctx->TimeZone() : nullptr, sub.json_absent_on_null,
+          sub.json_elem_format);
       if (!mat_res.ok()) {
         return mat_res.status();
       }
@@ -496,7 +550,8 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
       return Status::Ok();
     }
     if (sub.sub_kind == SubqueryKind::SCALAR ||
-        sub.sub_kind == SubqueryKind::ARRAY) {
+        sub.sub_kind == SubqueryKind::ARRAY ||
+        sub.sub_kind == SubqueryKind::JSON_ARRAY) {
       SetConstantPreservingType(out, rhs->scalar_value);
       return Status::Ok();
     }
@@ -574,7 +629,8 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
                                               : sub.return_type;
     auto mat_res = MaterializeSubqueryResult(
         sub.sub_kind, expected_rhs_type, rows_res.value(),
-        ctx != nullptr ? ctx->TimeZone() : nullptr);
+        ctx != nullptr ? ctx->TimeZone() : nullptr, sub.json_absent_on_null,
+        sub.json_elem_format);
     if (!mat_res.ok()) {
       return mat_res.status();
     }
@@ -586,6 +642,7 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
         break;
       case SubqueryKind::SCALAR:
       case SubqueryKind::ARRAY:
+      case SubqueryKind::JSON_ARRAY:
         out->SetValue(r, row_res.scalar_value);
         break;
       case SubqueryKind::IN_SUBQUERY:
