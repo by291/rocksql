@@ -34,6 +34,7 @@
 
 namespace rocksql {
 
+class CooperativeScheduler;
 class OperatorMemoryPool;
 class QueryExecutionBudget;
 class SessionActivity;
@@ -285,6 +286,7 @@ struct GraphTraversalCounters {
   uint64_t csr_hits = 0;
   uint64_t delta_hits = 0;
   uint64_t ryow_edges = 0;
+  uint32_t parallel_workers = 1;
 };
 
 // Per-call resource-governance, cancellation, column-pruning, and telemetry
@@ -316,6 +318,21 @@ struct GraphExecContext {
   // Driven by `TableFuncInitContext::projected_columns`: when `false`,
   // `GraphBfs` skips constructing per-row `path` node vectors.
   bool materialize_path = true;
+
+  // Optional unified MLFQ scheduler for multi-core clean-segment analytics
+  // (`GraphPageRank`, `GraphWcc`). When null or `max_parallel_workers <= 1`,
+  // algorithms run strictly single-threaded with zero dispatch overhead.
+  CooperativeScheduler* scheduler = nullptr;
+
+  // Intra-algorithm parallel worker ceiling (sourced from session
+  // `max_parallel_workers_per_gather`, further clamped by
+  // `scheduler->RecommendedParallelWorkers(...)` to protect `L0_OLTP`).
+  uint32_t max_parallel_workers = 0;
+
+  // Minimum forward CSR edge-entry count required before spawning parallel
+  // workers (prevents thread-dispatch overhead on small graphs; overridable in
+  // unit tests for deterministic multi-thread coverage on compact graphs).
+  uint64_t parallel_min_edges = 100'000;
 
   // Optional output counters for `EXPLAIN (ANALYZE, BUFFERS)` telemetry.
   GraphTraversalCounters* counters = nullptr;

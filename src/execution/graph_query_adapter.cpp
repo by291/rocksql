@@ -214,6 +214,9 @@ constexpr size_t kScalarCancelStride = 256u;
     fmt::format_to(std::back_inserter(out), ", ephemeral_bytes={}",
                    ephemeral_peak_bytes);
   }
+  if (c.parallel_workers > 1u) {
+    fmt::format_to(std::back_inserter(out), ", workers={}", c.parallel_workers);
+  }
   return out;
 }
 
@@ -395,6 +398,10 @@ class GraphNeighborsCursor final : public GraphTableFuncState {
     if (cursor_ >= rows_.size()) {
       return false;
     }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
+    }
 
     chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
@@ -458,6 +465,10 @@ class GraphBfsCursor final : public GraphTableFuncState {
     }
     if (cursor_ >= rows_.size()) {
       return false;
+    }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
     }
 
     chunk->Reset();
@@ -544,6 +555,10 @@ class GraphShortestPathCursor final : public GraphTableFuncState {
     if (cursor_ >= rows_.size()) {
       return false;
     }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
+    }
 
     chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
@@ -608,6 +623,10 @@ class GraphDijkstraCursor final : public GraphTableFuncState {
     }
     if (cursor_ >= rows_.size()) {
       return false;
+    }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
     }
 
     chunk->Reset();
@@ -680,6 +699,10 @@ class GraphPageRankCursor final : public GraphTableFuncState {
     if (cursor_ >= rows_.size()) {
       return false;
     }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
+    }
 
     chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
@@ -739,6 +762,10 @@ class GraphWccCursor final : public GraphTableFuncState {
     }
     if (cursor_ >= rows_.size()) {
       return false;
+    }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
     }
 
     chunk->Reset();
@@ -801,6 +828,10 @@ class GraphCommonNeighborsCursor final : public GraphTableFuncState {
     if (cursor_ >= rows_.size()) {
       return false;
     }
+    if (chunk == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph TVF cursor NextChunk called with null chunk");
+    }
 
     chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
@@ -841,12 +872,14 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       : mgr_(exec_ctx.services.graph_index_manager),
         catalog_(exec_ctx.services.catalog),
         memory_pool_(exec_ctx.services.memory_pool),
+        scheduler_(exec_ctx.services.scheduler),
         activity_(exec_ctx.services.activity),
         txn_(exec_ctx.config.txn),
         search_path_(exec_ctx.config.search_path),
         query_memory_pool_(exec_ctx.state.query_memory_pool),
         workload_budget_(exec_ctx.state.workload_budget),
         work_mem_bytes_(exec_ctx.config.work_mem_bytes),
+        max_parallel_workers_(exec_ctx.config.max_parallel_workers),
         sync_wait_timeout_ms_(exec_ctx.config.graph_sync_wait_timeout_ms),
         graph_max_hops_(exec_ctx.config.graph_max_hops),
         graph_max_visited_nodes_(exec_ctx.config.graph_max_visited_nodes),
@@ -1418,7 +1451,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
     // inner loop executes zero `Value` boxing, zero mutex locks, and zero
     // `PrepareLabelFilter` calls.
     if (has_const_dir && has_const_label) {
-      if (node_uf.type.id == TypeId::SQL_NULL || node_uf.data == nullptr) {
+      if (node_uf.type.id == TypeId::SQL_NULL ||
+          node_uf.type.id == TypeId::INVALID) {
         for (size_t i = 0; i < count; ++i) {
           out_val.SetInvalid(i);
         }
@@ -1902,6 +1936,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
     gctx.max_hops_limit = graph_max_hops_;
     gctx.max_visited_nodes = graph_max_visited_nodes_;
     gctx.materialize_path = materialize_path;
+    gctx.scheduler = scheduler_;
+    gctx.max_parallel_workers = max_parallel_workers_;
     gctx.counters = counters;
     return gctx;
   }
@@ -2301,6 +2337,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
   GraphIndexManager* const mgr_ = nullptr;
   Catalog* const catalog_ = nullptr;
   RootMemoryPool* const memory_pool_ = nullptr;
+  CooperativeScheduler* const scheduler_ = nullptr;
   SessionActivity* const activity_ = nullptr;
   Transaction* const txn_ = nullptr;
   std::shared_ptr<const std::vector<std::string>> search_path_;
@@ -2308,6 +2345,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
   std::shared_ptr<QueryExecutionBudget> workload_budget_;
 
   uint64_t work_mem_bytes_ = kDefaultWorkMemBytes;
+  uint32_t max_parallel_workers_ = 0;
   uint64_t sync_wait_timeout_ms_ = kDefaultGraphSyncWaitTimeoutMs;
   uint32_t graph_max_hops_ = kDefaultGraphMaxHops;
   uint64_t graph_max_visited_nodes_ = kDefaultGraphMaxVisitedNodes;

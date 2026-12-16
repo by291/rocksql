@@ -18,13 +18,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string_view>
+#include <vector>
 
 #include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
 #include "graph_index/graph_types.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/workload_budget.hpp"
 
@@ -153,8 +157,12 @@ class BufferedGraphReservation {
     }
 
     uint64_t cap = pool->WorkMemBytes();
-    if (cap == 0u && pool->Root() != nullptr) {
-      cap = pool->Root()->MaxQueryMemoryBytes();
+    const uint64_t root_cap =
+        (pool->Root() != nullptr) ? pool->Root()->MaxQueryMemoryBytes() : 0u;
+    if (cap == 0u) {
+      cap = root_cap;
+    } else if (root_cap > 0u) {
+      cap = std::min(cap, root_cap);
     }
     if (cap == 0u) {
       return kDefaultBatchBytes;
@@ -171,5 +179,57 @@ class BufferedGraphReservation {
   uint64_t flush_threshold_ = kDefaultBatchBytes;
   uint64_t pending_bytes_ = 0u;
 };
+
+// Resolves the effective intra-algorithm worker count for clean-segment whole-
+// graph analytics, strictly respecting `CooperativeScheduler::InParallelWorker`
+// (zero nested fanout deadlock), `IsStopping()`, `parallel_min_edges`, session
+// `max_parallel_workers`, and scheduler `olap_max_cores` caps.
+[[nodiscard]] inline uint32_t ResolveGraphParallelWorkers(
+    const GraphExecContext& ctx, uint64_t work_edges) noexcept {
+  if (ctx.scheduler == nullptr || ctx.max_parallel_workers <= 1u ||
+      work_edges < ctx.parallel_min_edges ||
+      CooperativeScheduler::InParallelWorker() || ctx.scheduler->IsStopping()) {
+    return 1u;
+  }
+
+  const WorkloadTier tier =
+      (ctx.budget != nullptr) ? ctx.budget->tier() : WorkloadTier::L0_OLTP;
+  return ctx.scheduler->RecommendedParallelWorkers(tier,
+                                                   ctx.max_parallel_workers);
+}
+
+// Partitions vertices `[0, num_nodes)` into `workers` contiguous, disjoint
+// slices `[bounds[w], bounds[w + 1])` balanced by CSR/CSC edge count in
+// O(W log V) time so power-law hubs stay load-balanced with zero false sharing
+// inside each worker's vertex range.
+[[nodiscard]] inline std::vector<size_t> BuildEdgeBalancedRanges(
+    std::span<const uint64_t> offsets, size_t num_nodes, uint32_t workers) {
+  const uint32_t eff_workers = std::max<uint32_t>(1u, workers);
+  std::vector<size_t> bounds(static_cast<size_t>(eff_workers) + 1u, 0u);
+  bounds[eff_workers] = num_nodes;
+
+  if (num_nodes == 0u || eff_workers <= 1u) {
+    return bounds;
+  }
+
+  const uint64_t total_edges =
+      (offsets.size() > num_nodes) ? offsets[num_nodes] : 0u;
+  if (total_edges == 0u) {
+    for (uint32_t w = 1u; w < eff_workers; ++w) {
+      bounds[w] = (num_nodes * w) / eff_workers;
+    }
+    return bounds;
+  }
+
+  const auto begin_it = offsets.begin();
+  const auto end_it = offsets.begin() + static_cast<std::ptrdiff_t>(num_nodes);
+  for (uint32_t w = 1u; w < eff_workers; ++w) {
+    const uint64_t target = static_cast<uint64_t>(
+        (static_cast<unsigned __int128>(total_edges) * w) / eff_workers);
+    const auto it = std::lower_bound(begin_it, end_it, target);
+    bounds[w] = static_cast<size_t>(it - begin_it);
+  }
+  return bounds;
+}
 
 }  // namespace rocksql::graph_detail
