@@ -16,6 +16,13 @@
 //     bidirectional BFS and weighted Dijkstra latency.
 //   - `BM_GraphPageRank20Iter`, `BM_GraphWcc`, `BM_GraphJaccardCleanFastPath`:
 //     Whole-graph analytics and zero-allocation sorted CSR Jaccard throughput.
+//   - `BM_SqlGraphDegreeBatch25K`, `BM_SqlGraphJaccardBatch5K`,
+//     `BM_SqlGraphReachableBatch1K`: End-to-end SQL vectorized chunk scalar
+//     scan throughput across 1K–25K rows.
+//   - `BM_SqlGraphPageRankCsr` & `BM_SqlGraphWccCsr`: End-to-end SQL whole-
+//     graph analytics TVF materialization latency (5,000 rows).
+//   - `BM_SqlGraphBfs2HopPrepared` & `BM_SqlGraphDegreePointPrepared`:
+//     Generic-plan-cached Prepared Statement latency via Extended Query API.
 //   - `BM_SqlGraphRagHnswBfsBm25`: Single-snapshot ACID GraphRAG combining HNSW
 //     vector KNN + `LATERAL graph_bfs` + BM25 lexical scoring.
 // =============================================================================
@@ -141,6 +148,7 @@ std::string MakeRagText(std::mt19937_64& rng, size_t words) {
 // fixture so benchmark setup runs once and temporary data is removed on exit.
 struct SharedGraphBenchFixture {
   fs::path data_dir;
+  std::string init_error;
   std::vector<SyntheticEdge> edges;
   std::shared_ptr<const GraphSegment> direct_seg;
   std::unique_ptr<Database> db;
@@ -165,12 +173,14 @@ struct SharedGraphBenchFixture {
       in.weight = e.weight;
       in.create_ts = 1;
       if (Status st = builder.AddEdge(std::move(in)); !st.ok()) {
-        std::abort();
+        init_error = std::string(st.message());
+        return;
       }
     }
     auto built_seg = builder.Build();
     if (!built_seg.ok()) {
-      std::abort();
+      init_error = std::string(built_seg.status().message());
+      return;
     }
     direct_seg =
         std::make_shared<const GraphSegment>(std::move(built_seg).value());
@@ -189,20 +199,32 @@ struct SharedGraphBenchFixture {
     cfg.data_dir = data_dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      init_error = std::string(db_res.status().message());
+      return;
+    }
+    db = std::move(db_res).value();
     sess = db->CreateSession();
 
-    auto exec_or_abort = [&](std::string_view sql) {
+    auto exec_checked = [&](std::string_view sql) -> bool {
+      if (!init_error.empty()) {
+        return false;
+      }
       auto res = sess->Execute(sql);
       if (!res.ok()) {
-        std::abort();
+        init_error = std::string(res.status().message());
+        return false;
       }
+      return true;
     };
 
-    exec_or_abort(
-        "CREATE TABLE bench_edges ("
-        "  id INT PRIMARY KEY, src BIGINT NOT NULL, dst BIGINT NOT NULL, "
-        "  w FLOAT8 NOT NULL)");
+    if (!exec_checked(
+            "CREATE TABLE bench_edges ("
+            "  id INT PRIMARY KEY, src BIGINT NOT NULL, dst BIGINT NOT NULL, "
+            "  w FLOAT8 NOT NULL)")) {
+      return;
+    }
 
     constexpr size_t kBatch = 500;
     for (size_t off = 0; off < edges.size(); off += kBatch) {
@@ -216,26 +238,31 @@ struct SharedGraphBenchFixture {
                        edges[i].id, edges[i].src, edges[i].dst,
                        edges[i].weight);
       }
-      exec_or_abort(sql);
+      if (!exec_checked(sql)) {
+        return;
+      }
     }
 
     // Create B-Tree on `(src, dst)` for apples-to-apples `WITH RECURSIVE`
     // comparison alongside the native `USING graph` CSR index.
-    exec_or_abort("CREATE INDEX idx_bench_bt ON bench_edges (src, dst)");
-    exec_or_abort(
-        "CREATE INDEX idx_bench_g ON bench_edges USING graph (src, dst) "
-        "WITH (weight_col = 'w')");
-    exec_or_abort("ANALYZE bench_edges");
+    if (!exec_checked("CREATE INDEX idx_bench_bt ON bench_edges (src, dst)") ||
+        !exec_checked(
+            "CREATE INDEX idx_bench_g ON bench_edges USING graph (src, dst) "
+            "WITH (weight_col = 'w')") ||
+        !exec_checked("ANALYZE bench_edges")) {
+      return;
+    }
 
     // Seed 1,000-entity GraphRAG schema (`HNSW` + `BM25` + `USING graph`).
-    exec_or_abort(
-        "CREATE TABLE rag_entities ("
-        "  id BIGINT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, "
-        "  emb VECTOR(8) NOT NULL)");
-    exec_or_abort(
-        "CREATE TABLE rag_edges ("
-        "  id INT PRIMARY KEY, src_id BIGINT NOT NULL, dst_id BIGINT NOT NULL, "
-        "  w FLOAT8 NOT NULL)");
+    if (!exec_checked(
+            "CREATE TABLE rag_entities ("
+            "  id BIGINT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, "
+            "  emb VECTOR(8) NOT NULL)") ||
+        !exec_checked("CREATE TABLE rag_edges ("
+                      "  id INT PRIMARY KEY, src_id BIGINT NOT NULL, "
+                      "  dst_id BIGINT NOT NULL, w FLOAT8 NOT NULL)")) {
+      return;
+    }
 
     std::mt19937_64 rag_rng(0x6772617068726167ULL);
     for (int64_t off = 1; off <= kRagNodes; off += 100) {
@@ -249,7 +276,9 @@ struct SharedGraphBenchFixture {
                        MakeRagText(rag_rng, 3), MakeRagText(rag_rng, 16),
                        MakeUnitVec8(rag_rng));
       }
-      exec_or_abort(sql);
+      if (!exec_checked(sql)) {
+        return;
+      }
     }
 
     std::uniform_int_distribution<int64_t> rag_node_dist(1, kRagNodes);
@@ -270,33 +299,78 @@ struct SharedGraphBenchFixture {
                          v);
         }
       }
-      exec_or_abort(sql);
+      if (!exec_checked(sql)) {
+        return;
+      }
     }
 
-    exec_or_abort(
-        "CREATE INDEX idx_rag_hnsw ON rag_entities "
-        "USING hnsw (emb vector_cosine_ops) WITH (m = 12, ef_construction = "
-        "48)");
-    exec_or_abort(
-        "CREATE INDEX idx_rag_bm25 ON rag_entities USING bm25 (title, body)");
-    exec_or_abort(
-        "CREATE INDEX idx_rag_graph ON rag_edges USING graph (src_id, dst_id) "
-        "WITH (weight_col = 'w')");
-    exec_or_abort("ANALYZE rag_entities");
-    exec_or_abort("ANALYZE rag_edges");
+    if (!exec_checked("CREATE INDEX idx_rag_hnsw ON rag_entities "
+                      "USING hnsw (emb vector_cosine_ops) WITH (m = 12, "
+                      "ef_construction = 48)") ||
+        !exec_checked("CREATE INDEX idx_rag_bm25 ON rag_entities USING bm25 "
+                      "(title, body)") ||
+        !exec_checked("CREATE INDEX idx_rag_graph ON rag_edges USING graph "
+                      "(src_id, dst_id) WITH (weight_col = 'w')") ||
+        !exec_checked("ANALYZE rag_entities") ||
+        !exec_checked("ANALYZE rag_edges")) {
+      return;
+    }
+
+    // 3. Prepare and warm up Extended Query statements so they enter the
+    //    cached generic plan path before timed measurement begins.
+    auto prepare_and_warm = [&](const std::string& stmt_name,
+                                std::string_view sql) -> bool {
+      if (Status st = sess->Parse(stmt_name, sql, /*param_oids=*/{});
+          !st.ok()) {
+        init_error = std::string(st.message());
+        return false;
+      }
+      for (int64_t w = 1; w <= 6; ++w) {
+        if (Status st = sess->BindValues("", stmt_name, {Value::MakeInt8(w)});
+            !st.ok()) {
+          init_error = std::string(st.message());
+          return false;
+        }
+        auto res = sess->ExecutePortal("", /*max_rows=*/0);
+        if (!res.ok()) {
+          init_error = std::string(res.status().message());
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (!prepare_and_warm("graph_bfs_2hop",
+                          "SELECT node_id, hop FROM graph_bfs('idx_bench_g', "
+                          "$1, 2, 'out')") ||
+        !prepare_and_warm("graph_deg_point",
+                          "SELECT graph_degree('idx_bench_g', $1, 'out')")) {
+      return;
+    }
   }
 
   ~SharedGraphBenchFixture() {
     sess.reset();
     db.reset();
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
+    if (!data_dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(data_dir, ec);
+    }
   }
 };
 
 SharedGraphBenchFixture& Fixture() {
   static SharedGraphBenchFixture f;
   return f;
+}
+
+bool RequireFixtureReady(SharedGraphBenchFixture& f, benchmark::State& state) {
+  if (!f.init_error.empty() || f.direct_seg == nullptr || f.sess == nullptr) {
+    state.SkipWithError(f.init_error.empty() ? "Graph benchmark fixture failed"
+                                             : f.init_error);
+    return false;
+  }
+  return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -547,6 +621,9 @@ BENCHMARK(BM_GraphJaccardCleanFastPath)->Unit(benchmark::kNanosecond);
 
 void BM_SqlGraphRagHnswBfsBm25(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   constexpr std::string_view kSql =
       "WITH seeds AS ("
       "  SELECT id FROM rag_entities "
@@ -571,6 +648,172 @@ void BM_SqlGraphRagHnswBfsBm25(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_SqlGraphRagHnswBfsBm25)->Unit(benchmark::kMicrosecond);
+
+// -----------------------------------------------------------------------------
+// 7. Vectorized SQL Batch Scalar Scans (`graph_degree`, `graph_jaccard`,
+//    `graph_reachable`)
+// -----------------------------------------------------------------------------
+
+void BM_SqlGraphDegreeBatch25K(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  constexpr std::string_view kSql =
+      "SELECT SUM(graph_degree('idx_bench_g', src, 'out')) FROM bench_edges";
+
+  for (auto _ : state) {
+    auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kBenchEdges);
+}
+BENCHMARK(BM_SqlGraphDegreeBatch25K)->Unit(benchmark::kMillisecond);
+
+void BM_SqlGraphJaccardBatch5K(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  constexpr std::string_view kSql =
+      "SELECT SUM(graph_jaccard('idx_bench_g', src, dst, 'out')) "
+      "FROM bench_edges WHERE id <= 5000";
+
+  for (auto _ : state) {
+    auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kBenchNodes);
+}
+BENCHMARK(BM_SqlGraphJaccardBatch5K)->Unit(benchmark::kMillisecond);
+
+void BM_SqlGraphReachableBatch1K(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM bench_edges "
+      "WHERE id <= 1000 AND graph_reachable('idx_bench_g', src, dst, 2, 'out')";
+
+  for (auto _ : state) {
+    auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * 1000);
+}
+BENCHMARK(BM_SqlGraphReachableBatch1K)->Unit(benchmark::kMillisecond);
+
+// -----------------------------------------------------------------------------
+// 8. End-to-End SQL Analytics TVF Materialization (5,000 Output Rows)
+// -----------------------------------------------------------------------------
+
+void BM_SqlGraphPageRankCsr(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*), SUM(score) FROM graph_pagerank('idx_bench_g', 0.85, "
+      "20, 1e-6, false)";
+
+  for (auto _ : state) {
+    auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kBenchNodes);
+}
+BENCHMARK(BM_SqlGraphPageRankCsr)->Unit(benchmark::kMillisecond);
+
+void BM_SqlGraphWccCsr(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*), MIN(component_id) FROM graph_wcc('idx_bench_g')";
+
+  for (auto _ : state) {
+    auto res = f.sess->Execute(kSql);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kBenchNodes);
+}
+BENCHMARK(BM_SqlGraphWccCsr)->Unit(benchmark::kMillisecond);
+
+// -----------------------------------------------------------------------------
+// 9. Prepared Statement Generic-Plan Latency (`graph_bfs` & `graph_degree`)
+// -----------------------------------------------------------------------------
+
+void BM_SqlGraphBfs2HopPrepared(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  int64_t seed = 1;
+  for (auto _ : state) {
+    if (Status st =
+            f.sess->BindValues("", "graph_bfs_2hop", {Value::MakeInt8(seed)});
+        !st.ok()) {
+      state.SkipWithError(std::string(st.message()));
+      break;
+    }
+    auto res = f.sess->ExecutePortal("", /*max_rows=*/0);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+    seed = (seed % kBenchNodes) + 1;
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_SqlGraphBfs2HopPrepared)->Unit(benchmark::kMicrosecond);
+
+void BM_SqlGraphDegreePointPrepared(benchmark::State& state) {
+  auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
+  int64_t seed = 1;
+  for (auto _ : state) {
+    if (Status st =
+            f.sess->BindValues("", "graph_deg_point", {Value::MakeInt8(seed)});
+        !st.ok()) {
+      state.SkipWithError(std::string(st.message()));
+      break;
+    }
+    auto res = f.sess->ExecutePortal("", /*max_rows=*/0);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+    seed = (seed % kBenchNodes) + 1;
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_SqlGraphDegreePointPrepared)->Unit(benchmark::kMicrosecond);
 
 }  // namespace
 }  // namespace rocksql
