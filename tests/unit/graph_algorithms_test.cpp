@@ -913,6 +913,145 @@ TEST(GraphAlgorithmsTest, WccCommonNeighborsAndJaccard) {
                                 GraphDirection::OUT, std::nullopt, ctx)
                        .value(),
                    0.0);
+
+  // Clean min-root serial vs. 4-thread lock-free parallel vs. dirty RYOW
+  // `GraphWcc` parity across directed/undirected, multi-component 5,000-node
+  // randomized stress graph, UUID keys, tight-budget OOM, and cancellation.
+  {
+    CooperativeSchedulerConfig scfg;
+    scfg.compute_cores = 4;
+    scfg.olap_max_cores = 4;
+    scfg.interactive_max_cores = 4;
+    scfg.lazy_start = false;
+    CooperativeScheduler sched(scfg);
+
+    // 5,000 vertices partitioned into 25 disconnected clusters (200 vertices
+    // each) with random cross-cluster internal edges, self-loops, and hubs.
+    std::mt19937_64 rng(0x504152574343ULL);
+    std::vector<GraphEdgeInput> stress_edges;
+    stress_edges.reserve(20000);
+    int64_t pk = 1;
+    for (int64_t c = 0; c < 25; ++c) {
+      const int64_t base = c * 200;
+      std::uniform_int_distribution<int64_t> local_dist(base, base + 199);
+      // Backbone chain guarantees each cluster is 1 connected component (with
+      // canonical min key = `base`), plus random shortcuts & self-loops.
+      for (int64_t v = base; v < base + 199; ++v) {
+        stress_edges.push_back(GraphEdgeInput{
+            .logical_pk = "ch" + std::to_string(pk++),
+            .src = GraphNodeKey::Int64(v + 1),
+            .dst = GraphNodeKey::Int64(v),
+            .weight = 1.0,
+            .create_ts = 1,
+        });
+      }
+      for (int k = 0; k < 500; ++k) {
+        stress_edges.push_back(GraphEdgeInput{
+            .logical_pk = "rn" + std::to_string(pk++),
+            .src = GraphNodeKey::Int64(local_dist(rng)),
+            .dst = GraphNodeKey::Int64(local_dist(rng)),
+            .weight = 1.0,
+            .create_ts = 1,
+        });
+      }
+    }
+
+    for (bool directed : {true, false}) {
+      auto sseg = BuildInt64Segment(directed, false, false, stress_edges);
+      GraphReadView clean_v(sseg, nullptr, nullptr, nullptr, 10);
+      ASSERT_TRUE(clean_v.IsCleanDenseSegment());
+
+      // Same graph with an empty non-clean RYOW overlay to pin general path
+      // parity against both clean serial and clean parallel paths.
+      auto dummy_ryow = std::make_shared<GraphRyowOverlay>(sseg->schema(),
+                                                           sseg.get(), nullptr);
+      ASSERT_TRUE(dummy_ryow
+                      ->AddUncommittedEdge(
+                          "self_noop", GraphNodeKeyView::Int64(0),
+                          GraphNodeKeyView::Int64(0), 1.0, std::nullopt)
+                      .ok());
+      GraphReadView dirty_v(sseg, nullptr, nullptr, dummy_ryow, 10);
+      ASSERT_FALSE(dirty_v.IsCleanDenseSegment());
+
+      GraphTraversalCounters par_counters{};
+      GraphExecContext par_ctx;
+      par_ctx.scheduler = &sched;
+      par_ctx.max_parallel_workers = 4;
+      par_ctx.parallel_min_edges = 1;
+      par_ctx.counters = &par_counters;
+
+      auto w_clean_ser = GraphWcc(clean_v, ctx);
+      auto w_clean_par = GraphWcc(clean_v, par_ctx);
+      auto w_dirty = GraphWcc(dirty_v, ctx);
+      ASSERT_TRUE(w_clean_ser.ok()) << w_clean_ser.status().message();
+      ASSERT_TRUE(w_clean_par.ok()) << w_clean_par.status().message();
+      ASSERT_TRUE(w_dirty.ok()) << w_dirty.status().message();
+      EXPECT_EQ(par_counters.parallel_workers, 4u);
+
+      ASSERT_EQ(w_clean_ser.value().size(), 5000u);
+      ASSERT_EQ(w_clean_par.value().size(), 5000u);
+      ASSERT_EQ(w_dirty.value().size(), 5000u);
+      for (size_t i = 0; i < 5000u; ++i) {
+        const int64_t expected_comp = (static_cast<int64_t>(i) / 200) * 200;
+        EXPECT_EQ(w_clean_ser.value()[i].node_id,
+                  w_clean_par.value()[i].node_id);
+        EXPECT_EQ(w_clean_ser.value()[i].component_id,
+                  w_clean_par.value()[i].component_id);
+        EXPECT_EQ(w_clean_par.value()[i].component_id,
+                  w_dirty.value()[i].component_id);
+        EXPECT_EQ(w_clean_par.value()[i].component_id.as_int64(),
+                  expected_comp);
+      }
+    }
+
+    // Parallel UUID graph parity (`uview` from above).
+    {
+      GraphExecContext par_ctx;
+      par_ctx.scheduler = &sched;
+      par_ctx.max_parallel_workers = 4;
+      par_ctx.parallel_min_edges = 1;
+      auto w_uuid_par = GraphWcc(uview, par_ctx);
+      ASSERT_TRUE(w_uuid_par.ok()) << w_uuid_par.status().message();
+      ASSERT_EQ(w_uuid_par.value().size(), wcc.value().size());
+      for (size_t i = 0; i < wcc.value().size(); ++i) {
+        EXPECT_EQ(w_uuid_par.value()[i].node_id, wcc.value()[i].node_id);
+        EXPECT_EQ(w_uuid_par.value()[i].component_id,
+                  wcc.value()[i].component_id);
+      }
+    }
+
+    // Parallel tight-budget OOM (`53200`) and cancellation (`57014`).
+    {
+      auto sseg = BuildInt64Segment(true, false, false, stress_edges);
+      GraphReadView v(sseg, nullptr, nullptr, nullptr, 10);
+
+      RootMemoryPool root(4ULL * 1024 * 1024);
+      OperatorMemoryPool tight_pool(&root, /*work_mem_bytes=*/1024u,
+                                    /*is_spillable=*/false);
+      GraphExecContext oom_ctx;
+      oom_ctx.memory_pool = &tight_pool;
+      oom_ctx.scheduler = &sched;
+      oom_ctx.max_parallel_workers = 4;
+      oom_ctx.parallel_min_edges = 1;
+
+      auto oom_res = GraphWcc(v, oom_ctx);
+      ASSERT_FALSE(oom_res.ok());
+      EXPECT_EQ(oom_res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+      EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+      std::atomic<bool> cancel{true};
+      GraphExecContext cancel_ctx;
+      cancel_ctx.cancel_flag = &cancel;
+      cancel_ctx.scheduler = &sched;
+      cancel_ctx.max_parallel_workers = 4;
+      cancel_ctx.parallel_min_edges = 1;
+      auto can_res = GraphWcc(v, cancel_ctx);
+      ASSERT_FALSE(can_res.ok());
+      EXPECT_EQ(can_res.status().sql_state(), SqlState::QUERY_CANCELED);
+    }
+
+    sched.Stop();
+  }
 }
 
 TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {

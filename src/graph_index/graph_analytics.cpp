@@ -5,9 +5,11 @@
 #include "graph_index/graph_algorithms.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -756,6 +758,322 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
   }
 
   BufferedGraphReservation res(ctx.memory_pool);
+
+  // Clean dense segment fast path:
+  //   1. Every vertex `0 .. n-1` is active (zero orphans) and ordered strictly
+  //      ascending by canonical external key (`CompareGraphNodeKeys`), so the
+  //      minimum `GraphVid` in any component IS its canonical `component_id`.
+  //   2. Always linking `max(root_u, root_v) -> min(root_u, root_v)` enforces
+  //      the monotonic forest invariant `0 <= parent[x] <= x`, eliminating
+  //      `dsu_rank`, `active`, `comp_min_vid`, `CompareGraphNodeKeys`, and
+  //      trailing `std::sort` (cutting scratch RAM by 60%).
+  //   3. When `ResolveGraphParallelWorkers > 1`, executes lock-free atomic
+  //      min-root CAS Union-Find over edge-balanced CSR ranges, followed by a
+  //      single O(V) upward compression pass (`parent[v] = parent[parent[v]]`).
+  if (const GraphSegment* clean_seg = view.TryGetCleanBaseSegment();
+      clean_seg != nullptr) {
+    const size_t n = clean_seg->num_nodes();
+    if (n == 0u) {
+      return std::vector<GraphWccRow>{};
+    }
+
+    const auto out_offsets = clean_seg->out_offsets();
+    const auto out_dst = clean_seg->out_dst_vids();
+    const bool directed = clean_seg->schema().directed;
+
+    const uint32_t workers = graph_detail::ResolveGraphParallelWorkers(
+        ctx, clean_seg->num_fwd_entries());
+    const bool use_parallel = (workers > 1u);
+
+    const uint64_t dsu_bytes =
+        static_cast<uint64_t>(n) * sizeof(uint32_t) +
+        (use_parallel ? static_cast<uint64_t>(workers) * sizeof(uint64_t)
+                      : uint64_t{0});
+    st = res.Reserve(dsu_bytes, "graph_wcc");
+    if (!st.ok()) {
+      return st;
+    }
+    st = res.Flush("graph_wcc");
+    if (!st.ok()) {
+      return st;
+    }
+
+    if (ctx.counters != nullptr) {
+      ctx.counters->visited_nodes += n;
+      ctx.counters->parallel_workers = workers;
+    }
+
+    if (use_parallel) {
+      static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                    "Parallel GraphWcc requires lock-free 32-bit atomics");
+
+      auto parent = std::make_unique<std::atomic<uint32_t>[]>(n);
+      for (uint32_t v = 0; v < n; ++v) {
+        if ((v & (graph_detail::kCoopCheckStride - 1u)) == 0u && v > 0u) {
+          st = guard.Step(graph_detail::kCoopCheckStride);
+          if (!st.ok()) {
+            return st;
+          }
+        }
+        parent[v].store(v, std::memory_order_relaxed);
+      }
+
+      const std::vector<size_t> out_ranges =
+          graph_detail::BuildEdgeBalancedRanges(out_offsets, n, workers);
+      std::vector<uint64_t> worker_edges(workers, 0u);
+
+      const auto check_cancelled = [&]() -> Status {
+        return guard.CheckImmediate();
+      };
+      const WorkloadTier tier =
+          (ctx.budget != nullptr) ? ctx.budget->tier() : WorkloadTier::L0_OLTP;
+
+      // Lock-free strictly-decreasing min-root Union-Find (Rem / Anderson-Woll
+      // style): every successful CAS strictly lowers `parent[x]`, guaranteeing
+      // acyclicity and termination; on CAS failure (`expected < hi`), linking
+      // continues with `(expected, lo)` so no edge is ever lost.
+      auto unite_atomic = [&](uint32_t u, uint32_t v) noexcept {
+        while (true) {
+          while (true) {
+            const uint32_t pu = parent[u].load(std::memory_order_relaxed);
+            if (pu == u) {
+              break;
+            }
+            const uint32_t ppu = parent[pu].load(std::memory_order_relaxed);
+            if (ppu != pu) {
+              uint32_t expected = pu;
+              (void)parent[u].compare_exchange_weak(expected, ppu,
+                                                    std::memory_order_relaxed,
+                                                    std::memory_order_relaxed);
+            }
+            u = ppu;
+          }
+
+          while (true) {
+            const uint32_t pv = parent[v].load(std::memory_order_relaxed);
+            if (pv == v) {
+              break;
+            }
+            const uint32_t ppv = parent[pv].load(std::memory_order_relaxed);
+            if (ppv != pv) {
+              uint32_t expected = pv;
+              (void)parent[v].compare_exchange_weak(expected, ppv,
+                                                    std::memory_order_relaxed,
+                                                    std::memory_order_relaxed);
+            }
+            v = ppv;
+          }
+
+          if (u == v) {
+            return;
+          }
+          const uint32_t hi = (u > v) ? u : v;
+          const uint32_t lo = (u > v) ? v : u;
+          uint32_t expected = hi;
+          if (parent[hi].compare_exchange_weak(expected, lo,
+                                               std::memory_order_relaxed,
+                                               std::memory_order_relaxed)) {
+            return;
+          }
+          u = expected;
+          v = lo;
+        }
+      };
+
+      st = ctx.scheduler->RunParallel(
+          workers, tier, check_cancelled, [&](uint32_t wid) -> Status {
+            GraphOpGuard worker_guard(ctx);
+            const size_t u_begin = out_ranges[wid];
+            const size_t u_end = out_ranges[wid + 1];
+            uint64_t local_edges = 0u;
+
+            for (size_t u = u_begin; u < u_end; ++u) {
+              const uint64_t begin = out_offsets[u];
+              const uint64_t end = out_offsets[u + 1];
+              if (begin == end) {
+                if (Status step_st = worker_guard.Step(1u); !step_st.ok()) {
+                  return step_st;
+                }
+                continue;
+              }
+
+              const auto u32 = static_cast<uint32_t>(u);
+              local_edges += (end - begin);
+              for (uint64_t pos = begin; pos < end;) {
+                const uint64_t chunk_end = std::min<uint64_t>(
+                    end, pos + graph_detail::kCoopCheckStride);
+                for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+                  const uint32_t v32 = out_dst[idx];
+                  if (v32 == u32 || (!directed && v32 < u32)) {
+                    continue;
+                  }
+                  // Fast-path filter avoids CAS work once endpoints already
+                  // share the same compressed parent.
+                  if (parent[u32].load(std::memory_order_relaxed) ==
+                      parent[v32].load(std::memory_order_relaxed)) {
+                    continue;
+                  }
+                  unite_atomic(u32, v32);
+                }
+                if (Status step_st = worker_guard.Step(chunk_end - pos);
+                    !step_st.ok()) {
+                  return step_st;
+                }
+                pos = chunk_end;
+              }
+            }
+
+            worker_edges[wid] = local_edges;
+            return Status::Ok();
+          });
+      if (!st.ok()) {
+        return st;
+      }
+
+      if (ctx.counters != nullptr) {
+        for (uint32_t w = 0; w < workers; ++w) {
+          ctx.counters->expanded_edges += worker_edges[w];
+          ctx.counters->csr_hits += worker_edges[w];
+        }
+      }
+
+      // Single O(V) upward compression pass: because `parent[v] <= v` holds
+      // strictly for every vertex, when visiting `v` in ascending order,
+      // `parent[parent[v]]` is already the final canonical minimum root.
+      for (uint32_t v = 0; v < n; ++v) {
+        if ((v & (graph_detail::kCoopCheckStride - 1u)) == 0u && v > 0u) {
+          st = guard.Step(graph_detail::kCoopCheckStride);
+          if (!st.ok()) {
+            return st;
+          }
+        }
+        const uint32_t p = parent[v].load(std::memory_order_relaxed);
+        if (p != v) {
+          parent[v].store(parent[p].load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+        }
+      }
+
+      st = res.Reserve(n * sizeof(GraphWccRow), "graph_wcc");
+      if (!st.ok()) {
+        return st;
+      }
+      st = res.Flush("graph_wcc");
+      if (!st.ok()) {
+        return st;
+      }
+
+      std::vector<GraphWccRow> out;
+      out.reserve(n);
+      for (uint32_t v = 0; v < n; ++v) {
+        if ((v & (graph_detail::kCoopCheckStride - 1u)) == 0u && v > 0u) {
+          st = guard.Step(graph_detail::kCoopCheckStride);
+          if (!st.ok()) {
+            return st;
+          }
+        }
+        const uint32_t root_vid = parent[v].load(std::memory_order_relaxed);
+        out.push_back(GraphWccRow{
+            .node_id = GraphNodeKey::FromView(view.ResolveNode(v)),
+            .component_id = GraphNodeKey::FromView(view.ResolveNode(root_vid)),
+        });
+      }
+      return out;
+    }
+
+    // Serial clean-segment min-root fast path: zero atomics, 4 B/vertex RAM,
+    // and zero trailing `std::sort`.
+    std::vector<uint32_t> parent(n);
+    std::iota(parent.begin(), parent.end(), uint32_t{0});
+
+    auto find_root_clean = [&](uint32_t x) noexcept -> uint32_t {
+      while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+
+    for (size_t u = 0; u < n; ++u) {
+      const uint64_t begin = out_offsets[u];
+      const uint64_t end = out_offsets[u + 1];
+      if (begin == end) {
+        continue;
+      }
+
+      const auto u32 = static_cast<uint32_t>(u);
+      if (ctx.counters != nullptr) {
+        const uint64_t deg = end - begin;
+        ctx.counters->expanded_edges += deg;
+        ctx.counters->csr_hits += deg;
+      }
+
+      for (uint64_t pos = begin; pos < end;) {
+        const uint64_t chunk_end =
+            std::min<uint64_t>(end, pos + graph_detail::kCoopCheckStride);
+        for (uint64_t idx = pos; idx < chunk_end; ++idx) {
+          const uint32_t v32 = out_dst[idx];
+          if (v32 == u32 || (!directed && v32 < u32)) {
+            continue;
+          }
+          const uint32_t ru = find_root_clean(u32);
+          const uint32_t rv = find_root_clean(v32);
+          if (ru != rv) {
+            if (ru < rv) {
+              parent[rv] = ru;
+            } else {
+              parent[ru] = rv;
+            }
+          }
+        }
+        st = guard.Step(chunk_end - pos);
+        if (!st.ok()) {
+          return st;
+        }
+        pos = chunk_end;
+      }
+    }
+
+    // Upward O(V) compression (`parent[v] <= v` invariant).
+    for (uint32_t v = 0; v < n; ++v) {
+      if ((v & (graph_detail::kCoopCheckStride - 1u)) == 0u && v > 0u) {
+        st = guard.Step(graph_detail::kCoopCheckStride);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      const uint32_t p = parent[v];
+      if (p != v) {
+        parent[v] = parent[p];
+      }
+    }
+
+    st = res.Reserve(n * sizeof(GraphWccRow), "graph_wcc");
+    if (!st.ok()) {
+      return st;
+    }
+    st = res.Flush("graph_wcc");
+    if (!st.ok()) {
+      return st;
+    }
+
+    std::vector<GraphWccRow> out;
+    out.reserve(n);
+    for (uint32_t v = 0; v < n; ++v) {
+      if ((v & (graph_detail::kCoopCheckStride - 1u)) == 0u && v > 0u) {
+        st = guard.Step(graph_detail::kCoopCheckStride);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      out.push_back(GraphWccRow{
+          .node_id = GraphNodeKey::FromView(view.ResolveNode(v)),
+          .component_id = GraphNodeKey::FromView(view.ResolveNode(parent[v])),
+      });
+    }
+    return out;
+  }
+
   const uint64_t dsu_bytes = static_cast<uint64_t>(max_vid) *
                              (2u * sizeof(uint32_t) + 2u * sizeof(uint8_t));
   st = res.Reserve(dsu_bytes, "graph_wcc");
