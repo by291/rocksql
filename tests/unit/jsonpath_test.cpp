@@ -17,6 +17,8 @@
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/types/datetime_format.hpp"
+#include "common/types/jsonb_gin.hpp"
+#include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
 
@@ -226,6 +228,305 @@ TEST(JsonPathParserTest, RejectsInvalidSyntaxFlagsEscapesAndDepth) {
   auto bad_depth = jsonpath::ParseJsonPath(deep);
   ASSERT_FALSE(bad_depth.ok());
   EXPECT_EQ(bad_depth.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+}
+
+namespace {
+
+std::string ParseJsonbOrDie(std::string_view text) {
+  auto res = jsonb::ParseTextToBinary(text);
+  EXPECT_TRUE(res.ok()) << text << ": " << res.status().message();
+  return res.ok() ? std::move(res).value() : std::string{};
+}
+
+std::string FormatItemsArray(const std::vector<std::string>& items) {
+  std::string out = "[";
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += jsonb::FormatBinaryToText(items[i]);
+  }
+  out += "]";
+  return out;
+}
+
+// Evaluates a `GinQueryNode` in-memory against a document's sorted `gin_keys`
+// (used to exhaustively verify zero false negatives in GIN pushdown).
+bool GinPlanMatchesKeys(const jsonb::GinQueryNode& node,
+                        const std::vector<std::string>& keys) {
+  switch (node.kind) {
+    case jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED:
+      return true;
+    case jsonb::GinQueryNodeKind::EMPTY_MATCH:
+      return false;
+    case jsonb::GinQueryNodeKind::TERM:
+      return std::binary_search(keys.begin(), keys.end(), node.key);
+    case jsonb::GinQueryNodeKind::AND:
+      for (const auto& ch : node.children) {
+        if (!GinPlanMatchesKeys(ch, keys)) {
+          return false;
+        }
+      }
+      return true;
+    case jsonb::GinQueryNodeKind::OR:
+      for (const auto& ch : node.children) {
+        if (GinPlanMatchesKeys(ch, keys)) {
+          return true;
+        }
+      }
+      return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(JsonPathEvalTest, LaxVsStrictNull3VlMethodsArithmeticAndDatetime) {
+  const std::string doc = ParseJsonbOrDie(
+      R"({"a": 10, "b": "hello", "n": null, "arr": [1, 2, 3, 4],
+          "items": [{"sku": "A1", "price": 12.5, "tags": ["gin", "sql"]},
+                    {"sku": "B2", "price": 5, "tags": ["fts"]}],
+          "ts": "2026-03-15T10:30:00",
+          "tstz": "2026-03-15T10:30:00+08:00"})");
+
+  jsonpath::JsonPathEvalOptions opts;
+
+  // 1. Exact PG `compareItems` 3VL matrix for JSON `null` & cross-type items.
+  auto eval_match = [&](std::string_view p, const std::string& d = "")
+      -> Result<std::optional<bool>> {
+    auto cp = jsonpath::ParseJsonPath(p);
+    EXPECT_TRUE(cp.ok()) << p << ": " << cp.status().message();
+    return jsonpath::EvalJsonPathMatch(d.empty() ? doc : d, *cp.value(), opts);
+  };
+
+  EXPECT_EQ(eval_match("$.n == null").value(), std::optional<bool>(true));
+  EXPECT_EQ(eval_match("$.n != null").value(), std::optional<bool>(false));
+  EXPECT_EQ(eval_match("$.n == 1").value(), std::optional<bool>(false));
+  EXPECT_EQ(eval_match("$.n != 1").value(), std::optional<bool>(true));
+  EXPECT_EQ(eval_match("$.n < 1").value(), std::nullopt);
+  EXPECT_EQ(eval_match("($.n < 1) is unknown").value(),
+            std::optional<bool>(true));
+  EXPECT_EQ(eval_match("\"10\" == 10").value(), std::nullopt);
+  EXPECT_EQ(eval_match("\"10\" != 10").value(), std::nullopt);
+  // `lax` auto-unwraps arrays in comparisons (`[10, 20, 30]` -> `10 == 10` -> true),
+  // while `strict` array-vs-array and any object-vs-object return UNKNOWN.
+  EXPECT_EQ(eval_match("$.arr == $.arr").value(), std::optional<bool>(true));
+  EXPECT_EQ(eval_match("strict $.arr == $.arr").value(), std::nullopt);
+  EXPECT_EQ(eval_match("$ == $").value(), std::nullopt);
+  EXPECT_EQ(eval_match("1 == 1.0").value(), std::optional<bool>(true));
+
+  // 2. `lax` vs `strict` structural errors.
+  {
+    auto cp_lax = jsonpath::ParseJsonPath("$.missing");
+    ASSERT_TRUE(cp_lax.ok());
+    auto res = jsonpath::EvalJsonPathQueryCore(doc, *cp_lax.value(), opts);
+    EXPECT_EQ(res.outcome, jsonpath::JsonPathOutcome::EMPTY);
+
+    auto cp_strict = jsonpath::ParseJsonPath("strict $.missing");
+    ASSERT_TRUE(cp_strict.ok());
+    auto res_s = jsonpath::EvalJsonPathQueryCore(doc, *cp_strict.value(), opts);
+    EXPECT_EQ(res_s.outcome, jsonpath::JsonPathOutcome::ERROR);
+    EXPECT_EQ(res_s.error_status.sql_state(),
+              SqlState::SQL_JSON_MEMBER_NOT_FOUND);
+
+    // Same strict path with `silent = true` suppresses error -> EMPTY.
+    jsonpath::JsonPathEvalOptions silent_opts = opts;
+    silent_opts.silent = true;
+    auto res_sil =
+        jsonpath::EvalJsonPathQueryCore(doc, *cp_strict.value(), silent_opts);
+    EXPECT_EQ(res_sil.outcome, jsonpath::JsonPathOutcome::EMPTY);
+  }
+
+  // 3. Array slices with `last`, `.**{m to n}`, filters, `like_regex`, `starts with`.
+  {
+    auto cp = jsonpath::ParseJsonPath("$.arr[1 to last - 1]");
+    ASSERT_TRUE(cp.ok());
+    auto res = jsonpath::EvalJsonPathQueryCore(doc, *cp.value(), opts);
+    ASSERT_EQ(res.outcome, jsonpath::JsonPathOutcome::FOUND);
+    EXPECT_EQ(FormatItemsArray(res.items_jsonb), "[2, 3]");
+  }
+  {
+    auto cp = jsonpath::ParseJsonPath(
+        "$.items[*] ? (@.price > 10 && @.sku like_regex \"^a\" flag \"i\" && "
+        "@.tags == \"gin\").sku");
+    ASSERT_TRUE(cp.ok());
+    auto res = jsonpath::EvalJsonPathQueryCore(doc, *cp.value(), opts);
+    ASSERT_EQ(res.outcome, jsonpath::JsonPathOutcome::FOUND);
+    EXPECT_EQ(FormatItemsArray(res.items_jsonb), "[\"A1\"]");
+  }
+  {
+    auto cp = jsonpath::ParseJsonPath("$.b starts with \"hel\"");
+    ASSERT_TRUE(cp.ok());
+    auto r = jsonpath::EvalJsonPathMatch(doc, *cp.value(), opts);
+    ASSERT_TRUE(r.ok());
+    EXPECT_EQ(r.value(), std::optional<bool>(true));
+  }
+
+  // 4. Arithmetic & all PG 16/17 item methods.
+  {
+    auto cp = jsonpath::ParseJsonPath("($.a + 5) * 2 - 3");
+    ASSERT_TRUE(cp.ok());
+    auto f = jsonpath::EvalJsonPathQueryFirst(doc, *cp.value(), opts);
+    ASSERT_TRUE(f.ok() && f.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*f.value()), "27");
+  }
+  {
+    auto cp = jsonpath::ParseJsonPath(
+        "$.items[0].price.ceiling()");
+    ASSERT_TRUE(cp.ok());
+    auto f = jsonpath::EvalJsonPathQueryFirst(doc, *cp.value(), opts);
+    ASSERT_TRUE(f.ok() && f.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*f.value()), "13");
+  }
+  {
+    auto cp = jsonpath::ParseJsonPath("$.arr.size()");
+    ASSERT_TRUE(cp.ok());
+    auto f = jsonpath::EvalJsonPathQueryFirst(doc, *cp.value(), opts);
+    ASSERT_TRUE(f.ok() && f.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*f.value()), "4");
+  }
+  {
+    const std::string kv_doc = ParseJsonbOrDie(R"({"x": 1, "y": 2})");
+    auto cp = jsonpath::ParseJsonPath("$.keyvalue().key");
+    ASSERT_TRUE(cp.ok());
+    auto res = jsonpath::EvalJsonPathQueryCore(kv_doc, *cp.value(), opts);
+    ASSERT_EQ(res.outcome, jsonpath::JsonPathOutcome::FOUND);
+    EXPECT_EQ(FormatItemsArray(res.items_jsonb), "[\"x\", \"y\"]");
+  }
+  {
+    auto cp = jsonpath::ParseJsonPath("\"42.567\".decimal(5, 2)");
+    ASSERT_TRUE(cp.ok());
+    auto f = jsonpath::EvalJsonPathQueryFirst(doc, *cp.value(), opts);
+    ASSERT_TRUE(f.ok() && f.value().has_value());
+    EXPECT_EQ(jsonb::FormatBinaryToText(*f.value()), "42.57");
+  }
+
+  // 5. `.datetime()` TZ immutability boundary (`use_tz = false` -> 22023).
+  {
+    auto cp = jsonpath::ParseJsonPath("$.ts.datetime() == $.tstz.datetime()");
+    ASSERT_TRUE(cp.ok());
+    auto no_tz = jsonpath::EvalJsonPathMatch(doc, *cp.value(), opts);
+    ASSERT_FALSE(no_tz.ok());
+    EXPECT_EQ(no_tz.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+    auto tz_plus8 = TimeZoneSpec::MakeFixed("+08:00", 8 * 3600);
+    jsonpath::JsonPathEvalOptions tz_opts = opts;
+    tz_opts.use_tz = true;
+    tz_opts.tz = tz_plus8.get();
+    auto with_tz = jsonpath::EvalJsonPathMatch(doc, *cp.value(), tz_opts);
+    ASSERT_TRUE(with_tz.ok());
+    EXPECT_EQ(with_tz.value(), std::optional<bool>(true));
+  }
+}
+
+TEST(JsonPathGinTest, ZeroFalseNegativesAndSilentErrorParityMatrix) {
+  const std::vector<std::string> docs_text = {
+      R"({})",
+      R"([])",
+      R"("x")",
+      R"({"a": "x"})",
+      R"({"a": ["x", "y"]})",
+      R"({"a": [{"b": 1.0}, {"b": 2}]})",
+      R"({"tier": "vip", "active": true, "n": null, "items": [{"sku": "ABC", "qty": 5}]})",
+      R"({"tier": "std", "active": false, "tags": ["gin", "fts"]})",
+      R"({"nested": {"deep": {"k": 1e0}}})",
+  };
+
+  const std::string vars_bin = ParseJsonbOrDie(R"({"target_sku": "ABC"})");
+
+  struct QueryCase {
+    std::string path;
+    bool is_match;
+    bool silent;
+    bool use_vars;
+    bool expect_prunable_ops;
+    bool expect_prunable_path;
+  };
+
+  const std::vector<QueryCase> queries = {
+      {"$.a ? (@ == \"x\")", false, true, false, true, true},
+      {"$.a ? (@ == \"x\")", false, false, false, true, true},
+      {"strict $.a ? (@ == \"x\")", false, true, false, true, true},
+      // `strict` with `silent = false` MUST NOT prune (error parity!).
+      {"strict $.a ? (@ == \"x\")", false, false, false, false, false},
+      {"$.tier == \"vip\" && $.active == true", true, true, false, true, true},
+      {"$.tier == \"vip\" && $.active == true", true, false, false, true, true},
+      // Predicate root under `@?` (`is_match = false`) MUST NOT prune!
+      {"$.tier == \"vip\"", false, true, false, false, false},
+      // Non-predicate root under `jsonb_path_match(..., silent=false)` MUST NOT prune!
+      {"$.active", true, false, false, false, false},
+      {"$.items[*] ? (@.sku == $target_sku && @.qty > 0)", false, true, true,
+       true, true},
+      {"$.tags[*] ? (@ == \"gin\" || @ == \"fts\")", false, true, false, true,
+       true},
+      {"$.a[*].b ? (@ == 1)", false, true, false, true, true},
+      {"$.n == null", true, true, false, true, true},
+      {"$.**.k ? (@ == 1)", false, true, false, true, false},
+  };
+
+  for (const QueryCase& qc : queries) {
+    auto cp = jsonpath::ParseJsonPath(qc.path);
+    ASSERT_TRUE(cp.ok()) << qc.path;
+    const std::optional<std::string_view> v_opt =
+        qc.use_vars ? std::optional<std::string_view>(vars_bin)
+                    : std::optional<std::string_view>(std::string_view{});
+
+    const auto plan_ops = jsonpath::ExtractJsonPathGinQueryPlan(
+        GinOpClassKind::JSONB_OPS, qc.is_match, *cp.value(), v_opt, qc.silent);
+    const auto plan_path = jsonpath::ExtractJsonPathGinQueryPlan(
+        GinOpClassKind::JSONB_PATH_OPS, qc.is_match, *cp.value(), v_opt,
+        qc.silent);
+
+    EXPECT_EQ(plan_ops.kind != jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+              qc.expect_prunable_ops)
+        << "jsonb_ops pruning mismatch for: " << qc.path
+        << " silent=" << qc.silent << " is_match=" << qc.is_match;
+    EXPECT_EQ(plan_path.kind != jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
+              qc.expect_prunable_path)
+        << "jsonb_path_ops pruning mismatch for: " << qc.path
+        << " silent=" << qc.silent << " is_match=" << qc.is_match;
+
+    // Verify ZERO false negatives across every document for BOTH opclasses!
+    jsonpath::JsonPathEvalOptions ev_opts;
+    ev_opts.silent = qc.silent;
+    if (qc.use_vars) {
+      ev_opts.vars_jsonb = vars_bin;
+    }
+
+    for (const std::string& dtxt : docs_text) {
+      const std::string dbin = ParseJsonbOrDie(dtxt);
+      bool matched = false;
+      bool errored = false;
+      if (qc.is_match) {
+        auto r = jsonpath::EvalJsonPathMatch(dbin, *cp.value(), ev_opts);
+        if (!r.ok()) {
+          errored = true;
+        } else {
+          matched = r.value().has_value() && *r.value();
+        }
+      } else {
+        auto r = jsonpath::EvalJsonPathExists(dbin, *cp.value(), ev_opts);
+        if (!r.ok()) {
+          errored = true;
+        } else {
+          matched = r.value();
+        }
+      }
+
+      if (matched || errored) {
+        std::vector<std::string> ops_keys;
+        std::vector<std::string> path_keys;
+        jsonb::ExtractGinKeys(GinOpClassKind::JSONB_OPS, dbin, &ops_keys);
+        jsonb::ExtractGinKeys(GinOpClassKind::JSONB_PATH_OPS, dbin, &path_keys);
+        EXPECT_TRUE(GinPlanMatchesKeys(plan_ops, ops_keys))
+            << "FALSE NEGATIVE (or missed error) in jsonb_ops! path=" << qc.path
+            << " doc=" << dtxt;
+        EXPECT_TRUE(GinPlanMatchesKeys(plan_path, path_keys))
+            << "FALSE NEGATIVE (or missed error) in jsonb_path_ops! path="
+            << qc.path << " doc=" << dtxt;
+      }
+    }
+  }
 }
 
 }  // namespace
