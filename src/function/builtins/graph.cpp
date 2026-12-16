@@ -260,7 +260,13 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
                           "{}: max_hops must not be NULL", fn_name);
   }
   if (arg.type.id == TypeId::INT4 || arg.type.id == TypeId::INT8) {
-    if (arg.const_value.has_value() && !arg.const_value->IsNull()) {
+    // Guard `const_value->Type().id`: binder unwraps `BoundCastExpr` without
+    // evaluating it, so cast-wrapped constants like `'2'::bigint` or
+    // `2.0::int` still carry their pre-cast `Value` type and must defer
+    // bounds validation to runtime evaluation.
+    if (arg.const_value.has_value() && !arg.const_value->IsNull() &&
+        (arg.const_value->Type().id == TypeId::INT4 ||
+         arg.const_value->Type().id == TypeId::INT8)) {
       const int64_t v = (arg.const_value->Type().id == TypeId::INT8)
                             ? arg.const_value->GetInt8()
                             : static_cast<int64_t>(arg.const_value->GetInt4());
@@ -339,7 +345,11 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
                           "{}: {} must not be NULL", fn_name, param_name);
   }
   if (arg.type.id == TypeId::INT4 || arg.type.id == TypeId::INT8) {
-    if (arg.const_value.has_value() && !arg.const_value->IsNull()) {
+    // Guard `const_value->Type().id` for cast-wrapped non-integer constants
+    // (e.g., `'20'::bigint`), deferring runtime bounds enforcement to init.
+    if (arg.const_value.has_value() && !arg.const_value->IsNull() &&
+        (arg.const_value->Type().id == TypeId::INT4 ||
+         arg.const_value->Type().id == TypeId::INT8)) {
       const int64_t v = (arg.const_value->Type().id == TypeId::INT8)
                             ? arg.const_value->GetInt8()
                             : static_cast<int64_t>(arg.const_value->GetInt4());
@@ -399,12 +409,16 @@ ResolveGraphIndexArg(const FunctionBindInput& input) {
       return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                             "{}: direction must not be NULL", fn_name);
     }
-    GraphDirection parsed = GraphDirection::OUT;
-    if (!ParseGraphDirection(arg.const_value->GetText(), &parsed)) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "{}: invalid graph direction \"{}\"; expected 'out', 'in', or 'both'",
-          fn_name, arg.const_value->GetText());
+    // Guard `const_value->Type().id == TypeId::TEXT` so cast-wrapped non-text
+    // constants like `123::text` defer cleanly to runtime validation.
+    if (arg.const_value->Type().id == TypeId::TEXT) {
+      GraphDirection parsed = GraphDirection::OUT;
+      if (!ParseGraphDirection(arg.const_value->GetText(), &parsed)) {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "{}: invalid graph direction \"{}\"; expected "
+                              "'out', 'in', or 'both'",
+                              fn_name, arg.const_value->GetText());
+      }
     }
   }
   return BoundArgAction::Cast(target);

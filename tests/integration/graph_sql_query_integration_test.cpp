@@ -1796,6 +1796,35 @@ TEST_F(GraphSqlQueryIntegrationTest,
     ExpectSqlState(*sess,
                    "SELECT graph_reachable('idx_mc_g', 1, 2, h) FROM big_hops",
                    SqlState::INVALID_PARAMETER_VALUE);
+
+    // Cast-wrapped non-integer / non-text constants (where binder's
+    // `const_value` retains the pre-cast `Value` type) must never abort at
+    // bind time and must evaluate/validate cleanly at runtime.
+    auto cast_bfs = ExecOk(
+        *sess, "SELECT COUNT(*) FROM graph_bfs('idx_mc_g', 1, '2'::bigint)");
+    ASSERT_EQ(cast_bfs.rows.size(), 1u);
+    EXPECT_EQ(cast_bfs.rows[0][0].GetInt8(), 3);
+
+    auto cast_reach =
+        ExecOk(*sess, "SELECT graph_reachable('idx_mc_g', 1, 3, 2.0::bigint)");
+    ASSERT_EQ(cast_reach.rows.size(), 1u);
+    EXPECT_TRUE(cast_reach.rows[0][0].GetBool());
+
+    auto cast_pr = ExecOk(
+        *sess,
+        "SELECT COUNT(*) FROM graph_pagerank('idx_mc_g', 0.85, '5'::bigint)");
+    ASSERT_EQ(cast_pr.rows.size(), 1u);
+    EXPECT_EQ(cast_pr.rows[0][0].GetInt8(), 1201);
+
+    ExpectSqlState(
+        *sess, "SELECT * FROM graph_bfs('idx_mc_g', 1, '999999999999'::bigint)",
+        SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess,
+                   "SELECT * FROM graph_pagerank('idx_mc_g', 0.85, "
+                   "'999999999999'::bigint)",
+                   SqlState::INVALID_PARAMETER_VALUE);
+    ExpectSqlState(*sess, "SELECT graph_degree('idx_mc_g', 1, 123::text)",
+                   SqlState::INVALID_PARAMETER_VALUE);
   }
 }
 
