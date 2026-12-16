@@ -26,7 +26,9 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "execution/operators/gin_index_scan.hpp"
 #include "server/database.hpp"
+#include "txn/txn_manager.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
@@ -358,6 +360,76 @@ TEST_F(JsonbGinIndexTest, RepeatableReadSnapshotGatingAndSerializableSsi) {
        c1.status().sql_state() == SqlState::SERIALIZATION_FAILURE);
   EXPECT_TRUE(one_aborted_40001)
       << "Expected SERIALIZABLE SSI 40001 write-skew abort on empty GIN terms";
+  // Reset both sessions cleanly before step 3.
+  (void)s1->Execute("ROLLBACK");
+  (void)s2->Execute("ROLLBACK");
+
+  // 3. True MVCC snapshot isolation across concurrent full-rewrite `ALTER TABLE`
+  //    and `TRUNCATE`: an older `REPEATABLE READ` snapshot reads pre-DDL rows
+  //    cleanly via its historical `CatalogSnapshot` + storage generation, while
+  //    `PhysicalGinIndexScan::InitializeOnce()` enforces
+  //    `Catalog::CheckTableSnapshotCompatible` (`40001`) if handed a
+  //    `TableCatalogEntry` with `min_compatible_read_ts > txn.read_ts()`.
+  ExecOk(*s2, "ALTER TABLE docs ADD COLUMN extra INT DEFAULT 1");
+  const std::string pre_ddl_plan =
+      ExplainText(*s2, "SELECT id FROM docs WHERE doc @> '{\"k\": \"v10\"}'");
+  ASSERT_NE(pre_ddl_plan.find("GinIndexScan"), std::string::npos)
+      << pre_ddl_plan;
+
+  ExecOk(*s1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  EXPECT_EQ(ExecOk(*s1, "SELECT 1").rows.size(), 1u);
+
+  ExecOk(*s2, "ALTER TABLE docs ALTER COLUMN extra TYPE BIGINT");
+  auto rr_alter =
+      ExecOk(*s1, "SELECT id FROM docs WHERE doc @> '{\"k\": \"v10\"}'");
+  ASSERT_EQ(rr_alter.rows.size(), 1u);
+  EXPECT_EQ(rr_alter.rows[0][0].GetInt4(), 10);
+  ExecOk(*s1, "COMMIT");
+
+  ExecOk(*s1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  EXPECT_EQ(ExecOk(*s1, "SELECT 1").rows.size(), 1u);
+
+  ExecOk(*s2, "TRUNCATE docs");
+  auto rr_trunc =
+      ExecOk(*s1, "SELECT id FROM docs WHERE doc @> '{\"k\": \"v10\"}'");
+  ASSERT_EQ(rr_trunc.rows.size(), 1u);
+  EXPECT_EQ(rr_trunc.rows[0][0].GetInt4(), 10);
+  ExecOk(*s1, "COMMIT");
+
+  // Direct defense-in-depth verification of `CheckTableSnapshotCompatible`:
+  // when a `PhysicalGinIndexScan` sees `table.min_compatible_read_ts >
+  // txn.read_ts()`, it must fail cleanly with `40001 SERIALIZATION_FAILURE`.
+  {
+    std::unique_ptr<Transaction> txn =
+        db_->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_NE(txn, nullptr);
+    auto tbl_opt =
+        db_->catalog()->GetTable("public", "docs", CatalogReadContext{txn.get()});
+    ASSERT_TRUE(tbl_opt.ok());
+    auto future_tbl = std::make_shared<TableCatalogEntry>(*tbl_opt.value());
+    future_tbl->min_compatible_read_ts = txn->read_ts() + 100;
+    ASSERT_FALSE(future_tbl->indexes.empty());
+
+    GinScanExpr dummy_expr;
+    dummy_expr.kind = GinScanExprKind::PREDICATE;
+    dummy_expr.op = BinaryOp::JSON_EXISTS;
+    dummy_expr.rhs_expr =
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("k"));
+
+    PhysicalGinIndexScan scan(future_tbl, future_tbl->indexes[0],
+                              std::move(dummy_expr),
+                              /*projected_col_indices=*/{0},
+                              /*fetch_col_indices=*/{0},
+                              /*residual_filter=*/nullptr, txn.get(),
+                              /*exec_ctx=*/nullptr);
+    DataChunk chunk;
+    const std::vector<LogicalType> out_types = {LogicalType{TypeId::INT4}};
+    chunk.Initialize(out_types, 16);
+    auto scan_res = scan.GetData(&chunk);
+    ASSERT_FALSE(scan_res.ok());
+    EXPECT_EQ(scan_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    db_->txn_manager()->Abort(txn.get());
+  }
 }
 
 }  // namespace

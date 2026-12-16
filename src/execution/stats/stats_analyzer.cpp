@@ -71,13 +71,28 @@ constexpr size_t kMaxJsonbStatKeyBytes = 256;
 constexpr size_t kMaxJsonbStatTopEntries = 128;
 constexpr uint64_t kJsonbColReservoirSoftBytes = 16ULL * 1024ULL * 1024ULL;
 
+// Forward declaration for cooperative cancellation inside Phase 2 JSONB
+// reservoir extraction.
+Status CheckAnalyzeCancelled(const ExecContext* exec_ctx,
+                             const std::atomic<bool>* stop_flag);
+
 // Computes compact structural `JsonbColumnStats` off-snapshot from `acc->jsonb_docs`
 // and immediately releases the reservoir buffers.
-std::optional<JsonbColumnStats> BuildJsonbColumnStatsFromReservoir(
-    ColumnStatsAccumulator* acc, TrackedReservation* reservation) {
+Result<std::optional<JsonbColumnStats>> BuildJsonbColumnStatsFromReservoir(
+    ColumnStatsAccumulator* acc, TrackedReservation* reservation,
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
   if (acc->jsonb_docs.empty()) {
-    return std::nullopt;
+    return std::optional<JsonbColumnStats>{std::nullopt};
   }
+
+  auto release_jsonb_bufs = [&]() {
+    acc->jsonb_docs.clear();
+    acc->jsonb_docs.shrink_to_fit();
+    if (acc->tracked_jsonb_bytes > 0u) {
+      reservation->Release(acc->tracked_jsonb_bytes);
+      acc->tracked_jsonb_bytes = 0u;
+    }
+  };
 
   const uint64_t n_docs = static_cast<uint64_t>(acc->jsonb_docs.size());
   ankerl::unordered_dense::map<std::string, uint64_t, TransparentStringHash,
@@ -90,7 +105,14 @@ std::optional<JsonbColumnStats> BuildJsonbColumnStatsFromReservoir(
   std::vector<std::string> gin_keys_buf;
   uint64_t total_gin_keys = 0;
 
-  for (const std::string& bin : acc->jsonb_docs) {
+  for (size_t i = 0; i < acc->jsonb_docs.size(); ++i) {
+    if ((i & 255u) == 0u) {
+      if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+        release_jsonb_bufs();
+        return st;
+      }
+    }
+    const std::string& bin = acc->jsonb_docs[i];
     jsonb::ExtractJsonbTopLevelExistsKeys(bin, kMaxJsonbStatKeyBytes,
                                           &top_keys_buf);
     for (const std::string& k : top_keys_buf) {
@@ -107,12 +129,7 @@ std::optional<JsonbColumnStats> BuildJsonbColumnStatsFromReservoir(
   }
 
   // Release raw document buffers as soon as counts are aggregated.
-  acc->jsonb_docs.clear();
-  acc->jsonb_docs.shrink_to_fit();
-  if (acc->tracked_jsonb_bytes > 0u) {
-    reservation->Release(acc->tracked_jsonb_bytes);
-    acc->tracked_jsonb_bytes = 0u;
-  }
+  release_jsonb_bufs();
 
   const double denom = static_cast<double>(n_docs);
   JsonbColumnStats js;
@@ -177,7 +194,7 @@ std::optional<JsonbColumnStats> BuildJsonbColumnStatsFromReservoir(
   js.default_unseen_path_val_freq =
       std::clamp(0.5 / denom, 1e-4, std::max(1e-4, min_top_path_freq * 0.5));
 
-  return js;
+  return std::optional<JsonbColumnStats>(std::move(js));
 }
 
 // PostgreSQL `analyze.c` / `mvdistinct.c` Haas-Stokes NDV estimator:
@@ -1339,7 +1356,8 @@ void BuildMultiColMcv(
 [[nodiscard]] Result<ColumnStats> FinalizeColumnStatsFromAccum(
     ColumnStatsAccumulator* acc, uint32_t col_id, LogicalType col_type,
     uint64_t denom_rows, uint64_t resolved_ndv,
-    TrackedReservation* reservation) {
+    TrackedReservation* reservation, const ExecContext* exec_ctx,
+    const std::atomic<bool>* stop_flag) {
   ColumnStats cs;
   cs.col_id = col_id;
   cs.null_frac = (denom_rows == 0u)
@@ -1359,7 +1377,12 @@ void BuildMultiColMcv(
   }
 
   if (col_type.id == TypeId::JSONB && !acc->jsonb_docs.empty()) {
-    cs.jsonb_stats = BuildJsonbColumnStatsFromReservoir(acc, reservation);
+    auto js_res = BuildJsonbColumnStatsFromReservoir(acc, reservation, exec_ctx,
+                                                     stop_flag);
+    if (!js_res.ok()) {
+      return js_res.status();
+    }
+    cs.jsonb_stats = std::move(js_res).value();
   }
 
   acc->distinct_keys.clear();
@@ -1893,7 +1916,8 @@ Result<TableStats> BuildTableStatsFromSample(
 
     auto cs_res = FinalizeColumnStatsFromAccum(
         &sample.accs[c], table.columns[c].col_id, table.columns[c].type,
-        sample_denom_rows, resolved_ndvs[c], &sample.reservation);
+        sample_denom_rows, resolved_ndvs[c], &sample.reservation, exec_ctx,
+        stop_flag);
     if (!cs_res.ok()) {
       return cs_res.status();
     }
@@ -1932,7 +1956,7 @@ Result<TableStats> BuildTableStatsFromSample(
       auto& ek = iacc.expr_keys[ki];
       auto cs_res = FinalizeColumnStatsFromAccum(
           &ek.acc, ek.key_pos, ek.type, iacc.matched_rows,
-          resolved_idx_ndvs[ii][ki], &sample.reservation);
+          resolved_idx_ndvs[ii][ki], &sample.reservation, exec_ctx, stop_flag);
       if (!cs_res.ok()) {
         return cs_res.status();
       }

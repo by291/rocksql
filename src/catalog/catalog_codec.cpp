@@ -1572,6 +1572,46 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
     }
   }
 
+  if (clean_cs.jsonb_stats.has_value()) {
+    const JsonbColumnStats& js = *clean_cs.jsonb_stats;
+    constexpr size_t kMaxJsonbTopEntries = 128;
+    if (!std::isfinite(js.avg_keys_per_doc) || js.avg_keys_per_doc < 0.0 ||
+        !std::isfinite(js.default_unseen_key_freq) ||
+        js.default_unseen_key_freq < 0.0 || js.default_unseen_key_freq > 1.0 ||
+        !std::isfinite(js.default_unseen_path_val_freq) ||
+        js.default_unseen_path_val_freq < 0.0 ||
+        js.default_unseen_path_val_freq > 1.0 ||
+        js.top_keys.size() > kMaxJsonbTopEntries ||
+        js.top_path_vals.size() > kMaxJsonbTopEntries) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid jsonb_stats metadata for column '" + col.name +
+              "'");
+    }
+    for (size_t i = 0; i < js.top_keys.size(); ++i) {
+      if (!std::isfinite(js.top_keys[i].freq) || js.top_keys[i].freq < 0.0 ||
+          js.top_keys[i].freq > 1.0 ||
+          (i > 0 && js.top_keys[i].key <= js.top_keys[i - 1].key)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid or unsorted jsonb_stats.top_keys for column '" +
+                col.name + "'");
+      }
+    }
+    for (size_t i = 0; i < js.top_path_vals.size(); ++i) {
+      if (!std::isfinite(js.top_path_vals[i].freq) ||
+          js.top_path_vals[i].freq < 0.0 || js.top_path_vals[i].freq > 1.0 ||
+          (i > 0 &&
+           js.top_path_vals[i].path_hash <= js.top_path_vals[i - 1].path_hash)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid or unsorted jsonb_stats.top_path_vals for "
+            "column '" +
+                col.name + "'");
+      }
+    }
+  }
+
   *out_clean = std::move(clean_cs);
   return Status::Ok();
 }

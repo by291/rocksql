@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/base/index_enums.hpp"
@@ -553,6 +554,10 @@ Status PhysicalGinIndexScan::InitializeOnce() {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalGinIndexScan: null table or transaction");
   }
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
+  }
 
   read_sid_ = table_->effective_storage_id_for_read_ts(txn_->read_ts());
   txn_->RecordStorageTableMapping(read_sid_, table_->table_id);
@@ -620,6 +625,11 @@ Status PhysicalGinIndexScan::FilterAndProjectBatch(
   // Zero-column `COUNT(*)` with no residual filter (not normally reachable for
   // GIN since exact recheck is mandatory, but guarded cleanly).
   if (residual_filter_ == nullptr && projected_col_indices_.empty()) {
+    if (out->capacity() < n) {
+      out->Initialize(output_types_, std::max(n, kGinBatchSize));
+    } else {
+      out->Reset();
+    }
     out->SetCardinality(n);
     return Status::Ok();
   }
@@ -673,6 +683,11 @@ Status PhysicalGinIndexScan::FilterAndProjectBatch(
   }
 
   if (projected_col_indices_.empty()) {
+    if (out->capacity() < passing.size()) {
+      out->Initialize(output_types_, std::max(passing.size(), kGinBatchSize));
+    } else {
+      out->Reset();
+    }
     out->SetCardinality(passing.size());
     return Status::Ok();
   }
@@ -810,6 +825,15 @@ Result<SourceResult> PhysicalGinIndexScan::PullFallbackBatch(DataChunk* chunk) {
 }
 
 Result<SourceResult> PhysicalGinIndexScan::GetData(DataChunk* chunk) {
+  if (chunk == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalGinIndexScan::GetData: null chunk");
+  }
+  if (chunk->column_count() != output_types_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalGinIndexScan::GetData: output chunk column count mismatch");
+  }
   if (Status st = InitializeOnce(); !st.ok()) {
     return st;
   }
