@@ -905,11 +905,18 @@ struct LargeGraphBenchFixture {
     seg = std::make_shared<const GraphSegment>(std::move(built).value());
 
     // Persist the 50K/500K Format v2 segment once for cold-reload benchmarks.
-    seg_tmp_dir =
-        fs::temp_directory_path() / "rocksql_bench_graph_v2_load_500k";
+    const auto nonce =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    seg_tmp_dir = fs::temp_directory_path() /
+                  fmt::format("rocksql_bench_graph_v2_load_500k_{}", nonce);
     std::error_code ec;
     fs::remove_all(seg_tmp_dir, ec);
+    ec.clear();
     fs::create_directories(seg_tmp_dir, ec);
+    if (ec) {
+      init_error = "create_directories failed: " + ec.message();
+      return;
+    }
     seg_path = graph_format::SegmentFilePath(seg_tmp_dir, 1);
     if (Status st = graph_format::SaveSegmentToFile(seg_path, *seg, 1, 1);
         !st.ok()) {
@@ -917,6 +924,10 @@ struct LargeGraphBenchFixture {
       return;
     }
     disk_bytes = fs::file_size(seg_path, ec);
+    if (ec) {
+      init_error = "file_size failed: " + ec.message();
+      return;
+    }
 
     CooperativeSchedulerConfig scfg;
     scfg.compute_cores = 14;

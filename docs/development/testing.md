@@ -58,7 +58,7 @@ rocksql_common          (src/common/ + src/text/ + src/notify/ + src/runtime/;
                          PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: spdlog, simdjson, re2, lz4, zstd)
   └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/; PRIVATE: RocksDB, protobuf)
         └── rocksql_core (src/function/ + src/plan/; self-contained builtins + binder-free IR)
-              ├── rocksql_execution (src/columnar/ + src/vector_index/ + src/text_index/ + src/execution/;
+              ├── rocksql_execution (src/columnar/ + src/vector_index/ + src/text_index/ + src/graph_index/ + src/execution/;
               │                      PRIVATE: protobuf, lz4, zstd)
               └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/; PRIVATE: libpg-query)
                     └── rocksql_server (src/ddl/ + src/server/; PRIVATE: CLI11, asio, zlib, expat, libzip)

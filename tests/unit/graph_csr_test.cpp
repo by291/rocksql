@@ -394,7 +394,7 @@ TEST(GraphCsrTest, SegmentBuilderDirectedCsrCscParallelAndMultiVersionPk) {
   // PK lookup distinguishes live version vs all historical versions of `e1`.
   const auto live_e1 = seg.FindLiveEdgeByPk("e1");
   ASSERT_TRUE(live_e1.has_value());
-  EXPECT_EQ(seg.edge_create_ts()[*live_e1], 50u);
+  EXPECT_EQ(seg.EdgeCreateTs(*live_e1), 50u);
 
   std::vector<GraphEdgeId> all_e1;
   seg.ForEachEdgeByPk("e1", [&](GraphEdgeId eid) { all_e1.push_back(eid); });
@@ -496,7 +496,7 @@ TEST(GraphCsrTest, FormatRoundTripAllKeyKindsAndManifest) {
               std::optional<std::string_view>("FOLLOWS"));
     EXPECT_EQ(s.out_label_ids()[1], kNullGraphLabelId);
     EXPECT_EQ(s.LogicalPkOf(0), "p1");
-    EXPECT_EQ(s.edge_delete_ts()[1], 99u);
+    EXPECT_EQ(s.EdgeDeleteTs(1), 99u);
   }
 
   // 2. UUID undirected unweighted + unlabeled segment.

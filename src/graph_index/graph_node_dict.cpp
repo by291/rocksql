@@ -23,7 +23,7 @@ inline constexpr uint32_t kMaxGraphLabelId = (1u << 30) - 1u;
 // `(offsets, arena)` pair.
 [[nodiscard]] std::string_view TextArenaView(std::span<const uint32_t> offsets,
                                              std::span<const char> arena,
-                                             uint32_t idx) noexcept {
+                                             size_t idx) noexcept {
   const uint32_t start = offsets[idx];
   const uint32_t len = offsets[idx + 1u] - start;
   return std::string_view(len == 0u ? "" : (arena.data() + start), len);
@@ -63,8 +63,8 @@ inline constexpr uint32_t kMaxGraphLabelId = (1u << 30) - 1u;
                           offsets.back(), arena.size());
   }
 
-  const uint32_t count = static_cast<uint32_t>(offsets.size() - 1u);
-  for (uint32_t i = 1; i < count; ++i) {
+  const size_t count = offsets.size() - 1u;
+  for (size_t i = 1; i < count; ++i) {
     if (TextArenaView(offsets, arena, i - 1u) >=
         TextArenaView(offsets, arena, i)) {
       return Status::Errorf(

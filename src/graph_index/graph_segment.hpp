@@ -39,6 +39,7 @@
 //   Depends ONLY on `common/` and `graph_index/{graph_types,graph_node_dict}`.
 // =============================================================================
 
+#include <cassert>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -206,12 +207,14 @@ class GraphSegment {
   // Returns the creation timestamp of `edge_id` in O(1), transparently
   // honoring compact `omit_create_ts_` elision.
   [[nodiscard]] uint64_t EdgeCreateTs(GraphEdgeId edge_id) const noexcept {
+    assert(edge_id < num_edges_);
     return omit_create_ts_ ? uniform_create_ts_ : edge_create_ts_[edge_id];
   }
 
   // Returns the deletion timestamp of `edge_id` in O(1) (`kLiveDeleteTs` =
   // `UINT64_MAX` when live), transparently honoring `omit_delete_ts_` elision.
   [[nodiscard]] uint64_t EdgeDeleteTs(GraphEdgeId edge_id) const noexcept {
+    assert(edge_id < num_edges_);
     return omit_delete_ts_ ? std::numeric_limits<uint64_t>::max()
                            : edge_delete_ts_[edge_id];
   }
