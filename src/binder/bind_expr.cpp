@@ -524,6 +524,18 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
             inner_expr->return_type.Name());
   }
 
+  if (common.id != TypeId::SQL_NULL) {
+    const bool is_eq_op = (cmp_op == BinaryOp::EQ || cmp_op == BinaryOp::NEQ);
+    if ((is_eq_op && !common.IsHashable()) ||
+        (!is_eq_op && !common.IsOrderable())) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + bound_test->return_type.Name() + " " +
+              std::string(op_symbol(cmp_op)) + " " +
+              inner_expr->return_type.Name());
+    }
+  }
+
   // Coerce `bound_test` to `common` without mutating `bound_sub->select_list`
   // in-place (which would desynchronize `VALUES` rows, `DISTINCT ORDER BY`,
   // and `UNION ORDER BY` invariants). Both `subquery_decorrelate` and
@@ -655,6 +667,7 @@ bool IsExplicitCastSupported(const LogicalType& src,
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
+    case TypeId::JSONPATH:
     case TypeId::TEXT:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
@@ -1148,6 +1161,20 @@ Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
                          "operator does not exist: " + lhs->return_type.Name() +
                              " " + std::string(op_symbol) + " " +
                              rhs->return_type.Name());
+  }
+
+  if (common.id != TypeId::SQL_NULL) {
+    const bool is_eq_op = (bound_op == BinaryOp::EQ ||
+                           bound_op == BinaryOp::NEQ ||
+                           bound_op == BinaryOp::IS_DISTINCT_FROM ||
+                           bound_op == BinaryOp::IS_NOT_DISTINCT_FROM);
+    if ((is_eq_op && !common.IsHashable()) ||
+        (!is_eq_op && !common.IsOrderable())) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + lhs->return_type.Name() + " " +
+              std::string(op_symbol) + " " + rhs->return_type.Name());
+    }
   }
 
   if (common.id != TypeId::SQL_NULL) {

@@ -264,6 +264,7 @@ Status EvalAbsRow(const LogicalType& /*return_type*/,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
@@ -783,6 +784,11 @@ Result<FunctionBindResult> ResolveGreatestOrLeast(
     return common_res.status();
   }
   const LogicalType& common = common_res.value();
+  if (common.id != TypeId::SQL_NULL && !common.IsOrderable()) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "could not identify an ordering operator for type " +
+                             common.Name());
+  }
 
   std::vector<BoundArgAction> actions;
   if (common.id != TypeId::SQL_NULL) {

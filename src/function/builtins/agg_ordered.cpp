@@ -68,7 +68,8 @@ Result<FunctionBindResult> ResolveMinMaxAgg(const AggregateFunction& /*self*/,
   }
 
   const LogicalType& arg_type = input.args[0].type;
-  if (arg_type.id == TypeId::INVALID) {
+  if (arg_type.id == TypeId::INVALID ||
+      (arg_type.id != TypeId::SQL_NULL && !arg_type.IsOrderable())) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + std::string(input.func_name) + "(" +
                              arg_type.Name() + ") does not exist");
@@ -386,6 +387,10 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
             return Value::MakeVector(std::string(sv), dim);
           });
     }
+
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "MIN/MAX does not exist for type JSONPATH");
 
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
@@ -976,6 +981,11 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
     case TypeId::JSONB:
       return any_varlen([](std::string_view sv) {
         return Value::MakeJsonb(std::string(sv));
+      });
+
+    case TypeId::JSONPATH:
+      return any_varlen([](std::string_view sv) {
+        return Value::MakeJsonpath(std::string(sv));
       });
 
     case TypeId::VECTOR: {

@@ -862,6 +862,10 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       return Status::Ok();
     }
 
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "operator not supported for type JSONPATH");
+
     case TypeId::VECTOR: {
       const std::string_view l_sv = left_vec.GetVectorBytes(row_idx);
       const std::string_view r_sv = right_vec.GetVectorBytes(row_idx);
@@ -1037,6 +1041,9 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       eq = jsonb::CompareBinary(left_vec.GetJsonb(row_idx),
                                 right_vec.GetJsonb(row_idx)) == 0;
       break;
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "IS DISTINCT FROM not supported for type JSONPATH");
     case TypeId::VECTOR:
       eq =
           left_vec.GetVectorBytes(row_idx) == right_vec.GetVectorBytes(row_idx);
@@ -1089,6 +1096,7 @@ Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
       case TypeId::UUID:
       case TypeId::BYTEA:
       case TypeId::JSONB:
+      case TypeId::JSONPATH:
       case TypeId::VECTOR:
       case TypeId::ARRAY:
       case TypeId::STRUCT:
@@ -1151,6 +1159,7 @@ Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:

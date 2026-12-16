@@ -195,7 +195,8 @@ Result<Value> ConvertJsonbNodeToValue(const jsonb::JsonbNode& node,
     case TypeId::TIMESTAMPTZ:
     case TypeId::INTERVAL:
     case TypeId::UUID:
-    case TypeId::BYTEA: {
+    case TypeId::BYTEA:
+    case TypeId::JSONPATH: {
       if (node.kind == jsonb::JsonbKind::STRING) {
         return Value::ParseFromText(target_type, node.str_val, tz);
       }

@@ -829,6 +829,13 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
     auto p_res = BindExpr(*p, win_ctx);
     if (!p_res.ok())
       return p_res.status();
+    if (p_res.value()->return_type.id != TypeId::SQL_NULL &&
+        !p_res.value()->return_type.IsHashable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an equality operator for type " +
+              p_res.value()->return_type.Name());
+    }
     bound_part.push_back(std::move(p_res.value()));
   }
 
@@ -838,6 +845,13 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
     auto o_res = BindExpr(*ob.expr, win_ctx);
     if (!o_res.ok())
       return o_res.status();
+    if (o_res.value()->return_type.id != TypeId::SQL_NULL &&
+        !o_res.value()->return_type.IsOrderable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an ordering operator for type " +
+              o_res.value()->return_type.Name());
+    }
     const bool nulls_first =
         ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
     bound_order.push_back(BoundOrderByItem{
@@ -993,6 +1007,17 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
 
     if (bound_res.value()->kind == BoundExprKind::AGGREGATE) {
       auto& agg = static_cast<BoundAggExpr&>(*bound_res.value());
+      if (fc.agg_distinct) {
+        for (const auto& a : agg.args) {
+          if (a->return_type.id != TypeId::SQL_NULL &&
+              !a->return_type.IsHashable()) {
+            return Status::Error(
+                SqlState::UNDEFINED_FUNCTION,
+                "could not identify an equality operator for type " +
+                    a->return_type.Name());
+          }
+        }
+      }
       agg.is_distinct = fc.agg_distinct;
       agg.filter_expr = std::move(bound_filter);
       if (!IsUnresolvedParamAggregate(agg)) {

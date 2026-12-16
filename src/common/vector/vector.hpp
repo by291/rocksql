@@ -415,6 +415,7 @@ class Vector {
   [[nodiscard]] PgUuid GetUuid(size_t idx) const noexcept;
   [[nodiscard]] std::string_view GetBytea(size_t idx) const noexcept;
   [[nodiscard]] std::string_view GetJsonb(size_t idx) const noexcept;
+  [[nodiscard]] std::string_view GetJsonpath(size_t idx) const noexcept;
   [[nodiscard]] std::string_view GetVectorBytes(size_t idx) const noexcept;
 
   // Fast-path writers for FLAT (at `idx`) or CONSTANT (at `idx == 0`).
@@ -432,6 +433,7 @@ class Vector {
   void SetUuid(size_t idx, PgUuid val);
   void SetBytea(size_t idx, std::string_view val);
   void SetJsonb(size_t idx, std::string_view val);
+  void SetJsonpath(size_t idx, std::string_view val);
   void SetVectorBytes(size_t idx, std::string_view val);
 
   // Copies a single logical slot `src[src_idx]` into `this[dst_idx]` without

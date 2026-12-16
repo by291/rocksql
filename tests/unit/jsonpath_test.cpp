@@ -21,6 +21,8 @@
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
+#include "common/types/type.hpp"
+#include "common/types/value.hpp"
 
 namespace rocksql {
 namespace {
@@ -527,6 +529,63 @@ TEST(JsonPathGinTest, ZeroFalseNegativesAndSilentErrorParityMatrix) {
       }
     }
   }
+}
+
+TEST(JsonPathTypeTest, OidSizeRecursiveOrderabilityCastsAndVectorRoundTrip) {
+  static_assert(sizeof(LogicalType) == 24,
+                "LogicalType must remain 24 bytes after adding JSONPATH");
+
+  const LogicalType jp{TypeId::JSONPATH};
+  const LogicalType jp_arr = LogicalType::Array(jp);
+  const LogicalType jp_struct = LogicalType::Struct(
+      {StructField{"id", LogicalType{TypeId::INT4}}, StructField{"p", jp}});
+  const LogicalType nested_arr = LogicalType::Array(jp_struct);
+  const LogicalType int_struct = LogicalType::Struct(
+      {StructField{"id", LogicalType{TypeId::INT4}},
+       StructField{"name", LogicalType{TypeId::TEXT}}});
+
+  EXPECT_EQ(jp.PgOid(), 4072u);
+  EXPECT_EQ(jp_arr.PgOid(), 4073u);
+  EXPECT_EQ(LogicalType::FromPgOid(4072u), jp);
+  EXPECT_EQ(LogicalType::FromPgOid(4073u), jp_arr);
+  EXPECT_EQ(jp.Name(), "JSONPATH");
+  EXPECT_TRUE(jp.IsVarLenBytes());
+  EXPECT_TRUE(jp.UsesCompactSlot());
+
+  // Recursive non-orderable / non-hashable invariants.
+  EXPECT_FALSE(jp.IsOrderable());
+  EXPECT_FALSE(jp.IsHashable());
+  EXPECT_FALSE(jp_arr.IsOrderable());
+  EXPECT_FALSE(jp_arr.IsHashable());
+  EXPECT_FALSE(jp_struct.IsOrderable());
+  EXPECT_FALSE(jp_struct.IsHashable());
+  EXPECT_FALSE(nested_arr.IsOrderable());
+  EXPECT_FALSE(nested_arr.IsHashable());
+  EXPECT_TRUE(int_struct.IsOrderable());
+  EXPECT_TRUE(int_struct.IsHashable());
+  EXPECT_TRUE(LogicalType{TypeId::JSONB}.IsOrderable());
+  EXPECT_TRUE(LogicalType::Vector(3).IsOrderable());
+
+  // Value text I/O canonicalization and cast guards.
+  auto parsed = Value::ParseFromText(jp, "lax $.a.b ? (@ > 1)");
+  ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+  EXPECT_EQ(parsed.value().ToPgText(), "$.a.b?(@ > 1)");
+
+  auto bad = Value::ParseFromText(jp, "$.");
+  EXPECT_FALSE(bad.ok());
+  EXPECT_EQ(bad.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  auto to_txt = parsed.value().CastTo(LogicalType{TypeId::TEXT});
+  ASSERT_TRUE(to_txt.ok());
+  EXPECT_EQ(to_txt.value().GetText(), "$.a.b?(@ > 1)");
+
+  auto back = to_txt.value().CastTo(jp);
+  ASSERT_TRUE(back.ok());
+  EXPECT_EQ(back.value().GetJsonpath(), "$.a.b?(@ > 1)");
+
+  EXPECT_FALSE(parsed.value().CastTo(LogicalType{TypeId::JSONB}).ok());
+  EXPECT_FALSE(parsed.value().CastTo(LogicalType{TypeId::INT4}).ok());
+  EXPECT_FALSE(Value::MakeInt4(1).CastTo(jp).ok());
 }
 
 }  // namespace

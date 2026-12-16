@@ -656,6 +656,12 @@ std::string_view Vector::GetJsonb(size_t idx) const noexcept {
       buffer_->data)[PhysicalIndex(idx)];
 }
 
+std::string_view Vector::GetJsonpath(size_t idx) const noexcept {
+  assert(type_.id == TypeId::JSONPATH);
+  return std::get<std::vector<std::string_view>>(
+      buffer_->data)[PhysicalIndex(idx)];
+}
+
 std::string_view Vector::GetVectorBytes(size_t idx) const noexcept {
   assert(type_.id == TypeId::VECTOR);
   return std::get<std::vector<std::string_view>>(
@@ -771,6 +777,16 @@ void Vector::SetBytea(size_t idx, std::string_view val) {
 
 void Vector::SetJsonb(size_t idx, std::string_view val) {
   assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::JSONB);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<std::string_view>>(buffer_->data)[phys] =
+      buffer_->string_heap.AddString(val);
+}
+
+void Vector::SetJsonpath(size_t idx, std::string_view val) {
+  assert(vector_type_ != VectorType::DICTIONARY &&
+         type_.id == TypeId::JSONPATH);
   DetachForWrite();
   const size_t phys = PhysicalIndex(idx);
   buffer_->validity.SetValid(phys);

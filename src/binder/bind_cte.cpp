@@ -399,6 +399,14 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
       continue;
     }
 
+    if (!bound_cte->union_all && anchor_t.id != TypeId::SQL_NULL &&
+        !anchor_t.IsHashable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an equality operator for type " +
+              anchor_t.Name());
+    }
+
     if (rec_t == anchor_t) {
       continue;
     }

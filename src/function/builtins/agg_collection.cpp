@@ -48,6 +48,8 @@ uint64_t EstimateValueHeapBytes(const Value& val) noexcept {
       return static_cast<uint64_t>(val.GetBytea().size());
     case TypeId::JSONB:
       return static_cast<uint64_t>(val.GetJsonb().size());
+    case TypeId::JSONPATH:
+      return static_cast<uint64_t>(val.GetJsonpath().size());
     case TypeId::VECTOR:
       return static_cast<uint64_t>(val.GetVectorBytes().size());
     case TypeId::ARRAY: {
@@ -118,6 +120,9 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
       return Status::Ok();
     case TypeId::JSONB:
       AppendBytes(out, val.GetJsonb());
+      return Status::Ok();
+    case TypeId::JSONPATH:
+      AppendBytes(out, val.GetJsonpath());
       return Status::Ok();
     case TypeId::VECTOR:
       AppendBytes(out, val.GetVectorBytes());
@@ -242,6 +247,13 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
         return Status::Error(SqlState::INTERNAL_ERROR, "truncated JSONB");
       }
       return Value::MakeJsonb(std::move(s));
+    }
+    case TypeId::JSONPATH: {
+      std::string s;
+      if (!ReadBytes(sv, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated JSONPATH");
+      }
+      return Value::MakeJsonpath(std::move(s));
     }
     case TypeId::VECTOR: {
       std::string s;

@@ -1252,6 +1252,35 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return Status::Ok();
   }
 
+  // Non-orderable types (`JSONPATH`, `JSONPATH[]`, or `STRUCT` containing
+  // `JSONPATH`) have no B-Tree operator class and cannot back a PRIMARY KEY
+  // or plain B-Tree / UNIQUE index column.
+  if (!new_type.IsOrderable()) {
+    for (uint32_t pk_idx : cur.pk_col_indices) {
+      if (pk_idx == col_idx) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"btree\"",
+            new_type.Name());
+      }
+    }
+    for (const IndexCatalogEntry& idx : cur.indexes) {
+      if (idx.access_method != IndexAccessMethod::BTREE) {
+        continue;
+      }
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (!kc.is_expression && kc.col_idx == col_idx) {
+          return Status::Errorf(
+              SqlState::UNDEFINED_OBJECT,
+              "data type {} has no default operator class for access method "
+              "\"btree\"",
+              new_type.Name());
+        }
+      }
+    }
+  }
+
   // HNSW vector indexes require a fixed-dimension `VECTOR(dim)` column and
   // BM25 full-text indexes require `TEXT` / `VARCHAR` columns; reject
   // incompatible `ALTER COLUMN ... TYPE` changes so no broken zombie sidecar
@@ -1454,9 +1483,10 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
               idx.index_name, kt.Name());
         }
       } else if (kt.id == TypeId::INVALID || kt.id == TypeId::SQL_NULL ||
-                 kt.id == TypeId::VECTOR) {
+                 kt.id == TypeId::VECTOR || !kt.IsOrderable()) {
         return Status::Errorf(
-            SqlState::DATATYPE_MISMATCH,
+            !kt.IsOrderable() ? SqlState::UNDEFINED_OBJECT
+                              : SqlState::DATATYPE_MISMATCH,
             "expression in index \"{}\" produces non-indexable type {} after "
             "ALTER COLUMN TYPE",
             idx.index_name, kt.Name());

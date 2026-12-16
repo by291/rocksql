@@ -86,6 +86,9 @@ void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
     case TypeId::JSONB:
       builder.AppendJsonb(vec.GetJsonb(row_idx));
       return;
+    case TypeId::JSONPATH:
+      assert(false && "AppendCanonicalVectorKey called on non-orderable JSONPATH");
+      return;
     case TypeId::VECTOR:
       builder.AppendValue(vec.GetValue(row_idx));
       return;
@@ -345,6 +348,10 @@ namespace {
       vec->SetJsonb(dst_row, cell);
       return Status::Ok();
 
+    case TypeId::JSONPATH:
+      vec->SetJsonpath(dst_row, cell);
+      return Status::Ok();
+
     case TypeId::VECTOR:
       vec->SetVectorBytes(dst_row, cell);
       return Status::Ok();
@@ -501,6 +508,7 @@ namespace {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR: {
       bytes += static_cast<uint64_t>(cap) * sizeof(std::string_view);
 
@@ -520,6 +528,8 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
         } else if (vec.type().id == TypeId::JSONB) {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        } else if (vec.type().id == TypeId::JSONPATH) {
+          bytes += static_cast<uint64_t>(vec.GetJsonpath(r).size());
         } else {
           bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
         }
@@ -581,6 +591,7 @@ namespace {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
       return sizeof(std::string_view);
     case TypeId::ARRAY:
@@ -621,6 +632,7 @@ namespace {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
       // `CopySlotFrom` deep-copies every logical row into the destination
       // `StringHeap`, even when `vec` is `CONSTANT` or `DICTIONARY`.
@@ -635,6 +647,8 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
         } else if (vec.type().id == TypeId::JSONB) {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        } else if (vec.type().id == TypeId::JSONPATH) {
+          bytes += static_cast<uint64_t>(vec.GetJsonpath(r).size());
         } else {
           bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
         }
@@ -736,6 +750,9 @@ uint64_t EstimateValueMemoryBytes(const Value& val) noexcept {
       break;
     case TypeId::JSONB:
       bytes += static_cast<uint64_t>(val.GetJsonb().size());
+      break;
+    case TypeId::JSONPATH:
+      bytes += static_cast<uint64_t>(val.GetJsonpath().size());
       break;
     case TypeId::VECTOR:
       bytes += static_cast<uint64_t>(val.GetVectorBytes().size());

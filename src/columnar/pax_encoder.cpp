@@ -108,6 +108,7 @@ namespace pb = ::rocksql::columnar::pb;
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
@@ -387,6 +388,7 @@ bool IsValidPaxTypeId(uint32_t raw_id) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:

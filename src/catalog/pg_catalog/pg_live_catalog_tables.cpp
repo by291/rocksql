@@ -168,6 +168,8 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
     {1700, "numeric", -1, false, "b", "N", false, 0, 1231, 0},
     {2950, "uuid", 16, false, "b", "U", false, 0, 2951, 0},
     {3802, "jsonb", -1, false, "b", "U", false, 0, 3807, 0},
+    {LogicalType::kJsonPathPgOid, "jsonpath", -1, false, "b", "U", false, 0,
+     LogicalType::kJsonPathArrayPgOid, 0},
     {LogicalType::kVectorPgOid, "vector", -1, false, "b", "U", false, 0,
      LogicalType::kVectorArrayPgOid, 0},
     // 14 built-in array types.
@@ -184,6 +186,8 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
     {1231, "_numeric", -1, false, "b", "A", false, 1700, 0, 0},
     {2951, "_uuid", -1, false, "b", "A", false, 2950, 0, 0},
     {3807, "_jsonb", -1, false, "b", "A", false, 3802, 0, 0},
+    {LogicalType::kJsonPathArrayPgOid, "_jsonpath", -1, false, "b", "A", false,
+     LogicalType::kJsonPathPgOid, 0, 0},
     {LogicalType::kVectorArrayPgOid, "_vector", -1, false, "b", "A", false,
      LogicalType::kVectorPgOid, 0, 0},
     // 2 built-in record pseudo-types.
@@ -532,6 +536,7 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
       break;
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
       meta.attlen = -1;
       meta.attbyval = false;
       meta.attalign = "i";

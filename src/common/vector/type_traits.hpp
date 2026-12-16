@@ -366,6 +366,29 @@ struct TypeTraits<TypeId::JSONB> {
 };
 
 template <>
+struct TypeTraits<TypeId::JSONPATH> {
+  static constexpr TypeId kTypeId = TypeId::JSONPATH;
+  static constexpr bool kIsFixedWidth = false;
+  static constexpr bool kIsVarLenBytes = true;
+  static constexpr bool kIsComposite = false;
+  static constexpr bool kIsNullOrInvalid = false;
+
+  using VectorStorageType = std::string_view;
+  using ValueType = std::string;
+
+  static constexpr size_t kFixedByteSize = 0;
+  static constexpr size_t kCompactSlotBytes = kCompactStringSlotBytes;
+
+  [[nodiscard]] static std::string_view ReadFromValue(const Value& v) noexcept {
+    return v.GetJsonpath();
+  }
+  [[nodiscard]] static Value MakeValue(const LogicalType& /*type*/,
+                                       std::string_view raw) {
+    return Value::MakeJsonpath(std::string(raw));
+  }
+};
+
+template <>
 struct TypeTraits<TypeId::VECTOR> {
   static constexpr TypeId kTypeId = TypeId::VECTOR;
   static constexpr bool kIsFixedWidth = false;
@@ -486,6 +509,8 @@ constexpr decltype(auto) VisitType(TypeId id, Visitor&& fn) {
       return std::forward<Visitor>(fn)(TypeTag<TypeId::BYTEA>{});
     case TypeId::JSONB:
       return std::forward<Visitor>(fn)(TypeTag<TypeId::JSONB>{});
+    case TypeId::JSONPATH:
+      return std::forward<Visitor>(fn)(TypeTag<TypeId::JSONPATH>{});
     case TypeId::VECTOR:
       return std::forward<Visitor>(fn)(TypeTag<TypeId::VECTOR>{});
     case TypeId::ARRAY:
@@ -539,6 +564,7 @@ constexpr bool VisitFixedType(TypeId id, Visitor&& fn) {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:

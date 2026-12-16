@@ -129,6 +129,8 @@ uint32_t LogicalType::PgOid() const noexcept {
       return 2950;
     case TypeId::JSONB:
       return 3802;
+    case TypeId::JSONPATH:
+      return kJsonPathPgOid;
     case TypeId::VECTOR:
       return kVectorPgOid;
     case TypeId::ARRAY: {
@@ -172,6 +174,8 @@ uint32_t LogicalType::PgOid() const noexcept {
           return 2951;  // _uuid
         case TypeId::JSONB:
           return 3807;  // _jsonb
+        case TypeId::JSONPATH:
+          return kJsonPathArrayPgOid;  // _jsonpath
         case TypeId::VECTOR:
           return kVectorArrayPgOid;  // _vector
         case TypeId::STRUCT:
@@ -219,6 +223,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
     case 114:
     case 3802:
       return LogicalType{TypeId::JSONB};
+    case kJsonPathPgOid:
+      return LogicalType{TypeId::JSONPATH};
     case 700:
     case 701:
       return LogicalType{TypeId::FLOAT8};
@@ -272,6 +278,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
     case 199:   // _json
     case 3807:  // _jsonb
       return Array(LogicalType{TypeId::JSONB});
+    case kJsonPathArrayPgOid:
+      return Array(LogicalType{TypeId::JSONPATH});
     case kVectorArrayPgOid:
       return Array(LogicalType::Vector());
     default:
@@ -315,6 +323,8 @@ std::string LogicalType::Name() const {
       return "BYTEA";
     case TypeId::JSONB:
       return "JSONB";
+    case TypeId::JSONPATH:
+      return "JSONPATH";
     case TypeId::VECTOR:
       if (vector_dim == 0) {
         return "VECTOR";
@@ -352,6 +362,60 @@ std::string LogicalType::Name() const {
     }
   }
   return "INVALID";
+}
+
+bool LogicalType::IsOrderable() const noexcept {
+  if (id == TypeId::INVALID || id == TypeId::JSONPATH) {
+    return false;
+  }
+  if (id == TypeId::ARRAY) {
+    if (extra_info == nullptr ||
+        extra_info->kind != ExtraTypeInfoKind::ARRAY) {
+      return false;
+    }
+    return static_cast<const ArrayTypeInfo&>(*extra_info)
+        .elem_type.IsOrderable();
+  }
+  if (id == TypeId::STRUCT) {
+    const StructTypeInfo* si = GetStructInfo();
+    if (si == nullptr) {
+      return false;
+    }
+    for (const StructField& f : si->fields) {
+      if (!f.type.IsOrderable()) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+bool LogicalType::IsHashable() const noexcept {
+  if (id == TypeId::INVALID || id == TypeId::JSONPATH) {
+    return false;
+  }
+  if (id == TypeId::ARRAY) {
+    if (extra_info == nullptr ||
+        extra_info->kind != ExtraTypeInfoKind::ARRAY) {
+      return false;
+    }
+    return static_cast<const ArrayTypeInfo&>(*extra_info)
+        .elem_type.IsHashable();
+  }
+  if (id == TypeId::STRUCT) {
+    const StructTypeInfo* si = GetStructInfo();
+    if (si == nullptr) {
+      return false;
+    }
+    for (const StructField& f : si->fields) {
+      if (!f.type.IsHashable()) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
 }
 
 bool LogicalType::TypeContains(TypeId target) const noexcept {

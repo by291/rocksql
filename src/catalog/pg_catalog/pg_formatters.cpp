@@ -74,6 +74,8 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
       return "uuid";
     case 3802:
       return "jsonb";
+    case LogicalType::kJsonPathPgOid:
+      return "jsonpath";
     case LogicalType::kVectorPgOid:
       if (typmod > 0) {
         return fmt::format("vector({})", typmod);
@@ -105,6 +107,8 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
       return "uuid[]";
     case 3807:
       return "jsonb[]";
+    case LogicalType::kJsonPathArrayPgOid:
+      return "jsonpath[]";
     case LogicalType::kVectorArrayPgOid:
       return "vector[]";
     case 2249:
@@ -192,6 +196,9 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
     return finish(2950, 2951);
   if (lower == "jsonb")
     return finish(3802, 3807);
+  if (lower == "jsonpath")
+    return finish(LogicalType::kJsonPathPgOid,
+                  LogicalType::kJsonPathArrayPgOid);
   if (lower == "vector")
     return finish(LogicalType::kVectorPgOid, LogicalType::kVectorArrayPgOid);
   if (lower == "record")

@@ -260,6 +260,7 @@ bool IsEligibleForValueSummary(const Value& val) noexcept {
       return val.GetBytea().size() <= kMaxStatStringBytes;
     case TypeId::JSONB:
       return val.GetJsonb().size() <= kMaxStatStringBytes;
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
@@ -298,6 +299,9 @@ uint64_t EstimateValueByteWidth(const Value& val, int depth = 0) noexcept {
       return std::min<uint64_t>(kMaxSingleValueWidth, val.GetBytea().size());
     case TypeId::JSONB:
       return std::min<uint64_t>(kMaxSingleValueWidth, val.GetJsonb().size());
+    case TypeId::JSONPATH:
+      return std::min<uint64_t>(kMaxSingleValueWidth,
+                                val.GetJsonpath().size());
     case TypeId::VECTOR:
       return std::min<uint64_t>(kMaxSingleValueWidth,
                                 val.GetVectorBytes().size());
@@ -1132,6 +1136,13 @@ void BuildMultiColMcv(
   ++acc->non_null_count;
   acc->total_width_bytes += EstimateValueByteWidth(val);
   encoded_key->clear();
+  // Non-orderable columns (`JSONPATH`, `JSONPATH[]`, or `STRUCT` containing
+  // `JSONPATH`) have no MemComparable key encoding or min/max/NDV/MCV summary;
+  // skip key encoding while still preserving `null_frac` and `avg_width`.
+  if (!val.Type().IsOrderable()) {
+    return Status::Ok();
+  }
+
   KeyCodec::EncodeValueAsc(val, encoded_key);
 
   if (!acc->has_min_max) {

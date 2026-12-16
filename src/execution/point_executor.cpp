@@ -275,6 +275,7 @@ template <typename IntT>
       return true;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
+    case TypeId::JSONPATH:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return false;

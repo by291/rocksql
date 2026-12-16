@@ -177,6 +177,10 @@ void AppendCellPayload(const Value& val, std::string* out) {
       out->append(val.GetJsonb());
       return;
 
+    case TypeId::JSONPATH:
+      out->append(val.GetJsonpath());
+      return;
+
     case TypeId::VECTOR:
       out->append(val.GetVectorBytes());
       return;
@@ -304,6 +308,9 @@ Result<Value> DecodeCellPayload(const LogicalType& type,
 
     case TypeId::JSONB:
       return Value::MakeJsonb(std::string(cell));
+
+    case TypeId::JSONPATH:
+      return Value::MakeJsonpath(std::string(cell));
 
     case TypeId::VECTOR:
       return Value::MakeVector(std::string(cell), type.vector_dim);

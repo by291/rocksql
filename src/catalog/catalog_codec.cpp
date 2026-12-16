@@ -100,6 +100,7 @@ bool IsValidPersistedTypeId(uint32_t raw_id) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
@@ -305,6 +306,7 @@ void WriteStatValuePb(const Value& val, pb::StatValuePb* out) {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::UUID:
     case TypeId::NUMERIC:
@@ -395,6 +397,7 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::UUID:
     case TypeId::NUMERIC:

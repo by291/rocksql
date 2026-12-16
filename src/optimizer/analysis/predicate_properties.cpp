@@ -721,6 +721,7 @@ bool IsExactFdType(const LogicalType& type) noexcept {
     case TypeId::FLOAT8:
     case TypeId::INTERVAL:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

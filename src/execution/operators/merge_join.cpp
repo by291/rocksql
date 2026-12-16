@@ -66,8 +66,13 @@ uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
       const std::string_view sv =
           (tid == TypeId::TEXT)
               ? chunk.data(c).GetText(row_idx)
-              : ((tid == TypeId::BYTEA) ? chunk.data(c).GetBytea(row_idx)
-                                        : chunk.data(c).GetJsonb(row_idx));
+              : ((tid == TypeId::BYTEA)
+                     ? chunk.data(c).GetBytea(row_idx)
+                     : ((tid == TypeId::JSONB)
+                            ? chunk.data(c).GetJsonb(row_idx)
+                            : ((tid == TypeId::JSONPATH)
+                                   ? chunk.data(c).GetJsonpath(row_idx)
+                                   : chunk.data(c).GetVectorBytes(row_idx))));
       sz = sv.size();
     }
     if (sz > CompactStringSlot::kInlineMaxBytes) {

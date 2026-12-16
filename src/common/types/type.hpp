@@ -13,8 +13,8 @@
 // (`LogicalType{TypeId::INT4}`, `{TypeId::TEXT}`, `LogicalType{TypeId::NUMERIC, p, s}`).
 //
 // Storage-Class Distinction (CRITICAL):
-//   - `IsVarLenBytes()` is STRICTLY `TEXT | BYTEA | JSONB` (backed by
-//     `VectorBuffer`'s `StringHeap` and `std::vector<std::string_view>`).
+//   - `IsVarLenBytes()` is STRICTLY `TEXT | BYTEA | JSONB | VECTOR | JSONPATH`
+//     (backed by `VectorBuffer`'s `StringHeap` and `std::vector<std::string_view>`).
 //   - `UsesCompactSlot()` is `IsVarLenBytes() || ARRAY || STRUCT` (stored in
 //     16-byte `CompactStringSlot` inside `RowLayout` / `TupleDataCollection`).
 // =============================================================================
@@ -112,7 +112,8 @@ enum class TypeId : uint8_t {
   JSONB,
   ARRAY,
   STRUCT,
-  VECTOR
+  VECTOR,
+  JSONPATH
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
@@ -165,6 +166,8 @@ struct LogicalType {
   static constexpr uint16_t kMaxVectorDim = 16000;
   static constexpr uint32_t kVectorPgOid = 6000;
   static constexpr uint32_t kVectorArrayPgOid = 6001;
+  static constexpr uint32_t kJsonPathPgOid = 4072;
+  static constexpr uint32_t kJsonPathArrayPgOid = 4073;
 
   TypeId id = TypeId::INVALID;
   uint8_t precision = 0;
@@ -247,11 +250,25 @@ struct LogicalType {
   }
 
   // True strictly for `StringHeap`-backed variable-length byte/text types
-  // (`TEXT`, `BYTEA`, `JSONB`, `VECTOR`). NEVER includes `ARRAY` or `STRUCT`.
+  // (`TEXT`, `BYTEA`, `JSONB`, `VECTOR`, `JSONPATH`). NEVER includes `ARRAY`
+  // or `STRUCT`.
   [[nodiscard]] bool IsVarLenBytes() const noexcept {
     return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
-           id == TypeId::VECTOR;
+           id == TypeId::VECTOR || id == TypeId::JSONPATH;
   }
+
+  // True iff the type defines a total ordering (B-Tree opclass, `<`, `<=`,
+  // `>`, `>=`, `ORDER BY`, `MIN`/`MAX`, range ZoneMaps). `JSONPATH` — and any
+  // `ARRAY` or `STRUCT` recursively containing `JSONPATH` — has no ordering
+  // operator class in PostgreSQL.
+  [[nodiscard]] bool IsOrderable() const noexcept;
+
+  // True iff the type defines equality and hash semantics (`=`, `<>`,
+  // `IS [NOT] DISTINCT FROM`, `GROUP BY`, `DISTINCT`, `UNION`/`INTERSECT`/
+  // `EXCEPT`, hash join, PK/UNIQUE). `JSONPATH` — and any `ARRAY` or `STRUCT`
+  // recursively containing `JSONPATH` — has neither equality nor hash opclass
+  // in PostgreSQL.
+  [[nodiscard]] bool IsHashable() const noexcept;
 
   // True for recursive composite types (`ARRAY` or `STRUCT`).
   [[nodiscard]] bool IsComposite() const noexcept {
@@ -361,6 +378,7 @@ struct StructTypeInfo final : ExtraTypeInfo {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
       return 32;
     case TypeId::VECTOR:
       return (type.vector_dim > 0) ? static_cast<int32_t>(type.vector_dim) * 4

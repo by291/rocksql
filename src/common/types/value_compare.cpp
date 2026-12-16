@@ -95,6 +95,12 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
       return vector_codec::CompareVectorBytes(a.GetVectorBytes(),
                                               b.GetVectorBytes());
 
+    case TypeId::JSONPATH:
+      // `JSONPATH` has no ordering operator class in PostgreSQL and is guarded
+      // in Binder/DDL/Aggregates before reaching runtime value comparisons.
+      assert(false && "CompareNonNullPgValues called on non-orderable JSONPATH");
+      return 0;
+
     case TypeId::ARRAY: {
       const auto& la = a.GetArray();
       const auto& lb = b.GetArray();

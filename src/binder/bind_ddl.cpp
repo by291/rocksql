@@ -194,6 +194,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
                              "column \"" + pk_name +
                                  "\" appears twice in primary key constraint");
       }
+      if (!req.columns[it->second].type.IsOrderable()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"btree\"",
+            req.columns[it->second].type.Name());
+      }
       req.columns[it->second].nullable = false;
       req.pk_column_names.push_back(pk_name);
     }
@@ -219,6 +226,15 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   for (const ast::ColumnSpec& spec : stmt.columns) {
     if (spec.is_unique) {
+      const auto col_it = col_indices.find(spec.name);
+      if (col_it != col_indices.end() &&
+          !req.columns[col_it->second].type.IsOrderable()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"btree\"",
+            req.columns[col_it->second].type.Name());
+      }
       if (!spec.unique_constraint_name.empty() &&
           !used_constraint_names.insert(spec.unique_constraint_name).second) {
         return Status::Errorf(
@@ -253,6 +269,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         return Status::Error(
             SqlState::SYNTAX_ERROR,
             "column \"" + col_name + "\" appears twice in unique constraint");
+      }
+      if (!req.columns[it->second].type.IsOrderable()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"btree\"",
+            req.columns[it->second].type.Name());
       }
     }
     req.unique_constraints.push_back(

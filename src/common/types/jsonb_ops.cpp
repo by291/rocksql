@@ -803,6 +803,7 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val, const TimeZoneSpec* tz) {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::VECTOR:
+    case TypeId::JSONPATH:
       return JsonbNode::MakeString(val.ToPgText(tz));
 
     case TypeId::ARRAY: {
@@ -957,6 +958,7 @@ Status AppendCompactJsonValue(const Value& val, const TimeZoneSpec* tz,
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
+    case TypeId::JSONPATH:
       AppendJsonEscapedString(val.ToPgText(tz), out);
       return Status::Ok();
 

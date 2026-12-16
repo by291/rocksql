@@ -152,6 +152,10 @@ Status ValidateLiteralType(const LogicalType& col_type, const Value& val) {
       return vector_codec::CompareVectorBytes(lhs, lit.GetVectorBytes());
     }
 
+    case TypeId::JSONPATH:
+      assert(false && "ScanPredicate called on non-orderable JSONPATH");
+      return 0;
+
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
       const Value lhs_val = vec.GetValue(logical_idx);

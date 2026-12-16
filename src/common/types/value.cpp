@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/types/jsonb_utils.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/vector_codec.hpp"
 
@@ -143,6 +144,9 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
     case TypeId::JSONB:
       return jsonb::FormatBinaryToText(GetJsonb());
 
+    case TypeId::JSONPATH:
+      return GetJsonpath();
+
     case TypeId::VECTOR:
       return vector_codec::FormatVectorText(GetVectorBytes());
 
@@ -252,6 +256,14 @@ Result<Value> Value::ParseFromText(const LogicalType& type,
         return bin.status();
       }
       return Value::MakeJsonb(std::move(bin).value());
+    }
+
+    case TypeId::JSONPATH: {
+      auto canonical = jsonpath::ParseAndCanonicalizeJsonPath(text);
+      if (!canonical.ok()) {
+        return canonical.status();
+      }
+      return Value::MakeJsonpath(std::move(canonical).value());
     }
 
     case TypeId::VECTOR: {
@@ -641,6 +653,7 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
+    case TypeId::JSONPATH:
     case TypeId::TEXT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

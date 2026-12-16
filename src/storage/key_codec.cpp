@@ -361,6 +361,10 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       EncodeTextChunks(EncodeVectorSortableBytes(val.GetVectorBytes()), out);
       return;
 
+    case TypeId::JSONPATH:
+      assert(false && "KeyCodec::EncodeValueAsc called on non-orderable JSONPATH");
+      return;
+
     case TypeId::ARRAY: {
       // MemComparable prefix-free array encoding:
       //   for each elem: `[0x01][EncodeValueAsc(elem)]`, terminated by `[0x00]`.
@@ -588,6 +592,10 @@ Result<Value> KeyCodec::DecodeValueAsc(const LogicalType& type,
       return Value::MakeVector(std::move(raw).value(), type.vector_dim);
     }
 
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "KeyCodec::DecodeValueAsc: JSONPATH is non-orderable");
+
     case TypeId::ARRAY: {
       if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
         return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -810,9 +818,10 @@ Result<Value> KeyCodec::DecodeValueDesc(const LogicalType& type,
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
+    case TypeId::JSONPATH:
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "KeyCodec::DecodeValueDesc: cannot decode non-null SQL_NULL/INVALID");
+          "KeyCodec::DecodeValueDesc: cannot decode non-orderable type");
   }
 
   if (encoded_len == 0) {
@@ -1661,6 +1670,10 @@ Status KeyCodec::SkipKeyCell(const LogicalType& type, bool is_desc,
       return Status::Ok();
     }
 
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "KeyCodec::SkipKeyCell: JSONPATH is non-orderable");
+
     case TypeId::ARRAY: {
       if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
         return Status::Error(
@@ -2080,6 +2093,10 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
       out_cell->bytes_val = *bytes_scratch;
       return Status::Ok();
     }
+
+    case TypeId::JSONPATH:
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "KeyCodec::DecodeKeyCell: JSONPATH is non-orderable");
 
     case TypeId::JSONB: {
       if (!is_desc) {

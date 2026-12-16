@@ -90,6 +90,9 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
     case TypeId::JSONB:
       return Value::MakeJsonb(
           std::string(build_layout.GetStringView(row, col)));
+    case TypeId::JSONPATH:
+      return Value::MakeJsonpath(
+          std::string(build_layout.GetStringView(row, col)));
     case TypeId::VECTOR:
       return Value::MakeVector(
           std::string(build_layout.GetStringView(row, col)), t.vector_dim);

@@ -384,6 +384,7 @@ SortPrefixPlan RowLayout::BuildSortPrefixPlan(
       }
 
       case TypeId::JSONB:
+      case TypeId::JSONPATH:
       case TypeId::VECTOR:
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
@@ -594,6 +595,7 @@ void RowLayout::EncodeSortPrefix16(
       }
 
       case TypeId::JSONB:
+      case TypeId::JSONPATH:
       case TypeId::VECTOR:
       case TypeId::ARRAY:
       case TypeId::STRUCT:

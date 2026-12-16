@@ -107,6 +107,8 @@ ORDER BY oid
 2951	_uuid
 3802	jsonb
 3807	_jsonb
+4072	jsonpath
+4073	_jsonpath
 6000	vector
 6001	_vector
 

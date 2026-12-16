@@ -175,6 +175,7 @@ GetSimpleTypeTable() {
       {"uuid", {TypeId::UUID, "type modifiers on UUID"}},
       {"bytea", {TypeId::BYTEA, "type modifiers on BYTEA"}},
       {"jsonb", {TypeId::JSONB, "type modifiers on JSONB"}},
+      {"jsonpath", {TypeId::JSONPATH, "type modifiers on JSONPATH"}},
   };
   return kTable;
 }

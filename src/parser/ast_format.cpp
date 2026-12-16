@@ -222,6 +222,8 @@ std::string FormatLogicalTypeSql(const LogicalType& t) {
       return "bytea";
     case TypeId::JSONB:
       return "jsonb";
+    case TypeId::JSONPATH:
+      return "jsonpath";
     case TypeId::VECTOR:
       return (t.vector_dim > 0)
                  ? ("vector(" + std::to_string(t.vector_dim) + ")")
@@ -320,6 +322,9 @@ std::string FormatLiteralValue(const Value& val) {
 
     case TypeId::JSONB:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonb)";
+
+    case TypeId::JSONPATH:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonpath)";
 
     case TypeId::VECTOR:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +

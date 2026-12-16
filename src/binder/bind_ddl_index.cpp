@@ -116,9 +116,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       }
       const LogicalType key_type = bound_res.value()->return_type;
       if (key_type.id == TypeId::INVALID || key_type.id == TypeId::SQL_NULL ||
-          key_type.id == TypeId::VECTOR) {
+          key_type.id == TypeId::VECTOR ||
+          (am.method == IndexAccessMethod::BTREE && !key_type.IsOrderable())) {
         return Status::Errorf(
-            SqlState::DATATYPE_MISMATCH,
+            (am.method == IndexAccessMethod::BTREE && !key_type.IsOrderable())
+                ? SqlState::UNDEFINED_OBJECT
+                : SqlState::DATATYPE_MISMATCH,
             "data type {} has no default operator class for access method "
             "\"{}\"",
             key_type.Name(), am.sql_name);
@@ -201,8 +204,20 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   }
 
   switch (am.method) {
-    case IndexAccessMethod::BTREE:
+    case IndexAccessMethod::BTREE: {
+      for (const IndexColumnDef& kc : req.key_columns) {
+        const LogicalType kt =
+            kc.is_expression ? kc.expr_type : table->columns[kc.col_idx].type;
+        if (!kt.IsOrderable()) {
+          return Status::Errorf(
+              SqlState::UNDEFINED_OBJECT,
+              "data type {} has no default operator class for access method "
+              "\"btree\"",
+              kt.Name());
+        }
+      }
       break;
+    }
 
     case IndexAccessMethod::HNSW: {
       const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];

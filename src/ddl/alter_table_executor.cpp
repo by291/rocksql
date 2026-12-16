@@ -523,6 +523,13 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
                             "column \"{}\" appears twice in unique constraint",
                             col_name);
     }
+    if (!cur.columns[*cidx].type.IsOrderable()) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_OBJECT,
+          "data type {} has no default operator class for access method "
+          "\"btree\"",
+          cur.columns[*cidx].type.Name());
+    }
     key_cols.push_back(IndexColumnDef{*cidx, /*is_desc=*/false});
   }
 
@@ -737,6 +744,13 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                             "column \"{}\" appears twice in primary key "
                             "constraint",
                             col_name);
+    }
+    if (!cur.columns[*cidx].type.IsOrderable()) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_OBJECT,
+          "data type {} has no default operator class for access method "
+          "\"btree\"",
+          cur.columns[*cidx].type.Name());
     }
     new_pk_indices.push_back(*cidx);
   }

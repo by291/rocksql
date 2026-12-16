@@ -1885,7 +1885,8 @@ Result<Value> ConvertJsonbSliceToValue(std::string_view bin,
     case TypeId::TIMESTAMPTZ:
     case TypeId::INTERVAL:
     case TypeId::UUID:
-    case TypeId::BYTEA: {
+    case TypeId::BYTEA:
+    case TypeId::JSONPATH: {
       std::string_view str_sv;
       if (detail::ReadBinaryStringView(bin, &str_sv)) {
         return Value::ParseFromText(target, str_sv, tz);

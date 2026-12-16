@@ -481,6 +481,15 @@ Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
                          params, /*allow_widen=*/true);
     }
 
+    // Non-ALL set operations (`UNION`, `INTERSECT`, `EXCEPT`) require equality/
+    // hashing semantics on every output column (matching PostgreSQL `42883`).
+    if (stmt.set_op != ast::SetOpKind::UNION_ALL &&
+        common.id != TypeId::SQL_NULL && !common.IsHashable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an equality operator for type " + common.Name());
+    }
+
     const uint32_t col_slot = static_cast<uint32_t>(i);
     const std::string& col_name = bound->set_left->select_list[i].name;
     bound->select_list.push_back(BoundSelectItem{
@@ -917,6 +926,15 @@ Status BindGroupByClause(const ast::SelectStmt& stmt, const BindContext& ctx,
     }
 
     bound->grouping_sets = std::move(expanded);
+    for (const auto& gb : bound->group_by) {
+      if (gb->return_type.id != TypeId::SQL_NULL &&
+          !gb->return_type.IsHashable()) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "could not identify an equality operator for type " +
+                gb->return_type.Name());
+      }
+    }
     return Status::Ok();
   }
 
@@ -925,6 +943,13 @@ Status BindGroupByClause(const ast::SelectStmt& stmt, const BindContext& ctx,
     auto gb_res = BindSingleGroupByExpr(*gb_ast, ctx, *bound);
     if (!gb_res.ok()) {
       return gb_res.status();
+    }
+    if (gb_res.value()->return_type.id != TypeId::SQL_NULL &&
+        !gb_res.value()->return_type.IsHashable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an equality operator for type " +
+              gb_res.value()->return_type.Name());
     }
     bound->group_by.push_back(std::move(gb_res.value()));
   }
@@ -1100,6 +1125,16 @@ Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
         nulls_first,
     });
   }
+
+  for (const BoundOrderByItem& ob : bound->order_by) {
+    if (ob.expr->return_type.id != TypeId::SQL_NULL &&
+        !ob.expr->return_type.IsOrderable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an ordering operator for type " +
+              ob.expr->return_type.Name());
+    }
+  }
   return Status::Ok();
 }
 
@@ -1216,6 +1251,16 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
         "ORDER BY in UNION / VALUES must reference output columns");
   }
 
+  for (const BoundOrderByItem& ob : bound->order_by) {
+    if (ob.expr->return_type.id != TypeId::SQL_NULL &&
+        !ob.expr->return_type.IsOrderable()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "could not identify an ordering operator for type " +
+              ob.expr->return_type.Name());
+    }
+  }
+
   auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
   if (!lim_res.ok()) {
     return lim_res.status();
@@ -1308,6 +1353,18 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
                             &select_has_explicit_alias, fallback_col_types);
       !st.ok()) {
     return st;
+  }
+
+  if (bound->is_distinct) {
+    for (const BoundSelectItem& item : bound->select_list) {
+      if (item.expr->return_type.id != TypeId::SQL_NULL &&
+          !item.expr->return_type.IsHashable()) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "could not identify an equality operator for type " +
+                item.expr->return_type.Name());
+      }
+    }
   }
 
   // 3. Bind `GROUP BY` / `GROUPING SETS` / `ROLLUP` / `CUBE` (disallowing

@@ -81,6 +81,7 @@ int16_t PgTypeSize(const LogicalType& type) noexcept {
     case TypeId::NUMERIC:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::JSONPATH:
     case TypeId::VECTOR:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
@@ -744,6 +745,13 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
           const std::string text = jsonb::FormatBinaryToText(vec.GetJsonb(r));
           buf->AppendInt32(static_cast<int32_t>(text.size()));
           buf->AppendBytes(text);
+          break;
+        }
+
+        case TypeId::JSONPATH: {
+          const std::string_view sv = vec.GetJsonpath(r);
+          buf->AppendInt32(static_cast<int32_t>(sv.size()));
+          buf->AppendBytes(sv);
           break;
         }
 

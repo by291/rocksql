@@ -131,6 +131,12 @@ class Value {
     return Value(LogicalType{TypeId::JSONB}, std::move(binary_jsonb));
   }
 
+  // Constructs a non-null `JSONPATH` value from canonical PostgreSQL JSONPath
+  // text (produced by `jsonpath::ParseAndCanonicalizeJsonPath`).
+  [[nodiscard]] static Value MakeJsonpath(std::string canonical_jsonpath) {
+    return Value(LogicalType{TypeId::JSONPATH}, std::move(canonical_jsonpath));
+  }
+
   // Constructs a non-null `VECTOR(dim)` value from packed little-endian
   // `float32` bytes (`4 * dim` bytes). When `dim == 0`, preserves the
   // unconstrained `VECTOR` type.
@@ -203,6 +209,10 @@ class Value {
 
   [[nodiscard]] const std::string& GetJsonb() const {
     return Expect<std::string>(TypeId::JSONB);
+  }
+
+  [[nodiscard]] const std::string& GetJsonpath() const {
+    return Expect<std::string>(TypeId::JSONPATH);
   }
 
   [[nodiscard]] const std::string& GetVectorBytes() const {
