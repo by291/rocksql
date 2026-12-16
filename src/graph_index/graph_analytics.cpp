@@ -21,8 +21,8 @@ namespace rocksql {
 
 namespace {
 
+using graph_detail::BufferedGraphReservation;
 using graph_detail::GraphOpGuard;
-using graph_detail::ReserveOrOom;
 
 [[nodiscard]] Status ValidatePairInputs(const GraphReadView& view,
                                         GraphNodeKeyView key_a,
@@ -57,7 +57,7 @@ using graph_detail::ReserveOrOom;
 [[nodiscard]] Status CollectDistinctNeighbors(
     const GraphReadView& view, GraphVid u, GraphDirection dir,
     const GraphLabelFilter& filter, GraphOpGuard* guard,
-    TrackedReservation* res, std::vector<GraphVid>* out,
+    BufferedGraphReservation* res, std::vector<GraphVid>* out,
     GraphTraversalCounters* counters, std::string_view op_name) {
   out->clear();
   Status loop_status = Status::Ok();
@@ -72,7 +72,7 @@ using graph_detail::ReserveOrOom;
         if (!loop_status.ok()) {
           return false;
         }
-        loop_status = ReserveOrOom(res, sizeof(GraphVid), op_name);
+        loop_status = res->Reserve(sizeof(GraphVid), op_name);
         if (!loop_status.ok()) {
           return false;
         }
@@ -83,6 +83,9 @@ using graph_detail::ReserveOrOom;
 
   if (!loop_status.ok()) {
     return loop_status;
+  }
+  if (Status flush_st = res->Flush(op_name); !flush_st.ok()) {
+    return flush_st;
   }
 
   std::sort(out->begin(), out->end());
@@ -123,9 +126,9 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     return std::vector<GraphPageRankRow>{};
   }
 
-  TrackedReservation res(ctx.memory_pool);
-  st = ReserveOrOom(&res, static_cast<uint64_t>(max_vid) * sizeof(uint32_t),
-                    "graph_pagerank");
+  BufferedGraphReservation res(ctx.memory_pool);
+  st = res.Reserve(static_cast<uint64_t>(max_vid) * sizeof(uint32_t),
+                   "graph_pagerank");
   if (!st.ok()) {
     return st;
   }
@@ -149,7 +152,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     }
     const uint64_t per_active =
         sizeof(GraphVid) + sizeof(uint32_t) + 3u * sizeof(double);
-    Status rst = ReserveOrOom(&res, per_active, "graph_pagerank");
+    Status rst = res.Reserve(per_active, "graph_pagerank");
     if (!rst.ok()) {
       return rst;
     }
@@ -194,8 +197,8 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
         const double w = weighted ? e.weight : 1.0;
         const bool add_reverse = (!directed && ui != vi);
 
-        scan_status = ReserveOrOom(
-            &res, (add_reverse ? 2u : 1u) * sizeof(PrEdge), "graph_pagerank");
+        scan_status = res.Reserve((add_reverse ? 2u : 1u) * sizeof(PrEdge),
+                                  "graph_pagerank");
         if (!scan_status.ok()) {
           return false;
         }
@@ -269,7 +272,11 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     }
   }
 
-  st = ReserveOrOom(&res, n * sizeof(GraphPageRankRow), "graph_pagerank");
+  st = res.Reserve(n * sizeof(GraphPageRankRow), "graph_pagerank");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_pagerank");
   if (!st.ok()) {
     return st;
   }
@@ -308,10 +315,14 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
     return std::vector<GraphWccRow>{};
   }
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
   const uint64_t dsu_bytes = static_cast<uint64_t>(max_vid) *
                              (2u * sizeof(uint32_t) + 2u * sizeof(uint8_t));
-  st = ReserveOrOom(&res, dsu_bytes, "graph_wcc");
+  st = res.Reserve(dsu_bytes, "graph_wcc");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_wcc");
   if (!st.ok()) {
     return st;
   }
@@ -389,7 +400,11 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
     ctx.counters->visited_nodes += active_count;
   }
 
-  st = ReserveOrOom(&res, active_count * sizeof(GraphWccRow), "graph_wcc");
+  st = res.Reserve(active_count * sizeof(GraphWccRow), "graph_wcc");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_wcc");
   if (!st.ok()) {
     return st;
   }
@@ -448,7 +463,7 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
     ctx.counters->visited_nodes += 2u;
   }
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
 
   // Zero-sort O(deg_a + deg_b) two-pointer fast path on clean dense segments.
   if (view.IsCleanDenseSegment() && !filter.active &&
@@ -469,7 +484,7 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
       const GraphVid va = sa[ia];
       const GraphVid vb = sb[ib];
       if (va == vb) {
-        st = ReserveOrOom(&res, sizeof(GraphNodeKey), "graph_common_neighbors");
+        st = res.Reserve(sizeof(GraphNodeKey), "graph_common_neighbors");
         if (!st.ok()) {
           return st;
         }
@@ -485,6 +500,10 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
       if (!st.ok()) {
         return st;
       }
+    }
+    st = res.Flush("graph_common_neighbors");
+    if (!st.ok()) {
+      return st;
     }
     // Base segment `vid`s are already in canonical ascending external-key order.
     return out;
@@ -508,7 +527,7 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
   size_t ib = 0;
   while (ia < set_a.size() && ib < set_b.size()) {
     if (set_a[ia] == set_b[ib]) {
-      st = ReserveOrOom(&res, sizeof(GraphNodeKey), "graph_common_neighbors");
+      st = res.Reserve(sizeof(GraphNodeKey), "graph_common_neighbors");
       if (!st.ok()) {
         return st;
       }
@@ -520,6 +539,10 @@ Result<std::vector<GraphNodeKey>> GraphCommonNeighbors(
     } else {
       ++ib;
     }
+  }
+  st = res.Flush("graph_common_neighbors");
+  if (!st.ok()) {
+    return st;
   }
 
   std::sort(out.begin(), out.end(),
@@ -613,7 +636,7 @@ Result<double> GraphJaccard(const GraphReadView& view, GraphNodeKeyView key_a,
                : (static_cast<double>(inter) / static_cast<double>(uni));
   }
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
   std::vector<GraphVid> set_a;
   std::vector<GraphVid> set_b;
   st = CollectDistinctNeighbors(view, *vid_a, dir, filter, &guard, &res, &set_a,

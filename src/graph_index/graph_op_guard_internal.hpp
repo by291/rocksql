@@ -16,6 +16,7 @@
 //   Depends ONLY on `common/`, `runtime/`, and `graph_index/graph_types.hpp`.
 // =============================================================================
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <string_view>
@@ -79,22 +80,84 @@ struct GraphOpGuard {
   }
 };
 
-// Accounts `bytes` against `res` (`OperatorMemoryPool`), translating breaches
-// into a descriptive `53200 OUT_OF_MEMORY` status.
-[[nodiscard]] inline Status ReserveOrOom(TrackedReservation* res,
-                                         uint64_t bytes,
-                                         std::string_view op_name) {
-  if (bytes == 0u || res == nullptr) {
+// Batches small per-vertex / per-edge memory reservations locally before
+// committing them to `OperatorMemoryPool` via `TrackedReservation::TryAdd()`,
+// eliminating per-step mutex contention on `op_mu_` while still enforcing
+// strict `work_mem` OOM (`53200`) on tight budgets.
+//
+// Flush threshold adapts to `pool->work_mem_bytes()`:
+//   - Normal budgets (`work_mem >= 256 KiB` or unlimited `0`): 32 KiB batches.
+//   - Tight budgets (`work_mem < 256 KiB`): `min(work_mem, max(512 B,
+//     work_mem / 8))` so tight-cap queries fail fast without overshooting.
+class BufferedGraphReservation {
+ public:
+  static constexpr uint64_t kDefaultBatchBytes = 32ULL * 1024ULL;
+  static constexpr uint64_t kMinAdaptiveBatchBytes = 512ULL;
+
+  explicit BufferedGraphReservation(OperatorMemoryPool* pool) noexcept
+      : pool_(pool),
+        res_(pool),
+        flush_threshold_(ComputeFlushThreshold(pool)) {}
+
+  BufferedGraphReservation(const BufferedGraphReservation&) = delete;
+  BufferedGraphReservation& operator=(const BufferedGraphReservation&) = delete;
+
+  // Buffers `bytes` locally and flushes to `OperatorMemoryPool` once the
+  // pending watermark reaches `flush_threshold_`.
+  [[nodiscard]] Status Reserve(uint64_t bytes, std::string_view op_name) {
+    if (pool_ == nullptr || bytes == 0u) {
+      return Status::Ok();
+    }
+
+    pending_bytes_ += bytes;
+    if (pending_bytes_ < flush_threshold_) {
+      return Status::Ok();
+    }
+    return Flush(op_name);
+  }
+
+  // Commits any remaining buffered bytes to `OperatorMemoryPool` immediately
+  // (invoked before materializing large output vectors so final memory usage
+  // never escapes `work_mem`).
+  [[nodiscard]] Status Flush(std::string_view op_name) {
+    if (pool_ == nullptr || pending_bytes_ == 0u) {
+      pending_bytes_ = 0u;
+      return Status::Ok();
+    }
+
+    const uint64_t batch = pending_bytes_;
+    pending_bytes_ = 0u;
+    Status st = res_.TryAdd(batch);
+    if (!st.ok()) {
+      return Status::Errorf(
+          SqlState::OUT_OF_MEMORY,
+          "{}: memory budget exceeded while reserving {} bytes", op_name,
+          batch);
+    }
     return Status::Ok();
   }
 
-  Status st = res->TryAdd(bytes);
-  if (!st.ok()) {
-    return Status::Errorf(SqlState::OUT_OF_MEMORY,
-                          "{}: memory budget exceeded while reserving {} bytes",
-                          op_name, bytes);
+ private:
+  [[nodiscard]] static uint64_t ComputeFlushThreshold(
+      const OperatorMemoryPool* pool) noexcept {
+    if (pool == nullptr) {
+      return kDefaultBatchBytes;
+    }
+
+    const uint64_t wm = pool->WorkMemBytes();
+    if (wm == 0u) {
+      return kDefaultBatchBytes;
+    }
+
+    const uint64_t eighth = std::max<uint64_t>(kMinAdaptiveBatchBytes, wm / 8u);
+    return std::min<uint64_t>(kDefaultBatchBytes,
+                              std::min<uint64_t>(wm, eighth));
   }
-  return Status::Ok();
-}
+
+  OperatorMemoryPool* pool_ = nullptr;
+  TrackedReservation res_;
+  uint64_t flush_threshold_ = kDefaultBatchBytes;
+  uint64_t pending_bytes_ = 0u;
+};
 
 }  // namespace rocksql::graph_detail

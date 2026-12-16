@@ -21,8 +21,8 @@ namespace rocksql {
 
 namespace {
 
+using graph_detail::BufferedGraphReservation;
 using graph_detail::GraphOpGuard;
-using graph_detail::ReserveOrOom;
 
 [[nodiscard]] Status ValidateLabelAndKey(
     const GraphReadView& view, GraphNodeKeyView key,
@@ -164,7 +164,7 @@ Result<std::vector<GraphNeighborRow>> GraphNeighbors(
     return std::vector<GraphNeighborRow>{};
   }
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
   struct RawNb {
     GraphVid nb;
     double weight;
@@ -183,8 +183,8 @@ Result<std::vector<GraphNeighborRow>> GraphNeighbors(
         if (!loop_status.ok()) {
           return false;
         }
-        loop_status = ReserveOrOom(
-            &res, sizeof(RawNb) + sizeof(GraphNeighborRow), "graph_neighbors");
+        loop_status = res.Reserve(sizeof(RawNb) + sizeof(GraphNeighborRow),
+                                  "graph_neighbors");
         if (!loop_status.ok()) {
           return false;
         }
@@ -195,6 +195,9 @@ Result<std::vector<GraphNeighborRow>> GraphNeighbors(
 
   if (!loop_status.ok()) {
     return loop_status;
+  }
+  if (Status flush_st = res.Flush("graph_neighbors"); !flush_st.ok()) {
+    return flush_st;
   }
 
   // Sort deterministically by `(node_id, label, weight)`.
@@ -269,7 +272,7 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
   }
 
   const GraphLabelFilter filter = view.PrepareLabelFilter(label);
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
 
   struct BfsState {
     int32_t hop = 0;
@@ -279,7 +282,7 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
   };
   constexpr uint64_t kPerNodeBytes = sizeof(GraphVid) + sizeof(BfsState) + 16u;
 
-  st = ReserveOrOom(&res, kPerNodeBytes + sizeof(GraphVid), "graph_bfs");
+  st = res.Reserve(kPerNodeBytes + sizeof(GraphVid), "graph_bfs");
   if (!st.ok()) {
     return st;
   }
@@ -325,8 +328,8 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
                       ctx.max_visited_nodes);
                   return false;
                 }
-                loop_status = ReserveOrOom(
-                    &res, kPerNodeBytes + sizeof(GraphVid), "graph_bfs");
+                loop_status =
+                    res.Reserve(kPerNodeBytes + sizeof(GraphVid), "graph_bfs");
                 if (!loop_status.ok()) {
                   return false;
                 }
@@ -368,7 +371,11 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
 
   // Materialize rows in `(hop, node_id)` order.
   std::vector<GraphBfsRow> out;
-  st = ReserveOrOom(&res, states.size() * sizeof(GraphBfsRow), "graph_bfs");
+  st = res.Reserve(states.size() * sizeof(GraphBfsRow), "graph_bfs");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_bfs");
   if (!st.ok()) {
     return st;
   }
@@ -393,8 +400,8 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
           path_scratch.push_back(cur);
           cur = states.at(cur).parent;
         }
-        st = ReserveOrOom(&res, path_scratch.size() * sizeof(GraphNodeKey),
-                          "graph_bfs");
+        st = res.Reserve(path_scratch.size() * sizeof(GraphNodeKey),
+                         "graph_bfs");
         if (!st.ok()) {
           return st;
         }
@@ -481,10 +488,10 @@ struct BiBfsState {
     return std::vector<GraphPathStepRow>{};
   }
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
   constexpr uint64_t kStateBytes = sizeof(GraphVid) + sizeof(BiBfsState) + 16u;
-  st = ReserveOrOom(&res, 2u * (kStateBytes + sizeof(GraphVid)),
-                    "graph_shortest_path");
+  st =
+      res.Reserve(2u * (kStateBytes + sizeof(GraphVid)), "graph_shortest_path");
   if (!st.ok()) {
     return st;
   }
@@ -587,8 +594,8 @@ struct BiBfsState {
                       ctx.max_visited_nodes);
                   return false;
                 }
-                loop_status = ReserveOrOom(&res, kStateBytes + sizeof(GraphVid),
-                                           "graph_shortest_path");
+                loop_status = res.Reserve(kStateBytes + sizeof(GraphVid),
+                                          "graph_shortest_path");
                 if (!loop_status.ok()) {
                   return false;
                 }
@@ -787,9 +794,9 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
     uint32_t edge_label_tag = 0;
   };
 
-  TrackedReservation res(ctx.memory_pool);
+  BufferedGraphReservation res(ctx.memory_pool);
   constexpr uint64_t kStateBytes = sizeof(GraphVid) + sizeof(DijkState) + 16u;
-  st = ReserveOrOom(&res, kStateBytes + sizeof(HeapItem), "graph_dijkstra");
+  st = res.Reserve(kStateBytes + sizeof(HeapItem), "graph_dijkstra");
   if (!st.ok()) {
     return st;
   }
@@ -852,8 +859,8 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
                   ctx.max_visited_nodes);
               return false;
             }
-            loop_status = ReserveOrOom(&res, kStateBytes + sizeof(HeapItem),
-                                       "graph_dijkstra");
+            loop_status =
+                res.Reserve(kStateBytes + sizeof(HeapItem), "graph_dijkstra");
             if (!loop_status.ok()) {
               return false;
             }
@@ -872,8 +879,7 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
             it->second.edge_weight = e.weight;
             it->second.edge_label_tag = e.raw_label_tag;
             if (improved_dist) {
-              loop_status =
-                  ReserveOrOom(&res, sizeof(HeapItem), "graph_dijkstra");
+              loop_status = res.Reserve(sizeof(HeapItem), "graph_dijkstra");
               if (!loop_status.ok()) {
                 return false;
               }
@@ -896,7 +902,7 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   std::vector<GraphVid> rev_path;
   GraphVid cur = *dst_vid;
   while (cur != kInvalidGraphVid) {
-    st = ReserveOrOom(&res, sizeof(GraphVid), "graph_dijkstra");
+    st = res.Reserve(sizeof(GraphVid), "graph_dijkstra");
     if (!st.ok()) {
       return st;
     }
@@ -905,8 +911,12 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   }
   std::reverse(rev_path.begin(), rev_path.end());
 
-  st = ReserveOrOom(&res, rev_path.size() * sizeof(GraphDijkstraStepRow),
-                    "graph_dijkstra");
+  st = res.Reserve(rev_path.size() * sizeof(GraphDijkstraStepRow),
+                   "graph_dijkstra");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_dijkstra");
   if (!st.ok()) {
     return st;
   }

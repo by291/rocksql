@@ -525,6 +525,18 @@ TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
     EXPECT_EQ(pr_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
     EXPECT_EQ(root.QueryCurrentBytes(), 0u);
 
+    auto wcc_oom = GraphWcc(view, ctx);
+    ASSERT_FALSE(wcc_oom.ok());
+    EXPECT_EQ(wcc_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    auto sp_oom = GraphShortestPath(view, GraphNodeKeyView::Int64(0),
+                                    GraphNodeKeyView::Int64(1999), 2000,
+                                    GraphDirection::OUT, std::nullopt, ctx);
+    ASSERT_FALSE(sp_oom.ok());
+    EXPECT_EQ(sp_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
     // Dijkstra output path reconstruction (`rev_path` + `out`) must also be
     // governed by `OperatorMemoryPool`: give enough budget for the search
     // states + heap (~150 KiB on 2,000 nodes) so search finishes, yet strictly
