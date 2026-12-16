@@ -966,6 +966,57 @@ Status EvalGraphDegreeRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// Vectorized chunk evaluator for `graph_degree`: delegates constant-index
+// batches (the universal SQL case after `ReplaceConst`) to
+// `GraphQueryProvider::EvalDegreeChunk` so index pinning, direction/label
+// preparation, and output writing run once per chunk with zero `Value` boxing.
+Status EvalGraphDegreeChunk(const LogicalType& return_type,
+                            const std::vector<Vector>& arg_vecs, bool all_const,
+                            size_t count, Vector* out,
+                            const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->graph_provider == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "graph_degree: missing GraphQueryProvider");
+  }
+
+  const Vector* dir_vec = (arg_vecs.size() >= 3) ? &arg_vecs[2] : nullptr;
+  const Vector* label_vec = (arg_vecs.size() >= 4) ? &arg_vecs[3] : nullptr;
+
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_degree: invalid graph index name");
+    }
+    Vector tmp(out->type(), 1);
+    Status st = ctx->graph_provider->EvalDegreeChunk(
+        arg_vecs[0].GetText(0), arg_vecs[1], dir_vec, label_vec, /*count=*/1u,
+        &tmp, *ctx);
+    if (!st.ok()) {
+      return st;
+    }
+    out->SetConstant(tmp.GetValue(0));
+    return Status::Ok();
+  }
+
+  if (count == 0u) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  if (arg_vecs[0].vector_type() == VectorType::CONSTANT) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_degree: invalid graph index name");
+    }
+    return ctx->graph_provider->EvalDegreeChunk(arg_vecs[0].GetText(0),
+                                                arg_vecs[1], dir_vec, label_vec,
+                                                count, out, *ctx);
+  }
+
+  return RunScalarRowLoop<&EvalGraphDegreeRow>(return_type, arg_vecs, all_const,
+                                               count, out, ctx);
+}
+
 // -----------------------------------------------------------------------------
 // 6. graph_reachable(idx, src_id, dst_id [, max_hops [, dir [, label]]])
 //      -> BOOLEAN
@@ -1070,6 +1121,57 @@ Status EvalGraphReachableRow(const LogicalType& /*return_type*/,
                              ? Value::MakeBool(*reach_res.value())
                              : Value::Null(TypeId::BOOLEAN));
   return Status::Ok();
+}
+
+// Vectorized chunk evaluator for `graph_reachable`: hoists statement-scoped
+// index pinning, `OperatorMemoryPool` setup, and constant `max_hops`/`dir`/
+// `label` validation once per chunk via `GraphQueryProvider::EvalReachableChunk`.
+Status EvalGraphReachableChunk(const LogicalType& return_type,
+                               const std::vector<Vector>& arg_vecs,
+                               bool all_const, size_t count, Vector* out,
+                               const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->graph_provider == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "graph_reachable: missing GraphQueryProvider");
+  }
+
+  const Vector* max_hops_vec = (arg_vecs.size() >= 4) ? &arg_vecs[3] : nullptr;
+  const Vector* dir_vec = (arg_vecs.size() >= 5) ? &arg_vecs[4] : nullptr;
+  const Vector* label_vec = (arg_vecs.size() >= 6) ? &arg_vecs[5] : nullptr;
+
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_reachable: invalid graph index name");
+    }
+    Vector tmp(out->type(), 1);
+    Status st = ctx->graph_provider->EvalReachableChunk(
+        arg_vecs[0].GetText(0), arg_vecs[1], arg_vecs[2], max_hops_vec, dir_vec,
+        label_vec, /*count=*/1u, &tmp, *ctx);
+    if (!st.ok()) {
+      return st;
+    }
+    out->SetConstant(tmp.GetValue(0));
+    return Status::Ok();
+  }
+
+  if (count == 0u) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  if (arg_vecs[0].vector_type() == VectorType::CONSTANT) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_reachable: invalid graph index name");
+    }
+    return ctx->graph_provider->EvalReachableChunk(
+        arg_vecs[0].GetText(0), arg_vecs[1], arg_vecs[2], max_hops_vec, dir_vec,
+        label_vec, count, out, *ctx);
+  }
+
+  return RunScalarRowLoop<&EvalGraphReachableRow>(return_type, arg_vecs,
+                                                  all_const, count, out, ctx);
 }
 
 // -----------------------------------------------------------------------------
@@ -1396,6 +1498,56 @@ Status EvalGraphJaccardRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// Vectorized chunk evaluator for `graph_jaccard`: hoists statement-scoped
+// index pinning, `OperatorMemoryPool` setup, and constant `dir`/`label`
+// validation once per chunk via `GraphQueryProvider::EvalJaccardChunk`.
+Status EvalGraphJaccardChunk(const LogicalType& return_type,
+                             const std::vector<Vector>& arg_vecs,
+                             bool all_const, size_t count, Vector* out,
+                             const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->graph_provider == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "graph_jaccard: missing GraphQueryProvider");
+  }
+
+  const Vector* dir_vec = (arg_vecs.size() >= 4) ? &arg_vecs[3] : nullptr;
+  const Vector* label_vec = (arg_vecs.size() >= 5) ? &arg_vecs[4] : nullptr;
+
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_jaccard: invalid graph index name");
+    }
+    Vector tmp(out->type(), 1);
+    Status st = ctx->graph_provider->EvalJaccardChunk(
+        arg_vecs[0].GetText(0), arg_vecs[1], arg_vecs[2], dir_vec, label_vec,
+        /*count=*/1u, &tmp, *ctx);
+    if (!st.ok()) {
+      return st;
+    }
+    out->SetConstant(tmp.GetValue(0));
+    return Status::Ok();
+  }
+
+  if (count == 0u) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  if (arg_vecs[0].vector_type() == VectorType::CONSTANT) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[0].type().id != TypeId::TEXT) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "graph_jaccard: invalid graph index name");
+    }
+    return ctx->graph_provider->EvalJaccardChunk(
+        arg_vecs[0].GetText(0), arg_vecs[1], arg_vecs[2], dir_vec, label_vec,
+        count, out, *ctx);
+  }
+
+  return RunScalarRowLoop<&EvalGraphJaccardRow>(return_type, arg_vecs,
+                                                all_const, count, out, ctx);
+}
+
 }  // namespace
 
 void RegisterGraphBuiltins(FunctionRegistry& registry) {
@@ -1495,7 +1647,7 @@ void RegisterGraphBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .arg_hint = nullptr,
       .resolve = &ResolveGraphDegree,
-      .eval = &RunScalarRowLoop<&EvalGraphDegreeRow>,
+      .eval = &EvalGraphDegreeChunk,
       .bind_args_reverse = false,
       .is_internal = false,
       .is_strict = false,
@@ -1510,7 +1662,7 @@ void RegisterGraphBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .arg_hint = nullptr,
       .resolve = &ResolveGraphReachable,
-      .eval = &RunScalarRowLoop<&EvalGraphReachableRow>,
+      .eval = &EvalGraphReachableChunk,
       .bind_args_reverse = false,
       .is_internal = false,
       .is_strict = false,
@@ -1525,7 +1677,7 @@ void RegisterGraphBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .arg_hint = nullptr,
       .resolve = &ResolveGraphJaccard,
-      .eval = &RunScalarRowLoop<&EvalGraphJaccardRow>,
+      .eval = &EvalGraphJaccardChunk,
       .bind_args_reverse = false,
       .is_internal = false,
       .is_strict = false,

@@ -30,6 +30,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,6 +70,126 @@
 
 namespace rocksql {
 namespace {
+
+// Transparent `std::string_view` hasher for `name_to_index_id_` so statement-
+// scoped scalar cache lookups incur zero temporary `std::string` allocations.
+struct TransparentStringHash {
+  using is_transparent = void;
+  using is_avalanching = void;
+
+  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
+    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
+  }
+};
+
+constexpr int32_t kDefaultScalarMaxHops = 16;
+constexpr size_t kScalarCancelStride = 256u;
+
+[[nodiscard]] bool IsCompatibleNodeKeyType(
+    const LogicalType& type, GraphNodeKeyKind expected_kind) noexcept {
+  switch (expected_kind) {
+    case GraphNodeKeyKind::INT64:
+      return type.id == TypeId::INT8 || type.id == TypeId::INT4;
+    case GraphNodeKeyKind::UUID:
+      return type.id == TypeId::UUID;
+    case GraphNodeKeyKind::TEXT:
+      return type.id == TypeId::TEXT;
+  }
+  return false;
+}
+
+[[nodiscard]] Status NodeKeyTypeMismatchError(GraphNodeKeyKind expected_kind) {
+  switch (expected_kind) {
+    case GraphNodeKeyKind::INT64:
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "expected integer node key for BIGINT graph index");
+    case GraphNodeKeyKind::UUID:
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "expected UUID node key for UUID graph index");
+    case GraphNodeKeyKind::TEXT:
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "expected TEXT node key for TEXT graph index");
+  }
+  return Status::Error(SqlState::INTERNAL_ERROR, "unknown GraphNodeKeyKind");
+}
+
+// Reads a non-NULL external node key directly from a `UnifiedVectorFormat`
+// slot without `Value` boxing or `TEXT` string copies. Precondition: caller
+// has verified `IsCompatibleNodeKeyType(uf.type, expected_kind)` and
+// `uf.IsValid(phys)`.
+[[nodiscard]] inline GraphNodeKeyView ReadNodeKeyViewFromUnified(
+    const UnifiedVectorFormat& uf, size_t phys,
+    GraphNodeKeyKind expected_kind) noexcept {
+  switch (expected_kind) {
+    case GraphNodeKeyKind::INT64:
+      if (uf.type.id == TypeId::INT8) {
+        return GraphNodeKeyView::Int64(uf.GetData<int64_t>()[phys]);
+      }
+      return GraphNodeKeyView::Int64(
+          static_cast<int64_t>(uf.GetData<int32_t>()[phys]));
+    case GraphNodeKeyKind::UUID:
+      return GraphNodeKeyView::Uuid(uf.GetData<PgUuid>()[phys]);
+    case GraphNodeKeyKind::TEXT:
+      return GraphNodeKeyView::Text(uf.GetData<std::string_view>()[phys]);
+  }
+  return GraphNodeKeyView::Int64(0);
+}
+
+[[nodiscard]] Status ExtractDirectionFromUnified(std::string_view fn_name,
+                                                 const UnifiedVectorFormat& uf,
+                                                 size_t phys,
+                                                 GraphDirection* out) {
+  if (!uf.IsValid(phys) || uf.type.id != TypeId::TEXT || uf.data == nullptr) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: direction must be 'out', 'in', or 'both'",
+                          fn_name);
+  }
+  const std::string_view raw = uf.GetData<std::string_view>()[phys];
+  if (!ParseGraphDirection(raw, out)) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "{}: invalid graph direction \"{}\"; expected 'out', 'in', or 'both'",
+        fn_name, raw);
+  }
+  return Status::Ok();
+}
+
+[[nodiscard]] std::optional<std::string_view> ExtractOptLabelFromUnified(
+    const UnifiedVectorFormat& uf, size_t phys) noexcept {
+  if (!uf.IsValid(phys) || uf.type.id != TypeId::TEXT || uf.data == nullptr) {
+    return std::nullopt;
+  }
+  return uf.GetData<std::string_view>()[phys];
+}
+
+[[nodiscard]] Result<int32_t> ExtractMaxHopsFromUnified(
+    std::string_view fn_name, const UnifiedVectorFormat& uf, size_t phys,
+    uint32_t max_hops_limit) {
+  if (!uf.IsValid(phys) || uf.data == nullptr) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: max_hops must not be NULL", fn_name);
+  }
+  int64_t raw = 0;
+  if (uf.type.id == TypeId::INT4) {
+    raw = static_cast<int64_t>(uf.GetData<int32_t>()[phys]);
+  } else if (uf.type.id == TypeId::INT8) {
+    raw = uf.GetData<int64_t>()[phys];
+  } else {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: max_hops must be an integer", fn_name);
+  }
+  if (raw < 0 ||
+      raw > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: max_hops {} is out of range", fn_name, raw);
+  }
+  if (static_cast<uint64_t>(raw) > static_cast<uint64_t>(max_hops_limit)) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "{}: max_hops {} out of allowed range [0, {}]",
+                          fn_name, raw, max_hops_limit);
+  }
+  return static_cast<int32_t>(raw);
+}
 
 // Maps `GraphNodeKeyKind` to its canonical SQL output `LogicalType`.
 [[nodiscard]] LogicalType NodeKeySqlType(GraphNodeKeyKind kind) noexcept {
@@ -1061,6 +1183,519 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
     return std::optional<double>{score.value()};
   }
 
+  // --- Vectorized Chunk Scalar Evaluators ------------------------------------
+
+  [[nodiscard]] Status EvalDegreeChunk(std::string_view raw_index_name,
+                                       const Vector& node_ids,
+                                       const Vector* dir_vec,
+                                       const Vector* label_vec, size_t count,
+                                       Vector* out,
+                                       const FunctionContext& ctx) override {
+    if (out == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph_degree: null output vector");
+    }
+    if (count == 0u) {
+      out->Reset(0);
+      return Status::Ok();
+    }
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    // Pin the graph index strictly ONCE for the entire chunk.
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+    const GraphReadView& view = *pinned->view;
+
+    // Hoist constant `dir` and `label` validation + `GraphLabelFilter`
+    // preparation outside the row loop while preserving exact row-0 error
+    // precedence (validated BEFORE checking whether `node_ids` is NULL).
+    bool has_const_dir = true;
+    GraphDirection const_dir = GraphDirection::OUT;
+    UnifiedVectorFormat dir_uf;
+    if (dir_vec != nullptr) {
+      if (dir_vec->vector_type() == VectorType::CONSTANT) {
+        dir_vec->ToUnifiedFormat(1u, &dir_uf);
+        if (Status st = ExtractDirectionFromUnified("graph_degree", dir_uf, 0u,
+                                                    &const_dir);
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        has_const_dir = false;
+        dir_vec->ToUnifiedFormat(count, &dir_uf);
+      }
+    }
+
+    bool has_const_label = true;
+    std::optional<std::string_view> const_label;
+    GraphLabelFilter const_filter;
+    UnifiedVectorFormat label_uf;
+    if (label_vec != nullptr) {
+      if (label_vec->vector_type() == VectorType::CONSTANT) {
+        label_vec->ToUnifiedFormat(1u, &label_uf);
+        const_label = ExtractOptLabelFromUnified(label_uf, 0u);
+        if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema,
+                                         const_label);
+            !st.ok()) {
+          return st;
+        }
+        const_filter = view.PrepareLabelFilter(const_label);
+      } else {
+        has_const_label = false;
+        label_vec->ToUnifiedFormat(count, &label_uf);
+      }
+    } else {
+      const_filter = view.PrepareLabelFilter(std::nullopt);
+    }
+
+    UnifiedVectorFormat node_uf;
+    node_ids.ToUnifiedFormat(count, &node_uf);
+    const bool key_type_ok =
+        IsCompatibleNodeKeyType(node_uf.type, pinned->schema.key_kind);
+
+    out->Reset(count);
+    int64_t* out_data = out->GetData<int64_t>();
+    ValidityMask& out_val = out->validity();
+
+    // Fast path: both `dir` and `label` are constant across the chunk (99.9%
+    // of SQL calls). Specializes key extraction outside the row loop so the
+    // inner loop executes zero `Value` boxing, zero mutex locks, and zero
+    // `PrepareLabelFilter` calls.
+    if (has_const_dir && has_const_label) {
+      if (node_uf.type.id == TypeId::SQL_NULL || node_uf.data == nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+          out_val.SetInvalid(i);
+        }
+        return Status::Ok();
+      }
+      if (!key_type_ok) {
+        for (size_t i = 0; i < count; ++i) {
+          if (node_uf.IsValid(node_uf.get_index(i))) {
+            return NodeKeyTypeMismatchError(pinned->schema.key_kind);
+          }
+          out_val.SetInvalid(i);
+        }
+        return Status::Ok();
+      }
+      if (const_filter.matches_nothing()) {
+        for (size_t i = 0; i < count; ++i) {
+          if (!node_uf.IsValid(node_uf.get_index(i))) {
+            out_val.SetInvalid(i);
+          } else {
+            out_data[i] = 0;
+          }
+        }
+        return Status::Ok();
+      }
+
+      auto eval_typed_loop = [&](auto read_key_fn) -> Status {
+        if (node_uf.all_valid) {
+          for (size_t i = 0; i < count; ++i) {
+            if (i > 0u && (i & (kScalarCancelStride - 1u)) == 0u) {
+              if (Status st = CheckCancelled(ctx); !st.ok()) {
+                return st;
+              }
+            }
+            const auto vid = view.LookupNode(read_key_fn(node_uf.get_index(i)));
+            out_data[i] = vid.has_value()
+                              ? static_cast<int64_t>(view.Degree(
+                                    *vid, const_dir, const_filter, nullptr))
+                              : int64_t{0};
+          }
+        } else {
+          for (size_t i = 0; i < count; ++i) {
+            if (i > 0u && (i & (kScalarCancelStride - 1u)) == 0u) {
+              if (Status st = CheckCancelled(ctx); !st.ok()) {
+                return st;
+              }
+            }
+            const uint32_t phys = node_uf.get_index(i);
+            if (!node_uf.IsValid(phys)) {
+              out_val.SetInvalid(i);
+              continue;
+            }
+            const auto vid = view.LookupNode(read_key_fn(phys));
+            out_data[i] = vid.has_value()
+                              ? static_cast<int64_t>(view.Degree(
+                                    *vid, const_dir, const_filter, nullptr))
+                              : int64_t{0};
+          }
+        }
+        return Status::Ok();
+      };
+
+      switch (pinned->schema.key_kind) {
+        case GraphNodeKeyKind::INT64:
+          if (node_uf.type.id == TypeId::INT8) {
+            const int64_t* keys = node_uf.GetData<int64_t>();
+            return eval_typed_loop([keys](uint32_t p) noexcept {
+              return GraphNodeKeyView::Int64(keys[p]);
+            });
+          } else {
+            const int32_t* keys = node_uf.GetData<int32_t>();
+            return eval_typed_loop([keys](uint32_t p) noexcept {
+              return GraphNodeKeyView::Int64(static_cast<int64_t>(keys[p]));
+            });
+          }
+        case GraphNodeKeyKind::UUID: {
+          const PgUuid* keys = node_uf.GetData<PgUuid>();
+          return eval_typed_loop([keys](uint32_t p) noexcept {
+            return GraphNodeKeyView::Uuid(keys[p]);
+          });
+        }
+        case GraphNodeKeyKind::TEXT: {
+          const std::string_view* keys = node_uf.GetData<std::string_view>();
+          return eval_typed_loop([keys](uint32_t p) noexcept {
+            return GraphNodeKeyView::Text(keys[p]);
+          });
+        }
+      }
+      return Status::Ok();
+    }
+
+    // General path: dynamic per-row `dir` and/or `label` columns.
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0u && (i & (kScalarCancelStride - 1u)) == 0u) {
+        if (Status st = CheckCancelled(ctx); !st.ok()) {
+          return st;
+        }
+      }
+
+      GraphDirection row_dir = const_dir;
+      if (!has_const_dir) {
+        if (Status st = ExtractDirectionFromUnified(
+                "graph_degree", dir_uf, dir_uf.get_index(i), &row_dir);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      std::optional<std::string_view> row_label = const_label;
+      if (!has_const_label) {
+        row_label = ExtractOptLabelFromUnified(label_uf, label_uf.get_index(i));
+        if (Status st =
+                ValidateLabelArg(pinned->index_name, pinned->schema, row_label);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      const uint32_t phys = node_uf.get_index(i);
+      if (!node_uf.IsValid(phys)) {
+        out_val.SetInvalid(i);
+        continue;
+      }
+      if (!key_type_ok) {
+        return NodeKeyTypeMismatchError(pinned->schema.key_kind);
+      }
+
+      const GraphNodeKeyView key =
+          ReadNodeKeyViewFromUnified(node_uf, phys, pinned->schema.key_kind);
+      const auto vid = view.LookupNode(key);
+      if (!vid.has_value()) {
+        out_data[i] = 0;
+        continue;
+      }
+      const GraphLabelFilter filter =
+          has_const_label ? const_filter : view.PrepareLabelFilter(row_label);
+      out_data[i] =
+          static_cast<int64_t>(view.Degree(*vid, row_dir, filter, nullptr));
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status EvalReachableChunk(
+      std::string_view raw_index_name, const Vector& src_ids,
+      const Vector& dst_ids, const Vector* max_hops_vec, const Vector* dir_vec,
+      const Vector* label_vec, size_t count, Vector* out,
+      const FunctionContext& ctx) override {
+    if (out == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph_reachable: null output vector");
+    }
+    if (count == 0u) {
+      out->Reset(0);
+      return Status::Ok();
+    }
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+
+    // Hoist constant `max_hops`, `dir`, and `label` validation once per chunk,
+    // matching exact `EvalGraphReachableRow` + `EvalReachable` precedence.
+    bool has_const_hops = true;
+    int32_t const_hops = kDefaultScalarMaxHops;
+    UnifiedVectorFormat hops_uf;
+    if (max_hops_vec != nullptr) {
+      if (max_hops_vec->vector_type() == VectorType::CONSTANT) {
+        max_hops_vec->ToUnifiedFormat(1u, &hops_uf);
+        auto hr = ExtractMaxHopsFromUnified("graph_reachable", hops_uf, 0u,
+                                            graph_max_hops_);
+        if (!hr.ok()) {
+          return hr.status();
+        }
+        const_hops = hr.value();
+      } else {
+        has_const_hops = false;
+        max_hops_vec->ToUnifiedFormat(count, &hops_uf);
+      }
+    } else if (static_cast<uint32_t>(const_hops) > graph_max_hops_) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "graph_reachable: max_hops {} out of allowed range [0, {}]",
+          const_hops, graph_max_hops_);
+    }
+
+    bool has_const_dir = true;
+    GraphDirection const_dir = GraphDirection::OUT;
+    UnifiedVectorFormat dir_uf;
+    if (dir_vec != nullptr) {
+      if (dir_vec->vector_type() == VectorType::CONSTANT) {
+        dir_vec->ToUnifiedFormat(1u, &dir_uf);
+        if (Status st = ExtractDirectionFromUnified("graph_reachable", dir_uf,
+                                                    0u, &const_dir);
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        has_const_dir = false;
+        dir_vec->ToUnifiedFormat(count, &dir_uf);
+      }
+    }
+
+    bool has_const_label = true;
+    std::optional<std::string_view> const_label;
+    UnifiedVectorFormat label_uf;
+    if (label_vec != nullptr) {
+      if (label_vec->vector_type() == VectorType::CONSTANT) {
+        label_vec->ToUnifiedFormat(1u, &label_uf);
+        const_label = ExtractOptLabelFromUnified(label_uf, 0u);
+        if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema,
+                                         const_label);
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        has_const_label = false;
+        label_vec->ToUnifiedFormat(count, &label_uf);
+      }
+    }
+
+    UnifiedVectorFormat src_uf;
+    UnifiedVectorFormat dst_uf;
+    src_ids.ToUnifiedFormat(count, &src_uf);
+    dst_ids.ToUnifiedFormat(count, &dst_uf);
+    const bool src_type_ok =
+        IsCompatibleNodeKeyType(src_uf.type, pinned->schema.key_kind);
+    const bool dst_type_ok =
+        IsCompatibleNodeKeyType(dst_uf.type, pinned->schema.key_kind);
+
+    // Construct ONE scoped `OperatorMemoryPool` & `GraphExecContext` for the
+    // entire chunk (each `GraphReachable` call releases 100% of its traversal
+    // reservation on return).
+    OperatorMemoryPool scalar_pool = MakeScopedOperatorPool();
+    GraphExecContext gctx =
+        MakeGraphExecContext(ctx, &scalar_pool, /*materialize_path=*/false,
+                             /*counters=*/nullptr);
+
+    out->Reset(count);
+    uint8_t* out_data = out->GetData<uint8_t>();
+    ValidityMask& out_val = out->validity();
+
+    for (size_t i = 0; i < count; ++i) {
+      int32_t row_hops = const_hops;
+      if (!has_const_hops) {
+        auto hr = ExtractMaxHopsFromUnified(
+            "graph_reachable", hops_uf, hops_uf.get_index(i), graph_max_hops_);
+        if (!hr.ok()) {
+          return hr.status();
+        }
+        row_hops = hr.value();
+      }
+
+      GraphDirection row_dir = const_dir;
+      if (!has_const_dir) {
+        if (Status st = ExtractDirectionFromUnified(
+                "graph_reachable", dir_uf, dir_uf.get_index(i), &row_dir);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      std::optional<std::string_view> row_label = const_label;
+      if (!has_const_label) {
+        row_label = ExtractOptLabelFromUnified(label_uf, label_uf.get_index(i));
+        if (Status st =
+                ValidateLabelArg(pinned->index_name, pinned->schema, row_label);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      const uint32_t p_src = src_uf.get_index(i);
+      const uint32_t p_dst = dst_uf.get_index(i);
+      if (!src_uf.IsValid(p_src) || !dst_uf.IsValid(p_dst)) {
+        out_val.SetInvalid(i);
+        continue;
+      }
+      if (!src_type_ok || !dst_type_ok) {
+        return NodeKeyTypeMismatchError(pinned->schema.key_kind);
+      }
+
+      const GraphNodeKeyView src_key =
+          ReadNodeKeyViewFromUnified(src_uf, p_src, pinned->schema.key_kind);
+      const GraphNodeKeyView dst_key =
+          ReadNodeKeyViewFromUnified(dst_uf, p_dst, pinned->schema.key_kind);
+
+      auto reach = GraphReachable(*pinned->view, src_key, dst_key, row_hops,
+                                  row_dir, row_label, gctx);
+      if (!reach.ok()) {
+        return reach.status();
+      }
+      out_data[i] = static_cast<uint8_t>(reach.value() ? 1u : 0u);
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status EvalJaccardChunk(
+      std::string_view raw_index_name, const Vector& node_a_vec,
+      const Vector& node_b_vec, const Vector* dir_vec, const Vector* label_vec,
+      size_t count, Vector* out, const FunctionContext& ctx) override {
+    if (out == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "graph_jaccard: null output vector");
+    }
+    if (count == 0u) {
+      out->Reset(0);
+      return Status::Ok();
+    }
+    if (Status st = CheckCancelled(ctx); !st.ok()) {
+      return st;
+    }
+
+    auto entry_res = AcquirePinnedEntryByName(raw_index_name, ctx);
+    if (!entry_res.ok()) {
+      return entry_res.status();
+    }
+    const auto& pinned = entry_res.value();
+    const GraphReadView& view = *pinned->view;
+
+    bool has_const_dir = true;
+    GraphDirection const_dir = GraphDirection::OUT;
+    UnifiedVectorFormat dir_uf;
+    if (dir_vec != nullptr) {
+      if (dir_vec->vector_type() == VectorType::CONSTANT) {
+        dir_vec->ToUnifiedFormat(1u, &dir_uf);
+        if (Status st = ExtractDirectionFromUnified("graph_jaccard", dir_uf, 0u,
+                                                    &const_dir);
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        has_const_dir = false;
+        dir_vec->ToUnifiedFormat(count, &dir_uf);
+      }
+    }
+
+    bool has_const_label = true;
+    std::optional<std::string_view> const_label;
+    GraphLabelFilter const_filter;
+    UnifiedVectorFormat label_uf;
+    if (label_vec != nullptr) {
+      if (label_vec->vector_type() == VectorType::CONSTANT) {
+        label_vec->ToUnifiedFormat(1u, &label_uf);
+        const_label = ExtractOptLabelFromUnified(label_uf, 0u);
+        if (Status st = ValidateLabelArg(pinned->index_name, pinned->schema,
+                                         const_label);
+            !st.ok()) {
+          return st;
+        }
+        const_filter = view.PrepareLabelFilter(const_label);
+      } else {
+        has_const_label = false;
+        label_vec->ToUnifiedFormat(count, &label_uf);
+      }
+    } else {
+      const_filter = view.PrepareLabelFilter(std::nullopt);
+    }
+
+    UnifiedVectorFormat a_uf;
+    UnifiedVectorFormat b_uf;
+    node_a_vec.ToUnifiedFormat(count, &a_uf);
+    node_b_vec.ToUnifiedFormat(count, &b_uf);
+    const bool a_type_ok =
+        IsCompatibleNodeKeyType(a_uf.type, pinned->schema.key_kind);
+    const bool b_type_ok =
+        IsCompatibleNodeKeyType(b_uf.type, pinned->schema.key_kind);
+
+    OperatorMemoryPool scalar_pool = MakeScopedOperatorPool();
+    GraphExecContext gctx =
+        MakeGraphExecContext(ctx, &scalar_pool, /*materialize_path=*/false,
+                             /*counters=*/nullptr);
+
+    out->Reset(count);
+    double* out_data = out->GetData<double>();
+    ValidityMask& out_val = out->validity();
+
+    for (size_t i = 0; i < count; ++i) {
+      GraphDirection row_dir = const_dir;
+      if (!has_const_dir) {
+        if (Status st = ExtractDirectionFromUnified(
+                "graph_jaccard", dir_uf, dir_uf.get_index(i), &row_dir);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      std::optional<std::string_view> row_label = const_label;
+      if (!has_const_label) {
+        row_label = ExtractOptLabelFromUnified(label_uf, label_uf.get_index(i));
+        if (Status st =
+                ValidateLabelArg(pinned->index_name, pinned->schema, row_label);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      const uint32_t pa = a_uf.get_index(i);
+      const uint32_t pb = b_uf.get_index(i);
+      if (!a_uf.IsValid(pa) || !b_uf.IsValid(pb)) {
+        out_val.SetInvalid(i);
+        continue;
+      }
+      if (!a_type_ok || !b_type_ok) {
+        return NodeKeyTypeMismatchError(pinned->schema.key_kind);
+      }
+      if (has_const_label && const_filter.matches_nothing()) {
+        out_data[i] = 0.0;
+        continue;
+      }
+
+      const GraphNodeKeyView key_a =
+          ReadNodeKeyViewFromUnified(a_uf, pa, pinned->schema.key_kind);
+      const GraphNodeKeyView key_b =
+          ReadNodeKeyViewFromUnified(b_uf, pb, pinned->schema.key_kind);
+
+      auto score = GraphJaccard(view, key_a, key_b, row_dir, row_label, gctx);
+      if (!score.ok()) {
+        return score.status();
+      }
+      out_data[i] = score.value();
+    }
+    return Status::Ok();
+  }
+
   [[nodiscard]] GraphProviderCacheStats GetCacheStats()
       const noexcept override {
     return GraphProviderCacheStats{
@@ -1185,7 +1820,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
                            const FunctionContext& ctx) {
     {
       std::lock_guard<std::mutex> lk(cache_mu_);
-      const auto name_it = name_to_index_id_.find(std::string(raw_index_name));
+      const auto name_it = name_to_index_id_.find(raw_index_name);
       if (name_it != name_to_index_id_.end()) {
         const auto vit = view_cache_.find(name_it->second);
         if (vit != view_cache_.end() && vit->second != nullptr) {
@@ -1533,7 +2168,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
   ankerl::unordered_dense::map<uint32_t,
                                std::shared_ptr<const PinnedGraphEntry>>
       view_cache_;
-  ankerl::unordered_dense::map<std::string, uint32_t> name_to_index_id_;
+  ankerl::unordered_dense::map<std::string, uint32_t, TransparentStringHash,
+                               std::equal_to<>>
+      name_to_index_id_;
 
   std::atomic<uint64_t> cache_hits_{0};
   std::atomic<uint64_t> cache_misses_{0};

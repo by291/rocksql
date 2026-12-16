@@ -1619,6 +1619,76 @@ TEST_F(GraphSqlQueryIntegrationTest,
     EXPECT_TRUE(
         ExecOk(*sess, "SELECT * FROM graph_wcc('idx_an_txt')").rows.empty());
   }
+
+  // --- Part C: Vectorized batch scalar scans (filtered DICTIONARY chunks,
+  //     dynamic dir/label/max_hops columns, empty input table, TEXT/UUID keys)
+  {
+    ExecOk(*sess,
+           "CREATE TABLE vec_edges ("
+           "  id INT PRIMARY KEY, s TEXT NOT NULL, d TEXT NOT NULL, lbl TEXT)");
+    ExecOk(*sess,
+           "INSERT INTO vec_edges VALUES "
+           "  (1, 'a', 'b', 'k'), (2, 'a', 'c', 'm'), "
+           "  (3, 'b', 'c', 'k'), (4, 'c', 'd', 'k')");
+    ExecOk(*sess,
+           "CREATE INDEX idx_vec_txt ON vec_edges USING graph (s, d) "
+           "WITH (label_col = 'lbl')");
+
+    ExecOk(*sess,
+           "CREATE TABLE vec_probes ("
+           "  id INT PRIMARY KEY, src TEXT, dst TEXT, hops INT, dir TEXT, "
+           "  lbl TEXT)");
+    ExecOk(*sess,
+           "INSERT INTO vec_probes VALUES "
+           "  (1, 'a', 'c', 1, 'out', 'k'), "
+           "  (2, 'a', 'c', 2, 'out', 'k'), "
+           "  (3, 'b', 'a', 1, 'in',  NULL), "
+           "  (4, NULL, 'c', 2, 'out', NULL), "
+           "  (5, 'c', 'd', 1, 'both', 'missing_lbl')");
+
+    // Filtered `WHERE id >= 2` exercises `DICTIONARY`-sliced input vectors
+    // alongside dynamic per-row `dir`, `lbl`, and `hops` columns.
+    auto res = ExecOk(
+        *sess,
+        "SELECT id, "
+        "       graph_degree('idx_vec_txt', src, dir, lbl) AS deg, "
+        "       graph_reachable('idx_vec_txt', src, dst, hops, dir, lbl) AS r, "
+        "       graph_jaccard('idx_vec_txt', src, dst, dir, lbl) AS j "
+        "FROM vec_probes WHERE id >= 2 ORDER BY id");
+    ASSERT_EQ(res.rows.size(), 4u);
+
+    // id=2: 'a'->'c' via 'k' (a->b->c): deg('a','out','k')=1, reach(2)=true,
+    //       jaccard('a','c','out','k') = |{b}∩{d}|/|{b,d}| = 0.0
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 1);
+    EXPECT_TRUE(res.rows[0][2].GetBool());
+    EXPECT_DOUBLE_EQ(res.rows[0][3].GetFloat8(), 0.0);
+
+    // id=3: 'b'<-'a' via NULL: deg('b','in')=1, reach('b','a',1,'in')=true,
+    //       jaccard('b','a','in') = |{a}∩{}|/|{a}| = 0.0
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(res.rows[1][1].GetInt8(), 1);
+    EXPECT_TRUE(res.rows[1][2].GetBool());
+    EXPECT_DOUBLE_EQ(res.rows[1][3].GetFloat8(), 0.0);
+
+    // id=4: NULL endpoint -> NULL across all 3 scalar functions.
+    EXPECT_EQ(res.rows[2][0].GetInt4(), 4);
+    EXPECT_TRUE(res.rows[2][1].IsNull());
+    EXPECT_TRUE(res.rows[2][2].IsNull());
+    EXPECT_TRUE(res.rows[2][3].IsNull());
+
+    // id=5: unmatched label `'missing_lbl'` -> deg=0, reach=false, jac=0.0.
+    EXPECT_EQ(res.rows[3][0].GetInt4(), 5);
+    EXPECT_EQ(res.rows[3][1].GetInt8(), 0);
+    EXPECT_FALSE(res.rows[3][2].GetBool());
+    EXPECT_DOUBLE_EQ(res.rows[3][3].GetFloat8(), 0.0);
+
+    // Empty filtered scan (`WHERE id < 0`) cleanly produces 0 rows.
+    auto empty_res = ExecOk(
+        *sess,
+        "SELECT graph_degree('idx_vec_txt', src) FROM vec_probes WHERE id < 0");
+    EXPECT_TRUE(empty_res.rows.empty());
+  }
 }
 
 }  // namespace

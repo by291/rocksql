@@ -37,6 +37,7 @@
 namespace rocksql {
 
 class DataChunk;
+class Vector;
 struct FunctionContext;
 
 // Immutable graph-index bind metadata produced by `src/function/builtins/graph.cpp`
@@ -145,6 +146,35 @@ class GraphQueryProvider {
       std::string_view raw_index_name, const Value& node_a, const Value& node_b,
       GraphDirection dir, std::optional<std::string_view> label,
       const FunctionContext& ctx) = 0;
+
+  // --- Vectorized Chunk Scalar Evaluators ------------------------------------
+  //
+  // Evaluate `count` rows in one call so statement-scoped index pinning,
+  // constant `dir`/`label`/`max_hops` validation, `GraphLabelFilter`
+  // preparation, and scoped `OperatorMemoryPool` setup occur strictly ONCE per
+  // chunk instead of per row, reading `UnifiedVectorFormat` inputs and writing
+  // directly into `out`'s typed flat storage without `Value` boxing.
+  //
+  // Optional argument pointers (`dir_vec`, `label_vec`, `max_hops_vec`) may be
+  // `nullptr` when omitted at the SQL call site.
+
+  [[nodiscard]] virtual Status EvalDegreeChunk(std::string_view raw_index_name,
+                                               const Vector& node_ids,
+                                               const Vector* dir_vec,
+                                               const Vector* label_vec,
+                                               size_t count, Vector* out,
+                                               const FunctionContext& ctx) = 0;
+
+  [[nodiscard]] virtual Status EvalReachableChunk(
+      std::string_view raw_index_name, const Vector& src_ids,
+      const Vector& dst_ids, const Vector* max_hops_vec, const Vector* dir_vec,
+      const Vector* label_vec, size_t count, Vector* out,
+      const FunctionContext& ctx) = 0;
+
+  [[nodiscard]] virtual Status EvalJaccardChunk(
+      std::string_view raw_index_name, const Vector& node_a_vec,
+      const Vector& node_b_vec, const Vector* dir_vec, const Vector* label_vec,
+      size_t count, Vector* out, const FunctionContext& ctx) = 0;
 
   // --- Observability ---------------------------------------------------------
 

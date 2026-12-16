@@ -1711,6 +1711,121 @@ TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
       EXPECT_DOUBLE_EQ(*j_missing.value(), 0.0);
     }
 
+    // Vectorized chunk scalar evaluators (`EvalDegreeChunk`,
+    // `EvalReachableChunk`, `EvalJaccardChunk`): verify `FLAT`, `CONSTANT`,
+    // and `DICTIONARY` (sliced) vectors, NULLs, dynamic per-row columns,
+    // empty `count == 0`, error precedence, and strictly ONE `view_cache_`
+    // lookup per chunk instead of per row.
+    {
+      const uint64_t hits_before =
+          ectx.state.graph_provider->GetCacheStats().cache_hits;
+
+      // Build a 6-row `FLAT` node vector `[1, 2, NULL, 999, 3, 1]` and slice it
+      // into a 4-row `DICTIONARY` vector `[2, NULL, 1, 999]`.
+      Vector raw_nodes(LogicalType{TypeId::INT8}, 6);
+      raw_nodes.SetInt8(0, 1);
+      raw_nodes.SetInt8(1, 2);
+      raw_nodes.SetNull(2);
+      raw_nodes.SetInt8(3, 999);
+      raw_nodes.SetInt8(4, 3);
+      raw_nodes.SetInt8(5, 1);
+      SelectionVector sel{{1, 2, 0, 3}};
+      Vector dict_nodes(raw_nodes);
+      dict_nodes.Slice(sel, 4);
+
+      Vector const_dir(Value::MakeText("out"));
+      Vector out_deg(LogicalType{TypeId::INT8}, 4);
+      ASSERT_TRUE(ectx.state.graph_provider
+                      ->EvalDegreeChunk("idx_edges_g", dict_nodes, &const_dir,
+                                        /*label_vec=*/nullptr, 4u, &out_deg, af)
+                      .ok());
+      // After step 4 deleted `2 -> 3`, only edge `1 -> 2` remains live.
+      EXPECT_EQ(out_deg.GetInt8(0), 0);  // node 2 has 0 outgoing edges
+      EXPECT_TRUE(out_deg.IsNull(1));
+      EXPECT_EQ(out_deg.GetInt8(2), 1);  // node 1 -> 2
+      EXPECT_EQ(out_deg.GetInt8(3), 0);  // absent node 999
+      // Strictly ONE cache lookup for all 4 rows in the chunk!
+      EXPECT_EQ(ectx.state.graph_provider->GetCacheStats().cache_hits,
+                hits_before + 1u);
+
+      // Dynamic per-row `dir` column (`['in', 'in', 'both', 'out']`) on
+      // `[2, NULL, 1, 999]`.
+      Vector dyn_dir(LogicalType{TypeId::TEXT}, 4);
+      dyn_dir.SetText(0, "in");
+      dyn_dir.SetText(1, "in");
+      dyn_dir.SetText(2, "both");
+      dyn_dir.SetText(3, "out");
+      ASSERT_TRUE(ectx.state.graph_provider
+                      ->EvalDegreeChunk("idx_edges_g", dict_nodes, &dyn_dir,
+                                        /*label_vec=*/nullptr, 4u, &out_deg, af)
+                      .ok());
+      EXPECT_EQ(out_deg.GetInt8(0), 1);  // node 2 has incoming edge 1 -> 2
+      EXPECT_TRUE(out_deg.IsNull(1));
+      EXPECT_EQ(out_deg.GetInt8(2), 1);  // node 1 has outgoing edge 1 -> 2
+      EXPECT_EQ(out_deg.GetInt8(3), 0);
+
+      // Constant invalid direction must still fail with `22023` even when all
+      // node_ids are NULL (preserving single-row error precedence).
+      Vector all_null_nodes(Value::Null(TypeId::INT8));
+      Vector bad_dir(Value::MakeText("sideways"));
+      Status bad_dir_st = ectx.state.graph_provider->EvalDegreeChunk(
+          "idx_edges_g", all_null_nodes, &bad_dir, nullptr, 3u, &out_deg, af);
+      ASSERT_FALSE(bad_dir_st.ok());
+      EXPECT_EQ(bad_dir_st.sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+      // Empty `count == 0` chunk returns `Ok()` without touching the cache.
+      const uint64_t hits_pre_empty =
+          ectx.state.graph_provider->GetCacheStats().cache_hits;
+      ASSERT_TRUE(ectx.state.graph_provider
+                      ->EvalDegreeChunk("idx_edges_g", dict_nodes, &const_dir,
+                                        nullptr, 0u, &out_deg, af)
+                      .ok());
+      EXPECT_EQ(ectx.state.graph_provider->GetCacheStats().cache_hits,
+                hits_pre_empty);
+
+      // `EvalReachableChunk` with dynamic `max_hops` + `DICTIONARY` endpoints.
+      Vector dst_raw(LogicalType{TypeId::INT8}, 4);
+      dst_raw.SetInt8(0, 3);
+      dst_raw.SetInt8(1, 2);
+      dst_raw.SetInt8(2, 2);
+      dst_raw.SetInt8(3, 2);
+      Vector dyn_hops(LogicalType{TypeId::INT4}, 4);
+      dyn_hops.SetInt4(0, 2);  // 2 -> 3: false (deleted in step 4)
+      dyn_hops.SetInt4(1, 2);  // NULL -> 2: NULL
+      dyn_hops.SetInt4(2, 1);  // 1 -> 2 in 1 hop: true
+      dyn_hops.SetInt4(3, 2);  // 999 -> 2: false
+      Vector out_reach(LogicalType{TypeId::BOOLEAN}, 4);
+      const uint64_t hits_pre_reach =
+          ectx.state.graph_provider->GetCacheStats().cache_hits;
+      ASSERT_TRUE(ectx.state.graph_provider
+                      ->EvalReachableChunk("idx_edges_g", dict_nodes, dst_raw,
+                                           &dyn_hops, &const_dir, nullptr, 4u,
+                                           &out_reach, af)
+                      .ok());
+      EXPECT_FALSE(out_reach.GetBool(0));
+      EXPECT_TRUE(out_reach.IsNull(1));
+      EXPECT_TRUE(out_reach.GetBool(2));
+      EXPECT_FALSE(out_reach.GetBool(3));
+      EXPECT_EQ(ectx.state.graph_provider->GetCacheStats().cache_hits,
+                hits_pre_reach + 1u);
+
+      // `EvalJaccardChunk` across `DICTIONARY` + `CONSTANT` endpoints.
+      Vector const_b(Value::MakeInt8(1));
+      Vector out_jac(LogicalType{TypeId::FLOAT8}, 4);
+      const uint64_t hits_pre_jac =
+          ectx.state.graph_provider->GetCacheStats().cache_hits;
+      ASSERT_TRUE(ectx.state.graph_provider
+                      ->EvalJaccardChunk("idx_edges_g", dict_nodes, const_b,
+                                         &const_dir, nullptr, 4u, &out_jac, af)
+                      .ok());
+      EXPECT_DOUBLE_EQ(out_jac.GetFloat8(0), 0.0);  // {3} vs {2}
+      EXPECT_TRUE(out_jac.IsNull(1));
+      EXPECT_DOUBLE_EQ(out_jac.GetFloat8(2), 1.0);  // {2} vs {2}
+      EXPECT_DOUBLE_EQ(out_jac.GetFloat8(3), 0.0);  // {} vs {2}
+      EXPECT_EQ(ectx.state.graph_provider->GetCacheStats().cache_hits,
+                hits_pre_jac + 1u);
+    }
+
     // Verify `GraphPageRank` and `GraphWcc` directly honor `GraphExecContext::activity`
     // cancellation via unified `GraphOpGuard`.
     {
