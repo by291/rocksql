@@ -214,6 +214,323 @@ ast::JsonBehaviorClause CloneJsonBehavior(const ast::JsonBehaviorClause& src) {
   return out;
 }
 
+// Parses `PASSING <expr> [FORMAT JSON] AS <name>, ...`, rejecting duplicate
+// variable names with SQLSTATE `42601` to match PostgreSQL.
+Result<std::vector<ast::JsonPassingArg>> ParseJsonPassingList(
+    PgQuery__Node* const* nodes, size_t count, std::string_view context) {
+  const auto passing_nodes = PbNodes(nodes, count);
+  std::vector<ast::JsonPassingArg> out;
+  out.reserve(passing_nodes.size());
+  std::unordered_set<std::string> seen_names;
+  seen_names.reserve(passing_nodes.size());
+
+  for (const PgQuery__Node* p_node : passing_nodes) {
+    if (p_node == nullptr ||
+        p_node->node_case != PG_QUERY__NODE__NODE_JSON_ARGUMENT ||
+        p_node->json_argument == nullptr) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "Parser: {} PASSING clause expected JsonArgument",
+                            context);
+    }
+    const PgQuery__JsonArgument& arg = *p_node->json_argument;
+    std::string var_name(PbStr(arg.name));
+    if (var_name.empty()) {
+      return Status::Errorf(SqlState::SYNTAX_ERROR,
+                            "{} PASSING variable name cannot be empty",
+                            context);
+    }
+    if (!seen_names.insert(var_name).second) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "PASSING argument name \"{}\" used more than once in {}", var_name,
+          context);
+    }
+
+    auto val_res = ParseJsonValueExpr(arg.val, context);
+    if (!val_res.ok()) {
+      return val_res.status();
+    }
+    out.push_back(ast::JsonPassingArg{
+        .name = std::move(var_name),
+        .expr = std::move(val_res.value().expr),
+        .format = val_res.value().format,
+    });
+  }
+  return out;
+}
+
+Result<JsonWrapperKind> ParseJsonWrapperKind(PgQuery__JsonWrapper wrapper,
+                                             std::string_view context) {
+  switch (wrapper) {
+    case PG_QUERY__JSON_WRAPPER__JSON_WRAPPER_UNDEFINED:
+    case PG_QUERY__JSON_WRAPPER__JSW_UNSPEC:
+      return JsonWrapperKind::UNSPEC;
+    case PG_QUERY__JSON_WRAPPER__JSW_NONE:
+      return JsonWrapperKind::NONE;
+    case PG_QUERY__JSON_WRAPPER__JSW_CONDITIONAL:
+      return JsonWrapperKind::CONDITIONAL;
+    case PG_QUERY__JSON_WRAPPER__JSW_UNCONDITIONAL:
+      return JsonWrapperKind::UNCONDITIONAL;
+    default:
+      return Unsupported(fmt::format("unknown WRAPPER kind in {}", context));
+  }
+}
+
+Result<JsonQuotesKind> ParseJsonQuotesKind(PgQuery__JsonQuotes quotes,
+                                           std::string_view context) {
+  switch (quotes) {
+    case PG_QUERY__JSON_QUOTES__JSON_QUOTES_UNDEFINED:
+    case PG_QUERY__JSON_QUOTES__JS_QUOTES_UNSPEC:
+      return JsonQuotesKind::UNSPEC;
+    case PG_QUERY__JSON_QUOTES__JS_QUOTES_KEEP:
+      return JsonQuotesKind::KEEP;
+    case PG_QUERY__JSON_QUOTES__JS_QUOTES_OMIT:
+      return JsonQuotesKind::OMIT;
+    default:
+      return Unsupported(fmt::format("unknown QUOTES kind in {}", context));
+  }
+}
+
+struct ParsedJsonTablePathSpec {
+  std::string path_str;
+  std::string path_name;
+};
+
+Result<ParsedJsonTablePathSpec> ParseJsonTablePathSpec(
+    const PgQuery__JsonTablePathSpec* ps, std::string_view context) {
+  if (ps == nullptr || ps->string == nullptr) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "Parser: {} missing JsonTablePathSpec", context);
+  }
+
+  std::string path_str;
+  const PgQuery__Node* snode = ps->string;
+  if (snode->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+      snode->a_const != nullptr &&
+      snode->a_const->val_case == PG_QUERY__A__CONST__VAL_SVAL &&
+      snode->a_const->sval != nullptr) {
+    path_str = std::string(PbStr(snode->a_const->sval->sval));
+  } else if (snode->node_case == PG_QUERY__NODE__NODE_STRING &&
+             snode->string != nullptr) {
+    path_str = std::string(PbStr(snode->string->sval));
+  } else {
+    return Status::Errorf(SqlState::SYNTAX_ERROR,
+                          "{} path expression must be a string literal",
+                          context);
+  }
+
+  return ParsedJsonTablePathSpec{
+      .path_str = std::move(path_str),
+      .path_name = std::string(PbStr(ps->name)),
+  };
+}
+
+Result<ast::JsonTableColumnDef> ParseJsonTableColumn(
+    const PgQuery__JsonTableColumn& col) {
+  ast::JsonTableColumnDef out;
+  out.name = std::string(PbStr(col.name));
+
+  switch (col.coltype) {
+    case PG_QUERY__JSON_TABLE_COLUMN_TYPE__JTC_FOR_ORDINALITY:
+      out.kind = JsonTableColKind::ORDINALITY;
+      if (out.name.empty()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "JSON_TABLE FOR ORDINALITY column requires a name");
+      }
+      return out;
+
+    case PG_QUERY__JSON_TABLE_COLUMN_TYPE__JTC_REGULAR: {
+      out.kind = JsonTableColKind::REGULAR;
+      if (col.type_name == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: JSON_TABLE regular column missing type");
+      }
+      auto tr = ParseTypeRef(*col.type_name);
+      if (!tr.ok()) {
+        return tr.status();
+      }
+      out.type_ref = std::move(tr).value();
+
+      if (col.pathspec != nullptr) {
+        auto ps = ParseJsonTablePathSpec(col.pathspec, "JSON_TABLE column");
+        if (!ps.ok()) {
+          return ps.status();
+        }
+        out.path_str = std::move(ps.value().path_str);
+      }
+
+      auto emp = ParseJsonBehavior(col.on_empty, JsonQueryOp::VALUE, "ON EMPTY");
+      if (!emp.ok()) {
+        return emp.status();
+      }
+      out.on_empty = std::move(emp).value();
+
+      auto err = ParseJsonBehavior(col.on_error, JsonQueryOp::VALUE, "ON ERROR");
+      if (!err.ok()) {
+        return err.status();
+      }
+      out.on_error = std::move(err).value();
+      return out;
+    }
+
+    case PG_QUERY__JSON_TABLE_COLUMN_TYPE__JTC_FORMATTED: {
+      out.kind = JsonTableColKind::FORMATTED;
+      if (col.type_name == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: JSON_TABLE formatted column missing type");
+      }
+      auto tr = ParseTypeRef(*col.type_name);
+      if (!tr.ok()) {
+        return tr.status();
+      }
+      out.type_ref = std::move(tr).value();
+
+      auto fmt = ParseJsonFormat(col.format, "JSON_TABLE");
+      if (!fmt.ok()) {
+        return fmt.status();
+      }
+      out.format = JsonFormatKind::JSON;
+
+      if (col.pathspec != nullptr) {
+        auto ps = ParseJsonTablePathSpec(col.pathspec, "JSON_TABLE column");
+        if (!ps.ok()) {
+          return ps.status();
+        }
+        out.path_str = std::move(ps.value().path_str);
+      }
+
+      auto wr = ParseJsonWrapperKind(col.wrapper, "JSON_TABLE");
+      if (!wr.ok()) {
+        return wr.status();
+      }
+      out.wrapper = wr.value();
+
+      auto qr = ParseJsonQuotesKind(col.quotes, "JSON_TABLE");
+      if (!qr.ok()) {
+        return qr.status();
+      }
+      out.quotes = qr.value();
+
+      if ((out.quotes == JsonQuotesKind::KEEP ||
+           out.quotes == JsonQuotesKind::OMIT) &&
+          (out.wrapper == JsonWrapperKind::CONDITIONAL ||
+           out.wrapper == JsonWrapperKind::UNCONDITIONAL)) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "cannot specify QUOTES behavior with WITH WRAPPER in JSON_TABLE");
+      }
+
+      auto emp = ParseJsonBehavior(col.on_empty, JsonQueryOp::QUERY, "ON EMPTY");
+      if (!emp.ok()) {
+        return emp.status();
+      }
+      out.on_empty = std::move(emp).value();
+
+      auto err = ParseJsonBehavior(col.on_error, JsonQueryOp::QUERY, "ON ERROR");
+      if (!err.ok()) {
+        return err.status();
+      }
+      out.on_error = std::move(err).value();
+      return out;
+    }
+
+    case PG_QUERY__JSON_TABLE_COLUMN_TYPE__JTC_EXISTS: {
+      out.kind = JsonTableColKind::EXISTS;
+      if (col.type_name == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: JSON_TABLE EXISTS column missing type");
+      }
+      auto tr = ParseTypeRef(*col.type_name);
+      if (!tr.ok()) {
+        return tr.status();
+      }
+      out.type_ref = std::move(tr).value();
+
+      if (col.pathspec != nullptr) {
+        auto ps = ParseJsonTablePathSpec(col.pathspec, "JSON_TABLE column");
+        if (!ps.ok()) {
+          return ps.status();
+        }
+        out.path_str = std::move(ps.value().path_str);
+      }
+
+      if (col.on_empty != nullptr &&
+          col.on_empty->btype !=
+              PG_QUERY__JSON_BEHAVIOR_TYPE__JSON_BEHAVIOR_TYPE_UNDEFINED) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "cannot specify ON EMPTY behavior for JSON_TABLE EXISTS column");
+      }
+
+      auto err =
+          ParseJsonBehavior(col.on_error, JsonQueryOp::EXISTS, "ON ERROR");
+      if (!err.ok()) {
+        return err.status();
+      }
+      out.on_error = std::move(err).value();
+      return out;
+    }
+
+    case PG_QUERY__JSON_TABLE_COLUMN_TYPE__JTC_NESTED: {
+      out.kind = JsonTableColKind::NESTED;
+      auto ps = ParseJsonTablePathSpec(col.pathspec, "JSON_TABLE NESTED PATH");
+      if (!ps.ok()) {
+        return ps.status();
+      }
+      out.path_str = std::move(ps.value().path_str);
+      out.path_name = std::move(ps.value().path_name);
+
+      const auto child_nodes = PbNodes(col.columns, col.n_columns);
+      if (child_nodes.empty()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "JSON_TABLE NESTED PATH must define at least one column");
+      }
+      out.nested_columns.reserve(child_nodes.size());
+      for (const PgQuery__Node* cn : child_nodes) {
+        if (cn == nullptr ||
+            cn->node_case != PG_QUERY__NODE__NODE_JSON_TABLE_COLUMN ||
+            cn->json_table_column == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Parser: JSON_TABLE NESTED expected JsonTableColumn");
+        }
+        auto child_res = ParseJsonTableColumn(*cn->json_table_column);
+        if (!child_res.ok()) {
+          return child_res.status();
+        }
+        out.nested_columns.push_back(std::move(child_res).value());
+      }
+      return out;
+    }
+
+    default:
+      return Unsupported("unknown JSON_TABLE column kind");
+  }
+}
+
+ast::JsonTableColumnDef CloneJsonTableColumn(
+    const ast::JsonTableColumnDef& src) {
+  ast::JsonTableColumnDef out;
+  out.kind = src.kind;
+  out.name = src.name;
+  out.type_ref = src.type_ref;
+  out.path_str = src.path_str;
+  out.path_name = src.path_name;
+  out.format = src.format;
+  out.wrapper = src.wrapper;
+  out.quotes = src.quotes;
+  out.on_empty = CloneJsonBehavior(src.on_empty);
+  out.on_error = CloneJsonBehavior(src.on_error);
+  out.nested_columns.reserve(src.nested_columns.size());
+  for (const auto& child : src.nested_columns) {
+    out.nested_columns.push_back(CloneJsonTableColumn(child));
+  }
+  return out;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -263,43 +580,11 @@ Result<std::unique_ptr<ast::Expr>> ParseJsonFuncExpr(
 
   // Parse `PASSING <expr> [FORMAT JSON] AS <name>, ...`, rejecting duplicates
   // with SQLSTATE `42601` to match PostgreSQL.
-  const auto passing_nodes = PbNodes(node.passing, node.n_passing);
-  out->passing.reserve(passing_nodes.size());
-  std::unordered_set<std::string> seen_names;
-  seen_names.reserve(passing_nodes.size());
-
-  for (const PgQuery__Node* p_node : passing_nodes) {
-    if (p_node == nullptr ||
-        p_node->node_case != PG_QUERY__NODE__NODE_JSON_ARGUMENT ||
-        p_node->json_argument == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "Parser: {} PASSING clause expected JsonArgument",
-                            fn_label);
-    }
-    const PgQuery__JsonArgument& arg = *p_node->json_argument;
-    std::string var_name(PbStr(arg.name));
-    if (var_name.empty()) {
-      return Status::Errorf(SqlState::SYNTAX_ERROR,
-                            "{} PASSING variable name cannot be empty",
-                            fn_label);
-    }
-    if (!seen_names.insert(var_name).second) {
-      return Status::Errorf(
-          SqlState::SYNTAX_ERROR,
-          "PASSING argument name \"{}\" used more than once in {}", var_name,
-          fn_label);
-    }
-
-    auto val_res = ParseJsonValueExpr(arg.val, fn_label);
-    if (!val_res.ok()) {
-      return val_res.status();
-    }
-    out->passing.push_back(ast::JsonPassingArg{
-        .name = std::move(var_name),
-        .expr = std::move(val_res.value().expr),
-        .format = val_res.value().format,
-    });
+  auto passing_res = ParseJsonPassingList(node.passing, node.n_passing, fn_label);
+  if (!passing_res.ok()) {
+    return passing_res.status();
   }
+  out->passing = std::move(passing_res).value();
 
   Status out_st = ParseJsonOutput(node.output, fn_label, &out->returning_type,
                                   &out->returning_format);
@@ -307,38 +592,17 @@ Result<std::unique_ptr<ast::Expr>> ParseJsonFuncExpr(
     return out_st;
   }
 
-  switch (node.wrapper) {
-    case PG_QUERY__JSON_WRAPPER__JSON_WRAPPER_UNDEFINED:
-    case PG_QUERY__JSON_WRAPPER__JSW_UNSPEC:
-      out->wrapper = JsonWrapperKind::UNSPEC;
-      break;
-    case PG_QUERY__JSON_WRAPPER__JSW_NONE:
-      out->wrapper = JsonWrapperKind::NONE;
-      break;
-    case PG_QUERY__JSON_WRAPPER__JSW_CONDITIONAL:
-      out->wrapper = JsonWrapperKind::CONDITIONAL;
-      break;
-    case PG_QUERY__JSON_WRAPPER__JSW_UNCONDITIONAL:
-      out->wrapper = JsonWrapperKind::UNCONDITIONAL;
-      break;
-    default:
-      return Unsupported(fmt::format("unknown WRAPPER kind in {}", fn_label));
+  auto wr = ParseJsonWrapperKind(node.wrapper, fn_label);
+  if (!wr.ok()) {
+    return wr.status();
   }
+  out->wrapper = wr.value();
 
-  switch (node.quotes) {
-    case PG_QUERY__JSON_QUOTES__JSON_QUOTES_UNDEFINED:
-    case PG_QUERY__JSON_QUOTES__JS_QUOTES_UNSPEC:
-      out->quotes = JsonQuotesKind::UNSPEC;
-      break;
-    case PG_QUERY__JSON_QUOTES__JS_QUOTES_KEEP:
-      out->quotes = JsonQuotesKind::KEEP;
-      break;
-    case PG_QUERY__JSON_QUOTES__JS_QUOTES_OMIT:
-      out->quotes = JsonQuotesKind::OMIT;
-      break;
-    default:
-      return Unsupported(fmt::format("unknown QUOTES kind in {}", fn_label));
+  auto qr = ParseJsonQuotesKind(node.quotes, fn_label);
+  if (!qr.ok()) {
+    return qr.status();
   }
+  out->quotes = qr.value();
 
   // PostgreSQL forbids specifying `KEEP`/`OMIT QUOTES` alongside `WITH
   // [CONDITIONAL|UNCONDITIONAL] WRAPPER`.
@@ -841,6 +1105,116 @@ std::unique_ptr<ast::Expr> CloneJsonExpr(const ast::Expr& expr) {
     default:
       return nullptr;
   }
+}
+
+// -----------------------------------------------------------------------------
+// Table Expression: `FROM [LATERAL] JSON_TABLE(...)`
+// -----------------------------------------------------------------------------
+
+Result<std::unique_ptr<ast::TableExpr>> ParseJsonTable(
+    const PgQuery__JsonTable& node) {
+  auto out = std::make_unique<ast::JsonTableExpr>();
+  out->is_lateral = (node.lateral != 0);
+
+  auto ctx_res = ParseJsonValueExpr(node.context_item, "JSON_TABLE");
+  if (!ctx_res.ok()) {
+    return ctx_res.status();
+  }
+  out->context_expr = std::move(ctx_res.value().expr);
+  out->context_format = ctx_res.value().format;
+
+  auto ps_res = ParseJsonTablePathSpec(node.pathspec, "JSON_TABLE");
+  if (!ps_res.ok()) {
+    return ps_res.status();
+  }
+  out->root_path_str = std::move(ps_res.value().path_str);
+  out->root_path_name = std::move(ps_res.value().path_name);
+
+  auto passing_res =
+      ParseJsonPassingList(node.passing, node.n_passing, "JSON_TABLE");
+  if (!passing_res.ok()) {
+    return passing_res.status();
+  }
+  out->passing = std::move(passing_res).value();
+
+  const auto col_nodes = PbNodes(node.columns, node.n_columns);
+  if (col_nodes.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "JSON_TABLE must define at least one column");
+  }
+  out->columns.reserve(col_nodes.size());
+  for (const PgQuery__Node* cn : col_nodes) {
+    if (cn == nullptr ||
+        cn->node_case != PG_QUERY__NODE__NODE_JSON_TABLE_COLUMN ||
+        cn->json_table_column == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: JSON_TABLE expected JsonTableColumn");
+    }
+    auto col_res = ParseJsonTableColumn(*cn->json_table_column);
+    if (!col_res.ok()) {
+      return col_res.status();
+    }
+    out->columns.push_back(std::move(col_res).value());
+  }
+
+  if (node.on_error == nullptr ||
+      node.on_error->btype ==
+          PG_QUERY__JSON_BEHAVIOR_TYPE__JSON_BEHAVIOR_TYPE_UNDEFINED ||
+      node.on_error->btype ==
+          PG_QUERY__JSON_BEHAVIOR_TYPE__JSON_BEHAVIOR_EMPTY ||
+      node.on_error->btype ==
+          PG_QUERY__JSON_BEHAVIOR_TYPE__JSON_BEHAVIOR_EMPTY_ARRAY) {
+    out->on_error = JsonBehaviorKind::EMPTY_ARRAY;
+  } else if (node.on_error->btype ==
+             PG_QUERY__JSON_BEHAVIOR_TYPE__JSON_BEHAVIOR_ERROR) {
+    out->on_error = JsonBehaviorKind::ERROR_VAL;
+  } else {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "invalid top-level ON ERROR behavior for JSON_TABLE (expected ERROR "
+        "or EMPTY [ARRAY])");
+  }
+
+  if (node.alias != nullptr) {
+    out->alias = std::string(PbStr(node.alias->aliasname));
+    const auto col_aliases =
+        PbNodes(node.alias->colnames, node.alias->n_colnames);
+    out->col_aliases.reserve(col_aliases.size());
+    for (const PgQuery__Node* ca : col_aliases) {
+      auto name_res = ExtractPgStringNode(ca);
+      if (!name_res.ok()) {
+        return name_res.status();
+      }
+      out->col_aliases.push_back(std::move(name_res).value());
+    }
+  }
+
+  return out;
+}
+
+std::unique_ptr<ast::TableExpr> CloneJsonTable(const ast::JsonTableExpr& jt) {
+  auto out = std::make_unique<ast::JsonTableExpr>();
+  out->context_expr = jt.context_expr ? CloneExpr(*jt.context_expr) : nullptr;
+  out->context_format = jt.context_format;
+  out->root_path_str = jt.root_path_str;
+  out->root_path_name = jt.root_path_name;
+  out->passing.reserve(jt.passing.size());
+  for (const auto& p : jt.passing) {
+    out->passing.push_back(ast::JsonPassingArg{
+        .name = p.name,
+        .expr = p.expr ? CloneExpr(*p.expr) : nullptr,
+        .format = p.format,
+    });
+  }
+  out->columns.reserve(jt.columns.size());
+  for (const auto& c : jt.columns) {
+    out->columns.push_back(CloneJsonTableColumn(c));
+  }
+  out->on_error = jt.on_error;
+  out->alias = jt.alias;
+  out->col_aliases = jt.col_aliases;
+  out->is_lateral = jt.is_lateral;
+  return out;
 }
 
 }  // namespace rocksql::parser_detail

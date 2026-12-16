@@ -98,29 +98,6 @@ Result<std::string> BuildPassingVarsForRow(
   return jsonb::BuildBinaryJsonbObject(views, /*check_unique_keys=*/false);
 }
 
-// Converts an `EMPTY ARRAY` (`[]`) or `EMPTY OBJECT` (`{}`) fallback into the
-// `JSON_QUERY` target `return_type`.
-Result<Value> MakeEmptyContainerValue(bool is_array,
-                                      const LogicalType& target_type,
-                                      const TimeZoneSpec* tz) {
-  auto bin_res = is_array ? jsonb::BuildBinaryJsonbArray({})
-                          : jsonb::BuildBinaryJsonbObject({}, false);
-  if (!bin_res.ok()) {
-    return bin_res.status();
-  }
-
-  jsonpath::JsonPathQueryResult synth;
-  synth.outcome = jsonpath::JsonPathOutcome::FOUND;
-  synth.items_jsonb.push_back(std::move(bin_res).value());
-
-  const auto step = sql_json::ConvertJsonQueryResult(
-      synth, target_type, JsonWrapperKind::NONE, JsonQuotesKind::KEEP, tz);
-  if (step.outcome == sql_json::SqlJsonStepOutcome::ERROR) {
-    return step.error;
-  }
-  return step.value;
-}
-
 }  // namespace
 
 Status EvalJsonExpr(const PhysicalJsonExpr& je, ExpressionState* state,
@@ -329,8 +306,8 @@ Status EvalJsonExpr(const PhysicalJsonExpr& je, ExpressionState* state,
         }
         return step.error;
       case JsonBehaviorKind::EMPTY_ARRAY: {
-        auto arr_val =
-            MakeEmptyContainerValue(/*is_array=*/true, je.return_type, tz);
+        auto arr_val = sql_json::MakeEmptyContainerValue(
+            JsonBehaviorKind::EMPTY_ARRAY, je.return_type, tz);
         if (!arr_val.ok()) {
           return arr_val.status();
         }
@@ -338,8 +315,8 @@ Status EvalJsonExpr(const PhysicalJsonExpr& je, ExpressionState* state,
         break;
       }
       case JsonBehaviorKind::EMPTY_OBJECT: {
-        auto obj_val =
-            MakeEmptyContainerValue(/*is_array=*/false, je.return_type, tz);
+        auto obj_val = sql_json::MakeEmptyContainerValue(
+            JsonBehaviorKind::EMPTY_OBJECT, je.return_type, tz);
         if (!obj_val.ok()) {
           return obj_val.status();
         }

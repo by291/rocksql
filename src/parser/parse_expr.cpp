@@ -1975,6 +1975,9 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
           tf.func_name, std::move(cloned_args), tf.alias, tf.col_aliases,
           tf.is_lateral);
     }
+
+    case ast::TableExprKind::JSON_TABLE:
+      return CloneJsonTable(static_cast<const ast::JsonTableExpr&>(node));
   }
   return nullptr;
 }

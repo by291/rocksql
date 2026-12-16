@@ -228,6 +228,31 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te,
       }
       return true;
     }
+
+    case ast::TableExprKind::JSON_TABLE: {
+      const auto& jt = static_cast<const ast::JsonTableExpr&>(*te);
+      if (!IsLockFreeExpr(jt.context_expr.get(), ctes)) {
+        return false;
+      }
+      for (const ast::JsonPassingArg& p : jt.passing) {
+        if (!IsLockFreeExpr(p.expr.get(), ctes)) {
+          return false;
+        }
+      }
+      auto check_cols = [&](auto& self,
+                            const std::vector<ast::JsonTableColumnDef>& cols)
+          -> bool {
+        for (const ast::JsonTableColumnDef& col : cols) {
+          if (!IsLockFreeExpr(col.on_empty.default_expr.get(), ctes) ||
+              !IsLockFreeExpr(col.on_error.default_expr.get(), ctes) ||
+              !self(self, col.nested_columns)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return check_cols(check_cols, jt.columns);
+    }
   }
   return false;
 }

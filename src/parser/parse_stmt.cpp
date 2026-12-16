@@ -654,6 +654,11 @@ Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(
         break;
       return ParseJoinExpr(*node->join_expr);
 
+    case PG_QUERY__NODE__NODE_JSON_TABLE:
+      if (node->json_table == nullptr)
+        break;
+      return ParseJsonTable(*node->json_table);
+
     default:
       return Unsupported(fmt::format("FROM item '{}'", PbNodeTypeName(node)));
   }

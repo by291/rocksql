@@ -697,6 +697,24 @@ class AstDependencyCollector {
         }
         return;
       }
+      case ast::TableExprKind::JSON_TABLE: {
+        const auto& jt = static_cast<const ast::JsonTableExpr&>(node);
+        WalkExpr(jt.context_expr.get(), active_ctes);
+        for (const ast::JsonPassingArg& p : jt.passing) {
+          WalkExpr(p.expr.get(), active_ctes);
+        }
+        auto walk_cols = [&](auto& self,
+                             const std::vector<ast::JsonTableColumnDef>& cols)
+            -> void {
+          for (const ast::JsonTableColumnDef& col : cols) {
+            WalkExpr(col.on_empty.default_expr.get(), active_ctes);
+            WalkExpr(col.on_error.default_expr.get(), active_ctes);
+            self(self, col.nested_columns);
+          }
+        };
+        walk_cols(walk_cols, jt.columns);
+        return;
+      }
     }
   }
 

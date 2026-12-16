@@ -267,5 +267,38 @@ TEST(SqlJsonCommonTest, ConvertJsonQueryResultWrappersQuotesAndNullPreservation)
   }
 }
 
+TEST(SqlJsonCommonTest, DefaultJsonTablePathEscapingAndEmptyContainerValues) {
+  // Simple identifier, quotes, backslashes, and control characters escape cleanly
+  // and parse as valid canonical JSONPath expressions.
+  const std::string p_simple =
+      sql_json::FormatDefaultJsonTableColumnPath("user_id");
+  EXPECT_EQ(p_simple, R"(lax $."user_id")");
+  EXPECT_TRUE(jsonpath::ParseJsonPath(p_simple).ok());
+
+  const std::string p_special =
+      sql_json::FormatDefaultJsonTableColumnPath("a\"b\\c\nd\te");
+  EXPECT_EQ(p_special, R"(lax $."a\"b\\c\nd\te")");
+  EXPECT_TRUE(jsonpath::ParseJsonPath(p_special).ok());
+
+  // `MakeEmptyContainerValue` supports `JSONB`, `TEXT`, `BYTEA`, `ARRAY`.
+  auto arr_jsonb = sql_json::MakeEmptyContainerValue(
+      JsonBehaviorKind::EMPTY_ARRAY, LogicalType{TypeId::JSONB},
+      UtcTimeZone().get());
+  ASSERT_TRUE(arr_jsonb.ok());
+  EXPECT_EQ(arr_jsonb.value().ToPgText(), "[]");
+
+  auto obj_text = sql_json::MakeEmptyContainerValue(
+      JsonBehaviorKind::EMPTY_OBJECT, LogicalType{TypeId::TEXT},
+      UtcTimeZone().get());
+  ASSERT_TRUE(obj_text.ok());
+  EXPECT_EQ(obj_text.value().GetText(), "{}");
+
+  auto arr_int = sql_json::MakeEmptyContainerValue(
+      JsonBehaviorKind::EMPTY_ARRAY,
+      LogicalType::Array(LogicalType{TypeId::INT4}), UtcTimeZone().get());
+  ASSERT_TRUE(arr_int.ok());
+  EXPECT_EQ(arr_int.value().ToPgText(), "{}");
+}
+
 }  // namespace
 }  // namespace rocksql

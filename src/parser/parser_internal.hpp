@@ -237,7 +237,11 @@ struct PgQualifiedName {
     const PgQuery__JsonObjectAgg& node);
 [[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseJsonArrayAgg(
     const PgQuery__JsonArrayAgg& node);
+[[nodiscard]] Result<std::unique_ptr<ast::TableExpr>> ParseJsonTable(
+    const PgQuery__JsonTable& node);
 [[nodiscard]] std::unique_ptr<ast::Expr> CloneJsonExpr(const ast::Expr& expr);
+[[nodiscard]] std::unique_ptr<ast::TableExpr> CloneJsonTable(
+    const ast::JsonTableExpr& jt);
 
 // Converts a `PgQuery__SelectStmt` into `ast::SelectStmt` via `parse_stmt.cpp`
 // (invoked for top-level `SELECT`, CTEs, `FROM` subqueries, and `SubLink`

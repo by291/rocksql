@@ -163,5 +163,97 @@ TEST(SqlJsonParserTest, ParsesJsonArraySubqueryAndRejectsInvalidClauses) {
   }
 }
 
+TEST(SqlJsonParserTest, ParsesJsonTableSyntaxAndRejectsUnsupportedClauses) {
+  // Full PG 17/18 `JSON_TABLE` syntax with all 5 column kinds, PASSING,
+  // nested siblings, top-level ERROR ON ERROR, LATERAL, and column aliases.
+  {
+    auto res = Parser::Parse(
+        "SELECT * FROM docs d, "
+        "LATERAL JSON_TABLE("
+        "  d.doc FORMAT JSON ENCODING UTF8, "
+        "  '$.orders[*]' AS ord_path "
+        "  PASSING 10 AS min_v, '{\"a\":1}' FORMAT JSON AS cfg "
+        "  COLUMNS ("
+        "    rn FOR ORDINALITY, "
+        "    oid INT PATH '$.id' DEFAULT 0 ON EMPTY ERROR ON ERROR, "
+        "    raw_meta TEXT FORMAT JSON PATH '$.meta' WITH CONDITIONAL WRAPPER "
+        "      EMPTY OBJECT ON EMPTY DEFAULT '{}' ON ERROR, "
+        "    has_tag BOOLEAN EXISTS PATH '$.tags[*]' TRUE ON ERROR, "
+        "    NESTED PATH '$.items[*]' AS items_path COLUMNS ("
+        "      item_rn FOR ORDINALITY, "
+        "      sku TEXT PATH '$.sku'"
+        "    ), "
+        "    NESTED '$.notes[*]' COLUMNS ("
+        "      note TEXT PATH '$'"
+        "    )"
+        "  ) "
+        "  ERROR ON ERROR"
+        ") AS jt(c1, c2, c3, c4, c5, c6, c7)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().size(), 1u);
+    ASSERT_EQ(res.value()[0]->kind, ast::StmtKind::SELECT);
+    const auto& sel = static_cast<const ast::SelectStmt&>(*res.value()[0]);
+    ASSERT_NE(sel.from_expr, nullptr);
+    ASSERT_EQ(sel.from_expr->kind, ast::TableExprKind::JOIN);
+    const auto& join = static_cast<const ast::JoinTableExpr&>(*sel.from_expr);
+    ASSERT_NE(join.right, nullptr);
+    ASSERT_EQ(join.right->kind, ast::TableExprKind::JSON_TABLE);
+
+    const auto& jt = static_cast<const ast::JsonTableExpr&>(*join.right);
+    EXPECT_TRUE(jt.is_lateral);
+    EXPECT_EQ(jt.context_format, JsonFormatKind::JSON);
+    EXPECT_EQ(jt.root_path_str, "$.orders[*]");
+    EXPECT_EQ(jt.root_path_name, "ord_path");
+    EXPECT_EQ(jt.on_error, JsonBehaviorKind::ERROR_VAL);
+    EXPECT_EQ(jt.alias, "jt");
+    ASSERT_EQ(jt.col_aliases.size(), 7u);
+    ASSERT_EQ(jt.passing.size(), 2u);
+    EXPECT_EQ(jt.passing[0].name, "min_v");
+    EXPECT_EQ(jt.passing[1].format, JsonFormatKind::JSON);
+    ASSERT_EQ(jt.columns.size(), 6u);
+    EXPECT_EQ(jt.columns[0].kind, JsonTableColKind::ORDINALITY);
+    EXPECT_EQ(jt.columns[1].kind, JsonTableColKind::REGULAR);
+    EXPECT_EQ(jt.columns[1].on_empty.kind, JsonBehaviorKind::DEFAULT_EXPR);
+    EXPECT_EQ(jt.columns[1].on_error.kind, JsonBehaviorKind::ERROR_VAL);
+    EXPECT_EQ(jt.columns[2].kind, JsonTableColKind::FORMATTED);
+    EXPECT_EQ(jt.columns[2].wrapper, JsonWrapperKind::CONDITIONAL);
+    EXPECT_EQ(jt.columns[2].on_empty.kind, JsonBehaviorKind::EMPTY_OBJECT);
+    EXPECT_EQ(jt.columns[3].kind, JsonTableColKind::EXISTS);
+    EXPECT_EQ(jt.columns[3].on_error.kind, JsonBehaviorKind::TRUE_VAL);
+    EXPECT_EQ(jt.columns[4].kind, JsonTableColKind::NESTED);
+    EXPECT_EQ(jt.columns[4].path_name, "items_path");
+    ASSERT_EQ(jt.columns[4].nested_columns.size(), 2u);
+    EXPECT_EQ(jt.columns[5].kind, JsonTableColKind::NESTED);
+    ASSERT_EQ(jt.columns[5].nested_columns.size(), 1u);
+  }
+
+  // Reject `json` column type (`0A000`), non-UTF8 encoding (`0A000`),
+  // WITH WRAPPER + OMIT QUOTES (`42601`), and duplicate PASSING (`42601`).
+  {
+    auto r_json = Parser::Parse(
+        "SELECT * FROM JSON_TABLE('{}'::jsonb, '$' COLUMNS (a json))");
+    ASSERT_FALSE(r_json.ok());
+    EXPECT_EQ(r_json.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+    auto r_enc = Parser::Parse(
+        "SELECT * FROM JSON_TABLE('{}' FORMAT JSON ENCODING UTF16, '$' "
+        "COLUMNS (a INT))");
+    ASSERT_FALSE(r_enc.ok());
+    EXPECT_EQ(r_enc.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+    auto r_wq = Parser::Parse(
+        "SELECT * FROM JSON_TABLE('{}'::jsonb, '$' COLUMNS ("
+        "  a TEXT FORMAT JSON WITH WRAPPER OMIT QUOTES))");
+    ASSERT_FALSE(r_wq.ok());
+    EXPECT_EQ(r_wq.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+    auto r_dup_pass = Parser::Parse(
+        "SELECT * FROM JSON_TABLE('{}'::jsonb, '$' "
+        "PASSING 1 AS x, 2 AS x COLUMNS (a INT))");
+    ASSERT_FALSE(r_dup_pass.ok());
+    EXPECT_EQ(r_dup_pass.status().sql_state(), SqlState::SYNTAX_ERROR);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -952,7 +952,7 @@ struct AlterTableStmt : Statement {
 struct SelectStmt;
 
 // Discriminator for unbound `FROM`-clause table expressions.
-enum class TableExprKind { TABLE_REF, SUBQUERY, JOIN, TABLE_FUNC };
+enum class TableExprKind { TABLE_REF, SUBQUERY, JOIN, TABLE_FUNC, JSON_TABLE };
 
 // Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,
 // or `JoinTableExpr`).
@@ -1043,6 +1043,39 @@ struct TableFuncExpr : TableExpr {
         is_lateral(lateral),
         with_ordinality(ordinality),
         col_defs(std::move(column_defs)) {}
+};
+
+// One column definition inside `JSON_TABLE(... COLUMNS (...))`, recursively
+// supporting `FOR ORDINALITY`, `REGULAR`, `EXISTS`, `FORMATTED`, and `NESTED`.
+struct JsonTableColumnDef {
+  JsonTableColKind kind = JsonTableColKind::REGULAR;
+  std::string name;
+  std::optional<TypeRef> type_ref;
+  std::optional<std::string> path_str;
+  std::string path_name;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  JsonWrapperKind wrapper = JsonWrapperKind::UNSPEC;
+  JsonQuotesKind quotes = JsonQuotesKind::UNSPEC;
+  JsonBehaviorClause on_empty;
+  JsonBehaviorClause on_error;
+  std::vector<JsonTableColumnDef> nested_columns;
+};
+
+// Standard SQL/JSON `FROM [LATERAL] JSON_TABLE(...)` table expression.
+struct JsonTableExpr : TableExpr {
+  std::unique_ptr<Expr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::string root_path_str;
+  std::string root_path_name;
+  std::vector<JsonPassingArg> passing;
+  std::vector<JsonTableColumnDef> columns;
+  JsonBehaviorKind on_error = JsonBehaviorKind::EMPTY_ARRAY;
+  std::string alias;
+  std::vector<std::string> col_aliases;
+  bool is_lateral = false;
+
+  JsonTableExpr() : TableExpr(TableExprKind::JSON_TABLE) {}
+  ~JsonTableExpr() override = default;
 };
 
 // Optional materialization hint on a CTE (`AS [NOT] MATERIALIZED (...)`).

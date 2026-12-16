@@ -111,5 +111,17 @@ struct SqlJsonEvalStep {
     const jsonpath::JsonPathQueryResult& qres, const LogicalType& target_type,
     JsonWrapperKind wrapper, JsonQuotesKind quotes, const TimeZoneSpec* tz);
 
+// Formats the PostgreSQL 17/18 default `JSON_TABLE` column path
+// (`lax $."<escaped_col_name>"`) when a column omits an explicit `PATH` clause.
+[[nodiscard]] std::string FormatDefaultJsonTableColumnPath(
+    std::string_view col_name);
+
+// Materializes an `EMPTY ARRAY` (`[]`) or `EMPTY OBJECT` (`{}`) fallback value
+// coerced to `target_type` (shared by `JSON_QUERY` and `JSON_TABLE` `FORMATTED`
+// columns).
+[[nodiscard]] Result<Value> MakeEmptyContainerValue(
+    JsonBehaviorKind behavior, const LogicalType& target_type,
+    const TimeZoneSpec* tz);
+
 }  // namespace sql_json
 }  // namespace rocksql

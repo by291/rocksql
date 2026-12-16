@@ -257,4 +257,76 @@ SqlJsonEvalStep ConvertJsonQueryResult(
   return SqlJsonEvalStep::MakeValue(std::move(conv).value());
 }
 
+std::string FormatDefaultJsonTableColumnPath(std::string_view col_name) {
+  static constexpr char kHex[] = "0123456789abcdef";
+
+  std::string out;
+  out.reserve(col_name.size() + 10u);
+  out.append("lax $.\"");
+  for (unsigned char ch : col_name) {
+    switch (ch) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\b':
+        out.append("\\b");
+        break;
+      case '\f':
+        out.append("\\f");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (ch < 0x20u) {
+          out.append("\\u00");
+          out.push_back(kHex[(ch >> 4u) & 0x0Fu]);
+          out.push_back(kHex[ch & 0x0Fu]);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+Result<Value> MakeEmptyContainerValue(JsonBehaviorKind behavior,
+                                      const LogicalType& target_type,
+                                      const TimeZoneSpec* tz) {
+  const bool is_array = (behavior == JsonBehaviorKind::EMPTY_ARRAY);
+  if (!is_array && behavior != JsonBehaviorKind::EMPTY_OBJECT) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "MakeEmptyContainerValue expects EMPTY_ARRAY or EMPTY_OBJECT");
+  }
+
+  auto bin_res = is_array ? jsonb::BuildBinaryJsonbArray({})
+                          : jsonb::BuildBinaryJsonbObject({}, false);
+  if (!bin_res.ok()) {
+    return bin_res.status();
+  }
+
+  jsonpath::JsonPathQueryResult synth;
+  synth.outcome = jsonpath::JsonPathOutcome::FOUND;
+  synth.items_jsonb.push_back(std::move(bin_res).value());
+
+  const auto step = ConvertJsonQueryResult(
+      synth, target_type, JsonWrapperKind::NONE, JsonQuotesKind::KEEP, tz);
+  if (step.outcome == SqlJsonStepOutcome::ERROR) {
+    return step.error;
+  }
+  return step.value;
+}
+
 }  // namespace rocksql::sql_json

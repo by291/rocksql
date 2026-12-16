@@ -82,6 +82,28 @@ void CollectAstUnqualifiedRefsInTableExpr(
       return;
     }
 
+    case ast::TableExprKind::JSON_TABLE: {
+      const auto& jt = static_cast<const ast::JsonTableExpr&>(*node);
+      CollectAstUnqualifiedRefsInExpr(jt.context_expr.get(), shadowed,
+                                      out_refs);
+      for (const ast::JsonPassingArg& p : jt.passing) {
+        CollectAstUnqualifiedRefsInExpr(p.expr.get(), shadowed, out_refs);
+      }
+      auto walk_cols = [&](auto& self,
+                           const std::vector<ast::JsonTableColumnDef>& cols)
+          -> void {
+        for (const ast::JsonTableColumnDef& col : cols) {
+          CollectAstUnqualifiedRefsInExpr(col.on_empty.default_expr.get(),
+                                          shadowed, out_refs);
+          CollectAstUnqualifiedRefsInExpr(col.on_error.default_expr.get(),
+                                          shadowed, out_refs);
+          self(self, col.nested_columns);
+        }
+      };
+      walk_cols(walk_cols, jt.columns);
+      return;
+    }
+
     case ast::TableExprKind::JOIN: {
       const auto& j = static_cast<const ast::JoinTableExpr&>(*node);
       CollectAstUnqualifiedRefsInTableExpr(j.left.get(), shadowed, out_refs);
