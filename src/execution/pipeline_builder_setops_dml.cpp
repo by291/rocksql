@@ -57,10 +57,16 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
     for (const PhysicalCheckConstraint& chk : ins.check_constraints) {
       checks.push_back(chk.Clone());
     }
+    std::vector<CompiledGeneratedCol> gen_cols;
+    gen_cols.reserve(ins.generated_cols.size());
+    for (const CompiledGeneratedCol& gc : ins.generated_cols) {
+      gen_cols.push_back(gc.Clone());
+    }
 
     auto s = std::make_unique<PhysicalInsert>(
         ins.table, ctx.txn, effective_catalog, ret_state, std::move(oc),
-        ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs);
+        ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs,
+        std::move(gen_cols));
     if (!with_returning) {
       res.insert_sink = s.get();
     }
@@ -81,13 +87,18 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
     for (const PhysicalCheckConstraint& chk : upd.check_constraints) {
       checks.push_back(chk.Clone());
     }
+    std::vector<CompiledGeneratedCol> gen_cols;
+    gen_cols.reserve(upd.generated_cols.size());
+    for (const CompiledGeneratedCol& gc : upd.generated_cols) {
+      gen_cols.push_back(gc.Clone());
+    }
 
     auto s = std::make_unique<PhysicalUpdate>(
         upd.table, std::move(assigns), ctx.txn,
         upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
         ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
         upd.extra_returning_col_slots, std::move(checks), effective_catalog,
-        upd.fk_cascade_exprs);
+        upd.fk_cascade_exprs, std::move(gen_cols));
     if (!with_returning) {
       res.update_sink = s.get();
     }

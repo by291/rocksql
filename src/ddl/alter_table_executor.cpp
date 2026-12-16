@@ -101,6 +101,18 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
     chk.expr_sql = ast::FormatExpr(*expr_res.value());
   }
 
+  for (ColumnDef& col : updated.columns) {
+    if (col.IsGenerated() && col.generated_expr_sql.has_value()) {
+      auto expr_res = Parser::ParseExpr(*col.generated_expr_sql);
+      if (!expr_res.ok()) {
+        return expr_res.status();
+      }
+      RenameTableInExpr(expr_res.value().get(), cur.schema_name, cur.table_name,
+                        act.new_name);
+      col.generated_expr_sql = ast::FormatExpr(*expr_res.value());
+    }
+  }
+
   if (Status st = catalog->StageTableMutationInTxn(
           txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
           {});
@@ -177,6 +189,18 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
     chk.expr_sql = ast::FormatExpr(*expr_res.value());
   }
 
+  for (ColumnDef& col : updated.columns) {
+    if (col.IsGenerated() && col.generated_expr_sql.has_value()) {
+      auto expr_res = Parser::ParseExpr(*col.generated_expr_sql);
+      if (!expr_res.ok()) {
+        return expr_res.status();
+      }
+      RenameColumnInExpr(expr_res.value().get(), cur.table_name, act.col_name,
+                         act.new_name);
+      col.generated_expr_sql = ast::FormatExpr(*expr_res.value());
+    }
+  }
+
   return catalog->StageTableMutationInTxn(
       txn, std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
 }
@@ -205,6 +229,12 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
         "column \"{}\" of relation \"{}\" is an identity column", col.name,
         cur.table_name);
   }
+  if (col.IsGenerated()) {
+    return Status::Errorf(
+        SqlState::WRONG_OBJECT_TYPE,
+        "column \"{}\" of relation \"{}\" is a generated column", col.name,
+        cur.table_name);
+  }
 
   if (act.kind == ast::AlterTableActionKind::SET_DEFAULT) {
     if (act.default_expr == nullptr) {
@@ -223,6 +253,38 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
     col.default_expr_sql.reset();
     col.default_seq_refs.clear();
   }
+
+  return catalog->StageTableMutationInTxn(
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+}
+
+// 3b. `ALTER TABLE t ALTER COLUMN col DROP EXPRESSION [IF EXISTS]`
+Status HandleDropExpression(const TableCatalogEntry& cur,
+                            const ast::AlterTableAction& act, Catalog* catalog,
+                            Transaction* txn) {
+  const size_t user_cnt = UserColCount(cur);
+  const auto col_idx = cur.FindColumnIndex(act.col_name);
+  if (!col_idx.has_value() || *col_idx >= user_cnt) {
+    return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                          "column \"{}\" of relation \"{}\" does not exist",
+                          act.col_name, cur.table_name);
+  }
+
+  TableCatalogEntry updated = cur;
+  ColumnDef& col = updated.columns[*col_idx];
+  if (!col.IsGenerated()) {
+    if (act.if_exists) {
+      return Status::Ok();
+    }
+    return Status::Errorf(
+        SqlState::WRONG_OBJECT_TYPE,
+        "column \"{}\" of relation \"{}\" is not a stored generated column",
+        col.name, cur.table_name);
+  }
+
+  col.generated_kind = GeneratedKind::NONE;
+  col.generated_expr_sql.reset();
+  col.generated_ref_col_ids.clear();
 
   return catalog->StageTableMutationInTxn(
       txn, std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
@@ -1192,6 +1254,10 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
       case ast::AlterTableActionKind::SET_DEFAULT:
       case ast::AlterTableActionKind::DROP_DEFAULT:
         act_st = HandleSetOrDropDefault(cur, act, catalog, txn, &effective_ctx);
+        break;
+
+      case ast::AlterTableActionKind::DROP_EXPRESSION:
+        act_st = HandleDropExpression(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::SET_NOT_NULL:

@@ -1910,6 +1910,16 @@ std::vector<BoundCheckConstraint> CloneCheckConstraints(
   return out;
 }
 
+std::vector<BoundGeneratedCol> CloneGeneratedCols(
+    const std::vector<BoundGeneratedCol>& src) {
+  std::vector<BoundGeneratedCol> out;
+  out.reserve(src.size());
+  for (const BoundGeneratedCol& gc : src) {
+    out.push_back(gc.Clone());
+  }
+  return out;
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     const BoundInsert& ins) {
   PlannerCteMap local_cte_map;
@@ -2021,7 +2031,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     dml_node = std::make_unique<LogicalInsert>(
         ins.table, ins.column_indices, std::move(aligned_proj), has_returning,
         tbl_idx, std::move(cloned_conflict),
-        CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs);
+        CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs,
+        CloneGeneratedCols(ins.generated_cols));
   } else {
     std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
     values_rows.reserve(ins.rows.size());
@@ -2034,7 +2045,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     dml_node = std::make_unique<LogicalInsert>(
         ins.table, ins.column_indices, std::move(values_node), has_returning,
         tbl_idx, std::move(cloned_conflict),
-        CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs);
+        CloneCheckConstraints(ins.check_constraints), ins.fk_cascade_exprs,
+        CloneGeneratedCols(ins.generated_cols));
   }
 
   std::unique_ptr<LogicalPlanNode> root =
@@ -2107,7 +2119,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
       upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur),
       std::move(epq_where), has_returning, tbl_idx, has_from,
       std::move(extra_returning_schema), std::move(extra_returning_bindings),
-      CloneCheckConstraints(upd.check_constraints), upd.fk_cascade_exprs);
+      CloneCheckConstraints(upd.check_constraints), upd.fk_cascade_exprs,
+      CloneGeneratedCols(upd.generated_cols));
   std::unique_ptr<LogicalPlanNode> root =
       WrapDmlReturning(std::move(dml_node), upd.returning_list);
   if (!upd.ctes.empty()) {

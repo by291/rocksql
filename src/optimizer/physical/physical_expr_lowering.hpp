@@ -93,6 +93,11 @@ LowerCheckConstraints(const std::vector<BoundCheckConstraint>& src,
                       const planner_detail::SlotMap& input_slots,
                       const planner_detail::LowerContext& lctx);
 
+[[nodiscard]] Result<std::vector<CompiledGeneratedCol>> LowerGeneratedCols(
+    const std::vector<BoundGeneratedCol>& src,
+    const planner_detail::SlotMap& input_slots,
+    const planner_detail::LowerContext& lctx);
+
 // Lowers a list of `BoundUpdateAssignment` entries using `input_slots`.
 [[nodiscard]] Result<std::vector<PhysicalUpdateAssignment>>
 LowerUpdateAssignments(const std::vector<BoundUpdateAssignment>& src,

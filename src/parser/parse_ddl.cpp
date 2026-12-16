@@ -569,8 +569,45 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
       return Status::Ok();
     }
 
-    case PG_QUERY__CONSTR_TYPE__CONSTR_GENERATED:
-      return Unsupported("GENERATED ALWAYS AS (expr) STORED columns");
+    case PG_QUERY__CONSTR_TYPE__CONSTR_GENERATED: {
+      if (col->generated_kind != GeneratedKind::NONE) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "multiple generation clauses specified for column \"" + col->name +
+                "\"");
+      }
+      if (col->default_expr != nullptr || col->identity != IdentityKind::NONE ||
+          col->is_serial) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "cannot combine GENERATED ALWAYS AS (...) with DEFAULT or "
+            "IDENTITY on column \"" +
+                col->name + "\"");
+      }
+
+      // PostgreSQL 18 defaults omitted storage mode on `GENERATED ALWAYS AS`
+      // to `VIRTUAL` (`generated_kind == "v"` or empty). Stage 2A supports
+      // strictly `STORED` (`generated_kind == "s"`).
+      const std::string_view gkind = PbStr(constraint.generated_kind);
+      if (gkind != "s") {
+        return Unsupported(
+            "GENERATED ALWAYS AS (...) VIRTUAL columns (specify STORED)");
+      }
+      if (constraint.raw_expr == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: GENERATED constraint missing raw_expr");
+      }
+
+      auto expr = ParseExpr(constraint.raw_expr);
+      if (!expr.ok()) {
+        return expr.status();
+      }
+      col->generated_kind = GeneratedKind::STORED;
+      col->generated_expr_sql = ast::FormatExpr(*expr.value());
+      col->generated_expr = std::move(expr.value());
+      return Status::Ok();
+    }
 
     default:
       return Unsupported(fmt::format(
@@ -1422,6 +1459,18 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
           action.kind = ast::AlterTableActionKind::SET_DEFAULT;
           action.default_expr_sql = ast::FormatExpr(*expr.value());
           action.default_expr = std::move(expr.value());
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DropExpression: {
+        action.kind = ast::AlterTableActionKind::DROP_EXPRESSION;
+        action.col_name = std::string(PbStr(cmd.name));
+        action.if_exists = (cmd.missing_ok != 0);
+        if (action.col_name.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Parser: AT_DropExpression missing column name");
         }
         break;
       }

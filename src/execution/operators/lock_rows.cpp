@@ -268,6 +268,50 @@ Status EvaluateCheckConstraints(
   return Status::Ok();
 }
 
+Status EvaluateGeneratedColumns(
+    const TableCatalogEntry& table,
+    std::span<const CompiledGeneratedCol> gen_cols,
+    std::span<const LogicalType> user_schema_types,
+    std::vector<Value>* row_vals, const ExecContext* exec_ctx) {
+  if (gen_cols.empty()) {
+    return Status::Ok();
+  }
+  if (row_vals == nullptr || row_vals->size() < user_schema_types.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "EvaluateGeneratedColumns: row width smaller than user schema");
+  }
+
+  DataChunk row_chunk;
+  PopulateOneRowChunk(
+      user_schema_types,
+      std::span<const Value>(row_vals->data(), user_schema_types.size()),
+      &row_chunk);
+
+  for (const CompiledGeneratedCol& gc : gen_cols) {
+    if (gc.expr == nullptr || gc.col_idx >= table.columns.size() ||
+        gc.col_idx >= row_vals->size()) {
+      continue;
+    }
+
+    const LogicalType& target_type = table.columns[gc.col_idx].type;
+    Vector out_vec(target_type, 1);
+    if (Status st = ExpressionExecutor::Evaluate(*gc.expr, row_chunk, &out_vec,
+                                                 exec_ctx);
+        !st.ok()) {
+      return st;
+    }
+
+    Value v = out_vec.GetValue(0);
+    if (v.IsNull() && v.Type().id == TypeId::SQL_NULL) {
+      v = Value::Null(target_type);
+    }
+    (*row_vals)[gc.col_idx] = std::move(v);
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace detail
 
 PhysicalLockRows::PhysicalLockRows(

@@ -266,12 +266,22 @@ Status BindUpdateAssignments(
       const ast::UpdateAssignment& assign = *grp.items[0];
       std::unique_ptr<BoundExpr> coerced_rhs;
       if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
-        auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
-        if (!def_res.ok()) {
-          return def_res.status();
+        if (target_col.IsGenerated()) {
+          // PostgreSQL allows `UPDATE t SET gen_col = DEFAULT` (recomputes
+          // the generated expression in `PhysicalUpdate`). Emit a typed NULL
+          // placeholder here; `PhysicalUpdate` overwrites it during generated
+          // column evaluation.
+          coerced_rhs =
+              std::make_unique<BoundConstantExpr>(Value::Null(target_col.type));
+        } else {
+          auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
+          if (!def_res.ok()) {
+            return def_res.status();
+          }
+          coerced_rhs = std::move(def_res.value());
         }
-        coerced_rhs = std::move(def_res.value());
-      } else if (target_col.identity == IdentityKind::ALWAYS) {
+      } else if (target_col.identity == IdentityKind::ALWAYS ||
+                 target_col.IsGenerated()) {
         return Status::Errorf(SqlState::GENERATED_ALWAYS,
                               "column \"{}\" can only be updated to DEFAULT",
                               target_col.name);
@@ -295,7 +305,8 @@ Status BindUpdateAssignments(
     }
 
     // Subscript path assignment group (`SET doc[k1][k2] = v1, ...`).
-    if (target_col.identity == IdentityKind::ALWAYS) {
+    if (target_col.identity == IdentityKind::ALWAYS ||
+        target_col.IsGenerated()) {
       return Status::Errorf(SqlState::GENERATED_ALWAYS,
                             "column \"{}\" can only be updated to DEFAULT",
                             target_col.name);
@@ -647,6 +658,12 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
       const ColumnDef& target_col = table->columns[col_idx];
       targeted[col_idx] = true;
 
+      if (target_col.IsGenerated()) {
+        return Status::Errorf(
+            SqlState::GENERATED_ALWAYS,
+            "cannot insert a non-DEFAULT value into column \"{}\"",
+            target_col.name);
+      }
       if (target_col.identity == IdentityKind::ALWAYS) {
         if (stmt.overriding == ast::OverridingKind::NONE) {
           return Status::Errorf(
@@ -731,12 +748,24 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
         const ColumnDef& target_col = table->columns[col_idx];
 
         if (ast_row[i]->kind == ast::ExprKind::DEFAULT_VALUE) {
-          auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
-          if (!def_res.ok()) {
-            return def_res.status();
+          if (target_col.IsGenerated()) {
+            aligned_row[col_idx] = std::make_unique<BoundConstantExpr>(
+                Value::Null(target_col.type));
+          } else {
+            auto def_res = BindColumnDefaultExprInternal(target_col, catalog);
+            if (!def_res.ok()) {
+              return def_res.status();
+            }
+            aligned_row[col_idx] = std::move(def_res.value());
           }
-          aligned_row[col_idx] = std::move(def_res.value());
           continue;
+        }
+
+        if (target_col.IsGenerated()) {
+          return Status::Errorf(
+              SqlState::GENERATED_ALWAYS,
+              "cannot insert a non-DEFAULT value into column \"{}\"",
+              target_col.name);
         }
 
         if (target_col.identity == IdentityKind::ALWAYS) {
@@ -794,13 +823,21 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     }
   }
 
-  // Bind table `CHECK` constraints for proposed-row & `DO UPDATE` enforcement.
+  // Bind table `CHECK` constraints and `GENERATED STORED` column expressions
+  // for proposed-row & `DO UPDATE` enforcement.
   auto checks_res =
       BindTableCheckConstraints(*table, bound->table_index, catalog);
   if (!checks_res.ok()) {
     return checks_res.status();
   }
   bound->check_constraints = std::move(checks_res.value());
+
+  auto gen_res =
+      Binder::BindTableGeneratedCols(*table, bound->table_index, catalog);
+  if (!gen_res.ok()) {
+    return gen_res.status();
+  }
+  bound->generated_cols = std::move(gen_res.value());
 
   // Bind optional `ON CONFLICT` clause before `RETURNING` (`EXCLUDED` is only
   // visible inside `DO UPDATE`, never inside `RETURNING`).
@@ -946,6 +983,13 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return checks_res.status();
   }
   bound->check_constraints = std::move(checks_res.value());
+
+  auto gen_res =
+      Binder::BindTableGeneratedCols(*table, bound->table_index, catalog);
+  if (!gen_res.ok()) {
+    return gen_res.status();
+  }
+  bound->generated_cols = std::move(gen_res.value());
 
   auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
                                            /*root_triggers_delete=*/false,
@@ -1120,25 +1164,37 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
       }
 
       // `ON UPDATE CASCADE`, `SET NULL`, and `SET DEFAULT` all update child
-      // rows, requiring child `CHECK` validation (once per child table) and,
-      // for `SET DEFAULT`, pre-bound column `DEFAULT` expressions.
-      if (!child_table->check_constraints.empty() &&
-          bound_checks_for_table.insert(child_tid).second) {
-        FkCascadeTableExprs& entry = (*expr_map)[child_tid];
-        entry.check_constraints.reserve(child_table->check_constraints.size());
-        for (const CheckConstraintDef& chk : child_table->check_constraints) {
-          auto ast_res =
-              ParsedExprCache::Instance().GetOrParseExpr(chk.expr_sql);
-          if (!ast_res.ok()) {
-            return ast_res.status();
+      // rows, requiring child `CHECK` validation, child `GENERATED STORED`
+      // recomputation (once per child table), and, for `SET DEFAULT`,
+      // pre-bound column `DEFAULT` expressions.
+      if (bound_checks_for_table.insert(child_tid).second) {
+        if (!child_table->check_constraints.empty()) {
+          FkCascadeTableExprs& entry = (*expr_map)[child_tid];
+          entry.check_constraints.reserve(
+              child_table->check_constraints.size());
+          for (const CheckConstraintDef& chk : child_table->check_constraints) {
+            auto ast_res =
+                ParsedExprCache::Instance().GetOrParseExpr(chk.expr_sql);
+            if (!ast_res.ok()) {
+              return ast_res.status();
+            }
+            auto bound_chk = Binder::BindTableCheckExpr(
+                *child_table, *ast_res.value(), catalog);
+            if (!bound_chk.ok()) {
+              return bound_chk.status();
+            }
+            entry.check_constraints.push_back(
+                BoundCheckConstraint{chk.name, std::move(bound_chk).value()});
           }
-          auto bound_chk = Binder::BindTableCheckExpr(
-              *child_table, *ast_res.value(), catalog);
-          if (!bound_chk.ok()) {
-            return bound_chk.status();
-          }
-          entry.check_constraints.push_back(
-              BoundCheckConstraint{chk.name, std::move(bound_chk).value()});
+        }
+
+        auto gen_res = Binder::BindTableGeneratedCols(
+            *child_table, ColumnBinding::kInvalidTableIndex, catalog);
+        if (!gen_res.ok()) {
+          return gen_res.status();
+        }
+        if (!gen_res.value().empty()) {
+          (*expr_map)[child_tid].generated_cols = std::move(gen_res).value();
         }
       }
 

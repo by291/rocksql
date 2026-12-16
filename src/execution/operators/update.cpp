@@ -171,7 +171,10 @@ Status ApplyAssignedValuesAndCheckNotNull(
     const TableCatalogEntry& table,
     std::span<const PhysicalUpdateAssignment> assignments,
     std::span<const Vector> assigned_vecs, size_t vec_row,
-    std::span<const Value> old_row, std::vector<Value>* out_new_row) {
+    std::span<const Value> old_row,
+    std::span<const CompiledGeneratedCol> affected_generated_cols,
+    std::span<const LogicalType> user_schema_types,
+    const ExecContext* exec_ctx, std::vector<Value>* out_new_row) {
   const size_t total_cols = table.columns.size();
   out_new_row->assign(old_row.begin(), old_row.end());
 
@@ -182,6 +185,13 @@ Status ApplyAssignedValuesAndCheckNotNull(
       val = Value::Null(table.columns[col_idx].type);
     }
     (*out_new_row)[col_idx] = std::move(val);
+  }
+
+  if (Status gen_st = detail::EvaluateGeneratedColumns(
+          table, affected_generated_cols, user_schema_types, out_new_row,
+          exec_ctx);
+      !gen_st.ok()) {
+    return gen_st;
   }
 
   for (size_t c = 0; c < total_cols; ++c) {
@@ -211,7 +221,8 @@ PhysicalUpdate::PhysicalUpdate(
     std::vector<uint32_t> target_col_slots,
     std::vector<uint32_t> extra_returning_col_slots,
     std::vector<PhysicalCheckConstraint> check_constraints, Catalog* catalog,
-    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
+    std::vector<CompiledGeneratedCol> generated_cols)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       assignment_exec_(exec_ctx),
@@ -223,6 +234,7 @@ PhysicalUpdate::PhysicalUpdate(
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       check_constraints_(std::move(check_constraints)),
+      generated_cols_(std::move(generated_cols)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       catalog_(
           catalog != nullptr
@@ -236,12 +248,14 @@ PhysicalUpdate::PhysicalUpdate(
     user_col_count_ =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
     user_col_indices_.reserve(user_col_count_);
-    if (!check_constraints_.empty()) {
+    const bool need_user_schema_types =
+        !check_constraints_.empty() || !generated_cols_.empty();
+    if (need_user_schema_types) {
       user_schema_types_.reserve(user_col_count_);
     }
     for (size_t c = 0; c < user_col_count_; ++c) {
       user_col_indices_.push_back(static_cast<uint32_t>(c));
-      if (!check_constraints_.empty()) {
+      if (need_user_schema_types) {
         user_schema_types_.push_back(table_->columns[c].type);
       }
     }
@@ -288,6 +302,32 @@ PhysicalUpdate::PhysicalUpdate(
       }
     }
     assignment_exec_ready_ = all_assigns_valid;
+
+    // Cascade dirty columns from base assignments into dependent
+    // `GENERATED ALWAYS AS (...) STORED` columns BEFORE evaluating
+    // `modifies_pk_`, `modifies_unique_index_`, `affected_index_indices_`,
+    // and FK checks so updating a base column automatically triggers PK,
+    // unique-index, and secondary-index maintenance on any dependent generated
+    // column (Review Focus #1).
+    for (const CompiledGeneratedCol& gc : generated_cols_) {
+      bool gc_affected =
+          (gc.col_idx < assigned_col_mask.size() && assigned_col_mask[gc.col_idx]);
+      if (!gc_affected) {
+        for (uint32_t ref_idx : gc.referenced_col_indices) {
+          if (ref_idx < assigned_col_mask.size() &&
+              assigned_col_mask[ref_idx]) {
+            gc_affected = true;
+            break;
+          }
+        }
+      }
+      if (gc_affected) {
+        affected_generated_cols_.push_back(gc.Clone());
+        if (gc.col_idx < assigned_col_mask.size()) {
+          assigned_col_mask[gc.col_idx] = true;
+        }
+      }
+    }
 
     for (uint32_t pk_idx : table_->pk_col_indices) {
       if (pk_idx < assigned_col_mask.size() && assigned_col_mask[pk_idx]) {
@@ -761,8 +801,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     // Phase 1's cached `old_pk_key`.
     const bool can_use_unboxed_fast_path =
         !has_from_clause_ && !modifies_pk_ && !modifies_unique_index_ &&
-        check_constraints_.empty() && !modifies_outgoing_fk_ &&
-        !has_incoming_fks_ && returning_state_ == nullptr;
+        check_constraints_.empty() && affected_generated_cols_.empty() &&
+        !modifies_outgoing_fk_ && !has_incoming_fks_ &&
+        returning_state_ == nullptr;
 
     if (can_use_unboxed_fast_path) {
       std::vector<UnifiedVectorFormat> chunk_fmts(total_cols);
@@ -845,6 +886,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, assigned_vecs, r, old_row_buf,
+              affected_generated_cols_, user_schema_types_, exec_ctx_,
               &new_row_buf);
           !st.ok()) {
         return st;
@@ -906,7 +948,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, fast_assigned_vecs, fast_idx++,
-              old_row_buf, &new_row_buf);
+              old_row_buf, affected_generated_cols_, user_schema_types_,
+              exec_ctx_, &new_row_buf);
           !st.ok()) {
         return st;
       }
@@ -919,7 +962,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, epq_assigned_vecs, /*vec_row=*/0,
-              old_row_buf, &new_row_buf);
+              old_row_buf, affected_generated_cols_, user_schema_types_,
+              exec_ctx_, &new_row_buf);
           !st.ok()) {
         return st;
       }

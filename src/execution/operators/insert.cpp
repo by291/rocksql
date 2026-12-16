@@ -424,16 +424,19 @@ PhysicalInsert::PhysicalInsert(
     Catalog* catalog, std::shared_ptr<DmlReturningState> returning_state,
     std::optional<PhysicalOnConflict> on_conflict, const ExecContext* exec_ctx,
     std::vector<PhysicalCheckConstraint> check_constraints,
-    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
+    std::vector<CompiledGeneratedCol> generated_cols)
     : table_(std::move(table)),
       txn_(txn),
       catalog_(catalog),
       returning_state_(std::move(returning_state)),
       on_conflict_(std::move(on_conflict)),
       check_constraints_(std::move(check_constraints)),
+      generated_cols_(std::move(generated_cols)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       exec_ctx_(exec_ctx) {
-  if (table_ != nullptr && !check_constraints_.empty()) {
+  if (table_ != nullptr &&
+      (!check_constraints_.empty() || !generated_cols_.empty())) {
     const size_t total = table_->columns.size();
     const size_t user_cols =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
@@ -991,6 +994,15 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         updated_full_row[assign.col_idx] = std::move(v);
       }
 
+      // Recompute `GENERATED ALWAYS AS (...) STORED` columns from the updated
+      // base columns strictly before `NOT NULL`, `CHECK`, and PK/index locking.
+      if (Status gen_st = detail::EvaluateGeneratedColumns(
+              *table_, generated_cols_, user_schema_types_, &updated_full_row,
+              exec_ctx_);
+          !gen_st.ok()) {
+        return gen_st;
+      }
+
       // Enforce `NOT NULL` (`23502`) on all updated columns.
       for (size_t c = 0; c < table_->columns.size(); ++c) {
         const ColumnDef& col_def = table_->columns[c];
@@ -1428,23 +1440,34 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     full_row_values.clear();
     full_row_values.reserve(total_cols);
 
-    // 1. Extract user column values and enforce NOT NULL constraints (23502).
+    // 1. Extract user column values, evaluate `GENERATED STORED` columns, and
+    //    then enforce `NOT NULL` constraints (`23502`) across all user columns.
     for (size_t c = 0; c < user_col_count; ++c) {
       const ColumnDef& col_def = table_->columns[c];
       Value val = chunk.data(c).GetValue(r);
-
-      if (!col_def.nullable && val.IsNull()) {
-        return Status::Error(SqlState::NOT_NULL_VIOLATION,
-                             "null value in column \"" + col_def.name +
-                                 "\" of relation \"" + table_->table_name +
-                                 "\" violates not-null constraint");
-      }
 
       if (val.IsNull() && val.Type().id == TypeId::SQL_NULL) {
         val = Value::Null(col_def.type);
       }
 
       full_row_values.push_back(std::move(val));
+    }
+
+    if (Status gen_st = detail::EvaluateGeneratedColumns(
+            *table_, generated_cols_, user_schema_types_, &full_row_values,
+            exec_ctx_);
+        !gen_st.ok()) {
+      return gen_st;
+    }
+
+    for (size_t c = 0; c < user_col_count; ++c) {
+      const ColumnDef& col_def = table_->columns[c];
+      if (!col_def.nullable && full_row_values[c].IsNull()) {
+        return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                             "null value in column \"" + col_def.name +
+                                 "\" of relation \"" + table_->table_name +
+                                 "\" violates not-null constraint");
+      }
     }
 
     // Enforce table `CHECK` constraints (`23514`) on the proposed row

@@ -865,6 +865,7 @@ if(BUILD_TESTING)
     tests/integration/streaming_portal_test.cpp
     tests/integration/extended_types_functions_test.cpp
     tests/integration/jsonb_language_test.cpp
+    tests/integration/generated_columns_test.cpp
     tests/integration/sort_distinct_spill_test.cpp
     tests/integration/agg_join_spill_test.cpp
     tests/integration/auto_analyze_test.cpp

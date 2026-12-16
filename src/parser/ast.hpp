@@ -66,6 +66,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/base/index_enums.hpp"
 #include "common/base/sql_enums.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -600,6 +601,9 @@ struct ColumnSpec {
   std::optional<SequenceOptions> identity_options;
   std::unique_ptr<Expr> default_expr;
   std::string default_expr_sql;
+  GeneratedKind generated_kind = GeneratedKind::NONE;
+  std::unique_ptr<Expr> generated_expr;
+  std::string generated_expr_sql;
   bool is_unique = false;
   std::string unique_constraint_name;
   std::vector<CheckConstraintSpec> checks;
@@ -712,6 +716,7 @@ enum class AlterTableActionKind : uint8_t {
   DROP_COLUMN,
   SET_DEFAULT,
   DROP_DEFAULT,
+  DROP_EXPRESSION,
   SET_NOT_NULL,
   DROP_NOT_NULL,
   ALTER_COLUMN_TYPE,

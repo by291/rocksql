@@ -29,27 +29,8 @@
 
 namespace rocksql {
 
-// Compiled physical evaluator for one `GENERATED ALWAYS AS (<expr>) STORED`
-// column. `expr` reads base columns directly from a full-table row slot layout
-// (`0 .. table->columns.size() - 1`) and yields a value already coerced to
-// `table->columns[col_idx].type`.
-struct CompiledGeneratedCol {
-  uint32_t col_idx = 0;
-  uint32_t col_id = 0;
-  std::vector<uint32_t> referenced_col_indices;
-  std::unique_ptr<PhysicalExpr> expr;
-
-  [[nodiscard]] CompiledGeneratedCol Clone() const {
-    CompiledGeneratedCol copy;
-    copy.col_idx = col_idx;
-    copy.col_id = col_id;
-    copy.referenced_col_indices = referenced_col_indices;
-    if (expr != nullptr) {
-      copy.expr = expr->Clone();
-    }
-    return copy;
-  }
-};
+// `CompiledGeneratedCol` is defined in `plan/physical_expr.hpp` alongside
+// `PhysicalCheckConstraint` and `PhysicalFkCascadeTableExprs`.
 
 // Compiled physical key element for one position inside `IndexCatalogEntry`.
 // Plain columns read directly from `row[col_idx]` with zero expression

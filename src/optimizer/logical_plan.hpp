@@ -770,6 +770,7 @@ struct LogicalInsert : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::vector<BoundGeneratedCol> generated_cols;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
 
   LogicalInsert(std::shared_ptr<const TableCatalogEntry> tbl,
@@ -779,7 +780,8 @@ struct LogicalInsert : LogicalPlanNode {
                 uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                 std::optional<BoundOnConflict> conflict_clause = std::nullopt,
                 std::vector<BoundCheckConstraint> checks = {},
-                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
+                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr,
+                std::vector<BoundGeneratedCol> gen_cols = {})
       : LogicalPlanNode(LogicalPlanKind::INSERT,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
@@ -788,6 +790,7 @@ struct LogicalInsert : LogicalPlanNode {
         table_index(tbl_idx),
         on_conflict(std::move(conflict_clause)),
         check_constraints(std::move(checks)),
+        generated_cols(std::move(gen_cols)),
         fk_cascade_exprs(std::move(fk_cascades)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
@@ -815,6 +818,7 @@ struct LogicalUpdate : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   bool has_from_clause = false;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::vector<BoundGeneratedCol> generated_cols;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
@@ -827,7 +831,8 @@ struct LogicalUpdate : LogicalPlanNode {
                 std::vector<ColumnSchema> extra_returning_schema = {},
                 std::vector<ColumnBinding> extra_returning_bindings = {},
                 std::vector<BoundCheckConstraint> checks = {},
-                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
+                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr,
+                std::vector<BoundGeneratedCol> gen_cols = {})
       : LogicalPlanNode(LogicalPlanKind::UPDATE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
@@ -837,6 +842,7 @@ struct LogicalUpdate : LogicalPlanNode {
         table_index(tbl_idx),
         has_from_clause(from_clause_flag),
         check_constraints(std::move(checks)),
+        generated_cols(std::move(gen_cols)),
         fk_cascade_exprs(std::move(fk_cascades)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());

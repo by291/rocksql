@@ -160,21 +160,32 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
   }
 
   std::vector<PhysicalCheckConstraint> phys_checks;
-  if (!ins.check_constraints.empty() && ins.table != nullptr) {
+  std::vector<CompiledGeneratedCol> phys_gen_cols;
+  if ((!ins.check_constraints.empty() || !ins.generated_cols.empty()) &&
+      ins.table != nullptr) {
     const size_t total = ins.table->columns.size();
     const uint32_t user_cols = static_cast<uint32_t>(
         (ins.table->has_hidden_rowid && total > 0) ? (total - 1) : total);
-    SlotMap check_slots;
-    check_slots.reserve(user_cols);
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
-      check_slots.emplace(ColumnBinding{ins.table_index, c}, c);
+      row_slots.emplace(ColumnBinding{ins.table_index, c}, c);
     }
-    auto checks_res =
-        LowerCheckConstraints(ins.check_constraints, check_slots, lctx);
-    if (!checks_res.ok()) {
-      return checks_res.status();
+    if (!ins.check_constraints.empty()) {
+      auto checks_res =
+          LowerCheckConstraints(ins.check_constraints, row_slots, lctx);
+      if (!checks_res.ok()) {
+        return checks_res.status();
+      }
+      phys_checks = std::move(checks_res).value();
     }
-    phys_checks = std::move(checks_res).value();
+    if (!ins.generated_cols.empty()) {
+      auto gen_res = LowerGeneratedCols(ins.generated_cols, row_slots, lctx);
+      if (!gen_res.ok()) {
+        return gen_res.status();
+      }
+      phys_gen_cols = std::move(gen_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -190,7 +201,8 @@ Result<LoweredPlan> LowerInsertNode(const LogicalInsert& ins,
   phys = std::make_unique<PhysicalInsertNode>(
       ins.table, ins.column_indices, std::move(child.value().node),
       ins.has_returning, ins.schema, std::move(phys_conflict_res).value(),
-      std::move(phys_checks), std::move(phys_fk_exprs));
+      std::move(phys_checks), std::move(phys_fk_exprs),
+      std::move(phys_gen_cols));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(ins, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -259,21 +271,32 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
   }
 
   std::vector<PhysicalCheckConstraint> phys_checks;
-  if (!upd.check_constraints.empty() && upd.table != nullptr) {
+  std::vector<CompiledGeneratedCol> phys_gen_cols;
+  if ((!upd.check_constraints.empty() || !upd.generated_cols.empty()) &&
+      upd.table != nullptr) {
     const size_t total = upd.table->columns.size();
     const uint32_t user_cols = static_cast<uint32_t>(
         (upd.table->has_hidden_rowid && total > 0) ? (total - 1) : total);
-    SlotMap check_slots;
-    check_slots.reserve(user_cols);
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
-      check_slots.emplace(ColumnBinding{upd.table_index, c}, c);
+      row_slots.emplace(ColumnBinding{upd.table_index, c}, c);
     }
-    auto checks_res =
-        LowerCheckConstraints(upd.check_constraints, check_slots, lctx);
-    if (!checks_res.ok()) {
-      return checks_res.status();
+    if (!upd.check_constraints.empty()) {
+      auto checks_res =
+          LowerCheckConstraints(upd.check_constraints, row_slots, lctx);
+      if (!checks_res.ok()) {
+        return checks_res.status();
+      }
+      phys_checks = std::move(checks_res).value();
     }
-    phys_checks = std::move(checks_res).value();
+    if (!upd.generated_cols.empty()) {
+      auto gen_res = LowerGeneratedCols(upd.generated_cols, row_slots, lctx);
+      if (!gen_res.ok()) {
+        return gen_res.status();
+      }
+      phys_gen_cols = std::move(gen_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -291,7 +314,7 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
       std::move(where_pred_res).value(), upd.has_returning, upd.schema,
       upd.has_from_clause, std::move(target_col_slots),
       std::move(extra_returning_col_slots), std::move(phys_checks),
-      std::move(phys_fk_exprs));
+      std::move(phys_fk_exprs), std::move(phys_gen_cols));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(upd, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }

@@ -167,7 +167,8 @@ class PhysicalInsert final : public PhysicalSink {
                  const ExecContext* exec_ctx = nullptr,
                  std::vector<PhysicalCheckConstraint> check_constraints = {},
                  std::shared_ptr<const PhysicalFkCascadeExprMap>
-                     fk_cascade_exprs = nullptr);
+                     fk_cascade_exprs = nullptr,
+                 std::vector<CompiledGeneratedCol> generated_cols = {});
   ~PhysicalInsert() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -189,6 +190,7 @@ class PhysicalInsert final : public PhysicalSink {
   std::shared_ptr<DmlReturningState> returning_state_;
   std::optional<PhysicalOnConflict> on_conflict_;
   std::vector<PhysicalCheckConstraint> check_constraints_;
+  std::vector<CompiledGeneratedCol> generated_cols_;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   std::vector<LogicalType> user_schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
@@ -242,7 +244,8 @@ class PhysicalUpdate final : public PhysicalSink {
       std::vector<PhysicalCheckConstraint> check_constraints = {},
       Catalog* catalog = nullptr,
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
-          nullptr);
+          nullptr,
+      std::vector<CompiledGeneratedCol> generated_cols = {});
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -302,6 +305,8 @@ class PhysicalUpdate final : public PhysicalSink {
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> user_schema_types_;
   std::vector<PhysicalCheckConstraint> check_constraints_;
+  std::vector<CompiledGeneratedCol> generated_cols_;
+  std::vector<CompiledGeneratedCol> affected_generated_cols_;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   std::vector<uint32_t> all_col_indices_;
   std::vector<uint32_t> user_col_indices_;

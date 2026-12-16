@@ -694,6 +694,27 @@ Result<std::vector<PhysicalCheckConstraint>> LowerCheckConstraints(
   return out;
 }
 
+Result<std::vector<CompiledGeneratedCol>> LowerGeneratedCols(
+    const std::vector<BoundGeneratedCol>& src,
+    const planner_detail::SlotMap& input_slots,
+    const planner_detail::LowerContext& lctx) {
+  std::vector<CompiledGeneratedCol> out;
+  out.reserve(src.size());
+  for (const BoundGeneratedCol& gc : src) {
+    auto expr_res = LowerBoundExprToPhysical(gc.expr.get(), input_slots, lctx);
+    if (!expr_res.ok()) {
+      return expr_res.status();
+    }
+    CompiledGeneratedCol phys_gc;
+    phys_gc.col_idx = gc.col_idx;
+    phys_gc.col_id = gc.col_id;
+    phys_gc.referenced_col_indices = gc.referenced_col_indices;
+    phys_gc.expr = std::move(expr_res).value();
+    out.push_back(std::move(phys_gc));
+  }
+  return out;
+}
+
 Result<std::vector<PhysicalUpdateAssignment>> LowerUpdateAssignments(
     const std::vector<BoundUpdateAssignment>& src,
     const planner_detail::SlotMap& input_slots,
@@ -820,6 +841,24 @@ Result<PhysicalFkCascadeExprMap> LowerFkCascadeExprMap(
         phys_expr = std::move(res).value();
       }
       phys_entry.col_defaults.emplace(col_id, std::move(phys_expr));
+    }
+
+    phys_entry.generated_cols.reserve(entry.generated_cols.size());
+    for (const BoundGeneratedCol& gc : entry.generated_cols) {
+      std::unique_ptr<PhysicalExpr> phys_expr;
+      if (gc.expr != nullptr) {
+        auto res = LowerSimpleBoundExprToPhysical(*gc.expr);
+        if (!res.ok()) {
+          return res.status();
+        }
+        phys_expr = std::move(res).value();
+      }
+      CompiledGeneratedCol phys_gc;
+      phys_gc.col_idx = gc.col_idx;
+      phys_gc.col_id = gc.col_id;
+      phys_gc.referenced_col_indices = gc.referenced_col_indices;
+      phys_gc.expr = std::move(phys_expr);
+      phys_entry.generated_cols.push_back(std::move(phys_gc));
     }
 
     out.emplace(table_id, std::move(phys_entry));

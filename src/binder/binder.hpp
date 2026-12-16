@@ -107,6 +107,24 @@ class Binder {
       const TableCatalogEntry& table, const ast::Expr& expr,
       const CatalogView& catalog);
 
+  // Binds a `GENERATED ALWAYS AS (<expr>) STORED` column expression against
+  // `table`'s user columns, coerces to `target_type`, and validates strict
+  // `IMMUTABLE` + non-chaining rules (`42P17` / `0A000`). When `table_index ==
+  // ColumnBinding::kInvalidTableIndex`, resolves physical `col_idx =
+  // binding.column_index` for direct 1-row evaluation (`COPY`, `FK`, `ALTER`).
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>>
+  BindTableGeneratedExpr(const TableCatalogEntry& table, uint64_t table_index,
+                         const LogicalType& target_type, const ast::Expr& expr,
+                         const CatalogView& catalog,
+                         std::vector<uint32_t>* out_ref_col_ids = nullptr);
+
+  // Binds all `GENERATED ALWAYS AS (...) STORED` columns persisted on `table`.
+  // When `table_index == ColumnBinding::kInvalidTableIndex`, resolves physical
+  // `col_idx = binding.column_index` directly.
+  [[nodiscard]] static Result<std::vector<BoundGeneratedCol>>
+  BindTableGeneratedCols(const TableCatalogEntry& table, uint64_t table_index,
+                         const CatalogView& catalog);
+
   // Binds a `COPY tbl FROM ... WHERE <expr>` row filter predicate against
   // `table`'s user columns with physical `col_idx = 0..user_cols-1` resolved.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindCopyWhereExpr(

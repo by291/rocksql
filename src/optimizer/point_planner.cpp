@@ -512,18 +512,28 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
   values_node->estimated_cost = est_cost;
 
   std::vector<PhysicalCheckConstraint> phys_checks;
-  if (!ins.check_constraints.empty()) {
-    SlotMap check_slots;
-    check_slots.reserve(user_cols);
+  std::vector<CompiledGeneratedCol> phys_gen_cols;
+  if (!ins.check_constraints.empty() || !ins.generated_cols.empty()) {
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
-      check_slots.emplace(ColumnBinding{ins.table_index, c}, c);
+      row_slots.emplace(ColumnBinding{ins.table_index, c}, c);
     }
-    auto checks_res =
-        LowerCheckConstraints(ins.check_constraints, check_slots, lctx);
-    if (!checks_res.ok()) {
-      return checks_res.status();
+    if (!ins.check_constraints.empty()) {
+      auto checks_res =
+          LowerCheckConstraints(ins.check_constraints, row_slots, lctx);
+      if (!checks_res.ok()) {
+        return checks_res.status();
+      }
+      phys_checks = std::move(checks_res).value();
     }
-    phys_checks = std::move(checks_res).value();
+    if (!ins.generated_cols.empty()) {
+      auto gen_res = LowerGeneratedCols(ins.generated_cols, row_slots, lctx);
+      if (!gen_res.ok()) {
+        return gen_res.status();
+      }
+      phys_gen_cols = std::move(gen_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -540,7 +550,8 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
   auto insert_node = std::make_unique<PhysicalInsertNode>(
       ins.table, ins.column_indices, std::move(values_node), has_returning,
       BuildDmlReturningSchema(*ins.table, has_returning), std::nullopt,
-      std::move(phys_checks), std::move(phys_fk_exprs));
+      std::move(phys_checks), std::move(phys_fk_exprs),
+      std::move(phys_gen_cols));
   insert_node->estimated_rows = est_rows;
   insert_node->estimated_cost = est_cost;
 
@@ -681,19 +692,29 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
   }
 
   std::vector<PhysicalCheckConstraint> phys_checks;
-  if (!upd.check_constraints.empty()) {
+  std::vector<CompiledGeneratedCol> phys_gen_cols;
+  if (!upd.check_constraints.empty() || !upd.generated_cols.empty()) {
     const uint32_t user_cols = UserColumnCount(*upd.table);
-    SlotMap check_slots;
-    check_slots.reserve(user_cols);
+    SlotMap row_slots;
+    row_slots.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
-      check_slots.emplace(ColumnBinding{upd.table_index, c}, c);
+      row_slots.emplace(ColumnBinding{upd.table_index, c}, c);
     }
-    auto checks_res =
-        LowerCheckConstraints(upd.check_constraints, check_slots, lctx);
-    if (!checks_res.ok()) {
-      return checks_res.status();
+    if (!upd.check_constraints.empty()) {
+      auto checks_res =
+          LowerCheckConstraints(upd.check_constraints, row_slots, lctx);
+      if (!checks_res.ok()) {
+        return checks_res.status();
+      }
+      phys_checks = std::move(checks_res).value();
     }
-    phys_checks = std::move(checks_res).value();
+    if (!upd.generated_cols.empty()) {
+      auto gen_res = LowerGeneratedCols(upd.generated_cols, row_slots, lctx);
+      if (!gen_res.ok()) {
+        return gen_res.status();
+      }
+      phys_gen_cols = std::move(gen_res).value();
+    }
   }
 
   std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
@@ -714,7 +735,7 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
       BuildDmlReturningSchema(*upd.table, has_returning),
       /*from_clause_flag=*/false, /*target_slots=*/std::vector<uint32_t>{},
       /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_checks),
-      std::move(phys_fk_exprs));
+      std::move(phys_fk_exprs), std::move(phys_gen_cols));
   update_node->estimated_rows = 1.0;
   update_node->estimated_cost = child_cost;
 

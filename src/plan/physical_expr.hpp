@@ -555,12 +555,33 @@ struct PhysicalOnConflict {
   }
 };
 
+// Compiled physical evaluator for one `GENERATED ALWAYS AS (<expr>) STORED`
+// column (`row[0 .. user_cols - 1]` -> coerced generated value).
+struct CompiledGeneratedCol {
+  uint32_t col_idx = 0;
+  uint32_t col_id = 0;
+  std::vector<uint32_t> referenced_col_indices;
+  std::unique_ptr<PhysicalExpr> expr;
+
+  [[nodiscard]] CompiledGeneratedCol Clone() const {
+    CompiledGeneratedCol copy;
+    copy.col_idx = col_idx;
+    copy.col_id = col_id;
+    copy.referenced_col_indices = referenced_col_indices;
+    if (expr != nullptr) {
+      copy.expr = expr->Clone();
+    }
+    return copy;
+  }
+};
+
 // Pre-lowered physical expressions for one referencing child table mutated by
 // an FK referential action (`CASCADE`, `SET NULL`, `SET DEFAULT`).
 struct PhysicalFkCascadeTableExprs {
   std::vector<PhysicalCheckConstraint> check_constraints;
   ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalExpr>>
       col_defaults;
+  std::vector<CompiledGeneratedCol> generated_cols;
 
   [[nodiscard]] PhysicalFkCascadeTableExprs Clone() const {
     PhysicalFkCascadeTableExprs out;
@@ -571,6 +592,10 @@ struct PhysicalFkCascadeTableExprs {
     out.col_defaults.reserve(col_defaults.size());
     for (const auto& [col_id, expr] : col_defaults) {
       out.col_defaults.emplace(col_id, expr ? expr->Clone() : nullptr);
+    }
+    out.generated_cols.reserve(generated_cols.size());
+    for (const CompiledGeneratedCol& gc : generated_cols) {
+      out.generated_cols.push_back(gc.Clone());
     }
     return out;
   }

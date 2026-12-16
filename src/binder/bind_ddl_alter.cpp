@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/expr_immutability.hpp"
+#include "binder/parsed_expr_cache.hpp"
 #include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
 
@@ -619,6 +621,125 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
     const CatalogView& catalog) {
   return BindTableRowPredicateExpr(table, expr, catalog, "check constraint",
                                    "CHECK");
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableGeneratedExpr(
+    const TableCatalogEntry& table, uint64_t table_index,
+    const LogicalType& target_type, const ast::Expr& expr,
+    const CatalogView& catalog, std::vector<uint32_t>* out_ref_col_ids) {
+  const uint32_t user_cols =
+      (table.has_hidden_rowid && !table.columns.empty())
+          ? static_cast<uint32_t>(table.columns.size() - 1)
+          : static_cast<uint32_t>(table.columns.size());
+
+  std::vector<binder_detail::BoundRelationColumn> cols;
+  cols.reserve(user_cols);
+  for (uint32_t c = 0; c < user_cols; ++c) {
+    cols.push_back(binder_detail::BoundRelationColumn{table.columns[c].name,
+                                                      table.columns[c].type});
+  }
+
+  const bool resolve_physical_slots =
+      (table_index == ColumnBinding::kInvalidTableIndex);
+  const uint64_t eff_table_index =
+      resolve_physical_slots ? AllocateTableIndex() : table_index;
+
+  binder_detail::BindContext ctx;
+  ctx.allow_aggregates = false;
+  ctx.catalog = catalog;
+  if (Status st = binder_detail::AddRelationBinding(
+          &ctx, binder_detail::TableBinding{table.schema_name, table.table_name,
+                                            "", std::move(cols),
+                                            eff_table_index});
+      !st.ok()) {
+    return st;
+  }
+
+  auto bound_res = binder_detail::BindExpr(expr, ctx, target_type);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+
+  auto coerced_res = binder_detail::CoerceForAssignment(
+      std::move(bound_res).value(), expr, target_type);
+  if (!coerced_res.ok()) {
+    return coerced_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> result = std::move(coerced_res).value();
+  auto valid_res = ValidateImmutableTableExpr(
+      *result, table, ExprConstraintContext::GENERATED_STORED);
+  if (!valid_res.ok()) {
+    return valid_res.status();
+  }
+  if (out_ref_col_ids != nullptr) {
+    *out_ref_col_ids = std::move(valid_res.value().referenced_col_ids);
+  }
+
+  if (resolve_physical_slots) {
+    TransformBoundExpr(result, [](std::unique_ptr<BoundExpr>& slot) {
+      if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
+        auto& ref = static_cast<BoundColumnRefExpr&>(*slot);
+        ref.col_idx = ref.binding.column_index;
+      }
+      return VisitControl::CONTINUE;
+    });
+  }
+
+  return result;
+}
+
+Result<std::vector<BoundGeneratedCol>> Binder::BindTableGeneratedCols(
+    const TableCatalogEntry& table, uint64_t table_index,
+    const CatalogView& catalog) {
+  std::vector<BoundGeneratedCol> out;
+  const uint32_t user_cols =
+      (table.has_hidden_rowid && !table.columns.empty())
+          ? static_cast<uint32_t>(table.columns.size() - 1)
+          : static_cast<uint32_t>(table.columns.size());
+
+  for (uint32_t c = 0; c < user_cols; ++c) {
+    const ColumnDef& col = table.columns[c];
+    if (!col.IsGeneratedStored() || !col.generated_expr_sql.has_value()) {
+      continue;
+    }
+
+    auto ast_res =
+        ParsedExprCache::Instance().GetOrParseExpr(*col.generated_expr_sql);
+    if (!ast_res.ok()) {
+      return ast_res.status();
+    }
+
+    std::vector<uint32_t> ref_col_ids;
+    auto bound_res = BindTableGeneratedExpr(table, table_index, col.type,
+                                            *ast_res.value(), catalog,
+                                            &ref_col_ids);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+
+    BoundGeneratedCol bgc;
+    bgc.col_idx = c;
+    bgc.col_id = col.col_id;
+    bgc.expr = std::move(bound_res).value();
+    bgc.referenced_col_indices.reserve(ref_col_ids.size());
+    for (uint32_t ref_cid : ref_col_ids) {
+      if (auto ref_idx = table.FindColumnIndexById(ref_cid);
+          ref_idx.has_value()) {
+        bgc.referenced_col_indices.push_back(*ref_idx);
+      }
+    }
+    std::sort(bgc.referenced_col_indices.begin(),
+              bgc.referenced_col_indices.end());
+    bgc.referenced_col_indices.erase(
+        std::unique(bgc.referenced_col_indices.begin(),
+                    bgc.referenced_col_indices.end()),
+        bgc.referenced_col_indices.end());
+
+    out.push_back(std::move(bgc));
+  }
+
+  return out;
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindCopyWhereExpr(

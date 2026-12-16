@@ -1217,6 +1217,29 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       }
     }
 
+    // Recompute any child `GENERATED ALWAYS AS (...) STORED` columns whose
+    // referenced base columns were mutated by this FK cascade action.
+    if (fk_cascade_exprs_ != nullptr) {
+      const auto it = fk_cascade_exprs_->find(child_table->table_id);
+      if (it != fk_cascade_exprs_->end() && !it->second.generated_cols.empty()) {
+        const size_t total_c = child_table->columns.size();
+        const size_t user_c =
+            (child_table->has_hidden_rowid && total_c > 0) ? (total_c - 1)
+                                                           : total_c;
+        std::vector<LogicalType> child_user_types;
+        child_user_types.reserve(user_c);
+        for (size_t c = 0; c < user_c; ++c) {
+          child_user_types.push_back(child_table->columns[c].type);
+        }
+        if (Status st = detail::EvaluateGeneratedColumns(
+                *child_table, it->second.generated_cols, child_user_types,
+                &new_row, exec_ctx_);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
     // Enforce `NOT NULL` (`23502`) across all columns of `child_table`.
     for (size_t c = 0; c < child_table->columns.size(); ++c) {
       if (!child_table->columns[c].nullable && new_row[c].IsNull()) {

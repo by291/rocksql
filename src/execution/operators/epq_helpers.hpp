@@ -90,6 +90,16 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
     std::span<const LogicalType> user_schema_types,
     std::span<const Value> row_vals, const ExecContext* exec_ctx);
 
+// Evaluates all `GENERATED ALWAYS AS (<expr>) STORED` columns in `gen_cols`
+// against `row_vals[0 .. user_cols - 1]`, writing each computed value into
+// `(*row_vals)[gc.col_idx]` strictly before `NOT NULL`, `CHECK`, PK/index
+// encoding, and `RETURNING`.
+[[nodiscard]] Status EvaluateGeneratedColumns(
+    const TableCatalogEntry& table,
+    std::span<const CompiledGeneratedCol> gen_cols,
+    std::span<const LogicalType> user_schema_types,
+    std::vector<Value>* row_vals, const ExecContext* exec_ctx);
+
 // Executes the post-lock MVCC version check on `logical_key` after `txn`
 // acquired its row lock:
 //   - If `txn->HasLocalWrite(logical_key)` or `latest.commit_ts <= read_ts`:

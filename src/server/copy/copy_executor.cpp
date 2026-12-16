@@ -38,6 +38,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/dml_operators.hpp"
+#include "execution/operators/epq_helpers.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
@@ -191,6 +192,9 @@ struct CopyInSession::Impl {
   // Compiled per-table-column `DEFAULT`/`IDENTITY` physical expressions
   // (indexed by table slot `0..user_col_count-1`).
   std::vector<std::unique_ptr<PhysicalExpr>> default_exprs;
+  // Compiled `GENERATED ALWAYS AS (...) STORED` column evaluators (evaluated
+  // strictly before `COPY ... WHERE` and `PhysicalInsert`).
+  std::vector<CompiledGeneratedCol> generated_cols;
   // Compiled `COPY ... WHERE` filter expression (optional).
   std::unique_ptr<PhysicalExpr> where_expr;
 
@@ -262,6 +266,17 @@ struct CopyInSession::Impl {
         full_row[slot] = std::move(def_res).value();
       } else {
         full_row[slot] = Value::Null(table->columns[slot].type);
+      }
+    }
+
+    // Evaluate `GENERATED ALWAYS AS (...) STORED` columns strictly AFTER
+    // applying parsed inputs/defaults and strictly BEFORE `COPY ... WHERE` and
+    // `PhysicalInsert::Consume()`.
+    if (!generated_cols.empty()) {
+      if (Status gen_st = detail::EvaluateGeneratedColumns(
+              *table, generated_cols, user_col_types, &full_row, &exec_ctx);
+          !gen_st.ok()) {
+        return gen_st;
       }
     }
 
@@ -528,12 +543,16 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
     impl->user_col_types.push_back(impl->table->columns[c].type);
   }
 
-  // Resolve input column list (all user columns if omitted).
+  // Resolve input column list (all non-generated user columns if omitted,
+  // matching PostgreSQL `COPY FROM` semantics).
   if (stmt.column_names.empty()) {
     impl->input_to_table_slot.reserve(user_cols);
     impl->input_columns.reserve(user_cols);
     for (uint32_t c = 0; c < user_cols; ++c) {
       const ColumnDef& col = impl->table->columns[c];
+      if (col.IsGenerated()) {
+        continue;
+      }
       impl->input_to_table_slot.push_back(c);
       impl->table_slot_is_input[c] = true;
       impl->input_columns.push_back(CopyColumnSpec{
@@ -560,6 +579,12 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
             Status::Errorf(SqlState::UNDEFINED_COLUMN,
                            "column '{}' of relation '{}' does not exist", cname,
                            impl->table->table_name));
+      }
+      if (impl->table->columns[*found_slot].IsGenerated()) {
+        return fail_open(Status::Errorf(
+            SqlState::GENERATED_ALWAYS,
+            "column \"{}\" is a generated column and cannot be copied into",
+            cname));
       }
       if (!seen_slots.insert(*found_slot).second) {
         return fail_open(Status::Errorf(SqlState::DUPLICATE_COLUMN,
@@ -602,6 +627,28 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
       return fail_open(phys_def.status());
     }
     impl->default_exprs[c] = std::move(phys_def).value();
+  }
+
+  // Compile table `GENERATED ALWAYS AS (...) STORED` column evaluators.
+  {
+    auto bound_gen_res = Binder::BindTableGeneratedCols(
+        *impl->table, ColumnBinding::kInvalidTableIndex, cat_view);
+    if (!bound_gen_res.ok()) {
+      return fail_open(bound_gen_res.status());
+    }
+    impl->generated_cols.reserve(bound_gen_res.value().size());
+    for (const BoundGeneratedCol& bgc : bound_gen_res.value()) {
+      auto phys_gen = LowerSimpleBoundExprToPhysical(*bgc.expr);
+      if (!phys_gen.ok()) {
+        return fail_open(phys_gen.status());
+      }
+      CompiledGeneratedCol cgc;
+      cgc.col_idx = bgc.col_idx;
+      cgc.col_id = bgc.col_id;
+      cgc.referenced_col_indices = bgc.referenced_col_indices;
+      cgc.expr = std::move(phys_gen).value();
+      impl->generated_cols.push_back(std::move(cgc));
+    }
   }
 
   // Compile table `CHECK` constraints for `PhysicalInsert`.

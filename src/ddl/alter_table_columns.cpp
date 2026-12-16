@@ -113,12 +113,28 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     }
   }
 
-  // Create transactional sequence first if `SERIAL` or `IDENTITY`.
+  // Create transactional sequence first if `SERIAL` or `IDENTITY`, or bind
+  // `GENERATED ALWAYS AS (...) STORED` / `DEFAULT` expression.
   std::optional<SequenceCatalogEntry> created_seq;
   std::string effective_default_sql = spec.default_expr_sql;
   std::unique_ptr<BoundExpr> bound_default;
+  std::unique_ptr<BoundExpr> bound_generated;
+  std::vector<uint32_t> generated_ref_col_ids;
 
-  if (spec.is_serial || spec.identity != IdentityKind::NONE) {
+  if (spec.generated_kind != GeneratedKind::NONE) {
+    if (spec.generated_expr == nullptr) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "generated column \"" + spec.name + "\" missing expression");
+    }
+    auto gen_res = Binder::BindTableGeneratedExpr(
+        cur, ColumnBinding::kInvalidTableIndex, col_type, *spec.generated_expr,
+        cat_view, &generated_ref_col_ids);
+    if (!gen_res.ok()) {
+      return gen_res.status();
+    }
+    bound_generated = std::move(gen_res).value();
+  } else if (spec.is_serial || spec.identity != IdentityKind::NONE) {
     CreateSequenceRequest sreq;
     sreq.schema_name = cur.schema_name;
     sreq.data_type = col_type;
@@ -184,6 +200,10 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   new_col.identity = spec.identity;
   if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
     new_col.identity_seq_id = created_seq->seq_id;
+  } else if (spec.generated_kind != GeneratedKind::NONE) {
+    new_col.generated_kind = spec.generated_kind;
+    new_col.generated_expr_sql = spec.generated_expr_sql;
+    new_col.generated_ref_col_ids = generated_ref_col_ids;
   } else if (!effective_default_sql.empty()) {
     new_col.default_expr_sql = effective_default_sql;
     if (spec.is_serial && created_seq.has_value()) {
@@ -326,6 +346,20 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     phys_default = std::move(phys_def_res).value();
   }
 
+  std::unique_ptr<PhysicalExpr> phys_generated;
+  if (bound_generated != nullptr) {
+    auto phys_gen_res = LowerSimpleBoundExprToPhysical(*bound_generated);
+    if (!phys_gen_res.ok()) {
+      return phys_gen_res.status();
+    }
+    phys_generated = std::move(phys_gen_res).value();
+  }
+
+  std::vector<LogicalType> cur_full_types;
+  std::vector<uint32_t> cur_full_indices;
+  std::vector<LogicalType> cur_user_types;
+  BuildTableTypes(cur, &cur_full_types, &cur_full_indices, &cur_user_types);
+
   std::vector<std::unique_ptr<PhysicalExpr>> new_checks_phys;
   new_checks_phys.reserve(new_checks_bound.size());
   for (const auto& bound_chk : new_checks_bound) {
@@ -342,6 +376,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   const bool instant_eligible_semantics =
       !spec.is_primary_key && !spec.is_serial &&
       spec.identity == IdentityKind::NONE &&
+      spec.generated_kind == GeneratedKind::NONE &&
       (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
   const bool history_within_bounds =
       cur.schema_version < std::numeric_limits<uint16_t>::max() &&
@@ -645,6 +680,14 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       } else {
         fill_val = Value::MakeInt8(nv_res.value());
       }
+    } else if (phys_generated != nullptr) {
+      auto eval_res = EvalSingleRowExpr(
+          *phys_generated, cur_user_types,
+          std::span<const Value>(old_row.data(), old_user_cnt), exec_ctx);
+      if (!eval_res.ok()) {
+        return eval_res.status();
+      }
+      fill_val = std::move(eval_res).value();
     } else if (phys_default != nullptr) {
       auto eval_res = EvalSingleRowExpr(*phys_default, {}, {}, exec_ctx);
       if (!eval_res.ok()) {
@@ -854,6 +897,18 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   }
 
   if (!act.cascade) {
+    for (const ColumnDef& other_col : cur.columns) {
+      if (other_col.col_id != drop_col_id && other_col.IsGenerated() &&
+          std::find(other_col.generated_ref_col_ids.begin(),
+                    other_col.generated_ref_col_ids.end(),
+                    drop_col_id) != other_col.generated_ref_col_ids.end()) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop column \"{}\" of table \"{}\" because generated "
+            "column \"{}\" depends on it",
+            act.col_name, cur.table_name, other_col.name);
+      }
+    }
     if (in_explicit_pk) {
       return Status::Errorf(
           SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -901,6 +956,44 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
             "constraint \"{}\" depends on it",
             act.col_name, cur.table_name, fk.name);
       }
+    }
+  }
+
+  // Under `CASCADE`, drop any `GENERATED STORED` columns that depend on
+  // `drop_col_id` first via recursive `HandleDropColumn` (depth <= 1 since
+  // generated columns cannot chain), then re-enter with the updated catalog.
+  if (act.cascade) {
+    std::vector<std::string> dep_gen_col_names;
+    for (const ColumnDef& other_col : cur.columns) {
+      if (other_col.col_id != drop_col_id && other_col.IsGenerated() &&
+          std::find(other_col.generated_ref_col_ids.begin(),
+                    other_col.generated_ref_col_ids.end(),
+                    drop_col_id) != other_col.generated_ref_col_ids.end()) {
+        dep_gen_col_names.push_back(other_col.name);
+      }
+    }
+    if (!dep_gen_col_names.empty()) {
+      for (const std::string& gen_name : dep_gen_col_names) {
+        auto fresh_res = cat_view.GetTableById(cur.table_id);
+        if (!fresh_res.ok()) {
+          return fresh_res.status();
+        }
+        ast::AlterTableAction sub_drop;
+        sub_drop.kind = ast::AlterTableActionKind::DROP_COLUMN;
+        sub_drop.col_name = gen_name;
+        sub_drop.cascade = true;
+        if (Status st = HandleDropColumn(*fresh_res.value(), sub_drop, catalog,
+                                         txn, exec_ctx, stats);
+            !st.ok()) {
+          return st;
+        }
+      }
+      auto fresh_res = cat_view.GetTableById(cur.table_id);
+      if (!fresh_res.ok()) {
+        return fresh_res.status();
+      }
+      return HandleDropColumn(*fresh_res.value(), act, catalog, txn, exec_ctx,
+                              stats);
     }
   }
 
@@ -1105,6 +1198,26 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   const uint32_t col_idx = *col_idx_opt;
   const ColumnDef& old_col = cur.columns[col_idx];
   const uint32_t col_id = old_col.col_id;
+
+  if (old_col.IsGenerated()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot alter type of generated column \"{}\" (use DROP EXPRESSION "
+        "first)",
+        old_col.name);
+  }
+  for (const ColumnDef& other_col : cur.columns) {
+    if (other_col.col_id != col_id && other_col.IsGenerated() &&
+        std::find(other_col.generated_ref_col_ids.begin(),
+                  other_col.generated_ref_col_ids.end(),
+                  col_id) != other_col.generated_ref_col_ids.end()) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot alter type of column \"{}\" used by a generated column "
+          "\"{}\"",
+          old_col.name, other_col.name);
+    }
+  }
 
   const CatalogView cat_view = exec_ctx->CatalogView();
   if (auto dep_views =

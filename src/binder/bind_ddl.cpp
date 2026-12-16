@@ -9,6 +9,7 @@
 // =============================================================================
 
 #include "binder/binder_internal.hpp"
+#include "binder/expr_immutability.hpp"
 
 #include <fmt/format.h>
 
@@ -134,6 +135,11 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
           Binder::ExtractDefaultSequenceRefs(*spec.default_expr, catalog);
     }
 
+    if (spec.generated_kind != GeneratedKind::NONE) {
+      col_def.generated_kind = spec.generated_kind;
+      col_def.generated_expr_sql = spec.generated_expr_sql;
+    }
+
     req.columns.push_back(std::move(col_def));
 
     if (!col_indices.emplace(req.columns.back().name, idx).second) {
@@ -251,6 +257,40 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
     req.unique_constraints.push_back(
         CreateTableUniqueSpec{uq.name, uq.columns});
+  }
+
+  // 3b. Second pass: validate and bind `GENERATED ALWAYS AS (<expr>) STORED`
+  //     column expressions against the complete provisional column list so
+  //     forward references to later base columns work (matching PostgreSQL)
+  //     while chaining generated columns is rejected (`42P17`).
+  {
+    TableCatalogEntry provisional_tbl;
+    provisional_tbl.schema_name = req.schema_name;
+    provisional_tbl.table_name = req.table_name;
+    provisional_tbl.columns = req.columns;
+
+    for (size_t i = 0; i < stmt.columns.size(); ++i) {
+      const ast::ColumnSpec& spec = stmt.columns[i];
+      if (spec.generated_kind == GeneratedKind::NONE) {
+        continue;
+      }
+      if (spec.generated_expr == nullptr) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "generated column \"" + spec.name + "\" missing expression");
+      }
+
+      std::vector<uint32_t> ref_col_ids;
+      auto bound_gen = Binder::BindTableGeneratedExpr(
+          provisional_tbl, ColumnBinding::kInvalidTableIndex,
+          req.columns[i].type, *spec.generated_expr, catalog, &ref_col_ids);
+      if (!bound_gen.ok()) {
+        return bound_gen.status();
+      }
+      req.columns[i].generated_kind = spec.generated_kind;
+      req.columns[i].generated_expr_sql = spec.generated_expr_sql;
+      req.columns[i].generated_ref_col_ids = std::move(ref_col_ids);
+    }
   }
 
   // 4. Validate column-level and table-level `CHECK` constraints in a single-

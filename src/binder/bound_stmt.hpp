@@ -810,6 +810,22 @@ struct BoundOnConflict {
   }
 };
 
+// Bound expression for one `GENERATED ALWAYS AS (<expr>) STORED` column.
+// Evaluated over a full-table user row after base columns / DEFAULT / IDENTITY
+// values are populated and strictly before `NOT NULL`, `CHECK`, PK/index
+// encoding, and `RETURNING`.
+struct BoundGeneratedCol {
+  uint32_t col_idx = 0;
+  uint32_t col_id = 0;
+  std::vector<uint32_t> referenced_col_indices;
+  std::unique_ptr<BoundExpr> expr;
+
+  [[nodiscard]] BoundGeneratedCol Clone() const {
+    return BoundGeneratedCol{col_idx, col_id, referenced_col_indices,
+                             expr ? expr->Clone() : nullptr};
+  }
+};
+
 // Pre-bound runtime expressions for one referencing child table that may be
 // mutated by an FK referential action (`CASCADE`, `SET NULL`, `SET DEFAULT`).
 // Pre-bound once in `Binder::BindFkCascadeExprs` so `FkEnforcer` in
@@ -823,6 +839,12 @@ struct FkCascadeTableExprs {
   // FK column participating in an `ON DELETE/UPDATE SET DEFAULT` action.
   ankerl::unordered_dense::map<uint32_t, std::unique_ptr<BoundExpr>>
       col_defaults;
+
+  // All `GENERATED ALWAYS AS (...) STORED` columns of this child table bound
+  // against physical user column slots `0..user_cols-1` so `ON UPDATE CASCADE`
+  // / `SET NULL` / `SET DEFAULT` recomputes dependent generated columns before
+  // `CHECK` and secondary index maintenance.
+  std::vector<BoundGeneratedCol> generated_cols;
 };
 
 // Map from child `table_id` -> pre-bound cascade expressions, shared via
@@ -857,6 +879,7 @@ struct BoundInsert : BoundStatement {
   std::vector<std::unique_ptr<BoundExpr>> select_col_exprs;
   std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::vector<BoundGeneratedCol> generated_cols;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
@@ -876,6 +899,7 @@ struct BoundUpdate : BoundStatement {
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::vector<BoundGeneratedCol> generated_cols;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
@@ -891,6 +915,7 @@ struct BoundDelete : BoundStatement {
   std::unique_ptr<BoundTableRef> using_ref;
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::vector<BoundGeneratedCol> generated_cols;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
