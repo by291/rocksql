@@ -776,6 +776,111 @@ TEST(GraphAlgorithmsTest,
       }
       EXPECT_NEAR(sum_ser, 1.0, 1e-9);
       EXPECT_NEAR(sum_par, 1.0, 1e-9);
+
+      // Dirty RYOW path with subnormal `1e-315` edge weights must match cleanly.
+      auto ryow_sub = std::make_shared<GraphRyowOverlay>(
+          sub_seg->schema(), sub_seg.get(), nullptr);
+      ASSERT_TRUE(ryow_sub
+                      ->AddUncommittedEdge(
+                          "s4_ryow", GraphNodeKeyView::Int64(1),
+                          GraphNodeKeyView::Int64(3), 1e-315, std::nullopt)
+                      .ok());
+      GraphReadView sub_dirty(sub_seg, nullptr, nullptr, ryow_sub, 10);
+      ASSERT_FALSE(sub_dirty.IsCleanDenseSegment());
+      auto r_sub_dirty = GraphPageRank(sub_dirty, 0.85, 20, 1e-10, true, ctx);
+      ASSERT_TRUE(r_sub_dirty.ok()) << r_sub_dirty.status().message();
+      double sum_dirty = 0.0;
+      for (const auto& row : r_sub_dirty.value()) {
+        EXPECT_TRUE(std::isfinite(row.score));
+        sum_dirty += row.score;
+      }
+      EXPECT_NEAR(sum_dirty, 1.0, 1e-9);
+    }
+
+    // Multiple finite large weights (`1e308 + 1e308`) whose sum overflows
+    // `double` to `+inf` must preserve exact finite rank mass conservation
+    // across clean serial, clean parallel, and dirty RYOW paths.
+    {
+      auto big_seg = BuildInt64Segment(
+          true, true, false,
+          {
+              {"b1", GraphNodeKey::Int64(1), GraphNodeKey::Int64(2), 1e308,
+               std::nullopt, 1},
+              {"b2", GraphNodeKey::Int64(1), GraphNodeKey::Int64(3), 1e308,
+               std::nullopt, 1},
+              {"b3", GraphNodeKey::Int64(2), GraphNodeKey::Int64(1), 1e308,
+               std::nullopt, 1},
+              {"b4", GraphNodeKey::Int64(3), GraphNodeKey::Int64(1), 1e308,
+               std::nullopt, 1},
+          });
+      GraphReadView big_clean(big_seg, nullptr, nullptr, nullptr, 10);
+      GraphExecContext big_par_ctx;
+      big_par_ctx.scheduler = &sched;
+      big_par_ctx.max_parallel_workers = 4;
+      big_par_ctx.parallel_min_edges = 1;
+
+      auto r_big_ser = GraphPageRank(big_clean, 0.85, 30, 1e-10, true, ctx);
+      auto r_big_par =
+          GraphPageRank(big_clean, 0.85, 30, 1e-10, true, big_par_ctx);
+      ASSERT_TRUE(r_big_ser.ok()) << r_big_ser.status().message();
+      ASSERT_TRUE(r_big_par.ok()) << r_big_par.status().message();
+
+      double sum_ser = 0.0;
+      double sum_par = 0.0;
+      for (size_t i = 0; i < r_big_ser.value().size(); ++i) {
+        EXPECT_TRUE(std::isfinite(r_big_ser.value()[i].score));
+        EXPECT_TRUE(std::isfinite(r_big_par.value()[i].score));
+        EXPECT_NEAR(r_big_ser.value()[i].score, r_big_par.value()[i].score,
+                    1e-11);
+        sum_ser += r_big_ser.value()[i].score;
+        sum_par += r_big_par.value()[i].score;
+      }
+      EXPECT_NEAR(sum_ser, 1.0, 1e-9);
+      EXPECT_NEAR(sum_par, 1.0, 1e-9);
+      // Nodes 2 and 3 receive symmetric 50%/50% weight out of node 1.
+      EXPECT_NEAR(r_big_ser.value()[1].score, r_big_ser.value()[2].score,
+                  1e-11);
+
+      auto ryow_big = std::make_shared<GraphRyowOverlay>(
+          big_seg->schema(), big_seg.get(), nullptr);
+      ASSERT_TRUE(ryow_big
+                      ->AddUncommittedEdge(
+                          "b5_ryow", GraphNodeKeyView::Int64(2),
+                          GraphNodeKeyView::Int64(3), 1e308, std::nullopt)
+                      .ok());
+      GraphReadView big_dirty(big_seg, nullptr, nullptr, ryow_big, 10);
+      auto r_big_dirty = GraphPageRank(big_dirty, 0.85, 30, 1e-10, true, ctx);
+      ASSERT_TRUE(r_big_dirty.ok()) << r_big_dirty.status().message();
+      double sum_dirty = 0.0;
+      for (const auto& row : r_big_dirty.value()) {
+        EXPECT_TRUE(std::isfinite(row.score));
+        sum_dirty += row.score;
+      }
+      EXPECT_NEAR(sum_dirty, 1.0, 1e-9);
+    }
+
+    // Parallel weighted PageRank must reject non-positive (`0.0`, `-1.0`) and
+    // `+inf` edge weights with `22023 INVALID_PARAMETER_VALUE`.
+    for (const double bad_w :
+         {0.0, -1.0, std::numeric_limits<double>::infinity()}) {
+      auto bad_edges = skewed;
+      bad_edges.push_back(GraphEdgeInput{
+          .logical_pk = "bad_par_w",
+          .src = GraphNodeKey::Int64(1),
+          .dst = GraphNodeKey::Int64(2),
+          .weight = bad_w,
+          .create_ts = 1,
+      });
+      auto bad_seg = BuildInt64Segment(true, true, false, bad_edges);
+      GraphReadView bad_v(bad_seg, nullptr, nullptr, nullptr, 10);
+
+      GraphExecContext bad_par_ctx;
+      bad_par_ctx.scheduler = &sched;
+      bad_par_ctx.max_parallel_workers = 4;
+      bad_par_ctx.parallel_min_edges = 1;
+      auto res = GraphPageRank(bad_v, 0.85, 20, 1e-6, true, bad_par_ctx);
+      ASSERT_FALSE(res.ok()) << "bad_w=" << bad_w;
+      EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
     }
 
     // Parallel tight-budget OOM (`53200`) and cancellation (`57014`) release

@@ -95,6 +95,28 @@ using graph_detail::GraphOpGuard;
   return Status::Ok();
 }
 
+// Exact IEEE 754 power-of-two scale factor used when a vertex's outgoing
+// finite positive weights sum to `+inf` (e.g. multiple `1e308` edges).
+// Because `DBL_MAX * 2^-512 * 2^32 < 2^544 < 2^1024`, the scaled sum is
+// guaranteed finite and stored negated (`-scaled_sum < 0.0`) in `out_w_sum[u]`.
+inline constexpr double kPageRankOverflowScale = 0x1p-512;
+
+[[nodiscard]] inline double PageRankContrib(double damping, double rank_u,
+                                            double denom) noexcept {
+  if (denom < 0.0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  return (damping * rank_u) / denom;
+}
+
+[[nodiscard]] inline double PageRankScaledEdgeMass(double damping,
+                                                   double rank_u, double w,
+                                                   double denom) noexcept {
+  const double ratio =
+      (denom < 0.0) ? ((w * kPageRankOverflowScale) / (-denom)) : (w / denom);
+  return (damping * rank_u) * ratio;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -222,7 +244,15 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
                     return step_st;
                   }
                 }
-                out_w_sum[u] = sum;
+                if (!std::isfinite(sum)) {
+                  double scaled = 0.0;
+                  for (uint64_t idx = begin; idx < end; ++idx) {
+                    scaled += out_weights[idx] * kPageRankOverflowScale;
+                  }
+                  out_w_sum[u] = -scaled;
+                } else {
+                  out_w_sum[u] = sum;
+                }
               }
               return Status::Ok();
             });
@@ -253,7 +283,15 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
             }
             pos = chunk_end;
           }
-          out_w_sum[u] = sum;
+          if (!std::isfinite(sum)) {
+            double scaled = 0.0;
+            for (uint64_t idx = begin; idx < end; ++idx) {
+              scaled += out_weights[idx] * kPageRankOverflowScale;
+            }
+            out_w_sum[u] = -scaled;
+          } else {
+            out_w_sum[u] = sum;
+          }
         }
       }
     }
@@ -300,7 +338,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
         } else {
           const double denom =
               use_weights ? out_w_sum[u] : static_cast<double>(deg);
-          const double c = (damping * inv_n) / denom;
+          const double c = PageRankContrib(damping, inv_n, denom);
           contrib[u] = c;
           if (!std::isfinite(c)) {
             has_nonfinite_contrib = true;
@@ -362,17 +400,18 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
                         acc += contrib[pull_src[idx]] * pull_weights[idx];
                       }
                     } else {
-                      // Subnormal-weight fallback (`out_w_sum[u] < ~1e-309`):
-                      // compute `(damping * rank[u]) * (w / denom)` without
-                      // overflowing intermediate `contrib[u]` to `+inf`.
+                      // Subnormal-weight or overflow-sum fallback: compute
+                      // `(damping * rank[u]) * (w / denom)` safely without
+                      // overflowing `contrib[u]` or losing mass on `+inf` sums.
                       for (uint64_t idx = pos; idx < chunk_end; ++idx) {
                         const GraphVid u = pull_src[idx];
                         const double c = contrib[u];
                         if (std::isfinite(c)) {
                           acc += c * pull_weights[idx];
                         } else {
-                          acc += (damping * rank[u]) *
-                                 (pull_weights[idx] / out_w_sum[u]);
+                          acc += PageRankScaledEdgeMass(damping, rank[u],
+                                                        pull_weights[idx],
+                                                        out_w_sum[u]);
                         }
                       }
                     }
@@ -394,7 +433,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
                 } else {
                   const double denom =
                       use_weights ? out_w_sum[v] : static_cast<double>(out_deg);
-                  const double nc = (damping * acc) / denom;
+                  const double nc = PageRankContrib(damping, acc, denom);
                   next_contrib[v] = nc;
                   if (!std::isfinite(nc)) {
                     local_nonfinite = true;
@@ -455,7 +494,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
           } else {
             const double denom =
                 use_weights ? out_w_sum[u] : static_cast<double>(deg);
-            contrib[u] = (damping * rank[u]) / denom;
+            contrib[u] = PageRankContrib(damping, rank[u], denom);
           }
         }
 
@@ -489,10 +528,10 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
                   next_rank[out_dst[idx]] += c * out_weights[idx];
                 }
               } else {
-                const double num = damping * rank[u];
                 const double denom = out_w_sum[u];
                 for (uint64_t idx = pos; idx < chunk_end; ++idx) {
-                  next_rank[out_dst[idx]] += num * (out_weights[idx] / denom);
+                  next_rank[out_dst[idx]] += PageRankScaledEdgeMass(
+                      damping, rank[u], out_weights[idx], denom);
                 }
               }
             } else {
@@ -655,6 +694,29 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
     ctx.counters->visited_nodes += n;
   }
 
+  if (weighted) {
+    bool any_overflow = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (out_deg[i] > 0u && !std::isfinite(out_w_sum[i])) {
+        any_overflow = true;
+        break;
+      }
+    }
+    if (any_overflow) {
+      std::vector<double> scaled_sums(n, 0.0);
+      for (const auto& e : pr_edges) {
+        if (!std::isfinite(out_w_sum[e.src_idx])) {
+          scaled_sums[e.src_idx] += e.weight * kPageRankOverflowScale;
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (out_deg[i] > 0u && !std::isfinite(out_w_sum[i])) {
+          out_w_sum[i] = -scaled_sums[i];
+        }
+      }
+    }
+  }
+
   const double inv_n = 1.0 / static_cast<double>(n);
   std::vector<double> rank(n, inv_n);
   std::vector<double> next_rank(n, 0.0);
@@ -674,7 +736,7 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
       } else {
         const double denom =
             weighted ? out_w_sum[i] : static_cast<double>(out_deg[i]);
-        contrib[i] = (damping * rank[i]) / denom;
+        contrib[i] = PageRankContrib(damping, rank[i], denom);
       }
     }
 
@@ -695,8 +757,8 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
         if (std::isfinite(c)) {
           next_rank[e.dst_idx] += c * e.weight;
         } else {
-          next_rank[e.dst_idx] +=
-              (damping * rank[e.src_idx]) * (e.weight / out_w_sum[e.src_idx]);
+          next_rank[e.dst_idx] += PageRankScaledEdgeMass(
+              damping, rank[e.src_idx], e.weight, out_w_sum[e.src_idx]);
         }
       } else {
         next_rank[e.dst_idx] += contrib[e.src_idx];
@@ -786,7 +848,8 @@ Result<std::vector<GraphWccRow>> GraphWcc(const GraphReadView& view,
     const bool use_parallel = (workers > 1u);
 
     const uint64_t dsu_bytes =
-        static_cast<uint64_t>(n) * sizeof(uint32_t) +
+        static_cast<uint64_t>(n) *
+            (use_parallel ? sizeof(std::atomic<uint32_t>) : sizeof(uint32_t)) +
         (use_parallel ? static_cast<uint64_t>(workers) * sizeof(uint64_t)
                       : uint64_t{0});
     st = res.Reserve(dsu_bytes, "graph_wcc");

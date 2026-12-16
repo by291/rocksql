@@ -27,6 +27,7 @@
 
 #include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
+#include "common/types/type.hpp"
 #include "graph_index/graph_types.hpp"
 #include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
@@ -225,7 +226,7 @@ class BufferedGraphReservation {
   const auto end_it = offsets.begin() + static_cast<std::ptrdiff_t>(num_nodes);
   for (uint32_t w = 1u; w < eff_workers; ++w) {
     const uint64_t target = static_cast<uint64_t>(
-        (static_cast<unsigned __int128>(total_edges) * w) / eff_workers);
+        (static_cast<UInt128>(total_edges) * w) / eff_workers);
     const auto it = std::lower_bound(begin_it, end_it, target);
     bounds[w] = static_cast<size_t>(it - begin_it);
   }
