@@ -111,6 +111,16 @@ class CompiledLikePattern {
   std::string raw_pattern_;
 };
 
+// Bitmask flags for SQL/JSON `like_regex "pattern" [flag "imsxq"]`.
+enum JsonPathRegexFlag : uint32_t {
+  kJsonPathRegexNone = 0u,
+  kJsonPathRegexI = 1u << 0,  // case-insensitive (`case_sensitive = false`)
+  kJsonPathRegexM = 1u << 1,  // multiline `^`/`$` (`one_line = false`)
+  kJsonPathRegexS = 1u << 2,  // dot matches `\n` (`dot_nl = true`)
+  kJsonPathRegexQ = 1u << 3,  // quote / literal substring (`literal = true`)
+  kJsonPathRegexX = 1u << 4,  // free-spacing (strip unescaped whitespace & `#`)
+};
+
 // Precompiled PostgreSQL-compatible POSIX ERE regular expression backed by
 // Google `RE2` (linear-time O(n) DFA matching, zero ReDoS / stack-overflow
 // hazard, zero-copy `string_view` matching). Encapsulated via pimpl so public
@@ -131,6 +141,14 @@ class CompiledPosixRegex {
   // (`2201B`).
   [[nodiscard]] static Result<CompiledPosixRegex> Compile(
       std::string_view pattern, bool case_insensitive);
+
+  // Compiles an ISO SQL/JSON `like_regex` pattern backed by Google `RE2` with
+  // full `\d`/`\s`/`\w`/`(?:...)` syntax (`posix_syntax=false`), default
+  // `dot_nl=false` (enabled by `kJsonPathRegexS`), `one_line=true` (disabled
+  // by `kJsonPathRegexM`), `literal` (`kJsonPathRegexQ`), and bracket-aware
+  // free-spacing comment stripping (`kJsonPathRegexX` when `!q`).
+  [[nodiscard]] static Result<CompiledPosixRegex> CompileJsonPathRegex(
+      std::string_view pattern, uint32_t flags_mask);
 
   // Unanchored partial match (`~`, `!~`, `~*`, `!~*`), zero-copy.
   [[nodiscard]] bool PartialMatch(std::string_view text) const noexcept;

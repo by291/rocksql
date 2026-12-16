@@ -505,6 +505,110 @@ Result<CompiledPosixRegex> CompiledPosixRegex::Compile(std::string_view pattern,
   return out;
 }
 
+namespace {
+
+// Strips unescaped ASCII whitespace and `#...\n` line comments outside `[...]`
+// character classes for SQL/JSON `like_regex ... flag "x"` (free-spacing mode).
+std::string PreprocessFreeSpacingRegex(std::string_view pattern) {
+  std::string out;
+  out.reserve(pattern.size());
+
+  bool in_char_class = false;
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char ch = pattern[i];
+
+    // Preserve escaped characters verbatim (`\ `, `\#`, `\\`, `\]`, etc.).
+    if (ch == '\\' && i + 1 < pattern.size()) {
+      out.push_back(ch);
+      out.push_back(pattern[++i]);
+      continue;
+    }
+
+    if (in_char_class) {
+      out.push_back(ch);
+      if (ch == ']') {
+        in_char_class = false;
+      }
+      continue;
+    }
+
+    if (ch == '[') {
+      in_char_class = true;
+      out.push_back(ch);
+      // POSIX/RE2: a leading `]` (or `^]`) inside `[...]` is literal, not the
+      // closing bracket of the character class.
+      if (i + 1 < pattern.size() && pattern[i + 1] == '^') {
+        out.push_back(pattern[++i]);
+      }
+      if (i + 1 < pattern.size() && pattern[i + 1] == ']') {
+        out.push_back(pattern[++i]);
+      }
+      continue;
+    }
+
+    if (ch == '#') {
+      while (i + 1 < pattern.size() && pattern[i + 1] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+
+    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
+        ch == '\v') {
+      continue;
+    }
+
+    out.push_back(ch);
+  }
+
+  return out;
+}
+
+}  // namespace
+
+Result<CompiledPosixRegex> CompiledPosixRegex::CompileJsonPathRegex(
+    std::string_view pattern, uint32_t flags_mask) {
+  const bool flag_i = (flags_mask & kJsonPathRegexI) != 0u;
+  const bool flag_m = (flags_mask & kJsonPathRegexM) != 0u;
+  const bool flag_s = (flags_mask & kJsonPathRegexS) != 0u;
+  const bool flag_q = (flags_mask & kJsonPathRegexQ) != 0u;
+  const bool flag_x = (flags_mask & kJsonPathRegexX) != 0u;
+
+  std::string transformed;
+  std::string_view effective_pattern = pattern;
+  if (!flag_q && (flag_x || flag_m)) {
+    // In RE2 non-POSIX (Perl) mode, `opts.set_one_line(false)` is ignored;
+    // multiline `^`/`$` matching is enabled via the inline `(?m)` flag prefix.
+    if (flag_m) {
+      transformed = "(?m)";
+    }
+    if (flag_x) {
+      transformed += PreprocessFreeSpacingRegex(pattern);
+    } else {
+      transformed.append(pattern.data(), pattern.size());
+    }
+    effective_pattern = transformed;
+  }
+
+  re2::RE2::Options opts;
+  opts.set_posix_syntax(false);
+  opts.set_longest_match(false);
+  opts.set_dot_nl(flag_s);
+  opts.set_case_sensitive(!flag_i);
+  opts.set_literal(flag_q);
+  opts.set_log_errors(false);
+
+  auto impl = std::make_unique<Impl>(ToAbseilSv(effective_pattern), opts);
+  if (!impl->re.ok()) {
+    return Status::Error(SqlState::INVALID_REGULAR_EXPRESSION,
+                         "invalid regular expression: " + impl->re.error());
+  }
+
+  CompiledPosixRegex out;
+  out.impl_ = std::move(impl);
+  return out;
+}
+
 bool CompiledPosixRegex::PartialMatch(std::string_view text) const noexcept {
   if (!impl_) {
     return false;

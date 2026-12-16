@@ -74,6 +74,23 @@ enum class SqlState {
   INVALID_ARGUMENT_FOR_NTILE,           // 2201G: invalid_argument_for_ntile
   INVALID_PARAMETER_VALUE,              // 22023: invalid_parameter_value
   ARRAY_SUBSCRIPT_ERROR,  // 2202E: array_subscript_error / byte offset error
+  DUPLICATE_JSON_OBJECT_KEY_VALUE,                 // 22030
+  INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION, // 22031
+  INVALID_JSON_TEXT,                               // 22032
+  INVALID_SQL_JSON_SUBSCRIPT,                      // 22033
+  MORE_THAN_ONE_SQL_JSON_ITEM,                     // 22034
+  NO_SQL_JSON_ITEM,                                // 22035
+  NON_NUMERIC_SQL_JSON_ITEM,                       // 22036
+  NON_UNIQUE_KEYS_IN_A_JSON_OBJECT,                // 22037
+  SINGLETON_SQL_JSON_ITEM_REQUIRED,                // 22038
+  SQL_JSON_ARRAY_NOT_FOUND,                        // 22039
+  SQL_JSON_MEMBER_NOT_FOUND,                       // 2203A
+  SQL_JSON_NUMBER_NOT_FOUND,                       // 2203B
+  SQL_JSON_OBJECT_NOT_FOUND,                       // 2203C
+  TOO_MANY_JSON_ARRAY_ELEMENTS,                    // 2203D
+  TOO_MANY_JSON_OBJECT_MEMBERS,                    // 2203E
+  SQL_JSON_SCALAR_REQUIRED,                        // 2203F
+  SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE,     // 2203G
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
   BAD_COPY_FILE_FORMAT,         // 22P04: bad_copy_file_format
   UNTRANSLATABLE_CHARACTER,  // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
@@ -205,6 +222,40 @@ enum class SqlState {
       return "22023";
     case SqlState::ARRAY_SUBSCRIPT_ERROR:
       return "2202E";
+    case SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE:
+      return "22030";
+    case SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION:
+      return "22031";
+    case SqlState::INVALID_JSON_TEXT:
+      return "22032";
+    case SqlState::INVALID_SQL_JSON_SUBSCRIPT:
+      return "22033";
+    case SqlState::MORE_THAN_ONE_SQL_JSON_ITEM:
+      return "22034";
+    case SqlState::NO_SQL_JSON_ITEM:
+      return "22035";
+    case SqlState::NON_NUMERIC_SQL_JSON_ITEM:
+      return "22036";
+    case SqlState::NON_UNIQUE_KEYS_IN_A_JSON_OBJECT:
+      return "22037";
+    case SqlState::SINGLETON_SQL_JSON_ITEM_REQUIRED:
+      return "22038";
+    case SqlState::SQL_JSON_ARRAY_NOT_FOUND:
+      return "22039";
+    case SqlState::SQL_JSON_MEMBER_NOT_FOUND:
+      return "2203A";
+    case SqlState::SQL_JSON_NUMBER_NOT_FOUND:
+      return "2203B";
+    case SqlState::SQL_JSON_OBJECT_NOT_FOUND:
+      return "2203C";
+    case SqlState::TOO_MANY_JSON_ARRAY_ELEMENTS:
+      return "2203D";
+    case SqlState::TOO_MANY_JSON_OBJECT_MEMBERS:
+      return "2203E";
+    case SqlState::SQL_JSON_SCALAR_REQUIRED:
+      return "2203F";
+    case SqlState::SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE:
+      return "2203G";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
     case SqlState::BAD_COPY_FILE_FORMAT:
