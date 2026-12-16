@@ -158,27 +158,11 @@ void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
     case BinaryTag::kNumber: {
       out->push_back(static_cast<char>(JsonbKind::NUMBER));
       detail::BinaryNumberView nv;
-      if (!detail::ReadBinaryNumberView(bin, &nv) || nv.sig_digits.empty()) {
+      if (!detail::ReadBinaryNumberView(bin, &nv)) {
         out->push_back(static_cast<char>(0x02));  // Zero
         return;
       }
-
-      if (!nv.neg) {
-        out->push_back(static_cast<char>(0x03));  // Positive
-        AppendSignFlippedI32Be(nv.exp10, out);
-        EncodeBytesChunked(nv.sig_digits, out);
-      } else {
-        out->push_back(static_cast<char>(0x01));  // Negative
-        // Invert both sign-flipped exponent AND chunked mantissa digits so
-        // larger magnitudes sort strictly EARLIER (`-10 < -2 < -1.5 < -1.2`).
-        std::string tmp;
-        AppendSignFlippedI32Be(nv.exp10, &tmp);
-        EncodeBytesChunked(nv.sig_digits, &tmp);
-        for (char& ch : tmp) {
-          ch = static_cast<char>(~static_cast<uint8_t>(ch));
-        }
-        out->append(tmp);
-      }
+      detail::EncodeJsonbNumberCanonical(nv, out);
       return;
     }
 
@@ -515,6 +499,45 @@ Status ScanInvertedNodeSpan(std::string_view buf, size_t* off, size_t depth) {
 }
 
 }  // namespace
+
+// -----------------------------------------------------------------------------
+// Shared Private Chunk & Canonical Number Encoders (`jsonb_internal.hpp`)
+// -----------------------------------------------------------------------------
+
+namespace detail {
+
+void EncodeBytesChunked(std::string_view s, std::string* out) {
+  ::rocksql::jsonb::EncodeBytesChunked(s, out);
+}
+
+void EncodeJsonbNumberCanonical(const BinaryNumberView& nv, std::string* out) {
+  if (nv.sig_digits.empty()) {
+    out->push_back(static_cast<char>(0x02));  // Canonical zero (`0` == `-0.0`)
+    return;
+  }
+
+  if (!nv.neg) {
+    out->push_back(static_cast<char>(0x03));  // Positive
+    AppendSignFlippedI32Be(nv.exp10, out);
+    ::rocksql::jsonb::EncodeBytesChunked(nv.sig_digits, out);
+    return;
+  }
+
+  out->push_back(static_cast<char>(0x01));  // Negative
+  // Invert both sign-flipped exponent AND chunked mantissa digits so larger
+  // magnitudes sort strictly earlier while preserving mathematical prefix-
+  // freedom (`~marker` is `0x00` for full groups and `> 0x00` for the terminal
+  // padded group).
+  std::string tmp;
+  AppendSignFlippedI32Be(nv.exp10, &tmp);
+  ::rocksql::jsonb::EncodeBytesChunked(nv.sig_digits, &tmp);
+  for (char& ch : tmp) {
+    ch = static_cast<char>(~static_cast<uint8_t>(ch));
+  }
+  out->append(tmp);
+}
+
+}  // namespace detail
 
 // -----------------------------------------------------------------------------
 // MemComparable `KeyCodec` Encoding, Decoding & Inverted-DESC Span Scanner

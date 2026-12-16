@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <xxh3.h>
 
@@ -37,6 +38,23 @@ namespace rocksql {
 [[nodiscard]] inline uint64_t HashBytes64(std::string_view bytes,
                                           uint64_t seed = 0) noexcept {
   return HashRawBytes64(bytes.data(), bytes.size(), seed);
+}
+
+// Computes a deterministic 128-bit XXH3 hash over arbitrary raw bytes with an
+// optional seed, returning `{high64, low64}`. Used by GIN `jsonb_ops` hashed
+// long-key fallbacks (`> 1024B`) to keep `cf_index` keys bounded with
+// negligible collision probability.
+[[nodiscard]] inline std::pair<uint64_t, uint64_t> HashRawBytes128(
+    const void* data, size_t len, uint64_t seed = 0) noexcept {
+  const XXH128_hash_t h = XXH3_128bits_withSeed(data, len, seed);
+  return {static_cast<uint64_t>(h.high64), static_cast<uint64_t>(h.low64)};
+}
+
+// Computes a deterministic 128-bit XXH3 hash over `bytes` with an optional seed,
+// returning `{high64, low64}`.
+[[nodiscard]] inline std::pair<uint64_t, uint64_t> HashBytes128(
+    std::string_view bytes, uint64_t seed = 0) noexcept {
+  return HashRawBytes128(bytes.data(), bytes.size(), seed);
 }
 
 // SplitMix64 bijective finalizer providing full 64-bit avalanche (~3 cycles

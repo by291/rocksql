@@ -128,6 +128,26 @@ enum class GeneratedKind : uint8_t {
   VIRTUAL = 2,
 };
 
+// Operator class selector persisted on `GinIndexSpec` for `USING gin` indexes.
+// `ARRAY_OPS = 2` is reserved for future non-JSONB array GIN support.
+enum class GinOpClassKind : uint8_t {
+  JSONB_OPS = 0,       // Default: accelerates @>, <@ (flipped), ?, ?|, ?&
+  JSONB_PATH_OPS = 1,  // Compact leaf-path hashes: accelerates @>, <@ (flipped)
+};
+
+// Returns the canonical PostgreSQL SQL operator class name for a GIN opclass.
+[[nodiscard]] inline constexpr std::string_view GinOpClassName(
+    GinOpClassKind kind) noexcept {
+  switch (kind) {
+    case GinOpClassKind::JSONB_OPS:
+      return "jsonb_ops";
+    case GinOpClassKind::JSONB_PATH_OPS:
+      return "jsonb_path_ops";
+  }
+
+  return "jsonb_ops";
+}
+
 // -----------------------------------------------------------------------------
 // Full-Text Tokenizer Selector
 // -----------------------------------------------------------------------------

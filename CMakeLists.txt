@@ -137,6 +137,7 @@ add_library(rocksql_common STATIC
   # common/types
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_codec.cpp
+  src/common/types/jsonb_gin.cpp
   src/common/types/jsonb_key_codec.cpp
   src/common/types/jsonb_ops.cpp
   src/common/types/jsonb_patch.cpp
@@ -641,6 +642,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_fk_overlay_test.cpp
     tests/unit/schema_view_overlay_test.cpp
     tests/unit/jsonb_patch_test.cpp
+    tests/unit/jsonb_gin_test.cpp
     tests/unit/index_metadata_codec_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests

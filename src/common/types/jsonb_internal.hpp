@@ -2,7 +2,7 @@
 // common/types/jsonb_internal.hpp — Private Zero-Copy Binary JSONB View Helpers
 // =============================================================================
 //
-// Strictly private to `src/common/types/jsonb_{codec,key_codec,ops,patch}.cpp`
+// Strictly private to `src/common/types/jsonb_{codec,gin,key_codec,ops,patch}.cpp`
 // (enforced by `scripts/check_layer_deps.py` Rule 2ac). Never included by
 // `jsonb_utils.hpp`, upper layers, or tests.
 //
@@ -40,6 +40,15 @@ struct BinaryNumberView {
   std::string_view sig_digits;
   std::string_view raw;
 };
+
+// Appends TiDB-style prefix-free 8-byte chunked encoding of `s` onto `*out`
+// (defined in `jsonb_key_codec.cpp`, shared with `jsonb_gin.cpp`).
+void EncodeBytesChunked(std::string_view s, std::string* out);
+
+// Appends the canonical prefix-free MemComparable encoding of `nv` (mapping
+// `0`/`-0.0` to `0x02` and `1`/`1.0`/`1e0` to identical bytes) onto `*out`
+// (defined in `jsonb_key_codec.cpp`, shared with `jsonb_gin.cpp`).
+void EncodeJsonbNumberCanonical(const BinaryNumberView& nv, std::string* out);
 
 [[nodiscard]] inline bool ReadBinaryStringView(std::string_view bin,
                                                std::string_view* out) noexcept {
