@@ -51,6 +51,7 @@
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
+#include "runtime/cooperative_scheduler.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -337,6 +338,12 @@ struct SharedGraphBenchFixture {
           return false;
         }
       }
+      const auto stats = sess->GetPreparedStatementStats(stmt_name);
+      if (!stats.has_value() || !stats->has_cached_generic_plan) {
+        init_error = "Prepared statement \"" + stmt_name +
+                     "\" failed to cache generic plan";
+        return false;
+      }
       return true;
     };
 
@@ -379,6 +386,9 @@ bool RequireFixtureReady(SharedGraphBenchFixture& f, benchmark::State& state) {
 
 void BM_GraphSegmentBuild(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphSchemaConfig schema;
   schema.key_kind = GraphNodeKeyKind::INT64;
   schema.directed = true;
@@ -421,6 +431,9 @@ BENCHMARK(BM_GraphSegmentBuild)->Unit(benchmark::kMillisecond);
 
 void BM_GraphBfs2HopDirectPruned(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphReadView view(f.direct_seg, nullptr, nullptr, nullptr, 1);
   GraphExecContext gctx;
   gctx.materialize_path = false;
@@ -442,6 +455,9 @@ BENCHMARK(BM_GraphBfs2HopDirectPruned)->Unit(benchmark::kMicrosecond);
 
 void BM_GraphBfs2HopDirectWithPath(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphReadView view(f.direct_seg, nullptr, nullptr, nullptr, 1);
   GraphExecContext gctx;
   gctx.materialize_path = true;
@@ -467,6 +483,9 @@ BENCHMARK(BM_GraphBfs2HopDirectWithPath)->Unit(benchmark::kMicrosecond);
 
 void BM_SqlGraphBfs2HopCsr(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   int64_t seed = 1;
   for (auto _ : state) {
     const std::string sql = fmt::format(
@@ -486,6 +505,9 @@ BENCHMARK(BM_SqlGraphBfs2HopCsr)->Unit(benchmark::kMicrosecond);
 
 void BM_SqlRecursiveCte2Hop(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   int64_t seed = 1;
   for (auto _ : state) {
     const std::string sql = fmt::format(
@@ -515,6 +537,9 @@ BENCHMARK(BM_SqlRecursiveCte2Hop)->Unit(benchmark::kMicrosecond);
 
 void BM_SqlGraphShortestPathCsr(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   int64_t seed = 1;
   for (auto _ : state) {
     const int64_t dst = ((seed + 250) % kBenchNodes) + 1;
@@ -536,6 +561,9 @@ BENCHMARK(BM_SqlGraphShortestPathCsr)->Unit(benchmark::kMicrosecond);
 
 void BM_SqlGraphDijkstraCsr(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   int64_t seed = 1;
   for (auto _ : state) {
     const int64_t dst = ((seed + 250) % kBenchNodes) + 1;
@@ -561,6 +589,9 @@ BENCHMARK(BM_SqlGraphDijkstraCsr)->Unit(benchmark::kMicrosecond);
 
 void BM_GraphPageRank20Iter(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphReadView view(f.direct_seg, nullptr, nullptr, nullptr, 1);
   GraphExecContext gctx;
 
@@ -578,6 +609,9 @@ BENCHMARK(BM_GraphPageRank20Iter)->Unit(benchmark::kMillisecond);
 
 void BM_GraphWcc(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphReadView view(f.direct_seg, nullptr, nullptr, nullptr, 1);
   GraphExecContext gctx;
 
@@ -595,6 +629,9 @@ BENCHMARK(BM_GraphWcc)->Unit(benchmark::kMillisecond);
 
 void BM_GraphJaccardCleanFastPath(benchmark::State& state) {
   auto& f = Fixture();
+  if (!RequireFixtureReady(f, state)) {
+    return;
+  }
   GraphReadView view(f.direct_seg, nullptr, nullptr, nullptr, 1);
   GraphExecContext gctx;
 
@@ -814,6 +851,159 @@ void BM_SqlGraphDegreePointPrepared(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_SqlGraphDegreePointPrepared)->Unit(benchmark::kMicrosecond);
+
+// -----------------------------------------------------------------------------
+// 10. Multi-Core Whole-Graph Analytics Scaling (50K Nodes / 500K Edges)
+// -----------------------------------------------------------------------------
+
+constexpr int64_t kLargeNodes = 50'000;
+constexpr int64_t kLargeAvgDegree = 10;
+constexpr int64_t kLargeEdges = kLargeNodes * kLargeAvgDegree;
+
+struct LargeGraphBenchFixture {
+  std::string init_error;
+  std::shared_ptr<const GraphSegment> seg;
+  std::unique_ptr<CooperativeScheduler> sched;
+
+  LargeGraphBenchFixture() {
+    GraphSchemaConfig schema;
+    schema.key_kind = GraphNodeKeyKind::INT64;
+    schema.directed = true;
+    schema.has_weights = true;
+    schema.has_labels = false;
+
+    GraphSegmentBuilder builder(schema);
+    std::mt19937_64 rng(0x4C415247454752ULL);
+    std::uniform_int_distribution<int64_t> vdist(1, kLargeNodes);
+    std::uniform_real_distribution<double> wdist(0.5, 10.0);
+
+    int64_t eid = 1;
+    for (int64_t u = 1; u <= kLargeNodes; ++u) {
+      for (int64_t k = 0; k < kLargeAvgDegree; ++k) {
+        const int64_t v = (k < 2) ? (((u + k) % kLargeNodes) + 1) : vdist(rng);
+        GraphEdgeInput in;
+        in.logical_pk = std::to_string(eid++);
+        in.src = GraphNodeKey::Int64(u);
+        in.dst = GraphNodeKey::Int64(v);
+        in.weight = wdist(rng);
+        in.create_ts = 1;
+        if (Status st = builder.AddEdge(std::move(in)); !st.ok()) {
+          init_error = std::string(st.message());
+          return;
+        }
+      }
+    }
+
+    auto built = builder.Build();
+    if (!built.ok()) {
+      init_error = std::string(built.status().message());
+      return;
+    }
+    seg = std::make_shared<const GraphSegment>(std::move(built).value());
+
+    CooperativeSchedulerConfig scfg;
+    scfg.compute_cores = 14;
+    scfg.olap_max_cores = 7;
+    scfg.interactive_max_cores = 11;
+    scfg.lazy_start = false;
+    sched = std::make_unique<CooperativeScheduler>(scfg);
+  }
+
+  ~LargeGraphBenchFixture() {
+    if (sched != nullptr) {
+      sched->Stop();
+    }
+  }
+};
+
+LargeGraphBenchFixture& LargeFixture() {
+  static LargeGraphBenchFixture f;
+  return f;
+}
+
+void RunLargePageRankBench(benchmark::State& state, uint32_t workers) {
+  auto& f = LargeFixture();
+  if (!f.init_error.empty() || f.seg == nullptr || f.sched == nullptr) {
+    state.SkipWithError(f.init_error.empty() ? "LargeGraphBenchFixture failed"
+                                             : f.init_error);
+    return;
+  }
+
+  GraphReadView view(f.seg, nullptr, nullptr, nullptr, 1);
+  GraphExecContext gctx;
+  gctx.scheduler = (workers > 1u) ? f.sched.get() : nullptr;
+  gctx.max_parallel_workers = workers;
+
+  for (auto _ : state) {
+    auto res = GraphPageRank(view, 0.85, 20, 1e-6, /*weighted=*/false, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kLargeEdges);
+}
+
+void RunLargeWccBench(benchmark::State& state, uint32_t workers) {
+  auto& f = LargeFixture();
+  if (!f.init_error.empty() || f.seg == nullptr || f.sched == nullptr) {
+    state.SkipWithError(f.init_error.empty() ? "LargeGraphBenchFixture failed"
+                                             : f.init_error);
+    return;
+  }
+
+  GraphReadView view(f.seg, nullptr, nullptr, nullptr, 1);
+  GraphExecContext gctx;
+  gctx.scheduler = (workers > 1u) ? f.sched.get() : nullptr;
+  gctx.max_parallel_workers = workers;
+
+  for (auto _ : state) {
+    auto res = GraphWcc(view, gctx);
+    if (!res.ok()) {
+      state.SkipWithError(std::string(res.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations() * kLargeEdges);
+}
+
+void BM_GraphPageRank500K_1T(benchmark::State& state) {
+  RunLargePageRankBench(state, 1u);
+}
+BENCHMARK(BM_GraphPageRank500K_1T)
+    ->Unit(benchmark::kMillisecond)
+    ->UseRealTime();
+
+void BM_GraphPageRank500K_4T(benchmark::State& state) {
+  RunLargePageRankBench(state, 4u);
+}
+BENCHMARK(BM_GraphPageRank500K_4T)
+    ->Unit(benchmark::kMillisecond)
+    ->UseRealTime();
+
+void BM_GraphPageRank500K_7T(benchmark::State& state) {
+  RunLargePageRankBench(state, 7u);
+}
+BENCHMARK(BM_GraphPageRank500K_7T)
+    ->Unit(benchmark::kMillisecond)
+    ->UseRealTime();
+
+void BM_GraphWcc500K_1T(benchmark::State& state) {
+  RunLargeWccBench(state, 1u);
+}
+BENCHMARK(BM_GraphWcc500K_1T)->Unit(benchmark::kMillisecond)->UseRealTime();
+
+void BM_GraphWcc500K_4T(benchmark::State& state) {
+  RunLargeWccBench(state, 4u);
+}
+BENCHMARK(BM_GraphWcc500K_4T)->Unit(benchmark::kMillisecond)->UseRealTime();
+
+void BM_GraphWcc500K_7T(benchmark::State& state) {
+  RunLargeWccBench(state, 7u);
+}
+BENCHMARK(BM_GraphWcc500K_7T)->Unit(benchmark::kMillisecond)->UseRealTime();
 
 }  // namespace
 }  // namespace rocksql
