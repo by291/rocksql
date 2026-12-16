@@ -609,12 +609,19 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
       const ColumnDef& col = tbl->columns[i];
       const PgAttributeMeta meta = BuildPgAttributeMeta(col.type);
 
-      const bool has_def = col.default_expr_sql.has_value();
+      const bool has_def =
+          col.default_expr_sql.has_value() || col.IsGenerated();
       const char* attidentity_str = "";
       if (col.identity == IdentityKind::ALWAYS) {
         attidentity_str = "a";
       } else if (col.identity == IdentityKind::BY_DEFAULT) {
         attidentity_str = "d";
+      }
+      const char* attgenerated_str = "";
+      if (col.generated_kind == GeneratedKind::STORED) {
+        attgenerated_str = "s";
+      } else if (col.generated_kind == GeneratedKind::VIRTUAL) {
+        attgenerated_str = "v";
       }
 
       const std::vector<Value> full_row = {
@@ -632,10 +639,10 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeText(meta.attstorage),
           Value::MakeText(""),  // attcompression
           Value::MakeBool(!col.nullable),
-          Value::MakeBool(has_def),          // atthasdef
-          Value::MakeBool(false),            // atthasmissing
-          Value::MakeText(attidentity_str),  // attidentity
-          Value::MakeText(""),               // attgenerated
+          Value::MakeBool(has_def),           // atthasdef
+          Value::MakeBool(false),             // atthasmissing
+          Value::MakeText(attidentity_str),   // attidentity
+          Value::MakeText(attgenerated_str),  // attgenerated
           Value::MakeBool(false),            // attisdropped
           Value::MakeBool(true),             // attislocal
           Value::MakeInt4(0),                // attinhcount
@@ -730,8 +737,11 @@ std::vector<std::vector<Value>> MaterializePgIndex(
     const int64_t indrelid = PgTableOid(tbl->table_id);
 
     auto emit_index_row = [&](std::span<const uint32_t> col_indices,
-                              std::span<const uint8_t> is_descs, bool is_pk,
-                              bool is_unique, int64_t indexrelid) {
+                              std::span<const uint8_t> is_descs,
+                              std::span<const uint8_t> is_exprs,
+                              const std::optional<std::string>& indexprs_val,
+                              const std::optional<std::string>& indpred_val,
+                              bool is_pk, bool is_unique, int64_t indexrelid) {
       std::string indkey;
       std::string indcoll;
       std::string indclass;
@@ -745,11 +755,19 @@ std::vector<std::vector<Value>> MaterializePgIndex(
           indoption.push_back(' ');
         }
 
-        const uint32_t ci = col_indices[i];
-        indkey += std::to_string(ci + 1);
-        const bool is_text = (ci < tbl->columns.size() &&
-                              tbl->columns[ci].type.id == TypeId::TEXT);
-        indcoll += std::to_string(is_text ? kDefaultCollationOid : int64_t{0});
+        const bool is_expr = (i < is_exprs.size()) && (is_exprs[i] != 0);
+        if (is_expr) {
+          // PostgreSQL convention: `0` in `indkey` marks an expression key.
+          indkey += '0';
+          indcoll += '0';
+        } else {
+          const uint32_t ci = col_indices[i];
+          indkey += std::to_string(ci + 1);
+          const bool is_text = (ci < tbl->columns.size() &&
+                                tbl->columns[ci].type.id == TypeId::TEXT);
+          indcoll +=
+              std::to_string(is_text ? kDefaultCollationOid : int64_t{0});
+        }
         indclass += '0';
         const bool desc = (i < is_descs.size()) ? (is_descs[i] != 0) : false;
         indoption += (desc ? "1" : "0");
@@ -776,29 +794,46 @@ std::vector<std::vector<Value>> MaterializePgIndex(
           Value::MakeText(std::move(indcoll)),
           Value::MakeText(std::move(indclass)),
           Value::MakeText(std::move(indoption)),
-          Value::Null(LogicalType{TypeId::TEXT}),  // indexprs
-          Value::Null(LogicalType{TypeId::TEXT}),  // indpred
+          indexprs_val.has_value() ? Value::MakeText(*indexprs_val)
+                                   : Value::Null(LogicalType{TypeId::TEXT}),
+          indpred_val.has_value() ? Value::MakeText(*indpred_val)
+                                  : Value::Null(LogicalType{TypeId::TEXT}),
       };
       rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
     };
 
     if (HasExplicitPrimaryKey(*tbl)) {
       std::vector<uint8_t> pk_descs(tbl->pk_col_indices.size(), 0);
-      emit_index_row(tbl->pk_col_indices, pk_descs, /*is_pk=*/true,
-                     /*is_unique=*/true, PgPkIndexOid(tbl->table_id));
+      std::vector<uint8_t> pk_exprs(tbl->pk_col_indices.size(), 0);
+      emit_index_row(tbl->pk_col_indices, pk_descs, pk_exprs, std::nullopt,
+                     std::nullopt, /*is_pk=*/true, /*is_unique=*/true,
+                     PgPkIndexOid(tbl->table_id));
     }
 
     for (const IndexCatalogEntry& idx : tbl->indexes) {
       std::vector<uint32_t> cols;
       std::vector<uint8_t> descs;
+      std::vector<uint8_t> exprs;
+      std::string expr_list;
       cols.reserve(idx.key_columns.size());
       descs.reserve(idx.key_columns.size());
+      exprs.reserve(idx.key_columns.size());
       for (const IndexColumnDef& kc : idx.key_columns) {
         cols.push_back(kc.col_idx);
         descs.push_back(kc.is_desc ? 1 : 0);
+        exprs.push_back(kc.is_expression ? 1 : 0);
+        if (kc.is_expression) {
+          if (!expr_list.empty()) {
+            expr_list += ", ";
+          }
+          expr_list += kc.expr_sql;
+        }
       }
-      emit_index_row(cols, descs, /*is_pk=*/false, idx.is_unique,
-                     PgIndexOid(idx.index_id));
+      const std::optional<std::string> indexprs_opt =
+          expr_list.empty() ? std::nullopt
+                            : std::optional<std::string>(std::move(expr_list));
+      emit_index_row(cols, descs, exprs, indexprs_opt, idx.predicate_sql,
+                     /*is_pk=*/false, idx.is_unique, PgIndexOid(idx.index_id));
     }
   }
 
@@ -834,7 +869,9 @@ std::vector<std::vector<Value>> MaterializePgAttrdef(
 
     for (uint32_t i = 0; i < user_cols; ++i) {
       const ColumnDef& col = tbl->columns[i];
-      if (!col.default_expr_sql.has_value()) {
+      const std::optional<std::string>& def_sql =
+          col.IsGenerated() ? col.generated_expr_sql : col.default_expr_sql;
+      if (!def_sql.has_value()) {
         continue;
       }
 
@@ -843,7 +880,7 @@ std::vector<std::vector<Value>> MaterializePgAttrdef(
           Value::MakeInt8(PgAttrdefOid(tbl->table_id, attnum)),
           Value::MakeInt8(rel_oid),
           Value::MakeInt4(static_cast<int32_t>(attnum)),
-          Value::MakeText(*col.default_expr_sql),
+          Value::MakeText(*def_sql),
       };
       rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
     }

@@ -305,46 +305,60 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
         if (pos >= idx.key_columns.size()) {
           return std::nullopt;
         }
-        const uint32_t col_idx = idx.key_columns[pos].col_idx;
-        if (col_idx >= tbl->columns.size()) {
+        const IndexColumnDef& kc = idx.key_columns[pos];
+        if (kc.is_expression) {
+          return kc.expr_sql;
+        }
+        if (kc.col_idx >= tbl->columns.size()) {
           return std::nullopt;
         }
-        return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
+        return QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name);
       }
 
-      // Render `CREATE [UNIQUE ]INDEX ... USING <am> (<cols>) [WITH (...)]`
-      // generically via the AM's descriptor so future access methods require
-      // zero branching in `pg_formatters.cpp`.
+      // Render `CREATE [UNIQUE ]INDEX ... USING <am> (<cols>) [WITH (...)]
+      // [WHERE (<pred>)]` generically via the AM's descriptor so future access
+      // methods require zero branching in `pg_formatters.cpp`.
       const IndexAmDescriptor& am = GetIndexAmDescriptor(idx.access_method);
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
       for (size_t pos = 0; pos < idx.key_columns.size(); ++pos) {
         const IndexColumnDef& kc = idx.key_columns[pos];
-        const std::string col_name =
-            (kc.col_idx < tbl->columns.size())
-                ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
-                : std::string("?");
+        std::string key_text;
+        if (kc.is_expression) {
+          key_text = fmt::format("({})", kc.expr_sql);
+        } else {
+          key_text = (kc.col_idx < tbl->columns.size())
+                         ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
+                         : std::string("?");
+        }
         const std::string suffix = (am.format_key_column_suffix != nullptr)
                                        ? am.format_key_column_suffix(idx, pos)
                                        : std::string{};
         key_parts.push_back(
-            suffix.empty() ? col_name : fmt::format("{} {}", col_name, suffix));
+            suffix.empty() ? key_text : fmt::format("{} {}", key_text, suffix));
       }
 
       const std::string with_clause = (am.format_with_clause != nullptr)
                                           ? am.format_with_clause(idx)
                                           : std::string{};
-      if (!with_clause.empty()) {
-        return fmt::format(
-            "{} {} ON {}.{} USING {} ({}) WITH ({})",
-            idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
-            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, am.sql_name,
-            fmt::join(key_parts, ", "), with_clause);
+      std::string def =
+          with_clause.empty()
+              ? fmt::format("{} {} ON {}.{} USING {} ({})",
+                            idx.is_unique ? "CREATE UNIQUE INDEX"
+                                          : "CREATE INDEX",
+                            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
+                            am.sql_name, fmt::join(key_parts, ", "))
+              : fmt::format("{} {} ON {}.{} USING {} ({}) WITH ({})",
+                            idx.is_unique ? "CREATE UNIQUE INDEX"
+                                          : "CREATE INDEX",
+                            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
+                            am.sql_name, fmt::join(key_parts, ", "),
+                            with_clause);
+
+      if (idx.predicate_sql.has_value()) {
+        def += fmt::format(" WHERE ({})", *idx.predicate_sql);
       }
-      return fmt::format("{} {} ON {}.{} USING {} ({})",
-                         idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
-                         QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-                         am.sql_name, fmt::join(key_parts, ", "));
+      return def;
     }
   }
 

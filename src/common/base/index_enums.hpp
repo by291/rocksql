@@ -119,6 +119,15 @@ enum class IndexAccessMethod : uint8_t {
   GRAPH = 4,
 };
 
+// Generated column storage mode (`GENERATED ALWAYS AS (<expr>) STORED`).
+// `VIRTUAL` is reserved in persistent catalog enums for zero-migration future
+// PostgreSQL 18 virtual generated column support.
+enum class GeneratedKind : uint8_t {
+  NONE = 0,
+  STORED = 1,
+  VIRTUAL = 2,
+};
+
 // -----------------------------------------------------------------------------
 // Full-Text Tokenizer Selector
 // -----------------------------------------------------------------------------

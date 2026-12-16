@@ -139,6 +139,9 @@ message ColumnDefPb {
   repeated DefaultSequenceRefPb default_seq_refs = 11;
   bool has_missing_default = 12;
   StatValuePb missing_default_value = 13;
+  uint32 generated_kind = 14;
+  string generated_expr_sql = 15;
+  repeated uint32 generated_ref_col_ids = 16;
 }
 
 // One named table- or column-level `CHECK (<expr>)` constraint.
@@ -163,11 +166,17 @@ message ForeignKeyConstraintDefPb {
   bool pending_commit_ts_stamp = 9;
 }
 
-// One key column inside a secondary or unique index (`col_idx` indexes into
-// `TableCatalogEntryPb::columns`).
+// One key element inside a secondary or unique index: either a plain base
+// column (`!is_expression`, using `col_idx`) or a computed expression
+// (`is_expression`, using canonical `expr_sql`, `expr_type`, and sorted
+// `referenced_col_ids`).
 message IndexColumnDefPb {
   uint32 col_idx = 1;
   bool is_desc = 2;
+  bool is_expression = 3;
+  string expr_sql = 4;
+  LogicalTypePb expr_type = 5;
+  repeated uint32 referenced_col_ids = 6;
 }
 
 // Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index,
@@ -269,6 +278,10 @@ message IndexCatalogEntryPb {
   Bm25IndexSpecPb bm25_spec = 12;
   TrigramIndexSpecPb trigram_spec = 13;
   GraphIndexSpecPb graph_spec = 14;
+  // Field 15 reserved for Part 2B `GinIndexSpecPb gin_spec`.
+  bool has_predicate = 16;
+  string predicate_sql = 17;
+  repeated uint32 predicate_ref_col_ids = 18;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -469,12 +482,22 @@ message ExtendedStatDataPb {
   repeated MultiColMcvEntryPb mcv = 5;
 }
 
+// Per-index optimizer statistics for expression and partial indexes.
+// `expr_key_stats[i].col_id` stores the 0-based `key_pos` in `key_columns`.
+message IndexStatsPb {
+  uint32 index_id = 1;
+  uint64 indexed_row_count = 2;
+  double indexed_frac = 3;
+  repeated ColumnStatsPb expr_key_stats = 4;
+}
+
 // Complete optimizer statistics snapshot for one table (`cf_sys` `stats:<tid>`).
 message TableStatsPb {
   uint32 table_id = 1;
   uint64 row_count = 2;
   repeated ColumnStatsPb column_stats = 3;
   repeated ExtendedStatDataPb extended_stats = 4;
+  repeated IndexStatsPb index_stats = 5;
 }
 
 // Half-open raw RocksDB logical key interval `[start, end)` pending GC drop.

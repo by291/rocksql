@@ -33,8 +33,9 @@ enum class SqlState {
   DUPLICATE_SCHEMA,              // 42P06: duplicate_schema
   DUPLICATE_TABLE,               // 42P07: duplicate_table
   INVALID_COLUMN_REFERENCE,  // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
-  INVALID_TABLE_DEFINITION,  // 42P16: invalid_table_definition
-  WINDOWING_ERROR,           // 42P20: windowing_error
+  INVALID_TABLE_DEFINITION,   // 42P16: invalid_table_definition
+  INVALID_OBJECT_DEFINITION,  // 42P17: invalid_object_definition
+  WINDOWING_ERROR,            // 42P20: windowing_error
   DUPLICATE_COLUMN,          // 42701: duplicate_column
   AMBIGUOUS_COLUMN,          // 42702: ambiguous_column
   UNDEFINED_COLUMN,          // 42703: undefined_column
@@ -124,6 +125,8 @@ enum class SqlState {
       return "42P10";
     case SqlState::INVALID_TABLE_DEFINITION:
       return "42P16";
+    case SqlState::INVALID_OBJECT_DEFINITION:
+      return "42P17";
     case SqlState::WINDOWING_ERROR:
       return "42P20";
     case SqlState::DUPLICATE_COLUMN:

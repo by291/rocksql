@@ -468,6 +468,16 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       WriteStatValuePb(*col.missing_default_value,
                        c_pb->mutable_missing_default_value());
     }
+
+    if (col.IsGenerated()) {
+      c_pb->set_generated_kind(static_cast<uint32_t>(col.generated_kind));
+      if (col.generated_expr_sql.has_value()) {
+        c_pb->set_generated_expr_sql(*col.generated_expr_sql);
+      }
+      for (uint32_t ref_cid : col.generated_ref_col_ids) {
+        c_pb->add_generated_ref_col_ids(ref_cid);
+      }
+    }
   }
 
   for (uint32_t pk_idx : entry.pk_col_indices) {
@@ -606,6 +616,22 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
       kc_pb->set_col_idx(kc.col_idx);
       kc_pb->set_is_desc(kc.is_desc);
+      if (kc.is_expression) {
+        kc_pb->set_is_expression(true);
+        kc_pb->set_expr_sql(kc.expr_sql);
+        WriteLogicalTypePb(kc.expr_type, kc_pb->mutable_expr_type());
+        for (uint32_t ref_cid : kc.referenced_col_ids) {
+          kc_pb->add_referenced_col_ids(ref_cid);
+        }
+      }
+    }
+
+    if (idx.predicate_sql.has_value()) {
+      i_pb->set_has_predicate(true);
+      i_pb->set_predicate_sql(*idx.predicate_sql);
+      for (uint32_t ref_cid : idx.predicate_ref_col_ids) {
+        i_pb->add_predicate_ref_col_ids(ref_cid);
+      }
     }
   }
 
@@ -854,6 +880,25 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
         return mv_res.status();
       }
       col.missing_default_value = std::move(mv_res).value();
+    }
+
+    if (c_pb.generated_kind() > static_cast<uint32_t>(GeneratedKind::VIRTUAL)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid generated_kind in Protobuf column metadata");
+    }
+    col.generated_kind = static_cast<GeneratedKind>(c_pb.generated_kind());
+    if (col.IsGenerated()) {
+      if (c_pb.generated_expr_sql().empty() ||
+          col.default_expr_sql.has_value() ||
+          col.identity != IdentityKind::NONE) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid generated column metadata in Protobuf");
+      }
+      col.generated_expr_sql = c_pb.generated_expr_sql();
+      col.generated_ref_col_ids.assign(c_pb.generated_ref_col_ids().begin(),
+                                       c_pb.generated_ref_col_ids().end());
     }
 
     max_col_id = std::max(max_col_id, col.col_id);
@@ -1132,15 +1177,64 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
     std::unordered_set<uint32_t> seen_cols;
     for (const pb::IndexColumnDefPb& kc_pb : i_pb.key_columns()) {
-      if (kc_pb.col_idx() >= entry.columns.size() ||
-          IsHiddenRowIdColumn(entry, kc_pb.col_idx()) ||
-          !seen_cols.insert(kc_pb.col_idx()).second) {
+      IndexColumnDef kc;
+      kc.is_desc = kc_pb.is_desc();
+      if (kc_pb.is_expression()) {
+        if (kc_pb.expr_sql().empty() || !kc_pb.has_expr_type()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed expression key_column in Protobuf index "
+              "metadata");
+        }
+        auto expr_type_res = ReadLogicalTypePb(kc_pb.expr_type());
+        if (!expr_type_res.ok()) {
+          return expr_type_res.status();
+        }
+        kc.is_expression = true;
+        kc.expr_sql = kc_pb.expr_sql();
+        kc.expr_type = std::move(expr_type_res).value();
+        kc.referenced_col_ids.reserve(
+            static_cast<size_t>(kc_pb.referenced_col_ids_size()));
+        for (uint32_t ref_cid : kc_pb.referenced_col_ids()) {
+          if (!seen_col_ids.contains(ref_cid)) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: expression key references unknown col_id in "
+                "Protobuf index metadata");
+          }
+          kc.referenced_col_ids.push_back(ref_cid);
+        }
+      } else {
+        if (kc_pb.col_idx() >= entry.columns.size() ||
+            IsHiddenRowIdColumn(entry, kc_pb.col_idx()) ||
+            !seen_cols.insert(kc_pb.col_idx()).second) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid key_column in Protobuf index metadata");
+        }
+        kc.col_idx = kc_pb.col_idx();
+      }
+      idx.key_columns.push_back(std::move(kc));
+    }
+
+    if (i_pb.has_predicate()) {
+      if (i_pb.predicate_sql().empty()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: invalid key_column in Protobuf index metadata");
+            "Catalog: empty predicate_sql when has_predicate is set");
       }
-      idx.key_columns.push_back(
-          IndexColumnDef{kc_pb.col_idx(), kc_pb.is_desc()});
+      idx.predicate_sql = i_pb.predicate_sql();
+      idx.predicate_ref_col_ids.reserve(
+          static_cast<size_t>(i_pb.predicate_ref_col_ids_size()));
+      for (uint32_t ref_cid : i_pb.predicate_ref_col_ids()) {
+        if (!seen_col_ids.contains(ref_cid)) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: partial index predicate references unknown col_id in "
+              "Protobuf index metadata");
+        }
+        idx.predicate_ref_col_ids.push_back(ref_cid);
+      }
     }
     entry.indexes.push_back(std::move(idx));
   }
@@ -1332,6 +1426,213 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
 // Optimizer TableStats Validation & Binary Protobuf Serialization
 // =============================================================================
 
+namespace {
+
+// Validates and normalizes one `ColumnStats` payload against `col` (shared
+// between base-table `column_stats` and expression-index `expr_key_stats`).
+Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
+                                             const ColumnDef& col,
+                                             ColumnStats* out_clean) {
+  if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
+      cs.null_frac > 1.0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: invalid null_frac in ColumnStats");
+  }
+  if (cs.avg_width < 0 || cs.avg_width > kMaxColumnAvgWidthBytes) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: out-of-range avg_width in ColumnStats");
+  }
+
+  ColumnStats clean_cs = cs;
+  if (Status st = ValidateStatBoundaryValue(col, "min_val", &clean_cs.min_val);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = ValidateStatBoundaryValue(col, "max_val", &clean_cs.max_val);
+      !st.ok()) {
+    return st;
+  }
+
+  if (clean_cs.mcv.size() > kMaxMcvEntries) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: mcv size exceeds kMaxMcvEntries for column '" + col.name +
+            "'");
+  }
+
+  const double non_null_budget = std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
+  if (!clean_cs.mcv.empty() && non_null_budget <= 0.0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: non-empty mcv with null_frac == 1.0 for column '" + col.name +
+            "'");
+  }
+
+  std::unordered_set<std::string> seen_mcv_keys;
+  seen_mcv_keys.reserve(clean_cs.mcv.size());
+  std::vector<std::pair<McvEntry, std::string>> keyed_mcv;
+  keyed_mcv.reserve(clean_cs.mcv.size());
+  double mcv_freq_sum = 0.0;
+  std::string enc_key;
+
+  for (const McvEntry& entry : clean_cs.mcv) {
+    if (Status st = ValidateStatNonNullValueType(col, "mcv", entry.value);
+        !st.ok()) {
+      return st;
+    }
+    if (!std::isfinite(entry.freq) || entry.freq <= 0.0 || entry.freq > 1.0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: invalid mcv frequency for column '" +
+                               col.name + "'");
+    }
+
+    enc_key.clear();
+    KeyCodec::EncodeValueAsc(entry.value, &enc_key);
+    if (!seen_mcv_keys.insert(enc_key).second) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: duplicate canonical mcv value for column '" +
+                               col.name + "'");
+    }
+    mcv_freq_sum += entry.freq;
+    keyed_mcv.emplace_back(entry, enc_key);
+  }
+
+  if (mcv_freq_sum > non_null_budget + 1e-6) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: mcv frequencies exceed non-null fraction for column '" +
+            col.name + "'");
+  }
+
+  std::sort(keyed_mcv.begin(), keyed_mcv.end(),
+            [](const auto& a, const auto& b) {
+              if (a.first.freq != b.first.freq) {
+                return a.first.freq > b.first.freq;
+              }
+              return a.second < b.second;
+            });
+  clean_cs.mcv.clear();
+  clean_cs.mcv.reserve(keyed_mcv.size());
+  for (auto& [entry, key] : keyed_mcv) {
+    (void)key;
+    clean_cs.mcv.push_back(std::move(entry));
+  }
+
+  if (mcv_freq_sum > non_null_budget && mcv_freq_sum > 0.0) {
+    const double scale = non_null_budget / mcv_freq_sum;
+    for (McvEntry& entry : clean_cs.mcv) {
+      entry.freq *= scale;
+    }
+  }
+
+  if (!clean_cs.histogram_bounds.empty()) {
+    if (clean_cs.histogram_bounds.size() < 2 ||
+        clean_cs.histogram_bounds.size() > kMaxHistogramBuckets + 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid histogram_bounds size for column '" + col.name +
+              "'");
+    }
+
+    std::string prev_key;
+    for (size_t i = 0; i < clean_cs.histogram_bounds.size(); ++i) {
+      if (Status st = ValidateStatNonNullValueType(
+              col, "histogram_bounds", clean_cs.histogram_bounds[i]);
+          !st.ok()) {
+        return st;
+      }
+      enc_key.clear();
+      KeyCodec::EncodeValueAsc(clean_cs.histogram_bounds[i], &enc_key);
+      if (i > 0 && enc_key < prev_key) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: histogram_bounds not sorted in ascending canonical "
+            "order for column '" +
+                col.name + "'");
+      }
+      prev_key = enc_key;
+    }
+  }
+
+  *out_clean = std::move(clean_cs);
+  return Status::Ok();
+}
+
+void WriteColumnStatsPb(const ColumnStats& cs, pb::ColumnStatsPb* cs_pb) {
+  cs_pb->set_col_id(cs.col_id);
+  cs_pb->set_null_frac(cs.null_frac);
+  cs_pb->set_ndv(cs.ndv);
+  if (cs.min_val.has_value() && !cs.min_val->IsNull()) {
+    WriteStatValuePb(*cs.min_val, cs_pb->mutable_min_val());
+  }
+  if (cs.max_val.has_value() && !cs.max_val->IsNull()) {
+    WriteStatValuePb(*cs.max_val, cs_pb->mutable_max_val());
+  }
+  for (const McvEntry& m : cs.mcv) {
+    pb::McvEntryPb* m_pb = cs_pb->add_mcv();
+    WriteStatValuePb(m.value, m_pb->mutable_value());
+    m_pb->set_freq(m.freq);
+  }
+  for (const Value& b : cs.histogram_bounds) {
+    WriteStatValuePb(b, cs_pb->add_histogram_bounds());
+  }
+  cs_pb->set_avg_width(cs.avg_width);
+}
+
+Result<ColumnStats> ReadColumnStatsPb(const pb::ColumnStatsPb& cs_pb,
+                                      const ColumnDef& col) {
+  ColumnStats cs;
+  cs.col_id = cs_pb.col_id();
+  cs.null_frac = cs_pb.null_frac();
+  cs.ndv = cs_pb.ndv();
+  cs.avg_width = cs_pb.avg_width();
+
+  if (cs_pb.has_min_val()) {
+    auto v = ReadStatValuePb(cs_pb.min_val(), col, "min_val",
+                             /*allow_null=*/false);
+    if (!v.ok()) {
+      return v.status();
+    }
+    cs.min_val = std::move(v).value();
+  }
+  if (cs_pb.has_max_val()) {
+    auto v = ReadStatValuePb(cs_pb.max_val(), col, "max_val",
+                             /*allow_null=*/false);
+    if (!v.ok()) {
+      return v.status();
+    }
+    cs.max_val = std::move(v).value();
+  }
+
+  cs.mcv.reserve(static_cast<size_t>(cs_pb.mcv_size()));
+  for (const pb::McvEntryPb& m_pb : cs_pb.mcv()) {
+    if (!m_pb.has_value()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: missing value in Protobuf MCV entry");
+    }
+    auto v = ReadStatValuePb(m_pb.value(), col, "mcv", /*allow_null=*/false);
+    if (!v.ok()) {
+      return v.status();
+    }
+    cs.mcv.push_back(McvEntry{std::move(v).value(), m_pb.freq()});
+  }
+
+  cs.histogram_bounds.reserve(
+      static_cast<size_t>(cs_pb.histogram_bounds_size()));
+  for (const pb::StatValuePb& b_pb : cs_pb.histogram_bounds()) {
+    auto v = ReadStatValuePb(b_pb, col, "histogram_bounds",
+                             /*allow_null=*/false);
+    if (!v.ok()) {
+      return v.status();
+    }
+    cs.histogram_bounds.push_back(std::move(v).value());
+  }
+
+  return cs;
+}
+
+}  // namespace
+
 Status ValidateAndNormalizeTableStats(const TableStats& stats,
                                       const TableCatalogEntry& table,
                                       TableStats* out_normalized) {
@@ -1356,129 +1657,11 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
                            "Catalog: duplicate col_id " +
                                std::to_string(cs.col_id) + " in TableStats");
     }
-    if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
-        cs.null_frac > 1.0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: invalid null_frac in ColumnStats");
-    }
-    if (cs.avg_width < 0 || cs.avg_width > kMaxColumnAvgWidthBytes) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: out-of-range avg_width in ColumnStats");
-    }
 
-    ColumnStats clean_cs = cs;
-    if (Status st =
-            ValidateStatBoundaryValue(*col, "min_val", &clean_cs.min_val);
+    ColumnStats clean_cs;
+    if (Status st = ValidateAndNormalizeSingleColumnStats(cs, *col, &clean_cs);
         !st.ok()) {
       return st;
-    }
-    if (Status st =
-            ValidateStatBoundaryValue(*col, "max_val", &clean_cs.max_val);
-        !st.ok()) {
-      return st;
-    }
-
-    if (clean_cs.mcv.size() > kMaxMcvEntries) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: mcv size exceeds kMaxMcvEntries for column '" + col->name +
-              "'");
-    }
-
-    const double non_null_budget =
-        std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
-    if (!clean_cs.mcv.empty() && non_null_budget <= 0.0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: non-empty mcv with null_frac == 1.0 for column '" +
-              col->name + "'");
-    }
-
-    std::unordered_set<std::string> seen_mcv_keys;
-    seen_mcv_keys.reserve(clean_cs.mcv.size());
-    std::vector<std::pair<McvEntry, std::string>> keyed_mcv;
-    keyed_mcv.reserve(clean_cs.mcv.size());
-    double mcv_freq_sum = 0.0;
-    std::string enc_key;
-
-    for (const McvEntry& entry : clean_cs.mcv) {
-      if (Status st = ValidateStatNonNullValueType(*col, "mcv", entry.value);
-          !st.ok()) {
-        return st;
-      }
-      if (!std::isfinite(entry.freq) || entry.freq <= 0.0 || entry.freq > 1.0) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: invalid mcv frequency for column '" + col->name + "'");
-      }
-
-      enc_key.clear();
-      KeyCodec::EncodeValueAsc(entry.value, &enc_key);
-      if (!seen_mcv_keys.insert(enc_key).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: duplicate canonical mcv value for column '" + col->name +
-                "'");
-      }
-      mcv_freq_sum += entry.freq;
-      keyed_mcv.emplace_back(entry, enc_key);
-    }
-
-    if (mcv_freq_sum > non_null_budget + 1e-6) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: mcv frequencies exceed non-null fraction for column '" +
-              col->name + "'");
-    }
-
-    std::sort(keyed_mcv.begin(), keyed_mcv.end(),
-              [](const auto& a, const auto& b) {
-                if (a.first.freq != b.first.freq) {
-                  return a.first.freq > b.first.freq;
-                }
-                return a.second < b.second;
-              });
-    clean_cs.mcv.clear();
-    clean_cs.mcv.reserve(keyed_mcv.size());
-    for (auto& [entry, key] : keyed_mcv) {
-      (void)key;
-      clean_cs.mcv.push_back(std::move(entry));
-    }
-
-    if (mcv_freq_sum > non_null_budget && mcv_freq_sum > 0.0) {
-      const double scale = non_null_budget / mcv_freq_sum;
-      for (McvEntry& entry : clean_cs.mcv) {
-        entry.freq *= scale;
-      }
-    }
-
-    if (!clean_cs.histogram_bounds.empty()) {
-      if (clean_cs.histogram_bounds.size() < 2 ||
-          clean_cs.histogram_bounds.size() > kMaxHistogramBuckets + 1) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: invalid histogram_bounds size for column '" + col->name +
-                "'");
-      }
-
-      std::string prev_key;
-      for (size_t i = 0; i < clean_cs.histogram_bounds.size(); ++i) {
-        if (Status st = ValidateStatNonNullValueType(
-                *col, "histogram_bounds", clean_cs.histogram_bounds[i]);
-            !st.ok()) {
-          return st;
-        }
-        enc_key.clear();
-        KeyCodec::EncodeValueAsc(clean_cs.histogram_bounds[i], &enc_key);
-        if (i > 0 && enc_key < prev_key) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: histogram_bounds not sorted in ascending canonical "
-              "order for column '" +
-                  col->name + "'");
-        }
-        prev_key = enc_key;
-      }
     }
 
     normalized.column_stats.push_back(std::move(clean_cs));
@@ -1608,6 +1791,65 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     normalized.extended_stats.push_back(std::move(clean_ext));
   }
 
+  // Validate and normalize optional per-index statistics (`index_stats`) for
+  // expression and partial indexes. Silently skip orphaned entries whose index
+  // was dropped since the last `ANALYZE`.
+  std::unordered_map<uint32_t, const IndexCatalogEntry*> live_indexes;
+  live_indexes.reserve(table.indexes.size());
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    live_indexes.emplace(idx.index_id, &idx);
+  }
+
+  std::unordered_set<uint32_t> seen_idx_stat_ids;
+  for (const IndexStats& is : stats.index_stats) {
+    const auto idx_it = live_indexes.find(is.index_id);
+    if (idx_it == live_indexes.end()) {
+      continue;
+    }
+    if (!seen_idx_stat_ids.insert(is.index_id).second) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: duplicate index_id in TableStats");
+    }
+    if (!std::isfinite(is.indexed_frac) || is.indexed_frac < 0.0 ||
+        is.indexed_frac > 1.0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: invalid indexed_frac in IndexStats");
+    }
+
+    const IndexCatalogEntry& live_idx = *idx_it->second;
+    IndexStats clean_is;
+    clean_is.index_id = is.index_id;
+    clean_is.indexed_row_count = is.indexed_row_count;
+    clean_is.indexed_frac = is.indexed_frac;
+
+    std::unordered_set<uint32_t> seen_key_pos;
+    for (const ColumnStats& ecs : is.expr_key_stats) {
+      const uint32_t key_pos = ecs.col_id;
+      if (key_pos >= live_idx.key_columns.size() ||
+          !live_idx.key_columns[key_pos].is_expression) {
+        continue;
+      }
+      if (!seen_key_pos.insert(key_pos).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: duplicate expression key_pos in IndexStats");
+      }
+
+      ColumnDef synth_col(key_pos, live_idx.index_name,
+                          live_idx.key_columns[key_pos].expr_type,
+                          /*is_nullable=*/true);
+      ColumnStats clean_ecs;
+      if (Status st =
+              ValidateAndNormalizeSingleColumnStats(ecs, synth_col, &clean_ecs);
+          !st.ok()) {
+        return st;
+      }
+      clean_is.expr_key_stats.push_back(std::move(clean_ecs));
+    }
+
+    normalized.index_stats.push_back(std::move(clean_is));
+  }
+
   // Populate pre-encoded canonical summary keys and the O(1) column-id index
   // once so every downstream consumer reads immutable caches with zero work.
   normalized.BuildEncodedCaches();
@@ -1622,25 +1864,7 @@ Result<std::string> SerializeTableStatsProto(const TableStats& stats) {
   doc.set_row_count(stats.row_count);
 
   for (const ColumnStats& cs : stats.column_stats) {
-    pb::ColumnStatsPb* cs_pb = doc.add_column_stats();
-    cs_pb->set_col_id(cs.col_id);
-    cs_pb->set_null_frac(cs.null_frac);
-    cs_pb->set_ndv(cs.ndv);
-    if (cs.min_val.has_value() && !cs.min_val->IsNull()) {
-      WriteStatValuePb(*cs.min_val, cs_pb->mutable_min_val());
-    }
-    if (cs.max_val.has_value() && !cs.max_val->IsNull()) {
-      WriteStatValuePb(*cs.max_val, cs_pb->mutable_max_val());
-    }
-    for (const McvEntry& m : cs.mcv) {
-      pb::McvEntryPb* m_pb = cs_pb->add_mcv();
-      WriteStatValuePb(m.value, m_pb->mutable_value());
-      m_pb->set_freq(m.freq);
-    }
-    for (const Value& b : cs.histogram_bounds) {
-      WriteStatValuePb(b, cs_pb->add_histogram_bounds());
-    }
-    cs_pb->set_avg_width(cs.avg_width);
+    WriteColumnStatsPb(cs, doc.add_column_stats());
   }
 
   for (const ExtendedStatData& ext : stats.extended_stats) {
@@ -1671,6 +1895,16 @@ Result<std::string> SerializeTableStatsProto(const TableStats& stats) {
       }
       m_pb->set_freq(m.freq);
       m_pb->set_base_freq(m.base_freq);
+    }
+  }
+
+  for (const IndexStats& is : stats.index_stats) {
+    pb::IndexStatsPb* is_pb = doc.add_index_stats();
+    is_pb->set_index_id(is.index_id);
+    is_pb->set_indexed_row_count(is.indexed_row_count);
+    is_pb->set_indexed_frac(is.indexed_frac);
+    for (const ColumnStats& ecs : is.expr_key_stats) {
+      WriteColumnStatsPb(ecs, is_pb->add_expr_key_stats());
     }
   }
 
@@ -1708,54 +1942,11 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
                                std::to_string(cs_pb.col_id()));
     }
 
-    ColumnStats cs;
-    cs.col_id = cs_pb.col_id();
-    cs.null_frac = cs_pb.null_frac();
-    cs.ndv = cs_pb.ndv();
-    cs.avg_width = cs_pb.avg_width();
-
-    if (cs_pb.has_min_val()) {
-      auto v = ReadStatValuePb(cs_pb.min_val(), *col, "min_val",
-                               /*allow_null=*/false);
-      if (!v.ok()) {
-        return v.status();
-      }
-      cs.min_val = std::move(v).value();
+    auto cs_res = ReadColumnStatsPb(cs_pb, *col);
+    if (!cs_res.ok()) {
+      return cs_res.status();
     }
-    if (cs_pb.has_max_val()) {
-      auto v = ReadStatValuePb(cs_pb.max_val(), *col, "max_val",
-                               /*allow_null=*/false);
-      if (!v.ok()) {
-        return v.status();
-      }
-      cs.max_val = std::move(v).value();
-    }
-
-    cs.mcv.reserve(static_cast<size_t>(cs_pb.mcv_size()));
-    for (const pb::McvEntryPb& m_pb : cs_pb.mcv()) {
-      if (!m_pb.has_value()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Catalog: missing value in Protobuf MCV entry");
-      }
-      auto v = ReadStatValuePb(m_pb.value(), *col, "mcv", /*allow_null=*/false);
-      if (!v.ok()) {
-        return v.status();
-      }
-      cs.mcv.push_back(McvEntry{std::move(v).value(), m_pb.freq()});
-    }
-
-    cs.histogram_bounds.reserve(
-        static_cast<size_t>(cs_pb.histogram_bounds_size()));
-    for (const pb::StatValuePb& b_pb : cs_pb.histogram_bounds()) {
-      auto v = ReadStatValuePb(b_pb, *col, "histogram_bounds",
-                               /*allow_null=*/false);
-      if (!v.ok()) {
-        return v.status();
-      }
-      cs.histogram_bounds.push_back(std::move(v).value());
-    }
-
-    raw_stats.column_stats.push_back(std::move(cs));
+    raw_stats.column_stats.push_back(std::move(cs_res).value());
   }
 
   raw_stats.extended_stats.reserve(
@@ -1817,6 +2008,46 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
     }
 
     raw_stats.extended_stats.push_back(std::move(ext));
+  }
+
+  raw_stats.index_stats.reserve(static_cast<size_t>(doc.index_stats_size()));
+  for (const pb::IndexStatsPb& is_pb : doc.index_stats()) {
+    const IndexCatalogEntry* live_idx = nullptr;
+    for (const IndexCatalogEntry& idx : table.indexes) {
+      if (idx.index_id == is_pb.index_id()) {
+        live_idx = &idx;
+        break;
+      }
+    }
+    if (live_idx == nullptr) {
+      continue;
+    }
+
+    IndexStats is;
+    is.index_id = is_pb.index_id();
+    is.indexed_row_count = is_pb.indexed_row_count();
+    is.indexed_frac = is_pb.indexed_frac();
+    is.expr_key_stats.reserve(
+        static_cast<size_t>(is_pb.expr_key_stats_size()));
+
+    for (const pb::ColumnStatsPb& cs_pb : is_pb.expr_key_stats()) {
+      const uint32_t key_pos = cs_pb.col_id();
+      if (key_pos >= live_idx->key_columns.size() ||
+          !live_idx->key_columns[key_pos].is_expression) {
+        continue;
+      }
+
+      ColumnDef synth_col(key_pos, live_idx->index_name,
+                          live_idx->key_columns[key_pos].expr_type,
+                          /*is_nullable=*/true);
+      auto cs_res = ReadColumnStatsPb(cs_pb, synth_col);
+      if (!cs_res.ok()) {
+        return cs_res.status();
+      }
+      is.expr_key_stats.push_back(std::move(cs_res).value());
+    }
+
+    raw_stats.index_stats.push_back(std::move(is));
   }
 
   TableStats normalized;

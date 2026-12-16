@@ -474,7 +474,10 @@ add_library(rocksql_frontend STATIC
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
+  src/binder/expr_canonicalizer.cpp
+  src/binder/expr_immutability.cpp
   src/binder/parsed_expr_cache.cpp
+  src/binder/predicate_implication.cpp
   # optimizer
   src/optimizer/logical_planner.cpp
   src/optimizer/optimizer.cpp
@@ -636,6 +639,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_fk_overlay_test.cpp
     tests/unit/schema_view_overlay_test.cpp
     tests/unit/jsonb_patch_test.cpp
+    tests/unit/index_metadata_codec_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE
@@ -716,6 +720,7 @@ if(BUILD_TESTING)
     tests/unit/stats_cost_test.cpp
     tests/unit/streaming_pipeline_test.cpp
     tests/unit/window_parser_props_test.cpp
+    tests/unit/expr_immutability_and_implication_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

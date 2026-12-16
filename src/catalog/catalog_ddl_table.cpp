@@ -103,6 +103,9 @@ namespace {
         src.identity_seq_id,
     };
     col_def.default_seq_refs = src.default_seq_refs;
+    col_def.generated_kind = src.generated_kind;
+    col_def.generated_expr_sql = src.generated_expr_sql;
+    col_def.generated_ref_col_ids = src.generated_ref_col_ids;
     entry.columns.push_back(std::move(col_def));
 
     const auto [it, inserted] =

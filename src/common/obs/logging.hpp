@@ -154,6 +154,7 @@ struct ComponentLevelOverride {
     case SqlState::DUPLICATE_TABLE:
     case SqlState::INVALID_COLUMN_REFERENCE:
     case SqlState::INVALID_TABLE_DEFINITION:
+    case SqlState::INVALID_OBJECT_DEFINITION:
     case SqlState::WINDOWING_ERROR:
     case SqlState::DUPLICATE_COLUMN:
     case SqlState::AMBIGUOUS_COLUMN:

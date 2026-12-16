@@ -24,6 +24,7 @@
 // constructors.
 // =============================================================================
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -99,6 +100,23 @@ struct ColumnDef {
   // cleared whenever a full-table rewrite brings all rows to the latest
   // `schema_version`.
   std::optional<Value> missing_default_value;
+
+  // Generated column definition (`GENERATED ALWAYS AS (<expr>) STORED`).
+  // Mutually exclusive with `default_expr_sql` and `identity != NONE`.
+  // `generated_ref_col_ids` stores sorted, deduplicated base column `col_id`s
+  // referenced by `generated_expr_sql` for `UPDATE` dirty propagation and
+  // `ALTER TABLE DROP COLUMN` dependency checks.
+  GeneratedKind generated_kind = GeneratedKind::NONE;
+  std::optional<std::string> generated_expr_sql;
+  std::vector<uint32_t> generated_ref_col_ids;
+
+  [[nodiscard]] bool IsGenerated() const noexcept {
+    return generated_kind != GeneratedKind::NONE;
+  }
+
+  [[nodiscard]] bool IsGeneratedStored() const noexcept {
+    return generated_kind == GeneratedKind::STORED;
+  }
 
   ColumnDef() = default;
   ColumnDef(uint32_t id, std::string col_name, LogicalType col_type,
@@ -229,10 +247,34 @@ struct TableOverlayMutationFlags {
   bool prebuilt_columnar_replica_activated = false;
 };
 
-// Describes one key column inside an index's ordered key definition.
+struct TableCatalogEntry;
+
+// Describes one key element inside an index's ordered key definition.
+// Either references a plain base-table column (`!is_expression`, using
+// `col_idx`) or evaluates an immutable SQL expression (`is_expression`, using
+// canonical `expr_sql`, resolved `expr_type`, and sorted `referenced_col_ids`).
 struct IndexColumnDef {
   uint32_t col_idx = 0;
   bool is_desc = false;
+
+  // Expression-key metadata (populated strictly when `is_expression == true`).
+  bool is_expression = false;
+  std::string expr_sql;
+  LogicalType expr_type{TypeId::SQL_NULL};
+  std::vector<uint32_t> referenced_col_ids;
+
+  IndexColumnDef() = default;
+  IndexColumnDef(uint32_t idx, bool desc) noexcept
+      : col_idx(idx), is_desc(desc) {}
+
+  [[nodiscard]] bool IsPlainColumn() const noexcept { return !is_expression; }
+  [[nodiscard]] bool IsExpression() const noexcept { return is_expression; }
+
+  // Returns the encoded key's resolved `LogicalType` (either `expr_type` for
+  // expression keys or `tbl.columns[col_idx].type` for plain column keys).
+  // Defined inline immediately after `TableCatalogEntry`.
+  [[nodiscard]] const LogicalType& KeyType(
+      const TableCatalogEntry& tbl) const noexcept;
 
   bool operator==(const IndexColumnDef&) const = default;
 };
@@ -307,6 +349,13 @@ struct IndexCatalogEntry {
   uint64_t sidecar_artifact_id = 0;
   std::shared_ptr<const IndexAmSpec> am_spec;
 
+  // Optional partial-index `WHERE <predicate>` clause (canonical SQL text +
+  // sorted deduplicated base column `col_id`s referenced by the predicate).
+  // Rows for which the predicate evaluates to FALSE or NULL are omitted from
+  // the index (and excluded from partial UNIQUE enforcement).
+  std::optional<std::string> predicate_sql;
+  std::vector<uint32_t> predicate_ref_col_ids;
+
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
                     std::string name, bool unique,
@@ -377,6 +426,40 @@ struct IndexCatalogEntry {
     return SidecarKindOpt().has_value();
   }
 
+  // Returns true for synchronous transactional `cf_index` access methods
+  // (`BTREE`, and `GIN` in Part 2B) maintained inline inside DML/DDL txns.
+  [[nodiscard]] bool IsInlineIndex() const noexcept {
+    return !IsSidecarIndex();
+  }
+
+  // Returns true iff at least one key element is a computed SQL expression.
+  [[nodiscard]] bool HasExpressions() const noexcept {
+    for (const IndexColumnDef& kc : key_columns) {
+      if (kc.is_expression) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Returns true iff this index has a partial-index `WHERE` predicate.
+  [[nodiscard]] bool HasPredicate() const noexcept {
+    return predicate_sql.has_value();
+  }
+
+  // Returns true iff this is a full-table, plain-column B-Tree index eligible
+  // for legacy single-table invariants (`UniqueKey`, `PointPlan`, `INLJ`,
+  // `OrderedAgg`, FK parent/child probing, and columnar fast-path encoding).
+  [[nodiscard]] bool IsPlainBtree() const noexcept {
+    return IsBtree() && !HasExpressions() && !HasPredicate();
+  }
+
+  // Returns the sorted, deduplicated union of all base column `col_id`s
+  // referenced by plain key columns, expression keys, and partial predicate.
+  // Defined inline immediately after `TableCatalogEntry`.
+  [[nodiscard]] std::vector<uint32_t> AllReferencedColumnIds(
+      const TableCatalogEntry& tbl) const;
+
   [[nodiscard]] uint64_t SidecarArtifactId() const noexcept {
     return sidecar_artifact_id;
   }
@@ -399,7 +482,9 @@ struct IndexCatalogEntry {
            is_constraint == other.is_constraint &&
            pending_commit_ts_stamp == other.pending_commit_ts_stamp &&
            access_method == other.access_method &&
-           sidecar_artifact_id == other.sidecar_artifact_id && specs_equal;
+           sidecar_artifact_id == other.sidecar_artifact_id &&
+           predicate_sql == other.predicate_sql &&
+           predicate_ref_col_ids == other.predicate_ref_col_ids && specs_equal;
   }
 };
 
@@ -838,6 +923,39 @@ struct TableCatalogEntry {
   }
 };
 
+// Inline definitions of `IndexColumnDef::KeyType` and
+// `IndexCatalogEntry::AllReferencedColumnIds` now that `TableCatalogEntry` is
+// complete.
+inline const LogicalType& IndexColumnDef::KeyType(
+    const TableCatalogEntry& tbl) const noexcept {
+  if (is_expression) {
+    return expr_type;
+  }
+  return tbl.columns[col_idx].type;
+}
+
+inline std::vector<uint32_t> IndexCatalogEntry::AllReferencedColumnIds(
+    const TableCatalogEntry& tbl) const {
+  std::vector<uint32_t> ids;
+  ids.reserve(key_columns.size() + predicate_ref_col_ids.size());
+
+  for (const IndexColumnDef& kc : key_columns) {
+    if (kc.is_expression) {
+      ids.insert(ids.end(), kc.referenced_col_ids.begin(),
+                 kc.referenced_col_ids.end());
+    } else if (kc.col_idx < tbl.columns.size()) {
+      ids.push_back(tbl.columns[kc.col_idx].col_id);
+    }
+  }
+
+  ids.insert(ids.end(), predicate_ref_col_ids.begin(),
+             predicate_ref_col_ids.end());
+
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
 // Input parameters for `Catalog::CreateTable`.
 struct CreateTableRequest {
   std::string schema_name = "public";
@@ -893,6 +1011,21 @@ struct CreateIndexRequest {
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
   uint64_t sidecar_artifact_id = 0;
   std::shared_ptr<const IndexAmSpec> am_spec;
+  std::optional<std::string> predicate_sql;
+  std::vector<uint32_t> predicate_ref_col_ids;
+
+  [[nodiscard]] bool HasExpressions() const noexcept {
+    for (const IndexColumnDef& kc : key_columns) {
+      if (kc.is_expression) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool HasPredicate() const noexcept {
+    return predicate_sql.has_value();
+  }
 
   template <typename T>
   [[nodiscard]] const T* SpecAs() const noexcept {
@@ -1056,26 +1189,62 @@ struct ExtendedStatData {
   bool operator==(const ExtendedStatData&) const = default;
 };
 
+// Per-index optimizer statistics collected by `ANALYZE` for expression and
+// partial indexes, persisted alongside `ColumnStats` in `cf_sys["stats:<tid>"]`.
+//
+// Each entry in `expr_key_stats` reuses `ColumnStats` (MCV, equi-depth
+// histogram, NDV, null_frac, avg_width, and pre-encoded byte caches), storing
+// the 0-based `key_pos` inside `IndexCatalogEntry::key_columns` in `col_id`.
+struct IndexStats {
+  uint32_t index_id = 0;
+  uint64_t indexed_row_count = 0;
+  double indexed_frac = 1.0;
+  std::vector<ColumnStats> expr_key_stats;
+
+  void BuildEncodedCaches() {
+    for (ColumnStats& cs : expr_key_stats) {
+      cs.BuildEncodedCaches();
+    }
+  }
+
+  [[nodiscard]] const ColumnStats* FindExprKeyStats(
+      uint32_t key_pos) const noexcept {
+    for (const ColumnStats& cs : expr_key_stats) {
+      if (cs.col_id == key_pos) {
+        return &cs;
+      }
+    }
+    return nullptr;
+  }
+
+  bool operator==(const IndexStats&) const = default;
+};
+
 // Persistent table- and column-level optimizer statistics for one relation.
 struct TableStats {
   uint32_t table_id = 0;
   uint64_t row_count = 0;
   std::vector<ColumnStats> column_stats;
   std::vector<ExtendedStatData> extended_stats;
+  std::vector<IndexStats> index_stats;
 
   // Non-persisted O(1) lookup index mapping `ColumnStats::col_id -> index in
   // column_stats`. Populated by `BuildEncodedCaches()` and excluded from
   // `operator==`.
   ankerl::unordered_dense::map<uint32_t, size_t> col_id_to_idx;
 
-  // Populates `col_id_to_idx` and every column's pre-encoded canonical key
-  // caches deterministically.
+  // Populates `col_id_to_idx` and every column's / expression-key's pre-encoded
+  // canonical key caches deterministically.
   void BuildEncodedCaches() {
     col_id_to_idx.clear();
     col_id_to_idx.reserve(column_stats.size());
     for (size_t i = 0; i < column_stats.size(); ++i) {
       column_stats[i].BuildEncodedCaches();
       col_id_to_idx[column_stats[i].col_id] = i;
+    }
+
+    for (IndexStats& is : index_stats) {
+      is.BuildEncodedCaches();
     }
   }
 
@@ -1103,11 +1272,32 @@ struct TableStats {
     return nullptr;
   }
 
+  // Looks up collected `IndexStats` by `index_id` (returns `nullptr` if none).
+  [[nodiscard]] const IndexStats* FindIndexStats(
+      uint32_t index_id) const noexcept {
+    for (const IndexStats& is : index_stats) {
+      if (is.index_id == index_id) {
+        return &is;
+      }
+    }
+    return nullptr;
+  }
+
+  // Looks up expression-key `ColumnStats` for `(index_id, key_pos)` where
+  // `key_pos` is the 0-based position inside `IndexCatalogEntry::key_columns`.
+  [[nodiscard]] const ColumnStats* FindIndexExprKeyStats(
+      uint32_t index_id, uint32_t key_pos) const noexcept {
+    const IndexStats* is = FindIndexStats(index_id);
+    return (is != nullptr) ? is->FindExprKeyStats(key_pos) : nullptr;
+  }
+
   // Compares persisted statistical fields only; derived `col_id_to_idx` is
   // intentionally excluded.
   bool operator==(const TableStats& o) const {
     return table_id == o.table_id && row_count == o.row_count &&
-           column_stats == o.column_stats && extended_stats == o.extended_stats;
+           column_stats == o.column_stats &&
+           extended_stats == o.extended_stats &&
+           index_stats == o.index_stats;
   }
 };
 
