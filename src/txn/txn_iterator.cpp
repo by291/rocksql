@@ -181,6 +181,42 @@ void TxnIterator::Next() {
   PositionToNextLiveEntry();
 }
 
+void TxnIterator::Seek(std::string_view target_key) {
+  assert(dir_ == ScanDirection::FORWARD &&
+         "TxnIterator::Seek is only supported for FORWARD scans");
+  if (!status_.ok() || !Valid() || dir_ != ScanDirection::FORWARD) {
+    return;
+  }
+  if (target_key <= LogicalKey()) {
+    return;  // Monotonic no-op
+  }
+  if (!end_key_.empty() && target_key >= end_key_) {
+    active_source_ = Source::NONE;
+    return;
+  }
+
+  if (mem_iter_.Valid() && mem_iter_.Key() < target_key) {
+    mem_iter_.Seek(target_key);
+    if (!mem_iter_.status().ok()) {
+      status_ = mem_iter_.status();
+      active_source_ = Source::NONE;
+      return;
+    }
+  }
+
+  if (db_iter_ != nullptr && db_iter_->Valid() &&
+      db_iter_->Key() < target_key) {
+    db_iter_->Seek(target_key);
+    if (!db_iter_->status().ok()) {
+      status_ = db_iter_->status();
+      active_source_ = Source::NONE;
+      return;
+    }
+  }
+
+  PositionToNextLiveEntry();
+}
+
 std::string_view TxnIterator::LogicalKey() const {
   assert(Valid() && "TxnIterator::LogicalKey() called on invalid iterator");
   if (!Valid()) {

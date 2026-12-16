@@ -633,6 +633,7 @@ if(BUILD_TESTING)
     tests/unit/spill_store_test.cpp
     tests/unit/spill_engine_test.cpp
     tests/unit/txn_write_buffer_test.cpp
+    tests/unit/txn_iterator_seek_test.cpp
     tests/unit/txn_mvcc_test.cpp
     tests/unit/lock_manager_test.cpp
     tests/unit/ssi_manager_test.cpp

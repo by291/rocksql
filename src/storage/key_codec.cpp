@@ -1839,6 +1839,42 @@ Status KeyCodec::BuildTableLogicalKeyFromIndexEntry(
   return Status::Ok();
 }
 
+std::string KeyCodec::EncodeGinTermPrefix(uint32_t storage_id,
+                                          uint32_t index_id,
+                                          std::string_view gin_key) {
+  std::string out;
+  out.reserve(kIndexPrefixBytes + gin_key.size());
+  KeyBuilder builder(&out);
+  builder.WriteIndexPrefix(storage_id, index_id);
+  builder.WriteRawBytes(gin_key);
+  return out;
+}
+
+std::string KeyCodec::EncodeGinIndexKey(uint32_t storage_id, uint32_t index_id,
+                                        std::string_view gin_key,
+                                        std::span<const Value> pk_vals) {
+  std::string out;
+  out.reserve(kIndexPrefixBytes + gin_key.size() + pk_vals.size() * 12u);
+  KeyBuilder builder(&out);
+  builder.WriteIndexPrefix(storage_id, index_id);
+  builder.WriteRawBytes(gin_key);
+  for (const Value& pk_val : pk_vals) {
+    EncodeValueAsc(pk_val, &out);
+  }
+  return out;
+}
+
+void KeyCodec::BuildTableLogicalKeyFromGinEntry(
+    uint32_t table_storage_id, std::string_view encoded_pk_suffix,
+    std::string* out_table_key) {
+  assert(out_table_key != nullptr);
+  out_table_key->clear();
+  out_table_key->reserve(kTablePrefixBytes + encoded_pk_suffix.size());
+  KeyBuilder builder(out_table_key);
+  builder.WriteTablePrefix(table_storage_id);
+  builder.WriteRawBytes(encoded_pk_suffix);
+}
+
 Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
                                       std::string_view* cursor,
                                       UnboxedKeyCell* out_cell,

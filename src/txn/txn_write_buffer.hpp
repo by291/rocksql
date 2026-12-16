@@ -138,6 +138,11 @@ class TxnWriteBuffer {
     [[nodiscard]] bool Valid() const noexcept;
     void Next();
 
+    // Forward-only monotonic seek to the first non-erased entry with
+    // `Key() >= target_key` inside `[start_key, end_key)`.
+    // Precondition: iterator was constructed with `ScanDirection::FORWARD`.
+    void Seek(std::string_view target_key);
+
     // Returns the current logical key. Precondition: `Valid()` is true.
     [[nodiscard]] std::string_view Key() const;
 

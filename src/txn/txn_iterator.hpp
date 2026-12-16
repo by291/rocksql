@@ -86,6 +86,11 @@ class TxnIterator {
   // Advances to the next live logical key inside `[start_key_, end_key_)`.
   void Next();
 
+  // Forward-only monotonic seek to the first live logical key `>= target_key`
+  // inside `[start_key_, end_key_)`. No-op if `!Valid()` or
+  // `target_key <= LogicalKey()`. Preserves full RYOW and SSI range coverage.
+  void Seek(std::string_view target_key);
+
   // Returns the current logical key.
   // Precondition: `Valid()` is true. View remains valid until `Next()`.
   [[nodiscard]] std::string_view LogicalKey() const;

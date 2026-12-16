@@ -72,6 +72,11 @@ class SortedSpillFile {
 
     void Next();
 
+    // Forward-only monotonic seek to the first key `>= target_key` within
+    // `[start_key_, end_key_)`. No-op if `!Valid()` or `target_key <= cur_key_`.
+    // Uses the 64 KiB sparse block index to skip skipped blocks in O(log B).
+    void Seek(std::string_view target_key);
+
     // Returns the current record's key. Precondition: `Valid()` is true.
     [[nodiscard]] std::string_view Key() const noexcept { return cur_key_; }
 
@@ -103,6 +108,10 @@ class SortedSpillFile {
     std::string end_key_;
     std::string cur_key_;
     std::string cur_val_;
+
+    // Forward sparse-index seek metadata (unused in `BACKWARD` mode).
+    const RunMeta* fwd_run_ = nullptr;
+    int fwd_fd_ = -1;
 
     // Backward sparse-block traversal state (unused in `FORWARD` mode).
     const RunMeta* back_run_ = nullptr;
@@ -234,6 +243,15 @@ class SpillMergeCursor {
     [[nodiscard]] virtual std::string_view Key() const noexcept = 0;
     [[nodiscard]] virtual std::string_view Value() const noexcept { return {}; }
     virtual void Next() = 0;
+
+    // Forward-only monotonic seek to the first key `>= target_key`. Subclasses
+    // backed by an ordered container (`CommittedMemSource`) override this with
+    // O(log K) `lower_bound`; default linearly advances while `Key() < target`.
+    virtual void Seek(std::string_view target_key) {
+      while (Valid() && Key() < target_key) {
+        Next();
+      }
+    }
   };
 
   SpillMergeCursor() noexcept = default;
@@ -254,6 +272,10 @@ class SpillMergeCursor {
   }
 
   void Next();
+
+  // Forward-only monotonic seek to the first entry with `Key() >= target_key`.
+  // Precondition: `dir_ == ScanDirection::FORWARD`.
+  void Seek(std::string_view target_key);
 
   [[nodiscard]] std::string_view Key() const noexcept;
   [[nodiscard]] std::string_view Value() const noexcept;

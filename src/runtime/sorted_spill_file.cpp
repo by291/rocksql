@@ -498,6 +498,9 @@ SortedSpillFile::RunCursor SortedSpillFile::NewRunCursor(
     }
   }
 
+  cur.fwd_run_ = &run;
+  cur.fwd_fd_ = fd_;
+
   uint64_t seek_offset = run.start_offset;
   if (start_key > run.min_key) {
     const auto it = std::upper_bound(
@@ -737,6 +740,101 @@ void SortedSpillFile::RunCursor::Advance() {
   valid_ = true;
 }
 
+void SortedSpillFile::RunCursor::Seek(std::string_view target_key) {
+  assert(dir_ == ScanDirection::FORWARD &&
+         "RunCursor::Seek is only supported for FORWARD scans");
+  if (!Valid() || dir_ != ScanDirection::FORWARD) {
+    return;
+  }
+  if (target_key <= cur_key_) {
+    return;  // Monotonic no-op
+  }
+  if (!end_key_.empty() && target_key >= end_key_) {
+    valid_ = false;
+    return;
+  }
+  if (fwd_run_ == nullptr || target_key > fwd_run_->max_key) {
+    valid_ = false;
+    return;  // O(1) fence skip
+  }
+
+  // Binary-search 64 KiB sparse block anchors for the last anchor whose
+  // `first_key <= target_key`. Jump forward only when the anchor lies strictly
+  // ahead of our current logical stream offset.
+  if (!fwd_run_->index.empty()) {
+    const auto it = std::upper_bound(
+        fwd_run_->index.begin(), fwd_run_->index.end(), target_key,
+        [](std::string_view target, const SparseIndexEntry& anchor) {
+          return target < anchor.first_key;
+        });
+    if (it != fwd_run_->index.begin()) {
+      const size_t anchor_idx =
+          static_cast<size_t>(std::distance(fwd_run_->index.begin(), it)) - 1;
+      const uint64_t anchor_offset = fwd_run_->index[anchor_idx].file_offset;
+      const uint64_t buffered_unread =
+          static_cast<uint64_t>(reader_.buf_len - reader_.buf_pos);
+      const uint64_t stream_pos = reader_.next_file_offset - buffered_unread;
+
+      if (anchor_offset > stream_pos) {
+        if (anchor_offset < reader_.next_file_offset) {
+          // Anchor already lives inside the buffered RAM window: zero syscalls.
+          reader_.buf_pos += static_cast<size_t>(anchor_offset - stream_pos);
+        } else {
+          io_detail::PreadBufInit(&reader_, fwd_fd_, anchor_offset,
+                                  fwd_run_->end_offset);
+        }
+      }
+    }
+  }
+
+  valid_ = false;
+  while (!io_detail::PreadBufAtEof(reader_)) {
+    uint8_t header[8];
+    const Status hdr_st = io_detail::PreadBufReadExact(
+        &reader_, header, sizeof(header), kIoBufferBytes);
+    if (!hdr_st.ok()) {
+      status_ = hdr_st;
+      return;
+    }
+
+    const uint32_t key_len = binary_codec::DecodeU32Le(header);
+    const uint32_t val_len = binary_codec::DecodeU32Le(header + 4);
+
+    cur_key_.resize(key_len);
+    const Status key_st = io_detail::PreadBufReadExact(
+        &reader_, cur_key_.data(), key_len, kIoBufferBytes);
+    if (!key_st.ok()) {
+      status_ = key_st;
+      return;
+    }
+
+    if (cur_key_ < target_key) {
+      const Status skip_st = io_detail::PreadBufSkip(&reader_, val_len);
+      if (!skip_st.ok()) {
+        status_ = skip_st;
+        return;
+      }
+      continue;
+    }
+
+    if (!end_key_.empty() && cur_key_ >= end_key_) {
+      valid_ = false;
+      return;
+    }
+
+    cur_val_.resize(val_len);
+    const Status val_st = io_detail::PreadBufReadExact(
+        &reader_, cur_val_.data(), val_len, kIoBufferBytes);
+    if (!val_st.ok()) {
+      status_ = val_st;
+      return;
+    }
+
+    valid_ = true;
+    return;
+  }
+}
+
 void SortedSpillFile::Reset() noexcept {
   const bool was_open = (fd_ >= 0);
   const uint64_t disk_bytes = total_disk_bytes_;
@@ -824,6 +922,50 @@ SpillMergeCursor::SpillMergeCursor(const SortedSpillFile& file,
           (start_key_.empty() || mem_source_->Key() >= start_key_)) {
         heap_.push_back(mem_gen_);
       }
+    }
+  }
+
+  if (heap_.size() > 1) {
+    std::make_heap(heap_.begin(), heap_.end(), HeapLess{this});
+  }
+}
+
+void SpillMergeCursor::Seek(std::string_view target_key) {
+  assert(dir_ == ScanDirection::FORWARD &&
+         "SpillMergeCursor::Seek is only supported for FORWARD scans");
+  if (!Valid() || dir_ != ScanDirection::FORWARD) {
+    return;
+  }
+  if (target_key <= Key()) {
+    return;  // Monotonic no-op
+  }
+  if (!end_key_.empty() && target_key >= end_key_) {
+    heap_.clear();
+    return;
+  }
+
+  heap_.clear();
+  for (size_t r = 0; r < cursors_.size(); ++r) {
+    if (cursors_[r].Valid() && cursors_[r].Key() < target_key) {
+      cursors_[r].Seek(target_key);
+    }
+    if (!cursors_[r].status().ok()) {
+      status_ = cursors_[r].status();
+      heap_.clear();
+      return;
+    }
+    if (cursors_[r].Valid()) {
+      heap_.push_back(r);
+    }
+  }
+
+  if (mem_source_ != nullptr && mem_source_->Valid()) {
+    if (mem_source_->Key() < target_key) {
+      mem_source_->Seek(target_key);
+    }
+    if (mem_source_->Valid() &&
+        (end_key_.empty() || mem_source_->Key() < end_key_)) {
+      heap_.push_back(mem_gen_);
     }
   }
 

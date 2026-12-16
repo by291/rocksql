@@ -255,6 +255,7 @@ class StmtOverrideCursor {
 struct TxnWriteBuffer::Iterator::MergeState {
   struct CommittedMemSource final : SpillMergeCursor::MemorySource {
     ScanDirection dir = ScanDirection::FORWARD;
+    const CommittedMap* map = nullptr;
     CommittedMap::const_iterator cur;
     CommittedMap::const_iterator end;
     CommittedMap::const_reverse_iterator rcur;
@@ -278,6 +279,13 @@ struct TxnWriteBuffer::Iterator::MergeState {
         ++cur;
       } else {
         ++rcur;
+      }
+    }
+
+    void Seek(std::string_view target_key) override {
+      if (dir == ScanDirection::FORWARD && map != nullptr && cur != end &&
+          std::string_view(cur->first) < target_key) {
+        cur = map->lower_bound(target_key);
       }
     }
   };
@@ -336,6 +344,7 @@ TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
   }
 
   merge_->mem_source.dir = dir;
+  merge_->mem_source.map = &owner->committed_mem_;
   if (dir == ScanDirection::FORWARD) {
     merge_->mem_source.cur = owner->committed_mem_.lower_bound(start_key);
     merge_->mem_source.end = owner->committed_mem_.end();
@@ -480,6 +489,40 @@ void TxnWriteBuffer::Iterator::AdvanceMerge() {
 
 bool TxnWriteBuffer::Iterator::Valid() const noexcept {
   return valid_ && status_.ok();
+}
+
+void TxnWriteBuffer::Iterator::Seek(std::string_view target_key) {
+  assert(dir_ == ScanDirection::FORWARD &&
+         "TxnWriteBuffer::Iterator::Seek is only supported for FORWARD scans");
+  if (!Valid() || dir_ != ScanDirection::FORWARD) {
+    return;
+  }
+  if (target_key <= Key()) {
+    return;  // Monotonic no-op
+  }
+  if (!end_key_.empty() && target_key >= end_key_) {
+    valid_ = false;
+    return;
+  }
+
+  if (merge_ == nullptr) {
+    // Unspilled fast path: O(log K) lookup directly in `committed_mem_`.
+    cur_ = owner_->committed_mem_.lower_bound(target_key);
+    AdvanceMemoryPastErased();
+    return;
+  }
+
+  // Spilled path: `AdvanceMerge()` eagerly drained `merge_->cursor` ahead of
+  // `merge_->cur_key`. Seek the underlying K-Way cursor (a clean no-op if it is
+  // already >= target_key) and unconditionally re-run `AdvanceMerge()` to
+  // refresh `merge_->cur_key` / `cur_entry` and skip any `ERASED` tombstones.
+  merge_->cursor.Seek(target_key);
+  if (!merge_->cursor.status().ok()) {
+    status_ = merge_->cursor.status();
+    valid_ = false;
+    return;
+  }
+  AdvanceMerge();
 }
 
 void TxnWriteBuffer::Iterator::Next() {

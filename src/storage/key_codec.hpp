@@ -346,6 +346,23 @@ class KeyCodec {
       std::span<const LogicalType> idx_types, std::span<const bool> is_desc,
       std::span<const LogicalType> pk_types, std::string* out_table_key);
 
+  // Encodes the prefix `[0x02][storage_id:4B BE][index_id:4B BE][gin_key]`
+  // identifying all posting entries for a single prefix-free GIN term.
+  [[nodiscard]] static std::string EncodeGinTermPrefix(
+      uint32_t storage_id, uint32_t index_id, std::string_view gin_key);
+
+  // Encodes one full GIN posting key
+  // `[0x02][storage_id:4B BE][index_id:4B BE][gin_key][pk_cols (ASC)]`.
+  [[nodiscard]] static std::string EncodeGinIndexKey(
+      uint32_t storage_id, uint32_t index_id, std::string_view gin_key,
+      std::span<const Value> pk_vals);
+
+  // Builds the base-table logical key `[0x01][table_storage_id:4B BE][pk_cols]`
+  // from the zero-copy `encoded_pk_suffix` sliced off a GIN posting key.
+  static void BuildTableLogicalKeyFromGinEntry(
+      uint32_t table_storage_id, std::string_view encoded_pk_suffix,
+      std::string* out_table_key);
+
   template <std::same_as<std::vector<bool>> VecBool>
   [[nodiscard]] static Status BuildTableLogicalKeyFromIndexEntry(
       uint32_t table_id, std::string_view logical_key,
