@@ -293,6 +293,10 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
   if (!st.ok()) {
     return st;
   }
+  st = res.Flush("graph_pagerank");
+  if (!st.ok()) {
+    return st;
+  }
 
   // Dense `vid -> active_idx` table (`UINT32_MAX` = inactive/orphaned vertex).
   std::vector<uint32_t> vid_to_active(max_vid, kInvalidGraphVid);
@@ -379,6 +383,13 @@ Result<std::vector<GraphPageRankRow>> GraphPageRank(
 
   if (!scan_status.ok()) {
     return scan_status;
+  }
+
+  // Commit buffered active-vertex and edge-list reservations before returning
+  // empty or allocating the rank/contribution scratch vectors.
+  st = res.Flush("graph_pagerank");
+  if (!st.ok()) {
+    return st;
   }
 
   const size_t n = active_to_vid.size();
@@ -816,6 +827,10 @@ Result<double> GraphJaccard(const GraphReadView& view, GraphNodeKeyView key_a,
   }
   st = CollectDistinctNeighbors(view, *vid_b, dir, filter, &guard, &res, &set_b,
                                 ctx.counters, "graph_jaccard");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_jaccard");
   if (!st.ok()) {
     return st;
   }

@@ -905,6 +905,162 @@ TEST(GraphAlgorithmsTest, MemoryCapMaxVisitedAndCancellationEnforcement) {
     EXPECT_NEAR(jac_res.value(), 2500.0 / 7500.0, 1e-9);
     EXPECT_GE(jac_budget.scanned_rows(), 4096u);
   }
+
+  // (e) Sub-threshold trailing reservations must be flushed before returning
+  //     (covering `GraphBfs` `materialize_path=true`, `GraphReachable`,
+  //     `GraphDijkstra` unreachable exit, `GraphPageRank` dirty-view path, and
+  //     `GraphJaccard` dirty-view path).
+  {
+    // 4-node chain `0 -> 1 -> 2 -> 3` plus disconnected edge `100 -> 101`.
+    auto tiny_seg =
+        BuildInt64Segment(true, false, false,
+                          {
+                              {"e0", GraphNodeKey::Int64(0),
+                               GraphNodeKey::Int64(1), 1.0, std::nullopt, 1},
+                              {"e1", GraphNodeKey::Int64(1),
+                               GraphNodeKey::Int64(2), 1.0, std::nullopt, 1},
+                              {"e2", GraphNodeKey::Int64(2),
+                               GraphNodeKey::Int64(3), 1.0, std::nullopt, 1},
+                              {"e3", GraphNodeKey::Int64(100),
+                               GraphNodeKey::Int64(101), 1.0, std::nullopt, 1},
+                          });
+    GraphReadView tiny_view(tiny_seg, nullptr, nullptr, nullptr, 10);
+
+    // On 4 nodes, `materialize_path=false` reserves ~608 B while
+    // `materialize_path=true` adds `10 * sizeof(GraphNodeKey)` (~320 B),
+    // strictly below the 512 B minimum adaptive flush threshold.
+    RootMemoryPool root(/*max_query_memory_bytes=*/4ULL * 1024 * 1024);
+    OperatorMemoryPool bfs_pool(&root, /*work_mem_bytes=*/768u,
+                                /*is_spillable=*/false);
+    GraphExecContext bfs_ctx;
+    bfs_ctx.memory_pool = &bfs_pool;
+    bfs_ctx.materialize_path = false;
+
+    auto ok_no_path = GraphBfs(tiny_view, GraphNodeKeyView::Int64(0), 5,
+                               GraphDirection::OUT, std::nullopt, bfs_ctx);
+    ASSERT_TRUE(ok_no_path.ok()) << ok_no_path.status().message();
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    bfs_ctx.materialize_path = true;
+    auto oom_with_path = GraphBfs(tiny_view, GraphNodeKeyView::Int64(0), 5,
+                                  GraphDirection::OUT, std::nullopt, bfs_ctx);
+    ASSERT_FALSE(oom_with_path.ok());
+    EXPECT_EQ(oom_with_path.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    // Two disconnected 15-node chains (`0 -> ... -> 14` and `114 -> ... -> 100`):
+    // - `GraphReachable` expands 15 forward + 1 backward = 16 states (~768 B):
+    //   at `work_mem = 640 B` (`flush_threshold_ = 512 B`), the mid-loop flush
+    //   at ~528 B succeeds and the trailing ~240 B (`< 512 B`) must flush and
+    //   trigger OOM before returning `!found`.
+    // - Bidirectional `GraphDijkstra` expands all 30 states (~2,040 B): at
+    //   `work_mem = 1,800 B` (`flush_threshold_ = 512 B`), three mid-loop
+    //   flushes (~1,632 B) succeed and the trailing ~408 B (`< 512 B`) must
+    //   flush and trigger OOM before returning `!found`.
+    std::vector<GraphEdgeInput> disc_edges;
+    for (int64_t i = 0; i < 14; ++i) {
+      disc_edges.push_back(GraphEdgeInput{
+          .logical_pk = "df" + std::to_string(i),
+          .src = GraphNodeKey::Int64(i),
+          .dst = GraphNodeKey::Int64(i + 1),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+      disc_edges.push_back(GraphEdgeInput{
+          .logical_pk = "db" + std::to_string(i),
+          .src = GraphNodeKey::Int64(101 + i),
+          .dst = GraphNodeKey::Int64(100 + i),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+    }
+    auto disc_seg =
+        BuildInt64Segment(true, false, false, std::move(disc_edges));
+    GraphReadView disc_view(disc_seg, nullptr, nullptr, nullptr, 10);
+
+    OperatorMemoryPool reach_pool(&root, /*work_mem_bytes=*/640u,
+                                  /*is_spillable=*/false);
+    GraphExecContext reach_ctx;
+    reach_ctx.memory_pool = &reach_pool;
+    reach_ctx.max_hops_limit = 50;
+
+    auto reach_oom = GraphReachable(
+        disc_view, GraphNodeKeyView::Int64(0), GraphNodeKeyView::Int64(100), 50,
+        GraphDirection::OUT, std::nullopt, reach_ctx);
+    ASSERT_FALSE(reach_oom.ok());
+    EXPECT_EQ(reach_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    OperatorMemoryPool dijk_unreach_pool(&root, /*work_mem_bytes=*/1800u,
+                                         /*is_spillable=*/false);
+    GraphExecContext dijk_unreach_ctx;
+    dijk_unreach_ctx.memory_pool = &dijk_unreach_pool;
+    auto dijk_unreach_oom = GraphDijkstra(
+        disc_view, GraphNodeKeyView::Int64(0), GraphNodeKeyView::Int64(100),
+        std::nullopt, GraphDirection::OUT, std::nullopt, dijk_unreach_ctx);
+    ASSERT_FALSE(dijk_unreach_oom.ok());
+    EXPECT_EQ(dijk_unreach_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    // Non-clean RYOW view for `GraphJaccard` fallback path: 200 neighbors each
+    // => 200 * 4 * 2 = 1,600 B. Three 512 B flushes commit 1,536 B, leaving the
+    // final 64 B (`< 512 B`) pending. With `work_mem = 1,560 B`, OOM fires only
+    // when the trailing flush runs before returning.
+    std::vector<GraphEdgeInput> jac_edges;
+    for (int64_t v = 10; v < 210; ++v) {
+      jac_edges.push_back(GraphEdgeInput{
+          .logical_pk = "ja" + std::to_string(v),
+          .src = GraphNodeKey::Int64(1),
+          .dst = GraphNodeKey::Int64(v),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+      jac_edges.push_back(GraphEdgeInput{
+          .logical_pk = "jb" + std::to_string(v),
+          .src = GraphNodeKey::Int64(2),
+          .dst = GraphNodeKey::Int64(v),
+          .weight = 1.0,
+          .create_ts = 1,
+      });
+    }
+    auto jac_seg = BuildInt64Segment(true, false, false, std::move(jac_edges));
+    auto ryow = std::make_shared<GraphRyowOverlay>(jac_seg->schema(),
+                                                   jac_seg.get(), nullptr);
+    ASSERT_TRUE(ryow->AddUncommittedEdge(
+                        "ryow_dummy", GraphNodeKeyView::Int64(999),
+                        GraphNodeKeyView::Int64(999), 1.0, std::nullopt)
+                    .ok());
+    GraphReadView dirty_view(jac_seg, nullptr, nullptr, ryow, 10);
+    ASSERT_FALSE(dirty_view.IsCleanDenseSegment());
+
+    OperatorMemoryPool jac_tight_pool(&root, /*work_mem_bytes=*/1560u,
+                                      /*is_spillable=*/false);
+    GraphExecContext jac_oom_ctx;
+    jac_oom_ctx.memory_pool = &jac_tight_pool;
+    auto jac_oom = GraphJaccard(dirty_view, GraphNodeKeyView::Int64(1),
+                                GraphNodeKeyView::Int64(2), GraphDirection::OUT,
+                                std::nullopt, jac_oom_ctx);
+    ASSERT_FALSE(jac_oom.ok());
+    EXPECT_EQ(jac_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+
+    // Dirty `GraphPageRank` with `n == 0` (`read_ts = 0` < `create_ts = 1`,
+    // `max_vid = 202` => `vid_to_active` reserves `808 B`): at `work_mem =
+    // 700 B`, reserving `vid_to_active` must trigger OOM before allocating
+    // `vid_to_active` or returning `{}`.
+    GraphReadView all_invisible_view(jac_seg, nullptr, nullptr, nullptr, 0);
+    ASSERT_FALSE(all_invisible_view.IsCleanDenseSegment());
+
+    OperatorMemoryPool pr_empty_pool(&root, /*work_mem_bytes=*/700u,
+                                     /*is_spillable=*/false);
+    GraphExecContext pr_empty_ctx;
+    pr_empty_ctx.memory_pool = &pr_empty_pool;
+    auto pr_empty_oom =
+        GraphPageRank(all_invisible_view, 0.85, 10, 1e-6, false, pr_empty_ctx);
+    ASSERT_FALSE(pr_empty_oom.ok());
+    EXPECT_EQ(pr_empty_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  }
 }
 
 }  // namespace

@@ -426,6 +426,13 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
     }
   }
 
+  // Commit any trailing sub-threshold `row.path` reservations so
+  // `materialize_path=true` cannot silently overshoot `work_mem`.
+  st = res.Flush("graph_bfs");
+  if (!st.ok()) {
+    return st;
+  }
+
   return out;
 }
 
@@ -647,6 +654,14 @@ struct BiBfsState {
     }
   }
 
+  // Flush any trailing sub-threshold frontier reservations before early exits
+  // or path materialization so neither `!found` nor `reachability_only` can
+  // silently overshoot `work_mem`.
+  st = res.Flush("graph_shortest_path");
+  if (!st.ok()) {
+    return st;
+  }
+
   if (out_reachable != nullptr) {
     *out_reachable = found;
   }
@@ -665,6 +680,10 @@ struct BiBfsState {
   GraphVid cur = met_during_fwd ? best_from : best_meet;
   while (cur != kInvalidGraphVid) {
     const BiBfsState& s = fwd_states.at(cur);
+    st = res.Reserve(sizeof(EdgeStep), "graph_shortest_path");
+    if (!st.ok()) {
+      return st;
+    }
     left_half.push_back(EdgeStep{cur, s.edge_weight, s.edge_label_tag});
     cur = s.parent;
   }
@@ -674,6 +693,10 @@ struct BiBfsState {
   if (met_during_fwd) {
     // Connecting edge: `best_from -> best_meet`, followed by backward chain
     // from `best_meet` toward `dst`.
+    st = res.Reserve(sizeof(EdgeStep), "graph_shortest_path");
+    if (!st.ok()) {
+      return st;
+    }
     full_path.push_back(EdgeStep{best_meet, best_edge_w, best_edge_tag});
     cur = best_meet;
     while (true) {
@@ -681,12 +704,20 @@ struct BiBfsState {
       if (s.parent == kInvalidGraphVid) {
         break;
       }
+      st = res.Reserve(sizeof(EdgeStep), "graph_shortest_path");
+      if (!st.ok()) {
+        return st;
+      }
       full_path.push_back(EdgeStep{s.parent, s.edge_weight, s.edge_label_tag});
       cur = s.parent;
     }
   } else {
     // Connecting edge: `best_meet -> best_from` (discovered backward from
     // `best_from` to `best_meet`), followed by backward chain from `best_from`.
+    st = res.Reserve(sizeof(EdgeStep), "graph_shortest_path");
+    if (!st.ok()) {
+      return st;
+    }
     full_path.push_back(EdgeStep{best_from, best_edge_w, best_edge_tag});
     cur = best_from;
     while (true) {
@@ -694,9 +725,23 @@ struct BiBfsState {
       if (s.parent == kInvalidGraphVid) {
         break;
       }
+      st = res.Reserve(sizeof(EdgeStep), "graph_shortest_path");
+      if (!st.ok()) {
+        return st;
+      }
       full_path.push_back(EdgeStep{s.parent, s.edge_weight, s.edge_label_tag});
       cur = s.parent;
     }
+  }
+
+  st = res.Reserve(full_path.size() * sizeof(GraphPathStepRow),
+                   "graph_shortest_path");
+  if (!st.ok()) {
+    return st;
+  }
+  st = res.Flush("graph_shortest_path");
+  if (!st.ok()) {
+    return st;
   }
 
   std::vector<GraphPathStepRow> out;
@@ -995,6 +1040,12 @@ Result<std::vector<GraphDijkstraStepRow>> GraphDijkstra(
   }
 
   if (!found) {
+    // Flush trailing sub-threshold state/heap reservations so unreachable
+    // searches cannot silently exceed `work_mem`.
+    st = res.Flush("graph_dijkstra");
+    if (!st.ok()) {
+      return st;
+    }
     return std::vector<GraphDijkstraStepRow>{};
   }
 
