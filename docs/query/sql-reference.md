@@ -433,6 +433,17 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `jsonb_path_query_array(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Collect all SQL/JSON Path result items into a `JSONB` array (`[]` when empty). |
 | `jsonb_path_query_first(j, p [, vars [, silent]])` / `*_tz` | 2–4 | I / S | Return the first SQL/JSON Path result item as `JSONB` (or SQL `NULL` when empty). |
 
+#### Standard SQL/JSON Query Functions & Constructors (PG 17/18)
+| Expression | Description |
+| :--- | :--- |
+| `JSON_EXISTS(ctx [FORMAT JSON], path [PASSING v AS name, ...] [{TRUE \| FALSE \| UNKNOWN \| ERROR} ON ERROR])` | Evaluates a SQL/JSON Path existence predicate with `PASSING` variables, session `TimeZone` in `.datetime()`, and native GIN pushdown + CBO selectivity (when `ON ERROR` is default/`FALSE`). |
+| `JSON_VALUE(ctx [FORMAT JSON], path [PASSING ...] [RETURNING scalar_type] [{NULL \| ERROR \| DEFAULT expr} ON EMPTY] [{NULL \| ERROR \| DEFAULT expr} ON ERROR])` | Extracts a single SQL/JSON scalar (JSON `null` -> SQL `NULL`), enforcing singleton (`22034`) and scalar (`2203F`) rules with lazy `DEFAULT` evaluation. |
+| `JSON_QUERY(ctx [FORMAT JSON], path [PASSING ...] [RETURNING type] [{WITHOUT \| WITH [CONDITIONAL \| UNCONDITIONAL]} [ARRAY] WRAPPER] [{KEEP \| OMIT} QUOTES] [{NULL \| ERROR \| EMPTY [ARRAY \| OBJECT] \| DEFAULT expr} ON EMPTY \| ON ERROR])` | Extracts JSONB, `TEXT`, `BYTEA`, scalar, `ARRAY`, or `STRUCT` values with wrapper/quotes control and lazy `DEFAULT` evaluation. |
+| `JSON_OBJECT([k : v [FORMAT JSON], ...] [NULL \| ABSENT ON NULL] [WITH \| WITHOUT UNIQUE KEYS] [RETURNING jsonb \| text \| bytea])` | Constructs a JSON object with optional NULL omission and `22030` duplicate-key enforcement (`RETURNING json` rejected with `0A000`). |
+| `JSON_ARRAY([v [FORMAT JSON], ...] [ABSENT \| NULL ON NULL] [RETURNING ...])` / `JSON_ARRAY(SELECT ... [FORMAT JSON] [RETURNING ...])` | Constructs a JSON array from explicit elements or a single-column scalar/correlated subquery. |
+| `JSON(expr [FORMAT JSON] [WITH \| WITHOUT UNIQUE KEYS])` / `JSON_SCALAR(expr)` / `JSON_SERIALIZE(expr [FORMAT JSON] [RETURNING text \| bytea])` | Parses JSON text/UTF-8 `BYTEA` to `JSONB` (with recursive `WITH UNIQUE KEYS`), converts SQL scalars to `JSONB`, or serializes `JSONB` to `TEXT` / `BYTEA`. |
+| `expr IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` | Validates `JSONB`, `TEXT`, or UTF-8 `BYTEA` inputs (recursive duplicate-key checking across nested objects); supported in `CHECK`, `GENERATED`, and `VIEW` DDL. |
+
 #### Array & Struct (21 public functions)
 | Function | Args | Vol | Description |
 | :--- | :---: | :---: | :--- |
@@ -487,9 +498,9 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `pg_terminate_backend(pid)` | 1 | V | Requests connection termination (`57P01`) on `pid`. |
 | `pg_sleep(seconds)` | 1 | V | Zero-polling interruptible sleep honoring `statement_timeout`, `pg_cancel_backend`, and `ScopedBlockingWait`. |
 
-### 5.3 Aggregate Functions (12) & Table-Valued Functions (18)
+### 5.3 Aggregate Functions (14) & Table-Valued Functions (18)
 
-- **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`, `jsonb_agg(x)`, `jsonb_object_agg(k, v)`. All 12 support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), and window `OVER (...)` evaluation.
+- **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`, `jsonb_agg(x)`, `jsonb_object_agg(k, v)`, plus standard SQL/JSON `JSON_ARRAYAGG(v [FORMAT JSON] [ORDER BY ...] [ABSENT | NULL ON NULL] [RETURNING jsonb | text | bytea])` and `JSON_OBJECTAGG(k : v [FORMAT JSON] [NULL | ABSENT ON NULL] [WITH | WITHOUT UNIQUE KEYS] [RETURNING jsonb | text | bytea])`. All built-in aggregates support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), general per-aggregate `ORDER BY` (with `work_mem`-bounded external merge spill via `OrderedAggTracker`, including combined `DISTINCT` + `ORDER BY`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), session `TimeZone` (for JSONB/SQL-JSON aggregates), and window `OVER (...)` evaluation (window calls reject per-aggregate `ORDER BY` with `0A000`).
 - **Core Table-Valued Functions** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
@@ -655,9 +666,9 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
   ```
 - **Storage & ACID Semantics**: Stored inline in `cf_index` (not a sidecar) with full MVCC snapshot visibility, RYOW, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, SSI predicate locking, and transactional `CREATE/DROP INDEX` inside `BEGIN ... COMMIT`.
 - **Operator Coverage**:
-  - `jsonb_ops` (default): accelerates `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `jsonb_path_exists[_tz]`, and `jsonb_path_match[_tz]` (including `lax` array auto-unwrap and `$1` `path`/`vars`).
-  - `jsonb_path_ops`: accelerates `@>`, `<@`, `@?`, `@@`, `jsonb_path_exists[_tz]`, and `jsonb_path_match[_tz]` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment and path-equality queries.
-- **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'`, error-capable `silent = false` `strict` SQL/JSON Path queries preserving exact `2203*` error parity, or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing for `@>`, `?`, `@?`, `@@`, `jsonb_path_exists`/`match`, and unindexed `doc->>'k' = 'v'` selectivity estimation.
+  - `jsonb_ops` (default): accelerates `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `jsonb_path_exists[_tz]`, `jsonb_path_match[_tz]`, and `JSON_EXISTS` (including `lax` array auto-unwrap and `$1` `path`/`vars`/`PASSING`).
+  - `jsonb_path_ops`: accelerates `@>`, `<@`, `@?`, `@@`, `jsonb_path_exists[_tz]`, `jsonb_path_match[_tz]`, and `JSON_EXISTS` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment and path-equality queries.
+- **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'`, error-capable `silent = false` `strict` SQL/JSON Path queries, `JSON_EXISTS` with non-`FALSE` `ON ERROR` or `.datetime()`, or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing for `@>`, `?`, `@?`, `@@`, `jsonb_path_exists`/`match`, `JSON_EXISTS`, and unindexed `doc->>'k' = 'v'` selectivity estimation.
 
 ### 8.6 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
 ```sql
