@@ -2,8 +2,8 @@
 # tests/e2e/test_document_indexing.py — Live Wire E2E Tests for Document Indexing
 # =============================================================================
 #
-# Exercises Stage 2 Part 2A document indexing capabilities over live TCP
-# PostgreSQL v3 wire connections (`psycopg3` Simple & Extended Query):
+# Exercises Stage 2 Part 2A & Part 2B document indexing capabilities over live
+# TCP PostgreSQL v3 wire connections (`psycopg3` Simple & Extended Query):
 #   1. `GENERATED ALWAYS AS (expr) STORED` columns across `CREATE TABLE`,
 #      `INSERT`, `UPDATE` (including JSONB subscript mutations), `COPY FROM`,
 #      `ALTER TABLE ADD / RENAME / DROP EXPRESSION`, `428C9` rejections, and
@@ -14,6 +14,11 @@
 #      canonical match, compact partial index selection, skewed MCV `SeqScan`
 #      fallback, localized expression `ORDER BY` sort elision), and
 #      `pg_index` / `pg_get_indexdef` catalog introspection.
+#   3. Inline Transactional `USING gin` inverted indexes (`jsonb_ops` and
+#      `jsonb_path_ops`), expression/partial GIN, streaming Zig-Zag execution,
+#      `ANALYZE` JSONB structural CBO, prepared `$1` generic plan fallback
+#      (`'{}'` -> `FULL_SCAN_REQUIRED`, `NULL` -> `EMPTY_MATCH`), transactional
+#      RYOW/savepoint visibility, and `pg_am`/`pg_get_indexdef` introspection.
 # =============================================================================
 
 from __future__ import annotations
@@ -285,3 +290,174 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         assert has_exprs is True
         assert has_pred is True
         assert "WHERE" in idxdef and "active" in idxdef
+
+
+def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
+    """Verify inline transactional GIN indexes, CBO, prepared fallback, and pg_am."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE gin_events ("
+            "  id INT PRIMARY KEY,"
+            "  active BOOLEAN NOT NULL,"
+            "  doc JSONB NOT NULL"
+            ")"
+        )
+
+        # Populate 400 rows with wide JSONB payloads (> 1.2 KiB each) so
+        # ANALYZE's dedicated JSONB reservoir captures top keys & path-value
+        # frequencies independent of the 1 KiB scalar cap.
+        pad = "p" * 1200
+        with conn.transaction():
+            for i in range(1, 401):
+                active = i <= 40
+                tier = "vip" if i <= 8 else "std"
+                extra = ', "rare_key": 1' if i <= 6 else ""
+                common = ', "common_key": 1' if i <= 380 else ""
+                tag_a = "gin" if i <= 12 else "bulk"
+                doc_json = (
+                    f'{{"tier":"{tier}","tags":["{tag_a}","t{i % 20}"],'
+                    f'"pad":"{pad}"{extra}{common}}}'
+                )
+                conn.execute(
+                    "INSERT INTO gin_events VALUES (%t, %t, %t::jsonb)",
+                    (i, active, doc_json),
+                    prepare=True,
+                )
+
+        conn.execute("CREATE INDEX idx_g_ops ON gin_events USING gin (doc)")
+        conn.execute(
+            "CREATE INDEX idx_g_path ON gin_events USING gin (doc jsonb_path_ops)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_g_tags ON gin_events USING gin ((doc->'tags'))"
+        )
+        conn.execute(
+            "CREATE INDEX idx_g_active_path ON gin_events "
+            "USING gin (doc jsonb_path_ops) WHERE active = true"
+        )
+        conn.execute("ANALYZE gin_events")
+
+        # 1. `@>` prefers `jsonb_path_ops` over `jsonb_ops`, and partial
+        #    `idx_g_active_path` when `active = true` is implied.
+        plan_contains = _explain_text(
+            conn,
+            "SELECT id FROM gin_events WHERE doc @> '{\"tier\": \"vip\"}'::jsonb",
+        )
+        assert (
+            "GinIndexScan" in plan_contains and "idx_g_path" in plan_contains
+        ), plan_contains
+        assert conn.execute(
+            "SELECT id FROM gin_events WHERE doc @> '{\"tier\": \"vip\"}'::jsonb "
+            "ORDER BY id"
+        ).fetchall() == [(i,) for i in range(1, 9)]
+
+        plan_partial = _explain_text(
+            conn,
+            "SELECT id FROM gin_events "
+            "WHERE active = true AND doc @> '{\"tier\": \"vip\"}'::jsonb",
+        )
+        assert (
+            "GinIndexScan" in plan_partial and "idx_g_active_path" in plan_partial
+        ), plan_partial
+
+        # 2. `?`, `?|`, `?&` use `jsonb_ops` for selective keys, while 95%
+        #    `common_key` falls back to `SeqScan` driven by JSONB CBO stats.
+        plan_rare_exists = _explain_text(
+            conn, "SELECT id FROM gin_events WHERE doc ? 'rare_key'"
+        )
+        assert (
+            "GinIndexScan" in plan_rare_exists and "idx_g_ops" in plan_rare_exists
+        ), plan_rare_exists
+        assert conn.execute(
+            "SELECT id FROM gin_events WHERE doc ? 'rare_key' ORDER BY id"
+        ).fetchall() == [(i,) for i in range(1, 7)]
+
+        plan_common_exists = _explain_text(
+            conn, "SELECT id FROM gin_events WHERE doc ? 'common_key'"
+        )
+        assert (
+            "SeqScan" in plan_common_exists
+            and "GinIndexScan" not in plan_common_exists
+        ), plan_common_exists
+
+        assert conn.execute(
+            "SELECT id FROM gin_events "
+            "WHERE doc ?& ARRAY['rare_key', 'common_key'] ORDER BY id"
+        ).fetchall() == [(i,) for i in range(1, 7)]
+
+        # 3. Expression GIN accelerates `(doc->'tags') @> '["gin"]'`.
+        plan_expr_gin = _explain_text(
+            conn,
+            "SELECT id FROM gin_events WHERE (doc->'tags') @> '[\"gin\"]'::jsonb",
+        )
+        assert (
+            "GinIndexScan" in plan_expr_gin and "idx_g_tags" in plan_expr_gin
+        ), plan_expr_gin
+        assert conn.execute(
+            "SELECT id FROM gin_events "
+            "WHERE (doc->'tags') @> '[\"gin\"]'::jsonb ORDER BY id"
+        ).fetchall() == [(i,) for i in range(1, 13)]
+
+        # 4. Prepared Extended Query (`prepare=True`) with generic plan caching:
+        #    selective value, `'{}'` (`FULL_SCAN_REQUIRED`), and `NULL` (`EMPTY_MATCH`).
+        with server.connect(autocommit=True) as prep_conn:
+            prep_conn.execute("SET plan_cache_mode = 'force_generic_plan'")
+            sql_prep = (
+                "SELECT id FROM gin_events WHERE doc @> %t::jsonb ORDER BY id"
+            )
+            for _ in range(3):
+                assert prep_conn.execute(
+                    sql_prep, ('{"tier": "vip"}',), prepare=True
+                ).fetchall() == [(i,) for i in range(1, 9)]
+            assert (
+                len(prep_conn.execute(sql_prep, ("{}",), prepare=True).fetchall())
+                == 400
+            )
+            assert (
+                prep_conn.execute(sql_prep, (None,), prepare=True).fetchall()
+                == []
+            )
+
+        # 5. Inline transactional RYOW + SAVEPOINT / ROLLBACK TO SAVEPOINT.
+        with server.connect(autocommit=True) as tx_conn:
+            tx_conn.execute("BEGIN")
+            tx_conn.execute(
+                "INSERT INTO gin_events VALUES "
+                "(901, true, '{\"tier\":\"vip\",\"rare_key\":1}'::jsonb)"
+            )
+            tx_conn.execute("SAVEPOINT sp1")
+            tx_conn.execute(
+                "INSERT INTO gin_events VALUES "
+                "(902, true, '{\"tier\":\"vip\",\"rare_key\":1}'::jsonb)"
+            )
+            assert (902,) in tx_conn.execute(
+                "SELECT id FROM gin_events WHERE doc ? 'rare_key'"
+            ).fetchall()
+            tx_conn.execute("ROLLBACK TO SAVEPOINT sp1")
+            ids_after_rb = [
+                r[0]
+                for r in tx_conn.execute(
+                    "SELECT id FROM gin_events WHERE doc ? 'rare_key' ORDER BY id"
+                ).fetchall()
+            ]
+            assert 901 in ids_after_rb and 902 not in ids_after_rb
+            tx_conn.execute("COMMIT")
+
+        # 6. pg_am (oid = 2742, amname = 'gin') & pg_get_indexdef introspection.
+        am_row = conn.execute(
+            "SELECT oid, amname, amtype FROM pg_am WHERE amname = 'gin'"
+        ).fetchone()
+        assert am_row == (2742, "gin", "i")
+
+        gin_defs = dict(
+            conn.execute(
+                "SELECT c.relname, pg_get_indexdef(c.oid) "
+                "FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_class t ON t.oid = i.indrelid "
+                "WHERE t.relname = 'gin_events'"
+            ).fetchall()
+        )
+        assert "USING gin" in gin_defs["idx_g_ops"]
+        assert "jsonb_path_ops" in gin_defs["idx_g_path"]
+        assert "WHERE" in gin_defs["idx_g_active_path"]

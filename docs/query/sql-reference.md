@@ -639,7 +639,21 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
   - `graph_common_neighbors(idx, node_a, node_b [, dir [, label]])` -> `(node_id)`
 - **3 Vectorized Scalar Functions** (`STABLE`, non-strict): `graph_degree(...) -> BIGINT`, `graph_reachable(...) -> BOOLEAN`, `graph_jaccard(...) -> FLOAT8` (tuned via `SET graph.sync_wait_timeout_ms`, `graph.max_hops`, `graph.max_visited_nodes`; see [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)).
 
-### 8.5 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
+### 8.5 Inline Transactional JSONB GIN Indexes (`USING gin`)
+- **Index DDL**:
+  ```sql
+  CREATE INDEX idx_doc_gin ON docs USING gin (doc);                    -- default opclass: jsonb_ops
+  CREATE INDEX idx_doc_path ON docs USING gin (doc jsonb_path_ops);    -- compact 64-bit path+leaf hashes for @> / <@
+  CREATE INDEX idx_tags_gin ON docs USING gin ((doc->'tags'));         -- expression GIN
+  CREATE INDEX idx_active_gin ON docs USING gin (doc) WHERE active;    -- partial GIN
+  ```
+- **Storage & ACID Semantics**: Stored inline in `cf_index` (not a sidecar) with full MVCC snapshot visibility, RYOW, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, SSI predicate locking, and transactional `CREATE/DROP INDEX` inside `BEGIN ... COMMIT`.
+- **Operator Coverage**:
+  - `jsonb_ops` (default): accelerates `@>`, `<@`, `?`, `?|`, and `?&`.
+  - `jsonb_path_ops`: accelerates `@>` and `<@` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment queries.
+- **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'` or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing and unindexed `doc->>'k' = 'v'` selectivity estimation.
+
+### 8.6 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
 ```sql
 COPY table_name [(col1, col2)] FROM { STDIN | '/sandbox/path.csv' }
   WITH (FORMAT csv, HEADER true, DELIMITER ',', ON_ERROR 'ignore') WHERE cond;
@@ -649,7 +663,7 @@ COPY { table_name [(col1, col2)] | (SELECT ...) } TO { STDOUT | '/sandbox/out.xl
 ```
 Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed server-side file paths (`--copy-dir` / `ROCKSQL_COPY_DIR`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
 
-### 8.6 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
+### 8.7 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
 ```sql
 LISTEN orders_channel;
 NOTIFY orders_channel, '{"order_id": 42}';
