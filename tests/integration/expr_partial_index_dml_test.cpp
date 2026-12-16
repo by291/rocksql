@@ -462,6 +462,91 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
   ExecOk(*sess, "ALTER TABLE ev DROP COLUMN is_live CASCADE");
   // Duplicate label now succeeds because idx_ev_code was dropped.
   ExecOk(*sess, "INSERT INTO ev VALUES (4, 'abc')");
+  // 4e. Parent table with an earlier partial/expression unique index BEFORE a
+  //     full plain unique index: `ALTER TABLE ADD FOREIGN KEY` and
+  //     `pg_constraint.conindid` MUST resolve the full plain unique index,
+  //     never the partial/expression unique index.
+  {
+    ExecOk(*sess,
+           "CREATE TABLE fk_parent ("
+           "  id INT PRIMARY KEY,"
+           "  code TEXT NOT NULL,"
+           "  active BOOLEAN NOT NULL"
+           ")");
+    // Deliberately create partial unique BEFORE full unique!
+    ExecOk(*sess,
+           "CREATE UNIQUE INDEX uq_fk_parent_part ON fk_parent (code) "
+           "WHERE active = true");
+    ExecOk(*sess,
+           "CREATE UNIQUE INDEX uq_fk_parent_full ON fk_parent (code)");
+    ExecOk(*sess,
+           "INSERT INTO fk_parent VALUES (1, 'ACTIVE_1', true), "
+           "                             (2, 'INACTIVE_2', false)");
+
+    ExecOk(*sess,
+           "CREATE TABLE fk_child (id INT PRIMARY KEY, pcode TEXT NOT NULL)");
+    // References INACTIVE parent row (absent from `uq_fk_parent_part`!).
+    ExecOk(*sess, "INSERT INTO fk_child VALUES (100, 'INACTIVE_2')");
+    ExecOk(*sess,
+           "ALTER TABLE fk_child ADD CONSTRAINT fk_child_code "
+           "FOREIGN KEY (pcode) REFERENCES fk_parent (code)");
+
+    // `pg_constraint.conindid` must point to `uq_fk_parent_full`, not partial.
+    QueryResult qr = ExecOk(
+        *sess,
+        "SELECT c.relname FROM pg_constraint con "
+        "JOIN pg_class c ON c.oid = con.conindid "
+        "WHERE con.conname = 'fk_child_code'");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetText(), "uq_fk_parent_full");
+  }
+
+  // 4f. Spillable `UpdatePlanBuffer` path (low `work_mem`) over multi-row
+  //     partial `UNIQUE` boundary transitions (`FALSE->TRUE` + `TRUE->FALSE`).
+  {
+    ExecOk(*sess,
+           "CREATE TABLE spill_part ("
+           "  id INT PRIMARY KEY,"
+           "  active BOOLEAN NOT NULL,"
+           "  code TEXT NOT NULL,"
+           "  pad TEXT NOT NULL"
+           ")");
+    ExecOk(*sess,
+           "CREATE UNIQUE INDEX uq_spill_part ON spill_part (code) "
+           "WHERE active = true");
+
+    // 100 rows: 1..50 active with codes C_1..C_50; 51..100 inactive with the
+    // SAME codes C_1..C_50 and ~1 KiB padding so `UpdatePlanBuffer` spills at
+    // `work_mem = '64kB'`.
+    const std::string pad(1024, 'x');
+    ExecOk(*sess, "BEGIN");
+    for (int i = 1; i <= 50; ++i) {
+      const std::string c = "C_" + std::to_string(i);
+      ExecOk(*sess, "INSERT INTO spill_part VALUES (" + std::to_string(i) +
+                        ", true, '" + c + "', '" + pad + "')");
+      ExecOk(*sess, "INSERT INTO spill_part VALUES (" + std::to_string(i + 50) +
+                        ", false, '" + c + "', '" + pad + "')");
+    }
+    ExecOk(*sess, "COMMIT");
+
+    ExecOk(*sess, "SET work_mem = '64kB'");
+    // Atomically flip ALL 100 rows (`TRUE->FALSE` releases C_1..C_50 while
+    // `FALSE->TRUE` claims C_1..C_50 on rows 51..100).
+    ExecOk(*sess, "UPDATE spill_part SET active = NOT active");
+    ExecOk(*sess, "RESET work_mem");
+
+    QueryResult active_cnt =
+        ExecOk(*sess, "SELECT count(*) FROM spill_part WHERE active = true");
+    ASSERT_EQ(active_cnt.rows.size(), 1u);
+    EXPECT_EQ(active_cnt.rows[0][0].GetInt8(), 50);
+
+    // Inserting duplicate active 'C_1' must fail with `23505`.
+    ExpectErrorState(*sess,
+                     "INSERT INTO spill_part VALUES (999, true, 'C_1', 'z')",
+                     SqlState::UNIQUE_VIOLATION);
+    // Inserting inactive 'C_1' succeeds.
+    ExecOk(*sess, "INSERT INTO spill_part VALUES (1000, false, 'C_1', 'z')");
+  }
 }
 
 }  // namespace

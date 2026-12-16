@@ -462,6 +462,14 @@ std::string FormatIndexConditions(
   }
 
   auto col_name_for = [&](size_t key_pos) -> std::string {
+    if (spec.index.has_value() && key_pos < spec.index->key_columns.size() &&
+        spec.index->key_columns[key_pos].is_expression) {
+      const std::string& expr_sql = spec.index->key_columns[key_pos].expr_sql;
+      if (!expr_sql.empty()) {
+        return expr_sql;
+      }
+      return fmt::format("expr{}", key_pos);
+    }
     if (key_pos < key_col_indices.size()) {
       const uint32_t idx = key_col_indices[key_pos];
       if (table != nullptr && idx < table->columns.size()) {

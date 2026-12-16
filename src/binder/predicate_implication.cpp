@@ -186,7 +186,7 @@ bool SingleAtomImplies(const BoundExpr& q, const BoundExpr& p) {
     return false;
   }
 
-  // Boolean column shorthand: `b = true` <-> bare `b` (and `NOT b` <-> `b = false`).
+  // Boolean column shorthand: `b = true` <-> bare `b`.
   if (q.kind == BoundExprKind::BINARY && p.return_type.id == TypeId::BOOLEAN) {
     const auto& q_bin = static_cast<const BoundBinaryExpr&>(q);
     if (q_bin.op == BinaryOp::EQ && q_bin.right != nullptr &&

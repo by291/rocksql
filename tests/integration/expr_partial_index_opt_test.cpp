@@ -428,5 +428,61 @@ TEST_F(ExprPartialIndexOptTest,
   }
 }
 
+// -----------------------------------------------------------------------------
+// 5. Review Hardening: Numeric JSONB Subscripts & EXPLAIN Expression Cond Label
+// -----------------------------------------------------------------------------
+
+TEST_F(ExprPartialIndexOptTest,
+       NumericJsonbSubscriptDoesNotFalseMatchJsonGetAndExplainPrintsExpr) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE mixed_docs ("
+         "  id INT PRIMARY KEY,"
+         "  doc JSONB NOT NULL"
+         ")");
+  ExecOk(*sess,
+         "INSERT INTO mixed_docs VALUES "
+         "  (1, '[\"arr_zero\", \"arr_one\"]'::jsonb),"
+         "  (2, '{\"0\": \"obj_zero\", \"email\": \"a@b.com\"}'::jsonb)");
+  ExecOk(*sess, "CREATE INDEX idx_json_str0 ON mixed_docs ((doc -> '0'))");
+  ExecOk(*sess, "CREATE INDEX idx_json_int0 ON mixed_docs ((doc -> 0))");
+  ExecOk(*sess, "CREATE INDEX idx_json_email ON mixed_docs ((doc ->> 'email'))");
+
+  // `doc['0']` on a JSONB array accesses element 0 (`"arr_zero"`), whereas
+  // `doc -> '0'` returns NULL on arrays. Must NOT falsely use `idx_json_str0`
+  // and drop row 1!
+  {
+    QueryResult qr = ExecOk(
+        *sess,
+        "SELECT id FROM mixed_docs WHERE doc['0'] = '\"arr_zero\"'::jsonb");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+  }
+
+  // `doc[0]` on a JSONB object accesses key `"0"` (`"obj_zero"`), whereas
+  // `doc -> 0` returns NULL on objects. Must NOT falsely use `idx_json_int0`
+  // and drop row 2!
+  {
+    QueryResult qr = ExecOk(
+        *sess,
+        "SELECT id FROM mixed_docs WHERE doc[0] = '\"obj_zero\"'::jsonb");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 2);
+  }
+
+  // `EXPLAIN` on an expression index scan MUST print the expression SQL rather
+  // than mislabeling expression key `col_idx == 0` as column 0 (`id`).
+  {
+    ExecOk(*sess, "SET enable_seqscan = off");
+    const std::string plan = ExplainText(
+        *sess, "SELECT id FROM mixed_docs WHERE doc ->> 'email' = 'a@b.com'");
+    ExecOk(*sess, "SET enable_seqscan = on");
+    EXPECT_NE(plan.find("idx_json_email"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("id = 'a@b.com'"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("email"), std::string::npos) << plan;
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

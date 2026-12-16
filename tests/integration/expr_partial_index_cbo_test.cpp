@@ -392,5 +392,84 @@ TEST_F(ExprPartialIndexCboTest,
   }
 }
 
+// -----------------------------------------------------------------------------
+// 4. Self-Implied Partial Predicate Scales By indexed_frac & Post-Proj Safety
+// -----------------------------------------------------------------------------
+
+TEST_F(ExprPartialIndexCboTest,
+       SelfImpliedPartialPredicateScalesByIndexedFracAndPostProjSafe) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE sparse_docs ("
+         "  id INT PRIMARY KEY,"
+         "  doc JSONB NOT NULL"
+         ")");
+  // 2,000 rows: only 20 (`1%`) have non-null `doc->>'tier' = 'pro'`; 1,980
+  // (`99%`) lack `'tier'` (NULL).
+  ExecOk(*sess, "BEGIN");
+  for (int i = 1; i <= 2000; ++i) {
+    const std::string payload = (i <= 20) ? "'{\"tier\":\"pro\"}'" : "'{}'";
+    ExecOk(*sess, "INSERT INTO sparse_docs VALUES (" + std::to_string(i) +
+                      ", " + payload + "::jsonb)");
+  }
+  ExecOk(*sess, "COMMIT");
+
+  ExecOk(*sess,
+         "CREATE INDEX idx_nn_tier ON sparse_docs ((doc->>'tier')) "
+         "WHERE (doc->>'tier') IS NOT NULL");
+  ExecOk(*sess, "ANALYZE sparse_docs");
+
+  // `doc->>'tier' = 'pro'` ITSELF implies `(doc->>'tier') IS NOT NULL`, with
+  // `indexed_frac = 0.01` and conditional `freq('pro') = 1.0`. Estimated rows
+  // MUST be `2000 * 0.01 * 1.0 = 20` (NOT unscaled `2000`!) and choose
+  // `IndexScan` on `idx_nn_tier`.
+  {
+    const std::string q =
+        "SELECT id FROM sparse_docs WHERE doc->>'tier' = 'pro'";
+    const std::string plan = ExplainText(*sess, q);
+    auto rows_opt = ParseTopLevelRows(plan);
+    ASSERT_TRUE(rows_opt.has_value()) << plan;
+    EXPECT_LE(*rows_opt, 60.0) << plan;
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("idx_nn_tier"), std::string::npos) << plan;
+
+    QueryResult qr = ExecOk(*sess, q);
+    EXPECT_EQ(qr.rows.size(), 20u);
+  }
+
+  // Post-projection reordered columns above a `LIMIT` barrier: `doc1` has 95%
+  // `'hot'`, while `doc2` has 0% `'hot'`. Filtering `WHERE a->>'k' = 'hot'`
+  // where `a` is aliased to `doc2` in slot 0 (same position as `doc1`!) MUST
+  // NOT alias `doc1`'s expression stats onto `doc2`!
+  {
+    ExecOk(*sess,
+           "CREATE TABLE two_docs ("
+           "  doc1 JSONB NOT NULL,"
+           "  doc2 JSONB NOT NULL,"
+           "  id INT PRIMARY KEY"
+           ")");
+    ExecOk(*sess, "BEGIN");
+    for (int i = 1; i <= 1000; ++i) {
+      const std::string d1 = (i <= 950) ? "'{\"k\":\"hot\"}'" : "'{\"k\":\"cold\"}'";
+      ExecOk(*sess, "INSERT INTO two_docs VALUES (" + d1 + "::jsonb, "
+                    "'{\"k\":\"other\"}'::jsonb, " + std::to_string(i) + ")");
+    }
+    ExecOk(*sess, "COMMIT");
+    ExecOk(*sess, "CREATE INDEX idx_d1_k ON two_docs ((doc1->>'k'))");
+    ExecOk(*sess, "ANALYZE two_docs");
+
+    const std::string q =
+        "SELECT id FROM (SELECT doc2 AS a, doc1 AS b, id FROM two_docs LIMIT 500) sub "
+        "WHERE a->>'k' = 'hot'";
+    const std::string plan = ExplainText(*sess, q);
+    auto rows_opt = ParseTopLevelRows(plan);
+    ASSERT_TRUE(rows_opt.has_value()) << plan;
+    // If `doc1`'s 0.95 MCV falsely aliased `a` (`doc2`), estimated rows would
+    // be `500 * 0.95 = 475`! With col_id guard, it uses default `0.10` (`50`).
+    EXPECT_LT(*rows_opt, 150.0) << plan;
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

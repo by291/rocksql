@@ -1943,12 +1943,26 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     }
     result.residual_predicate = CombineAndConjuncts(std::move(residual));
   } else {
-    // Full-index scan: one unconstrained `IndexScanRange{}` with the entire
-    // original filter preserved intact as residual above the scan.
+    // Full-index scan: one unconstrained `IndexScanRange{}` preserving any
+    // non-redundant filter conjuncts above the scan (still eliminating
+    // conjuncts provably implied by a partial index's `WHERE` predicate).
     result.spec.index = index;
     result.spec.ranges.emplace_back();
     if (filter_predicate != nullptr) {
-      result.residual_predicate = filter_predicate->Clone();
+      if (canon_pred != nullptr && !conjuncts.empty()) {
+        std::vector<bool> full_consumed(conjuncts.size(), false);
+        ConsumeConjunctsImpliedByPartialIndex(
+            canon_pred.get(), conjuncts, canon_conjunct_ptrs, &full_consumed);
+        std::vector<std::unique_ptr<BoundExpr>> residual;
+        for (size_t i = 0; i < conjuncts.size(); ++i) {
+          if (!full_consumed[i]) {
+            residual.push_back(std::move(conjuncts[i]));
+          }
+        }
+        result.residual_predicate = CombineAndConjuncts(std::move(residual));
+      } else {
+        result.residual_predicate = filter_predicate->Clone();
+      }
     }
   }
 

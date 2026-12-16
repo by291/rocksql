@@ -188,6 +188,35 @@ TEST(ExprImmutabilityAndImplicationTest,
   EXPECT_TRUE(
       BoundExprEquals(*CanonicalizeExprForIndexMatch(*sel->select_list[4].expr),
                       *CanonicalizeExprForIndexMatch(*sel->select_list[5].expr)));
+
+  // Semantic-drift safety: integer subscripts (`doc[0]`), numeric-string
+  // subscripts (`doc['0']`, `doc['-1']`), and dynamic key subscripts MUST NOT
+  // be rewritten to type-strict `JSON_GET` (`->`) because `EvalJsonbSubscript`
+  // coerces integer strings on arrays and integers on objects while `->` does
+  // not.
+  auto stmts2 = Parser::Parse(
+                    "SELECT doc['0'], doc -> '0', "
+                    "       doc['-1'], doc -> '-1', "
+                    "       doc[0], doc -> 0, "
+                    "       doc[name], doc -> name "
+                    "FROM docs")
+                    .value();
+  auto bound2 = Binder::Bind(*stmts2[0], env.catalog->View());
+  ASSERT_TRUE(bound2.ok()) << bound2.status().message();
+  auto* sel2 = static_cast<BoundSelect*>(bound2.value().get());
+  ASSERT_EQ(sel2->select_list.size(), 8u);
+  EXPECT_FALSE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[0].expr),
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[1].expr)));
+  EXPECT_FALSE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[2].expr),
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[3].expr)));
+  EXPECT_FALSE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[4].expr),
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[5].expr)));
+  EXPECT_FALSE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[6].expr),
+      *CanonicalizeExprForIndexMatch(*sel2->select_list[7].expr)));
 }
 
 TEST(ExprImmutabilityAndImplicationTest, PredicateImpliesSoundnessMatrix) {

@@ -852,6 +852,24 @@ Status FkEnforcer::ApplyChildWaveDelete(
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
+  std::span<const CompiledInlineIndex> child_inline_idxs;
+  std::vector<LogicalType> child_user_types;
+  if (fk_cascade_exprs_ != nullptr) {
+    if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
+        cit != fk_cascade_exprs_->end() &&
+        !cit->second.inline_indexes.empty()) {
+      child_inline_idxs = cit->second.inline_indexes;
+      const size_t c_user_cols =
+          (child_table->has_hidden_rowid && !child_table->columns.empty())
+              ? (child_table->columns.size() - 1)
+              : child_table->columns.size();
+      child_user_types.reserve(c_user_cols);
+      for (size_t c = 0; c < c_user_cols; ++c) {
+        child_user_types.push_back(child_table->columns[c].type);
+      }
+    }
+  }
+
   std::vector<Value> pk_vals;
   for (const MatchedChildRow& m : matches) {
     if (exec_ctx_ != nullptr) {
@@ -936,7 +954,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
         }
         (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
         if (Status st = detail::RecordRowIndexConflictTs(
-                *child_table, eff_row, pk_vals, latest.value().commit_ts, txn_);
+                *child_table, eff_row, pk_vals, latest.value().commit_ts, txn_,
+                child_inline_idxs, child_user_types, exec_ctx_);
             !st.ok()) {
           return st;
         }
@@ -970,23 +989,6 @@ Status FkEnforcer::ApplyChildWaveDelete(
     }
     const uint32_t csid = child_table->effective_storage_id();
     txn_->RecordStorageTableMapping(csid, child_table->table_id);
-    std::span<const CompiledInlineIndex> child_inline_idxs;
-    std::vector<LogicalType> child_user_types;
-    if (fk_cascade_exprs_ != nullptr) {
-      if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
-          cit != fk_cascade_exprs_->end() &&
-          !cit->second.inline_indexes.empty()) {
-        child_inline_idxs = cit->second.inline_indexes;
-        const size_t c_user_cols =
-            (child_table->has_hidden_rowid && !child_table->columns.empty())
-                ? (child_table->columns.size() - 1)
-                : child_table->columns.size();
-        child_user_types.reserve(c_user_cols);
-        for (size_t c = 0; c < c_user_cols; ++c) {
-          child_user_types.push_back(child_table->columns[c].type);
-        }
-      }
-    }
     DataChunk reusable_idx_chunk;
     for (const IndexCatalogEntry& idx : child_table->indexes) {
       if (!idx.IsInlineIndex()) {
@@ -1110,6 +1112,24 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   TrackedReservation plan_res(&tracker_);
   plan.reserve(specs.size());
 
+  std::span<const CompiledInlineIndex> child_inline_idxs;
+  std::vector<LogicalType> child_idx_user_types;
+  if (fk_cascade_exprs_ != nullptr) {
+    if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
+        cit != fk_cascade_exprs_->end() &&
+        !cit->second.inline_indexes.empty()) {
+      child_inline_idxs = cit->second.inline_indexes;
+      const size_t c_user_cols =
+          (child_table->has_hidden_rowid && !child_table->columns.empty())
+              ? (child_table->columns.size() - 1)
+              : child_table->columns.size();
+      child_idx_user_types.reserve(c_user_cols);
+      for (size_t c = 0; c < c_user_cols; ++c) {
+        child_idx_user_types.push_back(child_table->columns[c].type);
+      }
+    }
+  }
+
   // Phase A: Lock every matched child row, verify post-lock freshness, compute
   // new FK column values, and enforce `NOT NULL` (`23502`) & `CHECK` (`23514`).
   for (const ChildWaveUpdateSpec& spec : specs) {
@@ -1197,7 +1217,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         (void)detail::EncodePkFromRowValues(*child_table, old_row, &fresh_pks);
         if (Status st = detail::RecordRowIndexConflictTs(
                 *child_table, old_row, fresh_pks, latest.value().commit_ts,
-                txn_);
+                txn_, child_inline_idxs, child_idx_user_types, exec_ctx_);
             !st.ok()) {
           return st;
         }
@@ -1321,23 +1341,6 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   // collide with each other.
   const uint32_t csid = child_table->effective_storage_id();
   txn_->RecordStorageTableMapping(csid, child_table->table_id);
-  std::span<const CompiledInlineIndex> child_inline_idxs;
-  std::vector<LogicalType> child_idx_user_types;
-  if (fk_cascade_exprs_ != nullptr) {
-    if (const auto cit = fk_cascade_exprs_->find(child_table->table_id);
-        cit != fk_cascade_exprs_->end() &&
-        !cit->second.inline_indexes.empty()) {
-      child_inline_idxs = cit->second.inline_indexes;
-      const size_t c_user_cols =
-          (child_table->has_hidden_rowid && !child_table->columns.empty())
-              ? (child_table->columns.size() - 1)
-              : child_table->columns.size();
-      child_idx_user_types.reserve(c_user_cols);
-      for (size_t c = 0; c < c_user_cols; ++c) {
-        child_idx_user_types.push_back(child_table->columns[c].type);
-      }
-    }
-  }
   DataChunk reusable_idx_chunk;
   auto eval_child_idx =
       [&](const IndexCatalogEntry& idx, std::span<const Value> row,

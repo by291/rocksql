@@ -4,7 +4,10 @@
 
 #include "binder/expr_canonicalizer.hpp"
 
+#include <charconv>
+#include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,6 +45,19 @@ std::optional<BinaryOp> FlipComparisonOp(BinaryOp op) noexcept {
 // the RHS of comparisons consistently).
 bool IsPureConstant(const BoundExpr& expr) noexcept {
   return expr.kind == BoundExprKind::CONSTANT;
+}
+
+// Returns true iff `sv` parses cleanly as a base-10 `int64_t` under the exact
+// `std::from_chars` rule used by `EvalJsonbSubscriptRow` when indexing JSONB
+// arrays with TEXT subscripts. Such keys are NOT equivalent to type-strict
+// `BinaryOp::JSON_GET` (`->`) on mixed JSONB array/object columns.
+bool IsInt64DecimalString(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  int64_t parsed = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+  return ec == std::errc{} && ptr == sv.data() + sv.size();
 }
 
 }  // namespace
@@ -154,15 +170,26 @@ std::unique_ptr<BoundExpr> CanonicalizeExprForIndexMatch(
       }
 
       // Normalize Stage 1 JSONB subscript read `__jsonb_subscript(doc, key)` to
-      // `BinaryOp::JSON_GET(doc, key)` so `doc['a']['b']` matches index
-      // definitions written as `(doc -> 'a' -> 'b')` and vice versa.
+      // `BinaryOp::JSON_GET(doc, key)` ONLY when `key` is a non-NULL constant
+      // `TEXT` string that is NOT an integer decimal (matching
+      // `EvalJsonbSubscriptRow`'s `std::from_chars` rule). Non-numeric TEXT
+      // keys have identical semantics under `doc['k']` and `doc -> 'k'` across
+      // all JSONB value tags (objects look up `"k"`, arrays/scalars return
+      // NULL), whereas `INT4`, dynamic, or integer-formatted `TEXT` keys (e.g.
+      // `doc['0']`, `doc[0]`) cross-coerce between arrays and objects under
+      // subscripting and MUST NOT be conflated with type-strict `->`.
       if (fn.func != nullptr && fn.func->name == "__jsonb_subscript" &&
           args.size() == 2u && args[0]->return_type.id == TypeId::JSONB &&
-          (args[1]->return_type.id == TypeId::TEXT ||
-           args[1]->return_type.id == TypeId::INT4)) {
-        return std::make_unique<BoundBinaryExpr>(
-            BinaryOp::JSON_GET, LogicalType{TypeId::JSONB}, std::move(args[0]),
-            std::move(args[1]));
+          args[1]->kind == BoundExprKind::CONSTANT) {
+        const auto& key_const =
+            static_cast<const BoundConstantExpr&>(*args[1]);
+        if (!key_const.value.IsNull() &&
+            key_const.value.Type().id == TypeId::TEXT &&
+            !IsInt64DecimalString(key_const.value.GetText())) {
+          return std::make_unique<BoundBinaryExpr>(
+              BinaryOp::JSON_GET, LogicalType{TypeId::JSONB},
+              std::move(args[0]), std::move(args[1]));
+        }
       }
 
       return std::make_unique<BoundScalarFuncExpr>(

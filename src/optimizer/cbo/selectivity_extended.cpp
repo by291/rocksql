@@ -207,13 +207,16 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
 
   // Verify `expr_side` references at least one column of a single base scan
   // whose `TableStats` has non-empty `index_stats`, with no outer/subquery/
-  // parameter/volatile constructs.
+  // parameter/volatile constructs, and collect `(slot_idx, col_id)` pairs so
+  // we reject post-projection reordered columns that no longer match base
+  // table positions.
   bool valid = true;
   bool saw_col = false;
   uint32_t table_id = 0;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   uint64_t scan_instance_id = 0;
   const ColumnStatSource* sample_src = nullptr;
+  std::vector<std::pair<uint32_t, uint32_t>> ref_slot_col_ids;
 
   VisitBoundExpr(*expr_side, [&](const BoundExpr& node) -> VisitControl {
     switch (node.kind) {
@@ -225,7 +228,7 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
           return VisitControl::STOP;
         }
         const ColumnStatSource* src = Traits::Find(key, col_sources);
-        if (src == nullptr || src->table_id == 0 ||
+        if (src == nullptr || src->table_id == 0 || src->col_id == 0 ||
             src->table_stats == nullptr ||
             src->table_stats->index_stats.empty()) {
           valid = false;
@@ -234,6 +237,9 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
         const uint64_t cur_tidx = ref.binding.IsValid()
                                       ? ref.binding.table_index
                                       : ColumnBinding::kInvalidTableIndex;
+        const uint32_t cur_slot = ref.binding.IsValid()
+                                      ? ref.binding.column_index
+                                      : ref.col_idx;
         if (!saw_col) {
           saw_col = true;
           table_id = src->table_id;
@@ -245,6 +251,7 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
           valid = false;
           return VisitControl::STOP;
         }
+        ref_slot_col_ids.emplace_back(cur_slot, src->col_id);
         return VisitControl::CONTINUE;
       }
 
@@ -271,6 +278,17 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
     return std::nullopt;
   }
   const TableCatalogEntry& table = *table_res.value();
+
+  // Guard against post-projection / post-subquery column reordering (e.g.
+  // `SELECT doc2 AS a, doc1 AS b FROM t LIMIT 500`): every referenced slot
+  // MUST match the base table column's `col_id` at that exact index.
+  for (const auto& [slot_idx, col_id] : ref_slot_col_ids) {
+    if (slot_idx >= table.columns.size() ||
+        table.columns[slot_idx].col_id != col_id) {
+      return std::nullopt;
+    }
+  }
+
   const std::shared_ptr<const TableStats>& tbl_stats = sample_src->table_stats;
   const double table_rows = InferTableRows(*sample_src);
 
@@ -278,11 +296,14 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
       CanonicalizeExprForIndexMatch(*expr_side);
   std::unique_ptr<BoundExpr> canon_bin;
   const BoundExpr* single_env_ptr = nullptr;
+  std::vector<const BoundExpr*> other_env;
+  bool other_env_built = false;
 
   struct MatchedExprStat {
     const ColumnStats* cs = nullptr;
     LogicalType type{TypeId::SQL_NULL};
     double pop_rows = 1.0;
+    double scale_factor = 1.0;
   };
   std::optional<MatchedExprStat> matched_partial;
   std::optional<MatchedExprStat> matched_full;
@@ -297,6 +318,7 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
       continue;
     }
 
+    double partial_scale = 1.0;
     if (idx.HasPredicate()) {
       auto pred_res = Binder::BindTableIndexExprSql(
           table, table_index, *idx.predicate_sql, *sel_cfg.catalog,
@@ -307,19 +329,46 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
       std::unique_ptr<BoundExpr> canon_pred =
           CanonicalizeExprForIndexMatch(*pred_res.value());
 
-      std::span<const BoundExpr* const> env_span;
-      if (sel_cfg.enclosing_conjuncts != nullptr) {
-        env_span = *sel_cfg.enclosing_conjuncts;
-      } else {
-        if (!canon_bin) {
-          canon_bin = CanonicalizeExprForIndexMatch(bin);
-          single_env_ptr = canon_bin.get();
-        }
-        env_span = std::span<const BoundExpr* const>(&single_env_ptr, 1);
+      if (!canon_bin) {
+        canon_bin = CanonicalizeExprForIndexMatch(bin);
+        single_env_ptr = canon_bin.get();
       }
 
-      if (!PredicateImplies(env_span, *canon_pred)) {
+      std::span<const BoundExpr* const> full_env;
+      if (sel_cfg.enclosing_conjuncts != nullptr) {
+        full_env = *sel_cfg.enclosing_conjuncts;
+        if (!other_env_built) {
+          other_env.reserve(sel_cfg.enclosing_conjuncts->size());
+          for (const BoundExpr* ec : *sel_cfg.enclosing_conjuncts) {
+            if (ec != nullptr && !BoundExprEquals(*ec, *canon_bin)) {
+              other_env.push_back(ec);
+            }
+          }
+          other_env_built = true;
+        }
+      } else {
+        full_env = std::span<const BoundExpr* const>(&single_env_ptr, 1);
+      }
+
+      // Distinguish TWO valid partial-implication cases:
+      //   1. Sibling conjuncts (`other_env`) ALREADY imply `canon_pred` (e.g.
+      //      `WHERE active = true AND doc->>'city' = 'rare'`): sibling
+      //      conjuncts already contribute `P(pred)`, so return unscaled
+      //      conditional `P(expr <op> c | pred)` (`partial_scale = 1.0`).
+      //   2. Only `full_env` (including `bin` itself) implies `canon_pred`
+      //      (e.g. `WHERE doc->>'tier' = 'pro'` over `WHERE doc->>'tier' IS
+      //      NOT NULL`): no sibling conjunct accounts for `P(pred)`, so scale
+      //      conditional selectivity by `is->indexed_frac` to produce exact
+      //      table-level `P(pred AND expr <op> c) = P(expr <op> c)`.
+      const bool implied_by_others =
+          !other_env.empty() && PredicateImplies(other_env, *canon_pred);
+      const bool implied_by_full =
+          implied_by_others || PredicateImplies(full_env, *canon_pred);
+      if (!implied_by_full) {
         continue;
+      }
+      if (!implied_by_others) {
+        partial_scale = std::clamp(is->indexed_frac, 0.0, 1.0);
       }
     }
 
@@ -349,7 +398,7 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
           idx.HasPredicate()
               ? std::max<double>(1.0, static_cast<double>(is->indexed_row_count))
               : table_rows;
-      MatchedExprStat m{expr_cs, kc.expr_type, pop_rows};
+      MatchedExprStat m{expr_cs, kc.expr_type, pop_rows, partial_scale};
       if (idx.HasPredicate()) {
         if (!matched_partial.has_value()) {
           matched_partial = m;
@@ -370,17 +419,21 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
   const ColumnStats& cs = *chosen->cs;
   const LogicalType& key_type = chosen->type;
   const double pop_rows = chosen->pop_rows;
+  const double scale = chosen->scale_factor;
 
+  double raw_sel = 0.0;
   switch (op) {
     case BinaryOp::EQ:
-      return EstimateColumnEqualitySelectivity(cs, key_type, *const_val,
-                                               pop_rows);
+      raw_sel =
+          EstimateColumnEqualitySelectivity(cs, key_type, *const_val, pop_rows);
+      break;
 
     case BinaryOp::NEQ: {
       const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
-      return std::clamp(non_null - EstimateColumnEqualitySelectivity(
-                                       cs, key_type, *const_val, pop_rows),
-                        0.0, 1.0);
+      raw_sel = std::clamp(non_null - EstimateColumnEqualitySelectivity(
+                                          cs, key_type, *const_val, pop_rows),
+                           0.0, 1.0);
+      break;
     }
 
     case BinaryOp::LT:
@@ -393,27 +446,31 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
       syn.col_stats = std::shared_ptr<const ColumnStats>(tbl_stats, &cs);
       ColumnIntervalAccum acc;
       if (!AccumulateRangeBound(syn, op, *const_val, &acc)) {
-        return std::clamp(1.0 - cs.null_frac, 0.0, 1.0) *
-               CostModel::kDefaultRangeSelectivity;
-      }
-      if (acc.contradictory()) {
+        raw_sel = std::clamp(1.0 - cs.null_frac, 0.0, 1.0) *
+                  CostModel::kDefaultRangeSelectivity;
+      } else if (acc.contradictory()) {
         return 0.0;
+      } else {
+        raw_sel = EstimateColumnRangeSelectivity(
+            cs, key_type, acc.low_val(), acc.low_inc(), acc.high_val(),
+            acc.high_inc(), pop_rows, LiveColumnRangeContext{});
       }
-      return EstimateColumnRangeSelectivity(
-          cs, key_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-          acc.high_inc(), pop_rows, LiveColumnRangeContext{});
+      break;
     }
 
     case BinaryOp::LIKE:
       if (bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
           const_val->Type().id == TypeId::TEXT) {
-        return EstimatePrefixLikeSelectivity(const_val->GetText(), &cs);
+        raw_sel = EstimatePrefixLikeSelectivity(const_val->GetText(), &cs);
+      } else {
+        raw_sel = CostModel::kDefaultRangeSelectivity;
       }
-      return CostModel::kDefaultRangeSelectivity;
+      break;
 
     default:
       return std::nullopt;
   }
+  return std::clamp(raw_sel * scale, 0.0, 1.0);
 }
 
 template <typename Traits>

@@ -570,7 +570,7 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
   // Skip any index created after `txn.read_ts()` so older snapshots fall back
   // to the base table scan instead of missing un-backfilled index keys.
   for (const IndexCatalogEntry& idx : parent.indexes) {
-    if (!idx.is_unique || idx.key_columns.size() != n) {
+    if (!idx.IsPlainBtree() || !idx.is_unique || idx.key_columns.size() != n) {
       continue;
     }
     if (idx.created_commit_ts > 0 && idx.created_commit_ts > txn.read_ts()) {

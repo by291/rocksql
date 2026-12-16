@@ -967,7 +967,7 @@ int64_t ResolveParentConstraintIndexOid(const TableCatalogEntry& parent,
   }
 
   for (const IndexCatalogEntry& idx : parent.indexes) {
-    if (!idx.is_unique || idx.key_columns.size() != n) {
+    if (!idx.IsPlainBtree() || !idx.is_unique || idx.key_columns.size() != n) {
       continue;
     }
     bool idx_covers = true;
