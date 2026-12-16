@@ -1,6 +1,6 @@
 # Compile-Time Architecture Firewalls
 
-RockSQL prevents architectural drift mechanically rather than by convention. While `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** for fast linking and clean third-party isolation, `scripts/check_layer_deps.py` parses every `.hpp` and `.cpp` under `src/` (plus `tests/` and `benchmarks/` for private-header and unit-binary rules), computes transitive `#include` closures, runs Tarjan's strongly connected components (SCC) algorithm over all **18 logical modules**, and exits non-zero on any regression.
+RockSQL prevents architectural drift mechanically rather than by convention. While `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** for fast linking and clean third-party isolation, `scripts/check_layer_deps.py` parses every `.hpp` and `.cpp` under `src/` (plus `tests/` and `benchmarks/` for private-header and unit-binary rules), computes transitive `#include` closures, runs Tarjan's strongly connected components (SCC) algorithm over all **19 logical modules**, and exits non-zero on any regression.
 
 Related documentation:
 - [System Architecture Overview](./overview.md)
@@ -10,7 +10,7 @@ Related documentation:
 
 ---
 
-## 1. 18-Module Acyclic Dependency Matrix
+## 1. 19-Module Acyclic Dependency Matrix
 
 Every top-level directory under `src/` is a logical module with an explicit dependency allowlist. Tarjan's SCC check enforces **0 cycles** across the entire module graph.
 
@@ -82,7 +82,7 @@ Third-party libraries with heavy headers, global macros, or C ABI quirks are str
 
 | Rule ID | Category | Enforced Invariant |
 |---|---|---|
-| **SCC** | Acyclic Module Graph | Tarjan SCC over all 18 module directories under `src/` must yield **0 cycles**. |
+| **SCC** | Acyclic Module Graph | Tarjan SCC over all 19 module directories under `src/` must yield **0 cycles**. |
 | **2a** | Pure AST | `parser/ast.hpp` has zero transitive includes of `storage/`, `txn/`, `catalog/`, or `<rocksdb/...>`. |
 | **2c, 2r** | Pipeline Isolation | `execution/pipeline.hpp` and `execution/pipeline_driver.hpp` have zero transitive includes of umbrella `execution/operator.hpp` or concrete `execution/operators/*`; `pipeline_builder*.{hpp,cpp}` never includes umbrella `execution/operator.hpp`. |
 | **2d, 2d-runtime, 2d-notify, 2d-text, 2f** | Foundation & Lower Layers | `common/` zero-root 4-tier DAG; `runtime/` -> `common/` only; `notify/` -> `common/{base,obs}` only; `text/` -> `common/base` only; `storage/` -> `common/{base,types,obs}` (+ `common/vector` in `scan_predicate.*`, zero `runtime/`); `txn/` -> `{common, runtime, storage}`; `catalog/` -> `{common/{base,types,obs}, runtime, storage, txn}` (zero `common/vector`, `text/`, or `notify/`). |

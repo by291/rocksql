@@ -18,8 +18,8 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 ### 1. Architecture (`docs/architecture/`)
 | Guide | Summary |
 | :--- | :--- |
-| [Architecture Overview](./architecture/overview.md) | Dual-engine HTAP and multi-sidecar dataflow, 6 core design principles, 18-module / 6-library CMake DAG, end-to-end query/recovery lifecycles, and dependency stack. |
-| [Compile Firewalls & Dependency Rules](./architecture/compile-firewalls.md) | Complete 18-module dependency matrix, header fan-in ceilings, Pimpl third-party isolation, and every rule enforced by `scripts/check_layer_deps.py`. |
+| [Architecture Overview](./architecture/overview.md) | Dual-engine HTAP and multi-sidecar dataflow, 6 core design principles, 19-module / 6-library CMake DAG, end-to-end query/recovery lifecycles, and dependency stack. |
+| [Compile Firewalls & Dependency Rules](./architecture/compile-firewalls.md) | Complete 19-module dependency matrix, header fan-in ceilings, Pimpl third-party isolation, and every rule enforced by `scripts/check_layer_deps.py`. |
 | [Unified Sidecar & Index AM Framework](./architecture/sidecar-framework.md) | Open-closed `IndexAmSpec`/`IndexAmDescriptor`, `SidecarEngine`, lock-free `SidecarSyncDriver`, `SidecarCoordinator`, and `SidecarScanHelper`. |
 
 ### 2. Storage, Transactions & DDL (`docs/storage/`)

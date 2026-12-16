@@ -48,6 +48,8 @@
 #include "common/base/config.hpp"
 #include "common/base/index_enums.hpp"
 #include "graph_index/graph_algorithms.hpp"
+#include "graph_index/graph_format.hpp"
+#include "graph_index/graph_node_dict.hpp"
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
@@ -894,12 +896,27 @@ struct LargeGraphBenchFixture {
       }
     }
 
-    auto built = builder.Build();
+    auto built =
+        builder.Build(GraphSegmentBuildOptions{.freeze_create_ts_at = 1u});
     if (!built.ok()) {
       init_error = std::string(built.status().message());
       return;
     }
     seg = std::make_shared<const GraphSegment>(std::move(built).value());
+
+    // Persist the 50K/500K Format v2 segment once for cold-reload benchmarks.
+    seg_tmp_dir =
+        fs::temp_directory_path() / "rocksql_bench_graph_v2_load_500k";
+    std::error_code ec;
+    fs::remove_all(seg_tmp_dir, ec);
+    fs::create_directories(seg_tmp_dir, ec);
+    seg_path = graph_format::SegmentFilePath(seg_tmp_dir, 1);
+    if (Status st = graph_format::SaveSegmentToFile(seg_path, *seg, 1, 1);
+        !st.ok()) {
+      init_error = std::string(st.message());
+      return;
+    }
+    disk_bytes = fs::file_size(seg_path, ec);
 
     CooperativeSchedulerConfig scfg;
     scfg.compute_cores = 14;
@@ -913,7 +930,15 @@ struct LargeGraphBenchFixture {
     if (sched != nullptr) {
       sched->Stop();
     }
+    if (!seg_tmp_dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(seg_tmp_dir, ec);
+    }
   }
+
+  fs::path seg_tmp_dir;
+  fs::path seg_path;
+  uint64_t disk_bytes = 0;
 };
 
 LargeGraphBenchFixture& LargeFixture() {
@@ -1004,6 +1029,150 @@ void BM_GraphWcc500K_7T(benchmark::State& state) {
   RunLargeWccBench(state, 7u);
 }
 BENCHMARK(BM_GraphWcc500K_7T)->Unit(benchmark::kMillisecond)->UseRealTime();
+
+// -----------------------------------------------------------------------------
+// 11. Format v2 Cold-Reload & Zero-Hash NodeDict Lookup Density (50K / 500K)
+// -----------------------------------------------------------------------------
+
+void BM_GraphSegmentLoad500K(benchmark::State& state) {
+  auto& f = LargeFixture();
+  if (!f.init_error.empty() || f.seg == nullptr || f.seg_path.empty()) {
+    state.SkipWithError(f.init_error.empty() ? "LargeGraphBenchFixture failed"
+                                             : f.init_error);
+    return;
+  }
+
+  for (auto _ : state) {
+    auto loaded = graph_format::LoadSegmentFromFile(f.seg_path);
+    if (!loaded.ok()) {
+      state.SkipWithError(std::string(loaded.status().message()));
+      break;
+    }
+    benchmark::DoNotOptimize(loaded);
+  }
+
+  const double ram_bytes = static_cast<double>(f.seg->EstimatedMemoryBytes());
+  const double disk_bytes = static_cast<double>(f.disk_bytes);
+  state.counters["ram_MB"] = ram_bytes / (1024.0 * 1024.0);
+  state.counters["disk_MB"] = disk_bytes / (1024.0 * 1024.0);
+  state.counters["ram_B_per_edge"] =
+      ram_bytes / static_cast<double>(kLargeEdges);
+  state.counters["disk_B_per_edge"] =
+      disk_bytes / static_cast<double>(kLargeEdges);
+  state.SetItemsProcessed(state.iterations() * kLargeEdges);
+}
+BENCHMARK(BM_GraphSegmentLoad500K)
+    ->Unit(benchmark::kMillisecond)
+    ->UseRealTime();
+
+void BM_GraphNodeDictFind50K_Int64(benchmark::State& state) {
+  auto& f = LargeFixture();
+  if (!f.init_error.empty() || f.seg == nullptr) {
+    state.SkipWithError(f.init_error.empty() ? "LargeGraphBenchFixture failed"
+                                             : f.init_error);
+    return;
+  }
+  const GraphNodeDict& dict = f.seg->node_dict();
+  std::mt19937_64 rng(0x444943543634ULL);
+  std::uniform_int_distribution<int64_t> dist(1, kLargeNodes);
+  std::vector<int64_t> probes(4096);
+  for (int64_t& p : probes) {
+    p = dist(rng);
+  }
+
+  size_t idx = 0;
+  for (auto _ : state) {
+    auto res = dict.Find(GraphNodeKeyView::Int64(probes[idx & 4095u]));
+    benchmark::DoNotOptimize(res);
+    ++idx;
+  }
+  state.counters["dict_KB"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) / 1024.0;
+  state.counters["B_per_node"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) /
+      static_cast<double>(dict.size());
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_GraphNodeDictFind50K_Int64)->Unit(benchmark::kNanosecond);
+
+void BM_GraphNodeDictFind50K_Uuid(benchmark::State& state) {
+  std::vector<PgUuid> uuids;
+  uuids.reserve(static_cast<size_t>(kLargeNodes));
+  for (uint32_t i = 0; i < static_cast<uint32_t>(kLargeNodes); ++i) {
+    PgUuid u{};
+    u.bytes[0] = static_cast<uint8_t>((i >> 16) & 0xFFu);
+    u.bytes[1] = static_cast<uint8_t>((i >> 8) & 0xFFu);
+    u.bytes[2] = static_cast<uint8_t>(i & 0xFFu);
+    u.bytes[15] = static_cast<uint8_t>((i * 31u) & 0xFFu);
+    uuids.push_back(u);
+  }
+  auto dict_res = GraphNodeDict::FromImmutableUuid(uuids);
+  if (!dict_res.ok()) {
+    state.SkipWithError(std::string(dict_res.status().message()));
+    return;
+  }
+  const GraphNodeDict dict = std::move(dict_res).value();
+
+  std::mt19937_64 rng(0x444943545555ULL);
+  std::uniform_int_distribution<size_t> dist(0, uuids.size() - 1u);
+  std::vector<PgUuid> probes(4096);
+  for (PgUuid& p : probes) {
+    p = uuids[dist(rng)];
+  }
+
+  size_t idx = 0;
+  for (auto _ : state) {
+    auto res = dict.Find(GraphNodeKeyView::Uuid(probes[idx & 4095u]));
+    benchmark::DoNotOptimize(res);
+    ++idx;
+  }
+  state.counters["dict_KB"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) / 1024.0;
+  state.counters["B_per_node"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) /
+      static_cast<double>(dict.size());
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_GraphNodeDictFind50K_Uuid)->Unit(benchmark::kNanosecond);
+
+void BM_GraphNodeDictFind50K_Text(benchmark::State& state) {
+  std::vector<GraphNodeKey> keys;
+  keys.reserve(static_cast<size_t>(kLargeNodes));
+  std::vector<std::string> raw_keys;
+  raw_keys.reserve(static_cast<size_t>(kLargeNodes));
+  for (int64_t i = 0; i < kLargeNodes; ++i) {
+    raw_keys.push_back(fmt::format("entity_{:08d}", i));
+    keys.push_back(GraphNodeKey::Text(raw_keys.back()));
+  }
+  auto dict_res =
+      GraphNodeDict::BuildImmutableSorted(GraphNodeKeyKind::TEXT, keys);
+  if (!dict_res.ok()) {
+    state.SkipWithError(std::string(dict_res.status().message()));
+    return;
+  }
+  const GraphNodeDict dict = std::move(dict_res).value();
+
+  std::mt19937_64 rng(0x444943545458ULL);
+  std::uniform_int_distribution<size_t> dist(0, raw_keys.size() - 1u);
+  std::vector<std::string_view> probes(4096);
+  for (std::string_view& p : probes) {
+    p = raw_keys[dist(rng)];
+  }
+
+  size_t idx = 0;
+  for (auto _ : state) {
+    auto res = dict.Find(GraphNodeKeyView::Text(probes[idx & 4095u]));
+    benchmark::DoNotOptimize(res);
+    ++idx;
+  }
+  state.counters["dict_KB"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) / 1024.0;
+  state.counters["B_per_node"] =
+      static_cast<double>(dict.EstimatedMemoryBytes()) /
+      static_cast<double>(dict.size());
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_GraphNodeDictFind50K_Text)->Unit(benchmark::kNanosecond);
 
 }  // namespace
 }  // namespace rocksql

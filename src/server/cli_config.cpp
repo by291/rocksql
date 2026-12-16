@@ -379,7 +379,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       app.add_option(
              "--graph-index-memory-limit", cfg.graph_index_memory_budget_bytes,
              "Memory sub-cap for resident native CSR/CSC graph indexes in "
-             "bytes (0 = auto 20% of memory budget / unlimited)")
+             "bytes (0 = auto 25% of OLAP memory budget / unlimited)")
           ->envname("ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT")
           ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))

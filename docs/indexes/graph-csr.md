@@ -53,18 +53,23 @@ CREATE INDEX [IF NOT EXISTS] idx_entity_graph
 
 `src/graph_index/` sits inside `rocksql_execution` and is enforced by **Rule 3j** in `scripts/check_layer_deps.py`: zero transitive includes from `columnar/`, `vector_index/`, `text_index/`, `rocksdb`, `asio`, `protobuf`, or upper query/server layers.
 
-### 2.1 Two-Layer Node Dictionary (`GraphNodeDict`)
+### 2.1 Two-Layer Zero-Hash Node & Label Dictionaries (`GraphNodeDict`, `GraphLabelDict`)
 
-- Maps external SQL node keys (`INT64`, `UUID`, `TEXT`) to dense contiguous `uint32_t` vertex IDs (`GraphVid`) sorted in canonical ascending key order.
-- Immutable segment dictionaries use contiguous flat arrays (plus arena storage for `TEXT` keys), enabling zero-allocation binary search (`Lookup`) and O(1) reverse resolution (`Resolve`).
-- Delta/RYOW layers extend the base dictionary with dense overlay `vid`s (`>= base_node_count`) so newly inserted vertices require zero base-segment mutation.
+- Maps external SQL node keys (`INT64`, `UUID`, `TEXT`) to dense contiguous `uint32_t` vertex IDs (`GraphVid`) sorted in canonical ascending key order (`vid = 0 .. N - 1`), and edge labels to 1-based `GraphLabelId`s (`0 = NULL`).
+- **Zero-Hash Immutable Mode**: Base segments store only contiguous sorted flat arrays (`int64_t[]` at `8 B/node`, `PgUuid[]` at `16 B/node`, or UTF-8 `offsets[] + char[]` arena) with **zero forward hash tables** (~62%–71% dictionary RAM reduction and zero hash rebuild on cold reload). `Find()` uses branchless binary search for `INT64`/`UUID` (`~20 ns` / `~54 ns` on 50K nodes) and sorted arena binary search for `TEXT` and labels; `Resolve()` is O(1).
+- **Mutable Overlay Mode**: Delta and RYOW layers extend the base dictionary with dense overlay `vid`s (`>= base_node_count`) backed by O(1) `ankerl::unordered_dense::map` and pointer-stable `std::deque<std::string>` so newly inserted vertices require zero base-segment mutation.
 
-### 2.2 Immutable CSR + CSC Segment Format (`seg_<gen>.graph`)
+### 2.2 Immutable CSR + CSC Segment Format v2 (`seg_<gen>.graph`)
 
-Each generation is persisted atomically via `src/common/base/atomic_file.{hpp,cpp}` (`manifest.bin` + `seg_<gen>.graph`) with a fixed header and XXH64 checksum:
-- **Directed (`directed = true`)**: Stores both outgoing **CSR** (`out_offsets`, `out_dst`, `out_weight`, `out_label`, `out_create_ts`, `out_pk_ref`) and incoming **CSC** (`in_offsets`, `in_src`, `in_weight`, `in_label`, `in_create_ts`, `in_pk_ref`), with each adjacency list sorted by neighbor `GraphVid` for O(deg_a + deg_b) two-pointer intersection.
+Each generation is persisted atomically via `src/common/base/atomic_file.{hpp,cpp}` (`manifest.bin` + `seg_<gen>.graph`) with a fixed 104-byte header (`version = 2`), little-endian bulk-loadable arrays, and an **XXH3-64** trailer checksum:
+- **Directed (`directed = true`)**: Stores both outgoing **CSR** (`out_offsets`, `out_dst_vids`, `out_edge_ids`, optional `out_weights`, optional `out_label_ids`) and incoming **CSC** (`in_offsets`, `in_src_vids`, `in_edge_ids`, optional `in_weights`, optional `in_label_ids`), with each adjacency list sorted by `(neighbor_vid, edge_id)` for O(deg_a + deg_b) two-pointer intersection.
 - **Undirected (`directed = false`)**: Stores a single symmetric CSR (each undirected edge `{u, v}` indexed once in both adjacency lists; self-loops `{u, u}` indexed strictly once).
-- **Zero-WAL Crash Recovery**: On `Database::Open()`, `GraphIndexManager` loads `manifest.bin` + `seg_<gen>.graph`, validates checksums and `durable_applied_ts` against the recovered RocksDB global timestamp, and replays only the missing `ChangeStream` tail (falling back to a clean live-snapshot rebuild on any corrupt or ahead-of-timeline artifact).
+- **Section 5 Compact MVCC & Zero-Hash Sorted PK Table**:
+  - Logical edges (`eid = 0 .. E - 1`) are stored in canonical ascending `(logical_pk, create_ts, delete_ts)` order (verified in O(E) on load), so `FindLiveEdgeByPk()` and `ForEachEdgeByPk()` binary-search `(pk_offsets, pk_arena)` directly with **zero PK hash tables** in RAM (`~28 B/edge` saved).
+  - **`kFlagOmitDeleteTs`** (header bit 4): Losslessly omits `edge_delete_ts` in RAM and on disk (`8 B/edge` saved) whenever `deleted_edge_count == 0`.
+  - **`kFlagOmitCreateTs`** (header bit 3): Stores a single 8-byte `uniform_create_ts` instead of `edge_create_ts[E]` (`8 B/edge` saved) whenever all edges share one creation timestamp or satisfy `max_create_ts <= min_visible_snapshot_ts` (automatic on snapshot builds and GC-clean compactions; automatically retains per-edge timestamps whenever an older active `REPEATABLE READ` snapshot requires historical visibility).
+  - **Memory & Disk Density**: A compacted 50K-node / 500K-edge weighted directed `INT64` segment uses **~21.1 MiB RAM (~44.2 B/edge)** and **~21.1 MiB on disk**, reloading from disk in **~4.5 ms (~111M edges/s)**.
+- **Zero-WAL Crash Recovery & Format Upgrade**: On `Database::Open()`, `GraphIndexManager` loads `manifest.bin` + `seg_<gen>.graph`, validates checksums, format version (`v2`), and `durable_applied_ts` against the recovered RocksDB global timestamp, and replays only the missing `ChangeStream` tail (automatically rebuilding cleanly from the live RowStore snapshot into v2 on any corrupt, older-version, or ahead-of-timeline artifact).
 
 ### 2.3 Incremental Sync, MVCC Compaction & Eviction
 
@@ -127,8 +132,12 @@ All 3 scalar functions are registered with `FunctionVolatility::STABLE` and `is_
 
 - **Lazy Statement-Scoped Provider**: `PipelineBuilder` allocates `ExecGraphQueryAdapter` (`src/execution/graph_query_adapter.cpp`) on `ExecContext::QueryState::graph_provider` **only** when the physical plan references one of the 10 graph built-ins (`IsGraphQueryBuiltinName`), imposing zero overhead on non-graph OLTP queries. `PointPlanner` routes single-row PK queries containing graph scalars through `PipelineBuilder`.
 - **Single-Flight `LATERAL` & Parallel View Cache**: `ExecGraphQueryAdapter` caches pinned `GraphReadView` + RYOW overlays per `index_id` with single-flight coordination (`cache_mu_` + `cache_cv_`), so a `LATERAL` GraphRAG query expanding 100 vector seeds pins the CSR index strictly **once** per statement.
+- **Vectorized Scalar Chunk Evaluators & Zero-Boxing TVF Cursors**: `graph_degree`, `graph_reachable`, and `graph_jaccard` execute batch-vectorized chunk evaluators (`EvalDegreeChunk`, `EvalReachableChunk`, `EvalJaccardChunk`) directly over `Vector` buffers (`~17.5M rows/s` on `graph_degree`), while all 7 TVFs write directly into flat output `Vector` buffers without per-cell `Value` boxing.
 - **Column Pruning (`projected_columns`)**: When outer queries omit `g.path` from `graph_bfs`, `PhysicalTableFuncSource` passes `projected_columns` into `OpenBfs`, skipping per-row `path <NodeT>[]` array construction.
-- **Unified Cooperative Guard (`GraphOpGuard`)**: All 10 traversal and analytics algorithms share `src/graph_index/graph_op_guard_internal.hpp`, polling `SessionActivity::CheckCancelled()` (`statement_timeout` & `pg_cancel_backend()`) and `QueryExecutionBudget::OnBatchCheckpoint()` every 4,096 steps while tracking scratch allocations via `OperatorMemoryPool`.
+- **High-Throughput Single-Core & Multi-Core Kernels**:
+  - **Bidirectional CSR+CSC `GraphDijkstra`**: Alternates forward (`out_*`) and reverse (`in_*`) min-heap expansions with an exact `d_f + d_b >= mu` stopping condition (nearly 9x faster than unidirectional search).
+  - **Multi-Core `CooperativeScheduler` Analytics**: On clean segments with `>= 10,000` edges, `GraphPageRank` executes a fused single-barrier CSC Pull parallel power iteration with edge-balanced vertex ranges (`BuildEdgeBalancedRanges`) and subnormal/overflow-safe scaling; `GraphWcc` executes lock-free atomic CAS min-root union-find. Both remain strictly deterministic and bounded by `olap_max_cores`.
+- **Unified Cooperative Guard (`GraphOpGuard`)**: All 10 traversal and analytics algorithms share `src/graph_index/graph_op_guard_internal.hpp`, polling `SessionActivity::CheckCancelled()` (`statement_timeout` & `pg_cancel_backend()`) and `QueryExecutionBudget::OnBatchCheckpoint()` every 4,096 steps while amortizing scratch allocations via `BufferedGraphReservation` against `OperatorMemoryPool`.
 
 ### Single-Snapshot ACID GraphRAG Pattern
 
@@ -182,4 +191,4 @@ cmake --build build --target rocksql_bench_graph_csr -j
 ./build/rocksql_bench_graph_csr
 ```
 
-Measures CSR+CSC segment build throughput, path-pruned vs. materialized `GraphBfs`, end-to-end SQL `graph_bfs` vs. B-Tree `WITH RECURSIVE` CTEs, bidirectional `graph_shortest_path`, `graph_dijkstra`, `graph_pagerank`, `graph_wcc`, zero-allocation `graph_jaccard`, and single-snapshot HNSW + `LATERAL graph_bfs` + BM25 GraphRAG latency.
+Measures CSR+CSC segment build and Format v2 cold-reload throughput (`BM_GraphSegmentLoad500K`: **~4.5 ms / 111M edges/s**, **~44.2 B/edge** RAM & disk), zero-hash `GraphNodeDict::Find` latency (`INT64` ~20 ns, `UUID` ~54 ns, `TEXT` ~138 ns on 50K nodes), path-pruned vs. materialized `GraphBfs`, end-to-end SQL `graph_bfs` vs. B-Tree `WITH RECURSIVE` CTEs, bidirectional `graph_shortest_path` and `graph_dijkstra`, vectorized SQL `graph_degree`/`graph_reachable`/`graph_jaccard` batches, 50K-node / 500K-edge multi-core `GraphPageRank` (`1T -> 7T`, **~1.9 ms / 265M edges/s**) and `GraphWcc` (`1T -> 7T`, **~1.0 ms / 494M edges/s**), and single-snapshot HNSW + `LATERAL graph_bfs` + BM25 GraphRAG latency.

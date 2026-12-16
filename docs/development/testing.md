@@ -51,7 +51,7 @@ cmake --preset tsan && cmake --build build-tsan -j
 
 ### 1.3 Acyclic 6-Library Static Build DAG (`CMakeLists.txt`)
 
-Fine-grained 18-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (`0` strongly connected components; see [Compile Firewalls](../architecture/compile-firewalls.md)), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
+Fine-grained 19-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (`0` strongly connected components; see [Compile Firewalls](../architecture/compile-firewalls.md)), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
 
 ```text
 rocksql_common          (src/common/ + src/text/ + src/notify/ + src/runtime/;
@@ -105,7 +105,7 @@ ctest --test-dir build -L engine_unit --output-on-failure -j
 ctest --preset asan-ubsan -LE e2e -j
 ctest --preset tsan -LE e2e -j
 
-# Verify 18-module / 6-library DAG and compile-firewall invariants
+# Verify 19-module / 6-library DAG and compile-firewall invariants
 python3 scripts/check_layer_deps.py
 
 # Provision and run live TCP / UDS Python E2E tests (47 modules / 111 tests)
