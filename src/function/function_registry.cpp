@@ -47,6 +47,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterFullTextBuiltins(*reg);
     function_detail::RegisterGraphBuiltins(*reg);
     function_detail::RegisterJsonbBuiltins(*reg);
+    function_detail::RegisterJsonbTableBuiltins(*reg);
     function_detail::RegisterPgCatalogBuiltins(*reg);
     function_detail::RegisterSequenceBuiltins(*reg);
     function_detail::RegisterStructBuiltins(*reg);

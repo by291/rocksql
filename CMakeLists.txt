@@ -298,6 +298,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/string.cpp
   src/function/builtins/struct.cpp
   src/function/builtins/table.cpp
+  src/function/builtins/table_jsonb.cpp
   src/function/builtins/vector.cpp
   src/function/eval_helpers.cpp
   src/function/function_bind.cpp
@@ -857,6 +858,7 @@ if(BUILD_TESTING)
     tests/integration/per_table_plan_cache_test.cpp
     tests/integration/streaming_portal_test.cpp
     tests/integration/extended_types_functions_test.cpp
+    tests/integration/jsonb_language_test.cpp
     tests/integration/sort_distinct_spill_test.cpp
     tests/integration/agg_join_spill_test.cpp
     tests/integration/auto_analyze_test.cpp

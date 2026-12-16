@@ -430,6 +430,46 @@ Result<FunctionBindResult> ResolveJsonbDeletePath(
   };
 }
 
+// Hints `(any STRUCT, JSONB)` for scalar `jsonb_populate_record`.
+LogicalType HintJsonbPopulateRecordScalar(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound_so_far*/,
+    const LogicalType& /*expected_type*/) noexcept {
+  if (arg_idx == 1) {
+    return LogicalType{TypeId::JSONB};
+  }
+  return LogicalType{TypeId::SQL_NULL};
+}
+
+Result<FunctionBindResult> ResolveJsonbPopulateRecordScalar(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function jsonb_populate_record expects 2 arguments, got {}",
+        input.args.size());
+  }
+
+  const LogicalType& base_t = input.args[0].type;
+  if (base_t.id != TypeId::STRUCT) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "first argument of jsonb_populate_record must be a row (STRUCT) type, "
+        "got {}",
+        base_t.Name());
+  }
+
+  auto jsonb_res = CheckJsonbArg(input.func_name, input.args[1]);
+  if (!jsonb_res.ok()) {
+    return jsonb_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = base_t,
+      .arg_actions = {BoundArgAction::Keep(), std::move(jsonb_res.value())},
+  };
+}
+
 Result<FunctionBindResult> ResolveJsonbObject(const ScalarFunction& /*self*/,
                                               const FunctionBindInput& input) {
   if (input.args.size() < 1 || input.args.size() > 2) {
@@ -954,6 +994,29 @@ Status EvalJsonbDeletePathRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalJsonbPopulateRecordScalarRow(const LogicalType& return_type,
+                                        const std::vector<Vector>& arg_vecs,
+                                        size_t in_idx, Vector* dst,
+                                        size_t out_idx,
+                                        const FunctionContext* ctx) {
+  const Value base_val = arg_vecs[0].IsNull(in_idx)
+                             ? Value::Null(return_type)
+                             : arg_vecs[0].GetValue(in_idx);
+  const std::string_view obj_bin = arg_vecs[1].IsNull(in_idx)
+                                       ? std::string_view{}
+                                       : arg_vecs[1].GetJsonb(in_idx);
+  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+
+  auto populated =
+      jsonb::PopulateStructFromJsonb(base_val, return_type, obj_bin, tz);
+  if (!populated.ok()) {
+    return populated.status();
+  }
+
+  dst->SetValue(out_idx, populated.value());
+  return Status::Ok();
+}
+
 Status EvalJsonbObjectRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
@@ -1222,6 +1285,19 @@ void RegisterJsonbBuiltins(FunctionRegistry& registry) {
       .resolve = &ResolveJsonbDeletePath,
       .eval = &RunScalarRowLoop<&EvalJsonbDeletePathRow>,
       .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "jsonb_populate_record",
+      .explain_name = "jsonb_populate_record",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::STABLE,
+      .arg_hint = &HintJsonbPopulateRecordScalar,
+      .resolve = &ResolveJsonbPopulateRecordScalar,
+      .eval = &RunScalarRowLoop<&EvalJsonbPopulateRecordScalarRow>,
+      .is_strict = false,
   });
 
   registry.RegisterScalar(ScalarFunction{
