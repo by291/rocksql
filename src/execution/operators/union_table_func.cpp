@@ -193,6 +193,7 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
                                ? exec_ctx_->AsFunctionContext()
                                : FunctionContext{};
     fctx.operator_pool = &tracker_;
+    fctx.jsonpath_cache = &jsonpath_cache_;
 
     if (with_ordinality_) {
       if (output_types_.size() < 2u ||

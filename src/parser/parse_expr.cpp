@@ -596,6 +596,8 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
       {"?|", ast::BinaryOp::JSON_EXISTS_ANY},
       {"?&", ast::BinaryOp::JSON_EXISTS_ALL},
       {"#-", ast::BinaryOp::JSON_DELETE_PATH},
+      {"@?", ast::BinaryOp::JSON_PATH_EXISTS},
+      {"@@", ast::BinaryOp::JSON_PATH_MATCH},
       {"<->", ast::BinaryOp::VEC_L2_DIST},
       {"<=>", ast::BinaryOp::VEC_COSINE_DIST},
       {"<#>", ast::BinaryOp::VEC_NEG_IP},

@@ -136,6 +136,10 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
       return "?&";
     case BinaryOp::JSON_DELETE_PATH:
       return "#-";
+    case BinaryOp::JSON_PATH_EXISTS:
+      return "@?";
+    case BinaryOp::JSON_PATH_MATCH:
+      return "@@";
   }
   return "?";
 }

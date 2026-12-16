@@ -35,6 +35,7 @@
 
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
@@ -85,6 +86,10 @@ struct ExpressionState {
   bool regex_cache_icase = false;
   std::string regex_cache_pat;
   text_utils::CompiledPosixRegex compiled_regex;
+
+  // Zero-lock per-expression compiled SQL/JSON Path cache (reused across rows
+  // for `@?`, `@@`, and all `jsonb_path_*` scalar functions).
+  jsonpath::JsonPathCompileCache jsonpath_cache;
 };
 
 // Materialized common subexpression slot owned by `CsePlan` (opaque pimpl).
@@ -143,6 +148,8 @@ namespace expr_detail {
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
     case BinaryOp::JSON_DELETE_PATH:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return false;
   }
   return false;
@@ -193,6 +200,8 @@ template <typename T>
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
     case BinaryOp::JSON_DELETE_PATH:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return false;
   }
   return false;
@@ -238,6 +247,8 @@ template <typename T>
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
     case BinaryOp::JSON_DELETE_PATH:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return false;
   }
   return false;

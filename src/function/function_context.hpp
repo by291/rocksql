@@ -32,6 +32,7 @@
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
 
 namespace rocksql {
@@ -101,6 +102,11 @@ struct FunctionContext {
   // `ExecContext::QueryState::graph_provider`; non-owning here so
   // `src/function/` stays isolated from `src/graph_index/` & `src/execution/`).
   GraphQueryProvider* graph_provider = nullptr;
+
+  // Non-owning zero-lock per-expression / per-operator compiled JSONPath
+  // cache (owned by `ExpressionState::jsonpath_cache` or
+  // `PhysicalTableFuncSource::jsonpath_cache_`).
+  jsonpath::JsonPathCompileCache* jsonpath_cache = nullptr;
 
   // Returns the active `const TimeZoneSpec*` (never null; defaults to UTC).
   [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {

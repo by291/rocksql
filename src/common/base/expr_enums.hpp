@@ -63,6 +63,8 @@ enum class BinaryOp {
   JSON_EXISTS_ANY,
   JSON_EXISTS_ALL,
   JSON_DELETE_PATH,
+  JSON_PATH_EXISTS,
+  JSON_PATH_MATCH,
 };
 
 // SQL three-valued boolean connectives.

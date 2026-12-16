@@ -276,6 +276,114 @@ Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
   return Status::Ok();
 }
 
+bool CheckJsonPathActivityCancelled(const void* raw_act) noexcept {
+  if (raw_act == nullptr) {
+    return false;
+  }
+  return !static_cast<const SessionActivity*>(raw_act)->CheckCancelled().ok();
+}
+
+// Dedicated zero-lock cached evaluator for PostgreSQL JSONB SQL/JSON Path
+// operators `@?` (`JSON_PATH_EXISTS`) and `@@` (`JSON_PATH_MATCH`). Both
+// operators run with `silent = true` and `use_tz = false` per PostgreSQL spec.
+Status EvalJsonPathBinary(BinaryOp op, const Vector& left_vec,
+                          const Vector& right_vec, size_t count,
+                          ExpressionState* state, Vector* out,
+                          const ExecContext* ctx) {
+  const SessionActivity* act =
+      (ctx != nullptr) ? ctx->AsFunctionContext().activity : nullptr;
+  jsonpath::JsonPathEvalOptions opts;
+  opts.silent = true;
+  opts.use_tz = false;
+  opts.tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  opts.is_cancelled = (act != nullptr) ? &CheckJsonPathActivityCancelled : nullptr;
+  opts.cancel_ctx = act;
+
+  const bool is_match = (op == BinaryOp::JSON_PATH_MATCH);
+
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    if (left_vec.IsNull(0) || right_vec.IsNull(0)) {
+      expr_detail::SetConstantPreservingType(out, Value::Null());
+      return Status::Ok();
+    }
+    auto compiled = state->jsonpath_cache.GetOrCompile(right_vec.GetJsonpath(0));
+    if (!compiled.ok()) {
+      return compiled.status();
+    }
+    if (is_match) {
+      auto res = jsonpath::EvalJsonPathMatch(left_vec.GetJsonb(0),
+                                             *compiled.value(), opts);
+      if (!res.ok()) {
+        return res.status();
+      }
+      if (!res.value().has_value()) {
+        expr_detail::SetConstantPreservingType(out, Value::Null());
+      } else {
+        out->SetConstant(Value::MakeBool(*res.value()));
+      }
+    } else {
+      auto res = jsonpath::EvalJsonPathExists(left_vec.GetJsonb(0),
+                                              *compiled.value(), opts);
+      if (!res.ok()) {
+        return res.status();
+      }
+      out->SetConstant(Value::MakeBool(res.value()));
+    }
+    return Status::Ok();
+  }
+
+  left_vec.ToUnifiedFormat(count, &state->left_fmt);
+  right_vec.ToUnifiedFormat(count, &state->right_fmt);
+  const auto* l_svs = state->left_fmt.GetData<std::string_view>();
+  const auto* r_svs = state->right_fmt.GetData<std::string_view>();
+
+  out->Reset(count);
+  const bool rhs_const = (right_vec.vector_type() == VectorType::CONSTANT);
+  std::shared_ptr<const jsonpath::CompiledJsonPath> cached_const_path;
+
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = state->left_fmt.get_index(i);
+    const uint32_t ri = state->right_fmt.get_index(i);
+    if (!state->left_fmt.IsValid(li) || !state->right_fmt.IsValid(ri)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    std::shared_ptr<const jsonpath::CompiledJsonPath> compiled =
+        cached_const_path;
+    if (compiled == nullptr) {
+      auto c_res = state->jsonpath_cache.GetOrCompile(r_svs[ri]);
+      if (!c_res.ok()) {
+        return c_res.status();
+      }
+      compiled = std::move(c_res).value();
+      if (rhs_const) {
+        cached_const_path = compiled;
+      }
+    }
+
+    if (is_match) {
+      auto res = jsonpath::EvalJsonPathMatch(l_svs[li], *compiled, opts);
+      if (!res.ok()) {
+        return res.status();
+      }
+      if (!res.value().has_value()) {
+        out->SetNull(i);
+      } else {
+        out->SetBool(i, *res.value());
+      }
+    } else {
+      auto res = jsonpath::EvalJsonPathExists(l_svs[li], *compiled, opts);
+      if (!res.ok()) {
+        return res.status();
+      }
+      out->SetBool(i, res.value());
+    }
+  }
+  return Status::Ok();
+}
+
 Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
                   const DataChunk& chunk, Vector* out, const ExecContext* ctx,
                   CsePlan* cse) {
@@ -317,6 +425,13 @@ Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
       return EvalTextRegexBinary(bin.op, left_vec, right_vec, count, state,
                                  out);
     }
+  }
+
+  // Dedicated zero-lock cached evaluator for `@?` and `@@`.
+  if (bin.op == BinaryOp::JSON_PATH_EXISTS ||
+      bin.op == BinaryOp::JSON_PATH_MATCH) {
+    return EvalJsonPathBinary(bin.op, left_vec, right_vec, count, state, out,
+                              ctx);
   }
 
   // Constant fast-path: compute row 0 once and emit a `CONSTANT` vector.
@@ -1030,10 +1145,11 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
         all_const = false;
       }
 
-      const FunctionContext fctx =
+      FunctionContext fctx =
           (ctx != nullptr) ? ctx->AsFunctionContext() : FunctionContext{};
+      fctx.jsonpath_cache = &state->jsonpath_cache;
       return sf.func->eval(sf.return_type, state->child_vecs, all_const, count,
-                           out, (ctx != nullptr) ? &fctx : nullptr);
+                           out, &fctx);
     }
 
     case PhysicalExprKind::SUBQUERY: {

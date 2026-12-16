@@ -569,8 +569,18 @@ class JsonPathEvaluator {
     ++eval_depth_;
     struct Guard {
       uint32_t& d;
-      ~Guard() { --d; }
-    } g{eval_depth_};
+      bool& silent;
+      bool prev_silent;
+      ~Guard() {
+        --d;
+        silent = prev_silent;
+      }
+    } g{eval_depth_, opts_.silent, opts_.silent};
+    // Per PostgreSQL `executePredicate`: inside predicates, structural errors
+    // in `strict` mode must NOT be silently dropped to empty sequences — they
+    // surface to the predicate operator and map to 3VL `UNKNOWN` (SQL `NULL`
+    // for `@@`), even when top-level `silent = true`.
+    opts_.silent = false;
 
     const JsonPathNode& n = impl_.nodes[node_idx];
 
@@ -2101,7 +2111,7 @@ class JsonPathEvaluator {
 
   std::string_view root_jsonb_;
   const CompiledJsonPath::Impl& impl_;
-  const JsonPathEvalOptions& opts_;
+  JsonPathEvalOptions opts_;
   uint32_t eval_depth_ = 0;
   uint64_t step_counter_ = 0;
   int64_t next_keyvalue_obj_id_ = 0;

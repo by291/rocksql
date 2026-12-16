@@ -28,6 +28,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/status.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -921,6 +922,7 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   bool telemetry_flushed_ = false;
   std::optional<Status> init_error_;
   std::unique_ptr<TableFuncState> state_;
+  jsonpath::JsonPathCompileCache jsonpath_cache_;
   int64_t budget_last_clock_ns_ = 0;
   uint32_t budget_chunk_counter_ = 0;
 };

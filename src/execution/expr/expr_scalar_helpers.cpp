@@ -125,6 +125,8 @@ Status EvalIntBinaryScalar(BinaryOp op, IntT l, IntT r, bool* out_bool,
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
     case BinaryOp::JSON_DELETE_PATH:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Unexpected non-integer BinaryOp on integer type");
   }
@@ -212,6 +214,8 @@ Status EvalFloatBinaryScalar(BinaryOp op, double l, double r, bool* out_bool,
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
     case BinaryOp::JSON_DELETE_PATH:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Unexpected non-float BinaryOp on FLOAT8");
   }
@@ -336,6 +340,7 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
        op == BinaryOp::JSON_CONTAINS || op == BinaryOp::JSON_CONTAINED_BY ||
        op == BinaryOp::JSON_EXISTS || op == BinaryOp::JSON_EXISTS_ANY ||
        op == BinaryOp::JSON_EXISTS_ALL || op == BinaryOp::JSON_DELETE_PATH ||
+       op == BinaryOp::JSON_PATH_EXISTS || op == BinaryOp::JSON_PATH_MATCH ||
        op == BinaryOp::SUB)) {
     const std::string_view lhs_bin = left_vec.GetJsonb(row_idx);
 
@@ -403,6 +408,36 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
                            ? jsonb::BinaryContains(lhs_bin, rhs_bin)
                            : jsonb::BinaryContains(rhs_bin, lhs_bin);
       out->SetBool(out_idx, res);
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_PATH_EXISTS || op == BinaryOp::JSON_PATH_MATCH) {
+      auto compiled = jsonpath::ParseJsonPath(right_vec.GetJsonpath(row_idx));
+      if (!compiled.ok()) {
+        return compiled.status();
+      }
+      jsonpath::JsonPathEvalOptions opts;
+      opts.silent = true;
+      opts.use_tz = false;
+      opts.tz = (tz != nullptr) ? tz : UtcTimeZone().get();
+      if (op == BinaryOp::JSON_PATH_MATCH) {
+        auto res = jsonpath::EvalJsonPathMatch(lhs_bin, *compiled.value(), opts);
+        if (!res.ok()) {
+          return res.status();
+        }
+        if (!res.value().has_value()) {
+          out->SetNull(out_idx);
+        } else {
+          out->SetBool(out_idx, *res.value());
+        }
+      } else {
+        auto res =
+            jsonpath::EvalJsonPathExists(lhs_bin, *compiled.value(), opts);
+        if (!res.ok()) {
+          return res.status();
+        }
+        out->SetBool(out_idx, res.value());
+      }
       return Status::Ok();
     }
 

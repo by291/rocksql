@@ -420,6 +420,10 @@ std::string_view BinaryOpSql(BinaryOp op) noexcept {
       return "?&";
     case BinaryOp::JSON_DELETE_PATH:
       return "#-";
+    case BinaryOp::JSON_PATH_EXISTS:
+      return "@?";
+    case BinaryOp::JSON_PATH_MATCH:
+      return "@@";
     case BinaryOp::VEC_L2_DIST:
       return "<->";
     case BinaryOp::VEC_COSINE_DIST:

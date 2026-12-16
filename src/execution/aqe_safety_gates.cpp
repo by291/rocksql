@@ -39,7 +39,9 @@ bool PhysicalExprIsPureAndFaultFree(const PhysicalExpr* expr) noexcept {
              op == BinaryOp::JSON_PATH_TEXT ||
              op == BinaryOp::JSON_EXISTS_ANY ||
              op == BinaryOp::JSON_EXISTS_ALL ||
-             op == BinaryOp::JSON_DELETE_PATH;
+             op == BinaryOp::JSON_DELETE_PATH ||
+             op == BinaryOp::JSON_PATH_EXISTS ||
+             op == BinaryOp::JSON_PATH_MATCH;
     }
     return false;
   });

@@ -59,6 +59,8 @@ bool IsStrictBinaryPredicateOp(BinaryOp op) noexcept {
     case BinaryOp::JSON_EXISTS:
     case BinaryOp::JSON_EXISTS_ANY:
     case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_PATH_EXISTS:
+    case BinaryOp::JSON_PATH_MATCH:
       return true;
     default:
       return false;

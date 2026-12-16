@@ -93,6 +93,10 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
       return BinaryOp::JSON_EXISTS_ALL;
     case ast::BinaryOp::JSON_DELETE_PATH:
       return BinaryOp::JSON_DELETE_PATH;
+    case ast::BinaryOp::JSON_PATH_EXISTS:
+      return BinaryOp::JSON_PATH_EXISTS;
+    case ast::BinaryOp::JSON_PATH_MATCH:
+      return BinaryOp::JSON_PATH_MATCH;
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
@@ -115,6 +119,8 @@ bool IsJsonbDedicatedOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::JSON_EXISTS_ANY:
     case ast::BinaryOp::JSON_EXISTS_ALL:
     case ast::BinaryOp::JSON_DELETE_PATH:
+    case ast::BinaryOp::JSON_PATH_EXISTS:
+    case ast::BinaryOp::JSON_PATH_MATCH:
       return true;
     default:
       return false;
@@ -154,6 +160,8 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::JSON_EXISTS_ANY:
     case ast::BinaryOp::JSON_EXISTS_ALL:
     case ast::BinaryOp::JSON_DELETE_PATH:
+    case ast::BinaryOp::JSON_PATH_EXISTS:
+    case ast::BinaryOp::JSON_PATH_MATCH:
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
@@ -225,6 +233,10 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return "?&";
     case ast::BinaryOp::JSON_DELETE_PATH:
       return "#-";
+    case ast::BinaryOp::JSON_PATH_EXISTS:
+      return "@?";
+    case ast::BinaryOp::JSON_PATH_MATCH:
+      return "@@";
     case ast::BinaryOp::VEC_L2_DIST:
       return "<->";
     case ast::BinaryOp::VEC_COSINE_DIST:
@@ -341,6 +353,29 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
       if (Status st = coerce_jsonb_side(rhs, *bin.right); !st.ok()) {
         return st;
       }
+      return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
+                                               LogicalType{TypeId::BOOLEAN},
+                                               std::move(lhs), std::move(rhs));
+    }
+
+    case ast::BinaryOp::JSON_PATH_EXISTS:
+    case ast::BinaryOp::JSON_PATH_MATCH: {
+      const LogicalType jsonpath_t{TypeId::JSONPATH};
+      if (rhs->return_type.id == TypeId::SQL_NULL) {
+        PropagateParamType(rhs.get(), jsonpath_t, params,
+                           /*allow_widen=*/false);
+      }
+      if (rhs->return_type.id == TypeId::TEXT && IsStringLiteral(*bin.right)) {
+        rhs = EnsureCast(std::move(rhs), jsonpath_t);
+      }
+      if (rhs->return_type.id != TypeId::JSONPATH &&
+          rhs->return_type.id != TypeId::SQL_NULL) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
+                rhs->return_type.Name());
+      }
+      rhs = EnsureCast(std::move(rhs), jsonpath_t);
       return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
                                                LogicalType{TypeId::BOOLEAN},
                                                std::move(lhs), std::move(rhs));

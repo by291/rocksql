@@ -149,6 +149,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
 
     if (spec.is_primary_key) {
+      if (!req.columns.back().type.IsOrderable()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"btree\"",
+            req.columns.back().type.Name());
+      }
       req.columns.back().nullable = false;
       req.pk_column_names.push_back(spec.name);
       if (!spec.pk_constraint_name.empty()) {

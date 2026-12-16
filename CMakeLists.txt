@@ -298,6 +298,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/fulltext.cpp
   src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
+  src/function/builtins/jsonpath.cpp
   src/function/builtins/math.cpp
   src/function/builtins/pg_catalog.cpp
   src/function/builtins/sequence.cpp
@@ -935,6 +936,7 @@ if(BUILD_TESTING)
     tests/integration/expr_partial_index_dml_test.cpp
     tests/integration/jsonb_gin_dml_ddl_test.cpp
     tests/integration/jsonb_gin_index_test.cpp
+    tests/integration/jsonpath_sql_test.cpp
     tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp
