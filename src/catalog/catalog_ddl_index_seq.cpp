@@ -271,6 +271,13 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return new_index;
   }
 
+  if (req.access_method == IndexAccessMethod::GIN) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CatalogStore::CreateIndexInTxn: GIN indexes must backfill via "
+        "ddl::BackfillInlineIndexInTxn");
+  }
+
   // Bounded streaming backfill:
   //   - Non-unique indexes and NULL-containing unique entries (distinct per
   //     PostgreSQL semantics) stream directly into `txn->BufferPut(...)`.

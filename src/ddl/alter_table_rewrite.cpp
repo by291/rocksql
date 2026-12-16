@@ -482,6 +482,31 @@ Status StreamRewriteNonPkTable(
           if (!idx.IsInlineIndex()) {
             continue;
           }
+          if (idx.IsGin()) {
+            const CompiledInlineIndex* compiled =
+                FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
+            if (compiled == nullptr) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "StreamRewriteNonPkTable: missing CompiledInlineIndex for "
+                  "GIN index");
+            }
+            auto keys_res = EvalGinIndexKeys(*compiled, new_user_types, new_row,
+                                             exec_ctx, &reusable_idx_chunk);
+            if (!keys_res.ok()) {
+              return keys_res.status();
+            }
+            for (const std::string& gk : keys_res.value()) {
+              if (Status st = txn->BufferPut(
+                      KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                                  pk_vals),
+                      std::string{}, WriteIntent::INSERT);
+                  !st.ok()) {
+                return st;
+              }
+            }
+            continue;
+          }
           std::optional<detail::EncodedIndexRecord> rec_opt;
           if (const CompiledInlineIndex* compiled =
                   FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
@@ -717,6 +742,31 @@ Status StreamRewritePkChangingTable(
       DataChunk reusable_idx_chunk;
       for (const IndexCatalogEntry& idx : new_tbl.indexes) {
         if (!idx.IsInlineIndex()) {
+          continue;
+        }
+        if (idx.IsGin()) {
+          const CompiledInlineIndex* compiled =
+              FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
+          if (compiled == nullptr) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "StreamRewritePkChangingTable: missing CompiledInlineIndex for "
+                "GIN index");
+          }
+          auto keys_res = EvalGinIndexKeys(*compiled, new_user_types, row,
+                                           exec_ctx, &reusable_idx_chunk);
+          if (!keys_res.ok()) {
+            return keys_res.status();
+          }
+          for (const std::string& gk : keys_res.value()) {
+            if (Status st = txn->BufferPut(
+                    KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                                pk_vals),
+                    std::string{}, WriteIntent::INSERT);
+                !st.ok()) {
+              return st;
+            }
+          }
           continue;
         }
         std::optional<detail::EncodedIndexRecord> rec_opt;

@@ -103,6 +103,31 @@ Status RecordRowIndexConflictTs(
     if (!idx.IsInlineIndex()) {
       continue;
     }
+    if (idx.IsGin()) {
+      const CompiledInlineIndex* compiled =
+          FindCompiledInlineIndex(inline_indexes, idx.index_id);
+      if (compiled == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "RecordRowIndexConflictTs: missing CompiledInlineIndex for GIN "
+            "index");
+      }
+      auto keys_res = EvalGinIndexKeys(*compiled, user_schema_types, row,
+                                       exec_ctx, &reusable_chunk);
+      if (!keys_res.ok()) {
+        return keys_res.status();
+      }
+      for (const std::string& gk : keys_res.value()) {
+        const std::string gin_key =
+            KeyCodec::EncodeGinIndexKey(sid, idx.index_id, gk, pk_vals);
+        if (Status st =
+                txn->RecordReadCommittedConflictTs(gin_key, conflict_ts);
+            !st.ok()) {
+          return st;
+        }
+      }
+      continue;
+    }
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(inline_indexes, idx.index_id);
         compiled != nullptr && !compiled->IsPlainBtree()) {

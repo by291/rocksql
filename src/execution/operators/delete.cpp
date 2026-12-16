@@ -317,6 +317,37 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       if (!idx.IsInlineIndex()) {
         continue;
       }
+      if (idx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        if (compiled == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "PhysicalDelete: missing CompiledInlineIndex "
+                               "for GIN index");
+        }
+        auto keys_res = EvalGinIndexKeys(*compiled, user_schema_types_,
+                                         row_vals, exec_ctx_,
+                                         &reusable_idx_chunk);
+        if (!keys_res.ok()) {
+          return keys_res.status();
+        }
+        for (const std::string& gk : keys_res.value()) {
+          std::string del_key =
+              KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk, pk_vals);
+          if (Status st = txn_->BufferDelete(del_key); !st.ok()) {
+            return st;
+          }
+          if (epq_conflict_ts.has_value()) {
+            if (Status st = txn_->RecordReadCommittedConflictTs(
+                    del_key, *epq_conflict_ts);
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+        continue;
+      }
+
       std::optional<detail::EncodedIndexRecord> idx_opt;
       if (const CompiledInlineIndex* compiled =
               FindCompiledInlineIndex(inline_indexes_, idx.index_id);

@@ -994,6 +994,40 @@ Status FkEnforcer::ApplyChildWaveDelete(
       if (!idx.IsInlineIndex()) {
         continue;
       }
+      if (idx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(child_inline_idxs, idx.index_id);
+        if (compiled == nullptr) {
+          deleted_tokens_res_.Release(tok_bytes);
+          if (next_wave_res != nullptr) {
+            next_wave_res->Release(ev_bytes);
+          }
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "FkEnforcer delete: missing CompiledInlineIndex for GIN index");
+        }
+        auto keys_res = EvalGinIndexKeys(*compiled, child_user_types, eff_row,
+                                         exec_ctx_, &reusable_idx_chunk);
+        if (!keys_res.ok()) {
+          deleted_tokens_res_.Release(tok_bytes);
+          if (next_wave_res != nullptr) {
+            next_wave_res->Release(ev_bytes);
+          }
+          return keys_res.status();
+        }
+        for (const std::string& gk : keys_res.value()) {
+          if (Status st = txn_->BufferDelete(KeyCodec::EncodeGinIndexKey(
+                  csid, idx.index_id, gk, pk_vals));
+              !st.ok()) {
+            deleted_tokens_res_.Release(tok_bytes);
+            if (next_wave_res != nullptr) {
+              next_wave_res->Release(ev_bytes);
+            }
+            return st;
+          }
+        }
+        continue;
+      }
       std::optional<detail::EncodedIndexRecord> rec_opt;
       if (const CompiledInlineIndex* compiled =
               FindCompiledInlineIndex(child_inline_idxs, idx.index_id);
@@ -1372,6 +1406,30 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       if (!cidx.IsInlineIndex()) {
         continue;
       }
+      if (cidx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(child_inline_idxs, cidx.index_id);
+        if (compiled == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "FkEnforcer update Phase B: missing CompiledInlineIndex for GIN "
+              "index");
+        }
+        auto old_keys_res =
+            EvalGinIndexKeys(*compiled, child_idx_user_types, pm.old_row,
+                             exec_ctx_, &reusable_idx_chunk);
+        if (!old_keys_res.ok()) {
+          return old_keys_res.status();
+        }
+        for (const std::string& gk : old_keys_res.value()) {
+          if (Status st = txn_->BufferDelete(KeyCodec::EncodeGinIndexKey(
+                  csid, cidx.index_id, gk, pm.old_pk_vals));
+              !st.ok()) {
+            return st;
+          }
+        }
+        continue;
+      }
       auto old_res = eval_child_idx(cidx, pm.old_row, pm.old_pk_vals);
       if (!old_res.ok()) {
         return old_res.status();
@@ -1478,6 +1536,31 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     std::vector<UniqueDstCheck> unique_dsts;
     for (const IndexCatalogEntry& cidx : child_table->indexes) {
       if (!cidx.IsInlineIndex()) {
+        continue;
+      }
+      if (cidx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(child_inline_idxs, cidx.index_id);
+        if (compiled == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "FkEnforcer update Phase C: missing CompiledInlineIndex for GIN "
+              "index");
+        }
+        auto new_keys_res =
+            EvalGinIndexKeys(*compiled, child_idx_user_types, pm.new_row,
+                             exec_ctx_, &reusable_idx_chunk);
+        if (!new_keys_res.ok()) {
+          return new_keys_res.status();
+        }
+        for (const std::string& gk : new_keys_res.value()) {
+          new_idx_recs.push_back(detail::EncodedIndexRecord{
+              KeyCodec::EncodeGinIndexKey(csid, cidx.index_id, gk,
+                                          pm.new_pk_vals),
+              std::string{},
+              /*is_unique_non_null=*/false,
+          });
+        }
         continue;
       }
       auto new_res = eval_child_idx(cidx, pm.new_row, pm.new_pk_vals);

@@ -1075,6 +1075,115 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
       for (size_t idx_pos : sorted_all_index_positions) {
         const IndexCatalogEntry& idx = table_->indexes[idx_pos];
+        if (idx.IsGin()) {
+          const CompiledInlineIndex* compiled =
+              FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+          if (compiled == nullptr) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "PhysicalInsert DO UPDATE: missing CompiledInlineIndex for GIN "
+                "index");
+          }
+          auto old_keys_res =
+              EvalGinIndexKeys(*compiled, user_schema_types_, existing_full_row,
+                               exec_ctx_, &reusable_idx_chunk);
+          if (!old_keys_res.ok()) {
+            return old_keys_res.status();
+          }
+          auto new_keys_res =
+              EvalGinIndexKeys(*compiled, user_schema_types_, updated_full_row,
+                               exec_ctx_, &reusable_idx_chunk);
+          if (!new_keys_res.ok()) {
+            return new_keys_res.status();
+          }
+          const auto& old_keys = old_keys_res.value();
+          const auto& new_keys = new_keys_res.value();
+
+          if (new_pk_key == conflict_pk_key) {
+            size_t i = 0;
+            size_t j = 0;
+            while (i < old_keys.size() && j < new_keys.size()) {
+              const int cmp = old_keys[i].compare(new_keys[j]);
+              if (cmp == 0) {
+                ++i;
+                ++j;
+                continue;
+              }
+              if (cmp < 0) {
+                idx_muts.push_back(StagedIndexMutation{
+                    /*delete_old=*/true,
+                    /*put_new=*/false,
+                    WriteIntent::INSERT,
+                    KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id,
+                                                old_keys[i], old_pk_vals),
+                    std::string{},
+                    std::string{},
+                });
+                ++i;
+              } else {
+                idx_muts.push_back(StagedIndexMutation{
+                    /*delete_old=*/false,
+                    /*put_new=*/true,
+                    WriteIntent::INSERT,
+                    std::string{},
+                    KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id,
+                                                new_keys[j], new_pk_vals),
+                    std::string{},
+                });
+                ++j;
+              }
+            }
+            while (i < old_keys.size()) {
+              idx_muts.push_back(StagedIndexMutation{
+                  /*delete_old=*/true,
+                  /*put_new=*/false,
+                  WriteIntent::INSERT,
+                  KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id,
+                                              old_keys[i], old_pk_vals),
+                  std::string{},
+                  std::string{},
+              });
+              ++i;
+            }
+            while (j < new_keys.size()) {
+              idx_muts.push_back(StagedIndexMutation{
+                  /*delete_old=*/false,
+                  /*put_new=*/true,
+                  WriteIntent::INSERT,
+                  std::string{},
+                  KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id,
+                                              new_keys[j], new_pk_vals),
+                  std::string{},
+              });
+              ++j;
+            }
+          } else {
+            for (const std::string& gk : old_keys) {
+              idx_muts.push_back(StagedIndexMutation{
+                  /*delete_old=*/true,
+                  /*put_new=*/false,
+                  WriteIntent::INSERT,
+                  KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                              old_pk_vals),
+                  std::string{},
+                  std::string{},
+              });
+            }
+            for (const std::string& gk : new_keys) {
+              idx_muts.push_back(StagedIndexMutation{
+                  /*delete_old=*/false,
+                  /*put_new=*/true,
+                  WriteIntent::INSERT,
+                  std::string{},
+                  KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                              new_pk_vals),
+                  std::string{},
+              });
+            }
+          }
+          continue;
+        }
+
         auto old_res = eval_inline_idx(idx, existing_full_row, old_pk_vals);
         if (!old_res.ok()) {
           return old_res.status();
@@ -1352,6 +1461,28 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       if (!idx.IsInlineIndex()) {
         continue;
       }
+      if (idx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        if (compiled == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalInsert upsert: missing CompiledInlineIndex for GIN "
+              "index");
+        }
+        auto keys_res =
+            EvalGinIndexKeys(*compiled, user_schema_types_, full_row_values,
+                             exec_ctx_, &reusable_idx_chunk);
+        if (!keys_res.ok()) {
+          return keys_res.status();
+        }
+        for (const std::string& gk : keys_res.value()) {
+          staged_index_puts.push_back(StagedIndexPut{
+              KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk, pk_vals),
+              std::string{}});
+        }
+        continue;
+      }
       auto rec_res = eval_inline_idx(idx, full_row_values, pk_vals);
       if (!rec_res.ok()) {
         return rec_res.status();
@@ -1587,6 +1718,28 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     DataChunk reusable_idx_chunk;
     for (const IndexCatalogEntry& idx : table_->indexes) {
       if (!idx.IsInlineIndex()) {
+        continue;
+      }
+      if (idx.IsGin()) {
+        const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        if (compiled == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalInsert: missing CompiledInlineIndex for GIN index");
+        }
+        auto keys_res =
+            EvalGinIndexKeys(*compiled, user_schema_types_, full_row_values,
+                             exec_ctx_, &reusable_idx_chunk);
+        if (!keys_res.ok()) {
+          return keys_res.status();
+        }
+        for (const std::string& gk : keys_res.value()) {
+          staged_index_puts.push_back(StagedIndexPut{
+              KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                          pk_values),
+              std::string{}});
+        }
         continue;
       }
       std::optional<detail::EncodedIndexRecord> rec_opt;

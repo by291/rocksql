@@ -45,6 +45,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   struct RowMutationPlan {
     std::string old_pk_key;
     std::string new_pk_key;
+    std::string old_encoded_row;  // Populated iff `has_affected_gin_indexes_`
     std::string new_encoded_row;
     // Encoded extra `FROM` columns needed by `UPDATE ... FROM ... RETURNING`
     // when the PK/UNIQUE-shifting slow path stages or spills rows before
@@ -119,6 +120,9 @@ struct PhysicalUpdate::UpdatePlanBuffer {
 
   [[nodiscard]] uint64_t row_count() const noexcept { return row_count_; }
   [[nodiscard]] bool modifies_pk() const noexcept { return modifies_pk_; }
+  [[nodiscard]] bool has_affected_gin_indexes() const noexcept {
+    return has_affected_gin_indexes_;
+  }
   [[nodiscard]] const std::vector<size_t>& affected_index_indices()
       const noexcept {
     return affected_index_indices_;
@@ -157,6 +161,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   Transaction* txn_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   bool modifies_pk_ = false;
+  bool has_affected_gin_indexes_ = false;
   std::vector<size_t> affected_index_indices_;
   std::vector<size_t> unique_affected_positions_;
   std::span<const CompiledInlineIndex> inline_indexes_;

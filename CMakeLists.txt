@@ -925,6 +925,7 @@ if(BUILD_TESTING)
     tests/integration/listen_notify_integration_test.cpp
     tests/integration/copy_integration_test.cpp
     tests/integration/expr_partial_index_dml_test.cpp
+    tests/integration/jsonb_gin_dml_ddl_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp
   )

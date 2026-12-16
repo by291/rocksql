@@ -1323,6 +1323,17 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
               old_col.name, new_type.Name(), idx.index_name);
         }
       }
+    } else if (idx.IsGin()) {
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (!kc.is_expression && kc.col_idx == col_idx &&
+            new_type.id != TypeId::JSONB) {
+          return Status::Errorf(
+              SqlState::UNDEFINED_OBJECT,
+              "cannot alter type of column \"{}\" to \"{}\" because GIN index "
+              "\"{}\" requires JSONB",
+              old_col.name, new_type.Name(), idx.index_name);
+        }
+      }
     }
   }
 
@@ -1434,8 +1445,16 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         return key_res.status();
       }
       const LogicalType kt = key_res.value()->return_type;
-      if (kt.id == TypeId::INVALID || kt.id == TypeId::SQL_NULL ||
-          kt.id == TypeId::VECTOR) {
+      if (idx.IsGin()) {
+        if (kt.id != TypeId::JSONB) {
+          return Status::Errorf(
+              SqlState::UNDEFINED_OBJECT,
+              "expression in GIN index \"{}\" produces non-JSONB type {} after "
+              "ALTER COLUMN TYPE",
+              idx.index_name, kt.Name());
+        }
+      } else if (kt.id == TypeId::INVALID || kt.id == TypeId::SQL_NULL ||
+                 kt.id == TypeId::VECTOR) {
         return Status::Errorf(
             SqlState::DATATYPE_MISMATCH,
             "expression in index \"{}\" produces non-indexable type {} after "

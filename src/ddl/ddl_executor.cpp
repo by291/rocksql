@@ -530,12 +530,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       };
     }
 
-    const bool needs_expr_partial_backfill =
+    const bool needs_inline_backfill =
+        create_idx.request.access_method == IndexAccessMethod::GIN ||
         create_idx.request.HasExpressions() ||
         create_idx.request.HasPredicate();
 
     auto idx_res =
-        needs_expr_partial_backfill
+        needs_inline_backfill
             ? ddl::BackfillInlineIndexInTxn(create_idx.request, txn, ctx)
             : catalog->CreateIndexInTxn(create_idx.request, txn,
                                         ctx.services.activity);

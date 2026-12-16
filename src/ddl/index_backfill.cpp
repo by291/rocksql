@@ -195,6 +195,29 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
       pk_vals.push_back(row[pk_idx]);
     }
 
+    if (compiled.access_method == IndexAccessMethod::GIN) {
+      auto keys_res = EvalGinIndexKeys(compiled, user_schema, row,
+                                       &eval_exec_ctx, &reusable_chunk);
+      if (!keys_res.ok()) {
+        backfill_st = keys_res.status();
+        break;
+      }
+      for (const std::string& gk : keys_res.value()) {
+        if (Status st = txn->BufferPut(
+                KeyCodec::EncodeGinIndexKey(write_sid, compiled.index_id, gk,
+                                            pk_vals),
+                std::string{}, WriteIntent::INSERT);
+            !st.ok()) {
+          backfill_st = std::move(st);
+          break;
+        }
+      }
+      if (!backfill_st.ok()) {
+        break;
+      }
+      continue;
+    }
+
     auto eval_res =
         EvalBtreeIndexRecord(compiled, write_sid, user_schema, row, pk_vals,
                              &eval_exec_ctx, &reusable_chunk);

@@ -497,6 +497,35 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
   DataChunk reusable_idx_chunk;
   for (size_t idx_i : affected_index_indices_) {
     const IndexCatalogEntry& idx = table_->indexes[idx_i];
+    if (idx.IsGin()) {
+      const CompiledInlineIndex* compiled =
+          FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+      if (compiled == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalUpdate: missing CompiledInlineIndex for GIN index");
+      }
+      auto old_keys_res =
+          EvalGinIndexKeys(*compiled, user_schema_types_, old_row, exec_ctx_,
+                           &reusable_idx_chunk);
+      if (!old_keys_res.ok()) {
+        return old_keys_res.status();
+      }
+      auto new_keys_res =
+          EvalGinIndexKeys(*compiled, user_schema_types_, new_row, exec_ctx_,
+                           &reusable_idx_chunk);
+      if (!new_keys_res.ok()) {
+        return new_keys_res.status();
+      }
+      if (Status st = EmitGinIndexDiff(*compiled, write_sid, *pk_vals, *pk_vals,
+                                       old_keys_res.value(),
+                                       new_keys_res.value(), txn_);
+          !st.ok()) {
+        return st;
+      }
+      continue;
+    }
+
     std::optional<detail::EncodedIndexRecord> old_opt;
     std::optional<detail::EncodedIndexRecord> new_opt;
 
@@ -1271,6 +1300,16 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   // cleanly transitions to `WriteIntent::UPDATE_OR_DELETE`.
   // Note: copy keys instead of moving out of `plan` so in-memory `plans_mem_`
   // retains intact `old_pk_key` / `old_idx` comparisons during Step C2.
+  const bool has_affected_gin = slow_path_buffer_->has_affected_gin_indexes();
+  const bool modifies_pk = slow_path_buffer_->modifies_pk();
+  const uint32_t write_sid = table_->effective_storage_id();
+  if (has_affected_gin) {
+    txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+  }
+  DataChunk reusable_gin_chunk;
+  std::vector<Value> gin_old_pk_vals;
+  std::vector<Value> gin_new_pk_vals;
+
   Status c1_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         if (plan.old_pk_key != plan.new_pk_key) {
@@ -1287,6 +1326,47 @@ Status PhysicalUpdate::FinalizeSlowPath() {
               (!new_opt.has_value() || old_opt->key != new_opt->key)) {
             if (Status st = txn_->BufferDelete(old_opt->key); !st.ok()) {
               return st;
+            }
+          }
+        }
+
+        // Two-phase PK-swap safety: when PKs shift across rows (e.g.
+        // `UPDATE t SET id = 3 - id`), delete ALL vacated GIN keys in Step C1
+        // before Step C2 puts ANY new GIN keys so row 2's delete can never
+        // clobber row 1's newly inserted `(term, pk=2)` entry!
+        if (has_affected_gin && modifies_pk) {
+          auto old_row_res = RowCodec::DecodeRow(
+              plan.old_encoded_row, full_schema_types_, all_col_indices_);
+          if (!old_row_res.ok()) {
+            return old_row_res.status();
+          }
+          const std::vector<Value>& old_row = old_row_res.value();
+          (void)detail::EncodePkFromRowValues(*table_, old_row,
+                                              &gin_old_pk_vals);
+          for (size_t idx_i : affected_index_indices_) {
+            const IndexCatalogEntry& idx = table_->indexes[idx_i];
+            if (!idx.IsGin()) {
+              continue;
+            }
+            const CompiledInlineIndex* compiled =
+                FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+            if (compiled == nullptr) {
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "PhysicalUpdate Step C1: missing "
+                                   "CompiledInlineIndex for GIN index");
+            }
+            auto old_keys_res =
+                EvalGinIndexKeys(*compiled, user_schema_types_, old_row,
+                                 exec_ctx_, &reusable_gin_chunk);
+            if (!old_keys_res.ok()) {
+              return old_keys_res.status();
+            }
+            for (const std::string& gk : old_keys_res.value()) {
+              if (Status st = txn_->BufferDelete(KeyCodec::EncodeGinIndexKey(
+                      write_sid, idx.index_id, gk, gin_old_pk_vals));
+                  !st.ok()) {
+                return st;
+              }
             }
           }
         }
@@ -1326,6 +1406,90 @@ Status PhysicalUpdate::FinalizeSlowPath() {
                                      extra_res.value().size());
             for (Value& v : extra_res.value()) {
               decoded_user_row.push_back(std::move(v));
+            }
+          }
+        }
+
+        // Decode GIN rows BEFORE `std::move(plan.new_encoded_row)` below!
+        if (has_affected_gin) {
+          auto new_row_res = RowCodec::DecodeRow(
+              plan.new_encoded_row, full_schema_types_, all_col_indices_);
+          if (!new_row_res.ok()) {
+            return new_row_res.status();
+          }
+          const std::vector<Value>& new_row = new_row_res.value();
+          (void)detail::EncodePkFromRowValues(*table_, new_row,
+                                              &gin_new_pk_vals);
+
+          if (modifies_pk) {
+            // Step C1 already deleted all vacated GIN keys across every plan.
+            for (size_t idx_i : affected_index_indices_) {
+              const IndexCatalogEntry& idx = table_->indexes[idx_i];
+              if (!idx.IsGin()) {
+                continue;
+              }
+              const CompiledInlineIndex* compiled =
+                  FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+              if (compiled == nullptr) {
+                return Status::Error(SqlState::INTERNAL_ERROR,
+                                     "PhysicalUpdate Step C2: missing "
+                                     "CompiledInlineIndex for GIN index");
+              }
+              auto new_keys_res =
+                  EvalGinIndexKeys(*compiled, user_schema_types_, new_row,
+                                   exec_ctx_, &reusable_gin_chunk);
+              if (!new_keys_res.ok()) {
+                return new_keys_res.status();
+              }
+              for (const std::string& gk : new_keys_res.value()) {
+                if (Status st = txn_->BufferPut(
+                        KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                                    gin_new_pk_vals),
+                        std::string{}, WriteIntent::INSERT);
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            }
+          } else {
+            // PK unchanged (slow path triggered by UNIQUE B-Tree column):
+            // emit strictly the minimal symmetric diff per affected GIN index.
+            auto old_row_res = RowCodec::DecodeRow(
+                plan.old_encoded_row, full_schema_types_, all_col_indices_);
+            if (!old_row_res.ok()) {
+              return old_row_res.status();
+            }
+            const std::vector<Value>& old_row = old_row_res.value();
+            for (size_t idx_i : affected_index_indices_) {
+              const IndexCatalogEntry& idx = table_->indexes[idx_i];
+              if (!idx.IsGin()) {
+                continue;
+              }
+              const CompiledInlineIndex* compiled =
+                  FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+              if (compiled == nullptr) {
+                return Status::Error(SqlState::INTERNAL_ERROR,
+                                     "PhysicalUpdate Step C2: missing "
+                                     "CompiledInlineIndex for GIN index");
+              }
+              auto old_keys_res =
+                  EvalGinIndexKeys(*compiled, user_schema_types_, old_row,
+                                   exec_ctx_, &reusable_gin_chunk);
+              if (!old_keys_res.ok()) {
+                return old_keys_res.status();
+              }
+              auto new_keys_res =
+                  EvalGinIndexKeys(*compiled, user_schema_types_, new_row,
+                                   exec_ctx_, &reusable_gin_chunk);
+              if (!new_keys_res.ok()) {
+                return new_keys_res.status();
+              }
+              if (Status st = EmitGinIndexDiff(
+                      *compiled, write_sid, gin_new_pk_vals, gin_new_pk_vals,
+                      old_keys_res.value(), new_keys_res.value(), txn_);
+                  !st.ok()) {
+                return st;
+              }
             }
           }
         }

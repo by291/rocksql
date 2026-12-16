@@ -119,8 +119,12 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
       inline_indexes_(inline_indexes),
       user_schema_types_(user_schema_types) {
   for (size_t j = 0; j < affected_index_indices_.size(); ++j) {
-    if (table_->indexes[affected_index_indices_[j]].is_unique) {
+    const IndexCatalogEntry& idx = table_->indexes[affected_index_indices_[j]];
+    if (idx.is_unique) {
       unique_affected_positions_.push_back(j);
+    }
+    if (idx.IsGin()) {
+      has_affected_gin_indexes_ = true;
     }
   }
 
@@ -153,6 +157,13 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
       detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
   plan.new_encoded_row =
       RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+  if (has_affected_gin_indexes_) {
+    // Store the compact old row only when an affected GIN index needs to
+    // compute posting diffs/tombstones in `FinalizeSlowPath()`, avoiding
+    // materializing 10-100x wide GIN posting keys inside spill files.
+    plan.old_encoded_row =
+        RowCodec::EncodeLiveRow(table_->schema_version, old_row);
+  }
 
   // Preserve joined `FROM` column values alongside the staged mutation plan so
   // `FinalizeSlowPath()` can decode and emit them into `RETURNING` even after
@@ -178,6 +189,13 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   DataChunk reusable_chunk;
   for (size_t j = 0; j < k; ++j) {
     const IndexCatalogEntry& idx = table_->indexes[affected_index_indices_[j]];
+    if (idx.IsGin()) {
+      // GIN indexes are non-unique and maintain posting keys directly from
+      // `old_encoded_row` / `new_encoded_row` during `FinalizeSlowPath()`.
+      plan.old_idx.push_back(std::nullopt);
+      plan.new_idx.push_back(std::nullopt);
+      continue;
+    }
     std::optional<detail::EncodedIndexRecord> old_opt;
     std::optional<detail::EncodedIndexRecord> new_opt;
 
@@ -391,7 +409,8 @@ void PhysicalUpdate::UpdatePlanBuffer::SyncTracker() noexcept {
 size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
     const RowMutationPlan& plan) noexcept {
   size_t bytes = kPlanOverheadBytes + plan.old_pk_key.size() +
-                 plan.new_pk_key.size() + plan.new_encoded_row.size() +
+                 plan.new_pk_key.size() + plan.old_encoded_row.size() +
+                 plan.new_encoded_row.size() +
                  plan.returning_extra_encoded.size();
   for (size_t j = 0; j < plan.old_idx.size(); ++j) {
     bytes += kIndexRecPairOverheadBytes;
@@ -460,6 +479,9 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
   if (Status st = AppendLengthPrefixed(plan.new_pk_key, out); !st.ok()) {
     return st;
   }
+  if (Status st = AppendLengthPrefixed(plan.old_encoded_row, out); !st.ok()) {
+    return st;
+  }
   if (Status st = AppendLengthPrefixed(plan.new_encoded_row, out); !st.ok()) {
     return st;
   }
@@ -509,6 +531,10 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
     return st;
   }
   if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_pk_key);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_encoded_row);
       !st.ok()) {
     return st;
   }
