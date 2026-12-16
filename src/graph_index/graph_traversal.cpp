@@ -298,6 +298,13 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
   }
 
   if (!filter.matches_nothing()) {
+    // On clean dense segments every `GraphVid` in `[0, base_nodes)` was
+    // assigned by `GraphNodeDict::BuildImmutableSorted` in strict ascending
+    // `CompareGraphNodeKeys` order, so integer comparison `a < b` is bit-exact
+    // with canonical external-key comparison and avoids per-compare
+    // `ResolveNode` lookups on `UUID` / `TEXT` graphs.
+    const bool clean_sorted_vids = view.IsCleanDenseSegment();
+
     for (int32_t h = 0; h < max_hops && !levels.back().empty(); ++h) {
       const std::vector<GraphVid>& cur_level = levels.back();
       std::vector<GraphVid> next_level;
@@ -360,11 +367,15 @@ Result<std::vector<GraphBfsRow>> GraphBfs(const GraphReadView& view,
 
       // Sort next frontier by canonical external `node_id` so both output order
       // and next-level `smallest parent_id` tie-breaking are 100% deterministic.
-      std::sort(next_level.begin(), next_level.end(),
-                [&](GraphVid a, GraphVid b) noexcept {
-                  return CompareGraphNodeKeys(view.ResolveNode(a),
-                                              view.ResolveNode(b)) < 0;
-                });
+      if (clean_sorted_vids) {
+        std::sort(next_level.begin(), next_level.end());
+      } else {
+        std::sort(next_level.begin(), next_level.end(),
+                  [&](GraphVid a, GraphVid b) noexcept {
+                    return CompareGraphNodeKeys(view.ResolveNode(a),
+                                                view.ResolveNode(b)) < 0;
+                  });
+      }
       levels.push_back(std::move(next_level));
     }
   }

@@ -194,6 +194,96 @@ TEST(GraphAlgorithmsTest, BfsDeterministicTieBreakingAndPathPruning) {
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
+
+  // Clean-segment integer `GraphVid` sort vs. non-clean RYOW external-key sort
+  // must produce bit-identical `(hop, node_id, parent_id)` order on TEXT keys
+  // even when RYOW inserts a lexicographically smaller key (`"aardvark"`) with
+  // a higher overlay `GraphVid`.
+  {
+    GraphSchemaConfig txt_schema;
+    txt_schema.key_kind = GraphNodeKeyKind::TEXT;
+    txt_schema.directed = true;
+    txt_schema.has_weights = false;
+    txt_schema.has_labels = false;
+
+    GraphSegmentBuilder clean_b(txt_schema);
+    ASSERT_TRUE(
+        clean_b
+            .AddEdge({"t1", GraphNodeKey::Text("root"),
+                      GraphNodeKey::Text("zebra"), 1.0, std::nullopt, 1})
+            .ok());
+    ASSERT_TRUE(
+        clean_b
+            .AddEdge({"t2", GraphNodeKey::Text("root"),
+                      GraphNodeKey::Text("middle"), 1.0, std::nullopt, 1})
+            .ok());
+    ASSERT_TRUE(
+        clean_b
+            .AddEdge({"t3", GraphNodeKey::Text("root"),
+                      GraphNodeKey::Text("aardvark"), 1.0, std::nullopt, 1})
+            .ok());
+    ASSERT_TRUE(clean_b
+                    .AddEdge({"t4", GraphNodeKey::Text("zebra"),
+                              GraphNodeKey::Text("sink"), 1.0, std::nullopt, 1})
+                    .ok());
+    ASSERT_TRUE(clean_b
+                    .AddEdge({"t5", GraphNodeKey::Text("aardvark"),
+                              GraphNodeKey::Text("sink"), 1.0, std::nullopt, 1})
+                    .ok());
+    auto clean_seg =
+        std::make_shared<const GraphSegment>(clean_b.Build().value());
+    GraphReadView clean_v(clean_seg, nullptr, nullptr, nullptr, 10);
+    ASSERT_TRUE(clean_v.IsCleanDenseSegment());
+
+    // Build equivalent dirty view where `"aardvark"` edges live in RYOW overlay
+    // (getting higher `GraphVid` than `"zebra"` and `"middle"`).
+    GraphSegmentBuilder base_b(txt_schema);
+    ASSERT_TRUE(
+        base_b
+            .AddEdge({"t1", GraphNodeKey::Text("root"),
+                      GraphNodeKey::Text("zebra"), 1.0, std::nullopt, 1})
+            .ok());
+    ASSERT_TRUE(
+        base_b
+            .AddEdge({"t2", GraphNodeKey::Text("root"),
+                      GraphNodeKey::Text("middle"), 1.0, std::nullopt, 1})
+            .ok());
+    ASSERT_TRUE(base_b
+                    .AddEdge({"t4", GraphNodeKey::Text("zebra"),
+                              GraphNodeKey::Text("sink"), 1.0, std::nullopt, 1})
+                    .ok());
+    auto base_seg =
+        std::make_shared<const GraphSegment>(base_b.Build().value());
+    auto ryow =
+        std::make_shared<GraphRyowOverlay>(txt_schema, base_seg.get(), nullptr);
+    ASSERT_TRUE(ryow->AddUncommittedEdge("t3", GraphNodeKeyView::Text("root"),
+                                         GraphNodeKeyView::Text("aardvark"),
+                                         1.0, std::nullopt)
+                    .ok());
+    ASSERT_TRUE(ryow->AddUncommittedEdge(
+                        "t5", GraphNodeKeyView::Text("aardvark"),
+                        GraphNodeKeyView::Text("sink"), 1.0, std::nullopt)
+                    .ok());
+    GraphReadView dirty_v(base_seg, nullptr, nullptr, ryow, 10);
+    ASSERT_FALSE(dirty_v.IsCleanDenseSegment());
+
+    auto r_clean = GraphBfs(clean_v, GraphNodeKeyView::Text("root"), 2,
+                            GraphDirection::OUT, std::nullopt, ctx);
+    auto r_dirty = GraphBfs(dirty_v, GraphNodeKeyView::Text("root"), 2,
+                            GraphDirection::OUT, std::nullopt, ctx);
+    ASSERT_TRUE(r_clean.ok() && r_dirty.ok());
+    ASSERT_EQ(r_clean.value().size(), r_dirty.value().size());
+    ASSERT_EQ(r_clean.value().size(), 5u);
+    for (size_t i = 0; i < r_clean.value().size(); ++i) {
+      EXPECT_EQ(r_clean.value()[i].node_id, r_dirty.value()[i].node_id);
+      EXPECT_EQ(r_clean.value()[i].hop, r_dirty.value()[i].hop);
+      EXPECT_EQ(r_clean.value()[i].parent_id, r_dirty.value()[i].parent_id);
+      EXPECT_EQ(r_clean.value()[i].path, r_dirty.value()[i].path);
+    }
+    // `"sink"` must pick lexicographically smallest parent `"aardvark"`.
+    EXPECT_EQ(r_clean.value()[4].node_id, GraphNodeKey::Text("sink"));
+    EXPECT_EQ(r_clean.value()[4].parent_id, GraphNodeKey::Text("aardvark"));
+  }
 }
 
 TEST(GraphAlgorithmsTest, ShortestPathBidirectionalAndReachable) {
