@@ -1689,6 +1689,90 @@ TEST_F(GraphSqlQueryIntegrationTest,
         "SELECT graph_degree('idx_vec_txt', src) FROM vec_probes WHERE id < 0");
     EXPECT_TRUE(empty_res.rows.empty());
   }
+
+  // --- Part D: Multi-chunk (> 1,024 rows) flat-buffer TVF cursors +
+  //     per-index `ephemeral_bytes=` isolation across two graph indexes ---
+  {
+    ExecOk(*sess,
+           "CREATE TABLE mc_edges ("
+           "  id INT PRIMARY KEY, s BIGINT NOT NULL, d BIGINT NOT NULL)");
+    // Insert 1,200 edges forming a 1,201-node chain (spans 2 chunks of 1,024).
+    for (int base = 1; base <= 1200; base += 200) {
+      std::string sql = "INSERT INTO mc_edges VALUES ";
+      for (int i = base; i < base + 200; ++i) {
+        if (i > base) {
+          sql += ',';
+        }
+        sql += "(" + std::to_string(i) + "," + std::to_string(i) + "," +
+               std::to_string(i + 1) + ")";
+      }
+      ExecOk(*sess, sql);
+    }
+    ExecOk(*sess, "CREATE INDEX idx_mc_g ON mc_edges USING graph (s, d)");
+
+    auto pr_mc = ExecOk(*sess,
+                        "SELECT COUNT(*), MIN(node_id), MAX(node_id), "
+                        "       SUM(score) "
+                        "FROM graph_pagerank('idx_mc_g', 0.85, 10, 1e-6, "
+                        "false)");
+    ASSERT_EQ(pr_mc.rows.size(), 1u);
+    EXPECT_EQ(pr_mc.rows[0][0].GetInt8(), 1201);
+    EXPECT_EQ(pr_mc.rows[0][1].GetInt8(), 1);
+    EXPECT_EQ(pr_mc.rows[0][2].GetInt8(), 1201);
+    EXPECT_NEAR(pr_mc.rows[0][3].GetFloat8(), 1.0, 1e-6);
+
+    auto wcc_mc = ExecOk(*sess,
+                         "SELECT COUNT(*), COUNT(DISTINCT component_id), "
+                         "       MIN(component_id) "
+                         "FROM graph_wcc('idx_mc_g')");
+    ASSERT_EQ(wcc_mc.rows.size(), 1u);
+    EXPECT_EQ(wcc_mc.rows[0][0].GetInt8(), 1201);
+    EXPECT_EQ(wcc_mc.rows[0][1].GetInt8(), 1);
+    EXPECT_EQ(wcc_mc.rows[0][2].GetInt8(), 1);
+
+    // Multi-chunk `graph_bfs` (1,025 rows = 1,024 + 1 across 2 chunks) with
+    // NULL `parent_id` on hop 0 and non-NULL `parent_id` on hops 1..1024.
+    ExecOk(*sess, "SET graph.max_hops = 1024");
+    auto bfs_mc = ExecOk(*sess,
+                         "SELECT COUNT(*), COUNT(parent_id), MAX(hop) "
+                         "FROM graph_bfs('idx_mc_g', 1, 1024, 'out')");
+    ASSERT_EQ(bfs_mc.rows.size(), 1u);
+    EXPECT_EQ(bfs_mc.rows[0][0].GetInt8(), 1025);
+    EXPECT_EQ(bfs_mc.rows[0][1].GetInt8(), 1024);
+    EXPECT_EQ(bfs_mc.rows[0][2].GetInt4(), 1024);
+    ExecOk(*sess, "SET graph.max_hops = 32");
+
+    // Per-index `ephemeral_bytes=` isolation: inside one transaction, write an
+    // uncommitted RYOW edge to `mc_edges` while leaving `vec_edges` clean, then
+    // inspect `EXPLAIN ANALYZE` on a query referencing BOTH indexes.
+    ExecOk(*sess, "BEGIN");
+    ExecOk(*sess, "INSERT INTO mc_edges VALUES (9999, 1201, 1202)");
+    auto exp = ExecOk(
+        *sess,
+        "EXPLAIN ANALYZE "
+        "SELECT (SELECT COUNT(*) FROM graph_neighbors('idx_mc_g', 1201)) AS a, "
+        "       (SELECT COUNT(*) FROM graph_neighbors('idx_vec_txt', 'a')) AS "
+        "b");
+    std::string plan_text;
+    for (const auto& row : exp.rows) {
+      plan_text += row[0].GetText();
+      plan_text += '\n';
+    }
+    // `idx_mc_g` carries RYOW overlay (`ephemeral_bytes=`), whereas the clean
+    // `idx_vec_txt` cursor in the same statement must NOT inherit it.
+    const size_t pos_mc = plan_text.find("index=idx_mc_g");
+    const size_t pos_vec = plan_text.find("index=idx_vec_txt");
+    ASSERT_NE(pos_mc, std::string::npos) << plan_text;
+    ASSERT_NE(pos_vec, std::string::npos) << plan_text;
+    const size_t mc_line_end = plan_text.find('\n', pos_mc);
+    const size_t vec_line_end = plan_text.find('\n', pos_vec);
+    const std::string mc_line = plan_text.substr(pos_mc, mc_line_end - pos_mc);
+    const std::string vec_line =
+        plan_text.substr(pos_vec, vec_line_end - pos_vec);
+    EXPECT_NE(mc_line.find("ephemeral_bytes="), std::string::npos) << mc_line;
+    EXPECT_EQ(vec_line.find("ephemeral_bytes="), std::string::npos) << vec_line;
+    ExecOk(*sess, "ROLLBACK");
+  }
 }
 
 }  // namespace

@@ -191,19 +191,6 @@ constexpr size_t kScalarCancelStride = 256u;
   return static_cast<int32_t>(raw);
 }
 
-// Maps `GraphNodeKeyKind` to its canonical SQL output `LogicalType`.
-[[nodiscard]] LogicalType NodeKeySqlType(GraphNodeKeyKind kind) noexcept {
-  switch (kind) {
-    case GraphNodeKeyKind::INT64:
-      return LogicalType{TypeId::INT8};
-    case GraphNodeKeyKind::UUID:
-      return LogicalType{TypeId::UUID};
-    case GraphNodeKeyKind::TEXT:
-      return LogicalType{TypeId::TEXT};
-  }
-  return LogicalType{TypeId::INT8};
-}
-
 // Formats structured operator telemetry surfaced by `PhysicalTableFuncSource`
 // into `EXPLAIN (ANALYZE, BUFFERS)` (`OperatorTelemetry::custom_note`).
 [[nodiscard]] std::string FormatGraphTelemetryNote(
@@ -230,6 +217,104 @@ constexpr size_t kScalarCancelStride = 256u;
   return out;
 }
 
+// Writes `n` non-NULL external node keys directly into `col`'s flat typed
+// storage (zero `Value` boxing, zero `TEXT` `std::string` temporaries).
+// Precondition: `chunk->Reset()` was called so `col` is uniquely owned `FLAT`
+// and all-valid with capacity >= `n`.
+template <typename RowT, typename KeyAccessor>
+void WriteNodeKeyColumn(Vector* col, GraphNodeKeyKind kind, const RowT* rows,
+                        size_t n, KeyAccessor&& get_key) {
+  switch (kind) {
+    case GraphNodeKeyKind::INT64: {
+      int64_t* dst = col->GetData<int64_t>();
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = get_key(rows[i]).as_int64();
+      }
+      return;
+    }
+    case GraphNodeKeyKind::UUID: {
+      PgUuid* dst = col->GetData<PgUuid>();
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = get_key(rows[i]).as_uuid();
+      }
+      return;
+    }
+    case GraphNodeKeyKind::TEXT: {
+      auto* dst = col->GetData<std::string_view>();
+      StringHeap& heap = col->GetStringHeapMutable();
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = heap.AddString(get_key(rows[i]).as_text());
+      }
+      return;
+    }
+  }
+}
+
+// Writes `n` nullable external node keys directly into `col`'s flat typed
+// storage and `ValidityMask`.
+template <typename RowT, typename OptKeyAccessor>
+void WriteOptNodeKeyColumn(Vector* col, GraphNodeKeyKind kind, const RowT* rows,
+                           size_t n, OptKeyAccessor&& get_opt_key) {
+  ValidityMask& val = col->validity();
+  switch (kind) {
+    case GraphNodeKeyKind::INT64: {
+      int64_t* dst = col->GetData<int64_t>();
+      for (size_t i = 0; i < n; ++i) {
+        const auto& opt = get_opt_key(rows[i]);
+        if (opt.has_value()) {
+          dst[i] = opt->as_int64();
+        } else {
+          val.SetInvalid(i);
+        }
+      }
+      return;
+    }
+    case GraphNodeKeyKind::UUID: {
+      PgUuid* dst = col->GetData<PgUuid>();
+      for (size_t i = 0; i < n; ++i) {
+        const auto& opt = get_opt_key(rows[i]);
+        if (opt.has_value()) {
+          dst[i] = opt->as_uuid();
+        } else {
+          val.SetInvalid(i);
+        }
+      }
+      return;
+    }
+    case GraphNodeKeyKind::TEXT: {
+      auto* dst = col->GetData<std::string_view>();
+      StringHeap& heap = col->GetStringHeapMutable();
+      for (size_t i = 0; i < n; ++i) {
+        const auto& opt = get_opt_key(rows[i]);
+        if (opt.has_value()) {
+          dst[i] = heap.AddString(opt->as_text());
+        } else {
+          val.SetInvalid(i);
+        }
+      }
+      return;
+    }
+  }
+}
+
+// Writes `n` nullable `TEXT` strings directly into `col`'s `StringHeap` +
+// `std::string_view` flat array and `ValidityMask`.
+template <typename RowT, typename OptTextAccessor>
+void WriteOptTextColumn(Vector* col, const RowT* rows, size_t n,
+                        OptTextAccessor&& get_opt_text) {
+  auto* dst = col->GetData<std::string_view>();
+  StringHeap& heap = col->GetStringHeapMutable();
+  ValidityMask& val = col->validity();
+  for (size_t i = 0; i < n; ++i) {
+    const auto& opt = get_opt_text(rows[i]);
+    if (opt.has_value()) {
+      dst[i] = heap.AddString(*opt);
+    } else {
+      val.SetInvalid(i);
+    }
+  }
+}
+
 // One immutable pinned graph snapshot cached per `index_id` for the duration
 // of a single statement execution.
 struct PinnedGraphEntry {
@@ -238,6 +323,11 @@ struct PinnedGraphEntry {
   std::string index_name;
   GraphSchemaConfig schema{};
   bool used_ephemeral_fallback = false;
+
+  // Per-index ephemeral memory footprint (ephemeral MVCC `GraphSegment` bytes
+  // plus same-transaction `GraphRyowOverlay` reservation) surfaced in
+  // `FormatTelemetry()` without cross-index statement-wide bleed.
+  uint64_t ephemeral_bytes = 0;
 
   // Holds the `OperatorMemoryPool` reservation for `ryow_overlay` when present
   // (ephemeral `GraphSegment` reservations are held inside the aliasing
@@ -254,12 +344,14 @@ struct PinnedGraphEntry {
 // -----------------------------------------------------------------------------
 
 // Empty 0-row cursor returned cleanly when a TVF receives a SQL `NULL` node
-// endpoint (preserving exact telemetry without invoking traversal loops).
+// endpoint (preserving exact per-index telemetry without invoking traversal).
 class EmptyGraphCursor final : public GraphTableFuncState {
  public:
-  EmptyGraphCursor(std::string index_name, bool used_ephemeral_fallback)
+  EmptyGraphCursor(std::string index_name, bool used_ephemeral_fallback,
+                   uint64_t ephemeral_bytes)
       : index_name_(std::move(index_name)),
-        used_ephemeral_fallback_(used_ephemeral_fallback) {}
+        used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_bytes_(ephemeral_bytes) {}
 
   [[nodiscard]] Result<bool> NextChunk(DataChunk* chunk) override {
     if (chunk != nullptr) {
@@ -270,22 +362,26 @@ class EmptyGraphCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    GraphTraversalCounters{});
+                                    GraphTraversalCounters{}, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_bytes_ = 0;
 };
 
 class GraphNeighborsCursor final : public GraphTableFuncState {
  public:
   GraphNeighborsCursor(std::string index_name, bool used_ephemeral_fallback,
+                       uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
                        std::vector<GraphNeighborRow> rows,
                        GraphTraversalCounters counters,
                        const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -300,17 +396,21 @@ class GraphNeighborsCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_node = chunk->data(0);
-    Vector& c_lbl = chunk->data(1);
-    Vector& c_w = chunk->data(2);
+    const GraphNeighborRow* batch = rows_.data() + cursor_;
 
+    WriteNodeKeyColumn(
+        &chunk->data(0), key_kind_, batch, n,
+        [](const GraphNeighborRow& r) noexcept { return r.node_id.AsView(); });
+    WriteOptTextColumn(&chunk->data(1), batch, n,
+                       [](const GraphNeighborRow& r) noexcept -> const auto& {
+                         return r.label;
+                       });
+
+    double* w_dst = chunk->data(2).GetData<double>();
     for (size_t i = 0; i < n; ++i) {
-      const GraphNeighborRow& r = rows_[cursor_ + i];
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
-                                            : Value::Null(TypeId::TEXT));
-      c_w.SetValue(i, Value::MakeFloat8(r.weight));
+      w_dst[i] = batch[i].weight;
     }
 
     chunk->SetCardinality(n);
@@ -320,12 +420,14 @@ class GraphNeighborsCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphNeighborRow> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -335,13 +437,14 @@ class GraphNeighborsCursor final : public GraphTableFuncState {
 class GraphBfsCursor final : public GraphTableFuncState {
  public:
   GraphBfsCursor(std::string index_name, bool used_ephemeral_fallback,
-                 GraphNodeKeyKind key_kind, bool emit_path,
-                 std::vector<GraphBfsRow> rows, GraphTraversalCounters counters,
+                 uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
+                 bool emit_path, std::vector<GraphBfsRow> rows,
+                 GraphTraversalCounters counters,
                  const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
-        node_sql_type_(NodeKeySqlType(key_kind)),
-        path_array_type_(LogicalType::Array(node_sql_type_)),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         emit_path_(emit_path),
         rows_(std::move(rows)),
         counters_(counters),
@@ -357,34 +460,42 @@ class GraphBfsCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_node = chunk->data(0);
-    Vector& c_hop = chunk->data(1);
-    Vector& c_parent = chunk->data(2);
-    Vector& c_path = chunk->data(3);
-    Vector& c_weight = chunk->data(4);
+    const GraphBfsRow* batch = rows_.data() + cursor_;
 
+    WriteNodeKeyColumn(
+        &chunk->data(0), key_kind_, batch, n,
+        [](const GraphBfsRow& r) noexcept { return r.node_id.AsView(); });
+
+    int32_t* hop_dst = chunk->data(1).GetData<int32_t>();
+    double* weight_dst = chunk->data(4).GetData<double>();
     for (size_t i = 0; i < n; ++i) {
-      const GraphBfsRow& r = rows_[cursor_ + i];
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_hop.SetValue(i, Value::MakeInt4(r.hop));
-      c_parent.SetValue(i, r.parent_id.has_value()
-                               ? GraphNodeKeyToSqlValue(r.parent_id->AsView())
-                               : Value::Null(node_sql_type_));
+      hop_dst[i] = batch[i].hop;
+      weight_dst[i] = batch[i].path_weight;
+    }
 
-      if (emit_path_) {
-        std::vector<Value> elems;
-        elems.reserve(r.path.size());
-        for (const GraphNodeKey& k : r.path) {
+    WriteOptNodeKeyColumn(&chunk->data(2), key_kind_, batch, n,
+                          [](const GraphBfsRow& r) noexcept -> const auto& {
+                            return r.parent_id;
+                          });
+
+    Vector& c_path = chunk->data(3);
+    if (emit_path_) {
+      std::vector<Value> elems;
+      for (size_t i = 0; i < n; ++i) {
+        elems.clear();
+        elems.reserve(batch[i].path.size());
+        for (const GraphNodeKey& k : batch[i].path) {
           elems.push_back(GraphNodeKeyToSqlValue(k.AsView()));
         }
-        c_path.SetValue(i,
-                        Value::MakeArray(path_array_type_, std::move(elems)));
-      } else {
-        c_path.SetValue(i, Value::Null(path_array_type_));
+        c_path.SetArray(i, elems);
       }
-
-      c_weight.SetValue(i, Value::MakeFloat8(r.path_weight));
+    } else {
+      ValidityMask& path_val = c_path.validity();
+      for (size_t i = 0; i < n; ++i) {
+        path_val.SetInvalid(i);
+      }
     }
 
     chunk->SetCardinality(n);
@@ -394,14 +505,14 @@ class GraphBfsCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
-  LogicalType node_sql_type_;
-  LogicalType path_array_type_;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   bool emit_path_ = true;
   std::vector<GraphBfsRow> rows_;
   GraphTraversalCounters counters_{};
@@ -412,11 +523,14 @@ class GraphBfsCursor final : public GraphTableFuncState {
 class GraphShortestPathCursor final : public GraphTableFuncState {
  public:
   GraphShortestPathCursor(std::string index_name, bool used_ephemeral_fallback,
+                          uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
                           std::vector<GraphPathStepRow> rows,
                           GraphTraversalCounters counters,
                           const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -431,20 +545,24 @@ class GraphShortestPathCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_step = chunk->data(0);
-    Vector& c_node = chunk->data(1);
-    Vector& c_lbl = chunk->data(2);
-    Vector& c_w = chunk->data(3);
+    const GraphPathStepRow* batch = rows_.data() + cursor_;
 
+    int32_t* step_dst = chunk->data(0).GetData<int32_t>();
+    double* w_dst = chunk->data(3).GetData<double>();
     for (size_t i = 0; i < n; ++i) {
-      const GraphPathStepRow& r = rows_[cursor_ + i];
-      c_step.SetValue(i, Value::MakeInt4(r.step));
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
-                                            : Value::Null(TypeId::TEXT));
-      c_w.SetValue(i, Value::MakeFloat8(r.weight));
+      step_dst[i] = batch[i].step;
+      w_dst[i] = batch[i].weight;
     }
+
+    WriteNodeKeyColumn(
+        &chunk->data(1), key_kind_, batch, n,
+        [](const GraphPathStepRow& r) noexcept { return r.node_id.AsView(); });
+    WriteOptTextColumn(&chunk->data(2), batch, n,
+                       [](const GraphPathStepRow& r) noexcept -> const auto& {
+                         return r.label;
+                       });
 
     chunk->SetCardinality(n);
     cursor_ += n;
@@ -453,12 +571,14 @@ class GraphShortestPathCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphPathStepRow> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -468,11 +588,14 @@ class GraphShortestPathCursor final : public GraphTableFuncState {
 class GraphDijkstraCursor final : public GraphTableFuncState {
  public:
   GraphDijkstraCursor(std::string index_name, bool used_ephemeral_fallback,
+                      uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
                       std::vector<GraphDijkstraStepRow> rows,
                       GraphTraversalCounters counters,
                       const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -487,22 +610,28 @@ class GraphDijkstraCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_step = chunk->data(0);
-    Vector& c_node = chunk->data(1);
-    Vector& c_lbl = chunk->data(2);
-    Vector& c_ew = chunk->data(3);
-    Vector& c_cw = chunk->data(4);
+    const GraphDijkstraStepRow* batch = rows_.data() + cursor_;
 
+    int32_t* step_dst = chunk->data(0).GetData<int32_t>();
+    double* ew_dst = chunk->data(3).GetData<double>();
+    double* cw_dst = chunk->data(4).GetData<double>();
     for (size_t i = 0; i < n; ++i) {
-      const GraphDijkstraStepRow& r = rows_[cursor_ + i];
-      c_step.SetValue(i, Value::MakeInt4(r.step));
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_lbl.SetValue(i, r.label.has_value() ? Value::MakeText(*r.label)
-                                            : Value::Null(TypeId::TEXT));
-      c_ew.SetValue(i, Value::MakeFloat8(r.edge_weight));
-      c_cw.SetValue(i, Value::MakeFloat8(r.cum_weight));
+      step_dst[i] = batch[i].step;
+      ew_dst[i] = batch[i].edge_weight;
+      cw_dst[i] = batch[i].cum_weight;
     }
+
+    WriteNodeKeyColumn(&chunk->data(1), key_kind_, batch, n,
+                       [](const GraphDijkstraStepRow& r) noexcept {
+                         return r.node_id.AsView();
+                       });
+    WriteOptTextColumn(
+        &chunk->data(2), batch, n,
+        [](const GraphDijkstraStepRow& r) noexcept -> const auto& {
+          return r.label;
+        });
 
     chunk->SetCardinality(n);
     cursor_ += n;
@@ -511,12 +640,14 @@ class GraphDijkstraCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphDijkstraStepRow> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -528,13 +659,14 @@ class GraphDijkstraCursor final : public GraphTableFuncState {
 class GraphPageRankCursor final : public GraphTableFuncState {
  public:
   GraphPageRankCursor(std::string index_name, bool used_ephemeral_fallback,
-                      uint64_t ephemeral_peak_bytes,
+                      uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
                       std::vector<GraphPageRankRow> rows,
                       GraphTraversalCounters counters,
                       const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
-        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -549,14 +681,17 @@ class GraphPageRankCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_node = chunk->data(0);
-    Vector& c_score = chunk->data(1);
+    const GraphPageRankRow* batch = rows_.data() + cursor_;
 
+    WriteNodeKeyColumn(
+        &chunk->data(0), key_kind_, batch, n,
+        [](const GraphPageRankRow& r) noexcept { return r.node_id.AsView(); });
+
+    double* score_dst = chunk->data(1).GetData<double>();
     for (size_t i = 0; i < n; ++i) {
-      const GraphPageRankRow& r = rows_[cursor_ + i];
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_score.SetValue(i, Value::MakeFloat8(r.score));
+      score_dst[i] = batch[i].score;
     }
 
     chunk->SetCardinality(n);
@@ -566,13 +701,14 @@ class GraphPageRankCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_, ephemeral_peak_bytes_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
-  uint64_t ephemeral_peak_bytes_ = 0;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphPageRankRow> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -584,12 +720,13 @@ class GraphPageRankCursor final : public GraphTableFuncState {
 class GraphWccCursor final : public GraphTableFuncState {
  public:
   GraphWccCursor(std::string index_name, bool used_ephemeral_fallback,
-                 uint64_t ephemeral_peak_bytes, std::vector<GraphWccRow> rows,
-                 GraphTraversalCounters counters,
+                 uint64_t ephemeral_bytes, GraphNodeKeyKind key_kind,
+                 std::vector<GraphWccRow> rows, GraphTraversalCounters counters,
                  const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
-        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -604,15 +741,16 @@ class GraphWccCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_node = chunk->data(0);
-    Vector& c_comp = chunk->data(1);
+    const GraphWccRow* batch = rows_.data() + cursor_;
 
-    for (size_t i = 0; i < n; ++i) {
-      const GraphWccRow& r = rows_[cursor_ + i];
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(r.node_id.AsView()));
-      c_comp.SetValue(i, GraphNodeKeyToSqlValue(r.component_id.AsView()));
-    }
+    WriteNodeKeyColumn(
+        &chunk->data(0), key_kind_, batch, n,
+        [](const GraphWccRow& r) noexcept { return r.node_id.AsView(); });
+    WriteNodeKeyColumn(
+        &chunk->data(1), key_kind_, batch, n,
+        [](const GraphWccRow& r) noexcept { return r.component_id.AsView(); });
 
     chunk->SetCardinality(n);
     cursor_ += n;
@@ -621,13 +759,14 @@ class GraphWccCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_, ephemeral_peak_bytes_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
-  uint64_t ephemeral_peak_bytes_ = 0;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphWccRow> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -640,13 +779,15 @@ class GraphCommonNeighborsCursor final : public GraphTableFuncState {
  public:
   GraphCommonNeighborsCursor(std::string index_name,
                              bool used_ephemeral_fallback,
-                             uint64_t ephemeral_peak_bytes,
+                             uint64_t ephemeral_bytes,
+                             GraphNodeKeyKind key_kind,
                              std::vector<GraphNodeKey> rows,
                              GraphTraversalCounters counters,
                              const SessionActivity* activity)
       : index_name_(std::move(index_name)),
         used_ephemeral_fallback_(used_ephemeral_fallback),
-        ephemeral_peak_bytes_(ephemeral_peak_bytes),
+        ephemeral_bytes_(ephemeral_bytes),
+        key_kind_(key_kind),
         rows_(std::move(rows)),
         counters_(counters),
         activity_(activity) {}
@@ -661,12 +802,13 @@ class GraphCommonNeighborsCursor final : public GraphTableFuncState {
       return false;
     }
 
+    chunk->Reset();
     const size_t n = std::min(kStandardVectorSize, rows_.size() - cursor_);
-    Vector& c_node = chunk->data(0);
+    const GraphNodeKey* batch = rows_.data() + cursor_;
 
-    for (size_t i = 0; i < n; ++i) {
-      c_node.SetValue(i, GraphNodeKeyToSqlValue(rows_[cursor_ + i].AsView()));
-    }
+    WriteNodeKeyColumn(
+        &chunk->data(0), key_kind_, batch, n,
+        [](const GraphNodeKey& k) noexcept { return k.AsView(); });
 
     chunk->SetCardinality(n);
     cursor_ += n;
@@ -675,13 +817,14 @@ class GraphCommonNeighborsCursor final : public GraphTableFuncState {
 
   [[nodiscard]] std::string FormatTelemetry() const override {
     return FormatGraphTelemetryNote(index_name_, used_ephemeral_fallback_,
-                                    counters_, ephemeral_peak_bytes_);
+                                    counters_, ephemeral_bytes_);
   }
 
  private:
   std::string index_name_;
   bool used_ephemeral_fallback_ = false;
-  uint64_t ephemeral_peak_bytes_ = 0;
+  uint64_t ephemeral_bytes_ = 0;
+  GraphNodeKeyKind key_kind_ = GraphNodeKeyKind::INT64;
   std::vector<GraphNodeKey> rows_;
   GraphTraversalCounters counters_{};
   const SessionActivity* activity_ = nullptr;
@@ -740,8 +883,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       return st;
     }
     if (node_id.IsNull()) {
-      return std::make_unique<EmptyGraphCursor>(
-          pinned->index_name, pinned->used_ephemeral_fallback);
+      return std::make_unique<EmptyGraphCursor>(pinned->index_name,
+                                                pinned->used_ephemeral_fallback,
+                                                pinned->ephemeral_bytes);
     }
 
     auto key_res = GraphNodeKeyFromSqlValue(node_id, pinned->schema.key_kind);
@@ -762,6 +906,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphNeighborsCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
         std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
@@ -792,8 +937,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
           graph_max_hops_);
     }
     if (start_id.IsNull()) {
-      return std::make_unique<EmptyGraphCursor>(
-          pinned->index_name, pinned->used_ephemeral_fallback);
+      return std::make_unique<EmptyGraphCursor>(pinned->index_name,
+                                                pinned->used_ephemeral_fallback,
+                                                pinned->ephemeral_bytes);
     }
 
     auto key_res = GraphNodeKeyFromSqlValue(start_id, pinned->schema.key_kind);
@@ -820,8 +966,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphBfsCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
-        pinned->schema.key_kind, materialize_path, std::move(rows_res).value(),
-        counters, EffectiveActivity(ctx));
+        pinned->ephemeral_bytes, pinned->schema.key_kind, materialize_path,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
   [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenShortestPath(
@@ -851,8 +997,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
           max_hops, graph_max_hops_);
     }
     if (src_id.IsNull() || dst_id.IsNull()) {
-      return std::make_unique<EmptyGraphCursor>(
-          pinned->index_name, pinned->used_ephemeral_fallback);
+      return std::make_unique<EmptyGraphCursor>(pinned->index_name,
+                                                pinned->used_ephemeral_fallback,
+                                                pinned->ephemeral_bytes);
     }
 
     auto src_key = GraphNodeKeyFromSqlValue(src_id, pinned->schema.key_kind);
@@ -878,6 +1025,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphShortestPathCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
         std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
@@ -902,8 +1050,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       return st;
     }
     if (src_id.IsNull() || dst_id.IsNull()) {
-      return std::make_unique<EmptyGraphCursor>(
-          pinned->index_name, pinned->used_ephemeral_fallback);
+      return std::make_unique<EmptyGraphCursor>(pinned->index_name,
+                                                pinned->used_ephemeral_fallback,
+                                                pinned->ephemeral_bytes);
     }
 
     auto src_key = GraphNodeKeyFromSqlValue(src_id, pinned->schema.key_kind);
@@ -929,6 +1078,7 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphDijkstraCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
         std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
@@ -961,8 +1111,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphPageRankCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
-        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
-        EffectiveActivity(ctx));
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
   [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>> OpenWcc(
@@ -990,8 +1140,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphWccCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
-        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
-        EffectiveActivity(ctx));
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
   [[nodiscard]] Result<std::unique_ptr<GraphTableFuncState>>
@@ -1015,8 +1165,9 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
       return st;
     }
     if (node_a.IsNull() || node_b.IsNull()) {
-      return std::make_unique<EmptyGraphCursor>(
-          pinned->index_name, pinned->used_ephemeral_fallback);
+      return std::make_unique<EmptyGraphCursor>(pinned->index_name,
+                                                pinned->used_ephemeral_fallback,
+                                                pinned->ephemeral_bytes);
     }
 
     auto key_a = GraphNodeKeyFromSqlValue(node_a, pinned->schema.key_kind);
@@ -1042,8 +1193,8 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
 
     return std::make_unique<GraphCommonNeighborsCursor>(
         pinned->index_name, pinned->used_ephemeral_fallback,
-        ephemeral_pool_.PeakBytes(), std::move(rows_res).value(), counters,
-        EffectiveActivity(ctx));
+        pinned->ephemeral_bytes, pinned->schema.key_kind,
+        std::move(rows_res).value(), counters, EffectiveActivity(ctx));
   }
 
   // --- Scalar Traversal & Analytics Evaluators -------------------------------
@@ -2088,6 +2239,10 @@ class ExecGraphQueryAdapter final : public GraphQueryProvider {
     built->index_name = entry.index_name;
     built->schema = decoder.schema();
     built->used_ephemeral_fallback = used_ephemeral;
+    built->ephemeral_bytes =
+        ryow_res.reserved_bytes() + ((used_ephemeral && base_seg != nullptr)
+                                         ? base_seg->EstimatedMemoryBytes()
+                                         : uint64_t{0});
     built->ryow_reservation = std::move(ryow_res);
     built->view = std::make_shared<GraphReadView>(
         std::move(base_seg), std::move(base_tombstones), std::move(delta_snap),

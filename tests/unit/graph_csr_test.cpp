@@ -1564,9 +1564,9 @@ TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
         bind_data, Value::MakeInt8(1), Value::MakeInt8(3), 4,
         GraphDirection::OUT, std::nullopt, ofctx);
     ASSERT_TRUE(cur_res.ok()) << cur_res.status().message();
-    EXPECT_NE(
-        cur_res.value()->FormatTelemetry().find("fallback=ephemeral_mvcc"),
-        std::string::npos);
+    const std::string sp_telemetry = cur_res.value()->FormatTelemetry();
+    EXPECT_NE(sp_telemetry.find("fallback=ephemeral_mvcc"), std::string::npos);
+    EXPECT_NE(sp_telemetry.find("ephemeral_bytes="), std::string::npos);
     EXPECT_EQ(octx.state.graph_provider->GetCacheStats().ephemeral_fallbacks,
               1u);
     txn_mgr->Abort(old_txn.get());
