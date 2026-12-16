@@ -31,6 +31,7 @@
 #include "catalog/stats_manager.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/base/hash_utils.hpp"
+#include "common/types/jsonb_gin.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -61,6 +62,123 @@ constexpr uint64_t kMinBucketScanRawBytes = 64ULL * 1024ULL;
 // Periodic cancellation & shutdown poll interval during the MVCC table scan
 // and Phase 2 row-sample encoding.
 constexpr uint64_t kAnalyzeCancelCheckStride = 1024;
+
+// Bounded structural JSONB reservoir parameters (independent of the 1 KiB
+// scalar value-summary cap so realistic multi-KiB JSON documents are analyzed).
+constexpr size_t kJsonbAnalyzeSampleDocs = 4096;
+constexpr size_t kMaxJsonbStatDocBytes = 64 * 1024;
+constexpr size_t kMaxJsonbStatKeyBytes = 256;
+constexpr size_t kMaxJsonbStatTopEntries = 128;
+constexpr uint64_t kJsonbColReservoirSoftBytes = 16ULL * 1024ULL * 1024ULL;
+
+// Computes compact structural `JsonbColumnStats` off-snapshot from `acc->jsonb_docs`
+// and immediately releases the reservoir buffers.
+std::optional<JsonbColumnStats> BuildJsonbColumnStatsFromReservoir(
+    ColumnStatsAccumulator* acc, TrackedReservation* reservation) {
+  if (acc->jsonb_docs.empty()) {
+    return std::nullopt;
+  }
+
+  const uint64_t n_docs = static_cast<uint64_t>(acc->jsonb_docs.size());
+  ankerl::unordered_dense::map<std::string, uint64_t, TransparentStringHash,
+                               std::equal_to<>>
+      key_doc_counts;
+  ankerl::unordered_dense::map<uint64_t, uint64_t> path_doc_counts;
+
+  std::vector<std::string> top_keys_buf;
+  std::vector<uint64_t> path_hashes_buf;
+  std::vector<std::string> gin_keys_buf;
+  uint64_t total_gin_keys = 0;
+
+  for (const std::string& bin : acc->jsonb_docs) {
+    jsonb::ExtractJsonbTopLevelExistsKeys(bin, kMaxJsonbStatKeyBytes,
+                                          &top_keys_buf);
+    for (const std::string& k : top_keys_buf) {
+      ++key_doc_counts[k];
+    }
+
+    jsonb::ExtractJsonbPathLeafHashes(bin, &path_hashes_buf);
+    for (uint64_t h : path_hashes_buf) {
+      ++path_doc_counts[h];
+    }
+
+    jsonb::ExtractGinKeys(GinOpClassKind::JSONB_OPS, bin, &gin_keys_buf);
+    total_gin_keys += static_cast<uint64_t>(gin_keys_buf.size());
+  }
+
+  // Release raw document buffers as soon as counts are aggregated.
+  acc->jsonb_docs.clear();
+  acc->jsonb_docs.shrink_to_fit();
+  if (acc->tracked_jsonb_bytes > 0u) {
+    reservation->Release(acc->tracked_jsonb_bytes);
+    acc->tracked_jsonb_bytes = 0u;
+  }
+
+  const double denom = static_cast<double>(n_docs);
+  JsonbColumnStats js;
+  js.sampled_docs = n_docs;
+  js.avg_keys_per_doc = static_cast<double>(total_gin_keys) / denom;
+
+  // Retain Top-128 top-level keys by descending document frequency, then sort
+  // lexicographically by `key` for O(log 128) binary-search probes in CBO.
+  std::vector<JsonbKeyFreq> keys_all;
+  keys_all.reserve(key_doc_counts.size());
+  for (const auto& [k, cnt] : key_doc_counts) {
+    keys_all.push_back(JsonbKeyFreq{k, static_cast<double>(cnt) / denom});
+  }
+  if (keys_all.size() > kMaxJsonbStatTopEntries) {
+    std::nth_element(keys_all.begin(),
+                     keys_all.begin() + kMaxJsonbStatTopEntries, keys_all.end(),
+                     [](const JsonbKeyFreq& a, const JsonbKeyFreq& b) {
+                       return (a.freq != b.freq) ? (a.freq > b.freq)
+                                                 : (a.key < b.key);
+                     });
+    keys_all.resize(kMaxJsonbStatTopEntries);
+  }
+  double min_top_key_freq = 1.0;
+  for (const JsonbKeyFreq& kf : keys_all) {
+    min_top_key_freq = std::min(min_top_key_freq, kf.freq);
+  }
+  std::sort(keys_all.begin(), keys_all.end(),
+            [](const JsonbKeyFreq& a, const JsonbKeyFreq& b) {
+              return a.key < b.key;
+            });
+  js.top_keys = std::move(keys_all);
+  js.default_unseen_key_freq =
+      std::clamp(0.5 / denom, 1e-4, std::max(1e-4, min_top_key_freq * 0.5));
+
+  // Retain Top-128 `jsonb_path_ops` leaf hashes by descending frequency, then
+  // sort ascending by `path_hash` for O(log 128) binary-search probes in CBO.
+  std::vector<JsonbPathValFreq> paths_all;
+  paths_all.reserve(path_doc_counts.size());
+  for (const auto& [h, cnt] : path_doc_counts) {
+    paths_all.push_back(
+        JsonbPathValFreq{h, static_cast<double>(cnt) / denom});
+  }
+  if (paths_all.size() > kMaxJsonbStatTopEntries) {
+    std::nth_element(
+        paths_all.begin(), paths_all.begin() + kMaxJsonbStatTopEntries,
+        paths_all.end(),
+        [](const JsonbPathValFreq& a, const JsonbPathValFreq& b) {
+          return (a.freq != b.freq) ? (a.freq > b.freq)
+                                    : (a.path_hash < b.path_hash);
+        });
+    paths_all.resize(kMaxJsonbStatTopEntries);
+  }
+  double min_top_path_freq = 1.0;
+  for (const JsonbPathValFreq& pf : paths_all) {
+    min_top_path_freq = std::min(min_top_path_freq, pf.freq);
+  }
+  std::sort(paths_all.begin(), paths_all.end(),
+            [](const JsonbPathValFreq& a, const JsonbPathValFreq& b) {
+              return a.path_hash < b.path_hash;
+            });
+  js.top_path_vals = std::move(paths_all);
+  js.default_unseen_path_val_freq =
+      std::clamp(0.5 / denom, 1e-4, std::max(1e-4, min_top_path_freq * 0.5));
+
+  return js;
+}
 
 // PostgreSQL `analyze.c` / `mvdistinct.c` Haas-Stokes NDV estimator:
 //   D_hat = clamp(round(n * d / (n - f1 + f1 * (n / N))), d, N)
@@ -1116,6 +1234,53 @@ void BuildMultiColMcv(
       }
     }
   }
+
+  // Dedicated bounded reservoir for `TypeId::JSONB` documents up to 64 KiB
+  // (completely independent of the 1 KiB scalar value-summary cap).
+  if (val.Type().id == TypeId::JSONB) {
+    const std::string& bin = val.GetJsonb();
+    if (!bin.empty() && bin.size() <= kMaxJsonbStatDocBytes) {
+      ++acc->jsonb_seen;
+      const uint64_t doc_bytes =
+          static_cast<uint64_t>(sizeof(std::string) + bin.size());
+      if (!acc->jsonb_sample_capped &&
+          acc->jsonb_docs.size() < kJsonbAnalyzeSampleDocs) {
+        if (acc->tracked_jsonb_bytes + doc_bytes <= kJsonbColReservoirSoftBytes &&
+            reservation->TryAdd(doc_bytes).ok()) {
+          acc->tracked_jsonb_bytes += doc_bytes;
+          acc->jsonb_docs.push_back(bin);
+        } else {
+          acc->jsonb_sample_capped = true;
+        }
+      } else if (!acc->jsonb_docs.empty()) {
+        std::uniform_int_distribution<uint64_t> dist(0, acc->jsonb_seen - 1);
+        const uint64_t slot = dist(*rng);
+        if (slot < acc->jsonb_docs.size()) {
+          const size_t idx = static_cast<size_t>(slot);
+          const uint64_t old_bytes = static_cast<uint64_t>(
+              sizeof(std::string) + acc->jsonb_docs[idx].size());
+          bool replace_ok = true;
+          if (doc_bytes > old_bytes) {
+            const uint64_t add = doc_bytes - old_bytes;
+            if (acc->tracked_jsonb_bytes + add <= kJsonbColReservoirSoftBytes &&
+                reservation->TryAdd(add).ok()) {
+              acc->tracked_jsonb_bytes += add;
+            } else {
+              replace_ok = false;
+            }
+          } else if (old_bytes > doc_bytes) {
+            const uint64_t sub = old_bytes - doc_bytes;
+            const uint64_t rel = std::min(sub, acc->tracked_jsonb_bytes);
+            reservation->Release(rel);
+            acc->tracked_jsonb_bytes -= rel;
+          }
+          if (replace_ok) {
+            acc->jsonb_docs[idx] = bin;
+          }
+        }
+      }
+    }
+  }
   return Status::Ok();
 }
 
@@ -1191,6 +1356,10 @@ void BuildMultiColMcv(
                                        reservation);
       !st.ok()) {
     return st;
+  }
+
+  if (col_type.id == TypeId::JSONB && !acc->jsonb_docs.empty()) {
+    cs.jsonb_stats = BuildJsonbColumnStatsFromReservoir(acc, reservation);
   }
 
   acc->distinct_keys.clear();

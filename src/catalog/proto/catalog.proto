@@ -447,6 +447,26 @@ message McvEntryPb {
   double freq = 2;
 }
 
+// Compact structural JSONB statistics persisted on `ColumnStatsPb`.
+message JsonbKeyFreqPb {
+  string key = 1;
+  double freq = 2;
+}
+
+message JsonbPathValFreqPb {
+  uint64 path_hash = 1;
+  double freq = 2;
+}
+
+message JsonbColumnStatsPb {
+  uint64 sampled_docs = 1;
+  double avg_keys_per_doc = 2;
+  double default_unseen_key_freq = 3;
+  double default_unseen_path_val_freq = 4;
+  repeated JsonbKeyFreqPb top_keys = 5;
+  repeated JsonbPathValFreqPb top_path_vals = 6;
+}
+
 // Single-column optimizer statistics computed by `ANALYZE` / `AUTO-ANALYZE`.
 message ColumnStatsPb {
   uint32 col_id = 1;
@@ -457,6 +477,7 @@ message ColumnStatsPb {
   repeated McvEntryPb mcv = 6;
   repeated StatValuePb histogram_bounds = 7;
   int32 avg_width = 8;
+  JsonbColumnStatsPb jsonb_stats = 9;
 }
 
 // Multi-column distinct-count estimate (`CREATE STATISTICS (ndistinct)`).

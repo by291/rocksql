@@ -708,6 +708,29 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
   }
 
+  // Candidate 2e: Inline transactional GIN inverted index scan (`USING gin` on
+  // JSONB `@>`, `<@`, `?`, `?|`, `?&` — plain, expression, or partial).
+  if (toggles.enable_indexscan && enclosing_filter != nullptr &&
+      !winner_is_always_prefer_pk) {
+    auto gin_filt_res = TryBuildGinFilterCandidate(
+        get, *enclosing_filter, required_order, lctx, zero_output_cols);
+    if (!gin_filt_res.ok()) {
+      return gin_filt_res.status();
+    }
+    if (gin_filt_res.value().has_value()) {
+      LoweredPlan gin_plan = std::move(*gin_filt_res.value());
+      const bool cand_satisfies =
+          OrderSatisfies(gin_plan.props, required_order);
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *gin_plan.node, cand_satisfies, enclosing_limit_rows, lctx);
+      if (cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_satisfies = cand_satisfies;
+        best_plan = std::move(gin_plan);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Candidate 3: Order-Driven `PhysicalIndexScanNode`
   // ---------------------------------------------------------------------------

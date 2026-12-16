@@ -485,6 +485,12 @@ double EstimateSingleComparisonSelectivityT(
                : (1.0 - CostModel::kDefaultEqSelectivity);
   }
 
+  if (auto jsonb_sel =
+          TryEstimateJsonbOpSelectivity(bin, col_sources, sel_cfg);
+      jsonb_sel.has_value()) {
+    return *jsonb_sel;
+  }
+
   auto cmp_opt = ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
   if (!cmp_opt.has_value()) {
     if constexpr (std::is_same_v<typename ET::Expr, BoundExpr>) {
@@ -493,6 +499,11 @@ double EstimateSingleComparisonSelectivityT(
           expr_sel.has_value()) {
         return *expr_sel;
       }
+    }
+    if (auto path_sel =
+            TryEstimateJsonbPathEqSelectivity(bin, col_sources, sel_cfg);
+        path_sel.has_value()) {
+      return *path_sel;
     }
     const typename ET::ColumnRef* dyn_col = nullptr;
     BinaryOp dyn_op = bin.op;

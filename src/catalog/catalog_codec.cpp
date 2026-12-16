@@ -1595,6 +1595,24 @@ void WriteColumnStatsPb(const ColumnStats& cs, pb::ColumnStatsPb* cs_pb) {
     WriteStatValuePb(b, cs_pb->add_histogram_bounds());
   }
   cs_pb->set_avg_width(cs.avg_width);
+  if (cs.jsonb_stats.has_value()) {
+    const JsonbColumnStats& js = *cs.jsonb_stats;
+    pb::JsonbColumnStatsPb* j_pb = cs_pb->mutable_jsonb_stats();
+    j_pb->set_sampled_docs(js.sampled_docs);
+    j_pb->set_avg_keys_per_doc(js.avg_keys_per_doc);
+    j_pb->set_default_unseen_key_freq(js.default_unseen_key_freq);
+    j_pb->set_default_unseen_path_val_freq(js.default_unseen_path_val_freq);
+    for (const JsonbKeyFreq& kf : js.top_keys) {
+      pb::JsonbKeyFreqPb* kf_pb = j_pb->add_top_keys();
+      kf_pb->set_key(kf.key);
+      kf_pb->set_freq(kf.freq);
+    }
+    for (const JsonbPathValFreq& pf : js.top_path_vals) {
+      pb::JsonbPathValFreqPb* pf_pb = j_pb->add_top_path_vals();
+      pf_pb->set_path_hash(pf.path_hash);
+      pf_pb->set_freq(pf.freq);
+    }
+  }
 }
 
 Result<ColumnStats> ReadColumnStatsPb(const pb::ColumnStatsPb& cs_pb,
@@ -1644,6 +1662,24 @@ Result<ColumnStats> ReadColumnStatsPb(const pb::ColumnStatsPb& cs_pb,
       return v.status();
     }
     cs.histogram_bounds.push_back(std::move(v).value());
+  }
+
+  if (cs_pb.has_jsonb_stats()) {
+    const pb::JsonbColumnStatsPb& j_pb = cs_pb.jsonb_stats();
+    JsonbColumnStats js;
+    js.sampled_docs = j_pb.sampled_docs();
+    js.avg_keys_per_doc = j_pb.avg_keys_per_doc();
+    js.default_unseen_key_freq = j_pb.default_unseen_key_freq();
+    js.default_unseen_path_val_freq = j_pb.default_unseen_path_val_freq();
+    js.top_keys.reserve(static_cast<size_t>(j_pb.top_keys_size()));
+    for (const pb::JsonbKeyFreqPb& kf : j_pb.top_keys()) {
+      js.top_keys.push_back(JsonbKeyFreq{kf.key(), kf.freq()});
+    }
+    js.top_path_vals.reserve(static_cast<size_t>(j_pb.top_path_vals_size()));
+    for (const pb::JsonbPathValFreqPb& pf : j_pb.top_path_vals()) {
+      js.top_path_vals.push_back(JsonbPathValFreq{pf.path_hash(), pf.freq()});
+    }
+    cs.jsonb_stats = std::move(js);
   }
 
   return cs;

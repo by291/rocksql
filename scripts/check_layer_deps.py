@@ -276,7 +276,7 @@ CORE_PRIVATE_HEADER_RULES = [
         re.compile(
             r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
             r"vector_candidates|bm25_candidates|trigram_candidates|"
-            r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
+            r"gin_candidates|dml_lowering|join_lowering|ordered_agg)\.cpp|"
             r"rewrites/runtime_filter_pushdown\.cpp)"
         ),
     ),
@@ -1932,6 +1932,7 @@ def check_cost_model_hygiene(g: DepGraph, failures: list[str]) -> None:
         "optimizer/physical/physical_vector_candidates.cpp",
         "optimizer/physical/physical_bm25_candidates.cpp",
         "optimizer/physical/physical_trigram_candidates.cpp",
+        "optimizer/physical/physical_gin_candidates.cpp",
         "optimizer/physical/physical_dml_lowering.cpp",
         "optimizer/physical/physical_join_lowering.cpp",
         "optimizer/physical/physical_ordered_agg.cpp",

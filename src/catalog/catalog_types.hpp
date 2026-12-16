@@ -1085,6 +1085,37 @@ struct McvEntry {
   bool operator==(const McvEntry&) const = default;
 };
 
+// One top-level `BinaryExists` (`?`) key frequency entry in `JsonbColumnStats`.
+struct JsonbKeyFreq {
+  std::string key;
+  double freq = 0.0;
+
+  bool operator==(const JsonbKeyFreq&) const = default;
+};
+
+// One all-depth `jsonb_path_ops` 64-bit leaf-hash frequency entry in
+// `JsonbColumnStats`.
+struct JsonbPathValFreq {
+  uint64_t path_hash = 0;
+  double freq = 0.0;
+
+  bool operator==(const JsonbPathValFreq&) const = default;
+};
+
+// Compact structural JSONB statistics (~<= 6 KiB) collected off-snapshot during
+// `ANALYZE` / `AUTO-ANALYZE` to estimate `@>`, `<@`, `?`, `?|`, `?&`, and
+// unindexed `doc->>'k' = 'v'` / `doc['k'] = '"v"'` selectivities.
+struct JsonbColumnStats {
+  uint64_t sampled_docs = 0;
+  double avg_keys_per_doc = 0.0;
+  double default_unseen_key_freq = 0.01;
+  double default_unseen_path_val_freq = 0.005;
+  std::vector<JsonbKeyFreq> top_keys;          // Up to 128, sorted by `key`
+  std::vector<JsonbPathValFreq> top_path_vals; // Up to 128, sorted by `path_hash`
+
+  bool operator==(const JsonbColumnStats&) const = default;
+};
+
 // Per-column optimizer statistics collected by `ANALYZE` and persisted under
 // `cf_meta["stats:<table_id>"]`.
 struct ColumnStats {
@@ -1107,6 +1138,10 @@ struct ColumnStats {
   // measuring full payload length even for wide varlens `> 1024B`. `0` means
   // unpopulated and falls back to `CostModel::DefaultTypeWidthBytes`.
   int32_t avg_width = 0;
+
+  // Optional structural JSONB statistics populated by `ANALYZE` on
+  // `TypeId::JSONB` columns (`std::nullopt` for non-JSONB or unanalyzed cols).
+  std::optional<JsonbColumnStats> jsonb_stats;
 
   // Non-persisted canonical `KeyCodec::EncodeValueAsc` byte caches aligned 1:1
   // with `mcv`, `histogram_bounds`, `min_val`, and `max_val`. Populated once
@@ -1159,7 +1194,8 @@ struct ColumnStats {
   bool operator==(const ColumnStats& o) const {
     return col_id == o.col_id && null_frac == o.null_frac && ndv == o.ndv &&
            min_val == o.min_val && max_val == o.max_val && mcv == o.mcv &&
-           histogram_bounds == o.histogram_bounds && avg_width == o.avg_width;
+           histogram_bounds == o.histogram_bounds && avg_width == o.avg_width &&
+           jsonb_stats == o.jsonb_stats;
   }
 };
 

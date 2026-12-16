@@ -146,6 +146,14 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     const LogicalProjection* strip_proj, uint64_t limit_val,
     uint64_t offset_val, const planner_detail::LowerContext& lctx);
 
+// Inline transactional GIN (`USING gin`) candidate builder for JSONB `@>`,
+// `<@`, `?`, `?|`, and `?&` filter scans (plain, expression, and partial GIN),
+// defined in `physical_gin_candidates.cpp`.
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
+    const LogicalGet& get, const LogicalFilter& enclosing_filter,
+    const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
+    bool zero_output_cols);
+
 // Row locking (`FOR UPDATE`/`SHARE` + EPQ) and DML (`INSERT`/`UPDATE`/`DELETE`)
 // lowering, defined in `physical_dml_lowering.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerLockRowsNode(

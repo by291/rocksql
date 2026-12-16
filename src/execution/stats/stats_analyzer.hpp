@@ -86,6 +86,15 @@ struct ColumnStatsAccumulator {
   uint64_t summary_seen = 0;
   bool sample_capped = false;
   std::vector<Value> sample;
+
+  // Dedicated bounded Vitter Algorithm R reservoir for `TypeId::JSONB` columns
+  // (`<= 4096` docs, up to 64 KiB/doc, <= 16 MiB soft cap), independent of the
+  // 1 KiB scalar value-summary cap so wide JSONB documents still produce
+  // structural `JsonbColumnStats` off-snapshot in Phase 2.
+  uint64_t jsonb_seen = 0;
+  uint64_t tracked_jsonb_bytes = 0;
+  bool jsonb_sample_capped = false;
+  std::vector<std::string> jsonb_docs;
 };
 
 // One row-aligned reservoir entry used for multi-column extended statistics

@@ -88,10 +88,12 @@ Result<std::vector<CompiledAnalyzeIndexSpec>> CompileAnalyzeIndexSpecs(
     const TableCatalogEntry& table, const CatalogView& catalog) {
   std::vector<CompiledAnalyzeIndexSpec> specs;
 
-  // Fast exit when `table` has zero expression or partial B-Tree indexes.
+  // Fast exit when `table` has zero expression/partial B-Tree or partial GIN
+  // indexes needing `IndexStats`.
   bool any_needed = false;
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (idx.IsBtree() && (idx.HasPredicate() || idx.HasExpressions())) {
+    if ((idx.IsBtree() && (idx.HasPredicate() || idx.HasExpressions())) ||
+        (idx.IsGin() && idx.HasPredicate())) {
       any_needed = true;
       break;
     }
@@ -112,21 +114,27 @@ Result<std::vector<CompiledAnalyzeIndexSpec>> CompileAnalyzeIndexSpecs(
 
   specs.reserve(compiled_res.value().size());
   for (CompiledInlineIndex& cidx : compiled_res.value()) {
-    if (cidx.access_method != IndexAccessMethod::BTREE ||
-        (!cidx.HasPredicate() && !cidx.HasExpressions())) {
+    const bool is_partial_gin =
+        (cidx.access_method == IndexAccessMethod::GIN && cidx.HasPredicate());
+    const bool is_expr_or_partial_btree =
+        (cidx.access_method == IndexAccessMethod::BTREE &&
+         (cidx.HasPredicate() || cidx.HasExpressions()));
+    if (!is_expr_or_partial_btree && !is_partial_gin) {
       continue;
     }
 
     CompiledAnalyzeIndexSpec spec;
     spec.index_id = cidx.index_id;
     spec.predicate = std::move(cidx.predicate);
-    for (uint32_t k = 0; k < cidx.keys.size(); ++k) {
-      if (cidx.keys[k].is_expression && cidx.keys[k].expr != nullptr) {
-        CompiledAnalyzeIndexSpec::ExprKey ek;
-        ek.key_pos = k;
-        ek.type = cidx.keys[k].expr->return_type;
-        ek.expr = std::move(cidx.keys[k].expr);
-        spec.expr_keys.push_back(std::move(ek));
+    if (is_expr_or_partial_btree) {
+      for (uint32_t k = 0; k < cidx.keys.size(); ++k) {
+        if (cidx.keys[k].is_expression && cidx.keys[k].expr != nullptr) {
+          CompiledAnalyzeIndexSpec::ExprKey ek;
+          ek.key_pos = k;
+          ek.type = cidx.keys[k].expr->return_type;
+          ek.expr = std::move(cidx.keys[k].expr);
+          spec.expr_keys.push_back(std::move(ek));
+        }
       }
     }
     specs.push_back(std::move(spec));

@@ -515,6 +515,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/cbo/join_order_dphyp.cpp
   src/optimizer/cbo/join_order_pricing.cpp
   src/optimizer/cbo/selectivity_extended.cpp
+  src/optimizer/cbo/selectivity_jsonb.cpp
   src/optimizer/cbo/selectivity_join_index.cpp
   src/optimizer/cbo/selectivity_scalar.cpp
   src/optimizer/physical/index_selection.cpp
@@ -526,6 +527,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/physical/physical_scan_candidates.cpp
   src/optimizer/physical/physical_vector_candidates.cpp
   src/optimizer/physical/physical_bm25_candidates.cpp
+  src/optimizer/physical/physical_gin_candidates.cpp
   src/optimizer/physical/physical_trigram_candidates.cpp
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp
@@ -927,6 +929,8 @@ if(BUILD_TESTING)
     tests/integration/copy_integration_test.cpp
     tests/integration/expr_partial_index_dml_test.cpp
     tests/integration/jsonb_gin_dml_ddl_test.cpp
+    tests/integration/jsonb_gin_index_test.cpp
+    tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp
   )

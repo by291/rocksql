@@ -1,0 +1,652 @@
+// =============================================================================
+// optimizer/physical/physical_gin_candidates.cpp — Inline GIN Scan Candidates
+// =============================================================================
+//
+// Builds costed `PhysicalGinIndexScanNode` candidates for `USING gin` inverted
+// indexes (plain JSONB columns, expression GIN keys such as `(doc->'tags')`,
+// and partial GIN indexes with `WHERE` predicates) over `@>`, `<@` (flipped),
+// `?`, `?|`, and `?&` filter expressions (including nested `AND`/`OR` trees
+// and parameterized `$1` RHS expressions).
+//
+// Soundness Invariants:
+//   - Inside `AND`, any subset of matching conjuncts may be extracted; every
+//     original conjunct remains in `residual_filter`.
+//   - Inside `OR`, EVERY disjunct must produce a valid non-`FULL_SCAN_REQUIRED`
+//     GIN sub-expression; otherwise the `OR` branch is rejected cleanly.
+//   - Compile-time constant trees that simplify to `FULL_SCAN_REQUIRED` (such
+//     as `doc @> '{}'` or `OR` > 64 terms) are declined so `SeqScan` runs
+//     directly without fallback overhead.
+//   - Uses `ankerl::unordered_dense` strictly (zero `std::unordered_*`).
+// =============================================================================
+
+#include "optimizer/physical/physical_optimizer_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+
+#include "binder/binder.hpp"
+#include "binder/bound_expr_visitor.hpp"
+#include "binder/expr_canonicalizer.hpp"
+#include "binder/predicate_implication.hpp"
+#include "catalog/index_am.hpp"
+#include "common/base/index_enums.hpp"
+#include "common/types/jsonb_gin.hpp"
+#include "function/scalar_function.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/physical_properties.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
+#include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_internal.hpp"
+#include "optimizer/physical/physical_expr_lowering.hpp"
+#include "optimizer/physical/physical_lowering_helpers.hpp"
+#include "optimizer/planner_internal.hpp"
+#include "plan/physical_expr.hpp"
+#include "plan/physical_plan.hpp"
+
+namespace rocksql::physical_opt_detail {
+namespace {
+
+using planner_detail::AnnotateNodeCost;
+using planner_detail::LookupLogicalProps;
+using planner_detail::LowerContext;
+using planner_detail::SlotMap;
+using ::rocksql::LowerBoundExprToPhysical;
+
+// Bound-level intermediate tree mirroring `GinScanExpr` before lowering leaf
+// RHS expressions into binder-free `PhysicalExpr`.
+struct BoundGinMatchNode {
+  GinScanExprKind kind = GinScanExprKind::PREDICATE;
+  BinaryOp op = BinaryOp::JSON_CONTAINS;
+  const BoundExpr* rhs_expr = nullptr;
+  const BoundExpr* orig_pred = nullptr;
+  std::vector<BoundGinMatchNode> children;
+};
+
+void CollectAndConjuncts(const BoundExpr* expr,
+                         std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (const auto& arg : b.args) {
+        CollectAndConjuncts(arg.get(), out);
+      }
+      return;
+    }
+  }
+  out->push_back(expr);
+}
+
+void CollectOrDisjuncts(const BoundExpr* expr,
+                        std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::OR) {
+      for (const auto& arg : b.args) {
+        CollectOrDisjuncts(arg.get(), out);
+      }
+      return;
+    }
+  }
+  out->push_back(expr);
+}
+
+// Resolves a compile-time constant (or unfolded `__make_array` of constants) so
+// the optimizer can statically check `FULL_SCAN_REQUIRED` / `EMPTY_MATCH` and
+// count exact posting terms. Returns `std::nullopt` for dynamic `$1` params.
+std::optional<Value> TryEvalStaticRhs(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+  if (expr->kind == BoundExprKind::CONSTANT) {
+    return static_cast<const BoundConstantExpr&>(*expr).value;
+  }
+  if (expr->kind == BoundExprKind::SCALAR_FUNC &&
+      expr->return_type.id == TypeId::ARRAY &&
+      expr->return_type.ArrayElemType().id == TypeId::TEXT) {
+    const auto& fn = static_cast<const BoundScalarFuncExpr&>(*expr);
+    if (fn.func != nullptr && fn.func->name == "__make_array") {
+      std::vector<Value> elems;
+      elems.reserve(fn.args.size());
+      for (const auto& arg : fn.args) {
+        if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
+          return std::nullopt;
+        }
+        elems.push_back(static_cast<const BoundConstantExpr&>(*arg).value);
+      }
+      return Value::MakeArray(expr->return_type, std::move(elems));
+    }
+  }
+  return std::nullopt;
+}
+
+// Returns true iff `rhs` is scan-invariant (no local column references, no
+// subqueries, no volatile expressions — `$1` params & outer refs are allowed).
+bool IsGinRhsScanInvariant(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return false;
+  }
+  return !BoundExprHasLocalColumnRef(*expr) &&
+         !BoundExprHasVolatileOrSubquery(*expr);
+}
+
+// Matches a single leaf JSONB predicate against the canonical GIN target key.
+std::optional<BoundGinMatchNode> MatchGinLeaf(
+    const BoundExpr* expr, GinOpClassKind opclass,
+    const BoundExpr& canon_target) {
+  if (expr == nullptr || expr->kind != BoundExprKind::BINARY) {
+    return std::nullopt;
+  }
+  const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
+  if (bin.left == nullptr || bin.right == nullptr) {
+    return std::nullopt;
+  }
+
+  BinaryOp norm_op = bin.op;
+  const BoundExpr* lhs_side = nullptr;
+  const BoundExpr* rhs_side = nullptr;
+
+  if (bin.op == BinaryOp::JSON_CONTAINS) {
+    if (bin.left->return_type.id != TypeId::JSONB ||
+        bin.right->return_type.id != TypeId::JSONB) {
+      return std::nullopt;
+    }
+    norm_op = BinaryOp::JSON_CONTAINS;
+    lhs_side = bin.left.get();
+    rhs_side = bin.right.get();
+  } else if (bin.op == BinaryOp::JSON_CONTAINED_BY) {
+    if (bin.left->return_type.id != TypeId::JSONB ||
+        bin.right->return_type.id != TypeId::JSONB) {
+      return std::nullopt;
+    }
+    // Flip `rhs <@ doc` -> normalized `doc @> rhs`.
+    norm_op = BinaryOp::JSON_CONTAINS;
+    lhs_side = bin.right.get();
+    rhs_side = bin.left.get();
+  } else if (opclass == GinOpClassKind::JSONB_OPS &&
+             (bin.op == BinaryOp::JSON_EXISTS ||
+              bin.op == BinaryOp::JSON_EXISTS_ANY ||
+              bin.op == BinaryOp::JSON_EXISTS_ALL)) {
+    if (bin.left->return_type.id != TypeId::JSONB) {
+      return std::nullopt;
+    }
+    norm_op = bin.op;
+    lhs_side = bin.left.get();
+    rhs_side = bin.right.get();
+  } else {
+    return std::nullopt;
+  }
+
+  if (!IsGinRhsScanInvariant(rhs_side)) {
+    return std::nullopt;
+  }
+
+  auto canon_lhs = CanonicalizeExprForIndexMatch(*lhs_side);
+  if (canon_lhs == nullptr || !BoundExprEquals(*canon_lhs, canon_target)) {
+    return std::nullopt;
+  }
+
+  return BoundGinMatchNode{
+      .kind = GinScanExprKind::PREDICATE,
+      .op = norm_op,
+      .rhs_expr = rhs_side,
+      .orig_pred = expr,
+      .children = {},
+  };
+}
+
+// Recursively extracts a sound `BoundGinMatchNode` from `expr`.
+std::optional<BoundGinMatchNode> MatchGinExprTree(
+    const BoundExpr* expr, GinOpClassKind opclass,
+    const BoundExpr& canon_target) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      std::vector<const BoundExpr*> conjuncts;
+      CollectAndConjuncts(expr, &conjuncts);
+
+      std::vector<BoundGinMatchNode> matched;
+      for (const BoundExpr* c : conjuncts) {
+        if (auto sub = MatchGinExprTree(c, opclass, canon_target);
+            sub.has_value()) {
+          matched.push_back(std::move(*sub));
+        }
+      }
+      if (matched.empty()) {
+        return std::nullopt;
+      }
+      if (matched.size() == 1u) {
+        return std::move(matched[0]);
+      }
+      return BoundGinMatchNode{
+          .kind = GinScanExprKind::AND,
+          .op = BinaryOp::JSON_CONTAINS,
+          .rhs_expr = nullptr,
+          .orig_pred = nullptr,
+          .children = std::move(matched),
+      };
+    }
+
+    if (b.op == BoolOp::OR) {
+      std::vector<const BoundExpr*> disjuncts;
+      CollectOrDisjuncts(expr, &disjuncts);
+
+      // Soundness: EVERY disjunct MUST match the GIN index!
+      std::vector<BoundGinMatchNode> matched;
+      matched.reserve(disjuncts.size());
+      for (const BoundExpr* d : disjuncts) {
+        auto sub = MatchGinExprTree(d, opclass, canon_target);
+        if (!sub.has_value()) {
+          return std::nullopt;
+        }
+        matched.push_back(std::move(*sub));
+      }
+      if (matched.empty()) {
+        return std::nullopt;
+      }
+      if (matched.size() == 1u) {
+        return std::move(matched[0]);
+      }
+      return BoundGinMatchNode{
+          .kind = GinScanExprKind::OR,
+          .op = BinaryOp::JSON_CONTAINS,
+          .rhs_expr = nullptr,
+          .orig_pred = nullptr,
+          .children = std::move(matched),
+      };
+    }
+    return std::nullopt;
+  }
+
+  return MatchGinLeaf(expr, opclass, canon_target);
+}
+
+// Statically simulates `GinQueryNode` over a matched tree where dynamic `$1`
+// leaves are treated as synthetic 1-term placeholders so we can still detect
+// static `FULL_SCAN_REQUIRED` (e.g. `doc @> '{}'`) and estimate term counts.
+struct StaticPlanSummary {
+  bool is_full_scan = false;
+  bool is_empty_match = false;
+  uint32_t est_terms = 1;
+};
+
+jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
+                                          GinOpClassKind opclass,
+                                          uint32_t* dyn_counter) {
+  if (node.kind == GinScanExprKind::PREDICATE) {
+    if (auto val = TryEvalStaticRhs(node.rhs_expr); val.has_value()) {
+      return jsonb::ExtractGinQueryPlan(opclass, node.op, *val);
+    }
+    // Dynamic `$1` placeholder: assume 1 selective term (distinct placeholder
+    // key so sibling dynamic predicates aren't falsely deduplicated).
+    return jsonb::GinQueryNode{
+        jsonb::GinQueryNodeKind::TERM,
+        "__dyn_" + std::to_string((*dyn_counter)++),
+        {},
+    };
+  }
+
+  jsonb::GinQueryNode out;
+  out.kind = (node.kind == GinScanExprKind::AND) ? jsonb::GinQueryNodeKind::AND
+                                                 : jsonb::GinQueryNodeKind::OR;
+  out.children.reserve(node.children.size());
+  for (const BoundGinMatchNode& c : node.children) {
+    out.children.push_back(SimulateStaticPlanRec(c, opclass, dyn_counter));
+  }
+  return out;
+}
+
+StaticPlanSummary SummarizeStaticPlan(const BoundGinMatchNode& root,
+                                      GinOpClassKind opclass) {
+  uint32_t dyn_counter = 0;
+  jsonb::GinQueryNode simp = jsonb::SimplifyGinQueryNode(
+      SimulateStaticPlanRec(root, opclass, &dyn_counter));
+  if (simp.kind == jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED) {
+    return StaticPlanSummary{true, false, 0};
+  }
+  if (simp.kind == jsonb::GinQueryNodeKind::EMPTY_MATCH) {
+    return StaticPlanSummary{false, true, 0};
+  }
+  return StaticPlanSummary{false, false,
+                           std::max<uint32_t>(1u, jsonb::CountGinQueryTerms(simp))};
+}
+
+// Estimates the selectivity of the GIN-matched sub-tree alone (excluding any
+// partial-index `WHERE` predicate so `EstimateGinIndexScanCost` never double-
+// counts `indexed_frac`). For expression GIN indexes, falls back cleanly to
+// operator heuristics (`0.05` / `0.10` / `0.20`).
+double EstimateGinMatchSelectivity(
+    const BoundGinMatchNode& node, bool is_expr_index,
+    const ankerl::unordered_dense::map<ColumnBinding, ColumnStatSource>&
+        col_sources,
+    const SelectivityConfig& sel_cfg) {
+  if (node.kind == GinScanExprKind::PREDICATE) {
+    if (!is_expr_index && node.orig_pred != nullptr) {
+      return std::clamp(
+          CostModel::EstimateLogicalSelectivity(node.orig_pred, col_sources,
+                                                sel_cfg),
+          1e-6, 1.0);
+    }
+    if (node.op == BinaryOp::JSON_CONTAINS) {
+      return 0.05;
+    }
+    if (node.op == BinaryOp::JSON_EXISTS_ANY) {
+      return 0.20;
+    }
+    return 0.10;
+  }
+
+  if (node.kind == GinScanExprKind::AND) {
+    std::vector<double> sels;
+    sels.reserve(node.children.size());
+    for (const BoundGinMatchNode& c : node.children) {
+      sels.push_back(
+          EstimateGinMatchSelectivity(c, is_expr_index, col_sources, sel_cfg));
+    }
+    std::sort(sels.begin(), sels.end());
+    double res = 1.0;
+    double exp = 1.0;
+    for (double s : sels) {
+      res *= std::pow(std::clamp(s, 1e-6, 1.0), exp);
+      exp *= 0.5;
+    }
+    return std::clamp(res, 1e-6, 1.0);
+  }
+
+  double prod_miss = 1.0;
+  for (const BoundGinMatchNode& c : node.children) {
+    const double s =
+        EstimateGinMatchSelectivity(c, is_expr_index, col_sources, sel_cfg);
+    prod_miss *= (1.0 - std::clamp(s, 0.0, 1.0));
+  }
+  return std::clamp(1.0 - prod_miss, 1e-6, 1.0);
+}
+
+Result<GinScanExpr> LowerGinMatchTree(const BoundGinMatchNode& node,
+                                      const SlotMap& empty_slots,
+                                      const LowerContext& lctx) {
+  GinScanExpr out;
+  out.kind = node.kind;
+  out.op = node.op;
+  if (node.kind == GinScanExprKind::PREDICATE) {
+    auto rhs_res = LowerBoundExprToPhysical(node.rhs_expr, empty_slots, lctx);
+    if (!rhs_res.ok()) {
+      return rhs_res.status();
+    }
+    out.rhs_expr = std::move(rhs_res).value();
+    return out;
+  }
+
+  out.children.reserve(node.children.size());
+  for (const BoundGinMatchNode& c : node.children) {
+    auto sub = LowerGinMatchTree(c, empty_slots, lctx);
+    if (!sub.ok()) {
+      return sub.status();
+    }
+    out.children.push_back(std::move(sub).value());
+  }
+  return out;
+}
+
+}  // namespace
+
+Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
+    const LogicalGet& get, const LogicalFilter& enclosing_filter,
+    const OrderSpec& required_order, const LowerContext& lctx,
+    bool zero_output_cols) {
+  (void)required_order;
+  if (!lctx.opt_ctx.config.toggles.enable_indexscan || get.table == nullptr ||
+      enclosing_filter.predicate == nullptr ||
+      get.bindings.size() != get.projected_col_indices.size() ||
+      BoundExprHasVolatileOrSubquery(*enclosing_filter.predicate)) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  // Fast exit if the table has zero MVCC-visible GIN indexes.
+  bool has_visible_gin = false;
+  for (const IndexCatalogEntry& idx : get.table->indexes) {
+    if (idx.IsGin() && idx.created_commit_ts <= lctx.opt_ctx.snapshot_read_ts) {
+      has_visible_gin = true;
+      break;
+    }
+  }
+  if (!has_visible_gin) {
+    return std::optional<LoweredPlan>{std::nullopt};
+  }
+
+  // Build base-table column-source map & binding-to-base-col map.
+  ankerl::unordered_dense::map<ColumnBinding, uint32_t> binding_to_col;
+  binding_to_col.reserve(get.bindings.size());
+  SlotMap base_slots;
+  base_slots.reserve(get.bindings.size());
+  for (size_t i = 0; i < get.bindings.size(); ++i) {
+    binding_to_col.emplace(get.bindings[i], get.projected_col_indices[i]);
+    base_slots.emplace(get.bindings[i], get.projected_col_indices[i]);
+  }
+
+  const uint64_t table_index =
+      !get.bindings.empty() ? get.bindings[0].table_index
+                            : ColumnBinding::kInvalidTableIndex;
+
+  // Canonicalize top-level filter conjuncts once for partial-GIN implication.
+  std::vector<const BoundExpr*> filter_conjuncts;
+  CollectAndConjuncts(enclosing_filter.predicate.get(), &filter_conjuncts);
+  std::vector<std::unique_ptr<BoundExpr>> owned_canon_conjuncts;
+  std::vector<const BoundExpr*> canon_conjunct_ptrs;
+  owned_canon_conjuncts.reserve(filter_conjuncts.size());
+  canon_conjunct_ptrs.reserve(filter_conjuncts.size());
+  for (const BoundExpr* c : filter_conjuncts) {
+    owned_canon_conjuncts.push_back(CanonicalizeExprForIndexMatch(*c));
+    canon_conjunct_ptrs.push_back(owned_canon_conjuncts.back().get());
+  }
+
+  // Build `ColumnStatSource` map for JSONB selectivity estimation.
+  const std::shared_ptr<const TableStats> tbl_stats =
+      lctx.opt_ctx.catalog.GetTableStats(get.table->table_id);
+  ankerl::unordered_dense::map<ColumnBinding, ColumnStatSource> col_sources;
+  col_sources.reserve(get.bindings.size());
+  for (size_t i = 0; i < get.bindings.size(); ++i) {
+    const uint32_t base_col = get.projected_col_indices[i];
+    if (base_col >= get.table->columns.size()) {
+      continue;
+    }
+    ColumnStatSource src;
+    src.col_type = get.table->columns[base_col].type;
+    src.table_stats = tbl_stats;
+    src.table_id = get.table->table_id;
+    src.col_id = get.table->columns[base_col].col_id;
+    src.scan_instance_id = 1;
+    if (tbl_stats != nullptr) {
+      for (const ColumnStats& cs : tbl_stats->column_stats) {
+        if (cs.col_id == src.col_id) {
+          src.col_stats = std::shared_ptr<const ColumnStats>(tbl_stats, &cs);
+          break;
+        }
+      }
+    }
+    col_sources.emplace(get.bindings[i], std::move(src));
+  }
+
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx);
+
+  // Lower the full mandatory exact recheck predicate against base-table slots
+  // once (reused across all competing GIN indexes on this table).
+  auto res_filt_res =
+      LowerBoundExprToPhysical(enclosing_filter.predicate.get(), base_slots,
+                               lctx);
+  if (!res_filt_res.ok()) {
+    return res_filt_res.status();
+  }
+  std::unique_ptr<PhysicalExpr> base_residual = std::move(res_filt_res).value();
+
+  // Compute `fetch_col_indices` = union(projected_col_indices, cols referenced
+  // by `enclosing_filter.predicate`).
+  std::vector<uint32_t> fetch_cols;
+  const std::vector<uint32_t>& out_proj_cols =
+      zero_output_cols ? std::vector<uint32_t>{} : get.projected_col_indices;
+  const std::vector<ColumnSchema>& out_schema =
+      zero_output_cols ? std::vector<ColumnSchema>{} : get.schema;
+  fetch_cols.insert(fetch_cols.end(), out_proj_cols.begin(),
+                    out_proj_cols.end());
+  VisitBoundExpr(*enclosing_filter.predicate,
+                 [&](const BoundExpr& expr) -> VisitControl {
+                   if (expr.kind == BoundExprKind::COLUMN_REF) {
+                     const auto& ref =
+                         static_cast<const BoundColumnRefExpr&>(expr);
+                     if (auto it = binding_to_col.find(ref.binding);
+                         it != binding_to_col.end()) {
+                       fetch_cols.push_back(it->second);
+                     }
+                   }
+                   return VisitControl::CONTINUE;
+                 });
+  std::sort(fetch_cols.begin(), fetch_cols.end());
+  fetch_cols.erase(std::unique(fetch_cols.begin(), fetch_cols.end()),
+                   fetch_cols.end());
+
+  const LogicalProperties* filt_props =
+      LookupLogicalProps(enclosing_filter, lctx);
+
+  std::optional<LoweredPlan> best_gin_plan;
+  double best_gin_cost = std::numeric_limits<double>::infinity();
+  const SlotMap empty_slots;
+
+  for (const IndexCatalogEntry& idx : get.table->indexes) {
+    if (!idx.IsGin() || idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts ||
+        idx.key_columns.size() != 1u) {
+      continue;
+    }
+
+    const GinIndexSpec* gspec = idx.SpecAs<GinIndexSpec>();
+    const GinOpClassKind opclass =
+        (gspec != nullptr) ? gspec->opclass : GinOpClassKind::JSONB_OPS;
+
+    // Verify partial GIN predicate implication before matching.
+    if (idx.HasPredicate()) {
+      if (!lctx.opt_ctx.catalog) {
+        continue;
+      }
+      auto pred_res = Binder::BindTableIndexExprSql(
+          *get.table, table_index, *idx.predicate_sql, lctx.opt_ctx.catalog,
+          /*require_boolean=*/true);
+      if (!pred_res.ok()) {
+        continue;
+      }
+      auto canon_pred = CanonicalizeExprForIndexMatch(*pred_res.value());
+      if (canon_pred == nullptr ||
+          !PredicateImplies(canon_conjunct_ptrs, *canon_pred)) {
+        continue;
+      }
+    }
+
+    // Build canonical target expression for this GIN index key.
+    const IndexColumnDef& kc = idx.key_columns[0];
+    std::unique_ptr<BoundExpr> canon_target;
+    if (kc.is_expression) {
+      if (!lctx.opt_ctx.catalog) {
+        continue;
+      }
+      auto key_res = Binder::BindTableIndexExprSql(
+          *get.table, table_index, kc.expr_sql, lctx.opt_ctx.catalog,
+          /*require_boolean=*/false);
+      if (!key_res.ok()) {
+        continue;
+      }
+      canon_target = CanonicalizeExprForIndexMatch(*key_res.value());
+    } else {
+      if (kc.col_idx >= get.table->columns.size()) {
+        continue;
+      }
+      // Locate the `ColumnBinding` used by `get` for `kc.col_idx` (or fall back
+      // to `{table_index, kc.col_idx}`).
+      ColumnBinding target_binding{table_index, kc.col_idx};
+      for (size_t i = 0; i < get.projected_col_indices.size(); ++i) {
+        if (get.projected_col_indices[i] == kc.col_idx) {
+          target_binding = get.bindings[i];
+          break;
+        }
+      }
+      const ColumnDef& col = get.table->columns[kc.col_idx];
+      auto ref = std::make_unique<BoundColumnRefExpr>(target_binding,
+                                                      kc.col_idx, col.type,
+                                                      col.name);
+      canon_target = CanonicalizeExprForIndexMatch(*ref);
+    }
+    if (canon_target == nullptr) {
+      continue;
+    }
+
+    auto matched_opt =
+        MatchGinExprTree(enclosing_filter.predicate.get(), opclass,
+                         *canon_target);
+    if (!matched_opt.has_value()) {
+      continue;
+    }
+
+    const StaticPlanSummary summary =
+        SummarizeStaticPlan(*matched_opt, opclass);
+    if (summary.is_full_scan) {
+      continue;  // Decline non-prunable constant queries (e.g. `doc @> '{}'`)
+    }
+
+    auto lowered_expr_res =
+        LowerGinMatchTree(*matched_opt, empty_slots, lctx);
+    if (!lowered_expr_res.ok()) {
+      return lowered_expr_res.status();
+    }
+
+    double indexed_frac = 1.0;
+    if (idx.HasPredicate()) {
+      indexed_frac = 0.25;  // Default heuristic for unanalyzed partial GIN
+      if (tbl_stats != nullptr) {
+        for (const IndexStats& is : tbl_stats->index_stats) {
+          if (is.index_id == idx.index_id) {
+            indexed_frac = std::clamp(is.indexed_frac, 1e-4, 1.0);
+            break;
+          }
+        }
+      }
+    }
+
+    const double gin_sel =
+        summary.is_empty_match
+            ? 0.0
+            : EstimateGinMatchSelectivity(*matched_opt, kc.is_expression,
+                                          col_sources, sel_cfg);
+
+    auto gscan = std::make_unique<PhysicalGinIndexScanNode>(
+        get.table, idx, std::move(lowered_expr_res).value(), out_proj_cols,
+        fetch_cols, out_schema, base_residual ? base_residual->Clone() : nullptr,
+        gin_sel, indexed_frac, summary.est_terms);
+    AnnotateNodeCost(gscan.get(), lctx, filt_props);
+
+    if (gscan->estimated_cost < best_gin_cost) {
+      best_gin_cost = gscan->estimated_cost;
+      best_gin_plan = LoweredPlan{std::move(gscan), PhysicalProperties{}};
+    }
+  }
+
+  return best_gin_plan;
+}
+
+}  // namespace rocksql::physical_opt_detail

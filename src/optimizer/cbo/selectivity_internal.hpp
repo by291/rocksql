@@ -308,6 +308,27 @@ using rocksql::LiveColumnRangeContext;
 [[nodiscard]] std::optional<Value> ResolveConstantOrSampleParam(
     const PhysicalExpr* expr, const std::vector<Value>* sample_params);
 
+// JSONB structural selectivity helpers (defined in `selectivity_jsonb.cpp`).
+[[nodiscard]] std::optional<double> TryEstimateJsonbOpSelectivity(
+    const BoundBinaryExpr& bin, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbOpSelectivity(
+    const PhysicalBinaryExpr& bin, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbOpSelectivity(
+    const BoundBinaryExpr& bin, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg);
+
+[[nodiscard]] std::optional<double> TryEstimateJsonbPathEqSelectivity(
+    const BoundBinaryExpr& bin, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbPathEqSelectivity(
+    const PhysicalBinaryExpr& bin, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateJsonbPathEqSelectivity(
+    const BoundBinaryExpr& bin, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg);
+
 // -----------------------------------------------------------------------------
 // Extended Stats Helper (defined in `selectivity_extended.cpp`)
 // -----------------------------------------------------------------------------

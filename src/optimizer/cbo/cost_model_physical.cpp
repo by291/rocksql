@@ -248,17 +248,18 @@ CostEstimate CostModel::EstimateGinIndexScanCost(
   // Per-term `TermCursor::Open` seek + posting traversal + batched `MultiGet`
   // base-row lookup + vectorized JSONB `residual_filter` exact recheck.
   // `jsonb_path_ops` carries compact 9-byte fixed keys with fewer terms per
-  // `@>` query and lower posting scan overhead than `jsonb_ops`.
+  // `@>` query and lower posting scan overhead than `jsonb_ops`. Base-row
+  // lookup cost scales with `WidthFactor(table_width_bytes, params)` just like
+  // `ROW_SEQ_SCAN` and `SECONDARY_INDEX_LOOKUP`, so wide JSONB documents keep
+  // an accurate selectivity crossover (~30-35%) against `SeqScan`.
   const double terms = static_cast<double>(std::clamp<uint32_t>(term_count, 1u, 64u));
   const double term_open_cost = terms * (params.index_seek_cost * 0.25);
   const double posting_unit = is_path_ops ? 0.04 : 0.07;
   const double posting_cost =
       cand_docs * posting_unit * (1.0 + 0.12 * std::log2(terms + 1.0)) +
       indexed_rows * 0.002 * (is_path_ops ? 0.75 : 1.0);
-  const double width_factor =
-      std::clamp(table_width_bytes / 128.0, 0.5, 4.0);
-  const double fetch_unit =
-      params.random_page_cost * 0.55 * (0.7 + 0.3 * width_factor);
+  const double width_factor = WidthFactor(table_width_bytes, params);
+  const double fetch_unit = params.random_page_cost * 0.70 * width_factor;
   const double recheck_unit = params.seq_page_cost * 0.08;
   const double total_cost =
       term_open_cost + posting_cost + cand_docs * (fetch_unit + recheck_unit);
@@ -1036,9 +1037,12 @@ CostEstimate CostModel::EstimatePhysicalNode(
                     *scan.table, catalog.GetTableStats(scan.table->table_id))
               : 128.0;
       const double out_rows =
-          (scan.estimated_rows > 0.0)
-              ? scan.estimated_rows
-              : (base_rows * scan.indexed_frac * scan.estimated_gin_selectivity);
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : ((scan.estimated_rows > 0.0)
+                     ? scan.estimated_rows
+                     : (base_rows * scan.indexed_frac *
+                        scan.estimated_gin_selectivity));
       return EstimateGinIndexScanCost(
           base_rows, scan.estimated_gin_selectivity, scan.indexed_frac,
           out_rows, scan.estimated_term_count, is_path_ops, width, params);
