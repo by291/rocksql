@@ -417,6 +417,11 @@ struct IndexCatalogEntry {
            am_spec->method() == IndexAccessMethod::GRAPH;
   }
 
+  [[nodiscard]] bool IsGin() const noexcept {
+    return access_method == IndexAccessMethod::GIN && am_spec != nullptr &&
+           am_spec->method() == IndexAccessMethod::GIN;
+  }
+
   // Defined out-of-line in `catalog/index_am.cpp` via `GetIndexAmDescriptor`
   // so `catalog_types.hpp` remains permanently closed when future AMs are
   // registered.

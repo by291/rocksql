@@ -117,6 +117,7 @@ enum class IndexAccessMethod : uint8_t {
   BM25 = 2,
   TRIGRAM = 3,
   GRAPH = 4,
+  GIN = 5,
 };
 
 // Generated column storage mode (`GENERATED ALWAYS AS (<expr>) STORED`).

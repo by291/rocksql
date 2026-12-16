@@ -29,7 +29,7 @@ namespace {
 
 TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   const auto all = AllIndexAmDescriptors();
-  ASSERT_EQ(all.size(), 5u);
+  ASSERT_EQ(all.size(), 6u);
 
   EXPECT_EQ(all[0].method, IndexAccessMethod::BTREE);
   EXPECT_EQ(all[0].sql_name, "btree");
@@ -85,6 +85,17 @@ TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   EXPECT_FALSE(all[4].supports_opclass);
   EXPECT_EQ(all[4].min_key_columns, 2u);
   EXPECT_EQ(all[4].max_key_columns, 2u);
+
+  EXPECT_EQ(all[5].method, IndexAccessMethod::GIN);
+  EXPECT_EQ(all[5].sql_name, "gin");
+  EXPECT_EQ(all[5].pg_am_oid, kGinAmOid);
+  EXPECT_FALSE(all[5].sidecar_kind.has_value());
+  EXPECT_FALSE(all[5].supports_unique);
+  EXPECT_FALSE(all[5].supports_ordering);
+  EXPECT_FALSE(all[5].supports_with_options);
+  EXPECT_TRUE(all[5].supports_opclass);
+  EXPECT_EQ(all[5].min_key_columns, 1u);
+  EXPECT_EQ(all[5].max_key_columns, 1u);
 }
 
 TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
@@ -95,8 +106,9 @@ TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
   EXPECT_EQ(ParseIndexAccessMethod("BM25"), IndexAccessMethod::BM25);
   EXPECT_EQ(ParseIndexAccessMethod("TriGram"), IndexAccessMethod::TRIGRAM);
   EXPECT_EQ(ParseIndexAccessMethod("Graph"), IndexAccessMethod::GRAPH);
+  EXPECT_EQ(ParseIndexAccessMethod("GIN"), IndexAccessMethod::GIN);
 
-  EXPECT_FALSE(ParseIndexAccessMethod("gin").has_value());
+  EXPECT_FALSE(ParseIndexAccessMethod("gist").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("ivfflat").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("hash").has_value());
 }
@@ -410,6 +422,55 @@ TEST(IndexAmTest, ProtobufRoundTripPreservesAllFourAmSpecsAndRejectsInvalid) {
     auto res = catalog_detail::DeserializeTableProto("not-valid-proto", 42);
     EXPECT_FALSE(res.ok());
   }
+}
+
+TEST(IndexAmTest, GinFormattingAndProtobufRoundTrip) {
+  const IndexCatalogEntry ops_idx(
+      10, 42, "public", "idx_doc_ops", /*unique=*/false,
+      std::vector<IndexColumnDef>{{1, false}}, 0, false, IndexAccessMethod::GIN,
+      /*artifact_id=*/0,
+      std::make_shared<GinIndexSpec>(GinOpClassKind::JSONB_OPS));
+  const IndexCatalogEntry path_idx(
+      11, 42, "public", "idx_doc_path", /*unique=*/false,
+      std::vector<IndexColumnDef>{{1, false}}, 0, false, IndexAccessMethod::GIN,
+      /*artifact_id=*/0,
+      std::make_shared<GinIndexSpec>(GinOpClassKind::JSONB_PATH_OPS));
+
+  EXPECT_TRUE(ops_idx.IsGin());
+  EXPECT_TRUE(ops_idx.IsInlineIndex());
+  EXPECT_FALSE(ops_idx.IsSidecarIndex());
+  EXPECT_FALSE(ops_idx.IsPlainBtree());
+
+  const IndexAmDescriptor& desc = GetIndexAmDescriptor(IndexAccessMethod::GIN);
+  EXPECT_EQ(desc.format_key_column_suffix(ops_idx, 0), "");
+  EXPECT_EQ(desc.format_key_column_suffix(path_idx, 0), "jsonb_path_ops");
+  EXPECT_EQ(desc.format_with_clause(path_idx), "");
+  EXPECT_TRUE(desc.format_reloptions(path_idx).empty());
+
+  TableCatalogEntry tbl;
+  tbl.table_id = 42;
+  tbl.storage_id = 42;
+  tbl.schema_name = "public";
+  tbl.table_name = "docs";
+  tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{2, "doc", LogicalType{TypeId::JSONB}, true},
+  };
+  tbl.pk_col_indices = {0};
+  tbl.next_col_id = 3;
+  tbl.indexes = {ops_idx, path_idx};
+
+  auto encoded = catalog_detail::SerializeTableProto(tbl);
+  ASSERT_TRUE(encoded.ok()) << encoded.status().message();
+  auto decoded = catalog_detail::DeserializeTableProto(encoded.value(), 42);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  ASSERT_EQ(decoded.value().indexes.size(), 2u);
+  EXPECT_EQ(decoded.value().indexes[0], ops_idx);
+  EXPECT_EQ(decoded.value().indexes[1], path_idx);
+  EXPECT_EQ(decoded.value().indexes[0].SpecAs<GinIndexSpec>()->opclass,
+            GinOpClassKind::JSONB_OPS);
+  EXPECT_EQ(decoded.value().indexes[1].SpecAs<GinIndexSpec>()->opclass,
+            GinOpClassKind::JSONB_PATH_OPS);
 }
 
 }  // namespace

@@ -85,7 +85,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   const bool has_predicate = (stmt.where_clause != nullptr);
 
   if ((has_expr_col || has_predicate) &&
-      am.method != IndexAccessMethod::BTREE) {
+      am.method != IndexAccessMethod::BTREE &&
+      am.method != IndexAccessMethod::GIN) {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
         "{} indexes do not support expression keys or partial WHERE predicates",
@@ -625,6 +626,43 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       }
 
       req.am_spec = std::make_shared<GraphIndexSpec>(std::move(spec));
+      break;
+    }
+
+    case IndexAccessMethod::GIN: {
+      const IndexColumnDef& kc = req.key_columns[0];
+      const LogicalType key_type =
+          kc.is_expression ? kc.expr_type : table->columns[kc.col_idx].type;
+      if (key_type.id != TypeId::JSONB) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "data type {} has no default operator class for access method "
+            "\"gin\"",
+            key_type.Name());
+      }
+
+      std::string opclass = stmt.columns[0].opclass;
+      std::transform(
+          opclass.begin(), opclass.end(), opclass.begin(),
+          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      constexpr std::string_view kPgCatalogPrefix = "pg_catalog.";
+      if (opclass.starts_with(kPgCatalogPrefix)) {
+        opclass.erase(0, kPgCatalogPrefix.size());
+      }
+
+      GinOpClassKind opclass_kind = GinOpClassKind::JSONB_OPS;
+      if (opclass.empty() || opclass == "jsonb_ops") {
+        opclass_kind = GinOpClassKind::JSONB_OPS;
+      } else if (opclass == "jsonb_path_ops") {
+        opclass_kind = GinOpClassKind::JSONB_PATH_OPS;
+      } else {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "operator class \"{}\" does not exist for access method \"gin\"",
+            stmt.columns[0].opclass);
+      }
+
+      req.am_spec = std::make_shared<GinIndexSpec>(opclass_kind);
       break;
     }
   }

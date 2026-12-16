@@ -847,6 +847,7 @@ struct BoundInlineIndex {
   size_t index_pos = 0;
   uint32_t index_id = 0;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  GinOpClassKind gin_opclass = GinOpClassKind::JSONB_OPS;
   bool is_unique = false;
   std::unique_ptr<BoundExpr> predicate;
   std::vector<BoundInlineIndexKey> keys;
@@ -857,6 +858,7 @@ struct BoundInlineIndex {
     out.index_pos = index_pos;
     out.index_id = index_id;
     out.access_method = access_method;
+    out.gin_opclass = gin_opclass;
     out.is_unique = is_unique;
     if (predicate != nullptr) {
       out.predicate = predicate->Clone();

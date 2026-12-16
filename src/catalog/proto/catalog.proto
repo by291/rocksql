@@ -188,6 +188,7 @@ enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_BM25 = 2;
   INDEX_ACCESS_METHOD_TRIGRAM = 3;
   INDEX_ACCESS_METHOD_GRAPH = 4;
+  INDEX_ACCESS_METHOD_GIN = 5;
 }
 
 // Distance metric for an HNSW vector index.
@@ -262,6 +263,11 @@ message GraphIndexSpecPb {
   uint64 artifact_id = 9;
 }
 
+// Persistent inline GIN inverted index parameters (`USING gin`).
+message GinIndexSpecPb {
+  uint32 opclass = 1;  // 0 = JSONB_OPS, 1 = JSONB_PATH_OPS
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -278,7 +284,7 @@ message IndexCatalogEntryPb {
   Bm25IndexSpecPb bm25_spec = 12;
   TrigramIndexSpecPb trigram_spec = 13;
   GraphIndexSpecPb graph_spec = 14;
-  // Field 15 reserved for Part 2B `GinIndexSpecPb gin_spec`.
+  GinIndexSpecPb gin_spec = 15;
   bool has_predicate = 16;
   string predicate_sql = 17;
   repeated uint32 predicate_ref_col_ids = 18;

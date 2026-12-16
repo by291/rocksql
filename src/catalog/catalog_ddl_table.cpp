@@ -39,7 +39,7 @@ namespace {
   out_ranges->emplace_back(data_prefix, std::move(data_upper).value());
 
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (!idx.IsBtree()) {
+    if (!idx.IsInlineIndex()) {
       continue;
     }
     const std::string idx_prefix =

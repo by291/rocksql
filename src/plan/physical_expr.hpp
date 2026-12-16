@@ -606,6 +606,7 @@ struct CompiledInlineIndex {
   size_t index_pos = 0;
   uint32_t index_id = 0;
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
+  GinOpClassKind gin_opclass = GinOpClassKind::JSONB_OPS;
   bool is_unique = false;
   std::unique_ptr<PhysicalExpr> predicate;
   std::vector<CompiledIndexKey> keys;
@@ -638,6 +639,7 @@ struct CompiledInlineIndex {
     copy.index_pos = index_pos;
     copy.index_id = index_id;
     copy.access_method = access_method;
+    copy.gin_opclass = gin_opclass;
     copy.is_unique = is_unique;
     if (predicate != nullptr) {
       copy.predicate = predicate->Clone();

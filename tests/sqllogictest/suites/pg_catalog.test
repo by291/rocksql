@@ -56,6 +56,7 @@ ORDER BY oid
 601	bm25	i
 602	trigram	i
 603	graph	i
+2742	gin	i
 
 query ITITT nosort
 SELECT oid, collname, collnamespace, collprovider, collisdeterministic

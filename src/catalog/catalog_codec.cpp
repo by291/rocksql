@@ -510,6 +510,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       case IndexAccessMethod::GRAPH:
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GRAPH);
         break;
+      case IndexAccessMethod::GIN:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GIN);
+        break;
     }
     if (idx.access_method == IndexAccessMethod::BTREE) {
       if (idx.am_spec != nullptr) {
@@ -605,6 +608,10 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         g_pb->set_label_col_name(graph_spec->label_col_name);
       }
       g_pb->set_artifact_id(idx.sidecar_artifact_id);
+    } else if (const GinIndexSpec* gin_spec = idx.SpecAs<GinIndexSpec>();
+               gin_spec != nullptr) {
+      i_pb->mutable_gin_spec()->set_opclass(
+          static_cast<uint32_t>(gin_spec->opclass));
     } else {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -979,6 +986,9 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       case pb::INDEX_ACCESS_METHOD_GRAPH:
         idx.access_method = IndexAccessMethod::GRAPH;
         break;
+      case pb::INDEX_ACCESS_METHOD_GIN:
+        idx.access_method = IndexAccessMethod::GIN;
+        break;
       default:
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1172,6 +1182,14 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       }
       idx.sidecar_artifact_id = g_pb.artifact_id();
       idx.am_spec = std::make_shared<GraphIndexSpec>(std::move(spec));
+    } else if (idx.access_method == IndexAccessMethod::GIN) {
+      if (!i_pb.has_gin_spec() || i_pb.gin_spec().opclass() > 1u) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: missing or invalid gin_spec in Protobuf metadata");
+      }
+      idx.am_spec = std::make_shared<GinIndexSpec>(
+          static_cast<GinOpClassKind>(i_pb.gin_spec().opclass()));
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));

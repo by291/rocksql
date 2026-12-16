@@ -70,6 +70,23 @@ namespace {
 }
 
 // -----------------------------------------------------------------------------
+// GIN Inverted Index Formatters
+// -----------------------------------------------------------------------------
+
+// Matches PostgreSQL `pg_get_indexdef`: omit default `jsonb_ops` and emit
+// `jsonb_path_ops` explicitly when configured.
+[[nodiscard]] std::string FormatGinKeySuffix(const IndexCatalogEntry& idx,
+                                             size_t col_pos) {
+  const GinIndexSpec* spec = idx.SpecAs<GinIndexSpec>();
+  if (col_pos != 0 || spec == nullptr ||
+      spec->opclass == GinOpClassKind::JSONB_OPS) {
+    return {};
+  }
+
+  return std::string(GinOpClassName(spec->opclass));
+}
+
+// -----------------------------------------------------------------------------
 // HNSW Vector Index Formatters
 // -----------------------------------------------------------------------------
 
@@ -255,7 +272,7 @@ namespace {
 constexpr uint32_t kBtreeMaxKeyColumns = 32;
 constexpr uint32_t kBm25MaxKeyColumns = 8;
 
-constexpr std::array<IndexAmDescriptor, 5> kIndexAmDescriptors = {{
+constexpr std::array<IndexAmDescriptor, 6> kIndexAmDescriptors = {{
     IndexAmDescriptor{
         .method = IndexAccessMethod::BTREE,
         .sql_name = "btree",
@@ -336,6 +353,22 @@ constexpr std::array<IndexAmDescriptor, 5> kIndexAmDescriptors = {{
         .format_with_clause = &FormatGraphWithClause,
         .format_reloptions = &FormatGraphRelOptions,
     },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::GIN,
+        .sql_name = "gin",
+        .display_name = "GIN",
+        .pg_am_oid = kIndexAmOidGin,
+        .sidecar_kind = std::nullopt,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = false,
+        .supports_opclass = true,
+        .min_key_columns = 1,
+        .max_key_columns = 1,
+        .format_key_column_suffix = &FormatGinKeySuffix,
+        .format_with_clause = &FormatEmptyWithClause,
+        .format_reloptions = &FormatEmptyRelOptions,
+    },
 }};
 
 static_assert(kIndexAmDescriptors[0].method == IndexAccessMethod::BTREE);
@@ -343,6 +376,7 @@ static_assert(kIndexAmDescriptors[1].method == IndexAccessMethod::HNSW);
 static_assert(kIndexAmDescriptors[2].method == IndexAccessMethod::BM25);
 static_assert(kIndexAmDescriptors[3].method == IndexAccessMethod::TRIGRAM);
 static_assert(kIndexAmDescriptors[4].method == IndexAccessMethod::GRAPH);
+static_assert(kIndexAmDescriptors[5].method == IndexAccessMethod::GIN);
 
 }  // namespace
 

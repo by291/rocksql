@@ -222,6 +222,32 @@ struct GraphIndexSpec final : public IndexAmSpec {
   }
 };
 
+// Persistent GIN inverted index parameters (`USING gin`) stored inline in
+// RocksDB `cf_index` with full MVCC / RYOW / SSI transactional semantics.
+struct GinIndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::GIN;
+
+  GinOpClassKind opclass = GinOpClassKind::JSONB_OPS;
+
+  GinIndexSpec() = default;
+  explicit GinIndexSpec(GinOpClassKind op) noexcept : opclass(op) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const GinIndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool operator==(const GinIndexSpec& other) const noexcept {
+    return opclass == other.opclass;
+  }
+};
+
 // -----------------------------------------------------------------------------
 // Static `IndexAmDescriptor` Registry
 // -----------------------------------------------------------------------------
@@ -233,6 +259,7 @@ inline constexpr int64_t kIndexAmOidHnsw = 600;
 inline constexpr int64_t kIndexAmOidBm25 = 601;
 inline constexpr int64_t kIndexAmOidTrigram = 602;
 inline constexpr int64_t kIndexAmOidGraph = 603;
+inline constexpr int64_t kIndexAmOidGin = 2742;
 
 // Static metadata and formatting contract for one secondary index access
 // method. Hot optimizer candidate generators and physical execution operators

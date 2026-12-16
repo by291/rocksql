@@ -28,6 +28,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/expr_immutability.hpp"
 #include "binder/parsed_expr_cache.hpp"
+#include "catalog/index_am.hpp"
 #include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
 
@@ -834,6 +835,10 @@ Result<BoundInlineIndex> Binder::BindSingleInlineIndex(
   out.index_pos = index_pos;
   out.index_id = idx.index_id;
   out.access_method = idx.access_method;
+  if (const GinIndexSpec* gin_spec = idx.SpecAs<GinIndexSpec>();
+      gin_spec != nullptr) {
+    out.gin_opclass = gin_spec->opclass;
+  }
   out.is_unique = idx.is_unique;
 
   out.keys.reserve(idx.key_columns.size());

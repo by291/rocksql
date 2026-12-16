@@ -65,6 +65,7 @@ inline constexpr int64_t kHnswAmOid = 600;
 inline constexpr int64_t kBm25AmOid = 601;
 inline constexpr int64_t kTrigramAmOid = 602;
 inline constexpr int64_t kGraphAmOid = 603;
+inline constexpr int64_t kGinAmOid = 2742;
 inline constexpr int64_t kDefaultCollationOid = 100;
 inline constexpr int64_t kPgClassRelOid = 1259;
 

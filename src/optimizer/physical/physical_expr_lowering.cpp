@@ -721,6 +721,7 @@ Result<CompiledInlineIndex> LowerSimpleInlineIndex(
   out.index_pos = src.index_pos;
   out.index_id = src.index_id;
   out.access_method = src.access_method;
+  out.gin_opclass = src.gin_opclass;
   out.is_unique = src.is_unique;
   out.referenced_col_indices = src.referenced_col_indices;
 
@@ -776,6 +777,7 @@ Result<std::vector<CompiledInlineIndex>> LowerInlineIndexes(
     phys_idx.index_pos = idx.index_pos;
     phys_idx.index_id = idx.index_id;
     phys_idx.access_method = idx.access_method;
+    phys_idx.gin_opclass = idx.gin_opclass;
     phys_idx.is_unique = idx.is_unique;
     phys_idx.referenced_col_indices = idx.referenced_col_indices;
 
