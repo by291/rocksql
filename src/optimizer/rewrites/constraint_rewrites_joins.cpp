@@ -127,6 +127,7 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node,
     case LogicalPlanKind::CTE_ANCHOR:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::DEPENDENT_JOIN:
     case LogicalPlanKind::WINDOW:

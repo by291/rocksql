@@ -27,6 +27,10 @@
 
 namespace rocksql {
 
+namespace jsonpath {
+class CompiledJsonPath;
+}  // namespace jsonpath
+
 struct PhysicalPlanNode;
 
 // Per-operator runtime execution telemetry collected by `PipelineExecutor`
@@ -115,6 +119,7 @@ enum class PhysicalPlanKind {
   TRIGRAM_INDEX_SCAN,
   GIN_INDEX_SCAN,
   TABLE_FUNC,
+  JSON_TABLE,
   VALUES,
   UNION,
   SET_OP,
@@ -612,6 +617,63 @@ struct PhysicalTableFuncNode : PhysicalPlanNode {
         bind_data(std::move(bdata)),
         projected_columns(std::move(proj_cols)),
         with_ordinality(ordinality) {}
+};
+
+// Lowered leaf column specification for `PhysicalJsonTableNode`, carrying a
+// precompiled `CompiledJsonPath` handle (null only for `ORDINALITY`) and
+// volatility flags computed during physical lowering so parent scan levels can
+// safely cache non-volatile columns across child `NESTED` rows.
+struct PhysicalJsonTableColumn {
+  JsonTableColKind kind = JsonTableColKind::REGULAR;
+  std::string name;
+  LogicalType type{TypeId::INVALID};
+  size_t output_col_idx = 0;
+  std::shared_ptr<const jsonpath::CompiledJsonPath> compiled_path;
+  JsonFormatKind format = JsonFormatKind::DEFAULT;
+  JsonWrapperKind wrapper = JsonWrapperKind::NONE;
+  JsonQuotesKind quotes = JsonQuotesKind::KEEP;
+  JsonBehaviorKind on_empty = JsonBehaviorKind::UNSPEC;
+  std::unique_ptr<PhysicalExpr> on_empty_expr;
+  JsonBehaviorKind on_error = JsonBehaviorKind::UNSPEC;
+  std::unique_ptr<PhysicalExpr> on_error_expr;
+  bool on_empty_volatile = false;
+  bool on_error_volatile = false;
+};
+
+// Recursive precompiled scan-level plan tree for `PhysicalJsonTableNode`.
+struct PhysicalJsonTablePlanNode {
+  std::shared_ptr<const jsonpath::CompiledJsonPath> compiled_path;
+  std::string path_name;
+  std::vector<PhysicalJsonTableColumn> columns;
+  std::vector<std::unique_ptr<PhysicalJsonTablePlanNode>> nested_children;
+};
+
+// Streaming physical row source for SQL/JSON `FROM [LATERAL] JSON_TABLE(...)`.
+struct PhysicalJsonTableNode : PhysicalPlanNode {
+  std::unique_ptr<PhysicalExpr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::vector<PhysicalJsonPassingArg> passing;
+  std::unique_ptr<PhysicalJsonTablePlanNode> root_plan;
+  JsonBehaviorKind on_error = JsonBehaviorKind::EMPTY_ARRAY;
+  std::string alias;
+  // Optional 0/1 output column projection mask (`empty()` = all columns).
+  std::vector<uint8_t> projected_columns;
+
+  PhysicalJsonTableNode(std::unique_ptr<PhysicalExpr> ctx_expr,
+                        JsonFormatKind ctx_format,
+                        std::vector<PhysicalJsonPassingArg> pass_args,
+                        std::unique_ptr<PhysicalJsonTablePlanNode> plan,
+                        JsonBehaviorKind top_on_error, std::string tbl_alias,
+                        std::vector<ColumnSchema> out_schema,
+                        std::vector<uint8_t> proj_cols = {})
+      : PhysicalPlanNode(PhysicalPlanKind::JSON_TABLE, std::move(out_schema)),
+        context_expr(std::move(ctx_expr)),
+        context_format(ctx_format),
+        passing(std::move(pass_args)),
+        root_plan(std::move(plan)),
+        on_error(top_on_error),
+        alias(std::move(tbl_alias)),
+        projected_columns(std::move(proj_cols)) {}
 };
 
 // Bag-union physical breaker concatenating `children[0]` and `children[1]`.
@@ -1496,6 +1558,29 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& arg : tf.args) {
         visit(arg.get());
       }
+      return;
+    }
+
+    case PhysicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const PhysicalJsonTableNode&>(node);
+      visit(jt.context_expr.get());
+      for (const PhysicalJsonPassingArg& p : jt.passing) {
+        visit(p.expr.get());
+      }
+      auto walk_plan = [&](auto& self,
+                           const PhysicalJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const PhysicalJsonTableColumn& col : plan->columns) {
+          visit(col.on_empty_expr.get());
+          visit(col.on_error_expr.get());
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
       return;
     }
 

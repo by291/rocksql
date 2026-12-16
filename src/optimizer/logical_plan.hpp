@@ -56,6 +56,7 @@ enum class LogicalPlanKind {
   GET,
   VIRTUAL_SCAN,
   TABLE_FUNC,
+  JSON_TABLE,
   VALUES,
   UNION,
   SET_OP,
@@ -227,6 +228,44 @@ struct LogicalTableFunc : LogicalPlanNode {
         bind_data(std::move(bdata)),
         projected_columns(std::move(proj_cols)),
         with_ordinality(ordinality) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
+  }
+};
+
+// First-class SQL/JSON relational projection (`FROM [LATERAL] JSON_TABLE(...)`).
+// Leaf operator (`children.empty()`); implicit/explicit `LATERAL` correlations
+// are wrapped above it automatically by `LogicalPlanner::BuildJoinFromRef` as
+// `LogicalDependentJoin`.
+struct LogicalJsonTable : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  std::unique_ptr<BoundExpr> context_expr;
+  JsonFormatKind context_format = JsonFormatKind::DEFAULT;
+  std::vector<BoundJsonPassingArg> passing;
+  std::unique_ptr<BoundJsonTablePlanNode> root_plan;
+  JsonBehaviorKind on_error = JsonBehaviorKind::EMPTY_ARRAY;
+  std::string alias;
+  // Optional 0/1 output column projection mask (`empty()` = all columns).
+  // Only pure, fault-free unreferenced columns may be marked `0`.
+  std::vector<uint8_t> projected_columns;
+
+  LogicalJsonTable(std::unique_ptr<BoundExpr> ctx_expr,
+                   JsonFormatKind ctx_format,
+                   std::vector<BoundJsonPassingArg> pass_args,
+                   std::unique_ptr<BoundJsonTablePlanNode> plan,
+                   JsonBehaviorKind top_on_error, std::string tbl_alias,
+                   std::vector<ColumnSchema> out_schema,
+                   uint64_t tbl_idx = AllocateTableIndex(),
+                   std::vector<uint8_t> proj_cols = {})
+      : LogicalPlanNode(LogicalPlanKind::JSON_TABLE, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx),
+        context_expr(std::move(ctx_expr)),
+        context_format(ctx_format),
+        passing(std::move(pass_args)),
+        root_plan(std::move(plan)),
+        on_error(top_on_error),
+        alias(std::move(tbl_alias)),
+        projected_columns(std::move(proj_cols)) {
     bindings = MakeSequentialBindings(table_index, schema.size());
   }
 };

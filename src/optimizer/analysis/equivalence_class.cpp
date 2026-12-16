@@ -1512,6 +1512,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
 
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
       return node;
   }
 

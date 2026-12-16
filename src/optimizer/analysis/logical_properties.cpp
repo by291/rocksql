@@ -152,6 +152,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
       return ComputeScanNode(node);
 
     case LogicalPlanKind::CTE_ANCHOR:
@@ -313,6 +314,47 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
         if (est.col0_unique) {
           props.unique_keys.push_back(
               UniqueKey{{tf.bindings[0]}, /*nulls_distinct=*/false});
+        }
+      }
+      return props;
+    }
+
+    case LogicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const LogicalJsonTable&>(node);
+      auto max_depth = [](auto& self,
+                          const BoundJsonTablePlanNode* plan) -> size_t {
+        if (plan == nullptr || plan->nested_children.empty()) {
+          return 0u;
+        }
+        size_t d = 0u;
+        for (const auto& child : plan->nested_children) {
+          d = std::max(d, 1u + self(self, child.get()));
+        }
+        return d;
+      };
+      const size_t nested_depth = max_depth(max_depth, jt.root_plan.get());
+      double est_rows = 10.0;
+      for (size_t i = 0; i < nested_depth && est_rows < 1000.0; ++i) {
+        est_rows *= 2.0;
+      }
+
+      LogicalProperties props;
+      props.estimated_rows = std::min(est_rows, 1000.0);
+      if (jt.root_plan != nullptr) {
+        // Top-level `FOR ORDINALITY` columns are always non-null (1-based),
+        // and are unique across the entire output relation ONLY when there are
+        // no `NESTED` child branches that can fan out parent rows.
+        const bool root_only = jt.root_plan->nested_children.empty();
+        for (const BoundJsonTableColumn& col : jt.root_plan->columns) {
+          if (col.kind == JsonTableColKind::ORDINALITY &&
+              col.output_col_idx < jt.bindings.size()) {
+            const ColumnBinding b = jt.bindings[col.output_col_idx];
+            props.non_null_bindings.insert(b);
+            if (root_only) {
+              props.unique_keys.push_back(
+                  UniqueKey{{b}, /*nulls_distinct=*/false});
+            }
+          }
         }
       }
       return props;

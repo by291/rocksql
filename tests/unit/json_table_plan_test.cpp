@@ -22,7 +22,10 @@
 #include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
+#include "plan/explain.hpp"
+#include "plan/physical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -80,7 +83,39 @@ struct JsonTableTestEnv {
     return std::unique_ptr<BoundSelect>(
         static_cast<BoundSelect*>(bound.value().release()));
   }
+
+  Result<std::unique_ptr<PhysicalPlanNode>> PlanSql(std::string_view sql) {
+    auto parsed = Parser::Parse(sql);
+    if (!parsed.ok()) {
+      return parsed.status();
+    }
+    auto bound = Binder::Bind(*parsed.value()[0], catalog->View());
+    if (!bound.ok()) {
+      return bound.status();
+    }
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    if (!logical.ok()) {
+      return logical.status();
+    }
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value());
+    return Planner::CreatePhysicalPlan(*optimized);
+  }
 };
+
+const PhysicalJsonTableNode* FindJsonTableNode(const PhysicalPlanNode* node) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+  if (node->kind == PhysicalPlanKind::JSON_TABLE) {
+    return static_cast<const PhysicalJsonTableNode*>(node);
+  }
+  for (const auto& ch : node->children) {
+    if (const auto* found = FindJsonTableNode(ch.get()); found != nullptr) {
+      return found;
+    }
+  }
+  return nullptr;
+}
 
 TEST(JsonTableBinderTest, BindsAllColumnKindsNestedPathsAndCloneEquality) {
   JsonTableTestEnv env("rocksql_jt_binder_basic");
@@ -280,6 +315,76 @@ TEST(JsonTableBinderTest, RejectsInvalidColumnsTypesPathsAndDepth) {
   auto deep_err = env.BindSelect(deep_sql);
   ASSERT_FALSE(deep_err.ok());
   EXPECT_EQ(deep_err.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+}
+
+TEST(JsonTableOptimizerTest,
+     LowersPrecompiledPathsSoundPruningLateralAndExplain) {
+  JsonTableTestEnv env("rocksql_jt_opt_plan");
+
+  // 1. Precompiled paths + sound fault-preserving column pruning + EXPLAIN.
+  auto plan_res = env.PlanSql(
+      "SELECT jt.a FROM JSON_TABLE("
+      "  '{\"a\":1,\"b\":2}'::jsonb, '$' "
+      "  COLUMNS ("
+      "    rn FOR ORDINALITY, "
+      "    a INT, "
+      "    b INT, "
+      "    c INT ERROR ON ERROR, "
+      "    d INT DEFAULT (1 / 0) ON EMPTY, "
+      "    e FLOAT8 DEFAULT random() ON EMPTY, "
+      "    NESTED PATH '$.items[*]' COLUMNS (sku TEXT PATH '$.sku')"
+      "  )"
+      ") AS jt");
+  ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
+  const PhysicalJsonTableNode* jt = FindJsonTableNode(plan_res.value().get());
+  ASSERT_NE(jt, nullptr);
+  ASSERT_NE(jt->root_plan, nullptr);
+  ASSERT_NE(jt->root_plan->compiled_path, nullptr);
+  ASSERT_EQ(jt->root_plan->columns.size(), 6u);
+  EXPECT_EQ(jt->root_plan->columns[0].compiled_path, nullptr);  // ORDINALITY
+  EXPECT_NE(jt->root_plan->columns[1].compiled_path, nullptr);
+  EXPECT_FALSE(jt->root_plan->columns[3].on_empty_volatile);
+  EXPECT_TRUE(jt->root_plan->columns[5].on_empty_volatile);
+  ASSERT_EQ(jt->root_plan->nested_children.size(), 1u);
+  ASSERT_NE(jt->root_plan->nested_children[0]->compiled_path, nullptr);
+  ASSERT_NE(jt->root_plan->nested_children[0]->columns[0].compiled_path,
+            nullptr);
+
+  // Sound pruning mask: `rn`(0), `a`(1), `b`(0), `c`(1 - ERROR ON ERROR),
+  // `d`(1 - faulting DEFAULT), `e`(1 - volatile DEFAULT), `sku`(0).
+  ASSERT_EQ(jt->projected_columns.size(), 7u);
+  EXPECT_EQ(jt->projected_columns[0], 0u);
+  EXPECT_EQ(jt->projected_columns[1], 1u);
+  EXPECT_EQ(jt->projected_columns[2], 0u);
+  EXPECT_EQ(jt->projected_columns[3], 1u);
+  EXPECT_EQ(jt->projected_columns[4], 1u);
+  EXPECT_EQ(jt->projected_columns[5], 1u);
+  EXPECT_EQ(jt->projected_columns[6], 0u);
+
+  const std::string explain_text = Planner::FormatExplain(*plan_res.value());
+  EXPECT_NE(explain_text.find("JsonTableScan on jt"), std::string::npos)
+      << explain_text;
+
+  // 2. Implicit LATERAL lowers to `PhysicalDependentJoinNode` with RHS
+  //    `PhysicalJsonTableNode`.
+  auto lat_plan = env.PlanSql(
+      "SELECT d.id, jt.v FROM docs d, "
+      "JSON_TABLE(d.doc, '$[*]' COLUMNS (v INT PATH '$')) AS jt");
+  ASSERT_TRUE(lat_plan.ok()) << lat_plan.status().message();
+  const std::string lat_explain = Planner::FormatExplain(*lat_plan.value());
+  EXPECT_NE(lat_explain.find("DependentJoin"), std::string::npos)
+      << lat_explain;
+  EXPECT_NE(lat_explain.find("JsonTableScan on jt"), std::string::npos)
+      << lat_explain;
+
+  // 3. CTE containing JSON_TABLE self-joined (exercises CTE cloning/remapping).
+  auto cte_plan = env.PlanSql(
+      "WITH c AS ("
+      "  SELECT * FROM JSON_TABLE('[1,2]'::jsonb, '$[*]' "
+      "    COLUMNS (v INT PATH '$')) AS jt"
+      ") SELECT a.v, b.v FROM c a JOIN c b ON a.v = b.v");
+  ASSERT_TRUE(cte_plan.ok()) << cte_plan.status().message();
+  EXPECT_NE(FindJsonTableNode(cte_plan.value().get()), nullptr);
 }
 
 }  // namespace

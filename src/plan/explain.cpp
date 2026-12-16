@@ -1548,6 +1548,14 @@ std::string FormatNodeLine(
       return fmt::format("FunctionScan on {}{}", fn_name, ord_suffix);
     }
 
+    case PhysicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const PhysicalJsonTableNode&>(node);
+      if (!jt.alias.empty() && jt.alias != "json_table") {
+        return fmt::format("JsonTableScan on {}", jt.alias);
+      }
+      return "JsonTableScan";
+    }
+
     case PhysicalPlanKind::UNION:
       return "Append";
 

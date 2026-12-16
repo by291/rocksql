@@ -33,6 +33,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "optimizer/analysis/expr_properties.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 
@@ -192,6 +193,7 @@ struct ColumnPruner {
       case LogicalPlanKind::GET:
       case LogicalPlanKind::VIRTUAL_SCAN:
       case LogicalPlanKind::TABLE_FUNC:
+      case LogicalPlanKind::JSON_TABLE:
       case LogicalPlanKind::VALUES:
       case LogicalPlanKind::WORK_TABLE_SCAN:
       case LogicalPlanKind::CTE_SCAN:
@@ -299,6 +301,72 @@ struct ColumnPruner {
           } else {
             tf.projected_columns.clear();
           }
+        }
+        return;
+      }
+
+      case LogicalPlanKind::JSON_TABLE: {
+        // Sound fault-preserving projection mask for `LogicalJsonTable`:
+        // unreferenced columns are marked `0` ONLY when provably pure and
+        // fault-free so `ERROR ON EMPTY` / `ERROR ON ERROR`, faulting/volatile
+        // `DEFAULT` expressions, and `NESTED` row-cardinality scans always run.
+        auto& jt = static_cast<LogicalJsonTable&>(*node);
+        if (preserve_all || jt.bindings.empty() ||
+            jt.bindings.size() != jt.schema.size()) {
+          jt.projected_columns.clear();
+          return;
+        }
+
+        std::vector<uint8_t> can_prune(jt.bindings.size(), 0u);
+        auto is_safe_default = [](const BoundExpr* e) -> bool {
+          if (e == nullptr) {
+            return true;
+          }
+          return !optimizer_detail::ExprHasVolatileOrSubquery(e) &&
+                 !optimizer_detail::MayRaiseRuntimeError(e);
+        };
+
+        auto mark_prunable = [&](auto& self,
+                                 const BoundJsonTablePlanNode* plan) -> void {
+          if (plan == nullptr) {
+            return;
+          }
+          for (const BoundJsonTableColumn& col : plan->columns) {
+            if (col.output_col_idx >= can_prune.size()) {
+              continue;
+            }
+            bool prunable = false;
+            if (col.kind == JsonTableColKind::ORDINALITY) {
+              prunable = true;
+            } else if (col.kind == JsonTableColKind::EXISTS) {
+              prunable = (col.on_error != JsonBehaviorKind::ERROR_VAL);
+            } else {
+              prunable = (col.on_empty != JsonBehaviorKind::ERROR_VAL) &&
+                         (col.on_error != JsonBehaviorKind::ERROR_VAL) &&
+                         is_safe_default(col.on_empty_expr.get()) &&
+                         is_safe_default(col.on_error_expr.get());
+            }
+            can_prune[col.output_col_idx] = prunable ? 1u : 0u;
+          }
+          for (const auto& child : plan->nested_children) {
+            self(self, child.get());
+          }
+        };
+        mark_prunable(mark_prunable, jt.root_plan.get());
+
+        std::vector<uint8_t> mask(jt.bindings.size(), 0u);
+        bool any_pruned = false;
+        for (size_t i = 0; i < jt.bindings.size(); ++i) {
+          if (needed_bindings.contains(jt.bindings[i]) || can_prune[i] == 0u) {
+            mask[i] = 1u;
+          } else {
+            any_pruned = true;
+          }
+        }
+        if (any_pruned) {
+          jt.projected_columns = std::move(mask);
+        } else {
+          jt.projected_columns.clear();
         }
         return;
       }

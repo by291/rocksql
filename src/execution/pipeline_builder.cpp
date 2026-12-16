@@ -604,6 +604,7 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
     case PhysicalPlanKind::GIN_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
+    case PhysicalPlanKind::JSON_TABLE:
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::LIMIT:

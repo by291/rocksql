@@ -56,6 +56,28 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
       return;
     }
 
+    case LogicalPlanKind::JSON_TABLE: {
+      auto& jt = static_cast<LogicalJsonTable&>(node);
+      visit(jt.context_expr);
+      for (BoundJsonPassingArg& p : jt.passing) {
+        visit(p.expr);
+      }
+      auto walk_plan = [&](auto& self, BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (BoundJsonTableColumn& col : plan->columns) {
+          visit(col.on_empty_expr);
+          visit(col.on_error_expr);
+        }
+        for (auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      return;
+    }
+
     case LogicalPlanKind::VALUES: {
       for (auto& row : static_cast<LogicalValues&>(node).rows) {
         for (auto& cell : row) {
@@ -225,6 +247,29 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
       for (const auto& arg : static_cast<const LogicalTableFunc&>(node).args) {
         visit(arg);
       }
+      return;
+    }
+
+    case LogicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const LogicalJsonTable&>(node);
+      visit(jt.context_expr);
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        visit(p.expr);
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          visit(col.on_empty_expr);
+          visit(col.on_error_expr);
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
       return;
     }
 

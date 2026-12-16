@@ -263,6 +263,12 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       return out;
     }
 
+    case PhysicalPlanKind::JSON_TABLE: {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "JSON_TABLE execution operator not yet implemented");
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       if (filter.children.size() != 1 || filter.children[0] == nullptr ||

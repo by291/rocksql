@@ -950,6 +950,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::VALUES:
       return node;
 

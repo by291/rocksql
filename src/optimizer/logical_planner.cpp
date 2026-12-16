@@ -667,9 +667,31 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
   }
 
   if (ref.kind == BoundTableRefKind::JSON_TABLE) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "JSON_TABLE logical planner lowering not yet implemented");
+    const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
+    std::vector<ColumnSchema> out_schema;
+    out_schema.reserve(jt.columns.size());
+    for (const TableFuncColumn& col : jt.columns) {
+      out_schema.push_back(ColumnSchema{col.name, col.type});
+    }
+
+    std::vector<BoundJsonPassingArg> cloned_passing;
+    cloned_passing.reserve(jt.passing.size());
+    for (const BoundJsonPassingArg& p : jt.passing) {
+      cloned_passing.push_back(BoundJsonPassingArg{
+          .name = p.name,
+          .expr = p.expr ? p.expr->Clone() : nullptr,
+          .format = p.format,
+      });
+    }
+
+    const uint64_t tbl_idx =
+        (jt.table_index != ColumnBinding::kInvalidTableIndex)
+            ? jt.table_index
+            : AllocateTableIndex();
+    return std::make_unique<LogicalJsonTable>(
+        jt.context_expr ? jt.context_expr->Clone() : nullptr, jt.context_format,
+        std::move(cloned_passing), jt.root_plan ? jt.root_plan->Clone() : nullptr,
+        jt.on_error, jt.alias, std::move(out_schema), tbl_idx);
   }
 
   return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,
@@ -741,6 +763,28 @@ void CollectLogicalPlanOuterBindings(const LogicalPlanNode& node,
         visit_e(a.get());
       }
       break;
+    case LogicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const LogicalJsonTable&>(node);
+      visit_e(jt.context_expr.get());
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        visit_e(p.expr.get());
+      }
+      auto walk_plan = [&](auto& self,
+                           const BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (const BoundJsonTableColumn& col : plan->columns) {
+          visit_e(col.on_empty_expr.get());
+          visit_e(col.on_error_expr.get());
+        }
+        for (const auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      break;
+    }
     case LogicalPlanKind::VALUES:
       for (const auto& row : static_cast<const LogicalValues&>(node).rows) {
         for (const auto& cell : row) {
@@ -890,6 +934,27 @@ void ShiftRemainingOuterDepthsInPlan(
         shift_e(a.get());
       }
       break;
+    case LogicalPlanKind::JSON_TABLE: {
+      auto& jt = static_cast<LogicalJsonTable&>(node);
+      shift_e(jt.context_expr.get());
+      for (BoundJsonPassingArg& p : jt.passing) {
+        shift_e(p.expr.get());
+      }
+      auto walk_plan = [&](auto& self, BoundJsonTablePlanNode* plan) -> void {
+        if (plan == nullptr) {
+          return;
+        }
+        for (BoundJsonTableColumn& col : plan->columns) {
+          shift_e(col.on_empty_expr.get());
+          shift_e(col.on_error_expr.get());
+        }
+        for (auto& child : plan->nested_children) {
+          self(self, child.get());
+        }
+      };
+      walk_plan(walk_plan, jt.root_plan.get());
+      break;
+    }
     case LogicalPlanKind::VALUES:
       for (auto& row : static_cast<LogicalValues&>(node).rows) {
         for (auto& cell : row) {

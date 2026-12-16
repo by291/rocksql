@@ -1034,7 +1034,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                           0.0};
     }
 
-    case LogicalPlanKind::TABLE_FUNC: {
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE: {
       const LogicalProperties& props = deriver.Derive(node);
       return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5,
                           0.0};
@@ -2146,6 +2147,7 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WINDOW:

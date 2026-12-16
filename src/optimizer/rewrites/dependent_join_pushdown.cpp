@@ -180,6 +180,7 @@ namespace rocksql::optimizer_detail::decorr {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WORK_TABLE_SCAN:

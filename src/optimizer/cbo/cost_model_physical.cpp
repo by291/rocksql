@@ -462,6 +462,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
 
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::VIRTUAL_SCAN:
+    case PhysicalPlanKind::JSON_TABLE:
     case PhysicalPlanKind::UNION:
       return std::vector<ColumnStatSource>(node.schema.size());
 
@@ -1124,6 +1125,12 @@ CostEstimate CostModel::EstimatePhysicalNode(
               ? logical_props->estimated_rows
               : EstimateTableFuncProperties(tf.func, tf.args, tf.schema)
                     .estimated_rows;
+      return CostEstimate{rows, rows * 0.5, 0.0};
+    }
+
+    case PhysicalPlanKind::JSON_TABLE: {
+      const double rows =
+          (logical_props != nullptr) ? logical_props->estimated_rows : 10.0;
       return CostEstimate{rows, rows * 0.5, 0.0};
     }
 
@@ -2132,6 +2139,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::GIN_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
+    case PhysicalPlanKind::JSON_TABLE:
     case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::RECURSIVE_UNION:
     case PhysicalPlanKind::WINDOW:

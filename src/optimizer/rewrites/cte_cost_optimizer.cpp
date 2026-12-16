@@ -170,6 +170,58 @@ class LogicalPlanCloner {
         return out;
       }
 
+      case LogicalPlanKind::JSON_TABLE: {
+        const auto& jt = static_cast<const LogicalJsonTable&>(node);
+        const uint64_t new_tbl = AllocateTableIndex();
+        std::vector<BoundJsonPassingArg> pass_copy;
+        pass_copy.reserve(jt.passing.size());
+        for (const BoundJsonPassingArg& p : jt.passing) {
+          pass_copy.push_back(BoundJsonPassingArg{
+              .name = p.name,
+              .expr = CloneAndRemapExpr(p.expr.get()),
+              .format = p.format,
+          });
+        }
+        auto clone_plan =
+            [&](auto& self, const BoundJsonTablePlanNode* plan)
+                -> std::unique_ptr<BoundJsonTablePlanNode> {
+          if (plan == nullptr) {
+            return nullptr;
+          }
+          auto copy = std::make_unique<BoundJsonTablePlanNode>();
+          copy->path_canonical = plan->path_canonical;
+          copy->path_name = plan->path_name;
+          copy->columns.reserve(plan->columns.size());
+          for (const BoundJsonTableColumn& col : plan->columns) {
+            copy->columns.push_back(BoundJsonTableColumn{
+                .kind = col.kind,
+                .name = col.name,
+                .type = col.type,
+                .output_col_idx = col.output_col_idx,
+                .path_canonical = col.path_canonical,
+                .format = col.format,
+                .wrapper = col.wrapper,
+                .quotes = col.quotes,
+                .on_empty = col.on_empty,
+                .on_empty_expr = CloneAndRemapExpr(col.on_empty_expr.get()),
+                .on_error = col.on_error,
+                .on_error_expr = CloneAndRemapExpr(col.on_error_expr.get()),
+            });
+          }
+          copy->nested_children.reserve(plan->nested_children.size());
+          for (const auto& child : plan->nested_children) {
+            copy->nested_children.push_back(self(self, child.get()));
+          }
+          return copy;
+        };
+        auto out = std::make_unique<LogicalJsonTable>(
+            CloneAndRemapExpr(jt.context_expr.get()), jt.context_format,
+            std::move(pass_copy), clone_plan(clone_plan, jt.root_plan.get()),
+            jt.on_error, jt.alias, jt.schema, new_tbl, jt.projected_columns);
+        RecordBindingPairs(jt.bindings, out->bindings, out->schema);
+        return out;
+      }
+
       case LogicalPlanKind::CTE_SCAN: {
         const auto& cs = static_cast<const LogicalCteScan&>(node);
         if (inline_cte_id_ != 0 && cs.cte_id == inline_cte_id_ &&

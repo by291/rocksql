@@ -87,6 +87,7 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
     case PhysicalPlanKind::DELETE:
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::TABLE_FUNC:
+    case PhysicalPlanKind::JSON_TABLE:
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::RECURSIVE_UNION:
       return false;

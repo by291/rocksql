@@ -77,6 +77,7 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::JOIN:
     case LogicalPlanKind::DEPENDENT_JOIN:
       return false;
@@ -404,6 +405,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::JSON_TABLE:
       return;
   }
 }

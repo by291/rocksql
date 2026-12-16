@@ -32,8 +32,10 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/types/jsonpath.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/correl_analysis.hpp"
+#include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
 #include "optimizer/cbo/cost_model.hpp"
@@ -242,6 +244,119 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
       phys = std::make_unique<PhysicalTableFuncNode>(
           tf.func, std::move(args_res).value(), tf.bind_data, tf.schema,
           tf.projected_columns, tf.with_ordinality);
+      break;
+    }
+
+    case LogicalPlanKind::JSON_TABLE: {
+      const auto& jt = static_cast<const LogicalJsonTable&>(logical);
+      const SlotMap empty_slots;
+
+      auto ctx_res =
+          LowerBoundExprToPhysical(jt.context_expr.get(), empty_slots, lctx);
+      if (!ctx_res.ok()) {
+        return ctx_res.status();
+      }
+
+      std::vector<PhysicalJsonPassingArg> phys_passing;
+      phys_passing.reserve(jt.passing.size());
+      for (const BoundJsonPassingArg& p : jt.passing) {
+        auto p_res = LowerBoundExprToPhysical(p.expr.get(), empty_slots, lctx);
+        if (!p_res.ok()) {
+          return p_res.status();
+        }
+        phys_passing.push_back(PhysicalJsonPassingArg{
+            .name = p.name,
+            .expr = std::move(p_res).value(),
+            .format = p.format,
+        });
+      }
+
+      auto lower_plan =
+          [&](auto& self, const BoundJsonTablePlanNode& bplan)
+              -> Result<std::unique_ptr<PhysicalJsonTablePlanNode>> {
+        auto scan_path = jsonpath::ParseJsonPath(bplan.path_canonical);
+        if (!scan_path.ok()) {
+          return scan_path.status();
+        }
+
+        auto pplan = std::make_unique<PhysicalJsonTablePlanNode>();
+        pplan->compiled_path = std::move(scan_path).value();
+        pplan->path_name = bplan.path_name;
+        pplan->columns.reserve(bplan.columns.size());
+
+        for (const BoundJsonTableColumn& bcol : bplan.columns) {
+          PhysicalJsonTableColumn pcol;
+          pcol.kind = bcol.kind;
+          pcol.name = bcol.name;
+          pcol.type = bcol.type;
+          pcol.output_col_idx = bcol.output_col_idx;
+          pcol.format = bcol.format;
+          pcol.wrapper = bcol.wrapper;
+          pcol.quotes = bcol.quotes;
+          pcol.on_empty = bcol.on_empty;
+          pcol.on_error = bcol.on_error;
+
+          if (bcol.kind != JsonTableColKind::ORDINALITY) {
+            auto col_path = jsonpath::ParseJsonPath(bcol.path_canonical);
+            if (!col_path.ok()) {
+              return col_path.status();
+            }
+            pcol.compiled_path = std::move(col_path).value();
+          }
+
+          if (bcol.on_empty_expr != nullptr) {
+            pcol.on_empty_volatile = optimizer_detail::ExprHasVolatileOrSubquery(
+                bcol.on_empty_expr.get());
+            auto e_res = LowerBoundExprToPhysical(bcol.on_empty_expr.get(),
+                                                  empty_slots, lctx);
+            if (!e_res.ok()) {
+              return e_res.status();
+            }
+            pcol.on_empty_expr = std::move(e_res).value();
+          }
+
+          if (bcol.on_error_expr != nullptr) {
+            pcol.on_error_volatile = optimizer_detail::ExprHasVolatileOrSubquery(
+                bcol.on_error_expr.get());
+            auto e_res = LowerBoundExprToPhysical(bcol.on_error_expr.get(),
+                                                  empty_slots, lctx);
+            if (!e_res.ok()) {
+              return e_res.status();
+            }
+            pcol.on_error_expr = std::move(e_res).value();
+          }
+
+          pplan->columns.push_back(std::move(pcol));
+        }
+
+        pplan->nested_children.reserve(bplan.nested_children.size());
+        for (const auto& bchild : bplan.nested_children) {
+          if (bchild == nullptr) {
+            continue;
+          }
+          auto c_res = self(self, *bchild);
+          if (!c_res.ok()) {
+            return c_res.status();
+          }
+          pplan->nested_children.push_back(std::move(c_res).value());
+        }
+
+        return pplan;
+      };
+
+      if (jt.root_plan == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalJsonTable missing root_plan");
+      }
+      auto pplan_res = lower_plan(lower_plan, *jt.root_plan);
+      if (!pplan_res.ok()) {
+        return pplan_res.status();
+      }
+
+      phys = std::make_unique<PhysicalJsonTableNode>(
+          std::move(ctx_res).value(), jt.context_format, std::move(phys_passing),
+          std::move(pplan_res).value(), jt.on_error, jt.alias, jt.schema,
+          jt.projected_columns);
       break;
     }
 
