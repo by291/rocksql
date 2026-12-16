@@ -142,6 +142,7 @@ add_library(rocksql_common STATIC
   src/common/types/jsonb_key_codec.cpp
   src/common/types/jsonb_ops.cpp
   src/common/types/jsonb_patch.cpp
+  src/common/types/jsonpath_parser.cpp
   src/common/types/timezone.cpp
   src/common/types/type.cpp
   src/common/types/value.cpp

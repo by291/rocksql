@@ -17,6 +17,7 @@
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/types/datetime_format.hpp"
+#include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
 
 namespace rocksql {
@@ -147,6 +148,84 @@ TEST(JsonPathFoundationTest, DatetimeAutoIsoTemplatesAndTimezoneGuards) {
                                              tz_plus8.get());
   ASSERT_TRUE(cmp_incomp.ok());
   EXPECT_FALSE(cmp_incomp.value().has_value());
+}
+
+TEST(JsonPathParserTest, CanonicalRoundTripAndFullPg17Syntax) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"$", "$"},
+      {"lax $.a.b", "$.a.b"},
+      {"strict $.a.\"has space\"[*].c", "strict $.a.\"has space\"[*].c"},
+      {"$.items[0, 1 to last - 1]", "$.items[0,1 to last - 1]"},
+      {"$.**.id", "$.**.id"},
+      {"$.**{1 to 3}.name", "$.**{1 to 3}.name"},
+      {"$.**{2 to last}.x", "$.**{2 to last}.x"},
+      {"$.items ? (@.price > 10 && @.name like_regex \"^foo\" flag \"i\")",
+       "$.items?(@.price > 10 && @.name like_regex \"^foo\" flag \"i\")"},
+      {"$.a ? (exists(@.b) && (@.c == 1) is unknown)",
+       "$.a?(exists (@.b) && (@.c == 1) is unknown)"},
+      {"$.v.decimal(10, 2)", "$.v.decimal(10,2)"},
+      {"$.ts.datetime(\"YYYY-MM-DD\")", "$.ts.datetime(\"YYYY-MM-DD\")"},
+      {"0x1_0 + 0b1010 + 0o12 + 1_000", "16 + 10 + 10 + 1000"},
+      {"$var + $\"my var\"", "$var + $\"my var\""},
+      {"$.a.type().string().boolean().integer().bigint().number().double()"
+       ".ceiling().floor().abs().size().keyvalue()",
+       "$.a.type().string().boolean().integer().bigint().number().double()"
+       ".ceiling().floor().abs().size().keyvalue()"},
+      {"$.name starts with \"pre\" || !($.x == null)",
+       "$.name starts with \"pre\" || !($.x == null)"},
+  };
+
+  for (const auto& [input, expected] : cases) {
+    auto res = jsonpath::ParseAndCanonicalizeJsonPath(input);
+    ASSERT_TRUE(res.ok()) << "input=" << input
+                          << " err=" << res.status().message();
+    EXPECT_EQ(res.value(), expected) << "input=" << input;
+    // Round-trip canonical output through parser again!
+    auto rt = jsonpath::ParseAndCanonicalizeJsonPath(res.value());
+    ASSERT_TRUE(rt.ok());
+    EXPECT_EQ(rt.value(), res.value());
+  }
+}
+
+TEST(JsonPathParserTest, RejectsInvalidSyntaxFlagsEscapesAndDepth) {
+  // `@` outside filter -> 42601.
+  auto bad_at = jsonpath::ParseJsonPath("@.a");
+  ASSERT_FALSE(bad_at.ok());
+  EXPECT_EQ(bad_at.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // `last` outside array subscript -> 42601.
+  auto bad_last = jsonpath::ParseJsonPath("$.a + last");
+  ASSERT_FALSE(bad_last.ok());
+  EXPECT_EQ(bad_last.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // Unknown `like_regex` flag -> 22023.
+  auto bad_flag = jsonpath::ParseJsonPath("$ ? (@ like_regex \"a\" flag \"z\")");
+  ASSERT_FALSE(bad_flag.ok());
+  EXPECT_EQ(bad_flag.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+  // Invalid regex syntax -> 2201B.
+  auto bad_re = jsonpath::ParseJsonPath("$ ? (@ like_regex \"([bad\")");
+  ASSERT_FALSE(bad_re.ok());
+  EXPECT_EQ(bad_re.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+
+  // Invalid `.datetime("")` template -> 22031.
+  auto bad_dt = jsonpath::ParseJsonPath("$.d.datetime(\"\")");
+  ASSERT_FALSE(bad_dt.ok());
+  EXPECT_EQ(bad_dt.status().sql_state(),
+            SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION);
+
+  // `\u0000` -> 22P05.
+  auto bad_nul = jsonpath::ParseJsonPath("\"\\u0000\"");
+  ASSERT_FALSE(bad_nul.ok());
+  EXPECT_EQ(bad_nul.status().sql_state(), SqlState::UNTRANSLATABLE_CHARACTER);
+
+  // Excessive parenthesis nesting > 256 -> 54000.
+  std::string deep(300, '(');
+  deep += "1";
+  deep += std::string(300, ')');
+  auto bad_depth = jsonpath::ParseJsonPath(deep);
+  ASSERT_FALSE(bad_depth.ok());
+  EXPECT_EQ(bad_depth.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
 }
 
 }  // namespace
