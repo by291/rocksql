@@ -520,8 +520,6 @@ TEST(DmlIndexParserBinderTest,
   // Unsupported CREATE/DROP INDEX & UPDATE/DELETE clauses -> 0A000
   const char* unsup_dml_ddl[] = {
       "CREATE INDEX ON items (a)",
-      "CREATE INDEX idx_e ON items ((a + 1))",
-      "CREATE INDEX idx_w ON items (a) WHERE a > 0",
       "CREATE INDEX CONCURRENTLY idx_c ON items (a)",
       "CREATE INDEX idx_h ON items USING hash (a)",
       "CREATE INDEX idx_nf ON items (a NULLS FIRST)",

@@ -82,6 +82,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
         [NOT NULL | NULL]
         [DEFAULT expr]
         [GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(sequence_options)]]
+        [GENERATED ALWAYS AS (immutable_expr) STORED]
         [PRIMARY KEY]
         [UNIQUE]
         [CHECK (bool_expr)]
@@ -104,9 +105,10 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **Keyless tables**: Tables without an explicit `PRIMARY KEY` automatically receive a hidden trailing `_rowid INT8 NOT NULL` primary key allocated from a durable 1,024-step sequence lease (user columns cannot be named `_rowid`).
 - **`SERIAL` pseudo-types**: `SMALLSERIAL`/`SERIAL2`/`SERIAL`/`SERIAL4` expand to `INT4 NOT NULL DEFAULT nextval(...)` backed by an owned sequence; `BIGSERIAL`/`SERIAL8` expand to `INT8 NOT NULL DEFAULT nextval(...)`.
 - **`IDENTITY` columns**: Supported on `INT4` and `INT8`. `GENERATED ALWAYS` rejects explicit user values with `428C9` unless `OVERRIDING SYSTEM VALUE` is specified.
+- **Generated `STORED` columns**: `GENERATED ALWAYS AS (expr) STORED` materializes immutable single-row expressions into the base row across `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `COPY FROM`, FK cascades, and `ALTER TABLE`. Expressions must be `IMMUTABLE`, free of subqueries/aggregates/window functions, and cannot reference other generated columns or `_rowid`. Explicit non-`DEFAULT` writes return `428C9`. (`GENERATED ... VIRTUAL` returns `0A000`.)
 - **Foreign key actions**: `NO ACTION` (default), `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT` for both `ON DELETE` and `ON UPDATE` (`MATCH SIMPLE`; self-referencing FKs are supported). Referenced columns must match a `PRIMARY KEY` or `UNIQUE` constraint on the parent table, and each `(child, parent)` column pair must share a valid `CommonSuperType`.
 - **Columnar storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md).
-- **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, declarative `PARTITION BY`, `OF type`, `TABLESPACE`, `USING access_method`, `ON COMMIT`, `GENERATED ALWAYS AS (expr) STORED`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`.
+- **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, declarative `PARTITION BY`, `OF type`, `TABLESPACE`, `USING access_method`, `ON COMMIT`, `GENERATED ... VIRTUAL`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`.
 
 ### 2.2 `ALTER TABLE` — O(1) Metadata vs. Streaming Rewrite Matrix
 
@@ -115,8 +117,9 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 | Action | Execution Path | Notes & Failure Codes |
 | :--- | :--- | :--- |
 | `RENAME TO new_name` | **O(1) metadata** | Freezes existing explicit PK name (`<table>_pkey`) into `pk_constraint_name`. |
-| `RENAME [COLUMN] old TO new` | **O(1) metadata** | Automatically rewrites column references inside stored `CHECK` AST SQL strings. |
+| `RENAME [COLUMN] old TO new` | **O(1) metadata** | Automatically rewrites column references inside stored `CHECK`, `GENERATED STORED`, expression index, and partial index SQL strings. |
 | `ALTER COLUMN c SET DEFAULT expr` / `DROP DEFAULT` | **O(1) metadata** | Never alters historical `missing_default_value` captured by earlier O(1) `ADD COLUMN`. |
+| `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]` | **O(1) metadata** | Converts a `GENERATED ALWAYS AS (...) STORED` column into a normal stored column while retaining existing values. |
 | `ALTER COLUMN c DROP NOT NULL` | **O(1) metadata** | Rejected on primary key columns. |
 | `ALTER COLUMN c SET NOT NULL` | **O(1)-RAM streaming validation** | Scans existing rows; fails with `23502` if any `NULL` is found. Stamps `not_null_commit_ts`. |
 | `ADD COLUMN c type [NULL \| const/STABLE DEFAULT]` (non-PK) | **O(1) metadata** (`schema_version < 65535`, `schema_history.size() < 256`) | Persists `SchemaVersionEntry` and `missing_default_value` with zero `cf_data` writes; `RowCodec` v2 and `ColumnarScan` materialize missing columns transparently. |
@@ -125,7 +128,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 | `ADD CONSTRAINT ... UNIQUE (cols)` | **Streaming index backfill** | Backfills unique index in `cf_index`; fails with `23505` on duplicates. |
 | `ADD CONSTRAINT ... FOREIGN KEY (...)` | **O(1)-RAM streaming validation** | Probes parent index/table; fails with `23503` on orphan child rows. |
 | `DROP CONSTRAINT [IF EXISTS] name [CASCADE \| RESTRICT]` | **O(1) metadata** (CHECK/FK/UNIQUE) / **2-stage PK rewrite** (PK) | Dropping PK synthesizes `_rowid` and rewrites via `StreamRewritePkChangingTable`. |
-| `ADD COLUMN ...` (volatile default, `SERIAL`, `IDENTITY`, or 257th schema evolution) | **1-pass streaming rewrite** (`StreamRewriteNonPkTable`) | Rewrites rows in place without `ReadAllLiveRows`; resets `schema_history`. |
+| `ADD COLUMN ...` (volatile default, `GENERATED STORED`, `SERIAL`, `IDENTITY`, or 257th schema evolution) | **1-pass streaming rewrite** (`StreamRewriteNonPkTable`) | Rewrites rows in place without `ReadAllLiveRows`; resets `schema_history`. |
 | `ALTER COLUMN c [SET DATA] TYPE new_type [USING expr]` (non-PK) | **1-pass streaming rewrite** | Validates cast/expression, rewrites rows and affected secondary indexes. |
 | `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`, `ADD COLUMN ... PRIMARY KEY`, `ALTER COLUMN <pk> TYPE` | **2-stage spill-backed PK rewrite** (`StreamRewritePkChangingTable`) | Stages new rows in `RootMemoryPool`-tracked `SpillableRowStream`, checks `23505` duplicates, rebuilds all indexes. |
 | `SET (columnar_replica = ..., ...)` / `RESET (...)` | **Online non-blocking backfill / metadata flip** | Must run outside explicit `BEGIN` (`25001`). Pre-builds `.pax` segments at snapshot `T` while concurrent OLTP runs, then commits atomically bumping only `replica_epoch` (not `schema_epoch`, so concurrent `REPEATABLE READ` writers do not abort with `40001`). |
@@ -138,13 +141,16 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **Indexes**:
   ```sql
   CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx_name
-      ON [schema.]table_name [USING {btree | hnsw | bm25 | trigram}]
-      (col1 [opclass] [ASC | DESC], ...) [WITH (option = value, ...)];
+      ON [schema.]table_name [USING {btree | hnsw | bm25 | trigram | graph}]
+      ({col_name | (immutable_expr)} [opclass] [ASC | DESC], ...)
+      [WITH (option = value, ...)]
+      [WHERE (immutable_predicate)];
   DROP INDEX [IF EXISTS] [schema.]idx_name [CASCADE | RESTRICT];
   ```
-  - Explicit index names are required. Four access methods are supported: default `btree` (exact ordered/unique B-Tree in `cf_index`), plus sidecar `hnsw` (vector ANN), `bm25` (full-text BM25/BM25F), and `trigram` (substring/regex/similarity) indexes with `WITH (...)` options (see [§8](#8-vector-hnsw-full-text-bm25-trigram-copy--listennotify)).
-  - Covering index-only scans are selected automatically by the optimizer whenever all referenced columns appear in a B-Tree index key plus primary key columns.
-  - Explicitly rejected with `0A000`: `INCLUDE (...)`, partial `WHERE`, explicit `NULLS FIRST`/`LAST`, expression indexes, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)` on `btree` indexes, and unsupported methods (`hash`, `gin`, `gist`).
+  - Explicit index names are required. Five access methods are supported: default `btree` (exact ordered/unique B-Tree in `cf_index`, supporting **expression keys** such as `(doc->>'email')`, `(doc->'a'->'b')`, `lower(name)`, and **partial `WHERE` predicates**), plus sidecar `hnsw` (vector ANN), `bm25` (full-text BM25/BM25F), `trigram` (substring/regex/similarity), and `graph` (CSR/CSC traversal) indexes with `WITH (...)` options (see [§8](#8-multi-modal-search-vectorhnsw-bm25jieba-trigram-graph-copy--listennotify)).
+  - Expression B-Tree indexes support canonical matching across equivalent spellings (`doc['a']['b']` <-> `doc->'a'->'b'`, `COALESCE`, `CAST`, commutative `AND`/`OR`), composite plain+expression keys, multi-range `IN` scans, and localized single-table `ORDER BY <expr> [ASC|DESC] [LIMIT k]` sort elision. Partial B-Tree indexes are matched automatically whenever the query's `WHERE` conjuncts provably imply the index predicate (and redundant implied filter conjuncts are eliminated).
+  - Covering index-only scans are selected automatically by the optimizer whenever all referenced columns appear in plain B-Tree index key columns plus primary key columns.
+  - Explicitly rejected with `0A000`: `INCLUDE (...)`, explicit `NULLS FIRST`/`LAST`, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)` on `btree` indexes, partial/expression clauses on sidecar indexes (`hnsw`/`bm25`/`trigram`/`graph`), and unsupported methods (`hash`, `gin`, `gist`).
 - **Schemas**: `CREATE SCHEMA [IF NOT EXISTS] name`, `ALTER SCHEMA old RENAME TO new`, `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`. Schema names starting with `pg_` are rejected with `42939`.
 - **Views**: `CREATE [OR REPLACE] VIEW [schema.]v [(c1, ...)] AS <SELECT>`, `ALTER VIEW [IF EXISTS] v RENAME TO new_name`, `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`. Views capture `created_search_path` and are expanded at bind time.
 - **Sequences**:
@@ -169,7 +175,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
   ```
   Supports 2 to 8 table columns (`kMaxExtendedStatColumns = 8`). Omitting `(kinds)` collects all three (`ndistinct`, `dependencies`, `mcv`). Anonymous `CREATE STATISTICS ON c1, c2 FROM t` synthesizes a unique name automatically. Expressions are rejected with `0A000`.
 - **Statistics & Maintenance**:
-  - `ANALYZE [schema.table]`: Analyzes one table or all tables. Collects row count, `null_frac`, `ndv`, `min`/`max`, `avg_width`, up to `100` MCVs, up to `100`-bucket equi-depth histograms (reservoir size `30,000` rows), and all attached extended statistics. Automatically switches from exact full scan to bounded multi-bucket range sampling when approximate table footprint exceeds `4 MiB`.
+  - `ANALYZE [schema.table]`: Analyzes one table or all tables. Collects row count, `null_frac`, `ndv`, `min`/`max`, `avg_width`, up to `100` MCVs, up to `100`-bucket equi-depth histograms (reservoir size `30,000` rows), per-index expression-key and partial-index statistics (`IndexStats`: `indexed_row_count`, `indexed_frac`, and expression-key MCV/histogram/NDV summaries), and all attached extended statistics. Automatically switches from exact full scan to bounded multi-bucket range sampling when approximate table footprint exceeds `4 MiB`.
   - `VACUUM`: Bare command only (table arguments and options like `FULL`/`FREEZE`/`ANALYZE` return `0A000`). Triggers an immediate synchronous MVCC GC pass (`full_history_ts_low` advancement), reclaims eligible `DeferredDropQueue` physical key ranges and retired sidecar directories, and flushes/compacts columnar, vector, and text sidecars via `SidecarCoordinator`.
 
 ---
@@ -184,7 +190,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 INSERT INTO [schema.]table [AS alias] [(col1, ...)]
     [OVERRIDING {SYSTEM | USER} VALUE]
     {VALUES (expr, ...), ... | DEFAULT VALUES | <SELECT>}
-    [ON CONFLICT [(col1, ...) | ON CONSTRAINT constraint_name]
+    [ON CONFLICT [({col | (expr)}, ...) [WHERE predicate] | ON CONSTRAINT constraint_name]
         {DO NOTHING | DO UPDATE SET col = expr, ... [WHERE predicate]}]
     [RETURNING expr [AS alias], ...];
 
@@ -206,7 +212,7 @@ DELETE FROM [schema.]table [AS alias]
 
 - **`ON CONFLICT` semantics**:
   - `ON CONFLICT DO NOTHING` (no arbiter) catches conflicts on the primary key or any unique index (`OnConflictArbiterKind::ANY_UNIQUE`).
-  - `ON CONFLICT (cols)` / `ON CONFLICT ON CONSTRAINT name` matches the table's explicit primary key or a unique index (`42P10` if no matching arbiter exists).
+  - `ON CONFLICT (elems) [WHERE predicate]` / `ON CONFLICT ON CONSTRAINT name` matches the table's explicit primary key or a unique index (including expression and partial unique indexes via canonical expression equality and predicate implication; `42P10` if no matching arbiter exists).
   - `DO UPDATE SET ...` exposes `EXCLUDED.<col>` referencing the proposed row and supports an optional `WHERE` filter (rows failing `WHERE` are left unmodified and omitted from `RETURNING`).
 - **Halloween protection & row locking**: `UPDATE` and `DELETE` acquire pessimistic `EXCLUSIVE` row locks, evaluate PostgreSQL EvalPlanQual (EPQ) re-checks under `READ COMMITTED`, and enforce first-committer-wins (`40001`) under `REPEATABLE READ`/`SERIALIZABLE`. Subscripted or composite field assignment targets (`SET arr[1] = ...`) return `0A000`.
 
@@ -553,7 +559,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 | `SQLSTATE` | Enum (`SqlState`) | Typical Cause in RockSQL |
 | :--- | :--- | :--- |
 | `08P01` | `PROTOCOL_VIOLATION` | Malformed PG v3 wire frame or unexpected message order. |
-| `0A000` | `FEATURE_NOT_SUPPORTED` | Unsupported SQL clause (e.g., `NATURAL JOIN`, `DISTINCT ON`, `CREATE INDEX ... WHERE/INCLUDE`, binary wire parameters, `SET` on `INTERNAL_RO` GUC). |
+| `0A000` | `FEATURE_NOT_SUPPORTED` | Unsupported SQL clause (e.g., `NATURAL JOIN`, `DISTINCT ON`, `CREATE INDEX ... INCLUDE`, `GENERATED ... VIRTUAL`, binary wire parameters, `SET` on `INTERNAL_RO` GUC). |
 | `21000` | `CARDINALITY_VIOLATION` | Scalar subquery returned more than one row. |
 | `22003` | `NUMERIC_OUT_OF_RANGE` | Integer or `NUMERIC(p, s)` arithmetic/cast overflow. |
 | `22007` / `22008` | `INVALID_DATETIME_FORMAT` / `DATETIME_FIELD_OVERFLOW` | Malformed date/timestamp/interval text or out-of-range calendar date. |

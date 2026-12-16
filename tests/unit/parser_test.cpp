@@ -543,7 +543,7 @@ TEST(ParserTest, P22aSequencesDefaultsCheckUniqueAndFormatRoundTrip) {
       "CREATE TABLE t (a INT CHECK (a > 0) NO INHERIT)",
       "CREATE TABLE t (a INT UNIQUE NULLS NOT DISTINCT)",
       "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
-      "CREATE TABLE t (a INT GENERATED ALWAYS AS (1) STORED)",
+      "CREATE TABLE t (a INT GENERATED ALWAYS AS (1) VIRTUAL)",
       "DROP SEQUENCE my_seq CASCADE",
   };
   for (const char* sql : unsup_22a) {

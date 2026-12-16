@@ -203,11 +203,15 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
       "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING EXCLUDED.v");
   EXPECT_FALSE(ret_excl.ok());
 
-  //    - Partial index predicate in arbiter -> `0A000`.
-  ExpectError(*env.session,
-              "EXPLAIN INSERT INTO users VALUES (1, 'a@x', 10) "
-              "ON CONFLICT (email) WHERE email IS NOT NULL DO NOTHING",
-              SqlState::FEATURE_NOT_SUPPORTED);
+  //    - Partial index predicate in arbiter now matches compatible unique
+  //      indexes (`uq_users_email`).
+  const std::string exp_partial_arb = MustExplain(
+      *env.session,
+      "EXPLAIN INSERT INTO users VALUES (1, 'a@x', 10) "
+      "ON CONFLICT (email) WHERE email IS NOT NULL DO NOTHING");
+  EXPECT_NE(exp_partial_arb.find("Insert into users (on_conflict=DO NOTHING)"),
+            std::string::npos)
+      << exp_partial_arb;
 
   // 5. `ExtractMdlTargets` locks tables read inside `DO UPDATE SET / WHERE`.
   auto parsed = Parser::Parse(
