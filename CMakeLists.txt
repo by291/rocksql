@@ -282,6 +282,7 @@ target_link_libraries(rocksql_storage
 add_library(rocksql_core STATIC
   # function
   src/function/builtins/agg_collection.cpp
+  src/function/builtins/agg_jsonb.cpp
   src/function/builtins/agg_numeric.cpp
   src/function/builtins/agg_ordered.cpp
   src/function/builtins/array_funcs.cpp

@@ -2133,6 +2133,57 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
 // Expression Dispatch Entry Point (`PgQuery__Node` -> `ast::Expr`)
 // -----------------------------------------------------------------------------
 
+// Lowers PostgreSQL 16+ `expr IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR]
+// [WITH|WITHOUT UNIQUE KEYS]` to internal `__is_json(expr, item_type, unique)`.
+Result<std::unique_ptr<ast::Expr>> ParseJsonIsPredicate(
+    const PgQuery__JsonIsPredicate& pred) {
+  if (pred.expr == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: JsonIsPredicate missing expr");
+  }
+
+  if (pred.format != nullptr &&
+      pred.format->encoding !=
+          PG_QUERY__JSON_ENCODING__JSON_ENCODING_UNDEFINED &&
+      pred.format->encoding != PG_QUERY__JSON_ENCODING__JS_ENC_DEFAULT &&
+      pred.format->encoding != PG_QUERY__JSON_ENCODING__JS_ENC_UTF8) {
+    return Unsupported("non-UTF8 JSON encoding in IS JSON");
+  }
+
+  auto inner = ParseExpr(pred.expr);
+  if (!inner.ok()) {
+    return inner.status();
+  }
+
+  int32_t item_type = 0;  // JsonItemType::kValue
+  switch (pred.item_type) {
+    case PG_QUERY__JSON_VALUE_TYPE__JSON_VALUE_TYPE_UNDEFINED:
+    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_ANY:
+      item_type = 0;
+      break;
+    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_ARRAY:
+      item_type = 1;
+      break;
+    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_OBJECT:
+      item_type = 2;
+      break;
+    case PG_QUERY__JSON_VALUE_TYPE__JS_TYPE_SCALAR:
+      item_type = 3;
+      break;
+    default:
+      return Unsupported("unknown IS JSON item type");
+  }
+
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(3);
+  args.push_back(std::move(inner.value()));
+  args.push_back(
+      std::make_unique<ast::LiteralExpr>(Value::MakeInt4(item_type)));
+  args.push_back(std::make_unique<ast::LiteralExpr>(
+      Value::MakeBool(pred.unique_keys != 0)));
+  return MakeInternalFuncCall("__is_json", std::move(args));
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
   if (node == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -2251,6 +2302,11 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
 
     case PG_QUERY__NODE__NODE_SET_TO_DEFAULT:
       return std::make_unique<ast::DefaultExpr>();
+
+    case PG_QUERY__NODE__NODE_JSON_IS_PREDICATE:
+      if (node->json_is_predicate == nullptr)
+        break;
+      return ParseJsonIsPredicate(*node->json_is_predicate);
 
     default:
       return Unsupported(

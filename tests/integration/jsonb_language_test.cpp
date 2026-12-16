@@ -540,5 +540,142 @@ TEST_F(JsonbLanguageTest, SubscriptReadAndBatchedDmlPathAssignment) {
       "\"bob\"");
 }
 
+TEST_F(JsonbLanguageTest, IsJsonPredicateMatrixAndUniqueKeys) {
+  Session sess(db_.get());
+
+  // 1. SQL NULL returns SQL NULL for both `IS JSON` and `IS NOT JSON`.
+  EXPECT_EQ(ScalarText(sess, "SELECT (NULL::text) IS JSON"), "<NULL>");
+  EXPECT_EQ(ScalarText(sess, "SELECT (NULL::text) IS NOT JSON"), "<NULL>");
+  EXPECT_EQ(ScalarText(sess, "SELECT (NULL::jsonb) IS JSON OBJECT"), "<NULL>");
+
+  // 2. `TEXT` inputs across VALUE, OBJECT, ARRAY, SCALAR, and invalid JSON.
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{"a":1}' IS JSON)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{"a":1}' IS JSON OBJECT)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{"a":1}' IS JSON ARRAY)"), "f");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{"a":1}' IS JSON SCALAR)"), "f");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '[1,2]' IS JSON ARRAY)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '123' IS JSON SCALAR)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '"hi"' IS JSON SCALAR)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT 'true' IS JSON SCALAR)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT 'null' IS JSON SCALAR)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{bad json' IS JSON)"), "f");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '{bad json' IS NOT JSON)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '123 456' IS JSON)"), "f");
+
+  // 3. `WITH UNIQUE KEYS` detects top-level & deeply nested duplicate keys on
+  //    `TEXT`, while `JSONB` (already deduplicated on ingest) returns `true`.
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT '{"a":1,"a":2}' IS JSON WITHOUT UNIQUE KEYS)"),
+            "t");
+  EXPECT_EQ(ScalarText(sess,
+                       R"(SELECT '{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS)"),
+            "f");
+  EXPECT_EQ(ScalarText(
+                sess,
+                R"(SELECT '{"outer":[{"x":1,"x":2}]}' IS JSON WITH UNIQUE KEYS)"),
+            "f");
+  EXPECT_EQ(ScalarText(
+                sess,
+                R"(SELECT '{"outer":[{"x":1,"y":2}]}' IS JSON WITH UNIQUE KEYS)"),
+            "t");
+  EXPECT_EQ(ScalarText(
+                sess,
+                R"(SELECT '{"a":1,"a":2}'::jsonb IS JSON OBJECT WITH UNIQUE KEYS)"),
+            "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '[1,2]'::jsonb IS JSON OBJECT)"), "f");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '[1,2]'::jsonb IS JSON ARRAY)"), "t");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT '42'::jsonb IS JSON SCALAR)"), "t");
+
+  // Non-TEXT/JSONB input rejected cleanly.
+  EXPECT_EQ(ExecErr(sess, "SELECT 123 IS JSON").sql_state(),
+            SqlState::DATATYPE_MISMATCH);
+}
+
+TEST_F(JsonbLanguageTest, SpillableJsonbAggregatesAndEdgeCases) {
+  Session sess(db_.get());
+
+  ExecOk(sess,
+         "CREATE TABLE kv_events (id INT PRIMARY KEY, grp INT, k TEXT, v INT)");
+
+  // 1. Empty table -> both `jsonb_agg` and `jsonb_object_agg` return SQL NULL.
+  EXPECT_EQ(ScalarText(sess, "SELECT jsonb_agg(v) FROM kv_events"), "<NULL>");
+  EXPECT_EQ(ScalarText(sess, "SELECT jsonb_object_agg(k, v) FROM kv_events"),
+            "<NULL>");
+
+  // 2. Basic aggregation including SQL NULL values, FILTER, and DISTINCT.
+  ExecOk(sess, R"(
+    INSERT INTO kv_events VALUES
+      (1, 10, 'a', 1),
+      (2, 10, 'b', NULL),
+      (3, 10, 'a', 2),
+      (4, 20, 'x', 10),
+      (5, 20, NULL, 99)
+  )");
+
+  // `jsonb_agg` preserves NULL values as JSON `null` and supports FILTER.
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_array_length(jsonb_agg(v)) FROM kv_events "
+                       "WHERE grp = 10"),
+            "3");
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_agg(v) FILTER (WHERE v IS NOT NULL) "
+                       "FROM kv_events WHERE grp = 20 AND id = 4"),
+            "[10]");
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_array_length(jsonb_agg(DISTINCT k)) "
+                       "FROM kv_events WHERE grp = 10"),
+            "2");
+
+  // `jsonb_object_agg` handles NULL values as JSON `null`, rejects NULL keys
+  // unless filtered out by `FILTER`, and resolves duplicate keys last-wins.
+  EXPECT_EQ(
+      ExecErr(sess, "SELECT jsonb_object_agg(k, v) FROM kv_events WHERE grp = 20")
+          .sql_state(),
+      SqlState::NULL_VALUE_NOT_ALLOWED);
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_object_agg(k, v) FILTER (WHERE k IS NOT NULL) "
+                       "FROM kv_events WHERE grp = 20"),
+            R"({"x": 10})");
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_object_agg(k, v) -> 'b' FROM kv_events WHERE grp = 10"),
+            "null");
+
+  // Integer keys convert to text per PG `jsonb_object_agg("any", "any")`.
+  EXPECT_EQ(ScalarText(sess,
+                       "SELECT jsonb_object_agg(id, k) FROM kv_events WHERE id IN (1, 4)"),
+            R"({"1": "a", "4": "x"})");
+
+  // 3. Spill stress under tight `work_mem`: 400 rows across 50 groups with
+  //    medium payloads + duplicate keys verifies Serialize/Deserialize/Combine.
+  ExecOk(sess, "CREATE TABLE spill_docs (id INT PRIMARY KEY, grp INT, k TEXT, payload TEXT)");
+  ExecOk(sess, R"(
+    INSERT INTO spill_docs
+    SELECT g,
+           g % 50,
+           'key_' || ((g / 50) % 4)::text,
+           repeat('x', 512) || g::text
+    FROM generate_series(1, 400) AS g
+  )");
+
+  ExecOk(sess, "SET work_mem = '64kB'");
+  {
+    QueryResult qr = ExecOk(sess, R"(
+      SELECT grp,
+             jsonb_array_length(jsonb_agg(payload)) AS arr_len,
+             jsonb_typeof(jsonb_object_agg(k, id)) AS obj_type
+      FROM spill_docs
+      GROUP BY grp
+      ORDER BY grp
+    )");
+    ASSERT_EQ(qr.rows.size(), 50u);
+    for (size_t i = 0; i < 50u; ++i) {
+      EXPECT_EQ(qr.rows[i][0].GetInt4(), static_cast<int32_t>(i));
+      EXPECT_EQ(qr.rows[i][1].GetInt4(), 8);
+      EXPECT_EQ(qr.rows[i][2].GetText(), "object");
+    }
+  }
+  ExecOk(sess, "RESET work_mem");
+}
+
 }  // namespace
 }  // namespace rocksql

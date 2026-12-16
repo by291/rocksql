@@ -58,6 +58,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterAggNumericBuiltins(*reg);
     function_detail::RegisterAggOrderedBuiltins(*reg);
     function_detail::RegisterAggCollectionBuiltins(*reg);
+    function_detail::RegisterAggJsonbBuiltins(*reg);
     return reg;
   }();
   return *kInstance;

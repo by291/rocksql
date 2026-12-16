@@ -25,6 +25,8 @@
 #include <utility>
 #include <vector>
 
+#include <ankerl/unordered_dense.h>
+
 #include "common/base/binary_codec.hpp"
 #include "common/types/jsonb_internal.hpp"
 
@@ -954,6 +956,240 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
 // -----------------------------------------------------------------------------
 // Ingestion (`simdjson` On-Demand), Binary Encoding & PG Text Formatting
 // -----------------------------------------------------------------------------
+
+// Recursive `simdjson::ondemand` validator backing `IS JSON` on `TEXT` inputs.
+// Consumes every element/field to verify full RFC 8259 syntax and nesting depth
+// (`<= kMaxNestingDepth`), optionally enforcing per-object key uniqueness.
+bool ValidateOnDemandValue(simdjson::ondemand::value& val, bool unique_keys,
+                           size_t depth) {
+  if (depth > kMaxNestingDepth) {
+    return false;
+  }
+
+  simdjson::ondemand::json_type jt;
+  if (val.type().get(jt) != simdjson::SUCCESS) {
+    return false;
+  }
+
+  switch (jt) {
+    case simdjson::ondemand::json_type::null: {
+      bool is_null = false;
+      return val.is_null().get(is_null) == simdjson::SUCCESS && is_null;
+    }
+
+    case simdjson::ondemand::json_type::boolean: {
+      bool b = false;
+      return val.get_bool().get(b) == simdjson::SUCCESS;
+    }
+
+    case simdjson::ondemand::json_type::string: {
+      std::string_view s;
+      return val.get_string().get(s) == simdjson::SUCCESS;
+    }
+
+    case simdjson::ondemand::json_type::number: {
+      const std::string_view raw = TrimTrailingJsonWs(val.raw_json_token());
+      return ParseJsonbNumber(raw).ok();
+    }
+
+    case simdjson::ondemand::json_type::array: {
+      if (depth + 1u > kMaxNestingDepth) {
+        return false;
+      }
+      simdjson::ondemand::array arr;
+      if (val.get_array().get(arr) != simdjson::SUCCESS) {
+        return false;
+      }
+      for (auto elem_res : arr) {
+        simdjson::ondemand::value elem;
+        if (elem_res.get(elem) != simdjson::SUCCESS) {
+          return false;
+        }
+        if (!ValidateOnDemandValue(elem, unique_keys, depth + 1u)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case simdjson::ondemand::json_type::object: {
+      if (depth + 1u > kMaxNestingDepth) {
+        return false;
+      }
+      simdjson::ondemand::object obj;
+      if (val.get_object().get(obj) != simdjson::SUCCESS) {
+        return false;
+      }
+
+      ankerl::unordered_dense::set<std::string> seen_keys;
+      for (auto field_res : obj) {
+        simdjson::ondemand::field field;
+        if (std::move(field_res).get(field) != simdjson::SUCCESS) {
+          return false;
+        }
+        std::string_view key_sv;
+        if (field.unescaped_key().get(key_sv) != simdjson::SUCCESS) {
+          return false;
+        }
+        if (unique_keys && !seen_keys.emplace(key_sv).second) {
+          return false;
+        }
+
+        simdjson::ondemand::value child = field.value();
+        if (!ValidateOnDemandValue(child, unique_keys, depth + 1u)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+bool ValidateJsonText(std::string_view text, JsonItemType item_type,
+                      bool unique_keys) {
+  size_t first_non_ws = 0;
+  while (first_non_ws < text.size() && IsJsonWs(text[first_non_ws])) {
+    ++first_non_ws;
+  }
+  if (first_non_ws == text.size()) {
+    return false;
+  }
+
+  std::string padded;
+  padded.resize(text.size() + simdjson::SIMDJSON_PADDING);
+  std::memcpy(padded.data(), text.data(), text.size());
+  std::memset(padded.data() + text.size(), '\0', simdjson::SIMDJSON_PADDING);
+
+  simdjson::ondemand::parser parser;
+  const simdjson::padded_string_view padded_view(padded.data(), text.size(),
+                                                 padded.size());
+
+  simdjson::ondemand::document doc;
+  if (parser.iterate(padded_view).get(doc) != simdjson::SUCCESS) {
+    return false;
+  }
+
+  simdjson::ondemand::json_type root_type;
+  if (doc.type().get(root_type) != simdjson::SUCCESS) {
+    return false;
+  }
+
+  const bool is_object = (root_type == simdjson::ondemand::json_type::object);
+  const bool is_array = (root_type == simdjson::ondemand::json_type::array);
+  switch (item_type) {
+    case JsonItemType::kValue:
+      break;
+    case JsonItemType::kObject:
+      if (!is_object) {
+        return false;
+      }
+      break;
+    case JsonItemType::kArray:
+      if (!is_array) {
+        return false;
+      }
+      break;
+    case JsonItemType::kScalar:
+      if (is_object || is_array) {
+        return false;
+      }
+      break;
+  }
+
+  switch (root_type) {
+    case simdjson::ondemand::json_type::null: {
+      bool is_null = false;
+      if (doc.is_null().get(is_null) != simdjson::SUCCESS || !is_null) {
+        return false;
+      }
+      return doc.at_end();
+    }
+
+    case simdjson::ondemand::json_type::boolean: {
+      bool b = false;
+      if (doc.get_bool().get(b) != simdjson::SUCCESS) {
+        return false;
+      }
+      return doc.at_end();
+    }
+
+    case simdjson::ondemand::json_type::string: {
+      std::string_view s;
+      if (doc.get_string().get(s) != simdjson::SUCCESS) {
+        return false;
+      }
+      return doc.at_end();
+    }
+
+    case simdjson::ondemand::json_type::number: {
+      // `document::raw_json_token()` peeks without advancing `doc` to
+      // `at_end()`, so verify explicitly that only JSON whitespace follows
+      // the trimmed numeric token through `text.size()`.
+      std::string_view raw;
+      if (doc.raw_json_token().get(raw) != simdjson::SUCCESS) {
+        return false;
+      }
+      const std::string_view trimmed = TrimTrailingJsonWs(raw);
+      const size_t tok_end_off =
+          static_cast<size_t>(trimmed.data() - padded.data()) + trimmed.size();
+      for (size_t i = tok_end_off; i < text.size(); ++i) {
+        if (!IsJsonWs(padded[i])) {
+          return false;
+        }
+      }
+      return ParseJsonbNumber(trimmed).ok();
+    }
+
+    case simdjson::ondemand::json_type::array: {
+      simdjson::ondemand::array arr;
+      if (doc.get_array().get(arr) != simdjson::SUCCESS) {
+        return false;
+      }
+      for (auto elem_res : arr) {
+        simdjson::ondemand::value elem;
+        if (elem_res.get(elem) != simdjson::SUCCESS) {
+          return false;
+        }
+        if (!ValidateOnDemandValue(elem, unique_keys, 1u)) {
+          return false;
+        }
+      }
+      return doc.at_end();
+    }
+
+    case simdjson::ondemand::json_type::object: {
+      simdjson::ondemand::object obj;
+      if (doc.get_object().get(obj) != simdjson::SUCCESS) {
+        return false;
+      }
+      ankerl::unordered_dense::set<std::string> seen_keys;
+      for (auto field_res : obj) {
+        simdjson::ondemand::field field;
+        if (std::move(field_res).get(field) != simdjson::SUCCESS) {
+          return false;
+        }
+        std::string_view key_sv;
+        if (field.unescaped_key().get(key_sv) != simdjson::SUCCESS) {
+          return false;
+        }
+        if (unique_keys && !seen_keys.emplace(key_sv).second) {
+          return false;
+        }
+        simdjson::ondemand::value child = field.value();
+        if (!ValidateOnDemandValue(child, unique_keys, 1u)) {
+          return false;
+        }
+      }
+      return doc.at_end();
+    }
+
+    default:
+      return false;
+  }
+}
 
 Result<std::string> ParseTextToBinary(std::string_view text) {
   // Fast check for empty / whitespace-only input before touching `simdjson`.

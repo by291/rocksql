@@ -520,6 +520,31 @@ Result<FunctionBindResult> ResolveJsonbSubscriptAssignBatch(
   };
 }
 
+Result<FunctionBindResult> ResolveIsJson(const ScalarFunction& /*self*/,
+                                         const FunctionBindInput& input) {
+  if (input.args.size() != 3u) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "__is_json expects 3 arguments");
+  }
+
+  const LogicalType& expr_t = input.args[0].type;
+  BoundArgAction expr_act = BoundArgAction::Keep();
+  if (expr_t.id == TypeId::SQL_NULL) {
+    expr_act = BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT},
+                                                /*allow_widen=*/false);
+  } else if (expr_t.id != TypeId::TEXT && expr_t.id != TypeId::JSONB) {
+    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                          "cannot test IS JSON on argument of type {}",
+                          expr_t.Name());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::BOOLEAN},
+      .arg_actions = {std::move(expr_act), BoundArgAction::Keep(),
+                      BoundArgAction::Keep()},
+  };
+}
+
 Result<FunctionBindResult> ResolveJsonbObject(const ScalarFunction& /*self*/,
                                               const FunctionBindInput& input) {
   if (input.args.size() < 1 || input.args.size() > 2) {
@@ -1211,6 +1236,58 @@ Status EvalJsonbSubscriptAssignBatchRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalIsJsonRow(const LogicalType& /*return_type*/,
+                     const std::vector<Vector>& arg_vecs, size_t in_idx,
+                     Vector* dst, size_t out_idx,
+                     const FunctionContext* /*ctx*/) {
+  // Per SQL/JSON standard and PostgreSQL 16+, `NULL IS JSON` and `NULL IS NOT
+  // JSON` both evaluate to SQL NULL.
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const auto item_type =
+      static_cast<jsonb::JsonItemType>(arg_vecs[1].GetInt4(in_idx));
+  const bool unique_keys = arg_vecs[2].GetBool(in_idx);
+
+  if (arg_vecs[0].type().id == TypeId::JSONB) {
+    // Binary JSONB values are guaranteed valid RFC 8259 JSON with deduplicated
+    // keys, so `WITH UNIQUE KEYS` always holds and only the root tag matters.
+    const std::string_view bin = arg_vecs[0].GetJsonb(in_idx);
+    if (bin.empty()) {
+      dst->SetBool(out_idx, false);
+      return Status::Ok();
+    }
+
+    const auto tag =
+        static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(bin[0]));
+    bool matched = true;
+    switch (item_type) {
+      case jsonb::JsonItemType::kValue:
+        matched = true;
+        break;
+      case jsonb::JsonItemType::kArray:
+        matched = (tag == jsonb::BinaryTag::kArray);
+        break;
+      case jsonb::JsonItemType::kObject:
+        matched = (tag == jsonb::BinaryTag::kObject);
+        break;
+      case jsonb::JsonItemType::kScalar:
+        matched = (tag != jsonb::BinaryTag::kArray &&
+                   tag != jsonb::BinaryTag::kObject);
+        break;
+    }
+    dst->SetBool(out_idx, matched);
+    return Status::Ok();
+  }
+
+  const bool valid = jsonb::ValidateJsonText(arg_vecs[0].GetText(in_idx),
+                                             item_type, unique_keys);
+  dst->SetBool(out_idx, valid);
+  return Status::Ok();
+}
+
 Status EvalJsonbObjectRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
@@ -1520,6 +1597,20 @@ void RegisterJsonbBuiltins(FunctionRegistry& registry) {
       .eval = &RunScalarRowLoop<&EvalJsonbSubscriptAssignBatchRow>,
       .is_internal = true,
       .is_strict = false,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "__is_json",
+      .explain_name = "is_json",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 3,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = nullptr,
+      .resolve = &ResolveIsJson,
+      .eval = &RunScalarRowLoop<&EvalIsJsonRow>,
+      .is_internal = true,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

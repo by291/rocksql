@@ -142,6 +142,22 @@ struct JsonbNode {
 // Ingestion (`simdjson` On-Demand), Binary Encoding & PG Text Formatting
 // -----------------------------------------------------------------------------
 
+// Target value category checked by SQL `expr IS [NOT] JSON [VALUE | ARRAY |
+// OBJECT | SCALAR]`.
+enum class JsonItemType : uint8_t {
+  kValue = 0,
+  kArray = 1,
+  kObject = 2,
+  kScalar = 3,
+};
+
+// Validates raw UTF-8 text as RFC 8259 JSON matching `item_type` (with
+// optional recursive per-object `WITH UNIQUE KEYS` check) without throwing or
+// allocating a `JsonbNode` DOM. Returns `false` on malformed JSON, trailing
+// tokens, depth > `kMaxNestingDepth`, type mismatch, or duplicate object keys.
+[[nodiscard]] bool ValidateJsonText(std::string_view text,
+                                    JsonItemType item_type, bool unique_keys);
+
 // Parses raw UTF-8 JSON text via `simdjson` On-Demand with strict PostgreSQL
 // JSONB validation (`\u0000` -> `22P05`, depth > `kMaxNestingDepth` -> `54000`,
 // malformed JSON/UTF-8/trailing tokens -> `22P02`) directly into RockSQL's
