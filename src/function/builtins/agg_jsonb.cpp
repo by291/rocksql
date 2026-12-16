@@ -96,7 +96,7 @@ void DestroyJsonbAggState(const AggregateExecSpec& /*spec*/,
   reinterpret_cast<JsonbAggState*>(state)->~JsonbAggState();
 }
 
-Status UpdateJsonbAggState(const AggregateExecSpec& /*spec*/,
+Status UpdateJsonbAggState(const AggregateExecSpec& spec,
                            const std::vector<const Vector*>& arg_vecs,
                            size_t row_idx, uint8_t* state) {
   if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
@@ -126,7 +126,7 @@ Status UpdateJsonbAggState(const AggregateExecSpec& /*spec*/,
   }
 
   auto bin_res = jsonb::ValueToJsonbBinary(arg_vecs[0]->GetValue(row_idx),
-                                           /*tz=*/nullptr);
+                                           spec.timezone);
   if (!bin_res.ok()) {
     return bin_res.status();
   }
@@ -285,7 +285,7 @@ void DestroyJsonbObjectAggState(const AggregateExecSpec& /*spec*/,
   reinterpret_cast<JsonbObjectAggState*>(state)->~JsonbObjectAggState();
 }
 
-Status UpdateJsonbObjectAggState(const AggregateExecSpec& /*spec*/,
+Status UpdateJsonbObjectAggState(const AggregateExecSpec& spec,
                                  const std::vector<const Vector*>& arg_vecs,
                                  size_t row_idx, uint8_t* state) {
   if (arg_vecs.size() != 2u || arg_vecs[0] == nullptr ||
@@ -305,7 +305,7 @@ Status UpdateJsonbObjectAggState(const AggregateExecSpec& /*spec*/,
   if (arg_vecs[0]->type().id == TypeId::TEXT) {
     key_sv = arg_vecs[0]->GetText(row_idx);
   } else {
-    key_owned = arg_vecs[0]->GetValue(row_idx).ToPgText(/*tz=*/nullptr);
+    key_owned = arg_vecs[0]->GetValue(row_idx).ToPgText(spec.timezone);
     key_sv = key_owned;
   }
 
@@ -331,7 +331,7 @@ Status UpdateJsonbObjectAggState(const AggregateExecSpec& /*spec*/,
     }
   } else {
     auto bin_res = jsonb::ValueToJsonbBinary(arg_vecs[1]->GetValue(row_idx),
-                                             /*tz=*/nullptr);
+                                             spec.timezone);
     if (!bin_res.ok()) {
       return bin_res.status();
     }

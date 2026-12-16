@@ -1458,10 +1458,12 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
                                ctx, expected_type);
 
     case ast::ExprKind::JSON_OBJECTAGG:
+      return BindJsonObjectAggExpr(
+          static_cast<const ast::JsonObjectAggExpr&>(expr), ctx, expected_type);
+
     case ast::ExprKind::JSON_ARRAYAGG:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "SQL/JSON expression binding not yet implemented");
+      return BindJsonArrayAggExpr(
+          static_cast<const ast::JsonArrayAggExpr&>(expr), ctx, expected_type);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

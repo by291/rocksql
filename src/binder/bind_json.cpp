@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include "binder/binder_internal.hpp"
+#include "binder/bound_expr_visitor.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -572,6 +573,225 @@ Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
       expr.context_format, std::move(bound_path), std::move(bound_passing),
       wrapper, quotes, on_empty, std::move(empty_def_res).value(), on_error,
       std::move(err_def_res).value());
+}
+
+namespace {
+
+// Validates `FORMAT JSON` input type for `JSON_ARRAYAGG` / `JSON_OBJECTAGG`.
+Status ValidateJsonAggFormatArg(const LogicalType& t,
+                                std::string_view fn_label) {
+  if (t.id == TypeId::JSONB || t.id == TypeId::TEXT || t.id == TypeId::BYTEA ||
+      t.id == TypeId::SQL_NULL) {
+    return Status::Ok();
+  }
+  return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                        "cannot use type {} with FORMAT JSON in {}", t.Name(),
+                        fn_label);
+}
+
+// Binds optional `FILTER (WHERE <bool_expr>)` for SQL/JSON aggregates in an
+// inner-aggregate context so nested aggregates inside `FILTER` are rejected
+// with `42803`.
+Result<std::unique_ptr<BoundExpr>> BindJsonAggFilter(
+    const ast::Expr* filter_ast, const BindContext& ctx) {
+  if (filter_ast == nullptr) {
+    return std::unique_ptr<BoundExpr>{nullptr};
+  }
+  BindContext filter_ctx = ctx;
+  filter_ctx.inside_aggregate = true;
+  filter_ctx.collected_aggs = nullptr;
+
+  auto filter_res =
+      BindExpr(*filter_ast, filter_ctx, LogicalType{TypeId::BOOLEAN});
+  if (!filter_res.ok()) {
+    return filter_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_filter = std::move(filter_res).value();
+  if (bound_filter->return_type.id != TypeId::BOOLEAN &&
+      bound_filter->return_type.id != TypeId::SQL_NULL) {
+    return Status::Error(SqlState::DATATYPE_MISMATCH,
+                         "argument of FILTER must be type boolean");
+  }
+  return EnsureCast(std::move(bound_filter), LogicalType{TypeId::BOOLEAN});
+}
+
+}  // namespace
+
+Result<std::unique_ptr<BoundExpr>> BindJsonArrayAggExpr(
+    const ast::JsonArrayAggExpr& expr, const BindContext& ctx,
+    const LogicalType& /*expected_type*/) {
+  if (!ctx.allow_aggregates) {
+    return Status::Error(SqlState::GROUPING_ERROR,
+                         "aggregate functions are not allowed in this clause");
+  }
+  if (ctx.inside_aggregate) {
+    return Status::Error(SqlState::GROUPING_ERROR,
+                         "aggregate function calls cannot be nested");
+  }
+
+  auto ret_res = ResolveJsonConstructorReturningType(
+      expr.returning_type, LogicalType{TypeId::JSONB},
+      /*allow_jsonb=*/true, "JSON_ARRAYAGG", ctx);
+  if (!ret_res.ok()) {
+    return ret_res.status();
+  }
+
+  const AggregateFunction* agg_fn =
+      FunctionRegistry::Instance().LookupAggregate("__sql_json_arrayagg");
+  if (agg_fn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Binder: built-in __sql_json_arrayagg not registered");
+  }
+
+  BindContext inner_ctx = ctx;
+  inner_ctx.inside_aggregate = true;
+  inner_ctx.collected_aggs = nullptr;
+
+  const LogicalType val_hint = (expr.arg_format == JsonFormatKind::JSON)
+                                   ? LogicalType{TypeId::TEXT}
+                                   : LogicalType{TypeId::INVALID};
+  auto val_res = BindExpr(*expr.arg_expr, inner_ctx, val_hint);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_val = std::move(val_res).value();
+  if (expr.arg_format == JsonFormatKind::JSON) {
+    if (Status st = ValidateJsonAggFormatArg(bound_val->return_type,
+                                             "JSON_ARRAYAGG");
+        !st.ok()) {
+      return st;
+    }
+  }
+  if (bound_val->return_type.id == TypeId::SQL_NULL &&
+      !ContainsUnresolvedParam(*bound_val)) {
+    bound_val = EnsureCast(std::move(bound_val), LogicalType{TypeId::TEXT});
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bound_args.push_back(std::move(bound_val));
+
+  auto filter_res = BindJsonAggFilter(expr.agg_filter.get(), ctx);
+  if (!filter_res.ok()) {
+    return filter_res.status();
+  }
+
+  auto order_res =
+      BindAggOrderBy(expr.agg_order, bound_args, /*is_distinct=*/false, ctx);
+  if (!order_res.ok()) {
+    return order_res.status();
+  }
+
+  uint32_t agg_flags = 0u;
+  if (expr.absent_on_null) {
+    agg_flags |= kAggFlagJsonAbsentOnNull;
+  }
+  if (expr.arg_format == JsonFormatKind::JSON) {
+    agg_flags |= kAggFlagJsonValFormatJson;
+  }
+
+  auto agg_expr = std::make_unique<BoundAggExpr>(
+      agg_fn, std::move(ret_res).value(), std::move(bound_args),
+      /*is_distinct=*/false, /*is_star=*/false, std::move(filter_res).value(),
+      std::move(order_res).value(), agg_flags);
+  RecordUniqueAggregate(*agg_expr, ctx.collected_aggs);
+  return agg_expr;
+}
+
+Result<std::unique_ptr<BoundExpr>> BindJsonObjectAggExpr(
+    const ast::JsonObjectAggExpr& expr, const BindContext& ctx,
+    const LogicalType& /*expected_type*/) {
+  if (!ctx.allow_aggregates) {
+    return Status::Error(SqlState::GROUPING_ERROR,
+                         "aggregate functions are not allowed in this clause");
+  }
+  if (ctx.inside_aggregate) {
+    return Status::Error(SqlState::GROUPING_ERROR,
+                         "aggregate function calls cannot be nested");
+  }
+
+  auto ret_res = ResolveJsonConstructorReturningType(
+      expr.returning_type, LogicalType{TypeId::JSONB},
+      /*allow_jsonb=*/true, "JSON_OBJECTAGG", ctx);
+  if (!ret_res.ok()) {
+    return ret_res.status();
+  }
+
+  const AggregateFunction* agg_fn =
+      FunctionRegistry::Instance().LookupAggregate("__sql_json_objectagg");
+  if (agg_fn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Binder: built-in __sql_json_objectagg not registered");
+  }
+
+  BindContext inner_ctx = ctx;
+  inner_ctx.inside_aggregate = true;
+  inner_ctx.collected_aggs = nullptr;
+
+  auto key_res = BindExpr(*expr.key_expr, inner_ctx, LogicalType{TypeId::TEXT});
+  if (!key_res.ok()) {
+    return key_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_key = std::move(key_res).value();
+  if (bound_key->return_type.id == TypeId::SQL_NULL &&
+      !ContainsUnresolvedParam(*bound_key)) {
+    bound_key = EnsureCast(std::move(bound_key), LogicalType{TypeId::TEXT});
+  }
+
+  const LogicalType val_hint = (expr.val_format == JsonFormatKind::JSON)
+                                   ? LogicalType{TypeId::TEXT}
+                                   : LogicalType{TypeId::INVALID};
+  auto val_res = BindExpr(*expr.val_expr, inner_ctx, val_hint);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  std::unique_ptr<BoundExpr> bound_val = std::move(val_res).value();
+  if (expr.val_format == JsonFormatKind::JSON) {
+    if (Status st = ValidateJsonAggFormatArg(bound_val->return_type,
+                                             "JSON_OBJECTAGG");
+        !st.ok()) {
+      return st;
+    }
+  }
+  if (bound_val->return_type.id == TypeId::SQL_NULL &&
+      !ContainsUnresolvedParam(*bound_val)) {
+    bound_val = EnsureCast(std::move(bound_val), LogicalType{TypeId::TEXT});
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bound_args.reserve(2u);
+  bound_args.push_back(std::move(bound_key));
+  bound_args.push_back(std::move(bound_val));
+
+  auto filter_res = BindJsonAggFilter(expr.agg_filter.get(), ctx);
+  if (!filter_res.ok()) {
+    return filter_res.status();
+  }
+
+  auto order_res =
+      BindAggOrderBy(expr.agg_order, bound_args, /*is_distinct=*/false, ctx);
+  if (!order_res.ok()) {
+    return order_res.status();
+  }
+
+  uint32_t agg_flags = 0u;
+  if (expr.absent_on_null) {
+    agg_flags |= kAggFlagJsonAbsentOnNull;
+  }
+  if (expr.unique_keys) {
+    agg_flags |= kAggFlagJsonUniqueKeys;
+  }
+  if (expr.val_format == JsonFormatKind::JSON) {
+    agg_flags |= kAggFlagJsonValFormatJson;
+  }
+
+  auto agg_expr = std::make_unique<BoundAggExpr>(
+      agg_fn, std::move(ret_res).value(), std::move(bound_args),
+      /*is_distinct=*/false, /*is_star=*/false, std::move(filter_res).value(),
+      std::move(order_res).value(), agg_flags);
+  RecordUniqueAggregate(*agg_expr, ctx.collected_aggs);
+  return agg_expr;
 }
 
 }  // namespace rocksql::binder_detail

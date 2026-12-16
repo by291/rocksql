@@ -539,6 +539,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
   const AggregateFunction* agg_fn =
       dedicated_opt.has_value() ? nullptr
                                 : registry.LookupAggregate(fc.func_name);
+  if (agg_fn != nullptr && agg_fn->is_internal && !fc.is_internal_op) {
+    agg_fn = nullptr;
+  }
 
   if (!dedicated_opt.has_value() && agg_fn == nullptr) {
     return Status::Error(
@@ -1010,7 +1013,7 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
 
   // Tier 1: Built-in aggregate functions from `FunctionRegistry`.
   if (const AggregateFunction* agg_fn = registry.LookupAggregate(fc.func_name);
-      agg_fn != nullptr) {
+      agg_fn != nullptr && (!agg_fn->is_internal || fc.is_internal_op)) {
     if (!ctx.allow_aggregates) {
       return Status::Error(
           SqlState::GROUPING_ERROR,

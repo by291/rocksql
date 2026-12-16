@@ -612,6 +612,12 @@ void RecordUniqueAggregate(const BoundAggExpr& agg,
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
     const ast::JsonQueryExpr& expr, const BindContext& ctx,
     const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonArrayAggExpr(
+    const ast::JsonArrayAggExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonObjectAggExpr(
+    const ast::JsonObjectAggExpr& expr, const BindContext& ctx,
+    const LogicalType& expected_type);
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindJsonIsPredicate(
     const ast::JsonIsPredicateExpr& pred, const BindContext& ctx,
     const LogicalType& expected_type);

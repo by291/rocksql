@@ -161,6 +161,11 @@ struct AggregateFunction {
   // True iff SQL `func(*)` syntax is permitted (currently only `count`).
   bool allow_star = false;
 
+  // True for internal aggregates synthesized only by the Binder (e.g.
+  // `__sql_json_arrayagg`, `__sql_json_objectagg`); unreachable via user SQL
+  // function call syntax.
+  bool is_internal = false;
+
   // Per-group state layout (`state_size > 0`; `state_align` must be a non-zero
   // power of two).
   size_t state_size = 0;

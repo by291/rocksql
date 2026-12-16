@@ -20,6 +20,7 @@ void RegisterAggCollectionBuiltins(FunctionRegistry& registry);
 void RegisterAggJsonbBuiltins(FunctionRegistry& registry);
 void RegisterAggNumericBuiltins(FunctionRegistry& registry);
 void RegisterAggOrderedBuiltins(FunctionRegistry& registry);
+void RegisterAggSqlJsonBuiltins(FunctionRegistry& registry);
 void RegisterArrayFuncsBuiltins(FunctionRegistry& registry);
 void RegisterArrayOpsBuiltins(FunctionRegistry& registry);
 void RegisterByteaUuidBuiltins(FunctionRegistry& registry);

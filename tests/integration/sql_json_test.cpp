@@ -505,5 +505,278 @@ TEST_F(SqlJsonTest, JsonQueryExprDdlPersistenceAndImmutability) {
   }
 }
 
+TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
+  Session s(db_.get());
+
+  ExecOk(s,
+         "CREATE TABLE kv_agg ("
+         "  id INT PRIMARY KEY, grp INT, k TEXT, v INT, raw TEXT, ord INT)");
+  ExecOk(s,
+         "INSERT INTO kv_agg VALUES "
+         "(1, 1, 'b', 20, '{\"x\":2}', 2), "
+         "(2, 1, 'a', 10, '{\"x\":1}', 1), "
+         "(3, 1, 'c', NULL, NULL, 3), "
+         "(4, 2, 'k1', 100, '[1]', 1), "
+         "(5, 2, 'k1', 200, '[2]', 2), "
+         "(6, 3, 'z', NULL, NULL, 1)");
+
+  // 1. `JSON_ARRAYAGG`: ABSENT ON NULL (default), NULL ON NULL, ORDER BY,
+  //    FILTER, FORMAT JSON, RETURNING text/bytea, empty & all-NULL -> SQL NULL.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT grp, "
+        "       JSON_ARRAYAGG(v ORDER BY ord DESC NULLS LAST)::text, "
+        "       JSON_ARRAYAGG(v ORDER BY ord ASC NULL ON NULL)::text, "
+        "       JSON_ARRAYAGG(raw FORMAT JSON ORDER BY ord ASC RETURNING text), "
+        "       JSON_ARRAYAGG(v ORDER BY ord ASC) FILTER (WHERE v > 15)::text "
+        "FROM kv_agg GROUP BY grp ORDER BY grp");
+    ASSERT_EQ(r.rows.size(), 3u);
+
+    // grp = 1: v={10, 20, NULL}
+    EXPECT_EQ(r.rows[0][1].ToPgText(), "[20, 10]");
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "[10, 20, null]");
+    EXPECT_EQ(r.rows[0][3].Type().id, TypeId::TEXT);
+    EXPECT_EQ(r.rows[0][3].GetText(), "[{\"x\": 1}, {\"x\": 2}]");
+    EXPECT_EQ(r.rows[0][4].ToPgText(), "[20]");
+
+    // grp = 2: v={100, 200}
+    EXPECT_EQ(r.rows[1][1].ToPgText(), "[200, 100]");
+    EXPECT_EQ(r.rows[1][2].ToPgText(), "[100, 200]");
+    EXPECT_EQ(r.rows[1][3].GetText(), "[[1], [2]]");
+    EXPECT_EQ(r.rows[1][4].ToPgText(), "[100, 200]");
+
+    // grp = 3: only NULL -> ABSENT ON NULL returns SQL NULL; NULL ON NULL -> [null].
+    EXPECT_TRUE(r.rows[2][1].IsNull());
+    EXPECT_EQ(r.rows[2][2].ToPgText(), "[null]");
+    EXPECT_TRUE(r.rows[2][3].IsNull());
+    EXPECT_TRUE(r.rows[2][4].IsNull());
+  }
+
+  // Empty table -> SQL NULL for both `JSON_ARRAYAGG` and `JSON_OBJECTAGG`.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT JSON_ARRAYAGG(v), JSON_OBJECTAGG(k: v) "
+        "FROM kv_agg WHERE grp = 999");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_TRUE(r.rows[0][0].IsNull());
+    EXPECT_TRUE(r.rows[0][1].IsNull());
+  }
+
+  // 2. `JSON_OBJECTAGG`: NULL ON NULL (default), ABSENT ON NULL, WITHOUT/WITH
+  //    UNIQUE KEYS (`22030`), NULL key (`22004`), FORMAT JSON, RETURNING bytea.
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT grp, "
+        "       JSON_OBJECTAGG(k: v)::text, "
+        "       JSON_OBJECTAGG(k: v ABSENT ON NULL)::text, "
+        "       JSON_OBJECTAGG(k: raw FORMAT JSON ABSENT ON NULL RETURNING text), "
+        "       encode(JSON_OBJECTAGG(k: v ABSENT ON NULL RETURNING bytea), 'escape') "
+        "FROM kv_agg WHERE grp IN (1, 3) GROUP BY grp ORDER BY grp");
+    ASSERT_EQ(r.rows.size(), 2u);
+    EXPECT_EQ(r.rows[0][1].ToPgText(), "{\"a\": 10, \"b\": 20, \"c\": null}");
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "{\"a\": 10, \"b\": 20}");
+    EXPECT_EQ(r.rows[0][3].GetText(), "{\"a\": {\"x\": 1}, \"b\": {\"x\": 2}}");
+    EXPECT_EQ(r.rows[0][4].GetText(), "{\"a\": 10, \"b\": 20}");
+
+    // grp = 3: ('z', NULL) -> NULL ON NULL keeps {"z": null}; ABSENT ON NULL -> SQL NULL.
+    EXPECT_EQ(r.rows[1][1].ToPgText(), "{\"z\": null}");
+    EXPECT_TRUE(r.rows[1][2].IsNull());
+  }
+
+  // Duplicate key with `WITH UNIQUE KEYS` raises `22030`.
+  ExpectError(s,
+              "SELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS) FROM kv_agg WHERE grp = 2",
+              SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE);
+
+  // NULL key raises `22004` even with `ABSENT ON NULL` and NULL value.
+  ExpectError(s,
+              "SELECT JSON_OBJECTAGG(NULL::text: NULL::int ABSENT ON NULL)",
+              SqlState::NULL_VALUE_NOT_ALLOWED);
+
+  // 3. `SET TimeZone` affects `TIMESTAMPTZ` inside `JSON_ARRAYAGG` & `jsonb_agg`.
+  {
+    ExecOk(s, "SET TimeZone = 'Asia/Shanghai'");
+    auto r = ExecOk(
+        s,
+        "SELECT JSON_ARRAYAGG('2026-01-01 00:00:00+00'::timestamptz)::text, "
+        "       jsonb_agg('2026-01-01 00:00:00+00'::timestamptz)::text");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_NE(r.rows[0][0].GetText().find("08:00:00+08"), std::string::npos)
+        << r.rows[0][0].GetText();
+    EXPECT_NE(r.rows[0][1].GetText().find("08:00:00+08"), std::string::npos)
+        << r.rows[0][1].GetText();
+    ExecOk(s, "SET TimeZone = 'UTC'");
+    auto r_utc = ExecOk(
+        s,
+        "SELECT JSON_ARRAYAGG('2026-01-01 00:00:00+00'::timestamptz)::text, "
+        "       jsonb_agg('2026-01-01 00:00:00+00'::timestamptz)::text");
+    ASSERT_EQ(r_utc.rows.size(), 1u);
+    EXPECT_NE(r_utc.rows[0][0].GetText().find("00:00:00+00"), std::string::npos)
+        << r_utc.rows[0][0].GetText();
+    EXPECT_NE(r_utc.rows[0][1].GetText().find("00:00:00+00"), std::string::npos)
+        << r_utc.rows[0][1].GetText();
+  }
+
+  // 4. General per-aggregate `ORDER BY` (`array_agg`, `string_agg`,
+  //    `array_agg(DISTINCT ... ORDER BY ...)`, `jsonb_agg`).
+  {
+    ExecOk(s,
+           "CREATE TABLE ord_t (id INT PRIMARY KEY, grp INT, v TEXT, k INT)");
+    ExecOk(s,
+           "INSERT INTO ord_t VALUES "
+           "(1, 1, 'b', 2), (2, 1, 'a', 1), (3, 1, 'b', 3), (4, 1, 'c', NULL)");
+    auto r = ExecOk(
+        s,
+        "SELECT "
+        "  array_agg(v ORDER BY k DESC NULLS FIRST)::text, "
+        "  string_agg(v, '-' ORDER BY k ASC NULLS LAST, id DESC), "
+        "  array_agg(DISTINCT v ORDER BY v DESC)::text, "
+        "  jsonb_agg(v ORDER BY k ASC NULLS LAST)::text "
+        "FROM ord_t");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].ToPgText(), "{c,b,b,a}");
+    EXPECT_EQ(r.rows[0][1].GetText(), "a-b-b-c");
+    EXPECT_EQ(r.rows[0][2].ToPgText(), "{c,b,a}");
+    EXPECT_EQ(r.rows[0][3].ToPgText(), "[\"a\", \"b\", \"b\", \"c\"]");
+  }
+
+  // Rejections: non-orderable `ORDER BY jsonpath` (`42883`), `OVER ()` (`0A000`),
+  // and `DISTINCT` + mismatched `ORDER BY` expr (`42P10`).
+  ExecOk(s, "CREATE TABLE jp_ord (p JSONPATH, a INT, b INT)");
+  ExpectError(s, "SELECT array_agg(a ORDER BY p) FROM jp_ord",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT array_agg(a ORDER BY b) OVER () FROM jp_ord",
+              SqlState::FEATURE_NOT_SUPPORTED);
+  ExpectError(s, "SELECT array_agg(DISTINCT a ORDER BY b) FROM jp_ord",
+              SqlState::INVALID_COLUMN_REFERENCE);
+}
+
+TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
+  Session s(db_.get());
+
+  // Constrain `work_mem` tightly to force multi-run external K-way merge inside
+  // `OrderedAggTracker`.
+  ExecOk(s, "SET work_mem = '64kB'");
+
+  // (a) Ungrouped global ordered aggregate over 1,500 rows with 100-byte strings.
+  ExecOk(s, "CREATE TABLE spill_u (k INT PRIMARY KEY, v TEXT)");
+  {
+    std::string sql = "INSERT INTO spill_u VALUES ";
+    const std::string pad(96, 'x');
+    for (int i = 1; i <= 1500; ++i) {
+      if (i > 1) {
+        sql += ",";
+      }
+      sql += "(" + std::to_string(i) + ", '" + pad + "_" + std::to_string(i) +
+             "')";
+    }
+    ExecOk(s, sql);
+  }
+  {
+    auto r = ExecOk(
+        s,
+        "WITH agg AS ("
+        "  SELECT JSON_ARRAYAGG(v ORDER BY k DESC) AS arr FROM spill_u"
+        ") "
+        "SELECT jsonb_array_length(arr), arr->>0, arr->>1499 FROM agg");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1500);
+    EXPECT_EQ(r.rows[0][1].GetText(), std::string(96, 'x') + "_1500");
+    EXPECT_EQ(r.rows[0][2].GetText(), std::string(96, 'x') + "_1");
+  }
+
+  // (b) Skewed grouped `HashAgg` with tight `work_mem` (10 groups, group 1 has
+  //     800 rows, groups 2..10 have 50 rows each).
+  ExecOk(s, "CREATE TABLE spill_g (id INT PRIMARY KEY, grp INT, k INT, v TEXT)");
+  {
+    std::string sql = "INSERT INTO spill_g VALUES ";
+    const std::string pad(96, 'y');
+    int id = 1;
+    for (int i = 1; i <= 800; ++i, ++id) {
+      if (id > 1) {
+        sql += ",";
+      }
+      sql += "(" + std::to_string(id) + ", 1, " + std::to_string(i) + ", '" +
+             pad + "_" + std::to_string(i) + "')";
+    }
+    for (int g = 2; g <= 10; ++g) {
+      for (int i = 1; i <= 50; ++i, ++id) {
+        sql += ",(" + std::to_string(id) + ", " + std::to_string(g) + ", " +
+               std::to_string(i) + ", '" + pad + "_" + std::to_string(i) + "')";
+      }
+    }
+    ExecOk(s, sql);
+  }
+  {
+    auto r = ExecOk(
+        s,
+        "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>-1 "
+        "FROM ("
+        "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
+        "  FROM spill_g GROUP BY grp"
+        ") sub ORDER BY grp");
+    ASSERT_EQ(r.rows.size(), 10u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(r.rows[0][1].GetInt4(), 800);
+    EXPECT_EQ(r.rows[0][2].GetText(), std::string(96, 'y') + "_800");
+    EXPECT_EQ(r.rows[0][3].GetText(), std::string(96, 'y') + "_1");
+    EXPECT_EQ(r.rows[9][0].GetInt4(), 10);
+    EXPECT_EQ(r.rows[9][1].GetInt4(), 50);
+    EXPECT_EQ(r.rows[9][2].GetText(), std::string(96, 'y') + "_50");
+    EXPECT_EQ(r.rows[9][3].GetText(), std::string(96, 'y') + "_1");
+  }
+
+  // (c) Index-ordered `StreamAgg` with tight `work_mem` (PK `(grp, k)` gives
+  //     `StreamAgg` on `GROUP BY grp`, while `ORDER BY k DESC` reverses each
+  //     large group via `OrderedAggTracker` external merge).
+  ExecOk(s,
+         "CREATE TABLE spill_sa (grp INT, k INT, v TEXT, PRIMARY KEY (grp, k))");
+  {
+    std::string sql = "INSERT INTO spill_sa VALUES ";
+    const std::string pad(96, 'z');
+    bool first = true;
+    for (int g = 1; g <= 4; ++g) {
+      for (int i = 1; i <= 400; ++i) {
+        if (!first) {
+          sql += ",";
+        }
+        first = false;
+        sql += "(" + std::to_string(g) + ", " + std::to_string(i) + ", '" +
+               pad + "_" + std::to_string(i) + "')";
+      }
+    }
+    ExecOk(s, sql);
+  }
+  {
+    auto ex = ExecOk(
+        s,
+        "EXPLAIN SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) "
+        "FROM spill_sa GROUP BY grp");
+    std::string plan;
+    for (const auto& row : ex.rows) {
+      plan += row[0].GetText() + "\n";
+    }
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+
+    auto r = ExecOk(
+        s,
+        "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>399 "
+        "FROM ("
+        "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
+        "  FROM spill_sa GROUP BY grp"
+        ") sub ORDER BY grp");
+    ASSERT_EQ(r.rows.size(), 4u);
+    for (int g = 0; g < 4; ++g) {
+      EXPECT_EQ(r.rows[g][0].GetInt4(), g + 1);
+      EXPECT_EQ(r.rows[g][1].GetInt4(), 400);
+      EXPECT_EQ(r.rows[g][2].GetText(), std::string(96, 'z') + "_400");
+      EXPECT_EQ(r.rows[g][3].GetText(), std::string(96, 'z') + "_1");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
