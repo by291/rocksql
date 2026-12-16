@@ -102,6 +102,9 @@ struct PipelineTelemetryTable {
                          uint64_t blocks_skipped, uint64_t docs_scored,
                          uint64_t delta_scanned, uint64_t mvcc_filtered,
                          uint64_t filter_rejected, bool fallback_exact);
+  void AddGinIndexStats(const PhysicalPlanNode* node, uint64_t seeks,
+                        uint64_t postings, uint64_t candidates,
+                        uint64_t recheck_filtered, bool fallback_exact);
   void SetCustomNote(const PhysicalPlanNode* node, std::string note);
 
  private:

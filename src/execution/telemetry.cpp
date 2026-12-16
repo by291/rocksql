@@ -212,6 +212,25 @@ void PipelineTelemetryTable::AddBm25IndexStats(
       records[idx].bm25_fallback_exact || fallback_exact;
 }
 
+void PipelineTelemetryTable::AddGinIndexStats(const PhysicalPlanNode* node,
+                                              uint64_t seeks, uint64_t postings,
+                                              uint64_t candidates,
+                                              uint64_t recheck_filtered,
+                                              bool fallback_exact) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].gin_seeks += seeks;
+  records[idx].gin_postings += postings;
+  records[idx].gin_candidates += candidates;
+  records[idx].gin_recheck_filtered += recheck_filtered;
+  records[idx].gin_fallback_exact =
+      records[idx].gin_fallback_exact || fallback_exact;
+}
+
 void PipelineTelemetryTable::SetCustomNote(const PhysicalPlanNode* node,
                                            std::string note) {
   if (node == nullptr || note.empty()) {

@@ -885,6 +885,39 @@ std::string FormatNodeLine(
       return out;
     }
 
+    case PhysicalPlanKind::GIN_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalGinIndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.index.index_name.empty()
+              ? std::string_view("<unknown>")
+              : std::string_view(scan.index.index_name);
+      const GinIndexSpec* gin_spec = scan.index.SpecAs<GinIndexSpec>();
+      const GinOpClassKind opclass = (gin_spec != nullptr)
+                                         ? gin_spec->opclass
+                                         : GinOpClassKind::JSONB_OPS;
+
+      std::string out = fmt::format(
+          "GinIndexScan on {} using {} (opclass={}, terms={}, cols={}", tbl,
+          idx_name, GinOpClassName(opclass), scan.estimated_term_count,
+          FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                           scan.schema));
+      if (scan.residual_filter != nullptr && scan.table != nullptr) {
+        std::vector<ColumnSchema> base_schema;
+        base_schema.reserve(scan.table->columns.size());
+        for (const ColumnDef& col : scan.table->columns) {
+          base_schema.push_back(ColumnSchema{col.name, col.type});
+        }
+        fmt::format_to(std::back_inserter(out), ", recheck={}",
+                       FormatPhysicalExpr(scan.residual_filter.get(),
+                                          &base_schema, false, subplan_labels));
+      }
+      out.push_back(')');
+      return out;
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(
@@ -1854,7 +1887,8 @@ void AppendPlanLines(
            node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN ||
            node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN ||
            node.kind == PhysicalPlanKind::BM25_INDEX_SCAN ||
-           node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN);
+           node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
            tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
@@ -1956,6 +1990,29 @@ void AppendPlanLines(
               inv_label, tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
               tel->bm25_docs_scored, tel->bm25_delta_scanned,
               tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
+        }
+      }
+
+      const bool is_gin_scan =
+          (node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
+      const bool has_gin_stats =
+          (tel->gin_seeks > 0 || tel->gin_postings > 0 ||
+           tel->gin_candidates > 0 || tel->gin_recheck_filtered > 0 ||
+           tel->gin_fallback_exact);
+      if (is_gin_scan || has_gin_stats) {
+        if (tel->gin_fallback_exact) {
+          fmt::format_to(
+              out,
+              " (gin: seeks={} postings={} candidates={} recheck_filtered={} "
+              "fallback=exact)",
+              tel->gin_seeks, tel->gin_postings, tel->gin_candidates,
+              tel->gin_recheck_filtered);
+        } else {
+          fmt::format_to(
+              out,
+              " (gin: seeks={} postings={} candidates={} recheck_filtered={})",
+              tel->gin_seeks, tel->gin_postings, tel->gin_candidates,
+              tel->gin_recheck_filtered);
         }
       }
 

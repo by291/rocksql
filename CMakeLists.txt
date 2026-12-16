@@ -398,6 +398,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/index_scan_parallel.cpp
   src/execution/operators/multi_index_scan.cpp
   src/execution/operators/bm25_index_scan.cpp
+  src/execution/operators/gin_index_scan.cpp
   src/execution/operators/sidecar_scan_helper.cpp
   src/execution/operators/trigram_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp

@@ -500,6 +500,18 @@ class CostModel {
       double trigram_selectivity, double residual_selectivity, size_t num_grams,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates total & startup cost of an inline `PhysicalGinIndexScanNode`.
+  // `gin_matched_sel` is the selectivity of the GIN-matched predicates alone
+  // and `indexed_frac` is the partial-index fraction (`1.0` for full GIN);
+  // `est_out_rows` is supplied from `LogicalProperties` to avoid double-
+  // counting partial predicates. `is_path_ops` gives `jsonb_path_ops` its
+  // natural smaller posting-width advantage over `jsonb_ops` on `@>` queries.
+  [[nodiscard]] static CostEstimate EstimateGinIndexScanCost(
+      double table_rows, double gin_matched_sel, double indexed_frac,
+      double est_out_rows, uint32_t term_count, bool is_path_ops,
+      double table_width_bytes,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
   // cliffs and parallel worker speedup + `CombineWorkerSinks`.
   [[nodiscard]] static CostEstimate EstimateDistinctCost(

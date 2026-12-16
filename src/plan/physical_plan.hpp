@@ -92,6 +92,13 @@ struct OperatorTelemetry {
   uint64_t bm25_filter_rejected = 0;
   bool bm25_fallback_exact = false;
 
+  // Inline transactional GIN inverted index scan telemetry (`EXPLAIN ANALYZE`).
+  uint64_t gin_seeks = 0;
+  uint64_t gin_postings = 0;
+  uint64_t gin_candidates = 0;
+  uint64_t gin_recheck_filtered = 0;
+  bool gin_fallback_exact = false;
+
   // Generic operator-specific note emitted in `EXPLAIN (ANALYZE, BUFFERS)`
   // (e.g., table-valued function counters via `TableFuncState::FormatTelemetry`).
   std::string custom_note;
@@ -106,6 +113,7 @@ enum class PhysicalPlanKind {
   VECTOR_INDEX_SCAN,
   BM25_INDEX_SCAN,
   TRIGRAM_INDEX_SCAN,
+  GIN_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -480,6 +488,79 @@ struct PhysicalTrigramIndexScanNode : PhysicalPlanNode {
         trigram_selectivity(trigram_sel),
         filter_selectivity(filt_sel),
         estimated_grams(est_grams) {}
+};
+
+// Binder-free recursive expression tree describing the GIN-accelerated boolean
+// structure compiled into `PhysicalGinIndexScanNode`. Each leaf evaluates a
+// scan-invariant RHS (`const`, `$1` param, scalar expr) once at scan `Init()`.
+enum class GinScanExprKind : uint8_t {
+  PREDICATE = 0,  // Leaf JSONB predicate: (`op`, `rhs_expr`)
+  AND = 1,        // Conjunction of >= 2 children
+  OR = 2,         // Disjunction of >= 2 children
+};
+
+struct GinScanExpr {
+  GinScanExprKind kind = GinScanExprKind::PREDICATE;
+  // Normalized operator: `JSON_CONTAINS` (including flipped `<@`),
+  // `JSON_EXISTS`, `JSON_EXISTS_ANY`, or `JSON_EXISTS_ALL`.
+  BinaryOp op = BinaryOp::JSON_CONTAINS;
+  std::unique_ptr<PhysicalExpr> rhs_expr;
+  std::vector<GinScanExpr> children;
+
+  [[nodiscard]] GinScanExpr Clone() const {
+    GinScanExpr out;
+    out.kind = kind;
+    out.op = op;
+    if (rhs_expr != nullptr) {
+      out.rhs_expr = rhs_expr->Clone();
+    }
+    out.children.reserve(children.size());
+    for (const GinScanExpr& child : children) {
+      out.children.push_back(child.Clone());
+    }
+    return out;
+  }
+};
+
+// Inline transactional `USING gin` inverted index scan (`cf_index`) with
+// zero-buffering streaming Zig-Zag `Seek()` intersections, deduplicated min-
+// heap `OR` unions, batched `MultiGet` base-table lookups, mandatory vectorized
+// exact `residual_filter` recheck, and transparent `cf_data` fallback when
+// runtime `$1` parameters evaluate to non-prunable values (e.g. `'{}'`).
+struct PhysicalGinIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+  GinScanExpr gin_expr;
+  std::vector<uint32_t> projected_col_indices;
+  std::vector<uint32_t> fetch_col_indices;
+  // Mandatory full original filter predicate lowered against base-table slots
+  // `[0 .. table->columns.size() - 1]` for exact JSONB recheck + residual ops.
+  std::unique_ptr<PhysicalExpr> residual_filter;
+  // Optimizer-estimated selectivity of the GIN-matched predicates alone
+  // (excluding partial-index `indexed_frac` to avoid double-counting).
+  double estimated_gin_selectivity = 0.05;
+  double indexed_frac = 1.0;
+  uint32_t estimated_term_count = 1;
+
+  PhysicalGinIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                           IndexCatalogEntry idx, GinScanExpr expr,
+                           std::vector<uint32_t> proj_cols,
+                           std::vector<uint32_t> fetch_cols,
+                           std::vector<ColumnSchema> out_schema,
+                           std::unique_ptr<PhysicalExpr> res_filter = nullptr,
+                           double gin_sel = 0.05, double idx_frac = 1.0,
+                           uint32_t est_terms = 1)
+      : PhysicalPlanNode(PhysicalPlanKind::GIN_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        index(std::move(idx)),
+        gin_expr(std::move(expr)),
+        projected_col_indices(std::move(proj_cols)),
+        fetch_col_indices(std::move(fetch_cols)),
+        residual_filter(std::move(res_filter)),
+        estimated_gin_selectivity(gin_sel),
+        indexed_frac(idx_frac),
+        estimated_term_count(est_terms) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
@@ -1373,6 +1454,22 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       visit(ts.query_expr.get());
       visit(ts.threshold_expr.get());
       visit(ts.residual_filter.get());
+      return;
+    }
+
+    case PhysicalPlanKind::GIN_INDEX_SCAN: {
+      const auto& gs = static_cast<const PhysicalGinIndexScanNode&>(node);
+      auto visit_gin = [&](auto& self, const GinScanExpr& ge) -> void {
+        if (ge.kind == GinScanExprKind::PREDICATE) {
+          visit(ge.rhs_expr.get());
+          return;
+        }
+        for (const GinScanExpr& child : ge.children) {
+          self(self, child);
+        }
+      };
+      visit_gin(visit_gin, gs.gin_expr);
+      visit(gs.residual_filter.get());
       return;
     }
 

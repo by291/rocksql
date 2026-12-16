@@ -179,6 +179,33 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
              PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
     }
 
+    case PhysicalPlanKind::GIN_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalGinIndexScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      if (txn != nullptr && s.index.created_commit_ts > txn->read_ts()) {
+        return false;
+      }
+      auto gin_pure = [](auto& self, const GinScanExpr& ge) -> bool {
+        if (ge.kind == GinScanExprKind::PREDICATE) {
+          return PhysicalExprIsPureAndFaultFree(ge.rhs_expr.get());
+        }
+        for (const GinScanExpr& child : ge.children) {
+          if (!self(self, child)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      return gin_pure(gin_pure, s.gin_expr) &&
+             PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& f = static_cast<const PhysicalFilterNode&>(node);
       if (!PhysicalExprIsPureAndFaultFree(f.predicate.get())) {

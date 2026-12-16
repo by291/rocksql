@@ -21,6 +21,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/operators/bm25_index_scan.hpp"
+#include "execution/operators/gin_index_scan.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/trigram_index_scan.hpp"
 #include "execution/operators/vector_index_scan.hpp"
@@ -215,6 +216,19 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.threshold_expr ? scan.threshold_expr->Clone() : nullptr,
           scan.threshold_inclusive, scan.require_match, scan.limit, scan.offset,
           scan.projected_col_indices, scan.emit_similarity_col,
+          scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
+          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::GIN_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalGinIndexScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      out.source = std::make_unique<PhysicalGinIndexScan>(
+          scan.table, scan.index, scan.gin_expr.Clone(),
+          scan.projected_col_indices, scan.fetch_col_indices,
           scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
           ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
       out.source_plan = &node;

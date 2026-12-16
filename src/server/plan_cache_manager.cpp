@@ -160,6 +160,15 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
       break;
     }
 
+    case PhysicalPlanKind::GIN_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalGinIndexScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, s.index.index_id);
+      HashMix(h, static_cast<uint64_t>(s.estimated_term_count));
+      HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
+      break;
+    }
+
     case PhysicalPlanKind::VALUES: {
       const auto& v = static_cast<const PhysicalValuesNode&>(node);
       HashMix(h, static_cast<uint64_t>(v.rows.size()));
@@ -247,6 +256,9 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
   } else if (node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN) {
     const auto& tscan = static_cast<const PhysicalTrigramIndexScanNode&>(node);
     max_ts = std::max(max_ts, tscan.index.created_commit_ts);
+  } else if (node.kind == PhysicalPlanKind::GIN_INDEX_SCAN) {
+    const auto& gscan = static_cast<const PhysicalGinIndexScanNode&>(node);
+    max_ts = std::max(max_ts, gscan.index.created_commit_ts);
   }
 
   for (const auto& child : node.children) {
