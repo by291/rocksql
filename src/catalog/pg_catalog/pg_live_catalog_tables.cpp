@@ -301,29 +301,44 @@ const VirtualColumnDef kPgClassCols[] = {
 
 Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
-  if (!tbl.columnar_replica.has_value()) {
+  std::vector<Value> elems;
+
+  if (tbl.columnar_replica.has_value()) {
+    const ColumnarReplicaSpec& spec = *tbl.columnar_replica;
+    const char* comp_name = "zstd";
+    switch (spec.compression) {
+      case ColumnarCompression::ZSTD:
+        comp_name = "zstd";
+        break;
+      case ColumnarCompression::LZ4:
+        comp_name = "lz4";
+        break;
+      case ColumnarCompression::NONE:
+        comp_name = "none";
+        break;
+    }
+    elems.push_back(Value::MakeText("columnar_replica=on"));
+    elems.push_back(
+        Value::MakeText(std::string("columnar_compression=") + comp_name));
+    elems.push_back(Value::MakeText(
+        "columnar_row_group_rows=" +
+        std::to_string(spec.row_group_target_rows)));
+  }
+
+  if (tbl.toast_options.toast_threshold !=
+      ToastStorageOptions::kDefaultToastThreshold) {
+    elems.push_back(Value::MakeText(
+        "toast_threshold=" + std::to_string(tbl.toast_options.toast_threshold)));
+  }
+  if (tbl.toast_options.compression != ToastCompression::LZ4) {
+    elems.push_back(Value::MakeText(
+        std::string("toast_compression=") +
+        std::string(ToastCodec::CompressionName(tbl.toast_options.compression))));
+  }
+
+  if (elems.empty()) {
     return Value::Null(text_arr_t);
   }
-  const ColumnarReplicaSpec& spec = *tbl.columnar_replica;
-  const char* comp_name = "zstd";
-  switch (spec.compression) {
-    case ColumnarCompression::ZSTD:
-      comp_name = "zstd";
-      break;
-    case ColumnarCompression::LZ4:
-      comp_name = "lz4";
-      break;
-    case ColumnarCompression::NONE:
-      comp_name = "none";
-      break;
-  }
-  std::vector<Value> elems;
-  elems.reserve(3);
-  elems.push_back(Value::MakeText("columnar_replica=on"));
-  elems.push_back(
-      Value::MakeText(std::string("columnar_compression=") + comp_name));
-  elems.push_back(Value::MakeText("columnar_row_group_rows=" +
-                                  std::to_string(spec.row_group_target_rows)));
   return Value::MakeArray(text_arr_t, std::move(elems));
 }
 

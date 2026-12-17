@@ -87,6 +87,8 @@ Status StreamValidateTableRows(
   }
 
   uint64_t rows_scanned = 0;
+  const TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                        kOlapScanReadOptions);
   for (; iter->Valid(); iter->Next()) {
     if (exec_ctx != nullptr &&
         (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
@@ -95,7 +97,8 @@ Status StreamValidateTableRows(
       }
     }
 
-    auto dec = DecodeTableRow(tbl, iter->Value(), full_types, full_indices);
+    auto dec = DecodeTableRow(tbl, iter->Value(), full_types, full_indices,
+                              &toast_resolver);
     if (!dec.ok()) {
       return dec.status();
     }
@@ -435,6 +438,14 @@ Status StreamRewriteNonPkTable(
   txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
 
   uint64_t rows_rewritten = 0;
+  std::vector<uint32_t> new_col_ids;
+  new_col_ids.reserve(new_tbl.columns.size());
+  for (const ColumnDef& col : new_tbl.columns) {
+    new_col_ids.push_back(col.col_id);
+  }
+  const TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                        kOlapScanReadOptions);
+  std::vector<ExternalToastPointer> old_ptrs;
   {
     auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                 kOlapScanReadOptions);
@@ -454,10 +465,18 @@ Status StreamRewriteNonPkTable(
       }
       ++rows_rewritten;
 
-      auto dec = DecodeTableRow(old_tbl, iter->Value(), old_full_types,
-                                old_full_indices);
+      const std::string_view old_raw = iter->Value();
+      auto dec = DecodeTableRow(old_tbl, old_raw, old_full_types,
+                                old_full_indices, &toast_resolver);
       if (!dec.ok()) {
         return dec.status();
+      }
+
+      old_ptrs.clear();
+      if (Status st =
+              ToastCodec::ExtractExternalToastPointers(old_raw, &old_ptrs);
+          !st.ok()) {
+        return st;
       }
 
       auto new_row_res = transform_row(dec.value());
@@ -466,10 +485,27 @@ Status StreamRewriteNonPkTable(
       }
       const std::vector<Value>& new_row = new_row_res.value();
 
-      std::string encoded_row =
-          RowCodec::EncodeLiveRow(new_tbl.schema_version, new_row);
+      auto enc_res = ToastCodec::EncodeRowWithToast(
+          new_tbl.schema_version, write_sid, new_col_ids, new_row,
+          new_tbl.toast_options, txn->storage_access());
+      if (!enc_res.ok()) {
+        return enc_res.status();
+      }
+      ToastEncodedRow& enc = enc_res.value();
+      for (auto& [bk, bv] : enc.new_blobs) {
+        if (Status st = txn->BufferPut(std::move(bk), std::move(bv),
+                                       WriteIntent::INSERT);
+            !st.ok()) {
+          return st;
+        }
+      }
+      for (const ExternalToastPointer& ptr : old_ptrs) {
+        if (Status st = txn->BufferDelete(ptr.BlobKey()); !st.ok()) {
+          return st;
+        }
+      }
       if (Status st = txn->BufferPut(std::string(iter->LogicalKey()),
-                                     std::move(encoded_row),
+                                     std::move(enc.encoded_row),
                                      WriteIntent::UPDATE_OR_DELETE);
           !st.ok()) {
         return st;
@@ -630,6 +666,15 @@ Status StreamRewritePkChangingTable(
   txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
   txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
 
+  std::vector<uint32_t> new_col_ids;
+  new_col_ids.reserve(new_tbl.columns.size());
+  for (const ColumnDef& col : new_tbl.columns) {
+    new_col_ids.push_back(col.col_id);
+  }
+  const TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                        kOlapScanReadOptions);
+  std::vector<ExternalToastPointer> old_ptrs;
+
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {
     auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
@@ -651,10 +696,18 @@ Status StreamRewritePkChangingTable(
         }
       }
 
-      auto dec = DecodeTableRow(old_tbl, iter->Value(), old_full_types,
-                                old_full_indices);
+      const std::string_view old_raw = iter->Value();
+      auto dec = DecodeTableRow(old_tbl, old_raw, old_full_types,
+                                old_full_indices, &toast_resolver);
       if (!dec.ok()) {
         return dec.status();
+      }
+
+      old_ptrs.clear();
+      if (Status st =
+              ToastCodec::ExtractExternalToastPointers(old_raw, &old_ptrs);
+          !st.ok()) {
+        return st;
       }
 
       auto new_row_res = transform_row(dec.value());
@@ -665,11 +718,28 @@ Status StreamRewritePkChangingTable(
 
       std::string new_pk_key =
           detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
-      std::string new_encoded_row =
-          RowCodec::EncodeLiveRow(new_tbl.schema_version, new_row);
+      auto enc_res = ToastCodec::EncodeRowWithToast(
+          new_tbl.schema_version, write_sid, new_col_ids, new_row,
+          new_tbl.toast_options, txn->storage_access());
+      if (!enc_res.ok()) {
+        return enc_res.status();
+      }
+      ToastEncodedRow& enc = enc_res.value();
+      for (auto& [bk, bv] : enc.new_blobs) {
+        if (Status st = txn->BufferPut(std::move(bk), std::move(bv),
+                                       WriteIntent::INSERT);
+            !st.ok()) {
+          return st;
+        }
+      }
+      for (const ExternalToastPointer& ptr : old_ptrs) {
+        if (Status st = txn->BufferDelete(ptr.BlobKey()); !st.ok()) {
+          return st;
+        }
+      }
 
       if (Status st = row_stream.Append(std::move(new_pk_key),
-                                        std::move(new_encoded_row));
+                                        std::move(enc.encoded_row));
           !st.ok()) {
         return st;
       }
@@ -731,8 +801,8 @@ Status StreamRewritePkChangingTable(
     }
 
     if (!new_tbl.indexes.empty()) {
-      auto dec = RowCodec::DecodeRow(new_encoded_row, new_full_types,
-                                     new_full_indices);
+      auto dec = DecodeTableRow(new_tbl, new_encoded_row, new_full_types,
+                                new_full_indices, &toast_resolver);
       if (!dec.ok()) {
         return dec.status();
       }

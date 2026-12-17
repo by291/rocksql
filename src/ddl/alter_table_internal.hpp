@@ -130,10 +130,11 @@ BindAllTableChecks(const TableCatalogEntry& tbl, const CatalogView& catalog);
     const BoundExpr* expr, uint32_t target_col_idx) noexcept;
 
 // Computes the next `schema_version` for a full-table rewrite, wrapping
-// `UINT16_MAX -> 1` cleanly.
+// `RowCodec::kMaxSchemaVersion (0x7FFF) -> 1` cleanly (bit 15 is reserved for
+// `RowCodec::kRowFlagHasToastMeta`).
 [[nodiscard]] constexpr uint16_t NextRewriteSchemaVersion(
     uint16_t old_version) noexcept {
-  return (old_version == std::numeric_limits<uint16_t>::max())
+  return (old_version >= RowCodec::kMaxSchemaVersion)
              ? uint16_t{1}
              : static_cast<uint16_t>(old_version + 1u);
 }

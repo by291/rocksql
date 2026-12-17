@@ -596,6 +596,8 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
 
     std::vector<Value> pk_vals;
     uint64_t rows_scanned = 0;
+    const TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                          kOlapScanReadOptions);
 
     for (; iter->Valid(); iter->Next()) {
       if (exec_ctx != nullptr &&
@@ -605,7 +607,8 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
         }
       }
 
-      auto dec = DecodeTableRow(cur, iter->Value(), full_types, full_indices);
+      auto dec = DecodeTableRow(cur, iter->Value(), full_types, full_indices,
+                                &toast_resolver);
       if (!dec.ok()) {
         return dec.status();
       }
@@ -968,6 +971,42 @@ Status HandleSetOrResetRelOptions(
   }
   const BoundTableStorageOptions& opts = opts_res.value();
 
+  const bool touches_columnar = opts.columnar_replica.has_value() ||
+                                opts.columnar_compression.has_value() ||
+                                opts.columnar_row_group_rows.has_value();
+
+  ToastStorageOptions target_toast = cur.toast_options;
+  if (opts.toast_threshold.has_value()) {
+    target_toast.toast_threshold = *opts.toast_threshold;
+  }
+  if (opts.toast_compression.has_value()) {
+    target_toast.compression = *opts.toast_compression;
+  }
+  const bool toast_changed = (target_toast != cur.toast_options);
+
+  // Pure `toast_*` reloptions (`toast_threshold`, `toast_compression`) are O(1)
+  // metadata-only updates valid both outside and inside explicit transactions,
+  // and must never short-circuit when `columnar_replica` is disabled.
+  if (!touches_columnar) {
+    if (!toast_changed) {
+      return Status::Ok();
+    }
+
+    TableCatalogEntry updated = cur;
+    updated.toast_options = target_toast;
+
+    TableOverlayMutationFlags flags;
+    flags.replica_only = pure_reloptions_stmt;
+
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    return txn->CommitStatement();
+  }
+
   if (ctx.in_explicit_txn) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
@@ -998,7 +1037,20 @@ Status HandleSetOrResetRelOptions(
   // Case 1: Disable (or no-op when already disabled).
   if (!target_enabled) {
     if (!currently_enabled) {
-      return Status::Ok();
+      if (!toast_changed) {
+        return Status::Ok();
+      }
+      TableCatalogEntry updated = cur;
+      updated.toast_options = target_toast;
+      TableOverlayMutationFlags flags;
+      flags.replica_only = pure_reloptions_stmt;
+      if (Status st = catalog->StageTableMutationInTxn(
+              txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+              flags);
+          !st.ok()) {
+        return st;
+      }
+      return txn->CommitStatement();
     }
 
     // If an earlier action in the same statement staged a prebuilt directory,
@@ -1011,6 +1063,7 @@ Status HandleSetOrResetRelOptions(
     const uint64_t old_rid = cur.columnar_replica->replica_id;
     TableCatalogEntry updated = cur;
     updated.columnar_replica.reset();
+    updated.toast_options = target_toast;
 
     TableOverlayMutationFlags flags;
     flags.replica_only = true;
@@ -1047,7 +1100,20 @@ Status HandleSetOrResetRelOptions(
   if (currently_enabled &&
       cur.columnar_replica->compression == target_compression &&
       cur.columnar_replica->row_group_target_rows == target_rg_rows) {
-    return Status::Ok();
+    if (!toast_changed) {
+      return Status::Ok();
+    }
+    TableCatalogEntry updated = cur;
+    updated.toast_options = target_toast;
+    TableOverlayMutationFlags flags;
+    flags.replica_only = pure_reloptions_stmt;
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    return txn->CommitStatement();
   }
 
   const uint64_t old_rid =
@@ -1067,6 +1133,7 @@ Status HandleSetOrResetRelOptions(
 
   TableCatalogEntry updated = cur;
   updated.columnar_replica = new_spec;
+  updated.toast_options = target_toast;
 
   // Determine whether we can perform non-blocking online backfill directly
   // against a fresh `REPEATABLE_READ READ_ONLY` snapshot (pure reloptions

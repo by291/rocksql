@@ -43,6 +43,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 
@@ -216,6 +217,11 @@ struct TableOverlayMutationFlags {
   // mutation (pre-existing ones enqueue deferred drop ranges; same-txn ones
   // are filtered from `TxnWriteBuffer` on commit).
   std::vector<uint32_t> replaced_or_dropped_index_ids;
+
+  // Toast-eligible column `col_id`s removed by O(1) metadata-only `ALTER TABLE
+  // DROP COLUMN` (committed tables enqueue `[0x04][storage_id][col_id]` into
+  // `DeferredDropQueue`; same-txn uncommitted `0x04` writes are filtered).
+  std::vector<uint32_t> dropped_blob_col_ids;
 
   // Newly added `CHECK` constraint names, `FOREIGN KEY` IDs, and `SET NOT NULL`
   // column IDs requiring `created_commit_ts` / `not_null_commit_ts` stamping on
@@ -743,6 +749,10 @@ struct TableCatalogEntry {
   // `std::nullopt`, the table has no columnar replica.
   std::optional<ColumnarReplicaSpec> columnar_replica = std::nullopt;
 
+  // Per-table TOAST storage options controlling inline compression and
+  // out-of-line `cf_blob` externalization for `JSONB`, `TEXT`, and `BYTEA`.
+  ToastStorageOptions toast_options;
+
   // Current active physical storage prefix (`relfilenode`) for `cf_data`
   // (`0x01`) and `cf_index` (`0x02`) KV keys. Zero denotes the legacy/initial
   // identity mapping (`effective_storage_id() == table_id`). Replaced atomically
@@ -790,6 +800,17 @@ struct TableCatalogEntry {
            columnar_replica->state == ColumnarReplicaState::READY;
   }
 
+  // Returns true iff at least one column in this table has a TOAST-eligible
+  // varlen type (`JSONB`, `TEXT`, or `BYTEA`).
+  [[nodiscard]] bool HasToastEligibleColumn() const noexcept {
+    for (const ColumnDef& col : columns) {
+      if (IsToastEligibleType(col.type.id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Compares all canonical persistent fields (deliberately excluding derived
   // `evolution_layouts` cache).
   [[nodiscard]] bool operator==(const TableCatalogEntry& o) const {
@@ -807,7 +828,8 @@ struct TableCatalogEntry {
            extended_stats == o.extended_stats &&
            schema_history == o.schema_history &&
            columnar_replica == o.columnar_replica &&
-           storage_id == o.storage_id && storage_history == o.storage_history;
+           toast_options == o.toast_options && storage_id == o.storage_id &&
+           storage_history == o.storage_history;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,
@@ -978,6 +1000,10 @@ struct CreateTableRequest {
   // `CREATE TABLE ... WITH (columnar_replica = on [, ...])`. `replica_id` is
   // allocated monotonically inside `CatalogStore::CreateTableInTxn`.
   std::optional<ColumnarReplicaSpec> columnar_replica;
+
+  // Per-table TOAST storage options configured via `WITH (toast_threshold = ...,
+  // toast_compression = ...)`.
+  ToastStorageOptions toast_options;
 
   // When true (set by SQL `Binder`), standalone `Catalog::CreateTable`
   // strictly enforces that `schema_name` exists under `cache_mu_` (`3F000`).

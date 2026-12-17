@@ -556,9 +556,9 @@ class RowCodec {
     return result;
   }
 
- private:
-  // Out-of-line bridge to `common/types/composite_codec.hpp` so `row_codec.hpp` stays
-  // lightweight without pulling composite decoder headers into every caller.
+  // Out-of-line bridge to `common/types/composite_codec.hpp` so `row_codec.hpp`
+  // and `table_row_codec.hpp` stay lightweight without pulling composite
+  // decoder headers into every caller.
   [[nodiscard]] static Result<Value> DecodeCellValue(const LogicalType& type,
                                                      std::string_view cell);
 };

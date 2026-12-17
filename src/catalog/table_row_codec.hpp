@@ -32,23 +32,55 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 
 // Decodes the projected column subset `projected_col_indices` from a raw
 // `cf_data` live row belonging to `table`, transparently handling both
-// current-version rows and historical rows written prior to O(1) `ALTER TABLE
-// ADD/DROP COLUMN`.
+// current-version rows, historical schema-evolution rows, and TOAST-encoded
+// cells (`INLINE_COMPRESSED` and `EXTERNAL_POINTER`).
 [[nodiscard]] inline Result<std::vector<Value>> DecodeTableRow(
     const TableCatalogEntry& table, std::string_view raw_val,
     std::span<const LogicalType> full_schema,
-    std::span<const uint32_t> projected_col_indices) {
-  return RowCodec::DecodeRowWithEvolution(
+    std::span<const uint32_t> projected_col_indices,
+    const ToastResolver* toast_resolver = nullptr) {
+  std::vector<Value> result;
+  result.reserve(projected_col_indices.size());
+
+  const Status st = RowCodec::ForEachProjectedCellWithEvolutionEx(
       raw_val, table.schema_version, full_schema,
       [&table](uint16_t row_ver) noexcept -> const RowVersionLayout* {
         return table.FindEvolutionLayout(row_ver);
       },
-      projected_col_indices);
+      projected_col_indices,
+      [&result, toast_resolver](size_t /*out_c*/, const LogicalType& col_type,
+                                bool is_null, std::string_view cell,
+                                bool is_toasted) -> Status {
+        if (is_null) {
+          result.push_back(Value::Null(col_type));
+          return Status::Ok();
+        }
+        auto decoded =
+            is_toasted
+                ? ToastCodec::DecodeToastedCellValue(col_type, cell,
+                                                     toast_resolver)
+                : RowCodec::DecodeCellValue(col_type, cell);
+        if (!decoded.ok()) {
+          return decoded.status();
+        }
+        result.push_back(std::move(decoded).value());
+        return Status::Ok();
+      },
+      [&result](size_t /*out_c*/, const Value& default_val) -> Status {
+        result.push_back(default_val);
+        return Status::Ok();
+      });
+
+  if (!st.ok()) {
+    return st;
+  }
+  return result;
 }
 
 // Convenience overload that builds `full_schema` and projects `projected_col_indices`
@@ -56,7 +88,8 @@ namespace rocksql {
 // not already cache a `full_schema` vector).
 [[nodiscard]] inline Result<std::vector<Value>> DecodeTableRow(
     const TableCatalogEntry& table, std::string_view raw_val,
-    std::span<const uint32_t> projected_col_indices) {
+    std::span<const uint32_t> projected_col_indices,
+    const ToastResolver* toast_resolver = nullptr) {
   constexpr size_t kStackCap = 32;
   LogicalType stack_types[kStackCap];
   std::vector<LogicalType> heap_types;
@@ -76,13 +109,15 @@ namespace rocksql {
     full_schema = heap_types;
   }
 
-  return DecodeTableRow(table, raw_val, full_schema, projected_col_indices);
+  return DecodeTableRow(table, raw_val, full_schema, projected_col_indices,
+                        toast_resolver);
 }
 
 // Convenience overload decoding ALL columns `0 .. table.columns.size() - 1`
 // (including hidden `_rowid` if present) of a raw `cf_data` row.
 [[nodiscard]] inline Result<std::vector<Value>> DecodeFullTableRow(
-    const TableCatalogEntry& table, std::string_view raw_val) {
+    const TableCatalogEntry& table, std::string_view raw_val,
+    const ToastResolver* toast_resolver = nullptr) {
   constexpr size_t kStackCap = 32;
   LogicalType stack_types[kStackCap];
   uint32_t stack_indices[kStackCap];
@@ -110,12 +145,29 @@ namespace rocksql {
     all_indices = heap_indices;
   }
 
-  return DecodeTableRow(table, raw_val, full_schema, all_indices);
+  return DecodeTableRow(table, raw_val, full_schema, all_indices,
+                        toast_resolver);
+}
+
+// Extended zero-allocation streaming cell decoder exposing each cell's
+// `is_toasted` bit for batched `MultiGet` detoasting on scan hot paths.
+template <typename OnCellFn, typename OnDefaultFn>
+[[nodiscard]] inline Status ForEachTableRowCellEx(
+    const TableCatalogEntry& table, std::string_view raw_val,
+    std::span<const LogicalType> full_schema,
+    std::span<const uint32_t> projected_col_indices, OnCellFn&& on_cell,
+    OnDefaultFn&& on_default) {
+  return RowCodec::ForEachProjectedCellWithEvolutionEx(
+      raw_val, table.schema_version, full_schema,
+      [&table](uint16_t row_ver) noexcept -> const RowVersionLayout* {
+        return table.FindEvolutionLayout(row_ver);
+      },
+      projected_col_indices, std::forward<OnCellFn>(on_cell),
+      std::forward<OnDefaultFn>(on_default));
 }
 
 // Zero-allocation streaming cell decoder over a raw `cf_data` row belonging to
-// `table`. Used by `DecodeLiveRowToChunk` and `DecodeLiveRowColumnsToChunk` on
-// the `SeqScan` / `IndexScan` / `MultiIndexScan` hot paths.
+// `table` (non-TOAST-aware legacy callback signature).
 template <typename OnCellFn, typename OnDefaultFn>
 [[nodiscard]] inline Status ForEachTableRowCell(
     const TableCatalogEntry& table, std::string_view raw_val,

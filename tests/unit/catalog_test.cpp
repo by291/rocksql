@@ -407,7 +407,7 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     auto reclaimed = cat->ReclaimDeferredDrops(drop_ts);
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
-    EXPECT_EQ(reclaimed.value().ranges.size(), 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 2u);  // cf_data + cf_blob
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     EXPECT_FALSE(
         eng->GetSys("gc_drop:00000000000000000001").value().has_value());
@@ -828,7 +828,7 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
     auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
-    EXPECT_EQ(reclaimed.value().ranges.size(), 2u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 3u);  // cf_data + cf_blob + idx
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     ASSERT_TRUE(eng->CompactData().ok());
 
@@ -1455,7 +1455,7 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
     auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
-    EXPECT_EQ(reclaimed.value().ranges.size(), 2u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 3u);  // cf_data + cf_blob + idx
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     EXPECT_FALSE(
         eng->GetSys("gc_drop:00000000000000000001").value().has_value());

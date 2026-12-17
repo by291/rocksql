@@ -38,6 +38,15 @@ namespace {
   }
   out_ranges->emplace_back(data_prefix, std::move(data_upper).value());
 
+  // Enqueue the table's out-of-line `cf_blob` (`0x04`) prefix so `DROP TABLE`
+  // and `TRUNCATE TABLE` reclaim all external TOAST blobs in O(1).
+  const std::string blob_prefix = KeyCodec::EncodeBlobTablePrefix(table_id);
+  auto blob_upper = catalog_detail::ComputePrefixUpper(blob_prefix, context);
+  if (!blob_upper.ok()) {
+    return blob_upper.status();
+  }
+  out_ranges->emplace_back(blob_prefix, std::move(blob_upper).value());
+
   for (const IndexCatalogEntry& idx : table.indexes) {
     if (!idx.IsInlineIndex()) {
       continue;
@@ -69,6 +78,7 @@ namespace {
       std::string(catalog_detail::NormalizeSchema(req.schema_name));
   entry.table_name = req.table_name;
   entry.schema_version = 1;
+  entry.toast_options = req.toast_options;
   entry.columns.reserve(req.columns.size() +
                         (req.pk_column_names.empty() ? 1u : 0u));
 
@@ -1026,13 +1036,17 @@ Status CatalogStore::StageTableMutationInTxn(
   }
 
   // Compute deferred drop ranges for any replaced/dropped committed indexes
-  // under the committed physical `storage_id`.
+  // and dropped toast-eligible columns under the committed physical
+  // `storage_id`.
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   uint32_t committed_sid = 0;
-  if (!flags.replaced_or_dropped_index_ids.empty()) {
+  if (!flags.replaced_or_dropped_index_ids.empty() ||
+      !flags.dropped_blob_col_ids.empty()) {
     std::unordered_set<uint32_t> committed_iids;
+    bool has_committed_table = false;
     if (const auto cit = committed->tables_by_id.find(tid);
         cit != committed->tables_by_id.end() && cit->second != nullptr) {
+      has_committed_table = true;
       committed_sid = cit->second->effective_storage_id();
       for (const IndexCatalogEntry& cidx : cit->second->indexes) {
         committed_iids.insert(cidx.index_id);
@@ -1048,6 +1062,18 @@ Status CatalogStore::StageTableMutationInTxn(
           return upper.status();
         }
         deferred_ranges.emplace_back(idx_prefix, std::move(upper).value());
+      }
+    }
+    if (has_committed_table && !flags.dropped_blob_col_ids.empty()) {
+      for (uint32_t dropped_col_id : flags.dropped_blob_col_ids) {
+        const std::string blob_col_prefix =
+            KeyCodec::EncodeBlobColumnPrefix(committed_sid, dropped_col_id);
+        auto upper = catalog_detail::ComputePrefixUpper(
+            blob_col_prefix, "CatalogStore::StageTableMutationInTxn");
+        if (!upper.ok()) {
+          return upper.status();
+        }
+        deferred_ranges.emplace_back(blob_col_prefix, std::move(upper).value());
       }
     }
   }
@@ -1068,6 +1094,17 @@ Status CatalogStore::StageTableMutationInTxn(
     if (committed_sid != 0 && committed_sid != cur_sid &&
         committed_sid != upd_sid) {
       txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, old_iid);
+    }
+  }
+  for (uint32_t dropped_col_id : flags.dropped_blob_col_ids) {
+    txn->ddl_journal().RecordDroppedBlobColumnPrefix(cur_sid, dropped_col_id);
+    if (upd_sid != cur_sid) {
+      txn->ddl_journal().RecordDroppedBlobColumnPrefix(upd_sid, dropped_col_id);
+    }
+    if (committed_sid != 0 && committed_sid != cur_sid &&
+        committed_sid != upd_sid) {
+      txn->ddl_journal().RecordDroppedBlobColumnPrefix(committed_sid,
+                                                       dropped_col_id);
     }
   }
   std::vector<RetiredSidecarArtifact> retired_sidecars;

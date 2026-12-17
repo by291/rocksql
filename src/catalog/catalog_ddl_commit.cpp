@@ -35,10 +35,11 @@ namespace rocksql {
 namespace {
 
 // Returns true iff `old_tbl` and `new_tbl` are identical across every
-// persisted field EXCEPT `columnar_replica`. Used as a defense-in-depth guard
-// in `ValidateStageAndCommitDdl` so `schema_epoch` bumping can never be skipped
-// if any non-replica table field changed.
-[[nodiscard]] bool TableDiffersOnlyInColumnarReplica(
+// persisted field EXCEPT online reloptions (`columnar_replica` and
+// `toast_options`). Used as a defense-in-depth guard in
+// `ValidateStageAndCommitDdl` so `schema_epoch` bumping can never be skipped
+// if any structural table field changed.
+[[nodiscard]] bool TableDiffersOnlyInOnlineReloptions(
     const TableCatalogEntry& old_tbl,
     const TableCatalogEntry& new_tbl) noexcept {
   return old_tbl.table_id == new_tbl.table_id &&
@@ -296,16 +297,26 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           const bool replica_spec_changed =
               has_old_and_new && (old_tbl_it->second->columnar_replica !=
                                   delta.table->columnar_replica);
-          const bool non_replica_changed =
-              !has_old_and_new || !TableDiffersOnlyInColumnarReplica(
+          const bool toast_opts_changed =
+              has_old_and_new &&
+              (old_tbl_it->second->toast_options != delta.table->toast_options);
+          const bool non_online_relopt_changed =
+              !has_old_and_new || !TableDiffersOnlyInOnlineReloptions(
                                       *old_tbl_it->second, *delta.table);
-          const bool replica_only =
-              !non_replica_changed && (mut_it != table_epoch_muts.end() &&
-                                       !mut_it->second.schema_mutated &&
-                                       mut_it->second.replica_mutated);
+          const bool online_relopt_only =
+              !non_online_relopt_changed &&
+              ((mut_it != table_epoch_muts.end() &&
+                !mut_it->second.schema_mutated &&
+                mut_it->second.replica_mutated) ||
+               (toast_opts_changed && (mut_it == table_epoch_muts.end() ||
+                                       !mut_it->second.schema_mutated)));
 
-          if (replica_only) {
-            ++ep_it->second.replica_epoch;
+          if (online_relopt_only) {
+            if (replica_spec_changed ||
+                (mut_it != table_epoch_muts.end() &&
+                 mut_it->second.replica_mutated)) {
+              ++ep_it->second.replica_epoch;
+            }
           } else {
             ++ep_it->second.schema_epoch;
             if ((mut_it != table_epoch_muts.end() &&

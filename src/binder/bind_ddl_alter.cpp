@@ -1123,6 +1123,57 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
       continue;
     }
 
+    if (key == "toast_threshold") {
+      if (is_reset) {
+        out.toast_threshold = ToastStorageOptions::kDefaultToastThreshold;
+        continue;
+      }
+
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::INTEGER) {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "invalid value for integer parameter \"{}\"",
+                              key);
+      }
+      const int64_t val = opt.int_val;
+      if (val != 0 &&
+          (val < static_cast<int64_t>(ToastStorageOptions::kMinToastThreshold) ||
+           val >
+               static_cast<int64_t>(ToastStorageOptions::kMaxToastThreshold))) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "value {} for parameter \"{}\" must be 0 or in range [{}, {}]", val,
+            key, ToastStorageOptions::kMinToastThreshold,
+            ToastStorageOptions::kMaxToastThreshold);
+      }
+      out.toast_threshold = static_cast<uint32_t>(val);
+      continue;
+    }
+
+    if (key == "toast_compression") {
+      if (is_reset) {
+        out.toast_compression = ToastCompression::LZ4;
+        continue;
+      }
+
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected 'lz4', 'zstd', or "
+            "'none'",
+            key);
+      }
+      auto parsed = ToastCodec::ParseCompressionName(opt.str_val);
+      if (!parsed.has_value()) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value \"{}\" for parameter \"{}\": expected 'lz4', "
+            "'zstd', or 'none'",
+            opt.str_val, key);
+      }
+      out.toast_compression = *parsed;
+      continue;
+    }
+
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "unrecognized parameter \"{}\"", key);
   }

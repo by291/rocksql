@@ -379,7 +379,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       spec.generated_kind == GeneratedKind::NONE &&
       (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
   const bool history_within_bounds =
-      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      cur.schema_version < RowCodec::kMaxSchemaVersion &&
       cur.schema_history.size() < kMaxSchemaHistoryVersions;
   const bool can_evolve_metadata_only =
       instant_eligible_semantics && history_within_bounds;
@@ -553,6 +553,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         std::vector<Value> pk_vals;
         std::vector<Value> synthetic_row(updated.columns.size());
         uint64_t rows_scanned = 0;
+        const TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                              kOlapScanReadOptions);
 
         for (; iter->Valid(); iter->Next()) {
           if (exec_ctx != nullptr &&
@@ -563,7 +565,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
           }
 
           auto dec = DecodeTableRow(cur, iter->Value(), old_full_types,
-                                    old_full_indices);
+                                    old_full_indices, &toast_resolver);
           if (!dec.ok()) {
             return dec.status();
           }
@@ -1093,7 +1095,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // Fast Path: O(1) Metadata-Only `DROP COLUMN` (Non-PK, bounded history)
   // =========================================================================
   if (!in_explicit_pk &&
-      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      cur.schema_version < RowCodec::kMaxSchemaVersion &&
       cur.schema_history.size() < kMaxSchemaHistoryVersions) {
     for (uint32_t& pk_idx : updated.pk_col_indices) {
       if (pk_idx > drop_idx) {
@@ -1103,12 +1105,16 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
 
     AppendCurrentVersionToHistory(cur, &updated);
 
-    // Enqueue ONLY dropped-column indexes in `gc_drop`; surviving indexes keep
-    // their exact `index_id`s and existing RocksDB entries with zero rebuilds!
+    // Enqueue ONLY dropped-column indexes (and the dropped column's `cf_blob`
+    // prefix when toast-eligible) in `gc_drop`; surviving indexes keep their
+    // exact `index_id`s and existing RocksDB entries with zero rebuilds!
     TableOverlayMutationFlags flags;
     flags.row_layout_rewritten = true;
     flags.clear_stats = true;
     flags.replaced_or_dropped_index_ids = std::move(dropped_index_ids);
+    if (IsToastEligibleType(cur.columns[drop_idx].type.id)) {
+      flags.dropped_blob_col_ids.push_back(drop_col_id);
+    }
     flags.retired_sidecars = std::move(retired_sidecars);
 
     if (Status st = catalog->StageTableMutationInTxn(

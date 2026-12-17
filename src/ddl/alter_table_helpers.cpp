@@ -633,9 +633,11 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE FK check failed to open parent iterator");
   }
+  const TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                        kOlapScanReadOptions);
   for (; p_iter->Valid(); p_iter->Next()) {
-    auto dec =
-        DecodeTableRow(parent, p_iter->Value(), p_full_types, p_full_indices);
+    auto dec = DecodeTableRow(parent, p_iter->Value(), p_full_types,
+                              p_full_indices, &toast_resolver);
     if (!dec.ok()) {
       return dec.status();
     }

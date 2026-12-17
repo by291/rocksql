@@ -716,6 +716,14 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     r_pb->set_auto_managed(spec.auto_managed);
   }
 
+  // Persist non-default per-table TOAST storage options (tag 22).
+  if (entry.toast_options != ToastStorageOptions{}) {
+    pb::ToastStorageOptionsPb* t_pb = doc.mutable_toast_options();
+    t_pb->set_toast_threshold(entry.toast_options.toast_threshold);
+    t_pb->set_compression(
+        static_cast<pb::ToastCompressionPb>(entry.toast_options.compression));
+  }
+
   return SerializeProtoStrict(doc, "TableCatalogEntry");
 }
 
@@ -744,7 +752,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
         "Catalog: empty schema_name or table_name in Protobuf table metadata");
   }
   if (doc.schema_version() == 0 ||
-      doc.schema_version() > std::numeric_limits<uint16_t>::max()) {
+      doc.schema_version() > RowCodec::kMaxSchemaVersion) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: invalid schema_version in Protobuf table metadata");
@@ -800,6 +808,26 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     spec.compression = static_cast<ColumnarCompression>(r_pb.compression());
     spec.auto_managed = r_pb.auto_managed();
     entry.columnar_replica = spec;
+  }
+
+  if (doc.has_toast_options()) {
+    const pb::ToastStorageOptionsPb& t_pb = doc.toast_options();
+    if (!pb::ToastCompressionPb_IsValid(t_pb.compression())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: unsupported toast_compression in Protobuf table metadata");
+    }
+    const uint32_t threshold = t_pb.toast_threshold();
+    if (threshold != 0 &&
+        (threshold < ToastStorageOptions::kMinToastThreshold ||
+         threshold > ToastStorageOptions::kMaxToastThreshold)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: out-of-range toast_threshold in Protobuf table metadata");
+    }
+    entry.toast_options.toast_threshold = threshold;
+    entry.toast_options.compression =
+        static_cast<ToastCompression>(t_pb.compression());
   }
 
   entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
@@ -1383,7 +1411,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
   std::unordered_set<uint16_t> seen_hist_versions;
   for (const pb::SchemaVersionEntryPb& h_pb : doc.schema_history()) {
     if (h_pb.schema_version() == 0 ||
-        h_pb.schema_version() > std::numeric_limits<uint16_t>::max() ||
+        h_pb.schema_version() > RowCodec::kMaxSchemaVersion ||
         h_pb.physical_col_ids_size() == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

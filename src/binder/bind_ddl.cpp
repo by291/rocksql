@@ -665,6 +665,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       spec.auto_managed = false;
       req.columnar_replica = spec;
     }
+
+    if (opts.toast_threshold.has_value()) {
+      req.toast_options.toast_threshold = *opts.toast_threshold;
+    }
+    if (opts.toast_compression.has_value()) {
+      req.toast_options.compression = *opts.toast_compression;
+    }
   }
 
   return std::make_unique<BoundCreateTable>(std::move(req));

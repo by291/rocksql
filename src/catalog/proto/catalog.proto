@@ -342,6 +342,21 @@ message ColumnarReplicaSpecPb {
   bool auto_managed = 5;
 }
 
+// Per-table TOAST compression algorithm persisted in `TableCatalogEntryPb`.
+enum ToastCompressionPb {
+  TOAST_COMPRESSION_NONE = 0;
+  TOAST_COMPRESSION_LZ4 = 1;
+  TOAST_COMPRESSION_ZSTD = 2;
+}
+
+// Per-table TOAST storage options (`WITH (toast_threshold=...,
+// toast_compression=...)`). Absent on pre-Stage-5 tables, which default to
+// `{toast_threshold = 4096, compression = LZ4}`.
+message ToastStorageOptionsPb {
+  uint32 toast_threshold = 1;
+  ToastCompressionPb compression = 2;
+}
+
 // Complete persistent definition of a table (`cf_meta` key `0x03 0x01 <tid>`).
 message TableCatalogEntryPb {
   reserved 18;
@@ -367,6 +382,7 @@ message TableCatalogEntryPb {
   uint32 storage_id = 19;
   repeated StorageGenerationEntryPb storage_history = 20;
   ColumnarReplicaSpecPb columnar_replica = 21;
+  ToastStorageOptionsPb toast_options = 22;
 }
 
 // =============================================================================
