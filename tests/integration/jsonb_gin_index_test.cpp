@@ -432,5 +432,96 @@ TEST_F(JsonbGinIndexTest, RepeatableReadSnapshotGatingAndSerializableSsi) {
   }
 }
 
+TEST_F(JsonbGinIndexTest, BloomProbeAdaptiveLeapfrogFallbackAndProbeTermSsi) {
+  auto s1 = db_->CreateSession();
+  auto s2 = db_->CreateSession();
+
+  ExecOk(*s1, "CREATE TABLE docs_skew (id INT PRIMARY KEY, doc JSONB)");
+  ExecOk(*s1, "BEGIN");
+  for (int i = 1; i <= 650; ++i) {
+    std::string doc = "{\"dense_tag\":\"common_long_payload_value\"";
+    if (i % 50 == 0) {
+      doc += ",\"rare\":\"r1\"";
+    }
+    if (i == 550 || i == 600 || i == 625) {
+      doc += ",\"ultra_rare\":\"u\"";
+    }
+    doc += "}";
+    ExecOk(*s1, "INSERT INTO docs_skew VALUES (" + std::to_string(i) + ", '" +
+                    doc + "')");
+  }
+  ExecOk(*s1, "COMMIT");
+  ExecOk(*s1, "CREATE INDEX idx_skew_gin ON docs_skew USING gin (doc)");
+  ExecOk(*s1, "ANALYZE docs_skew");
+
+  // 1. Non-empty batch adaptive fallback (`pending_fallback_pk_` -> Leapfrog):
+  //    `"common_long_payload_value"` is longer than `"r1"`, so `jsonb_ops`
+  //    selectivity heuristic picks the 650-row term as driver while `"r1"`
+  //    matches only 2% (13/650 rows). After >= 256 scanned rows at < 10%
+  //    survival, `BloomProbingAndCursor` switches seamlessly to Leapfrog with
+  //    zero duplicates and zero skipped rows.
+  constexpr std::string_view kSqlNonEmptyFallback =
+      "SELECT id FROM docs_skew "
+      "WHERE doc @> '{\"dense_tag\":\"common_long_payload_value\","
+      "\"rare\":\"r1\"}' ORDER BY id";
+  const std::string plan1 = ExplainText(*s1, kSqlNonEmptyFallback);
+  EXPECT_NE(plan1.find("GinIndexScan"), std::string::npos) << plan1;
+
+  auto res1 = ExecOk(*s1, kSqlNonEmptyFallback);
+  ASSERT_EQ(res1.rows.size(), 13u);
+  for (size_t i = 0; i < 13u; ++i) {
+    EXPECT_EQ(res1.rows[i][0].GetInt4(), static_cast<int32_t>((i + 1) * 50));
+  }
+
+  // 2. Empty batch adaptive fallback (0% survival across initial batches):
+  //    Matches exist only past row 550, triggering immediate Leapfrog switch.
+  constexpr std::string_view kSqlEmptyFallback =
+      "SELECT id FROM docs_skew "
+      "WHERE doc @> '{\"dense_tag\":\"common_long_payload_value\","
+      "\"ultra_rare\":\"u\"}' ORDER BY id";
+  auto res2 = ExecOk(*s1, kSqlEmptyFallback);
+  ASSERT_EQ(res2.rows.size(), 3u);
+  EXPECT_EQ(res2.rows[0][0].GetInt4(), 550);
+  EXPECT_EQ(res2.rows[1][0].GetInt4(), 600);
+  EXPECT_EQ(res2.rows[2][0].GetInt4(), 625);
+
+  // 3. SERIALIZABLE SSI write-skew over a Bloom-probed secondary term:
+  //    Both transactions drive from `"common_long_payload_value"` and probe
+  //    empty secondary terms `"slot_a"` / `"slot_b"`. `RecordSsiReadRange` on
+  //    probe terms must still catch the write-skew and abort one txn (40001).
+  ExecOk(*s1, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+  ExecOk(*s2, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+
+  EXPECT_EQ(
+      ExecOk(*s1,
+             "SELECT id FROM docs_skew WHERE doc @> "
+             "'{\"dense_tag\":\"common_long_payload_value\",\"slot_a\":\"x\"}'")
+          .rows.size(),
+      0u);
+  EXPECT_EQ(
+      ExecOk(*s2,
+             "SELECT id FROM docs_skew WHERE doc @> "
+             "'{\"dense_tag\":\"common_long_payload_value\",\"slot_b\":\"x\"}'")
+          .rows.size(),
+      0u);
+
+  ExecOk(*s1,
+         "INSERT INTO docs_skew VALUES (1001, "
+         "'{\"dense_tag\":\"common_long_payload_value\",\"slot_b\":\"x\"}')");
+  ExecOk(*s2,
+         "INSERT INTO docs_skew VALUES (1002, "
+         "'{\"dense_tag\":\"common_long_payload_value\",\"slot_a\":\"x\"}')");
+
+  auto c1 = s1->Execute("COMMIT");
+  auto c2 = s2->Execute("COMMIT");
+  const bool one_aborted_40001 =
+      (c1.ok() && !c2.ok() &&
+       c2.status().sql_state() == SqlState::SERIALIZATION_FAILURE) ||
+      (c2.ok() && !c1.ok() &&
+       c1.status().sql_state() == SqlState::SERIALIZATION_FAILURE);
+  EXPECT_TRUE(one_aborted_40001)
+      << "c1=" << c1.status().message() << " c2=" << c2.status().message();
+}
+
 }  // namespace
 }  // namespace rocksql
