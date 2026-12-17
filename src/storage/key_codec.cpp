@@ -2150,4 +2150,33 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
                        "KeyCodec::DecodeKeyCellUnboxed: unknown TypeId");
 }
 
+std::string KeyCodec::EncodeBlobKey(uint32_t storage_id, uint32_t col_id,
+                                    uint64_t blob_id) {
+  std::string out;
+  out.reserve(kBlobKeyBytes);
+  out.push_back(static_cast<char>(kBlobPrefix));
+  AppendUint32BE(storage_id, &out);
+  AppendUint32BE(col_id, &out);
+  AppendUint64BE(blob_id, &out);
+  return out;
+}
+
+std::string KeyCodec::EncodeBlobTablePrefix(uint32_t storage_id) {
+  std::string out;
+  out.reserve(kBlobTablePrefixBytes);
+  out.push_back(static_cast<char>(kBlobPrefix));
+  AppendUint32BE(storage_id, &out);
+  return out;
+}
+
+std::string KeyCodec::EncodeBlobColumnPrefix(uint32_t storage_id,
+                                             uint32_t col_id) {
+  std::string out;
+  out.reserve(kBlobColumnPrefixBytes);
+  out.push_back(static_cast<char>(kBlobPrefix));
+  AppendUint32BE(storage_id, &out);
+  AppendUint32BE(col_id, &out);
+  return out;
+}
+
 }  // namespace rocksql

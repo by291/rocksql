@@ -268,7 +268,7 @@ void RocksEngine::EstimateRangesApproximateBytesPerRange(
   };
 
   std::vector<CfBatch> cf_batches;
-  cf_batches.reserve(3);
+  cf_batches.reserve(4);
 
   auto find_or_add_batch = [&](rocksdb::ColumnFamilyHandle* cf) -> CfBatch& {
     for (CfBatch& batch : cf_batches) {
@@ -324,8 +324,12 @@ void RocksEngine::EstimateRangesApproximateBytesPerRange(
     }
 
     std::vector<uint64_t> cf_sizes(n, 0u);
+    rocksdb::SizeApproximationOptions batch_opts = approx_opts;
+    if (batch.cf == impl_->cf_blob) {
+      batch_opts.include_blob_files = true;
+    }
     const rocksdb::Status st = impl_->db->GetApproximateSizes(
-        approx_opts, batch.cf, rocks_ranges.data(), static_cast<int>(n),
+        batch_opts, batch.cf, rocks_ranges.data(), static_cast<int>(n),
         cf_sizes.data());
     if (!st.ok()) {
       continue;

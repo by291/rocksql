@@ -2147,6 +2147,7 @@ def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
         "runtime/spill_io_helpers.cpp",
         "text/jieba_tokenizer.cpp",
         "columnar/pax_bitpack.cpp",
+        "storage/toast_codec.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
     re2_allowlist = {"common/base/text_utils.cpp"}

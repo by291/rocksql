@@ -80,6 +80,13 @@ class KeyCodec {
   static constexpr uint8_t kTablePrefix = 0x01;
   static constexpr uint8_t kIndexPrefix = 0x02;
   static constexpr uint8_t kMetaPrefix = 0x03;
+  static constexpr uint8_t kBlobPrefix = 0x04;
+
+  // Fixed byte widths for `cf_blob` (`0x04`) out-of-line TOAST value keys:
+  //   `[0x04][storage_id: 4B BE][col_id: 4B BE][blob_id: 8B BE]`
+  static constexpr size_t kBlobKeyBytes = 17;
+  static constexpr size_t kBlobTablePrefixBytes = 5;
+  static constexpr size_t kBlobColumnPrefixBytes = 9;
 
   // Single-byte kind tags partitioning `cf_meta` (`0x03`) transactional catalog
   // keys `[0x03][kind][object_id: 4B BE]`.
@@ -466,6 +473,29 @@ class KeyCodec {
   }
   [[nodiscard]] static std::string EncodeMetaPrefixUpperBound() {
     return std::string(1, static_cast<char>(kMetaPrefix + 1u));
+  }
+
+  // --- Out-of-Line TOAST Blob Keys (`cf_blob`, `0x04` prefix) --------------
+
+  // Encodes a 17-byte `cf_blob` key:
+  // `[0x04][storage_id: 4B BE][col_id: 4B BE][blob_id: 8B BE]`.
+  [[nodiscard]] static std::string EncodeBlobKey(uint32_t storage_id,
+                                                 uint32_t col_id,
+                                                 uint64_t blob_id);
+
+  // Encodes the 5-byte table-scoped `cf_blob` prefix `[0x04][storage_id BE]`
+  // used for O(1) `DROP TABLE` and `TRUNCATE` range reclamation.
+  [[nodiscard]] static std::string EncodeBlobTablePrefix(uint32_t storage_id);
+
+  // Encodes the 9-byte column-scoped `cf_blob` prefix
+  // `[0x04][storage_id BE][col_id BE]` used for O(1) `ALTER TABLE DROP COLUMN`
+  // range reclamation and 9-byte prefix-bloom seeks.
+  [[nodiscard]] static std::string EncodeBlobColumnPrefix(uint32_t storage_id,
+                                                          uint32_t col_id);
+
+  // Returns true iff `key` belongs to the `cf_blob` (`0x04`) keyspace.
+  [[nodiscard]] static bool IsBlobKey(std::string_view key) noexcept {
+    return !key.empty() && static_cast<uint8_t>(key[0]) == kBlobPrefix;
   }
 
   // Computes the tightest byte string strictly greater than every key starting

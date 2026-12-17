@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -49,6 +50,9 @@ inline constexpr size_t kUdtTimestampBytes = sizeof(uint64_t);
 struct RocksEngine::Impl {
   static constexpr size_t kDataPrefixBytes = 6u;
   static constexpr size_t kIndexPrefixBytes = 9u;
+  static constexpr size_t kBlobPrefixBytes = KeyCodec::kBlobColumnPrefixBytes;
+  static constexpr uint64_t kBlobIdLeaseStride = 65536u;
+  static constexpr std::string_view kSysBlobIdLeaseKey = "blob_id:next_lease";
 
   // Declared BEFORE `db` so C++ reverse member destruction destroys `db`
   // before `block_cache`, `write_buffer_manager`, and `statistics`.
@@ -62,6 +66,12 @@ struct RocksEngine::Impl {
   rocksdb::ColumnFamilyHandle* cf_data = nullptr;
   rocksdb::ColumnFamilyHandle* cf_index = nullptr;
   rocksdb::ColumnFamilyHandle* cf_sys = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_blob = nullptr;
+
+  bool sync_wal = true;
+  std::atomic<uint64_t> next_blob_id{1};
+  std::atomic<uint64_t> leased_blob_id_end{1};
+  std::mutex blob_id_lease_mu;
 
   ~Impl() {
     if (!db) {
@@ -71,6 +81,10 @@ struct RocksEngine::Impl {
     // RocksDB mandates destroying every ColumnFamilyHandle opened via DB::Open
     // BEFORE closing or deleting the DB object; otherwise RocksDB leaks handles
     // and trips internal debug assertions on teardown.
+    if (cf_blob != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_blob);
+      cf_blob = nullptr;
+    }
     if (cf_sys != nullptr) {
       db->DestroyColumnFamilyHandle(cf_sys);
       cf_sys = nullptr;
@@ -102,6 +116,7 @@ struct RocksEngine::Impl {
 
   // Routes a logical key (or keyspace prefix) to its owning UDT Column Family
   // and canonical CF name:
+  //   - `KeyCodec::kBlobPrefix  (0x04)` -> `cf_blob`
   //   - `KeyCodec::kMetaPrefix  (0x03)` -> `cf_meta`
   //   - `KeyCodec::kIndexPrefix (0x02)` -> `cf_index`
   //   - otherwise (`0x01`)              -> `cf_data`
@@ -109,6 +124,9 @@ struct RocksEngine::Impl {
   DataCfAndNameForKey(std::string_view logical_key) const noexcept {
     if (!logical_key.empty()) {
       const uint8_t tag = static_cast<uint8_t>(logical_key[0]);
+      if (tag == KeyCodec::kBlobPrefix) {
+        return {cf_blob, kCfBlobName};
+      }
       if (tag == KeyCodec::kMetaPrefix) {
         return {cf_meta, kCfMetaName};
       }
@@ -136,6 +154,9 @@ struct RocksEngine::Impl {
     }
     if (cf_meta != nullptr && cf_meta->GetID() == cf_id) {
       return cf_meta;
+    }
+    if (cf_blob != nullptr && cf_blob->GetID() == cf_id) {
+      return cf_blob;
     }
     if (cf_sys != nullptr && cf_sys->GetID() == cf_id) {
       return cf_sys;
@@ -176,7 +197,8 @@ struct RocksEngine::Impl {
 
   // Returns the fixed prefix length for prefix-bloom-enabled CFs (`cf_data`
   // uses 6-byte `[0x01][table_id:4B][0x00]`; `cf_index` uses 9-byte
-  // `[0x02][table_id:4B][index_id:4B]`), or `0` for CFs without a prefix
+  // `[0x02][table_id:4B][index_id:4B]`; `cf_blob` uses 9-byte
+  // `[0x04][storage_id:4B][col_id:4B]`), or `0` for CFs without a prefix
   // extractor (`cf_meta`, `cf_sys`).
   [[nodiscard]] size_t PrefixLenForCf(
       const rocksdb::ColumnFamilyHandle* cf) const noexcept {
@@ -185,6 +207,9 @@ struct RocksEngine::Impl {
     }
     if (cf == cf_index) {
       return kIndexPrefixBytes;
+    }
+    if (cf == cf_blob) {
+      return kBlobPrefixBytes;
     }
     return 0u;
   }

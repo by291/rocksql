@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -191,6 +192,26 @@ class StorageAccess {
   // Signals that DDL committed range-delete tombstones so background GC wakes
   // on its next tick to reclaim dropped key ranges.
   virtual void NotifyDataRangeDeleted() noexcept = 0;
+
+  // --- Out-of-Line TOAST Blob Storage (`cf_blob`, `0x04` prefix) -----------
+
+  // Allocates a globally unique, crash-safe monotonic 64-bit blob ID backed
+  // by a durable lease in `cf_sys`.
+  [[nodiscard]] virtual Result<uint64_t> AllocateBlobId() = 0;
+
+  // Reads a single `cf_blob` entry visible at MVCC snapshot `read_ts`.
+  // Returns `std::nullopt` if absent or tombstoned at `read_ts`.
+  [[nodiscard]] virtual Result<std::optional<std::string>> GetBlobAtTimestamp(
+      std::string_view blob_key, uint64_t read_ts,
+      ScanReadOptions scan_opts = kOltpScanReadOptions) const = 0;
+
+  // Batched `MultiGet` over `cf_blob` at MVCC snapshot `read_ts`.
+  // Preserves 1:1 positional correspondence with `blob_keys` while sorting
+  // and deduplicating keys internally for native RocksDB `sorted_input=true`.
+  [[nodiscard]] virtual Result<std::vector<std::optional<std::string>>>
+  MultiGetBlobsAtTimestamp(
+      std::span<const std::string_view> blob_keys, uint64_t read_ts,
+      ScanReadOptions scan_opts = kOltpScanReadOptions) const = 0;
 };
 
 }  // namespace rocksql

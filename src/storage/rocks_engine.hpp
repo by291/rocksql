@@ -66,6 +66,8 @@ struct RocksEngineOptions {
   uint64_t write_buffer_bytes = 0;
   uint32_t max_background_jobs = 0;
   uint64_t rate_limit_bytes_per_sec = 0;
+  uint64_t blob_file_size_bytes = 0;
+  bool sync_wal = true;
 };
 
 // Live snapshot of RocksDB cache, write-buffer, SST, and stall telemetry
@@ -148,6 +150,7 @@ class RocksEngine final : public StorageAccess {
   static constexpr const char* kCfDataName = "cf_data";
   static constexpr const char* kCfIndexName = "cf_index";
   static constexpr const char* kCfSysName = "cf_sys";
+  static constexpr const char* kCfBlobName = "cf_blob";
 
   ~RocksEngine() override;
 
@@ -358,6 +361,19 @@ class RocksEngine final : public StorageAccess {
       uint32_t storage_id, size_t target_buckets,
       uint64_t min_bytes_for_sampling) const override;
 
+  // --- Out-of-Line TOAST Blob Storage (`cf_blob`, `0x04` prefix) -----------
+
+  [[nodiscard]] Result<uint64_t> AllocateBlobId() override;
+
+  [[nodiscard]] Result<std::optional<std::string>> GetBlobAtTimestamp(
+      std::string_view blob_key, uint64_t read_ts,
+      ScanReadOptions scan_opts = kOltpScanReadOptions) const override;
+
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>>
+  MultiGetBlobsAtTimestamp(
+      std::span<const std::string_view> blob_keys, uint64_t read_ts,
+      ScanReadOptions scan_opts = kOltpScanReadOptions) const override;
+
  private:
   // Batched internal helper populating per-range approximate byte sizes
   // (SST files + MemTables) aligned 1-to-1 with `ranges`.
@@ -390,6 +406,7 @@ class RocksEngine final : public StorageAccess {
   uint64_t data_ts_low_ = 0;
   uint64_t index_ts_low_ = 0;
   uint64_t meta_ts_low_ = 0;
+  uint64_t blob_ts_low_ = 0;
   std::mutex ts_low_mu_;
   std::mutex compact_mu_;
 };

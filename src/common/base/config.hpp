@@ -89,6 +89,15 @@ inline constexpr uint64_t kDefaultRocksDbWriteBufferBytes =
 inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
     16ULL * 1024ULL * 1024ULL * 1024ULL;
 
+// RocksDB Integrated BlobDB target file size bounds for `cf_blob` (`0x04`):
+// default 256 MiB; tests may override smaller (down to 64 KiB) to exercise
+// BlobDB garbage collection deterministically.
+inline constexpr uint64_t kMinBlobFileSizeBytes = 64ULL * 1024ULL;
+inline constexpr uint64_t kDefaultBlobFileSizeBytes =
+    256ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxBlobFileSizeBytes =
+    4ULL * 1024ULL * 1024ULL * 1024ULL;
+
 inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
 inline constexpr uint64_t kMaxRocksDbRateLimitBytesPerSec =
     10ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -371,6 +380,11 @@ struct DbConfig {
   uint32_t rocksdb_max_background_jobs = 0;
   uint64_t rocksdb_rate_limit_bytes_per_sec = 0;
   uint32_t olap_max_cores = 0;
+
+  // Target `.blob` file size for RocksDB Integrated BlobDB on `cf_blob`
+  // (`0` = 256 MiB default; clamped to `[kMinBlobFileSizeBytes,
+  // kMaxBlobFileSizeBytes]`).
+  uint64_t blob_file_size_bytes = 0;
 
   // Spill disk quota, write I/O rate ceiling, and default session codec
   // (all `0` / `LZ4` in `DbConfig{}` so embedded unit tests stay

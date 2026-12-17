@@ -1,0 +1,700 @@
+// =============================================================================
+// tests/unit/toast_storage_test.cpp — Stage 5 TOAST & cf_blob Storage Unit Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <random>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#include <rocksdb/comparator.h>
+#include <rocksdb/db.h>
+#include <rocksdb/options.h>
+
+#include "common/base/binary_codec.hpp"
+#include "common/types/value.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
+#include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+class TempDir {
+ public:
+  explicit TempDir(std::string_view prefix) {
+    static std::atomic<uint64_t> seq{0};
+    path_ = fs::temp_directory_path() /
+            (std::string(prefix) + "_" +
+             std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
+             std::to_string(std::random_device{}()));
+    fs::create_directories(path_);
+  }
+
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  [[nodiscard]] const std::string& str() const { return path_str_; }
+  [[nodiscard]] const fs::path& path() const { return path_; }
+
+ private:
+  fs::path path_;
+  std::string path_str_{path_.string()};
+};
+
+std::string MakeTempDirPath(std::string_view prefix) {
+  static std::atomic<uint64_t> seq{0};
+  const fs::path p =
+      fs::temp_directory_path() /
+      (std::string(prefix) + "_" +
+       std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
+       std::to_string(std::random_device{}()));
+  fs::create_directories(p);
+  return p.string();
+}
+
+struct ScopedDir {
+  std::string dir;
+  explicit ScopedDir(std::string_view prefix) : dir(MakeTempDirPath(prefix)) {}
+  ~ScopedDir() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+
+std::string MakeIncompressibleBytes(size_t len, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::string out(len, '\0');
+  for (size_t i = 0; i < len; ++i) {
+    out[i] = static_cast<char>(rng() & 0xFFu);
+  }
+  return out;
+}
+
+std::string MakeCompressibleText(size_t len) {
+  static constexpr std::string_view kPattern =
+      "{\"event\":\"order_created\",\"region\":\"us-east-1\",\"payload\":\"";
+  std::string out;
+  out.reserve(len);
+  while (out.size() < len) {
+    const size_t take = std::min(kPattern.size(), len - out.size());
+    out.append(kPattern.data(), take);
+  }
+  return out;
+}
+
+size_t CountBlobFiles(const std::string& data_dir) {
+  size_t count = 0;
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(data_dir, ec)) {
+    if (entry.path().extension() == ".blob") {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// =============================================================================
+// 1. KeyCodec `cf_blob` Key Format & Prefix Ordering
+// =============================================================================
+
+TEST(ToastStorageTest, KeyCodecBlobKeysAndPrefixes) {
+  const std::string tbl_pref = KeyCodec::EncodeBlobTablePrefix(42);
+  const std::string col_pref = KeyCodec::EncodeBlobColumnPrefix(42, 7);
+  const std::string k1 = KeyCodec::EncodeBlobKey(42, 7, 100);
+  const std::string k2 = KeyCodec::EncodeBlobKey(42, 7, 101);
+  const std::string k_other_col = KeyCodec::EncodeBlobKey(42, 8, 1);
+  const std::string k_other_tbl = KeyCodec::EncodeBlobKey(43, 1, 1);
+
+  EXPECT_EQ(tbl_pref.size(), KeyCodec::kBlobTablePrefixBytes);
+  EXPECT_EQ(col_pref.size(), KeyCodec::kBlobColumnPrefixBytes);
+  EXPECT_EQ(k1.size(), KeyCodec::kBlobKeyBytes);
+
+  EXPECT_TRUE(KeyCodec::IsBlobKey(tbl_pref));
+  EXPECT_TRUE(KeyCodec::IsBlobKey(col_pref));
+  EXPECT_TRUE(KeyCodec::IsBlobKey(k1));
+  EXPECT_FALSE(KeyCodec::IsBlobKey(KeyCodec::EncodeTablePrefix(42)));
+  EXPECT_FALSE(KeyCodec::IsBlobKey(KeyCodec::EncodeIndexPrefix(42, 1)));
+  EXPECT_FALSE(KeyCodec::IsBlobKey(KeyCodec::EncodeMetaTableKey(42)));
+  EXPECT_FALSE(KeyCodec::IsBlobKey(""));
+
+  // Lexicographical containment and monotonic ordering.
+  EXPECT_TRUE(k1.starts_with(col_pref));
+  EXPECT_TRUE(col_pref.starts_with(tbl_pref));
+  EXPECT_LT(k1, k2);
+  EXPECT_LT(k2, KeyCodec::PrefixUpperBound(col_pref));
+  EXPECT_GE(k_other_col, KeyCodec::PrefixUpperBound(col_pref));
+  EXPECT_LT(k_other_col, KeyCodec::PrefixUpperBound(tbl_pref));
+  EXPECT_GE(k_other_tbl, KeyCodec::PrefixUpperBound(tbl_pref));
+}
+
+// =============================================================================
+// 2. ExternalToastPointer & ToastCodec Compression / Decision Policy
+// =============================================================================
+
+TEST(ToastStorageTest, ExternalToastPointerWireRoundTripAndValidation) {
+  ExternalToastPointer ptr;
+  ptr.codec = ToastCompression::ZSTD;
+  ptr.raw_size = 65536;
+  ptr.stored_size = 4096;
+  ptr.storage_id = 123;
+  ptr.col_id = 9;
+  ptr.blob_id = 0x0102030405060708ULL;
+
+  const std::string wire = ptr.Encode();
+  ASSERT_EQ(wire.size(), ExternalToastPointer::kEncodedBytes);
+
+  auto decoded = ExternalToastPointer::Decode(wire);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  EXPECT_EQ(decoded.value(), ptr);
+  EXPECT_EQ(decoded.value().BlobKey(),
+            KeyCodec::EncodeBlobKey(123, 9, 0x0102030405060708ULL));
+
+  // Reject wrong length, bad tag, bad codec, non-zero reserved, and raw!=stored.
+  EXPECT_FALSE(ExternalToastPointer::Decode(wire.substr(0, 27)).ok());
+  std::string bad_tag = wire;
+  bad_tag[0] = static_cast<char>(ToastCellTag::INLINE_COMPRESSED);
+  EXPECT_FALSE(ExternalToastPointer::Decode(bad_tag).ok());
+
+  std::string bad_codec = wire;
+  bad_codec[1] = 99;
+  EXPECT_FALSE(ExternalToastPointer::Decode(bad_codec).ok());
+
+  std::string bad_reserved = wire;
+  bad_reserved[2] = 1;
+  EXPECT_FALSE(ExternalToastPointer::Decode(bad_reserved).ok());
+
+  std::string bad_uncomp = wire;
+  bad_uncomp[1] = static_cast<char>(ToastCompression::NONE);
+  EXPECT_FALSE(ExternalToastPointer::Decode(bad_uncomp).ok());
+}
+
+TEST(ToastStorageTest, ToastCodecDecisionTreeAndCompressionRoundTrip) {
+  uint64_t next_id = 10;
+  auto alloc = [&]() -> Result<uint64_t> { return next_id++; };
+
+  ToastStorageOptions opts;
+  opts.toast_threshold = 4096;
+  opts.inline_compress_min = 1024;
+  opts.compression = ToastCompression::LZ4;
+
+  // 1. Small value (< 1024) -> inline raw, 0 blob IDs allocated.
+  {
+    const std::string small_val(512, 'a');
+    auto res = ToastCodec::EncodeCell(small_val, 1, 2, opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_FALSE(res.value().is_toasted);
+    EXPECT_EQ(res.value().cell_bytes, small_val);
+    EXPECT_FALSE(res.value().external_blob.has_value());
+    EXPECT_EQ(next_id, 10u);
+  }
+
+  // 2. Medium compressible value (2048 bytes) -> INLINE_COMPRESSED (LZ4).
+  {
+    const std::string med = MakeCompressibleText(2048);
+    auto res = ToastCodec::EncodeCell(med, 1, 2, opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(res.value().is_toasted);
+    EXPECT_FALSE(res.value().external_blob.has_value());
+    EXPECT_EQ(static_cast<uint8_t>(res.value().cell_bytes[0]),
+              static_cast<uint8_t>(ToastCellTag::INLINE_COMPRESSED));
+    EXPECT_LT(res.value().cell_bytes.size(), med.size());
+
+    // Inline compressed resolves cleanly even with nullptr ToastResolver.
+    auto dec = ToastCodec::ResolveCellBytes(res.value().cell_bytes, nullptr);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), med);
+  }
+
+  // 3. Medium incompressible value (2048 random bytes) -> stays inline raw.
+  {
+    const std::string rand_med = MakeIncompressibleBytes(2048, 101);
+    auto res = ToastCodec::EncodeCell(rand_med, 1, 2, opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_FALSE(res.value().is_toasted);
+    EXPECT_EQ(res.value().cell_bytes, rand_med);
+    EXPECT_FALSE(res.value().external_blob.has_value());
+  }
+
+  // 4. Large highly-compressible value (8192 bytes) that compresses below 4096
+  //    stays INLINE_COMPRESSED instead of spilling to cf_blob.
+  {
+    const std::string comp_large = MakeCompressibleText(8192);
+    auto res = ToastCodec::EncodeCell(comp_large, 1, 2, opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(res.value().is_toasted);
+    EXPECT_FALSE(res.value().external_blob.has_value());
+    EXPECT_EQ(static_cast<uint8_t>(res.value().cell_bytes[0]),
+              static_cast<uint8_t>(ToastCellTag::INLINE_COMPRESSED));
+    auto dec = ToastCodec::ResolveCellBytes(res.value().cell_bytes, nullptr);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), comp_large);
+  }
+
+  // 5. Large incompressible value (16 KiB random) -> EXTERNAL_POINTER (NONE).
+  {
+    const std::string rand_large = MakeIncompressibleBytes(16384, 202);
+    auto res = ToastCodec::EncodeCell(rand_large, 7, 3, opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(res.value().is_toasted);
+    ASSERT_TRUE(res.value().external_blob.has_value());
+    EXPECT_EQ(res.value().cell_bytes.size(),
+              ExternalToastPointer::kEncodedBytes);
+
+    auto ptr_res = ExternalToastPointer::Decode(res.value().cell_bytes);
+    ASSERT_TRUE(ptr_res.ok());
+    EXPECT_EQ(ptr_res.value().codec, ToastCompression::NONE);
+    EXPECT_EQ(ptr_res.value().raw_size, 16384u);
+    EXPECT_EQ(ptr_res.value().stored_size, 16384u);
+    EXPECT_EQ(ptr_res.value().storage_id, 7u);
+    EXPECT_EQ(ptr_res.value().col_id, 3u);
+    EXPECT_EQ(ptr_res.value().blob_id, 10u);
+    EXPECT_EQ(res.value().external_blob->first, ptr_res.value().BlobKey());
+    EXPECT_EQ(res.value().external_blob->second, rand_large);
+
+    // Validating length mismatch on ResolveExternalBlob fails cleanly.
+    EXPECT_FALSE(ToastCodec::ResolveExternalBlob(ptr_res.value(), "short").ok());
+    auto ok_dec = ToastCodec::ResolveExternalBlob(
+        ptr_res.value(), res.value().external_blob->second);
+    ASSERT_TRUE(ok_dec.ok());
+    EXPECT_EQ(ok_dec.value(), rand_large);
+  }
+
+  // 6. Large semi-compressible value with ZSTD whose compressed output is still
+  //    >= toast_threshold -> EXTERNAL_POINTER (ZSTD).
+  {
+    ToastStorageOptions zstd_opts = opts;
+    zstd_opts.compression = ToastCompression::ZSTD;
+    zstd_opts.toast_threshold = 4096;
+
+    // 12 KiB random + 12 KiB zeros => ~12 KiB compressed (>= 4096, saves ~50%).
+    std::string semi = MakeIncompressibleBytes(12288, 303);
+    semi.append(12288, 'Z');
+
+    auto res = ToastCodec::EncodeCell(semi, 7, 4, zstd_opts, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(res.value().is_toasted);
+    ASSERT_TRUE(res.value().external_blob.has_value());
+
+    auto ptr_res = ExternalToastPointer::Decode(res.value().cell_bytes);
+    ASSERT_TRUE(ptr_res.ok());
+    EXPECT_EQ(ptr_res.value().codec, ToastCompression::ZSTD);
+    EXPECT_EQ(ptr_res.value().raw_size, semi.size());
+    EXPECT_LT(ptr_res.value().stored_size, semi.size());
+    EXPECT_EQ(ptr_res.value().stored_size,
+              res.value().external_blob->second.size());
+
+    auto dec = ToastCodec::ResolveExternalBlob(
+        ptr_res.value(), res.value().external_blob->second);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), semi);
+  }
+
+  // 7. `toast_threshold == 0` disables externalization completely.
+  {
+    ToastStorageOptions no_ext = opts;
+    no_ext.toast_threshold = 0;
+    const std::string rand_large = MakeIncompressibleBytes(16384, 404);
+    auto res = ToastCodec::EncodeCell(rand_large, 7, 5, no_ext, alloc);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_FALSE(res.value().is_toasted);
+    EXPECT_FALSE(res.value().external_blob.has_value());
+    EXPECT_EQ(res.value().cell_bytes, rand_large);
+  }
+}
+
+// =============================================================================
+// 3. RowCodec v2 Auto-Compact, Toast Bitmap, Evolution & Pointer Passthrough
+// =============================================================================
+
+TEST(ToastStorageTest, RowCodecToastBitmapAutoCompactAndEvolution) {
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::TEXT},
+  };
+
+  // Pre-reserving toast_bitmap when zero cells are toasted compacts to exact v2.
+  const std::vector<Value> small_vals = {
+      Value::MakeInt4(7),
+      Value::MakeText("hello"),
+      Value::Null(TypeId::TEXT),
+  };
+  const std::string expected_v2 = RowCodec::EncodeLiveRow(3, small_vals);
+  std::string built;
+  RowCodec::LiveRowBuilder builder;
+  builder.Begin(3, 3, &built, /*reserve_toast_meta=*/true);
+  builder.AppendInt4(7);
+  builder.AppendRawBytes("hello");
+  builder.AppendNull();
+  builder.Finish();
+
+  EXPECT_FALSE(RowCodec::HasToastMeta(built));
+  EXPECT_EQ(built, expected_v2);
+
+  // Build a row with column 1 toasted (EXTERNAL_POINTER) and column 2 inline.
+  ExternalToastPointer ptr;
+  ptr.codec = ToastCompression::LZ4;
+  ptr.raw_size = 10000;
+  ptr.stored_size = 5000;
+  ptr.storage_id = 11;
+  ptr.col_id = 2;
+  ptr.blob_id = 999;
+
+  std::string toasted_row;
+  builder.Begin(5, 3, &toasted_row, /*reserve_toast_meta=*/true);
+  builder.AppendInt4(42);
+  builder.AppendToastedCell(ptr.Encode());
+  builder.AppendRawBytes("plain");
+  builder.Finish();
+
+  EXPECT_TRUE(RowCodec::HasToastMeta(toasted_row));
+  auto ver_res = RowCodec::ReadSchemaVersion(toasted_row);
+  ASSERT_TRUE(ver_res.ok());
+  EXPECT_EQ(ver_res.value(), 5u);
+
+  // Legacy 4-arg visitor must fail loudly if projecting a toasted column, while
+  // succeeding if only non-toasted columns are projected!
+  const uint32_t non_toast_proj[] = {0, 2};
+  EXPECT_TRUE(RowCodec::DecodeRow(toasted_row, schema, non_toast_proj).ok());
+
+  const uint32_t all_proj[] = {0, 1, 2};
+  EXPECT_FALSE(RowCodec::DecodeRow(toasted_row, schema, all_proj).ok());
+
+  // Extended visitor sees exact `is_toasted` flags.
+  std::vector<bool> toasted_flags;
+  ASSERT_TRUE(RowCodec::ForEachProjectedCellEx(
+                  toasted_row, schema, all_proj,
+                  [&](size_t /*out_c*/, const LogicalType& /*t*/, bool /*null*/,
+                      std::string_view /*cell*/, bool is_toasted) -> Status {
+                    toasted_flags.push_back(is_toasted);
+                    return Status::Ok();
+                  })
+                  .ok());
+  EXPECT_EQ(toasted_flags, (std::vector<bool>{false, true, false}));
+
+  // `ExtractExternalToastPointers` recovers the pointer without catalog schema.
+  std::vector<ExternalToastPointer> extracted;
+  ASSERT_TRUE(
+      ToastCodec::ExtractExternalToastPointers(toasted_row, &extracted).ok());
+  ASSERT_EQ(extracted.size(), 1u);
+  EXPECT_EQ(extracted[0], ptr);
+
+  // Schema evolution (v5 -> v6 with added column 3 defaulting to "def") preserves
+  // toast flags and handles `kAbsentSlot` via `ReadRawCellWithEvolution`.
+  const std::vector<LogicalType> evolved_schema = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::TEXT},
+  };
+  RowVersionLayout v5_layout;
+  v5_layout.schema_version = 5;
+  v5_layout.physical_col_count = 3;
+  v5_layout.logical_to_physical = {
+      {0, LogicalType{TypeId::INT4}, Value::Null(TypeId::INT4)},
+      {1, LogicalType{TypeId::TEXT}, Value::Null(TypeId::TEXT)},
+      {2, LogicalType{TypeId::TEXT}, Value::Null(TypeId::TEXT)},
+      {EvolvedColumnBinding::kAbsentSlot, LogicalType{TypeId::TEXT},
+       Value::MakeText("def")},
+  };
+  auto lookup = [&](uint16_t v) -> const RowVersionLayout* {
+    return (v == 5) ? &v5_layout : nullptr;
+  };
+
+  auto raw_col1 = RowCodec::ReadRawCellWithEvolution(
+      toasted_row, 6, evolved_schema, lookup, 1);
+  ASSERT_TRUE(raw_col1.ok());
+  EXPECT_FALSE(raw_col1.value().is_absent);
+  EXPECT_FALSE(raw_col1.value().is_null);
+  EXPECT_TRUE(raw_col1.value().is_toasted);
+  EXPECT_EQ(raw_col1.value().cell_bytes, ptr.Encode());
+
+  auto raw_col3 = RowCodec::ReadRawCellWithEvolution(
+      toasted_row, 6, evolved_schema, lookup, 3);
+  ASSERT_TRUE(raw_col3.ok());
+  EXPECT_TRUE(raw_col3.value().is_absent);
+
+  // `EncodeRowWithToast` with `PreservedToastCell` preserves column 1 verbatim
+  // with zero `StorageAccess*` calls.
+  const uint32_t col_ids[] = {1, 2, 3, 4};
+  const std::vector<Value> new_vals = {
+      Value::MakeInt4(99),
+      Value::Null(TypeId::TEXT),  // ignored because preserved[1].use_raw = true
+      Value::MakeText("updated"),
+      Value::MakeText("def"),
+  };
+  const std::vector<PreservedToastCell> preserved = {
+      {},
+      PreservedToastCell{/*use_raw=*/true, /*is_null=*/false,
+                         /*is_toasted=*/true, raw_col1.value().cell_bytes},
+      {},
+      {},
+  };
+  auto reencoded = ToastCodec::EncodeRowWithToast(
+      6, 11, col_ids, new_vals, ToastStorageOptions{}, /*storage=*/nullptr,
+      preserved);
+  ASSERT_TRUE(reencoded.ok()) << reencoded.status().message();
+  EXPECT_TRUE(reencoded.value().new_blobs.empty());
+  EXPECT_TRUE(RowCodec::HasToastMeta(reencoded.value().encoded_row));
+
+  std::vector<ExternalToastPointer> reextracted;
+  ASSERT_TRUE(ToastCodec::ExtractExternalToastPointers(
+                  reencoded.value().encoded_row, &reextracted)
+                  .ok());
+  ASSERT_EQ(reextracted.size(), 1u);
+  EXPECT_EQ(reextracted[0], ptr);
+}
+
+// =============================================================================
+// 4. RocksEngine `cf_blob` UDT, AppendFrom, BlobId Lease, Pre-Stage-5 & GC
+// =============================================================================
+
+TEST(ToastStorageTest, RocksEngineCfBlobUdtMultiGetAndAppendFrom) {
+  ScopedDir tmp("rocksql_toast_cfblob");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  ASSERT_NE(RocksEngineTestAccess::CfBlob(engine.get()), nullptr);
+
+  const std::string k1 = KeyCodec::EncodeBlobKey(1, 2, 10);
+  const std::string k2 = KeyCodec::EncodeBlobKey(1, 2, 20);
+  const std::string k3 = KeyCodec::EncodeBlobKey(1, 3, 30);
+  const std::string payload1 = MakeIncompressibleBytes(8192, 1);
+  const std::string payload2 = MakeIncompressibleBytes(8192, 2);
+  const std::string payload3 = MakeIncompressibleBytes(8192, 3);
+
+  // Verify `StorageWriteBatch::AppendFrom` preserves UDT timestamps on cf_blob.
+  StorageWriteBatch src_batch = engine->NewWriteBatch();
+  src_batch.PutUdt(k1, 100, payload1);
+  src_batch.PutUdt(k2, 100, payload2);
+
+  StorageWriteBatch dst_batch = engine->NewWriteBatch();
+  dst_batch.PutUdt(k3, 100, payload3);
+  ASSERT_TRUE(dst_batch.AppendFrom(src_batch).ok());
+  ASSERT_TRUE(engine->WriteBatch(&dst_batch, /*sync_wal=*/false).ok());
+
+  // Delete k2 at ts=200.
+  StorageWriteBatch del_batch = engine->NewWriteBatch();
+  del_batch.DeleteUdt(k2, 200);
+  ASSERT_TRUE(engine->WriteBatch(&del_batch, /*sync_wal=*/false).ok());
+
+  // Snapshot at ts=150 sees all three blobs.
+  auto g1 = engine->GetBlobAtTimestamp(k1, 150);
+  ASSERT_TRUE(g1.ok());
+  ASSERT_TRUE(g1.value().has_value());
+  EXPECT_EQ(*g1.value(), payload1);
+
+  auto g2_old = engine->GetBlobAtTimestamp(k2, 150);
+  ASSERT_TRUE(g2_old.ok());
+  ASSERT_TRUE(g2_old.value().has_value());
+  EXPECT_EQ(*g2_old.value(), payload2);
+
+  // Snapshot at ts=250 sees k2 tombstoned while k1 and k3 remain visible.
+  // Verify unsorted + duplicate MultiGet preserves 1:1 positional order.
+  const std::vector<std::string_view> query_keys = {k3, k1, k2, k1};
+  auto mg_res = engine->MultiGetBlobsAtTimestamp(query_keys, 250);
+  ASSERT_TRUE(mg_res.ok()) << mg_res.status().message();
+  ASSERT_EQ(mg_res.value().size(), 4u);
+  ASSERT_TRUE(mg_res.value()[0].has_value());
+  EXPECT_EQ(*mg_res.value()[0], payload3);
+  ASSERT_TRUE(mg_res.value()[1].has_value());
+  EXPECT_EQ(*mg_res.value()[1], payload1);
+  EXPECT_FALSE(mg_res.value()[2].has_value());
+  ASSERT_TRUE(mg_res.value()[3].has_value());
+  EXPECT_EQ(*mg_res.value()[3], payload1);
+
+  // `SnapshotToastResolver` delegates cleanly.
+  SnapshotToastResolver resolver(engine.get(), 150);
+  auto snap_g2 = resolver.GetBlob(k2);
+  ASSERT_TRUE(snap_g2.ok());
+  ASSERT_TRUE(snap_g2.value().has_value());
+  EXPECT_EQ(*snap_g2.value(), payload2);
+}
+
+TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
+  ScopedDir tmp("rocksql_toast_lease");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+
+  uint64_t max_before_restart = 0;
+  {
+    auto engine_res = RocksEngine::Open(tmp.dir, opts);
+    ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+    auto engine = std::move(engine_res).value();
+
+    // 4 threads x 20,000 IDs = 80,000 IDs (> 65,536 stride, exercising slow
+    // lease refill concurrently with fast-path CAS!).
+    constexpr size_t kThreads = 4;
+    constexpr size_t kPerThread = 20000;
+    std::vector<std::vector<uint64_t>> thread_ids(kThreads);
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (size_t t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        thread_ids[t].reserve(kPerThread);
+        for (size_t i = 0; i < kPerThread; ++i) {
+          auto id_res = engine->AllocateBlobId();
+          ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+          thread_ids[t].push_back(id_res.value());
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+
+    std::unordered_set<uint64_t> unique_ids;
+    unique_ids.reserve(kThreads * kPerThread);
+    for (const auto& ids : thread_ids) {
+      for (uint64_t id : ids) {
+        EXPECT_TRUE(unique_ids.insert(id).second)
+            << "Duplicate blob_id allocated: " << id;
+        max_before_restart = std::max(max_before_restart, id);
+      }
+    }
+    EXPECT_EQ(unique_ids.size(), kThreads * kPerThread);
+  }
+
+  // Reopen simulating crash recovery: new IDs MUST be strictly greater than
+  // every pre-restart ID (jumping to the persisted lease ceiling).
+  {
+    auto engine_res = RocksEngine::Open(tmp.dir, opts);
+    ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+    auto engine = std::move(engine_res).value();
+
+    auto id_res = engine->AllocateBlobId();
+    ASSERT_TRUE(id_res.ok());
+    EXPECT_GT(id_res.value(), max_before_restart);
+  }
+}
+
+TEST(ToastStorageTest, PreStage5DatabaseAutoCreatesCfBlobAndHarmonizesTsLow) {
+  ScopedDir tmp("rocksql_toast_prestage5");
+
+  // Create a pre-Stage-5 DB containing ONLY default, cf_meta, cf_data,
+  // cf_index, cf_sys and advance `full_history_ts_low` to 500 on the 3 old UDT
+  // CFs before closing.
+  {
+    rocksdb::DBOptions db_opts;
+    db_opts.create_if_missing = true;
+    db_opts.create_missing_column_families = true;
+
+    rocksdb::ColumnFamilyOptions udt_opts;
+    udt_opts.comparator = rocksdb::BytewiseComparatorWithU64Ts();
+    udt_opts.persist_user_defined_timestamps = true;
+
+    rocksdb::ColumnFamilyOptions plain_opts;
+    const std::vector<rocksdb::ColumnFamilyDescriptor> old_cfs = {
+        {rocksdb::kDefaultColumnFamilyName, plain_opts},
+        {RocksEngine::kCfMetaName, udt_opts},
+        {RocksEngine::kCfDataName, udt_opts},
+        {RocksEngine::kCfIndexName, udt_opts},
+        {RocksEngine::kCfSysName, plain_opts},
+    };
+
+    std::vector<rocksdb::ColumnFamilyHandle*> handles;
+    std::unique_ptr<rocksdb::DB> db;
+    ASSERT_TRUE(
+        rocksdb::DB::Open(db_opts, tmp.dir, old_cfs, &handles, &db).ok());
+
+    std::string ts_buf;
+    rocksdb::EncodeU64Ts(500u, &ts_buf);
+    ASSERT_TRUE(db->IncreaseFullHistoryTsLow(handles[1], ts_buf).ok());
+    ASSERT_TRUE(db->IncreaseFullHistoryTsLow(handles[2], ts_buf).ok());
+    ASSERT_TRUE(db->IncreaseFullHistoryTsLow(handles[3], ts_buf).ok());
+
+    for (auto* h : handles) {
+      db->DestroyColumnFamilyHandle(h);
+    }
+    ASSERT_TRUE(db->Close().ok());
+  }
+
+  // Reopen with Stage 5 `RocksEngine::Open` -> auto-creates `cf_blob` and
+  // harmonizes `cf_blob`'s `full_history_ts_low` up to 500.
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  EXPECT_EQ(engine->FullHistoryTsLow(), 500u);
+  auto blob_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+      engine.get(), RocksEngine::kCfBlobName);
+  ASSERT_TRUE(blob_low.ok());
+  EXPECT_EQ(blob_low.value(), 500u);
+}
+
+TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
+  ScopedDir tmp("rocksql_toast_blob_gc");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  opts.blob_file_size_bytes = 256u * 1024u;  // 256 KiB blob files for test GC
+
+  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  // Write 1.5 MiB of incompressible blobs across 30 keys -> flushed to multiple
+  // `.blob` files on disk.
+  std::vector<std::string> keys;
+  keys.reserve(30);
+  {
+    StorageWriteBatch batch = engine->NewWriteBatch();
+    for (uint64_t i = 1; i <= 30; ++i) {
+      std::string k = KeyCodec::EncodeBlobKey(9, 2, i);
+      batch.PutUdt(k, 10, MakeIncompressibleBytes(50u * 1024u, 1000 + i));
+      keys.push_back(std::move(k));
+    }
+    ASSERT_TRUE(engine->WriteBatch(&batch, /*sync_wal=*/false).ok());
+  }
+
+  // Flush `cf_blob` so Integrated BlobDB writes `.blob` files to disk.
+  ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                  ->Flush(rocksdb::FlushOptions(),
+                          RocksEngineTestAccess::CfBlob(engine.get()))
+                  .ok());
+  const size_t blob_files_before = CountBlobFiles(tmp.dir);
+  EXPECT_GT(blob_files_before, 0u);
+
+  // Tombstone all blobs via DeleteRangeUdt at ts=20, flush, advance ts_low to
+  // 30, and run `CompactData` (which sets kForce BlobDB GC).
+  {
+    const std::string col_pref = KeyCodec::EncodeBlobColumnPrefix(9, 2);
+    const std::string col_end = KeyCodec::PrefixUpperBound(col_pref);
+    StorageWriteBatch del_batch = engine->NewWriteBatch();
+    del_batch.DeleteRangeUdt(col_pref, col_end, 20);
+    ASSERT_TRUE(engine->WriteBatch(&del_batch, /*sync_wal=*/false).ok());
+  }
+
+  ASSERT_TRUE(engine->AdvanceFullHistoryTsLow(30).ok());
+  ASSERT_TRUE(engine->CompactData().ok());
+
+  EXPECT_EQ(CountBlobFiles(tmp.dir), 0u);
+
+  // Confirm blobs are physically gone at ts=30.
+  auto check = engine->GetBlobAtTimestamp(keys[0], 30);
+  ASSERT_TRUE(check.ok());
+  EXPECT_FALSE(check.value().has_value());
+}
+
+}  // namespace
+}  // namespace rocksql

@@ -223,6 +223,7 @@ add_library(rocksql_storage STATIC
   src/storage/storage_perf.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+  src/storage/toast_codec.cpp
   src/storage/scan_predicate.cpp
   # txn
   src/txn/change_stream.cpp
@@ -279,6 +280,8 @@ target_link_libraries(rocksql_storage
   PRIVATE
     RocksDB::rocksdb
     protobuf::libprotobuf
+    lz4::lz4
+    zstd::libzstd
 )
 
 # 3. `rocksql_core`: Shared SQL runtime foundation — self-contained built-in
@@ -664,6 +667,7 @@ if(BUILD_TESTING)
     tests/unit/jsonpath_test.cpp
     tests/unit/sql_json_test.cpp
     tests/unit/index_metadata_codec_test.cpp
+    tests/unit/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE

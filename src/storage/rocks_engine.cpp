@@ -42,6 +42,7 @@
 #include <rocksdb/table.h>
 #include <rocksdb/write_buffer_manager.h>
 
+#include "common/base/binary_codec.hpp"
 #include "common/base/config.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
@@ -346,6 +347,13 @@ rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfSys(
                                                          : nullptr;
 }
 
+rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfBlob(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->cf_blob
+             : nullptr;
+}
+
 std::shared_ptr<rocksdb::Cache> RocksEngineTestAccess::BlockCache(
     const RocksEngine* engine) noexcept {
   return (engine != nullptr && engine->impl_ != nullptr)
@@ -408,6 +416,9 @@ Status RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow(
   } else if (cf_name == RocksEngine::kCfMetaName) {
     cf = engine->impl_->cf_meta;
     tracked_cf_low = &engine->meta_ts_low_;
+  } else if (cf_name == RocksEngine::kCfBlobName) {
+    cf = engine->impl_->cf_blob;
+    tracked_cf_low = &engine->blob_ts_low_;
   } else {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -449,6 +460,8 @@ Result<uint64_t> RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
     cf = engine->impl_->cf_index;
   } else if (cf_name == RocksEngine::kCfMetaName) {
     cf = engine->impl_->cf_meta;
+  } else if (cf_name == RocksEngine::kCfBlobName) {
+    cf = engine->impl_->cf_blob;
   } else {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -481,7 +494,8 @@ RocksEngine::RocksEngine(std::string data_dir, std::unique_ptr<Impl> impl,
       last_ts_low_(initial_ts_low),
       data_ts_low_(initial_ts_low),
       index_ts_low_(initial_ts_low),
-      meta_ts_low_(initial_ts_low) {}
+      meta_ts_low_(initial_ts_low),
+      blob_ts_low_(initial_ts_low) {}
 
 RocksEngine::~RocksEngine() = default;
 
@@ -710,12 +724,50 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
       rocksdb::NewFixedPrefixTransform(Impl::kIndexPrefixBytes));
   configure_active_table_factory(&cf_index_options, kCfIndexBlockSizeBytes, 14);
 
+  // `cf_blob` (out-of-line TOAST values, `0x04` prefix, Integrated BlobDB):
+  //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
+  //   - 9-byte fixed prefix extractor (`[0x04][storage_id:4B][col_id:4B]`) +
+  //     10-bit Whole-Key Full Bloom Filter + 4 KiB index SST blocks (all-level
+  //     LZ4 for compact BlobDB pointer SSTs).
+  //   - RocksDB Integrated BlobDB (`enable_blob_files = true`,
+  //     `min_blob_size = 1024`, `blob_compression_type = kNoCompression` so
+  //     per-table `ToastCodec` LZ4/ZSTD never double-compresses,
+  //     `blob_cache = nullptr` to keep hot `cf_data` blocks in shared LRU,
+  //     `enable_blob_direct_write = false` as required by UDT).
+  const uint64_t eff_blob_file_size =
+      (opts.blob_file_size_bytes == 0)
+          ? kDefaultBlobFileSizeBytes
+          : std::clamp(opts.blob_file_size_bytes, kMinBlobFileSizeBytes,
+                       kMaxBlobFileSizeBytes);
+
+  rocksdb::ColumnFamilyOptions cf_blob_options;
+  cf_blob_options.comparator = rocksdb::BytewiseComparatorWithU64Ts();
+  cf_blob_options.persist_user_defined_timestamps = true;
+  cf_blob_options.num_levels = 7;
+  cf_blob_options.compression = rocksdb::kLZ4Compression;
+  cf_blob_options.bottommost_compression = rocksdb::kLZ4Compression;
+  cf_blob_options.write_buffer_size = data_index_wbs;
+  cf_blob_options.max_write_buffer_number = 4;
+  cf_blob_options.prefix_extractor.reset(
+      rocksdb::NewFixedPrefixTransform(Impl::kBlobPrefixBytes));
+  configure_active_table_factory(&cf_blob_options, kCfIndexBlockSizeBytes, 10);
+  cf_blob_options.enable_blob_files = true;
+  cf_blob_options.min_blob_size = 1024u;
+  cf_blob_options.blob_file_size = eff_blob_file_size;
+  cf_blob_options.blob_compression_type = rocksdb::kNoCompression;
+  cf_blob_options.blob_cache = nullptr;
+  cf_blob_options.enable_blob_garbage_collection = true;
+  cf_blob_options.blob_garbage_collection_age_cutoff = 0.25;
+  cf_blob_options.blob_garbage_collection_force_threshold = 0.50;
+  cf_blob_options.enable_blob_direct_write = false;
+
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
       {rocksdb::kDefaultColumnFamilyName, cf_default_options},
       {kCfMetaName, cf_meta_options},
       {kCfDataName, cf_data_options},
       {kCfIndexName, cf_index_options},
       {kCfSysName, cf_sys_options},
+      {kCfBlobName, cf_blob_options},
   };
 
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
@@ -750,23 +802,29 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   rocksdb::ColumnFamilyHandle* cf_data = handles[2];
   rocksdb::ColumnFamilyHandle* cf_index = handles[3];
   rocksdb::ColumnFamilyHandle* cf_sys = handles[4];
+  rocksdb::ColumnFamilyHandle* cf_blob = handles[5];
 
-  // Recover MANIFEST-persisted `full_history_ts_low` across all three UDT
-  // column families (`cf_data`, `cf_index`, `cf_meta`) and harmonize any
-  // lagging CF if a prior crash occurred mid-advancement.
+  // Recover MANIFEST-persisted `full_history_ts_low` across all four UDT
+  // column families (`cf_data`, `cf_index`, `cf_meta`, `cf_blob`) and
+  // harmonize any lagging CF (including newly auto-created `cf_blob` on
+  // pre-Stage-5 data directories or after a mid-advancement crash).
   std::string data_ts_low_buf;
   std::string index_ts_low_buf;
   std::string meta_ts_low_buf;
+  std::string blob_ts_low_buf;
   const rocksdb::Status s_data =
       db->GetFullHistoryTsLow(cf_data, &data_ts_low_buf);
   const rocksdb::Status s_index =
       db->GetFullHistoryTsLow(cf_index, &index_ts_low_buf);
   const rocksdb::Status s_meta =
       db->GetFullHistoryTsLow(cf_meta, &meta_ts_low_buf);
-  if (!s_data.ok() || !s_index.ok() || !s_meta.ok()) {
+  const rocksdb::Status s_blob =
+      db->GetFullHistoryTsLow(cf_blob, &blob_ts_low_buf);
+  if (!s_data.ok() || !s_index.ok() || !s_meta.ok() || !s_blob.ok()) {
     cleanup_handles();
     const rocksdb::Status& first_err =
-        !s_data.ok() ? s_data : (!s_index.ok() ? s_index : s_meta);
+        !s_data.ok() ? s_data
+                     : (!s_index.ok() ? s_index : (!s_meta.ok() ? s_meta : s_blob));
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksEngine::Open: GetFullHistoryTsLow failed: " +
                              first_err.ToString());
@@ -775,7 +833,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   auto data_ts_res = DecodeTsLowBuffer(data_ts_low_buf);
   auto index_ts_res = DecodeTsLowBuffer(index_ts_low_buf);
   auto meta_ts_res = DecodeTsLowBuffer(meta_ts_low_buf);
-  if (!data_ts_res.ok() || !index_ts_res.ok() || !meta_ts_res.ok()) {
+  auto blob_ts_res = DecodeTsLowBuffer(blob_ts_low_buf);
+  if (!data_ts_res.ok() || !index_ts_res.ok() || !meta_ts_res.ok() ||
+      !blob_ts_res.ok()) {
     cleanup_handles();
     if (!data_ts_res.ok()) {
       return data_ts_res.status();
@@ -783,14 +843,18 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     if (!index_ts_res.ok()) {
       return index_ts_res.status();
     }
-    return meta_ts_res.status();
+    if (!meta_ts_res.ok()) {
+      return meta_ts_res.status();
+    }
+    return blob_ts_res.status();
   }
 
   const uint64_t data_ts_low = data_ts_res.value();
   const uint64_t index_ts_low = index_ts_res.value();
   const uint64_t meta_ts_low = meta_ts_res.value();
+  const uint64_t blob_ts_low = blob_ts_res.value();
   const uint64_t recovered_ts_low =
-      std::max({data_ts_low, index_ts_low, meta_ts_low});
+      std::max({data_ts_low, index_ts_low, meta_ts_low, blob_ts_low});
 
   auto harmonize_cf = [&](rocksdb::ColumnFamilyHandle* cf, uint64_t cur_low,
                           const char* cf_name) -> Status {
@@ -825,6 +889,58 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     cleanup_handles();
     return st;
   }
+  if (Status st = harmonize_cf(cf_blob, blob_ts_low, kCfBlobName); !st.ok()) {
+    cleanup_handles();
+    return st;
+  }
+
+  // Initialize the crash-safe monotonic `BlobId` lease allocator from `cf_sys`
+  // and durably advance the lease ceiling before returning so any subsequent
+  // `SIGKILL` can never reuse a previously issued `blob_id`.
+  uint64_t blob_lease_base = 1u;
+  {
+    std::string lease_val;
+    const rocksdb::Status lease_get_st = db->Get(
+        rocksdb::ReadOptions(), cf_sys,
+        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                       Impl::kSysBlobIdLeaseKey.size()),
+        &lease_val);
+    if (lease_get_st.ok()) {
+      if (lease_val.size() != sizeof(uint64_t)) {
+        cleanup_handles();
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "RocksEngine::Open: corrupt blob_id:next_lease payload length");
+      }
+      blob_lease_base =
+          std::max<uint64_t>(1u, binary_codec::DecodeU64Le(lease_val.data()));
+    } else if (!lease_get_st.IsNotFound()) {
+      cleanup_handles();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::Open: failed to read blob_id:next_lease: " +
+              lease_get_st.ToString());
+    }
+
+    const uint64_t new_lease_end = blob_lease_base + Impl::kBlobIdLeaseStride;
+    char lease_buf[sizeof(uint64_t)];
+    binary_codec::EncodeU64Le(new_lease_end, lease_buf);
+    rocksdb::WriteOptions lease_wopts;
+    lease_wopts.sync = opts.sync_wal;
+    lease_wopts.disableWAL = false;
+    const rocksdb::Status lease_put_st = db->Put(
+        lease_wopts, cf_sys,
+        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                       Impl::kSysBlobIdLeaseKey.size()),
+        rocksdb::Slice(lease_buf, sizeof(lease_buf)));
+    if (!lease_put_st.ok()) {
+      cleanup_handles();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::Open: failed to persist blob_id:next_lease: " +
+              lease_put_st.ToString());
+    }
+  }
 
   auto impl = std::make_unique<Impl>();
   impl->block_cache = std::move(block_cache);
@@ -836,6 +952,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   impl->cf_data = cf_data;
   impl->cf_index = cf_index;
   impl->cf_sys = cf_sys;
+  impl->cf_blob = cf_blob;
+  impl->sync_wal = opts.sync_wal;
+  impl->next_blob_id.store(blob_lease_base, std::memory_order_relaxed);
+  impl->leased_blob_id_end.store(blob_lease_base + Impl::kBlobIdLeaseStride,
+                                 std::memory_order_release);
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - open_start)
@@ -910,7 +1031,8 @@ RocksStorageStats RocksEngine::GetStorageStats() const noexcept {
       rocksdb::DB::Properties::kNumFilesAtLevelPrefix + "0";
   std::string prop_str;
   for (rocksdb::ColumnFamilyHandle* cf :
-       {impl_->cf_data, impl_->cf_index, impl_->cf_meta, impl_->cf_sys}) {
+       {impl_->cf_data, impl_->cf_index, impl_->cf_meta, impl_->cf_blob,
+        impl_->cf_sys}) {
     if (cf == nullptr) {
       continue;
     }
@@ -1016,6 +1138,18 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
     meta_ts_low_ = ts_low;
   }
 
+  if (ts_low > blob_ts_low_) {
+    const rocksdb::Status s_blob =
+        impl_->db->IncreaseFullHistoryTsLow(impl_->cf_blob, ts_buf);
+    if (!s_blob.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::AdvanceFullHistoryTsLow(cf_blob) failed: " +
+              s_blob.ToString());
+    }
+    blob_ts_low_ = ts_low;
+  }
+
   last_ts_low_.store(ts_low, std::memory_order_release);
   return Status::Ok();
 }
@@ -1035,13 +1169,23 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
   compact_opts.max_subcompactions = 4;
   compact_opts.canceled = canceled;
 
+  // Force BlobDB GC across all blob files during manual `CompactData` so
+  // `VACUUM` reliably reclaims dead `.blob` files even when a DB has < 4 files.
+  rocksdb::CompactRangeOptions blob_compact_opts = compact_opts;
+  blob_compact_opts.blob_garbage_collection_policy =
+      rocksdb::BlobGarbageCollectionPolicy::kForce;
+  blob_compact_opts.blob_garbage_collection_age_cutoff = 1.0;
+
   const std::pair<rocksdb::ColumnFamilyHandle*, const char*> cfs[] = {
       {impl_->cf_data, kCfDataName},
       {impl_->cf_index, kCfIndexName},
       {impl_->cf_meta, kCfMetaName},
+      {impl_->cf_blob, kCfBlobName},
   };
   for (const auto& [cf, cf_name] : cfs) {
-    if (Status st = impl_->CompactCfRange(compact_opts, cf, cf_name, nullptr,
+    const rocksdb::CompactRangeOptions& eff_opts =
+        (cf == impl_->cf_blob) ? blob_compact_opts : compact_opts;
+    if (Status st = impl_->CompactCfRange(eff_opts, cf, cf_name, nullptr,
                                           nullptr, "CompactData", canceled);
         !st.ok()) {
       return st;
@@ -1071,6 +1215,11 @@ Status RocksEngine::CompactKeyRanges(
       rocksdb::BottommostLevelCompaction::kForceOptimized;
   compact_opts.canceled = canceled;
 
+  rocksdb::CompactRangeOptions blob_compact_opts = compact_opts;
+  blob_compact_opts.blob_garbage_collection_policy =
+      rocksdb::BlobGarbageCollectionPolicy::kForce;
+  blob_compact_opts.blob_garbage_collection_age_cutoff = 1.0;
+
   for (const auto& [start, end] : ranges) {
     if (start.empty() && end.empty()) {
       return Status::Error(
@@ -1081,15 +1230,28 @@ Status RocksEngine::CompactKeyRanges(
       continue;
     }
 
-    const std::string_view cf_hint = !start.empty() ? start : end;
-    const auto [cf, cf_name] = impl_->DataCfAndNameForKey(cf_hint);
+    // Route strictly via `start` when non-empty so `EncodeMetaPrefixUpperBound`
+    // (`"\x04"`) passed as an exclusive `end` bound can never misroute a
+    // `cf_meta` range onto `cf_blob`.
+    std::pair<rocksdb::ColumnFamilyHandle*, const char*> cf_and_name;
+    if (!start.empty()) {
+      cf_and_name = impl_->DataCfAndNameForKey(start);
+    } else if (end == KeyCodec::EncodeMetaPrefixUpperBound()) {
+      cf_and_name = {impl_->cf_meta, kCfMetaName};
+    } else {
+      cf_and_name = impl_->DataCfAndNameForKey(end);
+    }
+    const auto [cf, cf_name] = cf_and_name;
+
     const rocksdb::Slice start_slice(start.data(), start.size());
     const rocksdb::Slice end_slice(end.data(), end.size());
     const rocksdb::Slice* begin_ptr = start.empty() ? nullptr : &start_slice;
     const rocksdb::Slice* end_ptr = end.empty() ? nullptr : &end_slice;
+    const rocksdb::CompactRangeOptions& eff_opts =
+        (cf == impl_->cf_blob) ? blob_compact_opts : compact_opts;
 
     if (Status st =
-            impl_->CompactCfRange(compact_opts, cf, cf_name, begin_ptr, end_ptr,
+            impl_->CompactCfRange(eff_opts, cf, cf_name, begin_ptr, end_ptr,
                                   "CompactKeyRanges", canceled);
         !st.ok()) {
       return st;

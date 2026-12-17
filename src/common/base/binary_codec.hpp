@@ -93,6 +93,16 @@ inline void EncodeU32Le(uint32_t v, char* dst) noexcept {
   EncodeU32Le(v, reinterpret_cast<uint8_t*>(dst));
 }
 
+inline void EncodeU64Le(uint64_t v, uint8_t* dst) noexcept {
+  for (unsigned i = 0; i < 8; ++i) {
+    dst[i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+  }
+}
+
+inline void EncodeU64Le(uint64_t v, char* dst) noexcept {
+  EncodeU64Le(v, reinterpret_cast<uint8_t*>(dst));
+}
+
 // -----------------------------------------------------------------------------
 // Raw Pointer Decoders (Caller Guarantees Buffer Length)
 // -----------------------------------------------------------------------------

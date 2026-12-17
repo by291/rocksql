@@ -44,6 +44,9 @@ class RocksEngineTestAccess {
   [[nodiscard]] static rocksdb::ColumnFamilyHandle* CfSys(
       const RocksEngine* engine) noexcept;
 
+  [[nodiscard]] static rocksdb::ColumnFamilyHandle* CfBlob(
+      const RocksEngine* engine) noexcept;
+
   [[nodiscard]] static std::shared_ptr<rocksdb::Cache> BlockCache(
       const RocksEngine* engine) noexcept;
 

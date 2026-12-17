@@ -8,12 +8,25 @@
 // (deletions use native RocksDB UDT `WriteBatch::Delete(cf, key, ts)` so no
 // per-row live/tombstone tag byte is stored):
 //
-//   - Live Table Row (`RowCodec v2`):
-//       `[schema_version: uint16 LE]`
+//   - Live Table Row (`RowCodec v2`, compact small row):
+//       `[schema_version: uint16 LE]` (bit 15 == 0)
 //       `[col_count: uint16 LE]`
 //       `[null_bitmap: ceil(col_count / 8) bytes]` (bit i = 1 iff col i is NULL)
 //       `[col_offsets: col_count * uint32 LE]` (cumulative end offsets into payload)
 //       `[payloads: contiguous raw bytes for non-NULL columns]`
+//
+//   - Live Table Row with TOAST metadata (`RowCodec v2 + TOAST`, bit 15 == 1):
+//       `[schema_version | 0x8000: uint16 LE]`
+//       `[col_count: uint16 LE]`
+//       `[null_bitmap: ceil(col_count / 8) bytes]` (bit i = 1 iff col i is NULL)
+//       `[toast_bitmap: ceil(col_count / 8) bytes]` (bit i = 1 iff col i has a
+//                                                    TOAST cell header)
+//       `[col_offsets: col_count * uint32 LE]`
+//       `[payloads: contiguous raw or TOAST-encoded bytes]`
+//
+// Rows with zero TOAST-encoded cells omit `toast_bitmap` and clear bit 15,
+// guaranteeing 0-byte overhead and full backward compatibility with pre-Stage-5
+// rows.
 //
 // Using cumulative end offsets relative to the start of the payload section
 // allows O(1) random access `[start_i, end_i)` for every column, so `SeqScan`
@@ -77,8 +90,34 @@ class RowCodec {
  public:
   static constexpr size_t kHeaderFixedBytes = 4;  // ver(2) + col_count(2)
 
+  // Bit 15 of the 2-byte `schema_version` header word indicates whether a
+  // `toast_bitmap` immediately follows `null_bitmap`. Bits 0..14 hold the
+  // schema version (`0 .. 32,767`).
+  static constexpr uint16_t kMaxSchemaVersion = 0x7FFFu;
+  static constexpr uint16_t kSchemaVersionMask = 0x7FFFu;
+  static constexpr uint16_t kRowFlagHasToastMeta = 0x8000u;
+
+  // Lightweight zero-copy inspection result returned by
+  // `ReadRawCellWithEvolution` for single-column raw/NULL/TOAST access (used
+  // by zero-amplification `UPDATE` pointer passthrough and `NOT NULL` checks).
+  struct RawCellView {
+    bool is_absent = false;
+    bool is_null = false;
+    bool is_toasted = false;
+    std::string_view cell_bytes;
+  };
+
+  // Returns true iff `raw_val` carries a valid header with `kRowFlagHasToastMeta`
+  // (bit 15) set. Runs in O(1) without touching the column directory.
+  [[nodiscard]] static bool HasToastMeta(std::string_view raw_val) noexcept {
+    return raw_val.size() >= kHeaderFixedBytes &&
+           (binary_codec::DecodeU16Le(raw_val.data()) & kRowFlagHasToastMeta) !=
+               0;
+  }
+
   // Serializes a live row with its schema version, null bitmap, O(1) column
-  // end-offsets, and contiguous non-NULL payloads.
+  // end-offsets, and contiguous non-NULL payloads (always compact v2 layout
+  // with bit 15 == 0).
   [[nodiscard]] static std::string EncodeLiveRow(uint16_t schema_version,
                                                  std::span<const Value> cols);
 
@@ -88,13 +127,17 @@ class RowCodec {
   // `execution/` (`DataChunk` / `Vector`).
   //
   // Usage contract:
-  //   1. Call `Begin(schema_version, col_count, &out)`.
+  //   1. Call `Begin(schema_version, col_count, &out, reserve_toast_meta)`.
   //   2. Invoke exactly `col_count` `Append*()` methods in column order
   //      `0 .. col_count - 1`.
-  //   3. Call `Finish()`.
+  //   3. Call `Finish()`. If `reserve_toast_meta == true` and zero cells were
+  //      appended via `AppendToastedCell`, `Finish()` compacts out the unused
+  //      `toast_bitmap` and clears bit 15 so small rows always persist in
+  //      compact v2 layout.
   class LiveRowBuilder {
    public:
-    void Begin(uint16_t schema_version, uint16_t col_count, std::string* out);
+    void Begin(uint16_t schema_version, uint16_t col_count, std::string* out,
+               bool reserve_toast_meta = false);
     void AppendNull();
     void AppendBool(bool v);
     void AppendInt4(int32_t v);
@@ -111,6 +154,15 @@ class RowCodec {
     // without allocating or copying into a temporary `Value`.
     void AppendRawBytes(std::string_view bytes);
 
+    // Appends a TOAST-encoded cell (`INLINE_COMPRESSED` or 28-byte
+    // `EXTERNAL_POINTER`), setting bit `cur_col_` in `toast_bitmap`.
+    // Precondition: `Begin(..., /*reserve_toast_meta=*/true)` was called.
+    void AppendToastedCell(std::string_view toast_bytes);
+
+    // Appends any non-NULL `Value` using standard `RowCodec` inline cell
+    // encoding (or `AppendNull()` if `val.IsNull()`).
+    void AppendValue(const Value& val);
+
     // Appends a non-NULL composite `ARRAY` or `STRUCT` value via
     // `EncodeCompositeCell`.
     void AppendCompositeValue(const Value& val);
@@ -120,34 +172,35 @@ class RowCodec {
     void RecordColumnEndOffset() noexcept;
 
     std::string* out_ = nullptr;
+    size_t bitmap_bytes_ = 0;
+    size_t toast_bitmap_pos_ = 0;
     size_t offsets_pos_ = 0;
     size_t header_size_ = 0;
     uint16_t col_count_ = 0;
     uint16_t cur_col_ = 0;
+    bool reserve_toast_meta_ = false;
+    bool any_toasted_ = false;
   };
 
-  // Reads the 2-byte `schema_version` from a live row header after validating
-  // minimum header length (`kHeaderFixedBytes == 4`).
+  // Reads the masked 15-bit `schema_version` (`& kSchemaVersionMask`) from a
+  // live row header after validating minimum header length (`4` bytes).
   [[nodiscard]] static Result<uint16_t> ReadSchemaVersion(
       std::string_view raw_val);
 
   // Decodes only the columns listed in `projected_col_indices` (in the order
-  // requested) from a live row payload matching `schema`.
+  // requested) from a compact (non-TOAST) live row payload matching `schema`.
   [[nodiscard]] static Result<std::vector<Value>> DecodeRow(
       std::string_view raw_val, std::span<const LogicalType> schema,
       std::span<const uint32_t> projected_col_indices);
 
-  // Zero-allocation visitor decoding projected columns from a live row payload
-  // without boxing `Value`s or allocating `std::vector<Value>` / `std::string`.
-  // Validates the row header (`schema_version`, `col_count == schema.size()`,
-  // directory bounds, and monotonic per-column `[start_off, end_off]` spans)
-  // identically to `DecodeRow`, then invokes:
+  // Extended zero-allocation visitor decoding projected columns from a live
+  // row payload (with or without `toast_bitmap`), invoking:
   //   `Status on_cell(size_t out_col_idx, LogicalType col_type,
-  //                   bool is_null, std::string_view cell_bytes)`
-  // for each column in `projected_col_indices`. Keeps `storage/` completely
-  // decoupled from `execution/` (`DataChunk` / `Vector`).
+  //                   bool is_null, std::string_view cell_bytes,
+  //                   bool is_toasted)`
+  // for each column in `projected_col_indices`.
   template <typename CellFn>
-  [[nodiscard]] static Status ForEachProjectedCell(
+  [[nodiscard]] static Status ForEachProjectedCellEx(
       std::string_view raw_val, std::span<const LogicalType> schema,
       std::span<const uint32_t> projected_col_indices, CellFn&& on_cell) {
     if (raw_val.size() < kHeaderFixedBytes) {
@@ -155,6 +208,8 @@ class RowCodec {
                            "RowCodec::DecodeRow: truncated row header");
     }
 
+    const uint16_t raw_header = binary_codec::DecodeU16Le(raw_val.data());
+    const bool has_toast = (raw_header & kRowFlagHasToastMeta) != 0;
     const uint16_t col_count = binary_codec::DecodeU16Le(raw_val.data() + 2);
     if (col_count != schema.size()) {
       return Status::Error(
@@ -163,7 +218,9 @@ class RowCodec {
     }
 
     const size_t bitmap_bytes = (static_cast<size_t>(col_count) + 7u) / 8u;
-    const size_t offsets_pos = kHeaderFixedBytes + bitmap_bytes;
+    const size_t toast_bitmap_pos = kHeaderFixedBytes + bitmap_bytes;
+    const size_t offsets_pos =
+        kHeaderFixedBytes + (has_toast ? 2u * bitmap_bytes : bitmap_bytes);
     const size_t header_size =
         offsets_pos + static_cast<size_t>(col_count) * 4u;
     if (raw_val.size() < header_size) {
@@ -184,7 +241,8 @@ class RowCodec {
       const uint8_t bitmap_byte =
           static_cast<uint8_t>(raw_val[kHeaderFixedBytes + (col_idx / 8u)]);
       if ((bitmap_byte & (1u << (col_idx % 8u))) != 0) {
-        if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/true, {});
+        if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/true, {},
+                                /*is_toasted=*/false);
             !st.ok()) {
           return st;
         }
@@ -203,9 +261,14 @@ class RowCodec {
                              "RowCodec::DecodeRow: corrupt column offsets");
       }
 
+      const bool is_toasted =
+          has_toast && ((static_cast<uint8_t>(
+                             raw_val[toast_bitmap_pos + (col_idx / 8u)]) &
+                         (1u << (col_idx % 8u))) != 0);
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
-      if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/false, cell);
+      if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/false, cell,
+                              is_toasted);
           !st.ok()) {
         return st;
       }
@@ -214,21 +277,36 @@ class RowCodec {
     return Status::Ok();
   }
 
-  // Zero-allocation schema-evolution visitor decoding projected current-schema
-  // columns from a live row written at any historical `schema_version`.
+  // Backward-compatible 4-argument visitor for callers that do not handle
+  // TOAST cells. Fails loudly with `INTERNAL_ERROR` if a projected cell is
+  // TOAST-encoded rather than silently misinterpreting TOAST bytes.
+  template <typename CellFn>
+  [[nodiscard]] static Status ForEachProjectedCell(
+      std::string_view raw_val, std::span<const LogicalType> schema,
+      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell) {
+    return ForEachProjectedCellEx(
+        raw_val, schema, projected_col_indices,
+        [&on_cell](size_t out_c, const LogicalType& col_type, bool is_null,
+                   std::string_view cell, bool is_toasted) -> Status {
+          if (is_toasted) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "RowCodec::ForEachProjectedCell: encountered TOAST-encoded "
+                "cell without TOAST-aware visitor");
+          }
+          return on_cell(out_c, col_type, is_null, cell);
+        });
+  }
+
+  // Extended zero-allocation schema-evolution visitor decoding projected
+  // current-schema columns from a live row written at any historical
+  // `schema_version` (with or without `toast_bitmap`).
   //
-  // Fast path: when `row_version == current_schema_version`, delegates directly
-  // to `ForEachProjectedCell` without invoking `version_lookup_fn`.
-  //
-  // Historical path: queries `const RowVersionLayout* version_lookup_fn(uint16_t)`,
-  // validates `physical_col_count == row_col_count`, invokes:
-  //   - `Status on_default_value(size_t out_col_idx, const Value& default_val)`
-  //     when a projected column was added after `row_version`, or
-  //   - `Status on_cell(size_t out_col_idx, LogicalType col_type,
-  //                     bool is_null, std::string_view cell_bytes)`
-  //     for columns physically present in the historical row.
+  // Masks `kSchemaVersionMask` before comparing `row_version` against
+  // `current_schema_version` so toasted current-version rows stay on the fast
+  // path without touching `version_lookup_fn`.
   template <typename VersionLookupFn, typename CellFn, typename DefaultFn>
-  [[nodiscard]] static Status ForEachProjectedCellWithEvolution(
+  [[nodiscard]] static Status ForEachProjectedCellWithEvolutionEx(
       std::string_view raw_val, uint16_t current_schema_version,
       std::span<const LogicalType> current_schema,
       VersionLookupFn&& version_lookup_fn,
@@ -240,11 +318,13 @@ class RowCodec {
           "RowCodec::DecodeRowWithEvolution: truncated row header");
     }
 
-    const uint16_t row_version = binary_codec::DecodeU16Le(raw_val.data());
+    const uint16_t raw_header = binary_codec::DecodeU16Le(raw_val.data());
+    const uint16_t row_version = raw_header & kSchemaVersionMask;
+    const bool has_toast = (raw_header & kRowFlagHasToastMeta) != 0;
     if (row_version == current_schema_version) {
-      return ForEachProjectedCell(raw_val, current_schema,
-                                  projected_col_indices,
-                                  std::forward<CellFn>(on_cell));
+      return ForEachProjectedCellEx(raw_val, current_schema,
+                                    projected_col_indices,
+                                    std::forward<CellFn>(on_cell));
     }
 
     const RowVersionLayout* layout = version_lookup_fn(row_version);
@@ -281,7 +361,9 @@ class RowCodec {
     }
 
     const size_t bitmap_bytes = (static_cast<size_t>(row_col_count) + 7u) / 8u;
-    const size_t offsets_pos = kHeaderFixedBytes + bitmap_bytes;
+    const size_t toast_bitmap_pos = kHeaderFixedBytes + bitmap_bytes;
+    const size_t offsets_pos =
+        kHeaderFixedBytes + (has_toast ? 2u * bitmap_bytes : bitmap_bytes);
     const size_t header_size =
         offsets_pos + static_cast<size_t>(row_col_count) * 4u;
     if (raw_val.size() < header_size) {
@@ -335,7 +417,8 @@ class RowCodec {
       const uint8_t bitmap_byte =
           static_cast<uint8_t>(raw_val[kHeaderFixedBytes + (phys_idx / 8u)]);
       if ((bitmap_byte & (1u << (phys_idx % 8u))) != 0) {
-        if (Status st = on_cell(out_c, binding.type, /*is_null=*/true, {});
+        if (Status st = on_cell(out_c, binding.type, /*is_null=*/true, {},
+                                /*is_toasted=*/false);
             !st.ok()) {
           return st;
         }
@@ -355,15 +438,81 @@ class RowCodec {
             "RowCodec::DecodeRowWithEvolution: corrupt column offsets");
       }
 
+      const bool is_toasted =
+          has_toast && ((static_cast<uint8_t>(
+                             raw_val[toast_bitmap_pos + (phys_idx / 8u)]) &
+                         (1u << (phys_idx % 8u))) != 0);
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
-      if (Status st = on_cell(out_c, binding.type, /*is_null=*/false, cell);
+      if (Status st = on_cell(out_c, binding.type, /*is_null=*/false, cell,
+                              is_toasted);
           !st.ok()) {
         return st;
       }
     }
 
     return Status::Ok();
+  }
+
+  // Backward-compatible 4-argument schema-evolution visitor. Fails loudly on
+  // TOAST-encoded cells so non-TOAST callers never corrupt TOAST payloads.
+  template <typename VersionLookupFn, typename CellFn, typename DefaultFn>
+  [[nodiscard]] static Status ForEachProjectedCellWithEvolution(
+      std::string_view raw_val, uint16_t current_schema_version,
+      std::span<const LogicalType> current_schema,
+      VersionLookupFn&& version_lookup_fn,
+      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell,
+      DefaultFn&& on_default_value) {
+    return ForEachProjectedCellWithEvolutionEx(
+        raw_val, current_schema_version, current_schema,
+        std::forward<VersionLookupFn>(version_lookup_fn), projected_col_indices,
+        [&on_cell](size_t out_c, const LogicalType& col_type, bool is_null,
+                   std::string_view cell, bool is_toasted) -> Status {
+          if (is_toasted) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "RowCodec::ForEachProjectedCellWithEvolution: encountered "
+                "TOAST-encoded cell without TOAST-aware visitor");
+          }
+          return on_cell(out_c, col_type, is_null, cell);
+        },
+        std::forward<DefaultFn>(on_default_value));
+  }
+
+  // Inspects a single logical column inside `raw_val` (handling schema
+  // evolution) in O(1) without detoasting or allocating. Returns whether the
+  // column was absent in the historical row (`kAbsentSlot`), NULL, TOASTed,
+  // and its exact raw cell byte slice inside `raw_val`.
+  template <typename VersionLookupFn>
+  [[nodiscard]] static Result<RawCellView> ReadRawCellWithEvolution(
+      std::string_view raw_val, uint16_t current_schema_version,
+      std::span<const LogicalType> current_schema,
+      VersionLookupFn&& version_lookup_fn, uint32_t logical_col_idx) {
+    RawCellView view;
+    const uint32_t col_arr[1] = {logical_col_idx};
+    const Status st = ForEachProjectedCellWithEvolutionEx(
+        raw_val, current_schema_version, current_schema,
+        std::forward<VersionLookupFn>(version_lookup_fn),
+        std::span<const uint32_t>(col_arr, 1),
+        [&view](size_t /*out_c*/, const LogicalType& /*col_type*/, bool is_null,
+                std::string_view cell, bool is_toasted) -> Status {
+          view.is_absent = false;
+          view.is_null = is_null;
+          view.is_toasted = is_toasted;
+          view.cell_bytes = cell;
+          return Status::Ok();
+        },
+        [&view](size_t /*out_c*/, const Value& /*default_val*/) -> Status {
+          view.is_absent = true;
+          view.is_null = false;
+          view.is_toasted = false;
+          view.cell_bytes = {};
+          return Status::Ok();
+        });
+    if (!st.ok()) {
+      return st;
+    }
+    return view;
   }
 
   // Materializing convenience wrapper around

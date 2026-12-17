@@ -30,6 +30,7 @@
 #include <rocksdb/utilities/types_util.h>
 #include <rocksdb/write_batch.h>
 
+#include "common/base/binary_codec.hpp"
 #include "common/obs/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_internal.hpp"
@@ -191,7 +192,7 @@ Status StorageWriteBatch::AppendFrom(const StorageWriteBatch& other) {
     [[nodiscard]] bool IsUdtCf(
         const rocksdb::ColumnFamilyHandle* cf) const noexcept {
       return cf == engine_impl_->cf_data || cf == engine_impl_->cf_index ||
-             cf == engine_impl_->cf_meta;
+             cf == engine_impl_->cf_meta || cf == engine_impl_->cf_blob;
     }
 
     const RocksEngine::Impl* engine_impl_;
@@ -1145,6 +1146,154 @@ std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
   return std::make_unique<RocksStorageIterator>(
       impl_->db.get(), cf, impl_->PrefixLenForCf(cf), read_ts, start_key,
       end_key, scan_opts, direction);
+}
+
+// =============================================================================
+// Out-of-Line TOAST Blob ID Lease Allocator & Snapshot Reads (`cf_blob`)
+// =============================================================================
+
+Result<uint64_t> RocksEngine::AllocateBlobId() {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_sys == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::AllocateBlobId called on uninitialized engine");
+  }
+
+  for (;;) {
+    uint64_t cur = impl_->next_blob_id.load(std::memory_order_relaxed);
+    uint64_t end = impl_->leased_blob_id_end.load(std::memory_order_acquire);
+    while (cur < end) {
+      if (impl_->next_blob_id.compare_exchange_weak(
+              cur, cur + 1u, std::memory_order_relaxed,
+              std::memory_order_relaxed)) {
+        return cur;
+      }
+    }
+
+    // Slow path (once per `kBlobIdLeaseStride` allocations): durably extend the
+    // lease ceiling in `cf_sys`, publish it with release ordering, then retry
+    // the outer CAS loop so concurrent fast/slow threads never collide on IDs.
+    std::lock_guard<std::mutex> lock(impl_->blob_id_lease_mu);
+    end = impl_->leased_blob_id_end.load(std::memory_order_relaxed);
+    if (impl_->next_blob_id.load(std::memory_order_relaxed) < end) {
+      continue;
+    }
+
+    const uint64_t new_end = end + Impl::kBlobIdLeaseStride;
+    char lease_buf[sizeof(uint64_t)];
+    binary_codec::EncodeU64Le(new_end, lease_buf);
+
+    rocksdb::WriteOptions write_opts;
+    write_opts.sync = impl_->sync_wal;
+    write_opts.disableWAL = false;
+    const rocksdb::Status st = impl_->db->Put(
+        write_opts, impl_->cf_sys,
+        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                       Impl::kSysBlobIdLeaseKey.size()),
+        rocksdb::Slice(lease_buf, sizeof(lease_buf)));
+    if (!st.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::AllocateBlobId: failed to persist blob lease: " +
+              st.ToString());
+    }
+
+    impl_->leased_blob_id_end.store(new_end, std::memory_order_release);
+  }
+}
+
+Result<std::optional<std::string>> RocksEngine::GetBlobAtTimestamp(
+    std::string_view blob_key, uint64_t read_ts,
+    ScanReadOptions scan_opts) const {
+  if (!KeyCodec::IsBlobKey(blob_key)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::GetBlobAtTimestamp: key does not have 0x04 blob prefix");
+  }
+
+  std::string val;
+  auto found_res =
+      GetAtTimestamp(blob_key, read_ts, &val, /*commit_ts_out=*/nullptr,
+                     scan_opts);
+  if (!found_res.ok()) {
+    return found_res.status();
+  }
+  if (!found_res.value()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  return std::optional<std::string>{std::move(val)};
+}
+
+Result<std::vector<std::optional<std::string>>>
+RocksEngine::MultiGetBlobsAtTimestamp(
+    std::span<const std::string_view> blob_keys, uint64_t read_ts,
+    ScanReadOptions scan_opts) const {
+  const size_t n = blob_keys.size();
+  std::vector<std::optional<std::string>> result(n);
+  if (n == 0) {
+    return result;
+  }
+
+  struct IndexedKey {
+    std::string_view key;
+    size_t orig_idx = 0;
+  };
+  std::vector<IndexedKey> sorted;
+  sorted.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (!KeyCodec::IsBlobKey(blob_keys[i])) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::MultiGetBlobsAtTimestamp: key does not have 0x04 blob "
+          "prefix");
+    }
+    sorted.push_back(IndexedKey{blob_keys[i], i});
+  }
+
+  std::sort(sorted.begin(), sorted.end(),
+            [](const IndexedKey& a, const IndexedKey& b) {
+              return a.key < b.key;
+            });
+
+  // Deduplicate sorted keys before invoking native `DB::MultiGet(...,
+  // sorted_input=true)` so repeated references to the same blob issue a single
+  // storage read.
+  std::vector<std::string_view> unique_keys;
+  unique_keys.reserve(n);
+  std::vector<size_t> unique_idx_for_sorted(n, 0u);
+  for (size_t i = 0; i < n; ++i) {
+    if (i == 0 || sorted[i].key != sorted[i - 1].key) {
+      unique_keys.push_back(sorted[i].key);
+    }
+    unique_idx_for_sorted[i] = unique_keys.size() - 1u;
+  }
+
+  std::vector<std::optional<std::string>> unique_vals;
+  if (Status st = MultiGetAtTimestamp(unique_keys, read_ts, &unique_vals,
+                                      /*commit_ts_out=*/nullptr,
+                                      /*found_out=*/nullptr, scan_opts);
+      !st.ok()) {
+    return st;
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    const size_t u_idx = unique_idx_for_sorted[i];
+    if (!unique_vals[u_idx].has_value()) {
+      continue;
+    }
+
+    // Move when this is the last consumer of `unique_vals[u_idx]`; copy when
+    // another duplicate slot still references the same deduplicated entry.
+    const bool is_last_consumer =
+        (i + 1u == n) || (unique_idx_for_sorted[i + 1u] != u_idx);
+    if (is_last_consumer) {
+      result[sorted[i].orig_idx] = std::move(unique_vals[u_idx]);
+    } else {
+      result[sorted[i].orig_idx] = unique_vals[u_idx];
+    }
+  }
+
+  return result;
 }
 
 }  // namespace rocksql

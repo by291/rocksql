@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -25,6 +26,7 @@ void AppendUint128Le(UInt128 value, std::string* out) {
 
 std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
                                     std::span<const Value> cols) {
+  assert(schema_version <= kMaxSchemaVersion);
   assert(cols.size() <= std::numeric_limits<uint16_t>::max());
 
   const uint16_t col_count = static_cast<uint16_t>(cols.size());
@@ -35,7 +37,7 @@ std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
   std::string out(header_size, '\0');
   out.reserve(header_size + static_cast<size_t>(col_count) * 8u);
 
-  binary_codec::EncodeU16Le(schema_version, &out[0]);
+  binary_codec::EncodeU16Le(schema_version & kSchemaVersionMask, &out[0]);
   binary_codec::EncodeU16Le(col_count, &out[2]);
 
   for (uint16_t i = 0; i < col_count; ++i) {
@@ -58,14 +60,20 @@ std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
 }
 
 void RowCodec::LiveRowBuilder::Begin(uint16_t schema_version,
-                                     uint16_t col_count, std::string* out) {
+                                     uint16_t col_count, std::string* out,
+                                     bool reserve_toast_meta) {
   assert(out != nullptr);
+  assert(schema_version <= kMaxSchemaVersion);
   out_ = out;
   col_count_ = col_count;
   cur_col_ = 0;
+  reserve_toast_meta_ = reserve_toast_meta;
+  any_toasted_ = false;
 
-  const size_t bitmap_bytes = (static_cast<size_t>(col_count) + 7u) / 8u;
-  offsets_pos_ = kHeaderFixedBytes + bitmap_bytes;
+  bitmap_bytes_ = (static_cast<size_t>(col_count) + 7u) / 8u;
+  toast_bitmap_pos_ = kHeaderFixedBytes + bitmap_bytes_;
+  offsets_pos_ = kHeaderFixedBytes +
+                 (reserve_toast_meta ? 2u * bitmap_bytes_ : bitmap_bytes_);
   header_size_ = offsets_pos_ + static_cast<size_t>(col_count) * 4u;
 
   out_->clear();
@@ -74,7 +82,10 @@ void RowCodec::LiveRowBuilder::Begin(uint16_t schema_version,
   }
   out_->assign(header_size_, '\0');
 
-  binary_codec::EncodeU16Le(schema_version, &(*out_)[0]);
+  const uint16_t header_word =
+      (schema_version & kSchemaVersionMask) |
+      (reserve_toast_meta ? kRowFlagHasToastMeta : uint16_t{0});
+  binary_codec::EncodeU16Le(header_word, &(*out_)[0]);
   binary_codec::EncodeU16Le(col_count, &(*out_)[2]);
 }
 
@@ -155,13 +166,48 @@ void RowCodec::LiveRowBuilder::AppendRawBytes(std::string_view bytes) {
   RecordColumnEndOffset();
 }
 
+void RowCodec::LiveRowBuilder::AppendToastedCell(std::string_view toast_bytes) {
+  assert(out_ != nullptr && cur_col_ < col_count_);
+  assert(reserve_toast_meta_ &&
+         "LiveRowBuilder::AppendToastedCell requires reserve_toast_meta=true");
+  (*out_)[toast_bitmap_pos_ + (cur_col_ / 8u)] |=
+      static_cast<char>(1u << (cur_col_ % 8u));
+  any_toasted_ = true;
+  out_->append(toast_bytes);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendValue(const Value& val) {
+  if (val.IsNull()) {
+    AppendNull();
+    return;
+  }
+  AppendCellPayload(val, out_);
+  RecordColumnEndOffset();
+}
+
 void RowCodec::LiveRowBuilder::AppendCompositeValue(const Value& val) {
   EncodeCompositeCell(val, out_);
   RecordColumnEndOffset();
 }
 
 void RowCodec::LiveRowBuilder::Finish() noexcept {
-  assert(cur_col_ == col_count_);
+  assert(out_ != nullptr && cur_col_ == col_count_);
+
+  // Compact away the pre-reserved `toast_bitmap` when zero cells ended up
+  // TOAST-encoded so small rows always persist in zero-overhead v2 layout.
+  if (reserve_toast_meta_ && !any_toasted_) {
+    const uint16_t raw_header = binary_codec::DecodeU16Le(out_->data());
+    binary_codec::EncodeU16Le(raw_header & kSchemaVersionMask, &(*out_)[0]);
+    if (bitmap_bytes_ > 0) {
+      const size_t tail_len = out_->size() - offsets_pos_;
+      if (tail_len > 0) {
+        std::memmove(out_->data() + toast_bitmap_pos_,
+                     out_->data() + offsets_pos_, tail_len);
+      }
+      out_->resize(out_->size() - bitmap_bytes_);
+    }
+  }
 }
 
 Result<uint16_t> RowCodec::ReadSchemaVersion(std::string_view raw_val) {
@@ -170,7 +216,8 @@ Result<uint16_t> RowCodec::ReadSchemaVersion(std::string_view raw_val) {
                          "RowCodec::ReadSchemaVersion: truncated row header");
   }
 
-  return binary_codec::DecodeU16Le(raw_val.data());
+  return static_cast<uint16_t>(binary_codec::DecodeU16Le(raw_val.data()) &
+                               kSchemaVersionMask);
 }
 
 Result<Value> RowCodec::DecodeCellValue(const LogicalType& type,
