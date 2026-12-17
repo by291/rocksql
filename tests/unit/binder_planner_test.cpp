@@ -20,6 +20,7 @@
 #include "catalog_test_helpers.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
+#include "plan/explain.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;
@@ -822,5 +823,305 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
     auto b_good = Binder::Bind(*good_idx[0], env.catalog->View());
     ASSERT_TRUE(b_good.ok()) << b_good.status().message();
     EXPECT_EQ(b_good.value()->kind, BoundStmtKind::CREATE_INDEX);
+  }
+}
+
+TEST(BinderPlannerTest, SpatialAndArrayOverlapAndDistanceBinding) {
+  TempCatalogEnv env("rocksql_bp_spatial_ops_test");
+
+  // Create test table covering ARRAY, unconstrained/constrained GEOMETRY,
+  // VECTOR(3), and plain TEXT columns.
+  {
+    auto ddl = Parser::Parse(
+        "CREATE TABLE op_tbl ("
+        "  id INT PRIMARY KEY,"
+        "  arr INT4[],"
+        "  g GEOMETRY,"
+        "  g_pt GEOMETRY(Point, 4326),"
+        "  v VECTOR(3),"
+        "  txt TEXT"
+        ");");
+    ASSERT_TRUE(ddl.ok()) << ddl.status().message();
+    auto b_ddl = Binder::Bind(*ddl.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_ddl.ok()) << b_ddl.status().message();
+    auto* ct = static_cast<const BoundCreateTable*>(b_ddl.value().get());
+    ASSERT_TRUE(test_helpers::TestCreateTable(env.catalog.get(),
+                                              env.engine.get(), ct->request)
+                    .ok());
+  }
+
+  auto bind_select = [&](std::string_view sql) -> Result<std::unique_ptr<BoundStatement>> {
+    auto p = Parser::Parse(sql);
+    if (!p.ok()) {
+      return p.status();
+    }
+    return Binder::Bind(*p.value()[0], env.catalog->View());
+  };
+
+  auto bind_select_with_params =
+      [&](std::string_view sql, const std::vector<LogicalType>& hints,
+          std::vector<LogicalType>* out_params)
+      -> Result<std::unique_ptr<BoundStatement>> {
+    auto p = Parser::Parse(sql);
+    if (!p.ok()) {
+      return p.status();
+    }
+    return Binder::BindWithParams(*p.value()[0], env.catalog->View(), hints,
+                                  out_params);
+  };
+
+  auto expect_scalar_func = [](const BoundExpr* expr, std::string_view fn_name,
+                               std::string_view explain_name,
+                               const LogicalType& ret_type) {
+    ASSERT_NE(expr, nullptr);
+    ASSERT_EQ(expr->kind, BoundExprKind::SCALAR_FUNC) << fn_name;
+    EXPECT_EQ(expr->return_type, ret_type) << fn_name;
+    const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
+    ASSERT_NE(sf.func, nullptr) << fn_name;
+    EXPECT_EQ(sf.func->name, fn_name);
+    EXPECT_EQ(sf.func->explain_name, explain_name);
+  };
+
+  // 1. ARRAY `&&` preserves exact `array_overlap` resolution (literals, NULL,
+  //    empty array hinting, string literal coercion, and `$n` inference).
+  {
+    auto b_res = bind_select(
+        "SELECT "
+        "  ARRAY[1, 2] && ARRAY[2, 3],"
+        "  arr && ARRAY[2, 3],"
+        "  ARRAY[1, 2] && NULL,"
+        "  NULL && ARRAY[1, 2],"
+        "  ARRAY[1, 2] && '{2,3}',"
+        "  '{2,3}' && ARRAY[1, 2],"
+        "  ARRAY[1, 2] && ARRAY[] "
+        "FROM op_tbl");
+    ASSERT_TRUE(b_res.ok()) << b_res.status().message();
+    const auto& sel = static_cast<const BoundSelect&>(*b_res.value());
+    ASSERT_EQ(sel.select_list.size(), 7u);
+    for (size_t i = 0; i < sel.select_list.size(); ++i) {
+      expect_scalar_func(sel.select_list[i].expr.get(), "array_overlap",
+                         "array_overlap", LogicalType{TypeId::BOOLEAN});
+    }
+
+    for (const char* param_sql : {
+             "SELECT $1 && ARRAY[1, 2]",
+             "SELECT ARRAY[1, 2] && $1",
+             "SELECT arr && $1 FROM op_tbl",
+             "SELECT $1 && arr FROM op_tbl",
+         }) {
+      std::vector<LogicalType> inferred;
+      auto bp = bind_select_with_params(param_sql, {}, &inferred);
+      ASSERT_TRUE(bp.ok()) << param_sql << " -> " << bp.status().message();
+      ASSERT_EQ(inferred.size(), 1u) << param_sql;
+      EXPECT_EQ(inferred[0], LogicalType::Array(LogicalType{TypeId::INT4}))
+          << param_sql;
+      const auto& psel = static_cast<const BoundSelect&>(*bp.value());
+      expect_scalar_func(psel.select_list[0].expr.get(), "array_overlap",
+                         "array_overlap", LogicalType{TypeId::BOOLEAN});
+    }
+  }
+
+  // 2. GEOMETRY `&&` dispatches to `st_bbox_overlaps` (`explain_name == "&&"`)
+  //    with string literal / NULL / `$n` -> `GEOMETRY` coercion.
+  {
+    auto b_res = bind_select(
+        "SELECT "
+        "  g && 'POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))',"
+        "  'POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))' && g,"
+        "  g && g_pt,"
+        "  g && NULL,"
+        "  NULL && g "
+        "FROM op_tbl");
+    ASSERT_TRUE(b_res.ok()) << b_res.status().message();
+    const auto& sel = static_cast<const BoundSelect&>(*b_res.value());
+    ASSERT_EQ(sel.select_list.size(), 5u);
+    for (size_t i = 0; i < sel.select_list.size(); ++i) {
+      expect_scalar_func(sel.select_list[i].expr.get(), "st_bbox_overlaps",
+                         "&&", LogicalType{TypeId::BOOLEAN});
+    }
+
+    for (const char* param_sql : {
+             "SELECT g && $1 FROM op_tbl",
+             "SELECT $1 && g FROM op_tbl",
+             "SELECT g_pt && $1 FROM op_tbl",
+         }) {
+      std::vector<LogicalType> inferred;
+      auto bp = bind_select_with_params(param_sql, {}, &inferred);
+      ASSERT_TRUE(bp.ok()) << param_sql << " -> " << bp.status().message();
+      ASSERT_EQ(inferred.size(), 1u) << param_sql;
+      EXPECT_EQ(inferred[0], LogicalType::Geometry()) << param_sql;
+      const auto& psel = static_cast<const BoundSelect&>(*bp.value());
+      expect_scalar_func(psel.select_list[0].expr.get(), "st_bbox_overlaps",
+                         "&&", LogicalType{TypeId::BOOLEAN});
+    }
+  }
+
+  // 3. GEOMETRY `<->` dispatches to `st_distance` with string literal / NULL /
+  //    `$n` -> `GEOMETRY` coercion.
+  {
+    auto b_res = bind_select(
+        "SELECT "
+        "  g <-> 'POINT(0 0)',"
+        "  'POINT(0 0)' <-> g,"
+        "  g <-> g_pt,"
+        "  g <-> NULL,"
+        "  NULL <-> g "
+        "FROM op_tbl");
+    ASSERT_TRUE(b_res.ok()) << b_res.status().message();
+    const auto& sel = static_cast<const BoundSelect&>(*b_res.value());
+    ASSERT_EQ(sel.select_list.size(), 5u);
+    for (size_t i = 0; i < sel.select_list.size(); ++i) {
+      expect_scalar_func(sel.select_list[i].expr.get(), "st_distance",
+                         "st_distance", LogicalType{TypeId::FLOAT8});
+    }
+
+    for (const char* param_sql : {
+             "SELECT g <-> $1 FROM op_tbl",
+             "SELECT $1 <-> g FROM op_tbl",
+             "SELECT g_pt <-> $1 FROM op_tbl",
+         }) {
+      std::vector<LogicalType> inferred;
+      auto bp = bind_select_with_params(param_sql, {}, &inferred);
+      ASSERT_TRUE(bp.ok()) << param_sql << " -> " << bp.status().message();
+      ASSERT_EQ(inferred.size(), 1u) << param_sql;
+      EXPECT_EQ(inferred[0], LogicalType::Geometry()) << param_sql;
+      const auto& psel = static_cast<const BoundSelect&>(*bp.value());
+      expect_scalar_func(psel.select_list[0].expr.get(), "st_distance",
+                         "st_distance", LogicalType{TypeId::FLOAT8});
+    }
+  }
+
+  // 4. VECTOR `<->` still dispatches to `l2_distance` with `VECTOR(3)`.
+  {
+    auto b_res = bind_select("SELECT v <-> '[1,2,3]' FROM op_tbl");
+    ASSERT_TRUE(b_res.ok()) << b_res.status().message();
+    const auto& sel = static_cast<const BoundSelect&>(*b_res.value());
+    ASSERT_EQ(sel.select_list.size(), 1u);
+    expect_scalar_func(sel.select_list[0].expr.get(), "l2_distance",
+                       "l2_distance", LogicalType{TypeId::FLOAT8});
+    const auto& sf =
+        static_cast<const BoundScalarFuncExpr&>(*sel.select_list[0].expr);
+    ASSERT_EQ(sf.args.size(), 2u);
+    EXPECT_EQ(sf.args[0]->return_type, LogicalType::Vector(3));
+    EXPECT_EQ(sf.args[1]->return_type, LogicalType::Vector(3));
+  }
+
+  // 5. Incompatible operand types fail with `SQLSTATE 42883`
+  //    (`UNDEFINED_FUNCTION`).
+  for (const char* bad_sql : {
+           "SELECT v <-> g FROM op_tbl",
+           "SELECT g <-> v FROM op_tbl",
+           "SELECT 1 && 2",
+           "SELECT 'abc' && 'def'",
+           "SELECT NULL && NULL",
+           "SELECT arr && g FROM op_tbl",
+           "SELECT g && arr FROM op_tbl",
+           "SELECT g && txt FROM op_tbl",
+           "SELECT txt && g FROM op_tbl",
+           "SELECT g <-> txt FROM op_tbl",
+           "SELECT txt <-> g FROM op_tbl",
+           "SELECT arr && txt FROM op_tbl",
+           "SELECT g <=> g FROM op_tbl",
+           "SELECT g <#> g FROM op_tbl",
+       }) {
+    auto b_bad = bind_select(bad_sql);
+    EXPECT_FALSE(b_bad.ok()) << bad_sql;
+    if (!b_bad.ok()) {
+      EXPECT_EQ(b_bad.status().sql_state(), SqlState::UNDEFINED_FUNCTION)
+          << bad_sql << " -> " << b_bad.status().message();
+    }
+  }
+
+  // Parameter hint conflicts must also fail with 42883.
+  {
+    std::vector<LogicalType> inferred;
+    auto bad_txt_param = bind_select_with_params(
+        "SELECT g && $1 FROM op_tbl", {LogicalType{TypeId::TEXT}}, &inferred);
+    EXPECT_FALSE(bad_txt_param.ok());
+    if (!bad_txt_param.ok()) {
+      EXPECT_EQ(bad_txt_param.status().sql_state(),
+                SqlState::UNDEFINED_FUNCTION);
+    }
+
+    auto bad_mix_param = bind_select_with_params(
+        "SELECT arr && $1 FROM op_tbl", {LogicalType::Geometry()}, &inferred);
+    EXPECT_FALSE(bad_mix_param.ok());
+    if (!bad_mix_param.ok()) {
+      EXPECT_EQ(bad_mix_param.status().sql_state(),
+                SqlState::UNDEFINED_FUNCTION);
+    }
+  }
+
+  // 6. `CREATE VIEW`, `CHECK (g && ...)`, and
+  //    `GENERATED ALWAYS AS (g <-> 'POINT(0 0)') STORED` format & bind cleanly.
+  {
+    auto view_stmt = Parser::Parse(
+        "CREATE VIEW op_view AS "
+        "SELECT id, "
+        "       g && 'POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))' AS ov, "
+        "       g <-> 'POINT(0 0)' AS dist "
+        "FROM op_tbl");
+    ASSERT_TRUE(view_stmt.ok()) << view_stmt.status().message();
+    auto b_view = Binder::Bind(*view_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_view.ok()) << b_view.status().message();
+    ASSERT_EQ(b_view.value()->kind, BoundStmtKind::CREATE_VIEW);
+    const auto& cv = static_cast<const BoundCreateView&>(*b_view.value());
+    ASSERT_EQ(cv.request.columns.size(), 3u);
+    EXPECT_EQ(cv.request.columns[1].type, LogicalType{TypeId::BOOLEAN});
+    EXPECT_EQ(cv.request.columns[2].type, LogicalType{TypeId::FLOAT8});
+    ASSERT_TRUE(test_helpers::TestCreateView(env.catalog.get(),
+                                             env.engine.get(), cv.request)
+                    .ok());
+
+    auto sel_view = bind_select("SELECT id, ov, dist FROM op_view");
+    ASSERT_TRUE(sel_view.ok()) << sel_view.status().message();
+
+    auto ddl_stmt = Parser::Parse(
+        "CREATE TABLE op_ddl ("
+        "  id INT PRIMARY KEY,"
+        "  g GEOMETRY CHECK (g && 'POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'),"
+        "  dist FLOAT8 GENERATED ALWAYS AS (g <-> 'POINT(0 0)') STORED"
+        ")");
+    ASSERT_TRUE(ddl_stmt.ok()) << ddl_stmt.status().message();
+    auto b_ddl = Binder::Bind(*ddl_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_ddl.ok()) << b_ddl.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*b_ddl.value());
+    auto created_tbl = test_helpers::TestCreateTable(
+        env.catalog.get(), env.engine.get(), ct.request);
+    ASSERT_TRUE(created_tbl.ok()) << created_tbl.status().message();
+
+    ASSERT_EQ(created_tbl.value()->check_constraints.size(), 1u);
+    auto chk_ast =
+        Parser::ParseExpr(created_tbl.value()->check_constraints[0].expr_sql);
+    ASSERT_TRUE(chk_ast.ok()) << chk_ast.status().message();
+    auto b_chk = Binder::BindTableCheckExpr(
+        *created_tbl.value(), *chk_ast.value(), env.catalog->View());
+    ASSERT_TRUE(b_chk.ok()) << b_chk.status().message();
+    expect_scalar_func(b_chk.value().get(), "st_bbox_overlaps", "&&",
+                       LogicalType{TypeId::BOOLEAN});
+
+    ASSERT_TRUE(
+        created_tbl.value()->columns[2].generated_expr_sql.has_value());
+    auto gen_ast =
+        Parser::ParseExpr(*created_tbl.value()->columns[2].generated_expr_sql);
+    ASSERT_TRUE(gen_ast.ok()) << gen_ast.status().message();
+    auto b_gen = Binder::BindTableGeneratedExpr(
+        *created_tbl.value(), 1u, LogicalType{TypeId::FLOAT8}, *gen_ast.value(),
+        env.catalog->View());
+    ASSERT_TRUE(b_gen.ok()) << b_gen.status().message();
+    expect_scalar_func(b_gen.value().get(), "st_distance", "st_distance",
+                       LogicalType{TypeId::FLOAT8});
+
+    // EXPLAIN surfaces `"&&("` for `g && ...`.
+    auto exp_bound =
+        bind_select("SELECT id FROM op_tbl WHERE g && 'POINT(1 1)'");
+    ASSERT_TRUE(exp_bound.ok()) << exp_bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*exp_bound.value()).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog->View());
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
+    const std::string explain_txt = FormatExplainTree(*physical);
+    EXPECT_NE(explain_txt.find("&&("), std::string::npos) << explain_txt;
   }
 }

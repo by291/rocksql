@@ -97,6 +97,7 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
       return BinaryOp::JSON_PATH_EXISTS;
     case ast::BinaryOp::JSON_PATH_MATCH:
       return BinaryOp::JSON_PATH_MATCH;
+    case ast::BinaryOp::OVERLAPS:
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
@@ -162,6 +163,7 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::JSON_DELETE_PATH:
     case ast::BinaryOp::JSON_PATH_EXISTS:
     case ast::BinaryOp::JSON_PATH_MATCH:
+    case ast::BinaryOp::OVERLAPS:
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
@@ -237,6 +239,8 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return "@?";
     case ast::BinaryOp::JSON_PATH_MATCH:
       return "@@";
+    case ast::BinaryOp::OVERLAPS:
+      return "&&";
     case ast::BinaryOp::VEC_L2_DIST:
       return "<->";
     case ast::BinaryOp::VEC_COSINE_DIST:
@@ -876,6 +880,108 @@ Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
   return acc;
 }
 
+// Coerces string literals, untyped `$n` params, and `SQL_NULL` to unconstrained
+// `GEOMETRY` and lowers `&&` / `<->` into `st_bbox_overlaps` or
+// `st_distance`, leaving plain `TEXT` columns rejected with `42883`.
+Result<std::unique_ptr<BoundExpr>> BindGeometryBinaryScalarOp(
+    const ast::BinaryOpExpr& bin, std::string_view fn_name,
+    LogicalType ret_type, std::unique_ptr<BoundExpr> lhs,
+    std::unique_ptr<BoundExpr> rhs, ParamBindState* params) {
+  const LogicalType geom_type = LogicalType::Geometry();
+  const LogicalType orig_lhs_type = lhs->return_type;
+  const LogicalType orig_rhs_type = rhs->return_type;
+
+  auto coerce_geom_side = [&](std::unique_ptr<BoundExpr>& side,
+                              const ast::Expr& ast_side) -> Status {
+    if (side->return_type.id == TypeId::GEOMETRY) {
+      return Status::Ok();
+    }
+    if (side->return_type.id == TypeId::SQL_NULL) {
+      // Infer untyped `$n` as unconstrained `GEOMETRY` even when the peer is a
+      // typmod-constrained `GEOMETRY(Subtype, SRID)` column.
+      PropagateParamType(side.get(), geom_type, params,
+                         /*allow_widen=*/false);
+      side = EnsureCast(std::move(side), geom_type);
+      return Status::Ok();
+    }
+    if (side->return_type.id == TypeId::TEXT && IsStringLiteral(ast_side)) {
+      side = EnsureCast(std::move(side), geom_type);
+      return Status::Ok();
+    }
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "operator does not exist: " + orig_lhs_type.Name() + " " +
+            BinaryOpSymbol(bin.op) + " " + orig_rhs_type.Name());
+  };
+
+  if (Status st = coerce_geom_side(lhs, *bin.left); !st.ok()) {
+    return st;
+  }
+  if (Status st = coerce_geom_side(rhs, *bin.right); !st.ok()) {
+    return st;
+  }
+
+  const ScalarFunction* fn =
+      FunctionRegistry::Instance().LookupScalar(fn_name);
+  if (fn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "missing scalar function: " + std::string(fn_name));
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.reserve(2);
+  args.push_back(std::move(lhs));
+  args.push_back(std::move(rhs));
+  return std::make_unique<BoundScalarFuncExpr>(fn, std::move(ret_type),
+                                               std::move(args));
+}
+
+// Preserves `array_overlap`'s `FunctionRegistry` signature resolution (while
+// also coercing bare string literals like `'{2,3}'` to the peer `ARRAY` type)
+// so `ARRAY && ARRAY`, `ARRAY && NULL`, `ARRAY && '{2,3}'`, and `$n && ARRAY`
+// lower identically to `array_overlap`.
+Result<std::unique_ptr<BoundExpr>> BindArrayOverlapOp(
+    const ast::BinaryOpExpr& bin, std::unique_ptr<BoundExpr> lhs,
+    std::unique_ptr<BoundExpr> rhs, const BindContext& ctx) {
+  if (lhs->return_type.id == TypeId::TEXT && IsStringLiteral(*bin.left)) {
+    lhs = EnsureCast(std::move(lhs), rhs->return_type);
+  } else if (rhs->return_type.id == TypeId::TEXT &&
+             IsStringLiteral(*bin.right)) {
+    rhs = EnsureCast(std::move(rhs), lhs->return_type);
+  }
+
+  const ScalarFunction* fn =
+      FunctionRegistry::Instance().LookupScalar("array_overlap");
+  if (fn == nullptr || fn->resolve == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "missing scalar function: array_overlap");
+  }
+
+  FunctionBindInput input;
+  input.func_name = "array_overlap";
+  input.catalog = &ctx.catalog;
+  input.args.push_back(BuildBoundArgInfo(*bin.left, *lhs));
+  input.args.push_back(BuildBoundArgInfo(*bin.right, *rhs));
+
+  auto resolved = fn->resolve(*fn, input);
+  if (!resolved.ok()) {
+    return resolved.status();
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.reserve(2);
+  args.push_back(std::move(lhs));
+  args.push_back(std::move(rhs));
+  if (Status st = ApplyBoundArgActions(&args, resolved.value().arg_actions,
+                                       ctx.params);
+      !st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundScalarFuncExpr>(
+      fn, resolved.value().return_type, std::move(args));
+}
+
 }  // namespace
 
 Result<std::unique_ptr<BoundExpr>> BindUnaryOpExpr(
@@ -952,6 +1058,23 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     if (!bound_lhs.ok())
       return bound_lhs.status();
     lhs = std::move(bound_lhs.value());
+  } else if (bin.op == ast::BinaryOp::OVERLAPS) {
+    auto bound_lhs = BindExpr(*bin.left, ctx);
+    if (!bound_lhs.ok())
+      return bound_lhs.status();
+    lhs = std::move(bound_lhs.value());
+
+    // Mirror `array_overlap`'s `HintArrayOfArg0` pre-bind hint so
+    // `ARRAY[1, 2] && ARRAY[]`, `ARRAY[1, 2] && ARRAY[$1]`, and `ARRAY && $1`
+    // retain identical right-hand inference.
+    const LogicalType rhs_expected =
+        (lhs->return_type.id == TypeId::ARRAY)
+            ? lhs->return_type
+            : LogicalType{TypeId::SQL_NULL};
+    auto bound_rhs = BindExpr(*bin.right, ctx, rhs_expected);
+    if (!bound_rhs.ok())
+      return bound_rhs.status();
+    rhs = std::move(bound_rhs.value());
   } else {
     auto bound_lhs = BindExpr(*bin.left, ctx);
     if (!bound_lhs.ok())
@@ -1001,6 +1124,48 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
 
   if (IsJsonbDedicatedOp(bin.op)) {
     return BindJsonbBinaryOp(bin, std::move(lhs), std::move(rhs), ctx.params);
+  }
+
+  // Overlap operator (`&&`) dispatches cleanly by operand family:
+  //   - Mixed `ARRAY` + `GEOMETRY` -> `42883`
+  //   - `ARRAY` (without `GEOMETRY`) -> `array_overlap`
+  //   - `GEOMETRY` (without `ARRAY`) -> `st_bbox_overlaps` (`explain_name="&&"`)
+  //   - All other type combinations -> `42883`
+  if (bin.op == ast::BinaryOp::OVERLAPS) {
+    const TypeId lt = lhs->return_type.id;
+    const TypeId rt = rhs->return_type.id;
+    if ((lt == TypeId::ARRAY && rt == TypeId::GEOMETRY) ||
+        (lt == TypeId::GEOMETRY && rt == TypeId::ARRAY)) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + lhs->return_type.Name() + " && " +
+              rhs->return_type.Name());
+    }
+    if (lt == TypeId::ARRAY || rt == TypeId::ARRAY) {
+      return BindArrayOverlapOp(bin, std::move(lhs), std::move(rhs), ctx);
+    }
+    if (lt == TypeId::GEOMETRY || rt == TypeId::GEOMETRY) {
+      return BindGeometryBinaryScalarOp(
+          bin, "st_bbox_overlaps", LogicalType{TypeId::BOOLEAN},
+          std::move(lhs), std::move(rhs), ctx.params);
+    }
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "operator does not exist: " + lhs->return_type.Name() + " && " +
+            rhs->return_type.Name());
+  }
+
+  // Spatial Euclidean distance (`<->`) dispatches to `st_distance` when either
+  // operand is `GEOMETRY` and neither is `VECTOR` (`VECTOR <-> GEOMETRY`
+  // falls through to the vector branch below and fails cleanly with `42883`).
+  if (bin.op == ast::BinaryOp::VEC_L2_DIST &&
+      (lhs->return_type.id == TypeId::GEOMETRY ||
+       rhs->return_type.id == TypeId::GEOMETRY) &&
+      lhs->return_type.id != TypeId::VECTOR &&
+      rhs->return_type.id != TypeId::VECTOR) {
+    return BindGeometryBinaryScalarOp(
+        bin, "st_distance", LogicalType{TypeId::FLOAT8}, std::move(lhs),
+        std::move(rhs), ctx.params);
   }
 
   // Vector distance operators (`<->`, `<=>`, `<#>`) lower directly into

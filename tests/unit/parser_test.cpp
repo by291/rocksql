@@ -945,3 +945,60 @@ TEST(ParserTest, GeometryTypeParsing) {
     }
   }
 }
+
+TEST(ParserTest, OverlapAndDistanceOperatorParsing) {
+  auto parsed = Parser::Parse("SELECT a && b, a <-> b");
+  ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+  ASSERT_EQ(parsed.value().size(), 1u);
+  ASSERT_EQ(parsed.value()[0]->kind, ast::StmtKind::SELECT);
+
+  const auto& sel = static_cast<const ast::SelectStmt&>(*parsed.value()[0]);
+  ASSERT_EQ(sel.targets.size(), 2u);
+
+  // `&&` must parse to `ast::BinaryOp::OVERLAPS` (not `FuncCallExpr("array_overlap")`).
+  ASSERT_EQ(sel.targets[0].expr->kind, ast::ExprKind::BINARY_OP);
+  const auto& bin_overlap =
+      static_cast<const ast::BinaryOpExpr&>(*sel.targets[0].expr);
+  EXPECT_EQ(bin_overlap.op, ast::BinaryOp::OVERLAPS);
+  const std::string fmt_overlap = ast::FormatExpr(*sel.targets[0].expr);
+  EXPECT_EQ(fmt_overlap, "(a && b)");
+  auto re_overlap = Parser::ParseExpr(fmt_overlap);
+  ASSERT_TRUE(re_overlap.ok()) << re_overlap.status().message();
+  EXPECT_EQ(ast::FormatExpr(*re_overlap.value()), fmt_overlap);
+
+  // `<->` must parse to `ast::BinaryOp::VEC_L2_DIST` and render `"(a <-> b)"`.
+  ASSERT_EQ(sel.targets[1].expr->kind, ast::ExprKind::BINARY_OP);
+  const auto& bin_dist =
+      static_cast<const ast::BinaryOpExpr&>(*sel.targets[1].expr);
+  EXPECT_EQ(bin_dist.op, ast::BinaryOp::VEC_L2_DIST);
+  const std::string fmt_dist = ast::FormatExpr(*sel.targets[1].expr);
+  EXPECT_EQ(fmt_dist, "(a <-> b)");
+  auto re_dist = Parser::ParseExpr(fmt_dist);
+  ASSERT_TRUE(re_dist.ok()) << re_dist.status().message();
+  EXPECT_EQ(ast::FormatExpr(*re_dist.value()), fmt_dist);
+
+  // DDL expression round-trip for CHECK (`&&`) and GENERATED (`<->`).
+  auto ddl = Parser::Parse(
+      "CREATE TABLE geo_ops_rt ("
+      "  id INT PRIMARY KEY,"
+      "  g GEOMETRY CHECK (g && 'POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'),"
+      "  dist FLOAT8 GENERATED ALWAYS AS (g <-> 'POINT(0 0)') STORED"
+      ")");
+  ASSERT_TRUE(ddl.ok()) << ddl.status().message();
+  ASSERT_EQ(ddl.value().size(), 1u);
+  const auto& ct = static_cast<const ast::CreateTableStmt&>(*ddl.value()[0]);
+  ASSERT_EQ(ct.columns.size(), 3u);
+  ASSERT_EQ(ct.columns[1].checks.size(), 1u);
+  EXPECT_NE(ct.columns[1].checks[0].expr_sql.find("&&"), std::string::npos);
+  auto rt_chk = Parser::ParseExpr(ct.columns[1].checks[0].expr_sql);
+  ASSERT_TRUE(rt_chk.ok()) << rt_chk.status().message();
+  EXPECT_EQ(rt_chk.value()->kind, ast::ExprKind::BINARY_OP);
+  EXPECT_EQ(ast::FormatExpr(*rt_chk.value()), ct.columns[1].checks[0].expr_sql);
+
+  EXPECT_NE(ct.columns[2].generated_expr_sql.find("<->"), std::string::npos);
+  auto rt_gen = Parser::ParseExpr(ct.columns[2].generated_expr_sql);
+  ASSERT_TRUE(rt_gen.ok()) << rt_gen.status().message();
+  EXPECT_EQ(rt_gen.value()->kind, ast::ExprKind::BINARY_OP);
+  EXPECT_EQ(ast::FormatExpr(*rt_gen.value()),
+            ct.columns[2].generated_expr_sql);
+}

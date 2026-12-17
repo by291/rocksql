@@ -643,6 +643,7 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
       {"#-", ast::BinaryOp::JSON_DELETE_PATH},
       {"@?", ast::BinaryOp::JSON_PATH_EXISTS},
       {"@@", ast::BinaryOp::JSON_PATH_MATCH},
+      {"&&", ast::BinaryOp::OVERLAPS},
       {"<->", ast::BinaryOp::VEC_L2_DIST},
       {"<=>", ast::BinaryOp::VEC_COSINE_DIST},
       {"<#>", ast::BinaryOp::VEC_NEG_IP},
@@ -694,23 +695,6 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
 
   if (!has_left || !has_right) {
     return Unsupported(fmt::format("postfix operator '{}'", op_name));
-  }
-
-  // PostgreSQL array overlap operator (`a && b`) lowers directly to
-  // `array_overlap(a, b)` without adding a new `BinaryOp` enum value.
-  if (op_name == "&&") {
-    auto lhs = ParseExpr(a_expr.lexpr);
-    if (!lhs.ok())
-      return lhs.status();
-    auto rhs = ParseExpr(a_expr.rexpr);
-    if (!rhs.ok())
-      return rhs.status();
-    std::vector<std::unique_ptr<ast::Expr>> args;
-    args.reserve(2);
-    args.push_back(std::move(lhs.value()));
-    args.push_back(std::move(rhs.value()));
-    return std::make_unique<ast::FuncCallExpr>("array_overlap",
-                                               std::move(args));
   }
 
   const auto& op_table = GetBinaryOpTable();
