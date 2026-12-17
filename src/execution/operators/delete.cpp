@@ -267,8 +267,10 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     }
 
     std::optional<uint64_t> epq_conflict_ts;
+    std::string old_raw_row;
     if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
       epq_conflict_ts = epq_res.value().commit_ts;
+      old_raw_row = std::move(epq_res.value().fresh_raw_row);
       if (!pk_only_fast_path) {
         // Critical EPQ Index Tombstone Invariant:
         // Replace stale `row_vals` with `fresh_row` so if a concurrent UPDATE
@@ -277,17 +279,40 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
         // conflict timestamps for both PK and index keys).
         row_vals = std::move(epq_res.value().fresh_row);
       }
-    } else if (!pk_only_fast_path) {
-      row_vals.clear();
-      row_vals.reserve(total_cols);
-      for (size_t c = 0; c < total_cols; ++c) {
-        const uint32_t slot = target_col_slots_[c];
-        if (slot == kPrunedSlot) {
-          row_vals.push_back(Value::Null(table_->columns[c].type));
-        } else {
-          row_vals.push_back(chunk.data(slot).GetValue(r));
+    } else {
+      if (table_->HasToastEligibleColumn()) {
+        // Fetch compact `cf_data` row bytes (hits block cache / write buffer;
+        // zero `cf_blob` reads) solely to extract and tombstone external TOAST
+        // pointers.
+        auto raw_res = txn_->Get(old_pk_key);
+        if (!raw_res.ok()) {
+          return raw_res.status();
+        }
+        if (raw_res.value().has_value()) {
+          old_raw_row = std::move(*raw_res.value());
         }
       }
+      if (!pk_only_fast_path) {
+        row_vals.clear();
+        row_vals.reserve(total_cols);
+        for (size_t c = 0; c < total_cols; ++c) {
+          const uint32_t slot = target_col_slots_[c];
+          if (slot == kPrunedSlot) {
+            row_vals.push_back(Value::Null(table_->columns[c].type));
+          } else {
+            row_vals.push_back(chunk.data(slot).GetValue(r));
+          }
+        }
+      }
+    }
+
+    // Buffer tombstones for any external `cf_blob` entries referenced by this
+    // row (zero `cf_blob` reads; UDT MVCC GC reclaims old blobs once
+    // `full_history_ts_low` advances past commit_ts).
+    if (Status st =
+            detail::BufferDeleteRowExternalBlobs(*table_, old_raw_row, txn_);
+        !st.ok()) {
+      return st;
     }
 
     // Buffer tombstone for the clustered table row PK. Because `TxnIterator`

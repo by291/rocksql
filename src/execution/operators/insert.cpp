@@ -23,6 +23,7 @@
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -805,6 +806,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           }
 
           std::optional<std::string> live_row_bytes;
+          bool live_from_latest = false;
+          uint64_t live_commit_ts = 0;
           auto pk_local = txn_->HasLocalWrite(conflict_pk_key);
           if (!pk_local.ok()) {
             return pk_local.status();
@@ -822,6 +825,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             }
             if (pk_latest.value().exists && !pk_latest.value().is_tombstone) {
               live_row_bytes = pk_latest.value().value;
+              live_from_latest = true;
+              live_commit_ts = pk_latest.value().commit_ts;
             }
           }
 
@@ -830,8 +835,20 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             continue;
           }
 
-          auto dec_row = DecodeTableRow(*table_, *live_row_bytes,
-                                        full_schema_types_, all_col_indices_);
+          Result<std::vector<Value>> dec_row = Status::Ok();
+          if (live_from_latest && live_commit_ts > txn_->read_ts()) {
+            SnapshotToastResolver snap_resolver(
+                txn_->storage_access(),
+                std::max(live_commit_ts, txn_->read_ts()));
+            dec_row = DecodeTableRow(*table_, *live_row_bytes,
+                                     full_schema_types_, all_col_indices_,
+                                     &snap_resolver);
+          } else {
+            TxnToastResolver txn_resolver(txn_, /*include_statement=*/false);
+            dec_row = DecodeTableRow(*table_, *live_row_bytes,
+                                     full_schema_types_, all_col_indices_,
+                                     &txn_resolver);
+          }
           if (!dec_row.ok()) {
             return dec_row.status();
           }
@@ -920,10 +937,12 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       }
 
       std::vector<Value> existing_full_row;
+      std::string existing_raw_row;
       std::optional<uint64_t> epq_conflict_ts;
       if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
         epq_conflict_ts = epq_res.value().commit_ts;
         existing_full_row = std::move(epq_res.value().fresh_row);
+        existing_raw_row = std::move(epq_res.value().fresh_raw_row);
       } else {
         auto cur_row_res = txn_->Get(conflict_pk_key);
         if (!cur_row_res.ok()) {
@@ -933,8 +952,11 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           txn_->RollbackLocksToMark(row_lock_mark);
           continue;
         }
-        auto dec_row = DecodeTableRow(*table_, *cur_row_res.value(),
-                                      full_schema_types_, all_col_indices_);
+        existing_raw_row = std::move(*cur_row_res.value());
+        TxnToastResolver txn_resolver(txn_, /*include_statement=*/false);
+        auto dec_row = DecodeTableRow(*table_, existing_raw_row,
+                                      full_schema_types_, all_col_indices_,
+                                      &txn_resolver);
         if (!dec_row.ok()) {
           return dec_row.status();
         }
@@ -1268,9 +1290,43 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
       }
 
-      // Buffer PK mutation into `stmt_write_set_`.
-      std::string encoded_updated =
-          RowCodec::EncodeLiveRow(table_->schema_version, updated_full_row);
+      // Buffer PK mutation into `stmt_write_set_`, preserving unmodified TOAST
+      // pointers verbatim and tombstoning any replaced external `cf_blob` keys.
+      std::vector<PreservedToastCell> preserved_toast;
+      std::vector<std::string> old_blobs_to_delete;
+      if (table_->HasToastEligibleColumn()) {
+        std::vector<uint8_t> modified_mask(table_->columns.size(), 0u);
+        for (const PhysicalUpdateAssignment& assign :
+             on_conflict_->assignments) {
+          if (assign.col_idx < modified_mask.size()) {
+            modified_mask[assign.col_idx] = 1u;
+          }
+        }
+        for (const CompiledGeneratedCol& gc : generated_cols_) {
+          if (gc.col_idx < modified_mask.size()) {
+            modified_mask[gc.col_idx] = 1u;
+          }
+        }
+        if (Status st = detail::AnalyzeOldRowToastCells(
+                *table_, full_schema_types_, existing_raw_row, modified_mask,
+                &preserved_toast, &old_blobs_to_delete);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      auto encoded_updated_res = detail::EncodeTableRowWithToastAndStageBlobs(
+          *table_, updated_full_row, txn_, preserved_toast);
+      if (!encoded_updated_res.ok()) {
+        return encoded_updated_res.status();
+      }
+      std::string encoded_updated = std::move(encoded_updated_res).value();
+
+      for (std::string& old_blob_key : old_blobs_to_delete) {
+        if (Status st = txn_->BufferDelete(std::move(old_blob_key)); !st.ok()) {
+          return st;
+        }
+      }
 
       if (new_pk_key != conflict_pk_key) {
         if (Status st = txn_->BufferDelete(conflict_pk_key); !st.ok()) {
@@ -1507,8 +1563,12 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           StagedIndexPut{std::move(rec.key), std::move(rec.val)});
     }
 
-    std::string encoded_row =
-        RowCodec::EncodeLiveRow(table_->schema_version, full_row_values);
+    auto encoded_res = detail::EncodeTableRowWithToastAndStageBlobs(
+        *table_, full_row_values, txn_);
+    if (!encoded_res.ok()) {
+      return encoded_res.status();
+    }
+    std::string encoded_row = std::move(encoded_res).value();
     if (Status st = txn_->BufferPut(pk_key, std::move(encoded_row),
                                     WriteIntent::INSERT);
         !st.ok()) {
@@ -1815,11 +1875,16 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
                                                  std::move(rec_opt->val)});
     }
 
-    // 5. Encode the live row payload and buffer PK + all index entries into
-    // `stmt_write_set_` with `WriteIntent::INSERT` so commit-time conflict
-    // detection enforces concurrent `23505` on both PK and unique indexes.
-    std::string encoded_row =
-        RowCodec::EncodeLiveRow(table_->schema_version, full_row_values);
+    // 5. Encode the live row payload (with per-column TOAST externalization
+    // when applicable) and buffer PK + all index entries into `stmt_write_set_`
+    // with `WriteIntent::INSERT` so commit-time conflict detection enforces
+    // concurrent `23505` on both PK and unique indexes.
+    auto encoded_res = detail::EncodeTableRowWithToastAndStageBlobs(
+        *table_, full_row_values, txn_);
+    if (!encoded_res.ok()) {
+      return encoded_res.status();
+    }
+    std::string encoded_row = std::move(encoded_res).value();
     if (Status st = txn_->BufferPut(std::move(pk_key), std::move(encoded_row),
                                     WriteIntent::INSERT);
         !st.ok()) {

@@ -293,7 +293,7 @@ Status ColumnarManager::RecoverOnOpen() {
           replica, table, old_applied_ts + 1, recovered_ts);
       if (tail_st.ok()) {
         replica->AdvanceVisibleTs(recovered_ts);
-        tail_st = replica->FlushDelta(table);
+        tail_st = replica->FlushDelta(table, storage_);
       }
 
       if (tail_st.ok()) {
@@ -928,7 +928,7 @@ Status ColumnarManager::FlushAll() {
     if (table == nullptr) {
       continue;
     }
-    if (Status st = rep->FlushDelta(table); !st.ok()) {
+    if (Status st = rep->FlushDelta(table, storage_); !st.ok()) {
       LogIfError(
           LogComp::COLUMNAR, LogLevel::WARN, "columnar_flush_delta_failed", st,
           KV("table_id", rep->table_id()), KV("replica_id", rep->replica_id()));
@@ -960,7 +960,7 @@ Status ColumnarManager::FlushReplica(uint32_t table_id) {
   if (table == nullptr) {
     return Status::Ok();
   }
-  return rep->FlushDelta(table);
+  return rep->FlushDelta(table, storage_);
 }
 
 // =============================================================================

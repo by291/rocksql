@@ -60,6 +60,23 @@ uint32_t DecodeU32Le(const char* src) noexcept {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
+void AppendU64Le(uint64_t value, std::string* dst) {
+  uint8_t bytes[8];
+  for (size_t i = 0; i < 8; ++i) {
+    bytes[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFU);
+  }
+  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+
+uint64_t DecodeU64Le(const char* src) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(src);
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    value |= static_cast<uint64_t>(p[i]) << (i * 8);
+  }
+  return value;
+}
+
 uint32_t ReadU32Be(const char* src) noexcept {
   const auto* p = reinterpret_cast<const uint8_t*>(src);
   return (static_cast<uint32_t>(p[0]) << 24) |
@@ -149,20 +166,37 @@ PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept {
 Status PhysicalUpdate::UpdatePlanBuffer::Append(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
-    std::span<const Value> extra_returning_vals) {
+    std::span<const Value> extra_returning_vals, std::string_view old_raw_row,
+    std::span<const PreservedToastCell> preserved_toast,
+    std::span<const std::string> old_blob_keys_to_delete,
+    uint64_t epq_commit_ts) {
   RowMutationPlan plan;
   plan.old_pk_key =
       detail::EncodePkFromRowValues(*table_, old_row, old_pk_vals);
   plan.new_pk_key =
       detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
-  plan.new_encoded_row =
-      RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+
+  auto enc_new_res = detail::EncodeTableRowWithToastAndStageBlobs(
+      *table_, new_row, txn_, preserved_toast);
+  if (!enc_new_res.ok()) {
+    return enc_new_res.status();
+  }
+  plan.new_encoded_row = std::move(enc_new_res).value();
+  plan.epq_commit_ts = epq_commit_ts;
+  plan.old_blob_keys_to_delete.assign(old_blob_keys_to_delete.begin(),
+                                      old_blob_keys_to_delete.end());
+
   if (has_affected_gin_indexes_) {
-    // Store the compact old row only when an affected GIN index needs to
+    // Store the compact old row (preserving TOAST pointers verbatim when
+    // `old_raw_row` is provided) only when an affected GIN index needs to
     // compute posting diffs/tombstones in `FinalizeSlowPath()`, avoiding
-    // materializing 10-100x wide GIN posting keys inside spill files.
-    plan.old_encoded_row =
-        RowCodec::EncodeLiveRow(table_->schema_version, old_row);
+    // materializing wide GIN posting keys or detoasted blobs inside spill files.
+    if (!old_raw_row.empty()) {
+      plan.old_encoded_row.assign(old_raw_row.data(), old_raw_row.size());
+    } else {
+      plan.old_encoded_row =
+          RowCodec::EncodeLiveRow(table_->schema_version, old_row);
+    }
   }
 
   // Preserve joined `FROM` column values alongside the staged mutation plan so
@@ -180,6 +214,10 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   }
   delta_projected_bytes +=
       plan.new_pk_key.size() + plan.new_encoded_row.size() + sizeof(uint64_t);
+  for (const std::string& old_blob_key : plan.old_blob_keys_to_delete) {
+    delta_projected_bytes +=
+        old_blob_key.size() + kTombstoneValBytes + sizeof(uint64_t);
+  }
 
   const uint32_t write_sid = table_->effective_storage_id();
   txn_->RecordStorageTableMapping(write_sid, table_->table_id);
@@ -421,6 +459,9 @@ size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
       bytes += plan.new_idx[j]->key.size() + plan.new_idx[j]->val.size();
     }
   }
+  for (const std::string& old_blob_key : plan.old_blob_keys_to_delete) {
+    bytes += sizeof(std::string) + old_blob_key.size();
+  }
   return bytes;
 }
 
@@ -520,6 +561,18 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
       return st;
     }
   }
+  AppendU64Le(plan.epq_commit_ts, out);
+  if (plan.old_blob_keys_to_delete.size() >
+      std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PhysicalUpdate plan blob tombstone count overflow");
+  }
+  AppendU32Le(static_cast<uint32_t>(plan.old_blob_keys_to_delete.size()), out);
+  for (const std::string& blob_key : plan.old_blob_keys_to_delete) {
+    if (Status st = AppendLengthPrefixed(blob_key, out); !st.ok()) {
+      return st;
+    }
+  }
   return Status::Ok();
 }
 
@@ -607,6 +660,24 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
       return st;
     }
     if (Status st = decode_opt_rec(&out->new_idx[j]); !st.ok()) {
+      return st;
+    }
+  }
+
+  if (pos + sizeof(uint64_t) + sizeof(uint32_t) > payload.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "corrupted PhysicalUpdate plan spill record: missing toast metadata");
+  }
+  out->epq_commit_ts = DecodeU64Le(payload.data() + pos);
+  pos += sizeof(uint64_t);
+  const uint32_t blob_del_count = DecodeU32Le(payload.data() + pos);
+  pos += sizeof(uint32_t);
+  out->old_blob_keys_to_delete.resize(blob_del_count);
+  for (uint32_t b = 0; b < blob_del_count; ++b) {
+    if (Status st =
+            ReadLengthPrefixed(payload, &pos, &out->old_blob_keys_to_delete[b]);
+        !st.ok()) {
       return st;
     }
   }

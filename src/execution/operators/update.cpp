@@ -17,12 +17,14 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -169,6 +171,74 @@ detail::EncodedIndexRecord EncodeIndexRecordFromColumnarRow(
   return rec;
 }
 
+// `ToastResolver` supporting `FinalizeSlowPath()` decoding of both newly
+// staged statement blobs (`include_statement == true`) and preserved external
+// pointers from post-snapshot `READ COMMITTED` EPQ refreshes
+// (`epq_commit_ts > txn->read_ts()`).
+class EpqAwareTxnToastResolver final : public ToastResolver {
+ public:
+  EpqAwareTxnToastResolver(const Transaction* txn, bool include_statement,
+                           uint64_t epq_commit_ts) noexcept
+      : txn_(txn),
+        include_statement_(include_statement),
+        epq_commit_ts_(epq_commit_ts) {}
+
+  [[nodiscard]] Result<std::optional<std::string>> GetBlob(
+      std::string_view blob_key) const override {
+    if (txn_ == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "EpqAwareTxnToastResolver: null transaction");
+    }
+    auto res = txn_->GetBlob(blob_key, include_statement_);
+    if (!res.ok() || res.value().has_value()) {
+      return res;
+    }
+    if (epq_commit_ts_ > txn_->read_ts() && txn_->storage_access() != nullptr) {
+      return txn_->storage_access()->GetBlobAtTimestamp(blob_key,
+                                                        epq_commit_ts_);
+    }
+    return res;
+  }
+
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
+      std::span<const std::string_view> blob_keys) const override {
+    if (txn_ == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "EpqAwareTxnToastResolver: null transaction");
+    }
+    auto res = txn_->MultiGetBlobs(blob_keys, include_statement_);
+    if (!res.ok() || epq_commit_ts_ <= txn_->read_ts() ||
+        txn_->storage_access() == nullptr) {
+      return res;
+    }
+    std::vector<std::optional<std::string>> out = std::move(res).value();
+    std::vector<size_t> missing_idx;
+    std::vector<std::string_view> missing_keys;
+    for (size_t i = 0; i < out.size(); ++i) {
+      if (!out[i].has_value()) {
+        missing_idx.push_back(i);
+        missing_keys.push_back(blob_keys[i]);
+      }
+    }
+    if (!missing_keys.empty()) {
+      auto snap_res = txn_->storage_access()->MultiGetBlobsAtTimestamp(
+          missing_keys, epq_commit_ts_);
+      if (!snap_res.ok()) {
+        return snap_res.status();
+      }
+      for (size_t i = 0; i < missing_idx.size(); ++i) {
+        out[missing_idx[i]] = std::move(snap_res.value()[i]);
+      }
+    }
+    return out;
+  }
+
+ private:
+  const Transaction* txn_ = nullptr;
+  bool include_statement_ = false;
+  uint64_t epq_commit_ts_ = 0;
+};
+
 Status ApplyAssignedValuesAndCheckNotNull(
     const TableCatalogEntry& table,
     std::span<const PhysicalUpdateAssignment> assignments,
@@ -176,7 +246,9 @@ Status ApplyAssignedValuesAndCheckNotNull(
     std::span<const Value> old_row,
     std::span<const CompiledGeneratedCol> affected_generated_cols,
     std::span<const LogicalType> user_schema_types,
-    const ExecContext* exec_ctx, std::vector<Value>* out_new_row) {
+    const ExecContext* exec_ctx, std::vector<Value>* out_new_row,
+    std::span<const uint8_t> skip_detoast_columns = {},
+    std::span<const uint8_t> modified_col_mask = {}) {
   const size_t total_cols = table.columns.size();
   out_new_row->assign(old_row.begin(), old_row.end());
 
@@ -199,6 +271,15 @@ Status ApplyAssignedValuesAndCheckNotNull(
   for (size_t c = 0; c < total_cols; ++c) {
     const ColumnDef& col_def = table.columns[c];
     if (!col_def.nullable && (*out_new_row)[c].IsNull()) {
+      // Unmodified skipped TOAST columns hold a placeholder NULL in the scan
+      // chunk; their NOT NULL invariant is validated directly against
+      // `old_raw_row` inside `AnalyzeOldRowToastCells()`.
+      const bool deferred_toast_check =
+          c < skip_detoast_columns.size() && skip_detoast_columns[c] != 0u &&
+          c < modified_col_mask.size() && modified_col_mask[c] == 0u;
+      if (deferred_toast_check) {
+        continue;
+      }
       return Status::Error(SqlState::NOT_NULL_VIOLATION,
                            "null value in column \"" + col_def.name +
                                "\" of relation \"" + table.table_name +
@@ -225,10 +306,12 @@ PhysicalUpdate::PhysicalUpdate(
     std::vector<PhysicalCheckConstraint> check_constraints, Catalog* catalog,
     std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs,
     std::vector<CompiledGeneratedCol> generated_cols,
-    std::vector<CompiledInlineIndex> inline_indexes)
+    std::vector<CompiledInlineIndex> inline_indexes,
+    std::vector<uint8_t> skip_detoast_columns)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       assignment_exec_(exec_ctx),
+      skip_detoast_columns_(std::move(skip_detoast_columns)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
       exec_ctx_(exec_ctx),
@@ -332,6 +415,11 @@ PhysicalUpdate::PhysicalUpdate(
           assigned_col_mask[gc.col_idx] = true;
         }
       }
+    }
+
+    modified_col_mask_.assign(table_->columns.size(), 0u);
+    for (size_t c = 0; c < assigned_col_mask.size(); ++c) {
+      modified_col_mask_[c] = assigned_col_mask[c] ? 1u : 0u;
     }
 
     for (uint32_t pk_idx : table_->pk_col_indices) {
@@ -458,7 +546,9 @@ Status PhysicalUpdate::EvaluateAssignments(const DataChunk& chunk,
 Status PhysicalUpdate::ApplyStreamingUpdateRow(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals,
-    std::string_view cached_old_pk_key) {
+    std::string_view cached_old_pk_key,
+    std::span<const PreservedToastCell> preserved_toast,
+    std::span<const std::string> old_blob_keys_to_delete) {
   // Fast-path invariant: `!modifies_pk_ && !modifies_unique_index_`, so
   // `old_pk_key == new_pk_key`, no unique index keys change, and every
   // affected non-unique index key includes immutable `pk_vals`, preventing
@@ -482,14 +572,24 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
     }
   }
 
-  std::string new_encoded_row =
-      RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+  auto enc_res = detail::EncodeTableRowWithToastAndStageBlobs(
+      *table_, new_row, txn_, preserved_toast);
+  if (!enc_res.ok()) {
+    return enc_res.status();
+  }
+  std::string new_encoded_row = std::move(enc_res).value();
 
   if (Status st =
           txn_->BufferPut(std::string(old_pk_key), std::move(new_encoded_row),
                           WriteIntent::UPDATE_OR_DELETE);
       !st.ok()) {
     return st;
+  }
+
+  for (const std::string& old_blob_key : old_blob_keys_to_delete) {
+    if (Status st = txn_->BufferDelete(old_blob_key); !st.ok()) {
+      return st;
+    }
   }
 
   const uint32_t write_sid = table_->effective_storage_id();
@@ -622,15 +722,21 @@ Status PhysicalUpdate::EmitOrBufferRow(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
     std::span<const Value> extra_returning_vals,
-    std::string_view cached_old_pk_key) {
+    std::string_view cached_old_pk_key, std::string_view old_raw_row,
+    std::span<const PreservedToastCell> preserved_toast,
+    std::span<const std::string> old_blob_keys_to_delete,
+    uint64_t epq_commit_ts) {
   Status st = Status::Ok();
   if (!modifies_pk_ && !modifies_unique_index_) {
     st = ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals,
-                                 extra_returning_vals, cached_old_pk_key);
+                                 extra_returning_vals, cached_old_pk_key,
+                                 preserved_toast, old_blob_keys_to_delete);
   } else {
     assert(slow_path_buffer_ != nullptr);
     st = slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
-                                   extra_returning_vals);
+                                   extra_returning_vals, old_raw_row,
+                                   preserved_toast, old_blob_keys_to_delete,
+                                   epq_commit_ts);
   }
   if (!st.ok()) {
     return st;
@@ -748,8 +854,10 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   struct RowEvalPrep {
     bool skipped = false;
     bool epq_refreshed = false;
+    uint64_t epq_commit_ts = 0;
     std::string old_pk_key;
     std::vector<Value> fresh_row;
+    std::string fresh_raw_row;
   };
   std::vector<RowEvalPrep> prep(row_count);
   std::vector<uint32_t> unrefreshed_rows;
@@ -837,8 +945,10 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
           return st;
         }
         prep[r].epq_refreshed = true;
+        prep[r].epq_commit_ts = epq_res.value().commit_ts;
         prep[r].old_pk_key = old_pk_key;
         prep[r].fresh_row = std::move(epq_res.value().fresh_row);
+        prep[r].fresh_raw_row = std::move(epq_res.value().fresh_raw_row);
         any_epq_refreshed = true;
         break;
 
@@ -883,9 +993,10 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     // Phase 1's cached `old_pk_key`.
     const bool can_use_unboxed_fast_path =
         !has_from_clause_ && !modifies_pk_ && !modifies_unique_index_ &&
-        check_constraints_.empty() && affected_generated_cols_.empty() &&
-        !any_affected_non_plain_index_ && !modifies_outgoing_fk_ &&
-        !has_incoming_fks_ && returning_state_ == nullptr;
+        !table_->HasToastEligibleColumn() && check_constraints_.empty() &&
+        affected_generated_cols_.empty() && !any_affected_non_plain_index_ &&
+        !modifies_outgoing_fk_ && !has_incoming_fks_ &&
+        returning_state_ == nullptr;
 
     if (can_use_unboxed_fast_path) {
       std::vector<UnifiedVectorFormat> chunk_fmts(total_cols);
@@ -960,6 +1071,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       return SinkResult::NEED_MORE_INPUT;
     }
 
+    std::string old_raw_row_buf;
+    std::vector<PreservedToastCell> preserved_toast;
+    std::vector<std::string> old_blobs_to_delete;
     for (size_t r = 0; r < row_count; ++r) {
       old_row_buf.clear();
       for (size_t c = 0; c < total_cols; ++c) {
@@ -969,9 +1083,29 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, assigned_vecs, r, old_row_buf,
               affected_generated_cols_, user_schema_types_, exec_ctx_,
-              &new_row_buf);
+              &new_row_buf, skip_detoast_columns_, modified_col_mask_);
           !st.ok()) {
         return st;
+      }
+
+      old_raw_row_buf.clear();
+      preserved_toast.clear();
+      old_blobs_to_delete.clear();
+      if (table_->HasToastEligibleColumn()) {
+        auto raw_res = txn_->Get(prep[r].old_pk_key);
+        if (!raw_res.ok()) {
+          return raw_res.status();
+        }
+        if (raw_res.value().has_value()) {
+          old_raw_row_buf = std::move(*raw_res.value());
+        }
+        if (Status st = detail::AnalyzeOldRowToastCells(
+                *table_, full_schema_types_, old_raw_row_buf,
+                modified_col_mask_, &preserved_toast, &old_blobs_to_delete,
+                &new_row_buf);
+            !st.ok()) {
+          return st;
+        }
       }
 
       if (Status chk_st = detail::EvaluateCheckConstraints(
@@ -982,9 +1116,10 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
 
       extract_extra_returning(r);
-      if (Status st =
-              EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals,
-                              extra_ret_buf, prep[r].old_pk_key);
+      if (Status st = EmitOrBufferRow(
+              old_row_buf, new_row_buf, &pk_vals, &new_pk_vals, extra_ret_buf,
+              prep[r].old_pk_key, old_raw_row_buf, preserved_toast,
+              old_blobs_to_delete, /*epq_commit_ts=*/0);
           !st.ok()) {
         return st;
       }
@@ -1017,11 +1152,18 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
   DataChunk epq_chunk;
   std::vector<Vector> epq_assigned_vecs;
+  std::string old_raw_row_buf;
+  std::vector<PreservedToastCell> preserved_toast;
+  std::vector<std::string> old_blobs_to_delete;
 
   for (size_t r = 0, fast_idx = 0; r < row_count; ++r) {
     if (prep[r].skipped) {
       continue;
     }
+
+    old_raw_row_buf.clear();
+    preserved_toast.clear();
+    old_blobs_to_delete.clear();
 
     if (!prep[r].epq_refreshed) {
       old_row_buf.clear();
@@ -1031,12 +1173,23 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, fast_assigned_vecs, fast_idx++,
               old_row_buf, affected_generated_cols_, user_schema_types_,
-              exec_ctx_, &new_row_buf);
+              exec_ctx_, &new_row_buf, skip_detoast_columns_,
+              modified_col_mask_);
           !st.ok()) {
         return st;
       }
+      if (table_->HasToastEligibleColumn()) {
+        auto raw_res = txn_->Get(prep[r].old_pk_key);
+        if (!raw_res.ok()) {
+          return raw_res.status();
+        }
+        if (raw_res.value().has_value()) {
+          old_raw_row_buf = std::move(*raw_res.value());
+        }
+      }
     } else {
       old_row_buf = std::move(prep[r].fresh_row);
+      old_raw_row_buf = std::move(prep[r].fresh_raw_row);
       detail::PopulateOneRowChunk(full_schema_types_, old_row_buf, &epq_chunk);
       if (Status st = EvaluateAssignments(epq_chunk, &epq_assigned_vecs);
           !st.ok()) {
@@ -1051,6 +1204,15 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (table_->HasToastEligibleColumn()) {
+      if (Status st = detail::AnalyzeOldRowToastCells(
+              *table_, full_schema_types_, old_raw_row_buf, modified_col_mask_,
+              &preserved_toast, &old_blobs_to_delete, &new_row_buf);
+          !st.ok()) {
+        return st;
+      }
+    }
+
     if (Status chk_st = detail::EvaluateCheckConstraints(
             *table_, check_constraints_, user_schema_types_, new_row_buf,
             exec_ctx_);
@@ -1059,9 +1221,10 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     }
 
     extract_extra_returning(r);
-    if (Status st =
-            EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals,
-                            extra_ret_buf, prep[r].old_pk_key);
+    if (Status st = EmitOrBufferRow(
+            old_row_buf, new_row_buf, &pk_vals, &new_pk_vals, extra_ret_buf,
+            prep[r].old_pk_key, old_raw_row_buf, preserved_toast,
+            old_blobs_to_delete, prep[r].epq_commit_ts);
         !st.ok()) {
       return st;
     }
@@ -1331,13 +1494,22 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           }
         }
 
+        for (const std::string& old_blob_key : plan.old_blob_keys_to_delete) {
+          if (Status st = txn_->BufferDelete(old_blob_key); !st.ok()) {
+            return st;
+          }
+        }
+
         // Two-phase PK-swap safety: when PKs shift across rows (e.g.
         // `UPDATE t SET id = 3 - id`), delete ALL vacated GIN keys in Step C1
         // before Step C2 puts ANY new GIN keys so row 2's delete can never
         // clobber row 1's newly inserted `(term, pk=2)` entry!
         if (has_affected_gin && modifies_pk) {
-          auto old_row_res = RowCodec::DecodeRow(
-              plan.old_encoded_row, full_schema_types_, all_col_indices_);
+          EpqAwareTxnToastResolver old_toast_resolver(
+              txn_, /*include_statement=*/false, plan.epq_commit_ts);
+          auto old_row_res = DecodeTableRow(
+              *table_, plan.old_encoded_row, full_schema_types_,
+              all_col_indices_, &old_toast_resolver);
           if (!old_row_res.ok()) {
             return old_row_res.status();
           }
@@ -1388,9 +1560,12 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   Status c2_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         std::vector<Value> decoded_user_row;
+        EpqAwareTxnToastResolver new_toast_resolver(
+            txn_, /*include_statement=*/true, plan.epq_commit_ts);
         if (returning_state_ != nullptr) {
-          auto dec_res = RowCodec::DecodeRow(
-              plan.new_encoded_row, full_schema_types_, user_col_indices_);
+          auto dec_res = DecodeTableRow(*table_, plan.new_encoded_row,
+                                        full_schema_types_, user_col_indices_,
+                                        &new_toast_resolver);
           if (!dec_res.ok()) {
             return dec_res.status();
           }
@@ -1413,8 +1588,10 @@ Status PhysicalUpdate::FinalizeSlowPath() {
 
         // Decode GIN rows BEFORE `std::move(plan.new_encoded_row)` below!
         if (has_affected_gin) {
-          auto new_row_res = RowCodec::DecodeRow(
-              plan.new_encoded_row, full_schema_types_, all_col_indices_);
+          auto new_row_res = DecodeTableRow(*table_, plan.new_encoded_row,
+                                            full_schema_types_,
+                                            all_col_indices_,
+                                            &new_toast_resolver);
           if (!new_row_res.ok()) {
             return new_row_res.status();
           }
@@ -1455,8 +1632,11 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           } else {
             // PK unchanged (slow path triggered by UNIQUE B-Tree column):
             // emit strictly the minimal symmetric diff per affected GIN index.
-            auto old_row_res = RowCodec::DecodeRow(
-                plan.old_encoded_row, full_schema_types_, all_col_indices_);
+            EpqAwareTxnToastResolver old_toast_resolver(
+                txn_, /*include_statement=*/false, plan.epq_commit_ts);
+            auto old_row_res = DecodeTableRow(
+                *table_, plan.old_encoded_row, full_schema_types_,
+                all_col_indices_, &old_toast_resolver);
             if (!old_row_res.ok()) {
               return old_row_res.status();
             }

@@ -82,6 +82,9 @@ struct GraphPinnedHandles {
   std::shared_ptr<const GraphDeltaSnapshot> delta;
 };
 
+class StorageAccess;
+class ToastResolver;
+
 // Schema-evolution-safe edge decoder bound to one `(TableCatalogEntry,
 // IndexCatalogEntry, GraphIndexSpec)` tuple.
 class GraphEdgeRowDecoder {
@@ -99,7 +102,8 @@ class GraphEdgeRowDecoder {
   // `std::nullopt` when either endpoint (`src` or `dst`) is SQL `NULL`.
   // Normalizes SQL `NULL` or `NaN` weights to `1.0`.
   [[nodiscard]] Result<std::optional<DecodedGraphEdge>> DecodeRow(
-      const TableCatalogEntry& table, std::string_view raw_row_val) const;
+      const TableCatalogEntry& table, std::string_view raw_row_val,
+      const ToastResolver* toast_resolver = nullptr) const;
 
   // Extracts a `DecodedGraphEdge` from already-decoded projected cells aligned
   // 1-to-1 with `projected_col_indices()`. Shared with `ExecGraphQueryAdapter`
@@ -361,7 +365,8 @@ class GraphIndex {
   // delta snapshot. Callers MUST invoke `AdvanceVisibleTs(batch_max_ts)` once
   // all events in a `ChangeBatch` have been applied so readers never observe a
   // half-applied multi-row transaction.
-  [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev);
+  [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev,
+                                        const StorageAccess* storage = nullptr);
 
   // Atomically publishes any buffered delta mutations into immutable snapshots,
   // advances `visible_ts_` monotonically to at least `ts`, and wakes waiters.

@@ -108,7 +108,8 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
         upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
         ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
         upd.extra_returning_col_slots, std::move(checks), effective_catalog,
-        upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs));
+        upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs),
+        upd.skip_detoast_columns);
     if (!with_returning) {
       res.update_sink = s.get();
     }

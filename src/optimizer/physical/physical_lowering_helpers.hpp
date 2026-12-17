@@ -200,4 +200,11 @@ void AnnotateInljInnerScanCost(PhysicalIndexScanNode* inner_scan,
              : nullptr;
 }
 
+// Computes the per-table-column `skip_detoast_columns` mask for a single-table
+// non-`RETURNING` `PhysicalUpdateNode` and stamps it onto both `update_node`
+// and its underlying target table scan (`SeqScan` / `IndexScan` /
+// `MultiIndexScan` / `GinIndexScan`), enabling zero-amplification updates on
+// unmodified or overwritten unreferenced TOAST columns.
+void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node);
+
 }  // namespace rocksql::planner_detail

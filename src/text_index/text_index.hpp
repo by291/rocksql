@@ -74,6 +74,8 @@ struct TrigramIndexSearchSnapshot {
   uint32_t indexed_col_idx = 0;
 };
 
+class StorageAccess;
+
 class TextIndex {
  public:
   TextIndex(std::shared_ptr<const TableCatalogEntry> table,
@@ -191,7 +193,8 @@ class TextIndex {
   // `visible_ts_`. Callers MUST invoke `AdvanceVisibleTs(...)` strictly AFTER
   // applying all events belonging to a `ChangeBatch` / transaction so readers
   // in `WaitForVisibleTs()` never observe a half-applied multi-row commit.
-  [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev);
+  [[nodiscard]] Status ApplySingleEvent(const ChangeEvent& ev,
+                                        const StorageAccess* storage = nullptr);
 
   // Advances `visible_ts_` monotonically to at least `ts` and wakes waiters.
   void AdvanceVisibleTs(uint64_t ts) noexcept;

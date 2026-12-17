@@ -137,7 +137,8 @@ class DeltaStore {
       const std::shared_ptr<const TableCatalogEntry>& table,
       uint64_t segment_id, const std::string& pax_path,
       const PaxWriterOptions& writer_opts, RootMemoryPool* memory_pool,
-      SegmentDeleteMap* out_del_map) const;
+      SegmentDeleteMap* out_del_map,
+      const StorageAccess* storage = nullptr) const;
 
   // Total number of version entries buffered across all PK chains.
   [[nodiscard]] size_t RowCount() const noexcept {

@@ -10,6 +10,8 @@
 
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_segment_writer.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "columnar/segment_delete_map.hpp"
 
 namespace rocksql {
@@ -121,7 +123,8 @@ std::vector<DeltaPkChain> DeltaStore::SnapshotAllChains() const {
 Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
     const std::shared_ptr<const TableCatalogEntry>& table, uint64_t segment_id,
     const std::string& pax_path, const PaxWriterOptions& writer_opts,
-    RootMemoryPool* memory_pool, SegmentDeleteMap* out_del_map) const {
+    RootMemoryPool* memory_pool, SegmentDeleteMap* out_del_map,
+    const StorageAccess* storage) const {
   if (table == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeltaStore::FlushToPaxSegment: null table");
@@ -169,6 +172,8 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
 
   std::vector<std::pair<uint32_t, uint64_t>> intra_segment_deletes;
   uint64_t next_global_row_id = 0;
+  const uint64_t ts_low =
+      (storage != nullptr) ? storage->FullHistoryTsLow() : 0u;
 
   for (const DeltaPkChain& chain : chains) {
     for (size_t i = 0; i < chain.versions.size(); ++i) {
@@ -177,8 +182,25 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
         continue;
       }
 
-      auto decoded_res =
-          DecodeTableRow(*table, ver.raw_row_payload, full_schema, all_indices);
+      // Skip historical superseded versions strictly below `full_history_ts_low`
+      // whose external TOAST blobs may already have been reclaimed by MVCC GC
+      // (no live snapshot can observe `ts < full_history_ts_low`).
+      if (storage != nullptr && ver.commit_ts < ts_low &&
+          i + 1 < chain.versions.size() &&
+          chain.versions[i + 1].commit_ts <= ts_low) {
+        continue;
+      }
+
+      std::optional<SnapshotToastResolver> snap_resolver;
+      const ToastResolver* resolver_ptr = nullptr;
+      if (storage != nullptr) {
+        snap_resolver.emplace(storage, std::max(ver.commit_ts, ts_low),
+                              kOlapScanReadOptions);
+        resolver_ptr = &(*snap_resolver);
+      }
+
+      auto decoded_res = DecodeTableRow(*table, ver.raw_row_payload,
+                                        full_schema, all_indices, resolver_ptr);
       if (!decoded_res.ok()) {
         writer.Abort();
         return decoded_res.status();
@@ -209,6 +231,11 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
 
       ++next_global_row_id;
     }
+  }
+
+  if (next_global_row_id == 0) {
+    writer.Abort();
+    return std::optional<PaxSegmentMeta>{std::nullopt};
   }
 
   auto meta_res = writer.Finish();

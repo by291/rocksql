@@ -23,6 +23,8 @@
 #include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "optimizer/planner_internal.hpp"
 #include "plan/physical_expr.hpp"
+#include "plan/physical_expr_visitor.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql::physical_opt_detail {
 
@@ -334,6 +336,8 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
       std::move(extra_returning_col_slots), std::move(phys_checks),
       std::move(phys_fk_exprs), std::move(phys_gen_cols),
       std::move(phys_inline_idxs));
+  planner_detail::StampUpdateSkipDetoastColumns(
+      static_cast<PhysicalUpdateNode*>(phys.get()));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(upd, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -465,3 +469,154 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
 }
 
 }  // namespace rocksql::physical_opt_detail
+
+namespace rocksql::planner_detail {
+
+void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node) {
+  if (update_node == nullptr || update_node->table == nullptr ||
+      !update_node->table->HasToastEligibleColumn() ||
+      update_node->has_returning || update_node->has_from_clause ||
+      update_node->children.size() != 1 || update_node->children[0] == nullptr) {
+    return;
+  }
+
+  const TableCatalogEntry& table = *update_node->table;
+  const size_t total_cols = table.columns.size();
+  std::vector<uint8_t> needed(total_cols, 0u);
+
+  auto mark_expr_cols = [&](const PhysicalExpr* expr) {
+    if (expr == nullptr) {
+      return;
+    }
+    VisitPhysicalExpr(*expr, [&](const PhysicalExpr& e) {
+      if (e.kind == PhysicalExprKind::COLUMN_REF) {
+        const uint32_t c =
+            static_cast<const PhysicalColumnRefExpr&>(e).col_idx;
+        if (c < total_cols) {
+          needed[c] = 1u;
+        }
+      }
+    });
+  };
+
+  // Walk strictly through unary single-table pass-through operators (`FILTER`,
+  // `LOCK_ROWS`) to locate the target table's leaf scan node.
+  PhysicalPlanNode* cur = update_node->children[0].get();
+  while (cur != nullptr) {
+    if (cur->kind == PhysicalPlanKind::FILTER) {
+      auto& f = static_cast<PhysicalFilterNode&>(*cur);
+      mark_expr_cols(f.predicate.get());
+      cur = (f.children.size() == 1) ? f.children[0].get() : nullptr;
+      continue;
+    }
+    if (cur->kind == PhysicalPlanKind::LOCK_ROWS) {
+      auto& lr = static_cast<PhysicalLockRowsNode&>(*cur);
+      mark_expr_cols(lr.epq_filter_predicate.get());
+      cur = (lr.children.size() == 1) ? lr.children[0].get() : nullptr;
+      continue;
+    }
+    break;
+  }
+
+  if (cur == nullptr) {
+    return;
+  }
+
+  std::vector<uint8_t>* target_scan_mask = nullptr;
+  const std::vector<uint32_t>* scan_proj = nullptr;
+  const TableCatalogEntry* scan_table = nullptr;
+
+  if (cur->kind == PhysicalPlanKind::SEQ_SCAN) {
+    auto& s = static_cast<PhysicalSeqScanNode&>(*cur);
+    scan_table = s.table.get();
+    scan_proj = &s.projected_col_indices;
+    target_scan_mask = &s.skip_detoast_columns;
+  } else if (cur->kind == PhysicalPlanKind::INDEX_SCAN) {
+    auto& s = static_cast<PhysicalIndexScanNode&>(*cur);
+    scan_table = s.table.get();
+    scan_proj = &s.projected_col_indices;
+    target_scan_mask = &s.skip_detoast_columns;
+  } else if (cur->kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
+    auto& s = static_cast<PhysicalMultiIndexScanNode&>(*cur);
+    scan_table = s.table.get();
+    scan_proj = &s.projected_col_indices;
+    mark_expr_cols(s.fallback_predicate.get());
+    target_scan_mask = &s.skip_detoast_columns;
+  } else if (cur->kind == PhysicalPlanKind::GIN_INDEX_SCAN) {
+    auto& s = static_cast<PhysicalGinIndexScanNode&>(*cur);
+    scan_table = s.table.get();
+    scan_proj = &s.projected_col_indices;
+    mark_expr_cols(s.residual_filter.get());
+    target_scan_mask = &s.skip_detoast_columns;
+  } else {
+    return;
+  }
+
+  if (scan_table == nullptr || scan_table->table_id != table.table_id ||
+      scan_proj == nullptr || scan_proj->size() != total_cols) {
+    return;
+  }
+  for (size_t c = 0; c < total_cols; ++c) {
+    if ((*scan_proj)[c] != c) {
+      return;
+    }
+  }
+
+  // Mark every column required by SET RHS, WHERE, CHECK, GENERATED, PK, FKs,
+  // and inline indexes (which also covers every column referenced by incoming
+  // foreign keys since FKs target PK or UNIQUE constraints).
+  for (const PhysicalUpdateAssignment& assign : update_node->assignments) {
+    mark_expr_cols(assign.value.get());
+  }
+  mark_expr_cols(update_node->where_predicate.get());
+  for (const PhysicalCheckConstraint& chk : update_node->check_constraints) {
+    mark_expr_cols(chk.expr.get());
+  }
+  for (const CompiledGeneratedCol& gc : update_node->generated_cols) {
+    if (gc.col_idx < total_cols) {
+      needed[gc.col_idx] = 1u;
+    }
+    mark_expr_cols(gc.expr.get());
+  }
+  for (uint32_t pk_idx : table.pk_col_indices) {
+    if (pk_idx < total_cols) {
+      needed[pk_idx] = 1u;
+    }
+  }
+  for (const ForeignKeyConstraintDef& fk : table.foreign_keys) {
+    for (uint32_t cid : fk.col_ids) {
+      if (auto idx = table.FindColumnIndexById(cid);
+          idx.has_value() && *idx < total_cols) {
+        needed[*idx] = 1u;
+      }
+    }
+  }
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    if (!idx.IsInlineIndex()) {
+      continue;
+    }
+    for (uint32_t cid : idx.AllReferencedColumnIds(table)) {
+      if (auto cidx = table.FindColumnIndexById(cid);
+          cidx.has_value() && *cidx < total_cols) {
+        needed[*cidx] = 1u;
+      }
+    }
+  }
+
+  std::vector<uint8_t> skip_mask(total_cols, 0u);
+  bool any_skipped = false;
+  for (size_t c = 0; c < total_cols; ++c) {
+    if (IsToastEligibleType(table.columns[c].type.id) && needed[c] == 0u) {
+      skip_mask[c] = 1u;
+      any_skipped = true;
+    }
+  }
+  if (!any_skipped) {
+    return;
+  }
+
+  *target_scan_mask = skip_mask;
+  update_node->skip_detoast_columns = std::move(skip_mask);
+}
+
+}  // namespace rocksql::planner_detail

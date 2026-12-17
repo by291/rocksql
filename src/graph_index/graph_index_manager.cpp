@@ -32,6 +32,7 @@
 #include "runtime/sidecar_residency.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -375,6 +376,8 @@ Result<GraphSegment> GraphIndexManager::BuildSegmentFromSnapshot(
                          "GraphIndexManager: null StorageIterator");
   }
 
+  SnapshotToastResolver toast_resolver(storage_, snapshot_ts,
+                                       kOlapScanReadOptions);
   uint64_t scanned = 0;
   uint64_t pending_est_bytes = 0;
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
@@ -401,7 +404,7 @@ Result<GraphSegment> GraphIndexManager::BuildSegmentFromSnapshot(
       continue;
     }
 
-    auto edge_res = decoder.DecodeRow(table, iter->Value());
+    auto edge_res = decoder.DecodeRow(table, iter->Value(), &toast_resolver);
     if (!edge_res.ok()) {
       return edge_res.status();
     }
@@ -501,7 +504,10 @@ Status GraphIndexManager::ReplayDeltaTailIntoDeltaStore(
           return out_delta->ApplyDelete(pk, commit_ts);
         }
 
-        auto edge_res = decoder.DecodeRow(table, value);
+        SnapshotToastResolver toast_resolver(
+            storage_, std::max(commit_ts, storage_->FullHistoryTsLow()),
+            kOlapScanReadOptions);
+        auto edge_res = decoder.DecodeRow(table, value, &toast_resolver);
         if (!edge_res.ok()) {
           return edge_res.status();
         }
@@ -547,7 +553,7 @@ Status GraphIndexManager::ReplayDeltaTailIntoIndex(
         if (!is_delete) {
           ev.row_payload.assign(value.data(), value.size());
         }
-        return idx->ApplySingleEvent(ev);
+        return idx->ApplySingleEvent(ev, storage_);
       });
 }
 
@@ -1210,7 +1216,7 @@ void GraphIndexManager::WakeSync() noexcept {
 
 Status GraphIndexManager::ApplyEventWithCatalogRefresh(
     const std::shared_ptr<GraphIndex>& idx, const ChangeEvent& ev) {
-  Status st = idx->ApplySingleEvent(ev);
+  Status st = idx->ApplySingleEvent(ev, storage_);
   if (st.ok() || ev.op != ChangeOp::PUT || catalog_ == nullptr ||
       idx->is_dropping()) {
     return st;
@@ -1242,7 +1248,7 @@ Status GraphIndexManager::ApplyEventWithCatalogRefresh(
         return st;
       }
       idx->RefreshTable(latest, std::move(dec_res).value());
-      return idx->ApplySingleEvent(ev);
+      return idx->ApplySingleEvent(ev, storage_);
     }
   }
   return st;

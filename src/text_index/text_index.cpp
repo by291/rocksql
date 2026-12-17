@@ -14,6 +14,8 @@
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
@@ -358,7 +360,8 @@ Result<bool> TextIndex::WaitForVisibleTs(uint64_t target_ts,
   }
 }
 
-Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
+Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
+                                   const StorageAccess* storage) {
   if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
     return Status::Ok();
   }
@@ -420,8 +423,16 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev) {
     }
   }
 
-  auto row_res =
-      DecodeTableRow(*tbl, ev.row_payload, schema_copy, col_indices_copy);
+  std::optional<SnapshotToastResolver> snap_resolver;
+  const ToastResolver* resolver_ptr = nullptr;
+  if (storage != nullptr) {
+    snap_resolver.emplace(storage,
+                          std::max(ev.commit_ts, storage->FullHistoryTsLow()),
+                          kOlapScanReadOptions);
+    resolver_ptr = &(*snap_resolver);
+  }
+  auto row_res = DecodeTableRow(*tbl, ev.row_payload, schema_copy,
+                                col_indices_copy, resolver_ptr);
   if (!row_res.ok()) {
     return row_res.status();
   }

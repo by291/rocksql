@@ -175,6 +175,7 @@ class ColumnarScanSession final : public TableScanSession {
   bool needs_row_store_fallback_ = false;
 
   std::shared_ptr<const TableCatalogEntry> table_;
+  const Transaction* txn_ = nullptr;
   uint64_t read_ts_ = 0;
   size_t max_batch_rows_ = kStandardVectorSize;
   std::shared_ptr<QueryExecutionBudget> workload_budget_;

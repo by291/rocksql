@@ -33,6 +33,7 @@
 #include "plan/physical_expr.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -550,8 +551,19 @@ FkEnforcer::FindParentRowPkIncludingStatement(
             txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
           return true;
         }
-        auto dec =
-            DecodeTableRow(parent_table, entry.value, full_types, all_indices);
+        Result<std::vector<Value>> dec = Status::Ok();
+        if (entry.from_post_snapshot_commit) {
+          SnapshotToastResolver snap_resolver(
+              txn_->storage_access(),
+              std::max(entry.commit_ts, txn_->read_ts()), kOlapScanReadOptions);
+          dec = DecodeTableRow(parent_table, entry.value, full_types,
+                               all_indices, &snap_resolver);
+        } else {
+          TxnToastResolver txn_resolver(txn_, /*include_statement=*/true,
+                                        kOlapScanReadOptions);
+          dec = DecodeTableRow(parent_table, entry.value, full_types,
+                               all_indices, &txn_resolver);
+        }
         if (!dec.ok()) {
           return dec.status();
         }
@@ -750,8 +762,19 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
               row_cts = latest.value().commit_ts;
             }
 
-            auto dec_row = DecodeTableRow(child_table, *row_bytes, full_types,
-                                          all_indices);
+            Result<std::vector<Value>> dec_row = Status::Ok();
+            if (post_snap) {
+              SnapshotToastResolver snap_resolver(
+                  txn_->storage_access(),
+                  std::max(row_cts, txn_->read_ts()), kOltpScanReadOptions);
+              dec_row = DecodeTableRow(child_table, *row_bytes, full_types,
+                                       all_indices, &snap_resolver);
+            } else {
+              TxnToastResolver txn_resolver(txn_, /*include_statement=*/true,
+                                            kOltpScanReadOptions);
+              dec_row = DecodeTableRow(child_table, *row_bytes, full_types,
+                                       all_indices, &txn_resolver);
+            }
             if (!dec_row.ok()) {
               return dec_row.status();
             }
@@ -799,8 +822,19 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
                 MakeRowToken(child_table.table_id, entry.logical_key))) {
           return true;
         }
-        auto dec_row =
-            DecodeTableRow(child_table, entry.value, full_types, all_indices);
+        Result<std::vector<Value>> dec_row = Status::Ok();
+        if (entry.from_post_snapshot_commit) {
+          SnapshotToastResolver snap_resolver(
+              txn_->storage_access(),
+              std::max(entry.commit_ts, txn_->read_ts()), kOlapScanReadOptions);
+          dec_row = DecodeTableRow(child_table, entry.value, full_types,
+                                   all_indices, &snap_resolver);
+        } else {
+          TxnToastResolver txn_resolver(txn_, /*include_statement=*/true,
+                                        kOlapScanReadOptions);
+          dec_row = DecodeTableRow(child_table, entry.value, full_types,
+                                   all_indices, &txn_resolver);
+        }
         if (!dec_row.ok()) {
           return dec_row.status();
         }
@@ -900,6 +934,7 @@ Status FkEnforcer::ApplyChildWaveDelete(
 
     // Post-lock freshness verification for non-local rows.
     std::vector<Value> eff_row = m.row_values;
+    std::string old_raw_row;
     auto has_stmt = txn_->HasPendingStatementWrite(m.pk_key);
     if (!has_stmt.ok()) {
       return has_stmt.status();
@@ -926,6 +961,7 @@ Status FkEnforcer::ApplyChildWaveDelete(
         txn_->RollbackLocksToMark(lock_mark);
         continue;
       }
+      old_raw_row = latest.value().value;
       if (latest.value().commit_ts > txn_->read_ts()) {
         if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
           return Status::Error(
@@ -933,8 +969,11 @@ Status FkEnforcer::ApplyChildWaveDelete(
               "could not serialize access due to concurrent update on child "
               "table");
         }
+        SnapshotToastResolver snap_resolver(
+            txn_->storage_access(),
+            std::max(latest.value().commit_ts, txn_->read_ts()));
         auto fresh = DecodeTableRow(*child_table, latest.value().value,
-                                    full_types, all_indices);
+                                    full_types, all_indices, &snap_resolver);
         if (!fresh.ok()) {
           return fresh.status();
         }
@@ -960,6 +999,14 @@ Status FkEnforcer::ApplyChildWaveDelete(
           return st;
         }
       }
+    } else if (child_table->HasToastEligibleColumn()) {
+      auto cur_raw = txn_->GetIncludingStatement(m.pk_key);
+      if (!cur_raw.ok()) {
+        return cur_raw.status();
+      }
+      if (cur_raw.value().has_value()) {
+        old_raw_row = std::move(*cur_raw.value());
+      }
     }
 
     const uint64_t tok_bytes = deleted_row_tokens_.contains(token)
@@ -980,6 +1027,15 @@ Status FkEnforcer::ApplyChildWaveDelete(
     }
 
     (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
+    if (Status st =
+            detail::BufferDeleteRowExternalBlobs(*child_table, old_raw_row, txn_);
+        !st.ok()) {
+      deleted_tokens_res_.Release(tok_bytes);
+      if (next_wave_res != nullptr) {
+        next_wave_res->Release(ev_bytes);
+      }
+      return st;
+    }
     if (Status st = txn_->BufferDelete(m.pk_key); !st.ok()) {
       deleted_tokens_res_.Release(tok_bytes);
       if (next_wave_res != nullptr) {
@@ -1136,6 +1192,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   struct PlannedChildMutation {
     std::string old_pk_key;
     std::string new_pk_key;
+    std::string old_raw_row;
     std::vector<Value> old_row;
     std::vector<Value> new_row;
     std::vector<Value> old_pk_vals;
@@ -1195,6 +1252,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     }
 
     std::vector<Value> old_row = m.row_values;
+    std::string old_raw_row;
     auto has_stmt = txn_->HasPendingStatementWrite(m.pk_key);
     if (!has_stmt.ok()) {
       return has_stmt.status();
@@ -1221,6 +1279,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         txn_->RollbackLocksToMark(lock_mark);
         continue;
       }
+      if (child_table->HasToastEligibleColumn()) {
+        old_raw_row = latest.value().value;
+      }
       if (latest.value().commit_ts > txn_->read_ts()) {
         if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
           return Status::Error(
@@ -1228,8 +1289,11 @@ Status FkEnforcer::ApplyChildWaveUpdate(
               "could not serialize access due to concurrent update on child "
               "table");
         }
+        SnapshotToastResolver snap_resolver(
+            txn_->storage_access(),
+            std::max(latest.value().commit_ts, txn_->read_ts()));
         auto fresh = DecodeTableRow(*child_table, latest.value().value,
-                                    full_types, all_indices);
+                                    full_types, all_indices, &snap_resolver);
         if (!fresh.ok()) {
           return fresh.status();
         }
@@ -1255,6 +1319,14 @@ Status FkEnforcer::ApplyChildWaveUpdate(
             !st.ok()) {
           return st;
         }
+      }
+    } else if (child_table->HasToastEligibleColumn()) {
+      auto cur_raw = txn_->GetIncludingStatement(m.pk_key);
+      if (!cur_raw.ok()) {
+        return cur_raw.status();
+      }
+      if (cur_raw.value().has_value()) {
+        old_raw_row = std::move(*cur_raw.value());
       }
     }
 
@@ -1356,6 +1428,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         detail::EncodePkFromRowValues(*child_table, old_row, &pm.old_pk_vals);
     pm.new_pk_key =
         detail::EncodePkFromRowValues(*child_table, new_row, &pm.new_pk_vals);
+    pm.old_raw_row = std::move(old_raw_row);
     pm.old_row = std::move(old_row);
     pm.new_row = std::move(new_row);
     const uint64_t pm_bytes =
@@ -1618,11 +1691,47 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     const WriteIntent intent = (pm.new_pk_key == pm.old_pk_key)
                                    ? WriteIntent::UPDATE_OR_DELETE
                                    : WriteIntent::INSERT;
-    std::string enc_row =
-        RowCodec::EncodeLiveRow(child_table->schema_version, pm.new_row);
+    std::vector<PreservedToastCell> preserved_toast;
+    std::vector<std::string> old_blobs_to_delete;
+    if (child_table->HasToastEligibleColumn() && !pm.old_raw_row.empty()) {
+      std::vector<uint8_t> modified_mask(child_table->columns.size(), 0u);
+      for (uint32_t cidx : child_fk_col_indices) {
+        if (cidx < modified_mask.size()) {
+          modified_mask[cidx] = 1u;
+        }
+      }
+      if (fk_cascade_exprs_ != nullptr) {
+        if (const auto it = fk_cascade_exprs_->find(child_table->table_id);
+            it != fk_cascade_exprs_->end()) {
+          for (const CompiledGeneratedCol& gc : it->second.generated_cols) {
+            if (gc.col_idx < modified_mask.size()) {
+              modified_mask[gc.col_idx] = 1u;
+            }
+          }
+        }
+      }
+      if (Status st = detail::AnalyzeOldRowToastCells(
+              *child_table, full_types, pm.old_raw_row, modified_mask,
+              &preserved_toast, &old_blobs_to_delete);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    auto enc_row_res = detail::EncodeTableRowWithToastAndStageBlobs(
+        *child_table, pm.new_row, txn_, preserved_toast);
+    if (!enc_row_res.ok()) {
+      return enc_row_res.status();
+    }
+    std::string enc_row = std::move(enc_row_res).value();
     if (Status st = txn_->BufferPut(pm.new_pk_key, std::move(enc_row), intent);
         !st.ok()) {
       return st;
+    }
+    for (std::string& old_blob_key : old_blobs_to_delete) {
+      if (Status st = txn_->BufferDelete(std::move(old_blob_key)); !st.ok()) {
+        return st;
+      }
     }
 
     for (detail::EncodedIndexRecord& rec : new_idx_recs) {
@@ -1686,8 +1795,44 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
   std::vector<uint32_t> child_all_indices;
   detail::BuildFullTableSchemaTypes(child_table, &child_full_types,
                                     &child_all_indices);
-  auto dec_child = DecodeTableRow(child_table, *cur_row_res.value(),
-                                  child_full_types, child_all_indices);
+  // Only decode columns referenced by `child_table.foreign_keys` (avoiding
+  // unnecessary detoasting of unrelated large payload columns, while still
+  // resolving any TOASTed FK column including statement-local and RC-EPQ blobs).
+  struct FkStmtToastResolver final : public ToastResolver {
+    explicit FkStmtToastResolver(const Transaction* t) noexcept : txn(t) {}
+    const Transaction* txn = nullptr;
+    [[nodiscard]] Result<std::optional<std::string>> GetBlob(
+        std::string_view blob_key) const override {
+      auto res = txn->GetBlob(blob_key, /*include_statement=*/true);
+      if (!res.ok() || res.value().has_value()) {
+        return res;
+      }
+      if (txn->isolation_level() == IsolationLevel::READ_COMMITTED &&
+          txn->storage_access() != nullptr) {
+        const uint64_t vis_ts = txn->VisibleTs();
+        if (vis_ts > txn->read_ts()) {
+          return txn->storage_access()->GetBlobAtTimestamp(blob_key, vis_ts);
+        }
+      }
+      return res;
+    }
+    [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
+        std::span<const std::string_view> blob_keys) const override {
+      std::vector<std::optional<std::string>> out;
+      out.reserve(blob_keys.size());
+      for (std::string_view k : blob_keys) {
+        auto r = GetBlob(k);
+        if (!r.ok()) {
+          return r.status();
+        }
+        out.push_back(std::move(r).value());
+      }
+      return out;
+    }
+  } fk_toast_resolver{txn_};
+  auto dec_child =
+      DecodeTableRow(child_table, *cur_row_res.value(), child_full_types,
+                     child_all_indices, &fk_toast_resolver);
   if (!dec_child.ok()) {
     return dec_child.status();
   }
@@ -1848,8 +1993,12 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
       }
 
       if (latest.value().commit_ts > txn_->read_ts()) {
+        SnapshotToastResolver snap_resolver(
+            txn_->storage_access(),
+            std::max(latest.value().commit_ts, txn_->read_ts()));
         auto fresh_parent = DecodeTableRow(parent_table, latest.value().value,
-                                           p_full_types, p_all_indices);
+                                           p_full_types, p_all_indices,
+                                           &snap_resolver);
         if (!fresh_parent.ok()) {
           return fresh_parent.status();
         }

@@ -58,6 +58,13 @@ struct PhysicalUpdate::UpdatePlanBuffer {
     // `TRUE->FALSE`, `FALSE->TRUE`, `TRUE->TRUE`).
     std::vector<std::optional<detail::EncodedIndexRecord>> old_idx;
     std::vector<std::optional<detail::EncodedIndexRecord>> new_idx;
+    // External `cf_blob` keys replaced by this row update, tombstoned in
+    // `FinalizeSlowPath()` Step C1 after uniqueness checks pass.
+    std::vector<std::string> old_blob_keys_to_delete;
+    // Non-zero iff this row was refreshed via READ COMMITTED EPQ (`commit_ts >
+    // txn->read_ts()`), allowing `FinalizeSlowPath()` to resolve preserved
+    // post-snapshot external TOAST pointers.
+    uint64_t epq_commit_ts = 0;
   };
 
   UpdatePlanBuffer(
@@ -73,11 +80,14 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   UpdatePlanBuffer(const UpdatePlanBuffer&) = delete;
   UpdatePlanBuffer& operator=(const UpdatePlanBuffer&) = delete;
 
-  [[nodiscard]] Status Append(std::span<const Value> old_row,
-                              std::span<const Value> new_row,
-                              std::vector<Value>* old_pk_vals,
-                              std::vector<Value>* new_pk_vals,
-                              std::span<const Value> extra_returning_vals = {});
+  [[nodiscard]] Status Append(
+      std::span<const Value> old_row, std::span<const Value> new_row,
+      std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
+      std::span<const Value> extra_returning_vals = {},
+      std::string_view old_raw_row = {},
+      std::span<const PreservedToastCell> preserved_toast = {},
+      std::span<const std::string> old_blob_keys_to_delete = {},
+      uint64_t epq_commit_ts = 0);
 
   // Step B0: Detect cross-run duplicate target PKs / non-NULL unique index
   // keys via a single linear K-Way merge before Step B1 acquires destination

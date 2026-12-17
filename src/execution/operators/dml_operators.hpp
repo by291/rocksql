@@ -248,7 +248,8 @@ class PhysicalUpdate final : public PhysicalSink {
       std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
           nullptr,
       std::vector<CompiledGeneratedCol> generated_cols = {},
-      std::vector<CompiledInlineIndex> inline_indexes = {});
+      std::vector<CompiledInlineIndex> inline_indexes = {},
+      std::vector<uint8_t> skip_detoast_columns = {});
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -264,12 +265,18 @@ class PhysicalUpdate final : public PhysicalSink {
   [[nodiscard]] Status ApplyStreamingUpdateRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
       std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals,
-      std::string_view cached_old_pk_key = {});
+      std::string_view cached_old_pk_key = {},
+      std::span<const PreservedToastCell> preserved_toast = {},
+      std::span<const std::string> old_blob_keys_to_delete = {});
   [[nodiscard]] Status EmitOrBufferRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
       std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
       std::span<const Value> extra_returning_vals,
-      std::string_view cached_old_pk_key = {});
+      std::string_view cached_old_pk_key = {},
+      std::string_view old_raw_row = {},
+      std::span<const PreservedToastCell> preserved_toast = {},
+      std::span<const std::string> old_blob_keys_to_delete = {},
+      uint64_t epq_commit_ts = 0);
   [[nodiscard]] Status FinalizeSlowPath();
 
   std::shared_ptr<const TableCatalogEntry> table_;
@@ -281,6 +288,11 @@ class PhysicalUpdate final : public PhysicalSink {
   // Maps each table column `c in [0 .. total_cols - 1]` to its winning
   // assignment index in `assignments_` (or `-1` if untouched).
   std::vector<int32_t> col_to_assign_idx_;
+  // Non-zero for any column modified directly by `SET` or indirectly via a
+  // dependent `GENERATED ALWAYS AS (...) STORED` column.
+  std::vector<uint8_t> modified_col_mask_;
+  // Per-table-column skip-detoast mask matching the target table scan.
+  std::vector<uint8_t> skip_detoast_columns_;
   Transaction* txn_ = nullptr;
   std::unique_ptr<PhysicalExpr> where_predicate_;
   const ExecContext* exec_ctx_ = nullptr;

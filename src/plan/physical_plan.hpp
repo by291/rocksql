@@ -1368,6 +1368,12 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
   std::vector<CompiledGeneratedCol> generated_cols;
   std::vector<CompiledInlineIndex> inline_indexes;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
+  // Per-table-column skip-detoast mask matching the mask stamped on the target
+  // table scan (`size() == table->columns.size()` or empty). When non-zero for
+  // an unmodified column `c`, `PhysicalUpdate` preserves `old_raw_row`'s cell
+  // verbatim and validates `NOT NULL` against `old_raw_row` instead of the
+  // scan's placeholder `NULL`.
+  std::vector<uint8_t> skip_detoast_columns;
 
   PhysicalUpdateNode(
       std::shared_ptr<const TableCatalogEntry> tbl,

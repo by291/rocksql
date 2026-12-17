@@ -373,6 +373,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       .write_buffer_bytes = normalized.rocksdb_write_buffer_bytes,
       .max_background_jobs = normalized.rocksdb_max_background_jobs,
       .rate_limit_bytes_per_sec = normalized.rocksdb_rate_limit_bytes_per_sec,
+      .blob_file_size_bytes = normalized.blob_file_size_bytes,
+      .sync_wal = normalized.sync_wal,
   };
   auto engine_res = RocksEngine::Open(normalized.data_dir, rocks_opts);
   if (!engine_res.ok()) {

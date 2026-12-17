@@ -176,6 +176,7 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
 
   table_ = req.table;
+  txn_ = req.txn;
   read_ts_ = req.txn->read_ts();
   max_batch_rows_ =
       req.max_batch_rows > 0 ? req.max_batch_rows : kStandardVectorSize;
@@ -596,6 +597,7 @@ void ColumnarScanSession::Close() noexcept {
   full_schema_.clear();
   output_types_.clear();
   table_.reset();
+  txn_ = nullptr;
   workload_budget_.reset();
   activity_ = nullptr;
   cancel_flag_ = nullptr;
@@ -1115,6 +1117,8 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     // `DecodeTableRow` against `table_->schema_history`.
     w->delta_needed_chunk.Reset();
     uint32_t batch_rows = 0;
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    kOlapScanReadOptions);
 
     while (w->row_cursor < total_rows && batch_rows < max_batch_rows_) {
       const size_t idx = w->row_cursor++;
@@ -1130,7 +1134,7 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       }
 
       auto dec_res = DecodeTableRow(*table_, raw_payload, full_schema_,
-                                    delta_needed_col_indices_);
+                                    delta_needed_col_indices_, &toast_resolver);
       if (!dec_res.ok()) {
         return dec_res.status();
       }

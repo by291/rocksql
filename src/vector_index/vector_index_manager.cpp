@@ -23,6 +23,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn_manager.hpp"
 #include "vector_index/hnsw_format.hpp"
 
@@ -256,6 +257,8 @@ Result<HnswGraph> VectorIndexManager::BuildGraphFromSnapshot(
                          "VectorIndexManager: null StorageIterator");
   }
 
+  SnapshotToastResolver toast_resolver(storage_, snapshot_ts,
+                                       kOlapScanReadOptions);
   std::vector<float> float_buf(dim);
   uint64_t scanned = 0;
 
@@ -277,7 +280,8 @@ Result<HnswGraph> VectorIndexManager::BuildGraphFromSnapshot(
       continue;
     }
 
-    auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj);
+    auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj,
+                                  &toast_resolver);
     if (!row_res.ok()) {
       return row_res.status();
     }
@@ -335,7 +339,7 @@ Status VectorIndexManager::ReplayDeltaTailIntoIndex(
         if (!is_delete) {
           ev.row_payload.assign(value.data(), value.size());
         }
-        return idx->ApplySingleEvent(ev);
+        return idx->ApplySingleEvent(ev, storage_);
       });
 }
 
@@ -383,7 +387,11 @@ Status VectorIndexManager::ReplayDeltaTailIntoDeltaStore(
           return Status::Ok();
         }
 
-        auto row_res = DecodeTableRow(*table, value, full_schema, proj);
+        SnapshotToastResolver toast_resolver(
+            storage_, std::max(commit_ts, storage_->FullHistoryTsLow()),
+            kOlapScanReadOptions);
+        auto row_res =
+            DecodeTableRow(*table, value, full_schema, proj, &toast_resolver);
         if (!row_res.ok()) {
           return row_res.status();
         }
@@ -733,7 +741,7 @@ Status VectorIndexManager::ActivatePrebuiltIndex(
         for (const ChangeEvent& ev : b.events) {
           if (ev.table_id == table->table_id &&
               ev.commit_ts > backfill_read_ts) {
-            if (Status st = vidx->ApplySingleEvent(ev); !st.ok()) {
+            if (Status st = vidx->ApplySingleEvent(ev, storage_); !st.ok()) {
               return st;
             }
           }
@@ -1116,7 +1124,13 @@ Status VectorIndexManager::SyncOneIndex(
       for (const ChangeBatch& batch : batches) {
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == idx->table_id()) {
-            if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
+            if (Status ev_st = idx->ApplySingleEvent(ev, storage_);
+                !ev_st.ok()) {
+              if (storage_ != nullptr &&
+                  ev.commit_ts < storage_->FullHistoryTsLow()) {
+                needs_resync = true;
+                break;
+              }
               return ev_st;
             }
             if (idx->state() == VectorIndexState::EVICTED) {

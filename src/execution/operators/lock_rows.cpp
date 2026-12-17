@@ -288,6 +288,173 @@ Result<PostLockCheckResult> CheckPostLockRow(
                              std::move(fresh_row), latest.value};
 }
 
+Result<std::string> EncodeTableRowWithToastAndStageBlobs(
+    const TableCatalogEntry& table, std::span<const Value> row_vals,
+    Transaction* txn, std::span<const PreservedToastCell> preserved) {
+  if (!table.HasToastEligibleColumn()) {
+    return RowCodec::EncodeLiveRow(table.schema_version, row_vals);
+  }
+  if (txn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "EncodeTableRowWithToastAndStageBlobs: null transaction");
+  }
+
+  const size_t n = table.columns.size();
+  std::vector<uint32_t> col_ids;
+  col_ids.reserve(n);
+  for (const ColumnDef& col : table.columns) {
+    col_ids.push_back(col.col_id);
+  }
+
+  auto encoded_res = ToastCodec::EncodeRowWithToast(
+      table.schema_version, table.effective_storage_id(), col_ids, row_vals,
+      table.toast_options, txn->storage_access(), preserved);
+  if (!encoded_res.ok()) {
+    return encoded_res.status();
+  }
+
+  ToastEncodedRow encoded = std::move(encoded_res).value();
+  for (auto& [blob_key, blob_payload] : encoded.new_blobs) {
+    if (Status st = txn->BufferPut(std::move(blob_key), std::move(blob_payload),
+                                   WriteIntent::INSERT);
+        !st.ok()) {
+      return st;
+    }
+  }
+  return std::move(encoded.encoded_row);
+}
+
+Status AnalyzeOldRowToastCells(
+    const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema_types,
+    std::string_view old_raw_row, std::span<const uint8_t> modified_mask,
+    std::vector<PreservedToastCell>* out_preserved,
+    std::vector<std::string>* out_old_blob_keys_to_delete,
+    std::vector<Value>* inout_row_for_missing_defaults) {
+  if (out_preserved != nullptr) {
+    out_preserved->clear();
+  }
+  if (out_old_blob_keys_to_delete != nullptr) {
+    out_old_blob_keys_to_delete->clear();
+  }
+  if (!table.HasToastEligibleColumn() || old_raw_row.empty()) {
+    return Status::Ok();
+  }
+
+  const size_t total_cols = table.columns.size();
+  if (modified_mask.size() != total_cols) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AnalyzeOldRowToastCells: modified_mask size mismatch");
+  }
+
+  std::vector<uint32_t> toast_cols;
+  toast_cols.reserve(total_cols);
+  for (size_t c = 0; c < total_cols; ++c) {
+    if (IsToastEligibleType(table.columns[c].type.id)) {
+      toast_cols.push_back(static_cast<uint32_t>(c));
+    }
+  }
+  if (toast_cols.empty()) {
+    return Status::Ok();
+  }
+
+  if (out_preserved != nullptr) {
+    out_preserved->assign(total_cols, PreservedToastCell{});
+  }
+
+  bool any_preserved = false;
+  Status st = ForEachTableRowCellEx(
+      table, old_raw_row, full_schema_types, toast_cols,
+      [&](size_t pos, const LogicalType& /*col_type*/, bool is_null,
+          std::string_view cell, bool is_toasted) -> Status {
+        const uint32_t col_idx = toast_cols[pos];
+        if (modified_mask[col_idx] != 0u) {
+          if (!is_null && is_toasted && !cell.empty() &&
+              static_cast<uint8_t>(cell[0]) ==
+                  static_cast<uint8_t>(ToastCellTag::EXTERNAL_POINTER)) {
+            auto ptr_res = ExternalToastPointer::Decode(cell);
+            if (!ptr_res.ok()) {
+              return ptr_res.status();
+            }
+            if (out_old_blob_keys_to_delete != nullptr) {
+              out_old_blob_keys_to_delete->push_back(ptr_res.value().BlobKey());
+            }
+          }
+          return Status::Ok();
+        }
+
+        const ColumnDef& col_def = table.columns[col_idx];
+        if (!col_def.nullable && is_null) {
+          return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                               "null value in column \"" + col_def.name +
+                                   "\" of relation \"" + table.table_name +
+                                   "\" violates not-null constraint");
+        }
+        if (out_preserved != nullptr) {
+          (*out_preserved)[col_idx] = PreservedToastCell{
+              .use_raw = true,
+              .is_null = is_null,
+              .is_toasted = is_toasted,
+              .raw_cell = cell,
+          };
+          any_preserved = true;
+        }
+        return Status::Ok();
+      },
+      [&](size_t pos, const Value& default_val) -> Status {
+        const uint32_t col_idx = toast_cols[pos];
+        if (modified_mask[col_idx] != 0u) {
+          return Status::Ok();
+        }
+        const ColumnDef& col_def = table.columns[col_idx];
+        if (!col_def.nullable && default_val.IsNull()) {
+          return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                               "null value in column \"" + col_def.name +
+                                   "\" of relation \"" + table.table_name +
+                                   "\" violates not-null constraint");
+        }
+        if (inout_row_for_missing_defaults != nullptr &&
+            col_idx < inout_row_for_missing_defaults->size()) {
+          (*inout_row_for_missing_defaults)[col_idx] = default_val;
+        }
+        return Status::Ok();
+      });
+  if (!st.ok()) {
+    return st;
+  }
+
+  if (out_preserved != nullptr && !any_preserved) {
+    out_preserved->clear();
+  }
+  return Status::Ok();
+}
+
+Status BufferDeleteRowExternalBlobs(const TableCatalogEntry& table,
+                                    std::string_view raw_row,
+                                    Transaction* txn) {
+  if (!table.HasToastEligibleColumn() || raw_row.empty() ||
+      !RowCodec::HasToastMeta(raw_row)) {
+    return Status::Ok();
+  }
+  if (txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "BufferDeleteRowExternalBlobs: null transaction");
+  }
+
+  std::vector<ExternalToastPointer> ptrs;
+  if (Status st = ToastCodec::ExtractExternalToastPointers(raw_row, &ptrs);
+      !st.ok()) {
+    return st;
+  }
+  for (const ExternalToastPointer& ptr : ptrs) {
+    if (Status st = txn->BufferDelete(ptr.BlobKey()); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
 Status EvaluateCheckConstraints(
     const TableCatalogEntry& table,
     std::span<const PhysicalCheckConstraint> check_constraints,

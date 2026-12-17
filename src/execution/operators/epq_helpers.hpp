@@ -22,6 +22,7 @@
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "plan/physical_expr.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 
@@ -124,6 +125,38 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
     std::span<const uint32_t> all_col_indices, std::string_view logical_key,
     bool allow_single_table_epq, const PhysicalExpr* epq_predicate,
     Transaction* txn, const ExecContext* exec_ctx);
+
+// Encodes `row_vals` for `table` with per-column TOAST decisions, staging any
+// newly externalized `cf_blob` entries into `txn` via `BufferPut(..., INSERT)`
+// and returning the compact `cf_data` payload. When `preserved` is non-empty,
+// unmodified columns marked `use_raw == true` are copied verbatim with zero
+// `cf_blob` reads or writes.
+[[nodiscard]] Result<std::string> EncodeTableRowWithToastAndStageBlobs(
+    const TableCatalogEntry& table, std::span<const Value> row_vals,
+    Transaction* txn, std::span<const PreservedToastCell> preserved = {});
+
+// Single-pass inspector over `old_raw_row` for zero-amplification `UPDATE` /
+// `ON CONFLICT DO UPDATE` / `FK ON UPDATE CASCADE`:
+//   - For each toast-eligible column `c` with `modified_mask[c] != 0`: if the
+//     old cell is an `EXTERNAL_POINTER`, appends its 17-byte `cf_blob` key to
+//     `*out_old_blob_keys_to_delete`.
+//   - For each toast-eligible column `c` with `modified_mask[c] == 0`: if
+//     present in `old_raw_row`, validates `NOT NULL` directly and populates
+//     `(*out_preserved)[c]` for verbatim passthrough; if absent in a historical
+//     schema-evolution row, validates `NOT NULL` against the frozen default and
+//     writes it into `(*inout_row_for_missing_defaults)[c]` when non-null.
+[[nodiscard]] Status AnalyzeOldRowToastCells(
+    const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema_types,
+    std::string_view old_raw_row, std::span<const uint8_t> modified_mask,
+    std::vector<PreservedToastCell>* out_preserved,
+    std::vector<std::string>* out_old_blob_keys_to_delete,
+    std::vector<Value>* inout_row_for_missing_defaults = nullptr);
+
+// Extracts every `EXTERNAL_POINTER` embedded in `raw_row` without reading
+// `cf_blob` and buffers a `BufferDelete` tombstone for each blob key.
+[[nodiscard]] Status BufferDeleteRowExternalBlobs(
+    const TableCatalogEntry& table, std::string_view raw_row, Transaction* txn);
 
 }  // namespace detail
 }  // namespace rocksql

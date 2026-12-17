@@ -212,7 +212,8 @@ class ColumnarReplica {
   // `applied_ts = visible_ts_`, and atomically swaps in a fresh `DeltaStore`
   // (leaving the previous `DeltaStore` intact for any pinned older readers).
   [[nodiscard]] Status FlushDelta(
-      const std::shared_ptr<const TableCatalogEntry>& table);
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      const StorageAccess* storage = nullptr);
 
   // Rebuilds this replica's `.pax` segments cleanly from live RocksDB `cf_data`
   // at `snapshot_ts`, writes atomic `manifest.pb`, retires old segments via
@@ -273,7 +274,7 @@ class ColumnarReplica {
   [[nodiscard]] Status ApplyEventLocked(const ChangeEvent& ev);
   [[nodiscard]] Status FlushDeltaLocked(
       const std::shared_ptr<const TableCatalogEntry>& table,
-      uint64_t flush_applied_ts);
+      uint64_t flush_applied_ts, const StorageAccess* storage = nullptr);
   [[nodiscard]] Status RebuildFromStorageLocked(
       const std::shared_ptr<const TableCatalogEntry>& table,
       StorageAccess* storage, uint64_t snapshot_ts,

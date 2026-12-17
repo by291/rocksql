@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "catalog/table_row_codec.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
@@ -200,9 +202,10 @@ Result<GraphEdgeRowDecoder> GraphEdgeRowDecoder::Create(
 }
 
 Result<std::optional<DecodedGraphEdge>> GraphEdgeRowDecoder::DecodeRow(
-    const TableCatalogEntry& table, std::string_view raw_row_val) const {
-  auto row_res =
-      DecodeTableRow(table, raw_row_val, full_schema_, projected_col_indices_);
+    const TableCatalogEntry& table, std::string_view raw_row_val,
+    const ToastResolver* toast_resolver) const {
+  auto row_res = DecodeTableRow(table, raw_row_val, full_schema_,
+                                projected_col_indices_, toast_resolver);
   if (!row_res.ok()) {
     return row_res.status();
   }
@@ -479,7 +482,8 @@ Result<bool> GraphIndex::WaitForVisibleTs(
   }
 }
 
-Status GraphIndex::ApplySingleEvent(const ChangeEvent& ev) {
+Status GraphIndex::ApplySingleEvent(const ChangeEvent& ev,
+                                    const StorageAccess* storage) {
   if (dropping_.load(std::memory_order_acquire) ||
       residency_gate_.state() != SidecarResidencyState::READY) {
     return Status::Ok();
@@ -576,7 +580,15 @@ Status GraphIndex::ApplySingleEvent(const ChangeEvent& ev) {
     return Status::Ok();
   }
 
-  auto decoded_res = dec_copy.DecodeRow(*tbl, ev.row_payload);
+  std::optional<SnapshotToastResolver> snap_resolver;
+  const ToastResolver* resolver_ptr = nullptr;
+  if (storage != nullptr) {
+    snap_resolver.emplace(storage,
+                          std::max(ev.commit_ts, storage->FullHistoryTsLow()),
+                          kOlapScanReadOptions);
+    resolver_ptr = &(*snap_resolver);
+  }
+  auto decoded_res = dec_copy.DecodeRow(*tbl, ev.row_payload, resolver_ptr);
   if (!decoded_res.ok()) {
     return decoded_res.status();
   }

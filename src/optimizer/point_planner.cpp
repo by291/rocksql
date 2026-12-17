@@ -756,6 +756,7 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
       /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_checks),
       std::move(phys_fk_exprs), std::move(phys_gen_cols),
       std::move(phys_inline_idxs));
+  planner_detail::StampUpdateSkipDetoastColumns(update_node.get());
   update_node->estimated_rows = 1.0;
   update_node->estimated_cost = child_cost;
 

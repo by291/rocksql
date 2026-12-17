@@ -24,6 +24,7 @@
 #include "runtime/cooperative_scheduler.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -403,7 +404,7 @@ Status ColumnarReplica::SyncFromChangeStream(
         delta_flush_bytes > 0 && delta.ApproxBytes() >= delta_flush_bytes;
     if (hit_rows || hit_bytes) {
       if (Status flush_st = FlushDeltaLocked(
-              table, visible_ts_.load(std::memory_order_acquire));
+              table, visible_ts_.load(std::memory_order_acquire), storage);
           !flush_st.ok()) {
         return flush_st;
       }
@@ -431,12 +432,14 @@ void ColumnarReplica::AdvanceVisibleTs(uint64_t new_visible_ts) {
 }
 
 Status ColumnarReplica::FlushDelta(
-    const std::shared_ptr<const TableCatalogEntry>& table) {
+    const std::shared_ptr<const TableCatalogEntry>& table,
+    const StorageAccess* storage) {
   std::lock_guard<std::mutex> lock(mutate_mu_);
   if (current_snapshot_ == nullptr) {
     return Status::Ok();
   }
-  return FlushDeltaLocked(table, visible_ts_.load(std::memory_order_acquire));
+  return FlushDeltaLocked(table, visible_ts_.load(std::memory_order_acquire),
+                          storage);
 }
 
 Status ColumnarReplica::RebuildFromStorage(
@@ -1033,6 +1036,8 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
   std::string cur_pax_filename;
   std::string cur_pax_path;
 
+  SnapshotToastResolver toast_resolver(storage, snapshot_ts,
+                                       kOlapScanReadOptions);
   uint64_t rows_scanned = 0;
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     if ((rows_scanned++ & 255u) == 0) {
@@ -1063,8 +1068,8 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
     }
     const std::string_view pk_bytes = key.substr(6);
 
-    auto dec_res =
-        DecodeTableRow(*table, iter->Value(), full_schema, all_indices);
+    auto dec_res = DecodeTableRow(*table, iter->Value(), full_schema,
+                                  all_indices, &toast_resolver);
     if (!dec_res.ok()) {
       if (writer != nullptr) {
         writer->Abort();
@@ -1239,7 +1244,7 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
 
 Status ColumnarReplica::FlushDeltaLocked(
     const std::shared_ptr<const TableCatalogEntry>& table,
-    uint64_t flush_applied_ts) {
+    uint64_t flush_applied_ts, const StorageAccess* storage) {
   if (current_snapshot_ == nullptr) {
     return Status::Ok();
   }
@@ -1275,9 +1280,9 @@ Status ColumnarReplica::FlushDeltaLocked(
         (fs::path(replica_dir_) / pax_filename).string();
     auto new_del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
 
-    auto flush_res = delta->FlushToPaxSegment(table, new_seg_id, pax_path,
-                                              MakeWriterOptions(spec_),
-                                              memory_pool_, new_del_map.get());
+    auto flush_res = delta->FlushToPaxSegment(
+        table, new_seg_id, pax_path, MakeWriterOptions(spec_), memory_pool_,
+        new_del_map.get(), storage);
     if (!flush_res.ok()) {
       return flush_res.status();
     }

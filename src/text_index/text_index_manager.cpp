@@ -23,6 +23,7 @@
 #include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "text_index/bm25_format.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -357,6 +358,8 @@ Result<Bm25Segment> TextIndexManager::BuildSegmentFromSnapshot(
                          "TextIndexManager: null StorageIterator");
   }
 
+  SnapshotToastResolver toast_resolver(storage_, snapshot_ts,
+                                       kOlapScanReadOptions);
   std::vector<std::optional<std::string_view>> fields;
   fields.reserve(proj.size());
   uint64_t scanned = 0;
@@ -379,7 +382,8 @@ Result<Bm25Segment> TextIndexManager::BuildSegmentFromSnapshot(
       continue;
     }
 
-    auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj);
+    auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj,
+                                  &toast_resolver);
     if (!row_res.ok()) {
       return row_res.status();
     }
@@ -437,7 +441,7 @@ Status TextIndexManager::ReplayDeltaTailIntoIndex(
         if (!is_delete) {
           ev.row_payload.assign(value.data(), value.size());
         }
-        return idx->ApplySingleEvent(ev);
+        return idx->ApplySingleEvent(ev, storage_);
       });
 }
 
@@ -479,7 +483,11 @@ Status TextIndexManager::ReplayDeltaTailIntoDeltaStore(
           return Status::Ok();
         }
 
-        auto row_res = DecodeTableRow(*table, value, full_schema, col_indices);
+        SnapshotToastResolver toast_resolver(
+            storage_, std::max(commit_ts, storage_->FullHistoryTsLow()),
+            kOlapScanReadOptions);
+        auto row_res = DecodeTableRow(*table, value, full_schema, col_indices,
+                                      &toast_resolver);
         if (!row_res.ok()) {
           return row_res.status();
         }
@@ -790,7 +798,7 @@ Status TextIndexManager::ActivatePrebuiltIndex(
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == table->table_id &&
               ev.commit_ts > backfill_read_ts) {
-            if (Status st = tidx->ApplySingleEvent(ev); !st.ok()) {
+            if (Status st = tidx->ApplySingleEvent(ev, storage_); !st.ok()) {
               return st;
             }
           }
@@ -1172,7 +1180,13 @@ Status TextIndexManager::SyncOneIndex(const std::shared_ptr<TextIndex>& idx) {
       for (const ChangeBatch& batch : batches) {
         for (const ChangeEvent& ev : batch.events) {
           if (ev.table_id == idx->table_id()) {
-            if (Status ev_st = idx->ApplySingleEvent(ev); !ev_st.ok()) {
+            if (Status ev_st = idx->ApplySingleEvent(ev, storage_);
+                !ev_st.ok()) {
+              if (storage_ != nullptr &&
+                  ev.commit_ts < storage_->FullHistoryTsLow()) {
+                needs_resync = true;
+                break;
+              }
               return ev_st;
             }
             if (idx->state() == TextIndexState::EVICTED) {
