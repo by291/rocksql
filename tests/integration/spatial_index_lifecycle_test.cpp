@@ -42,6 +42,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -615,6 +616,8 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(tel_qr.rows[0].size(), 19u);
 
   // idx_places_gist
+  EXPECT_GT(tel_qr.rows[0][0].GetInt4(), 0);   // table_id
+  EXPECT_GT(tel_qr.rows[0][1].GetInt4(), 0);   // index_id
   EXPECT_EQ(tel_qr.rows[0][2].GetText(), "public");
   EXPECT_EQ(tel_qr.rows[0][3].GetText(), "places");
   EXPECT_EQ(tel_qr.rows[0][4].GetText(), "idx_places_gist");
@@ -622,6 +625,8 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(tel_qr.rows[0][6].GetText(), "READY");
   EXPECT_EQ(tel_qr.rows[0][7].GetText(), "gist_geometry_ops_2d");
   EXPECT_EQ(tel_qr.rows[0][8].GetInt4(), 16);
+  EXPECT_GT(tel_qr.rows[0][9].GetInt8(), 0);   // applied_ts
+  EXPECT_GE(tel_qr.rows[0][10].GetInt8(), tel_qr.rows[0][9].GetInt8());
   EXPECT_EQ(tel_qr.rows[0][11].GetInt8(), 0);   // lag_ts
   EXPECT_EQ(tel_qr.rows[0][12].GetInt8(), 2);   // live_items
   EXPECT_EQ(tel_qr.rows[0][13].GetInt8(), 1);   // empty_items
@@ -630,18 +635,32 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(tel_qr.rows[0][18].GetInt8(), 0);   // reload_count
 
   // idx_places_rtree
+  EXPECT_GT(tel_qr.rows[1][0].GetInt4(), 0);
+  EXPECT_GT(tel_qr.rows[1][1].GetInt4(), 0);
   EXPECT_EQ(tel_qr.rows[1][4].GetText(), "idx_places_rtree");
   EXPECT_EQ(tel_qr.rows[1][6].GetText(), "READY");
   EXPECT_EQ(tel_qr.rows[1][7].GetText(), "gist_geometry_ops_2d");
   EXPECT_EQ(tel_qr.rows[1][8].GetInt4(), 8);
+  EXPECT_GT(tel_qr.rows[1][9].GetInt8(), 0);
+  EXPECT_GE(tel_qr.rows[1][10].GetInt8(), tel_qr.rows[1][9].GetInt8());
+  EXPECT_EQ(tel_qr.rows[1][11].GetInt8(), 0);
   EXPECT_EQ(tel_qr.rows[1][12].GetInt8(), 2);
   EXPECT_EQ(tel_qr.rows[1][13].GetInt8(), 1);
+  EXPECT_GT(tel_qr.rows[1][15].GetInt8(), 0);
   EXPECT_EQ(tel_qr.rows[1][16].GetInt4(), 4326);
 
   // idx_sensors_gen
+  EXPECT_GT(tel_qr.rows[2][0].GetInt4(), 0);
+  EXPECT_GT(tel_qr.rows[2][1].GetInt4(), 0);
   EXPECT_EQ(tel_qr.rows[2][3].GetText(), "sensors");
   EXPECT_EQ(tel_qr.rows[2][4].GetText(), "idx_sensors_gen");
   EXPECT_EQ(tel_qr.rows[2][6].GetText(), "READY");
+  EXPECT_GT(tel_qr.rows[2][9].GetInt8(), 0);
+  EXPECT_GE(tel_qr.rows[2][10].GetInt8(), tel_qr.rows[2][9].GetInt8());
+  EXPECT_EQ(tel_qr.rows[2][11].GetInt8(), 0);
+  EXPECT_EQ(tel_qr.rows[2][12].GetInt8(), 3);   // live_items
+  EXPECT_EQ(tel_qr.rows[2][13].GetInt8(), 0);   // empty_items
+  EXPECT_GT(tel_qr.rows[2][15].GetInt8(), 0);
   EXPECT_EQ(tel_qr.rows[2][16].GetInt4(), 4326);
 
   // Verify `pg_catalog.rocksql_memory_pools` reports `"spatial_index"` usage.
@@ -713,37 +732,79 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
 
   // Run concurrent DML (including >16 KB TOASTed polygons) while online
   // `CREATE INDEX ... USING gist` builds the initial `.rtree` snapshot.
+  // Handshake guarantees the writer is actively executing before DDL begins,
+  // and every DML statement's status is checked without silent swallowing.
+  std::atomic<bool> writer_ready{false};
   std::atomic<bool> stop_writer{false};
   std::atomic<int> concurrent_ops{0};
+  std::atomic<int> ddl_40001_conflicts{0};
+  std::mutex writer_err_mu;
+  std::vector<std::string> writer_errors;
+
   std::thread writer([&]() {
     auto ws = db_->CreateSession();
-    int next_id = 300;
-    while (!stop_writer.load(std::memory_order_acquire) && next_id < 312) {
-      const std::string poly = MakeLargePolygonEwkt(
-          1050, static_cast<double>(next_id) * 5.0, 120.0, 8.0, 4326);
-      auto ins = ws->Execute(fmt::format(
-          "INSERT INTO toast_geo VALUES ({}, 'live_toast', '{}')", next_id,
-          poly));
-      if (ins.ok()) {
-        ++concurrent_ops;
+    auto exec_checked = [&](std::string_view op, const std::string& sql) {
+      auto res = ws->Execute(sql);
+      if (res.ok()) {
+        concurrent_ops.fetch_add(1, std::memory_order_release);
+        return;
+      }
+      // Snapshot-isolated (`REPEATABLE READ`) writes whose read snapshot
+      // predates `CREATE INDEX` commit cleanly receive `40001` via
+      // `CheckTableWriteCompatible`; any other SQLSTATE is unexpected.
+      if (res.status().sql_state() == SqlState::SERIALIZATION_FAILURE) {
+        ddl_40001_conflicts.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      std::lock_guard<std::mutex> lk(writer_err_mu);
+      writer_errors.push_back(fmt::format(
+          "{} failed [{}]: {}", op, SqlStateCode(res.status().sql_state()),
+          res.status().message()));
+    };
+
+    int next_id = 1000;
+    while (!stop_writer.load(std::memory_order_acquire)) {
+      if (next_id < 1030) {
+        const std::string poly = MakeLargePolygonEwkt(
+            1050, static_cast<double>(next_id) * 5.0, 120.0, 8.0, 4326);
+        exec_checked(
+            "concurrent INSERT",
+            fmt::format(
+                "INSERT INTO toast_geo VALUES ({}, 'live_toast', '{}')",
+                next_id, poly));
+      } else {
+        exec_checked("concurrent UPDATE (post-insert)",
+                     fmt::format(
+                         "UPDATE toast_geo SET geom = "
+                         "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
+                         (next_id % 29) + 2));
       }
       if (next_id % 3 == 0) {
-        (void)ws->Execute(fmt::format(
-            "UPDATE toast_geo SET geom = 'SRID=4326;POINT(7.5 8.5)' "
-            "WHERE id = {}",
-            (next_id % 30) + 1));
+        exec_checked("concurrent UPDATE",
+                     fmt::format(
+                         "UPDATE toast_geo SET geom = "
+                         "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
+                         (next_id % 29) + 2));
       }
-      if (next_id % 4 == 0) {
-        (void)ws->Execute(
-            fmt::format("DELETE FROM toast_geo WHERE id = {}", 60 + (next_id % 10)));
+      if (next_id % 4 == 0 && next_id < 1030) {
+        exec_checked("concurrent DELETE",
+                     fmt::format("DELETE FROM toast_geo WHERE id = {}",
+                                 60 + (next_id % 10)));
       }
+      writer_ready.store(true, std::memory_order_release);
       ++next_id;
     }
   });
 
+  while (!writer_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
   ExecOk(*sess, "CREATE INDEX idx_toast_gist ON toast_geo USING gist (geom)");
   stop_writer.store(true, std::memory_order_release);
   writer.join();
+  ASSERT_TRUE(writer_errors.empty()) << writer_errors.front();
+  EXPECT_GT(concurrent_ops.load(std::memory_order_acquire), 0);
+  (void)ddl_40001_conflicts.load(std::memory_order_relaxed);
 
   // Execute further post-DDL INSERT / UPDATE / DELETE of >16 KB TOASTed
   // polygons (including point->TOAST, TOAST->TOAST, TOAST->EMPTY, TOAST->NULL,
@@ -803,26 +864,34 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
   const uint64_t tracked_before_flush = sidx->tracked_bytes();
   EXPECT_GT(tracked_before_flush, 0u);
   EXPECT_LT(tracked_before_flush, total_live_items * 200u);
-  EXPECT_LT(tracked_before_flush, 32u * 1024u);
+  EXPECT_LT(tracked_before_flush, 64u * 1024u);
 
   // Flush/compact and re-verify exact compacted `.rtree` segment summary
   // (`item_count`, `empty_count`, `uniform_srid`, `extent_bbox`, `QueryBBox`,
   // `StrTreeKnnCursor`) and compact byte footprint (~50-100 B/row).
   ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
   const uint64_t post_flush_ts = db_->txn_manager()->CurrentTimestamp();
+  const GroundTruthSpatialState gt_flush =
+      CollectRocksGroundTruth(db_.get(), *tbl, *idx_meta, post_flush_ts);
   VerifySnapshotParity(db_.get(), sidx.get(), *tbl, *idx_meta, post_flush_ts,
                        qbox, knn_qbox, /*expect_exact_segment_summary=*/true);
 
   QueryResult tel_qr = ExecOk(
       *sess,
-      "SELECT live_items, empty_items, index_bytes, uniform_srid "
+      "SELECT live_items, empty_items, index_bytes, uniform_srid, "
+      "       table_id, index_id, applied_ts "
       "FROM pg_catalog.rocksql_spatial_indexes "
       "WHERE index_name = 'idx_toast_gist'");
   ASSERT_EQ(tel_qr.rows.size(), 1u);
   const int64_t reported_items = tel_qr.rows[0][0].GetInt8();
+  const int64_t reported_empty = tel_qr.rows[0][1].GetInt8();
   const int64_t reported_bytes = tel_qr.rows[0][2].GetInt8();
-  EXPECT_EQ(static_cast<uint64_t>(reported_items), total_live_items);
-  EXPECT_EQ(tel_qr.rows[0][3].GetInt4(), 4326);
+  EXPECT_EQ(static_cast<uint64_t>(reported_items), gt_flush.entries.size());
+  EXPECT_EQ(static_cast<uint64_t>(reported_empty), gt_flush.empty_count);
+  EXPECT_EQ(tel_qr.rows[0][3].GetInt4(), gt_flush.uniform_srid);
+  EXPECT_GT(tel_qr.rows[0][4].GetInt4(), 0);
+  EXPECT_GT(tel_qr.rows[0][5].GetInt4(), 0);
+  EXPECT_GT(tel_qr.rows[0][6].GetInt8(), 0);
   const double bytes_per_item =
       static_cast<double>(reported_bytes) / static_cast<double>(reported_items);
   EXPECT_GT(bytes_per_item, 30.0);
@@ -1180,7 +1249,12 @@ TEST_F(SpatialIndexLifecycleTest,
         tbl, m ? std::optional<IndexCatalogEntry>(*m) : std::nullopt);
   };
 
-  const uint64_t orig_aid = fetch_meta("idx_rot").second->sidecar_artifact_id;
+  uint64_t orig_aid = 0;
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot");
+    ASSERT_TRUE(meta.has_value());
+    orig_aid = meta->sidecar_artifact_id;
+  }
   const fs::path orig_dir = mgr->ArtifactDirPath(orig_aid);
   EXPECT_TRUE(fs::exists(orig_dir));
 
@@ -1190,7 +1264,11 @@ TEST_F(SpatialIndexLifecycleTest,
   ExecOk(*sess,
          "INSERT INTO rot_tbl VALUES "
          "(3, 9, 'SRID=4326;POINT(5 6)', 'c', 'ext')");
-  EXPECT_EQ(fetch_meta("idx_rot").second->sidecar_artifact_id, orig_aid);
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot");
+    ASSERT_TRUE(meta.has_value());
+    EXPECT_EQ(meta->sidecar_artifact_id, orig_aid);
+  }
   ASSERT_TRUE(mgr->SyncAllNow().ok());
 
   // 5b. `DROP COLUMN geom` RESTRICT rejects; `ALTER COLUMN geom TYPE TEXT`
@@ -1206,7 +1284,11 @@ TEST_F(SpatialIndexLifecycleTest,
   // 5c. O(1) `DROP COLUMN lead_pad` shifts `geom`'s column slot (`2 -> 1`)
   //     without rotating `artifact_id`, and subsequent DML decodes correctly.
   ExecOk(*sess, "ALTER TABLE rot_tbl DROP COLUMN lead_pad");
-  EXPECT_EQ(fetch_meta("idx_rot").second->sidecar_artifact_id, orig_aid);
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot");
+    ASSERT_TRUE(meta.has_value());
+    EXPECT_EQ(meta->sidecar_artifact_id, orig_aid);
+  }
   ExecOk(*sess,
          "INSERT INTO rot_tbl VALUES "
          "(4, 'SRID=4326;POINT(7 8)', 'd', 'ext2')");
@@ -1215,6 +1297,7 @@ TEST_F(SpatialIndexLifecycleTest,
     auto [tbl, meta] = fetch_meta("idx_rot");
     ASSERT_TRUE(meta.has_value());
     auto sidx = mgr->GetIndex(meta->index_id);
+    ASSERT_NE(sidx, nullptr);
     VerifySnapshotParity(db_.get(), sidx.get(), *tbl, *meta,
                          db_->txn_manager()->CurrentTimestamp(),
                          BBox2D{0.0, 0.0, 10.0, 10.0},
@@ -1225,7 +1308,12 @@ TEST_F(SpatialIndexLifecycleTest,
   // 5d. `TRUNCATE TABLE` rotates `artifact_id`; `VACUUM` physically reclaims
   //     the retired `si_<orig_aid>` directory.
   ExecOk(*sess, "TRUNCATE TABLE rot_tbl");
-  const uint64_t trunc_aid = fetch_meta("idx_rot").second->sidecar_artifact_id;
+  uint64_t trunc_aid = 0;
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot");
+    ASSERT_TRUE(meta.has_value());
+    trunc_aid = meta->sidecar_artifact_id;
+  }
   EXPECT_NE(trunc_aid, orig_aid);
   const fs::path trunc_dir = mgr->ArtifactDirPath(trunc_aid);
   EXPECT_TRUE(fs::exists(trunc_dir));
@@ -1236,7 +1324,9 @@ TEST_F(SpatialIndexLifecycleTest,
   ASSERT_TRUE(mgr->SyncAllNow().ok());
   {
     auto [tbl, meta] = fetch_meta("idx_rot");
+    ASSERT_TRUE(meta.has_value());
     auto sidx = mgr->GetIndex(meta->index_id);
+    ASSERT_NE(sidx, nullptr);
     VerifySnapshotParity(db_.get(), sidx.get(), *tbl, *meta,
                          db_->txn_manager()->CurrentTimestamp(),
                          BBox2D{0.0, 0.0, 30.0, 30.0},
@@ -1260,7 +1350,12 @@ TEST_F(SpatialIndexLifecycleTest,
   ExecOk(*sess,
          "UPDATE rot_tbl SET geom = 'SRID=4326;POINT(11 12)' WHERE id = 10");
   ExecOk(*sess, "CREATE INDEX idx_rot2 ON rot_tbl USING gist (geom)");
-  const uint64_t aid2 = fetch_meta("idx_rot2").second->sidecar_artifact_id;
+  uint64_t aid2 = 0;
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot2");
+    ASSERT_TRUE(meta.has_value());
+    aid2 = meta->sidecar_artifact_id;
+  }
   const fs::path dir2 = mgr->ArtifactDirPath(aid2);
   EXPECT_TRUE(fs::exists(dir2));
 
@@ -1280,7 +1375,12 @@ TEST_F(SpatialIndexLifecycleTest,
   // 5g. `DROP TABLE` + `VACUUM` physically reclaims `si_<aid3>` and leaves 0
   //     tracked spatial index bytes.
   ExecOk(*sess, "CREATE INDEX idx_rot3 ON rot_tbl USING gist (geom)");
-  const uint64_t aid3 = fetch_meta("idx_rot3").second->sidecar_artifact_id;
+  uint64_t aid3 = 0;
+  {
+    auto [tbl, meta] = fetch_meta("idx_rot3");
+    ASSERT_TRUE(meta.has_value());
+    aid3 = meta->sidecar_artifact_id;
+  }
   const fs::path dir3 = mgr->ArtifactDirPath(aid3);
   EXPECT_TRUE(fs::exists(dir3));
 
