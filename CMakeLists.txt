@@ -958,6 +958,7 @@ if(BUILD_TESTING)
     tests/integration/sigkill_crash_recovery_test.cpp
     tests/integration/vector_sql_test.cpp
     tests/integration/geometry_sql_test.cpp
+    tests/integration/geometry_ops_sql_test.cpp
     tests/integration/vector_search_integration_test.cpp
     tests/integration/bm25_hybrid_search_integration_test.cpp
     tests/integration/trigram_index_integration_test.cpp
