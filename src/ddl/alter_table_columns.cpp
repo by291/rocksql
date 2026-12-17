@@ -1371,7 +1371,8 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       }
     } else if (idx.IsGist()) {
       for (const IndexColumnDef& kc : idx.key_columns) {
-        if (kc.col_idx == col_idx && new_type.id != TypeId::GEOMETRY) {
+        if (!kc.is_expression && kc.col_idx == col_idx &&
+            new_type.id != TypeId::GEOMETRY) {
           return Status::Errorf(
               SqlState::FEATURE_NOT_SUPPORTED,
               "cannot alter type of column \"{}\" to \"{}\" because GiST index "

@@ -16,9 +16,9 @@
 //       * 16-byte trailer: `xxh3_64` over Header + Body, magic `"RSRT"`, `pad=0`.
 //   - `manifest.bin`:
 //       * `[magic "RSMF"(4B) | version=1(u32) | applied_ts(u64) |
-//          active_gen(u64) | item_count(u64) | empty_count(u64) |
-//          filename_len(u32) | filename | xxh3_64(u64)]`, written atomically
-//         via `atomic_file::WriteFileAtomically`.
+//          min_visible_snapshot_ts(u64) | active_gen(u64) | item_count(u64) |
+//          empty_count(u64) | filename_len(u32) | filename | xxh3_64(u64)]`,
+//         written atomically via `atomic_file::WriteFileAtomically`.
 //
 // Dependency Invariant (Rule 3k):
 //   Depends ONLY on C++20 standard headers and `common/{base,types}/`.
@@ -106,6 +106,7 @@ inline constexpr uint32_t kManifestFormatVersion = 1;
 // Persisted checkpoint metadata stored in `<artifact_dir>/manifest.bin`.
 struct SpatialManifest {
   uint64_t applied_ts = 0;
+  uint64_t min_visible_snapshot_ts = 0;
   uint64_t active_gen = 0;
   uint64_t item_count = 0;
   uint64_t empty_count = 0;

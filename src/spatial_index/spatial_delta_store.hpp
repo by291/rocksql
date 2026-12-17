@@ -25,6 +25,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
@@ -89,6 +90,26 @@ struct SpatialDeltaVisibleSnapshot {
 // `SpatialIndex`.
 class SpatialDeltaStore {
  public:
+  SpatialDeltaStore() = default;
+  SpatialDeltaStore(const SpatialDeltaStore&) = default;
+  SpatialDeltaStore& operator=(const SpatialDeltaStore&) = default;
+
+  SpatialDeltaStore(SpatialDeltaStore&& other) noexcept
+      : chains_(std::move(other.chains_)),
+        version_count_(std::exchange(other.version_count_, 0u)),
+        estimated_bytes_(std::exchange(other.estimated_bytes_, 0u)) {}
+
+  SpatialDeltaStore& operator=(SpatialDeltaStore&& other) noexcept {
+    if (this != &other) {
+      chains_ = std::move(other.chains_);
+      version_count_ = std::exchange(other.version_count_, 0u);
+      estimated_bytes_ = std::exchange(other.estimated_bytes_, 0u);
+    }
+    return *this;
+  }
+
+  ~SpatialDeltaStore() = default;
+
   // Appends a committed non-NULL, non-EMPTY geometry mutation.
   void ApplyPut(std::string_view logical_pk, uint64_t commit_ts, int32_t srid,
                 const BBox2D& bbox);
@@ -132,10 +153,6 @@ class SpatialDeltaStore {
 
   // Returns true iff any PK has at least one mutation with `commit_ts <= max_ts`.
   [[nodiscard]] bool HasMutationUpTo(uint64_t max_ts) const noexcept;
-
-  // Returns true iff any PK has a non-`PUT` mutation (`EMPTY_VAL`, `NULL_VAL`,
-  // or `DELETE_ROW`) with `commit_ts <= max_ts`.
-  [[nodiscard]] bool HasNonPutMutationUpTo(uint64_t max_ts) const noexcept;
 
   // Removes all versions with `commit_ts <= cutoff_ts`, preserving any newer
   // concurrent versions (`> cutoff_ts`).

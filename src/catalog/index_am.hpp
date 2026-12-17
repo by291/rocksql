@@ -6,11 +6,12 @@
 //
 // Centralizes per-access-method option structs, capability flags, PG catalog
 // OIDs, and SQL / `pg_class.reloptions` formatting callbacks for all RockSQL
-// secondary index access methods (`BTREE`, `HNSW`, `BM25`, `TRIGRAM`):
+// secondary index access methods (`BTREE`, `HNSW`, `BM25`, `TRIGRAM`,
+// `GRAPH`, `GIN`, `GIST`):
 //   - Concrete immutable `IndexAmSpec` subclasses (`HnswIndexSpec`,
-//     `Bm25IndexSpec`, `TrigramIndexSpec`) — kept strictly outside
-//     `catalog_types.hpp` so adding future AMs never modifies
-//     `IndexCatalogEntry`.
+//     `Bm25IndexSpec`, `TrigramIndexSpec`, `GraphIndexSpec`, `GinIndexSpec`,
+//     `SpatialIndexSpec`) — kept strictly outside `catalog_types.hpp` so
+//     adding future AMs never modifies `IndexCatalogEntry`.
 //   - `IndexAmDescriptor`: static descriptor table entry indexed by
 //     `IndexAccessMethod` (single source of truth for `pg_catalog.pg_am`,
 //     `pg_catalog.pg_class`, `pg_get_indexdef`, and `BindCreateIndex`).
@@ -18,13 +19,15 @@
 //   - `ParseIndexAccessMethod(std::string_view)`: case-insensitive SQL `USING`
 //     clause parser (`""` defaults to `BTREE`).
 //   - `AllIndexAmDescriptors()`: immutable span over all registered index AMs
-//     in deterministic `pg_am` OID order (`403`, `600`, `601`, `602`).
+//     in deterministic `IndexAccessMethod` registration order (`403`, `600`,
+//     `601`, `602`, `603`, `2742`, `783`).
 //
 // Layer Boundary Invariant:
 //   Lives strictly inside `src/catalog/` (`rocksql_storage`): depends ONLY on
 //   `common/base/index_enums.hpp`, `catalog/catalog_types.hpp`, and standard
-//   C++20 headers (zero `text/`, `vector_index/`, `text_index/`, `storage/`,
-//   or Protobuf `.pb.h` includes).
+//   C++20 headers (zero `text/`, `vector_index/`, `text_index/`,
+//   `graph_index/`, `spatial_index/`, `storage/`, or Protobuf `.pb.h`
+//   includes).
 // =============================================================================
 
 #include <cstddef>
@@ -306,7 +309,7 @@ struct IndexAmDescriptor {
   // `"HNSW"`, `"BM25"`, `"trigram"`).
   std::string_view display_name;
 
-  // Deterministic `pg_am.oid` (`403`, `600`, `601`, `602`).
+  // Deterministic `pg_am.oid` (`403`, `600`, `601`, `602`, `603`, `2742`, `783`).
   int64_t pg_am_oid = 0;
 
   // Asynchronous sidecar subsystem owning persistent index artifacts, or

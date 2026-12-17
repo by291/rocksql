@@ -576,5 +576,145 @@ TEST(IndexAmTest, GistFormattingAndProtobufRoundTrip) {
             (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9102}));
 }
 
+TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
+  auto append_varint = [](std::string* out, uint64_t v) {
+    while (v >= 0x80u) {
+      out->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+      v >>= 7;
+    }
+    out->push_back(static_cast<char>(v));
+  };
+  auto append_tag = [&](std::string* out, uint32_t field_num,
+                        uint32_t wire_type) {
+    append_varint(out, (static_cast<uint64_t>(field_num) << 3) | wire_type);
+  };
+  auto append_varint_field = [&](std::string* out, uint32_t field_num,
+                                 uint64_t v) {
+    append_tag(out, field_num, 0u);
+    append_varint(out, v);
+  };
+  auto append_bytes_field = [&](std::string* out, uint32_t field_num,
+                                std::string_view payload) {
+    append_tag(out, field_num, 2u);
+    append_varint(out, payload.size());
+    out->append(payload);
+  };
+
+  TableCatalogEntry base_tbl;
+  base_tbl.table_id = 42;
+  base_tbl.storage_id = 42;
+  base_tbl.schema_name = "public";
+  base_tbl.table_name = "places";
+  base_tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{2, "geom", LogicalType::Geometry(), true},
+  };
+  base_tbl.pk_col_indices = {0};
+  base_tbl.next_col_id = 3;
+
+  auto base_enc = catalog_detail::SerializeTableProto(base_tbl);
+  ASSERT_TRUE(base_enc.ok()) << base_enc.status().message();
+
+  auto build_table_with_gist_pb = [&](size_t key_col_count,
+                                      bool include_spatial_spec,
+                                      uint32_t opclass,
+                                      uint32_t node_capacity) {
+    std::string idx_pb;
+    append_varint_field(&idx_pb, 1u, 20u);         // index_id
+    append_varint_field(&idx_pb, 2u, 42u);         // table_id
+    append_bytes_field(&idx_pb, 3u, "public");     // schema_name
+    append_bytes_field(&idx_pb, 4u, "idx_geom");   // index_name
+    for (size_t i = 0; i < key_col_count; ++i) {
+      std::string kc_pb;
+      append_varint_field(&kc_pb, 1u, i == 0 ? 1u : 0u);  // col_idx
+      append_bytes_field(&idx_pb, 6u, kc_pb);             // key_columns
+    }
+    append_varint_field(&idx_pb, 10u, 6u);  // INDEX_ACCESS_METHOD_GIST
+    if (include_spatial_spec) {
+      std::string spec_pb;
+      append_varint_field(&spec_pb, 1u, opclass);        // opclass
+      append_varint_field(&spec_pb, 2u, node_capacity);  // node_capacity
+      append_varint_field(&spec_pb, 3u, 9101u);          // artifact_id
+      append_bytes_field(&idx_pb, 19u, spec_pb);         // spatial_spec
+    }
+    std::string full_pb = base_enc.value();
+    append_bytes_field(&full_pb, 12u, idx_pb);  // TableCatalogEntryPb.indexes
+    return full_pb;
+  };
+
+  // Sanity baseline: valid wire-crafted GIST payload round-trips cleanly.
+  {
+    const std::string valid_pb =
+        build_table_with_gist_pb(/*key_col_count=*/1u,
+                                 /*include_spatial_spec=*/true,
+                                 /*opclass=*/0u, /*node_capacity=*/16u);
+    auto ok_res = catalog_detail::DeserializeTableProto(valid_pb, 42);
+    ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
+    ASSERT_EQ(ok_res.value().indexes.size(), 1u);
+    EXPECT_TRUE(ok_res.value().indexes[0].IsGist());
+  }
+
+  // 1. Missing `spatial_spec` on a GIST index.
+  {
+    const std::string bad_pb =
+        build_table_with_gist_pb(/*key_col_count=*/1u,
+                                 /*include_spatial_spec=*/false,
+                                 /*opclass=*/0u, /*node_capacity=*/16u);
+    auto res = catalog_detail::DeserializeTableProto(bad_pb, 42);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 2. `key_columns_size != 1` (both 0 and 2 key columns).
+  for (size_t bad_keys : {size_t{0}, size_t{2}}) {
+    const std::string bad_pb =
+        build_table_with_gist_pb(bad_keys, /*include_spatial_spec=*/true,
+                                 /*opclass=*/0u, /*node_capacity=*/16u);
+    auto res = catalog_detail::DeserializeTableProto(bad_pb, 42);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 3. Invalid `opclass > 0`.
+  {
+    const std::string bad_pb =
+        build_table_with_gist_pb(/*key_col_count=*/1u,
+                                 /*include_spatial_spec=*/true,
+                                 /*opclass=*/1u, /*node_capacity=*/16u);
+    auto res = catalog_detail::DeserializeTableProto(bad_pb, 42);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 4. Out-of-range `node_capacity` (`3` and `65`).
+  for (uint32_t bad_cap : {3u, 65u}) {
+    const std::string bad_pb =
+        build_table_with_gist_pb(/*key_col_count=*/1u,
+                                 /*include_spatial_spec=*/true,
+                                 /*opclass=*/0u, bad_cap);
+    auto res = catalog_detail::DeserializeTableProto(bad_pb, 42);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 5. `DeserializeDeferredDropProto` rejecting `spatial_artifact_ids` with 0.
+  {
+    std::string valid_drop_pb;
+    append_varint_field(&valid_drop_pb, 1u, 77u);    // drop_id
+    append_varint_field(&valid_drop_pb, 2u, 500u);   // drop_ts
+    append_varint_field(&valid_drop_pb, 8u, 9101u);  // spatial_artifact_ids
+    auto ok_drop = catalog_detail::DeserializeDeferredDropProto(valid_drop_pb, 77);
+    ASSERT_TRUE(ok_drop.ok()) << ok_drop.status().message();
+
+    std::string bad_drop_pb;
+    append_varint_field(&bad_drop_pb, 1u, 77u);   // drop_id
+    append_varint_field(&bad_drop_pb, 2u, 500u);  // drop_ts
+    append_varint_field(&bad_drop_pb, 8u, 0u);    // spatial_artifact_ids = [0]
+    auto bad_drop = catalog_detail::DeserializeDeferredDropProto(bad_drop_pb, 77);
+    EXPECT_FALSE(bad_drop.ok());
+    EXPECT_EQ(bad_drop.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

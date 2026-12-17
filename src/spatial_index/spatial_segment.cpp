@@ -31,7 +31,7 @@ namespace {
 
 constexpr std::string_view kRtreeMagic = "RSRT";
 constexpr std::string_view kManifestMagic = "RSMF";
-constexpr size_t kManifestFixedBytes = 52;  // 4+4+8+8+8+8+4 + 8 checksum
+constexpr size_t kManifestFixedBytes = 60;  // 4+4+8+8+8+8+8+4 + 8 checksum
 constexpr size_t kMaxTreeFilenameBytes = 4096;
 constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
 
@@ -111,20 +111,22 @@ Status WriteSpatialManifestAtomic(const std::filesystem::path& dir,
   }
 
   // Layout:
-  //   [0..4)   magic "RSMF"
-  //   [4..8)   version = 1 (u32 LE)
-  //   [8..16)  applied_ts (u64 LE)
-  //   [16..24) active_gen (u64 LE)
-  //   [24..32) item_count (u64 LE)
-  //   [32..40) empty_count (u64 LE)
-  //   [40..44) filename_len (u32 LE)
-  //   [44..44+L) filename
-  //   [44+L..52+L) xxh3_64 (u64 LE)
+  //   [0..4)     magic "RSMF"
+  //   [4..8)     version = 1 (u32 LE)
+  //   [8..16)    applied_ts (u64 LE)
+  //   [16..24)   min_visible_snapshot_ts (u64 LE)
+  //   [24..32)   active_gen (u64 LE)
+  //   [32..40)   item_count (u64 LE)
+  //   [40..48)   empty_count (u64 LE)
+  //   [48..52)   filename_len (u32 LE)
+  //   [52..52+L) filename
+  //   [52+L..60+L) xxh3_64 (u64 LE)
   std::string body;
   body.reserve(kManifestFixedBytes + manifest.tree_filename.size());
   body.append(kManifestMagic.data(), kManifestMagic.size());
   binary_codec::AppendU32Le(&body, spatial_format::kManifestFormatVersion);
   binary_codec::AppendU64Le(&body, manifest.applied_ts);
+  binary_codec::AppendU64Le(&body, manifest.min_visible_snapshot_ts);
   binary_codec::AppendU64Le(&body, manifest.active_gen);
   binary_codec::AppendU64Le(&body, manifest.item_count);
   binary_codec::AppendU64Le(&body, manifest.empty_count);
@@ -166,7 +168,7 @@ Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
                           version, path.string());
   }
 
-  const uint32_t filename_len = binary_codec::DecodeU32Le(p + 40);
+  const uint32_t filename_len = binary_codec::DecodeU32Le(p + 48);
   if (static_cast<size_t>(filename_len) > raw.size() - kManifestFixedBytes ||
       raw.size() != kManifestFixedBytes + static_cast<size_t>(filename_len)) {
     return Status::Errorf(
@@ -186,7 +188,7 @@ Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
                           path.string());
   }
 
-  const std::string_view filename(raw.data() + 44, filename_len);
+  const std::string_view filename(raw.data() + 52, filename_len);
   if (!IsValidPlainFilename(filename)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "SpatialManifest: invalid tree_filename '{}' in '{}'",
@@ -195,9 +197,10 @@ Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
 
   SpatialManifest out;
   out.applied_ts = binary_codec::DecodeU64Le(p + 8);
-  out.active_gen = binary_codec::DecodeU64Le(p + 16);
-  out.item_count = binary_codec::DecodeU64Le(p + 24);
-  out.empty_count = binary_codec::DecodeU64Le(p + 32);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 16);
+  out.active_gen = binary_codec::DecodeU64Le(p + 24);
+  out.item_count = binary_codec::DecodeU64Le(p + 32);
+  out.empty_count = binary_codec::DecodeU64Le(p + 40);
   out.tree_filename = std::string(filename);
   return out;
 }

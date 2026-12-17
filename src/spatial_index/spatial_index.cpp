@@ -346,6 +346,9 @@ Status SpatialIndex::ApplySingleEvent(const ChangeEvent& ev,
       last_item_count_ = 0;
       last_empty_count_ = 0;
       last_uniform_srid_ = 0;
+      // Truncating wipes prior base + delta state, so snapshots strictly older
+      // than `ev.commit_ts` must fall back to pre-truncate RocksDB rows.
+      AdvanceMinVisibleSnapshotTs(ev.commit_ts);
 
       if (new_seg_bytes > old_total && memory_pool_ != nullptr) {
         if (!memory_pool_->ReserveSpatialIndex(new_seg_bytes - old_total)) {
@@ -647,8 +650,15 @@ Status SpatialIndex::CompactAndCheckpoint(
     return st;
   }
 
+  const uint64_t new_min_vis =
+      advance_min_visible_snapshot
+          ? std::max(min_visible_snapshot_ts_.load(std::memory_order_acquire),
+                     compact_ts)
+          : min_visible_snapshot_ts_.load(std::memory_order_acquire);
+
   SpatialManifest manifest;
   manifest.applied_ts = compact_ts;
+  manifest.min_visible_snapshot_ts = new_min_vis;
   manifest.active_gen = next_gen;
   manifest.item_count = new_seg_ptr->item_count();
   manifest.empty_count = new_seg_ptr->empty_count();
@@ -658,6 +668,12 @@ Status SpatialIndex::CompactAndCheckpoint(
     std::error_code ec;
     std::filesystem::remove(new_tree_path, ec);
     return st;
+  }
+
+  // `manifest.bin` now durably persists `new_min_vis`; advance the atomic
+  // floor immediately so even a budget-exhaustion eviction preserves it.
+  if (advance_min_visible_snapshot) {
+    AdvanceMinVisibleSnapshotTs(new_min_vis);
   }
 
   // Phase 4: Prune ONLY delta versions `<= compact_ts` (preserving concurrent

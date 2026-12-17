@@ -235,19 +235,6 @@ bool SpatialDeltaStore::HasMutationUpTo(uint64_t max_ts) const noexcept {
   return false;
 }
 
-bool SpatialDeltaStore::HasNonPutMutationUpTo(
-    uint64_t max_ts) const noexcept {
-  for (const auto& [pk, chain] : chains_) {
-    (void)pk;
-    for (const SpatialDeltaVersion& v : chain) {
-      if (v.commit_ts <= max_ts && v.op != SpatialDeltaOp::PUT) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 void SpatialDeltaStore::PruneAtOrBelow(uint64_t cutoff_ts) noexcept {
   for (auto it = chains_.begin(); it != chains_.end();) {
     auto& chain = it->second;

@@ -72,7 +72,7 @@ std::vector<std::vector<Value>> MaterializePgAm(
   rows.push_back(ProjectVirtualRow(heap_row, projected_col_indices));
 
   // Registered secondary index access methods (`amtype = 'i'`) in canonical
-  // `pg_am.oid` order (`403`, `600`, `601`, `602`, ...).
+  // registration order (`403`, `600`, `601`, `602`, `603`, `2742`, `783`).
   for (const IndexAmDescriptor& am : index_ams) {
     const std::vector<Value> am_row = {
         Value::MakeInt8(am.pg_am_oid),

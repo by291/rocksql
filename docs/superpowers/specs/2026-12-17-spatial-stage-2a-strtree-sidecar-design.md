@@ -208,7 +208,7 @@ Linked inside `rocksql_execution` (`CMakeLists.txt`), isolated by Rule 3k in `sc
     - If `current == incoming` -> return `current`.
     - Otherwise -> return `-1` (mixed non-zero SRIDs).
 - **`manifest.bin` Layout**:
-  - `[magic "RSMF"(4B) | version=1(u32) | applied_ts(u64) | active_gen(u64) | item_count(u64) | empty_count(u64) | filename_len(u32) | filename | xxh3_64(u64)]`, written via `WriteFileAtomic` (`src/common/base/atomic_file.*`).
+  - `[magic "RSMF"(4B) | version=1(u32) | applied_ts(u64) | min_visible_snapshot_ts(u64) | active_gen(u64) | item_count(u64) | empty_count(u64) | filename_len(u32) | filename | xxh3_64(u64)]`, written via `WriteFileAtomically` (`src/common/base/atomic_file.*`).
 - **`SpatialSegment` class**:
   - Owns `StrTree tree_`, `std::vector<uint32_t> pk_offsets_`, `std::string pk_bytes_`, `uint64_t empty_count_`, `int32_t uniform_srid_`, `BBox2D extent_bbox_`.
   - `std::string_view GetPk(uint64_t payload_id) const noexcept`: O(1) zero-copy slice into `pk_bytes_`.

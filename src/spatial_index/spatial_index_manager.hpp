@@ -196,6 +196,12 @@ class SpatialIndexManager final : public SidecarEngine {
   [[nodiscard]] Status CompactEligible(uint64_t safe_gc_ts,
                                        bool schedule_async = false) override;
 
+  // Compacts and checkpoints a single spatial index after syncing pending
+  // `ChangeStream` deltas. `safe_gc_ts` is retained for uniform sidecar
+  // signature parity and is intentionally unused because
+  // `CompactOneIndexLocked` derives `compact_ts` directly from
+  // `std::min(visible_ts(), OldestActiveReadTs())` (or `visible_ts()` when
+  // `force == true`).
   [[nodiscard]] Status CompactIndex(uint32_t index_id, uint64_t safe_gc_ts,
                                     bool force = false);
 
@@ -242,6 +248,7 @@ class SpatialIndexManager final : public SidecarEngine {
       const std::shared_ptr<const TableCatalogEntry>& table,
       const IndexCatalogEntry& entry, uint64_t snap_ts, uint64_t next_gen,
       uint64_t prev_gen_to_unlink, bool unlink_prev_now,
+      uint64_t min_visible_snapshot_ts,
       const std::function<Status()>& cancel_check, bool* io_retired_out);
 
   [[nodiscard]] std::shared_ptr<SpatialIndex> ReserveAndCreateIndex(

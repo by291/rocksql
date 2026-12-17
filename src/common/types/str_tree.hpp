@@ -22,13 +22,13 @@
 //   and `common/types/geometry_types.hpp`.
 // =============================================================================
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <queue>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "common/base/status.hpp"
@@ -170,7 +170,7 @@ class StrTree {
     }
 
     constexpr size_t kInlineStackCap = 64;
-    uint32_t stack_buf[kInlineStackCap];
+    std::array<uint32_t, kInlineStackCap> stack_buf{};
     size_t inline_top = 0;
     std::vector<uint32_t> overflow_stack;
     bool use_overflow = false;
@@ -182,7 +182,7 @@ class StrTree {
           return;
         }
         overflow_stack.reserve(kInlineStackCap * 2u);
-        overflow_stack.assign(stack_buf, stack_buf + inline_top);
+        overflow_stack.assign(stack_buf.data(), stack_buf.data() + inline_top);
         use_overflow = true;
       }
       overflow_stack.push_back(idx);

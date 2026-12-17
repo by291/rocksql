@@ -139,13 +139,14 @@ void RemoveTreeFileQuietly(const std::filesystem::path& dir,
 
 [[nodiscard]] Status SaveSegmentAndManifest(
     const std::filesystem::path& dir, const SpatialSegment& seg,
-    uint64_t gen, uint64_t applied_ts) {
+    uint64_t gen, uint64_t applied_ts, uint64_t min_visible_snapshot_ts) {
   if (Status st = seg.SaveToFile(spatial_format::TreeFilePath(dir, gen));
       !st.ok()) {
     return st;
   }
   SpatialManifest man;
   man.applied_ts = applied_ts;
+  man.min_visible_snapshot_ts = min_visible_snapshot_ts;
   man.active_gen = gen;
   man.item_count = seg.item_count();
   man.empty_count = seg.empty_count();
@@ -160,6 +161,7 @@ void RemoveTreeFileQuietly(const std::filesystem::path& dir,
 struct LoadedDiskSnapshot {
   std::shared_ptr<const SpatialSegment> segment;
   uint64_t applied_ts = 0;
+  uint64_t min_visible_snapshot_ts = 0;
   uint64_t disk_gen = 0;
   bool loaded = false;
 };
@@ -191,6 +193,7 @@ struct LoadedDiskSnapshot {
       seg_res.value()->empty_count() == man.empty_count) {
     out.segment = std::move(seg_res).value();
     out.applied_ts = man.applied_ts;
+    out.min_visible_snapshot_ts = man.min_visible_snapshot_ts;
     out.loaded = true;
     return out;
   }
@@ -401,6 +404,7 @@ SpatialIndexManager::BuildAndPersistNextGenSegment(
     const std::shared_ptr<const TableCatalogEntry>& table,
     const IndexCatalogEntry& entry, uint64_t snap_ts, uint64_t next_gen,
     uint64_t prev_gen_to_unlink, bool unlink_prev_now,
+    uint64_t min_visible_snapshot_ts,
     const std::function<Status()>& cancel_check, bool* io_retired_out) {
   if (io_retired_out != nullptr) {
     *io_retired_out = false;
@@ -425,8 +429,8 @@ SpatialIndexManager::BuildAndPersistNextGenSegment(
       return st;
     }
   }
-  if (Status st = SaveSegmentAndManifest(dir, *built.value(), next_gen,
-                                         snap_ts);
+  if (Status st = SaveSegmentAndManifest(dir, *built.value(), next_gen, snap_ts,
+                                         min_visible_snapshot_ts);
       !st.ok()) {
     return st;
   }
@@ -846,16 +850,18 @@ Status SpatialIndexManager::RecoverOnOpen() {
         dir, artifact_id, item.index_entry.index_id, item.spec, recovered_ts,
         history_low, "spatial_index_recover_corrupt_snapshot_rebuild");
 
-    uint64_t min_vis_snap_ts = item.index_entry.created_commit_ts;
+    uint64_t min_vis_snap_ts = std::max(item.index_entry.created_commit_ts,
+                                        disk.min_visible_snapshot_ts);
     std::shared_ptr<const SpatialSegment> seg_ptr = std::move(disk.segment);
     uint64_t applied_ts = disk.applied_ts;
     uint64_t active_gen = disk.disk_gen > 0 ? disk.disk_gen : 1u;
 
     if (!disk.loaded) {
       const uint64_t next_gen = (disk.disk_gen > 0) ? (disk.disk_gen + 1u) : 1u;
+      min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
       auto built = BuildAndPersistNextGenSegment(
           item.table, item.index_entry, recovered_ts, next_gen, disk.disk_gen,
-          /*unlink_prev_now=*/true, nullptr, nullptr);
+          /*unlink_prev_now=*/true, min_vis_snap_ts, nullptr, nullptr);
       if (!built.ok() || built.value() == nullptr) {
         sub.Close();
         return built.ok() ? Status::Ok() : built.status();
@@ -863,7 +869,6 @@ Status SpatialIndexManager::RecoverOnOpen() {
       seg_ptr = std::move(built).value();
       applied_ts = recovered_ts;
       active_gen = next_gen;
-      min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
     } else if (applied_ts < recovered_ts) {
       // `ForEachRawDataDeltaInRange` collapses multiple versions per key in
       // `(applied_ts, recovered_ts]`.
@@ -955,8 +960,9 @@ Status SpatialIndexManager::PrebuildIndexSnapshotToDir(
     }
   } guard{memory_pool_, seg_bytes};
 
-  if (Status st =
-          SaveSegmentAndManifest(dir, *built.value(), /*gen=*/1u, snapshot_ts);
+  if (Status st = SaveSegmentAndManifest(
+          dir, *built.value(), /*gen=*/1u, snapshot_ts,
+          /*min_visible_snapshot_ts=*/snapshot_ts);
       !st.ok()) {
     cleanup_dir();
     return st;
@@ -991,10 +997,12 @@ Status SpatialIndexManager::ActivatePrebuiltIndex(
         "ActivatePrebuiltIndex: missing or invalid prebuilt spatial artifact");
   }
 
+  const uint64_t initial_min_vis =
+      std::max(backfill_read_ts, disk.min_visible_snapshot_ts);
   bool reserved = false;
   auto sidx = ReserveAndCreateIndex(
       table, index_entry, dir, std::move(disk.segment), backfill_read_ts,
-      disk.disk_gen, std::move(pre_backfill_sub), backfill_read_ts, &reserved);
+      disk.disk_gen, std::move(pre_backfill_sub), initial_min_vis, &reserved);
   if (!reserved) {
     (void)RegisterIndexIfLive(std::move(sidx));
     return Status::Ok();
@@ -1145,7 +1153,8 @@ Status SpatialIndexManager::OnTableCommitted(
     bool io_retired = false;
     auto built = BuildAndPersistNextGenSegment(
         table, idx, snap_ts, /*next_gen=*/1u, /*prev_gen_to_unlink=*/0u,
-        /*unlink_prev_now=*/false, nullptr, &io_retired);
+        /*unlink_prev_now=*/false, /*min_visible_snapshot_ts=*/snap_ts, nullptr,
+        &io_retired);
     if (!built.ok()) {
       sub.Close();
       return built.status();
@@ -1387,6 +1396,7 @@ Status SpatialIndexManager::RebuildIndexFromCurrentSnapshot(
   bool io_retired = false;
   auto built = BuildAndPersistNextGenSegment(
       table, *entry, snap_ts, new_gen, old_gen, /*unlink_prev_now=*/false,
+      new_min_vis_ts,
       [this, &idx]() -> Status {
         return (sync_driver_.IsStopped() || idx->is_dropping())
                    ? Status::Error(SqlState::QUERY_CANCELED,
@@ -1398,7 +1408,16 @@ Status SpatialIndexManager::RebuildIndexFromCurrentSnapshot(
     new_sub.Close();
     return built.status();
   }
-  if (io_retired || idx->is_dropping()) {
+  if (io_retired) {
+    new_sub.Close();
+    return Status::Ok();
+  }
+
+  // `manifest.bin` is now durably committed on disk at `snap_ts`. Advance
+  // `min_visible_snapshot_ts_` immediately BEFORE budget reservation checks so
+  // even an `EVICTED` abort retains the watermark floor across future reloads.
+  idx->AdvanceMinVisibleSnapshotTs(new_min_vis_ts);
+  if (idx->is_dropping()) {
     new_sub.Close();
     return Status::Ok();
   }
@@ -1589,16 +1608,21 @@ void SpatialIndexManager::ReloadOneIndex(
   std::shared_ptr<const SpatialSegment> seg_ptr = std::move(disk.segment);
   uint64_t disk_applied_ts = disk.applied_ts;
   uint64_t disk_gen = disk.disk_gen > 0 ? disk.disk_gen : 1u;
-  uint64_t min_vis_ts = idx->min_visible_snapshot_ts();
+  uint64_t min_vis_ts =
+      std::max(idx->min_visible_snapshot_ts(), disk.min_visible_snapshot_ts);
   bool loaded_from_disk = disk.loaded;
+  if (loaded_from_disk && disk.min_visible_snapshot_ts > 0u) {
+    idx->AdvanceMinVisibleSnapshotTs(min_vis_ts);
+  }
 
   auto rebuild_and_persist_snapshot = [&]() -> bool {
     const uint64_t prev_gen = std::max(idx->active_gen(), disk.disk_gen);
     const uint64_t next_gen = prev_gen + 1u;
+    const uint64_t persisted_min_vis_ts = std::max(min_vis_ts, recovered_ts);
     bool io_retired = false;
     auto built = BuildAndPersistNextGenSegment(
         table, *entry, recovered_ts, next_gen, prev_gen,
-        /*unlink_prev_now=*/true,
+        /*unlink_prev_now=*/true, persisted_min_vis_ts,
         [&]() -> Status {
           return reload_aborted()
                      ? Status::Error(SqlState::QUERY_CANCELED,
@@ -1606,8 +1630,8 @@ void SpatialIndexManager::ReloadOneIndex(
                      : Status::Ok();
         },
         &io_retired);
-    if (!built.ok() || io_retired || reload_aborted()) {
-      if (io_retired || reload_aborted()) {
+    if (!built.ok() || io_retired) {
+      if (io_retired) {
         idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
       } else {
         idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
@@ -1615,10 +1639,20 @@ void SpatialIndexManager::ReloadOneIndex(
       }
       return false;
     }
+
+    // `manifest.bin` is now durably committed on disk at `recovered_ts`.
+    // Advance `min_visible_snapshot_ts_` immediately BEFORE `exceeds_budget`
+    // or `TryReserveWithLruEviction` so any `EVICTED` abort retains the floor.
+    min_vis_ts = persisted_min_vis_ts;
+    idx->AdvanceMinVisibleSnapshotTs(min_vis_ts);
+    if (reload_aborted()) {
+      idx->AbortReloadToEvicted(reload_epoch, /*backoff_ns=*/0);
+      return false;
+    }
+
     seg_ptr = std::move(built).value();
     disk_applied_ts = recovered_ts;
     disk_gen = next_gen;
-    min_vis_ts = std::max(min_vis_ts, recovered_ts);
     loaded_from_disk = false;
     return true;
   };
@@ -1870,6 +1904,14 @@ Status SpatialIndexManager::CompactOneIndexLocked(
         return seg_res.status();
       }
       exact_seg = std::move(seg_res).value();
+    } else if (compact_ts < history_low) {
+      // Exact RocksDB snapshot rebuild cannot read below `FullHistoryTsLow()`;
+      // fall back conservatively to approximate fast in-memory merge so
+      // `empty_count` / `uniform_srid` stay sound until the next full rebuild.
+      RSQL_LOG(OPS, WARN, "spatial_index_compact_exact_rebuild_skipped",
+               KV("index_id", idx->index_id()),
+               KV("artifact_id", idx->artifact_id()),
+               KV("compact_ts", compact_ts), KV("history_low", history_low));
     }
   }
 
@@ -1933,6 +1975,9 @@ Status SpatialIndexManager::CompactEligible(uint64_t safe_gc_ts,
 Status SpatialIndexManager::CompactIndex(uint32_t index_id,
                                          uint64_t /*safe_gc_ts*/,
                                          bool force) {
+  // `safe_gc_ts` is kept for uniform sidecar signature parity;
+  // `CompactOneIndexLocked` computes `compact_ts` from
+  // `min(visible_ts(), OldestActiveReadTs())` (or `visible_ts()` if `force`).
   auto idx = GetIndex(index_id);
   if (idx == nullptr || idx->is_dropping()) return Status::Ok();
   if (Status st = SyncOneIndex(idx); !st.ok()) return st;

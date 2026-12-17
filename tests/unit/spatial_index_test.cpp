@@ -10,7 +10,8 @@
 //      rejection, and `SpatialManifest` atomic write/load/corruption checks.
 //   3. `SpatialDeltaStore` multi-version chains (`PUT`, `EMPTY_VAL`, `NULL_VAL`,
 //      `DELETE_ROW`), point-in-time `ResolveVisible` / `CollectVisibleSnapshot`,
-//      `SnapshotLatestUpTo`, `HasNonPutMutationUpTo`, and `PruneAtOrBelow`.
+//      `SnapshotLatestUpTo`, `HasMutationUpTo`, move semantics, and
+//      `PruneAtOrBelow`.
 //   4. Review Focus #2: `SpatialIndex::CompactAndCheckpoint` MVCC visibility
 //      preservation for active `read_ts == compact_ts` snapshots AND newer
 //      concurrent delta versions `> compact_ts`, plus forced flush bumping
@@ -372,6 +373,7 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     const auto mdir = dir.path() / "manifest_dir";
     SpatialManifest man;
     man.applied_ts = 123456;
+    man.min_visible_snapshot_ts = 98765;
     man.active_gen = 9;
     man.item_count = 5000;
     man.empty_count = 7;
@@ -381,6 +383,7 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     auto loaded = LoadSpatialManifest(mdir);
     ASSERT_TRUE(loaded.ok()) << loaded.status().message();
     EXPECT_EQ(loaded.value(), man);
+    EXPECT_EQ(loaded.value().min_visible_snapshot_ts, 98765u);
 
     // Bit flip in manifest -> error.
     const auto mpath = mdir / "manifest.bin";
@@ -484,8 +487,10 @@ TEST(SpatialIndexTest, DeltaStoreMultiVersionChainsAndPruning) {
     EXPECT_TRUE(superseded.contains("pk_1"));
   }
 
-  EXPECT_FALSE(delta.HasNonPutMutationUpTo(25));
-  EXPECT_TRUE(delta.HasNonPutMutationUpTo(30));
+  EXPECT_FALSE(delta.HasMutationUpTo(9));
+  EXPECT_TRUE(delta.HasMutationUpTo(10));
+  EXPECT_TRUE(delta.HasMutationUpTo(25));
+  EXPECT_TRUE(delta.HasMutationUpTo(30));
 
   const auto snap25 = delta.SnapshotLatestUpTo(25);
   EXPECT_EQ(snap25.size(), 2u);
@@ -498,6 +503,33 @@ TEST(SpatialIndexTest, DeltaStoreMultiVersionChainsAndPruning) {
   ASSERT_NE(delta.ResolveVisible("pk_1", 40), nullptr);
   EXPECT_EQ(delta.ResolveVisible("pk_1", 40)->op, SpatialDeltaOp::NULL_VAL);
   EXPECT_EQ(delta.ResolveVisible("pk_2", 100), nullptr);
+
+  // Explicit noexcept move construction & move assignment zero source counters.
+  const size_t expected_keys = delta.KeyCount();
+  const size_t expected_versions = delta.VersionCount();
+  const uint64_t expected_bytes = delta.EstimatedMemoryBytes();
+  ASSERT_GT(expected_versions, 0u);
+  ASSERT_GT(expected_bytes, 0u);
+
+  SpatialDeltaStore moved(std::move(delta));
+  EXPECT_EQ(moved.KeyCount(), expected_keys);
+  EXPECT_EQ(moved.VersionCount(), expected_versions);
+  EXPECT_EQ(moved.EstimatedMemoryBytes(), expected_bytes);
+  EXPECT_TRUE(delta.Empty());
+  EXPECT_EQ(delta.KeyCount(), 0u);
+  EXPECT_EQ(delta.VersionCount(), 0u);
+  EXPECT_EQ(delta.EstimatedMemoryBytes(), 0u);
+
+  SpatialDeltaStore assigned;
+  assigned.ApplyPut("temp_pk", 1, 4326, BBox2D{0, 0, 1, 1});
+  assigned = std::move(moved);
+  EXPECT_EQ(assigned.KeyCount(), expected_keys);
+  EXPECT_EQ(assigned.VersionCount(), expected_versions);
+  EXPECT_EQ(assigned.EstimatedMemoryBytes(), expected_bytes);
+  EXPECT_TRUE(moved.Empty());
+  EXPECT_EQ(moved.KeyCount(), 0u);
+  EXPECT_EQ(moved.VersionCount(), 0u);
+  EXPECT_EQ(moved.EstimatedMemoryBytes(), 0u);
 }
 
 TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
@@ -816,17 +848,23 @@ TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
     EXPECT_TRUE(ToastCodec::IsMissingBlobError(st)) << st.message();
   }
 
-  // TRUNCATE resets segment & delta cleanly.
+  // TRUNCATE resets segment & delta cleanly and advances min_visible_snapshot_ts_.
   {
+    const uint64_t trunc_ts = commit_ts1 + 6u;
     ChangeEvent trunc_ev;
     trunc_ev.table_id = tbl->table_id;
-    trunc_ev.commit_ts = commit_ts1 + 6u;
+    trunc_ev.commit_ts = trunc_ts;
     trunc_ev.op = ChangeOp::TRUNCATE;
     ASSERT_TRUE(sidx.ApplySingleEvent(trunc_ev, engine.get()).ok());
-    sidx.AdvanceVisibleTs(commit_ts1 + 6u);
+    sidx.AdvanceVisibleTs(trunc_ts);
+
+    EXPECT_GE(sidx.min_visible_snapshot_ts(), trunc_ts);
+    SpatialSearchSnapshot pre_trunc;
+    EXPECT_FALSE(sidx.SnapshotForSearch(commit_ts1 + 2u, &pre_trunc));
+    EXPECT_FALSE(sidx.SnapshotForSearch(trunc_ts - 1u, &pre_trunc));
 
     SpatialSearchSnapshot after_trunc;
-    ASSERT_TRUE(sidx.SnapshotForSearch(commit_ts1 + 6u, &after_trunc));
+    ASSERT_TRUE(sidx.SnapshotForSearch(trunc_ts, &after_trunc));
     EXPECT_EQ(after_trunc.segment->item_count(), 0u);
     EXPECT_TRUE(after_trunc.delta_entries.empty());
     EXPECT_FALSE(after_trunc.has_empty_rows);
@@ -1300,6 +1338,215 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
   // Suppress unused `aid_big` warning and cleanly stop manager before teardown.
   (void)aid_big;
   mgr.Stop();
+  EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+}
+
+TEST(SpatialIndexTest,
+     ManifestPersistsMinVisibleWatermarkAcrossRebuildEvictAndReload) {
+  ScopedTempDir db_dir("rocksql_spatial_wm_persist");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine_res = RocksEngine::Open(db_dir.path().string(), opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto cat = std::move(cat_res).value();
+
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  SpatialIndexManager mgr(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  CreateTableRequest req;
+  req.table_name = "places_wm";
+  req.columns = {
+      {0, "id", {TypeId::INT4}, false},
+      {1, "geom", LogicalType::Geometry(), true},
+  };
+  req.pk_column_names = {"id"};
+  {
+    auto txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    ASSERT_NE(txn, nullptr);
+    ASSERT_TRUE(cat->CreateTableInTxn(req, txn.get()).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get(), cat.get()).ok());
+  }
+  auto tbl = cat->GetTable("public", "places_wm").value();
+
+  auto insert_point = [&](int32_t id, double x, double y) {
+    auto txn = txn_mgr.Begin();
+    ASSERT_NE(txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(id)};
+    const std::string key = KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk);
+    const std::vector<Value> row = {Value::MakeInt4(id),
+                                    MakePointGeom(x, y, 4326)};
+    const std::string val = RowCodec::EncodeLiveRow(tbl->schema_version, row);
+    ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get()).ok());
+  };
+
+  for (int32_t i = 1; i <= 50; ++i) {
+    insert_point(i, static_cast<double>(i), static_cast<double>(i));
+  }
+
+  CreateIndexRequest ireq;
+  ireq.table_name = "places_wm";
+  ireq.index_name = "idx_wm_geom";
+  ireq.key_columns = {{1, false}};
+  ireq.access_method = IndexAccessMethod::GIST;
+  ireq.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+  ireq.am_spec = std::make_shared<SpatialIndexSpec>();
+  {
+    auto txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    ASSERT_NE(txn, nullptr);
+    ASSERT_TRUE(cat->CreateIndexInTxn(ireq, txn.get()).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get(), cat.get()).ok());
+  }
+  tbl = cat->GetTable("public", "places_wm").value();
+  ASSERT_EQ(tbl->indexes.size(), 1u);
+  const IndexCatalogEntry entry = tbl->indexes[0];
+  const uint64_t aid = entry.sidecar_artifact_id;
+
+  const uint64_t ts_init = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, entry, ts_init).ok());
+  ChangeStream::Subscription pre_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, entry, std::move(pre_sub), ts_init,
+                                        ts_init)
+                  .ok());
+
+  auto sidx = mgr.GetIndex(entry.index_id);
+  ASSERT_NE(sidx, nullptr);
+  EXPECT_EQ(sidx->min_visible_snapshot_ts(), ts_init);
+
+  // Commit a delta at ts_mid and confirm older read_ts == ts_mid is readable
+  // prior to rebuild.
+  insert_point(51, 51.0, 51.0);
+  const uint64_t ts_mid = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.SyncIndexNow(entry.index_id).ok());
+  {
+    SpatialSearchSnapshot snap_mid;
+    ASSERT_TRUE(sidx->SnapshotForSearch(ts_mid, &snap_mid));
+  }
+
+  // 1. Trigger `RebuildIndexFromCurrentSnapshot` under tight budget so
+  //    `manifest.bin` is persisted at `ts_rebuild` and resync aborts to
+  //    `EVICTED`. Both in-memory `min_visible_snapshot_ts()` and disk
+  //    `manifest.bin` MUST retain `ts_rebuild`.
+  insert_point(52, 52.0, 52.0);
+  const uint64_t ts_rebuild_min = txn_mgr.CurrentTimestamp();
+  txn_mgr.change_stream()->PublishOversized(ts_mid + 1u, ts_rebuild_min);
+
+  pool.SetSpatialIndexMemoryBudget(64u);
+  ASSERT_TRUE(mgr.SyncIndexNow(entry.index_id).ok());
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_GE(sidx->min_visible_snapshot_ts(), ts_rebuild_min);
+
+  auto man_rebuild = LoadSpatialManifest(mgr.ArtifactDirPath(aid));
+  ASSERT_TRUE(man_rebuild.ok()) << man_rebuild.status().message();
+  EXPECT_GE(man_rebuild.value().applied_ts, ts_rebuild_min);
+  EXPECT_EQ(man_rebuild.value().min_visible_snapshot_ts,
+            man_rebuild.value().applied_ts);
+
+  // Lift budget and reload: `SnapshotForSearch(ts_mid)` MUST still return
+  // false after reload!
+  pool.SetSpatialIndexMemoryBudget(0);
+  auto res1 = mgr.EnsureResident(entry.index_id, 5000);
+  ASSERT_TRUE(res1.ok()) << res1.status().message();
+  ASSERT_TRUE(res1.value());
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::READY);
+  EXPECT_GE(sidx->min_visible_snapshot_ts(),
+            man_rebuild.value().min_visible_snapshot_ts);
+  {
+    SpatialSearchSnapshot stale_snap;
+    EXPECT_FALSE(sidx->SnapshotForSearch(ts_mid, &stale_snap));
+    SpatialSearchSnapshot cur_snap;
+    ASSERT_TRUE(sidx->SnapshotForSearch(man_rebuild.value().applied_ts,
+                                        &cur_snap));
+    EXPECT_EQ(cur_snap.segment->item_count(), 52u);
+  }
+
+  // 2. Now test `ReloadOneIndex` rebuild-then-evict: compact without advancing
+  //    `min_visible_snapshot_ts_`, evict cleanly, corrupt `.rtree`, insert row
+  //    53 at `ts_53`, and trigger `ReloadOneIndex` under a 64-byte budget.
+  insert_point(53, 53.0, 53.0);
+  const uint64_t ts_before_reload_rebuild = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.SyncIndexNow(entry.index_id).ok());
+  ASSERT_TRUE(mgr.CompactIndex(entry.index_id, 0, /*force=*/false).ok());
+  {
+    SpatialSearchSnapshot ok_snap;
+    ASSERT_TRUE(sidx->SnapshotForSearch(ts_before_reload_rebuild, &ok_snap));
+  }
+  ASSERT_TRUE(sidx->EvictIfClean());
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::EVICTED);
+
+  auto man_pre_corrupt = LoadSpatialManifest(mgr.ArtifactDirPath(aid));
+  ASSERT_TRUE(man_pre_corrupt.ok()) << man_pre_corrupt.status().message();
+  FlipFileBit(mgr.ArtifactDirPath(aid) / man_pre_corrupt.value().tree_filename,
+              24);
+
+  insert_point(54, 54.0, 54.0);
+  const uint64_t ts_new = txn_mgr.CurrentTimestamp();
+  pool.SetSpatialIndexMemoryBudget(64u);
+  auto res2 = mgr.EnsureResident(entry.index_id, 5000);
+  ASSERT_TRUE(res2.ok()) << res2.status().message();
+  EXPECT_FALSE(res2.value());
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_GE(sidx->min_visible_snapshot_ts(), ts_new);
+
+  auto man_post_reload_abort = LoadSpatialManifest(mgr.ArtifactDirPath(aid));
+  ASSERT_TRUE(man_post_reload_abort.ok())
+      << man_post_reload_abort.status().message();
+  EXPECT_GE(man_post_reload_abort.value().applied_ts, ts_new);
+  EXPECT_GE(man_post_reload_abort.value().min_visible_snapshot_ts, ts_new);
+
+  // Wait past `kReloadFailBackoffNs` (1s), lift budget, and reload: old
+  // snapshot `ts_before_reload_rebuild` MUST remain rejected!
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  pool.SetSpatialIndexMemoryBudget(0);
+  auto res3 = mgr.EnsureResident(entry.index_id, 5000);
+  ASSERT_TRUE(res3.ok()) << res3.status().message();
+  ASSERT_TRUE(res3.value());
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::READY);
+  EXPECT_GE(sidx->min_visible_snapshot_ts(),
+            man_post_reload_abort.value().min_visible_snapshot_ts);
+  {
+    SpatialSearchSnapshot stale_snap;
+    EXPECT_FALSE(
+        sidx->SnapshotForSearch(ts_before_reload_rebuild, &stale_snap));
+    SpatialSearchSnapshot cur_snap;
+    ASSERT_TRUE(sidx->SnapshotForSearch(
+        man_post_reload_abort.value().applied_ts, &cur_snap));
+    EXPECT_EQ(cur_snap.segment->item_count(), 54u);
+  }
+  mgr.Stop();
+
+  // 3. Reopen via `RecoverOnOpen` with no new commits (`applied_ts ==
+  //    recovered_ts`): `RecoverOnOpen` MUST preserve `disk.min_visible_snapshot_ts`
+  //    from `manifest.bin` rather than regressing to `created_commit_ts`.
+  SpatialIndexManager mgr2(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr2.RecoverOnOpen().ok());
+  auto sidx2 = mgr2.GetIndex(entry.index_id);
+  ASSERT_NE(sidx2, nullptr);
+  EXPECT_GE(sidx2->min_visible_snapshot_ts(),
+            man_post_reload_abort.value().min_visible_snapshot_ts);
+  {
+    SpatialSearchSnapshot stale_snap;
+    EXPECT_FALSE(
+        sidx2->SnapshotForSearch(ts_before_reload_rebuild, &stale_snap));
+    SpatialSearchSnapshot cur_snap;
+    ASSERT_TRUE(sidx2->SnapshotForSearch(
+        man_post_reload_abort.value().applied_ts, &cur_snap));
+    EXPECT_EQ(cur_snap.segment->item_count(), 54u);
+  }
+  mgr2.Stop();
   EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
 }
 
