@@ -18,6 +18,9 @@
 #include <variant>
 #include <vector>
 
+#include "common/types/geometry_codec.hpp"
+#include "common/types/geometry_types.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "wire_test_utils.hpp"
 
@@ -648,4 +651,158 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     EXPECT_EQ(fields['M'],
               "terminating connection due to idle-in-transaction timeout");
   }
+}
+
+TEST(PgWireTest, GeometryRowDescriptionAndTextWire) {
+  const LogicalType pt_4326 =
+      LogicalType::Geometry(GeometrySubtype::POINT, 4326);
+  const LogicalType bare_geom = LogicalType::Geometry();
+  const LogicalType geom_arr = LogicalType::Array(bare_geom);
+
+  auto pt_rsg1 = geometry_codec::ParseText("SRID=4326;POINT(116.4 39.9)");
+  ASSERT_TRUE(pt_rsg1.ok()) << pt_rsg1.status().message();
+  auto empty_rsg1 = geometry_codec::ParseText("SRID=4326;POINT EMPTY");
+  ASSERT_TRUE(empty_rsg1.ok()) << empty_rsg1.status().message();
+  auto line_rsg1 = geometry_codec::ParseText("LINESTRING(0 0, 3 4)");
+  ASSERT_TRUE(line_rsg1.ok()) << line_rsg1.status().message();
+
+  const Value pt_val =
+      Value::MakeGeometry(pt_rsg1.value(), GeometrySubtype::POINT, 4326);
+  const Value empty_val =
+      Value::MakeGeometry(empty_rsg1.value(), GeometrySubtype::POINT, 4326);
+  const Value line_val = Value::MakeGeometry(line_rsg1.value());
+  const Value arr_val = Value::MakeArray(geom_arr, {pt_val, line_val});
+
+  const auto assert_uppercase_ewkb_roundtrip =
+      [](std::string_view wire_hex, std::string_view expected_rsg1) {
+        ASSERT_FALSE(wire_hex.empty());
+        for (char ch : wire_hex) {
+          EXPECT_TRUE((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F'))
+              << "Expected uppercase EWKB hex, got: " << wire_hex;
+        }
+        auto reparsed = geometry_codec::ParseText(wire_hex);
+        ASSERT_TRUE(reparsed.ok()) << reparsed.status().message();
+        EXPECT_EQ(reparsed.value(), expected_rsg1);
+      };
+
+  const auto verify_wire_batch = [&](const QueryResult& qr) {
+    SocketPairGuard sp;
+    ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                  return wire_async::SendQueryResult(s, qr);
+                }).ok());
+
+    // 1. RowDescription ('T') checks OIDs, typlen=-1, and packed atttypmod.
+    BackendPacket rd = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(rd.type, 'T');
+    size_t pos = 0;
+    ASSERT_GE(rd.body.size(), 2u);
+    EXPECT_EQ(ReadBeI16(rd.body.data()), 3);
+    pos += 2;
+
+    const char* expected_names[3] = {"pt", "raw_g", "g_arr"};
+    const uint32_t expected_oids[3] = {
+        LogicalType::kGeometryPgOid,
+        LogicalType::kGeometryPgOid,
+        LogicalType::kGeometryArrayPgOid,
+    };
+    const int32_t expected_mods[3] = {
+        EncodeGeometryTypmod(GeometrySubtype::POINT, 4326),
+        -1,
+        -1,
+    };
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(ReadCString(rd.body, &pos), expected_names[i]);
+      ASSERT_LE(pos + 18, rd.body.size());
+      EXPECT_EQ(ReadBeI32(rd.body.data() + pos), 0);  // table_oid
+      pos += 4;
+      EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);  // col_attr
+      pos += 2;
+      EXPECT_EQ(ReadBeU32(rd.body.data() + pos), expected_oids[i]);
+      pos += 4;
+      EXPECT_EQ(ReadBeI16(rd.body.data() + pos), -1);  // type_size
+      pos += 2;
+      EXPECT_EQ(ReadBeI32(rd.body.data() + pos), expected_mods[i]);
+      pos += 4;
+      EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);  // text format_code
+      pos += 2;
+    }
+    EXPECT_EQ(pos, rd.body.size());
+
+    // 2. DataRow 0: non-empty Point(4326), LineString, and GEOMETRY[].
+    BackendPacket r0 = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(r0.type, 'D');
+    pos = 0;
+    EXPECT_EQ(ReadBeI16(r0.body.data()), 3);
+    pos += 2;
+
+    auto read_col_str = [&](const BackendPacket& pkt, size_t* p) {
+      int32_t len = ReadBeI32(pkt.body.data() + *p);
+      *p += 4;
+      EXPECT_GE(len, 0);
+      std::string out(reinterpret_cast<const char*>(pkt.body.data() + *p),
+                      static_cast<size_t>(len));
+      *p += static_cast<size_t>(len);
+      return out;
+    };
+
+    const std::string wire_pt = read_col_str(r0, &pos);
+    assert_uppercase_ewkb_roundtrip(wire_pt, pt_rsg1.value());
+    const std::string wire_line = read_col_str(r0, &pos);
+    assert_uppercase_ewkb_roundtrip(wire_line, line_rsg1.value());
+    const std::string wire_arr = read_col_str(r0, &pos);
+    EXPECT_EQ(wire_arr, arr_val.ToPgText());
+    EXPECT_EQ(pos, r0.body.size());
+
+    // 3. DataRow 1: POINT EMPTY and SQL NULLs.
+    BackendPacket r1 = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(r1.type, 'D');
+    pos = 0;
+    EXPECT_EQ(ReadBeI16(r1.body.data()), 3);
+    pos += 2;
+    const std::string wire_empty = read_col_str(r1, &pos);
+    assert_uppercase_ewkb_roundtrip(wire_empty, empty_rsg1.value());
+    EXPECT_EQ(ReadBeI32(r1.body.data() + pos), -1);
+    pos += 4;
+    EXPECT_EQ(ReadBeI32(r1.body.data() + pos), -1);
+    pos += 4;
+    EXPECT_EQ(pos, r1.body.size());
+
+    // 4. CommandComplete ('C').
+    BackendPacket cc = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(cc.type, 'C');
+    pos = 0;
+    EXPECT_EQ(ReadCString(cc.body, &pos), "SELECT 2");
+    EXPECT_EQ(pos, cc.body.size());
+  };
+
+  // Exercise both the materialized Value path (`AppendDataRow`) and the
+  // zero-copy DataChunk path (`AppendDataChunkRows`).
+  QueryResult rows_res;
+  rows_res.command_tag = "SELECT 2";
+  rows_res.columns = {
+      ColumnSchema{"pt", pt_4326},
+      ColumnSchema{"raw_g", bare_geom},
+      ColumnSchema{"g_arr", geom_arr},
+  };
+  rows_res.rows = {
+      {pt_val, line_val, arr_val},
+      {empty_val, Value::Null(bare_geom), Value::Null(geom_arr)},
+  };
+  verify_wire_batch(rows_res);
+
+  QueryResult chunk_res;
+  chunk_res.command_tag = "SELECT 2";
+  chunk_res.columns = rows_res.columns;
+  DataChunk chunk;
+  const std::vector<LogicalType> chunk_types = {pt_4326, bare_geom, geom_arr};
+  chunk.Initialize(chunk_types, 2);
+  chunk.data(0).SetGeometryBytes(0, pt_rsg1.value());
+  chunk.data(1).SetGeometryBytes(0, line_rsg1.value());
+  chunk.data(2).SetValue(0, arr_val);
+  chunk.data(0).SetGeometryBytes(1, empty_rsg1.value());
+  chunk.data(1).SetNull(1);
+  chunk.data(2).SetNull(1);
+  chunk.SetCardinality(2);
+  chunk_res.chunks.push_back(std::move(chunk));
+  verify_wire_batch(chunk_res);
 }
