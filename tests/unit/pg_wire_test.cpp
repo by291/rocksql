@@ -735,10 +735,14 @@ TEST(PgWireTest, GeometryRowDescriptionAndTextWire) {
     EXPECT_EQ(ReadBeI16(r0.body.data()), 3);
     pos += 2;
 
-    auto read_col_str = [&](const BackendPacket& pkt, size_t* p) {
+    auto read_col_str = [&](const BackendPacket& pkt,
+                            size_t* p) -> std::string {
       int32_t len = ReadBeI32(pkt.body.data() + *p);
       *p += 4;
-      EXPECT_GE(len, 0);
+      if (len < 0) {
+        ADD_FAILURE() << "unexpected NULL/negative wire length: " << len;
+        return {};
+      }
       std::string out(reinterpret_cast<const char*>(pkt.body.data() + *p),
                       static_cast<size_t>(len));
       *p += static_cast<size_t>(len);

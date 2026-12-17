@@ -434,10 +434,10 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
 
   const std::string& raw = node.num_val.raw;
   char* end_ptr = nullptr;
-  errno = 0;
   const double d = std::strtod(raw.c_str(), &end_ptr);
-  if (end_ptr != raw.c_str() + raw.size() || !std::isfinite(d) ||
-      (errno == ERANGE && d != 0.0)) {
+  // `std::strtod` returns `±HUGE_VAL` on float64 overflow, so `!std::isfinite`
+  // rejects overflow without rejecting valid IEEE-754 subnormals (`1e-310`).
+  if (end_ptr != raw.c_str() + raw.size() || !std::isfinite(d)) {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "GeoJSON coordinate \"{}\" is out of float64 range",
                           raw);
@@ -824,8 +824,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
   return jsonb::JsonbNode::MakeArray(std::move(rings));
 }
 
-[[nodiscard]] Result<jsonb::JsonbNode> DecodeWkbHeaderSub(
-    std::string_view wkb, size_t* pos, GeometrySubtype* out_sub) {
+[[nodiscard]] Status DecodeWkbHeaderSub(std::string_view wkb, size_t* pos,
+                                        GeometrySubtype* out_sub) {
   if (*pos >= wkb.size() || static_cast<uint8_t>(wkb[*pos]) != 0x01u) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "expected canonical LE WKB byte order");
@@ -838,7 +838,7 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
                          "invalid canonical WKB type");
   }
   *out_sub = static_cast<GeometrySubtype>(raw_type);
-  return jsonb::JsonbNode::MakeNull();
+  return Status::Ok();
 }
 
 [[nodiscard]] Result<jsonb::JsonbNode> DecodeWkbToGeoJsonNodeRec(
@@ -849,8 +849,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
   }
 
   GeometrySubtype sub = GeometrySubtype::ANY;
-  if (auto hdr = DecodeWkbHeaderSub(wkb, pos, &sub); !hdr.ok()) {
-    return hdr.status();
+  if (Status st = DecodeWkbHeaderSub(wkb, pos, &sub); !st.ok()) {
+    return st;
   }
 
   switch (sub) {
@@ -901,8 +901,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
       pts.reserve(n);
       for (uint32_t i = 0; i < n; ++i) {
         GeometrySubtype child_sub = GeometrySubtype::ANY;
-        if (auto hdr = DecodeWkbHeaderSub(wkb, pos, &child_sub); !hdr.ok()) {
-          return hdr.status();
+        if (Status st = DecodeWkbHeaderSub(wkb, pos, &child_sub); !st.ok()) {
+          return st;
         }
         if (child_sub != GeometrySubtype::POINT) {
           return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
@@ -934,8 +934,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
       lines.reserve(n);
       for (uint32_t i = 0; i < n; ++i) {
         GeometrySubtype child_sub = GeometrySubtype::ANY;
-        if (auto hdr = DecodeWkbHeaderSub(wkb, pos, &child_sub); !hdr.ok()) {
-          return hdr.status();
+        if (Status st = DecodeWkbHeaderSub(wkb, pos, &child_sub); !st.ok()) {
+          return st;
         }
         if (child_sub != GeometrySubtype::LINESTRING) {
           return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
@@ -967,8 +967,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
       polys.reserve(n);
       for (uint32_t i = 0; i < n; ++i) {
         GeometrySubtype child_sub = GeometrySubtype::ANY;
-        if (auto hdr = DecodeWkbHeaderSub(wkb, pos, &child_sub); !hdr.ok()) {
-          return hdr.status();
+        if (Status st = DecodeWkbHeaderSub(wkb, pos, &child_sub); !st.ok()) {
+          return st;
         }
         if (child_sub != GeometrySubtype::POLYGON) {
           return Status::Error(SqlState::INVALID_PARAMETER_VALUE,

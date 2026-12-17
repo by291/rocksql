@@ -687,6 +687,17 @@ TEST_F(GeometrySqlTest,
         << scan_upd_plan;
     EXPECT_EQ(ListLiveBlobKeysForTable("geo_toast"), initial_blobs);
 
+    // Verify the non-geometry updates preserved the untouched TOASTed polygon.
+    QueryResult after_tag_upd =
+        ExecOk(*sess,
+               "SELECT tag, poly, ST_IsValid(poly), ST_NPoints(poly) "
+               "FROM geo_toast WHERE id = 1");
+    ASSERT_EQ(after_tag_upd.rows.size(), 1u);
+    EXPECT_EQ(after_tag_upd.rows[0][0].GetText(), "p1-scan");
+    EXPECT_EQ(after_tag_upd.rows[0][1].GetGeometryBytes(), poly1_rsg1.value());
+    EXPECT_TRUE(after_tag_upd.rows[0][2].GetBool());
+    EXPECT_EQ(after_tag_upd.rows[0][3].GetInt8(), 1051);
+
     // Geometry UPDATE replaces external blob and `VACUUM` reclaims the old
     // blob cleanly.
     ExecOk(*sess, fmt::format("UPDATE geo_toast SET poly = '{}' WHERE id = 1",
@@ -1152,10 +1163,19 @@ TEST_F(GeometrySqlTest,
   EXPECT_EQ(joined.rows[4][0].GetInt4(), 7);
   EXPECT_EQ(joined.rows[4][1].GetText(), "empty_pt");
 
+  ExecOk(*sess, "SET enable_seqscan = off");
+  const std::string idx_plan =
+      ExplainText(*sess,
+                  "EXPLAIN SELECT id FROM geo_rel "
+                  "WHERE g = 'SRID=4326;POINT(1 2)'::geometry ORDER BY id");
+  EXPECT_NE(idx_plan.find("IndexScan"), std::string::npos) << idx_plan;
+  EXPECT_NE(idx_plan.find("idx_geo_rel_g"), std::string::npos) << idx_plan;
+
   QueryResult idx_lookup = ExecOk(
       *sess,
       "SELECT id FROM geo_rel WHERE g = 'SRID=4326;POINT(1 2)'::geometry "
       "ORDER BY id");
+  ExecOk(*sess, "SET enable_seqscan = on");
   ASSERT_EQ(idx_lookup.rows.size(), 2u);
   EXPECT_EQ(idx_lookup.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(idx_lookup.rows[1][0].GetInt4(), 2);

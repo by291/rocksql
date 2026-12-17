@@ -347,6 +347,21 @@ TEST(GeometryCodecTest, RejectsInvalidCoordsTruncatedWkbAndNon2dInputs) {
   ASSERT_FALSE(gj_bad.ok());
   EXPECT_EQ(gj_bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
+  // Valid IEEE-754 subnormals must succeed, while float64 overflow -> 22023.
+  auto gj_subnormal = geometry_codec::ParseGeoJsonText(
+      R"({"type":"Point","coordinates":[1e-310,-1e-310]})");
+  ASSERT_TRUE(gj_subnormal.ok()) << gj_subnormal.status().message();
+  auto subnormal_hdr = geometry_codec::ReadHeader(gj_subnormal.value());
+  ASSERT_TRUE(subnormal_hdr.ok());
+  EXPECT_DOUBLE_EQ(subnormal_hdr.value().bbox.min_x, 1e-310);
+  EXPECT_DOUBLE_EQ(subnormal_hdr.value().bbox.min_y, -1e-310);
+
+  auto gj_overflow = geometry_codec::ParseGeoJsonText(
+      R"({"type":"Point","coordinates":[1e400,0]})");
+  ASSERT_FALSE(gj_overflow.ok());
+  EXPECT_EQ(gj_overflow.status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
   // Big-endian XDR EWKB with SRID=4326 normalizes to canonical 2D LE ISO WKB.
   const std::string xdr_ewkb = MakeXdrPointEwkb(116.4, 39.9, 4326, true);
   auto norm_res = geometry_codec::EncodeFromWkb(xdr_ewkb);

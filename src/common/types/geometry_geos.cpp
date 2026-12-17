@@ -244,6 +244,11 @@ Result<std::string> ParseWktToCanonicalWkb(std::string_view wkt) {
 
   const char has_z = GEOSHasZ_r(ctx.handle, geom.get());
   const char has_m = GEOSHasM_r(ctx.handle, geom.get());
+  if (has_z == 2 || has_m == 2) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        err_buf.empty() ? "failed to inspect geometry dimensions" : err_buf);
+  }
   if (has_z == 1 || has_m == 1) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "3D (Z) and measured (M) geometries are not supported");

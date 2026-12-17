@@ -26,6 +26,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -38,13 +39,17 @@
 #include "common/types/geometry_types.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
+#include "plan/physical_expr.hpp"
 #include "plan/physical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
@@ -812,6 +817,114 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
   EXPECT_FALSE(batch.value()[3][4].GetBool());
   EXPECT_EQ(batch.value()[3][5].GetInt8(), 5);
   EXPECT_DOUBLE_EQ(batch.value()[3][6].GetFloat8(), 0.0);
+}
+
+TEST(GeometryFunctionsTest, VectorConstantAndDictionaryEvaluation) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+  const ScalarFunction* st_x = reg.LookupScalar("st_x");
+  const ScalarFunction* st_srid = reg.LookupScalar("st_srid");
+  const ScalarFunction* st_astext = reg.LookupScalar("st_astext");
+  ASSERT_NE(st_x, nullptr);
+  ASSERT_NE(st_srid, nullptr);
+  ASSERT_NE(st_astext, nullptr);
+
+  const LogicalType geom_type = LogicalType::Geometry();
+  const std::vector<LogicalType> schema = {geom_type};
+  const std::string g0 =
+      geometry_codec::ParseText("SRID=4326;POINT(1 2)").value();
+  const std::string g1 =
+      geometry_codec::ParseText("SRID=3857;POINT(10 20)").value();
+  const std::string g3 =
+      geometry_codec::ParseText("SRID=4326;POINT(30 40)").value();
+
+  auto make_unary_call = [&](const ScalarFunction* fn, LogicalType ret_type) {
+    std::vector<std::unique_ptr<PhysicalExpr>> args;
+    args.push_back(std::make_unique<PhysicalColumnRefExpr>(0, geom_type, "g"));
+    return std::make_unique<PhysicalScalarFuncExpr>(fn, std::move(ret_type),
+                                                    std::move(args));
+  };
+
+  const auto call_x = make_unary_call(st_x, LogicalType{TypeId::FLOAT8});
+  const auto call_srid = make_unary_call(st_srid, LogicalType{TypeId::INT4});
+  const auto call_astext =
+      make_unary_call(st_astext, LogicalType{TypeId::TEXT});
+
+  // 1. CONSTANT input vector (non-null and NULL) preserves VectorType::CONSTANT.
+  {
+    DataChunk const_chunk;
+    const_chunk.Initialize(schema, 3);
+    const_chunk.data(0).SetConstant(Value::MakeGeometry(g3));
+    const_chunk.SetCardinality(3);
+    ASSERT_EQ(const_chunk.data(0).vector_type(), VectorType::CONSTANT);
+
+    Vector out_x(LogicalType{TypeId::FLOAT8}, 3);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_x, const_chunk, &out_x).ok());
+    EXPECT_EQ(out_x.vector_type(), VectorType::CONSTANT);
+    EXPECT_DOUBLE_EQ(out_x.GetFloat8(0), 30.0);
+    EXPECT_DOUBLE_EQ(out_x.GetFloat8(2), 30.0);
+
+    Vector out_srid(LogicalType{TypeId::INT4}, 3);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_srid, const_chunk, &out_srid).ok());
+    EXPECT_EQ(out_srid.vector_type(), VectorType::CONSTANT);
+    EXPECT_EQ(out_srid.GetInt4(1), 4326);
+
+    Vector out_txt(LogicalType{TypeId::TEXT}, 3);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_astext, const_chunk, &out_txt).ok());
+    EXPECT_EQ(out_txt.vector_type(), VectorType::CONSTANT);
+    EXPECT_EQ(out_txt.GetText(2), "POINT (30 40)");
+
+    DataChunk const_null_chunk;
+    const_null_chunk.Initialize(schema, 2);
+    const_null_chunk.data(0).SetConstant(Value::Null(geom_type));
+    const_null_chunk.SetCardinality(2);
+    Vector out_null(LogicalType{TypeId::FLOAT8}, 2);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_x, const_null_chunk, &out_null)
+            .ok());
+    EXPECT_EQ(out_null.vector_type(), VectorType::CONSTANT);
+    EXPECT_TRUE(out_null.IsNull(0));
+    EXPECT_TRUE(out_null.IsNull(1));
+  }
+
+  // 2. DICTIONARY sliced input vector maps logical indices cleanly, including NULLs.
+  {
+    DataChunk dict_chunk;
+    dict_chunk.Initialize(schema, 4);
+    dict_chunk.data(0).SetGeometryBytes(0, g0);
+    dict_chunk.data(0).SetGeometryBytes(1, g1);
+    dict_chunk.data(0).SetNull(2);
+    dict_chunk.data(0).SetGeometryBytes(3, g3);
+
+    const SelectionVector sel{{3, 2, 1, 0}};
+    dict_chunk.Slice(sel, 4);
+    ASSERT_EQ(dict_chunk.data(0).vector_type(), VectorType::DICTIONARY);
+
+    Vector out_x(LogicalType{TypeId::FLOAT8}, 4);
+    ASSERT_TRUE(ExpressionExecutor::Evaluate(*call_x, dict_chunk, &out_x).ok());
+    EXPECT_DOUBLE_EQ(out_x.GetFloat8(0), 30.0);
+    EXPECT_TRUE(out_x.IsNull(1));
+    EXPECT_DOUBLE_EQ(out_x.GetFloat8(2), 10.0);
+    EXPECT_DOUBLE_EQ(out_x.GetFloat8(3), 1.0);
+
+    Vector out_srid(LogicalType{TypeId::INT4}, 4);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_srid, dict_chunk, &out_srid).ok());
+    EXPECT_EQ(out_srid.GetInt4(0), 4326);
+    EXPECT_TRUE(out_srid.IsNull(1));
+    EXPECT_EQ(out_srid.GetInt4(2), 3857);
+    EXPECT_EQ(out_srid.GetInt4(3), 4326);
+
+    Vector out_txt(LogicalType{TypeId::TEXT}, 4);
+    ASSERT_TRUE(
+        ExpressionExecutor::Evaluate(*call_astext, dict_chunk, &out_txt).ok());
+    EXPECT_EQ(out_txt.GetText(0), "POINT (30 40)");
+    EXPECT_TRUE(out_txt.IsNull(1));
+    EXPECT_EQ(out_txt.GetText(2), "POINT (10 20)");
+    EXPECT_EQ(out_txt.GetText(3), "POINT (1 2)");
+  }
 }
 
 }  // namespace

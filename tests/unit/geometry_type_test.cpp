@@ -303,6 +303,21 @@ TEST(GeometryTypeTest, VectorAndRowLayoutCompareHashAndSpillRoundTrip) {
   EXPECT_EQ(vec.GetValue(0),
             Value::MakeGeometry(g0, GeometrySubtype::POINT, 4326));
 
+  // Verify `CONSTANT` (`SetConstant`) and `DICTIONARY` (`Slice`) `Vector` views.
+  Vector const_vec(pt_4326, 1);
+  const_vec.SetConstant(Value::MakeGeometry(g0, GeometrySubtype::POINT, 4326));
+  ASSERT_EQ(const_vec.vector_type(), VectorType::CONSTANT);
+  EXPECT_EQ(const_vec.GetGeometryBytes(0), g0);
+  EXPECT_EQ(const_vec.GetGeometryBytes(3), g0);
+
+  Vector dict_vec(pt_4326, 4);
+  dict_vec.Reference(vec);
+  dict_vec.Slice(SelectionVector{{3, 2, 0}}, 3);
+  ASSERT_EQ(dict_vec.vector_type(), VectorType::DICTIONARY);
+  EXPECT_EQ(dict_vec.GetGeometryBytes(0), g2);
+  EXPECT_TRUE(dict_vec.IsNull(1));
+  EXPECT_EQ(dict_vec.GetGeometryBytes(2), g0);
+
   // Verify `RowLayout` / `TupleDataCollection` compare, hash, equality, spill.
   const std::vector<LogicalType> schema = {LogicalType{TypeId::INT4}, pt_4326};
   RowLayout layout(schema);
@@ -343,6 +358,53 @@ TEST(GeometryTypeTest, VectorAndRowLayoutCompareHashAndSpillRoundTrip) {
     dst.SetCardinality(1);
     EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(tdc.RowPtr(r), 0,
                                                      dst.columns(), 0));
+  }
+
+  // Verify `HashVectorTuple` and `EqualCompactRowRangeToVectors` across
+  // `CONSTANT` and `DICTIONARY`-sliced `Vector` layouts.
+  {
+    DataChunk const_chunk;
+    const_chunk.Initialize(schema, 2);
+    const_chunk.data(0).SetConstant(Value::MakeInt4(10));
+    const_chunk.data(1).SetConstant(
+        Value::MakeGeometry(g0, GeometrySubtype::POINT, 4326));
+    const_chunk.SetCardinality(2);
+    EXPECT_EQ(
+        layout.HashVectorTuple(const_chunk.columns(), 1, /*seed=*/99, &scratch),
+        layout.HashCompactRow(tdc.RowPtr(0), /*seed=*/99, &scratch));
+    EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(tdc.RowPtr(0), 0,
+                                                     const_chunk.columns(), 1));
+
+    DataChunk const_null_chunk;
+    const_null_chunk.Initialize(schema, 2);
+    const_null_chunk.data(0).SetConstant(Value::MakeInt4(30));
+    const_null_chunk.data(1).SetConstant(Value::Null(pt_4326));
+    const_null_chunk.SetCardinality(2);
+    EXPECT_EQ(layout.HashVectorTuple(const_null_chunk.columns(), 1, /*seed=*/99,
+                                     &scratch),
+              layout.HashCompactRow(tdc.RowPtr(2), /*seed=*/99, &scratch));
+    EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(
+        tdc.RowPtr(2), 0, const_null_chunk.columns(), 1));
+
+    DataChunk dict_chunk;
+    dict_chunk.Reference(chunk);
+    const SelectionVector sel{{3, 2, 0}};
+    dict_chunk.data(0).Slice(sel, 3);
+    dict_chunk.data(1).Slice(sel, 3);
+    dict_chunk.SetCardinality(3);
+    ASSERT_EQ(dict_chunk.data(1).vector_type(), VectorType::DICTIONARY);
+
+    const size_t expected_rows[3] = {3, 2, 0};
+    for (size_t i = 0; i < 3; ++i) {
+      const size_t r = expected_rows[i];
+      EXPECT_EQ(layout.HashVectorTuple(dict_chunk.columns(), i, /*seed=*/99,
+                                       &scratch),
+                layout.HashCompactRow(tdc.RowPtr(r), /*seed=*/99, &scratch));
+      EXPECT_TRUE(layout.EqualCompactRowRangeToVectors(
+          tdc.RowPtr(r), 0, dict_chunk.columns(), i));
+    }
+    EXPECT_FALSE(layout.EqualCompactRowRangeToVectors(tdc.RowPtr(0), 0,
+                                                      dict_chunk.columns(), 0));
   }
 
   // Verify hash invariance when `-0.0` appears in the BBox header.
