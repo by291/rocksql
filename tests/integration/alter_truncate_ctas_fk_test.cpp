@@ -1427,17 +1427,18 @@ TEST(AlterTruncateCtasFkTest,
   EXPECT_EQ(count_alter_spill_files(), 0u);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
 
-  // 2. `schema_version == UINT16_MAX` wrap-around fallback:
-  //    Stage a table at `schema_version = 65535`, then verify both `ADD COLUMN`
-  //    and `DROP COLUMN` fall back to `StreamRewriteNonPkTable`, wrapping
-  //    `schema_version -> 1` and clearing `schema_history` + `missing_default`.
+  // 2. `schema_version == RowCodec::kMaxSchemaVersion (0x7FFF)` wrap-around
+  //    fallback (bit 15 is reserved for `RowCodec::kRowFlagHasToastMeta`):
+  //    Stage a table at `schema_version = 32767`, then verify `ADD COLUMN`
+  //    falls back to `StreamRewriteNonPkTable`, wrapping `schema_version -> 1`
+  //    and clearing `schema_history` + `missing_default`.
   env.MustExec("CREATE TABLE wrap_t (id INT PRIMARY KEY, v INT)");
   env.MustExec("INSERT INTO wrap_t VALUES (1, 10), (2, 20)");
   {
     auto tbl_r = env.db->catalog()->GetTable("public", "wrap_t");
     ASSERT_TRUE(tbl_r.ok());
     TableCatalogEntry bumped = *tbl_r.value();
-    bumped.schema_version = std::numeric_limits<uint16_t>::max();
+    bumped.schema_version = RowCodec::kMaxSchemaVersion;
     bumped.schema_history.push_back(SchemaVersionEntry{1u, {1u, 2u}});
     bumped.RefreshEvolutionLayouts();
 

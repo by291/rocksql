@@ -1004,9 +1004,13 @@ TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
       auto seed_db = Database::Open(seed_cfg);
       ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
       auto s = seed_db.value()->CreateSession();
+      // Disable TOAST compression/externalization so the 512 KiB `pad` row is
+      // stored inline in `cf_data` and directly exercises `RawRowArena` bounds.
       ASSERT_TRUE(s->Execute("CREATE TABLE wide_scan ("
                              "  id INT PRIMARY KEY, tag INT NOT NULL, "
-                             "  pad TEXT NOT NULL)")
+                             "  pad TEXT NOT NULL) "
+                             "WITH (toast_threshold = 0, "
+                             "      toast_compression = 'none')")
                       .ok());
       ASSERT_TRUE(s->Execute("INSERT INTO wide_scan "
                              "SELECT g, g % 10, repeat('W', 4000) "

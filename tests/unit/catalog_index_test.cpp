@@ -547,7 +547,9 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
-    EXPECT_EQ(reclaimed.value().ranges.size(), 3u);
+    // 1 table `cf_data` range + 2 secondary `cf_index` ranges + 1 `cf_blob`
+    // TOAST range = 4 reclaimed ranges.
+    EXPECT_EQ(reclaimed.value().ranges.size(), 4u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     ASSERT_TRUE(eng->CompactKeyRanges(reclaimed.value().ranges).ok());
 
