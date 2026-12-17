@@ -110,10 +110,12 @@ class StrTree {
       uint16_t node_capacity = kDefaultStrTreeNodeCapacity);
 
   // Reconstructs a `StrTree` from serialized raw buffers after enforcing full
-  // structural safety invariants: valid `node_capacity`, matching emptiness,
-  // finite/non-inverted MBRs, non-zero child counts, overflow-safe bounds,
-  // strictly lower internal child indices (`child_offset + child_count <= i`),
-  // and parent/root MBR containment.
+  // structural safety invariants in O(N + M) time: valid `node_capacity`,
+  // matching emptiness, finite/non-inverted MBRs, `1 <= child_count <=
+  // node_capacity`, overflow-safe bounds, strictly lower internal child indices
+  // (`child_offset + child_count <= i`), disjoint tree-partition in-degree
+  // (`1` parent for every item and non-root node, `0` for root), and
+  // parent/root MBR containment.
   [[nodiscard]] static Result<StrTree> FromRawBuffers(
       uint16_t node_capacity,
       std::vector<StrTreeNode> nodes,

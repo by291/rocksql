@@ -707,6 +707,90 @@ TEST(StrTreeTest, FromRawBuffersRoundTripAndCorruptionRejection) {
     expect_bad_raw(8, std::move(nodes), valid_items,
                    "shrunk root bbox fails tree coverage");
   }
+
+  // 8. child_count > node_capacity (leaf and internal).
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    std::vector<StrTreeItem> items(5, StrTreeItem{unit_box, 1});
+    std::vector<StrTreeNode> nodes = {
+        StrTreeNode{unit_box, 0u, kStrTreeLeafFlag | 5u},
+    };
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "leaf child_count > node_capacity");
+  }
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    std::vector<StrTreeItem> items(5, StrTreeItem{unit_box, 1});
+    std::vector<StrTreeNode> nodes;
+    for (uint32_t i = 0; i < 5u; ++i) {
+      nodes.push_back(StrTreeNode{unit_box, i, kStrTreeLeafFlag | 1u});
+    }
+    nodes.push_back(StrTreeNode{unit_box, 0u, 5u});
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "internal child_count > node_capacity");
+  }
+
+  // 9. Diamond DAG / overlapping child slices (in-degree > 1).
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    std::vector<StrTreeItem> items = {
+        StrTreeItem{unit_box, 1},
+        StrTreeItem{unit_box, 2},
+    };
+    std::vector<StrTreeNode> nodes = {
+        StrTreeNode{unit_box, 0u, kStrTreeLeafFlag | 1u},
+        StrTreeNode{unit_box, 1u, kStrTreeLeafFlag | 1u},
+        StrTreeNode{unit_box, 0u, 2u},
+        StrTreeNode{unit_box, 1u, 1u},  // shares nodes[1] with nodes[2]
+        StrTreeNode{unit_box, 2u, 2u},
+    };
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "diamond DAG shared internal child node");
+  }
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    std::vector<StrTreeItem> items = {
+        StrTreeItem{unit_box, 1},
+        StrTreeItem{unit_box, 2},
+    };
+    std::vector<StrTreeNode> nodes = {
+        StrTreeNode{unit_box, 0u, kStrTreeLeafFlag | 2u},
+        StrTreeNode{unit_box, 1u, kStrTreeLeafFlag | 1u},  // shares items[1]
+        StrTreeNode{unit_box, 0u, 2u},
+    };
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "overlapping leaf slice sharing item");
+  }
+
+  // 10. Unreachable orphan item and orphan node enclosed by root_bbox.
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    const BBox2D inner_box{0.2, 0.2, 0.8, 0.8};
+    std::vector<StrTreeItem> items = {
+        StrTreeItem{unit_box, 1},
+        StrTreeItem{inner_box, 2},  // enclosed by root_bbox, never referenced
+    };
+    std::vector<StrTreeNode> nodes = {
+        StrTreeNode{unit_box, 0u, kStrTreeLeafFlag | 1u},
+    };
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "unreachable orphan item enclosed by root_bbox");
+  }
+  {
+    const BBox2D unit_box{0.0, 0.0, 1.0, 1.0};
+    const BBox2D inner_box{0.2, 0.2, 0.8, 0.8};
+    std::vector<StrTreeItem> items = {
+        StrTreeItem{unit_box, 1},
+        StrTreeItem{inner_box, 2},
+    };
+    std::vector<StrTreeNode> nodes = {
+        StrTreeNode{unit_box, 0u, kStrTreeLeafFlag | 1u},
+        StrTreeNode{inner_box, 1u, kStrTreeLeafFlag | 1u},  // orphan node
+        StrTreeNode{unit_box, 0u, 1u},                      // covers only [0]
+    };
+    expect_bad_raw(4, std::move(nodes), std::move(items),
+                   "unreachable orphan node enclosed by root_bbox");
+  }
 }
 
 }  // namespace

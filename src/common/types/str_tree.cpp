@@ -266,6 +266,47 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
         root_index);
   }
 
+  std::vector<uint8_t> item_parents(items.size(), 0u);
+  std::vector<uint8_t> node_parents(nodes.size(), 0u);
+
+  auto validate_children = [&](size_t parent_idx,
+                               const StrTreeNode& parent,
+                               uint32_t count,
+                               size_t bound,
+                               const char* child_kind,
+                               const auto& child_vec,
+                               std::vector<uint8_t>& parent_counts) -> Status {
+    const uint64_t child_end = static_cast<uint64_t>(parent.child_offset) +
+                               static_cast<uint64_t>(count);
+    if (child_end > bound) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "STR-Tree {} node {} child range [{}, {}) exceeds bound {}",
+          parent.is_leaf() ? "leaf" : "internal", parent_idx,
+          parent.child_offset, child_end, bound);
+    }
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t child_idx = parent.child_offset + k;
+      if (parent_counts[child_idx] != 0u) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "STR-Tree {} node {} re-references {} {} "
+            "(overlapping slice / diamond DAG)",
+            parent.is_leaf() ? "leaf" : "internal", parent_idx, child_kind,
+            child_idx);
+      }
+      parent_counts[child_idx] = 1u;
+      if (!BBoxContains(parent.bbox, child_vec[child_idx].bbox)) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "STR-Tree {} node {} bbox does not enclose {} {}",
+            parent.is_leaf() ? "leaf" : "internal", parent_idx, child_kind,
+            child_idx);
+      }
+    }
+    return Status::Ok();
+  };
+
   for (size_t i = 0; i < nodes.size(); ++i) {
     const StrTreeNode& node = nodes[i];
     if (!detail::IsValidFiniteBBox(node.bbox)) {
@@ -275,43 +316,25 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
     }
 
     const uint32_t count = node.child_count();
-    if (count == 0u) {
-      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
-                            "STR-Tree node {} has zero child count", i);
+    if (count == 0u || count > node_capacity) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "STR-Tree node {} child count {} out of valid range [1, {}]", i,
+          count, node_capacity);
     }
 
-    const uint64_t child_end =
-        static_cast<uint64_t>(node.child_offset) + static_cast<uint64_t>(count);
     if (node.is_leaf()) {
-      if (child_end > items.size()) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "STR-Tree leaf node {} child range [{}, {}) exceeds items size {}",
-            i, node.child_offset, child_end, items.size());
-      }
-      for (uint32_t k = 0; k < count; ++k) {
-        if (!BBoxContains(node.bbox, items[node.child_offset + k].bbox)) {
-          return Status::Errorf(
-              SqlState::INVALID_PARAMETER_VALUE,
-              "STR-Tree leaf node {} bbox does not enclose item {}", i,
-              node.child_offset + k);
-        }
+      Status st = validate_children(i, node, count, items.size(), "item",
+                                    items, item_parents);
+      if (!st.ok()) {
+        return st;
       }
     } else {
       // Strictly acyclic DAG invariant: every internal child index < i.
-      if (child_end > i) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "STR-Tree internal node {} child range [{}, {}) must be strictly < {}",
-            i, node.child_offset, child_end, i);
-      }
-      for (uint32_t k = 0; k < count; ++k) {
-        if (!BBoxContains(node.bbox, nodes[node.child_offset + k].bbox)) {
-          return Status::Errorf(
-              SqlState::INVALID_PARAMETER_VALUE,
-              "STR-Tree internal node {} bbox does not enclose child node {}", i,
-              node.child_offset + k);
-        }
+      Status st = validate_children(i, node, count, i, "child node", nodes,
+                                    node_parents);
+      if (!st.ok()) {
+        return st;
       }
     }
 
@@ -322,12 +345,34 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
     }
   }
 
-  for (size_t i = 0; i < items.size(); ++i) {
-    if (!BBoxContains(root_bbox, items[i].bbox)) {
+  // Enforce a complete, disjoint rooted tree partition (no orphan items/nodes).
+  for (size_t j = 0; j < items.size(); ++j) {
+    if (item_parents[j] != 1u) {
       return Status::Errorf(
           SqlState::INVALID_PARAMETER_VALUE,
-          "STR-Tree root bbox does not enclose item {}", i);
+          "STR-Tree item {} has parent count {} (expected 1)", j,
+          item_parents[j]);
     }
+    if (!BBoxContains(root_bbox, items[j].bbox)) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "STR-Tree root bbox does not enclose item {}", j);
+    }
+  }
+
+  for (size_t i = 0; i < root_index; ++i) {
+    if (node_parents[i] != 1u) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "STR-Tree non-root node {} has parent count {} (expected 1)", i,
+          node_parents[i]);
+    }
+  }
+  if (node_parents[root_index] != 0u) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "STR-Tree root node {} must have 0 parents (found {})", root_index,
+        node_parents[root_index]);
   }
 
   StrTree tree;
