@@ -1209,9 +1209,29 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
     if (op.knn_metric_ == SpatialKnnMetric::SPHERICAL) {
       return BBoxMinSphericalDistMeters(knn_query_hdr.bbox, item_bbox);
     }
-    return std::sqrt(
-               std::max(0.0, BBoxMinDistSq(knn_query_hdr.bbox, item_bbox))) *
-           (1.0 - 1e-12);
+    const double dist_sq = BBoxMinDistSq(knn_query_hdr.bbox, item_bbox);
+    if (std::isfinite(dist_sq)) {
+      return std::sqrt(std::max(0.0, dist_sq)) * (1.0 - 1e-12);
+    }
+    // `BBoxMinDistSq` overflows to `+Inf` when `|dx|` or `|dy|` exceeds
+    // `~1.34e154`. Fall back to `std::hypot(dx, dy)` (finite up to `DBL_MAX`)
+    // so overlay delta/RYOW entries retain accurate finite ordering.
+    auto axis_gap = [](double a_min, double a_max, double b_min,
+                       double b_max) noexcept -> double {
+      if (a_max < b_min) {
+        return b_min - a_max;
+      }
+      if (b_max < a_min) {
+        return a_min - b_max;
+      }
+      return 0.0;
+    };
+    const BBox2D& q = knn_query_hdr.bbox;
+    const double dx =
+        axis_gap(q.min_x, q.max_x, item_bbox.min_x, item_bbox.max_x);
+    const double dy =
+        axis_gap(q.min_y, q.max_y, item_bbox.min_y, item_bbox.max_y);
+    return std::hypot(dx, dy) * (1.0 - 1e-12);
   };
 
   // Build secondary min-heap over visible delta + RYOW live entries.
@@ -1306,44 +1326,6 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
   };
   advance_seg_cursor();
 
-  auto peek_next_min_dist = [&](double* out_dist) noexcept -> bool {
-    if (!seg_has_buffered && overlay_heap.empty()) {
-      return false;
-    }
-    if (seg_has_buffered &&
-        (overlay_heap.empty() || seg_buf_dist <= overlay_heap.top().min_dist)) {
-      *out_dist = seg_buf_dist;
-      return true;
-    }
-    *out_dist = overlay_heap.top().min_dist;
-    return true;
-  };
-
-  SpatialDeltaPkSet seen_pks;
-  auto pop_next_candidate = [&](std::string* out_pk) -> bool {
-    while (seg_has_buffered || !overlay_heap.empty()) {
-      const bool take_seg =
-          seg_has_buffered &&
-          (overlay_heap.empty() || seg_buf_dist <= overlay_heap.top().min_dist);
-      if (take_seg) {
-        std::string pk(seg_buf_pk);
-        advance_seg_cursor();
-        if (seen_pks.emplace(pk).second) {
-          *out_pk = std::move(pk);
-          return true;
-        }
-      } else {
-        std::string pk(overlay_heap.top().pk);
-        overlay_heap.pop();
-        if (seen_pks.emplace(pk).second) {
-          *out_pk = std::move(pk);
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
   const uint64_t target = sidecar_scan::SaturatingAddU64(op.limit_, op.offset_);
   const uint32_t cfg_batch = (op.exec_ctx_ != nullptr)
                                  ? op.exec_ctx_->config.spatial_knn_batch_size
@@ -1377,6 +1359,13 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
   };
 
   auto should_stop_before_lb = [&](double next_lb) noexcept -> bool {
+    if (!std::isfinite(next_lb)) {
+      // `BBoxMinDistSq` overflows to `+Inf` above `~1.34e154`, whereas exact
+      // `EvalDistance` (`std::hypot`) stays finite up to `DBL_MAX`. `+Inf` from
+      // `EUCLIDEAN_SQ` overflow is NOT a finite lower bound on exact distance,
+      // so overflowed entries must be drained and verified instead of pruned.
+      return false;
+    }
     if (max_dist_cap.has_value() && next_lb > *max_dist_cap) {
       return true;
     }
@@ -1384,6 +1373,63 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
         !std::isnan(accepted.front().metric) &&
         next_lb > accepted.front().metric) {
       return true;
+    }
+    return false;
+  };
+
+  auto choose_seg_over_overlay = [&]() noexcept -> bool {
+    if (!seg_has_buffered) {
+      return false;
+    }
+    if (overlay_heap.empty()) {
+      return true;
+    }
+    const double ov_dist = overlay_heap.top().min_dist;
+    if (seg_buf_dist <= ov_dist) {
+      return true;
+    }
+    // When `seg_buf_dist` overflowed `BBoxMinDistSq` to `+Inf`, its true exact
+    // distance may be smaller than a finite `ov_dist`. Drain the overflowed
+    // segment entry before letting `ov_dist` trigger an early cutoff.
+    if (!std::isfinite(seg_buf_dist) && should_stop_before_lb(ov_dist)) {
+      return true;
+    }
+    return false;
+  };
+
+  auto peek_next_min_dist = [&](double* out_dist) noexcept -> bool {
+    if (!seg_has_buffered && overlay_heap.empty()) {
+      return false;
+    }
+    *out_dist = choose_seg_over_overlay() ? seg_buf_dist
+                                          : overlay_heap.top().min_dist;
+    return true;
+  };
+
+  SpatialDeltaPkSet seen_pks;
+  auto pop_next_candidate = [&](std::string* out_pk) -> bool {
+    while (seg_has_buffered || !overlay_heap.empty()) {
+      if (choose_seg_over_overlay()) {
+        if (should_stop_before_lb(seg_buf_dist)) {
+          return false;
+        }
+        std::string pk(seg_buf_pk);
+        advance_seg_cursor();
+        if (seen_pks.emplace(pk).second) {
+          *out_pk = std::move(pk);
+          return true;
+        }
+      } else {
+        if (should_stop_before_lb(overlay_heap.top().min_dist)) {
+          return false;
+        }
+        std::string pk(overlay_heap.top().pk);
+        overlay_heap.pop();
+        if (seen_pks.emplace(pk).second) {
+          *out_pk = std::move(pk);
+          return true;
+        }
+      }
     }
     return false;
   };

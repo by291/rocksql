@@ -1626,5 +1626,171 @@ TEST_F(SpatialIndexScanTest, OutOfRangeTableRowRaises22023ViaCheckBFallback) {
   }
 }
 
+TEST_F(SpatialIndexScanTest, KnnTopKLargePlanarCoordsAboveSquaredOverflow) {
+  // Planar SRID=0 coordinates at ±1e155: `BBoxMinDistSq` overflows to `+Inf`
+  // above ~1.34e154 while exact `EvalDistance` (`std::hypot`) remains finite.
+  // Leaf 0 holds 4 farther points at distances 3.0e155..3.3e155 around `q`
+  // (`node_capacity = 4`) so the cursor emits all 4 before expanding Leaf 1
+  // containing `id=5` at `(1e155, 0)` (distance `2e155`).
+  UpsertRow(1, Value::MakeInt4(1), MakePointVal(-4.2e155, 0.0, 0));
+  UpsertRow(2, Value::MakeInt4(1), MakePointVal(-4.0e155, 0.0, 0));
+  UpsertRow(3, Value::MakeInt4(1), MakePointVal(-1.0e155, -3.1e155, 0));
+  UpsertRow(4, Value::MakeInt4(1), MakePointVal(-1.0e155, 3.3e155, 0));
+  UpsertRow(5, Value::MakeInt4(1), MakePointVal(1.0e155, 0.0, 0));
+  UpsertRow(6, Value::MakeInt4(1), MakePointVal(5.0e155, 0.0, 0));
+  SyncIndex();
+  ASSERT_TRUE(mgr_->CompactIndex(index_.index_id, 0, /*force=*/true).ok());
+
+  ExecContext ctx = MakeExecCtx();
+  ctx.config.spatial_knn_batch_size = 1;
+  ExecContext no_mgr_ctx = MakeExecCtx(/*with_mgr=*/false);
+  const Value q = MakePointVal(-1.0e155, 0.0, 0);
+
+  auto verify_matches_exact = [&](uint64_t limit, bool with_dwithin,
+                                  Transaction* txn,
+                                  std::vector<std::vector<Value>>* out_rows) {
+    out_rows->clear();
+    std::vector<SpatialPredicateAtom> win;
+    std::unique_ptr<PhysicalExpr> res_filt;
+    std::unique_ptr<PhysicalExpr> exact_filt;
+    if (with_dwithin) {
+      const Value rad = Value::MakeFloat8(5.0e155);
+      win = MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN, q, rad));
+      res_filt = MakeSpatialPredExpr("st_dwithin", 2u, q, rad);
+      exact_filt = MakeSpatialPredExpr("st_dwithin", 2u, q, rad);
+    }
+
+    detail::PipelineTelemetryTable tel;
+    auto node = MakeKnnPlanNode(SpatialKnnMetric::EUCLIDEAN, q, limit,
+                                /*offset=*/0, /*emit_distance_col=*/true,
+                                /*col_is_not_null=*/true,
+                                /*filter_excludes_empty=*/true);
+    tel.Register(node.get());
+    PhysicalSpatialIndexScan idx_scan(
+        table_, index_, 2u, SpatialScanMode::KNN_TOPK, {}, false,
+        SpatialKnnMetric::EUCLIDEAN, std::make_unique<PhysicalConstantExpr>(q),
+        std::move(win), limit, 0, true, true, true, {0}, std::move(res_filt),
+        txn, &ctx, &tel, node.get());
+    auto idx_res = DrainDirectScan(&idx_scan);
+    ASSERT_TRUE(idx_res.ok()) << idx_res.status().message();
+    EXPECT_FALSE(tel.records[0].spatial_fallback_exact);
+
+    PhysicalSpatialIndexScan exact_scan(
+        table_, index_, 2u, SpatialScanMode::KNN_TOPK, {}, false,
+        SpatialKnnMetric::EUCLIDEAN, std::make_unique<PhysicalConstantExpr>(q),
+        {}, limit, 0, true, true, true, {0}, std::move(exact_filt), txn,
+        &no_mgr_ctx);
+    auto exact_res = DrainDirectScan(&exact_scan);
+    ASSERT_TRUE(exact_res.ok()) << exact_res.status().message();
+
+    ASSERT_EQ(idx_res.value().size(), exact_res.value().size());
+    for (size_t i = 0; i < exact_res.value().size(); ++i) {
+      EXPECT_EQ(idx_res.value()[i][0].GetInt4(),
+                exact_res.value()[i][0].GetInt4());
+      EXPECT_DOUBLE_EQ(idx_res.value()[i][1].GetFloat8(),
+                       exact_res.value()[i][1].GetFloat8());
+    }
+    *out_rows = std::move(idx_res).value();
+  };
+
+  auto put_ryow = [&](Transaction* txn, int32_t id, Value geom) {
+    const Value pk[1] = {Value::MakeInt4(id)};
+    const std::string key =
+        KeyCodec::EncodeTableLogicalKey(table_->effective_storage_id(), pk);
+    const std::vector<Value> row = {Value::MakeInt4(id), Value::MakeInt4(1),
+                                    std::move(geom)};
+    ASSERT_TRUE(
+        txn->BufferPut(key,
+                       RowCodec::EncodeLiveRow(table_->schema_version, row),
+                       WriteIntent::INSERT)
+            .ok());
+  };
+
+  // 1. Plain `ORDER BY geom <-> q LIMIT k` on compacted segment only.
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ);
+    std::vector<std::vector<Value>> top1;
+    verify_matches_exact(/*limit=*/1, /*with_dwithin=*/false, txn.get(), &top1);
+    ASSERT_EQ(top1.size(), 1u);
+    EXPECT_EQ(top1[0][0].GetInt4(), 5);
+    EXPECT_DOUBLE_EQ(top1[0][1].GetFloat8(), 2.0e155);
+
+    std::vector<std::vector<Value>> top2;
+    verify_matches_exact(/*limit=*/2, /*with_dwithin=*/false, txn.get(), &top2);
+    ASSERT_EQ(top2.size(), 2u);
+    EXPECT_EQ(top2[0][0].GetInt4(), 5);
+    EXPECT_EQ(top2[1][0].GetInt4(), 2);
+    EXPECT_DOUBLE_EQ(top2[1][1].GetFloat8(), 3.0e155);
+  }
+
+  // 2. `WHERE ST_DWithin(geom, q, 5e155) ORDER BY geom <-> q LIMIT k`.
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ);
+    std::vector<std::vector<Value>> top2_win;
+    verify_matches_exact(/*limit=*/2, /*with_dwithin=*/true, txn.get(),
+                         &top2_win);
+    ASSERT_EQ(top2_win.size(), 2u);
+    EXPECT_EQ(top2_win[0][0].GetInt4(), 5);
+    EXPECT_EQ(top2_win[1][0].GetInt4(), 2);
+
+    std::vector<std::vector<Value>> all_win;
+    verify_matches_exact(/*limit=*/10, /*with_dwithin=*/true, txn.get(),
+                         &all_win);
+    ASSERT_EQ(all_win.size(), 5u);
+    EXPECT_EQ(all_win[0][0].GetInt4(), 5);
+    EXPECT_EQ(all_win[1][0].GetInt4(), 2);
+    EXPECT_EQ(all_win[2][0].GetInt4(), 3);
+    EXPECT_EQ(all_win[3][0].GetInt4(), 1);
+    EXPECT_EQ(all_win[4][0].GetInt4(), 4);
+  }
+
+  // 3. Delta + RYOW overlay entries at `±1e155` exercising `compute_mbr_lb`'s
+  //    `std::hypot` fallback and ensuring an out-of-radius overlay entry inside
+  //    the expanded bbox (`(3.5e155, 3.5e155)`, dist ~5.70e155 > 5e155) does
+  //    not halt before draining closer segment items (`id=5` at `2e155`).
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ,
+                               AccessMode::READ_WRITE);
+    put_ryow(txn.get(), 8, MakePointVal(3.5e155, 3.5e155, 0));
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    std::vector<std::vector<Value>> top1_ryow_oob;
+    verify_matches_exact(/*limit=*/1, /*with_dwithin=*/true, txn.get(),
+                         &top1_ryow_oob);
+    ASSERT_EQ(top1_ryow_oob.size(), 1u);
+    EXPECT_EQ(top1_ryow_oob[0][0].GetInt4(), 5);
+    EXPECT_DOUBLE_EQ(top1_ryow_oob[0][1].GetFloat8(), 2.0e155);
+  }
+
+  UpsertRow(7, Value::MakeInt4(1), MakePointVal(-1.0e155, 2.5e155, 0));
+  SyncIndex();
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ,
+                               AccessMode::READ_WRITE);
+    put_ryow(txn.get(), 8, MakePointVal(3.5e155, 3.5e155, 0));
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    std::vector<std::vector<Value>> top2_overlay;
+    verify_matches_exact(/*limit=*/2, /*with_dwithin=*/true, txn.get(),
+                         &top2_overlay);
+    ASSERT_EQ(top2_overlay.size(), 2u);
+    EXPECT_EQ(top2_overlay[0][0].GetInt4(), 5);
+    EXPECT_DOUBLE_EQ(top2_overlay[0][1].GetFloat8(), 2.0e155);
+    EXPECT_EQ(top2_overlay[1][0].GetInt4(), 7);
+    EXPECT_DOUBLE_EQ(top2_overlay[1][1].GetFloat8(), 2.5e155);
+
+    put_ryow(txn.get(), 9, MakePointVal(-1.0e155, 1.5e155, 0));
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    std::vector<std::vector<Value>> top3_ryow;
+    verify_matches_exact(/*limit=*/3, /*with_dwithin=*/false, txn.get(),
+                         &top3_ryow);
+    ASSERT_EQ(top3_ryow.size(), 3u);
+    EXPECT_EQ(top3_ryow[0][0].GetInt4(), 9);
+    EXPECT_DOUBLE_EQ(top3_ryow[0][1].GetFloat8(), 1.5e155);
+    EXPECT_EQ(top3_ryow[1][0].GetInt4(), 5);
+    EXPECT_EQ(top3_ryow[2][0].GetInt4(), 7);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -2943,8 +2943,8 @@ def check_sidecar_scan_and_server_copy(g: DepGraph, failures: list[str]) -> None
     else:
         print(
             "  [OK]   SidecarScanHelper firewall (Rule 3h) enforced "
-            "(private to the 3 sidecar scan .cpp TUs; zero vector_index/"
-            "text_index/columnar/rocksdb leaks)"
+            "(private to the allowlisted sidecar scan .cpp TUs; zero "
+            "vector_index/text_index/columnar/rocksdb leaks)"
         )
 
     # 3i. `server/copy/` & `Session` Collaborator Header Firewall:
