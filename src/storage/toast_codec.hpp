@@ -147,10 +147,26 @@ class SnapshotToastResolver final : public ToastResolver {
   [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
       std::span<const std::string_view> blob_keys) const override;
 
+  void RecordToastFetch(uint64_t fetches, uint64_t bytes) const noexcept override {
+    toast_fetches_ += fetches;
+    toast_bytes_ += bytes;
+  }
+
+  [[nodiscard]] uint64_t toast_fetches() const noexcept {
+    return toast_fetches_;
+  }
+  [[nodiscard]] uint64_t toast_bytes() const noexcept { return toast_bytes_; }
+  void ResetTelemetry() const noexcept {
+    toast_fetches_ = 0;
+    toast_bytes_ = 0;
+  }
+
  private:
   const StorageAccess* storage_ = nullptr;
   uint64_t read_ts_ = 0;
   ScanReadOptions scan_opts_ = kOltpScanReadOptions;
+  mutable uint64_t toast_fetches_ = 0;
+  mutable uint64_t toast_bytes_ = 0;
 };
 
 // Encoded representation of a single cell produced by `ToastCodec::EncodeCell`.

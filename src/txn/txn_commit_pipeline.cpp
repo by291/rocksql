@@ -598,6 +598,24 @@ Status TxnManager::StageAndValidateTxnWrites(
         if (ddl_journal != nullptr && ddl_journal->IsKeyDropped(logical_key)) {
           return true;
         }
+
+        // Fast-path `KeyCodec::kBlobPrefix (0x04)` TOAST blob mutations:
+        //   - Single-owner blob lifecycle guarantees every new `blob_id` is
+        //     globally unique and tombstones are serialized by the owning
+        //     `0x01` row's lock and FCW/SSI checks.
+        //   - Bypass FCW, `SsiManager` (`DecodeKeyTableId` returns 0 for 0x04),
+        //     `TableWriteTsTracker`, `AUTO-ANALYZE`, and `ChangeStream`.
+        if (KeyCodec::IsBlobKey(logical_key)) {
+          out->has_surviving_data_writes = true;
+          if (batch != nullptr) {
+            if (entry.is_delete) {
+              batch->DeleteUdt(logical_key, candidate_ts);
+            } else {
+              batch->PutUdt(logical_key, candidate_ts, entry.value);
+            }
+          }
+          return true;
+        }
         out->has_surviving_data_writes = true;
 
         uint64_t conflict_ts = txn.read_ts_;

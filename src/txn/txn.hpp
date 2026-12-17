@@ -46,6 +46,7 @@
 
 #include "common/base/status.hpp"
 #include "storage/scan_options.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_mode.hpp"
 #include "txn/txn_ddl_journal.hpp"
@@ -407,6 +408,23 @@ class Transaction {
       std::span<const std::string_view> logical_keys,
       ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
+  // --- Out-of-Line TOAST Blob Reads (`cf_blob`, `0x04` prefix) -------------
+  //
+  // Reads `0x04`-prefixed `cf_blob` entries with RYOW + MVCC snapshot
+  // visibility while deliberately bypassing `SsiManager` (blob keys are
+  // single-owner and protected by their owning `0x01` row's SIRead/FCW locks).
+  // When `include_statement == false` (default), excludes in-flight `stmt_`
+  // entries to preserve Halloween immunity; set `include_statement == true`
+  // strictly for in-flight statement self-reads before `CommitStatement()`.
+  [[nodiscard]] Result<std::optional<std::string>> GetBlob(
+      std::string_view blob_key, bool include_statement = false,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
+      std::span<const std::string_view> blob_keys,
+      bool include_statement = false,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys in the half-open range
   // `[start_key, end_key)` in `dir` (`FORWARD` ascending or `BACKWARD`
@@ -526,6 +544,48 @@ class Transaction {
   mutable std::atomic<bool> has_storage_table_mappings_{false};
   mutable std::shared_mutex storage_table_map_mu_;
   mutable ankerl::unordered_dense::map<uint32_t, uint32_t> storage_to_table_id_;
+};
+
+// Transaction-scoped `ToastResolver` supporting RYOW + MVCC snapshot blob
+// lookups with optional statement-tier visibility (`include_statement == true`
+// for in-flight self-reads before `CommitStatement()`) and lightweight local
+// fetch telemetry counters for `EXPLAIN (ANALYZE, BUFFERS)`.
+class TxnToastResolver final : public ToastResolver {
+ public:
+  explicit TxnToastResolver(const Transaction* txn,
+                            bool include_statement = false,
+                            ScanReadOptions scan_opts = kOltpScanReadOptions)
+      : txn_(txn),
+        include_statement_(include_statement),
+        scan_opts_(scan_opts) {}
+
+  [[nodiscard]] Result<std::optional<std::string>> GetBlob(
+      std::string_view blob_key) const override;
+
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
+      std::span<const std::string_view> blob_keys) const override;
+
+  void RecordToastFetch(uint64_t fetches,
+                        uint64_t bytes) const noexcept override {
+    toast_fetches_ += fetches;
+    toast_bytes_ += bytes;
+  }
+
+  [[nodiscard]] uint64_t toast_fetches() const noexcept {
+    return toast_fetches_;
+  }
+  [[nodiscard]] uint64_t toast_bytes() const noexcept { return toast_bytes_; }
+  void ResetTelemetry() const noexcept {
+    toast_fetches_ = 0;
+    toast_bytes_ = 0;
+  }
+
+ private:
+  const Transaction* txn_ = nullptr;
+  bool include_statement_ = false;
+  ScanReadOptions scan_opts_ = kOltpScanReadOptions;
+  mutable uint64_t toast_fetches_ = 0;
+  mutable uint64_t toast_bytes_ = 0;
 };
 
 }  // namespace rocksql

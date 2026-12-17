@@ -63,13 +63,21 @@ class TxnDdlJournal {
     std::vector<RetiredSidecarArtifact> retired_sidecars;
   };
 
-  // Prefix filter marking a table (`is_index == false`) or single secondary
-  // index (`is_index == true`) whose buffered `0x01`/`0x02` writes in this
-  // transaction must be skipped at commit.
+  // Prefix filter marking a table (`TABLE`: matches `0x01[tid]`, `0x02[tid]`,
+  // and `0x04[tid]`), a single secondary index (`INDEX`: matches
+  // `0x02[tid][iid]`), or a dropped TOAST blob column (`BLOB_COLUMN`: matches
+  // `0x04[tid][col_id]`) whose buffered writes in this transaction must be
+  // skipped at commit.
+  enum class DroppedPrefixKind : uint8_t {
+    TABLE = 0,
+    INDEX = 1,
+    BLOB_COLUMN = 2,
+  };
+
   struct DroppedDataPrefix {
     uint32_t table_id = 0;
-    uint32_t index_id = 0;
-    bool is_index = false;
+    uint32_t sub_id = 0;  // index_id for INDEX; col_id for BLOB_COLUMN
+    DroppedPrefixKind kind = DroppedPrefixKind::TABLE;
   };
 
   // Per-table write/stats side effect staged by `TRUNCATE`, `DROP TABLE`, or
@@ -145,12 +153,12 @@ class TxnDdlJournal {
         savepoints_.empty() ? 0 : savepoints_.back().dropped_prefixes_len;
     for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
       const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
-      if (!cur.is_index && cur.table_id == table_id) {
+      if (cur.kind == DroppedPrefixKind::TABLE && cur.table_id == table_id) {
         return;
       }
     }
     dropped_data_prefixes_.push_back(
-        DroppedDataPrefix{table_id, /*index_id=*/0, /*is_index=*/false});
+        DroppedDataPrefix{table_id, /*sub_id=*/0, DroppedPrefixKind::TABLE});
   }
 
   void RecordDroppedIndexDataPrefix(uint32_t table_id, uint32_t index_id) {
@@ -161,13 +169,30 @@ class TxnDdlJournal {
         savepoints_.empty() ? 0 : savepoints_.back().dropped_prefixes_len;
     for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
       const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
-      if (cur.is_index && cur.table_id == table_id &&
-          cur.index_id == index_id) {
+      if (cur.kind == DroppedPrefixKind::INDEX && cur.table_id == table_id &&
+          cur.sub_id == index_id) {
         return;
       }
     }
     dropped_data_prefixes_.push_back(
-        DroppedDataPrefix{table_id, index_id, /*is_index=*/true});
+        DroppedDataPrefix{table_id, index_id, DroppedPrefixKind::INDEX});
+  }
+
+  void RecordDroppedBlobColumnPrefix(uint32_t storage_id, uint32_t col_id) {
+    if (storage_id == 0 || col_id == 0) {
+      return;
+    }
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().dropped_prefixes_len;
+    for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
+      const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
+      if (cur.kind == DroppedPrefixKind::BLOB_COLUMN &&
+          cur.table_id == storage_id && cur.sub_id == col_id) {
+        return;
+      }
+    }
+    dropped_data_prefixes_.push_back(DroppedDataPrefix{
+        storage_id, col_id, DroppedPrefixKind::BLOB_COLUMN});
   }
 
   void RecordTableWriteEffect(uint32_t table_id, bool clear_stats,
@@ -303,7 +328,8 @@ class TxnDdlJournal {
     }
 
     const uint8_t tag = static_cast<uint8_t>(logical_key[0]);
-    if (tag != KeyCodec::kTablePrefix && tag != KeyCodec::kIndexPrefix) {
+    if (tag != KeyCodec::kTablePrefix && tag != KeyCodec::kIndexPrefix &&
+        tag != KeyCodec::kBlobPrefix) {
       return false;
     }
 
@@ -315,17 +341,19 @@ class TxnDdlJournal {
 
     if (tag == KeyCodec::kTablePrefix) {
       for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
-        if (!p.is_index && p.table_id == tid) {
+        if (p.kind == DroppedPrefixKind::TABLE && p.table_id == tid) {
           return true;
         }
       }
       return false;
     }
 
-    // `0x02` secondary index key: `[0x02][tid 4B BE][iid 4B BE]...`
-    const bool has_iid = (logical_key.size() >= 9);
-    const uint32_t iid =
-        has_iid ? ((static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5]))
+    // Both `0x02` (`[0x02][tid 4B BE][iid 4B BE]...`) and `0x04`
+    // (`[0x04][storage_id 4B BE][col_id 4B BE]...`) carry a 4-byte sub-ID at
+    // bytes `[5..8]`.
+    const bool has_sub = (logical_key.size() >= 9);
+    const uint32_t sub =
+        has_sub ? ((static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5]))
                     << 24) |
                    (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[6]))
                     << 16) |
@@ -334,11 +362,25 @@ class TxnDdlJournal {
                    static_cast<uint32_t>(static_cast<uint8_t>(logical_key[8])))
                 : 0u;
 
+    if (tag == KeyCodec::kBlobPrefix) {
+      for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
+        if (p.kind == DroppedPrefixKind::TABLE && p.table_id == tid) {
+          return true;
+        }
+        if (has_sub && p.kind == DroppedPrefixKind::BLOB_COLUMN &&
+            p.table_id == tid && p.sub_id == sub) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
-      if (!p.is_index && p.table_id == tid) {
+      if (p.kind == DroppedPrefixKind::TABLE && p.table_id == tid) {
         return true;
       }
-      if (has_iid && p.is_index && p.table_id == tid && p.index_id == iid) {
+      if (has_sub && p.kind == DroppedPrefixKind::INDEX && p.table_id == tid &&
+          p.sub_id == sub) {
         return true;
       }
     }

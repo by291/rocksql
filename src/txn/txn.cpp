@@ -531,6 +531,121 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
   return results;
 }
 
+Result<std::optional<std::string>> Transaction::GetBlob(
+    std::string_view blob_key, bool include_statement,
+    ScanReadOptions read_opts) const {
+  if (engine_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Transaction::GetBlob called with null RocksEngine");
+  }
+  if (!KeyCodec::IsBlobKey(blob_key)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetBlob: key does not have 0x04 blob prefix");
+  }
+
+  // Deliberately bypass `SsiManager::OnReadPoint` for `0x04` blob keys:
+  // blobs are strictly single-owner and protected by their owning `0x01` row's
+  // SIRead predicate locks (`SsiManager::DecodeKeyTableId` returns 0 for 0x04).
+  auto local_res = include_statement
+                       ? write_buffer_.FindIncludingStatement(blob_key)
+                       : write_buffer_.FindCommitted(blob_key);
+  if (!local_res.ok()) {
+    return local_res.status();
+  }
+  if (local_res.value().has_value()) {
+    if (local_res.value()->is_delete) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::optional<std::string>{std::move(local_res.value()->value)};
+  }
+
+  return engine_->GetBlobAtTimestamp(blob_key, read_ts_, read_opts);
+}
+
+Result<std::vector<std::optional<std::string>>> Transaction::MultiGetBlobs(
+    std::span<const std::string_view> blob_keys, bool include_statement,
+    ScanReadOptions read_opts) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::MultiGetBlobs called with null RocksEngine");
+  }
+
+  std::vector<std::optional<std::string>> results(blob_keys.size());
+  if (blob_keys.empty()) {
+    return results;
+  }
+
+  std::vector<std::string_view> pending_keys;
+  std::vector<size_t> pending_indices;
+  pending_keys.reserve(blob_keys.size());
+  pending_indices.reserve(blob_keys.size());
+
+  // 1. Resolve local write-buffer entries first (RYOW; never registers SSI
+  //    predicate locks on `0x04` blob keys).
+  for (size_t i = 0; i < blob_keys.size(); ++i) {
+    const std::string_view bk = blob_keys[i];
+    if (!KeyCodec::IsBlobKey(bk)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Transaction::MultiGetBlobs: key does not have 0x04 blob prefix");
+    }
+
+    auto local_res = include_statement
+                         ? write_buffer_.FindIncludingStatement(bk)
+                         : write_buffer_.FindCommitted(bk);
+    if (!local_res.ok()) {
+      return local_res.status();
+    }
+    if (local_res.value().has_value()) {
+      if (!local_res.value()->is_delete) {
+        results[i] = std::move(local_res.value()->value);
+      }
+      continue;
+    }
+
+    pending_keys.push_back(bk);
+    pending_indices.push_back(i);
+  }
+
+  if (pending_keys.empty()) {
+    return results;
+  }
+
+  // 2. Fetch remaining keys in a single sorted/deduplicated `cf_blob` MultiGet.
+  auto db_res =
+      engine_->MultiGetBlobsAtTimestamp(pending_keys, read_ts_, read_opts);
+  if (!db_res.ok()) {
+    return db_res.status();
+  }
+
+  auto& db_vals = db_res.value();
+  for (size_t j = 0; j < pending_indices.size(); ++j) {
+    results[pending_indices[j]] = std::move(db_vals[j]);
+  }
+
+  return results;
+}
+
+Result<std::optional<std::string>> TxnToastResolver::GetBlob(
+    std::string_view blob_key) const {
+  if (txn_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnToastResolver::GetBlob: null Transaction");
+  }
+  return txn_->GetBlob(blob_key, include_statement_, scan_opts_);
+}
+
+Result<std::vector<std::optional<std::string>>> TxnToastResolver::MultiGetBlobs(
+    std::span<const std::string_view> blob_keys) const {
+  if (txn_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnToastResolver::MultiGetBlobs: null Transaction");
+  }
+  return txn_->MultiGetBlobs(blob_keys, include_statement_, scan_opts_);
+}
+
 Status Transaction::RecordSsiReadRange(std::string_view start_key,
                                        std::string_view end_key) const {
   if (engine_ != nullptr && isolation_level_ == IsolationLevel::SERIALIZABLE &&

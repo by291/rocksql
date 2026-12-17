@@ -26,6 +26,9 @@
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_ddl_journal.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -694,6 +697,199 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
   auto check = engine->GetBlobAtTimestamp(keys[0], 30);
   ASSERT_TRUE(check.ok());
   EXPECT_FALSE(check.value().has_value());
+}
+
+// =============================================================================
+// 5. Transaction Layer: RYOW, Savepoints, MVCC, TxnDdlJournal, Chunked & SSI
+// =============================================================================
+
+TEST(ToastStorageTest, TxnBlobRyowStatementVisibilitySavepointAndMvcc) {
+  ScopedDir tmp("rocksql_toast_txn_ryow");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine = RocksEngine::Open(tmp.dir, opts).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+
+  const std::string blob_k1 = KeyCodec::EncodeBlobKey(10, 2, 1001);
+  const std::string blob_k2 = KeyCodec::EncodeBlobKey(10, 2, 1002);
+  const Value pk1[] = {Value::MakeInt4(1)};
+  const std::string row_k1 = KeyCodec::EncodeTableLogicalKey(10, pk1);
+  const std::string val1 = MakeIncompressibleBytes(6000, 11);
+  const std::string val2 = MakeIncompressibleBytes(6000, 22);
+
+  // Txn 1: buffer blob_k1 in statement tier; verify include_statement=false
+  // hides it while include_statement=true sees it; after CommitStatement both
+  // see it; test SAVEPOINT rollback of speculative delete + new put.
+  {
+    auto t1 = txn_mgr.Begin();
+    ASSERT_TRUE(t1->BufferPut(blob_k1, val1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->BufferPut(row_k1, "r1", WriteIntent::INSERT).ok());
+
+    TxnToastResolver committed_resolver(t1.get(), /*include_statement=*/false);
+    TxnToastResolver stmt_resolver(t1.get(), /*include_statement=*/true);
+
+    auto r_hide = committed_resolver.GetBlob(blob_k1);
+    ASSERT_TRUE(r_hide.ok());
+    EXPECT_FALSE(r_hide.value().has_value());
+
+    auto r_show = stmt_resolver.GetBlob(blob_k1);
+    ASSERT_TRUE(r_show.ok());
+    ASSERT_TRUE(r_show.value().has_value());
+    EXPECT_EQ(*r_show.value(), val1);
+
+    ASSERT_TRUE(t1->CommitStatement().ok());
+
+    auto r_after = committed_resolver.GetBlob(blob_k1);
+    ASSERT_TRUE(r_after.ok());
+    ASSERT_TRUE(r_after.value().has_value());
+    EXPECT_EQ(*r_after.value(), val1);
+
+    // Savepoint -> delete blob_k1, put blob_k2 -> rollback to savepoint.
+    t1->Savepoint("sp1");
+    ASSERT_TRUE(t1->BufferDelete(blob_k1).ok());
+    ASSERT_TRUE(t1->BufferPut(blob_k2, val2, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+
+    const std::vector<std::string_view> both_keys = {blob_k1, blob_k2};
+    auto mg_mid = committed_resolver.MultiGetBlobs(both_keys);
+    ASSERT_TRUE(mg_mid.ok());
+    EXPECT_FALSE(mg_mid.value()[0].has_value());
+    ASSERT_TRUE(mg_mid.value()[1].has_value());
+    EXPECT_EQ(*mg_mid.value()[1], val2);
+
+    ASSERT_TRUE(t1->RollbackToSavepoint("sp1").ok());
+
+    auto mg_restored = committed_resolver.MultiGetBlobs(both_keys);
+    ASSERT_TRUE(mg_restored.ok());
+    ASSERT_TRUE(mg_restored.value()[0].has_value());
+    EXPECT_EQ(*mg_restored.value()[0], val1);
+    EXPECT_FALSE(mg_restored.value()[1].has_value());
+
+    ASSERT_TRUE(txn_mgr.Commit(t1.get()).ok());
+  }
+
+  // Open MVCC reader BEFORE txn 2 deletes blob_k1.
+  auto reader_old = txn_mgr.Begin(IsolationLevel::REPEATABLE_READ);
+
+  {
+    auto t2 = txn_mgr.Begin();
+    ASSERT_TRUE(t2->BufferDelete(blob_k1).ok());
+    ASSERT_TRUE(t2->BufferPut(blob_k2, val2, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        t2->BufferPut(row_k1, "r2", WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(t2.get()).ok());
+  }
+
+  auto reader_new = txn_mgr.Begin(IsolationLevel::REPEATABLE_READ);
+
+  // Old snapshot still sees blob_k1 and not blob_k2.
+  const std::vector<std::string_view> both_keys = {blob_k1, blob_k2};
+  TxnToastResolver old_res(reader_old.get());
+  auto old_mg = old_res.MultiGetBlobs(both_keys);
+  ASSERT_TRUE(old_mg.ok());
+  ASSERT_TRUE(old_mg.value()[0].has_value());
+  EXPECT_EQ(*old_mg.value()[0], val1);
+  EXPECT_FALSE(old_mg.value()[1].has_value());
+
+  // New snapshot sees blob_k1 deleted and blob_k2 present.
+  TxnToastResolver new_res(reader_new.get());
+  auto new_mg = new_res.MultiGetBlobs(both_keys);
+  ASSERT_TRUE(new_mg.ok());
+  EXPECT_FALSE(new_mg.value()[0].has_value());
+  ASSERT_TRUE(new_mg.value()[1].has_value());
+  EXPECT_EQ(*new_mg.value()[1], val2);
+}
+
+TEST(ToastStorageTest, TxnDdlJournalDropsBlobTableAndColumnWithSavepoints) {
+  TxnDdlJournal journal;
+  const std::string k_t1_c2 = KeyCodec::EncodeBlobKey(1, 2, 100);
+  const std::string k_t1_c3 = KeyCodec::EncodeBlobKey(1, 3, 101);
+  const std::string k_t2_c2 = KeyCodec::EncodeBlobKey(2, 2, 102);
+
+  EXPECT_FALSE(journal.IsKeyDropped(k_t1_c2));
+  EXPECT_FALSE(journal.IsKeyDropped(k_t1_c3));
+  EXPECT_FALSE(journal.IsKeyDropped(k_t2_c2));
+
+  // Column-level blob drop matches only (storage_id=1, col_id=2).
+  journal.PushSavepoint();
+  journal.RecordDroppedBlobColumnPrefix(1, 2);
+  EXPECT_TRUE(journal.IsKeyDropped(k_t1_c2));
+  EXPECT_FALSE(journal.IsKeyDropped(k_t1_c3));
+  EXPECT_FALSE(journal.IsKeyDropped(k_t2_c2));
+
+  // Savepoint rollback restores column prefix visibility.
+  journal.RollbackToSavepoint(0);
+  EXPECT_FALSE(journal.IsKeyDropped(k_t1_c2));
+
+  // Table-level drop matches all columns of storage_id=1 across 0x01/0x02/0x04.
+  journal.RecordDroppedTableDataPrefix(1);
+  EXPECT_TRUE(journal.IsKeyDropped(k_t1_c2));
+  EXPECT_TRUE(journal.IsKeyDropped(k_t1_c3));
+  EXPECT_FALSE(journal.IsKeyDropped(k_t2_c2));
+}
+
+TEST(ToastStorageTest, SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCommitWorks) {
+  ScopedDir tmp("rocksql_toast_txn_ssi_chunk");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine = RocksEngine::Open(tmp.dir, opts).value();
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 64u * 1024u;
+  buf_cfg.commit_chunk_bytes = 64u * 1024u;
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false, GroupCommitConfig{},
+                     buf_cfg);
+
+  // Two concurrent SERIALIZABLE transactions reading and writing disjoint rows
+  // with large `0x04` blobs MUST both commit cleanly (no false SSI conflict on
+  // `table_id == 0`).
+  const Value pk1[] = {Value::MakeInt4(1)};
+  const Value pk2[] = {Value::MakeInt4(2)};
+  const std::string r1 = KeyCodec::EncodeTableLogicalKey(20, pk1);
+  const std::string r2 = KeyCodec::EncodeTableLogicalKey(20, pk2);
+  const std::string b1 = KeyCodec::EncodeBlobKey(20, 2, 1);
+  const std::string b2 = KeyCodec::EncodeBlobKey(20, 2, 2);
+  const std::string p1 = MakeIncompressibleBytes(50000, 1);
+  const std::string p2 = MakeIncompressibleBytes(50000, 2);
+
+  auto t1 = txn_mgr.Begin(IsolationLevel::SERIALIZABLE);
+  auto t2 = txn_mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+  // Both read their own row + probe a missing blob key (must not register SSI
+  // lock on table 0).
+  ASSERT_TRUE(t1->Get(r1).ok());
+  ASSERT_TRUE(t1->GetBlob(b2).ok());
+  ASSERT_TRUE(t2->Get(r2).ok());
+  ASSERT_TRUE(t2->GetBlob(b1).ok());
+
+  ASSERT_TRUE(t1->BufferPut(r1, "row1", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->BufferPut(b1, p1, WriteIntent::INSERT).ok());
+  // Add enough extra blobs in t1 to exceed 64 KiB and exercise chunked commit!
+  const std::string b1_extra = KeyCodec::EncodeBlobKey(20, 2, 3);
+  const std::string p1_extra = MakeIncompressibleBytes(50000, 3);
+  ASSERT_TRUE(t1->BufferPut(b1_extra, p1_extra, WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
+
+  ASSERT_TRUE(t2->BufferPut(r2, "row2", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t2->BufferPut(b2, p2, WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
+
+  ASSERT_TRUE(txn_mgr.Commit(t1.get()).ok());
+  ASSERT_TRUE(txn_mgr.Commit(t2.get()).ok());
+
+  auto verify = txn_mgr.Begin();
+  TxnToastResolver res(verify.get());
+  const std::vector<std::string_view> verify_keys = {b1, b1_extra, b2};
+  auto mg = res.MultiGetBlobs(verify_keys);
+  ASSERT_TRUE(mg.ok());
+  ASSERT_TRUE(mg.value()[0].has_value());
+  EXPECT_EQ(*mg.value()[0], p1);
+  ASSERT_TRUE(mg.value()[1].has_value());
+  EXPECT_EQ(*mg.value()[1], p1_extra);
+  ASSERT_TRUE(mg.value()[2].has_value());
+  EXPECT_EQ(*mg.value()[2], p2);
 }
 
 }  // namespace
