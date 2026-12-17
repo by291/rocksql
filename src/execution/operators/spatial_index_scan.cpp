@@ -271,8 +271,13 @@ struct LeafTightnessCheck {
   BBox2D query_bbox{};
 };
 
+struct AtomBoxFilter {
+  std::vector<BBox2D> boxes;  // 1 box, or 2 boxes for antimeridian DWITHIN_SPHERE
+};
+
 struct CompiledBranch {
-  std::vector<BBox2D> boxes;
+  std::vector<BBox2D> driver_boxes;
+  std::vector<AtomBoxFilter> atom_filters;
   std::vector<LeafTightnessCheck> tightness;
 };
 
@@ -311,6 +316,43 @@ struct CompiledBranch {
   return false;
 }
 
+[[nodiscard]] inline bool MatchesAllAtomFilters(
+    const BBox2D& bbox, std::span<const AtomBoxFilter> filters) noexcept {
+  for (const AtomBoxFilter& af : filters) {
+    if (!MatchesAnyBox(bbox, af.boxes)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct BoxListMeasure {
+  double area = 0.0;
+  double perimeter = 0.0;
+
+  [[nodiscard]] constexpr bool operator<(
+      const BoxListMeasure& other) const noexcept {
+    if (area != other.area) {
+      return area < other.area;
+    }
+    return perimeter < other.perimeter;
+  }
+};
+
+[[nodiscard]] inline BoxListMeasure MeasureBoxList(
+    std::span<const BBox2D> boxes) noexcept {
+  BoxListMeasure m;
+  for (const BBox2D& b : boxes) {
+    const double w = b.max_x - b.min_x;
+    const double h = b.max_y - b.min_y;
+    m.perimeter += (w + h);
+    if (w > 0.0 && h > 0.0) {
+      m.area += (w * h);
+    }
+  }
+  return m;
+}
+
 struct BranchCompileOutcome {
   bool unsat = false;
   bool needs_fallback = false;
@@ -318,12 +360,23 @@ struct BranchCompileOutcome {
   CompiledBranch branch;
 };
 
-// Compiles one conjunction (`AND`-branch) of evaluated spatial atoms into
-// intersected bounding-box windows and leaf-level tightness constraints.
+// Compiles one conjunction (`AND`-branch) of evaluated spatial atoms into:
+//   - per-atom box filters (`atom_filters`) so every active atom is preserved
+//     losslessly even when non-containment boxes are disjoint (e.g. a polygon
+//     satisfying both `geom && POINT(1 1)` and `geom && POINT(9 9)`) or split
+//     across the antimeridian,
+//   - containment intersection pruning only across `WITHIN` / `COVERED_BY` /
+//     `EQUALS` (`item.bbox ⊆ q.bbox`),
+//   - narrowest sound `driver_boxes` to drive STR-Tree traversal without false
+//     pruning, and
+//   - leaf-level tightness constraints (`CONTAINS` / `COVERS` / `WITHIN` /
+//     `COVERED_BY` / `EQUALS`).
 // Assumes `EvaluateSingleAtom` and `PassesParityGateForAtom` have already run.
 [[nodiscard]] BranchCompileOutcome CompileConjunctionBranch(
     std::span<const EvaluatedAtom> atoms, bool any_empty_rows_in_table) {
   BranchCompileOutcome out;
+  std::optional<BBox2D> containment_box;
+
   for (const EvaluatedAtom& atom : atoms) {
     if (!atom.IsActive()) {
       out.unsat = true;
@@ -374,25 +427,29 @@ struct BranchCompileOutcome {
       atom_box_count = 1;
     }
 
-    if (!out.has_finite_boxes) {
-      out.branch.boxes.assign(atom_boxes.begin(),
-                              atom_boxes.begin() + atom_box_count);
-      out.has_finite_boxes = true;
-    } else {
-      std::vector<BBox2D> intersected;
-      intersected.reserve(out.branch.boxes.size() * atom_box_count);
-      for (const BBox2D& cur : out.branch.boxes) {
-        for (size_t j = 0; j < atom_box_count; ++j) {
-          if (auto ix = BBoxIntersection(cur, atom_boxes[j]); ix.has_value()) {
-            intersected.push_back(*ix);
-          }
+    AtomBoxFilter af;
+    af.boxes.assign(atom_boxes.begin(), atom_boxes.begin() + atom_box_count);
+    out.branch.atom_filters.push_back(std::move(af));
+    out.has_finite_boxes = true;
+
+    // Only `WITHIN` / `COVERED_BY` / `EQUALS` imply `item.bbox ⊆ q.bbox` and
+    // therefore permit mandatory intersection; disjoint overlap boxes can
+    // still hold simultaneously for a non-point geometry.
+    const bool is_containment_atom =
+        (atom.kind == SpatialPredKind::WITHIN ||
+         atom.kind == SpatialPredKind::COVERED_BY ||
+         atom.kind == SpatialPredKind::EQUALS);
+    if (is_containment_atom) {
+      if (!containment_box.has_value()) {
+        containment_box = atom.query_hdr.bbox;
+      } else {
+        containment_box =
+            BBoxIntersection(*containment_box, atom.query_hdr.bbox);
+        if (!containment_box.has_value()) {
+          out.unsat = true;
+          return out;
         }
       }
-      if (intersected.empty()) {
-        out.unsat = true;
-        return out;
-      }
-      out.branch.boxes = std::move(intersected);
     }
 
     switch (atom.kind) {
@@ -419,7 +476,66 @@ struct BranchCompileOutcome {
     // An active conjunction whose atoms all had `+Inf`/overflowing radii
     // matches every non-empty row -> delegate to exact full-table scan.
     out.needs_fallback = true;
+    return out;
   }
+
+  if (containment_box.has_value()) {
+    for (const AtomBoxFilter& af : out.branch.atom_filters) {
+      if (!MatchesAnyBox(*containment_box, af.boxes)) {
+        out.unsat = true;
+        return out;
+      }
+    }
+    for (const LeafTightnessCheck& chk : out.branch.tightness) {
+      if (chk.kind == LeafTightnessKind::ITEM_CONTAINS_QUERY &&
+          !BBoxContains(*containment_box, chk.query_bbox)) {
+        out.unsat = true;
+        return out;
+      }
+    }
+  }
+
+  // Choose the narrowest sound `driver_boxes` without ever falsely pruning:
+  // intersecting single boxes only when `BBoxIntersection` is non-empty
+  // (justified by 2D interval Helly's theorem), or keeping the smaller-area
+  // box when disjoint.
+  std::optional<BBox2D> best_single = containment_box;
+  for (const AtomBoxFilter& af : out.branch.atom_filters) {
+    if (af.boxes.size() != 1u) {
+      continue;
+    }
+    const BBox2D& b = af.boxes[0];
+    if (!best_single.has_value()) {
+      best_single = b;
+      continue;
+    }
+    if (auto ix = BBoxIntersection(*best_single, b); ix.has_value()) {
+      best_single = *ix;
+    } else if (MeasureBoxList(std::span<const BBox2D>(&b, 1u)) <
+               MeasureBoxList(std::span<const BBox2D>(&*best_single, 1u))) {
+      best_single = b;
+    }
+  }
+
+  if (best_single.has_value()) {
+    out.branch.driver_boxes.push_back(*best_single);
+  } else {
+    // Every finite atom in this branch is a 2-box antimeridian split; drive
+    // from the smallest-total-area 2-box pair.
+    std::optional<size_t> best_idx;
+    BoxListMeasure best_measure{};
+    for (size_t i = 0; i < out.branch.atom_filters.size(); ++i) {
+      const BoxListMeasure m = MeasureBoxList(out.branch.atom_filters[i].boxes);
+      if (!best_idx.has_value() || m < best_measure) {
+        best_idx = i;
+        best_measure = m;
+      }
+    }
+    if (best_idx.has_value()) {
+      out.branch.driver_boxes = out.branch.atom_filters[*best_idx].boxes;
+    }
+  }
+
   return out;
 }
 
@@ -487,12 +603,14 @@ struct RyowOverlayState {
 }
 
 // Iterative DFS window query matching `StrTree::QueryBBox` traversal & node
-// accounting while applying leaf-level `tightness` directly on each visited
-// `StrTreeItem::bbox` (note `item.payload_id` indexes the external PK arena, not
-// the STR-sorted `tree.items()` array).
+// accounting while enforcing every `AND`-atom's box filter on internal nodes
+// (valid because MBR union is monotone) and applying `tightness` directly on
+// each visited `StrTreeItem::bbox` (note `item.payload_id` indexes the external
+// PK arena, not the STR-sorted `tree.items()` array).
 template <typename EmitFn>
 void QueryStrTreeWithTightness(
     const StrTree& tree, const BBox2D& query_bbox,
+    std::span<const AtomBoxFilter> atom_filters,
     std::span<const LeafTightnessCheck> tightness, EmitFn&& emit_payload_id,
     uint64_t* nodes_visited) {
   if (tree.empty() || !(query_bbox.min_x <= query_bbox.max_x &&
@@ -502,7 +620,8 @@ void QueryStrTreeWithTightness(
   const auto& nodes = tree.nodes();
   const auto& items = tree.items();
   const uint32_t root_idx = tree.root_index();
-  if (!BBoxOverlaps(nodes[root_idx].bbox, query_bbox)) {
+  if (!BBoxOverlaps(nodes[root_idx].bbox, query_bbox) ||
+      !MatchesAllAtomFilters(nodes[root_idx].bbox, atom_filters)) {
     return;
   }
 
@@ -555,6 +674,9 @@ void QueryStrTreeWithTightness(
         if (!BBoxOverlaps(item.bbox, query_bbox)) {
           continue;
         }
+        if (!MatchesAllAtomFilters(item.bbox, atom_filters)) {
+          continue;
+        }
         if (!tightness.empty() && !MatchesTightness(item.bbox, tightness)) {
           continue;
         }
@@ -563,7 +685,9 @@ void QueryStrTreeWithTightness(
     } else {
       for (uint32_t k = count; k > 0; --k) {
         const uint32_t child_idx = begin + (k - 1u);
-        if (BBoxOverlaps(nodes[child_idx].bbox, query_bbox)) {
+        const BBox2D& child_bbox = nodes[child_idx].bbox;
+        if (BBoxOverlaps(child_bbox, query_bbox) &&
+            MatchesAllAtomFilters(child_bbox, atom_filters)) {
           push_node(child_idx);
         }
       }
@@ -571,18 +695,19 @@ void QueryStrTreeWithTightness(
   }
 }
 
-// Best-First STR-Tree KNN cursor supporting multi-box (antimeridian) clip
-// windows and leaf-level tightness constraints directly on `StrTreeItem::bbox`.
+// Best-First STR-Tree KNN cursor supporting multi-atom conjunctive clip
+// filters (including disjoint boxes on non-point rows and antimeridian 2-box
+// splits) and leaf-level tightness constraints directly on `StrTreeItem::bbox`.
 class MultiClipStrTreeCursor {
  public:
   MultiClipStrTreeCursor(const StrTree* tree, BBox2D query_bbox,
                          StrTreeDistanceMetric metric,
-                         std::span<const BBox2D> clip_boxes,
+                         std::span<const AtomBoxFilter> atom_filters,
                          std::span<const LeafTightnessCheck> tightness)
       : tree_(tree),
         query_bbox_(query_bbox),
         metric_(metric),
-        clip_boxes_(clip_boxes),
+        atom_filters_(atom_filters),
         tightness_(tightness) {
     if (tree_ == nullptr || tree_->empty() ||
         !IsValidFiniteExtent(query_bbox_)) {
@@ -590,7 +715,7 @@ class MultiClipStrTreeCursor {
     }
     const uint32_t root_idx = tree_->root_index();
     const BBox2D& root_bbox = tree_->nodes()[root_idx].bbox;
-    if (!clip_boxes_.empty() && !MatchesAnyBox(root_bbox, clip_boxes_)) {
+    if (!MatchesAllAtomFilters(root_bbox, atom_filters_)) {
       return;
     }
     heap_.push(HeapEntry{ComputeDist(root_bbox), root_idx, /*is_item=*/false});
@@ -623,7 +748,7 @@ class MultiClipStrTreeCursor {
       if (node.is_leaf()) {
         for (uint32_t i = begin; i < end; ++i) {
           const BBox2D& b = items[i].bbox;
-          if (!clip_boxes_.empty() && !MatchesAnyBox(b, clip_boxes_)) {
+          if (!MatchesAllAtomFilters(b, atom_filters_)) {
             continue;
           }
           if (!tightness_.empty() && !MatchesTightness(b, tightness_)) {
@@ -634,7 +759,7 @@ class MultiClipStrTreeCursor {
       } else {
         for (uint32_t i = begin; i < end; ++i) {
           const BBox2D& b = nodes[i].bbox;
-          if (!clip_boxes_.empty() && !MatchesAnyBox(b, clip_boxes_)) {
+          if (!MatchesAllAtomFilters(b, atom_filters_)) {
             continue;
           }
           heap_.push(HeapEntry{ComputeDist(b), i, /*is_item=*/false});
@@ -672,7 +797,7 @@ class MultiClipStrTreeCursor {
   const StrTree* tree_ = nullptr;
   BBox2D query_bbox_{};
   StrTreeDistanceMetric metric_ = StrTreeDistanceMetric::EUCLIDEAN_SQ;
-  std::span<const BBox2D> clip_boxes_;
+  std::span<const AtomBoxFilter> atom_filters_;
   std::span<const LeafTightnessCheck> tightness_;
   std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater>
       heap_;
@@ -856,10 +981,10 @@ Status SpatialScanExecutionAccess::RunPredicateFilter(
       }
     }
 
-    for (const BBox2D& win_box : cb.boxes) {
+    for (const BBox2D& win_box : cb.driver_boxes) {
       uint64_t branch_nodes = 0;
       QueryStrTreeWithTightness(
-          tree, win_box, cb.tightness,
+          tree, win_box, cb.atom_filters, cb.tightness,
           [&](uint64_t payload_id) {
             const std::string_view pk = snapshot.segment->GetPk(payload_id);
             if (pk.empty() || snapshot.superseded_pks.contains(pk) ||
@@ -879,7 +1004,8 @@ Status SpatialScanExecutionAccess::RunPredicateFilter(
           seen_pks.contains(entry.logical_pk)) {
         continue;
       }
-      if (!MatchesAnyBox(entry.bbox, cb.boxes) ||
+      if (!MatchesAnyBox(entry.bbox, cb.driver_boxes) ||
+          !MatchesAllAtomFilters(entry.bbox, cb.atom_filters) ||
           !MatchesTightness(entry.bbox, cb.tightness)) {
         continue;
       }
@@ -892,7 +1018,8 @@ Status SpatialScanExecutionAccess::RunPredicateFilter(
       if (seen_pks.contains(entry.logical_pk)) {
         continue;
       }
-      if (!MatchesAnyBox(entry.bbox, cb.boxes) ||
+      if (!MatchesAnyBox(entry.bbox, cb.driver_boxes) ||
+          !MatchesAllAtomFilters(entry.bbox, cb.atom_filters) ||
           !MatchesTightness(entry.bbox, cb.tightness)) {
         continue;
       }
@@ -1019,7 +1146,7 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
   }
 
   const bool any_empty = snapshot.has_empty_rows || ryow_has_empty;
-  std::vector<BBox2D> clip_boxes;
+  std::vector<AtomBoxFilter> atom_filters;
   std::vector<LeafTightnessCheck> tightness;
   std::optional<double> max_dist_cap;
 
@@ -1045,7 +1172,7 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
         return op.ExecuteExactFallback(/*query_is_null=*/false, knn_query_rsg1);
       }
     } else {
-      clip_boxes = std::move(comp.branch.boxes);
+      atom_filters = std::move(comp.branch.atom_filters);
       tightness = std::move(comp.branch.tightness);
     }
 
@@ -1096,7 +1223,8 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
     if (ryow_superseded.contains(entry.logical_pk)) {
       continue;
     }
-    if (!clip_boxes.empty() && !MatchesAnyBox(entry.bbox, clip_boxes)) {
+    if (!atom_filters.empty() &&
+        !MatchesAllAtomFilters(entry.bbox, atom_filters)) {
       continue;
     }
     if (!tightness.empty() && !MatchesTightness(entry.bbox, tightness)) {
@@ -1107,7 +1235,8 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
   }
   for (const SpatialDeltaLiveEntry& entry : ryow_live) {
     ++op.delta_scanned_;
-    if (!clip_boxes.empty() && !MatchesAnyBox(entry.bbox, clip_boxes)) {
+    if (!atom_filters.empty() &&
+        !MatchesAllAtomFilters(entry.bbox, atom_filters)) {
       continue;
     }
     if (!tightness.empty() && !MatchesTightness(entry.bbox, tightness)) {
@@ -1117,20 +1246,24 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
         OverlayHeapEntry{compute_mbr_lb(entry.bbox), entry.logical_pk});
   }
 
-  // Use Task 1's `StrTreeKnnCursor` directly for standard unclipped and
-  // single-box clipped searches; fall back to `MultiClipStrTreeCursor` only
-  // when multiple antimeridian clip boxes or leaf-level tightness constraints
-  // require item-BBox inspection at tree traversal time.
-  const bool use_multi_clip = (clip_boxes.size() > 1u) || !tightness.empty();
+  // Use Task 1's `StrTreeKnnCursor` directly when unclipped or when there is a
+  // single 1-box clip filter without tightness checks; otherwise use
+  // `MultiClipStrTreeCursor` so multi-atom `AND` boxes (even disjoint ones),
+  // antimeridian 2-box splits, and leaf-level tightness constraints all prune
+  // losslessly across both internal nodes and leaf items.
+  const bool single_box_only =
+      (atom_filters.size() == 1u && atom_filters[0].boxes.size() == 1u);
+  const bool use_multi_clip =
+      (!atom_filters.empty() && !single_box_only) || !tightness.empty();
   std::optional<BBox2D> cursor_clip;
-  if (!use_multi_clip && clip_boxes.size() == 1u) {
-    cursor_clip = clip_boxes[0];
+  if (!use_multi_clip && single_box_only) {
+    cursor_clip = atom_filters[0].boxes[0];
   }
   std::optional<StrTreeKnnCursor> std_cursor;
   std::optional<MultiClipStrTreeCursor> multi_cursor;
   if (use_multi_clip) {
     multi_cursor.emplace(&snapshot.segment->tree(), knn_query_hdr.bbox,
-                         cursor_metric, clip_boxes, tightness);
+                         cursor_metric, atom_filters, tightness);
   } else {
     std_cursor.emplace(&snapshot.segment->tree(), knn_query_hdr.bbox,
                        cursor_metric, cursor_clip);

@@ -275,29 +275,29 @@ Executed lazily on the first `GetData(chunk)` call (materializing results into `
        - Otherwise -> fall back to `ExecuteExactFallback` so `SQLSTATE 22023` is raised identically to `SeqScan`!
 
 ### 5.2 Mode 1 — `PREDICATE_FILTER` Execution
-1. **Compile Evaluated `predicate_dnf` into BBox Query Windows**:
+1. **Compile Evaluated `predicate_dnf` into Sound Per-Atom Filters & Driver Windows**:
    - For each `OR`-branch in `predicate_dnf`:
-     - Start with a list of active intersected query boxes (initially unbounded / universal) + leaf-level extra BBox checks (`ITEM_CONTAINS_QUERY`, `QUERY_CONTAINS_ITEM`, `BBOX_EQUALS`).
+     - Initialize empty per-atom box filter list `atom_filters` (`AtomBoxFilter { std::vector<BBox2D> boxes; }`, holding 1 box or 2 boxes for antimeridian `DWITHIN_SPHERE`), empty `tightness` list (`ITEM_CONTAINS_QUERY`, `QUERY_CONTAINS_ITEM`, `BBOX_EQUALS`), and `std::optional<BBox2D> containment_box`.
      - For each `AND`-atom in the branch:
        - If `query_geom` is `NULL`, or (`DWITHIN`/`DWITHIN_SPHERE` with `radius` `NULL` or `< 0.0`): this `AND`-branch is unsatisfiable -> drop the entire branch cleanly! (Note: for `DWITHIN_SPHERE`, a `NULL` radius drops the branch cleanly without triggering `CheckGeographicOperand`!)
        - If `query_geom` is `EMPTY`:
          - For `SpatialPredKind::EQUALS` (`ST_Equals(EMPTY, EMPTY) == TRUE` in `geometry_ops.cpp`): if `snapshot.has_empty_rows || ryow_has_empty`, route cleanly to `ExecuteExactFallback` (since STR-Tree omits `EMPTY` PKs); otherwise no `EMPTY` row exists in the table, so this `AND`-branch is unsatisfiable and cleanly dropped!
          - For all other `SpatialPredKind` values (which return `FALSE` on `EMPTY`): this `AND`-branch is unsatisfiable -> drop cleanly!
-       - If `DWITHIN`/`DWITHIN_SPHERE` with `NaN` or `+Inf` radius (or non-finite Euclidean expansion): route the whole query to `ExecuteExactFallback`.
-       - Compute atom's 1 (or 2, for antimeridian `DWITHIN_SPHERE`) `BBox2D` window(s), and intersect against the branch's current box list (keeping all non-empty intersections).
+       - If `DWITHIN`/`DWITHIN_SPHERE` with `NaN` radius: routed earlier to `ExecuteExactFallback`; if `+Inf` radius (or overflowing Euclidean expansion), the atom imposes no finite bounding-box bound (if ALL atoms in an active branch lack finite bounds, route cleanly to `ExecuteExactFallback`).
+       - Otherwise compute the atom's 1 (or 2, for antimeridian `DWITHIN_SPHERE`) `BBox2D` window(s) and append them as an `AtomBoxFilter` to `atom_filters` (**preserving every atom losslessly without falsely intersecting disjoint overlap boxes**, because non-point geometries such as polygons/linestrings can satisfy two disjoint `&&`/`ST_Intersects`/`ST_Contains` query boxes simultaneously, and antimeridian 2-box splits `AND`-ed with another atom can overlap on either arm).
+       - For `WITHIN` / `COVERED_BY` / `EQUALS` (`item.bbox ⊆ q.bbox`): intersect `q.bbox` into `containment_box`; if `containment_box` becomes empty -> branch is genuinely unsatisfiable (`unsat`). Once all atoms are processed, if `containment_box` is present and any `af` in `atom_filters` has zero boxes overlapping `*containment_box` (or any `ITEM_CONTAINS_QUERY` tightness check has `!(q.bbox ⊆ *containment_box)`) -> genuinely `unsat`.
+       - Select sound `driver_boxes` to drive STR-Tree traversal without false pruning: start from `containment_box` (if present) and fold single-box filters via `BBoxIntersection` **only when non-empty** (by 2D axis-aligned Helly's theorem, `BBoxOverlaps(X, A) && BBoxOverlaps(X, B) <=> BBoxOverlaps(X, A ∩ B)` when `A ∩ B != empty`; when disjoint, never mark `unsat`, instead pick the smaller-area single box), falling back to the smallest-total-area 2-box antimeridian filter only when no single-box filter exists.
        - Record leaf-level tightness constraints:
          - `CONTAINS` / `COVERS`: `BBoxContains(item.bbox, atom_query.bbox)`
          - `WITHIN` / `COVERED_BY`: `BBoxContains(atom_query.bbox, item.bbox)`
          - `EQUALS`: `BBoxEquals(item.bbox, atom_query.bbox)`
-   - If ALL `OR`-branches are unsatisfiable (empty candidate window list): return 0 rows immediately! (Safe because Step 5's SRID & geographic bounds parity gate already passed!)
+   - If ALL `OR`-branches are unsatisfiable (empty `compiled_branches`): return 0 rows immediately! (Safe because Step 5's SRID & geographic bounds parity gate already passed!)
 2. **Candidate Gathering & Deduplication**:
    - Maintain `ankerl::unordered_dense::set<std::string_view>` (or `std::string`) `seen_pks` + `std::vector<std::string> candidate_pks`.
-   - For each compiled branch & its window box(es):
-     - **Segment STR-Tree**: `snapshot.segment->tree().QueryBBox(win_box, [&](uint64_t payload_id) { ... }, &nodes_visited)`:
-       - Check leaf-level tightness constraints against `snapshot.segment->tree().items()[payload_id].bbox` (O(1) before string lookup!).
-       - Fetch `pk = snapshot.segment->GetPk(payload_id)`; skip if in `snapshot.superseded_pks` or `ryow_superseded_pks` or `seen_pks`.
-     - **Delta Entries**: scan `snapshot.delta_entries` (`++delta_scanned_`), check `BBoxOverlaps(entry.bbox, win_box)` + tightness constraints, skip if in `ryow_superseded_pks` or `seen_pks`.
-     - **RYOW Live Entries**: scan `ryow_live_entries`, check `BBoxOverlaps(entry.bbox, win_box)` + tightness constraints, skip if in `seen_pks`.
+   - For each compiled branch:
+     - **Segment STR-Tree**: for each `win_box` in `driver_boxes`, traverse `snapshot.segment->tree()`, pruning root and internal child `node.bbox` whenever `!BBoxOverlaps(node.bbox, win_box)` or `!MatchesAllAtomFilters(node.bbox, atom_filters)` (monotone since descendant MBR `⊆ node.bbox`), and pruning visited leaf `StrTreeItem`s via `BBoxOverlaps(item.bbox, win_box)`, `MatchesAllAtomFilters(item.bbox, atom_filters)`, and `MatchesTightness(item.bbox, tightness)` directly on `item.bbox` before looking up `snapshot.segment->GetPk(item.payload_id)`.
+     - **Delta Entries**: scan `snapshot.delta_entries` (`++delta_scanned_`), check `MatchesAnyBox(entry.bbox, driver_boxes)`, `MatchesAllAtomFilters(entry.bbox, atom_filters)`, and `MatchesTightness(entry.bbox, tightness)`, skip if in `ryow_superseded_pks` or `seen_pks`.
+     - **RYOW Live Entries**: scan `ryow_live_entries`, check `MatchesAnyBox(entry.bbox, driver_boxes)`, `MatchesAllAtomFilters(entry.bbox, atom_filters)`, and `MatchesTightness(entry.bbox, tightness)`, skip if in `seen_pks`.
    - Record `bbox_candidates_ = candidate_pks.size()`.
 3. **Batched MVCC Verification & Refine**:
    - Process `candidate_pks` in batches of `kVerifyBatchSize = 1024`:
@@ -314,11 +314,11 @@ Executed lazily on the first `GetData(chunk)` call (materializing results into `
      - Every row's exact distance is `NULL` (so all rows tie with `NULL` distance under `ASC NULLS LAST`).
      - Route cleanly to `ExecuteExactFallback` (which scans in table PK order + applies `residual_filter_` + takes `limit + offset` rows, matching `SeqScan + TopN` 100%).
 2. **Optional `knn_window_atoms` Clip Compilation**:
-   - Compile `knn_window_atoms` (if non-empty) identically to Mode 1's single `AND`-branch:
+   - Compile `knn_window_atoms` (if non-empty) identically to Mode 1's single `AND`-branch into `atom_filters` and `tightness`:
      - If an `EQUALS` window atom evaluates to `EMPTY` and `snapshot.has_empty_rows || ryow_has_empty`: route cleanly to `ExecuteExactFallback`.
-     - If unsatisfiable (empty intersection, `NULL` window query, non-`EQUALS` `EMPTY` window query, or negative radius): return 0 rows immediately (SRID/bounds parity gate already passed, and `WHERE` rejects all rows!).
-     - If single `clip_box` (the 99.9% case): pass `clip_box` directly into `StrTreeKnnCursor` (and filter delta/RYOW entries by `clip_box`).
-     - If antimeridian 2-box split: check `BBoxOverlaps(b, box0) || BBoxOverlaps(b, box1)` on emitted items (leaving `clip_bbox = std::nullopt` on the cursor so neither side of `±180°` is dropped).
+     - If unsatisfiable (empty `containment_box`, `NULL` window query, non-`EQUALS` `EMPTY` window query, or negative radius): return 0 rows immediately (SRID/bounds parity gate already passed, and `WHERE` rejects all rows!).
+     - If unclipped or a single 1-box `AtomBoxFilter` with no tightness checks: pass optional `clip_box` directly into `StrTreeKnnCursor`.
+     - Otherwise (multi-atom `AND` windows — including disjoint boxes on non-point geometries — antimeridian 2-box splits, or non-empty `tightness`): use `MultiClipStrTreeCursor`, checking `MatchesAllAtomFilters` on root & internal nodes and `MatchesAllAtomFilters && MatchesTightness` on leaf items (and apply the exact same `MatchesAllAtomFilters && MatchesTightness` checks to delta & RYOW entries).
      - Also track `std::optional<double> max_dist_cap`: if any `knn_window_atoms` entry is `DWITHIN` (with `EUCLIDEAN` KNN) or `DWITHIN_SPHERE` (with `SPHERICAL` KNN) whose `query_geom_expr` evaluated to the exact same `RSG1` bytes as `knn_query_expr`, set `max_dist_cap = min(max_dist_cap, radius)`.
 3. **Prepare Query Geometry Once**:
    - If `knn_query_hdr.subtype != GeometrySubtype::POINT`, lazily build a single `geometry_geos::PreparedGeometryHandle` for `knn_query_rsg1` so `EvalDistance` / `EvalDistanceSphere` reuses it across all reranked candidates.
