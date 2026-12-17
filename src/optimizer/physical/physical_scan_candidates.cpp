@@ -731,6 +731,29 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
   }
 
+  // Candidate 2f: Native Spatial STR-Tree (`USING gist` / `USING rtree`) filter
+  // DNF scan across 2D bounding-box, topological, and proximity predicates.
+  if (toggles.enable_indexscan && toggles.enable_spatial_indexscan &&
+      enclosing_filter != nullptr && !winner_is_always_prefer_pk) {
+    auto spatial_filt_res = TryBuildSpatialFilterCandidate(
+        get, *enclosing_filter, required_order, lctx, zero_output_cols);
+    if (!spatial_filt_res.ok()) {
+      return spatial_filt_res.status();
+    }
+    if (spatial_filt_res.value().has_value()) {
+      LoweredPlan spatial_plan = std::move(*spatial_filt_res.value());
+      const bool cand_satisfies =
+          OrderSatisfies(spatial_plan.props, required_order);
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *spatial_plan.node, cand_satisfies, enclosing_limit_rows, lctx);
+      if (cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_satisfies = cand_satisfies;
+        best_plan = std::move(spatial_plan);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Candidate 3: Order-Driven `PhysicalIndexScanNode`
   // ---------------------------------------------------------------------------
@@ -1574,6 +1597,23 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
               trigram_plan.node->estimated_cost <
                   standard_plan.node->estimated_cost) {
             return trigram_plan;
+          }
+        }
+      }
+
+      if (lctx.opt_ctx.config.toggles.enable_indexscan &&
+          lctx.opt_ctx.config.toggles.enable_spatial_indexscan) {
+        auto spatial_cand_res = TryBuildSpatialKnnCandidate(
+            lim, *fused_sort, strip_proj, const_limit, const_offset, lctx);
+        if (!spatial_cand_res.ok()) {
+          return spatial_cand_res.status();
+        }
+        if (spatial_cand_res.value().has_value()) {
+          LoweredPlan spatial_plan = std::move(*spatial_cand_res.value());
+          if (spatial_plan.node != nullptr && standard_plan.node != nullptr &&
+              spatial_plan.node->estimated_cost <
+                  standard_plan.node->estimated_cost) {
+            return spatial_plan;
           }
         }
       }

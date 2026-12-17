@@ -9,6 +9,8 @@
 // `src/optimizer/physical/physical_vector_candidates.cpp`,
 // `src/optimizer/physical/physical_bm25_candidates.cpp`,
 // `src/optimizer/physical/physical_trigram_candidates.cpp`,
+// `src/optimizer/physical/physical_gin_candidates.cpp`,
+// `src/optimizer/physical/physical_spatial_candidates.cpp`,
 // `src/optimizer/physical/physical_dml_lowering.cpp`,
 // `src/optimizer/physical/physical_join_lowering.cpp`,
 // `src/optimizer/physical/physical_ordered_agg.cpp`, and
@@ -153,6 +155,20 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     const LogicalGet& get, const LogicalFilter& enclosing_filter,
     const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
     bool zero_output_cols);
+
+// Native Spatial STR-Tree (`USING gist` / `USING rtree`) filter DNF and
+// Euclidean/Spherical KNN Top-K candidate builders, defined in
+// `physical_spatial_candidates.cpp`.
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildSpatialFilterCandidate(
+    const LogicalGet& get, const LogicalFilter& enclosing_filter,
+    const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
+    bool zero_output_cols);
+
+[[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildSpatialKnnCandidate(
+    const LogicalLimit& lim, const LogicalSort& fused_sort,
+    const LogicalProjection* strip_proj, std::optional<int64_t> const_limit,
+    std::optional<int64_t> const_offset,
+    const planner_detail::LowerContext& lctx);
 
 // Row locking (`FOR UPDATE`/`SHARE` + EPQ) and DML (`INSERT`/`UPDATE`/`DELETE`)
 // lowering, defined in `physical_dml_lowering.cpp`.

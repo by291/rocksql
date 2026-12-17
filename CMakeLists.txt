@@ -561,6 +561,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/physical/physical_bm25_candidates.cpp
   src/optimizer/physical/physical_gin_candidates.cpp
   src/optimizer/physical/physical_trigram_candidates.cpp
+  src/optimizer/physical/physical_spatial_candidates.cpp
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp
 )
@@ -767,6 +768,7 @@ if(BUILD_TESTING)
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp
     tests/unit/spatial_plan_explain_test.cpp
+    tests/unit/spatial_optimizer_test.cpp
     tests/unit/bm25_optimizer_test.cpp
     tests/unit/vector_optimizer_test.cpp
     tests/unit/stats_cost_test.cpp
