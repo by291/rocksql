@@ -140,6 +140,7 @@ add_library(rocksql_common STATIC
   src/common/types/datetime_format.cpp
   src/common/types/geometry_codec.cpp
   src/common/types/geometry_geos.cpp
+  src/common/types/geometry_ops.cpp
   src/common/types/jsonb_codec.cpp
   src/common/types/jsonb_gin.cpp
   src/common/types/jsonb_key_codec.cpp
@@ -673,6 +674,7 @@ if(BUILD_TESTING)
     tests/unit/sql_json_test.cpp
     tests/unit/index_metadata_codec_test.cpp
     tests/unit/geometry_codec_test.cpp
+    tests/unit/geometry_ops_test.cpp
     tests/unit/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests

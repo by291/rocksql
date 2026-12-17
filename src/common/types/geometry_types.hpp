@@ -73,6 +73,54 @@ struct BBox2D {
   constexpr bool operator==(const BBox2D&) const noexcept = default;
 };
 
+// -----------------------------------------------------------------------------
+// Axis-Aligned 2D Bounding Box Primitives
+// -----------------------------------------------------------------------------
+
+// Returns true iff `a` and `b` share at least one point (inclusive of shared
+// boundary edges/corners). Callers must check `is_empty()` before invoking.
+[[nodiscard]] constexpr bool BBoxOverlaps(const BBox2D& a,
+                                          const BBox2D& b) noexcept {
+  return a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y &&
+         a.max_y >= b.min_y;
+}
+
+// Returns true iff `outer` completely encloses `inner` (inclusive of shared
+// boundaries). Callers must check `is_empty()` before invoking.
+[[nodiscard]] constexpr bool BBoxContains(const BBox2D& outer,
+                                          const BBox2D& inner) noexcept {
+  return outer.min_x <= inner.min_x && outer.max_x >= inner.max_x &&
+         outer.min_y <= inner.min_y && outer.max_y >= inner.max_y;
+}
+
+// Returns true iff `a` and `b` have identical coordinate extrema.
+[[nodiscard]] constexpr bool BBoxEquals(const BBox2D& a,
+                                        const BBox2D& b) noexcept {
+  return a.min_x == b.min_x && a.min_y == b.min_y && a.max_x == b.max_x &&
+         a.max_y == b.max_y;
+}
+
+// Computes the exact squared minimum Euclidean distance between two non-empty
+// axis-aligned bounding boxes (`0.0` when overlapping).
+[[nodiscard]] constexpr double BBoxMinDistSq(const BBox2D& a,
+                                             const BBox2D& b) noexcept {
+  double dx = 0.0;
+  if (a.max_x < b.min_x) {
+    dx = b.min_x - a.max_x;
+  } else if (b.max_x < a.min_x) {
+    dx = a.min_x - b.max_x;
+  }
+
+  double dy = 0.0;
+  if (a.max_y < b.min_y) {
+    dy = b.min_y - a.max_y;
+  } else if (b.max_y < a.min_y) {
+    dy = a.min_y - b.max_y;
+  }
+
+  return dx * dx + dy * dy;
+}
+
 // Unpacked representation of the 40-byte `RSG1` envelope header.
 struct GeometryHeader {
   uint8_t version_flags = kGeomFormatVersion1;
