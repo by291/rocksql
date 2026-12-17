@@ -764,6 +764,7 @@ if(BUILD_TESTING)
     tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp
+    tests/unit/spatial_plan_explain_test.cpp
     tests/unit/bm25_optimizer_test.cpp
     tests/unit/vector_optimizer_test.cpp
     tests/unit/stats_cost_test.cpp

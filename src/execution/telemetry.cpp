@@ -244,6 +244,25 @@ void PipelineTelemetryTable::AddGinIndexStats(const PhysicalPlanNode* node,
       records[idx].gin_fallback_exact || fallback_exact;
 }
 
+void PipelineTelemetryTable::AddSpatialIndexStats(
+    const PhysicalPlanNode* node, uint64_t rtree_nodes_visited,
+    uint64_t bbox_candidates, uint64_t delta_scanned, uint64_t mvcc_filtered,
+    uint64_t refine_rejected, bool fallback_exact) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].spatial_rtree_nodes_visited += rtree_nodes_visited;
+  records[idx].spatial_bbox_candidates += bbox_candidates;
+  records[idx].spatial_delta_scanned += delta_scanned;
+  records[idx].spatial_mvcc_filtered += mvcc_filtered;
+  records[idx].spatial_refine_rejected += refine_rejected;
+  records[idx].spatial_fallback_exact =
+      records[idx].spatial_fallback_exact || fallback_exact;
+}
+
 void PipelineTelemetryTable::SetCustomNote(const PhysicalPlanNode* node,
                                            std::string note) {
   if (node == nullptr || note.empty()) {

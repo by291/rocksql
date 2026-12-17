@@ -169,6 +169,36 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
       break;
     }
 
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, s.index.index_id);
+      HashMix(h, s.indexed_col_idx);
+      HashMix(h, static_cast<uint64_t>(s.mode));
+      HashMix(h, static_cast<uint64_t>(s.knn_metric));
+      HashMix(h, s.limit);
+      HashMix(h, s.offset);
+      HashMix(h, s.emit_distance_col ? 1u : 0u);
+      HashMix(h, s.col_is_not_null ? 1u : 0u);
+      HashMix(h, s.filter_excludes_empty ? 1u : 0u);
+      HashMix(h, s.index_path_exact_bbox_only ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(s.predicate_dnf.size()));
+      for (const auto& branch : s.predicate_dnf) {
+        HashMix(h, static_cast<uint64_t>(branch.size()));
+        for (const SpatialPredicateAtom& atom : branch) {
+          HashMix(h, static_cast<uint64_t>(atom.kind));
+          HashMix(h, atom.radius_expr != nullptr ? 1u : 0u);
+        }
+      }
+      HashMix(h, static_cast<uint64_t>(s.knn_window_atoms.size()));
+      for (const SpatialPredicateAtom& atom : s.knn_window_atoms) {
+        HashMix(h, static_cast<uint64_t>(atom.kind));
+        HashMix(h, atom.radius_expr != nullptr ? 1u : 0u);
+      }
+      HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
+      break;
+    }
+
     case PhysicalPlanKind::VALUES: {
       const auto& v = static_cast<const PhysicalValuesNode&>(node);
       HashMix(h, static_cast<uint64_t>(v.rows.size()));
@@ -259,6 +289,9 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
   } else if (node.kind == PhysicalPlanKind::GIN_INDEX_SCAN) {
     const auto& gscan = static_cast<const PhysicalGinIndexScanNode&>(node);
     max_ts = std::max(max_ts, gscan.index.created_commit_ts);
+  } else if (node.kind == PhysicalPlanKind::SPATIAL_INDEX_SCAN) {
+    const auto& sscan = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+    max_ts = std::max(max_ts, sscan.index.created_commit_ts);
   }
 
   for (const auto& child : node.children) {

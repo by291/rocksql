@@ -512,6 +512,15 @@ class CostModel {
       double table_width_bytes,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates total & startup cost of a native STR-Tree
+  // `PhysicalSpatialIndexScanNode` in either `PREDICATE_FILTER` or `KNN_TOPK`
+  // mode.
+  [[nodiscard]] static CostEstimate EstimateSpatialIndexScanCost(
+      double table_rows, SpatialScanMode mode, uint64_t k,
+      uint16_t node_capacity, double spatial_selectivity,
+      double filter_selectivity, bool exact_bbox_only,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
   // cliffs and parallel worker speedup + `CombineWorkerSinks`.
   [[nodiscard]] static CostEstimate EstimateDistinctCost(

@@ -637,6 +637,53 @@ std::string FormatRfProbeLabel(const RuntimeFilterProbeSpec& rf,
                      col_name_for(rf.probe_col_idx, rf.table_col_idx));
 }
 
+std::string_view SpatialPredKindName(SpatialPredKind kind) noexcept {
+  switch (kind) {
+    case SpatialPredKind::BBOX_OVERLAPS:
+      return "bbox_overlaps";
+    case SpatialPredKind::INTERSECTS:
+      return "intersects";
+    case SpatialPredKind::CONTAINS:
+      return "contains";
+    case SpatialPredKind::WITHIN:
+      return "within";
+    case SpatialPredKind::COVERS:
+      return "covers";
+    case SpatialPredKind::COVERED_BY:
+      return "covered_by";
+    case SpatialPredKind::TOUCHES:
+      return "touches";
+    case SpatialPredKind::CROSSES:
+      return "crosses";
+    case SpatialPredKind::OVERLAPS:
+      return "overlaps";
+    case SpatialPredKind::EQUALS:
+      return "equals";
+    case SpatialPredKind::DWITHIN:
+      return "dwithin";
+    case SpatialPredKind::DWITHIN_SPHERE:
+      return "dwithin_sphere";
+  }
+  return "unknown";
+}
+
+std::string FormatSpatialPredSummary(
+    const std::vector<std::vector<SpatialPredicateAtom>>& dnf) {
+  if (dnf.empty()) {
+    return "none";
+  }
+  if (dnf.size() == 1) {
+    if (dnf[0].empty()) {
+      return "none";
+    }
+    if (dnf[0].size() == 1) {
+      return std::string(SpatialPredKindName(dnf[0][0].kind));
+    }
+    return fmt::format("and({})", dnf[0].size());
+  }
+  return fmt::format("dnf({})", dnf.size());
+}
+
 std::string FormatNodeLine(
     const PhysicalPlanNode& node, const SubplanLabelMap* subplan_labels,
     const std::vector<ColumnSchema>* override_input_schema = nullptr) {
@@ -960,6 +1007,53 @@ std::string FormatNodeLine(
           base_schema.push_back(ColumnSchema{col.name, col.type});
         }
         fmt::format_to(std::back_inserter(out), ", recheck={}",
+                       FormatPhysicalExpr(scan.residual_filter.get(),
+                                          &base_schema, false, subplan_labels));
+      }
+      out.push_back(')');
+      return out;
+    }
+
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.index.index_name.empty()
+              ? std::string_view("<unknown>")
+              : std::string_view(scan.index.index_name);
+
+      std::string out;
+      if (scan.mode == SpatialScanMode::KNN_TOPK) {
+        const std::string_view metric_name =
+            (scan.knn_metric == SpatialKnnMetric::SPHERICAL) ? "spherical"
+                                                             : "euclidean";
+        out = fmt::format(
+            "SpatialIndexScan on {} using {} (mode=knn, metric={}, limit={}",
+            tbl, idx_name, metric_name, scan.limit);
+        if (scan.offset > 0) {
+          fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
+        }
+      } else {
+        out = fmt::format(
+            "SpatialIndexScan on {} using {} (mode=filter, pred={}", tbl,
+            idx_name, FormatSpatialPredSummary(scan.predicate_dnf));
+      }
+
+      fmt::format_to(std::back_inserter(out), ", cols={}",
+                     FormatColumnList(scan.table.get(),
+                                      scan.projected_col_indices, scan.schema));
+      if (scan.mode == SpatialScanMode::KNN_TOPK && scan.emit_distance_col) {
+        out += ", emit_dist=true";
+      }
+      if (scan.residual_filter != nullptr && scan.table != nullptr) {
+        std::vector<ColumnSchema> base_schema;
+        base_schema.reserve(scan.table->columns.size());
+        for (const ColumnDef& col : scan.table->columns) {
+          base_schema.push_back(ColumnSchema{col.name, col.type});
+        }
+        fmt::format_to(std::back_inserter(out), ", filter={}",
                        FormatPhysicalExpr(scan.residual_filter.get(),
                                           &base_schema, false, subplan_labels));
       }
@@ -1945,7 +2039,8 @@ void AppendPlanLines(
            node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN ||
            node.kind == PhysicalPlanKind::BM25_INDEX_SCAN ||
            node.kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN ||
-           node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
+           node.kind == PhysicalPlanKind::GIN_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::SPATIAL_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
            tel->block_cache_misses > 0 || tel->storage_bytes_read > 0 ||
@@ -2072,6 +2167,35 @@ void AppendPlanLines(
               " (gin: seeks={} postings={} candidates={} recheck_filtered={})",
               tel->gin_seeks, tel->gin_postings, tel->gin_candidates,
               tel->gin_recheck_filtered);
+        }
+      }
+
+      const bool is_spatial_scan =
+          (node.kind == PhysicalPlanKind::SPATIAL_INDEX_SCAN);
+      const bool has_spatial_stats =
+          (tel->spatial_rtree_nodes_visited > 0 ||
+           tel->spatial_bbox_candidates > 0 ||
+           tel->spatial_delta_scanned > 0 ||
+           tel->spatial_mvcc_filtered > 0 ||
+           tel->spatial_refine_rejected > 0 ||
+           tel->spatial_fallback_exact);
+      if (is_spatial_scan || has_spatial_stats) {
+        if (tel->spatial_fallback_exact) {
+          fmt::format_to(
+              out,
+              " (spatial: rtree_nodes={} bbox_candidates={} delta_scanned={} "
+              "mvcc_filtered={} refine_rejected={} fallback=exact)",
+              tel->spatial_rtree_nodes_visited, tel->spatial_bbox_candidates,
+              tel->spatial_delta_scanned, tel->spatial_mvcc_filtered,
+              tel->spatial_refine_rejected);
+        } else {
+          fmt::format_to(
+              out,
+              " (spatial: rtree_nodes={} bbox_candidates={} delta_scanned={} "
+              "mvcc_filtered={} refine_rejected={})",
+              tel->spatial_rtree_nodes_visited, tel->spatial_bbox_candidates,
+              tel->spatial_delta_scanned, tel->spatial_mvcc_filtered,
+              tel->spatial_refine_rejected);
         }
       }
 

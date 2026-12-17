@@ -105,6 +105,14 @@ struct OperatorTelemetry {
   uint64_t gin_recheck_filtered = 0;
   bool gin_fallback_exact = false;
 
+  // Native STR-Tree spatial index scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  uint64_t spatial_rtree_nodes_visited = 0;
+  uint64_t spatial_bbox_candidates = 0;
+  uint64_t spatial_delta_scanned = 0;
+  uint64_t spatial_mvcc_filtered = 0;
+  uint64_t spatial_refine_rejected = 0;
+  bool spatial_fallback_exact = false;
+
   // Generic operator-specific note emitted in `EXPLAIN (ANALYZE, BUFFERS)`
   // (e.g., table-valued function counters via `TableFuncState::FormatTelemetry`).
   std::string custom_note;
@@ -120,6 +128,7 @@ enum class PhysicalPlanKind {
   BM25_INDEX_SCAN,
   TRIGRAM_INDEX_SCAN,
   GIN_INDEX_SCAN,
+  SPATIAL_INDEX_SCAN,
   TABLE_FUNC,
   JSON_TABLE,
   VALUES,
@@ -599,6 +608,108 @@ struct PhysicalGinIndexScanNode : PhysicalPlanNode {
         estimated_gin_selectivity(gin_sel),
         indexed_frac(idx_frac),
         estimated_term_count(est_terms) {}
+};
+
+// Execution mode for `PhysicalSpatialIndexScanNode`.
+enum class SpatialScanMode : uint8_t {
+  PREDICATE_FILTER = 0,  // Unordered BBox/topological/DWithin DNF scan
+  KNN_TOPK = 1,          // Best-First iterative exact KNN (`<->` / ST_Distance / ST_DistanceSphere)
+};
+
+// Pushed 2D spatial predicate kind normalized with the indexed geometry column
+// on the left-hand side (`col <pred> query`).
+enum class SpatialPredKind : uint8_t {
+  BBOX_OVERLAPS = 0,   // && / st_bbox_overlaps
+  INTERSECTS = 1,      // st_intersects
+  CONTAINS = 2,        // st_contains(col, q)  -> leaf BBoxContains(item, q)
+  WITHIN = 3,          // st_within(col, q)    -> leaf BBoxContains(q, item)
+  COVERS = 4,          // st_covers(col, q)    -> leaf BBoxContains(item, q)
+  COVERED_BY = 5,      // st_coveredby(col, q) -> leaf BBoxContains(q, item)
+  TOUCHES = 6,         // st_touches
+  CROSSES = 7,         // st_crosses
+  OVERLAPS = 8,        // st_overlaps
+  EQUALS = 9,          // st_equals            -> leaf BBoxEquals(item, q)
+  DWITHIN = 10,        // st_dwithin(col, q, r)
+  DWITHIN_SPHERE = 11, // st_dwithinsphere(col, q, meters)
+};
+
+// Distance metric for Best-First `KNN_TOPK` spatial index scans.
+enum class SpatialKnnMetric : uint8_t {
+  EUCLIDEAN = 0,  // geom <-> q / st_distance(geom, q)
+  SPHERICAL = 1,  // st_distancesphere(geom, q)
+};
+
+// Maximum OR-of-AND DNF branches compiled into one `PhysicalSpatialIndexScanNode`.
+inline constexpr size_t kMaxSpatialDnfBranches = 16;
+
+// Single pushed spatial predicate atom on `indexed_col_idx`.
+// Directional predicates (`st_contains(q, col)` -> `WITHIN`, `st_within(q, col)`
+// -> `CONTAINS`, `st_covers(q, col)` -> `COVERED_BY`, `st_coveredby(q, col)` ->
+// `COVERS`) are normalized at optimization time so `col` is always the LHS.
+struct SpatialPredicateAtom {
+  SpatialPredKind kind = SpatialPredKind::BBOX_OVERLAPS;
+  std::unique_ptr<PhysicalExpr> query_geom_expr;  // Evaluated once -> GEOMETRY
+  std::unique_ptr<PhysicalExpr> radius_expr;      // Non-null only for DWITHIN / DWITHIN_SPHERE
+
+  [[nodiscard]] SpatialPredicateAtom Clone() const;
+};
+
+// Native multi-version STR-Tree spatial index scan (`USING gist` / `USING
+// rtree`) accelerating 2D bounding-box, topological, distance-within DNF
+// predicate scans (`PREDICATE_FILTER`) and Best-First Euclidean/Spherical
+// nearest-neighbor queries (`KNN_TOPK`) with MVCC/RYOW/SSI parity and
+// transparent full-table exact fallback.
+struct PhysicalSpatialIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+  uint32_t indexed_col_idx = 0;
+  SpatialScanMode mode = SpatialScanMode::PREDICATE_FILTER;
+
+  // For `PREDICATE_FILTER` mode: logical OR of AND-conjunction branches
+  // (`<= kMaxSpatialDnfBranches`), each containing >= 1 atom on `indexed_col_idx`.
+  std::vector<std::vector<SpatialPredicateAtom>> predicate_dnf;
+  // True iff every `WHERE` conjunct is a pure `BBOX_OVERLAPS` (`&&`) atom in
+  // `predicate_dnf` with no residual predicates, enabling `residual_filter` skip
+  // and zero-column `COUNT(*)` existence fast path after the SRID parity gate.
+  bool index_path_exact_bbox_only = false;
+
+  // For `KNN_TOPK` mode:
+  SpatialKnnMetric knn_metric = SpatialKnnMetric::EUCLIDEAN;
+  std::unique_ptr<PhysicalExpr> knn_query_expr;
+  std::vector<SpatialPredicateAtom> knn_window_atoms;
+  uint64_t limit = 0;
+  uint64_t offset = 0;
+  bool emit_distance_col = false;
+  bool col_is_not_null = false;
+  // True iff `WHERE` includes a conjunctive spatial predicate on
+  // `indexed_col_idx` that provably returns `FALSE` on `EMPTY` rows, avoiding
+  // unnecessary `NULLS LAST` fallback when fewer than `limit + offset` match.
+  bool filter_excludes_empty = false;
+
+  // Shared fields:
+  std::vector<uint32_t> projected_col_indices;
+  // Complete exact `WHERE` predicate against base-table column slots so fallback
+  // scans and exact GEOS Refine remain 100% lossless.
+  std::unique_ptr<PhysicalExpr> residual_filter;
+  double spatial_selectivity = 0.05;
+  double filter_selectivity = 1.0;
+
+  PhysicalSpatialIndexScanNode(
+      std::shared_ptr<const TableCatalogEntry> tbl, IndexCatalogEntry idx,
+      uint32_t col_idx, SpatialScanMode scan_mode,
+      std::vector<uint32_t> col_indices, std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalExpr> res_filter = nullptr,
+      double spatial_sel = 0.05, double filt_sel = 1.0)
+      : PhysicalPlanNode(PhysicalPlanKind::SPATIAL_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        index(std::move(idx)),
+        indexed_col_idx(col_idx),
+        mode(scan_mode),
+        projected_col_indices(std::move(col_indices)),
+        residual_filter(std::move(res_filter)),
+        spatial_selectivity(spatial_sel),
+        filter_selectivity(filt_sel) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
@@ -1573,6 +1684,23 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       };
       visit_gin(visit_gin, gs.gin_expr);
       visit(gs.residual_filter.get());
+      return;
+    }
+
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& ss = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      for (const auto& branch : ss.predicate_dnf) {
+        for (const SpatialPredicateAtom& atom : branch) {
+          visit(atom.query_geom_expr.get());
+          visit(atom.radius_expr.get());
+        }
+      }
+      visit(ss.knn_query_expr.get());
+      for (const SpatialPredicateAtom& atom : ss.knn_window_atoms) {
+        visit(atom.query_geom_expr.get());
+        visit(atom.radius_expr.get());
+      }
+      visit(ss.residual_filter.get());
       return;
     }
 

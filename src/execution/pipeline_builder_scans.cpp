@@ -239,6 +239,10 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       return out;
     }
 
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "PhysicalSpatialIndexScan not yet wired");
+
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       LoweredChain out;

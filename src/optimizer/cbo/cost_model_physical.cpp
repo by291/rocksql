@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -268,6 +269,74 @@ CostEstimate CostModel::EstimateGinIndexScanCost(
   return CostEstimate{out_rows, total_cost, term_open_cost};
 }
 
+CostEstimate CostModel::EstimateSpatialIndexScanCost(
+    double table_rows, SpatialScanMode mode, uint64_t k, uint16_t node_capacity,
+    double spatial_selectivity, double filter_selectivity,
+    bool exact_bbox_only, const CostParameters& params) noexcept {
+  const double rows =
+      std::isfinite(table_rows) ? std::max(0.0, table_rows) : 0.0;
+  const double cap = std::max<double>(static_cast<double>(node_capacity), 4.0);
+  const double log_cap = std::log(cap);
+  const double tree_height =
+      std::ceil(std::log(std::max(rows, 2.0)) / log_cap);
+  const double raw_sp_sel =
+      std::isfinite(spatial_selectivity) ? spatial_selectivity : 0.05;
+  const double sp_sel = std::clamp(raw_sp_sel, 1e-4, 1.0);
+  const double raw_filt_sel =
+      std::isfinite(filter_selectivity) ? filter_selectivity : 1.0;
+  const double filt_sel = std::clamp(raw_filt_sel, 1e-4, 1.0);
+
+  // Per-node traversal & per-candidate batched base-table MultiGet + Refine
+  // costs calibrated in `seq_page_cost` / `random_page_cost` units so
+  // selective predicates and KNN Top-K beat `SeqScan` (`+ TopN`) on tables
+  // >= ~100 rows while broad unselective scans fall back to `SeqScan`.
+  const double node_visit_cost = params.seq_page_cost * 0.10;
+  const double tuple_fetch_cost =
+      params.random_page_cost * 0.25 + params.seq_page_cost * 0.05;
+
+  if (mode == SpatialScanMode::KNN_TOPK) {
+    if (k == 0) {
+      return CostEstimate{0.0, 0.0, 0.0};
+    }
+    const double need = static_cast<double>(k);
+    if (rows <= 0.0) {
+      return CostEstimate{0.0, params.index_seek_cost, params.index_seek_cost};
+    }
+
+    const double est_rows = std::min(rows * filt_sel, need);
+    const double est_visited =
+        std::min(rows, std::ceil((need / filt_sel) * 1.5));
+    const double tree_nodes =
+        tree_height * 2.0 + std::ceil(est_visited / std::max(cap * 0.5, 1.0));
+    const double dist_cpu = params.seq_page_cost * 0.15 +
+                            std::log2(std::max(2.0, need)) * 0.01 *
+                                params.seq_page_cost;
+    const double total_cost =
+        params.index_seek_cost + tree_nodes * node_visit_cost +
+        est_visited * (tuple_fetch_cost + dist_cpu);
+    return CostEstimate{est_rows, total_cost, total_cost};
+  }
+
+  // `SpatialScanMode::PREDICATE_FILTER`
+  if (rows <= 0.0) {
+    return CostEstimate{0.0, params.index_seek_cost, params.index_seek_cost};
+  }
+
+  const double est_rows = std::clamp(rows * sp_sel * filt_sel, 0.0, rows);
+  const double est_candidates =
+      std::clamp(rows * sp_sel, std::min(rows, 1.0), rows);
+  const double leaf_nodes =
+      std::ceil(est_candidates / std::max(cap * 0.5, 1.0));
+  const double refine_cpu =
+      (exact_bbox_only ? 0.02 : 0.15) * params.seq_page_cost;
+  const double startup_cost =
+      params.index_seek_cost + tree_height * node_visit_cost;
+  const double total_cost =
+      startup_cost + leaf_nodes * node_visit_cost +
+      est_candidates * (tuple_fetch_cost + refine_cpu);
+  return CostEstimate{est_rows, total_cost, std::min(total_cost, startup_cost)};
+}
+
 namespace {
 
 // resolved `child_srcs` (shared between `ResolvePhysicalColumnSourcesImpl` and
@@ -456,6 +525,23 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       const uint64_t scan_id = ++(*next_scan_id);
       for (ColumnStatSource& s : srcs) {
         s.scan_instance_id = scan_id;
+      }
+      return srcs;
+    }
+
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return std::vector<ColumnStatSource>(node.schema.size());
+      }
+      auto srcs = BuildScanColumnSources(*scan.table,
+                                         scan.projected_col_indices, catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      if (scan.emit_distance_col) {
+        srcs.emplace_back();
       }
       return srcs;
     }
@@ -1047,6 +1133,30 @@ CostEstimate CostModel::EstimatePhysicalNode(
       return EstimateGinIndexScanCost(
           base_rows, scan.estimated_gin_selectivity, scan.indexed_frac,
           out_rows, scan.estimated_term_count, is_path_ops, width, params);
+    }
+
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      const double base_rows = (scan.table != nullptr)
+                                   ? EstimateSeqScanRows(*scan.table, catalog)
+                                   : kDefaultTableRows;
+      const SpatialIndexSpec* sspec = scan.index.SpecAs<SpatialIndexSpec>();
+      const uint16_t node_cap =
+          (sspec != nullptr) ? sspec->node_capacity : kDefaultSpatialNodeCapacity;
+      const uint64_t need =
+          (scan.mode == SpatialScanMode::KNN_TOPK)
+              ? ((scan.limit >
+                  std::numeric_limits<uint64_t>::max() - scan.offset)
+                     ? std::numeric_limits<uint64_t>::max()
+                     : (scan.limit + scan.offset))
+              : 0ULL;
+      CostEstimate est = EstimateSpatialIndexScanCost(
+          base_rows, scan.mode, need, node_cap, scan.spatial_selectivity,
+          scan.filter_selectivity, scan.index_path_exact_bbox_only, params);
+      if (scan.mode == SpatialScanMode::KNN_TOPK) {
+        est.rows = std::min(est.rows, static_cast<double>(scan.limit));
+      }
+      return est;
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
@@ -2137,6 +2247,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::BM25_INDEX_SCAN:
     case PhysicalPlanKind::TRIGRAM_INDEX_SCAN:
     case PhysicalPlanKind::GIN_INDEX_SCAN:
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::JSON_TABLE:

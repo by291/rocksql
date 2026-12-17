@@ -8,6 +8,7 @@
 // upward dependency on `src/optimizer/`.
 // =============================================================================
 
+#include "plan/physical_plan.hpp"
 #include "plan/plan_types.hpp"
 
 #include <algorithm>
@@ -110,6 +111,18 @@ double EstimateProjectedColumnsWidthBytes(
   }
 
   return std::max(kMinColumnarScanWidthBytes, width);
+}
+
+SpatialPredicateAtom SpatialPredicateAtom::Clone() const {
+  SpatialPredicateAtom out;
+  out.kind = kind;
+  if (query_geom_expr != nullptr) {
+    out.query_geom_expr = query_geom_expr->Clone();
+  }
+  if (radius_expr != nullptr) {
+    out.radius_expr = radius_expr->Clone();
+  }
+  return out;
 }
 
 }  // namespace rocksql

@@ -164,6 +164,7 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
       case PhysicalPlanKind::BM25_INDEX_SCAN:
       case PhysicalPlanKind::TRIGRAM_INDEX_SCAN:
       case PhysicalPlanKind::GIN_INDEX_SCAN:
+      case PhysicalPlanKind::SPATIAL_INDEX_SCAN:
         return;
       case PhysicalPlanKind::FILTER:
       case PhysicalPlanKind::PROJECTION:
