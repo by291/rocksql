@@ -8,34 +8,35 @@ Related documentation:
 - [MVCC Transaction Engine](./transactions.md)
 - [Transactional Catalog](./catalog.md)
 - [Native PAX Columnar Replicas](../indexes/columnar-pax.md)
+- [Document Database Stack (`JSONB`, Inline `GIN`, `JSONPath`, `SQL/JSON` & `TOAST`)](../indexes/document-jsonb-gin.md)
 
 ---
 
-## 1. RocksDB 4-Column-Family UDT Architecture
+## 1. RocksDB 5-Column-Family Architecture (3 UDT + 2 Non-UDT)
 
-A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **4 active Column Families** alongside RocksDB's required sentinel `default` CF (`src/storage/rocks_engine.hpp`, `src/storage/rocks_engine.cpp`):
+A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **5 active Column Families** alongside RocksDB's required sentinel `default` CF (`src/storage/rocks_engine.hpp`, `src/storage/rocks_engine.cpp`):
 
 ```text
                         RocksEngine (Pimpl: RocksEngine::Impl)
-  ┌────────────────────────────────────────────────────────────────────────────┐
-  │ Shared LRU Block Cache (default 128 MiB, elastic via RootMemoryPool)       │
-  │  • 25% High-Priority Pool: index + Bloom filter blocks (L0 pinned)         │
-  │  • 75% Standard Pool:      hot OLTP data blocks (OLAP scans bypass cache)  │
-  ├────────────────────────────────────────────────────────────────────────────┤
-  │ Independent Stalling WriteBufferManager (default 64 MiB, cache = nullptr)  │
-  │  • Bounds MemTable RAM across all CFs without evicting hot OLTP read cache │
-  └───────────────┬──────────────────┬──────────────────┬──────────────────────┘
-                  ▼                  ▼                  ▼                  ▼
-          ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
-          │   cf_data    │   │   cf_index   │   │   cf_meta    │   │    cf_sys    │
-          │  Prefix 0x01 │   │  Prefix 0x02 │   │  Prefix 0x03 │   │  ASCII keys  │
-          │  UDT u64 Ts  │   │  UDT u64 Ts  │   │  UDT u64 Ts  │   │   Non-UDT    │
-          │  16 KiB blk  │   │   4 KiB blk  │   │   4 KiB blk  │   │   4 KiB blk  │
-          │  6B Prefix + │   │  9B Prefix + │   │  10b Whole-  │   │  10b Whole-  │
-          │  10b Bloom   │   │  14b Bloom   │   │  Key Bloom   │   │  Key Bloom   │
-          │  L0/L1 LZ4   │   │  All LZ4     │   │  All LZ4     │   │  LZ4         │
-          │  L2..L6 ZSTD │   │              │   │              │   │              │
-          └──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘
+  ┌──────────────────────────────────────────────────────────────────────────────────────────┐
+  │ Shared LRU Block Cache (default 128 MiB, elastic via RootMemoryPool)                     │
+  │  • 25% High-Priority Pool: index + Bloom filter blocks (L0 pinned)                       │
+  │  • 75% Standard Pool:      hot OLTP data blocks (OLAP scans bypass cache)                │
+  ├──────────────────────────────────────────────────────────────────────────────────────────┤
+  │ Independent Stalling WriteBufferManager (default 64 MiB, cache = nullptr)                │
+  │  • Bounds MemTable RAM across all CFs without evicting hot OLTP read cache               │
+  └──────────────┬─────────────────┬─────────────────┬─────────────────┬─────────────────────┘
+                 ▼                 ▼                 ▼                 ▼                 ▼
+         ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+         │   cf_data    │  │   cf_index   │  │   cf_meta    │  │    cf_sys    │  │   cf_blob    │
+         │  Prefix 0x01 │  │  Prefix 0x02 │  │  Prefix 0x03 │  │  ASCII keys  │  │  Prefix 0x04 │
+         │  UDT u64 Ts  │  │  UDT u64 Ts  │  │  UDT u64 Ts  │  │   Non-UDT    │  │ Non-UDT Blob │
+         │  16 KiB blk  │  │   4 KiB blk  │  │   4 KiB blk  │  │   4 KiB blk  │  │  16 KiB blk  │
+         │  6B Prefix + │  │  9B Prefix + │  │  10b Whole-  │  │  10b Whole-  │  │  Integrated  │
+         │  10b Bloom   │  │  14b Bloom   │  │  Key Bloom   │  │  Key Bloom   │  │  BlobDB + BF │
+         │  L0/L1 LZ4   │  │  All LZ4     │  │  All LZ4     │  │  LZ4         │  │  App LZ4/ZSTD│
+         │  L2..L6 ZSTD │  │ (B-Tree+GIN) │  │              │  │ (+blob_gc:*) │  │ (TOAST Blobs)│
+         └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘
 ```
 
 ### Exact Column Family Configuration Matrix
@@ -46,7 +47,10 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **4 a
 | `cf_index` | `0x02` | `BytewiseComparatorWithU64Ts` (`persist_user_defined_timestamps = true`, 7 levels) | `4 KiB` | `FixedPrefixTransform(9)` (`[0x02][sid:4B][iid:4B]`) | 14-bit Full Filter | All 7 levels & bottommost: `LZ4` | `clamp(wbm/4, 4 MiB, 64 MiB)` × 4 |
 | `cf_meta` | `0x03` | `BytewiseComparatorWithU64Ts` (`persist_user_defined_timestamps = true`, 7 levels) | `4 KiB` | None | 10-bit Full Filter | All 7 levels & bottommost: `LZ4` | `clamp(wbm/16, 1 MiB, 4 MiB)` × 2 |
 | `cf_sys` | ASCII keys | None (plain bytewise) | `4 KiB` | None | 10-bit Full Filter | `LZ4` | `clamp(wbm/16, 1 MiB, 4 MiB)` × 2 |
+| `cf_blob` | `0x04` | None (plain bytewise, **Integrated BlobDB**: `enable_blob_files = true`, `min_blob_size = 2048`, `enable_blob_garbage_collection = true`) | `16 KiB` | None | 10-bit Full Filter | RocksDB `NoCompression` (TOAST payloads carry per-table `LZ4`/`ZSTD`/`NONE` headers) | `clamp(wbm/8, 4 MiB, 32 MiB)` × 3 |
 | `default` | *(unused)* | None | Default | None | None | `LZ4` | `1 MiB` × 2 |
+
+> **Why `cf_blob` is Non-UDT with Atomic `cf_sys["blob_gc:*"]` Reclamation**: RocksDB's Integrated BlobDB stores immutable `.blob` records outside SSTs while bottommost UDT compaction zeros timestamps `< full_history_ts_low` in SST keys. Keeping `cf_blob` non-UDT with monotonically unique `[0x04][storage_id:4B][blob_id:8B]` keys eliminates timestamp mismatch hazards completely; obsolete blobs from `UPDATE`/`DELETE` are retired atomically via `cf_sys["blob_gc:<retire_ts_BE><blob_key>"]` and reclaimed by `MvccGc::ReclaimRetiredBlobs()` once `retire_ts < safe_gc_ts` (see [Document Database Stack](../indexes/document-jsonb-gin.md#5-toast--cf_blob-integrated-blobdb-srcstoragetoast_codec)).
 
 ### Shared Storage Budgets, Compaction & Lifecycle Invariants (`RocksEngine::Open`)
 

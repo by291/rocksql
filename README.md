@@ -2,14 +2,14 @@
 
 **RockSQL** is a single-node, PostgreSQL-compatible, dual-engine **HTAP** (Hybrid Transactional/Analytical Processing) relational database written in **C++20**.
 
-It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row store** for low-latency ACID OLTP with optional per-table **native PAX columnar replicas** (`src/columnar/`) for high-throughput analytical queries—all coordinated under one MVCC/SSI transaction manager, one cost-based optimizer, one hierarchical memory pool, and one cooperative MLFQ scheduler.
+It pairs a **RocksDB 5-Column-Family (UDT + Integrated BlobDB) primary row store** for low-latency ACID OLTP and large-document TOAST storage with optional per-table **native PAX columnar replicas** (`src/columnar/`) for high-throughput analytical queries—all coordinated under one MVCC/SSI transaction manager, one cost-based optimizer, one hierarchical memory pool, and one cooperative MLFQ scheduler.
 
 ---
 
 ## Key Capabilities
 
 - **Dual-Engine HTAP Storage**
-  - **Primary Row Store (`rocksql_storage`)**: RocksDB 4-CF UDT (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`) with MemComparable keys, `RowCodec` v2 O(1) projection & O(1) `ADD`/`DROP COLUMN` schema evolution, binary JSONB, and tiered LZ4/ZSTD compression.
+  - **Primary Row Store (`rocksql_storage`)**: RocksDB 5-CF (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`, plus non-UDT `cf_blob` Integrated BlobDB) with MemComparable keys, `RowCodec` v2 O(1) projection & O(1) `ADD`/`DROP COLUMN` schema evolution, binary `JSONB`, transparent `TOAST` compression/externalization with atomic MVCC-deferred GC, and tiered LZ4/ZSTD compression.
   - **Native PAX Columnar Replicas (`src/columnar/`)**: Pure C++20 per-table opt-in columnar replicas (`CREATE TABLE ... WITH (columnar_replica = on)` / online non-blocking `ALTER TABLE ... SET (columnar_replica = on)`), featuring 64K RowGroups / 4K Mini-Blocks, 5 adaptive encodings (`RLE`, `DICTIONARY`, `FOR_BITPACK`, `DELTA_BITPACK`, `PLAIN`) + conditional Zstd/LZ4, 128B ZoneMaps, O(1) Mini-Block Late Materialization, `XXH3-64` checksums, timestamped `.del` delete maps, cooperative `L2_OLAP` compaction, and Zero-WAL `SIGKILL` recovery.
 - **Full ACID Transactions, Concurrency & Crash Recovery**
   - `READ COMMITTED`, `REPEATABLE READ`, and true `SERIALIZABLE` Snapshot Isolation (`SsiManager` with `RO_SAFE` and `READ ONLY DEFERRABLE` safe snapshots), plus `SAVEPOINT`s.
@@ -25,6 +25,7 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
   - Unified `SpillEngine` (LZ4/ZSTD/NONE, `temp_file_limit`, write I/O rate limiting) and RocksDB compaction rate limiting + `fill_cache=false` OLAP scan isolation.
   - Core-aligned 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) with dynamic `QueryExecutionBudget` demotion, DRR fairness, and `ScopedBlockingWait` elastic thread compensation.
 - **Multi-Modal Sidecar Search, Bulk `COPY` & `LISTEN`/`NOTIFY`**
+  - **Full SQL Document Database Stack (`JSONB` + Inline `GIN` + `JSONPath` + `SQL/JSON` + `TOAST`)**: Zero-DOM binary `JSONB`, inline transactional `USING gin` (`jsonb_ops` / `jsonb_path_ops`, Bloom-probing `MultiGet` + adaptive Leapfrog intersection, `ANALYZE` JSONB CBO, SSI), `JSONPATH` (`@?`, `@@`, `jsonb_path_*` with GIN pushdown), `SQL/JSON` (`JSON_OBJECT`/`ARRAY`/`EXISTS`/`VALUE`/`QUERY` & streaming `JSON_TABLE` with `NESTED PATH`), and zero-amplification `cf_blob` TOAST storage.
   - **Native HNSW Vector Search (`src/vector_index/`)**: `VECTOR(d)` with L2 (`<->`), Cosine (`<=>`), and Negative Inner Product (`<#>`) distance metrics, FP16/SQ8/BQ quantization, iterative filtered ANN search, and memory-capped on-demand cold reload.
   - **Native BM25/BM25F Full-Text & Trigram Search (`src/text/`, `src/text_index/`)**: Multi-column BM25F (`@@@`, `bm25_score`, `bm25_match`), Block-Max WAND, built-in C++20 Jieba Chinese tokenizer (DAG + HMM + zstd-compressed dictionary), and Trigram inverted indexes (`LIKE`/`ILIKE`/regex/`similarity()`).
   - **Extended `COPY` & Transactional Pub/Sub (`src/server/copy/`, `src/notify/`)**: Streaming `COPY FROM/TO` (`STDIN`/`STDOUT` & sandboxed files) supporting `TEXT`, `CSV`, `JSONL`, and `XLSX`, plus MVCC-transactional `LISTEN`/`UNLISTEN`/`NOTIFY` with async PG v3 `'A'` wire delivery.
@@ -104,7 +105,7 @@ SELECT pool_name, used_bytes, peak_bytes, limit_bytes
 FROM pg_catalog.rocksql_memory_pools;
 ```
 
-> **Hands-on examples**: See [`examples/README.md`](examples/README.md) for 14 progressive, ready-to-run demos (`00_quickstart_crud.sql` through dual-engine HTAP, CBO/Runtime Filters/ASOF Join, analytics, JSONB/ARRAY/STRUCT, transactional DDL, `pg_catalog` observability, dual-connection SSI + `SKIP LOCKED`, HNSW vector & Hybrid BM25F RRF RAG, `LISTEN`/`NOTIFY`, extended `COPY`, and Trigram search).
+> **Hands-on examples**: See [`examples/README.md`](examples/README.md) for 16 progressive, ready-to-run demos (`00_quickstart_crud.sql` through dual-engine HTAP, CBO/Runtime Filters/ASOF Join, analytics, JSONB/ARRAY/STRUCT, transactional DDL, `pg_catalog` observability, dual-connection SSI + `SKIP LOCKED`, HNSW vector & Hybrid BM25F RRF RAG, `LISTEN`/`NOTIFY`, extended `COPY`, Trigram search, CSR/CSC GraphRAG, and the full-stack SQL Document DB `JSONB`/`GIN`/`JSONPath`/`JSON_TABLE`/`TOAST` showcase).
 
 > **Note for `psycopg` (psycopg3) users**: RockSQL currently implements PostgreSQL v3 text wire format (`format = 0`). Use `%t` (`PyFormat.TEXT`) instead of `%s` for parameterized queries (e.g., `cur.execute("SELECT * FROM orders WHERE order_id = %t", (12345,))`).
 
@@ -132,11 +133,11 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
 
 ## Documentation
 
-Full technical documentation is organized by topic under [`docs/`](docs/README.md) (28 single-topic guides across 8 areas):
+Full technical documentation is organized by topic under [`docs/`](docs/README.md) (30 single-topic guides across 8 areas):
 
 - **Architecture**: [Overview](docs/architecture/overview.md) · [Compile Firewalls](docs/architecture/compile-firewalls.md) · [Sidecar & Index AM Framework](docs/architecture/sidecar-framework.md)
 - **Storage & DDL**: [Row Store](docs/storage/row-store.md) · [Transactions & Recovery](docs/storage/transactions.md) · [Concurrency Control](docs/storage/concurrency-control.md) · [Catalog](docs/storage/catalog.md) · [DDL & Evolution](docs/storage/ddl.md)
-- **Columnar & Sidecar Indexes**: [PAX Columnar](docs/indexes/columnar-pax.md) · [Vector HNSW](docs/indexes/vector-hnsw.md) · [Full-Text BM25 & Jieba](docs/indexes/fulltext-bm25.md) · [Trigram Indexes](docs/indexes/trigram-index.md)
+- **Columnar, Document & Sidecar Indexes**: [PAX Columnar](docs/indexes/columnar-pax.md) · [Document DB (`JSONB`/`GIN`/`SQL-JSON`/`TOAST`)](docs/indexes/document-jsonb-gin.md) · [Vector HNSW](docs/indexes/vector-hnsw.md) · [Full-Text BM25 & Jieba](docs/indexes/fulltext-bm25.md) · [Trigram Indexes](docs/indexes/trigram-index.md) · [Graph CSR/CSC](docs/indexes/graph-csr.md)
 - **Query Processing**: [SQL Reference](docs/query/sql-reference.md) · [Query Optimizer](docs/query/optimizer.md) · [Execution Engine](docs/query/execution-engine.md)
 - **Runtime Governance**: [Memory & Spilling](docs/runtime/memory-governance.md) · [MLFQ Scheduler](docs/runtime/scheduler.md)
 - **Server & Wire**: [Server & Session Lifecycle](docs/server/server-lifecycle.md) · [PG v3 Wire Protocol](docs/server/wire-protocol.md) · [Extended COPY](docs/server/copy-protocol.md) · [LISTEN / NOTIFY](docs/server/listen-notify.md)

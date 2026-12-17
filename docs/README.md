@@ -6,7 +6,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 
 ## Quick Reading Paths
 
-- **New to RockSQL?** Start with [Architecture Overview](./architecture/overview.md), [SQL Reference](./query/sql-reference.md), and the 15 runnable demos in [`examples/README.md`](../examples/README.md).
+- **New to RockSQL?** Start with [Architecture Overview](./architecture/overview.md), [SQL Reference](./query/sql-reference.md), and the 16 runnable demos in [`examples/README.md`](../examples/README.md).
 - **Operating `rocksql-server`?** Read [Configuration & GUCs](./operations/configuration.md), [Observability & Flight Recorder](./operations/observability.md), and [Operational Runbooks](./operations/runbooks.md).
 - **Contributing C++20 code?** Read [Compile Firewalls](./architecture/compile-firewalls.md), [Build System & Testing](./development/testing.md), and [Engineering Conventions & Extension Recipes](./development/conventions.md).
 - **Tuning performance or HTAP isolation?** Read [Memory Governance](./runtime/memory-governance.md), [Cooperative MLFQ Scheduler](./runtime/scheduler.md), [Benchmarking Architecture](./development/benchmarking.md), and [CPU & Query Profiling](./development/profiling.md).
@@ -25,7 +25,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 ### 2. Storage, Transactions & DDL (`docs/storage/`)
 | Guide | Summary |
 | :--- | :--- |
-| [Row Store (RocksDB 4-CF UDT)](./storage/row-store.md) | Four column families (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`), Pimpl storage facades, MemComparable `KeyCodec`, `RowCodec` v2 & O(1) evolution, binary JSONB, and `RowStoreScanSession`. |
+| [Row Store (RocksDB 5-CF UDT + BlobDB)](./storage/row-store.md) | Five column families (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`, `cf_blob`), Pimpl storage facades, MemComparable `KeyCodec`, `RowCodec` v2 & O(1) evolution, binary JSONB, TOAST BlobDB, and `RowStoreScanSession`. |
 | [Transactions, MVCC & Crash Recovery](./storage/transactions.md) | `CommitWatermarkTracker`, 64-shard `ActiveTxnRegistry`, isolation levels, tiered/spilling `TxnWriteBuffer`, 3-stage pipelined Group Commit, `ChangeStream`, smart `MvccGc`, and `SIGKILL` recovery. |
 | [Concurrency Control (Locks & SSI)](./storage/concurrency-control.md) | 64-shard `LockManager` (fast-path MDL, 6-mode lock matrix, row-to-table escalation, deadlock DFS), table-sharded `SsiManager` (`RO_SAFE`, `DEFERRABLE`), and `pg_locks`. |
 | [MVCC Catalog & Metadata](./storage/catalog.md) | `cf_meta` Protobuf `CatalogStore`, 64-stripe MVCC history ring, `TableEpochPair`, RYOW overlay cache, `StatsManager`, `DeferredDropQueue`, `SequenceManager`, and `VirtualCatalogRegistry`. |
@@ -39,6 +39,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 | [Full-Text BM25 & Jieba Tokenization](./indexes/fulltext-bm25.md) | `USING bm25`, multi-column Okapi BM25F (`@@@`, `bm25_score`, `bm25_snippet`, Hybrid RRF), built-in C++20 Jieba Chinese tokenizer (DAG + HMM + zstd dictionary), `.bm25` segments, and Block-Max WAND. |
 | [Trigram Inverted Indexes](./indexes/trigram-index.md) | `USING trigram`, UTF-8 4-namespace tagged grams + CJK bigrams, DNF extraction for `LIKE`/`ILIKE`/POSIX regex (`~`, `~*`), Leapfrog/Galloping intersection, and WAND Top-K `similarity()`. |
 | [Native CSR/CSC Graph Indexes](./indexes/graph-csr.md) | `USING graph`, zero-hash Format v2 CSR+CSC segments (`~44 B/edge`), `GraphDeltaStore` + RYOW + ephemeral MVCC fallback, all 10 traversal & parallel analytics SQL functions, `rocksql_graph_indexes`, and single-snapshot ACID GraphRAG. |
+| [Document Database (`JSONB`, `GIN`, `JSONPath`, `SQL/JSON`, `TOAST`)](./indexes/document-jsonb-gin.md) | Zero-DOM binary `JSONB`, inline transactional `USING gin` (`jsonb_ops` & `jsonb_path_ops`) with Bloom-probing `MultiGet` + adaptive Leapfrog intersection, `JSONPATH` VM + GIN pushdown, `SQL/JSON` & streaming `JSON_TABLE`, and `cf_blob` TOAST Integrated BlobDB. |
 
 ### 4. Query Processing (`docs/query/`)
 | Guide | Summary |
