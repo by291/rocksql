@@ -379,6 +379,10 @@ add_library(rocksql_execution STATIC
   src/graph_index/graph_read_view.cpp
   src/graph_index/graph_segment.cpp
   src/graph_index/graph_traversal.cpp
+  # spatial_index
+  src/spatial_index/spatial_delta_store.cpp
+  src/spatial_index/spatial_index.cpp
+  src/spatial_index/spatial_segment.cpp
   # execution
   src/execution/graph_query_adapter.cpp
   src/execution/expression_executor.cpp
@@ -725,6 +729,7 @@ if(BUILD_TESTING)
     tests/unit/sidecar_scan_helper_test.cpp
     tests/unit/graph_csr_test.cpp
     tests/unit/graph_algorithms_test.cpp
+    tests/unit/spatial_index_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE
