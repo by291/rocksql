@@ -1620,6 +1620,8 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     uint64_t bucket_raw_bytes = 0u;
     bool stopped_early = false;
     std::string last_scanned_key;
+    TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                    kOlapScanReadOptions);
 
     for (; iter->Valid(); iter->Next()) {
       // Check bucket cap BEFORE decoding the next row so an interval that ends
@@ -1643,8 +1645,8 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
         }
       }
 
-      auto decoded =
-          DecodeTableRow(table, iter->Value(), full_schema, projected_cols);
+      auto decoded = DecodeTableRow(table, iter->Value(), full_schema,
+                                    projected_cols, &toast_resolver);
       if (!decoded.ok()) {
         return decoded.status();
       }

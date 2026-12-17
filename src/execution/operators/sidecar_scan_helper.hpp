@@ -268,6 +268,8 @@ template <typename PkSetT, typename OnLiveRowFn>
     return Status::Ok();
   }
 
+  TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                  kOltpScanReadOptions);
   auto wb_iter = txn.NewCommittedDataIterator(tbl_prefix, tbl_upper);
   for (; wb_iter->Valid(); wb_iter->Next()) {
     const std::string_view key = wb_iter->Key();
@@ -283,8 +285,8 @@ template <typename PkSetT, typename OnLiveRowFn>
       continue;
     }
 
-    auto row_res =
-        DecodeTableRow(table, entry.value, full_schema_types, decode_cols);
+    auto row_res = DecodeTableRow(table, entry.value, full_schema_types,
+                                  decode_cols, &toast_resolver);
     if (!row_res.ok()) {
       return row_res.status();
     }
@@ -380,6 +382,8 @@ template <typename OnBatchFn>
     return Status::Ok();
   };
 
+  TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                  kOlapScanReadOptions);
   uint64_t scanned = 0;
   for (; iter->Valid(); iter->Next()) {
     if ((scanned++ & 0xFFu) == 0u && exec_ctx != nullptr) {
@@ -394,7 +398,7 @@ template <typename OnBatchFn>
     }
 
     auto row_res = DecodeTableRow(table, iter->Value(), full_schema_types,
-                                  all_col_indices);
+                                  all_col_indices, &toast_resolver);
     if (!row_res.ok()) {
       return row_res.status();
     }

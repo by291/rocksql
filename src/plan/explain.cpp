@@ -1947,20 +1947,22 @@ void AppendPlanLines(
            node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
-           tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
+           tel->block_cache_misses > 0 || tel->storage_bytes_read > 0 ||
+           tel->toast_fetches > 0);
       if ((show_buffers && is_storage_op) || has_storage_stats) {
+        fmt::format_to(out, " (storage: cache_hit={} cache_miss={} read={}",
+                       tel->block_cache_hits, tel->block_cache_misses,
+                       FormatTelemetryBytes(tel->storage_bytes_read));
         if (tel->multiget_calls > 0) {
-          fmt::format_to(out,
-                         " (storage: cache_hit={} cache_miss={} read={} "
-                         "multiget={}/{})",
-                         tel->block_cache_hits, tel->block_cache_misses,
-                         FormatTelemetryBytes(tel->storage_bytes_read),
-                         tel->multiget_calls, tel->multiget_keys);
-        } else {
-          fmt::format_to(out, " (storage: cache_hit={} cache_miss={} read={})",
-                         tel->block_cache_hits, tel->block_cache_misses,
-                         FormatTelemetryBytes(tel->storage_bytes_read));
+          fmt::format_to(out, " multiget={}/{}", tel->multiget_calls,
+                         tel->multiget_keys);
         }
+        if (tel->toast_fetches > 0) {
+          fmt::format_to(out, " toast_fetches={} toast_bytes={}",
+                         tel->toast_fetches,
+                         FormatTelemetryBytes(tel->toast_bytes_read));
+        }
+        fmt::format_to(out, ")");
       }
 
       const bool is_columnar_scan =

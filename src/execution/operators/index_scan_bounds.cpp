@@ -328,13 +328,21 @@ namespace index_scan_detail {
 void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
                            const PhysicalPlanNode* plan_node,
                            RocksPerfAccum* perf_accum,
-                           uint64_t* local_rf_filtered_rows) noexcept {
+                           uint64_t* local_rf_filtered_rows,
+                           uint64_t* toast_fetches,
+                           uint64_t* toast_bytes_read) noexcept {
   if (telemetry == nullptr || plan_node == nullptr) {
     if (local_rf_filtered_rows != nullptr) {
       *local_rf_filtered_rows = 0;
     }
     if (perf_accum != nullptr) {
       perf_accum->Reset();
+    }
+    if (toast_fetches != nullptr) {
+      *toast_fetches = 0;
+    }
+    if (toast_bytes_read != nullptr) {
+      *toast_bytes_read = 0;
     }
     return;
   }
@@ -351,6 +359,19 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
         perf_accum->block_cache_hits, perf_accum->block_cache_misses,
         perf_accum->storage_bytes_read);
     perf_accum->Reset();
+  }
+
+  const uint64_t fetches = (toast_fetches != nullptr) ? *toast_fetches : 0u;
+  const uint64_t bytes =
+      (toast_bytes_read != nullptr) ? *toast_bytes_read : 0u;
+  if (fetches > 0 || bytes > 0) {
+    telemetry->AddToastStats(plan_node, fetches, bytes);
+    if (toast_fetches != nullptr) {
+      *toast_fetches = 0;
+    }
+    if (toast_bytes_read != nullptr) {
+      *toast_bytes_read = 0;
+    }
   }
 }
 
@@ -508,22 +529,31 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
   }
   const auto& lookup_vals = lookup_res.value();
 
-  // 1. Primary Key lookup: decode each live base-table row directly.
+  // 1. Primary Key lookup: batch-decode all live base-table rows so external
+  //    TOAST pointers resolve in one batched `MultiGetBlobs` call.
   if (ctx.index == nullptr) {
+    const size_t start_row = *io_row_count;
+    std::vector<std::string_view> raw_views;
+    raw_views.reserve(key_views.size());
     for (size_t i = 0; i < key_views.size(); ++i) {
       if (!lookup_vals[i].has_value()) {
         continue;
       }
-      if (Status st = DecodeLiveRowToChunk(
-              *lookup_vals[i], *ctx.table, ctx.full_schema_types,
-              ctx.projected_col_indices, chunk, *io_row_count);
+      if (out_key_to_output_row != nullptr) {
+        (*out_key_to_output_row)[i] =
+            static_cast<uint32_t>(start_row + raw_views.size());
+      }
+      raw_views.emplace_back(*lookup_vals[i]);
+    }
+    if (!raw_views.empty()) {
+      if (Status st = DecodeLiveRowBatchToChunk(
+              raw_views, *ctx.table, ctx.full_schema_types,
+              ctx.projected_col_indices, chunk, ctx.toast_resolver,
+              ctx.skip_detoast_columns, start_row);
           !st.ok()) {
         return st;
       }
-      if (out_key_to_output_row != nullptr) {
-        (*out_key_to_output_row)[i] = static_cast<uint32_t>(*io_row_count);
-      }
-      ++(*io_row_count);
+      *io_row_count += raw_views.size();
     }
     return Status::Ok();
   }
@@ -614,6 +644,9 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
   }
   const auto& base_rows = base_res.value();
 
+  const size_t start_row = *io_row_count;
+  std::vector<std::string_view> raw_views;
+  raw_views.reserve(base_rows.size());
   for (size_t i = 0; i < base_rows.size(); ++i) {
     if (!base_rows[i].has_value()) {
       return Status::Error(
@@ -621,19 +654,21 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
           "PhysicalIndexScan: secondary index entry references missing table "
           "row");
     }
-
-    if (Status st = DecodeLiveRowToChunk(
-            *base_rows[i], *ctx.table, ctx.full_schema_types,
-            ctx.projected_col_indices, chunk, *io_row_count);
-        !st.ok()) {
-      return st;
-    }
+    raw_views.emplace_back(*base_rows[i]);
     if (out_key_to_output_row != nullptr) {
       (*out_key_to_output_row)[hit_key_indices[i]] =
-          static_cast<uint32_t>(*io_row_count);
+          static_cast<uint32_t>(start_row + i);
     }
-    ++(*io_row_count);
   }
+
+  if (Status st = DecodeLiveRowBatchToChunk(
+          raw_views, *ctx.table, ctx.full_schema_types,
+          ctx.projected_col_indices, chunk, ctx.toast_resolver,
+          ctx.skip_detoast_columns, start_row);
+      !st.ok()) {
+    return st;
+  }
+  *io_row_count += raw_views.size();
   return Status::Ok();
 }
 

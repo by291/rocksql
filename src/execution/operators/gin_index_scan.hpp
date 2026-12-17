@@ -76,7 +76,8 @@ class PhysicalGinIndexScan final : public PhysicalSource {
                        std::unique_ptr<PhysicalExpr> residual_filter,
                        const Transaction* txn, const ExecContext* exec_ctx,
                        detail::PipelineTelemetryTable* telemetry = nullptr,
-                       const PhysicalPlanNode* plan_node = nullptr);
+                       const PhysicalPlanNode* plan_node = nullptr,
+                       std::vector<uint8_t> skip_detoast_columns = {});
 
   ~PhysicalGinIndexScan() noexcept override;
 
@@ -145,6 +146,9 @@ class PhysicalGinIndexScan final : public PhysicalSource {
   uint64_t gin_postings_ = 0;
   uint64_t gin_candidates_ = 0;
   uint64_t gin_recheck_filtered_ = 0;
+  std::vector<uint8_t> skip_detoast_columns_;
+  uint64_t toast_fetches_ = 0;
+  uint64_t toast_bytes_read_ = 0;
 };
 
 }  // namespace rocksql

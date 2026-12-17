@@ -106,7 +106,7 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           ctx.exec_ctx, ctx.telemetry, &node, /*pushed_filter=*/nullptr,
           /*filter_plan_node=*/nullptr, scan.preserve_order,
           scan.max_batch_rows, /*read_opts_override=*/std::nullopt,
-          scan.scan_format);
+          scan.scan_format, scan.skip_detoast_columns);
       out.source_plan = &node;
       return out;
     }
@@ -133,7 +133,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       out.source = std::make_unique<PhysicalIndexScan>(
           scan.table, scan.spec.Clone(), scan.projected_col_indices, ctx.txn,
           ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node,
-          scan.max_batch_rows, scan.preserve_order);
+          scan.max_batch_rows, scan.preserve_order,
+          /*read_opts_override=*/std::nullopt, scan.skip_detoast_columns);
       out.source_plan = &node;
       return out;
     }
@@ -156,7 +157,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.table, scan.combine_op, std::move(cloned_branches),
           scan.projected_col_indices,
           scan.fallback_predicate ? scan.fallback_predicate->Clone() : nullptr,
-          ctx.txn, ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node);
+          ctx.txn, ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node,
+          scan.skip_detoast_columns);
       out.source_plan = &node;
       return out;
     }
@@ -231,7 +233,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.table, scan.index, scan.gin_expr.Clone(),
           scan.projected_col_indices, scan.fetch_col_indices,
           scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
-          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
+          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node,
+          scan.skip_detoast_columns);
       out.source_plan = &node;
       return out;
     }
@@ -305,7 +308,7 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
               ctx.exec_ctx, ctx.telemetry, filter.children[0].get(),
               filter.predicate->Clone(), &node, scan.preserve_order,
               scan.max_batch_rows, /*read_opts_override=*/std::nullopt,
-              scan.scan_format);
+              scan.scan_format, scan.skip_detoast_columns);
           out.source_plan = nullptr;
           return out;
         }

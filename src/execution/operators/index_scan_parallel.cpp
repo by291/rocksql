@@ -126,6 +126,7 @@ struct IndexScanGlobalState final : public GlobalSourceState {
   // Parallel IndexScan workers always bypass shared BlockCache
   // (`is_parallel == true` -> `kOlapScanReadOptions`).
   ScanReadOptions read_opts = kOlapScanReadOptions;
+  std::vector<uint8_t> skip_detoast_columns;
 
   // Point-lookup parallel slice state.
   std::vector<std::string> point_keys;
@@ -161,7 +162,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
     keys_res_.Reset();
     if (global_ != nullptr) {
       FlushIndexScanProfile(global_->telemetry, global_->plan_node,
-                            &perf_accum_, &local_rf_filtered_rows_);
+                            &perf_accum_, &local_rf_filtered_rows_,
+                            &local_toast_fetches_, &local_toast_bytes_read_);
     }
   }
 
@@ -194,7 +196,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
  private:
-  [[nodiscard]] IndexDecodeContext MakeDecodeContext() const noexcept {
+  [[nodiscard]] IndexDecodeContext MakeDecodeContext(
+      const ToastResolver* toast_resolver) const noexcept {
     return IndexDecodeContext{
         global_->table.get(),
         global_->index.has_value() ? &(*global_->index) : nullptr,
@@ -207,6 +210,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
         global_->covering_slots,
         global_->txn,
         global_->read_opts,
+        toast_resolver,
+        global_->skip_detoast_columns,
     };
   }
 
@@ -220,7 +225,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetDataPointSlice(DataChunk* chunk) {
-    const IndexDecodeContext decode_ctx = MakeDecodeContext();
+    TxnToastResolver toast_resolver(global_->txn, /*include_statement=*/false,
+                                    global_->read_opts);
+    const IndexDecodeContext decode_ctx = MakeDecodeContext(&toast_resolver);
     const size_t batch_cap =
         (chunk->capacity() > 0)
             ? std::min(kStandardVectorSize, chunk->capacity())
@@ -256,12 +263,15 @@ class IndexScanWorkerSource final : public PhysicalSource {
         key_views.emplace_back(global_->point_keys[slice_start + i]);
       }
 
-      if (Status st = ExecuteMultiKeyPointBatch(
-              decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
-              global_->telemetry != nullptr ? &perf_accum_ : nullptr,
-              /*out_key_to_output_row=*/nullptr, &keys_res_);
-          !st.ok()) {
-        return st;
+      Status batch_st = ExecuteMultiKeyPointBatch(
+          decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
+          global_->telemetry != nullptr ? &perf_accum_ : nullptr,
+          /*out_key_to_output_row=*/nullptr, &keys_res_);
+      local_toast_fetches_ += toast_resolver.toast_fetches();
+      local_toast_bytes_read_ += toast_resolver.toast_bytes();
+      toast_resolver.ResetTelemetry();
+      if (!batch_st.ok()) {
+        return batch_st;
       }
     }
 
@@ -327,7 +337,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetDataRangeMorsel(DataChunk* chunk) {
-    const IndexDecodeContext decode_ctx = MakeDecodeContext();
+    TxnToastResolver toast_resolver(global_->txn, /*include_statement=*/false,
+                                    global_->read_opts);
+    const IndexDecodeContext decode_ctx = MakeDecodeContext(&toast_resolver);
 
     auto ensure_valid_iter = [&]() -> Result<TxnIterator*> {
       if (!ActiveIterInBounds()) {
@@ -360,13 +372,16 @@ class IndexScanWorkerSource final : public PhysicalSource {
         (chunk->capacity() > 0)
             ? std::min(kStandardVectorSize, chunk->capacity())
             : kStandardVectorSize;
-    return ExecuteRangeScanBatch(
+    auto res = ExecuteRangeScanBatch(
         decode_ctx, batch_cap, global_->active_rfs, global_->exec_ctx, chunk,
         &batch_pk_keys_, &rf_jsonb_scratch_,
         global_->telemetry != nullptr ? &perf_accum_ : nullptr,
         &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
         on_batch_keys_collected, on_cancelled, &keys_res_,
         /*point_keys=*/nullptr, &budget_last_clock_ns_, &budget_chunk_counter_);
+    local_toast_fetches_ += toast_resolver.toast_fetches();
+    local_toast_bytes_read_ += toast_resolver.toast_bytes();
+    return res;
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
@@ -385,6 +400,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
   std::string rf_jsonb_scratch_;
   uint64_t local_rf_filtered_rows_ = 0;
   RocksPerfAccum perf_accum_;
+  uint64_t local_toast_fetches_ = 0;
+  uint64_t local_toast_bytes_read_ = 0;
 };
 
 }  // namespace
@@ -431,6 +448,7 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   global->exec_ctx = exec_ctx_;
   global->telemetry = telemetry_;
   global->plan_node = plan_node_;
+  global->skip_detoast_columns = skip_detoast_columns_;
 
   // Evaluate bounds into a local copy so an `EffectiveWorkers <= 1` fallback
   // leaves `this` completely untouched for sequential `GetData()`.

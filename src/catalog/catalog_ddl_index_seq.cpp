@@ -397,6 +397,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
 
   Status backfill_st = Status::Ok();
   uint64_t rows_scanned = 0;
+  TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                  kOlapScanReadOptions);
   for (; iter->Valid(); iter->Next()) {
     if (activity != nullptr && (++rows_scanned & 0xFFu) == 0) {
       if (Status cancel_st = activity->CheckCancelled(); !cancel_st.ok()) {
@@ -406,7 +408,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     }
 
     auto decoded = DecodeTableRow(*old_table_ptr, iter->Value(), full_schema,
-                                  projected_cols);
+                                  projected_cols, &toast_resolver);
     if (!decoded.ok()) {
       backfill_st = decoded.status();
       break;

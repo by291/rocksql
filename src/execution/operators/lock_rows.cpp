@@ -23,6 +23,7 @@
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -197,7 +198,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
           SqlState::SERIALIZATION_FAILURE,
           "could not serialize access due to concurrent update");
     }
-    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}, {}};
   }
 
   // Rows already modified earlier inside this same transaction hold an
@@ -208,7 +209,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
     return has_local.status();
   }
   if (has_local.value()) {
-    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}, {}};
   }
 
   // Fast O(1) conflict-free short-circuit: the upstream scan already confirmed
@@ -221,7 +222,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
   // redundant `RocksEngine::GetAtTimestamp` probe completely.
   if (txn->VisibleTs() <= txn->read_ts() ||
       !txn->HasTableWritesAfter(table.table_id)) {
-    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}, {}};
   }
 
   auto latest_res = txn->GetLatestCommittedRow(logical_key);
@@ -231,7 +232,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
   const Transaction::LatestCommittedRow& latest = latest_res.value();
 
   if (!latest.exists || latest.commit_ts <= txn->read_ts()) {
-    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}, {}};
   }
 
   // Concurrent modification committed strictly after our statement/txn
@@ -245,7 +246,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
   }
 
   if (latest.is_tombstone) {
-    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}, {}};
   }
 
   if (!allow_single_table_epq) {
@@ -255,8 +256,14 @@ Result<PostLockCheckResult> CheckPostLockRow(
                          "could not serialize access due to concurrent update");
   }
 
+  // Post-snapshot committed rows under READ COMMITTED may reference newly
+  // written `cf_blob` entries whose commit timestamp exceeds `txn->read_ts()`.
+  // Resolve external TOAST pointers at `max(latest.commit_ts, txn->read_ts())`.
+  const uint64_t toast_read_ts = std::max(latest.commit_ts, txn->read_ts());
+  SnapshotToastResolver toast_resolver(txn->storage_access(), toast_read_ts);
   auto decoded_res =
-      DecodeTableRow(table, latest.value, full_schema_types, all_col_indices);
+      DecodeTableRow(table, latest.value, full_schema_types, all_col_indices,
+                     &toast_resolver);
   if (!decoded_res.ok()) {
     return decoded_res.status();
   }
@@ -273,12 +280,12 @@ Result<PostLockCheckResult> CheckPostLockRow(
       return sel_res.status();
     }
     if (sel_res.value() == 0) {
-      return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+      return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}, {}};
     }
   }
 
   return PostLockCheckResult{PostLockCheckAction::REFRESHED, latest.commit_ts,
-                             std::move(fresh_row)};
+                             std::move(fresh_row), latest.value};
 }
 
 Status EvaluateCheckConstraints(

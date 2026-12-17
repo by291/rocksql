@@ -155,7 +155,8 @@ class PhysicalSeqScan final : public PhysicalSource {
       const PhysicalPlanNode* filter_plan_node = nullptr,
       bool preserve_order = false, size_t max_batch_rows = 0,
       std::optional<ScanReadOptions> read_opts_override = std::nullopt,
-      StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
+      StorageFormat scan_format = StorageFormat::ROW_ROCKSDB,
+      std::vector<uint8_t> skip_detoast_columns = {});
 
   ~PhysicalSeqScan() override;
 
@@ -269,6 +270,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   bool preserve_order_ = false;
   size_t max_batch_rows_ = 0;
   StorageFormat scan_format_ = StorageFormat::ROW_ROCKSDB;
+  std::vector<uint8_t> skip_detoast_columns_;
   bool has_table_stats_ = false;
   double estimated_rows_ = 0.0;
   double min_parallel_rows_ = 0.0;
@@ -402,7 +404,8 @@ class PhysicalIndexScan final : public PhysicalSource {
       detail::PipelineTelemetryTable* telemetry = nullptr,
       const PhysicalPlanNode* plan_node = nullptr, size_t max_batch_rows = 0,
       bool preserve_order = false,
-      std::optional<ScanReadOptions> read_opts_override = std::nullopt);
+      std::optional<ScanReadOptions> read_opts_override = std::nullopt,
+      std::vector<uint8_t> skip_detoast_columns = {});
 
   ~PhysicalIndexScan() override;
 
@@ -582,9 +585,12 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool preserve_order_ = false;
   ScanReadOptions read_opts_ = kOltpScanReadOptions;
   bool has_read_opts_override_ = false;
+  std::vector<uint8_t> skip_detoast_columns_;
   int64_t budget_last_clock_ns_ = 0;
   uint32_t budget_chunk_counter_ = 0;
   RocksPerfAccum perf_accum_;
+  uint64_t toast_fetches_ = 0;
+  uint64_t toast_bytes_read_ = 0;
 };
 
 // Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
@@ -603,7 +609,8 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
                          const ExecContext* exec_ctx = nullptr,
                          std::vector<RuntimeFilterProbeSpec> rf_probes = {},
                          detail::PipelineTelemetryTable* telemetry = nullptr,
-                         const PhysicalPlanNode* plan_node = nullptr);
+                         const PhysicalPlanNode* plan_node = nullptr,
+                         std::vector<uint8_t> skip_detoast_columns = {});
 
   ~PhysicalMultiIndexScan() override;
 
@@ -671,6 +678,9 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   int64_t budget_last_clock_ns_ = 0;
   uint32_t budget_chunk_counter_ = 0;
   RocksPerfAccum perf_accum_;
+  std::vector<uint8_t> skip_detoast_columns_;
+  uint64_t toast_fetches_ = 0;
+  uint64_t toast_bytes_read_ = 0;
 };
 
 // Evaluates inline `PhysicalExpr` tuples (`INSERT VALUES` or table-less 1-row

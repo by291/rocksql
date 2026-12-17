@@ -567,6 +567,8 @@ RowStoreSessionMetrics RowStoreScanSession::Metrics() const {
         w->metrics.perf_accum.block_cache_misses;
     agg.perf_accum.storage_bytes_read +=
         w->metrics.perf_accum.storage_bytes_read;
+    agg.toast_fetches += w->metrics.toast_fetches;
+    agg.toast_bytes_read += w->metrics.toast_bytes_read;
   }
   return agg;
 }
@@ -609,6 +611,7 @@ void RowStoreScanSession::Close() noexcept {
   short_circuited_ = false;
   use_two_stage_ = false;
   use_inline_pushed_filter_ = false;
+  batch_decode_single_stage_ = false;
 }
 
 // =============================================================================
@@ -855,7 +858,23 @@ void RowStoreScanSession::BuildLateMatPlan() {
   const bool has_any_filter = !bound_pushed_preds_.empty() ||
                               !pushed_rfs_.empty() ||
                               opts_.residual_filter != nullptr;
+  auto has_unskipped_toast_proj = [&]() -> bool {
+    if (table_ == nullptr || !table_->HasToastEligibleColumn()) {
+      return false;
+    }
+    for (uint32_t col_idx : projected_col_indices_) {
+      if (col_idx < table_->columns.size() &&
+          IsToastEligibleType(table_->columns[col_idx].type.id) &&
+          !(col_idx < opts_.skip_detoast_columns.size() &&
+            opts_.skip_detoast_columns[col_idx] != 0)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   if (!has_any_filter) {
+    batch_decode_single_stage_ = has_unskipped_toast_proj();
     return;
   }
 
@@ -879,6 +898,14 @@ void RowStoreScanSession::BuildLateMatPlan() {
   // decoding unprojected/deferred wide payload columns.
   use_inline_pushed_filter_ =
       !bound_pushed_preds_.empty() && pushed_rfs_.empty();
+
+  // When scanning a table with projected TOAST-eligible columns in single-stage
+  // mode (no Stage-2 deferral and no inline pre-arena filter), stage raw rows
+  // into `RawRowArena` first so `FinishSingleStageChunk` issues one batched
+  // `MultiGetBlobs` call per chunk instead of per-row `GetBlob` lookups.
+  batch_decode_single_stage_ =
+      !use_two_stage_ && !use_inline_pushed_filter_ &&
+      has_unskipped_toast_proj();
 }
 
 Status RowStoreScanSession::EnsureSerialIterOpen() {
@@ -948,6 +975,13 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
 
     const size_t soft_limit = ComputeRowStoreSoftArenaLimit(
         arena->bytes.pool(), RawRowArena::kMaxRetainedBytes);
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    read_opts_);
+    auto flush_toast = [&]() noexcept {
+      w->metrics.toast_fetches += toast_resolver.toast_fetches();
+      w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+      toast_resolver.ResetTelemetry();
+    };
 
     while (arena->size() < cap && serial_iter_->Valid()) {
       const std::string_view val = serial_iter_->Value();
@@ -959,15 +993,19 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
       }
 
       if (Status st = DecodeLiveRowColumnsToChunk(
-              val, *table_, full_schema_types_, early_targets_, dst, dst_row);
+              val, *table_, full_schema_types_, early_targets_, dst, dst_row,
+              &toast_resolver, opts_.skip_detoast_columns);
           !st.ok()) {
+        flush_toast();
         return st;
       }
       if (!extra_stage1_targets_.empty()) {
         if (Status st = DecodeLiveRowColumnsToChunk(
                 val, *table_, full_schema_types_, extra_stage1_targets_,
-                &w->extra_stage1_chunk, dst_row);
+                &w->extra_stage1_chunk, dst_row, &toast_resolver,
+                opts_.skip_detoast_columns);
             !st.ok()) {
+          flush_toast();
           return st;
         }
       }
@@ -979,6 +1017,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
         ++rejected_inline;
         serial_iter_->Next();
         if (!serial_iter_->status().ok()) {
+          flush_toast();
           return serial_iter_->status();
         }
         continue;
@@ -993,14 +1032,17 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
         if (!arena->empty() && st.sql_state() == SqlState::OUT_OF_MEMORY) {
           break;
         }
+        flush_toast();
         return st;
       }
 
       serial_iter_->Next();
       if (!serial_iter_->status().ok()) {
+        flush_toast();
         return serial_iter_->status();
       }
     }
+    flush_toast();
 
     if (arena->empty()) {
       serial_iter_.reset();
@@ -1010,26 +1052,73 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
                         /*early_already_decoded=*/true, /*exhausted=*/false};
   }
 
+  // Path B (batched TOAST): stage raw compact `cf_data` rows into `RawRowArena`
+  // so `FinishSingleStageChunk` resolves external TOAST pointers in one batched
+  // `MultiGetBlobs` call per chunk.
+  if (batch_decode_single_stage_) {
+    arena->Clear();
+    if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u)); !st.ok()) {
+      return st;
+    }
+    const size_t soft_limit = ComputeRowStoreSoftArenaLimit(
+        arena->bytes.pool(), RawRowArena::kMaxRetainedBytes);
+
+    while (arena->size() < cap && serial_iter_->Valid()) {
+      const std::string_view val = serial_iter_->Value();
+      if (!arena->empty() && arena->bytes.size() + val.size() > soft_limit) {
+        break;
+      }
+      if (Status st = arena->Append(val); !st.ok()) {
+        if (!arena->empty() && st.sql_state() == SqlState::OUT_OF_MEMORY) {
+          break;
+        }
+        return st;
+      }
+      serial_iter_->Next();
+      if (!serial_iter_->status().ok()) {
+        return serial_iter_->status();
+      }
+    }
+
+    if (arena->empty()) {
+      serial_iter_.reset();
+      return FetchedBatch{0, 0, /*early_already_decoded=*/false,
+                          /*exhausted=*/true};
+    }
+    return FetchedBatch{arena->size(), 0, /*early_already_decoded=*/false,
+                        /*exhausted=*/false};
+  }
+
   // Path B: single-stage direct decode of all projected columns (with optional
   // inline Stage-1 pushed predicate evaluation when `use_inline_pushed_filter_`
   // is active).
   if (!extra_stage1_targets_.empty()) {
     w->extra_stage1_chunk.Reset();
   }
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  read_opts_);
+  auto flush_toast = [&]() noexcept {
+    w->metrics.toast_fetches += toast_resolver.toast_fetches();
+    w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+    toast_resolver.ResetTelemetry();
+  };
   size_t row_count = 0;
   while (row_count < cap && serial_iter_->Valid()) {
     const std::string_view val = serial_iter_->Value();
-    if (Status st =
-            DecodeLiveRowToChunk(val, *table_, full_schema_types_,
-                                 projected_col_indices_, dst, row_count);
+    if (Status st = DecodeLiveRowToChunk(
+            val, *table_, full_schema_types_, projected_col_indices_, dst,
+            row_count, &toast_resolver, opts_.skip_detoast_columns);
         !st.ok()) {
+      flush_toast();
       return st;
     }
     if (!extra_stage1_targets_.empty()) {
       if (Status st = DecodeLiveRowColumnsToChunk(
               val, *table_, full_schema_types_, extra_stage1_targets_,
-              &w->extra_stage1_chunk, row_count);
+              &w->extra_stage1_chunk, row_count, &toast_resolver,
+              opts_.skip_detoast_columns);
           !st.ok()) {
+        flush_toast();
         return st;
       }
     }
@@ -1039,6 +1128,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
       ++rejected_inline;
       serial_iter_->Next();
       if (!serial_iter_->status().ok()) {
+        flush_toast();
         return serial_iter_->status();
       }
       continue;
@@ -1047,9 +1137,11 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchSerialBatch(
     ++row_count;
     serial_iter_->Next();
     if (!serial_iter_->status().ok()) {
+      flush_toast();
       return serial_iter_->status();
     }
   }
+  flush_toast();
 
   if (row_count == 0) {
     serial_iter_.reset();
@@ -1126,7 +1218,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
 
   RawRowArena* arena = &w->raw_arena;
   size_t mode_a_soft_limit = RawRowArena::kMaxRetainedBytes;
-  if (use_two_stage_) {
+  if (use_two_stage_ || batch_decode_single_stage_) {
     arena->Clear();
     if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u)); !st.ok()) {
       return st;
@@ -1140,9 +1232,17 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
 
   size_t row_count = 0;
   size_t rejected_inline = 0;
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  read_opts_);
+  auto flush_toast = [&]() noexcept {
+    w->metrics.toast_fetches += toast_resolver.toast_fetches();
+    w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+    toast_resolver.ResetTelemetry();
+  };
 
   while (row_count < cap) {
     if (Status st = EnsureModeARangeValid(w); !st.ok()) {
+      flush_toast();
       return st;
     }
     if (w->range_iter == nullptr || !w->range_iter->Valid()) {
@@ -1156,15 +1256,19 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
         break;
       }
       if (Status st = DecodeLiveRowColumnsToChunk(
-              val, *table_, full_schema_types_, early_targets_, dst, row_count);
+              val, *table_, full_schema_types_, early_targets_, dst, row_count,
+              &toast_resolver, opts_.skip_detoast_columns);
           !st.ok()) {
+        flush_toast();
         return st;
       }
       if (!extra_stage1_targets_.empty()) {
         if (Status st = DecodeLiveRowColumnsToChunk(
                 val, *table_, full_schema_types_, extra_stage1_targets_,
-                &w->extra_stage1_chunk, row_count);
+                &w->extra_stage1_chunk, row_count, &toast_resolver,
+                opts_.skip_detoast_columns);
             !st.ok()) {
+          flush_toast();
           return st;
         }
       }
@@ -1175,6 +1279,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
         ++w->rows_in_range;
         w->range_iter->Next();
         if (!w->range_iter->status().ok()) {
+          flush_toast();
           return w->range_iter->status();
         }
         continue;
@@ -1189,20 +1294,36 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
         if (!arena->empty() && st.sql_state() == SqlState::OUT_OF_MEMORY) {
           break;
         }
+        flush_toast();
+        return st;
+      }
+    } else if (batch_decode_single_stage_) {
+      if (!arena->empty() &&
+          arena->bytes.size() + val.size() > mode_a_soft_limit) {
+        break;
+      }
+      if (Status st = arena->Append(val); !st.ok()) {
+        if (!arena->empty() && st.sql_state() == SqlState::OUT_OF_MEMORY) {
+          break;
+        }
+        flush_toast();
         return st;
       }
     } else {
-      if (Status st =
-              DecodeLiveRowToChunk(val, *table_, full_schema_types_,
-                                   projected_col_indices_, dst, row_count);
+      if (Status st = DecodeLiveRowToChunk(
+              val, *table_, full_schema_types_, projected_col_indices_, dst,
+              row_count, &toast_resolver, opts_.skip_detoast_columns);
           !st.ok()) {
+        flush_toast();
         return st;
       }
       if (!extra_stage1_targets_.empty()) {
         if (Status st = DecodeLiveRowColumnsToChunk(
                 val, *table_, full_schema_types_, extra_stage1_targets_,
-                &w->extra_stage1_chunk, row_count);
+                &w->extra_stage1_chunk, row_count, &toast_resolver,
+                opts_.skip_detoast_columns);
             !st.ok()) {
+          flush_toast();
           return st;
         }
       }
@@ -1213,6 +1334,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
         ++w->rows_in_range;
         w->range_iter->Next();
         if (!w->range_iter->status().ok()) {
+          flush_toast();
           return w->range_iter->status();
         }
         continue;
@@ -1223,9 +1345,11 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
     ++w->rows_in_range;
     w->range_iter->Next();
     if (!w->range_iter->status().ok()) {
+      flush_toast();
       return w->range_iter->status();
     }
   }
+  flush_toast();
 
   // Chunk-boundary dynamic work-stealing split check.
   if (w->range_active && w->range_iter != nullptr && w->range_iter->Valid() &&
@@ -1236,7 +1360,7 @@ Result<RowStoreScanSession::FetchedBatch> RowStoreScanSession::FetchModeABatch(
   }
 
   return FetchedBatch{row_count, rejected_inline,
-                      /*early_already_decoded=*/true,
+                      /*early_already_decoded=*/!batch_decode_single_stage_,
                       /*exhausted=*/(row_count == 0)};
 }
 
@@ -1329,21 +1453,25 @@ Result<bool> RowStoreScanSession::ExecuteTwoStageBatch(
     if (!extra_stage1_targets_.empty()) {
       w->extra_stage1_chunk.Reset();
     }
+    std::vector<std::string_view> row_views;
+    row_views.reserve(row_count);
     for (size_t r = 0; r < row_count; ++r) {
-      if (Status st = DecodeLiveRowColumnsToChunk(raw_arena.Row(r), *table_,
-                                                  full_schema_types_,
-                                                  early_targets_, chunk, r);
-          !st.ok()) {
-        return st;
-      }
-      if (!extra_stage1_targets_.empty()) {
-        if (Status st = DecodeLiveRowColumnsToChunk(
-                raw_arena.Row(r), *table_, full_schema_types_,
-                extra_stage1_targets_, &w->extra_stage1_chunk, r);
-            !st.ok()) {
-          return st;
-        }
-      }
+      row_views.push_back(raw_arena.Row(r));
+    }
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    read_opts_);
+    Status st = DecodeLiveRowBatchColumnsToChunk(
+        row_views, *table_, full_schema_types_, early_targets_, chunk,
+        &toast_resolver, opts_.skip_detoast_columns);
+    if (st.ok() && !extra_stage1_targets_.empty()) {
+      st = DecodeLiveRowBatchColumnsToChunk(
+          row_views, *table_, full_schema_types_, extra_stage1_targets_,
+          &w->extra_stage1_chunk, &toast_resolver, opts_.skip_detoast_columns);
+    }
+    w->metrics.toast_fetches += toast_resolver.toast_fetches();
+    w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+    if (!st.ok()) {
+      return st;
     }
   }
 
@@ -1480,14 +1608,22 @@ Result<bool> RowStoreScanSession::ExecuteTwoStageBatch(
 
   w->metrics.filter_rows += final_count;
 
-  // 4. Stage 2: decode deferred late payload columns ONLY for surviving rows.
+  // 4. Stage 2: batch-decode deferred late payload columns ONLY for surviving
+  //    rows so all external TOAST pointers resolve in one `MultiGetBlobs` call.
+  std::vector<std::string_view> survivor_views;
+  survivor_views.reserve(final_count);
   for (size_t i = 0; i < final_count; ++i) {
-    if (Status st = DecodeLiveRowColumnsToChunk(raw_arena.Row(final_raw_idx[i]),
-                                                *table_, full_schema_types_,
-                                                late_targets_, chunk, i);
-        !st.ok()) {
-      return st;
-    }
+    survivor_views.push_back(raw_arena.Row(final_raw_idx[i]));
+  }
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  read_opts_);
+  Status late_st = DecodeLiveRowBatchColumnsToChunk(
+      survivor_views, *table_, full_schema_types_, late_targets_, chunk,
+      &toast_resolver, opts_.skip_detoast_columns);
+  w->metrics.toast_fetches += toast_resolver.toast_fetches();
+  w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+  if (!late_st.ok()) {
+    return late_st;
   }
 
   return true;
@@ -1505,21 +1641,25 @@ Result<bool> RowStoreScanSession::FinishSingleStageChunk(
     if (!extra_stage1_targets_.empty()) {
       w->extra_stage1_chunk.Reset();
     }
+    std::vector<std::string_view> row_views;
+    row_views.reserve(w->raw_arena.size());
     for (size_t i = 0; i < w->raw_arena.size(); ++i) {
-      const std::string_view val = w->raw_arena.Row(i);
-      if (Status st = DecodeLiveRowToChunk(val, *table_, full_schema_types_,
-                                           projected_col_indices_, chunk, i);
-          !st.ok()) {
-        return st;
-      }
-      if (!extra_stage1_targets_.empty()) {
-        if (Status st = DecodeLiveRowColumnsToChunk(
-                val, *table_, full_schema_types_, extra_stage1_targets_,
-                &w->extra_stage1_chunk, i);
-            !st.ok()) {
-          return st;
-        }
-      }
+      row_views.push_back(w->raw_arena.Row(i));
+    }
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    read_opts_);
+    Status dec_st = DecodeLiveRowBatchToChunk(
+        row_views, *table_, full_schema_types_, projected_col_indices_, chunk,
+        &toast_resolver, opts_.skip_detoast_columns);
+    if (dec_st.ok() && !extra_stage1_targets_.empty()) {
+      dec_st = DecodeLiveRowBatchColumnsToChunk(
+          row_views, *table_, full_schema_types_, extra_stage1_targets_,
+          &w->extra_stage1_chunk, &toast_resolver, opts_.skip_detoast_columns);
+    }
+    w->metrics.toast_fetches += toast_resolver.toast_fetches();
+    w->metrics.toast_bytes_read += toast_resolver.toast_bytes();
+    if (!dec_st.ok()) {
+      return dec_st;
     }
   }
 
@@ -1652,6 +1792,8 @@ void RowStoreScanSession::MergeWorkerStatsLocked(
       w.metrics.perf_accum.block_cache_misses;
   closed_metrics_.perf_accum.storage_bytes_read +=
       w.metrics.perf_accum.storage_bytes_read;
+  closed_metrics_.toast_fetches += w.metrics.toast_fetches;
+  closed_metrics_.toast_bytes_read += w.metrics.toast_bytes_read;
 }
 
 }  // namespace rocksql

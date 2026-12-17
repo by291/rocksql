@@ -148,6 +148,19 @@ void PipelineTelemetryTable::AddProfileStats(
   records[idx].storage_bytes_read += storage_bytes_read;
 }
 
+void PipelineTelemetryTable::AddToastStats(const PhysicalPlanNode* node,
+                                           uint64_t toast_fetches,
+                                           uint64_t toast_bytes_read) {
+  if (node == nullptr || (toast_fetches == 0 && toast_bytes_read == 0)) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].toast_fetches += toast_fetches;
+  records[idx].toast_bytes_read += toast_bytes_read;
+}
+
 void PipelineTelemetryTable::AddColumnarStats(
     const PhysicalPlanNode* node, uint64_t row_groups_total,
     uint64_t row_groups_pruned_zonemap, uint64_t row_groups_pruned_rf,

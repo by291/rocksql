@@ -638,6 +638,12 @@ void PublishScanTelemetry(
                                row_metrics->perf_accum.storage_bytes_read);
   }
 
+  if (plan_node != nullptr && row_metrics != nullptr &&
+      (row_metrics->toast_fetches > 0 || row_metrics->toast_bytes_read > 0)) {
+    telemetry->AddToastStats(plan_node, row_metrics->toast_fetches,
+                             row_metrics->toast_bytes_read);
+  }
+
   const bool effective_fallback =
       fell_back_to_row_store || table_tel.fell_back_to_row_store;
   if (plan_node != nullptr && (using_columnar || effective_fallback)) {
@@ -813,7 +819,7 @@ PhysicalSeqScan::PhysicalSeqScan(
     std::unique_ptr<PhysicalExpr> pushed_filter,
     const PhysicalPlanNode* filter_plan_node, bool preserve_order,
     size_t max_batch_rows, std::optional<ScanReadOptions> read_opts_override,
-    StorageFormat scan_format)
+    StorageFormat scan_format, std::vector<uint8_t> skip_detoast_columns)
     : table_(std::move(table)),
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
@@ -826,6 +832,7 @@ PhysicalSeqScan::PhysicalSeqScan(
       preserve_order_(preserve_order),
       max_batch_rows_(max_batch_rows),
       scan_format_(scan_format),
+      skip_detoast_columns_(std::move(skip_detoast_columns)),
       read_opts_(read_opts_override.has_value()
                      ? *read_opts_override
                      : scan_detail::SelectScanReadOptions(
@@ -958,6 +965,7 @@ Result<bool> PhysicalSeqScan::EnsureSessionOpened(size_t batch_cap) {
   row_opts.exec_ctx = exec_ctx_;
   row_opts.residual_filter = residual_filter_.get();
   row_opts.extra_early_output_slots = std::move(rf_early_slots);
+  row_opts.skip_detoast_columns = skip_detoast_columns_;
   row_opts.initial_read_opts = read_opts_;
   row_opts.has_read_opts_override = has_read_opts_override_;
   row_opts.is_parallel_request = false;
@@ -1372,6 +1380,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   row_opts.exec_ctx = exec_ctx_;
   row_opts.residual_filter = global->residual_filter.get();
   row_opts.extra_early_output_slots = std::move(rf_early_slots);
+  row_opts.skip_detoast_columns = skip_detoast_columns_;
   row_opts.initial_read_opts = read_opts_;
   row_opts.has_read_opts_override = has_read_opts_override_;
   row_opts.allow_dynamic_wait = allow_dynamic_wait;

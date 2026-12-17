@@ -39,6 +39,7 @@
 namespace rocksql {
 
 class PhysicalOperator;
+class ToastResolver;
 struct TableCatalogEntry;
 enum class SourceResult;
 
@@ -97,25 +98,54 @@ struct ProjectedColumnTarget {
 // `IndexScan`, and `MultiIndexScan` hot paths. Validates the live row header,
 // transparently handles `table.schema_version` / `schema_history` evolution
 // (materializing frozen `missing_default_value`s for absent columns and
-// skipping dropped columns in O(1)), and writes each projected column directly
-// into `dst->data(out_c)` at row `dst_row`.
+// skipping dropped columns in O(1)), resolves TOAST-encoded cells via
+// `toast_resolver` (skipping detoasting with NULL placeholders for columns
+// marked non-zero in `skip_detoast_columns`), and writes each projected column
+// directly into `dst->data(out_c)` at row `dst_row`.
 [[nodiscard]] Status DecodeLiveRowToChunk(
     std::string_view raw_val, const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
     std::span<const uint32_t> projected_col_indices, DataChunk* dst,
-    size_t dst_row);
+    size_t dst_row, const ToastResolver* toast_resolver = nullptr,
+    std::span<const uint8_t> skip_detoast_columns = {});
 
 // Decodes only the column subset specified by `targets` from `raw_val` into
 // `dst->data(t.out_col_idx)` at row `dst_row`, enabling two-stage late
 // materialization (Stage 1: filter/RF columns only; Stage 2: deferred payload
 // columns for surviving rows only) with full `RowCodec v2` schema-evolution
-// support. Validates the `RowCodec` live row header even when `targets.empty()`
-// (supporting zero-column pure filters such as `WHERE 1 = 0` or `WHERE $1 > 0`).
+// and TOAST detoasting support. Validates the `RowCodec` live row header even
+// when `targets.empty()` (supporting zero-column pure filters such as
+// `WHERE 1 = 0` or `WHERE $1 > 0`).
 [[nodiscard]] Status DecodeLiveRowColumnsToChunk(
     std::string_view raw_val, const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
     std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
-    size_t dst_row);
+    size_t dst_row, const ToastResolver* toast_resolver = nullptr,
+    std::span<const uint8_t> skip_detoast_columns = {});
+
+// Batch-decodes `raw_rows` into `dst` starting at `dst_row_offset` for the
+// projected column subset `targets`. Pass 1 decodes all inline and
+// `INLINE_COMPRESSED` cells immediately while collecting `EXTERNAL_POINTER`
+// references; Pass 2 resolves every external pointer in a single batched
+// `toast_resolver->MultiGetBlobs(...)` call and records toast telemetry.
+[[nodiscard]] Status DecodeLiveRowBatchColumnsToChunk(
+    std::span<const std::string_view> raw_rows, const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema,
+    std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
+    const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns = {},
+    size_t dst_row_offset = 0);
+
+// Convenience batch decoder writing `projected_col_indices[c]` into
+// `dst->data(c)` for every row in `raw_rows`, issuing at most one batched
+// `MultiGetBlobs` call across all external TOAST pointers in the batch.
+[[nodiscard]] Status DecodeLiveRowBatchToChunk(
+    std::span<const std::string_view> raw_rows, const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema,
+    std::span<const uint32_t> projected_col_indices, DataChunk* dst,
+    const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns = {},
+    size_t dst_row_offset = 0);
 
 // Computes a deterministic owned-memory byte estimate for `chunk` across all
 // columns: fixed slot buffers, validity masks, variable-length `TEXT`/`BYTEA`/

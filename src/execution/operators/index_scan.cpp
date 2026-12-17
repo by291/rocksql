@@ -49,7 +49,8 @@ PhysicalIndexScan::PhysicalIndexScan(
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node, size_t max_batch_rows,
-    bool preserve_order, std::optional<ScanReadOptions> read_opts_override)
+    bool preserve_order, std::optional<ScanReadOptions> read_opts_override,
+    std::vector<uint8_t> skip_detoast_columns)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
@@ -72,7 +73,8 @@ PhysicalIndexScan::PhysicalIndexScan(
                                spec_.ranges.size() >=
                                    static_cast<size_t>(
                                        scan_detail::kColdScanCacheBypassRows))),
-      has_read_opts_override_(read_opts_override.has_value()) {
+      has_read_opts_override_(read_opts_override.has_value()),
+      skip_detoast_columns_(std::move(skip_detoast_columns)) {
   if (table_ == nullptr) {
     return;
   }
@@ -154,7 +156,9 @@ void PhysicalIndexScan::Close() noexcept {
   active_rfs_.clear();
   rf_resolved_ = false;
   rf_always_false_ = false;
-  FlushIndexScanProfile(telemetry_, plan_node_, &perf_accum_);
+  FlushIndexScanProfile(telemetry_, plan_node_, &perf_accum_,
+                        /*local_rf_filtered_rows=*/nullptr, &toast_fetches_,
+                        &toast_bytes_read_);
 }
 
 bool PhysicalIndexScan::IsSinglePointLookupSpec() const noexcept {
@@ -337,23 +341,28 @@ Status PhysicalIndexScan::BatchPointLookup(
           ? kOlapScanReadOptions
           : read_opts_;
 
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  eff_read_opts);
   const IndexDecodeContext decode_ctx{
       table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
       spec_.is_covering,  projected_col_indices_,
       full_schema_types_, pk_types_,
       idx_types_,         &idx_is_desc_,
       covering_slots_,    txn_,
-      eff_read_opts,
+      eff_read_opts,      &toast_resolver,
+      skip_detoast_columns_,
   };
 
   std::vector<uint32_t> unique_to_inner;
   size_t inner_row_count = 0;
-  if (Status st = ExecuteMultiKeyPointBatch(
-          decode_ctx, unique_views, out_inner_chunk, &inner_row_count,
-          &batch_pk_keys_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
-          &unique_to_inner, &keys_res_, &point_keys_);
-      !st.ok()) {
-    return st;
+  Status batch_st = ExecuteMultiKeyPointBatch(
+      decode_ctx, unique_views, out_inner_chunk, &inner_row_count,
+      &batch_pk_keys_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
+      &unique_to_inner, &keys_res_, &point_keys_);
+  toast_fetches_ += toast_resolver.toast_fetches();
+  toast_bytes_read_ += toast_resolver.toast_bytes();
+  if (!batch_st.ok()) {
+    return batch_st;
   }
 
   out_inner_chunk->SetCardinality(inner_row_count);
@@ -569,6 +578,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     // `key_views` / `MultiGet` result vectors or key sorting.
     if (slice_len == 1) {
       const std::string_view lk = point_keys_[slice_start];
+      TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                      eff_read_opts);
 
       if (!spec_.index.has_value()) {
         auto row_res = txn_->Get(lk, eff_read_opts);
@@ -576,10 +587,13 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
           return row_res.status();
         }
         if (row_res.value().has_value()) {
-          if (Status st = DecodeLiveRowToChunk(
-                  *row_res.value(), *table_, full_schema_types_,
-                  projected_col_indices_, chunk, row_count);
-              !st.ok()) {
+          Status st = DecodeLiveRowToChunk(
+              *row_res.value(), *table_, full_schema_types_,
+              projected_col_indices_, chunk, row_count, &toast_resolver,
+              skip_detoast_columns_);
+          toast_fetches_ += toast_resolver.toast_fetches();
+          toast_bytes_read_ += toast_resolver.toast_bytes();
+          if (!st.ok()) {
             return st;
           }
           ++row_count;
@@ -631,10 +645,13 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
             "row");
       }
 
-      if (Status st = DecodeLiveRowToChunk(
-              *base_res.value(), *table_, full_schema_types_,
-              projected_col_indices_, chunk, row_count);
-          !st.ok()) {
+      Status st = DecodeLiveRowToChunk(
+          *base_res.value(), *table_, full_schema_types_,
+          projected_col_indices_, chunk, row_count, &toast_resolver,
+          skip_detoast_columns_);
+      toast_fetches_ += toast_resolver.toast_fetches();
+      toast_bytes_read_ += toast_resolver.toast_bytes();
+      if (!st.ok()) {
         return st;
       }
       ++row_count;
@@ -647,20 +664,25 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       key_views.emplace_back(point_keys_[slice_start + i]);
     }
 
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    eff_read_opts);
     const IndexDecodeContext decode_ctx{
         table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
         spec_.is_covering,  projected_col_indices_,
         full_schema_types_, pk_types_,
         idx_types_,         &idx_is_desc_,
         covering_slots_,    txn_,
-        eff_read_opts,
+        eff_read_opts,      &toast_resolver,
+        skip_detoast_columns_,
     };
-    if (Status st = ExecuteMultiKeyPointBatch(
-            decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
-            telemetry_ != nullptr ? &perf_accum_ : nullptr,
-            /*out_key_to_output_row=*/nullptr, &keys_res_, &point_keys_);
-        !st.ok()) {
-      return st;
+    Status batch_st = ExecuteMultiKeyPointBatch(
+        decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
+        telemetry_ != nullptr ? &perf_accum_ : nullptr,
+        /*out_key_to_output_row=*/nullptr, &keys_res_, &point_keys_);
+    toast_fetches_ += toast_resolver.toast_fetches();
+    toast_bytes_read_ += toast_resolver.toast_bytes();
+    if (!batch_st.ok()) {
+      return batch_st;
     }
   }
 
@@ -742,13 +764,16 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
 
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  read_opts_);
   const IndexDecodeContext decode_ctx{
       table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
       spec_.is_covering,  projected_col_indices_,
       full_schema_types_, pk_types_,
       idx_types_,         &idx_is_desc_,
       covering_slots_,    txn_,
-      read_opts_,
+      read_opts_,         &toast_resolver,
+      skip_detoast_columns_,
   };
 
   uint64_t batch_rf_filtered = 0;
@@ -795,6 +820,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook, on_cancelled,
       &keys_res_, &point_keys_, &budget_last_clock_ns_, &budget_chunk_counter_);
 
+  toast_fetches_ += toast_resolver.toast_fetches();
+  toast_bytes_read_ += toast_resolver.toast_bytes();
   if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);
   }

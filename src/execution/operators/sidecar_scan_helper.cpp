@@ -238,6 +238,8 @@ Status VerifyAndFetchBaseRows(
   live_indices.reserve(payloads.size());
   decoded_rows.reserve(payloads.size());
 
+  TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                  kOltpScanReadOptions);
   for (size_t i = 0; i < payloads.size(); ++i) {
     if (!payloads[i].has_value()) {
       if (mvcc_filtered_out != nullptr) {
@@ -246,8 +248,8 @@ Status VerifyAndFetchBaseRows(
       continue;
     }
 
-    auto row_res =
-        DecodeTableRow(table, *payloads[i], full_schema_types, decode_cols);
+    auto row_res = DecodeTableRow(table, *payloads[i], full_schema_types,
+                                  decode_cols, &toast_resolver);
     if (!row_res.ok()) {
       return row_res.status();
     }

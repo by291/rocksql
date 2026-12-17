@@ -34,6 +34,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
@@ -427,7 +428,8 @@ PhysicalGinIndexScan::PhysicalGinIndexScan(
     std::vector<uint32_t> fetch_col_indices,
     std::unique_ptr<PhysicalExpr> residual_filter, const Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node)
+    const PhysicalPlanNode* plan_node,
+    std::vector<uint8_t> skip_detoast_columns)
     : table_(std::move(table)),
       index_(std::move(index)),
       gin_expr_(std::move(gin_expr)),
@@ -437,7 +439,8 @@ PhysicalGinIndexScan::PhysicalGinIndexScan(
       txn_(txn),
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
-      plan_node_(plan_node) {
+      plan_node_(plan_node),
+      skip_detoast_columns_(std::move(skip_detoast_columns)) {
   if (table_ != nullptr) {
     full_schema_types_.reserve(table_->columns.size());
     for (const ColumnDef& col : table_->columns) {
@@ -471,6 +474,9 @@ void PhysicalGinIndexScan::FlushTelemetry() noexcept {
     telemetry_->AddGinIndexStats(plan_node_, gin_seeks_, gin_postings_,
                                  gin_candidates_, gin_recheck_filtered_,
                                  fallback_exact_);
+    if (toast_fetches_ > 0 || toast_bytes_read_ > 0) {
+      telemetry_->AddToastStats(plan_node_, toast_fetches_, toast_bytes_read_);
+    }
   }
 }
 
@@ -701,16 +707,21 @@ Status PhysicalGinIndexScan::FilterAndProjectBatch(
     eval_batch_chunk_.Reset();
   }
 
-  for (size_t r = 0; r < n; ++r) {
-    auto dec_res = DecodeTableRow(*table_, live_payloads[r], full_schema_types_,
-                                  fetch_col_indices_);
-    if (!dec_res.ok()) {
-      return dec_res.status();
-    }
-    const std::vector<Value>& vals = dec_res.value();
-    for (size_t c = 0; c < fetch_col_indices_.size(); ++c) {
-      eval_batch_chunk_.data(fetch_col_indices_[c]).SetValue(r, vals[c]);
-    }
+  std::vector<ProjectedColumnTarget> fetch_targets;
+  fetch_targets.reserve(fetch_col_indices_.size());
+  for (uint32_t col_idx : fetch_col_indices_) {
+    fetch_targets.push_back(ProjectedColumnTarget{col_idx, col_idx});
+  }
+
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  kOltpScanReadOptions);
+  Status dec_st = DecodeLiveRowBatchColumnsToChunk(
+      live_payloads, *table_, full_schema_types_, fetch_targets,
+      &eval_batch_chunk_, &toast_resolver, skip_detoast_columns_);
+  toast_fetches_ += toast_resolver.toast_fetches();
+  toast_bytes_read_ += toast_resolver.toast_bytes();
+  if (!dec_st.ok()) {
+    return dec_st;
   }
   eval_batch_chunk_.SetCardinality(n);
 

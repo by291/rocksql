@@ -146,7 +146,8 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
     std::unique_ptr<PhysicalExpr> fallback_predicate, const Transaction* txn,
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node)
+    const PhysicalPlanNode* plan_node,
+    std::vector<uint8_t> skip_detoast_columns)
     : tracker_(MakeOperatorPool(
           exec_ctx,
           (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
@@ -165,7 +166,8 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
       telemetry_(telemetry),
       plan_node_(plan_node),
       read_opts_(scan_detail::SelectScanReadOptions(
-          plan_node, /*is_parallel=*/false, /*null_plan_is_cold=*/true)) {
+          plan_node, /*is_parallel=*/false, /*null_plan_is_cold=*/true)),
+      skip_detoast_columns_(std::move(skip_detoast_columns)) {
   if (fallback_predicate_ != nullptr) {
     fallback_exec_.AddExpression(*fallback_predicate_);
   }
@@ -255,6 +257,13 @@ void PhysicalMultiIndexScan::Close() noexcept {
         perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
         perf_accum_.storage_bytes_read);
     perf_accum_.Reset();
+  }
+
+  if (telemetry_ != nullptr && plan_node_ != nullptr &&
+      (toast_fetches_ > 0 || toast_bytes_read_ > 0)) {
+    telemetry_->AddToastStats(plan_node_, toast_fetches_, toast_bytes_read_);
+    toast_fetches_ = 0;
+    toast_bytes_read_ = 0;
   }
 }
 
@@ -819,14 +828,12 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
     Status iter_err = Status::Ok();
     {
       ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+      TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                      kOlapScanReadOptions);
+      std::vector<std::string> batch_raw;
+      batch_raw.reserve(64u);
       while (raw_rows < kStandardVectorSize && fallback_iter_->Valid()) {
-        if (Status st = DecodeLiveRowToChunk(
-                fallback_iter_->Value(), *table_, full_schema_types_,
-                full_col_indices_, &fallback_scratch_, raw_rows);
-            !st.ok()) {
-          iter_err = std::move(st);
-          break;
-        }
+        batch_raw.emplace_back(fallback_iter_->Value());
         ++raw_rows;
         fallback_iter_->Next();
         if (!fallback_iter_->status().ok()) {
@@ -834,6 +841,18 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
           break;
         }
       }
+      if (iter_err.ok() && !batch_raw.empty()) {
+        std::vector<std::string_view> raw_views;
+        raw_views.reserve(batch_raw.size());
+        for (const std::string& row : batch_raw) {
+          raw_views.emplace_back(row);
+        }
+        iter_err = DecodeLiveRowBatchToChunk(
+            raw_views, *table_, full_schema_types_, full_col_indices_,
+            &fallback_scratch_, &toast_resolver, skip_detoast_columns_);
+      }
+      toast_fetches_ += toast_resolver.toast_fetches();
+      toast_bytes_read_ += toast_resolver.toast_bytes();
     }
     if (!iter_err.ok()) {
       Close();
@@ -965,6 +984,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
       }
       const auto& rows = rows_res.value();
 
+      std::vector<std::string_view> raw_views;
+      raw_views.reserve(batch_len);
       for (size_t i = 0; i < batch_len; ++i) {
         if (!rows[i].has_value()) {
           return Status::Error(
@@ -972,12 +993,18 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
               "PhysicalMultiIndexScan: index entry references missing table "
               "row");
         }
-        if (Status st =
-                DecodeLiveRowToChunk(*rows[i], *table_, full_schema_types_,
-                                     projected_col_indices_, chunk, i);
-            !st.ok()) {
-          return st;
-        }
+        raw_views.emplace_back(*rows[i]);
+      }
+
+      TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                      kOlapScanReadOptions);
+      Status dec_st = DecodeLiveRowBatchToChunk(
+          raw_views, *table_, full_schema_types_, projected_col_indices_, chunk,
+          &toast_resolver, skip_detoast_columns_);
+      toast_fetches_ += toast_resolver.toast_fetches();
+      toast_bytes_read_ += toast_resolver.toast_bytes();
+      if (!dec_st.ok()) {
+        return dec_st;
       }
     }
     chunk->SetCardinality(batch_len);
@@ -1218,6 +1245,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
       }
       const auto& rows = rows_res.value();
 
+      std::vector<std::string_view> raw_views;
+      raw_views.reserve(batch_len);
       for (size_t i = 0; i < batch_len; ++i) {
         if (!rows[i].has_value()) {
           Close();
@@ -1226,14 +1255,26 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
               "PhysicalMultiIndexScan: index entry references missing table "
               "row");
         }
+        raw_views.emplace_back(*rows[i]);
+      }
 
-        if (Status st =
-                DecodeLiveRowToChunk(*rows[i], *table_, full_schema_types_,
-                                     projected_col_indices_, chunk, i);
-            !st.ok()) {
-          Close();
-          return st;
-        }
+      const ScanReadOptions toast_opts =
+          (read_opts_.fill_cache &&
+           (exec_ctx_ == nullptr || !exec_ctx_->IsWorkloadDemoted()) &&
+           merged_pk_keys_.size() <
+               static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+              ? read_opts_
+              : kOlapScanReadOptions;
+      TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                      toast_opts);
+      Status dec_st = DecodeLiveRowBatchToChunk(
+          raw_views, *table_, full_schema_types_, projected_col_indices_, chunk,
+          &toast_resolver, skip_detoast_columns_);
+      toast_fetches_ += toast_resolver.toast_fetches();
+      toast_bytes_read_ += toast_resolver.toast_bytes();
+      if (!dec_st.ok()) {
+        Close();
+        return dec_st;
       }
     }
 

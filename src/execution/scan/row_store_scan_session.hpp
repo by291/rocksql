@@ -57,6 +57,10 @@ struct RowStoreScanOptions {
   // Additional projected output slots referenced by composite Runtime Filters
   // so two-stage late materialization decodes them in Stage 1.
   std::vector<uint32_t> extra_early_output_slots;
+  // Optional per-table-column skip-detoast mask (`size() == table->columns.size()`)
+  // used on `UPDATE` target scans so unmodified external TOAST columns perform
+  // zero `cf_blob` reads.
+  std::vector<uint8_t> skip_detoast_columns;
 
   ScanReadOptions initial_read_opts = kOltpScanReadOptions;
   bool has_read_opts_override = false;
@@ -77,6 +81,8 @@ struct RowStoreSessionMetrics {
   uint64_t filter_rows = 0;
   double filter_ms = 0.0;
   RocksPerfAccum perf_accum;
+  uint64_t toast_fetches = 0;
+  uint64_t toast_bytes_read = 0;
 };
 
 // RocksDB transactional row-store implementation of `TableScanSession`.
@@ -352,6 +358,7 @@ class RowStoreScanSession final : public TableScanSession {
   std::vector<BoundPushedPred> bound_pushed_preds_;
   bool use_two_stage_ = false;
   bool use_inline_pushed_filter_ = false;
+  bool batch_decode_single_stage_ = false;
 
   // Serial iterator (opened lazily on first serial `NextChunk` or in `Open`).
   std::unique_ptr<TxnIterator> serial_iter_;

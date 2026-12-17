@@ -39,6 +39,10 @@ struct PostLockCheckResult {
   PostLockCheckAction action = PostLockCheckAction::KEEP_ORIGINAL;
   uint64_t commit_ts = 0;
   std::vector<Value> fresh_row;
+  // Raw `cf_data` encoded bytes of the refreshed row (populated strictly when
+  // `action == REFRESHED`) so `PhysicalUpdate` / `PhysicalDelete` can extract
+  // or preserve external TOAST pointers without an extra `cf_data` read.
+  std::string fresh_raw_row;
 };
 
 struct EncodedIndexRecord {

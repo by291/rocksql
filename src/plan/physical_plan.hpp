@@ -70,6 +70,8 @@ struct OperatorTelemetry {
   uint64_t block_cache_hits = 0;    // RocksDB PerfContext block_cache_hit_count
   uint64_t block_cache_misses = 0;  // RocksDB PerfContext block_read_count
   uint64_t storage_bytes_read = 0;  // Logical KV bytes (get + multiget + iter)
+  uint64_t toast_fetches = 0;       // External cf_blob values fetched
+  uint64_t toast_bytes_read = 0;    // Stored cf_blob payload bytes read
 
   // Native PAX columnar scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
   uint64_t row_groups_total = 0;
@@ -245,6 +247,12 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
   // by `PhysicalOptimizer` when a small bounded `LIMIT`/`OFFSET` (`<= 16`)
   // sits directly over an unfiltered `SeqScan` with no `rf_probes`.
   size_t max_batch_rows = 0;
+  // Optional per-table-column mask (`size() == table->columns.size()`) stamped
+  // by `PhysicalDmlLowering` on `UPDATE` target scans: when
+  // `skip_detoast_columns[c] != 0`, toasted cells in column `c` are skipped
+  // with zero `cf_blob` I/O because `PhysicalUpdate` preserves their raw bytes
+  // directly from `old_raw_row`.
+  std::vector<uint8_t> skip_detoast_columns;
 
   PhysicalSeqScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                       std::vector<uint32_t> col_indices,
@@ -287,6 +295,9 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
   // `MergeJoin`, `Window`, or `Index-Only MIN/MAX`) relies on this scan's
   // native key order, disabling unordered multi-worker parallelization.
   bool preserve_order = false;
+  // Optional per-table-column skip-detoast mask for zero-amplification
+  // `UPDATE` target scans (see `PhysicalSeqScanNode::skip_detoast_columns`).
+  std::vector<uint8_t> skip_detoast_columns;
 
   PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                         PhysicalIndexScanSpec scan_spec,
@@ -312,6 +323,9 @@ struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
   // (NOT `projected_col_indices`), used strictly on `work_mem` fallback.
   std::unique_ptr<PhysicalExpr> fallback_predicate;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
+  // Optional per-table-column skip-detoast mask for zero-amplification
+  // `UPDATE` target scans (see `PhysicalSeqScanNode::skip_detoast_columns`).
+  std::vector<uint8_t> skip_detoast_columns;
 
   PhysicalMultiIndexScanNode(
       std::shared_ptr<const TableCatalogEntry> tbl, MultiIndexCombineOp op,
@@ -562,6 +576,9 @@ struct PhysicalGinIndexScanNode : PhysicalPlanNode {
   double estimated_gin_selectivity = 0.05;
   double indexed_frac = 1.0;
   uint32_t estimated_term_count = 1;
+  // Optional per-table-column skip-detoast mask for zero-amplification
+  // `UPDATE` target scans (see `PhysicalSeqScanNode::skip_detoast_columns`).
+  std::vector<uint8_t> skip_detoast_columns;
 
   PhysicalGinIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                            IndexCatalogEntry idx, GinScanExpr expr,

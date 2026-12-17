@@ -174,6 +174,8 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
   pk_vals.reserve(table.pk_col_indices.size());
   DataChunk reusable_chunk;
 
+  TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                  kOlapScanReadOptions);
   for (; iter->Valid(); iter->Next()) {
     if (activity != nullptr && (++rows_scanned & 0xFFu) == 0) {
       if (Status cancel_st = activity->CheckCancelled(); !cancel_st.ok()) {
@@ -182,8 +184,8 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
       }
     }
 
-    auto decoded =
-        DecodeTableRow(table, iter->Value(), full_schema, all_col_indices);
+    auto decoded = DecodeTableRow(table, iter->Value(), full_schema,
+                                  all_col_indices, &toast_resolver);
     if (!decoded.ok()) {
       backfill_st = decoded.status();
       break;

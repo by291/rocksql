@@ -27,6 +27,7 @@
 #include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 
@@ -377,25 +378,70 @@ namespace {
                        "RowCodec: unknown column TypeId");
 }
 
+[[nodiscard]] bool ShouldSkipDetoast(
+    uint32_t table_col_idx, std::span<const uint8_t> skip_detoast_columns) {
+  return table_col_idx < skip_detoast_columns.size() &&
+         skip_detoast_columns[table_col_idx] != 0;
+}
+
+[[nodiscard]] Status DecodeMaybeToastedCellToVector(
+    Vector* vec, size_t dst_row, const LogicalType& col_type, bool is_null,
+    bool is_toasted, std::string_view cell, uint32_t table_col_idx,
+    const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns) {
+  if (is_null) {
+    vec->SetNull(dst_row);
+    return Status::Ok();
+  }
+
+  if (!is_toasted) {
+    return DecodeRowCellToVector(vec, dst_row, col_type, /*is_null=*/false,
+                                 cell);
+  }
+
+  if (ShouldSkipDetoast(table_col_idx, skip_detoast_columns)) {
+    vec->SetNull(dst_row);
+    return Status::Ok();
+  }
+
+  auto resolved = ToastCodec::ResolveCellBytes(cell, toast_resolver);
+  if (!resolved.ok()) {
+    return resolved.status();
+  }
+  return DecodeRowCellToVector(vec, dst_row, col_type, /*is_null=*/false,
+                               resolved.value());
+}
+
+struct PendingExternalToast {
+  size_t dst_row = 0;
+  uint32_t out_col_idx = 0;
+  LogicalType col_type;
+  ExternalToastPointer ptr;
+  std::string blob_key;
+};
+
 }  // namespace
 
 Status DecodeLiveRowToChunk(std::string_view raw_val,
                             const TableCatalogEntry& table,
                             std::span<const LogicalType> full_schema,
                             std::span<const uint32_t> projected_col_indices,
-                            DataChunk* dst, size_t dst_row) {
+                            DataChunk* dst, size_t dst_row,
+                            const ToastResolver* toast_resolver,
+                            std::span<const uint8_t> skip_detoast_columns) {
   if (dst == nullptr || dst->column_count() != projected_col_indices.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "DecodeLiveRowToChunk: null chunk or column count mismatch");
   }
 
-  return ForEachTableRowCell(
+  return ForEachTableRowCellEx(
       table, raw_val, full_schema, projected_col_indices,
       [&](size_t out_c, const LogicalType& col_type, bool is_null,
-          std::string_view cell) -> Status {
-        return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
-                                     is_null, cell);
+          std::string_view cell, bool is_toasted) -> Status {
+        return DecodeMaybeToastedCellToVector(
+            &dst->data(out_c), dst_row, col_type, is_null, is_toasted, cell,
+            projected_col_indices[out_c], toast_resolver, skip_detoast_columns);
       },
       [&](size_t out_c, const Value& default_val) -> Status {
         dst->data(out_c).SetValue(dst_row, default_val);
@@ -407,7 +453,8 @@ Status DecodeLiveRowColumnsToChunk(
     std::string_view raw_val, const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
     std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
-    size_t dst_row) {
+    size_t dst_row, const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns) {
   if (dst == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DecodeLiveRowColumnsToChunk: null chunk");
@@ -424,7 +471,7 @@ Status DecodeLiveRowColumnsToChunk(
   }
 
   // Avoid heap allocation on the common path (`<= 64` columns per stage) while
-  // still delegating to `ForEachTableRowCell` so row headers and schema
+  // still delegating to `ForEachTableRowCellEx` so row headers and schema
   // versions are always validated even when `targets.empty()`.
   constexpr size_t kStackCap = 64;
   uint32_t stack_cols[kStackCap];
@@ -444,17 +491,238 @@ Status DecodeLiveRowColumnsToChunk(
     table_cols = heap_cols;
   }
 
-  return ForEachTableRowCell(
+  return ForEachTableRowCellEx(
       table, raw_val, full_schema, table_cols,
       [&](size_t pos, const LogicalType& col_type, bool is_null,
-          std::string_view cell) -> Status {
-        return DecodeRowCellToVector(&dst->data(targets[pos].out_col_idx),
-                                     dst_row, col_type, is_null, cell);
+          std::string_view cell, bool is_toasted) -> Status {
+        return DecodeMaybeToastedCellToVector(
+            &dst->data(targets[pos].out_col_idx), dst_row, col_type, is_null,
+            is_toasted, cell, targets[pos].table_col_idx, toast_resolver,
+            skip_detoast_columns);
       },
       [&](size_t pos, const Value& default_val) -> Status {
         dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
         return Status::Ok();
       });
+}
+
+Status DecodeLiveRowBatchColumnsToChunk(
+    std::span<const std::string_view> raw_rows, const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema,
+    std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
+    const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns, size_t dst_row_offset) {
+  if (dst == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DecodeLiveRowBatchColumnsToChunk: null chunk");
+  }
+  if (raw_rows.empty()) {
+    return Status::Ok();
+  }
+
+  const size_t dst_cols = dst->column_count();
+  for (const ProjectedColumnTarget& t : targets) {
+    if (t.out_col_idx >= dst_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "DecodeLiveRowBatchColumnsToChunk: target out_col_idx out of bounds");
+    }
+  }
+
+  constexpr size_t kStackCap = 64;
+  uint32_t stack_cols[kStackCap];
+  std::vector<uint32_t> heap_cols;
+  std::span<const uint32_t> table_cols;
+
+  if (targets.size() <= kStackCap) {
+    for (size_t i = 0; i < targets.size(); ++i) {
+      stack_cols[i] = targets[i].table_col_idx;
+    }
+    table_cols = std::span<const uint32_t>(stack_cols, targets.size());
+  } else {
+    heap_cols.resize(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+      heap_cols[i] = targets[i].table_col_idx;
+    }
+    table_cols = heap_cols;
+  }
+
+  std::vector<PendingExternalToast> pending_ext;
+
+  // Pass 1: decode inline and `INLINE_COMPRESSED` cells immediately; collect
+  // external `cf_blob` pointers across the entire batch for one `MultiGetBlobs`.
+  for (size_t i = 0; i < raw_rows.size(); ++i) {
+    const size_t dst_row = dst_row_offset + i;
+    Status st = ForEachTableRowCellEx(
+        table, raw_rows[i], full_schema, table_cols,
+        [&](size_t pos, const LogicalType& col_type, bool is_null,
+            std::string_view cell, bool is_toasted) -> Status {
+          const uint32_t out_c = targets[pos].out_col_idx;
+          if (is_null) {
+            dst->data(out_c).SetNull(dst_row);
+            return Status::Ok();
+          }
+
+          if (!is_toasted) {
+            return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
+                                         /*is_null=*/false, cell);
+          }
+
+          if (ShouldSkipDetoast(targets[pos].table_col_idx,
+                                skip_detoast_columns)) {
+            dst->data(out_c).SetNull(dst_row);
+            return Status::Ok();
+          }
+
+          if (cell.empty()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "DecodeLiveRowBatchColumnsToChunk: empty TOAST cell");
+          }
+
+          const uint8_t tag = static_cast<uint8_t>(cell[0]);
+          if (tag == static_cast<uint8_t>(ToastCellTag::INLINE_COMPRESSED)) {
+            auto decompressed = ToastCodec::ResolveInlineCompressed(cell);
+            if (!decompressed.ok()) {
+              return decompressed.status();
+            }
+            return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
+                                         /*is_null=*/false,
+                                         decompressed.value());
+          }
+
+          if (tag == static_cast<uint8_t>(ToastCellTag::EXTERNAL_POINTER)) {
+            auto ptr_res = ExternalToastPointer::Decode(cell);
+            if (!ptr_res.ok()) {
+              return ptr_res.status();
+            }
+            PendingExternalToast pending;
+            pending.dst_row = dst_row;
+            pending.out_col_idx = out_c;
+            pending.col_type = col_type;
+            pending.ptr = ptr_res.value();
+            pending.blob_key = pending.ptr.BlobKey();
+            pending_ext.push_back(std::move(pending));
+            return Status::Ok();
+          }
+
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "DecodeLiveRowBatchColumnsToChunk: unknown TOAST cell tag 0x{:02x}",
+              tag);
+        },
+        [&](size_t pos, const Value& default_val) -> Status {
+          dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
+          return Status::Ok();
+        });
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  if (pending_ext.empty()) {
+    return Status::Ok();
+  }
+
+  if (toast_resolver == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DecodeLiveRowBatchColumnsToChunk: external TOAST pointer requires "
+        "non-null ToastResolver");
+  }
+
+  // Pass 2: fetch every external blob in the batch via a single batched
+  // `MultiGetBlobs` call, decompress/validate, and populate destination slots.
+  std::vector<std::string_view> blob_keys;
+  blob_keys.reserve(pending_ext.size());
+  for (const PendingExternalToast& item : pending_ext) {
+    blob_keys.push_back(item.blob_key);
+  }
+
+  auto blobs_res = toast_resolver->MultiGetBlobs(blob_keys);
+  if (!blobs_res.ok()) {
+    return blobs_res.status();
+  }
+
+  const auto& blobs = blobs_res.value();
+  if (blobs.size() != pending_ext.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DecodeLiveRowBatchColumnsToChunk: MultiGetBlobs size mismatch");
+  }
+
+  uint64_t total_stored_bytes = 0;
+  for (size_t i = 0; i < pending_ext.size(); ++i) {
+    const PendingExternalToast& item = pending_ext[i];
+    if (!blobs[i].has_value()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "DecodeLiveRowBatchColumnsToChunk: missing cf_blob entry for "
+          "storage_id={} col_id={} blob_id={}",
+          item.ptr.storage_id, item.ptr.col_id, item.ptr.blob_id);
+    }
+
+    const std::string& stored = *blobs[i];
+    total_stored_bytes += stored.size();
+
+    auto decoded = ToastCodec::ResolveExternalBlob(item.ptr, stored);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+
+    Status st = DecodeRowCellToVector(&dst->data(item.out_col_idx),
+                                      item.dst_row, item.col_type,
+                                      /*is_null=*/false, decoded.value());
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  toast_resolver->RecordToastFetch(pending_ext.size(), total_stored_bytes);
+  return Status::Ok();
+}
+
+Status DecodeLiveRowBatchToChunk(
+    std::span<const std::string_view> raw_rows, const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema,
+    std::span<const uint32_t> projected_col_indices, DataChunk* dst,
+    const ToastResolver* toast_resolver,
+    std::span<const uint8_t> skip_detoast_columns, size_t dst_row_offset) {
+  if (dst == nullptr || dst->column_count() != projected_col_indices.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DecodeLiveRowBatchToChunk: null chunk or column count mismatch");
+  }
+
+  constexpr size_t kStackCap = 64;
+  ProjectedColumnTarget stack_targets[kStackCap];
+  std::vector<ProjectedColumnTarget> heap_targets;
+  std::span<const ProjectedColumnTarget> targets;
+
+  if (projected_col_indices.size() <= kStackCap) {
+    for (size_t c = 0; c < projected_col_indices.size(); ++c) {
+      stack_targets[c] = ProjectedColumnTarget{
+          .table_col_idx = projected_col_indices[c],
+          .out_col_idx = static_cast<uint32_t>(c),
+      };
+    }
+    targets =
+        std::span<const ProjectedColumnTarget>(stack_targets,
+                                               projected_col_indices.size());
+  } else {
+    heap_targets.reserve(projected_col_indices.size());
+    for (size_t c = 0; c < projected_col_indices.size(); ++c) {
+      heap_targets.push_back(ProjectedColumnTarget{
+          .table_col_idx = projected_col_indices[c],
+          .out_col_idx = static_cast<uint32_t>(c),
+      });
+    }
+    targets = heap_targets;
+  }
+
+  return DecodeLiveRowBatchColumnsToChunk(raw_rows, table, full_schema, targets,
+                                          dst, toast_resolver,
+                                          skip_detoast_columns, dst_row_offset);
 }
 
 namespace {

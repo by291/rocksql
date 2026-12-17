@@ -753,9 +753,11 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
       return false;
     }
 
+    TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                    kOltpScanReadOptions);
     auto dec_res =
         DecodeTableRow(*plan.table, *row_res.value(), plan.full_table_types,
-                       plan.needed_col_indices);
+                       plan.needed_col_indices, &toast_resolver);
     if (!dec_res.ok()) {
       return dec_res.status();
     }
@@ -820,9 +822,11 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
             "table row");
       }
 
+      TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                      kOltpScanReadOptions);
       auto dec_res =
           DecodeTableRow(*plan.table, *base_res.value(), plan.full_table_types,
-                         plan.needed_col_indices);
+                         plan.needed_col_indices, &toast_resolver);
       if (!dec_res.ok()) {
         return dec_res.status();
       }

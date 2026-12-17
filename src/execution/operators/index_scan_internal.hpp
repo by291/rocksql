@@ -43,6 +43,8 @@ struct IndexDecodeContext {
   std::span<const PhysicalIndexScan::CoveringSlot> covering_slots;
   const Transaction* txn = nullptr;
   ScanReadOptions read_opts = kOltpScanReadOptions;
+  const ToastResolver* toast_resolver = nullptr;
+  std::span<const uint8_t> skip_detoast_columns;
 };
 
 // Only track `point_keys_` + `batch_pk_keys_` when combined capacity exceeds
@@ -59,12 +61,14 @@ inline constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
     std::span<const PhysicalIndexScan::CoveringSlot> covering_slots,
     DataChunk* chunk, size_t dst_row);
 
-// Shared profile & RF telemetry flush used by both `PhysicalIndexScan::Close()`
-// and `IndexScanWorkerSource::Close()`.
+// Shared profile, toast & RF telemetry flush used by both
+// `PhysicalIndexScan::Close()` and `IndexScanWorkerSource::Close()`.
 void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
                            const PhysicalPlanNode* plan_node,
                            RocksPerfAccum* perf_accum,
-                           uint64_t* local_rf_filtered_rows = nullptr) noexcept;
+                           uint64_t* local_rf_filtered_rows = nullptr,
+                           uint64_t* toast_fetches = nullptr,
+                           uint64_t* toast_bytes_read = nullptr) noexcept;
 
 [[nodiscard]] uint64_t EstimateKeyVecBytes(
     const std::vector<std::string>& keys) noexcept;
@@ -286,6 +290,8 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       }
       const auto& base_rows = base_res.value();
 
+      std::vector<std::string_view> raw_views;
+      raw_views.reserve(base_rows.size());
       for (size_t r = 0; r < base_rows.size(); ++r) {
         if (!base_rows[r].has_value()) {
           return Status::Error(
@@ -293,17 +299,41 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
               "PhysicalIndexScan: secondary index entry references missing "
               "table row");
         }
-        if (Status st = DecodeLiveRowToChunk(
-                *base_rows[r], *ctx.table, ctx.full_schema_types,
-                ctx.projected_col_indices, chunk, r);
-            !st.ok()) {
-          return st;
-        }
+        raw_views.emplace_back(*base_rows[r]);
+      }
+
+      if (Status st = DecodeLiveRowBatchToChunk(
+              raw_views, *ctx.table, ctx.full_schema_types,
+              ctx.projected_col_indices, chunk, ctx.toast_resolver,
+              ctx.skip_detoast_columns);
+          !st.ok()) {
+        return st;
       }
       chunk->SetCardinality(base_rows.size());
     } else {
       // Primary Key and covering secondary index range scans decode directly
-      // from `TxnIterator` with zero extra base-table lookups.
+      // from `TxnIterator` with zero extra base-table lookups. When scanning a
+      // clustered PK table with unskipped projected TOAST columns, buffer the
+      // compact raw rows first so external blobs resolve in one `MultiGetBlobs`.
+      bool batch_pk_toast = false;
+      if (ctx.index == nullptr && ctx.table != nullptr &&
+          ctx.table->HasToastEligibleColumn()) {
+        for (uint32_t col_idx : ctx.projected_col_indices) {
+          if (col_idx < ctx.table->columns.size() &&
+              IsToastEligibleType(ctx.table->columns[col_idx].type.id) &&
+              !(col_idx < ctx.skip_detoast_columns.size() &&
+                ctx.skip_detoast_columns[col_idx] != 0)) {
+            batch_pk_toast = true;
+            break;
+          }
+        }
+      }
+
+      std::vector<std::string> pk_raw_rows;
+      if (batch_pk_toast) {
+        pk_raw_rows.reserve(std::min<size_t>(batch_cap, 64u));
+      }
+
       size_t row_count = 0;
       while (row_count < batch_cap) {
         if ((row_count % kRangeCancelStride) == 0 && row_count > 0 &&
@@ -324,11 +354,16 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
         }
 
         if (ctx.index == nullptr) {
-          if (Status st = DecodeLiveRowToChunk(
-                  it->Value(), *ctx.table, ctx.full_schema_types,
-                  ctx.projected_col_indices, chunk, row_count);
-              !st.ok()) {
-            return st;
+          if (batch_pk_toast) {
+            pk_raw_rows.emplace_back(it->Value());
+          } else {
+            if (Status st = DecodeLiveRowToChunk(
+                    it->Value(), *ctx.table, ctx.full_schema_types,
+                    ctx.projected_col_indices, chunk, row_count,
+                    ctx.toast_resolver, ctx.skip_detoast_columns);
+                !st.ok()) {
+              return st;
+            }
           }
           ++row_count;
         } else if (ctx.projected_col_indices.empty()) {
@@ -357,6 +392,22 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       if (row_count == 0) {
         return SourceResult::FINISHED;
       }
+
+      if (batch_pk_toast) {
+        std::vector<std::string_view> raw_views;
+        raw_views.reserve(pk_raw_rows.size());
+        for (const std::string& row : pk_raw_rows) {
+          raw_views.emplace_back(row);
+        }
+        if (Status st = DecodeLiveRowBatchToChunk(
+                raw_views, *ctx.table, ctx.full_schema_types,
+                ctx.projected_col_indices, chunk, ctx.toast_resolver,
+                ctx.skip_detoast_columns);
+            !st.ok()) {
+          return st;
+        }
+      }
+
       chunk->SetCardinality(row_count);
     }
 
