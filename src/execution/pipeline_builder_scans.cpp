@@ -24,6 +24,7 @@
 #include "execution/operators/gin_index_scan.hpp"
 #include "execution/operators/json_table_operator.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/operators/spatial_index_scan.hpp"
 #include "execution/operators/trigram_index_scan.hpp"
 #include "execution/operators/vector_index_scan.hpp"
 #include "execution/tuple_utils.hpp"
@@ -239,9 +240,38 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       return out;
     }
 
-    case PhysicalPlanKind::SPATIAL_INDEX_SCAN:
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "PhysicalSpatialIndexScan not yet wired");
+    case PhysicalPlanKind::SPATIAL_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalSpatialIndexScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      std::vector<std::vector<SpatialPredicateAtom>> cloned_dnf;
+      cloned_dnf.reserve(scan.predicate_dnf.size());
+      for (const auto& branch : scan.predicate_dnf) {
+        std::vector<SpatialPredicateAtom> cloned_branch;
+        cloned_branch.reserve(branch.size());
+        for (const SpatialPredicateAtom& atom : branch) {
+          cloned_branch.push_back(atom.Clone());
+        }
+        cloned_dnf.push_back(std::move(cloned_branch));
+      }
+      std::vector<SpatialPredicateAtom> cloned_window_atoms;
+      cloned_window_atoms.reserve(scan.knn_window_atoms.size());
+      for (const SpatialPredicateAtom& atom : scan.knn_window_atoms) {
+        cloned_window_atoms.push_back(atom.Clone());
+      }
+      out.source = std::make_unique<PhysicalSpatialIndexScan>(
+          scan.table, scan.index, scan.indexed_col_idx, scan.mode,
+          std::move(cloned_dnf), scan.index_path_exact_bbox_only,
+          scan.knn_metric,
+          scan.knn_query_expr ? scan.knn_query_expr->Clone() : nullptr,
+          std::move(cloned_window_atoms), scan.limit, scan.offset,
+          scan.emit_distance_col, scan.col_is_not_null,
+          scan.filter_excludes_empty, scan.projected_col_indices,
+          scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
+          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
 
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);

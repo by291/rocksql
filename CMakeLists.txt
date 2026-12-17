@@ -427,6 +427,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/gin_index_scan.cpp
   src/execution/operators/json_table.cpp
   src/execution/operators/sidecar_scan_helper.cpp
+  src/execution/operators/spatial_index_scan.cpp
   src/execution/operators/trigram_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp
   src/execution/operators/update.cpp
@@ -731,6 +732,7 @@ if(BUILD_TESTING)
     tests/unit/graph_csr_test.cpp
     tests/unit/graph_algorithms_test.cpp
     tests/unit/spatial_index_test.cpp
+    tests/unit/spatial_index_scan_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE
