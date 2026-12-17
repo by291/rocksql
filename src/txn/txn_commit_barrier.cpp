@@ -314,20 +314,25 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
     key_batch.erase(std::unique(key_batch.begin(), key_batch.end()),
                     key_batch.end());
 
+    // Partition UDT keys (`cf_data`/`cf_index`/`cf_meta`) from non-UDT
+    // `cf_blob` (`0x04`) keys:
+    //   - UDT keys are restored to their pre-crash `pending_ts - 1` state.
+    //   - `cf_blob` keys: if `cf_sys["blob_gc:<pending_ts><blob_key>"]` exists,
+    //     the crashed txn tried to retire an existing live blob -> delete the
+    //     marker so the live blob stays intact; otherwise the crashed txn wrote
+    //     a brand-new uncommitted blob -> delete that orphan from `cf_blob`.
     lookup_views.clear();
     lookup_views.reserve(key_batch.size());
+    std::vector<std::string_view> blob_keys;
     for (const std::string& k : key_batch) {
-      lookup_views.emplace_back(k);
+      if (KeyCodec::IsBlobKey(k)) {
+        blob_keys.emplace_back(k);
+      } else {
+        lookup_views.emplace_back(k);
+      }
     }
 
-    if (Status mg_st = engine_->MultiGetAtTimestamp(
-            lookup_views, pending_ts - 1, &prev_vals,
-            /*commit_ts_out=*/nullptr, &prev_found, kOlapScanReadOptions);
-        !mg_st.ok()) {
-      return mg_st;
-    }
-
-    for (size_t i = 0; i < key_batch.size(); ++i) {
+    auto maybe_flush_restore_batch = [&]() -> Status {
       if (restore_batch.Count() > 0 &&
           restore_batch.ApproximateDataSize() >= chunk_limit_bytes) {
         Status hook_st = InvokeRecoveryChunkHook(recovery_chunk_idx);
@@ -340,11 +345,42 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
         ++recovery_chunk_idx;
         restore_batch.Clear();
       }
+      return Status::Ok();
+    };
 
-      if (prev_found[i] && prev_vals[i].has_value()) {
-        restore_batch.PutUdt(key_batch[i], restore_ts, *prev_vals[i]);
+    if (!lookup_views.empty()) {
+      if (Status mg_st = engine_->MultiGetAtTimestamp(
+              lookup_views, pending_ts - 1, &prev_vals,
+              /*commit_ts_out=*/nullptr, &prev_found, kOlapScanReadOptions);
+          !mg_st.ok()) {
+        return mg_st;
+      }
+
+      for (size_t i = 0; i < lookup_views.size(); ++i) {
+        if (Status fl_st = maybe_flush_restore_batch(); !fl_st.ok()) {
+          return fl_st;
+        }
+        if (prev_found[i] && prev_vals[i].has_value()) {
+          restore_batch.PutUdt(lookup_views[i], restore_ts, *prev_vals[i]);
+        } else {
+          restore_batch.DeleteUdt(lookup_views[i], restore_ts);
+        }
+      }
+    }
+
+    for (std::string_view bk : blob_keys) {
+      if (Status fl_st = maybe_flush_restore_batch(); !fl_st.ok()) {
+        return fl_st;
+      }
+      const std::string gc_key = RocksEngine::EncodeBlobGcKey(pending_ts, bk);
+      auto gc_exists = engine_->GetSys(gc_key);
+      if (!gc_exists.ok()) {
+        return gc_exists.status();
+      }
+      if (gc_exists.value().has_value()) {
+        restore_batch.DeleteSys(gc_key);
       } else {
-        restore_batch.DeleteUdt(key_batch[i], restore_ts);
+        restore_batch.DeleteBlobImmediate(bk);
       }
     }
 

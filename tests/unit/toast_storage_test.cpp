@@ -510,8 +510,24 @@ TEST(ToastStorageTest, RocksEngineCfBlobUdtMultiGetAndAppendFrom) {
   ASSERT_TRUE(g2_old.value().has_value());
   EXPECT_EQ(*g2_old.value(), payload2);
 
-  // Snapshot at ts=250 sees k2 tombstoned while k1 and k3 remain visible.
-  // Verify unsorted + duplicate MultiGet preserves 1:1 positional order.
+  // While `safe_gc_ts == 150 < 200`, MVCC-deferred GC keeps `k2` intact for
+  // older snapshots; advancing `safe_gc_ts` to 200 physically deletes `k2`.
+  EXPECT_FALSE(engine->HasReclaimableRetiredBlobs(150));
+  auto r_none = engine->ReclaimRetiredBlobs(150);
+  ASSERT_TRUE(r_none.ok());
+  EXPECT_EQ(r_none.value(), 0u);
+  auto g2_still = engine->GetBlobAtTimestamp(k2, 150);
+  ASSERT_TRUE(g2_still.ok());
+  ASSERT_TRUE(g2_still.value().has_value());
+  EXPECT_EQ(*g2_still.value(), payload2);
+
+  EXPECT_TRUE(engine->HasReclaimableRetiredBlobs(200));
+  auto r_one = engine->ReclaimRetiredBlobs(200);
+  ASSERT_TRUE(r_one.ok());
+  EXPECT_EQ(r_one.value(), 1u);
+
+  // After MVCC reclamation at ts=200, k2 is physically gone while k1 and k3
+  // remain visible. Verify unsorted + duplicate MultiGet preserves 1:1 order.
   const std::vector<std::string_view> query_keys = {k3, k1, k2, k1};
   auto mg_res = engine->MultiGetBlobsAtTimestamp(query_keys, 250);
   ASSERT_TRUE(mg_res.ok()) << mg_res.status().message();
@@ -525,11 +541,11 @@ TEST(ToastStorageTest, RocksEngineCfBlobUdtMultiGetAndAppendFrom) {
   EXPECT_EQ(*mg_res.value()[3], payload1);
 
   // `SnapshotToastResolver` delegates cleanly.
-  SnapshotToastResolver resolver(engine.get(), 150);
-  auto snap_g2 = resolver.GetBlob(k2);
-  ASSERT_TRUE(snap_g2.ok());
-  ASSERT_TRUE(snap_g2.value().has_value());
-  EXPECT_EQ(*snap_g2.value(), payload2);
+  SnapshotToastResolver resolver(engine.get(), 250);
+  auto snap_g1 = resolver.GetBlob(k1);
+  ASSERT_TRUE(snap_g1.ok());
+  ASSERT_TRUE(snap_g1.value().has_value());
+  EXPECT_EQ(*snap_g1.value(), payload1);
 }
 
 TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
@@ -631,8 +647,8 @@ TEST(ToastStorageTest, PreStage5DatabaseAutoCreatesCfBlobAndHarmonizesTsLow) {
     ASSERT_TRUE(db->Close().ok());
   }
 
-  // Reopen with Stage 5 `RocksEngine::Open` -> auto-creates `cf_blob` and
-  // harmonizes `cf_blob`'s `full_history_ts_low` up to 500.
+  // Reopen with Stage 5 `RocksEngine::Open` -> auto-creates non-UDT `cf_blob`
+  // while preserving `full_history_ts_low == 500` across the 3 UDT CFs.
   RocksEngineOptions opts;
   opts.sync_wal = false;
   auto engine_res = RocksEngine::Open(tmp.dir, opts);
@@ -640,10 +656,18 @@ TEST(ToastStorageTest, PreStage5DatabaseAutoCreatesCfBlobAndHarmonizesTsLow) {
   auto engine = std::move(engine_res).value();
 
   EXPECT_EQ(engine->FullHistoryTsLow(), 500u);
-  auto blob_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
-      engine.get(), RocksEngine::kCfBlobName);
-  ASSERT_TRUE(blob_low.ok());
-  EXPECT_EQ(blob_low.value(), 500u);
+  ASSERT_NE(RocksEngineTestAccess::CfBlob(engine.get()), nullptr);
+
+  // Verify the newly auto-created `cf_blob` accepts reads & writes immediately.
+  const std::string bk = KeyCodec::EncodeBlobKey(1, 2, 1);
+  const std::string payload = MakeIncompressibleBytes(8192, 42);
+  StorageWriteBatch wb = engine->NewWriteBatch();
+  wb.PutUdt(bk, 501, payload);
+  ASSERT_TRUE(engine->WriteBatch(&wb, /*sync_wal=*/false).ok());
+  auto got = engine->GetBlobAtTimestamp(bk, 501);
+  ASSERT_TRUE(got.ok());
+  ASSERT_TRUE(got.value().has_value());
+  EXPECT_EQ(*got.value(), payload);
 }
 
 TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
@@ -656,16 +680,26 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
   ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
   auto engine = std::move(engine_res).value();
 
-  // Write 1.5 MiB of incompressible blobs across 30 keys -> flushed to multiple
-  // `.blob` files on disk.
-  std::vector<std::string> keys;
-  keys.reserve(30);
+  // Write 1.5 MiB of incompressible blobs across 30 keys (15 in col 2 to be
+  // deleted, 15 in col 3 that MUST survive compaction bit-for-bit!).
+  std::vector<std::string> dead_keys;
+  std::vector<std::string> live_keys;
+  std::vector<std::string> live_payloads;
+  dead_keys.reserve(15);
+  live_keys.reserve(15);
+  live_payloads.reserve(15);
   {
     StorageWriteBatch batch = engine->NewWriteBatch();
-    for (uint64_t i = 1; i <= 30; ++i) {
-      std::string k = KeyCodec::EncodeBlobKey(9, 2, i);
-      batch.PutUdt(k, 10, MakeIncompressibleBytes(50u * 1024u, 1000 + i));
-      keys.push_back(std::move(k));
+    for (uint64_t i = 1; i <= 15; ++i) {
+      std::string dk = KeyCodec::EncodeBlobKey(9, 2, i);
+      batch.PutUdt(dk, 10, MakeIncompressibleBytes(50u * 1024u, 1000 + i));
+      dead_keys.push_back(std::move(dk));
+
+      std::string lk = KeyCodec::EncodeBlobKey(9, 3, 100 + i);
+      std::string lp = MakeIncompressibleBytes(50u * 1024u, 2000 + i);
+      batch.PutUdt(lk, 10, lp);
+      live_keys.push_back(std::move(lk));
+      live_payloads.push_back(std::move(lp));
     }
     ASSERT_TRUE(engine->WriteBatch(&batch, /*sync_wal=*/false).ok());
   }
@@ -678,8 +712,8 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
   const size_t blob_files_before = CountBlobFiles(tmp.dir);
   EXPECT_GT(blob_files_before, 0u);
 
-  // Tombstone all blobs via DeleteRangeUdt at ts=20, flush, advance ts_low to
-  // 30, and run `CompactData` (which sets kForce BlobDB GC).
+  // Tombstone col 2 blobs via DeleteRangeUdt at ts=20, advance ts_low to 30,
+  // and run `CompactData` (which forces BlobDB GC).
   {
     const std::string col_pref = KeyCodec::EncodeBlobColumnPrefix(9, 2);
     const std::string col_end = KeyCodec::PrefixUpperBound(col_pref);
@@ -691,12 +725,36 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
   ASSERT_TRUE(engine->AdvanceFullHistoryTsLow(30).ok());
   ASSERT_TRUE(engine->CompactData().ok());
 
-  EXPECT_EQ(CountBlobFiles(tmp.dir), 0u);
+  // Confirm deleted col 2 blobs are physically gone while EVERY surviving col 3
+  // blob reads back cleanly bit-for-bit after `AdvanceFullHistoryTsLow` +
+  // forced BlobDB compaction (regression guard against UDT+BlobDB key mismatch).
+  auto dead_check = engine->GetBlobAtTimestamp(dead_keys[0], 30);
+  ASSERT_TRUE(dead_check.ok());
+  EXPECT_FALSE(dead_check.value().has_value());
 
-  // Confirm blobs are physically gone at ts=30.
-  auto check = engine->GetBlobAtTimestamp(keys[0], 30);
-  ASSERT_TRUE(check.ok());
-  EXPECT_FALSE(check.value().has_value());
+  std::vector<std::string_view> live_views(live_keys.begin(), live_keys.end());
+  auto live_mg = engine->MultiGetBlobsAtTimestamp(live_views, 30);
+  ASSERT_TRUE(live_mg.ok()) << live_mg.status().message();
+  ASSERT_EQ(live_mg.value().size(), live_keys.size());
+  for (size_t i = 0; i < live_keys.size(); ++i) {
+    ASSERT_TRUE(live_mg.value()[i].has_value()) << "Missing live blob #" << i;
+    EXPECT_EQ(*live_mg.value()[i], live_payloads[i]);
+  }
+
+  // Now delete the surviving col 3 blobs via point `DeleteUdt` (MVCC deferred),
+  // reclaim via `ReclaimRetiredBlobs(40)`, compact, and verify 0 `.blob` files.
+  {
+    StorageWriteBatch del_live = engine->NewWriteBatch();
+    for (const std::string& lk : live_keys) {
+      del_live.DeleteUdt(lk, 35);
+    }
+    ASSERT_TRUE(engine->WriteBatch(&del_live, /*sync_wal=*/false).ok());
+  }
+  auto reclaimed = engine->ReclaimRetiredBlobs(40);
+  ASSERT_TRUE(reclaimed.ok());
+  EXPECT_EQ(reclaimed.value(), live_keys.size());
+  ASSERT_TRUE(engine->CompactData().ok());
+  EXPECT_EQ(CountBlobFiles(tmp.dir), 0u);
 }
 
 // =============================================================================
@@ -784,22 +842,45 @@ TEST(ToastStorageTest, TxnBlobRyowStatementVisibilitySavepointAndMvcc) {
 
   auto reader_new = txn_mgr.Begin(IsolationLevel::REPEATABLE_READ);
 
-  // Old snapshot still sees blob_k1 and not blob_k2.
-  const std::vector<std::string_view> both_keys = {blob_k1, blob_k2};
-  TxnToastResolver old_res(reader_old.get());
-  auto old_mg = old_res.MultiGetBlobs(both_keys);
-  ASSERT_TRUE(old_mg.ok());
-  ASSERT_TRUE(old_mg.value()[0].has_value());
-  EXPECT_EQ(*old_mg.value()[0], val1);
-  EXPECT_FALSE(old_mg.value()[1].has_value());
+  // While `reader_old` pins `OldestActiveReadTs()`, MVCC-deferred GC MUST keep
+  // `blob_k1` intact so `reader_old` still reads `row_k1 == "r1"` + `val1`.
+  auto gc_pinned = engine->ReclaimRetiredBlobs(txn_mgr.OldestActiveReadTs());
+  ASSERT_TRUE(gc_pinned.ok());
+  EXPECT_EQ(gc_pinned.value(), 0u);
 
-  // New snapshot sees blob_k1 deleted and blob_k2 present.
+  auto old_row_res = reader_old->Get(row_k1);
+  ASSERT_TRUE(old_row_res.ok() && old_row_res.value().has_value());
+  EXPECT_EQ(*old_row_res.value(), "r1");
+
+  TxnToastResolver old_res(reader_old.get());
+  auto old_b1 = old_res.GetBlob(blob_k1);
+  ASSERT_TRUE(old_b1.ok() && old_b1.value().has_value());
+  EXPECT_EQ(*old_b1.value(), val1);
+
+  // New snapshot sees `row_k1 == "r2"` and resolves `blob_k2` cleanly.
+  auto new_row_res = reader_new->Get(row_k1);
+  ASSERT_TRUE(new_row_res.ok() && new_row_res.value().has_value());
+  EXPECT_EQ(*new_row_res.value(), "r2");
+
   TxnToastResolver new_res(reader_new.get());
-  auto new_mg = new_res.MultiGetBlobs(both_keys);
-  ASSERT_TRUE(new_mg.ok());
-  EXPECT_FALSE(new_mg.value()[0].has_value());
-  ASSERT_TRUE(new_mg.value()[1].has_value());
-  EXPECT_EQ(*new_mg.value()[1], val2);
+  auto new_b2 = new_res.GetBlob(blob_k2);
+  ASSERT_TRUE(new_b2.ok() && new_b2.value().has_value());
+  EXPECT_EQ(*new_b2.value(), val2);
+
+  // Once `reader_old` finishes, `ReclaimRetiredBlobs(OldestActiveReadTs())`
+  // physically deletes `blob_k1` while keeping `blob_k2` live.
+  ASSERT_TRUE(txn_mgr.Commit(reader_old.get()).ok());
+  auto gc_after = engine->ReclaimRetiredBlobs(txn_mgr.OldestActiveReadTs());
+  ASSERT_TRUE(gc_after.ok());
+  EXPECT_EQ(gc_after.value(), 1u);
+
+  const std::vector<std::string_view> both_keys = {blob_k1, blob_k2};
+  auto after_mg = new_res.MultiGetBlobs(both_keys);
+  ASSERT_TRUE(after_mg.ok());
+  EXPECT_FALSE(after_mg.value()[0].has_value());
+  ASSERT_TRUE(after_mg.value()[1].has_value());
+  EXPECT_EQ(*after_mg.value()[1], val2);
+  ASSERT_TRUE(txn_mgr.Commit(reader_new.get()).ok());
 }
 
 TEST(ToastStorageTest, TxnDdlJournalDropsBlobTableAndColumnWithSavepoints) {

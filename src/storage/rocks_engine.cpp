@@ -416,9 +416,6 @@ Status RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow(
   } else if (cf_name == RocksEngine::kCfMetaName) {
     cf = engine->impl_->cf_meta;
     tracked_cf_low = &engine->meta_ts_low_;
-  } else if (cf_name == RocksEngine::kCfBlobName) {
-    cf = engine->impl_->cf_blob;
-    tracked_cf_low = &engine->blob_ts_low_;
   } else {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -460,8 +457,6 @@ Result<uint64_t> RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
     cf = engine->impl_->cf_index;
   } else if (cf_name == RocksEngine::kCfMetaName) {
     cf = engine->impl_->cf_meta;
-  } else if (cf_name == RocksEngine::kCfBlobName) {
-    cf = engine->impl_->cf_blob;
   } else {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -494,8 +489,7 @@ RocksEngine::RocksEngine(std::string data_dir, std::unique_ptr<Impl> impl,
       last_ts_low_(initial_ts_low),
       data_ts_low_(initial_ts_low),
       index_ts_low_(initial_ts_low),
-      meta_ts_low_(initial_ts_low),
-      blob_ts_low_(initial_ts_low) {}
+      meta_ts_low_(initial_ts_low) {}
 
 RocksEngine::~RocksEngine() = default;
 
@@ -725,15 +719,21 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   configure_active_table_factory(&cf_index_options, kCfIndexBlockSizeBytes, 14);
 
   // `cf_blob` (out-of-line TOAST values, `0x04` prefix, Integrated BlobDB):
-  //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
+  //   - Standard non-UDT `BytewiseComparator()`: every `blob_id` is globally
+  //     unique and immutable (never overwritten), and MVCC snapshot retention
+  //     for replaced/deleted blobs is enforced atomically via `cf_sys`
+  //     `"blob_gc:<retire_ts_BE><blob_key>"` deferral reclaimed strictly after
+  //     `retire_ts <= safe_gc_ts`. Keeping `cf_blob` non-UDT guarantees full
+  //     compatibility with RocksDB Integrated BlobDB (where UDT bottommost
+  //     timestamp-zeroing on `IncreaseFullHistoryTsLow` otherwise triggers
+  //     `Key mismatch when reading blob` against immutable `.blob` records).
   //   - 9-byte fixed prefix extractor (`[0x04][storage_id:4B][col_id:4B]`) +
   //     10-bit Whole-Key Full Bloom Filter + 4 KiB index SST blocks (all-level
   //     LZ4 for compact BlobDB pointer SSTs).
   //   - RocksDB Integrated BlobDB (`enable_blob_files = true`,
   //     `min_blob_size = 1024`, `blob_compression_type = kNoCompression` so
   //     per-table `ToastCodec` LZ4/ZSTD never double-compresses,
-  //     `blob_cache = nullptr` to keep hot `cf_data` blocks in shared LRU,
-  //     `enable_blob_direct_write = false` as required by UDT).
+  //     `blob_cache = nullptr` to keep hot `cf_data` blocks in shared LRU).
   const uint64_t eff_blob_file_size =
       (opts.blob_file_size_bytes == 0)
           ? kDefaultBlobFileSizeBytes
@@ -741,8 +741,6 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
                        kMaxBlobFileSizeBytes);
 
   rocksdb::ColumnFamilyOptions cf_blob_options;
-  cf_blob_options.comparator = rocksdb::BytewiseComparatorWithU64Ts();
-  cf_blob_options.persist_user_defined_timestamps = true;
   cf_blob_options.num_levels = 7;
   cf_blob_options.compression = rocksdb::kLZ4Compression;
   cf_blob_options.bottommost_compression = rocksdb::kLZ4Compression;
@@ -804,27 +802,22 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   rocksdb::ColumnFamilyHandle* cf_sys = handles[4];
   rocksdb::ColumnFamilyHandle* cf_blob = handles[5];
 
-  // Recover MANIFEST-persisted `full_history_ts_low` across all four UDT
-  // column families (`cf_data`, `cf_index`, `cf_meta`, `cf_blob`) and
-  // harmonize any lagging CF (including newly auto-created `cf_blob` on
-  // pre-Stage-5 data directories or after a mid-advancement crash).
+  // Recover MANIFEST-persisted `full_history_ts_low` across all three UDT
+  // column families (`cf_data`, `cf_index`, `cf_meta`) and harmonize any
+  // lagging CF after a mid-advancement crash.
   std::string data_ts_low_buf;
   std::string index_ts_low_buf;
   std::string meta_ts_low_buf;
-  std::string blob_ts_low_buf;
   const rocksdb::Status s_data =
       db->GetFullHistoryTsLow(cf_data, &data_ts_low_buf);
   const rocksdb::Status s_index =
       db->GetFullHistoryTsLow(cf_index, &index_ts_low_buf);
   const rocksdb::Status s_meta =
       db->GetFullHistoryTsLow(cf_meta, &meta_ts_low_buf);
-  const rocksdb::Status s_blob =
-      db->GetFullHistoryTsLow(cf_blob, &blob_ts_low_buf);
-  if (!s_data.ok() || !s_index.ok() || !s_meta.ok() || !s_blob.ok()) {
+  if (!s_data.ok() || !s_index.ok() || !s_meta.ok()) {
     cleanup_handles();
     const rocksdb::Status& first_err =
-        !s_data.ok() ? s_data
-                     : (!s_index.ok() ? s_index : (!s_meta.ok() ? s_meta : s_blob));
+        !s_data.ok() ? s_data : (!s_index.ok() ? s_index : s_meta);
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksEngine::Open: GetFullHistoryTsLow failed: " +
                              first_err.ToString());
@@ -833,9 +826,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   auto data_ts_res = DecodeTsLowBuffer(data_ts_low_buf);
   auto index_ts_res = DecodeTsLowBuffer(index_ts_low_buf);
   auto meta_ts_res = DecodeTsLowBuffer(meta_ts_low_buf);
-  auto blob_ts_res = DecodeTsLowBuffer(blob_ts_low_buf);
-  if (!data_ts_res.ok() || !index_ts_res.ok() || !meta_ts_res.ok() ||
-      !blob_ts_res.ok()) {
+  if (!data_ts_res.ok() || !index_ts_res.ok() || !meta_ts_res.ok()) {
     cleanup_handles();
     if (!data_ts_res.ok()) {
       return data_ts_res.status();
@@ -843,18 +834,14 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     if (!index_ts_res.ok()) {
       return index_ts_res.status();
     }
-    if (!meta_ts_res.ok()) {
-      return meta_ts_res.status();
-    }
-    return blob_ts_res.status();
+    return meta_ts_res.status();
   }
 
   const uint64_t data_ts_low = data_ts_res.value();
   const uint64_t index_ts_low = index_ts_res.value();
   const uint64_t meta_ts_low = meta_ts_res.value();
-  const uint64_t blob_ts_low = blob_ts_res.value();
   const uint64_t recovered_ts_low =
-      std::max({data_ts_low, index_ts_low, meta_ts_low, blob_ts_low});
+      std::max({data_ts_low, index_ts_low, meta_ts_low});
 
   auto harmonize_cf = [&](rocksdb::ColumnFamilyHandle* cf, uint64_t cur_low,
                           const char* cf_name) -> Status {
@@ -886,10 +873,6 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     return st;
   }
   if (Status st = harmonize_cf(cf_meta, meta_ts_low, kCfMetaName); !st.ok()) {
-    cleanup_handles();
-    return st;
-  }
-  if (Status st = harmonize_cf(cf_blob, blob_ts_low, kCfBlobName); !st.ok()) {
     cleanup_handles();
     return st;
   }
@@ -1136,18 +1119,6 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
               s_meta.ToString());
     }
     meta_ts_low_ = ts_low;
-  }
-
-  if (ts_low > blob_ts_low_) {
-    const rocksdb::Status s_blob =
-        impl_->db->IncreaseFullHistoryTsLow(impl_->cf_blob, ts_buf);
-    if (!s_blob.ok()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RocksEngine::AdvanceFullHistoryTsLow(cf_blob) failed: " +
-              s_blob.ToString());
-    }
-    blob_ts_low_ = ts_low;
   }
 
   last_ts_low_.store(ts_low, std::memory_order_release);

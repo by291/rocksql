@@ -117,6 +117,10 @@ class StorageWriteBatch {
   void PutSys(std::string_view key, std::string_view value);
   void DeleteSys(std::string_view key);
 
+  // Buffers an immediate non-UDT Delete directly into `cf_blob` (strictly for
+  // rolling back uncommitted orphan blobs in `RollbackPendingLargeTxn`).
+  void DeleteBlobImmediate(std::string_view blob_key);
+
   // Appends all buffered Put, Delete, and DeleteRange operations from `other`
   // (which must belong to the same `RocksEngine`) into this batch in order.
   // Used by chunked DDL commits to merge pre-staged `cf_meta` and `cf_sys`
@@ -374,6 +378,21 @@ class RocksEngine final : public StorageAccess {
       std::span<const std::string_view> blob_keys, uint64_t read_ts,
       ScanReadOptions scan_opts = kOltpScanReadOptions) const override;
 
+  // Encodes the `cf_sys` MVCC-deferred blob reclamation key
+  // `"blob_gc:" || retire_ts (8B BE) || blob_key (17B)` written atomically
+  // whenever `StorageWriteBatch::DeleteUdt` retires a `0x04` blob key.
+  [[nodiscard]] static std::string EncodeBlobGcKey(uint64_t retire_ts,
+                                                   std::string_view blob_key);
+
+  // Returns true in O(1) iff at least one retired blob marker in `cf_sys` has
+  // `retire_ts <= safe_gc_ts` and is ready for physical deletion from `cf_blob`.
+  [[nodiscard]] bool HasReclaimableRetiredBlobs(uint64_t safe_gc_ts) const;
+
+  // Physically deletes every retired `cf_blob` key whose atomic `cf_sys`
+  // marker has `retire_ts <= safe_gc_ts` (strictly safe because all active
+  // snapshots have `read_ts >= safe_gc_ts` and see newer row versions).
+  [[nodiscard]] Result<size_t> ReclaimRetiredBlobs(uint64_t safe_gc_ts);
+
  private:
   // Batched internal helper populating per-range approximate byte sizes
   // (SST files + MemTables) aligned 1-to-1 with `ranges`.
@@ -406,7 +425,6 @@ class RocksEngine final : public StorageAccess {
   uint64_t data_ts_low_ = 0;
   uint64_t index_ts_low_ = 0;
   uint64_t meta_ts_low_ = 0;
-  uint64_t blob_ts_low_ = 0;
   std::mutex ts_low_mu_;
   std::mutex compact_mu_;
 };

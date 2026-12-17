@@ -1017,11 +1017,14 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // Explicit `VACUUM` (`trigger != "background"`) always runs unconditionally.
   const bool has_reclaimable_drops =
       catalog_->HasReclaimableDeferredDrops(oldest_active_read_ts);
+  const bool has_reclaimable_blobs =
+      engine_->HasReclaimableRetiredBlobs(safe_gc_ts);
   const bool safe_ts_advanced = (safe_gc_ts > last_gc_safe_ts_);
   const bool ddl_changed =
       (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
 
-  if (trigger == "background" && !safe_ts_advanced && !ddl_changed) {
+  if (trigger == "background" && !safe_ts_advanced && !ddl_changed &&
+      !has_reclaimable_blobs) {
     const size_t pending_drops =
         (catalog_ != nullptr) ? catalog_->PendingDeferredDropCount() : 0u;
     const uint64_t ts_lag = (current_global_ts > oldest_active_read_ts)
@@ -1067,6 +1070,21 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   }
   const ReclaimedDropResult& reclaim = drop_reclaim_res.value();
   const size_t reclaimed_drops = reclaim.reclaimed_entries;
+
+  // Physically delete retired `cf_blob` entries (`retire_ts <= safe_gc_ts`)
+  // strictly BEFORE advancing `full_history_ts_low` / compacting so explicit
+  // `VACUUM` forced BlobDB GC reclaims dead `.blob` files in the same sweep.
+  auto blob_reclaim_res = engine_->ReclaimRetiredBlobs(safe_gc_ts);
+  if (!blob_reclaim_res.ok()) {
+    const double fail_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    RSQL_LOG(TXN, WARN, "retired_blob_reclaim_failed", KV("trigger", trigger),
+             KV("safe_gc_ts", safe_gc_ts), KV("elapsed_ms", LogFixed2{fail_ms}),
+             KV("sqlstate", blob_reclaim_res.status().sql_state()),
+             KV("msg", blob_reclaim_res.status().message()));
+    return blob_reclaim_res.status();
+  }
 
   // Capture `ddl_delete_gen` AFTER `ReclaimDeferredDrops()` emits its
   // `DeleteRange` tombstones so this sweep absorbs them without triggering a

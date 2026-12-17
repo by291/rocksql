@@ -53,6 +53,7 @@ struct RocksEngine::Impl {
   static constexpr size_t kBlobPrefixBytes = KeyCodec::kBlobColumnPrefixBytes;
   static constexpr uint64_t kBlobIdLeaseStride = 65536u;
   static constexpr std::string_view kSysBlobIdLeaseKey = "blob_id:next_lease";
+  static constexpr std::string_view kSysBlobGcPrefix = "blob_gc:";
 
   // Declared BEFORE `db` so C++ reverse member destruction destroys `db`
   // before `block_cache`, `write_buffer_manager`, and `statistics`.

@@ -56,6 +56,15 @@ void StorageWriteBatch::PutUdt(std::string_view logical_key, uint64_t ts,
                                std::string_view value) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr);
+  if (KeyCodec::IsBlobKey(logical_key)) {
+    // `cf_blob` is non-UDT (immutable monotonic `blob_id`s); store directly in
+    // the same atomic `WriteBatch` as `cf_data`.
+    impl_->batch.Put(impl_->engine->impl_->cf_blob,
+                     rocksdb::Slice(logical_key.data(), logical_key.size()),
+                     rocksdb::Slice(value.data(), value.size()));
+    return;
+  }
+
   std::string ts_buf;
   rocksdb::EncodeU64Ts(ts, &ts_buf);
   rocksdb::ColumnFamilyHandle* cf =
@@ -68,6 +77,17 @@ void StorageWriteBatch::PutUdt(std::string_view logical_key, uint64_t ts,
 void StorageWriteBatch::DeleteUdt(std::string_view logical_key, uint64_t ts) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr);
+  if (KeyCodec::IsBlobKey(logical_key)) {
+    // Defer physical `cf_blob` deletion until `safe_gc_ts >= ts` via an atomic
+    // `cf_sys` marker in the exact same `WriteBatch` so concurrent MVCC
+    // snapshots with `read_ts < ts` continue reading the immutable blob safely.
+    const std::string gc_key = RocksEngine::EncodeBlobGcKey(ts, logical_key);
+    impl_->batch.Put(impl_->engine->impl_->cf_sys,
+                     rocksdb::Slice(gc_key.data(), gc_key.size()),
+                     rocksdb::Slice());
+    return;
+  }
+
   std::string ts_buf;
   rocksdb::EncodeU64Ts(ts, &ts_buf);
   rocksdb::ColumnFamilyHandle* cf =
@@ -81,6 +101,16 @@ void StorageWriteBatch::DeleteRangeUdt(std::string_view start_key,
                                        std::string_view end_key, uint64_t ts) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr);
+  if (KeyCodec::IsBlobKey(start_key)) {
+    // Callers (`DeferredDropQueue::Reclaim`) only issue `cf_blob` range deletes
+    // after `drop_ts <= oldest_active_read_ts`, when no older snapshot remains.
+    impl_->batch.DeleteRange(
+        impl_->engine->impl_->cf_blob,
+        rocksdb::Slice(start_key.data(), start_key.size()),
+        rocksdb::Slice(end_key.data(), end_key.size()));
+    return;
+  }
+
   std::string ts_buf;
   rocksdb::EncodeU64Ts(ts, &ts_buf);
   rocksdb::ColumnFamilyHandle* cf =
@@ -103,6 +133,14 @@ void StorageWriteBatch::DeleteSys(std::string_view key) {
          impl_->engine->impl_ != nullptr);
   impl_->batch.Delete(impl_->engine->impl_->cf_sys,
                       rocksdb::Slice(key.data(), key.size()));
+}
+
+void StorageWriteBatch::DeleteBlobImmediate(std::string_view blob_key) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  assert(KeyCodec::IsBlobKey(blob_key));
+  impl_->batch.Delete(impl_->engine->impl_->cf_blob,
+                      rocksdb::Slice(blob_key.data(), blob_key.size()));
 }
 
 Status StorageWriteBatch::AppendFrom(const StorageWriteBatch& other) {
@@ -192,7 +230,7 @@ Status StorageWriteBatch::AppendFrom(const StorageWriteBatch& other) {
     [[nodiscard]] bool IsUdtCf(
         const rocksdb::ColumnFamilyHandle* cf) const noexcept {
       return cf == engine_impl_->cf_data || cf == engine_impl_->cf_index ||
-             cf == engine_impl_->cf_meta || cf == engine_impl_->cf_blob;
+             cf == engine_impl_->cf_meta;
     }
 
     const RocksEngine::Impl* engine_impl_;
@@ -413,14 +451,19 @@ class RocksStorageIterator final : public StorageIterator {
 };
 
 // RocksDB-backed concrete implementation of `StorageIterator` for non-UDT
-// column families (`cf_sys` and transitional non-UDT `cf_meta`).
+// column families (`cf_sys` and `cf_blob`).
 class RocksPlainStorageIterator final : public StorageIterator {
  public:
   RocksPlainStorageIterator(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf,
                             std::string_view lower_bound,
-                            std::string_view upper_bound)
+                            std::string_view upper_bound,
+                            bool total_order_seek = false,
+                            ScanReadOptions scan_opts = kOltpScanReadOptions)
       : lower_bound_buf_(lower_bound), upper_bound_buf_(upper_bound) {
     rocksdb::ReadOptions read_opts;
+    read_opts.fill_cache = scan_opts.fill_cache;
+    read_opts.readahead_size = scan_opts.readahead_size;
+    read_opts.total_order_seek = total_order_seek;
     if (!lower_bound_buf_.empty()) {
       lower_bound_slice_ = rocksdb::Slice(lower_bound_buf_);
       read_opts.iterate_lower_bound = &lower_bound_slice_;
@@ -1143,6 +1186,14 @@ std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
     cache_bypass_iterator_calls_.fetch_add(1u, std::memory_order_relaxed);
   }
   rocksdb::ColumnFamilyHandle* cf = impl_->DataCfForKey(cf_key_hint);
+  if (cf == impl_->cf_blob) {
+    // `cf_blob` is a non-UDT Integrated BlobDB column family with a 9-byte
+    // prefix extractor; enable `total_order_seek` so both 5-byte table prefixes
+    // and 9-byte column prefixes iterate cleanly.
+    return std::make_unique<RocksPlainStorageIterator>(
+        impl_->db.get(), cf, start_key, end_key, /*total_order_seek=*/true,
+        scan_opts);
+  }
   return std::make_unique<RocksStorageIterator>(
       impl_->db.get(), cf, impl_->PrefixLenForCf(cf), read_ts, start_key,
       end_key, scan_opts, direction);
@@ -1203,7 +1254,7 @@ Result<uint64_t> RocksEngine::AllocateBlobId() {
 }
 
 Result<std::optional<std::string>> RocksEngine::GetBlobAtTimestamp(
-    std::string_view blob_key, uint64_t read_ts,
+    std::string_view blob_key, uint64_t /*read_ts*/,
     ScanReadOptions scan_opts) const {
   if (!KeyCodec::IsBlobKey(blob_key)) {
     return Status::Error(
@@ -1211,22 +1262,29 @@ Result<std::optional<std::string>> RocksEngine::GetBlobAtTimestamp(
         "RocksEngine::GetBlobAtTimestamp: key does not have 0x04 blob prefix");
   }
 
-  std::string val;
-  auto found_res =
-      GetAtTimestamp(blob_key, read_ts, &val, /*commit_ts_out=*/nullptr,
-                     scan_opts);
-  if (!found_res.ok()) {
-    return found_res.status();
+  rocksdb::ReadOptions ropts;
+  ropts.fill_cache = scan_opts.fill_cache;
+  if (!scan_opts.fill_cache) {
+    cache_bypass_get_calls_.fetch_add(1u, std::memory_order_relaxed);
   }
-  if (!found_res.value()) {
+
+  std::string val;
+  const rocksdb::Status st = impl_->db->Get(
+      ropts, impl_->cf_blob, rocksdb::Slice(blob_key.data(), blob_key.size()),
+      &val);
+  if (st.IsNotFound()) {
     return std::optional<std::string>{std::nullopt};
+  }
+  if (!st.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB GetBlob failed: " + st.ToString());
   }
   return std::optional<std::string>{std::move(val)};
 }
 
 Result<std::vector<std::optional<std::string>>>
 RocksEngine::MultiGetBlobsAtTimestamp(
-    std::span<const std::string_view> blob_keys, uint64_t read_ts,
+    std::span<const std::string_view> blob_keys, uint64_t /*read_ts*/,
     ScanReadOptions scan_opts) const {
   const size_t n = blob_keys.size();
   std::vector<std::optional<std::string>> result(n);
@@ -1256,24 +1314,42 @@ RocksEngine::MultiGetBlobsAtTimestamp(
             });
 
   // Deduplicate sorted keys before invoking native `DB::MultiGet(...,
-  // sorted_input=true)` so repeated references to the same blob issue a single
-  // storage read.
-  std::vector<std::string_view> unique_keys;
-  unique_keys.reserve(n);
+  // sorted_input=true)` on non-UDT `cf_blob` so repeated references to the
+  // same blob issue a single storage read.
+  std::vector<rocksdb::Slice> unique_slices;
+  unique_slices.reserve(n);
   std::vector<size_t> unique_idx_for_sorted(n, 0u);
   for (size_t i = 0; i < n; ++i) {
     if (i == 0 || sorted[i].key != sorted[i - 1].key) {
-      unique_keys.push_back(sorted[i].key);
+      unique_slices.emplace_back(sorted[i].key.data(), sorted[i].key.size());
     }
-    unique_idx_for_sorted[i] = unique_keys.size() - 1u;
+    unique_idx_for_sorted[i] = unique_slices.size() - 1u;
   }
 
-  std::vector<std::optional<std::string>> unique_vals;
-  if (Status st = MultiGetAtTimestamp(unique_keys, read_ts, &unique_vals,
-                                      /*commit_ts_out=*/nullptr,
-                                      /*found_out=*/nullptr, scan_opts);
-      !st.ok()) {
-    return st;
+  const size_t unique_n = unique_slices.size();
+  rocksdb::ReadOptions ropts;
+  ropts.fill_cache = scan_opts.fill_cache;
+  if (!scan_opts.fill_cache) {
+    cache_bypass_multiget_calls_.fetch_add(1u, std::memory_order_relaxed);
+  }
+
+  std::vector<rocksdb::PinnableSlice> pinnable_vals(unique_n);
+  std::vector<rocksdb::Status> statuses(unique_n);
+  impl_->db->MultiGet(ropts, impl_->cf_blob, unique_n, unique_slices.data(),
+                      pinnable_vals.data(), statuses.data(),
+                      /*sorted_input=*/true);
+
+  std::vector<std::optional<std::string>> unique_vals(unique_n);
+  for (size_t u = 0; u < unique_n; ++u) {
+    if (statuses[u].IsNotFound()) {
+      continue;
+    }
+    if (!statuses[u].ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksDB MultiGetBlobs failed: " + statuses[u].ToString());
+    }
+    unique_vals[u].emplace(pinnable_vals[u].data(), pinnable_vals[u].size());
   }
 
   for (size_t i = 0; i < n; ++i) {
@@ -1294,6 +1370,139 @@ RocksEngine::MultiGetBlobsAtTimestamp(
   }
 
   return result;
+}
+
+namespace {
+
+inline void EncodeU64BeBytes(uint64_t v, char* dst) noexcept {
+  for (int i = 7; i >= 0; --i) {
+    dst[i] = static_cast<char>(v & 0xFFu);
+    v >>= 8u;
+  }
+}
+
+inline uint64_t DecodeU64BeBytes(const char* src) noexcept {
+  uint64_t v = 0;
+  for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+    v = (v << 8u) | static_cast<uint8_t>(src[i]);
+  }
+  return v;
+}
+
+}  // namespace
+
+std::string RocksEngine::EncodeBlobGcKey(uint64_t retire_ts,
+                                         std::string_view blob_key) {
+  std::string out;
+  out.reserve(Impl::kSysBlobGcPrefix.size() + sizeof(uint64_t) +
+              blob_key.size());
+  out.append(Impl::kSysBlobGcPrefix);
+  char ts_be[sizeof(uint64_t)];
+  EncodeU64BeBytes(retire_ts, ts_be);
+  out.append(ts_be, sizeof(ts_be));
+  out.append(blob_key.data(), blob_key.size());
+  return out;
+}
+
+bool RocksEngine::HasReclaimableRetiredBlobs(uint64_t safe_gc_ts) const {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_sys == nullptr) {
+    return false;
+  }
+
+  auto it = NewSysPrefixIterator(Impl::kSysBlobGcPrefix);
+  it->Seek(Impl::kSysBlobGcPrefix);
+  if (!it->Valid()) {
+    return false;
+  }
+
+  const std::string_view key = it->Key();
+  if (!key.starts_with(Impl::kSysBlobGcPrefix) ||
+      key.size() < Impl::kSysBlobGcPrefix.size() + sizeof(uint64_t) + 1u) {
+    return false;
+  }
+  const uint64_t retire_ts =
+      DecodeU64BeBytes(key.data() + Impl::kSysBlobGcPrefix.size());
+  return retire_ts <= safe_gc_ts;
+}
+
+Result<size_t> RocksEngine::ReclaimRetiredBlobs(uint64_t safe_gc_ts) {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_sys == nullptr ||
+      impl_->cf_blob == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::ReclaimRetiredBlobs called on uninitialized engine");
+  }
+
+  constexpr size_t kDeleteBatchCap = 4096u;
+  constexpr size_t kPrefixLen = Impl::kSysBlobGcPrefix.size();
+  constexpr size_t kMinKeyLen = kPrefixLen + sizeof(uint64_t) + 1u;
+
+  size_t total_reclaimed = 0;
+  size_t pending_in_batch = 0;
+  rocksdb::WriteBatch batch;
+
+  auto flush_batch = [&]() -> Status {
+    if (pending_in_batch == 0) {
+      return Status::Ok();
+    }
+    rocksdb::WriteOptions wopts;
+    wopts.sync = false;
+    wopts.disableWAL = false;
+    const rocksdb::Status st = impl_->db->Write(wopts, &batch);
+    if (!st.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::ReclaimRetiredBlobs batch write failed: " +
+              st.ToString());
+    }
+    batch.Clear();
+    pending_in_batch = 0;
+    return Status::Ok();
+  };
+
+  auto it = NewSysPrefixIterator(Impl::kSysBlobGcPrefix);
+  for (it->Seek(Impl::kSysBlobGcPrefix); it->Valid(); it->Next()) {
+    const std::string_view gc_key = it->Key();
+    if (!gc_key.starts_with(Impl::kSysBlobGcPrefix)) {
+      break;
+    }
+    if (gc_key.size() < kMinKeyLen) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::ReclaimRetiredBlobs encountered malformed blob_gc key");
+    }
+
+    const uint64_t retire_ts = DecodeU64BeBytes(gc_key.data() + kPrefixLen);
+    if (retire_ts > safe_gc_ts) {
+      // Keys are sorted in ascending big-endian `retire_ts` order, so every
+      // subsequent entry is still pinned by a newer/active MVCC snapshot.
+      break;
+    }
+
+    const std::string_view blob_key =
+        gc_key.substr(kPrefixLen + sizeof(uint64_t));
+    if (KeyCodec::IsBlobKey(blob_key)) {
+      batch.Delete(impl_->cf_blob,
+                   rocksdb::Slice(blob_key.data(), blob_key.size()));
+    }
+    batch.Delete(impl_->cf_sys, rocksdb::Slice(gc_key.data(), gc_key.size()));
+    ++total_reclaimed;
+    ++pending_in_batch;
+
+    if (pending_in_batch >= kDeleteBatchCap) {
+      if (Status st = flush_batch(); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  if (!it->status().ok()) {
+    return it->status();
+  }
+  if (Status st = flush_batch(); !st.ok()) {
+    return st;
+  }
+  return total_reclaimed;
 }
 
 }  // namespace rocksql
