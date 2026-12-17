@@ -4,51 +4,18 @@
 //
 // End-to-end SQL integration, differential fuzzing, fault parity, and HTAP
 // concurrency verification suite for Spatial Stage 2B (`SpatialIndexScan`):
-//   1. `DifferentialFuzzAllPredicatesAndFilteredKnn`:
-//      Multi-shape dataset (Points, LineStrings, Polygons with holes, >16 KB
-//      `TOAST`ed 1,050-vertex polygons, `EMPTY`s, `NULL`s, plus a `GENERATED
-//      ALWAYS AS (ST_Point(lon, lat, 4326)) STORED` `USING rtree` table);
-//      verifies `EXPLAIN` selects `SpatialIndexScan` and executes >= 160
-//      deterministic-seed randomized queries across all 12 predicates,
-//      argument flips, `AND`/`OR` DNF (including disjoint `AND` on wide
-//      polygons/linestrings), Euclidean KNN (`<->` & `ST_Distance`) with
-//      `LIMIT`/`OFFSET`, `WHERE ... ORDER BY ... LIMIT`, `SELECT COUNT(*)
-//      WHERE geom && ...`, and `emit_dist=true` — asserting 100% result parity
-//      between `SET spatial.enable_indexscan = on` and `off`.
-//   2. `AntimeridianAndPolarSphericalLbsParity`:
-//      Global WGS84 `SRID=4326` cities + geometries straddling `±180°`
-//      (Fiji/Tonga/Samoa/Chukotka/Aleutians) and near `±89.5°` poles; verifies
-//      `ST_DWithinSphere` and `ORDER BY ST_DistanceSphere(geom, q) ASC LIMIT k
-//      [OFFSET o]` (with and without `WHERE` filters) choose `SpatialIndexScan`
-//      and match `spatial.enable_indexscan = off` 100%.
-//   3. `StrictFaultParityMixedSridInvalidCoordsNanAndEmptyEquals`:
-//      Identical `22023` errors vs `SeqScan` for spatially disjoint `SRID=3857`
-//      outlier rows, `SRID=3857;POINT EMPTY`, out-of-range coordinates
-//      (`lon=200`), and `NaN` radius (including `SELECT COUNT(*) WHERE geom &&
-//      ...`); no-fault `0`-row parity on empty tables, all-`NULL` columns, and
-//      `ST_DWithinSphere(geom, 'POINT(200 0)', NULL)`; plus `ST_Equals(geom,
-//      'POINT EMPTY')` and `NULLS FIRST` safety parity.
-//   4. `PreparedStatementsGenericPlanCachingAndMvccIndexVisibility`:
-//      Extended Query prepared statements (`$1` geometry, `$2` radius) across
-//      normal / `NULL` / `EMPTY` / out-of-range parameters, Generic Plan
-//      invalidation on `SET spatial.enable_indexscan = off` -> `on`, non-
-//      invalidation on runtime `spatial.*` GUCs, and a `REPEATABLE READ`
-//      snapshot predating `CREATE INDEX ... USING gist` continuing safely
-//      without seeing or poisoning the newer index.
-//   5. `HtapConcurrencyMvccRyowSsiAndTruncateFallback`:
-//      Uncommitted RYOW `INSERT`/`UPDATE`/`DELETE`/`SAVEPOINT` (including
-//      uncommitted mixed-SRID `22023`), `REPEATABLE READ` snapshot isolation
-//      across concurrent updates + `VACUUM` compaction, `SERIALIZABLE`
-//      write-skew `40001` detection via SSI prefix lock, and `REPEATABLE READ`
-//      historical `TRUNCATE TABLE` snapshot fallback.
-//   6. `ExplainAnalyzeBuffersTelemetryAndEvictionTimeoutFallback`:
-//      Verifies `EXPLAIN (ANALYZE, BUFFERS)` `(spatial: rtree_nodes=...
-//      bbox_candidates=... delta_scanned=... mvcc_filtered=...
-//      refine_rejected=...)` and `(storage: ... multiget=...)` on index paths,
-//      plus `fallback=exact` with identical results under tight
-//      `spatial_index_memory_budget_bytes` LRU eviction, `SET
-//      spatial.catchup_timeout_ms = 0`, cold reload recovery, and budget-cap
-//      eviction fallback.
+//   1. Differential fuzzing across all 12 predicates, AND/OR DNF, TOASTed
+//      polygons, EMPTY/NULLs, GENERATED STORED columns (`USING rtree`), and
+//      Euclidean KNN (`<->` / `ST_Distance`).
+//   2. Antimeridian (`±180°`) and polar (`±89.5°`) spherical LBS parity.
+//   3. Strict `22023` fault parity (mixed-SRID, lon=200, NaN), no-fault EMPTY/
+//      NULL parity, `ST_Equals(EMPTY)`, and `NULLS FIRST` / `NULLS LAST` guards.
+//   4. Prepared statements (`$1`/`$2`), Generic Plan adoption/invalidation, and
+//      `REPEATABLE READ` snapshot visibility across `CREATE INDEX`.
+//   5. HTAP concurrency: RYOW/SAVEPOINT, MVCC compaction/VACUUM, SSI `40001`,
+//      `TRUNCATE TABLE` historical fallback, and concurrent OLTP/OLAP workers.
+//   6. `EXPLAIN (ANALYZE, BUFFERS)` telemetry, LRU eviction, timeout, and OOM
+//      budget fallback.
 // =============================================================================
 
 #include <fmt/format.h>
@@ -62,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -257,8 +225,9 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     return res.ok() ? Status::Ok() : res.status();
   }
 
-  std::string ExplainText(Session& sess, std::string_view sql) {
-    QueryResult qr = ExecOk(sess, fmt::format("EXPLAIN {}", sql));
+  std::string RunExplainQuery(Session& sess, std::string_view explain_prefix,
+                              std::string_view sql) {
+    QueryResult qr = ExecOk(sess, fmt::format("{} {}", explain_prefix, sql));
     std::string out;
     for (const auto& row : qr.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -269,24 +238,26 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     return out;
   }
 
+  std::string ExplainText(Session& sess, std::string_view sql) {
+    return RunExplainQuery(sess, "EXPLAIN", sql);
+  }
+
   std::string ExplainAnalyzeBuffersText(Session& sess, std::string_view sql) {
-    QueryResult qr =
-        ExecOk(sess, fmt::format("EXPLAIN (ANALYZE, BUFFERS) {}", sql));
-    std::string out;
-    for (const auto& row : qr.rows) {
-      if (!row.empty() && !row[0].IsNull()) {
-        out += row[0].GetText();
-        out.push_back('\n');
-      }
-    }
-    return out;
+    return RunExplainQuery(sess, "EXPLAIN (ANALYZE, BUFFERS)", sql);
   }
 
   std::string ScalarText(Session& sess, std::string_view sql) {
     QueryResult qr = ExecOk(sess, sql);
-    EXPECT_EQ(qr.rows.size(), 1u) << sql;
-    EXPECT_GE(qr.rows[0].size(), 1u) << sql;
-    if (qr.rows.empty() || qr.rows[0].empty() || qr.rows[0][0].IsNull()) {
+    if (qr.rows.size() != 1u) {
+      ADD_FAILURE() << "Expected 1 row (got " << qr.rows.size()
+                    << ") for SQL:\n  " << sql;
+      return {};
+    }
+    if (qr.rows[0].empty()) {
+      ADD_FAILURE() << "Expected >= 1 column for SQL:\n  " << sql;
+      return {};
+    }
+    if (qr.rows[0][0].IsNull()) {
       return {};
     }
     return qr.rows[0][0].ToPgText(sess.effective_timezone().get());
@@ -319,10 +290,53 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     return std::move(res).value();
   }
 
+  std::string PreparedExplainText(
+      Session& sess, const std::string& exp_stmt_name,
+      const std::vector<std::optional<std::string>>& params = {}) {
+    auto res = RunPreparedOk(sess, exp_stmt_name, params);
+    std::string out;
+    for (const auto& row : res.rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        out += row[0].GetText();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  }
+
+  void AssertPreparedPlans(
+      Session& sess, const std::string& exp_stmt_name,
+      const std::vector<std::optional<std::string>>& params,
+      std::string_view expected_substr = {}) {
+    ExecOk(sess, "SET spatial.enable_indexscan = on");
+    const std::string p_on = PreparedExplainText(sess, exp_stmt_name, params);
+    EXPECT_NE(p_on.find("SpatialIndexScan"), std::string::npos) << p_on;
+    if (!expected_substr.empty()) {
+      EXPECT_NE(p_on.find(expected_substr), std::string::npos) << p_on;
+    }
+    ExecOk(sess, "SET spatial.enable_indexscan = off");
+    const std::string p_off = PreparedExplainText(sess, exp_stmt_name, params);
+    EXPECT_EQ(p_off.find("SpatialIndexScan"), std::string::npos) << p_off;
+    EXPECT_NE(p_off.find("SeqScan"), std::string::npos) << p_off;
+    ExecOk(sess, "SET spatial.enable_indexscan = on");
+  }
+
+  void AssertStmtStats(Session& sess, const std::string& stmt_name,
+                       bool expect_generic, uint64_t expected_inv,
+                       std::optional<uint64_t> expected_gen = std::nullopt) {
+    auto st = sess.GetPreparedStatementStats(stmt_name);
+    ASSERT_TRUE(st.has_value()) << stmt_name;
+    EXPECT_EQ(st->has_cached_generic_plan, expect_generic) << stmt_name;
+    EXPECT_EQ(st->cache_invalidations, expected_inv) << stmt_name;
+    if (expected_gen.has_value()) {
+      EXPECT_EQ(st->generic_plan_executions, *expected_gen) << stmt_name;
+    }
+  }
+
   std::set<std::string> ListLiveBlobKeysForTable(std::string_view table_name) {
     auto tbl_res = db_->catalog()->GetTable("public", table_name);
     EXPECT_TRUE(tbl_res.ok());
-    if (!tbl_res.ok()) {
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
       return {};
     }
     const std::string prefix = KeyCodec::EncodeBlobTablePrefix(
@@ -373,6 +387,10 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     ExecOk(sess, "SET spatial.enable_indexscan = off");
     const std::string plan_off = ExplainText(sess, sql);
     EXPECT_EQ(plan_off.find("SpatialIndexScan"), std::string::npos)
+        << "Expected SeqScan when spatial.enable_indexscan = off for:\n  "
+        << sql << "\nPlan:\n"
+        << plan_off;
+    EXPECT_NE(plan_off.find("SeqScan"), std::string::npos)
         << "Expected SeqScan when spatial.enable_indexscan = off for:\n  "
         << sql << "\nPlan:\n"
         << plan_off;
@@ -428,13 +446,38 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     ExecOk(sess, "SET spatial.enable_indexscan = off");
     const std::string plan_off = ExplainText(sess, sql);
     EXPECT_EQ(plan_off.find("SpatialIndexScan"), std::string::npos)
-        << "Expected SeqScan+TopN when spatial.enable_indexscan = off:\n  "
+        << "Expected non-spatial fallback when spatial.enable_indexscan = off:\n  "
         << sql << "\nPlan:\n"
         << plan_off;
+    if (expect_spatial_index) {
+      EXPECT_NE(plan_off.find("SeqScan"), std::string::npos)
+          << "Expected SeqScan+TopN when spatial.enable_indexscan = off:\n  "
+          << sql << "\nPlan:\n"
+          << plan_off;
+    } else {
+      EXPECT_TRUE(plan_off.find("SeqScan") != std::string::npos ||
+                  plan_off.find("using PRIMARY") != std::string::npos)
+          << "Expected SeqScan or PRIMARY scan when spatial.enable_indexscan = off:\n  "
+          << sql << "\nPlan:\n"
+          << plan_off;
+    }
     QueryResult seq_res = ExecOk(sess, sql);
+    ExecOk(sess, "SET spatial.enable_indexscan = on");
 
+    VerifyKnnRowsMatch(sess, idx_res, seq_res, oracle_sql, dist_col_idx, offset,
+                       nulls_first, sql, plan_on);
+  }
+
+  // Validates KNN distance monotonicity, null ordering, and exact row/tie-group
+  // parity using `oracle_sql` (or `oracle_fn`) when tie ordering differs.
+  void VerifyKnnRowsMatch(
+      Session& sess, const QueryResult& idx_res, const QueryResult& seq_res,
+      std::string_view oracle_sql, std::optional<size_t> dist_col_idx,
+      size_t offset, bool nulls_first, std::string_view label,
+      std::string_view plan_on,
+      const std::function<QueryResult()>& custom_oracle = {}) {
     ASSERT_EQ(idx_res.rows.size(), seq_res.rows.size())
-        << "KNN row count mismatch for:\n  " << sql << "\nPlan:\n"
+        << "KNN row count mismatch for:\n  " << label << "\nPlan:\n"
         << plan_on;
 
     const TimeZoneSpec* tz = sess.effective_timezone().get();
@@ -447,26 +490,27 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
         const Value& iv = idx_res.rows[i][dcol];
         const Value& sv = seq_res.rows[i][dcol];
         EXPECT_EQ(iv.IsNull(), sv.IsNull()) << "NULL mismatch at row " << i
-                                            << " for:\n  " << sql;
+                                            << " for:\n  " << label;
         if (iv.IsNull()) {
           if (nulls_first) {
             EXPECT_FALSE(seen_non_null)
                 << "NULL after non-NULL under NULLS FIRST at row " << i
-                << " for:\n  " << sql;
+                << " for:\n  " << label;
           }
           seen_null = true;
         } else {
           if (!nulls_first) {
             EXPECT_FALSE(seen_null) << "Non-NULL after NULL at row " << i
-                                    << " for:\n  " << sql;
+                                    << " for:\n  " << label;
           }
           const double idist = iv.GetFloat8();
           const double sdist = sv.GetFloat8();
           EXPECT_NEAR(idist, sdist, 1e-7) << "Distance mismatch at row " << i
-                                          << " for:\n  " << sql;
+                                          << " for:\n  " << label;
           if (seen_non_null) {
             EXPECT_GE(idist + 1e-12, prev_dist)
-                << "Non-monotonic distance at row " << i << " for:\n  " << sql;
+                << "Non-monotonic distance at row " << i << " for:\n  "
+                << label;
           }
           seen_non_null = true;
           prev_dist = idist;
@@ -474,25 +518,25 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
       }
     }
 
-    const std::vector<std::string> idx_lines =
-        CanonicalizeRows(idx_res, tz, /*sorted=*/false);
-    const std::vector<std::string> seq_lines =
-        CanonicalizeRows(seq_res, tz, /*sorted=*/false);
-    if (idx_lines == seq_lines) {
-      ExecOk(sess, "SET spatial.enable_indexscan = on");
+    if (CanonicalizeRows(idx_res, tz, /*sorted=*/false) ==
+        CanonicalizeRows(seq_res, tz, /*sorted=*/false)) {
       return;
     }
 
     // Distance tie-group fallback check against full exact `SeqScan` oracle
     // (`SELECT id, <dist> AS d ... ORDER BY d, id`).
-    QueryResult oracle = ExecOk(sess, oracle_sql);
-    ExecOk(sess, "SET spatial.enable_indexscan = on");
+    QueryResult oracle;
+    if (custom_oracle) {
+      oracle = custom_oracle();
+    } else {
+      ExecOk(sess, "SET spatial.enable_indexscan = off");
+      oracle = ExecOk(sess, oracle_sql);
+      ExecOk(sess, "SET spatial.enable_indexscan = on");
+    }
 
     ASSERT_GE(oracle.rows.size(), offset + idx_res.rows.size())
-        << "Oracle returned too few rows for:\n  " << sql;
+        << "Oracle returned too few rows for:\n  " << label;
 
-    // Build `(id -> distance)` map from oracle and collect valid tie-buckets
-    // at every rank `[offset, offset + idx_res.rows.size())`.
     struct OracleDist {
       bool is_null = false;
       double val = 0.0;
@@ -501,20 +545,15 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     id_to_dist.reserve(oracle.rows.size());
     for (const auto& r : oracle.rows) {
       ASSERT_GE(r.size(), 2u);
-      const int32_t id = r[0].GetInt4();
       const bool is_null = r[1].IsNull();
-      const double d = is_null ? 0.0 : r[1].GetFloat8();
-      id_to_dist.emplace(id, OracleDist{is_null, d});
+      id_to_dist.emplace(r[0].GetInt4(),
+                         OracleDist{is_null, is_null ? 0.0 : r[1].GetFloat8()});
     }
-
     auto same_bucket = [](const OracleDist& a, const OracleDist& b) noexcept {
       if (a.is_null != b.is_null) {
         return false;
       }
-      if (a.is_null) {
-        return true;
-      }
-      return std::abs(a.val - b.val) <= 1e-9;
+      return a.is_null || std::abs(a.val - b.val) <= 1e-9;
     };
 
     std::unordered_set<int32_t> seen_ids;
@@ -522,13 +561,11 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     for (size_t i = 0; i < idx_res.rows.size(); ++i) {
       const int32_t idx_id = idx_res.rows[i][0].GetInt4();
       EXPECT_TRUE(seen_ids.insert(idx_id).second)
-          << "Duplicate id " << idx_id << " in KNN result for:\n  " << sql;
-
+          << "Duplicate id " << idx_id << " in KNN result for:\n  " << label;
       const auto it = id_to_dist.find(idx_id);
       ASSERT_NE(it, id_to_dist.end())
           << "KNN returned row id " << idx_id
-          << " that did not satisfy WHERE filter in:\n  " << sql;
-
+          << " that did not satisfy WHERE filter in:\n  " << label;
       const auto& expected_row = oracle.rows[offset + i];
       const OracleDist expected_d{
           expected_row[1].IsNull(),
@@ -537,49 +574,56 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
           << "Row id " << idx_id << " at rank " << i << " has wrong distance ("
           << (it->second.is_null ? -1.0 : it->second.val) << " vs "
           << (expected_d.is_null ? -1.0 : expected_d.val) << ") for:\n  "
-          << sql << "\nPlan:\n"
+          << label << "\nPlan:\n"
           << plan_on;
     }
   }
 
-  void AssertFaultParity(Session& sess, std::string_view sql,
-                         SqlState expected_state) {
-    ExecOk(sess, "SET spatial.enable_indexscan = on");
-    Status st_on = ExecErr(sess, sql);
-    EXPECT_EQ(st_on.sql_state(), expected_state)
-        << "Index path wrong SQLSTATE for:\n  " << sql << "\n  msg: "
-        << st_on.message();
+  void AssertFaultParityImpl(Session& sess, std::string_view sql,
+                             SqlState expected_state, bool expect_spatial_index,
+                             bool use_savepoint) {
+    auto run_probe = [&](bool index_on) {
+      ExecOk(sess, index_on ? "SET spatial.enable_indexscan = on"
+                            : "SET spatial.enable_indexscan = off");
+      const std::string plan = ExplainText(sess, sql);
+      if (index_on) {
+        if (expect_spatial_index) {
+          EXPECT_NE(plan.find("SpatialIndexScan"), std::string::npos) << plan;
+        }
+      } else {
+        EXPECT_EQ(plan.find("SpatialIndexScan"), std::string::npos) << plan;
+        EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
+      }
+      if (use_savepoint) {
+        ExecOk(sess, "SAVEPOINT sp_fault");
+      }
+      Status st = ExecErr(sess, sql);
+      EXPECT_EQ(st.sql_state(), expected_state)
+          << (index_on ? "Index" : "SeqScan") << " wrong SQLSTATE for:\n  "
+          << sql << "\n  msg: " << st.message();
+      if (use_savepoint) {
+        ExecOk(sess, "ROLLBACK TO SAVEPOINT sp_fault");
+        ExecOk(sess, "RELEASE SAVEPOINT sp_fault");
+      }
+    };
 
-    ExecOk(sess, "SET spatial.enable_indexscan = off");
-    Status st_off = ExecErr(sess, sql);
-    EXPECT_EQ(st_off.sql_state(), expected_state)
-        << "SeqScan path wrong SQLSTATE for:\n  " << sql << "\n  msg: "
-        << st_off.message();
-
+    run_probe(/*index_on=*/true);
+    run_probe(/*index_on=*/false);
     ExecOk(sess, "SET spatial.enable_indexscan = on");
   }
 
+  void AssertFaultParity(Session& sess, std::string_view sql,
+                         SqlState expected_state,
+                         bool expect_spatial_index = true) {
+    AssertFaultParityImpl(sess, sql, expected_state, expect_spatial_index,
+                          /*use_savepoint=*/false);
+  }
+
   void AssertFaultParityInTxn(Session& sess, std::string_view sql,
-                              SqlState expected_state) {
-    ExecOk(sess, "SET spatial.enable_indexscan = on");
-    ExecOk(sess, "SAVEPOINT sp_fault_on");
-    Status st_on = ExecErr(sess, sql);
-    EXPECT_EQ(st_on.sql_state(), expected_state)
-        << "Index path wrong SQLSTATE for:\n  " << sql << "\n  msg: "
-        << st_on.message();
-    ExecOk(sess, "ROLLBACK TO SAVEPOINT sp_fault_on");
-    ExecOk(sess, "RELEASE SAVEPOINT sp_fault_on");
-
-    ExecOk(sess, "SET spatial.enable_indexscan = off");
-    ExecOk(sess, "SAVEPOINT sp_fault_off");
-    Status st_off = ExecErr(sess, sql);
-    EXPECT_EQ(st_off.sql_state(), expected_state)
-        << "SeqScan path wrong SQLSTATE for:\n  " << sql << "\n  msg: "
-        << st_off.message();
-    ExecOk(sess, "ROLLBACK TO SAVEPOINT sp_fault_off");
-    ExecOk(sess, "RELEASE SAVEPOINT sp_fault_off");
-
-    ExecOk(sess, "SET spatial.enable_indexscan = on");
+                              SqlState expected_state,
+                              bool expect_spatial_index = true) {
+    AssertFaultParityImpl(sess, sql, expected_state, expect_spatial_index,
+                          /*use_savepoint=*/true);
   }
 
   fs::path root_dir_;
@@ -771,18 +815,29 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "ORDER BY d, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/true, "emit_dist=true");
 
-  // Direct hit on >16 KB TOASTed polygon centered at (50, 30) and KNN touching
-  // TOASTed polygons.
-  AssertFilterParity(
-      *sess,
+  // Direct hit on >16 KB TOASTed polygon centered at (50, 15) and KNN touching
+  // TOASTed polygons (verifying actual TOAST externalized decode on ST_Area).
+  const std::string toast_hit_sql =
       "SELECT id, ST_Area(geom) FROM fuzz_geo "
-      "WHERE ST_Contains(geom, 'SRID=4326;POINT(50 30)')",
-      /*expect_spatial_index=*/true);
+      "WHERE ST_Contains(geom, 'SRID=4326;POINT(50 15)')";
+  AssertFilterParity(*sess, toast_hit_sql, /*expect_spatial_index=*/true);
+  {
+    QueryResult toast_rows = ExecOk(*sess, toast_hit_sql);
+    ASSERT_FALSE(toast_rows.rows.empty());
+    bool saw_toasted_row = false;
+    for (const auto& r : toast_rows.rows) {
+      if (r[0].GetInt4() >= 276 && r[0].GetInt4() <= 295) {
+        saw_toasted_row = true;
+        EXPECT_GT(r[1].GetFloat8(), 0.0);
+      }
+    }
+    EXPECT_TRUE(saw_toasted_row);
+  }
   AssertKnnParity(
       *sess,
-      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 30)') AS d "
+      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
       "FROM fuzz_geo ORDER BY d LIMIT 6 OFFSET 2",
-      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 30)') AS d "
+      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
       "FROM fuzz_geo ORDER BY d, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/true, "offset=2",
       /*offset=*/2);
@@ -811,85 +866,52 @@ TEST_F(SpatialIndexScanIntegrationTest,
   };
 
   auto build_single_pred = [&](int pred_kind, bool flip_args) -> std::string {
+    auto fmt_bin = [&](std::string_view fn, std::string_view q) {
+      return flip_args ? fmt::format("{}('{}', geom)", fn, q)
+                       : fmt::format("{}(geom, '{}')", fn, q);
+    };
+    auto grid_pt = [&]() {
+      return MakePointEwkt(static_cast<double>(rng() % 8) * 2.0,
+                           static_cast<double>(rng() % 5) * 2.0, 4326);
+    };
     switch (pred_kind) {
-      case 0: {  // &&
+      case 0: {
         const std::string q = rand_box();
         return flip_args ? fmt::format("'{}' && geom", q)
                          : fmt::format("geom && '{}'", q);
       }
-      case 1: {  // ST_Intersects
-        const std::string q = rand_box();
-        return flip_args ? fmt::format("ST_Intersects('{}', geom)", q)
-                         : fmt::format("ST_Intersects(geom, '{}')", q);
-      }
-      case 2: {  // ST_Contains
-        const std::string q =
-            flip_args ? rand_box()
-                      : MakePointEwkt(static_cast<double>(rng() % 8) * 2.0,
-                                      static_cast<double>(rng() % 5) * 2.0,
-                                      4326);
-        return flip_args ? fmt::format("ST_Contains('{}', geom)", q)
-                         : fmt::format("ST_Contains(geom, '{}')", q);
-      }
-      case 3: {  // ST_Within
-        const std::string q =
-            flip_args ? MakePointEwkt(static_cast<double>(rng() % 8) * 2.0,
-                                      static_cast<double>(rng() % 5) * 2.0,
-                                      4326)
-                      : rand_box();
-        return flip_args ? fmt::format("ST_Within('{}', geom)", q)
-                         : fmt::format("ST_Within(geom, '{}')", q);
-      }
-      case 4: {  // ST_Covers
-        const std::string q =
-            flip_args ? rand_box() : MakePointEwkt(4.0, 2.0, 4326);
-        return flip_args ? fmt::format("ST_Covers('{}', geom)", q)
-                         : fmt::format("ST_Covers(geom, '{}')", q);
-      }
-      case 5: {  // ST_CoveredBy
-        const std::string q =
-            flip_args ? MakePointEwkt(4.0, 2.0, 4326) : rand_box();
-        return flip_args ? fmt::format("ST_CoveredBy('{}', geom)", q)
-                         : fmt::format("ST_CoveredBy(geom, '{}')", q);
-      }
-      case 6: {  // ST_Touches
-        const std::string q = MakeBoxEwkt(4.0, 0.0, 8.0, 4.0, 4326);
-        return flip_args ? fmt::format("ST_Touches('{}', geom)", q)
-                         : fmt::format("ST_Touches(geom, '{}')", q);
-      }
-      case 7: {  // ST_Crosses
-        const std::string q = rand_line();
-        return flip_args ? fmt::format("ST_Crosses('{}', geom)", q)
-                         : fmt::format("ST_Crosses(geom, '{}')", q);
-      }
-      case 8: {  // ST_Overlaps
-        const std::string q = rand_box();
-        return flip_args ? fmt::format("ST_Overlaps('{}', geom)", q)
-                         : fmt::format("ST_Overlaps(geom, '{}')", q);
-      }
-      case 9: {  // ST_Equals
+      case 1: return fmt_bin("ST_Intersects", rand_box());
+      case 2: return fmt_bin("ST_Contains", flip_args ? rand_box() : grid_pt());
+      case 3: return fmt_bin("ST_Within", flip_args ? grid_pt() : rand_box());
+      case 4:
+        return fmt_bin("ST_Covers",
+                       flip_args ? rand_box() : MakePointEwkt(4.0, 2.0, 4326));
+      case 5:
+        return fmt_bin("ST_CoveredBy",
+                       flip_args ? MakePointEwkt(4.0, 2.0, 4326) : rand_box());
+      case 6: return fmt_bin("ST_Touches", MakeBoxEwkt(4.0, 0.0, 8.0, 4.0, 4326));
+      case 7: return fmt_bin("ST_Crosses", rand_line());
+      case 8: return fmt_bin("ST_Overlaps", rand_box());
+      case 9: {
         const std::string q =
             (rng() % 3 == 0)
                 ? std::string("SRID=4326;POINT EMPTY")
                 : ((rng() % 2 == 0) ? MakePointEwkt(5.0, 5.0, 4326)
                                     : MakeBoxEwkt(-24.0, -8.0, 24.0, -6.5, 4326));
-        return flip_args ? fmt::format("ST_Equals('{}', geom)", q)
-                         : fmt::format("ST_Equals(geom, '{}')", q);
+        return fmt_bin("ST_Equals", q);
       }
-      case 10: {  // ST_DWithin
+      case 10: {
         const std::string q = rand_pt();
         const double r = q_rad(rng);
         return flip_args ? fmt::format("ST_DWithin('{}', geom, {:.3f})", q, r)
                          : fmt::format("ST_DWithin(geom, '{}', {:.3f})", q, r);
       }
-      default: {  // ST_DWithinSphere
+      default: {
         const std::string q = rand_pt();
-        const double meters = 50000.0 + static_cast<double>(rng() % 450000);
+        const double m = 50000.0 + static_cast<double>(rng() % 450000);
         return flip_args
-                   ? fmt::format("ST_DWithinSphere('{}', geom, {:.1f})", q,
-                                 meters)
-                   : fmt::format("ST_DWithinSphere(geom, '{}', {:.1f})", q,
-                                 meters);
+                   ? fmt::format("ST_DWithinSphere('{}', geom, {:.1f})", q, m)
+                   : fmt::format("ST_DWithinSphere(geom, '{}', {:.1f})", q, m);
       }
     }
   };
@@ -1558,8 +1580,9 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
       "WHERE tag = 2 AND id IN (1, 601, 602, 222) ORDER BY d, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/false);
-  // Also trigger `NULLS LAST` fallback on the index path via `ST_Equals` on
-  // `POINT EMPTY` + default ASC (NULLS LAST).
+  // Also trigger `NULLS LAST` post-loop fallback on `SpatialIndexScan(mode=knn)`
+  // via both `ST_Equals(POINT EMPTY)` AND a selective non-spatial predicate on
+  // nullable `geom` returning < limit finite rows (`accepted.size() < target`).
   AssertKnnParity(
       *sess,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
@@ -1567,6 +1590,20 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
       "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY') ORDER BY d, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/true);
+  {
+    const std::string nl_knn_sql =
+        "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
+        "WHERE (id % 200) <= 2 ORDER BY d LIMIT 8";
+    const std::string nl_exp = ExplainAnalyzeBuffersText(*sess, nl_knn_sql);
+    EXPECT_NE(nl_exp.find("SpatialIndexScan"), std::string::npos) << nl_exp;
+    EXPECT_NE(nl_exp.find("mode=knn"), std::string::npos) << nl_exp;
+    EXPECT_NE(nl_exp.find("fallback=exact"), std::string::npos) << nl_exp;
+    AssertKnnParity(
+        *sess, nl_knn_sql,
+        "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
+        "WHERE (id % 200) <= 2 ORDER BY d, id",
+        /*dist_col_idx=*/1, /*expect_spatial_index=*/true);
+  }
 }
 
 // =============================================================================
@@ -1615,9 +1652,24 @@ TEST_F(SpatialIndexScanIntegrationTest,
                           "WHERE ST_DWithinSphere(geom, $1, $2)",
                           {})
                   .ok());
+  ASSERT_TRUE(sess->Parse("q_sph_param_exp",
+                          "EXPLAIN SELECT id FROM prep_places "
+                          "WHERE ST_DWithinSphere(geom, $1, $2)",
+                          {})
+                  .ok());
   ASSERT_TRUE(sess->Parse("q_knn_param",
                           "SELECT id, geom <-> $1 AS d FROM prep_places "
                           "ORDER BY d LIMIT 5",
+                          {})
+                  .ok());
+  ASSERT_TRUE(sess->Parse("q_knn_param_exp",
+                          "EXPLAIN SELECT id, geom <-> $1 AS d FROM prep_places "
+                          "ORDER BY d LIMIT 5",
+                          {})
+                  .ok());
+  ASSERT_TRUE(sess->Parse("q_knn_oracle",
+                          "SELECT id, geom <-> $1 AS d FROM prep_places "
+                          "ORDER BY d, id",
                           {})
                   .ok());
 
@@ -1649,22 +1701,26 @@ TEST_F(SpatialIndexScanIntegrationTest,
               CanonicalizeRows(qr_off, tz, /*sorted=*/true));
   };
 
-  // Warmup under `plan_cache_mode = auto` (5 custom -> 6th adopts Generic).
-  // Keep `spatial.enable_indexscan = on` uninterrupted during warmup so GUC
-  // toggles do not reset `custom_plan_count`.
+  // Warmup `q_sph_param` & `q_knn_param` under `plan_cache_mode = auto` (5
+  // custom -> 6th adopts Generic) without GUC toggles resetting warmup counts.
   ExecOk(*sess, "SET spatial.enable_indexscan = on");
   for (int i = 0; i < 6; ++i) {
     const std::string pt = MakePointEwkt(1.0 + 0.5 * i, 1.0, 4326);
     (void)RunPreparedOk(*sess, "q_sph_param", {pt, "80000.0"});
+    (void)RunPreparedOk(*sess, "q_knn_param", {pt});
   }
-  auto sph_stats = sess->GetPreparedStatementStats("q_sph_param");
-  ASSERT_TRUE(sph_stats.has_value());
-  EXPECT_TRUE(sph_stats->has_cached_generic_plan);
-  EXPECT_GE(sph_stats->generic_plan_executions, 1u);
+  AssertStmtStats(*sess, "q_sph_param", /*expect_generic=*/true, 0u);
+  AssertStmtStats(*sess, "q_knn_param", /*expect_generic=*/true, 0u);
 
-  // Force generic plan explicitly across normal, NULL, EMPTY, and out-of-range
-  // parameters, checking exact parity against `spatial.enable_indexscan = off`.
+  // Force generic plan explicitly: verify `EXPLAIN` selects `SpatialIndexScan`
+  // (`on`) vs `SeqScan` (`off`) for both prepared templates, then test
+  // normal / NULL / EMPTY / invalid parameter parity.
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
+  AssertPreparedPlans(*sess, "q_sph_param_exp",
+                      {"SRID=4326;POINT(1.5 1.0)", "80000.0"});
+  AssertPreparedPlans(*sess, "q_knn_param_exp", {"SRID=4326;POINT(2 2)"},
+                      "mode=knn");
+
   check_sph_param_parity("SRID=4326;POINT(1.5 1.0)", "80000.0");
   check_sph_param_parity(std::nullopt, "50000.0");
   check_sph_param_parity("SRID=4326;POINT(200 0)", std::nullopt);
@@ -1674,21 +1730,35 @@ TEST_F(SpatialIndexScanIntegrationTest,
   check_sph_param_parity("SRID=4326;POINT(1 1)", "NaN",
                          SqlState::INVALID_PARAMETER_VALUE);
 
-  // Parameterized KNN across normal / NULL / EMPTY / distance parity.
+  // Parameterized KNN across normal / NULL / EMPTY with full id & distance
+  // parity.
   auto check_knn_param_parity = [&](std::optional<std::string> g) {
     ExecOk(*sess, "SET spatial.enable_indexscan = on");
+    const std::string knn_plan =
+        PreparedExplainText(*sess, "q_knn_param_exp", {g});
     auto res_on = RunPreparedOk(*sess, "q_knn_param", {g}, "k_on");
     ExecOk(*sess, "SET spatial.enable_indexscan = off");
     auto res_off = RunPreparedOk(*sess, "q_knn_param", {g}, "k_off");
     ExecOk(*sess, "SET spatial.enable_indexscan = on");
 
-    ASSERT_EQ(res_on.rows.size(), 5u);
-    ASSERT_EQ(res_off.rows.size(), 5u);
-    for (size_t i = 0; i < 5u; ++i) {
-      EXPECT_EQ(res_on.rows[i][1].IsNull(), res_off.rows[i][1].IsNull());
-      if (!res_on.rows[i][1].IsNull()) {
-        EXPECT_NEAR(res_on.rows[i][1].GetFloat8(),
-                    res_off.rows[i][1].GetFloat8(), 1e-9);
+    QueryResult qr_on;
+    qr_on.rows = std::move(res_on.rows);
+    QueryResult qr_off;
+    qr_off.rows = std::move(res_off.rows);
+    ASSERT_EQ(qr_on.rows.size(), 5u);
+    VerifyKnnRowsMatch(
+        *sess, qr_on, qr_off, "", /*dist_col_idx=*/1u, /*offset=*/0,
+        /*nulls_first=*/false, "q_knn_param", knn_plan, [&]() {
+          ExecOk(*sess, "SET spatial.enable_indexscan = off");
+          auto ores = RunPreparedOk(*sess, "q_knn_oracle", {g}, "k_oracle");
+          ExecOk(*sess, "SET spatial.enable_indexscan = on");
+          QueryResult out;
+          out.rows = std::move(ores.rows);
+          return out;
+        });
+    if (!g.has_value() || g->find("EMPTY") != std::string::npos) {
+      for (size_t i = 0; i < qr_on.rows.size(); ++i) {
+        EXPECT_EQ(qr_on.rows[i][0].GetInt4(), qr_off.rows[i][0].GetInt4());
       }
     }
   };
@@ -1715,25 +1785,16 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   const std::string box_p = MakeBoxEwkt(0.5, 0.5, 2.5, 2.5, 4326);
   auto r_on1 = RunPreparedOk(*sess, "q_inv", {box_p});
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->cache_invalidations, 0u);
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->generic_plan_executions,
-            1u);
-  {
-    auto exp1 = RunPreparedOk(*sess, "q_inv_exp", {box_p});
-    std::string plan1;
-    for (const auto& row : exp1.rows) {
-      plan1 += row[0].GetText() + "\n";
-    }
-    EXPECT_NE(plan1.find("SpatialIndexScan"), std::string::npos) << plan1;
-  }
+  AssertStmtStats(*sess, "q_inv", /*expect_generic=*/true, 0u, 1u);
+  EXPECT_NE(
+      PreparedExplainText(*sess, "q_inv_exp", {box_p}).find("SpatialIndexScan"),
+      std::string::npos);
 
   // Runtime GUCs stay outside `OptimizerConfig` -> zero invalidation.
   ExecOk(*sess, "SET spatial.catchup_timeout_ms = 750");
   ExecOk(*sess, "SET spatial.knn_batch_size = 32");
   auto r_on2 = RunPreparedOk(*sess, "q_inv", {box_p});
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->cache_invalidations, 0u);
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->generic_plan_executions,
-            2u);
+  AssertStmtStats(*sess, "q_inv", /*expect_generic=*/true, 0u, 2u);
   EXPECT_EQ(r_on1.rows.size(), r_on2.rows.size());
   ExecOk(*sess, "RESET spatial.catchup_timeout_ms");
   ExecOk(*sess, "RESET spatial.knn_batch_size");
@@ -1741,30 +1802,22 @@ TEST_F(SpatialIndexScanIntegrationTest,
   // `SET spatial.enable_indexscan = off` MUST invalidate cached Generic Plan!
   ExecOk(*sess, "SET spatial.enable_indexscan = off");
   auto r_off = RunPreparedOk(*sess, "q_inv", {box_p});
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->cache_invalidations, 1u);
+  AssertStmtStats(*sess, "q_inv", /*expect_generic=*/true, 1u);
   {
-    auto exp_off = RunPreparedOk(*sess, "q_inv_exp", {box_p});
-    std::string plan_off;
-    for (const auto& row : exp_off.rows) {
-      plan_off += row[0].GetText() + "\n";
-    }
+    const std::string plan_off =
+        PreparedExplainText(*sess, "q_inv_exp", {box_p});
     EXPECT_EQ(plan_off.find("SpatialIndexScan"), std::string::npos) << plan_off;
+    EXPECT_NE(plan_off.find("SeqScan"), std::string::npos) << plan_off;
   }
 
   // Switching back `SET spatial.enable_indexscan = on` invalidates again and
   // restores `SpatialIndexScan`.
   ExecOk(*sess, "SET spatial.enable_indexscan = on");
   auto r_on3 = RunPreparedOk(*sess, "q_inv", {box_p});
-  EXPECT_EQ(sess->GetPreparedStatementStats("q_inv")->cache_invalidations, 2u);
-  {
-    auto exp_back = RunPreparedOk(*sess, "q_inv_exp", {box_p});
-    std::string plan_back;
-    for (const auto& row : exp_back.rows) {
-      plan_back += row[0].GetText() + "\n";
-    }
-    EXPECT_NE(plan_back.find("SpatialIndexScan"), std::string::npos)
-        << plan_back;
-  }
+  AssertStmtStats(*sess, "q_inv", /*expect_generic=*/true, 2u);
+  EXPECT_NE(
+      PreparedExplainText(*sess, "q_inv_exp", {box_p}).find("SpatialIndexScan"),
+      std::string::npos);
   EXPECT_EQ(r_on3.rows.size(), r_off.rows.size());
 
   // 4c. `REPEATABLE READ` snapshot predating `CREATE INDEX ... USING gist`
@@ -1813,11 +1866,23 @@ TEST_F(SpatialIndexScanIntegrationTest,
                           "SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)",
                           {})
                   .ok());
+  ASSERT_TRUE(
+      sess->Parse("q_rr_vis_exp",
+                  "EXPLAIN SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)",
+                  {})
+          .ok());
+  {
+    const std::string exp_rr_old_dw =
+        PreparedExplainText(*sess, "q_rr_vis_exp", {"SRID=4326;POINT(1 0)"});
+    EXPECT_EQ(exp_rr_old_dw.find("SpatialIndexScan"), std::string::npos)
+        << exp_rr_old_dw;
+    EXPECT_NE(exp_rr_old_dw.find("SeqScan"), std::string::npos)
+        << exp_rr_old_dw;
+  }
   auto rr_old_res = RunPreparedOk(*sess, "q_rr_vis", {"SRID=4326;POINT(1 0)"});
   ASSERT_EQ(rr_old_res.rows.size(), 1u);
   EXPECT_EQ(rr_old_res.rows[0][0].GetInt4(), 1);
-  EXPECT_FALSE(
-      sess->GetPreparedStatementStats("q_rr_vis")->has_cached_generic_plan);
+  AssertStmtStats(*sess, "q_rr_vis", /*expect_generic=*/false, 0u);
 
   ExecOk(*sess, "COMMIT");
 
@@ -1827,11 +1892,11 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id FROM mvcc_vis "
       "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))')");
   EXPECT_NE(exp_new_f.find("SpatialIndexScan"), std::string::npos) << exp_new_f;
+  AssertPreparedPlans(*sess, "q_rr_vis_exp", {"SRID=4326;POINT(2 0)"});
   auto rr_new_res = RunPreparedOk(*sess, "q_rr_vis", {"SRID=4326;POINT(2 0)"});
   ASSERT_EQ(rr_new_res.rows.size(), 1u);
   EXPECT_EQ(rr_new_res.rows[0][0].GetInt4(), 2);
-  EXPECT_TRUE(
-      sess->GetPreparedStatementStats("q_rr_vis")->has_cached_generic_plan);
+  AssertStmtStats(*sess, "q_rr_vis", /*expect_generic=*/true, 0u);
 }
 
 // =============================================================================
@@ -1959,9 +2024,16 @@ TEST_F(SpatialIndexScanIntegrationTest,
                              /*sorted=*/false));
 
   // Explicit `VACUUM` (`FlushAll`, force=true) while `s2` is still open
-  // advances `min_visible_snapshot_ts_`: `s2` transparently falls back and
-  // STILL preserves exact `REPEATABLE READ` snapshot isolation!
+  // advances `min_visible_snapshot_ts_`: `s2` transparently falls back
+  // (`fallback=exact`) and STILL preserves exact `REPEATABLE READ` snapshot
+  // isolation!
   ExecOk(*s_admin, "VACUUM");
+  const std::string exp_rr_after_vac =
+      ExplainAnalyzeBuffersText(*s2, ryow_knn_sql);
+  EXPECT_NE(exp_rr_after_vac.find("SpatialIndexScan"), std::string::npos)
+      << exp_rr_after_vac;
+  EXPECT_NE(exp_rr_after_vac.find("fallback=exact"), std::string::npos)
+      << exp_rr_after_vac;
   const QueryResult rr_snap_after_vac = ExecOk(*s2, ryow_knn_sql);
   EXPECT_EQ(CanonicalizeRows(rr_snap_after_vac, s2->effective_timezone().get(),
                              /*sorted=*/false),
@@ -2028,16 +2100,21 @@ TEST_F(SpatialIndexScanIntegrationTest,
   (void)s2->Execute("ROLLBACK");
 
   // Single-table phantom write-skew across disjoint spatial search windows:
+  const std::string ssi_win_left =
+      "SELECT id FROM ssi_geo_a "
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(0 0)', 1.5)";
+  const std::string ssi_win_right =
+      "SELECT id FROM ssi_geo_a "
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(18 10)', 1.5)";
+  EXPECT_NE(ExplainText(*s1, ssi_win_left).find("SpatialIndexScan"),
+            std::string::npos);
+  EXPECT_NE(ExplainText(*s2, ssi_win_right).find("SpatialIndexScan"),
+            std::string::npos);
+
   ExecOk(*s1, "BEGIN ISOLATION LEVEL SERIALIZABLE");
   ExecOk(*s2, "BEGIN ISOLATION LEVEL SERIALIZABLE");
-  (void)ExecOk(
-      *s1,
-      "SELECT id FROM ssi_geo_a "
-      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(0 0)', 1.5)");
-  (void)ExecOk(
-      *s2,
-      "SELECT id FROM ssi_geo_a "
-      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(18 10)', 1.5)");
+  (void)ExecOk(*s1, ssi_win_left);
+  (void)ExecOk(*s2, ssi_win_right);
   ExecOk(*s1, "INSERT INTO ssi_geo_a VALUES (1002, 'SRID=4326;POINT(18 10)')");
   ExecOk(*s2, "INSERT INTO ssi_geo_a VALUES (1003, 'SRID=4326;POINT(0 0)')");
   ExecOk(*s1, "COMMIT");
@@ -2209,7 +2286,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   populate_geo("geo_a", "idx_geo_a", 0.0);
 
-  auto tbl_a = db_->catalog()->GetTable("public", "geo_a").value();
+  auto tbl_a_res = db_->catalog()->GetTable("public", "geo_a");
+  ASSERT_TRUE(tbl_a_res.ok()) << tbl_a_res.status().message();
+  auto tbl_a = std::move(tbl_a_res).value();
+  ASSERT_NE(tbl_a, nullptr);
   uint32_t idx_a_id = 0;
   for (const auto& idx : tbl_a->indexes) {
     if (idx.index_name == "idx_geo_a") {
@@ -2286,7 +2366,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
   ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
   populate_geo("geo_b", "idx_geo_b", 500.0);
 
-  auto tbl_b = db_->catalog()->GetTable("public", "geo_b").value();
+  auto tbl_b_res = db_->catalog()->GetTable("public", "geo_b");
+  ASSERT_TRUE(tbl_b_res.ok()) << tbl_b_res.status().message();
+  auto tbl_b = std::move(tbl_b_res).value();
+  ASSERT_NE(tbl_b, nullptr);
   uint32_t idx_b_id = 0;
   for (const auto& idx : tbl_b->indexes) {
     if (idx.index_name == "idx_geo_b") {
@@ -2314,11 +2397,14 @@ TEST_F(SpatialIndexScanIntegrationTest,
       << exp_evicted_f;
   AssertFilterParity(*sess, diamond_sql, /*expect_spatial_index=*/true);
 
-  // `exp_evicted_f` triggered background cold reload of `idx_geo_a`; re-evict
-  // `idx_geo_a` deterministically via `geo_b` before checking `knn_sql` under
-  // `spatial.catchup_timeout_ms = 0`.
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  // `exp_evicted_f` / `AssertFilterParity` triggered background cold reload of
+  // `idx_geo_a`; wait for any in-flight `RELOADING` state to settle cleanly
+  // before flushing and re-evicting `idx_geo_a` deterministically via `geo_b`.
   ExecOk(*sess, "SET spatial.catchup_timeout_ms = 5000");
+  auto settle_res = db_->spatial_index_manager()->EnsureResident(idx_a_id, 5000);
+  ASSERT_TRUE(settle_res.ok()) << settle_res.status().message();
+  ASSERT_NE(idx_a->state(), SidecarResidencyState::RELOADING);
+  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
   (void)ExecOk(*sess,
                "SELECT id FROM geo_b "
                "WHERE ST_DWithin(geom, 'SRID=4326;POINT(502 502)', 2.5)");
