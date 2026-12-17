@@ -16,6 +16,7 @@
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/vector/type_traits.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 
@@ -566,6 +567,8 @@ TableScanTelemetry ColumnarScanSession::Telemetry() const {
         w->telemetry.mini_blocks_skipped_late_mat;
     agg.delta_rows_merged += w->telemetry.delta_rows_merged;
     agg.pax_bytes_read += w->telemetry.pax_bytes_read;
+    agg.toast_fetches += w->telemetry.toast_fetches;
+    agg.toast_bytes_read += w->telemetry.toast_bytes_read;
   }
   return agg;
 }
@@ -1113,43 +1116,42 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       return Status::Ok();
     }
 
-    // Decode up to `max_batch_rows_` raw rows using evolution-aware
-    // `DecodeTableRow` against `table_->schema_history`.
+    // Collect up to `max_batch_rows_` raw rows and decode in ONE batched pass
+    // (`DecodeLiveRowBatchToChunk`) so external TOAST values resolve in a
+    // single sorted `MultiGetBlobs` call with full telemetry accounting.
     w->delta_needed_chunk.Reset();
-    uint32_t batch_rows = 0;
-    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
-                                    kOlapScanReadOptions);
+    std::vector<std::string_view> raw_batch;
+    raw_batch.reserve(std::min(max_batch_rows_, total_rows - w->row_cursor));
 
-    while (w->row_cursor < total_rows && batch_rows < max_batch_rows_) {
+    while (w->row_cursor < total_rows && raw_batch.size() < max_batch_rows_) {
       const size_t idx = w->row_cursor++;
-      std::string_view raw_payload;
       if (is_ryow) {
-        raw_payload = ryow_live_rows_[idx].raw_value;
+        raw_batch.push_back(ryow_live_rows_[idx].raw_value);
       } else {
         const DeltaVisibleRow& drow = delta_snapshot_.visible_rows[idx];
         if (ryow_overlay_.contains(drow.logical_pk)) {
           continue;
         }
-        raw_payload = drow.raw_row_payload;
+        raw_batch.push_back(drow.raw_row_payload);
       }
-
-      auto dec_res = DecodeTableRow(*table_, raw_payload, full_schema_,
-                                    delta_needed_col_indices_, &toast_resolver);
-      if (!dec_res.ok()) {
-        return dec_res.status();
-      }
-      const std::vector<Value>& vals = dec_res.value();
-      for (size_t c = 0; c < delta_needed_col_indices_.size(); ++c) {
-        w->delta_needed_chunk.data(c).SetValue(batch_rows, vals[c]);
-      }
-      ++batch_rows;
     }
 
+    const uint32_t batch_rows = static_cast<uint32_t>(raw_batch.size());
     if (batch_rows == 0) {
       continue;
     }
 
+    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                    kOlapScanReadOptions);
+    if (Status dec_st = DecodeLiveRowBatchToChunk(
+            raw_batch, *table_, full_schema_, delta_needed_col_indices_,
+            &w->delta_needed_chunk, &toast_resolver);
+        !dec_st.ok()) {
+      return dec_st;
+    }
     w->delta_needed_chunk.SetCardinality(batch_rows);
+    w->telemetry.toast_fetches += toast_resolver.toast_fetches();
+    w->telemetry.toast_bytes_read += toast_resolver.toast_bytes();
     w->telemetry.rows_scanned += batch_rows;
 
     // Apply pushed column predicates.
@@ -1291,6 +1293,8 @@ void ColumnarScanSession::MergeTelemetryLocked(
       src.mini_blocks_skipped_late_mat;
   closed_telemetry_.delta_rows_merged += src.delta_rows_merged;
   closed_telemetry_.pax_bytes_read += src.pax_bytes_read;
+  closed_telemetry_.toast_fetches += src.toast_fetches;
+  closed_telemetry_.toast_bytes_read += src.toast_bytes_read;
 }
 
 }  // namespace rocksql

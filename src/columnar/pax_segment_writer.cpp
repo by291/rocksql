@@ -358,6 +358,52 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         table_->columns.size(), values.size());
   }
 
+  // Pre-append Mini-Block safety guard: if appending this row's variable-length
+  // payload would push any column past `kEarlyFlushVarlenBytes` (128 MiB),
+  // flush the buffered RowGroup first so wide detoasted values (up to 256 MiB)
+  // never overflow `kMaxMiniBlockUncompressedBytes`.
+  if (buffered_rows_ > 0) {
+    bool needs_pre_flush =
+        (col_buffers_[0].varlen_bytes.size() + pk_bytes.size() >
+         kEarlyFlushVarlenBytes);
+    for (size_t c = 0; !needs_pre_flush && c < values.size(); ++c) {
+      const Value& v = values[c];
+      if (v.IsNull()) {
+        continue;
+      }
+      const ColumnBuffer& buf = col_buffers_[2u + c];
+      size_t add_bytes = 0;
+      switch (buf.type.id) {
+        case TypeId::TEXT:
+          add_bytes = v.GetText().size();
+          break;
+        case TypeId::BYTEA:
+          add_bytes = v.GetBytea().size();
+          break;
+        case TypeId::JSONB:
+          add_bytes = v.GetJsonb().size();
+          break;
+        case TypeId::JSONPATH:
+          add_bytes = v.GetJsonpath().size();
+          break;
+        case TypeId::VECTOR:
+          add_bytes = v.GetVectorBytes().size();
+          break;
+        default:
+          break;
+      }
+      if (add_bytes > 0 &&
+          buf.varlen_bytes.size() + add_bytes > kEarlyFlushVarlenBytes) {
+        needs_pre_flush = true;
+      }
+    }
+    if (needs_pre_flush) {
+      if (Status st = FlushRowGroup(); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
   // Update segment-wide commit timestamp range.
   if (!has_commit_ts_) {
     min_commit_ts_ = commit_ts;
@@ -590,9 +636,71 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
 
   KeyCodec::KeyBuilder kb(&key_scratch_);
   size_t row = 0;
+  std::vector<size_t> slice_varlen(ncols, 0u);
   while (row < n) {
     const size_t room = options_.row_group_target_rows - buffered_rows_;
-    const size_t take = std::min(room, n - row);
+    const size_t max_take = std::min(room, n - row);
+
+    // Pre-append Mini-Block safety guard: cap `take` so no varlen column's
+    // buffered bytes exceed `kEarlyFlushVarlenBytes` (128 MiB). If row `row`
+    // alone would push a non-empty buffer over budget, flush first so large
+    // detoasted values land cleanly in their own RowGroup without tripping
+    // `kMaxMiniBlockUncompressedBytes` (256 MiB).
+    size_t take = 0;
+    size_t pk_accum = col_buffers_[0].varlen_bytes.size();
+    for (size_t c = 0; c < ncols; ++c) {
+      slice_varlen[c] = col_buffers_[2u + c].varlen_bytes.size();
+    }
+    for (size_t i = 0; i < max_take; ++i) {
+      const size_t r = row + i;
+      bool exceeds = (pk_accum + pk_bytes[r].size() > kEarlyFlushVarlenBytes);
+      for (size_t c = 0; !exceeds && c < ncols; ++c) {
+        const TypeId tid = col_buffers_[2u + c].type.id;
+        if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
+            tid != TypeId::JSONB && tid != TypeId::JSONPATH) {
+          continue;
+        }
+        const UnifiedVectorFormat& uf = ufs[c];
+        const uint32_t phys = uf.get_index(r);
+        if (!uf.IsValid(phys)) {
+          continue;
+        }
+        const size_t add = uf.GetData<std::string_view>()[phys].size();
+        if (slice_varlen[c] + add > kEarlyFlushVarlenBytes) {
+          exceeds = true;
+        }
+      }
+      if (exceeds) {
+        if (i == 0 && buffered_rows_ > 0) {
+          if (Status st = FlushRowGroup(); !st.ok()) {
+            return st;
+          }
+          take = 0;
+          break;
+        }
+        if (i == 0) {
+          take = 1;
+        }
+        break;
+      }
+      pk_accum += pk_bytes[r].size();
+      for (size_t c = 0; c < ncols; ++c) {
+        const TypeId tid = col_buffers_[2u + c].type.id;
+        if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
+            tid != TypeId::JSONB && tid != TypeId::JSONPATH) {
+          continue;
+        }
+        const UnifiedVectorFormat& uf = ufs[c];
+        const uint32_t phys = uf.get_index(r);
+        if (uf.IsValid(phys)) {
+          slice_varlen[c] += uf.GetData<std::string_view>()[phys].size();
+        }
+      }
+      take = i + 1u;
+    }
+    if (take == 0) {
+      continue;
+    }
 
     // Append system columns `_pk_bytes` and `_commit_ts`.
     ColumnBuffer& pk_buf = col_buffers_[0];

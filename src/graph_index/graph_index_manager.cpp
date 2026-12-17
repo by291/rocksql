@@ -714,20 +714,56 @@ Status GraphIndexManager::RecoverOnOpen() {
     // Zero-WAL raw delta tail replay for `(durable_ts, recovered_ts]`.
     GraphDeltaStore recovered_delta(item.decoder.schema(), seg_ptr.get());
     if (loaded_from_disk && durable_ts < recovered_ts) {
-      if (Status st = ReplayDeltaTailIntoDeltaStore(
-              *item.table, item.decoder, durable_ts + 1u, recovered_ts,
-              &recovered_delta);
-          !st.ok()) {
-        return st;
+      Status st = ReplayDeltaTailIntoDeltaStore(
+          *item.table, item.decoder, durable_ts + 1u, recovered_ts,
+          &recovered_delta);
+      if (!st.ok()) {
+        if (ToastCodec::IsMissingBlobError(st)) {
+          RSQL_LOG(OPS, WARN, "graph_index_recovery_tail_blob_gc_rebuild",
+                   KV("index_id", item.index_entry.index_id),
+                   KV("artifact_id", artifact_id), KV("err", st.message()));
+          auto built = BuildSegmentFromSnapshot(*item.table, item.index_entry,
+                                                recovered_ts, nullptr);
+          if (!built.ok()) {
+            return built.status();
+          }
+          const uint64_t next_gen = active_gen + 1u;
+          const auto spath = graph_format::SegmentFilePath(dir, next_gen);
+          if (Status sv = graph_format::SaveSegmentToFile(
+                  spath, built.value(), artifact_id, recovered_ts);
+              !sv.ok()) {
+            return sv;
+          }
+          min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
+          const GraphIndexManifest man = MakeManifest(
+              artifact_id, next_gen, recovered_ts, min_vis_snap_ts,
+              built.value());
+          if (Status sm = graph_format::SaveManifest(dir, man); !sm.ok()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(spath, rm_ec);
+            return sm;
+          }
+          std::error_code rm_ec;
+          std::filesystem::remove(
+              graph_format::SegmentFilePath(dir, active_gen), rm_ec);
+          seg_ptr =
+              std::make_shared<const GraphSegment>(std::move(built).value());
+          durable_ts = recovered_ts;
+          active_gen = next_gen;
+          recovered_delta = GraphDeltaStore(item.decoder.schema(), seg_ptr.get());
+        } else {
+          return st;
+        }
+      } else {
+        if (!recovered_delta.Empty()) {
+          (void)recovered_delta.BuildSnapshot();
+          (void)recovered_delta.BuildTombstoneSnapshot();
+        }
+        // `ForEachRawDataDeltaInRange` collapses multiple versions per key in
+        // `(durable_ts, recovered_ts]` to the newest version, so enforce
+        // `min_visible_snapshot_ts >= recovered_ts`.
+        min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
       }
-      if (!recovered_delta.Empty()) {
-        (void)recovered_delta.BuildSnapshot();
-        (void)recovered_delta.BuildTombstoneSnapshot();
-      }
-      // `ForEachRawDataDeltaInRange` collapses multiple versions per key in
-      // `(durable_ts, recovered_ts]` to the newest version, so enforce
-      // `min_visible_snapshot_ts >= recovered_ts`.
-      min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
     }
 
     const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();

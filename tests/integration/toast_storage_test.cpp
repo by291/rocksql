@@ -341,7 +341,31 @@ TEST_F(ToastStorageIntegrationTest,
   EXPECT_EQ(intact.rows[1][1].GetText(), "archived");
   EXPECT_EQ(intact.rows[1][2].GetText(), "doc5");
 
-  // 6. Overwriting `doc` on row 1 allocates a new blob_id and schedules the
+  // 6. Correlated subquery inside `UPDATE` referencing a toasted column in
+  //    `WHERE` and `SET` must NOT stamp `skip_detoast_columns` on `doc` (must
+  //    evaluate against the real detoasted value, not a NULL placeholder),
+  //    while an uncorrelated subquery still skips detoasting.
+  ExecOk(s, "CREATE TABLE match_tags (t TEXT PRIMARY KEY)");
+  ExecOk(s, "INSERT INTO match_tags VALUES ('doc2')");
+  ExecOk(s, "UPDATE docs SET status = 'corr-where' "
+            "WHERE id = 2 AND EXISTS ("
+            "  SELECT 1 FROM match_tags m WHERE m.t = docs.doc->>'tag'"
+            ")");
+  QueryResult corr_where =
+      ExecOk(s, "SELECT status FROM docs WHERE id = 2");
+  ASSERT_EQ(corr_where.rows.size(), 1u);
+  EXPECT_EQ(corr_where.rows[0][0].GetText(), "corr-where");
+
+  ExecOk(s, "UPDATE docs SET status = "
+            "  COALESCE((SELECT m.t FROM match_tags m "
+            "            WHERE m.t = docs.doc->>'tag'), 'miss') "
+            "WHERE id = 2");
+  QueryResult corr_set =
+      ExecOk(s, "SELECT status FROM docs WHERE id = 2");
+  ASSERT_EQ(corr_set.rows.size(), 1u);
+  EXPECT_EQ(corr_set.rows[0][0].GetText(), "doc2");
+
+  // 7. Overwriting `doc` on row 1 allocates a new blob_id and schedules the
   //    old blob for MVCC-deferred GC; `VACUUM` physically reclaims the old one
   //    so live blob count returns to 10 (with 1 replaced key).
   ExecOk(s, "UPDATE docs SET doc = " +

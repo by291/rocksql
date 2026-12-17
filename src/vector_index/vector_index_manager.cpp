@@ -577,9 +577,20 @@ Status VectorIndexManager::RecoverOnOpen() {
     if (!reserved) {
       vidx->EvictFromMemory();
     } else if (loaded_from_disk && applied_ts < recovered_ts) {
-      if (Status st = ReplayDeltaTailIntoIndex(vidx, item.table,
-                                               applied_ts + 1u, recovered_ts);
-          !st.ok()) {
+      Status st = ReplayDeltaTailIntoIndex(vidx, item.table, applied_ts + 1u,
+                                           recovered_ts);
+      if (!st.ok()) {
+        if (ToastCodec::IsMissingBlobError(st)) {
+          RSQL_LOG(OPS, WARN, "vector_index_recovery_tail_blob_gc_rebuild",
+                   KV("index_id", item.index_entry.index_id),
+                   KV("artifact_id", artifact_id), KV("err", st.message()));
+          RegisterIndex(vidx);
+          if (Status rb_st = RebuildIndexFromCurrentSnapshot(vidx);
+              !rb_st.ok()) {
+            return rb_st;
+          }
+          continue;
+        }
         return st;
       }
       vidx->AdvanceVisibleTs(recovered_ts);
@@ -1126,12 +1137,16 @@ Status VectorIndexManager::SyncOneIndex(
           if (ev.table_id == idx->table_id()) {
             if (Status ev_st = idx->ApplySingleEvent(ev, storage_);
                 !ev_st.ok()) {
-              if (storage_ != nullptr &&
-                  ev.commit_ts < storage_->FullHistoryTsLow()) {
-                needs_resync = true;
-                break;
-              }
-              return ev_st;
+              // `ChangeStream::Poll` already advanced the cursor past `batch`
+              // and earlier events in `batch` may have mutated `delta_`. Never
+              // return early or advance `visible_ts` on a half-applied batch:
+              // trigger an atomic snapshot resync instead.
+              RSQL_LOG(OPS, WARN, "vector_index_sync_batch_error_resync",
+                       KV("index_id", idx->index_id()),
+                       KV("artifact_id", idx->artifact_id()),
+                       KV("err", ev_st.message()));
+              needs_resync = true;
+              break;
             }
             if (idx->state() == VectorIndexState::EVICTED) {
               idx->subscription().Close();
@@ -1142,12 +1157,12 @@ Status VectorIndexManager::SyncOneIndex(
             }
           }
         }
-        if (idx->state() != VectorIndexState::READY) {
+        if (needs_resync || idx->state() != VectorIndexState::READY) {
           break;
         }
         idx->AdvanceVisibleTs(batch.max_commit_ts);
       }
-      if (idx->state() != VectorIndexState::READY) {
+      if (needs_resync || idx->state() != VectorIndexState::READY) {
         break;
       }
     }

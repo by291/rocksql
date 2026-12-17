@@ -973,5 +973,117 @@ TEST(ToastStorageTest, SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCom
   EXPECT_EQ(*mg.value()[2], p2);
 }
 
+TEST(ToastStorageTest, LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrphans) {
+  ScopedDir tmp("rocksql_toast_double_crash");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 16u * 1024u;
+  buf_cfg.commit_chunk_bytes = 16u * 1024u;
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false, GroupCommitConfig{},
+                     buf_cfg);
+
+  // 1. Commit 8 live rows with 8 live external blobs (`old_blobs`).
+  constexpr int kLiveCount = 8;
+  std::vector<std::string> row_keys;
+  std::vector<std::string> old_blobs;
+  std::vector<std::string> old_payloads;
+  {
+    auto seed = txn_mgr.Begin();
+    for (int i = 1; i <= kLiveCount; ++i) {
+      const Value pk[] = {Value::MakeInt4(i)};
+      row_keys.push_back(KeyCodec::EncodeTableLogicalKey(30, pk));
+      old_blobs.push_back(KeyCodec::EncodeBlobKey(30, 2, static_cast<uint64_t>(i)));
+      old_payloads.push_back(MakeIncompressibleBytes(8192, static_cast<uint64_t>(i)));
+      ASSERT_TRUE(seed->BufferPut(row_keys.back(), "v1_" + std::to_string(i),
+                                  WriteIntent::INSERT)
+                      .ok());
+      ASSERT_TRUE(
+          seed->BufferPut(old_blobs.back(), old_payloads.back(), WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(seed.get()).ok());
+  }
+
+  // 2. Start a spilled large txn that BOTH retires all 8 `old_blobs` AND stages
+  //    8 brand-new `new_blobs` (> 16 KiB -> multi-chunk pre-write). Inject a
+  //    mid-commit failure on chunk 2 AND a mid-recovery failure on recovery
+  //    chunk 1 to simulate double crash during `RollbackPendingLargeTxn`!
+  std::vector<std::string> new_blobs;
+  {
+    auto big = txn_mgr.Begin();
+    for (int i = 0; i < kLiveCount; ++i) {
+      ASSERT_TRUE(big->BufferPut(row_keys[i], "v2_" + std::to_string(i),
+                                 WriteIntent::UPDATE_OR_DELETE)
+                      .ok());
+      ASSERT_TRUE(big->BufferDelete(old_blobs[i]).ok());
+      new_blobs.push_back(
+          KeyCodec::EncodeBlobKey(30, 2, static_cast<uint64_t>(100 + i)));
+      ASSERT_TRUE(big->BufferPut(
+                         new_blobs.back(),
+                         MakeIncompressibleBytes(8192, static_cast<uint64_t>(100 + i)),
+                         WriteIntent::INSERT)
+                      .ok());
+    }
+    ASSERT_TRUE(big->CommitStatement().ok());
+
+    // Fail chunk 2 during pre-write AND fail recovery chunk 1 during inline
+    // rollback so `pending_large_txn:*` manifests remain on disk after an
+    // intermediate restore batch has already been flushed!
+    txn_mgr.SetLargeTxnChunkHook([](size_t chunk_idx) -> Status {
+      if (chunk_idx >= 2u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "injected commit crash at chunk 2");
+      }
+      return Status::Ok();
+    });
+    txn_mgr.SetRecoveryChunkHook([](size_t rec_idx) -> Status {
+      if (rec_idx >= 1u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "injected double-crash during recovery chunk 1");
+      }
+      return Status::Ok();
+    });
+    Status fail_st = txn_mgr.Commit(big.get());
+    EXPECT_FALSE(fail_st.ok());
+    txn_mgr.SetLargeTxnChunkHook(nullptr);
+    txn_mgr.SetRecoveryChunkHook(nullptr);
+  }
+
+  // 3. Reconstruct `TxnManager` (simulating restart after double crash) so
+  //    `RecoverPendingLargeTxns` runs a SECOND time over the intact manifests.
+  {
+    TxnManager recovered_mgr(engine.get(), /*sync_wal=*/false,
+                             GroupCommitConfig{}, buf_cfg);
+    // Run `ReclaimRetiredBlobs` up to `CurrentTimestamp()` to prove NO stale
+    // `blob_gc` marker from the aborted txn survived to delete live blobs!
+    auto gc_res = engine->ReclaimRetiredBlobs(recovered_mgr.CurrentTimestamp());
+    ASSERT_TRUE(gc_res.ok());
+    EXPECT_EQ(gc_res.value(), 0u);
+
+    auto reader = recovered_mgr.Begin();
+    for (int i = 0; i < kLiveCount; ++i) {
+      auto r_res = reader->Get(row_keys[i]);
+      ASSERT_TRUE(r_res.ok() && r_res.value().has_value());
+      EXPECT_EQ(*r_res.value(), "v1_" + std::to_string(i + 1));
+
+      auto b_old = reader->GetBlob(old_blobs[i]);
+      ASSERT_TRUE(b_old.ok() && b_old.value().has_value())
+          << "Double-crash rollback destroyed live committed blob #" << i;
+      EXPECT_EQ(*b_old.value(), old_payloads[i]);
+
+      auto b_new = reader->GetBlob(new_blobs[i]);
+      ASSERT_TRUE(b_new.ok());
+      EXPECT_FALSE(b_new.value().has_value())
+          << "Double-crash rollback leaked uncommitted orphan blob #" << i;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

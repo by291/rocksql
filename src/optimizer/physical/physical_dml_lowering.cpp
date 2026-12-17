@@ -495,6 +495,14 @@ void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node) {
         if (c < total_cols) {
           needed[c] = 1u;
         }
+      } else if (e.kind == PhysicalExprKind::SUBQUERY) {
+        // `VisitPhysicalExpr` does not descend into `compiled_plan`; when a
+        // subquery is correlated it may read any outer target-table column via
+        // `PhysicalOuterColRefExpr`, so conservatively detoast all columns.
+        const auto& sub = static_cast<const PhysicalSubqueryExpr&>(e);
+        if (sub.is_correlated) {
+          std::fill(needed.begin(), needed.end(), 1u);
+        }
       }
     });
   };

@@ -378,10 +378,13 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
         return gc_exists.status();
       }
       if (gc_exists.value().has_value()) {
-        restore_batch.DeleteSys(gc_key);
-      } else {
-        restore_batch.DeleteBlobImmediate(bk);
+        // Keep `blob_gc:<pending_ts_BE><bk>` intact across intermediate restore
+        // chunks so a repeated crash mid-recovery never mistakes this live
+        // committed blob for an uncommitted orphan. All `pending_ts` GC
+        // markers are deleted atomically in the final `sync_wal = true` batch.
+        continue;
       }
+      restore_batch.DeleteBlobImmediate(bk);
     }
 
     key_batch.clear();
@@ -422,11 +425,27 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
   }
 
   // Final atomic restore batch: persists remaining restorations, advances
-  // `meta:last_commit_ts = restore_ts`, and deletes all pending manifests with
-  // `sync_wal = true`. Leaving manifests untouched until this final batch
-  // guarantees 100% idempotence across repeated crashes during recovery.
+  // `meta:last_commit_ts = restore_ts`, deletes every `blob_gc:<pending_ts>:*`
+  // marker written by the aborted transaction, and deletes all pending
+  // manifests with `sync_wal = true`. Leaving both `blob_gc` markers and
+  // manifests untouched until this final batch guarantees 100% idempotence
+  // across repeated crashes during recovery.
   restore_batch.PutSys(kLastCommitTsMetaKey,
                        txn_detail::EncodeUint64BE(restore_ts));
+  {
+    const std::string gc_prefix = RocksEngine::EncodeBlobGcKey(pending_ts, "");
+    auto gc_it = engine_->NewSysPrefixIterator(gc_prefix);
+    for (gc_it->Seek(gc_prefix); gc_it->Valid(); gc_it->Next()) {
+      const std::string_view gk = gc_it->Key();
+      if (!gk.starts_with(gc_prefix)) {
+        break;
+      }
+      restore_batch.DeleteSys(gk);
+    }
+    if (!gc_it->status().ok()) {
+      return gc_it->status();
+    }
+  }
   for (const std::string& mk : manifest_keys) {
     restore_batch.DeleteSys(mk);
   }

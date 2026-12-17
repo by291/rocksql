@@ -1071,21 +1071,6 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   const ReclaimedDropResult& reclaim = drop_reclaim_res.value();
   const size_t reclaimed_drops = reclaim.reclaimed_entries;
 
-  // Physically delete retired `cf_blob` entries (`retire_ts <= safe_gc_ts`)
-  // strictly BEFORE advancing `full_history_ts_low` / compacting so explicit
-  // `VACUUM` forced BlobDB GC reclaims dead `.blob` files in the same sweep.
-  auto blob_reclaim_res = engine_->ReclaimRetiredBlobs(safe_gc_ts);
-  if (!blob_reclaim_res.ok()) {
-    const double fail_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - t0)
-                               .count();
-    RSQL_LOG(TXN, WARN, "retired_blob_reclaim_failed", KV("trigger", trigger),
-             KV("safe_gc_ts", safe_gc_ts), KV("elapsed_ms", LogFixed2{fail_ms}),
-             KV("sqlstate", blob_reclaim_res.status().sql_state()),
-             KV("msg", blob_reclaim_res.status().message()));
-    return blob_reclaim_res.status();
-  }
-
   // Capture `ddl_delete_gen` AFTER `ReclaimDeferredDrops()` emits its
   // `DeleteRange` tombstones so this sweep absorbs them without triggering a
   // redundant follow-up pass on the next tick.
@@ -1102,27 +1087,47 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
                max_columnar_gc_ts_low);
 
   // Two-mode smart GC:
-  //   - `"background"`: advance `full_history_ts_low` ONLY (organic rate-
-  //     limited RocksDB compactions prune live-table obsolete MVCC versions)
-  //     and issue non-exclusive `CompactKeyRanges` ONLY when deferred-drop
-  //     ranges were reclaimed. Never run full-DB `CompactData()` here.
-  //   - `"vacuum"`: explicit SQL `VACUUM` advances `full_history_ts_low` and
-  //     runs non-exclusive `CompactData(nullptr)` across all UDT CFs.
+  //   1. Durably advance `full_history_ts_low` in MANIFEST FIRST so crash
+  //      recovery / sidecar `RecoverOnOpen()` always observes the updated
+  //      floor before any retired `cf_blob` entries are physically deleted.
+  //   2. Physically delete retired `cf_blob` entries (`retire_ts <= safe_gc_ts`)
+  //      strictly BEFORE compaction so explicit `VACUUM` forced BlobDB GC
+  //      reclaims dead `.blob` files in the same sweep.
+  //   3. Compact targeted deferred-drop ranges (`"background"`) or all column
+  //      families (`"vacuum"`).
   std::atomic<bool>* cancel_flag = (trigger == "background")
                                        ? resource_scheduler_->gc_cancel_flag()
                                        : nullptr;
-  Result<GcStats> res = Status::Ok();
-  if (trigger == "background") {
-    res = MvccGc::AdvanceWatermark(engine_.get(), gc_ts_low);
-    if (res.ok() && !reclaim.ranges.empty()) {
-      if (Status compact_st =
-              engine_->CompactKeyRanges(reclaim.ranges, cancel_flag);
+  Result<GcStats> res = MvccGc::AdvanceWatermark(engine_.get(), gc_ts_low);
+  if (res.ok()) {
+    auto blob_reclaim_res = engine_->ReclaimRetiredBlobs(safe_gc_ts);
+    if (!blob_reclaim_res.ok()) {
+      const double fail_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+      RSQL_LOG(TXN, WARN, "retired_blob_reclaim_failed", KV("trigger", trigger),
+               KV("safe_gc_ts", safe_gc_ts),
+               KV("elapsed_ms", LogFixed2{fail_ms}),
+               KV("sqlstate", blob_reclaim_res.status().sql_state()),
+               KV("msg", blob_reclaim_res.status().message()));
+      res = blob_reclaim_res.status();
+    }
+  }
+  if (res.ok()) {
+    if (trigger == "background") {
+      if (!reclaim.ranges.empty()) {
+        if (Status compact_st =
+                engine_->CompactKeyRanges(reclaim.ranges, cancel_flag);
+            !compact_st.ok()) {
+          res = compact_st;
+        }
+      }
+    } else {
+      if (Status compact_st = engine_->CompactData(cancel_flag);
           !compact_st.ok()) {
         res = compact_st;
       }
     }
-  } else {
-    res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
   }
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0)

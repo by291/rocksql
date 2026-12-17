@@ -659,7 +659,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
 
   // =========================================================================
   // Streaming Rewrite Fallback (`SERIAL`, `IDENTITY`, Volatile `DEFAULT`,
-  // `PRIMARY KEY`, or `schema_version == UINT16_MAX`)
+  // `PRIMARY KEY`, or `schema_version >= RowCodec::kMaxSchemaVersion`)
   // =========================================================================
   const bool keep_hidden_rowid = updated.has_hidden_rowid;
   const size_t updated_col_cnt = updated.columns.size();
@@ -1131,7 +1131,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // Streaming Rewrite Fallbacks:
   //   - `in_explicit_pk == true`: migrates to hidden `_rowid` via 2-stage
   //     `StreamRewritePkChangingTable` (all PK & index keys change).
-  //   - `!in_explicit_pk && schema_version == UINT16_MAX`: 1-pass
+  //   - `!in_explicit_pk && schema_version >= RowCodec::kMaxSchemaVersion`: 1-pass
   //     `StreamRewriteNonPkTable` wrapping `schema_version` back to `1`.
   // =========================================================================
   if (in_explicit_pk) {

@@ -304,7 +304,7 @@ class SpillableRowStream {
 
 // Prepares `new_tbl` and `flags` for a full-table streaming rewrite:
 //   - Clears `schema_history` and every column's `missing_default_value`,
-//     advancing `schema_version` (`UINT16_MAX` wraps cleanly to `1`).
+//     advancing `schema_version` (`RowCodec::kMaxSchemaVersion` wraps cleanly to `1`).
 //   - Detaches all old indexes (`replaced_or_dropped_index_ids`) and allocates
 //     fresh monotonic `index_id`s for all indexes in `new_tbl`.
 //   - Records newly added `CHECK`, `FOREIGN KEY`, and `NOT NULL` constraints.

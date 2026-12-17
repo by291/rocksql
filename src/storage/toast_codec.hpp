@@ -264,6 +264,14 @@ class ToastCodec {
       const LogicalType& type, std::string_view cell_bytes,
       const ToastResolver* resolver);
 
+  // Returns true iff `st` reports a missing `cf_blob` entry (used by async
+  // sidecar delta replay / flush paths to trigger a clean snapshot rebuild
+  // after MVCC GC reclaims superseded blobs).
+  [[nodiscard]] static bool IsMissingBlobError(const Status& st) noexcept {
+    return !st.ok() &&
+           st.message().find("missing cf_blob entry") != std::string::npos;
+  }
+
   // Extracts all `EXTERNAL_POINTER` descriptors embedded in `raw_row` without
   // reading `cf_blob` or consulting any catalog schema. Runs in O(1) when
   // `!RowCodec::HasToastMeta(raw_row)`.

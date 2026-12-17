@@ -78,6 +78,8 @@ struct TableScanTelemetry {
   uint64_t mini_blocks_skipped_late_mat = 0;
   uint64_t delta_rows_merged = 0;
   uint64_t pax_bytes_read = 0;
+  uint64_t toast_fetches = 0;
+  uint64_t toast_bytes_read = 0;
   bool fell_back_to_row_store = false;
 };
 

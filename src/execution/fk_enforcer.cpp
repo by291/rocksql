@@ -1795,9 +1795,31 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
   std::vector<uint32_t> child_all_indices;
   detail::BuildFullTableSchemaTypes(child_table, &child_full_types,
                                     &child_all_indices);
-  // Only decode columns referenced by `child_table.foreign_keys` (avoiding
-  // unnecessary detoasting of unrelated large payload columns, while still
-  // resolving any TOASTed FK column including statement-local and RC-EPQ blobs).
+
+  // Project strictly the deduplicated column indices referenced by outgoing
+  // `child_table.foreign_keys` so unrelated large TOASTed payload columns are
+  // NEVER detoasted during FK validation.
+  std::vector<uint32_t> fk_proj_indices;
+  std::unordered_map<uint32_t, size_t> col_id_to_proj_slot;
+  for (const ForeignKeyConstraintDef& fk : child_table.foreign_keys) {
+    for (uint32_t cid : fk.col_ids) {
+      if (col_id_to_proj_slot.contains(cid)) {
+        continue;
+      }
+      auto cidx = child_table.FindColumnIndexById(cid);
+      if (!cidx.has_value()) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "FK constraint '{}' references missing column id {} on table '{}'",
+            fk.name, cid, child_table.table_name);
+      }
+      col_id_to_proj_slot.emplace(cid, fk_proj_indices.size());
+      fk_proj_indices.push_back(*cidx);
+    }
+  }
+
+  // Resolve any TOASTed FK column (including statement-local and RC-EPQ blobs)
+  // via batched `MultiGetBlobs`.
   struct FkStmtToastResolver final : public ToastResolver {
     explicit FkStmtToastResolver(const Transaction* t) noexcept : txn(t) {}
     const Transaction* txn = nullptr;
@@ -1818,25 +1840,44 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
     }
     [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
         std::span<const std::string_view> blob_keys) const override {
-      std::vector<std::optional<std::string>> out;
-      out.reserve(blob_keys.size());
-      for (std::string_view k : blob_keys) {
-        auto r = GetBlob(k);
-        if (!r.ok()) {
-          return r.status();
-        }
-        out.push_back(std::move(r).value());
+      auto res = txn->MultiGetBlobs(blob_keys, /*include_statement=*/true);
+      if (!res.ok()) {
+        return res;
       }
-      return out;
+      if (txn->isolation_level() == IsolationLevel::READ_COMMITTED &&
+          txn->storage_access() != nullptr) {
+        const uint64_t vis_ts = txn->VisibleTs();
+        if (vis_ts > txn->read_ts()) {
+          std::vector<size_t> missing_idx;
+          std::vector<std::string_view> missing_keys;
+          for (size_t i = 0; i < blob_keys.size(); ++i) {
+            if (!res.value()[i].has_value()) {
+              missing_idx.push_back(i);
+              missing_keys.push_back(blob_keys[i]);
+            }
+          }
+          if (!missing_keys.empty()) {
+            auto fb = txn->storage_access()->MultiGetBlobsAtTimestamp(
+                missing_keys, vis_ts);
+            if (!fb.ok()) {
+              return fb.status();
+            }
+            for (size_t j = 0; j < missing_idx.size(); ++j) {
+              res.value()[missing_idx[j]] = std::move(fb.value()[j]);
+            }
+          }
+        }
+      }
+      return res;
     }
   } fk_toast_resolver{txn_};
   auto dec_child =
       DecodeTableRow(child_table, *cur_row_res.value(), child_full_types,
-                     child_all_indices, &fk_toast_resolver);
+                     fk_proj_indices, &fk_toast_resolver);
   if (!dec_child.ok()) {
     return dec_child.status();
   }
-  const std::vector<Value>& child_row = dec_child.value();
+  const std::vector<Value>& projected_child_vals = dec_child.value();
 
   SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
@@ -1850,7 +1891,12 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
       }
     }
 
-    auto child_vals_res = ExtractColsById(child_table, fk.col_ids, child_row);
+    std::vector<Value> child_vals;
+    child_vals.reserve(fk.col_ids.size());
+    for (uint32_t cid : fk.col_ids) {
+      child_vals.push_back(projected_child_vals[col_id_to_proj_slot.at(cid)]);
+    }
+    Result<std::vector<Value>> child_vals_res = std::move(child_vals);
     if (!child_vals_res.ok()) {
       return child_vals_res.status();
     }

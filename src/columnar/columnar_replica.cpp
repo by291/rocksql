@@ -403,9 +403,17 @@ Status ColumnarReplica::SyncFromChangeStream(
     const bool hit_bytes =
         delta_flush_bytes > 0 && delta.ApproxBytes() >= delta_flush_bytes;
     if (hit_rows || hit_bytes) {
-      if (Status flush_st = FlushDeltaLocked(
-              table, visible_ts_.load(std::memory_order_acquire), storage);
-          !flush_st.ok()) {
+      Status flush_st = FlushDeltaLocked(
+          table, visible_ts_.load(std::memory_order_acquire), storage);
+      if (!flush_st.ok()) {
+        if (ToastCodec::IsMissingBlobError(flush_st) &&
+            change_stream != nullptr && storage != nullptr) {
+          RSQL_LOG(COLUMNAR, WARN, "columnar_flush_blob_gc_rebuild",
+                   KV("table_id", table_id_), KV("replica_id", spec_.replica_id),
+                   KV("err", flush_st.message()));
+          const uint64_t resync_ts = change_stream->ResetCursorToLatest(&sub_);
+          return RebuildFromStorageLocked(table, storage, resync_ts, stop_flag);
+        }
         return flush_st;
       }
     }

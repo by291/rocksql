@@ -22,6 +22,7 @@
 #include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -928,7 +929,16 @@ Status ColumnarManager::FlushAll() {
     if (table == nullptr) {
       continue;
     }
-    if (Status st = rep->FlushDelta(table, storage_); !st.ok()) {
+    Status st = rep->FlushDelta(table, storage_);
+    if (!st.ok() && ToastCodec::IsMissingBlobError(st) && storage_ != nullptr &&
+        txn_mgr_ != nullptr) {
+      RSQL_LOG(COLUMNAR, WARN, "columnar_flush_all_blob_gc_rebuild",
+               KV("table_id", rep->table_id()),
+               KV("replica_id", rep->replica_id()), KV("err", st.message()));
+      st = rep->RebuildFromStorage(table, storage_,
+                                   txn_mgr_->CurrentTimestamp(), nullptr);
+    }
+    if (!st.ok()) {
       LogIfError(
           LogComp::COLUMNAR, LogLevel::WARN, "columnar_flush_delta_failed", st,
           KV("table_id", rep->table_id()), KV("replica_id", rep->replica_id()));
@@ -960,7 +970,16 @@ Status ColumnarManager::FlushReplica(uint32_t table_id) {
   if (table == nullptr) {
     return Status::Ok();
   }
-  return rep->FlushDelta(table, storage_);
+  Status st = rep->FlushDelta(table, storage_);
+  if (!st.ok() && ToastCodec::IsMissingBlobError(st) && storage_ != nullptr &&
+      txn_mgr_ != nullptr) {
+    RSQL_LOG(COLUMNAR, WARN, "columnar_flush_blob_gc_rebuild",
+             KV("table_id", rep->table_id()),
+             KV("replica_id", rep->replica_id()), KV("err", st.message()));
+    return rep->RebuildFromStorage(table, storage_, txn_mgr_->CurrentTimestamp(),
+                                   nullptr);
+  }
+  return st;
 }
 
 // =============================================================================

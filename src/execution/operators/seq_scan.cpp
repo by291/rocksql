@@ -638,10 +638,15 @@ void PublishScanTelemetry(
                                row_metrics->perf_accum.storage_bytes_read);
   }
 
-  if (plan_node != nullptr && row_metrics != nullptr &&
-      (row_metrics->toast_fetches > 0 || row_metrics->toast_bytes_read > 0)) {
-    telemetry->AddToastStats(plan_node, row_metrics->toast_fetches,
-                             row_metrics->toast_bytes_read);
+  const uint64_t total_toast_fetches =
+      ((row_metrics != nullptr) ? row_metrics->toast_fetches : 0u) +
+      table_tel.toast_fetches;
+  const uint64_t total_toast_bytes =
+      ((row_metrics != nullptr) ? row_metrics->toast_bytes_read : 0u) +
+      table_tel.toast_bytes_read;
+  if (plan_node != nullptr &&
+      (total_toast_fetches > 0 || total_toast_bytes > 0)) {
+    telemetry->AddToastStats(plan_node, total_toast_fetches, total_toast_bytes);
   }
 
   const bool effective_fallback =
