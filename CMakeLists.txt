@@ -150,6 +150,7 @@ add_library(rocksql_common STATIC
   src/common/types/jsonpath_gin.cpp
   src/common/types/jsonpath_parser.cpp
   src/common/types/sql_json_convert.cpp
+  src/common/types/str_tree.cpp
   src/common/types/timezone.cpp
   src/common/types/type.cpp
   src/common/types/value.cpp
@@ -677,6 +678,7 @@ if(BUILD_TESTING)
     tests/unit/index_metadata_codec_test.cpp
     tests/unit/geometry_codec_test.cpp
     tests/unit/geometry_ops_test.cpp
+    tests/unit/str_tree_test.cpp
     tests/unit/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
