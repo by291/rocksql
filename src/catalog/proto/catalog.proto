@@ -83,6 +83,8 @@ message LogicalTypePb {
   uint32 struct_type_oid = 6;
   repeated StructFieldPb struct_fields = 7;
   uint32 vector_dim = 8;
+  uint32 geom_subtype = 9;
+  int32 geom_srid = 10;
 }
 
 // Timezone-independent binary SQL value container used by both optimizer

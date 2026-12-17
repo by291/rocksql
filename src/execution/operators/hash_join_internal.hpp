@@ -96,6 +96,10 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
     case TypeId::VECTOR:
       return Value::MakeVector(
           std::string(build_layout.GetStringView(row, col)), t.vector_dim);
+    case TypeId::GEOMETRY:
+      return Value::MakeGeometry(
+          std::string(build_layout.GetStringView(row, col)), t.GeomSubtype(),
+          t.GeomSrid());
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
       auto res = DecodeCompositeCell(t, build_layout.GetStringView(row, col));

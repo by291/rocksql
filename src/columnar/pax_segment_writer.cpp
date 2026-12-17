@@ -84,7 +84,7 @@ constexpr size_t kEarlyFlushVarlenBytes = 128u * 1024u * 1024u;
 [[nodiscard]] constexpr bool IsVarLenColumn(TypeId id) noexcept {
   return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
          id == TypeId::JSONPATH || id == TypeId::VECTOR ||
-         id == TypeId::ARRAY || id == TypeId::STRUCT;
+         id == TypeId::GEOMETRY || id == TypeId::ARRAY || id == TypeId::STRUCT;
 }
 
 }  // namespace
@@ -110,11 +110,13 @@ void PaxSegmentWriter::ColumnBuffer::ResetForRowGroup() {
   }
 
   zone_map = ColumnZoneMap{};
-  // High-dimensional `VECTOR` columns and non-orderable types (`JSONPATH`,
-  // `JSONPATH[]`, or `STRUCT` containing `JSONPATH`) are never range-pruned via
-  // min/max ZoneMaps; skipping ZoneMap construction avoids invoking `KeyCodec`
-  // on non-orderable values and keeps sibling scalar ZoneMaps active.
-  zone_map.has_zone_map = (type.id != TypeId::VECTOR && type.IsOrderable());
+  // High-dimensional `VECTOR` columns, `GEOMETRY` columns (Stage 1A has no
+  // 1D spatial ZoneMap), and non-orderable types (`JSONPATH`, `JSONPATH[]`, or
+  // `STRUCT` containing `JSONPATH`) are never range-pruned via min/max
+  // ZoneMaps; skipping ZoneMap construction avoids invoking `KeyCodec` on
+  // non-orderable / spatial values and keeps sibling scalar ZoneMaps active.
+  zone_map.has_zone_map = (type.id != TypeId::VECTOR &&
+                           type.id != TypeId::GEOMETRY && type.IsOrderable());
 }
 
 uint64_t PaxSegmentWriter::ColumnBuffer::EstimatedBytes() const noexcept {
@@ -389,6 +391,9 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         case TypeId::VECTOR:
           add_bytes = v.GetVectorBytes().size();
           break;
+        case TypeId::GEOMETRY:
+          add_bytes = v.GetGeometryBytes().size();
+          break;
         default:
           break;
       }
@@ -474,6 +479,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         case TypeId::JSONB:
         case TypeId::JSONPATH:
         case TypeId::VECTOR:
+        case TypeId::GEOMETRY:
         case TypeId::ARRAY:
         case TypeId::STRUCT:
           buf.varlen_offsets.push_back(
@@ -490,7 +496,14 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         (v.Type().id == TypeId::VECTOR && buf.type.id == TypeId::VECTOR &&
          (v.Type().vector_dim == 0 || buf.type.vector_dim == 0 ||
           v.Type().vector_dim == buf.type.vector_dim));
-    if (v.Type() != buf.type && !vector_type_compat) {
+    const bool geom_type_compat =
+        (v.Type().id == TypeId::GEOMETRY && buf.type.id == TypeId::GEOMETRY &&
+         (buf.type.GeomSubtype() == GeometrySubtype::ANY ||
+          v.Type().GeomSubtype() == GeometrySubtype::ANY ||
+          v.Type().GeomSubtype() == buf.type.GeomSubtype()) &&
+         (buf.type.GeomSrid() == 0 || v.Type().GeomSrid() == 0 ||
+          v.Type().GeomSrid() == buf.type.GeomSrid()));
+    if (v.Type() != buf.type && !vector_type_compat && !geom_type_compat) {
       return Status::Errorf(SqlState::DATATYPE_MISMATCH,
                             "PaxSegmentWriter: column '{}' expects {}, got {}",
                             table_->columns[c].name, buf.type.Name(),
@@ -559,6 +572,13 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
       }
       case TypeId::VECTOR: {
         const std::string& s = v.GetVectorBytes();
+        buf.varlen_bytes.append(s.data(), s.size());
+        buf.varlen_offsets.push_back(
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      case TypeId::GEOMETRY: {
+        const std::string& s = v.GetGeometryBytes();
         buf.varlen_bytes.append(s.data(), s.size());
         buf.varlen_offsets.push_back(
             static_cast<uint64_t>(buf.varlen_bytes.size()));
@@ -657,7 +677,8 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
       for (size_t c = 0; !exceeds && c < ncols; ++c) {
         const TypeId tid = col_buffers_[2u + c].type.id;
         if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
-            tid != TypeId::JSONB && tid != TypeId::JSONPATH) {
+            tid != TypeId::JSONB && tid != TypeId::JSONPATH &&
+            tid != TypeId::GEOMETRY) {
           continue;
         }
         const UnifiedVectorFormat& uf = ufs[c];
@@ -687,7 +708,8 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
       for (size_t c = 0; c < ncols; ++c) {
         const TypeId tid = col_buffers_[2u + c].type.id;
         if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
-            tid != TypeId::JSONB && tid != TypeId::JSONPATH) {
+            tid != TypeId::JSONB && tid != TypeId::JSONPATH &&
+            tid != TypeId::GEOMETRY) {
           continue;
         }
         const UnifiedVectorFormat& uf = ufs[c];
@@ -774,6 +796,7 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
             case TypeId::JSONB:
             case TypeId::JSONPATH:
             case TypeId::VECTOR:
+            case TypeId::GEOMETRY:
             case TypeId::ARRAY:
             case TypeId::STRUCT:
               buf.varlen_offsets.push_back(
@@ -891,7 +914,8 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
             break;
           }
           case TypeId::JSONPATH:
-          case TypeId::VECTOR: {
+          case TypeId::VECTOR:
+          case TypeId::GEOMETRY: {
             const std::string_view sv = uf.GetData<std::string_view>()[phys];
             buf.varlen_bytes.append(sv.data(), sv.size());
             buf.varlen_offsets.push_back(

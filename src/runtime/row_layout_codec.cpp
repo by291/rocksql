@@ -25,8 +25,10 @@
 #include <utility>
 #include <vector>
 
+#include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/types/composite_codec.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/vector/type_traits.hpp"
 #include "runtime/tuple_data_internal.hpp"
@@ -87,6 +89,19 @@ inline void MixJsonb(uint64_t* h, std::string_view binary_jsonb,
   MixBytes(h, *target);
 }
 
+inline void MixGeometry(uint64_t* h, std::string_view rsg1) noexcept {
+  // Hash canonical `(srid, wkb)` strictly (skipping `version_flags` and the
+  // 32-byte `BBox2D` header so `-0.0` vs `+0.0` float sign bits can never
+  // cause equal geometries to hash differently).
+  if (rsg1.size() >= kGeomHeaderBytes) {
+    const uint32_t srid = binary_codec::DecodeU32Le(rsg1.data() + 4);
+    MixU64(h, static_cast<uint64_t>(srid));
+    MixBytes(h, geometry_codec::WkbSlice(rsg1));
+  } else {
+    MixBytes(h, rsg1);
+  }
+}
+
 // Generic fixed-width helpers parameterized by `TypeId T` so all comparison,
 // equality, hashing, vector I/O, and spill serialization paths share one
 // source of truth with zero repeated 17-arm `switch (TypeId)` ladders.
@@ -123,6 +138,8 @@ void MixCompositeValue(uint64_t* h, const Value& val,
         MixBytes(h, Traits::ReadFromValue(elem));
       } else if constexpr (T == TypeId::JSONB) {
         MixJsonb(h, elem.GetJsonb(), jsonb_scratch);
+      } else if constexpr (T == TypeId::GEOMETRY) {
+        MixGeometry(h, elem.GetGeometryBytes());
       } else if constexpr (Traits::kIsComposite) {
         MixCompositeValue(h, elem, jsonb_scratch);
       }
@@ -144,6 +161,8 @@ void MixVectorCell(uint64_t* h, const LogicalType& type, const Vector& vec,
     } else if constexpr (T == TypeId::JSONB) {
       MixJsonb(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx),
                jsonb_scratch);
+    } else if constexpr (T == TypeId::GEOMETRY) {
+      MixGeometry(h, tuple_data_detail::ReadVectorVarLen(vec, row_idx));
     } else if constexpr (Traits::kIsComposite) {
       MixCompositeValue(h, vec.GetValue(row_idx), jsonb_scratch);
     }
@@ -165,6 +184,8 @@ void MixCompactCell(uint64_t* h, const RowLayout& layout, const uint8_t* row,
       MixBytes(h, CompactStringSlot::ReadView(cell));
     } else if constexpr (T == TypeId::JSONB) {
       MixJsonb(h, CompactStringSlot::ReadView(cell), jsonb_scratch);
+    } else if constexpr (T == TypeId::GEOMETRY) {
+      MixGeometry(h, CompactStringSlot::ReadView(cell));
     } else if constexpr (Traits::kIsComposite) {
       const Value decoded = tuple_data_detail::DecodeCompactComposite(
           type, CompactStringSlot::ReadView(cell));
@@ -277,6 +298,11 @@ void HashColumnIntoBatch(size_t col, TypeId tid, const Vector& vec,
       hash_typed_column.template operator()<std::string_view>(
           [jsonb_scratch](uint64_t* h, std::string_view sv) {
             MixJsonb(h, sv, jsonb_scratch);
+          });
+    } else if constexpr (T == TypeId::GEOMETRY) {
+      hash_typed_column.template operator()<std::string_view>(
+          [](uint64_t* h, std::string_view sv) noexcept {
+            MixGeometry(h, sv);
           });
     } else if constexpr (Traits::kIsComposite) {
       // Composite `GetValue` expects the *logical* row index `r` (not `phys`)
@@ -941,6 +967,8 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
           dst->data(out_c).SetJsonpath(dst_row, sv);
         } else if (tid == TypeId::VECTOR) {
           dst->data(out_c).SetVectorBytes(dst_row, sv);
+        } else if (tid == TypeId::GEOMETRY) {
+          dst->data(out_c).SetGeometryBytes(dst_row, sv);
         } else {
           auto decoded = DecodeCompositeCell(types_[c], sv);
           if (!decoded.ok()) {

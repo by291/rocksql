@@ -38,6 +38,22 @@ bool StructTypeInfo::Equals(const ExtraTypeInfo& other) const noexcept {
   return type_oid == rhs.type_oid && fields == rhs.fields;
 }
 
+bool GeometryTypeInfo::Equals(const ExtraTypeInfo& other) const noexcept {
+  if (other.kind != ExtraTypeInfoKind::GEOMETRY) {
+    return false;
+  }
+  const auto& rhs = static_cast<const GeometryTypeInfo&>(other);
+  return subtype == rhs.subtype && srid == rhs.srid;
+}
+
+LogicalType LogicalType::Geometry(GeometrySubtype subtype, int32_t srid) {
+  if (subtype == GeometrySubtype::ANY && srid == 0) {
+    return LogicalType{TypeId::GEOMETRY};
+  }
+  auto info = std::make_shared<GeometryTypeInfo>(subtype, srid);
+  return LogicalType{TypeId::GEOMETRY, 0, 0, 0, std::move(info)};
+}
+
 LogicalType LogicalType::Array(LogicalType elem_type) {
   auto info = std::make_shared<ArrayTypeInfo>(std::move(elem_type));
   return LogicalType{TypeId::ARRAY, 0, 0, 0, std::move(info)};
@@ -76,6 +92,22 @@ const StructTypeInfo* LogicalType::GetStructInfo() const noexcept {
     return nullptr;
   }
   return static_cast<const StructTypeInfo*>(extra_info.get());
+}
+
+GeometrySubtype LogicalType::GeomSubtype() const noexcept {
+  if (id != TypeId::GEOMETRY || extra_info == nullptr ||
+      extra_info->kind != ExtraTypeInfoKind::GEOMETRY) {
+    return GeometrySubtype::ANY;
+  }
+  return static_cast<const GeometryTypeInfo*>(extra_info.get())->subtype;
+}
+
+int32_t LogicalType::GeomSrid() const noexcept {
+  if (id != TypeId::GEOMETRY || extra_info == nullptr ||
+      extra_info->kind != ExtraTypeInfoKind::GEOMETRY) {
+    return 0;
+  }
+  return static_cast<const GeometryTypeInfo*>(extra_info.get())->srid;
 }
 
 uint8_t LogicalType::NestingDepth() const noexcept {
@@ -133,6 +165,8 @@ uint32_t LogicalType::PgOid() const noexcept {
       return kJsonPathPgOid;
     case TypeId::VECTOR:
       return kVectorPgOid;
+    case TypeId::GEOMETRY:
+      return kGeometryPgOid;
     case TypeId::ARRAY: {
       if (extra_info == nullptr ||
           extra_info->kind != ExtraTypeInfoKind::ARRAY) {
@@ -178,6 +212,8 @@ uint32_t LogicalType::PgOid() const noexcept {
           return kJsonPathArrayPgOid;  // _jsonpath
         case TypeId::VECTOR:
           return kVectorArrayPgOid;  // _vector
+        case TypeId::GEOMETRY:
+          return kGeometryArrayPgOid;  // _geometry
         case TypeId::STRUCT:
           return 2287;  // _record
         case TypeId::SQL_NULL:
@@ -242,6 +278,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
       return LogicalType{TypeId::UUID};
     case kVectorPgOid:
       return LogicalType::Vector();
+    case kGeometryPgOid:
+      return LogicalType::Geometry();
 
     // Standard PostgreSQL built-in array OIDs.
     case 1000:
@@ -282,6 +320,8 @@ LogicalType LogicalType::FromPgOid(uint32_t oid) {
       return Array(LogicalType{TypeId::JSONPATH});
     case kVectorArrayPgOid:
       return Array(LogicalType::Vector());
+    case kGeometryArrayPgOid:
+      return Array(LogicalType::Geometry());
     default:
       return LogicalType{TypeId::INVALID};
   }
@@ -330,6 +370,18 @@ std::string LogicalType::Name() const {
         return "VECTOR";
       }
       return "VECTOR(" + std::to_string(vector_dim) + ")";
+    case TypeId::GEOMETRY: {
+      const GeometrySubtype sub = GeomSubtype();
+      const int32_t srid = GeomSrid();
+      if (sub == GeometrySubtype::ANY && srid == 0) {
+        return "GEOMETRY";
+      }
+      if (srid == 0) {
+        return "GEOMETRY(" + std::string(GeometrySubtypeName(sub)) + ")";
+      }
+      return "GEOMETRY(" + std::string(GeometrySubtypeName(sub)) + "," +
+             std::to_string(srid) + ")";
+    }
     case TypeId::ARRAY: {
       if (extra_info == nullptr ||
           extra_info->kind != ExtraTypeInfoKind::ARRAY) {
@@ -444,6 +496,10 @@ bool LogicalType::operator==(const LogicalType& other) const noexcept {
       vector_dim != other.vector_dim) {
     return false;
   }
+  if (id == TypeId::GEOMETRY) {
+    return GeomSubtype() == other.GeomSubtype() &&
+           GeomSrid() == other.GeomSrid();
+  }
   if (!IsComposite()) {
     return true;
   }
@@ -477,6 +533,16 @@ LogicalType CommonSuperType(LogicalType a, LogicalType b) {
   // `UNION`).
   if (a.id == TypeId::VECTOR && b.id == TypeId::VECTOR) {
     return LogicalType::Vector(0);
+  }
+
+  // GEOMETRY unification: keep matching subtype and/or SRID constraints,
+  // widening differing constraints to ANY / 0.
+  if (a.id == TypeId::GEOMETRY && b.id == TypeId::GEOMETRY) {
+    const GeometrySubtype sub = (a.GeomSubtype() == b.GeomSubtype())
+                                    ? a.GeomSubtype()
+                                    : GeometrySubtype::ANY;
+    const int32_t srid = (a.GeomSrid() == b.GeomSrid()) ? a.GeomSrid() : 0;
+    return LogicalType::Geometry(sub, srid);
   }
 
   // Recursive ARRAY unification: `ARRAY<A> + ARRAY<B> -> ARRAY<Common(A, B)>`.
@@ -640,6 +706,10 @@ bool IsAssignmentCoercible(const LogicalType& src,
   }
 
   if (src.id == TypeId::VECTOR && dst.id == TypeId::VECTOR) {
+    return true;
+  }
+
+  if (src.id == TypeId::GEOMETRY && dst.id == TypeId::GEOMETRY) {
     return true;
   }
 

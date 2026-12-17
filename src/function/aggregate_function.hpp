@@ -210,6 +210,7 @@ struct AggregateFunction {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return true;

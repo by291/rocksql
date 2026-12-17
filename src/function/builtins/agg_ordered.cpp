@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -385,6 +386,19 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           [](const Value& v) -> std::string_view { return v.GetVectorBytes(); },
           [dim](std::string_view sv) {
             return Value::MakeVector(std::string(sv), dim);
+          });
+    }
+
+    case TypeId::GEOMETRY: {
+      const GeometrySubtype sub = arg_vecs[0]->type().GeomSubtype();
+      const int32_t srid = arg_vecs[0]->type().GeomSrid();
+      return minmax_primitive.template operator()<std::string_view, true>(
+          geometry_codec::CompareGeometryBytes,
+          [](const Value& v) -> std::string_view {
+            return v.GetGeometryBytes();
+          },
+          [sub, srid](std::string_view sv) {
+            return Value::MakeGeometry(std::string(sv), sub, srid);
           });
     }
 
@@ -992,6 +1006,14 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
       const uint16_t dim = arg_vecs[0]->type().vector_dim;
       return any_varlen([dim](std::string_view sv) {
         return Value::MakeVector(std::string(sv), dim);
+      });
+    }
+
+    case TypeId::GEOMETRY: {
+      const GeometrySubtype sub = arg_vecs[0]->type().GeomSubtype();
+      const int32_t srid = arg_vecs[0]->type().GeomSrid();
+      return any_varlen([sub, srid](std::string_view sv) {
+        return Value::MakeGeometry(std::string(sv), sub, srid);
       });
     }
 

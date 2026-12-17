@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "common/types/composite_codec.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/value_compare.hpp"
 #include "common/types/vector_codec.hpp"
@@ -211,6 +212,10 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
     cmp =
         vector_codec::CompareVectorBytes(CompactStringSlot::ReadView(lhs_cell),
                                          CompactStringSlot::ReadView(rhs_cell));
+  } else if (tid == TypeId::GEOMETRY) {
+    cmp = geometry_codec::CompareGeometryBytes(
+        CompactStringSlot::ReadView(lhs_cell),
+        CompactStringSlot::ReadView(rhs_cell));
   } else if (types_[col].IsComposite()) {
     const std::string_view lhs_sv = CompactStringSlot::ReadView(lhs_cell);
     const std::string_view rhs_sv = CompactStringSlot::ReadView(rhs_cell);
@@ -254,6 +259,11 @@ int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
   }
   if (tid == TypeId::VECTOR) {
     return vector_codec::CompareVectorBytes(
+        CompactStringSlot::ReadView(lhs_cell),
+        CompactStringSlot::ReadView(rhs_cell));
+  }
+  if (tid == TypeId::GEOMETRY) {
+    return geometry_codec::CompareGeometryBytes(
         CompactStringSlot::ReadView(lhs_cell),
         CompactStringSlot::ReadView(rhs_cell));
   }
@@ -386,6 +396,7 @@ SortPrefixPlan RowLayout::BuildSortPrefixPlan(
       case TypeId::JSONB:
       case TypeId::JSONPATH:
       case TypeId::VECTOR:
+      case TypeId::GEOMETRY:
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
         // Semantic ordering cannot be inferred from raw bytes; encode only the
@@ -597,6 +608,7 @@ void RowLayout::EncodeSortPrefix16(
       case TypeId::JSONB:
       case TypeId::JSONPATH:
       case TypeId::VECTOR:
+      case TypeId::GEOMETRY:
       case TypeId::ARRAY:
       case TypeId::STRUCT:
       case TypeId::SQL_NULL:
@@ -648,6 +660,10 @@ int RowLayout::CompareVectorsToCompactRow(
         cmp = vector_codec::CompareVectorBytes(
             tuple_data_detail::ReadVectorVarLen(v, row_idx),
             CompactStringSlot::ReadView(rhs_cell));
+      } else if (tid == TypeId::GEOMETRY) {
+        cmp = geometry_codec::CompareGeometryBytes(
+            tuple_data_detail::ReadVectorVarLen(v, row_idx),
+            CompactStringSlot::ReadView(rhs_cell));
       } else if (types_[col].IsComposite()) {
         const Value a = v.GetValue(row_idx);
         const Value b = tuple_data_detail::DecodeCompactComposite(
@@ -696,6 +712,10 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
           tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::VECTOR) {
       cmp = vector_codec::CompareVectorBytes(
+          tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
+          tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
+    } else if (tid == TypeId::GEOMETRY) {
+      cmp = geometry_codec::CompareGeometryBytes(
           tuple_data_detail::ReadVectorVarLen(lhs, lhs_row),
           tuple_data_detail::ReadVectorVarLen(rhs, rhs_row));
     } else if (tid == TypeId::ARRAY || tid == TypeId::STRUCT) {
@@ -777,6 +797,12 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
               tuple_data_detail::ReadVectorVarLen(vec, vec_row)) != 0) {
         return false;
       }
+    } else if (tid == TypeId::GEOMETRY) {
+      if (geometry_codec::CompareGeometryBytes(
+              CompactStringSlot::ReadView(slot),
+              tuple_data_detail::ReadVectorVarLen(vec, vec_row)) != 0) {
+        return false;
+      }
     } else if (types_[c].IsComposite()) {
       const Value a = tuple_data_detail::DecodeCompactComposite(
           types_[c], CompactStringSlot::ReadView(slot));
@@ -847,6 +873,12 @@ bool RowLayout::EqualCompactRowRangeToUnified(
     } else if (tid == TypeId::JSONB) {
       if (jsonb::CompareBinary(CompactStringSlot::ReadView(slot),
                                fmt.GetData<std::string_view>()[phys]) != 0) {
+        return false;
+      }
+    } else if (tid == TypeId::GEOMETRY) {
+      if (geometry_codec::CompareGeometryBytes(
+              CompactStringSlot::ReadView(slot),
+              fmt.GetData<std::string_view>()[phys]) != 0) {
         return false;
       }
     } else if (types_[c].IsComposite()) {
@@ -929,6 +961,12 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
     } else if (tid == TypeId::JSONB) {
       if (jsonb::CompareBinary(CompactStringSlot::ReadView(lhs_slot),
                                CompactStringSlot::ReadView(rhs_slot)) != 0) {
+        return false;
+      }
+    } else if (tid == TypeId::GEOMETRY) {
+      if (geometry_codec::CompareGeometryBytes(
+              CompactStringSlot::ReadView(lhs_slot),
+              CompactStringSlot::ReadView(rhs_slot)) != 0) {
         return false;
       }
     } else if (types_[c].IsComposite()) {

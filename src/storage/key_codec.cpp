@@ -12,6 +12,7 @@
 #include <limits>
 
 #include "common/base/binary_codec.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/vector_codec.hpp"
@@ -96,6 +97,36 @@ uint32_t ReadUint32BE(const char* src) {
     value = (value << 8) | static_cast<uint8_t>(src[i]);
   }
   return value;
+}
+
+// Encodes canonical `RSG1` geometry into `[srid_be_u32 (4B) || wkb_bytes]`
+// so TiDB-style chunked byte-string encoding preserves `(srid, wkb)` order
+// identically to `geometry_codec::CompareGeometryBytes`.
+std::string EncodeGeometrySortableBytes(std::string_view rsg1) {
+  if (rsg1.size() < kGeomHeaderBytes) {
+    return std::string(rsg1);
+  }
+  const uint32_t srid = binary_codec::DecodeU32Le(rsg1.data() + 4);
+  const std::string_view wkb = geometry_codec::WkbSlice(rsg1);
+  std::string sortable;
+  sortable.reserve(4u + wkb.size());
+  AppendUint32BE(srid, &sortable);
+  sortable.append(wkb);
+  return sortable;
+}
+
+Result<std::string> DecodeGeometrySortableBytes(std::string_view sortable) {
+  if (sortable.size() < 4u + 5u) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec: corrupt encoded GEOMETRY payload length");
+  }
+  const uint32_t raw_srid = ReadUint32BE(sortable.data());
+  if (raw_srid > static_cast<uint32_t>(kMaxGeometrySrid)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec: encoded GEOMETRY SRID out of range");
+  }
+  const int32_t srid = static_cast<int32_t>(raw_srid);
+  return geometry_codec::EncodeFromWkb(sortable.substr(4u), srid);
 }
 
 uint64_t ReadUint64BE(const char* src) {
@@ -361,6 +392,10 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       EncodeTextChunks(EncodeVectorSortableBytes(val.GetVectorBytes()), out);
       return;
 
+    case TypeId::GEOMETRY:
+      EncodeTextChunks(EncodeGeometrySortableBytes(val.GetGeometryBytes()), out);
+      return;
+
     case TypeId::JSONPATH:
       assert(false && "KeyCodec::EncodeValueAsc called on non-orderable JSONPATH");
       return;
@@ -592,6 +627,19 @@ Result<Value> KeyCodec::DecodeValueAsc(const LogicalType& type,
       return Value::MakeVector(std::move(raw).value(), type.vector_dim);
     }
 
+    case TypeId::GEOMETRY: {
+      auto sortable = DecodeTextChunks(cursor);
+      if (!sortable.ok()) {
+        return sortable.status();
+      }
+      auto rsg1 = DecodeGeometrySortableBytes(sortable.value());
+      if (!rsg1.ok()) {
+        return rsg1.status();
+      }
+      return Value::MakeGeometry(std::move(rsg1).value(), type.GeomSubtype(),
+                                 type.GeomSrid());
+    }
+
     case TypeId::JSONPATH:
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                            "KeyCodec::DecodeValueAsc: JSONPATH is non-orderable");
@@ -778,7 +826,8 @@ Result<Value> KeyCodec::DecodeValueDesc(const LogicalType& type,
 
     case TypeId::TEXT:
     case TypeId::BYTEA:
-    case TypeId::VECTOR: {
+    case TypeId::VECTOR:
+    case TypeId::GEOMETRY: {
       // Under ASC chunk encoding, full 8-byte blocks end with `0xFF` and the
       // final block ends with `0xF7..0xFE`. Under DESC bitwise inversion, full
       // blocks end with `~0xFF == 0x00` and the final block ends with a
@@ -1428,6 +1477,14 @@ void KeyCodec::KeyBuilder::AppendJsonb(std::string_view v, bool is_desc) {
   MaybeInvertFrom(start, is_desc);
 }
 
+void KeyCodec::KeyBuilder::AppendGeometry(std::string_view v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  EncodeTextChunks(EncodeGeometrySortableBytes(v), out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
 void KeyCodec::KeyBuilder::AppendValue(const Value& v, bool is_desc) {
   assert(out_ != nullptr);
   AppendOrderedValue(v, is_desc, out_);
@@ -1647,6 +1704,7 @@ Status KeyCodec::SkipKeyCell(const LogicalType& type, bool is_desc,
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
       return SkipTextChunks(cursor, is_desc);
 
     case TypeId::JSONB: {
@@ -2090,6 +2148,21 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
         return raw.status();
       }
       *bytes_scratch = std::move(raw).value();
+      out_cell->bytes_val = *bytes_scratch;
+      return Status::Ok();
+    }
+
+    case TypeId::GEOMETRY: {
+      std::string sortable;
+      if (Status st = DecodeTextChunksInto(cursor, is_desc, &sortable);
+          !st.ok()) {
+        return st;
+      }
+      auto rsg1 = DecodeGeometrySortableBytes(sortable);
+      if (!rsg1.ok()) {
+        return rsg1.status();
+      }
+      *bytes_scratch = std::move(rsg1).value();
       out_cell->bytes_val = *bytes_scratch;
       return Status::Ok();
     }

@@ -668,6 +668,12 @@ std::string_view Vector::GetVectorBytes(size_t idx) const noexcept {
       buffer_->data)[PhysicalIndex(idx)];
 }
 
+std::string_view Vector::GetGeometryBytes(size_t idx) const noexcept {
+  assert(type_.id == TypeId::GEOMETRY);
+  return std::get<std::vector<std::string_view>>(
+      buffer_->data)[PhysicalIndex(idx)];
+}
+
 void Vector::SetNull(size_t idx) {
   assert(vector_type_ != VectorType::DICTIONARY);
   DetachForWrite();
@@ -796,6 +802,16 @@ void Vector::SetJsonpath(size_t idx, std::string_view val) {
 
 void Vector::SetVectorBytes(size_t idx, std::string_view val) {
   assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::VECTOR);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<std::string_view>>(buffer_->data)[phys] =
+      buffer_->string_heap.AddString(val);
+}
+
+void Vector::SetGeometryBytes(size_t idx, std::string_view val) {
+  assert(vector_type_ != VectorType::DICTIONARY &&
+         type_.id == TypeId::GEOMETRY);
   DetachForWrite();
   const size_t phys = PhysicalIndex(idx);
   buffer_->validity.SetValid(phys);

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/base/text_utils.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/vector_codec.hpp"
 #include "common/types/vector_ops.hpp"
@@ -937,6 +938,18 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       return Status::Ok();
     }
 
+    case TypeId::GEOMETRY: {
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator invalid for GEOMETRY");
+      }
+      const int cmp = geometry_codec::CompareGeometryBytes(
+          left_vec.GetGeometryBytes(row_idx),
+          right_vec.GetGeometryBytes(row_idx));
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
+      return Status::Ok();
+    }
+
     case TypeId::ARRAY: {
       const Value lv = left_vec.GetValue(row_idx);
       const Value rv = right_vec.GetValue(row_idx);
@@ -1083,6 +1096,11 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       eq =
           left_vec.GetVectorBytes(row_idx) == right_vec.GetVectorBytes(row_idx);
       break;
+    case TypeId::GEOMETRY:
+      eq = geometry_codec::CompareGeometryBytes(
+               left_vec.GetGeometryBytes(row_idx),
+               right_vec.GetGeometryBytes(row_idx)) == 0;
+      break;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       eq = CompareNonNullPgValues(left_vec.GetValue(row_idx),
@@ -1133,6 +1151,7 @@ Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
       case TypeId::JSONB:
       case TypeId::JSONPATH:
       case TypeId::VECTOR:
+      case TypeId::GEOMETRY:
       case TypeId::ARRAY:
       case TypeId::STRUCT:
       case TypeId::SQL_NULL:
@@ -1196,6 +1215,7 @@ Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

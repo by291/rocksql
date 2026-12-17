@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/vector_codec.hpp"
 
@@ -94,6 +95,10 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
     case TypeId::VECTOR:
       return vector_codec::CompareVectorBytes(a.GetVectorBytes(),
                                               b.GetVectorBytes());
+
+    case TypeId::GEOMETRY:
+      return geometry_codec::CompareGeometryBytes(a.GetGeometryBytes(),
+                                                  b.GetGeometryBytes());
 
     case TypeId::JSONPATH:
       // `JSONPATH` has no ordering operator class in PostgreSQL and is guarded

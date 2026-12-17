@@ -48,6 +48,8 @@ std::string_view ExtractToastEligibleBytes(const Value& val) noexcept {
       return val.GetBytea();
     case TypeId::JSONB:
       return val.GetJsonb();
+    case TypeId::GEOMETRY:
+      return val.GetGeometryBytes();
     default:
       return {};
   }
@@ -565,6 +567,9 @@ Result<Value> ToastCodec::DecodeToastedCellValue(const LogicalType& type,
       return Value::MakeBytea(std::move(raw_res).value());
     case TypeId::JSONB:
       return Value::MakeJsonb(std::move(raw_res).value());
+    case TypeId::GEOMETRY:
+      return Value::MakeGeometry(std::move(raw_res).value(),
+                                 type.GeomSubtype(), type.GeomSrid());
     default:
       return DecodeCellPayload(type, raw_res.value());
   }

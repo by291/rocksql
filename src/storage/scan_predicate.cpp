@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value_compare.hpp"
@@ -150,6 +151,11 @@ Status ValidateLiteralType(const LogicalType& col_type, const Value& val) {
     case TypeId::VECTOR: {
       const std::string_view lhs = uf.GetData<std::string_view>()[phys_idx];
       return vector_codec::CompareVectorBytes(lhs, lit.GetVectorBytes());
+    }
+
+    case TypeId::GEOMETRY: {
+      const std::string_view lhs = uf.GetData<std::string_view>()[phys_idx];
+      return geometry_codec::CompareGeometryBytes(lhs, lit.GetGeometryBytes());
     }
 
     case TypeId::JSONPATH:

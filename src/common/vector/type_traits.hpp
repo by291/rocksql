@@ -411,6 +411,30 @@ struct TypeTraits<TypeId::VECTOR> {
   }
 };
 
+template <>
+struct TypeTraits<TypeId::GEOMETRY> {
+  static constexpr TypeId kTypeId = TypeId::GEOMETRY;
+  static constexpr bool kIsFixedWidth = false;
+  static constexpr bool kIsVarLenBytes = true;
+  static constexpr bool kIsComposite = false;
+  static constexpr bool kIsNullOrInvalid = false;
+
+  using VectorStorageType = std::string_view;
+  using ValueType = std::string;
+
+  static constexpr size_t kFixedByteSize = 0;
+  static constexpr size_t kCompactSlotBytes = kCompactStringSlotBytes;
+
+  [[nodiscard]] static std::string_view ReadFromValue(const Value& v) noexcept {
+    return v.GetGeometryBytes();
+  }
+  [[nodiscard]] static Value MakeValue(const LogicalType& type,
+                                       std::string_view raw) {
+    return Value::MakeGeometry(std::string(raw), type.GeomSubtype(),
+                               type.GeomSrid());
+  }
+};
+
 // -----------------------------------------------------------------------------
 // Composite & Sentinel Specializations (4 Types)
 // -----------------------------------------------------------------------------
@@ -513,6 +537,8 @@ constexpr decltype(auto) VisitType(TypeId id, Visitor&& fn) {
       return std::forward<Visitor>(fn)(TypeTag<TypeId::JSONPATH>{});
     case TypeId::VECTOR:
       return std::forward<Visitor>(fn)(TypeTag<TypeId::VECTOR>{});
+    case TypeId::GEOMETRY:
+      return std::forward<Visitor>(fn)(TypeTag<TypeId::GEOMETRY>{});
     case TypeId::ARRAY:
       return std::forward<Visitor>(fn)(TypeTag<TypeId::ARRAY>{});
     case TypeId::STRUCT:
@@ -566,6 +592,7 @@ constexpr bool VisitFixedType(TypeId id, Visitor&& fn) {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

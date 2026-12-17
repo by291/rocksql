@@ -52,6 +52,8 @@ uint64_t EstimateValueHeapBytes(const Value& val) noexcept {
       return static_cast<uint64_t>(val.GetJsonpath().size());
     case TypeId::VECTOR:
       return static_cast<uint64_t>(val.GetVectorBytes().size());
+    case TypeId::GEOMETRY:
+      return static_cast<uint64_t>(val.GetGeometryBytes().size());
     case TypeId::ARRAY: {
       const auto& elems = val.GetArray();
       uint64_t total = static_cast<uint64_t>(elems.capacity()) * sizeof(Value);
@@ -126,6 +128,9 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
       return Status::Ok();
     case TypeId::VECTOR:
       AppendBytes(out, val.GetVectorBytes());
+      return Status::Ok();
+    case TypeId::GEOMETRY:
+      AppendBytes(out, val.GetGeometryBytes());
       return Status::Ok();
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
@@ -261,6 +266,14 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
         return Status::Error(SqlState::INTERNAL_ERROR, "truncated VECTOR");
       }
       return Value::MakeVector(std::move(s), expected_type.vector_dim);
+    }
+    case TypeId::GEOMETRY: {
+      std::string s;
+      if (!ReadBytes(sv, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated GEOMETRY");
+      }
+      return Value::MakeGeometry(std::move(s), expected_type.GeomSubtype(),
+                                 expected_type.GeomSrid());
     }
     case TypeId::ARRAY:
     case TypeId::STRUCT: {

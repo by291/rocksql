@@ -100,6 +100,9 @@ void WriteUnboxedKeyCellToVector(const KeyCodec::UnboxedKeyCell& cell,
     case TypeId::VECTOR:
       dst->SetVectorBytes(dst_row, cell.bytes_val);
       return;
+    case TypeId::GEOMETRY:
+      dst->SetGeometryBytes(dst_row, cell.bytes_val);
+      return;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       dst->SetValue(dst_row, *cell.composite_val);

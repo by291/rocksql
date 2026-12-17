@@ -63,16 +63,29 @@ uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
       EncodeCompositeCell(chunk.data(c).GetValue(row_idx), &encoded);
       sz = encoded.size();
     } else {
-      const std::string_view sv =
-          (tid == TypeId::TEXT)
-              ? chunk.data(c).GetText(row_idx)
-              : ((tid == TypeId::BYTEA)
-                     ? chunk.data(c).GetBytea(row_idx)
-                     : ((tid == TypeId::JSONB)
-                            ? chunk.data(c).GetJsonb(row_idx)
-                            : ((tid == TypeId::JSONPATH)
-                                   ? chunk.data(c).GetJsonpath(row_idx)
-                                   : chunk.data(c).GetVectorBytes(row_idx))));
+      std::string_view sv;
+      switch (tid) {
+        case TypeId::TEXT:
+          sv = chunk.data(c).GetText(row_idx);
+          break;
+        case TypeId::BYTEA:
+          sv = chunk.data(c).GetBytea(row_idx);
+          break;
+        case TypeId::JSONB:
+          sv = chunk.data(c).GetJsonb(row_idx);
+          break;
+        case TypeId::JSONPATH:
+          sv = chunk.data(c).GetJsonpath(row_idx);
+          break;
+        case TypeId::VECTOR:
+          sv = chunk.data(c).GetVectorBytes(row_idx);
+          break;
+        case TypeId::GEOMETRY:
+          sv = chunk.data(c).GetGeometryBytes(row_idx);
+          break;
+        default:
+          break;
+      }
       sz = sv.size();
     }
     if (sz > CompactStringSlot::kInlineMaxBytes) {

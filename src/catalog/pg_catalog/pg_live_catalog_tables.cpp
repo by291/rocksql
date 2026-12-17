@@ -172,7 +172,9 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
      LogicalType::kJsonPathArrayPgOid, 0},
     {LogicalType::kVectorPgOid, "vector", -1, false, "b", "U", false, 0,
      LogicalType::kVectorArrayPgOid, 0},
-    // 14 built-in array types.
+    {LogicalType::kGeometryPgOid, "geometry", -1, false, "b", "U", false, 0,
+     LogicalType::kGeometryArrayPgOid, 0},
+    // Built-in array types.
     {1000, "_bool", -1, false, "b", "A", false, 16, 0, 0},
     {1001, "_bytea", -1, false, "b", "A", false, 17, 0, 0},
     {1007, "_int4", -1, false, "b", "A", false, 23, 0, 0},
@@ -190,6 +192,8 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
      LogicalType::kJsonPathPgOid, 0, 0},
     {LogicalType::kVectorArrayPgOid, "_vector", -1, false, "b", "A", false,
      LogicalType::kVectorPgOid, 0, 0},
+    {LogicalType::kGeometryArrayPgOid, "_geometry", -1, false, "b", "A", false,
+     LogicalType::kGeometryPgOid, 0, 0},
     // 2 built-in record pseudo-types.
     {2249, "record", -1, false, "p", "P", false, 0, 2287, 0},
     {2287, "_record", -1, false, "p", "P", false, 2249, 0, 0},
@@ -564,6 +568,14 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
       meta.attstorage = "x";
       meta.atttypmod =
           (type.vector_dim > 0) ? static_cast<int32_t>(type.vector_dim) : -1;
+      break;
+    case TypeId::GEOMETRY:
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "i";
+      meta.attstorage = "x";
+      meta.atttypmod =
+          EncodeGeometryTypmod(type.GeomSubtype(), type.GeomSrid());
       break;
     case TypeId::TEXT:
       meta.attlen = -1;

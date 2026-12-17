@@ -228,6 +228,18 @@ std::string FormatLogicalTypeSql(const LogicalType& t) {
       return (t.vector_dim > 0)
                  ? ("vector(" + std::to_string(t.vector_dim) + ")")
                  : "vector";
+    case TypeId::GEOMETRY: {
+      const GeometrySubtype sub = t.GeomSubtype();
+      const int32_t srid = t.GeomSrid();
+      if (sub == GeometrySubtype::ANY && srid == 0) {
+        return "geometry";
+      }
+      if (srid == 0) {
+        return "geometry(" + std::string(GeometrySubtypeName(sub)) + ")";
+      }
+      return "geometry(" + std::string(GeometrySubtypeName(sub)) + "," +
+             std::to_string(srid) + ")";
+    }
     case TypeId::ARRAY:
       return FormatLogicalTypeSql(t.ArrayElemType()) + "[]";
     case TypeId::STRUCT: {
@@ -403,6 +415,7 @@ std::string FormatLiteralValue(const Value& val) {
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonpath)";
 
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +
              FormatLogicalTypeSql(val.Type()) + ")";
 

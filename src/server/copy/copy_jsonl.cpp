@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/vector_codec.hpp"
 
@@ -141,6 +142,31 @@ Result<Value> ConvertJsonbNodeToValue(const jsonb::JsonbNode& node,
       }
       return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                            "expected JSON array or string for VECTOR");
+    }
+
+    case TypeId::GEOMETRY: {
+      if (node.kind == jsonb::JsonbKind::STRING) {
+        return Value::ParseFromText(target_type, node.str_val, tz);
+      }
+      if (node.kind == jsonb::JsonbKind::OBJECT) {
+        const std::string jsonb_bin = jsonb::EncodeNodeToBinary(node);
+        auto rsg1 = geometry_codec::ParseGeoJsonBinary(jsonb_bin);
+        if (!rsg1.ok()) {
+          return rsg1.status();
+        }
+        if (Status st = geometry_codec::ValidateTypmod(
+                rsg1.value(), target_type.GeomSubtype(),
+                target_type.GeomSrid());
+            !st.ok()) {
+          return st;
+        }
+        return Value::MakeGeometry(std::move(rsg1).value(),
+                                   target_type.GeomSubtype(),
+                                   target_type.GeomSrid());
+      }
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "expected GeoJSON object or geometry string for GEOMETRY");
     }
 
     case TypeId::ARRAY: {

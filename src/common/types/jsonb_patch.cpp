@@ -41,6 +41,7 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/base/status.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_internal.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -1887,6 +1888,29 @@ Result<Value> ConvertJsonbSliceToValue(std::string_view bin,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONPATH: {
+      std::string_view str_sv;
+      if (detail::ReadBinaryStringView(bin, &str_sv)) {
+        return Value::ParseFromText(target, str_sv, tz);
+      }
+      return Status::Errorf(SqlState::INVALID_TEXT_REPRESENTATION,
+                            "cannot convert jsonb {} to type {}",
+                            BinaryTypeOf(bin), target.Name());
+    }
+
+    case TypeId::GEOMETRY: {
+      if (tag == BinaryTag::kObject) {
+        auto rsg1 = geometry_codec::ParseGeoJsonBinary(bin);
+        if (!rsg1.ok()) {
+          return rsg1.status();
+        }
+        if (Status st = geometry_codec::ValidateTypmod(
+                rsg1.value(), target.GeomSubtype(), target.GeomSrid());
+            !st.ok()) {
+          return st;
+        }
+        return Value::MakeGeometry(std::move(rsg1).value(),
+                                   target.GeomSubtype(), target.GeomSrid());
+      }
       std::string_view str_sv;
       if (detail::ReadBinaryStringView(bin, &str_sv)) {
         return Value::ParseFromText(target, str_sv, tz);

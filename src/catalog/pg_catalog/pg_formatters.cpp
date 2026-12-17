@@ -81,6 +81,16 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
         return fmt::format("vector({})", typmod);
       }
       return "vector";
+    case LogicalType::kGeometryPgOid: {
+      const auto [sub, srid] = DecodeGeometryTypmod(typmod);
+      if (sub == GeometrySubtype::ANY && srid == 0) {
+        return "geometry";
+      }
+      if (srid == 0) {
+        return fmt::format("geometry({})", GeometrySubtypeName(sub));
+      }
+      return fmt::format("geometry({},{})", GeometrySubtypeName(sub), srid);
+    }
     case 1000:
       return "boolean[]";
     case 1001:
@@ -111,6 +121,8 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
       return "jsonpath[]";
     case LogicalType::kVectorArrayPgOid:
       return "vector[]";
+    case LogicalType::kGeometryArrayPgOid:
+      return "geometry[]";
     case 2249:
       return "record";
     case 2287:
@@ -201,6 +213,9 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
                   LogicalType::kJsonPathArrayPgOid);
   if (lower == "vector")
     return finish(LogicalType::kVectorPgOid, LogicalType::kVectorArrayPgOid);
+  if (lower == "geometry")
+    return finish(LogicalType::kGeometryPgOid,
+                  LogicalType::kGeometryArrayPgOid);
   if (lower == "record")
     return finish(2249, 2287);
 

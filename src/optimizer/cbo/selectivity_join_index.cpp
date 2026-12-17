@@ -1306,6 +1306,9 @@ int32_t EstimateConstValueWidth(const Value& v) noexcept {
     case TypeId::VECTOR:
       return static_cast<int32_t>(
           std::min<size_t>(v.GetVectorBytes().size(), 1u << 20));
+    case TypeId::GEOMETRY:
+      return static_cast<int32_t>(
+          std::min<size_t>(v.GetGeometryBytes().size(), 1u << 20));
     case TypeId::ARRAY: {
       uint64_t sum = 4;
       for (const Value& elem : v.GetArray()) {
@@ -1349,6 +1352,7 @@ bool IsSortableScalarType(TypeId id) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

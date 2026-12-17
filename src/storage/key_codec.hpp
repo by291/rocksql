@@ -157,6 +157,7 @@ class KeyCodec {
     void AppendText(std::string_view v, bool is_desc = false);
     void AppendBytea(std::string_view v, bool is_desc = false);
     void AppendJsonb(std::string_view v, bool is_desc = false);
+    void AppendGeometry(std::string_view v, bool is_desc = false);
     void AppendValue(const Value& v, bool is_desc = false);
 
    private:

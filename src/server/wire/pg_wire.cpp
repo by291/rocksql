@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/vector_codec.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -83,6 +84,7 @@ int16_t PgTypeSize(const LogicalType& type) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
@@ -108,10 +110,13 @@ void AppendRowDescriptionToBuffer(PacketBuffer* buf,
     buf->AppendInt16(0);                     // column attribute number
     buf->AppendUInt32(col.type.PgOid());     // pg_type OID
     buf->AppendInt16(PgTypeSize(col.type));  // typlen (1 / 4 / 8 / -1)
-    const int32_t type_mod =
-        (col.type.id == TypeId::VECTOR && col.type.vector_dim > 0)
-            ? static_cast<int32_t>(col.type.vector_dim)
-            : -1;
+    int32_t type_mod = -1;
+    if (col.type.id == TypeId::VECTOR && col.type.vector_dim > 0) {
+      type_mod = static_cast<int32_t>(col.type.vector_dim);
+    } else if (col.type.id == TypeId::GEOMETRY) {
+      type_mod =
+          EncodeGeometryTypmod(col.type.GeomSubtype(), col.type.GeomSrid());
+    }
     buf->AppendInt32(type_mod);  // atttypmod (-1 = none)
     buf->AppendInt16(0);         // format code (0 = text)
   }
@@ -760,6 +765,16 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
           // `pgvector` text without constructing an intermediate `Value`.
           const std::string text =
               vector_codec::FormatVectorText(vec.GetVectorBytes(r));
+          buf->AppendInt32(static_cast<int32_t>(text.size()));
+          buf->AppendBytes(text);
+          break;
+        }
+
+        case TypeId::GEOMETRY: {
+          // Format `RSG1` geometries directly to PostGIS uppercase EWKB hex.
+          auto hex = geometry_codec::FormatEwkbHex(vec.GetGeometryBytes(r));
+          const std::string text =
+              hex.ok() ? std::move(hex).value() : std::string{};
           buf->AppendInt32(static_cast<int32_t>(text.size()));
           buf->AppendBytes(text);
           break;

@@ -91,6 +91,7 @@ Status EncodeLiveRowFromChunk(const TableCatalogEntry& table,
       case TypeId::JSONB:
       case TypeId::JSONPATH:
       case TypeId::VECTOR:
+      case TypeId::GEOMETRY:
         builder.AppendRawBytes(ufmt.GetData<std::string_view>()[phys_idx]);
         break;
       case TypeId::NUMERIC:

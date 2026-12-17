@@ -262,6 +262,7 @@ bool IsEligibleForValueSummary(const Value& val) noexcept {
       return val.GetJsonb().size() <= kMaxStatStringBytes;
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return false;
@@ -305,6 +306,9 @@ uint64_t EstimateValueByteWidth(const Value& val, int depth = 0) noexcept {
     case TypeId::VECTOR:
       return std::min<uint64_t>(kMaxSingleValueWidth,
                                 val.GetVectorBytes().size());
+    case TypeId::GEOMETRY:
+      return std::min<uint64_t>(kMaxSingleValueWidth,
+                                val.GetGeometryBytes().size());
     case TypeId::ARRAY: {
       if (depth >= 4) {
         return 64;

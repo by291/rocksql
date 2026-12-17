@@ -84,7 +84,8 @@ struct ToastStorageOptions {
 
 // Returns true iff `id` participates in per-column TOAST encoding/detoasting.
 constexpr bool IsToastEligibleType(TypeId id) noexcept {
-  return id == TypeId::JSONB || id == TypeId::TEXT || id == TypeId::BYTEA;
+  return id == TypeId::JSONB || id == TypeId::TEXT || id == TypeId::BYTEA ||
+         id == TypeId::GEOMETRY;
 }
 
 // Self-describing 28-byte out-of-line blob reference persisted inside `cf_data`

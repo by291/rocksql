@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/types/geometry_types.hpp"
+
 namespace rocksql {
 
 // Wrap GCC/Clang 128-bit integer extensions with `__extension__`
@@ -113,7 +115,8 @@ enum class TypeId : uint8_t {
   ARRAY,
   STRUCT,
   VECTOR,
-  JSONPATH
+  JSONPATH,
+  GEOMETRY
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
@@ -133,7 +136,7 @@ enum class JoinType {
 };
 
 // Discriminator for immutable recursive metadata attached to `LogicalType`.
-enum class ExtraTypeInfoKind : uint8_t { ARRAY = 1, STRUCT = 2 };
+enum class ExtraTypeInfoKind : uint8_t { ARRAY = 1, STRUCT = 2, GEOMETRY = 3 };
 
 // Base class for immutable recursive metadata attached to composite
 // `LogicalType` instances via `std::shared_ptr<const ExtraTypeInfo>`.
@@ -150,6 +153,7 @@ struct ExtraTypeInfo {
 struct ArrayTypeInfo;
 struct StructField;
 struct StructTypeInfo;
+struct GeometryTypeInfo;
 
 // Represents a SQL column or expression type together with PostgreSQL metadata,
 // optional fixed-point modifiers (`precision`, `scale` for `NUMERIC`), and
@@ -168,6 +172,8 @@ struct LogicalType {
   static constexpr uint32_t kVectorArrayPgOid = 6001;
   static constexpr uint32_t kJsonPathPgOid = 4072;
   static constexpr uint32_t kJsonPathArrayPgOid = 4073;
+  static constexpr uint32_t kGeometryPgOid = 6010;
+  static constexpr uint32_t kGeometryArrayPgOid = 6011;
 
   TypeId id = TypeId::INVALID;
   uint8_t precision = 0;
@@ -196,6 +202,12 @@ struct LogicalType {
     return dim >= 1 && dim <= kMaxVectorDim;
   }
 
+  // Factory for `GEOMETRY` (unconstrained when `subtype == ANY && srid == 0`,
+  // keeping `extra_info == nullptr` for zero allocation; otherwise attaches
+  // `GeometryTypeInfo`).
+  [[nodiscard]] static LogicalType Geometry(
+      GeometrySubtype subtype = GeometrySubtype::ANY, int32_t srid = 0);
+
   // Factory for first-class recursive `ARRAY<elem_type>`.
   [[nodiscard]] static LogicalType Array(LogicalType elem_type);
 
@@ -212,11 +224,12 @@ struct LogicalType {
     return p >= 1 && p <= kMaxNumericPrecision && s <= p;
   }
 
-  // Composite metadata accessors (return valid references / pointers when
-  // `id == TypeId::ARRAY` or `TypeId::STRUCT`, respectively).
+  // Composite and geometry metadata accessors.
   [[nodiscard]] const LogicalType& ArrayElemType() const;
   [[nodiscard]] const std::vector<StructField>& StructFields() const;
   [[nodiscard]] const StructTypeInfo* GetStructInfo() const noexcept;
+  [[nodiscard]] GeometrySubtype GeomSubtype() const noexcept;
+  [[nodiscard]] int32_t GeomSrid() const noexcept;
 
   // Returns composite nesting depth (`0` for scalar types, `1` for 1D array or
   // flat struct, `1 + max(child)` recursively).
@@ -250,11 +263,12 @@ struct LogicalType {
   }
 
   // True strictly for `StringHeap`-backed variable-length byte/text types
-  // (`TEXT`, `BYTEA`, `JSONB`, `VECTOR`, `JSONPATH`). NEVER includes `ARRAY`
-  // or `STRUCT`.
+  // (`TEXT`, `BYTEA`, `JSONB`, `VECTOR`, `JSONPATH`, `GEOMETRY`). NEVER includes
+  // `ARRAY` or `STRUCT`.
   [[nodiscard]] bool IsVarLenBytes() const noexcept {
     return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
-           id == TypeId::VECTOR || id == TypeId::JSONPATH;
+           id == TypeId::VECTOR || id == TypeId::JSONPATH ||
+           id == TypeId::GEOMETRY;
   }
 
   // True iff the type defines a total ordering (B-Tree opclass, `<`, `<=`,
@@ -291,6 +305,20 @@ struct LogicalType {
   // recursive `extra_info->Equals(*other.extra_info)`).
   [[nodiscard]] bool operator==(const LogicalType& other) const noexcept;
 };
+
+  // Concrete `ExtraTypeInfo` payload for `TypeId::GEOMETRY` typmod constraints.
+struct GeometryTypeInfo final : ExtraTypeInfo {
+  GeometrySubtype subtype = GeometrySubtype::ANY;
+  int32_t srid = 0;
+
+  GeometryTypeInfo(GeometrySubtype sub, int32_t s) noexcept
+      : ExtraTypeInfo(ExtraTypeInfoKind::GEOMETRY), subtype(sub), srid(s) {}
+
+  [[nodiscard]] bool Equals(const ExtraTypeInfo& other) const noexcept override;
+};
+
+static_assert(sizeof(LogicalType) == 24,
+              "LogicalType must remain 24 bytes");
 
 // Concrete `ExtraTypeInfo` payload for `TypeId::ARRAY`.
 struct ArrayTypeInfo final : ExtraTypeInfo {
@@ -383,6 +411,8 @@ struct StructTypeInfo final : ExtraTypeInfo {
     case TypeId::VECTOR:
       return (type.vector_dim > 0) ? static_cast<int32_t>(type.vector_dim) * 4
                                    : 512;
+    case TypeId::GEOMETRY:
+      return 64;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return 64;

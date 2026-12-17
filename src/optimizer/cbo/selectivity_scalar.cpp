@@ -68,6 +68,7 @@ std::optional<double> NumericLikeToDouble(const Value& v) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

@@ -111,6 +111,8 @@ ORDER BY oid
 4073	_jsonpath
 6000	vector
 6001	_vector
+6010	geometry
+6011	_geometry
 
 query IIII nosort
 SELECT

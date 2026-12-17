@@ -106,6 +106,11 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* ptr,
       const std::string_view sv = layout.GetStringView(ptr, col);
       return Value::MakeVector(std::string(sv), t.vector_dim);
     }
+    case TypeId::GEOMETRY: {
+      const std::string_view sv = layout.GetStringView(ptr, col);
+      return Value::MakeGeometry(std::string(sv), t.GeomSubtype(),
+                                 t.GeomSrid());
+    }
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
       auto res = DecodeCompositeCell(t, layout.GetStringView(ptr, col));
@@ -176,6 +181,7 @@ inline bool VectorRowInMinMaxRange(const Vector& vec, size_t row,
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
@@ -565,6 +571,7 @@ bool RuntimeFilterState::SupportsMinMax(const LogicalType& type) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

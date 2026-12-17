@@ -185,6 +185,10 @@ void AppendCellPayload(const Value& val, std::string* out) {
       out->append(val.GetVectorBytes());
       return;
 
+    case TypeId::GEOMETRY:
+      out->append(val.GetGeometryBytes());
+      return;
+
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       EncodeCompositeCell(val, out);
@@ -314,6 +318,10 @@ Result<Value> DecodeCellPayload(const LogicalType& type,
 
     case TypeId::VECTOR:
       return Value::MakeVector(std::string(cell), type.vector_dim);
+
+    case TypeId::GEOMETRY:
+      return Value::MakeGeometry(std::string(cell), type.GeomSubtype(),
+                                 type.GeomSrid());
 
     case TypeId::ARRAY:
     case TypeId::STRUCT:

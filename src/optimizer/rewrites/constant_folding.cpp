@@ -391,7 +391,8 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
-    case TypeId::VECTOR: {
+    case TypeId::VECTOR:
+    case TypeId::GEOMETRY: {
       if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
           bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
           bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {

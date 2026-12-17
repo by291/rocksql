@@ -102,6 +102,7 @@ bool IsValidPersistedTypeId(uint32_t raw_id) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return true;
@@ -120,6 +121,9 @@ void WriteLogicalTypePb(const LogicalType& type, pb::LogicalTypePb* out) {
     out->set_scale(type.scale);
   } else if (type.id == TypeId::VECTOR) {
     out->set_vector_dim(type.vector_dim);
+  } else if (type.id == TypeId::GEOMETRY) {
+    out->set_geom_subtype(static_cast<uint32_t>(type.GeomSubtype()));
+    out->set_geom_srid(type.GeomSrid());
   } else if (type.id == TypeId::ARRAY) {
     WriteLogicalTypePb(type.ArrayElemType(), out->mutable_elem_type());
   } else if (type.id == TypeId::STRUCT) {
@@ -177,6 +181,18 @@ Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
           "Catalog: VECTOR dimension out of range in persisted metadata");
     }
     return LogicalType::Vector(static_cast<uint16_t>(in.vector_dim()));
+  }
+
+  if (id == TypeId::GEOMETRY) {
+    if (in.geom_subtype() >
+            static_cast<uint32_t>(GeometrySubtype::GEOMETRYCOLLECTION) ||
+        !IsValidGeometrySrid(in.geom_srid())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: GEOMETRY subtype/SRID out of range in persisted metadata");
+    }
+    return LogicalType::Geometry(
+        static_cast<GeometrySubtype>(in.geom_subtype()), in.geom_srid());
   }
 
   if (id == TypeId::ARRAY) {
@@ -308,6 +324,7 @@ void WriteStatValuePb(const Value& val, pb::StatValuePb* out) {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::UUID:
     case TypeId::NUMERIC:
     case TypeId::INTERVAL:
@@ -399,6 +416,7 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::UUID:
     case TypeId::NUMERIC:
     case TypeId::INTERVAL:

@@ -53,6 +53,9 @@ uint64_t EstimateValuePayloadBytes(const Value& val) noexcept {
     case TypeId::VECTOR:
       bytes += static_cast<uint64_t>(val.GetVectorBytes().size());
       break;
+    case TypeId::GEOMETRY:
+      bytes += static_cast<uint64_t>(val.GetGeometryBytes().size());
+      break;
     case TypeId::ARRAY:
       for (const Value& elem : val.GetArray()) {
         bytes += EstimateValuePayloadBytes(elem);

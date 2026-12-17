@@ -271,6 +271,7 @@ template <typename IntT>
     case TypeId::INTERVAL:
     case TypeId::JSONB:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::NUMERIC:
       return true;
     case TypeId::ARRAY:

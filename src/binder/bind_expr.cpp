@@ -694,6 +694,7 @@ bool IsExplicitCastSupported(const LogicalType& src,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONPATH:
+    case TypeId::GEOMETRY:
     case TypeId::TEXT:
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:

@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/types/geometry_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
@@ -150,6 +151,11 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
     case TypeId::VECTOR:
       return vector_codec::FormatVectorText(GetVectorBytes());
 
+    case TypeId::GEOMETRY: {
+      auto hex = geometry_codec::FormatEwkbHex(GetGeometryBytes());
+      return hex.ok() ? std::move(hex).value() : std::string{};
+    }
+
     case TypeId::ARRAY:
       return value_detail::FormatArrayPgText(GetArray(), tz);
 
@@ -274,6 +280,20 @@ Result<Value> Value::ParseFromText(const LogicalType& type,
       return Value::MakeVector(std::move(packed).value(), type.vector_dim);
     }
 
+    case TypeId::GEOMETRY: {
+      auto rsg1 = geometry_codec::ParseText(text);
+      if (!rsg1.ok()) {
+        return rsg1.status();
+      }
+      if (Status st = geometry_codec::ValidateTypmod(
+              rsg1.value(), type.GeomSubtype(), type.GeomSrid());
+          !st.ok()) {
+        return st;
+      }
+      return Value::MakeGeometry(std::move(rsg1).value(), type.GeomSubtype(),
+                                 type.GeomSrid());
+    }
+
     case TypeId::ARRAY:
       return value_detail::ParseArrayTextRec(type, text, /*depth=*/0, tz);
 
@@ -334,6 +354,16 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
       return st;
     }
     return Value::MakeVector(raw, target.vector_dim);
+  }
+
+  if (type_.id == TypeId::GEOMETRY && target.id == TypeId::GEOMETRY) {
+    const std::string& raw = GetGeometryBytes();
+    if (Status st = geometry_codec::ValidateTypmod(raw, target.GeomSubtype(),
+                                                   target.GeomSrid());
+        !st.ok()) {
+      return st;
+    }
+    return Value::MakeGeometry(raw, target.GeomSubtype(), target.GeomSrid());
   }
 
   if (target.id == TypeId::TEXT) {
@@ -620,6 +650,34 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
       break;
     }
 
+    case TypeId::GEOMETRY: {
+      if (target.id == TypeId::BYTEA) {
+        auto wkb = geometry_codec::FormatWkb(GetGeometryBytes());
+        if (!wkb.ok()) {
+          return wkb.status();
+        }
+        return Value::MakeBytea(std::move(wkb).value());
+      }
+      break;
+    }
+
+    case TypeId::BYTEA: {
+      if (target.id == TypeId::GEOMETRY) {
+        auto rsg1 = geometry_codec::EncodeFromWkb(GetBytea());
+        if (!rsg1.ok()) {
+          return rsg1.status();
+        }
+        if (Status st = geometry_codec::ValidateTypmod(
+                rsg1.value(), target.GeomSubtype(), target.GeomSrid());
+            !st.ok()) {
+          return st;
+        }
+        return Value::MakeGeometry(std::move(rsg1).value(),
+                                   target.GeomSubtype(), target.GeomSrid());
+      }
+      break;
+    }
+
     case TypeId::STRUCT: {
       if (target.id == TypeId::STRUCT) {
         const auto& src_fields = GetStruct();
@@ -652,7 +710,6 @@ Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
 
     case TypeId::INTERVAL:
     case TypeId::UUID:
-    case TypeId::BYTEA:
     case TypeId::JSONPATH:
     case TypeId::TEXT:
     case TypeId::SQL_NULL:

@@ -110,6 +110,7 @@ namespace pb = ::rocksql::columnar::pb;
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return SliceVarlenAt(slice, local_a) == SliceVarlenAt(slice, local_b);
@@ -390,6 +391,7 @@ bool IsValidPaxTypeId(uint32_t raw_id) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       return true;
@@ -756,9 +758,10 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
                      : PaxEncoding::PLAIN;
         break;
     }
-  } else if (slice.type.id == TypeId::VECTOR) {
-    // High-entropy float32 embedding payloads use direct `PLAIN` encoding so
-    // flush paths skip ineffective RLE / dictionary passes.
+  } else if (slice.type.id == TypeId::VECTOR ||
+             slice.type.id == TypeId::GEOMETRY) {
+    // High-entropy float32 embedding / WKB geometry payloads use direct `PLAIN`
+    // encoding so flush paths skip ineffective RLE / dictionary passes.
     chosen = PaxEncoding::PLAIN;
   } else {
     const bool rle_eligible =

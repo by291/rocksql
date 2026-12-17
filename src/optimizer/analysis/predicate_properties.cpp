@@ -723,6 +723,7 @@ bool IsExactFdType(const LogicalType& type) noexcept {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return false;

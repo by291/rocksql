@@ -145,6 +145,13 @@ class Value {
     return Value(LogicalType::Vector(dim), std::move(packed_f32_bytes));
   }
 
+  // Constructs a non-null `GEOMETRY` value from canonical `RSG1` bytes.
+  [[nodiscard]] static Value MakeGeometry(
+      std::string rsg1_bytes, GeometrySubtype subtype = GeometrySubtype::ANY,
+      int32_t srid = 0) {
+    return Value(LogicalType::Geometry(subtype, srid), std::move(rsg1_bytes));
+  }
+
   // Constructs a non-null `ARRAY<T>` value, normalizing untyped `SQL_NULL`
   // elements to typed `Value::Null(array_type.ArrayElemType())`.
   [[nodiscard]] static Value MakeArray(LogicalType array_type,
@@ -217,6 +224,10 @@ class Value {
 
   [[nodiscard]] const std::string& GetVectorBytes() const {
     return Expect<std::string>(TypeId::VECTOR);
+  }
+
+  [[nodiscard]] const std::string& GetGeometryBytes() const {
+    return Expect<std::string>(TypeId::GEOMETRY);
   }
 
   [[nodiscard]] const std::vector<Value>& GetArray() const;

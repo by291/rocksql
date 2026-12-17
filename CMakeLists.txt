@@ -697,6 +697,7 @@ if(BUILD_TESTING)
     tests/unit/execution_test_env_init.cpp
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
+    tests/unit/geometry_type_test.cpp
     tests/unit/vector_type_test.cpp
     tests/unit/vector_quant_test.cpp
     tests/unit/text_tokenizer_query_test.cpp

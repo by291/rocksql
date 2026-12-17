@@ -93,6 +93,9 @@ void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
     case TypeId::VECTOR:
       builder.AppendValue(vec.GetValue(row_idx));
       return;
+    case TypeId::GEOMETRY:
+      builder.AppendGeometry(vec.GetGeometryBytes(row_idx));
+      return;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
       builder.AppendValue(vec.GetValue(row_idx));
@@ -355,6 +358,10 @@ namespace {
 
     case TypeId::VECTOR:
       vec->SetVectorBytes(dst_row, cell);
+      return Status::Ok();
+
+    case TypeId::GEOMETRY:
+      vec->SetGeometryBytes(dst_row, cell);
       return Status::Ok();
 
     case TypeId::ARRAY:
@@ -777,7 +784,8 @@ namespace {
     case TypeId::BYTEA:
     case TypeId::JSONB:
     case TypeId::JSONPATH:
-    case TypeId::VECTOR: {
+    case TypeId::VECTOR:
+    case TypeId::GEOMETRY: {
       bytes += static_cast<uint64_t>(cap) * sizeof(std::string_view);
 
       // Sum variable-length string arena payloads across valid rows. For a
@@ -798,8 +806,10 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
         } else if (vec.type().id == TypeId::JSONPATH) {
           bytes += static_cast<uint64_t>(vec.GetJsonpath(r).size());
-        } else {
+        } else if (vec.type().id == TypeId::VECTOR) {
           bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetGeometryBytes(r).size());
         }
       }
       break;
@@ -861,6 +871,7 @@ namespace {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
       return sizeof(std::string_view);
     case TypeId::ARRAY:
       return sizeof(ListEntry);
@@ -902,6 +913,7 @@ namespace {
     case TypeId::JSONB:
     case TypeId::JSONPATH:
     case TypeId::VECTOR:
+    case TypeId::GEOMETRY:
       // `CopySlotFrom` deep-copies every logical row into the destination
       // `StringHeap`, even when `vec` is `CONSTANT` or `DICTIONARY`.
       for (size_t i = 0; i < count; ++i) {
@@ -917,8 +929,10 @@ namespace {
           bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
         } else if (vec.type().id == TypeId::JSONPATH) {
           bytes += static_cast<uint64_t>(vec.GetJsonpath(r).size());
-        } else {
+        } else if (vec.type().id == TypeId::VECTOR) {
           bytes += static_cast<uint64_t>(vec.GetVectorBytes(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetGeometryBytes(r).size());
         }
       }
       break;
@@ -1024,6 +1038,9 @@ uint64_t EstimateValueMemoryBytes(const Value& val) noexcept {
       break;
     case TypeId::VECTOR:
       bytes += static_cast<uint64_t>(val.GetVectorBytes().size());
+      break;
+    case TypeId::GEOMETRY:
+      bytes += static_cast<uint64_t>(val.GetGeometryBytes().size());
       break;
     case TypeId::ARRAY: {
       const auto& elems = val.GetArray();
