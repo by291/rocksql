@@ -400,6 +400,7 @@ TEST(GeometryOpsTest, PreparedGeometryCrossThreadMigrationSafety) {
     // Thread C moves and destroys the handle on a third distinct thread.
     std::thread thread_c([h = std::move(handle_a)]() mutable {
       ASSERT_TRUE(h->valid());
+      ASSERT_EQ(h.use_count(), 1);
       PreparedGeometryHandle moved_out =
           std::move(const_cast<PreparedGeometryHandle&>(*h));
       EXPECT_FALSE(h->valid());
@@ -861,6 +862,21 @@ TEST(GeometryOpsTest, PreparedCachesBehaviorAndEviction) {
   EXPECT_NE(l2_miss.value().get(), l2.value().get());
   EXPECT_EQ(lru.size(), 2u);
 
+  // Failed PrepareWkb at full capacity does not corrupt or evict valid cache
+  // entries.
+  auto bad_lru = lru.GetOrPrepare(999, "bad_wkb");
+  ASSERT_FALSE(bad_lru.ok());
+  EXPECT_EQ(bad_lru.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(lru.size(), 2u);
+
+  auto l1_after_bad = lru.GetOrPrepare(101, w1);
+  ASSERT_TRUE(l1_after_bad.ok());
+  EXPECT_EQ(l1_after_bad.value().get(), l1.value().get());
+
+  auto l2_after_bad = lru.GetOrPrepare(102, w2);
+  ASSERT_TRUE(l2_after_bad.ok());
+  EXPECT_EQ(l2_after_bad.value().get(), l2_miss.value().get());
+
   lru.Clear();
   EXPECT_EQ(lru.size(), 0u);
 
@@ -869,12 +885,6 @@ TEST(GeometryOpsTest, PreparedCachesBehaviorAndEviction) {
   auto lz = lru_zero.GetOrPrepare(1, w1);
   ASSERT_TRUE(lz.ok() && lz.value() != nullptr);
   EXPECT_EQ(lru_zero.size(), 0u);
-
-  // Failed PrepareWkb does not corrupt or evict valid cache entries.
-  auto bad_lru = lru.GetOrPrepare(999, "bad_wkb");
-  ASSERT_FALSE(bad_lru.ok());
-  EXPECT_EQ(bad_lru.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(lru.size(), 0u);
 }
 
 }  // namespace

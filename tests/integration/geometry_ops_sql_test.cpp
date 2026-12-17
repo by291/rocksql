@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
@@ -864,6 +865,24 @@ TEST_F(GeometryOpsSqlTest,
     EXPECT_EQ(reopened.rows[1][0].GetInt4(), 2);
     EXPECT_DOUBLE_EQ(reopened.rows[1][1].GetFloat8(), 40.0);
     EXPECT_NEAR(reopened.rows[1][2].GetFloat8(), std::hypot(20.0, 10.0), 1e-12);
+
+    // Persisted GENERATED STORED and CHECK (poly && ...) reload and enforce
+    // cleanly after restart.
+    ExecOk(*sess,
+           "INSERT INTO parcels (id, poly) VALUES "
+           "(4, 'SRID=4326;POLYGON((3 4, 7 4, 7 7, 3 7, 3 4))')");
+    const QueryResult after_insert = ExecOk(
+        *sess, "SELECT area_val, dist_origin FROM v_near_parcels WHERE id = 4");
+    ASSERT_EQ(after_insert.rows.size(), 1u);
+    EXPECT_DOUBLE_EQ(after_insert.rows[0][0].GetFloat8(), 12.0);
+    EXPECT_DOUBLE_EQ(after_insert.rows[0][1].GetFloat8(), 5.0);
+
+    EXPECT_EQ(ExecErr(*sess,
+                      "INSERT INTO parcels (id, poly) VALUES "
+                      "(99, 'SRID=4326;POLYGON((200 200, 210 200, 210 210, "
+                      "200 210, 200 200))')")
+                  .sql_state(),
+              SqlState::CHECK_VIOLATION);
   }
 }
 
@@ -980,20 +999,26 @@ TEST_F(GeometryOpsSqlTest, StExtentParallelAndSpilledHashAgg) {
   EXPECT_TRUE(find_group("REG_ALL_EMPTY")[2].IsNull());
 
   // Verify mixed-SRID (`SRID=4326` + `SRID=3857;POINT EMPTY`) fails with
-  // `22023` both in-memory and mid-spill with zero leaked spill files / RAM.
+  // `22023` both in-memory and mid-spill across parallel workers/chunks (4,802
+  // rows >= 4,096 parallel threshold, one BAD_MIX row early and one late) with
+  // zero leaked spill files / RAM.
   ExecOk(*sess,
          "CREATE TABLE extent_mixed (id INT PRIMARY KEY, region TEXT NOT NULL, "
          "geom GEOMETRY)");
   ExecOk(*sess,
+         "INSERT INTO extent_mixed VALUES "
+         "(1, 'BAD_MIX', 'SRID=4326;POINT(1 2)')");
+  ExecOk(*sess,
          "INSERT INTO extent_mixed "
          "SELECT g, repeat('M', 400) || '_' || (g % 2400)::text, "
          "       ST_Point(g::float8, g::float8, 4326) "
-         "FROM generate_series(1, 2400) AS g");
+         "FROM generate_series(2, 4801) AS g");
   ExecOk(*sess,
          "INSERT INTO extent_mixed VALUES "
-         "(9001, 'BAD_MIX', 'SRID=4326;POINT(1 2)'),"
          "(9002, 'BAD_MIX', 'SRID=3857;POINT EMPTY')");
+  ExecOk(*sess, "ANALYZE extent_mixed");
 
+  ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
   for (const char* wm : {"64MB", "64kB"}) {
     ExecOk(*sess, fmt::format("SET work_mem = '{}'", wm));
     EXPECT_EQ(ExecErr(*sess,

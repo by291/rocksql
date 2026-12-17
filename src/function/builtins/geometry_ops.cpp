@@ -259,12 +259,12 @@ Status EvalBinaryGeomOpChunk(const LogicalType& return_type,
     const std::string_view rsg1_a = arg_vecs[0].GetGeometryBytes(0);
     const std::string_view rsg1_b = arg_vecs[1].GetGeometryBytes(0);
     auto prep_a =
-        MaybePrepareOperand(cache, 0u, rsg1_a, /*force_prepare=*/true);
+        MaybePrepareOperand(cache, 0u, rsg1_a, /*force_prepare=*/false);
     if (!prep_a.ok()) {
       return prep_a.status();
     }
     auto prep_b =
-        MaybePrepareOperand(cache, 1u, rsg1_b, /*force_prepare=*/true);
+        MaybePrepareOperand(cache, 1u, rsg1_b, /*force_prepare=*/false);
     if (!prep_b.ok()) {
       return prep_b.status();
     }

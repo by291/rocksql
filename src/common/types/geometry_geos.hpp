@@ -88,6 +88,10 @@ struct NearestPointPair {
 //   fetches the current thread's `ThreadGeosContext()` so handles created on
 //   Thread A remain valid after Thread A exits and can be queried or destroyed
 //   safely on Threads B/C under `CooperativeScheduler` task migration.
+//
+// Concurrency Invariant:
+//   Safe for serial cross-thread migration (CooperativeScheduler), NOT for
+//   simultaneous multi-thread queries (use per-worker PreparedGeometryLruCache).
 class PreparedGeometryHandle {
  public:
   struct Impl;

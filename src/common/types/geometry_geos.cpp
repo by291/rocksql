@@ -42,6 +42,11 @@ namespace {
 // Thread-Local Reentrant GEOS Context & Scoped Error Capture
 // -----------------------------------------------------------------------------
 
+// Trivially-destructible guard flag flipped by `~GeosContextGuard()` so any
+// `PreparedGeometryHandle` whose lifetime outlives `thread_local ctx` during
+// thread/process shutdown never touches `ThreadGeosContext()` or a freed handle.
+thread_local bool g_geos_ctx_destroyed = false;
+
 void OnGeosNotice(const char* /*message*/, void* /*userdata*/) {
   // Suppress stderr notice spam; warnings do not abort or alter query results.
 }
@@ -87,22 +92,27 @@ struct GeosContextGuard {
   }
 
   ~GeosContextGuard() {
-    if (handle == nullptr) {
-      return;
+    if (handle != nullptr) {
+      if (wkb_writer != nullptr) {
+        GEOSWKBWriter_destroy_r(handle, wkb_writer);
+        wkb_writer = nullptr;
+      }
+      if (wkb_reader != nullptr) {
+        GEOSWKBReader_destroy_r(handle, wkb_reader);
+        wkb_reader = nullptr;
+      }
+      if (wkt_writer != nullptr) {
+        GEOSWKTWriter_destroy_r(handle, wkt_writer);
+        wkt_writer = nullptr;
+      }
+      if (wkt_reader != nullptr) {
+        GEOSWKTReader_destroy_r(handle, wkt_reader);
+        wkt_reader = nullptr;
+      }
+      GEOS_finish_r(handle);
+      handle = nullptr;
     }
-    if (wkb_writer != nullptr) {
-      GEOSWKBWriter_destroy_r(handle, wkb_writer);
-    }
-    if (wkb_reader != nullptr) {
-      GEOSWKBReader_destroy_r(handle, wkb_reader);
-    }
-    if (wkt_writer != nullptr) {
-      GEOSWKTWriter_destroy_r(handle, wkt_writer);
-    }
-    if (wkt_reader != nullptr) {
-      GEOSWKTReader_destroy_r(handle, wkt_reader);
-    }
-    GEOS_finish_r(handle);
+    g_geos_ctx_destroyed = true;
   }
 
   GeosContextGuard(const GeosContextGuard&) = delete;
@@ -486,6 +496,12 @@ struct PreparedGeometryHandle::Impl {
   const GEOSPreparedGeometry* prep = nullptr;
 
   ~Impl() noexcept {
+    // Short-circuit if this thread's `GeosContextGuard` has already been
+    // destroyed during thread/process shutdown.
+    if (g_geos_ctx_destroyed) {
+      return;
+    }
+
     // Always use the destroying thread's GEOS context (handles can migrate
     // across threads after the creating thread has exited).
     GeosContextGuard& ctx = ThreadGeosContext();
@@ -537,7 +553,7 @@ Result<std::shared_ptr<const PreparedGeometryHandle>> PrepareWkb(
         auto impl = std::make_unique<PreparedGeometryHandle::Impl>();
         impl->geom = geom.release();
         impl->prep = prep;
-        return std::make_shared<const PreparedGeometryHandle>(std::move(impl));
+        return std::make_shared<PreparedGeometryHandle>(std::move(impl));
       });
 }
 
