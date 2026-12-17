@@ -959,6 +959,7 @@ if(BUILD_TESTING)
     tests/integration/jsonb_gin_cbo_test.cpp
     tests/integration/expr_partial_index_opt_test.cpp
     tests/integration/expr_partial_index_cbo_test.cpp
+    tests/integration/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

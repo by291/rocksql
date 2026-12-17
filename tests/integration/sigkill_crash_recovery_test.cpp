@@ -107,6 +107,7 @@ extern char** environ;
 #include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "text_index/bm25_format.hpp"
@@ -3029,4 +3030,345 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
   auto u = view_post->LookupNode(GraphNodeKeyView::Int64(12345));
   ASSERT_TRUE(u.has_value());
   EXPECT_EQ(view_post->Degree(*u, GraphDirection::OUT, GraphLabelFilter{}), 1u);
+}
+
+// =============================================================================
+// Scenario 9: Mid-TOAST-Write `SIGKILL` Durability & Monotonic `blob_id` Lease
+// =============================================================================
+//
+// Exercises concurrent out-of-line TOAST `INSERT`, payload-replacing `UPDATE`,
+// zero-amplification metadata-only `UPDATE`, and `DELETE` under `sync_wal=true`
+// with incompressible 6 KiB payloads (`toast_threshold = 2048`), delivers a
+// real `SIGKILL` mid-flight, and verifies on reopen:
+//   1. 100% durability of every acknowledged `INSERT`, `UPDATE`, and `DELETE`.
+//   2. Zero corrupt or dangling `cf_blob` pointers (every live row detoasts
+//      bit-for-bit to its exact deterministic payload).
+//   3. Strict post-crash monotonic `blob_id` lease resumption (every post-crash
+//      `blob_id` is strictly greater than the maximum pre-crash `blob_id` in
+//      `cf_blob`, preventing any silent overwrite of surviving blobs).
+//   4. Clean post-crash `VACUUM` across all 4 UDT column families.
+
+namespace {
+
+std::string MakeDeterministicIncompressibleToastPayload(int32_t id,
+                                                        int32_t ver,
+                                                        size_t len = 6144) {
+  static constexpr char kAlphabet[] =
+      "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+  std::string out;
+  out.reserve(len);
+  out += "id=" + std::to_string(id) + ";v=" + std::to_string(ver) + ";";
+
+  uint64_t s =
+      (static_cast<uint64_t>(static_cast<uint32_t>(id)) * 0x9E3779B97F4A7C15ULL) ^
+      (static_cast<uint64_t>(static_cast<uint32_t>(ver)) * 0xBF58476D1CE4E5B9ULL) ^
+      0x94D049BB133111EBULL;
+  if (s == 0) {
+    s = 0xCAFEBABEDEADBEEFULL;
+  }
+
+  while (out.size() < len) {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    out.push_back(kAlphabet[s & 63u]);
+  }
+  return out;
+}
+
+struct CommittedToastOp {
+  int32_t kind;  // 0 = seed ready, 1 = insert, 2 = payload update, 3 = meta update, 4 = delete
+  int32_t id;
+  int32_t ver;
+};
+
+uint64_t DecodeBigEndianU64(std::string_view bytes) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    v = (v << 8) | static_cast<uint8_t>(bytes[i]);
+  }
+  return v;
+}
+
+}  // namespace
+
+TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
+  constexpr int32_t kSeedRows = 24;
+  const ChildContext child_ctx = GetChildContext();
+
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S9 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+
+    {
+      auto init_sess = db->CreateSession();
+      ChildMustExec(init_sess.get(),
+                    "CREATE TABLE toast_crash ("
+                    "id INT PRIMARY KEY, "
+                    "ver INT NOT NULL, "
+                    "hits INT NOT NULL, "
+                    "payload TEXT NOT NULL"
+                    ") WITH (toast_threshold = 2048, toast_compression = 'lz4')");
+
+      for (int32_t id = 1; id <= kSeedRows; ++id) {
+        const std::string p = MakeDeterministicIncompressibleToastPayload(id, 0);
+        ChildMustExec(init_sess.get(),
+                      "INSERT INTO toast_crash VALUES (" + std::to_string(id) +
+                          ", 0, 0, '" + p + "')");
+      }
+
+      const CommittedToastOp ready{0, kSeedRows, 0};
+      if (!WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready))) {
+        ::_exit(0);
+      }
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+    auto emit = [&](const CommittedToastOp& op) {
+      std::lock_guard<std::mutex> lk(pipe_mu);
+      if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+        pipe_broken.store(true, std::memory_order_release);
+      }
+    };
+
+    // Thread 1: streams fresh toasted INSERTs allocating monotonic `blob_id`s.
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 100;
+           !pipe_broken.load(std::memory_order_acquire) && id < 2000; ++id) {
+        const std::string p = MakeDeterministicIncompressibleToastPayload(id, 1);
+        auto r = sess->Execute("INSERT INTO toast_crash VALUES (" +
+                               std::to_string(id) + ", 1, 0, '" + p + "')");
+        if (r.ok()) {
+          emit(CommittedToastOp{1, id, 1});
+        }
+      }
+    });
+
+    // Thread 2: alternates payload-replacing UPDATEs (new blob_id + old blob
+    // tombstone) on ids 1..8 and zero-amplification metadata-only UPDATEs
+    // (preserving existing external pointer verbatim) on ids 9..16.
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      std::vector<int32_t> versions(9, 0);
+      for (int32_t iter = 0;
+           !pipe_broken.load(std::memory_order_acquire) && iter < 1000; ++iter) {
+        if ((iter & 1) == 0) {
+          const int32_t id = 1 + (iter / 2) % 8;
+          const int32_t next_ver = versions[static_cast<size_t>(id)] + 1;
+          const std::string p =
+              MakeDeterministicIncompressibleToastPayload(id, next_ver);
+          auto r = sess->Execute(
+              "UPDATE toast_crash SET ver = " + std::to_string(next_ver) +
+              ", payload = '" + p + "' WHERE id = " + std::to_string(id));
+          if (r.ok()) {
+            versions[static_cast<size_t>(id)] = next_ver;
+            emit(CommittedToastOp{2, id, next_ver});
+          }
+        } else {
+          const int32_t id = 9 + (iter / 2) % 8;
+          auto r = sess->Execute(
+              "UPDATE toast_crash SET hits = hits + 1 WHERE id = " +
+              std::to_string(id));
+          if (r.ok()) {
+            emit(CommittedToastOp{3, id, 0});
+          }
+        }
+      }
+    });
+
+    // Thread 3: deletes toasted rows 17..24 (tombstoning old external blobs).
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 17;
+           !pipe_broken.load(std::memory_order_acquire) && id <= 24; ++id) {
+        auto r = sess->Execute("DELETE FROM toast_crash WHERE id = " +
+                               std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedToastOp{4, id, 0});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s9_toast_blob_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidToastedWritesAndBlobIdMonotonicity",
+                          tmp.path, "run"));
+
+  CommittedToastOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_EQ(ready.id, kSeedRows);
+
+  std::set<int32_t> acked_inserts;
+  std::map<int32_t, int32_t> acked_payload_ver;
+  std::set<int32_t> acked_deletes;
+  size_t acked_meta_updates = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (acked_inserts.size() < 20u || acked_payload_ver.size() < 8u ||
+         acked_meta_updates < 10u || acked_deletes.size() < 4u) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent TOAST writes: ins="
+        << acked_inserts.size() << " upd=" << acked_payload_ver.size()
+        << " meta_upd=" << acked_meta_updates
+        << " del=" << acked_deletes.size();
+
+    CommittedToastOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts.insert(op.id);
+    } else if (op.kind == 2) {
+      acked_payload_ver[op.id] = std::max(acked_payload_ver[op.id], op.ver);
+    } else if (op.kind == 3) {
+      ++acked_meta_updates;
+    } else if (op.kind == 4) {
+      acked_deletes.insert(op.id);
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight while TOAST writes are active!
+  child.SendSigkill();
+
+  for (;;) {
+    CommittedToastOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts.insert(op.id);
+    } else if (op.kind == 2) {
+      acked_payload_ver[op.id] = std::max(acked_payload_ver[op.id], op.ver);
+    } else if (op.kind == 4) {
+      acked_deletes.insert(op.id);
+    }
+  }
+  child.ExpectDiedFromSigkill();
+
+  // --- Restart Database on Same `data_dir` -----------------------------------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 1. Scan EVERY live row and verify bit-for-bit detoasting and exact
+  //    deterministic payload parity (catches any dangling or torn blob writes).
+  QueryResult all_rows = MustExecOne(
+      sess.get(),
+      "SELECT id, ver, hits, payload FROM toast_crash ORDER BY id");
+  ASSERT_FALSE(all_rows.rows.empty());
+
+  std::map<int32_t, int32_t> recovered_ver;
+  for (const auto& row : all_rows.rows) {
+    const int32_t id = row[0].GetInt4();
+    const int32_t ver = row[1].GetInt4();
+    const std::string& payload = row[3].GetText();
+    recovered_ver[id] = ver;
+
+    const std::string expected =
+        MakeDeterministicIncompressibleToastPayload(id, ver);
+    EXPECT_EQ(payload, expected)
+        << "Detoasted payload mismatch after SIGKILL for id=" << id
+        << " ver=" << ver;
+  }
+
+  // 2. Verify 100% durability of acknowledged INSERTs, UPDATEs, and DELETEs.
+  for (int32_t id : acked_inserts) {
+    ASSERT_TRUE(recovered_ver.contains(id))
+        << "Lost acknowledged toasted INSERT id=" << id;
+    EXPECT_EQ(recovered_ver[id], 1);
+  }
+  for (const auto& [id, min_ver] : acked_payload_ver) {
+    ASSERT_TRUE(recovered_ver.contains(id))
+        << "Missing updated toasted row id=" << id;
+    EXPECT_GE(recovered_ver[id], min_ver)
+        << "Lost acknowledged toasted UPDATE for id=" << id;
+  }
+  for (int32_t id : acked_deletes) {
+    EXPECT_FALSE(recovered_ver.contains(id))
+        << "Resurrected acknowledged toasted DELETE id=" << id;
+  }
+
+  // 3. Scan `cf_blob` for the table to find the maximum pre-crash `blob_id`,
+  //    then verify post-crash `AllocateBlobId()` and new toasted INSERTs
+  //    strictly exceed every pre-crash `blob_id` without overwriting anything.
+  auto tbl_res = db->catalog()->GetTable("public", "toast_crash");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  const uint32_t storage_id = tbl_res.value()->effective_storage_id();
+  const std::string blob_prefix = KeyCodec::EncodeBlobTablePrefix(storage_id);
+  const std::string blob_upper = KeyCodec::PrefixUpperBound(blob_prefix);
+
+  uint64_t max_pre_crash_blob_id = 0;
+  size_t pre_crash_blob_count = 0;
+  {
+    auto it = db->engine()->NewStorageIterator(
+        blob_prefix, db->txn_manager()->CurrentTimestamp(), blob_prefix,
+        blob_upper);
+    for (it->Seek(blob_prefix); it->Valid(); it->Next()) {
+      const std::string_view k = it->Key();
+      ASSERT_EQ(k.size(), 17u);
+      const uint64_t bid = DecodeBigEndianU64(k.substr(9, 8));
+      max_pre_crash_blob_id = std::max(max_pre_crash_blob_id, bid);
+      ++pre_crash_blob_count;
+    }
+    ASSERT_TRUE(it->status().ok()) << it->status().message();
+  }
+  ASSERT_GT(pre_crash_blob_count, 0u);
+  ASSERT_GT(max_pre_crash_blob_id, 0u);
+
+  auto next_bid_res = db->engine()->AllocateBlobId();
+  ASSERT_TRUE(next_bid_res.ok()) << next_bid_res.status().message();
+  EXPECT_GT(next_bid_res.value(), max_pre_crash_blob_id)
+      << "Post-crash AllocateBlobId() collided with pre-crash cf_blob keys!";
+
+  // Insert post-crash toasted rows and verify both new and pre-crash rows read
+  // back cleanly.
+  for (int32_t id = 9000; id < 9005; ++id) {
+    const std::string p = MakeDeterministicIncompressibleToastPayload(id, 7);
+    MustExecOne(sess.get(), "INSERT INTO toast_crash VALUES (" +
+                                std::to_string(id) + ", 7, 1, '" + p + "')");
+  }
+  for (int32_t id = 9000; id < 9005; ++id) {
+    EXPECT_EQ(QueryTextScalar(sess.get(),
+                              "SELECT payload FROM toast_crash WHERE id = " +
+                                  std::to_string(id)),
+              MakeDeterministicIncompressibleToastPayload(id, 7));
+  }
+  EXPECT_EQ(QueryTextScalar(sess.get(),
+                            "SELECT payload FROM toast_crash WHERE id = 9"),
+            MakeDeterministicIncompressibleToastPayload(9, 0));
+
+  // 4. Verify post-crash `VACUUM` completes cleanly across all 4 UDT CFs.
+  ASSERT_TRUE(db->RunVacuum().ok());
 }

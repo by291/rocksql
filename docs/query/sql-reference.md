@@ -99,7 +99,9 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 ) [WITH (
     columnar_replica = on | off | true | false | 1 | 0,
     columnar_compression = 'zstd' | 'lz4' | 'none',
-    columnar_row_group_rows = 1024..1048576   -- default 65536
+    columnar_row_group_rows = 1024..1048576,  -- default 65536
+    toast_threshold = 0 | 256..16777216,      -- default 4096 (0 disables externalization)
+    toast_compression = 'lz4' | 'zstd' | 'none'  -- default 'lz4'
 )];
 ```
 
@@ -108,7 +110,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **`IDENTITY` columns**: Supported on `INT4` and `INT8`. `GENERATED ALWAYS` rejects explicit user values with `428C9` unless `OVERRIDING SYSTEM VALUE` is specified.
 - **Generated `STORED` columns**: `GENERATED ALWAYS AS (expr) STORED` materializes immutable single-row expressions into the base row across `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `COPY FROM`, FK cascades, and `ALTER TABLE`. Expressions must be `IMMUTABLE`, free of subqueries/aggregates/window functions, and cannot reference other generated columns or `_rowid`. Explicit non-`DEFAULT` writes return `428C9`. (`GENERATED ... VIRTUAL` returns `0A000`.)
 - **Foreign key actions**: `NO ACTION` (default), `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT` for both `ON DELETE` and `ON UPDATE` (`MATCH SIMPLE`; self-referencing FKs are supported). Referenced columns must match a `PRIMARY KEY` or `UNIQUE` constraint on the parent table, and each `(child, parent)` column pair must share a valid `CommonSuperType`.
-- **Columnar storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md).
+- **Columnar & TOAST storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Per-column TOAST (`JSONB`, `TEXT`, `BYTEA`) is configured via `toast_threshold` (`0` disables externalization to `cf_blob`; otherwise `256..16777216` bytes, default `4096`) and `toast_compression` (`'lz4'` default, `'zstd'`, or `'none'`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md).
 - **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, declarative `PARTITION BY`, `OF type`, `TABLESPACE`, `USING access_method`, `ON COMMIT`, `GENERATED ... VIRTUAL`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`.
 
 ### 2.2 `ALTER TABLE` — O(1) Metadata vs. Streaming Rewrite Matrix
@@ -133,6 +135,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 | `ALTER COLUMN c [SET DATA] TYPE new_type [USING expr]` (non-PK) | **1-pass streaming rewrite** | Validates cast/expression, rewrites rows and affected secondary indexes. |
 | `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`, `ADD COLUMN ... PRIMARY KEY`, `ALTER COLUMN <pk> TYPE` | **2-stage spill-backed PK rewrite** (`StreamRewritePkChangingTable`) | Stages new rows in `RootMemoryPool`-tracked `SpillableRowStream`, checks `23505` duplicates, rebuilds all indexes. |
 | `SET (columnar_replica = ..., ...)` / `RESET (...)` | **Online non-blocking backfill / metadata flip** | Must run outside explicit `BEGIN` (`25001`). Pre-builds `.pax` segments at snapshot `T` while concurrent OLTP runs, then commits atomically bumping only `replica_epoch` (not `schema_epoch`, so concurrent `REPEATABLE READ` writers do not abort with `40001`). |
+| `SET (toast_threshold = ..., toast_compression = ...)` / `RESET (...)` | **O(1) metadata flip** | Supported both inside and outside explicit `BEGIN` blocks. Applies to future writes without rewriting existing rows and does not bump `schema_epoch`. |
 
 ### 2.3 `DROP TABLE`, `TRUNCATE`, `CTAS` & Other DDL Objects
 
