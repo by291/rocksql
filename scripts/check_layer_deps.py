@@ -1161,6 +1161,9 @@ def check_tls_posix_and_rtti_hygiene(g: DepGraph, failures: list[str]) -> None:
         "common/obs/blocking_wait_scope.cpp",
         "runtime/cooperative_scheduler.cpp",
         "common/types/jsonb_codec.cpp",
+        # Mechanical thread-local GEOSContextHandle_t scratch handle only
+        # (zero session/query state; strictly confined to geometry_geos.cpp).
+        "common/types/geometry_geos.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
         "common/obs/logging.cpp",
@@ -2127,6 +2130,8 @@ def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
     #        `runtime/spill_io_helpers.cpp`, `text/jieba_tokenizer.cpp`, and
     #        `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
+    #      - `<geos_c.h>` is confined strictly to `common/types/geometry_geos.cpp`;
+    #        `<geos/...>` C++ headers are banned everywhere.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
     #      - `<zip.h>`, `<expat.h>`, and `<zlib.h>` are confined strictly to
     #        `server/copy/copy_xlsx.cpp`.
@@ -2150,6 +2155,7 @@ def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
         "storage/toast_codec.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
+    geos_allowlist = {"common/types/geometry_geos.cpp"}
     re2_allowlist = {"common/base/text_utils.cpp"}
     xlsx_third_party_allowlist = {"server/copy/copy_xlsx.cpp"}
 
@@ -2164,6 +2170,10 @@ def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
             ):
                 third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
             elif inc == "simdjson.h" and rel not in simdjson_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif inc == "geos_c.h" and rel not in geos_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif inc == "geos.h" or inc.startswith("geos/"):
                 third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
             elif inc.startswith("re2/") and rel not in re2_allowlist:
                 third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
@@ -2188,7 +2198,7 @@ def check_logging_and_third_party(g: DepGraph, failures: list[str]) -> None:
         print(
             "  [OK]   Canonical src/-relative include & third-party confinement "
             "(Rule 2ab) enforced (zero relative local includes; spdlog/lz4/zstd/"
-            "simdjson/re2 strictly confined)"
+            "simdjson/geos/re2 strictly confined)"
         )
 
 

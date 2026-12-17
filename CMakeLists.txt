@@ -37,6 +37,7 @@ find_package(simdjson CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
 find_package(re2 CONFIG REQUIRED)
+find_package(geos CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
 find_package(protobuf CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
@@ -114,7 +115,7 @@ add_custom_target(rocksql_protos DEPENDS
 #   rocksql_common        (src/common/{base,types,obs,vector}/ + src/text/ +
 #                          src/notify/ + src/runtime/;
 #                          PUBLIC: fmt, xxHash, unordered_dense;
-#                          PRIVATE: spdlog, simdjson, re2, lz4, zstd)
+#                          PRIVATE: spdlog, simdjson, re2, geos, lz4, zstd)
 #     └── rocksql_storage (src/storage/ + src/txn/ + src/catalog/;
 #                          PRIVATE: RocksDB, protobuf)
 #           └── rocksql_core (src/function/ + src/plan/)
@@ -137,6 +138,8 @@ add_library(rocksql_common STATIC
   # common/types
   src/common/types/composite_codec.cpp
   src/common/types/datetime_format.cpp
+  src/common/types/geometry_codec.cpp
+  src/common/types/geometry_geos.cpp
   src/common/types/jsonb_codec.cpp
   src/common/types/jsonb_gin.cpp
   src/common/types/jsonb_key_codec.cpp
@@ -208,6 +211,7 @@ target_link_libraries(rocksql_common
     spdlog::spdlog
     simdjson::simdjson
     re2::re2
+    GEOS::geos_c
     lz4::lz4
     zstd::libzstd
 )
@@ -667,6 +671,7 @@ if(BUILD_TESTING)
     tests/unit/jsonpath_test.cpp
     tests/unit/sql_json_test.cpp
     tests/unit/index_metadata_codec_test.cpp
+    tests/unit/geometry_codec_test.cpp
     tests/unit/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
