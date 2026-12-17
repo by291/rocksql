@@ -500,6 +500,79 @@ void BM_SqlGinExistsKey_JsonbOps(benchmark::State& state) {
 }
 BENCHMARK(BM_SqlGinExistsKey_JsonbOps);
 
+void BM_SqlGinContains_Prepared_JsonbOps(benchmark::State& state) {
+  auto sess = Env().db->CreateSession();
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM orders_gin_ops WHERE doc @> $1";
+  const Value needle = Value::MakeJsonb(
+      jsonb::ParseTextToBinary(
+          R"({"region":"ap-east","tier":"vip","sku":"SKU-0020"})")
+          .value());
+  if (!sess->Parse("gin_ops_q", kSql, {}).ok()) {
+    state.SkipWithError("ParseStatement failed");
+    return;
+  }
+  // Warm up generic plan cache (6 executions triggers PG-style generic plan).
+  for (int w = 0; w < 6; ++w) {
+    (void)sess->BindValues("", "gin_ops_q", {needle});
+    (void)sess->ExecutePortal("", 0);
+  }
+  for (auto _ : state) {
+    (void)sess->BindValues("", "gin_ops_q", {needle});
+    auto res = sess->ExecutePortal("", 0);
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_SqlGinContains_Prepared_JsonbOps);
+
+void BM_SqlGinContains_Prepared_PathOps(benchmark::State& state) {
+  auto sess = Env().db->CreateSession();
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM orders_gin_path WHERE doc @> $1";
+  const Value needle = Value::MakeJsonb(
+      jsonb::ParseTextToBinary(
+          R"({"region":"ap-east","tier":"vip","sku":"SKU-0020"})")
+          .value());
+  if (!sess->Parse("gin_path_q", kSql, {}).ok()) {
+    state.SkipWithError("ParseStatement failed");
+    return;
+  }
+  for (int w = 0; w < 6; ++w) {
+    (void)sess->BindValues("", "gin_path_q", {needle});
+    (void)sess->ExecutePortal("", 0);
+  }
+  for (auto _ : state) {
+    (void)sess->BindValues("", "gin_path_q", {needle});
+    auto res = sess->ExecutePortal("", 0);
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_SqlGinContains_Prepared_PathOps);
+
+void BM_SqlGinExistsKey_Prepared_JsonbOps(benchmark::State& state) {
+  auto sess = Env().db->CreateSession();
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM orders_gin_ops WHERE doc ? $1";
+  const Value key_val = Value::MakeText("vip_code");
+  if (!sess->Parse("gin_key_q", kSql, {}).ok()) {
+    state.SkipWithError("ParseStatement failed");
+    return;
+  }
+  for (int w = 0; w < 6; ++w) {
+    (void)sess->BindValues("", "gin_key_q", {key_val});
+    (void)sess->ExecutePortal("", 0);
+  }
+  for (auto _ : state) {
+    (void)sess->BindValues("", "gin_key_q", {key_val});
+    auto res = sess->ExecutePortal("", 0);
+    benchmark::DoNotOptimize(res);
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_SqlGinExistsKey_Prepared_JsonbOps);
+
 void BM_SqlSeqScanExistsKey(benchmark::State& state) {
   auto sess = Env().db->CreateSession();
   constexpr std::string_view kSql =
