@@ -305,6 +305,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/datetime.cpp
   src/function/builtins/datetime_construct.cpp
   src/function/builtins/fulltext.cpp
+  src/function/builtins/geometry.cpp
   src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
   src/function/builtins/jsonpath.cpp
@@ -746,6 +747,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_test.cpp
     tests/unit/ec_outerjoin_test.cpp
     tests/unit/function_registry_test.cpp
+    tests/unit/geometry_functions_test.cpp
     tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp
