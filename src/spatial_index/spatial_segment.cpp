@@ -501,7 +501,7 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
 }
 
 std::string_view SpatialSegment::GetPk(uint64_t payload_id) const noexcept {
-  if (payload_id + 1u >= pk_offsets_.size()) {
+  if (pk_offsets_.empty() || payload_id >= pk_offsets_.size() - 1u) {
     return {};
   }
   const uint32_t start = pk_offsets_[static_cast<size_t>(payload_id)];

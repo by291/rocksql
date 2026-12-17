@@ -211,7 +211,8 @@ class SpatialIndex {
   // newer concurrent deltas `> compact_ts`), updates `applied_ts_` (and
   // `min_visible_snapshot_ts_` when `advance_min_visible_snapshot` is true),
   // swaps `segment_`, updates `RootMemoryPool::SPATIAL_INDEX` bytes, and
-  // unlinks obsolete `.rtree` files.
+  // unlinks obsolete `.rtree` files. Callers serialize generation transitions
+  // with `ChangeStream` polling and resyncs via `sync_mutex()`.
   [[nodiscard]] Status CompactAndCheckpoint(
       uint64_t compact_ts, bool advance_min_visible_snapshot,
       std::shared_ptr<SpatialSegment> prebuilt_exact_segment = nullptr);
@@ -240,13 +241,26 @@ class SpatialIndex {
       uint64_t new_delta_bytes, ChangeStream::Subscription new_sub,
       uint64_t new_min_visible_snapshot_ts);
 
+  // Resync lifecycle (`READY | EVICTED -> RESYNCING -> READY | EVICTED`):
+  // Callers MUST hold `sync_mutex()` across `MarkResyncing` through
+  // `FinishResync` / `AbortResyncToEvicted` to serialize `active_gen_`
+  // progression, `.rtree` / `manifest.bin` persistence, and `sub_` replacement
+  // against concurrent compaction and `ChangeStream` polling.
+
   // Transitions `READY | EVICTED -> RESYNCING` and wakes waiters.
+  // Caller MUST hold `sync_mutex()`.
   [[nodiscard]] bool MarkResyncing(
       uint64_t* resync_epoch_out = nullptr) noexcept;
 
+  // Aborts an active resync back to `EVICTED`, closing `sub_` and clearing any
+  // resident state under `mu_`. Caller MUST hold `sync_mutex()`.
   void AbortResyncToEvicted(uint64_t resync_epoch) noexcept;
 
-  // Installs a freshly rebuilt segment after `RESYNC_REQUIRED`.
+  // Atomically installs a freshly rebuilt segment after `RESYNC_REQUIRED` iff
+  // `!dropping_` and `residency_gate_.CompleteResync(resync_epoch)` succeeds,
+  // clearing delta state and updating `RootMemoryPool::SPATIAL_INDEX`. Caller
+  // MUST hold `sync_mutex()`. Releases newly reserved bytes and closes
+  // `new_sub` on rejection.
   [[nodiscard]] bool FinishResync(
       uint64_t resync_epoch, std::shared_ptr<const SpatialSegment> new_segment,
       uint64_t new_applied_ts, uint64_t new_gen, uint64_t new_tracked_bytes,

@@ -815,7 +815,6 @@ bool SpatialIndex::MarkResyncing(uint64_t* resync_epoch_out) noexcept {
 
 void SpatialIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
   {
-    std::lock_guard<std::mutex> slk(sync_mu_);
     std::unique_lock<std::shared_mutex> lk(mu_);
     residency_gate_.AbortResyncToEvicted(resync_epoch);
     if (residency_gate_.state() == SidecarResidencyState::EVICTED) {
@@ -824,14 +823,12 @@ void SpatialIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
     }
   }
   NotifyWaiters();
-  return;
 }
 
 bool SpatialIndex::FinishResync(
     uint64_t resync_epoch, std::shared_ptr<const SpatialSegment> new_segment,
     uint64_t new_applied_ts, uint64_t new_gen, uint64_t new_tracked_bytes,
     ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
-  std::lock_guard<std::mutex> slk(sync_mu_);
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
     if (dropping_.load(std::memory_order_acquire) ||

@@ -209,6 +209,10 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     EXPECT_EQ(loaded_res.value()->empty_count(), 0u);
     EXPECT_EQ(loaded_res.value()->uniform_srid(), 0);
     EXPECT_EQ(loaded_res.value()->node_capacity(), 16u);
+    EXPECT_TRUE(seg->GetPk(0).empty());
+    EXPECT_TRUE(seg->GetPk(std::numeric_limits<uint64_t>::max()).empty());
+    EXPECT_TRUE(
+        loaded_res.value()->GetPk(std::numeric_limits<uint64_t>::max()).empty());
   }
 
   // 2. Single-item segment with non-zero SRID and empty_count > 0.
@@ -235,6 +239,8 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
                              [&](uint64_t id) { ids.push_back(id); });
     ASSERT_EQ(ids.size(), 1u);
     EXPECT_EQ(loaded->GetPk(ids[0]), "pk_only");
+    EXPECT_TRUE(loaded->GetPk(1).empty());
+    EXPECT_TRUE(loaded->GetPk(std::numeric_limits<uint64_t>::max()).empty());
   }
 
   // 3. 5,000-item segment with mixed SRID (-1) & corruption checks.
@@ -939,6 +945,139 @@ TEST(SpatialIndexTest, ResidencyMemoryPoolWaitAndTelemetry) {
                                   20, 20, 3, seg_bytes, 0,
                                   ChangeStream::Subscription{}, 0));
   EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+
+  sidx.reset();
+  EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+}
+
+TEST(SpatialIndexTest, ResyncContractUnderCallerSyncMutex) {
+  ScopedTempDir dir("rocksql_spatial_resync_contract");
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  auto tbl = MakeSpatialTable();
+  auto idx_entry = MakeSpatialIndexEntry();
+
+  std::vector<SpatialSegmentEntry> entries1 = {
+      SpatialSegmentEntry{"pk_1", BBox2D{1, 2, 3, 4}},
+  };
+  auto seg1 = SpatialSegment::BuildFromEntries(16, entries1, 0, 4326).value();
+  const uint64_t seg1_bytes = seg1->EstimatedMemoryBytes();
+  ASSERT_TRUE(pool.ReserveSpatialIndex(seg1_bytes));
+
+  auto sidx = std::make_unique<SpatialIndex>(
+      tbl, idx_entry, dir.path(), &pool, seg1, /*initial_applied_ts=*/10,
+      /*initial_gen=*/1, seg1_bytes, ChangeStream::Subscription{});
+  ASSERT_EQ(pool.SpatialIndexBytes(), seg1_bytes);
+
+  // Add one delta mutation so aborting resync proves both segment & delta
+  // bytes are cleared under caller-held `sync_mutex()`.
+  {
+    ChangeEvent ev;
+    ev.table_id = tbl->table_id;
+    ev.commit_ts = 15;
+    ev.op = ChangeOp::PUT;
+    ev.logical_pk = "pk_2";
+    const std::vector<Value> r = {Value::MakeInt4(2), MakePointGeom(5, 6, 4326)};
+    ev.row_payload = RowCodec::EncodeLiveRow(1, r);
+    ASSERT_TRUE(sidx->ApplySingleEvent(ev).ok());
+    sidx->AdvanceVisibleTs(15);
+    ASSERT_TRUE(sidx->IsDirty());
+    EXPECT_GT(pool.SpatialIndexBytes(), seg1_bytes);
+  }
+
+  // 1. `MarkResyncing` -> `AbortResyncToEvicted` while holding `sync_mutex()`.
+  {
+    std::lock_guard<std::mutex> slk(sidx->sync_mutex());
+    uint64_t abort_epoch = 0;
+    ASSERT_TRUE(sidx->MarkResyncing(&abort_epoch));
+    EXPECT_EQ(sidx->state(), SidecarResidencyState::RESYNCING);
+    sidx->AbortResyncToEvicted(abort_epoch);
+  }
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+  EXPECT_EQ(sidx->tracked_bytes(), 0u);
+
+  SpatialSearchSnapshot snap;
+  EXPECT_FALSE(sidx->SnapshotForSearch(15, &snap));
+
+  // 2. `EVICTED` -> `MarkResyncing` -> `FinishResync` under `sync_mutex()`.
+  std::vector<SpatialSegmentEntry> entries2 = {
+      SpatialSegmentEntry{"pk_1", BBox2D{1, 2, 3, 4}},
+      SpatialSegmentEntry{"pk_2", BBox2D{5, 6, 7, 8}},
+  };
+  auto seg2 = SpatialSegment::BuildFromEntries(16, entries2, 0, 4326).value();
+  const uint64_t seg2_bytes = seg2->EstimatedMemoryBytes();
+  {
+    std::lock_guard<std::mutex> slk(sidx->sync_mutex());
+    uint64_t resync_epoch = 0;
+    ASSERT_TRUE(sidx->MarkResyncing(&resync_epoch));
+    EXPECT_EQ(sidx->state(), SidecarResidencyState::RESYNCING);
+    ASSERT_TRUE(pool.ReserveSpatialIndex(seg2_bytes));
+    ASSERT_TRUE(sidx->FinishResync(resync_epoch, seg2, /*new_applied_ts=*/30,
+                                   /*new_gen=*/2, seg2_bytes,
+                                   ChangeStream::Subscription{},
+                                   /*new_min_visible_snapshot_ts=*/30));
+  }
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::READY);
+  EXPECT_EQ(sidx->applied_ts(), 30u);
+  EXPECT_EQ(sidx->visible_ts(), 30u);
+  EXPECT_EQ(sidx->active_gen(), 2u);
+  EXPECT_EQ(sidx->min_visible_snapshot_ts(), 30u);
+  EXPECT_FALSE(sidx->IsDirty());
+  EXPECT_EQ(pool.SpatialIndexBytes(), seg2_bytes);
+  EXPECT_EQ(sidx->tracked_bytes(), seg2_bytes);
+  ASSERT_TRUE(sidx->SnapshotForSearch(30, &snap));
+  EXPECT_EQ(snap.segment->item_count(), 2u);
+
+  // 3. `READY` -> `MarkResyncing` -> `FinishResync` under `sync_mutex()`,
+  // swapping the resident segment and releasing superseded bytes.
+  std::vector<SpatialSegmentEntry> entries3 = {
+      SpatialSegmentEntry{"pk_1", BBox2D{1, 2, 3, 4}},
+      SpatialSegmentEntry{"pk_2", BBox2D{5, 6, 7, 8}},
+      SpatialSegmentEntry{"pk_3", BBox2D{9, 10, 11, 12}},
+  };
+  auto seg3 = SpatialSegment::BuildFromEntries(16, entries3, 0, 4326).value();
+  const uint64_t seg3_bytes = seg3->EstimatedMemoryBytes();
+  {
+    std::lock_guard<std::mutex> slk(sidx->sync_mutex());
+    uint64_t resync_epoch2 = 0;
+    ASSERT_TRUE(sidx->MarkResyncing(&resync_epoch2));
+    ASSERT_TRUE(pool.ReserveSpatialIndex(seg3_bytes));
+    ASSERT_TRUE(sidx->FinishResync(resync_epoch2, seg3, /*new_applied_ts=*/40,
+                                   /*new_gen=*/3, seg3_bytes,
+                                   ChangeStream::Subscription{},
+                                   /*new_min_visible_snapshot_ts=*/40));
+  }
+  EXPECT_EQ(sidx->state(), SidecarResidencyState::READY);
+  EXPECT_EQ(sidx->active_gen(), 3u);
+  EXPECT_EQ(pool.SpatialIndexBytes(), seg3_bytes);
+  EXPECT_EQ(sidx->tracked_bytes(), seg3_bytes);
+
+  // 4. Concurrent `MarkDropping()` while caller holds `sync_mutex()` rejects
+  // `FinishResync` and releases `new_tracked_bytes` immediately without
+  // deadlocking.
+  {
+    std::unique_lock<std::mutex> slk(sidx->sync_mutex());
+    uint64_t drop_epoch = 0;
+    ASSERT_TRUE(sidx->MarkResyncing(&drop_epoch));
+    std::thread dropper([&]() { sidx->MarkDropping(); });
+    while (!sidx->is_dropping()) {
+      std::this_thread::yield();
+    }
+
+    ASSERT_TRUE(pool.ReserveSpatialIndex(seg2_bytes));
+    EXPECT_EQ(pool.SpatialIndexBytes(), seg3_bytes + seg2_bytes);
+    EXPECT_FALSE(sidx->FinishResync(drop_epoch, seg2, /*new_applied_ts=*/50,
+                                    /*new_gen=*/4, seg2_bytes,
+                                    ChangeStream::Subscription{},
+                                    /*new_min_visible_snapshot_ts=*/50));
+    EXPECT_EQ(pool.SpatialIndexBytes(), seg3_bytes);
+
+    slk.unlock();
+    dropper.join();
+  }
+  EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+  EXPECT_EQ(sidx->tracked_bytes(), 0u);
 
   sidx.reset();
   EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
