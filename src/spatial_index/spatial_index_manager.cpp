@@ -1055,6 +1055,11 @@ Status SpatialIndexManager::ActivatePrebuiltIndex(
     if (sidx->state() == SidecarResidencyState::EVICTED) {
       sidx->subscription().Close();
     } else if (tail_end > backfill_read_ts) {
+      // `ReplayDeltaTailIntoIndex` collapses multiple committed versions per
+      // key in `(backfill_read_ts, tail_end]`, so snapshots strictly before
+      // `tail_end` must fall back to base RocksDB rather than reading collapsed
+      // deltas.
+      sidx->AdvanceMinVisibleSnapshotTs(tail_end);
       sidx->AdvanceVisibleTs(tail_end);
     }
   } else if (commit_ts > sidx->visible_ts() &&
@@ -1066,7 +1071,7 @@ Status SpatialIndexManager::ActivatePrebuiltIndex(
 
   if (RegisterIndexIfLive(sidx)) {
     if (sidx->state() == SidecarResidencyState::READY && sidx->IsDirty()) {
-      (void)CompactOneIndex(sidx, /*force=*/false);
+      (void)CompactOneIndex(sidx, /*force=*/need_tail_replay);
     }
     WakeSync();
   }
@@ -1401,6 +1406,11 @@ Status SpatialIndexManager::RebuildIndexFromCurrentSnapshot(
   const std::shared_ptr<const SpatialSegment> seg_ptr =
       std::move(built).value();
   const uint64_t seg_bytes = seg_ptr->EstimatedMemoryBytes();
+
+  // Release stale `RESYNCING` resident buffers before reserving `seg_bytes` so
+  // large indexes (>50% sub-cap) do not double-count old + new allocations and
+  // spuriously evict healthy siblings or self-abort.
+  idx->ReleaseResidentForResync();
   if (!TryReserveWithLruEviction(seg_bytes, idx->index_id())) {
     new_sub.Close();
     if (old_gen != new_gen) {
@@ -1861,6 +1871,12 @@ Status SpatialIndexManager::CompactOneIndexLocked(
       }
       exact_seg = std::move(seg_res).value();
     }
+  }
+
+  ArtifactIoGate::WriteGuard io_guard(artifact_io_gate_.get(),
+                                      idx->artifact_id());
+  if (!io_guard || idx->is_dropping()) {
+    return Status::Ok();
   }
 
   Status st = idx->CompactAndCheckpoint(compact_ts, advance_min_vis,

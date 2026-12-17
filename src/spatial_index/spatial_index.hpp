@@ -190,6 +190,11 @@ class SpatialIndex {
   // Advances `visible_ts_` monotonically to at least `ts` and wakes waiters.
   void AdvanceVisibleTs(uint64_t ts) noexcept;
 
+  // Advances `min_visible_snapshot_ts_` monotonically to at least `ts` so
+  // historical readers below `ts` fall back cleanly (e.g., after range-
+  // collapsed tail replay).
+  void AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept;
+
   // Discards buffered delta mutations and releases tracked delta memory.
   void ClearDeltaForReplay() noexcept;
 
@@ -252,6 +257,11 @@ class SpatialIndex {
   [[nodiscard]] bool MarkResyncing(
       uint64_t* resync_epoch_out = nullptr) noexcept;
 
+  // Releases resident segment and delta buffers while `RESYNCING` so the
+  // caller can reserve replacement memory without double-counting stale
+  // bytes. Caller MUST hold `sync_mutex()`.
+  void ReleaseResidentForResync() noexcept;
+
   // Aborts an active resync back to `EVICTED`, closing `sub_` and clearing any
   // resident state under `mu_`. Caller MUST hold `sync_mutex()`.
   void AbortResyncToEvicted(uint64_t resync_epoch) noexcept;
@@ -292,7 +302,6 @@ class SpatialIndex {
   void ReleaseTrackedBytesLocked(uint64_t bytes) noexcept;
   void ClearResidentStateLocked() noexcept;
   void EvictSelfUnderLockLocked() noexcept;
-  void AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept;
   void InstallSegmentLocked(std::shared_ptr<const SpatialSegment> new_segment,
                             SpatialDeltaStore new_delta,
                             uint64_t new_applied_ts, uint64_t new_visible_ts,

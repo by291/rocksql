@@ -45,6 +45,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/index_am.hpp"
 #include "common/base/hash_utils.hpp"
@@ -57,12 +58,14 @@
 #include "runtime/sidecar_residency.hpp"
 #include "spatial_index/spatial_delta_store.hpp"
 #include "spatial_index/spatial_index.hpp"
+#include "spatial_index/spatial_index_manager.hpp"
 #include "spatial_index/spatial_segment.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
 #include "txn/change_stream.hpp"
+#include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -1079,7 +1082,224 @@ TEST(SpatialIndexTest, ResyncContractUnderCallerSyncMutex) {
   EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
   EXPECT_EQ(sidx->tracked_bytes(), 0u);
 
+  // 5. `ReleaseResidentForResync()` drops old allocation BEFORE reserving the
+  // replacement so >50%-of-budget resyncs never double-count or fail budget.
+  {
+    RootMemoryPool tight_pool(/*max_query_memory_bytes=*/16ULL << 20,
+                              /*oltp_shield_bytes=*/4ULL << 20);
+    tight_pool.SetSpatialIndexMemoryBudget(seg3_bytes + 64u);
+    ASSERT_TRUE(tight_pool.ReserveSpatialIndex(seg3_bytes));
+
+    auto tight_idx = std::make_unique<SpatialIndex>(
+        tbl, idx_entry, dir.path(), &tight_pool, seg3, /*initial_applied_ts=*/1,
+        /*initial_gen=*/1, seg3_bytes, ChangeStream::Subscription{});
+    {
+      std::lock_guard<std::mutex> slk(tight_idx->sync_mutex());
+      uint64_t ep = 0;
+      ASSERT_TRUE(tight_idx->MarkResyncing(&ep));
+      EXPECT_EQ(tight_pool.SpatialIndexBytes(), seg3_bytes);
+
+      tight_idx->ReleaseResidentForResync();
+      EXPECT_EQ(tight_pool.SpatialIndexBytes(), 0u);
+      EXPECT_EQ(tight_idx->tracked_bytes(), 0u);
+
+      ASSERT_TRUE(tight_pool.ReserveSpatialIndex(seg3_bytes));
+      EXPECT_TRUE(tight_idx->FinishResync(ep, seg3, /*new_applied_ts=*/50,
+                                          /*new_gen=*/2, seg3_bytes,
+                                          ChangeStream::Subscription{}, 50));
+    }
+    EXPECT_EQ(tight_idx->state(), SidecarResidencyState::READY);
+    EXPECT_EQ(tight_pool.SpatialIndexBytes(), seg3_bytes);
+    EXPECT_EQ(tight_idx->tracked_bytes(), seg3_bytes);
+    tight_idx.reset();
+    EXPECT_EQ(tight_pool.SpatialIndexBytes(), 0u);
+  }
+
   sidx.reset();
+  EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
+}
+
+TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
+  ScopedTempDir db_dir("rocksql_spatial_mgr_fixes");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto engine_res = RocksEngine::Open(db_dir.path().string(), opts);
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  auto engine = std::move(engine_res).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto cat = std::move(cat_res).value();
+
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  SpatialIndexManager mgr(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  auto create_tbl = [&](std::string name) {
+    CreateTableRequest req;
+    req.table_name = std::move(name);
+    req.columns = {
+        {0, "id", {TypeId::INT4}, false},
+        {1, "geom", LogicalType::Geometry(), true},
+    };
+    req.pk_column_names = {"id"};
+    auto txn = txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    EXPECT_NE(txn, nullptr);
+    auto res = cat->CreateTableInTxn(req, txn.get());
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(txn->CommitStatement().ok());
+    EXPECT_TRUE(txn_mgr.Commit(txn.get(), cat.get()).ok());
+    return res.value();
+  };
+
+  auto big_tbl = create_tbl("places_big");
+  auto sib_tbl = create_tbl("places_sib");
+
+  auto upsert_point = [&](const TableCatalogEntry& tbl, int32_t id, double x,
+                          double y, WriteIntent intent) {
+    auto txn = txn_mgr.Begin();
+    ASSERT_NE(txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(id)};
+    const std::string key = KeyCodec::EncodeTableLogicalKey(tbl.table_id, pk);
+    const std::vector<Value> row = {Value::MakeInt4(id),
+                                    MakePointGeom(x, y, 4326)};
+    const std::string val = RowCodec::EncodeLiveRow(tbl.schema_version, row);
+    ASSERT_TRUE(txn->BufferPut(key, val, intent).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get()).ok());
+  };
+
+  for (int32_t i = 1; i <= 500; ++i) {
+    upsert_point(*big_tbl, i, static_cast<double>(i), static_cast<double>(i),
+                 WriteIntent::INSERT);
+  }
+  for (int32_t i = 1; i <= 100; ++i) {
+    upsert_point(*sib_tbl, i, static_cast<double>(i), static_cast<double>(i),
+                 WriteIntent::INSERT);
+  }
+
+  auto create_gist_index = [&](const std::string& tbl_name,
+                               const std::string& idx_name) {
+    CreateIndexRequest ireq;
+    ireq.table_name = tbl_name;
+    ireq.index_name = idx_name;
+    ireq.key_columns = {{1, false}};
+    ireq.access_method = IndexAccessMethod::GIST;
+    ireq.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+    ireq.am_spec = std::make_shared<SpatialIndexSpec>();
+    auto txn = txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    EXPECT_NE(txn, nullptr);
+    auto res = cat->CreateIndexInTxn(ireq, txn.get());
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(txn->CommitStatement().ok());
+    EXPECT_TRUE(txn_mgr.Commit(txn.get(), cat.get()).ok());
+    return ireq.sidecar_artifact_id;
+  };
+
+  const uint64_t aid_big = create_gist_index("places_big", "idx_big_geom");
+  const uint64_t aid_sib = create_gist_index("places_sib", "idx_sib_geom");
+  big_tbl = cat->GetTable("public", "places_big").value();
+  sib_tbl = cat->GetTable("public", "places_sib").value();
+  ASSERT_EQ(big_tbl->indexes.size(), 1u);
+  ASSERT_EQ(sib_tbl->indexes.size(), 1u);
+  const IndexCatalogEntry entry_big = big_tbl->indexes[0];
+  const IndexCatalogEntry entry_sib = sib_tbl->indexes[0];
+
+  const uint64_t snap_ts = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(
+      mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_big, snap_ts).ok());
+  ASSERT_TRUE(
+      mgr.PrebuildIndexSnapshotToDir(sib_tbl, entry_sib, snap_ts).ok());
+
+  ChangeStream::Subscription sub_big =
+      txn_mgr.change_stream()->Subscribe({big_tbl->table_id});
+  ChangeStream::Subscription sub_sib =
+      txn_mgr.change_stream()->Subscribe({sib_tbl->table_id});
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(big_tbl, entry_big, std::move(sub_big),
+                                        snap_ts, snap_ts)
+                  .ok());
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(sib_tbl, entry_sib, std::move(sub_sib),
+                                        snap_ts, snap_ts)
+                  .ok());
+
+  auto idx_big = mgr.GetIndex(entry_big.index_id);
+  auto idx_sib = mgr.GetIndex(entry_sib.index_id);
+  ASSERT_NE(idx_big, nullptr);
+  ASSERT_NE(idx_sib, nullptr);
+  const uint64_t big_bytes = idx_big->tracked_bytes();
+  const uint64_t sib_bytes = idx_sib->tracked_bytes();
+  ASSERT_GT(big_bytes, sib_bytes * 2u);
+
+  // Fix 3: Cap budget at `big_bytes + sib_bytes + 4096` (< `2*big_bytes`),
+  // inject `RESYNC_REQUIRED`, and confirm `idx_big` resyncs WITHOUT self-
+  // aborting or evicting healthy `idx_sib`.
+  pool.SetSpatialIndexMemoryBudget(big_bytes + sib_bytes + 4096u);
+  const uint64_t min_over = txn_mgr.CurrentTimestamp();
+  txn_mgr.change_stream()->PublishOversized(min_over, min_over + 1u);
+  ASSERT_TRUE(mgr.SyncIndexNow(entry_big.index_id).ok());
+  EXPECT_EQ(idx_big->state(), SidecarResidencyState::READY);
+  EXPECT_EQ(idx_sib->state(), SidecarResidencyState::READY);
+  EXPECT_EQ(idx_sib->evict_count(), 0u);
+  EXPECT_EQ(pool.SpatialIndexBytes(),
+            idx_big->tracked_bytes() + idx_sib->tracked_bytes());
+
+  // Fix 1: First recover `idx_sib`'s subscription from the oversized stream
+  // reset above, then commit a delta row (`idx_sib->IsDirty() == true`), reclaim
+  // its retired artifact dir via `ArtifactIoGate`, and verify `CompactIndex`
+  // skips checkpointing cleanly without recreating `si_<aid_sib>`.
+  ASSERT_TRUE(mgr.SyncIndexNow(entry_sib.index_id).ok());
+  ASSERT_FALSE(idx_sib->IsDirty());
+  upsert_point(*sib_tbl, 101, 50.0, 50.0, WriteIntent::INSERT);
+  ASSERT_TRUE(mgr.SyncIndexNow(entry_sib.index_id).ok());
+  ASSERT_TRUE(idx_sib->IsDirty());
+  mgr.ReclaimRetiredArtifact(aid_sib);
+  ASSERT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid_sib)));
+  ASSERT_TRUE(mgr.CompactIndex(entry_sib.index_id, 0, /*force=*/true).ok());
+  EXPECT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid_sib)));
+  mgr.OnIndexDropped(entry_sib.index_id);
+
+  // Fix 2: Online backfill with ring-overflow tail replay (`need_tail_replay`)
+  // collapses multiple intermediate commits in `(backfill_ts, tail_end]`, so
+  // `min_visible_snapshot_ts_` MUST advance to `>= tail_end`.
+  pool.SetSpatialIndexMemoryBudget(0);  // Unbounded for third index.
+  const uint64_t aid_tail = create_gist_index("places_big", "idx_big_tail");
+  big_tbl = cat->GetTable("public", "places_big").value();
+  ASSERT_EQ(big_tbl->indexes.size(), 2u);
+  const IndexCatalogEntry entry_tail = big_tbl->indexes[1];
+  EXPECT_EQ(entry_tail.sidecar_artifact_id, aid_tail);
+
+  ChangeStream::Subscription pre_sub =
+      txn_mgr.change_stream()->Subscribe({big_tbl->table_id});
+  const uint64_t backfill_read_ts = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_tail,
+                                             backfill_read_ts)
+                  .ok());
+
+  upsert_point(*big_tbl, 1, 10.0, 10.0, WriteIntent::UPDATE_OR_DELETE);
+  const uint64_t mid_commit_ts = txn_mgr.CurrentTimestamp();
+  upsert_point(*big_tbl, 1, 20.0, 20.0, WriteIntent::UPDATE_OR_DELETE);
+  const uint64_t commit_ts = txn_mgr.CurrentTimestamp();
+  txn_mgr.change_stream()->PublishOversized(backfill_read_ts + 1u, commit_ts);
+
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(big_tbl, entry_tail, std::move(pre_sub),
+                                        backfill_read_ts, commit_ts)
+                  .ok());
+  auto idx_tail = mgr.GetIndex(entry_tail.index_id);
+  ASSERT_NE(idx_tail, nullptr);
+  EXPECT_GE(idx_tail->min_visible_snapshot_ts(), commit_ts);
+
+  SpatialSearchSnapshot old_snap;
+  EXPECT_FALSE(idx_tail->SnapshotForSearch(backfill_read_ts, &old_snap));
+  EXPECT_FALSE(idx_tail->SnapshotForSearch(mid_commit_ts, &old_snap));
+
+  SpatialSearchSnapshot cur_snap;
+  ASSERT_TRUE(idx_tail->SnapshotForSearch(commit_ts, &cur_snap));
+
+  // Suppress unused `aid_big` warning and cleanly stop manager before teardown.
+  (void)aid_big;
+  mgr.Stop();
   EXPECT_EQ(pool.SpatialIndexBytes(), 0u);
 }
 

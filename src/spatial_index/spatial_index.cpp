@@ -813,6 +813,14 @@ bool SpatialIndex::MarkResyncing(uint64_t* resync_epoch_out) noexcept {
   return true;
 }
 
+void SpatialIndex::ReleaseResidentForResync() noexcept {
+  std::unique_lock<std::shared_mutex> lk(mu_);
+  if (residency_gate_.state() == SidecarResidencyState::RESYNCING ||
+      dropping_.load(std::memory_order_acquire)) {
+    ClearResidentStateLocked();
+  }
+}
+
 void SpatialIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
