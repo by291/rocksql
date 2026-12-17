@@ -46,6 +46,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterDateTimeConstructBuiltins(*reg);
     function_detail::RegisterFullTextBuiltins(*reg);
     function_detail::RegisterGeometryBuiltins(*reg);
+    function_detail::RegisterGeometryOpsBuiltins(*reg);
     function_detail::RegisterGraphBuiltins(*reg);
     function_detail::RegisterJsonbBuiltins(*reg);
     function_detail::RegisterJsonbTableBuiltins(*reg);
@@ -61,6 +62,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterAggNumericBuiltins(*reg);
     function_detail::RegisterAggOrderedBuiltins(*reg);
     function_detail::RegisterAggCollectionBuiltins(*reg);
+    function_detail::RegisterAggGeometryBuiltins(*reg);
     function_detail::RegisterAggJsonbBuiltins(*reg);
     function_detail::RegisterAggSqlJsonBuiltins(*reg);
     return reg;

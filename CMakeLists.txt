@@ -296,6 +296,7 @@ target_link_libraries(rocksql_storage
 add_library(rocksql_core STATIC
   # function
   src/function/builtins/agg_collection.cpp
+  src/function/builtins/agg_geometry.cpp
   src/function/builtins/agg_jsonb.cpp
   src/function/builtins/agg_numeric.cpp
   src/function/builtins/agg_ordered.cpp
@@ -307,6 +308,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/datetime_construct.cpp
   src/function/builtins/fulltext.cpp
   src/function/builtins/geometry.cpp
+  src/function/builtins/geometry_ops.cpp
   src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
   src/function/builtins/jsonpath.cpp
@@ -750,6 +752,7 @@ if(BUILD_TESTING)
     tests/unit/ec_outerjoin_test.cpp
     tests/unit/function_registry_test.cpp
     tests/unit/geometry_functions_test.cpp
+    tests/unit/geometry_ops_functions_test.cpp
     tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp

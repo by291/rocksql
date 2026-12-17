@@ -32,6 +32,7 @@
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
+#include "common/types/geometry_geos.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/timezone.hpp"
 
@@ -107,6 +108,10 @@ struct FunctionContext {
   // cache (owned by `ExpressionState::jsonpath_cache` or
   // `PhysicalTableFuncSource::jsonpath_cache_`).
   jsonpath::JsonPathCompileCache* jsonpath_cache = nullptr;
+
+  // Non-owning zero-lock 2-slot per-expression prepared GEOS geometry cache
+  // (owned by `ExpressionState::prepared_geom_cache`).
+  geometry_geos::PreparedGeometryCache* prepared_geom_cache = nullptr;
 
   // Returns the active `const TimeZoneSpec*` (never null; defaults to UTC).
   [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {

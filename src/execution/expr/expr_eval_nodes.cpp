@@ -1148,6 +1148,7 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
       FunctionContext fctx =
           (ctx != nullptr) ? ctx->AsFunctionContext() : FunctionContext{};
       fctx.jsonpath_cache = &state->jsonpath_cache;
+      fctx.prepared_geom_cache = &state->prepared_geom_cache;
       return sf.func->eval(sf.return_type, state->child_vecs, all_const, count,
                            out, &fctx);
     }

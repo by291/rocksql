@@ -17,6 +17,7 @@ class FunctionRegistry;
 namespace function_detail {
 
 void RegisterAggCollectionBuiltins(FunctionRegistry& registry);
+void RegisterAggGeometryBuiltins(FunctionRegistry& registry);
 void RegisterAggJsonbBuiltins(FunctionRegistry& registry);
 void RegisterAggNumericBuiltins(FunctionRegistry& registry);
 void RegisterAggOrderedBuiltins(FunctionRegistry& registry);
@@ -28,6 +29,7 @@ void RegisterDateTimeBuiltins(FunctionRegistry& registry);
 void RegisterDateTimeConstructBuiltins(FunctionRegistry& registry);
 void RegisterFullTextBuiltins(FunctionRegistry& registry);
 void RegisterGeometryBuiltins(FunctionRegistry& registry);
+void RegisterGeometryOpsBuiltins(FunctionRegistry& registry);
 void RegisterGraphBuiltins(FunctionRegistry& registry);
 void RegisterJsonbBuiltins(FunctionRegistry& registry);
 void RegisterJsonbTableBuiltins(FunctionRegistry& registry);

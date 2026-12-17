@@ -35,6 +35,7 @@
 
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
+#include "common/types/geometry_geos.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -90,6 +91,10 @@ struct ExpressionState {
   // Zero-lock per-expression compiled SQL/JSON Path cache (reused across rows
   // for `@?`, `@@`, and all `jsonb_path_*` scalar functions).
   jsonpath::JsonPathCompileCache jsonpath_cache;
+
+  // Zero-lock 2-slot per-expression prepared GEOS geometry cache (reused
+  // across rows and chunks for spatial predicates and distance functions).
+  geometry_geos::PreparedGeometryCache prepared_geom_cache;
 };
 
 // Materialized common subexpression slot owned by `CsePlan` (opaque pimpl).
