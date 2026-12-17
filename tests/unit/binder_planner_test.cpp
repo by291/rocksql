@@ -571,3 +571,256 @@ TEST(BinderPlannerTest, CreateAndDropTableBinding) {
   EXPECT_FALSE(b_bad_pk.ok());
   EXPECT_EQ(b_bad_pk.status().sql_state(), SqlState::UNDEFINED_COLUMN);
 }
+
+TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
+  TempCatalogEnv env("rocksql_bp_geometry_test");
+
+  // 1. Bind CREATE TABLE with GEOMETRY typmods & DEFAULT expression.
+  {
+    auto ddl_stmts = Parser::Parse(
+        "CREATE TABLE geo_tbl ("
+        "  id INT PRIMARY KEY,"
+        "  g_any GEOMETRY,"
+        "  g_pt4326 GEOMETRY(Point, 4326),"
+        "  g_srid GEOMETRY(Geometry, 4326),"
+        "  g_def GEOMETRY(Point, 4326) DEFAULT ('LINESTRING(0 0, 1 1)'::geometry),"
+        "  b BYTEA"
+        ");"
+        "CREATE TABLE geo_src (id INT PRIMARY KEY, g_any GEOMETRY);");
+    ASSERT_TRUE(ddl_stmts.ok()) << ddl_stmts.status().message();
+    ASSERT_EQ(ddl_stmts.value().size(), 2u);
+
+    auto b_t1 = Binder::Bind(*ddl_stmts.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_t1.ok()) << b_t1.status().message();
+    ASSERT_EQ(b_t1.value()->kind, BoundStmtKind::CREATE_TABLE);
+    auto* ct1 = static_cast<const BoundCreateTable*>(b_t1.value().get());
+    ASSERT_TRUE(test_helpers::TestCreateTable(env.catalog.get(),
+                                              env.engine.get(), ct1->request)
+                    .ok());
+
+    auto b_t2 = Binder::Bind(*ddl_stmts.value()[1], env.catalog->View());
+    ASSERT_TRUE(b_t2.ok()) << b_t2.status().message();
+    ASSERT_EQ(b_t2.value()->kind, BoundStmtKind::CREATE_TABLE);
+    auto* ct2 = static_cast<const BoundCreateTable*>(b_t2.value().get());
+    ASSERT_TRUE(test_helpers::TestCreateTable(env.catalog.get(),
+                                              env.engine.get(), ct2->request)
+                    .ok());
+  }
+
+  const LogicalType geom_any = LogicalType::Geometry();
+  const LogicalType geom_pt4326 =
+      LogicalType::Geometry(GeometrySubtype::POINT, 4326);
+  const LogicalType geom_poly4326 =
+      LogicalType::Geometry(GeometrySubtype::POLYGON, 4326);
+  const LogicalType geom_srid4326 =
+      LogicalType::Geometry(GeometrySubtype::ANY, 4326);
+
+  // 2. Explicit casts: TEXT <-> GEOMETRY, BYTEA <-> GEOMETRY, GEOMETRY(...) <->
+  //    GEOMETRY(...).
+  {
+    auto stmts = Parser::Parse(
+        "SELECT "
+        "  'POINT(1 2)'::geometry,"
+        "  'SRID=4326;POINT(1 2)'::geometry(Point, 4326),"
+        "  g_any::bytea,"
+        "  b::geometry,"
+        "  b::geometry(Point, 4326),"
+        "  g_any::geometry(Polygon, 4326),"
+        "  g_pt4326::geometry,"
+        "  g_any::text "
+        "FROM geo_tbl");
+    ASSERT_TRUE(stmts.ok()) << stmts.status().message();
+    auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+
+    auto* sel = static_cast<const BoundSelect*>(bound.value().get());
+    ASSERT_EQ(sel->select_list.size(), 8u);
+    const LogicalType expected[] = {
+        geom_any,    geom_pt4326,   LogicalType{TypeId::BYTEA},
+        geom_any,    geom_pt4326,   geom_poly4326,
+        geom_any,    LogicalType{TypeId::TEXT},
+    };
+    for (size_t i = 0; i < 8; ++i) {
+      EXPECT_EQ(sel->select_list[i].expr->kind, BoundExprKind::CAST) << i;
+      EXPECT_EQ(sel->select_list[i].expr->return_type, expected[i]) << i;
+    }
+
+    // Disallowed casts -> 0A000.
+    const char* bad_casts[] = {
+        "SELECT 1::geometry",
+        "SELECT g_any::int4 FROM geo_tbl",
+        "SELECT g_any::jsonb FROM geo_tbl",
+    };
+    for (const char* sql : bad_casts) {
+      auto p = Parser::Parse(sql).value();
+      auto b = Binder::Bind(*p[0], env.catalog->View());
+      EXPECT_FALSE(b.ok()) << sql;
+      EXPECT_EQ(b.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED) << sql;
+    }
+  }
+
+  // 3. Review Focus #3: INSERT VALUES, DEFAULT, INSERT SELECT, UPDATE, and
+  //    ON CONFLICT DO UPDATE must emit assignment `BoundCastExpr` to the target
+  //    constrained `GEOMETRY(Subtype, SRID)` whenever source != target.
+  {
+    // 3a. INSERT VALUES with mismatched typmod (unconstrained -> Point,4326).
+    auto ins_stmt = Parser::Parse(
+        "INSERT INTO geo_tbl(id, g_pt4326) "
+        "VALUES (1, 'LINESTRING(0 0, 1 1)'::geometry)");
+    ASSERT_TRUE(ins_stmt.ok()) << ins_stmt.status().message();
+    auto b_ins = Binder::Bind(*ins_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_ins.ok()) << b_ins.status().message();
+    auto* ins = static_cast<const BoundInsert*>(b_ins.value().get());
+    ASSERT_EQ(ins->rows.size(), 1u);
+    ASSERT_EQ(ins->rows[0].size(), 6u);
+    EXPECT_EQ(ins->rows[0][2]->kind, BoundExprKind::CAST);
+    EXPECT_EQ(ins->rows[0][2]->return_type, geom_pt4326);
+
+    // Ensure constant folding preserves the failing cast as PhysicalCastExpr.
+    auto logical = Planner::CreateLogicalPlan(*b_ins.value()).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    ASSERT_EQ(physical->kind, PhysicalPlanKind::INSERT);
+    ASSERT_EQ(physical->children[0]->kind, PhysicalPlanKind::VALUES);
+    auto* vals =
+        static_cast<const PhysicalValuesNode*>(physical->children[0].get());
+    EXPECT_EQ(vals->rows[0][2]->kind, PhysicalExprKind::CAST);
+    EXPECT_EQ(vals->rows[0][2]->return_type, geom_pt4326);
+  }
+
+  {
+    // 3b. INSERT VALUES into GEOMETRY(Geometry, 4326) from GEOMETRY(Point, 0)
+    //     plus omitted column DEFAULT coercion on g_def.
+    auto ins_stmt = Parser::Parse(
+        "INSERT INTO geo_tbl(id, g_srid) "
+        "VALUES (1, 'POINT(1 2)'::geometry(Point, 0))");
+    ASSERT_TRUE(ins_stmt.ok()) << ins_stmt.status().message();
+    auto b_ins = Binder::Bind(*ins_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_ins.ok()) << b_ins.status().message();
+    auto* ins = static_cast<const BoundInsert*>(b_ins.value().get());
+    ASSERT_EQ(ins->rows.size(), 1u);
+    EXPECT_EQ(ins->rows[0][3]->kind, BoundExprKind::CAST);
+    EXPECT_EQ(ins->rows[0][3]->return_type, geom_srid4326);
+    EXPECT_EQ(ins->rows[0][4]->kind, BoundExprKind::CAST);
+    EXPECT_EQ(ins->rows[0][4]->return_type, geom_pt4326);
+  }
+
+  {
+    // 3c. INSERT ... SELECT from unconstrained GEOMETRY into GEOMETRY(Point,
+    //     4326) aligns and emits BoundCastExpr in LogicalProjection.
+    auto ins_sel_stmt = Parser::Parse(
+        "INSERT INTO geo_tbl(id, g_pt4326) SELECT id, g_any FROM geo_src");
+    ASSERT_TRUE(ins_sel_stmt.ok()) << ins_sel_stmt.status().message();
+    auto b_ins_sel =
+        Binder::Bind(*ins_sel_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_ins_sel.ok()) << b_ins_sel.status().message();
+    auto logical = Planner::CreateLogicalPlan(*b_ins_sel.value()).value();
+    ASSERT_EQ(logical->kind, LogicalPlanKind::INSERT);
+    ASSERT_EQ(logical->children.size(), 1u);
+    ASSERT_EQ(logical->children[0]->kind, LogicalPlanKind::PROJECTION);
+    auto* proj =
+        static_cast<const LogicalProjection*>(logical->children[0].get());
+    ASSERT_EQ(proj->expressions.size(), 6u);
+    EXPECT_EQ(proj->expressions[2]->kind, BoundExprKind::CAST);
+    EXPECT_EQ(proj->expressions[2]->return_type, geom_pt4326);
+
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    ASSERT_EQ(physical->kind, PhysicalPlanKind::INSERT);
+    ASSERT_EQ(physical->children.size(), 1u);
+    ASSERT_EQ(physical->children[0]->kind, PhysicalPlanKind::PROJECTION);
+    auto* phys_proj =
+        static_cast<const PhysicalProjectionNode*>(physical->children[0].get());
+    ASSERT_EQ(phys_proj->expressions.size(), 6u);
+    EXPECT_EQ(phys_proj->expressions[2]->kind, PhysicalExprKind::CAST);
+    EXPECT_EQ(phys_proj->expressions[2]->return_type, geom_pt4326);
+  }
+
+  {
+    // 3d. UPDATE SET g_pt4326 = ... (column & mismatched literal cast).
+    auto upd_stmt = Parser::Parse(
+        "UPDATE geo_tbl SET g_pt4326 = g_any, "
+        "g_srid = 'LINESTRING(0 0, 1 1)'::geometry");
+    ASSERT_TRUE(upd_stmt.ok()) << upd_stmt.status().message();
+    auto b_upd = Binder::Bind(*upd_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_upd.ok()) << b_upd.status().message();
+    auto* upd = static_cast<const BoundUpdate*>(b_upd.value().get());
+    ASSERT_EQ(upd->assignments.size(), 2u);
+    EXPECT_EQ(upd->assignments[0].value->kind, BoundExprKind::CAST);
+    EXPECT_EQ(upd->assignments[0].value->return_type, geom_pt4326);
+    EXPECT_EQ(upd->assignments[1].value->kind, BoundExprKind::CAST);
+    EXPECT_EQ(upd->assignments[1].value->return_type, geom_srid4326);
+
+    // Ensure UPDATE constant folding also keeps failing literal casts unfolded.
+    auto upd_fail_stmt = Parser::Parse(
+        "UPDATE geo_tbl SET g_pt4326 = 'LINESTRING(0 0, 1 1)'::geometry");
+    ASSERT_TRUE(upd_fail_stmt.ok()) << upd_fail_stmt.status().message();
+    auto b_upd_fail =
+        Binder::Bind(*upd_fail_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_upd_fail.ok()) << b_upd_fail.status().message();
+    auto logical_upd = Planner::CreateLogicalPlan(*b_upd_fail.value()).value();
+    logical_upd = Planner::OptimizeLogicalPlan(std::move(logical_upd));
+    auto physical_upd = Planner::CreatePhysicalPlan(*logical_upd).value();
+    ASSERT_EQ(physical_upd->kind, PhysicalPlanKind::UPDATE);
+    auto* phys_upd = static_cast<const PhysicalUpdateNode*>(physical_upd.get());
+    ASSERT_EQ(phys_upd->assignments.size(), 1u);
+    EXPECT_EQ(phys_upd->assignments[0].value->kind, PhysicalExprKind::CAST);
+    EXPECT_EQ(phys_upd->assignments[0].value->return_type, geom_pt4326);
+  }
+
+  {
+    // 3e. ON CONFLICT DO UPDATE SET g_pt4326 = geo_tbl.g_any.
+    auto upsert_stmt = Parser::Parse(
+        "INSERT INTO geo_tbl(id, g_pt4326) "
+        "VALUES (1, 'SRID=4326;POINT(1 2)'::geometry(Point, 4326)) "
+        "ON CONFLICT (id) DO UPDATE SET g_pt4326 = geo_tbl.g_any");
+    ASSERT_TRUE(upsert_stmt.ok()) << upsert_stmt.status().message();
+    auto b_upsert =
+        Binder::Bind(*upsert_stmt.value()[0], env.catalog->View());
+    ASSERT_TRUE(b_upsert.ok()) << b_upsert.status().message();
+    auto* ins = static_cast<const BoundInsert*>(b_upsert.value().get());
+    ASSERT_TRUE(ins->on_conflict.has_value());
+    ASSERT_EQ(ins->on_conflict->assignments.size(), 1u);
+    EXPECT_EQ(ins->on_conflict->assignments[0].value->kind,
+              BoundExprKind::CAST);
+    EXPECT_EQ(ins->on_conflict->assignments[0].value->return_type, geom_pt4326);
+  }
+
+  // 4. Incompatible non-BTREE Index AMs cleanly reject GEOMETRY while BTREE
+  //    succeeds.
+  {
+    struct BadIdxCase {
+      const char* sql;
+      SqlState expected_state;
+    };
+    const BadIdxCase bad_idx_cases[] = {
+        {"CREATE INDEX idx_hnsw ON geo_tbl USING hnsw (g_any)",
+         SqlState::DATATYPE_MISMATCH},
+        {"CREATE INDEX idx_gin ON geo_tbl USING gin (g_any)",
+         SqlState::UNDEFINED_OBJECT},
+        {"CREATE INDEX idx_bm25 ON geo_tbl USING bm25 (g_any)",
+         SqlState::DATATYPE_MISMATCH},
+        {"CREATE INDEX idx_tri ON geo_tbl USING trigram (g_any)",
+         SqlState::DATATYPE_MISMATCH},
+        {"CREATE INDEX idx_graph ON geo_tbl USING graph (g_any, g_pt4326)",
+         SqlState::FEATURE_NOT_SUPPORTED},
+    };
+    for (const BadIdxCase& tc : bad_idx_cases) {
+      auto p = Parser::Parse(tc.sql).value();
+      auto b = Binder::Bind(*p[0], env.catalog->View());
+      EXPECT_FALSE(b.ok()) << tc.sql;
+      if (!b.ok()) {
+        EXPECT_EQ(b.status().sql_state(), tc.expected_state)
+            << tc.sql << " -> " << b.status().message();
+      }
+    }
+
+    auto good_idx =
+        Parser::Parse(
+            "CREATE INDEX idx_geo_btree ON geo_tbl USING btree (g_pt4326)")
+            .value();
+    auto b_good = Binder::Bind(*good_idx[0], env.catalog->View());
+    ASSERT_TRUE(b_good.ok()) << b_good.status().message();
+    EXPECT_EQ(b_good.value()->kind, BoundStmtKind::CREATE_INDEX);
+  }
+}

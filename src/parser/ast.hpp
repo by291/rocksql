@@ -627,6 +627,10 @@ struct JsonArrayAggExpr : Expr {
 // PostgreSQL SQL text for persistent `DEFAULT` / `CHECK` catalog storage.
 [[nodiscard]] std::string FormatExpr(const Expr& expr);
 
+// Formats a resolved `LogicalType` into canonical PostgreSQL SQL type syntax
+// (e.g., `"geometry"`, `"geometry(Point)"`, `"geometry(Polygon,4326)"`).
+[[nodiscard]] std::string FormatLogicalTypeSql(const LogicalType& t);
+
 // Discriminator for top-level SQL statement AST nodes.
 enum class StmtKind {
   CREATE_SCHEMA,

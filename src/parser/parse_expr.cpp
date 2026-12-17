@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,6 +35,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "common/types/geometry_types.hpp"
 
 namespace rocksql::parser_detail {
 namespace {
@@ -126,6 +129,48 @@ Result<int32_t> ParseTypeModInt(const PgQuery__Node* mod_node) {
   }
 
   return Unsupported("non-constant type modifier");
+}
+
+// Parses a `GEOMETRY(...)` subtype modifier from either a single-part
+// `ColumnRef` identifier (`GEOMETRY(Point)`) or a string constant
+// (`GEOMETRY('Point')`), rejecting unknown or malformed names with `22023`.
+Result<GeometrySubtype> ParseGeometrySubtypeMod(const PgQuery__Node* mod_node) {
+  if (mod_node == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null geometry type modifier node");
+  }
+
+  std::string_view raw_subtype;
+  if (mod_node->node_case == PG_QUERY__NODE__NODE_COLUMN_REF &&
+      mod_node->column_ref != nullptr) {
+    const auto fields =
+        PbNodes(mod_node->column_ref->fields, mod_node->column_ref->n_fields);
+    if (fields.size() == 1 && fields[0] != nullptr &&
+        fields[0]->node_case == PG_QUERY__NODE__NODE_STRING &&
+        fields[0]->string != nullptr) {
+      raw_subtype = PbStr(fields[0]->string->sval);
+    }
+  } else if (mod_node->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+             mod_node->a_const != nullptr) {
+    const PgQuery__AConst& c = *mod_node->a_const;
+    if (!c.isnull && c.val_case == PG_QUERY__A__CONST__VAL_SVAL &&
+        c.sval != nullptr) {
+      raw_subtype = PbStr(c.sval->sval);
+    }
+  }
+
+  if (raw_subtype.empty()) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "invalid geometry type modifier");
+  }
+
+  const std::optional<GeometrySubtype> sub =
+      ParseGeometrySubtypeName(raw_subtype);
+  if (!sub.has_value()) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "Invalid geometry type modifier: {}", raw_subtype);
+  }
+  return *sub;
 }
 
 struct SimpleTypeSpec {
@@ -1820,6 +1865,38 @@ Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
       }
       return ast::TypeRef::FromResolved(
           wrap_arrays(LogicalType::Vector(static_cast<uint16_t>(dim))));
+    }
+
+    if (raw_name == "geometry") {
+      if (!has_typmods) {
+        return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Geometry()));
+      }
+      if (typmods.size() > 2) {
+        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                             "invalid type modifier for type geometry");
+      }
+
+      auto sub_res = ParseGeometrySubtypeMod(typmods[0]);
+      if (!sub_res.ok()) {
+        return sub_res.status();
+      }
+
+      int32_t srid = 0;
+      if (typmods.size() == 2) {
+        auto srid_res = ParseTypeModInt(typmods[1]);
+        if (!srid_res.ok()) {
+          return srid_res.status();
+        }
+        srid = srid_res.value();
+        if (!IsValidGeometrySrid(srid)) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "geometry SRID {} out of range [0, {}]", srid,
+                                kMaxGeometrySrid);
+        }
+      }
+
+      return ast::TypeRef::FromResolved(
+          wrap_arrays(LogicalType::Geometry(sub_res.value(), srid)));
     }
 
     if (raw_name == "timestamp" || raw_name == "timestamptz") {

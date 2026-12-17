@@ -802,3 +802,146 @@ TEST(ParserTest, SchemaViewAndSearchPathStatements) {
         << sql;
   }
 }
+
+TEST(ParserTest, GeometryTypeParsing) {
+  // 1. Valid GEOMETRY typmod variants (unconstrained, subtype-only, subtype +
+  //    SRID, Geometry + SRID, arrays, case-insensitivity, pg_catalog prefix).
+  {
+    auto r = Parser::Parse(
+        "CREATE TABLE t ("
+        "  g1 GEOMETRY,"
+        "  g2 GEOMETRY(Point),"
+        "  g3 GEOMETRY(Polygon, 4326),"
+        "  g4 GEOMETRY(MultiLineString, 4326)[],"
+        "  g5 GEOMETRY(Geometry, 4326),"
+        "  g6 GEOMETRY(Point, 0),"
+        "  g7 GEOMETRY(GEOMETRYCOLLECTION, 999999),"
+        "  g8 pg_catalog.geometry(linestring, 3857)"
+        ");");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 1u);
+
+    const auto& ct = static_cast<const ast::CreateTableStmt&>(*r.value()[0]);
+    ASSERT_EQ(ct.columns.size(), 8u);
+
+    const LogicalType expected_types[] = {
+        LogicalType::Geometry(),
+        LogicalType::Geometry(GeometrySubtype::POINT, 0),
+        LogicalType::Geometry(GeometrySubtype::POLYGON, 4326),
+        LogicalType::Array(
+            LogicalType::Geometry(GeometrySubtype::MULTILINESTRING, 4326)),
+        LogicalType::Geometry(GeometrySubtype::ANY, 4326),
+        LogicalType::Geometry(GeometrySubtype::POINT, 0),
+        LogicalType::Geometry(GeometrySubtype::GEOMETRYCOLLECTION, 999999),
+        LogicalType::Geometry(GeometrySubtype::LINESTRING, 3857),
+    };
+    for (size_t i = 0; i < 8; ++i) {
+      EXPECT_TRUE(ct.columns[i].type_ref.IsResolved()) << "col " << i;
+      EXPECT_EQ(ct.columns[i].type, expected_types[i]) << "col " << i;
+    }
+
+    EXPECT_EQ(ct.columns[0].type.GeomSubtype(), GeometrySubtype::ANY);
+    EXPECT_EQ(ct.columns[0].type.GeomSrid(), 0);
+    EXPECT_EQ(ct.columns[1].type.GeomSubtype(), GeometrySubtype::POINT);
+    EXPECT_EQ(ct.columns[1].type.GeomSrid(), 0);
+    EXPECT_EQ(ct.columns[2].type.GeomSubtype(), GeometrySubtype::POLYGON);
+    EXPECT_EQ(ct.columns[2].type.GeomSrid(), 4326);
+    EXPECT_EQ(ct.columns[3].type.ArrayElemType().GeomSubtype(),
+              GeometrySubtype::MULTILINESTRING);
+    EXPECT_EQ(ct.columns[3].type.ArrayElemType().GeomSrid(), 4326);
+    EXPECT_EQ(ct.columns[4].type.GeomSubtype(), GeometrySubtype::ANY);
+    EXPECT_EQ(ct.columns[4].type.GeomSrid(), 4326);
+
+    const char* expected_type_sqls[] = {
+        "geometry",
+        "geometry(Point)",
+        "geometry(Polygon,4326)",
+        "geometry(MultiLineString,4326)[]",
+        "geometry(Geometry,4326)",
+        "geometry(Point)",
+        "geometry(GeometryCollection,999999)",
+        "geometry(LineString,3857)",
+    };
+    for (size_t i = 0; i < 8; ++i) {
+      const std::string formatted_type =
+          ast::FormatLogicalTypeSql(ct.columns[i].type);
+      EXPECT_EQ(formatted_type, expected_type_sqls[i]) << "col " << i;
+      auto reparsed_ddl =
+          Parser::Parse("CREATE TABLE rt (c " + formatted_type + ");");
+      ASSERT_TRUE(reparsed_ddl.ok())
+          << formatted_type << ": " << reparsed_ddl.status().message();
+      const auto& rt_ct =
+          static_cast<const ast::CreateTableStmt&>(*reparsed_ddl.value()[0]);
+      EXPECT_EQ(rt_ct.columns[0].type, ct.columns[i].type) << "col " << i;
+    }
+  }
+
+  // 2. Quoted subtype names and mixed-case casts + `FormatExpr` round-trip.
+  {
+    const char* cast_sqls[] = {
+        "CAST(x AS geometry)",
+        "CAST(x AS geometry(Point))",
+        "CAST(x AS geometry(Polygon,4326))",
+        "CAST(x AS geometry(MultiLineString,4326)[])",
+        "CAST(x AS geometry(Geometry,4326))",
+        "CAST(x AS geometry(Point,0))",
+        "CAST(x AS geometry('multipoint', 4326))",
+    };
+    const char* expected_fmt[] = {
+        "CAST(x AS geometry)",
+        "CAST(x AS geometry(Point))",
+        "CAST(x AS geometry(Polygon,4326))",
+        "CAST(x AS geometry(MultiLineString,4326)[])",
+        "CAST(x AS geometry(Geometry,4326))",
+        "CAST(x AS geometry(Point))",
+        "CAST(x AS geometry(MultiPoint,4326))",
+    };
+    for (size_t i = 0; i < 7; ++i) {
+      auto p1 = Parser::ParseExpr(cast_sqls[i]);
+      ASSERT_TRUE(p1.ok()) << cast_sqls[i] << ": " << p1.status().message();
+      const std::string formatted = ast::FormatExpr(*p1.value());
+      EXPECT_EQ(formatted, expected_fmt[i]);
+
+      auto p2 = Parser::ParseExpr(formatted);
+      ASSERT_TRUE(p2.ok()) << formatted << ": " << p2.status().message();
+      EXPECT_EQ(ast::FormatExpr(*p2.value()), formatted);
+      ASSERT_EQ(p1.value()->kind, ast::ExprKind::TYPE_CAST);
+      ASSERT_EQ(p2.value()->kind, ast::ExprKind::TYPE_CAST);
+      EXPECT_EQ(
+          static_cast<const ast::TypeCastExpr&>(*p1.value()).target_type,
+          static_cast<const ast::TypeCastExpr&>(*p2.value()).target_type);
+    }
+
+    // Typed NULL geometry literal formatting round-trip.
+    const LogicalType pt4326 =
+        LogicalType::Geometry(GeometrySubtype::POINT, 4326);
+    const ast::LiteralExpr null_geom(Value::Null(pt4326));
+    const std::string null_sql = ast::FormatExpr(null_geom);
+    EXPECT_EQ(null_sql, "CAST(NULL AS geometry(Point,4326))");
+    auto reparsed_null = Parser::ParseExpr(null_sql);
+    ASSERT_TRUE(reparsed_null.ok()) << reparsed_null.status().message();
+    ASSERT_EQ(reparsed_null.value()->kind, ast::ExprKind::TYPE_CAST);
+    EXPECT_EQ(
+        static_cast<const ast::TypeCastExpr&>(*reparsed_null.value())
+            .target_type,
+        pt4326);
+  }
+
+  // 3. Invalid GEOMETRY type modifiers -> SQLSTATE 22023.
+  const char* bad_geom_sqls[] = {
+      "CREATE TABLE bad (g GEOMETRY(Bogus, 4326))",
+      "CREATE TABLE bad (g GEOMETRY(Point, -1))",
+      "CREATE TABLE bad (g GEOMETRY(Point, 1000000))",
+      "CREATE TABLE bad (g GEOMETRY(Point, 4326, 1))",
+      "CREATE TABLE bad (g GEOMETRY(4326))",
+      "SELECT 'POINT(1 2)'::geometry(PointZ, 4326)",
+  };
+  for (const char* sql : bad_geom_sqls) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    if (!res.ok()) {
+      EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE)
+          << sql << " -> " << res.status().message();
+    }
+  }
+}

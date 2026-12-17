@@ -190,6 +190,8 @@ std::string FormatSqlIdentifier(std::string_view ident) {
   return out;
 }
 
+}  // namespace
+
 std::string FormatLogicalTypeSql(const LogicalType& t) {
   switch (t.id) {
     case TypeId::BOOLEAN:
@@ -255,6 +257,8 @@ std::string FormatLogicalTypeSql(const LogicalType& t) {
   }
   return "text";
 }
+
+namespace {
 
 std::string FormatTypeRefSql(const TypeRef& ref) {
   if (ref.IsResolved()) {
