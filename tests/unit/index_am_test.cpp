@@ -29,7 +29,7 @@ namespace {
 
 TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   const auto all = AllIndexAmDescriptors();
-  ASSERT_EQ(all.size(), 6u);
+  ASSERT_EQ(all.size(), 7u);
 
   EXPECT_EQ(all[0].method, IndexAccessMethod::BTREE);
   EXPECT_EQ(all[0].sql_name, "btree");
@@ -96,6 +96,18 @@ TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
   EXPECT_TRUE(all[5].supports_opclass);
   EXPECT_EQ(all[5].min_key_columns, 1u);
   EXPECT_EQ(all[5].max_key_columns, 1u);
+
+  EXPECT_EQ(all[6].method, IndexAccessMethod::GIST);
+  EXPECT_EQ(all[6].sql_name, "gist");
+  EXPECT_EQ(all[6].pg_am_oid, kGistAmOid);
+  EXPECT_EQ(all[6].pg_am_oid, 783);
+  EXPECT_EQ(all[6].sidecar_kind, SidecarKind::SPATIAL_INDEX);
+  EXPECT_FALSE(all[6].supports_unique);
+  EXPECT_FALSE(all[6].supports_ordering);
+  EXPECT_TRUE(all[6].supports_with_options);
+  EXPECT_TRUE(all[6].supports_opclass);
+  EXPECT_EQ(all[6].min_key_columns, 1u);
+  EXPECT_EQ(all[6].max_key_columns, 1u);
 }
 
 TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
@@ -107,8 +119,11 @@ TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
   EXPECT_EQ(ParseIndexAccessMethod("TriGram"), IndexAccessMethod::TRIGRAM);
   EXPECT_EQ(ParseIndexAccessMethod("Graph"), IndexAccessMethod::GRAPH);
   EXPECT_EQ(ParseIndexAccessMethod("GIN"), IndexAccessMethod::GIN);
+  EXPECT_EQ(ParseIndexAccessMethod("gist"), IndexAccessMethod::GIST);
+  EXPECT_EQ(ParseIndexAccessMethod("GiST"), IndexAccessMethod::GIST);
+  EXPECT_EQ(ParseIndexAccessMethod("rtree"), IndexAccessMethod::GIST);
+  EXPECT_EQ(ParseIndexAccessMethod("RTREE"), IndexAccessMethod::GIST);
 
-  EXPECT_FALSE(ParseIndexAccessMethod("gist").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("ivfflat").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("hash").has_value());
 }
@@ -471,6 +486,94 @@ TEST(IndexAmTest, GinFormattingAndProtobufRoundTrip) {
             GinOpClassKind::JSONB_OPS);
   EXPECT_EQ(decoded.value().indexes[1].SpecAs<GinIndexSpec>()->opclass,
             GinOpClassKind::JSONB_PATH_OPS);
+}
+
+TEST(IndexAmTest, GistFormattingAndProtobufRoundTrip) {
+  const IndexCatalogEntry default_idx(
+      20, 42, "public", "idx_geom_default", /*unique=*/false,
+      std::vector<IndexColumnDef>{{1, false}}, 0, false,
+      IndexAccessMethod::GIST, /*artifact_id=*/9101,
+      std::make_shared<SpatialIndexSpec>(
+          SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+          kDefaultSpatialNodeCapacity));
+  const IndexCatalogEntry custom_idx(
+      21, 42, "public", "idx_geom_custom", /*unique=*/false,
+      std::vector<IndexColumnDef>{{1, false}}, 0, false,
+      IndexAccessMethod::GIST, /*artifact_id=*/9102,
+      std::make_shared<SpatialIndexSpec>(
+          SpatialOpClassKind::GIST_GEOMETRY_OPS_2D, /*cap=*/32));
+
+  EXPECT_TRUE(default_idx.IsGist());
+  EXPECT_TRUE(default_idx.IsSidecarIndex());
+  EXPECT_FALSE(default_idx.IsInlineIndex());
+  EXPECT_EQ(default_idx.SidecarKindOpt(), SidecarKind::SPATIAL_INDEX);
+  EXPECT_EQ(default_idx.SidecarArtifactId(), 9101u);
+
+  const IndexAmDescriptor& desc = GetIndexAmDescriptor(IndexAccessMethod::GIST);
+  EXPECT_EQ(desc.pg_am_oid, kIndexAmOidGist);
+  EXPECT_EQ(desc.pg_am_oid, 783);
+  EXPECT_EQ(desc.format_key_column_suffix(default_idx, 0), "");
+  EXPECT_EQ(desc.format_with_clause(default_idx), "");
+  EXPECT_EQ(desc.format_reloptions(default_idx),
+            (std::vector<std::string>{"node_capacity=16"}));
+
+  EXPECT_EQ(desc.format_key_column_suffix(custom_idx, 0), "");
+  EXPECT_EQ(desc.format_with_clause(custom_idx), "node_capacity=32");
+  EXPECT_EQ(desc.format_reloptions(custom_idx),
+            (std::vector<std::string>{"node_capacity=32"}));
+
+  TableCatalogEntry tbl;
+  tbl.table_id = 42;
+  tbl.storage_id = 42;
+  tbl.schema_name = "public";
+  tbl.table_name = "places";
+  tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{2, "geom", LogicalType::Geometry(), true},
+  };
+  tbl.pk_col_indices = {0};
+  tbl.next_col_id = 3;
+  tbl.indexes = {default_idx, custom_idx};
+
+  auto encoded = catalog_detail::SerializeTableProto(tbl);
+  ASSERT_TRUE(encoded.ok()) << encoded.status().message();
+  auto decoded = catalog_detail::DeserializeTableProto(encoded.value(), 42);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  ASSERT_EQ(decoded.value().indexes.size(), 2u);
+  EXPECT_EQ(decoded.value().indexes[0], default_idx);
+  EXPECT_EQ(decoded.value().indexes[1], custom_idx);
+  EXPECT_EQ(decoded.value().indexes[0].SidecarArtifactId(), 9101u);
+  EXPECT_EQ(decoded.value().indexes[1].SidecarArtifactId(), 9102u);
+  EXPECT_EQ(decoded.value().indexes[1].SpecAs<SpatialIndexSpec>()->node_capacity,
+            32u);
+
+  // Missing spatial_spec must fail SerializeTableProto.
+  {
+    TableCatalogEntry bad = tbl;
+    bad.indexes[0].am_spec.reset();
+    auto res = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // DeferredDropEntry Protobuf round-trip with SidecarKind::SPATIAL_INDEX.
+  DeferredDropEntry drop;
+  drop.drop_id = 77;
+  drop.drop_ts = 500;
+  drop.retired_sidecars.push_back(
+      RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9101});
+  drop.retired_sidecars.push_back(
+      RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9102});
+  auto drop_enc = catalog_detail::SerializeDeferredDropProto(drop);
+  ASSERT_TRUE(drop_enc.ok()) << drop_enc.status().message();
+  auto drop_dec =
+      catalog_detail::DeserializeDeferredDropProto(drop_enc.value(), 77);
+  ASSERT_TRUE(drop_dec.ok()) << drop_dec.status().message();
+  ASSERT_EQ(drop_dec.value().retired_sidecars.size(), 2u);
+  EXPECT_EQ(drop_dec.value().retired_sidecars[0],
+            (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9101}));
+  EXPECT_EQ(drop_dec.value().retired_sidecars[1],
+            (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9102}));
 }
 
 }  // namespace

@@ -385,6 +385,17 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))
           ->capture_default_str();
 
+  CLI::Option* opt_spatial_index_memory_limit =
+      app.add_option(
+             "--spatial-index-memory-limit",
+             cfg.spatial_index_memory_budget_bytes,
+             "Memory sub-cap for resident native STR-Tree spatial indexes in "
+             "bytes (0 = auto 25% of OLAP memory budget / unlimited)")
+          ->envname("ROCKSQL_SPATIAL_INDEX_MEMORY_LIMIT")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))
+          ->capture_default_str();
+
   // Standalone `rocksql-server` enables background `AUTO-ANALYZE` by default
   // (`5000` ms polling interval; `0` disables).
   constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
@@ -560,6 +571,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  opt_max_query_memory,
                                  opt_total_memory_budget,
                                  opt_graph_index_memory_limit,
+                                 opt_spatial_index_memory_limit,
                                  opt_auto_analyze_interval,
                                  opt_auto_analyze_threshold,
                                  opt_auto_analyze_scale,

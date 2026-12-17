@@ -1467,3 +1467,129 @@ TEST(DmlIndexParserBinderTest,
   expect_err("SELECT graph_jaccard(NULL, 1, 2)",
              SqlState::INVALID_PARAMETER_VALUE);
 }
+
+TEST(DmlIndexParserBinderTest,
+     BindCreateSpatialGistAndRtreeIndexesAndValidationErrors) {
+  TempCatalogEnv env("rocksql_spatial_idx_bind_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "places";
+  treq.columns = {
+      {0, "id", {TypeId::INT4}, false},
+      {1, "geom", LogicalType::Geometry(), true},
+      {2, "pt", LogicalType::Geometry(GeometrySubtype::POINT, 4326), true},
+      {3, "name", {TypeId::TEXT}, true},
+      {4, "vec", LogicalType::Vector(4), true},
+  };
+  treq.pk_column_names = {"id"};
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
+
+  auto bind_sql = [&](const char* sql) -> Result<std::unique_ptr<BoundStatement>> {
+    auto p = Parser::Parse(sql);
+    if (!p.ok()) {
+      return p.status();
+    }
+    return Binder::Bind(*p.value()[0], env.catalog->View());
+  };
+
+  // 1. Valid USING gist (default opclass & default node_capacity = 16).
+  {
+    auto res =
+        bind_sql("CREATE INDEX idx_s1 ON places USING gist (geom)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
+    EXPECT_EQ(ci->request.access_method, IndexAccessMethod::GIST);
+    ASSERT_EQ(ci->request.key_columns.size(), 1u);
+    EXPECT_EQ(ci->request.key_columns[0].col_idx, 1u);
+    const auto* spec = ci->request.SpecAs<SpatialIndexSpec>();
+    ASSERT_NE(spec, nullptr);
+    EXPECT_EQ(spec->opclass, SpatialOpClassKind::GIST_GEOMETRY_OPS_2D);
+    EXPECT_EQ(spec->node_capacity, 16u);
+  }
+
+  // 2. Valid USING rtree alias with explicit opclass & node_capacity = 32.
+  {
+    auto res = bind_sql(
+        "CREATE INDEX idx_s2 ON places USING rtree (pt gist_geometry_ops_2d) "
+        "WITH (node_capacity = 32)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
+    EXPECT_EQ(ci->request.access_method, IndexAccessMethod::GIST);
+    ASSERT_EQ(ci->request.key_columns.size(), 1u);
+    EXPECT_EQ(ci->request.key_columns[0].col_idx, 2u);
+    const auto* spec = ci->request.SpecAs<SpatialIndexSpec>();
+    ASSERT_NE(spec, nullptr);
+    EXPECT_EQ(spec->opclass, SpatialOpClassKind::GIST_GEOMETRY_OPS_2D);
+    EXPECT_EQ(spec->node_capacity, 32u);
+  }
+
+  // 3. Valid pg_catalog-qualified opclass & node_capacity boundary values 4 / 64.
+  {
+    auto r4 = bind_sql(
+        "CREATE INDEX idx_s4 ON places USING gist (geom pg_catalog.gist_geometry_ops_2d) "
+        "WITH (node_capacity = 4)");
+    ASSERT_TRUE(r4.ok()) << r4.status().message();
+    EXPECT_EQ(static_cast<BoundCreateIndex*>(r4.value().get())
+                  ->request.SpecAs<SpatialIndexSpec>()
+                  ->node_capacity,
+              4u);
+
+    auto r64 = bind_sql(
+        "CREATE INDEX idx_s64 ON places USING RTREE (geom) "
+        "WITH (node_capacity = 64)");
+    ASSERT_TRUE(r64.ok()) << r64.status().message();
+    EXPECT_EQ(static_cast<BoundCreateIndex*>(r64.value().get())
+                  ->request.SpecAs<SpatialIndexSpec>()
+                  ->node_capacity,
+              64u);
+  }
+
+  // 4. Rejections: non-GEOMETRY (42804), UNIQUE/DESC/expr/WHERE/arity (0A000),
+  //    bad opclass (42704), bad node_capacity / unknown option (22023).
+  auto expect_err = [&](const char* sql, SqlState expected) {
+    auto res = bind_sql(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    if (!res.ok()) {
+      EXPECT_EQ(res.status().sql_state(), expected)
+          << sql << " got: " << res.status().message();
+    }
+  };
+
+  expect_err("CREATE INDEX idx_bad_txt ON places USING gist (name)",
+             SqlState::DATATYPE_MISMATCH);
+  expect_err("CREATE INDEX idx_bad_int ON places USING rtree (id)",
+             SqlState::DATATYPE_MISMATCH);
+  expect_err("CREATE INDEX idx_bad_vec ON places USING gist (vec)",
+             SqlState::DATATYPE_MISMATCH);
+  expect_err("CREATE UNIQUE INDEX idx_bad_uniq ON places USING gist (geom)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad_desc ON places USING gist (geom DESC)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err(
+      "CREATE INDEX idx_bad_expr ON places USING gist ((ST_Centroid(geom)))",
+      SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad_where ON places USING gist (geom) WHERE id > 0",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad_2col ON places USING gist (geom, pt)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad_opc ON places USING gist (geom bad_opclass)",
+             SqlState::UNDEFINED_OBJECT);
+  expect_err(
+      "CREATE INDEX idx_bad_cap_lo ON places USING gist (geom) "
+      "WITH (node_capacity = 3)",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "CREATE INDEX idx_bad_cap_hi ON places USING gist (geom) "
+      "WITH (node_capacity = 65)",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "CREATE INDEX idx_bad_cap_str ON places USING gist (geom) "
+      "WITH (node_capacity = 'abc')",
+      SqlState::INVALID_PARAMETER_VALUE);
+  expect_err(
+      "CREATE INDEX idx_bad_opt ON places USING gist (geom) "
+      "WITH (unknown_opt = 1)",
+      SqlState::INVALID_PARAMETER_VALUE);
+}

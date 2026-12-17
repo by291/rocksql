@@ -34,6 +34,7 @@ DOMAIN_MODULES = {
     "vector_index",
     "text_index",
     "graph_index",
+    "spatial_index",
     "parser",
     "binder",
     "function",
@@ -113,6 +114,7 @@ PARSER_FORBIDDEN_MODULES = {
     "vector_index",
     "text_index",
     "graph_index",
+    "spatial_index",
     "function",
     "binder",
     "plan",
@@ -129,6 +131,7 @@ BINDER_FORBIDDEN_MODULES = {
     "vector_index",
     "text_index",
     "graph_index",
+    "spatial_index",
     "plan",
     "optimizer",
     "execution",
@@ -146,6 +149,7 @@ UNIT_TARGET_RULES: dict[str, tuple[set[str], set[str], bool]] = {
             "vector_index",
             "text_index",
             "graph_index",
+            "spatial_index",
             "function",
             "parser",
             "binder",
@@ -2444,7 +2448,10 @@ def check_columnar_engine_firewall(g: DepGraph, failures: list[str]) -> None:
     #     - Zero remaining `TableCatalogEntry::storage_format` (or
     #       `.storage_format` / `->storage_format`) references in non-comment
     #       code across `src/**/*.{hpp,cpp}`.
-    columnar_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {"graph_index"}
+    columnar_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {
+        "graph_index",
+        "spatial_index",
+    }
     columnar_mod_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -2547,6 +2554,7 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
         "columnar",
         "text_index",
         "graph_index",
+        "spatial_index",
     }
     vec_mod_leaks = sorted(
         f"{rel} -> {inc}"
@@ -2589,6 +2597,7 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
         "columnar",
         "vector_index",
         "graph_index",
+        "spatial_index",
     }
     text_mod_leaks = sorted(
         f"{rel} -> {inc}"
@@ -2632,6 +2641,7 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
         "columnar",
         "vector_index",
         "text_index",
+        "spatial_index",
     }
     graph_mod_leaks = sorted(
         f"{rel} -> {inc}"
@@ -2666,6 +2676,55 @@ def check_vector_and_text_index_firewalls(g: DepGraph, failures: list[str]) -> N
         print(
             "  [OK]   Graph index engine firewall (Rule 3j) enforced "
             "(src/graph_index/ isolated from upper/columnar/vector_index/text_index/rocksdb/asio/protobuf layers)"
+        )
+
+    # 3k. Spatial Index Engine Firewall (`src/spatial_index/`):
+    #     - `src/spatial_index/` must have ZERO transitive includes from
+    #       `{parser, binder, function, plan, optimizer, execution, columnar,
+    #       vector_index, text_index, graph_index, notify, text, ddl, server}`,
+    #       `storage/rocks_engine.hpp`, `<rocksdb/...>`, `<asio/...>`,
+    #       Protobuf headers (`<google/protobuf/...>`, `*.pb.h`), or
+    #       `<geos_c.h>`.
+    spatial_forbidden_mods = COLUMNAR_FORBIDDEN_MODS | {
+        "columnar",
+        "vector_index",
+        "text_index",
+        "graph_index",
+    }
+    spatial_mod_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("spatial_index/")
+        for inc in incs
+        if module_of(inc) in spatial_forbidden_mods
+        or inc == "storage/rocks_engine.hpp"
+        or inc.endswith(".pb.h")
+    )
+    spatial_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, sys_incs in memo_sys.items()
+        if rel.startswith("spatial_index/")
+        for inc in sys_incs
+        if inc.startswith("rocksdb/")
+        or inc == "asio.hpp"
+        or inc.startswith("asio/")
+        or inc.startswith("google/protobuf/")
+        or inc.endswith(".pb.h")
+        or inc == "geos_c.h"
+    )
+    if spatial_mod_leaks or spatial_sys_leaks:
+        failures.append(
+            "Spatial index firewall (Rule 3k) violations: "
+            f"mod_leaks={spatial_mod_leaks}, sys_leaks={spatial_sys_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3k spatial index firewall violations: "
+            f"mod_leaks={spatial_mod_leaks}, sys_leaks={spatial_sys_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Spatial index engine firewall (Rule 3k) enforced "
+            "(src/spatial_index/ isolated from upper/columnar/vector_index/text_index/graph_index/rocksdb/asio/protobuf/geos layers)"
         )
 
 
@@ -2847,6 +2906,7 @@ def check_sidecar_scan_and_server_copy(g: DepGraph, failures: list[str]) -> None
         "vector_index",
         "text_index",
         "graph_index",
+        "spatial_index",
         "columnar",
         "server",
         "ddl",

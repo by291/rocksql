@@ -1999,7 +1999,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   if (!access_method.empty() && access_method != "btree" &&
       access_method != "hnsw" && access_method != "bm25" &&
       access_method != "trigram" && access_method != "graph" &&
-      access_method != "gin") {
+      access_method != "gin" && access_method != "gist" &&
+      access_method != "rtree") {
     return Unsupported(fmt::format("index access method '{}'", access_method));
   }
   const bool is_hnsw = (access_method == "hnsw");
@@ -2007,6 +2008,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   const bool is_trigram = (access_method == "trigram");
   const bool is_graph = (access_method == "graph");
   const bool is_gin = (access_method == "gin");
+  const bool is_gist =
+      (access_method == "gist" || access_method == "rtree");
 
   if (!PbStr(stmt.table_space).empty()) {
     return Unsupported("TABLESPACE in CREATE INDEX");
@@ -2017,7 +2020,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   }
 
   const auto with_nodes = PbNodes(stmt.options, stmt.n_options);
-  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram && !is_graph) {
+  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram &&
+      !is_graph && !is_gist) {
     return Unsupported("WITH storage options in CREATE INDEX");
   }
 
@@ -2064,13 +2068,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   out->table_name = std::move(rel.value().table_name);
   out->index_name = std::string(idxname);
   out->access_method =
-      is_hnsw
-          ? "hnsw"
-          : (is_bm25
-                 ? "bm25"
-                 : (is_trigram
-                        ? "trigram"
-                        : (is_graph ? "graph" : (is_gin ? "gin" : "btree"))));
+      access_method.empty() ? std::string("btree") : access_method;
   out->is_unique = (stmt.unique != 0);
   out->if_not_exists = (stmt.if_not_exists != 0);
   out->where_clause = std::move(parsed_where);
@@ -2138,7 +2136,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     const auto opclass_nodes = PbNodes(elem.opclass, elem.n_opclass);
     std::string opclass_name;
     if (!opclass_nodes.empty()) {
-      if (!is_hnsw && !is_gin) {
+      if (!is_hnsw && !is_gin && !is_gist) {
         return Unsupported("custom operator class in CREATE INDEX");
       }
       if (opclass_nodes.size() > 2) {

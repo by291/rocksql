@@ -6,11 +6,13 @@
 //
 // Pure stateless value enums and constexpr metadata helpers shared across the
 // catalog, transaction DDL journal, optimizer, execution operators, and sidecar
-// engines (`columnar`, `vector_index`, `text_index`) without pulling heavy
-// tokenizer, query-compiler, or storage headers into catalog types:
+// engines (`columnar`, `vector_index`, `text_index`, `graph_index`,
+// `spatial_index`) without pulling heavy tokenizer, query-compiler, or storage
+// headers into catalog types:
 //   - `SidecarKind`: identifies an asynchronous HTAP/index sidecar subsystem
 //   - `IndexAccessMethod`: secondary index access method (`BTREE`, `HNSW`,
-//     `BM25`, `TRIGRAM`)
+//     `BM25`, `TRIGRAM`, `GRAPH`, `GIN`, `GIST`)
+//   - `SpatialOpClassKind` + `SpatialOpClassName` + node capacity bounds
 //   - `TextTokenizerKind` + `TextTokenizerName`: persistent full-text tokenizer
 //     selector stored on `Bm25IndexSpec` and `.bm25` segment headers
 //   - `VectorDistanceMetric` & `VectorQuantization` (+ name / default rerank
@@ -38,19 +40,21 @@ enum class SidecarKind : uint8_t {
   VECTOR_INDEX = 1,
   TEXT_INDEX = 2,
   GRAPH_INDEX = 3,
+  SPATIAL_INDEX = 4,
 };
 
 // Total number of sidecar subsystems (`SidecarKind` values `0 .. N-1`).
-inline constexpr size_t kSidecarKindCount = 4;
+inline constexpr size_t kSidecarKindCount = 5;
 
 // All secondary-index sidecar subsystems (excludes `COLUMNAR_REPLICA`, which is
 // a table-level HTAP replica rather than an index access method). Used to drive
 // array-indexed loops in catalog DDL and barrier commit without per-kind
 // boolean duplication.
-inline constexpr SidecarKind kSecondaryIndexSidecarKinds[3] = {
+inline constexpr SidecarKind kSecondaryIndexSidecarKinds[4] = {
     SidecarKind::VECTOR_INDEX,
     SidecarKind::TEXT_INDEX,
     SidecarKind::GRAPH_INDEX,
+    SidecarKind::SPATIAL_INDEX,
 };
 
 // Returns the canonical lowercase log/telemetry name for a sidecar subsystem.
@@ -65,6 +69,8 @@ inline constexpr SidecarKind kSecondaryIndexSidecarKinds[3] = {
       return "text_index";
     case SidecarKind::GRAPH_INDEX:
       return "graph_index";
+    case SidecarKind::SPATIAL_INDEX:
+      return "spatial_index";
   }
 
   return "columnar";
@@ -118,6 +124,7 @@ enum class IndexAccessMethod : uint8_t {
   TRIGRAM = 3,
   GRAPH = 4,
   GIN = 5,
+  GIST = 6,
 };
 
 // Generated column storage mode (`GENERATED ALWAYS AS (<expr>) STORED`).
@@ -147,6 +154,35 @@ enum class GinOpClassKind : uint8_t {
   }
 
   return "jsonb_ops";
+}
+
+// -----------------------------------------------------------------------------
+// Spatial GiST / STR-Tree Index Selectors & Capacity Bounds
+// -----------------------------------------------------------------------------
+
+// STR-Tree fanout capacity bounds shared across catalog specs (`SpatialIndexSpec`)
+// and binder validation (mirrored in `common/types/str_tree.hpp` to keep
+// `index_enums.hpp` strictly Tier-1 stdlib-only).
+inline constexpr uint16_t kDefaultSpatialNodeCapacity = 16;
+inline constexpr uint16_t kMinSpatialNodeCapacity = 4;
+inline constexpr uint16_t kMaxSpatialNodeCapacity = 64;
+
+// Operator class selector persisted on `SpatialIndexSpec` for `USING gist`
+// (`USING rtree` alias) spatial indexes over `GEOMETRY`.
+enum class SpatialOpClassKind : uint8_t {
+  GIST_GEOMETRY_OPS_2D = 0,
+};
+
+// Returns the canonical PostgreSQL/PostGIS SQL operator class name for a
+// spatial GiST opclass.
+[[nodiscard]] inline constexpr std::string_view SpatialOpClassName(
+    SpatialOpClassKind kind) noexcept {
+  switch (kind) {
+    case SpatialOpClassKind::GIST_GEOMETRY_OPS_2D:
+      return "gist_geometry_ops_2d";
+  }
+
+  return "gist_geometry_ops_2d";
 }
 
 // -----------------------------------------------------------------------------

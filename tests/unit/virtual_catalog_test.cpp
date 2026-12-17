@@ -26,6 +26,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
+#include "common/obs/engine_telemetry.hpp"
 #include "common/obs/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -57,13 +58,14 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 38 PostgreSQL compatibility and telemetry virtual relations must be
+  // All 39 PostgreSQL compatibility and telemetry virtual relations must be
   // registered (including live `pg_namespace`, `pg_views`, `pg_sequence`,
-  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 12 `rocksql_*`
+  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 13 `rocksql_*`
   // telemetry views including `rocksql_vector_indexes`, `rocksql_text_indexes`,
-  // `rocksql_graph_indexes`, `rocksql_notify_stats`, `rocksql_copy_stats`,
-  // `rocksql_log_stats`, and `rocksql_flight_recorder`).
-  EXPECT_EQ(all.size(), 38u);
+  // `rocksql_graph_indexes`, `rocksql_spatial_indexes`,
+  // `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, and
+  // `rocksql_flight_recorder`).
+  EXPECT_EQ(all.size(), 39u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -139,7 +141,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       2.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
                                             CatalogView{}),
-                   7.0);
+                   8.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),
@@ -525,17 +527,17 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   ASSERT_TRUE(sess->Execute("INSERT INTO tel_t VALUES (1, 'alpha')").ok());
   ASSERT_TRUE(sess->Execute("SELECT v FROM tel_t WHERE id = 1").ok());
 
-  // 1. pg_catalog.rocksql_memory_pools -> 9 tier rows.
+  // 1. pg_catalog.rocksql_memory_pools -> 10 tier rows.
   auto mem_res = sess->Execute("SELECT * FROM pg_catalog.rocksql_memory_pools");
   ASSERT_TRUE(mem_res.ok()) << mem_res.status().message();
   ASSERT_EQ(mem_res.value().size(), 1u);
   const auto& mem_rows = mem_res.value()[0].rows;
-  ASSERT_EQ(mem_rows.size(), 9u);
+  ASSERT_EQ(mem_rows.size(), 10u);
 
   const std::vector<std::string> expected_tiers = {
-      "root",          "oltp_shielded", "olap_spillable",
-      "non_spillable", "txn_write",     "columnar_cache",
-      "vector_index",  "text_index",    "graph_index",
+      "root",           "oltp_shielded", "olap_spillable", "non_spillable",
+      "txn_write",      "columnar_cache", "vector_index",  "text_index",
+      "graph_index",    "spatial_index",
   };
   for (size_t i = 0; i < expected_tiers.size(); ++i) {
     ASSERT_EQ(mem_rows[i].size(), 6u);
@@ -667,4 +669,133 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   EXPECT_EQ(check_show("graph.sync_wait_timeout_ms"), "5000");
   EXPECT_EQ(check_show("graph.max_hops"), "32");
   EXPECT_EQ(check_show("graph.max_visited_nodes"), "1000000");
+
+  // 6. `pg_catalog.rocksql_spatial_indexes` 19-column schema & `spatial.*` GUCs.
+  const VirtualTable* spatial_tbl = registry.Lookup("rocksql_spatial_indexes");
+  ASSERT_NE(spatial_tbl, nullptr);
+  const std::vector<std::pair<std::string_view, TypeId>> expected_spatial_cols =
+      {
+          {"table_id", TypeId::INT4},
+          {"index_id", TypeId::INT4},
+          {"schema_name", TypeId::TEXT},
+          {"table_name", TypeId::TEXT},
+          {"index_name", TypeId::TEXT},
+          {"artifact_id", TypeId::INT8},
+          {"state", TypeId::TEXT},
+          {"opclass", TypeId::TEXT},
+          {"node_capacity", TypeId::INT4},
+          {"applied_ts", TypeId::INT8},
+          {"visible_ts", TypeId::INT8},
+          {"lag_ts", TypeId::INT8},
+          {"live_items", TypeId::INT8},
+          {"empty_items", TypeId::INT8},
+          {"delta_versions", TypeId::INT8},
+          {"index_bytes", TypeId::INT8},
+          {"uniform_srid", TypeId::INT4},
+          {"compaction_count", TypeId::INT8},
+          {"reload_count", TypeId::INT8},
+      };
+  ASSERT_EQ(spatial_tbl->columns.size(), expected_spatial_cols.size());
+  for (size_t i = 0; i < expected_spatial_cols.size(); ++i) {
+    EXPECT_EQ(spatial_tbl->columns[i].name, expected_spatial_cols[i].first);
+    EXPECT_EQ(spatial_tbl->columns[i].type.id, expected_spatial_cols[i].second);
+  }
+
+  auto spatial_res =
+      sess->Execute("SELECT * FROM pg_catalog.rocksql_spatial_indexes");
+  ASSERT_TRUE(spatial_res.ok()) << spatial_res.status().message();
+  EXPECT_TRUE(spatial_res.value()[0].rows.empty());
+
+  // Verify materialization from EngineTelemetryProvider::GetSpatialIndexStats().
+  {
+    class MockSpatialTelemetry final : public EngineTelemetryProvider {
+     public:
+      std::vector<MemoryPoolSnapshotRow> SnapshotMemoryPools() const override {
+        return {};
+      }
+      StorageStatsSnapshot SnapshotStorageStats() const override { return {}; }
+      SpillStatsSnapshot SnapshotSpillStats() const override { return {}; }
+      SchedulerStatsSnapshot SnapshotSchedulerStats() const override {
+        return {};
+      }
+      std::vector<ColumnarReplicaTelemetryRow> GetColumnarReplicaStats()
+          const override {
+        return {};
+      }
+      std::vector<SpatialIndexTelemetryRow> GetSpatialIndexStats()
+          const override {
+        return {SpatialIndexTelemetryRow{
+            .table_id = 7,
+            .index_id = 19,
+            .schema_name = "public",
+            .table_name = "places",
+            .index_name = "idx_places_geom",
+            .artifact_id = 404,
+            .state = "READY",
+            .opclass = "gist_geometry_ops_2d",
+            .node_capacity = 32,
+            .applied_ts = 100,
+            .visible_ts = 105,
+            .lag_ts = 5,
+            .live_items = 1000,
+            .empty_items = 3,
+            .delta_versions = 12,
+            .index_bytes = 65536,
+            .uniform_srid = 4326,
+            .compaction_count = 2,
+            .reload_count = 1,
+        }};
+      }
+    };
+
+    ScopedVirtualTestDir mdir("rocksql_spatial_tel_mock_test");
+    auto meng = RocksEngine::Open(mdir.path.string()).value();
+    auto mcat = Catalog::Load(meng.get(), false).value();
+    MockSpatialTelemetry mock_tel;
+    mcat->SetTelemetryProvider(&mock_tel);
+    std::vector<uint32_t> full_proj(spatial_tbl->columns.size());
+    std::iota(full_proj.begin(), full_proj.end(), 0u);
+    auto mrows =
+        MaterializeVirtualTableRows(spatial_tbl, mcat->View(), full_proj);
+    ASSERT_EQ(mrows.size(), 1u);
+    ASSERT_EQ(mrows[0].size(), 19u);
+    EXPECT_EQ(mrows[0][0].GetInt4(), 7);
+    EXPECT_EQ(mrows[0][1].GetInt4(), 19);
+    EXPECT_EQ(mrows[0][2].GetText(), "public");
+    EXPECT_EQ(mrows[0][3].GetText(), "places");
+    EXPECT_EQ(mrows[0][4].GetText(), "idx_places_geom");
+    EXPECT_EQ(mrows[0][5].GetInt8(), 404);
+    EXPECT_EQ(mrows[0][6].GetText(), "READY");
+    EXPECT_EQ(mrows[0][7].GetText(), "gist_geometry_ops_2d");
+    EXPECT_EQ(mrows[0][8].GetInt4(), 32);
+    EXPECT_EQ(mrows[0][9].GetInt8(), 100);
+    EXPECT_EQ(mrows[0][10].GetInt8(), 105);
+    EXPECT_EQ(mrows[0][11].GetInt8(), 5);
+    EXPECT_EQ(mrows[0][12].GetInt8(), 1000);
+    EXPECT_EQ(mrows[0][13].GetInt8(), 3);
+    EXPECT_EQ(mrows[0][14].GetInt8(), 12);
+    EXPECT_EQ(mrows[0][15].GetInt8(), 65536);
+    EXPECT_EQ(mrows[0][16].GetInt4(), 4326);
+    EXPECT_EQ(mrows[0][17].GetInt8(), 2);
+    EXPECT_EQ(mrows[0][18].GetInt8(), 1);
+    mcat->SetTelemetryProvider(nullptr);
+  }
+
+  EXPECT_EQ(check_show("spatial.enable_indexscan"), "on");
+  EXPECT_EQ(check_show("spatial.catchup_timeout_ms"), "200");
+  EXPECT_EQ(check_show("spatial.knn_batch_size"), "64");
+  ASSERT_TRUE(sess->Execute("SET spatial.enable_indexscan = off").ok());
+  ASSERT_TRUE(sess->Execute("SET spatial.catchup_timeout_ms = 1500").ok());
+  ASSERT_TRUE(sess->Execute("SET spatial.knn_batch_size = 128").ok());
+  EXPECT_EQ(check_show("spatial.enable_indexscan"), "off");
+  EXPECT_EQ(check_show("spatial.catchup_timeout_ms"), "1500");
+  EXPECT_EQ(check_show("spatial.knn_batch_size"), "128");
+  EXPECT_FALSE(sess->Execute("SET spatial.enable_indexscan = maybe").ok());
+  EXPECT_FALSE(sess->Execute("SET spatial.catchup_timeout_ms = 60001").ok());
+  EXPECT_FALSE(sess->Execute("SET spatial.knn_batch_size = 0").ok());
+  EXPECT_FALSE(sess->Execute("SET spatial.knn_batch_size = 4097").ok());
+  ASSERT_TRUE(sess->Execute("RESET ALL").ok());
+  EXPECT_EQ(check_show("spatial.enable_indexscan"), "on");
+  EXPECT_EQ(check_show("spatial.catchup_timeout_ms"), "200");
+  EXPECT_EQ(check_show("spatial.knn_batch_size"), "64");
 }

@@ -534,6 +534,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       case IndexAccessMethod::GIN:
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GIN);
         break;
+      case IndexAccessMethod::GIST:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GIST);
+        break;
     }
     if (idx.access_method == IndexAccessMethod::BTREE) {
       if (idx.am_spec != nullptr) {
@@ -633,6 +636,13 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
                gin_spec != nullptr) {
       i_pb->mutable_gin_spec()->set_opclass(
           static_cast<uint32_t>(gin_spec->opclass));
+    } else if (const SpatialIndexSpec* spatial_spec =
+                   idx.SpecAs<SpatialIndexSpec>();
+               spatial_spec != nullptr) {
+      pb::SpatialIndexSpecPb* s_pb = i_pb->mutable_spatial_spec();
+      s_pb->set_opclass(static_cast<uint32_t>(spatial_spec->opclass));
+      s_pb->set_node_capacity(spatial_spec->node_capacity);
+      s_pb->set_artifact_id(idx.sidecar_artifact_id);
     } else {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -1038,6 +1048,9 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       case pb::INDEX_ACCESS_METHOD_GIN:
         idx.access_method = IndexAccessMethod::GIN;
         break;
+      case pb::INDEX_ACCESS_METHOD_GIST:
+        idx.access_method = IndexAccessMethod::GIST;
+        break;
       default:
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1239,6 +1252,24 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       }
       idx.am_spec = std::make_shared<GinIndexSpec>(
           static_cast<GinOpClassKind>(i_pb.gin_spec().opclass()));
+    } else if (idx.access_method == IndexAccessMethod::GIST) {
+      if (!i_pb.has_spatial_spec() || i_pb.key_columns_size() != 1) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: missing spatial_spec or bad key count in Protobuf");
+      }
+      const pb::SpatialIndexSpecPb& s_pb = i_pb.spatial_spec();
+      if (s_pb.opclass() > 0u ||
+          s_pb.node_capacity() < kMinSpatialNodeCapacity ||
+          s_pb.node_capacity() > kMaxSpatialNodeCapacity) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid GiST spatial_spec parameters in Protobuf");
+      }
+      idx.sidecar_artifact_id = s_pb.artifact_id();
+      idx.am_spec = std::make_shared<SpatialIndexSpec>(
+          static_cast<SpatialOpClassKind>(s_pb.opclass()),
+          static_cast<uint16_t>(s_pb.node_capacity()));
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
@@ -2249,6 +2280,9 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
       case SidecarKind::GRAPH_INDEX:
         doc.add_graph_artifact_ids(artifact.artifact_id);
         break;
+      case SidecarKind::SPATIAL_INDEX:
+        doc.add_spatial_artifact_ids(artifact.artifact_id);
+        break;
     }
   }
 
@@ -2276,7 +2310,9 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
   }
   if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0 &&
       doc.vector_artifact_ids_size() == 0 &&
-      doc.text_artifact_ids_size() == 0 && doc.graph_artifact_ids_size() == 0) {
+      doc.text_artifact_ids_size() == 0 &&
+      doc.graph_artifact_ids_size() == 0 &&
+      doc.spatial_artifact_ids_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: empty ranges and sidecar artifact lists in Protobuf "
@@ -2291,7 +2327,8 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
       static_cast<size_t>(doc.columnar_replica_ids_size()) +
       static_cast<size_t>(doc.vector_artifact_ids_size()) +
       static_cast<size_t>(doc.text_artifact_ids_size()) +
-      static_cast<size_t>(doc.graph_artifact_ids_size()));
+      static_cast<size_t>(doc.graph_artifact_ids_size()) +
+      static_cast<size_t>(doc.spatial_artifact_ids_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -2341,6 +2378,16 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
     }
     entry.retired_sidecars.push_back(
         RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, aid});
+  }
+
+  for (uint64_t aid : doc.spatial_artifact_ids()) {
+    if (aid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero spatial_artifact_id in Protobuf DeferredDropEntry");
+    }
+    entry.retired_sidecars.push_back(
+        RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, aid});
   }
 
   return entry;

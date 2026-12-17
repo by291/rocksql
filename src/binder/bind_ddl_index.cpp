@@ -89,7 +89,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       am.method != IndexAccessMethod::GIN) {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
-        "{} indexes do not support expression keys or partial WHERE predicates",
+        "{} indexes do not support expression keys or partial WHERE "
+        "predicates (use a GENERATED ALWAYS AS (...) STORED column for "
+        "computed keys)",
         am.display_name);
   }
 
@@ -678,6 +680,69 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       }
 
       req.am_spec = std::make_shared<GinIndexSpec>(opclass_kind);
+      break;
+    }
+
+    case IndexAccessMethod::GIST: {
+      const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];
+      if (target_col.type.id != TypeId::GEOMETRY) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "GiST index requires a GEOMETRY column (column \"{}\" has type {})",
+            target_col.name, target_col.type.Name());
+      }
+
+      SpatialIndexSpec spec;
+      std::string opclass = stmt.columns[0].opclass;
+      std::transform(
+          opclass.begin(), opclass.end(), opclass.begin(),
+          [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      constexpr std::string_view kPgCatalogPrefix = "pg_catalog.";
+      if (opclass.starts_with(kPgCatalogPrefix)) {
+        opclass.erase(0, kPgCatalogPrefix.size());
+      }
+      if (opclass.empty() || opclass == "gist_geometry_ops_2d") {
+        spec.opclass = SpatialOpClassKind::GIST_GEOMETRY_OPS_2D;
+      } else {
+        return Status::Errorf(
+            SqlState::UNDEFINED_OBJECT,
+            "operator class \"{}\" does not exist for access method \"gist\"",
+            stmt.columns[0].opclass);
+      }
+
+      for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+        std::string k = opt_key_raw;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        if (k != "node_capacity") {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "unrecognized GiST index option \"{}\"",
+                                opt_key_raw);
+        }
+
+        int64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(
+            opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+        if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size()) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid integer value \"{}\" for GiST option \"node_capacity\"",
+              opt_val);
+        }
+        if (parsed < kMinSpatialNodeCapacity ||
+            parsed > kMaxSpatialNodeCapacity) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "GiST option \"node_capacity\" must be between {} and {} "
+              "(got {})",
+              kMinSpatialNodeCapacity, kMaxSpatialNodeCapacity, parsed);
+        }
+        spec.node_capacity = static_cast<uint16_t>(parsed);
+      }
+
+      req.am_spec = std::make_shared<SpatialIndexSpec>(spec);
       break;
     }
   }

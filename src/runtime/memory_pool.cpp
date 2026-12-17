@@ -52,6 +52,8 @@ namespace {
       return "text_index";
     case MemoryPoolKind::GRAPH_INDEX:
       return "graph_index";
+    case MemoryPoolKind::SPATIAL_INDEX:
+      return "spatial_index";
     case MemoryPoolKind::QUERY:
       return "query";
     case MemoryPoolKind::OPERATOR:
@@ -207,7 +209,8 @@ std::atomic<uint64_t>* RootMemoryPool::TierCounter(
       return &columnar_cache_bytes_;
     case MemoryPoolKind::VECTOR_INDEX:
     case MemoryPoolKind::TEXT_INDEX:
-    case MemoryPoolKind::GRAPH_INDEX: {
+    case MemoryPoolKind::GRAPH_INDEX:
+    case MemoryPoolKind::SPATIAL_INDEX: {
       if (auto slot = SidecarTierSlot(tier); slot.has_value()) {
         return &sidecar_index_tiers_[*slot].bytes;
       }
@@ -236,7 +239,8 @@ std::atomic<uint64_t>* RootMemoryPool::TierPeakCounter(
       return &columnar_cache_peak_bytes_;
     case MemoryPoolKind::VECTOR_INDEX:
     case MemoryPoolKind::TEXT_INDEX:
-    case MemoryPoolKind::GRAPH_INDEX: {
+    case MemoryPoolKind::GRAPH_INDEX:
+    case MemoryPoolKind::SPATIAL_INDEX: {
       if (auto slot = SidecarTierSlot(tier); slot.has_value()) {
         return &sidecar_index_tiers_[*slot].peak_bytes;
       }
@@ -894,6 +898,13 @@ std::vector<MemoryPoolTierStats> RootMemoryPool::SnapshotTiers() const {
           GraphIndexBytes(),
           sidecar_index_tiers_[2].peak_bytes.load(std::memory_order_relaxed),
           GraphIndexLimitBytes(),
+      },
+      MemoryPoolTierStats{
+          MemoryPoolKind::SPATIAL_INDEX,
+          "spatial_index",
+          SpatialIndexBytes(),
+          sidecar_index_tiers_[3].peak_bytes.load(std::memory_order_relaxed),
+          SpatialIndexLimitBytes(),
       },
   };
 }

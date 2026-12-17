@@ -19,6 +19,8 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
+#include "catalog/index_am.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "catalog_test_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -641,6 +643,92 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
     auto cat = Catalog::Load(eng.get(), false);
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogIndexTest, SpatialIndexMetadataPersistenceDefAndDeferredDrop) {
+  auto tmp = FreshTestDir("rocksql_cat_idx_spatial_test");
+  uint32_t idx_def_id = 0;
+  uint32_t idx_cust_id = 0;
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), true);
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    CreateTableRequest treq;
+    treq.table_name = "places";
+    treq.columns = {
+        {0, "id", {TypeId::INT4}, false},
+        {1, "geom", LogicalType::Geometry(), true},
+    };
+    treq.pk_column_names = {"id"};
+    ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
+
+    CreateIndexRequest r_def;
+    r_def.index_name = "idx_places_geom";
+    r_def.table_name = "places";
+    r_def.key_columns = {{1, false}};
+    r_def.access_method = IndexAccessMethod::GIST;
+    r_def.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+    r_def.am_spec = std::make_shared<SpatialIndexSpec>();
+    auto res_def = test_helpers::TestCreateIndex(cat.get(), &mgr, r_def);
+    ASSERT_TRUE(res_def.ok()) << res_def.status().message();
+    idx_def_id = res_def.value().index_id;
+
+    CreateIndexRequest r_cust;
+    r_cust.index_name = "idx_places_geom_32";
+    r_cust.table_name = "places";
+    r_cust.key_columns = {{1, false}};
+    r_cust.access_method = IndexAccessMethod::GIST;
+    r_cust.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
+    r_cust.am_spec = std::make_shared<SpatialIndexSpec>(
+        SpatialOpClassKind::GIST_GEOMETRY_OPS_2D, /*cap=*/32);
+    auto res_cust = test_helpers::TestCreateIndex(cat.get(), &mgr, r_cust);
+    ASSERT_TRUE(res_cust.ok()) << res_cust.status().message();
+    idx_cust_id = res_cust.value().index_id;
+
+    EXPECT_EQ(
+        FormatPgIndexDef(cat->View(), PgIndexOid(idx_def_id), 0),
+        std::optional<std::string>(
+            "CREATE INDEX idx_places_geom ON public.places USING gist (geom)"));
+    EXPECT_EQ(FormatPgIndexDef(cat->View(), PgIndexOid(idx_cust_id), 0),
+              std::optional<std::string>(
+                  "CREATE INDEX idx_places_geom_32 ON public.places USING gist "
+                  "(geom) WITH (node_capacity=32)"));
+  }
+
+  // Reload catalog from disk and verify spatial specs and DeferredDropQueue.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), true);
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    std::vector<RetiredSidecarArtifact> dropped_sidecars;
+    cat->SetSidecarDropCallback([&](SidecarKind kind, uint64_t aid) {
+      dropped_sidecars.push_back(RetiredSidecarArtifact{kind, aid});
+    });
+
+    auto tbl = cat->GetTable("public", "places").value();
+    ASSERT_EQ(tbl->indexes.size(), 2u);
+    EXPECT_TRUE(tbl->indexes[0].IsGist());
+    EXPECT_EQ(tbl->indexes[0].SidecarKindOpt(), SidecarKind::SPATIAL_INDEX);
+    EXPECT_EQ(tbl->indexes[0].SpecAs<SpatialIndexSpec>()->node_capacity, 16u);
+    EXPECT_TRUE(tbl->indexes[1].IsGist());
+    EXPECT_EQ(tbl->indexes[1].SpecAs<SpatialIndexSpec>()->node_capacity, 32u);
+    const uint64_t cust_aid = tbl->indexes[1].sidecar_artifact_id;
+
+    ASSERT_TRUE(test_helpers::TestDropIndex(cat.get(), &mgr, "public",
+                                            "idx_places_geom_32", false)
+                    .ok());
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+    auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
+    ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(dropped_sidecars.size(), 1u);
+    EXPECT_EQ(dropped_sidecars[0],
+              (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, cust_aid}));
   }
 
   std::filesystem::remove_all(tmp);

@@ -289,6 +289,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
       eff.graph_sync_wait_timeout_ms;
   effective_ctx.config.graph_max_hops = eff.graph_max_hops;
   effective_ctx.config.graph_max_visited_nodes = eff.graph_max_visited_nodes;
+  effective_ctx.config.spatial_catchup_timeout_ms =
+      eff.spatial_catchup_timeout_ms;
+  effective_ctx.config.spatial_knn_batch_size = eff.spatial_knn_batch_size;
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;

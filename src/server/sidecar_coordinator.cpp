@@ -41,7 +41,8 @@ SidecarCoordinator::SidecarCoordinator(StorageAccess* storage,
       graph_index_manager_(std::make_unique<GraphIndexManager>(
           storage, txn_mgr, catalog, memory_pool, scheduler)),
       engines_{columnar_manager_.get(), vector_index_manager_.get(),
-               text_index_manager_.get(), graph_index_manager_.get()} {}
+               text_index_manager_.get(), graph_index_manager_.get(),
+               nullptr} {}
 
 SidecarCoordinator::~SidecarCoordinator() noexcept {
   StopAll();

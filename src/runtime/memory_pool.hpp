@@ -77,6 +77,7 @@ enum class MemoryPoolKind : uint8_t {
   VECTOR_INDEX = 8,
   TEXT_INDEX = 9,
   GRAPH_INDEX = 10,
+  SPATIAL_INDEX = 11,
 };
 
 // Configuration for lazy, hysteresis-guarded elastic BlockCache coordination.
@@ -167,13 +168,13 @@ class RootMemoryPool {
 
   // ---------------------------------------------------------------------------
   // Unified Sidecar Index Memory Sub-Caps (`VECTOR_INDEX`, `TEXT_INDEX`,
-  // `GRAPH_INDEX`)
+  // `GRAPH_INDEX`, `SPATIAL_INDEX`)
   // ---------------------------------------------------------------------------
 
   // Configures an explicit memory sub-cap for a secondary-index sidecar tier
-  // (`VECTOR_INDEX`, `TEXT_INDEX`, or `GRAPH_INDEX`). Passing `0` reverts to
-  // the automatic default (`25%` of `OlapCapBytes()` when `global_limit_ > 0`,
-  // or unlimited when `global_limit_ == 0`).
+  // (`VECTOR_INDEX`, `TEXT_INDEX`, `GRAPH_INDEX`, or `SPATIAL_INDEX`). Passing
+  // `0` reverts to the automatic default (`25%` of `OlapCapBytes()` when
+  // `global_limit_ > 0`, or unlimited when `global_limit_ == 0`).
   void SetSidecarIndexMemoryBudget(MemoryPoolKind kind,
                                    uint64_t budget_bytes) noexcept;
 
@@ -234,6 +235,19 @@ class RootMemoryPool {
   }
   void ReleaseGraphIndex(uint64_t bytes) noexcept {
     ReleaseSidecarIndex(MemoryPoolKind::GRAPH_INDEX, bytes);
+  }
+
+  void SetSpatialIndexMemoryBudget(uint64_t budget_bytes) noexcept {
+    SetSidecarIndexMemoryBudget(MemoryPoolKind::SPATIAL_INDEX, budget_bytes);
+  }
+  [[nodiscard]] uint64_t SpatialIndexLimitBytes() const noexcept {
+    return SidecarIndexLimitBytes(MemoryPoolKind::SPATIAL_INDEX);
+  }
+  [[nodiscard]] bool ReserveSpatialIndex(uint64_t bytes) noexcept {
+    return ReserveSidecarIndex(MemoryPoolKind::SPATIAL_INDEX, bytes);
+  }
+  void ReleaseSpatialIndex(uint64_t bytes) noexcept {
+    ReleaseSidecarIndex(MemoryPoolKind::SPATIAL_INDEX, bytes);
   }
 
   // Attempts to atomically reserve `bytes` under `cls` and `is_spillable`.
@@ -312,6 +326,10 @@ class RootMemoryPool {
 
   [[nodiscard]] uint64_t GraphIndexBytes() const noexcept {
     return SidecarIndexBytes(MemoryPoolKind::GRAPH_INDEX);
+  }
+
+  [[nodiscard]] uint64_t SpatialIndexBytes() const noexcept {
+    return SidecarIndexBytes(MemoryPoolKind::SPATIAL_INDEX);
   }
 
   [[nodiscard]] uint64_t QueryPeakBytes() const noexcept {
@@ -404,9 +422,10 @@ class RootMemoryPool {
   uint64_t olap_soft_cap_ = 0;
 
   // Per-tier state for secondary-index sidecar sub-pools (`VECTOR_INDEX`,
-  // `TEXT_INDEX`, `GRAPH_INDEX`). Each slot owns independent cache-line-aligned
-  // counters and a leaf serialization mutex so concurrent builds/loads on one
-  // sidecar tier never contend with or overshoot another tier's sub-cap.
+  // `TEXT_INDEX`, `GRAPH_INDEX`, `SPATIAL_INDEX`). Each slot owns independent
+  // cache-line-aligned counters and a leaf serialization mutex so concurrent
+  // builds/loads on one sidecar tier never contend with or overshoot another
+  // tier's sub-cap.
   struct alignas(64) SidecarIndexTier {
     std::atomic<uint64_t> bytes{0};
     std::atomic<uint64_t> limit{0};
@@ -414,7 +433,7 @@ class RootMemoryPool {
     mutable std::mutex reserve_mu;
   };
 
-  static constexpr size_t kSidecarIndexTierCount = 3;
+  static constexpr size_t kSidecarIndexTierCount = 4;
 
   [[nodiscard]] static std::optional<size_t> SidecarTierSlot(
       MemoryPoolKind kind) noexcept {
@@ -425,6 +444,8 @@ class RootMemoryPool {
         return size_t{1};
       case MemoryPoolKind::GRAPH_INDEX:
         return size_t{2};
+      case MemoryPoolKind::SPATIAL_INDEX:
+        return size_t{3};
       default:
         return std::nullopt;
     }
@@ -446,7 +467,8 @@ class RootMemoryPool {
   alignas(64) std::atomic<uint64_t> txn_write_peak_bytes_{0};
   alignas(64) std::atomic<uint64_t> columnar_cache_peak_bytes_{0};
 
-  // Unified secondary-index sidecar sub-pools (`VECTOR`, `TEXT`, `GRAPH`).
+  // Unified secondary-index sidecar sub-pools (`VECTOR`, `TEXT`, `GRAPH`,
+  // `SPATIAL`).
   std::array<SidecarIndexTier, kSidecarIndexTierCount> sidecar_index_tiers_{};
 
   alignas(64) std::atomic<uint32_t> active_spillable_groups_{0};

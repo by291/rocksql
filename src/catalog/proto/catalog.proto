@@ -183,7 +183,8 @@ message IndexColumnDefPb {
 
 // Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index,
 // `2` = BM25 full-text inverted index, `3` = Trigram inverted index,
-// `4` = Native CSR/CSC graph index).
+// `4` = Native CSR/CSC graph index, `5` = Inline GIN index,
+// `6` = GiST / STR-Tree spatial index).
 enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_BTREE = 0;
   INDEX_ACCESS_METHOD_HNSW = 1;
@@ -191,6 +192,7 @@ enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_TRIGRAM = 3;
   INDEX_ACCESS_METHOD_GRAPH = 4;
   INDEX_ACCESS_METHOD_GIN = 5;
+  INDEX_ACCESS_METHOD_GIST = 6;
 }
 
 // Distance metric for an HNSW vector index.
@@ -270,6 +272,14 @@ message GinIndexSpecPb {
   uint32 opclass = 1;  // 0 = JSONB_OPS, 1 = JSONB_PATH_OPS
 }
 
+// Persistent native STR-Tree spatial index parameters and sidecar artifact
+// binding (`USING gist` / `USING rtree`).
+message SpatialIndexSpecPb {
+  uint32 opclass = 1;        // 0 = GIST_GEOMETRY_OPS_2D
+  uint32 node_capacity = 2;  // STR-Tree fanout capacity (4..64)
+  uint64 artifact_id = 3;
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -290,6 +300,7 @@ message IndexCatalogEntryPb {
   bool has_predicate = 16;
   string predicate_sql = 17;
   repeated uint32 predicate_ref_col_ids = 18;
+  SpatialIndexSpecPb spatial_spec = 19;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -563,4 +574,5 @@ message DeferredDropEntryPb {
   repeated uint64 vector_artifact_ids = 5;
   repeated uint64 text_artifact_ids = 6;
   repeated uint64 graph_artifact_ids = 7;
+  repeated uint64 spatial_artifact_ids = 8;
 }

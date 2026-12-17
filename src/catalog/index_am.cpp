@@ -265,6 +265,42 @@ namespace {
 }
 
 // -----------------------------------------------------------------------------
+// Spatial GiST / STR-Tree Index Formatters
+// -----------------------------------------------------------------------------
+
+// Matches PostgreSQL `pg_get_indexdef`: omit default `gist_geometry_ops_2d`
+// opclass suffix.
+[[nodiscard]] std::string FormatGistKeySuffix(const IndexCatalogEntry& idx,
+                                              size_t col_pos) {
+  const SpatialIndexSpec* spec = idx.SpecAs<SpatialIndexSpec>();
+  if (col_pos != 0 || spec == nullptr ||
+      spec->opclass == SpatialOpClassKind::GIST_GEOMETRY_OPS_2D) {
+    return {};
+  }
+
+  return std::string(SpatialOpClassName(spec->opclass));
+}
+
+[[nodiscard]] std::string FormatGistWithClause(const IndexCatalogEntry& idx) {
+  const SpatialIndexSpec* spec = idx.SpecAs<SpatialIndexSpec>();
+  if (spec == nullptr || spec->node_capacity == kDefaultSpatialNodeCapacity) {
+    return {};
+  }
+
+  return fmt::format("node_capacity={}", spec->node_capacity);
+}
+
+[[nodiscard]] std::vector<std::string> FormatGistRelOptions(
+    const IndexCatalogEntry& idx) {
+  const SpatialIndexSpec* spec = idx.SpecAs<SpatialIndexSpec>();
+  if (spec == nullptr) {
+    return {};
+  }
+
+  return {fmt::format("node_capacity={}", spec->node_capacity)};
+}
+
+// -----------------------------------------------------------------------------
 // Static Descriptor Table (Indexed Directly by `IndexAccessMethod`)
 // -----------------------------------------------------------------------------
 
@@ -272,7 +308,7 @@ namespace {
 constexpr uint32_t kBtreeMaxKeyColumns = 32;
 constexpr uint32_t kBm25MaxKeyColumns = 8;
 
-constexpr std::array<IndexAmDescriptor, 6> kIndexAmDescriptors = {{
+constexpr std::array<IndexAmDescriptor, 7> kIndexAmDescriptors = {{
     IndexAmDescriptor{
         .method = IndexAccessMethod::BTREE,
         .sql_name = "btree",
@@ -369,6 +405,22 @@ constexpr std::array<IndexAmDescriptor, 6> kIndexAmDescriptors = {{
         .format_with_clause = &FormatEmptyWithClause,
         .format_reloptions = &FormatEmptyRelOptions,
     },
+    IndexAmDescriptor{
+        .method = IndexAccessMethod::GIST,
+        .sql_name = "gist",
+        .display_name = "GiST",
+        .pg_am_oid = kIndexAmOidGist,
+        .sidecar_kind = SidecarKind::SPATIAL_INDEX,
+        .supports_unique = false,
+        .supports_ordering = false,
+        .supports_with_options = true,
+        .supports_opclass = true,
+        .min_key_columns = 1,
+        .max_key_columns = 1,
+        .format_key_column_suffix = &FormatGistKeySuffix,
+        .format_with_clause = &FormatGistWithClause,
+        .format_reloptions = &FormatGistRelOptions,
+    },
 }};
 
 static_assert(kIndexAmDescriptors[0].method == IndexAccessMethod::BTREE);
@@ -377,6 +429,7 @@ static_assert(kIndexAmDescriptors[2].method == IndexAccessMethod::BM25);
 static_assert(kIndexAmDescriptors[3].method == IndexAccessMethod::TRIGRAM);
 static_assert(kIndexAmDescriptors[4].method == IndexAccessMethod::GRAPH);
 static_assert(kIndexAmDescriptors[5].method == IndexAccessMethod::GIN);
+static_assert(kIndexAmDescriptors[6].method == IndexAccessMethod::GIST);
 
 }  // namespace
 
@@ -399,6 +452,9 @@ std::optional<IndexAccessMethod> ParseIndexAccessMethod(
     if (detail::EqualsAsciiIgnoreCase(raw, desc.sql_name)) {
       return desc.method;
     }
+  }
+  if (detail::EqualsAsciiIgnoreCase(raw, "rtree")) {
+    return IndexAccessMethod::GIST;
   }
 
   return std::nullopt;

@@ -62,6 +62,14 @@ inline constexpr uint64_t kDefaultGraphMaxVisitedNodes = 1000000;
 inline constexpr uint64_t kMinGraphMaxVisitedNodes = 1000;
 inline constexpr uint64_t kMaxGraphMaxVisitedNodes = 100000000;
 
+// Runtime query and synchronization bounds for native STR-Tree spatial indexes
+// (`spatial.catchup_timeout_ms`, `spatial.knn_batch_size`).
+inline constexpr uint64_t kDefaultSpatialCatchupTimeoutMs = 200;
+inline constexpr uint64_t kMaxSpatialCatchupTimeoutMs = 60000;
+inline constexpr uint32_t kDefaultSpatialKnnBatchSize = 64;
+inline constexpr uint32_t kMinSpatialKnnBatchSize = 1;
+inline constexpr uint32_t kMaxSpatialKnnBatchSize = 4096;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -431,6 +439,11 @@ struct DbConfig {
   // (`MemoryPoolKind::GRAPH_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
   // global query memory cap is enabled, or unlimited otherwise).
   uint64_t graph_index_memory_budget_bytes = 0;
+
+  // Optional explicit memory sub-cap for resident native STR-Tree spatial indexes
+  // (`MemoryPoolKind::SPATIAL_INDEX`, `0` = auto `25%` of `OlapCapBytes()` when
+  // global query memory cap is enabled, or unlimited otherwise).
+  uint64_t spatial_index_memory_budget_bytes = 0;
 
   // Per-session bounded FIFO mailbox caps for asynchronous `LISTEN / NOTIFY`
   // delivery (`drop-oldest` on overflow so one stalled listener never blocks

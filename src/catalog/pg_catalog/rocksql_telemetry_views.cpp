@@ -595,7 +595,7 @@ const VirtualColumnDef kRocksqlMemoryPoolsCols[] = {
 };
 
 double EstimateRocksqlMemoryPoolsRows(const CatalogView& /*catalog*/) noexcept {
-  return 9.0;
+  return 10.0;
 }
 
 std::vector<std::vector<Value>> MaterializeRocksqlMemoryPools(
@@ -1121,6 +1121,88 @@ std::vector<std::vector<Value>> MaterializeRocksqlGraphIndexes(
 }
 
 // =============================================================================
+// 15c-3. rocksql_spatial_indexes (live per-index STR-Tree spatial telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlSpatialIndexesCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"index_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"index_name", LogicalType{TypeId::TEXT}},
+    {"artifact_id", LogicalType{TypeId::INT8}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"opclass", LogicalType{TypeId::TEXT}},
+    {"node_capacity", LogicalType{TypeId::INT4}},
+    {"applied_ts", LogicalType{TypeId::INT8}},
+    {"visible_ts", LogicalType{TypeId::INT8}},
+    {"lag_ts", LogicalType{TypeId::INT8}},
+    {"live_items", LogicalType{TypeId::INT8}},
+    {"empty_items", LogicalType{TypeId::INT8}},
+    {"delta_versions", LogicalType{TypeId::INT8}},
+    {"index_bytes", LogicalType{TypeId::INT8}},
+    {"uniform_srid", LogicalType{TypeId::INT4}},
+    {"compaction_count", LogicalType{TypeId::INT8}},
+    {"reload_count", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlSpatialIndexesRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.IsGist()) {
+        ++count;
+      }
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlSpatialIndexes(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<SpatialIndexTelemetryRow> stats =
+      catalog.telemetry_provider()->GetSpatialIndexStats();
+  rows.reserve(stats.size());
+  for (const SpatialIndexTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeInt4(ClampUint32ToInt4(r.index_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeText(r.index_name),
+        Value::MakeInt8(ClampUint64ToInt8(r.artifact_id)),
+        Value::MakeText(r.state),
+        Value::MakeText(r.opclass),
+        Value::MakeInt4(static_cast<int32_t>(r.node_capacity)),
+        Value::MakeInt8(ClampUint64ToInt8(r.applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.visible_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.lag_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.live_items)),
+        Value::MakeInt8(ClampUint64ToInt8(r.empty_items)),
+        Value::MakeInt8(ClampUint64ToInt8(r.delta_versions)),
+        Value::MakeInt8(ClampUint64ToInt8(r.index_bytes)),
+        Value::MakeInt4(r.uniform_srid),
+        Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.reload_count)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 15d. rocksql_notify_stats (live LISTEN / NOTIFY pub/sub broker telemetry)
 // =============================================================================
 
@@ -1385,6 +1467,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlGraphIndexesCols,
       .estimate_rows = &EstimateRocksqlGraphIndexesRows,
       .materialize = &MaterializeRocksqlGraphIndexes,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_spatial_indexes",
+      .columns = kRocksqlSpatialIndexesCols,
+      .estimate_rows = &EstimateRocksqlSpatialIndexesRows,
+      .materialize = &MaterializeRocksqlSpatialIndexes,
   });
 
   registry.RegisterTable(VirtualTable{

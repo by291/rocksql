@@ -92,6 +92,12 @@ struct SessionGucs {
   uint32_t graph_max_hops = kDefaultGraphMaxHops;
   uint64_t graph_max_visited_nodes = kDefaultGraphMaxVisitedNodes;
 
+  // Runtime native STR-Tree spatial index GUCs (`spatial.*`). Intentionally
+  // kept outside `OptimizerConfig` so tuning catch-up / KNN batch size never
+  // invalidates compiled Generic Plans.
+  uint64_t spatial_catchup_timeout_ms = kDefaultSpatialCatchupTimeoutMs;
+  uint32_t spatial_knn_batch_size = kDefaultSpatialKnnBatchSize;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -111,7 +117,9 @@ struct SessionGucs {
            trigram_catchup_timeout_ms == o.trigram_catchup_timeout_ms &&
            graph_sync_wait_timeout_ms == o.graph_sync_wait_timeout_ms &&
            graph_max_hops == o.graph_max_hops &&
-           graph_max_visited_nodes == o.graph_max_visited_nodes;
+           graph_max_visited_nodes == o.graph_max_visited_nodes &&
+           spatial_catchup_timeout_ms == o.spatial_catchup_timeout_ms &&
+           spatial_knn_batch_size == o.spatial_knn_batch_size;
   }
 };
 

@@ -248,6 +248,36 @@ struct GinIndexSpec final : public IndexAmSpec {
   }
 };
 
+// Persistent configuration for a native STR-Tree spatial index (`USING gist`
+// or `USING rtree` alias) covering one `GEOMETRY` column.
+struct SpatialIndexSpec final : public IndexAmSpec {
+  static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::GIST;
+
+  SpatialOpClassKind opclass = SpatialOpClassKind::GIST_GEOMETRY_OPS_2D;
+  uint16_t node_capacity = kDefaultSpatialNodeCapacity;
+
+  SpatialIndexSpec() = default;
+  explicit SpatialIndexSpec(
+      SpatialOpClassKind op,
+      uint16_t cap = kDefaultSpatialNodeCapacity) noexcept
+      : opclass(op), node_capacity(cap) {}
+
+  [[nodiscard]] IndexAccessMethod method() const noexcept override {
+    return kAccessMethod;
+  }
+
+  [[nodiscard]] bool Equals(const IndexAmSpec& other) const noexcept override {
+    if (other.method() != kAccessMethod) {
+      return false;
+    }
+    return *this == static_cast<const SpatialIndexSpec&>(other);
+  }
+
+  [[nodiscard]] bool operator==(const SpatialIndexSpec& other) const noexcept {
+    return opclass == other.opclass && node_capacity == other.node_capacity;
+  }
+};
+
 // -----------------------------------------------------------------------------
 // Static `IndexAmDescriptor` Registry
 // -----------------------------------------------------------------------------
@@ -260,6 +290,7 @@ inline constexpr int64_t kIndexAmOidBm25 = 601;
 inline constexpr int64_t kIndexAmOidTrigram = 602;
 inline constexpr int64_t kIndexAmOidGraph = 603;
 inline constexpr int64_t kIndexAmOidGin = 2742;
+inline constexpr int64_t kIndexAmOidGist = 783;
 
 // Static metadata and formatting contract for one secondary index access
 // method. Hot optimizer candidate generators and physical execution operators

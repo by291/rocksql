@@ -215,6 +215,8 @@ class Database final : public EngineTelemetryProvider {
       const override;
   [[nodiscard]] std::vector<GraphIndexTelemetryRow> GetGraphIndexStats()
       const override;
+  [[nodiscard]] std::vector<SpatialIndexTelemetryRow> GetSpatialIndexStats()
+      const override;
   [[nodiscard]] NotifyStatsSnapshot GetNotifyStats() const override;
   [[nodiscard]] CopyStatsSnapshot GetCopyStats() const override;
   [[nodiscard]] CopyStatsCounters* copy_stats() noexcept {

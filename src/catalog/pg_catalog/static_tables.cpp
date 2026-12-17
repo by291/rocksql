@@ -35,6 +35,7 @@ static_assert(kBm25AmOid == kIndexAmOidBm25);
 static_assert(kTrigramAmOid == kIndexAmOidTrigram);
 static_assert(kGraphAmOid == kIndexAmOidGraph);
 static_assert(kGinAmOid == kIndexAmOidGin);
+static_assert(kGistAmOid == kIndexAmOidGist);
 
 template <int N>
 double EstimateFixedRows(const CatalogView& /*catalog*/) noexcept {

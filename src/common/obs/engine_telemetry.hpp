@@ -194,6 +194,30 @@ struct GraphIndexTelemetryRow {
   std::string last_error;
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_spatial_indexes` for each
+// active persistent native STR-Tree spatial index (19 columns).
+struct SpatialIndexTelemetryRow {
+  uint32_t table_id = 0;
+  uint32_t index_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::string index_name;
+  uint64_t artifact_id = 0;
+  std::string state;
+  std::string opclass;
+  uint16_t node_capacity = 16;
+  uint64_t applied_ts = 0;
+  uint64_t visible_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t live_items = 0;
+  uint64_t empty_items = 0;
+  uint64_t delta_versions = 0;
+  uint64_t index_bytes = 0;
+  int32_t uniform_srid = 0;
+  uint64_t compaction_count = 0;
+  uint64_t reload_count = 0;
+};
+
 // Point-in-time summary row exposed by `pg_catalog.rocksql_notify_stats`.
 struct NotifyStatsSnapshot {
   uint64_t active_listeners = 0;
@@ -251,6 +275,11 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<GraphIndexTelemetryRow> GetGraphIndexStats()
       const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::vector<SpatialIndexTelemetryRow>
+  GetSpatialIndexStats() const {
     return {};
   }
 

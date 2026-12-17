@@ -105,10 +105,10 @@ TEST(PgCatalogTest,
   EXPECT_EQ(ns.rows[1][2].GetInt8(), 10);
 
   // 2. pg_am contains heap (2), btree (403), hnsw (600), bm25 (601),
-  //    trigram (602), graph (603), and gin (2742).
+  //    trigram (602), graph (603), gist (783), and gin (2742).
   QueryResult am = MustExecOne(
       s.get(), "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid");
-  ASSERT_EQ(am.rows.size(), 7u);
+  ASSERT_EQ(am.rows.size(), 8u);
   EXPECT_EQ(am.rows[0][0].GetInt8(), 2);
   EXPECT_EQ(am.rows[0][1].GetText(), "heap");
   EXPECT_EQ(am.rows[0][2].GetText(), "t");
@@ -127,9 +127,12 @@ TEST(PgCatalogTest,
   EXPECT_EQ(am.rows[5][0].GetInt8(), 603);
   EXPECT_EQ(am.rows[5][1].GetText(), "graph");
   EXPECT_EQ(am.rows[5][2].GetText(), "i");
-  EXPECT_EQ(am.rows[6][0].GetInt8(), 2742);
-  EXPECT_EQ(am.rows[6][1].GetText(), "gin");
+  EXPECT_EQ(am.rows[6][0].GetInt8(), 783);
+  EXPECT_EQ(am.rows[6][1].GetText(), "gist");
   EXPECT_EQ(am.rows[6][2].GetText(), "i");
+  EXPECT_EQ(am.rows[7][0].GetInt8(), 2742);
+  EXPECT_EQ(am.rows[7][1].GetText(), "gin");
+  EXPECT_EQ(am.rows[7][2].GetText(), "i");
 
   // 3. pg_collation contains default (100).
   QueryResult coll = MustExecOne(

@@ -128,6 +128,7 @@ struct OptimizerToggles {
   bool enable_partitioned_topn = true;
   bool enable_cost_based_cte = true;
   bool enable_multi_index_scan = true;
+  bool enable_spatial_indexscan = true;
 
   bool operator==(const OptimizerToggles&) const = default;
 };

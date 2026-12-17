@@ -44,6 +44,7 @@ class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
 class GraphQueryProvider;
+class SpatialIndexManager;
 class TextIndexManager;
 class Transaction;
 class VectorIndexManager;
@@ -114,6 +115,7 @@ struct EngineServices {
   VectorIndexManager* vector_index_manager = nullptr;
   TextIndexManager* text_index_manager = nullptr;
   GraphIndexManager* graph_index_manager = nullptr;
+  SpatialIndexManager* spatial_index_manager = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
   CooperativeScheduler* scheduler = nullptr;
@@ -180,6 +182,8 @@ struct QueryConfig {
   uint64_t graph_sync_wait_timeout_ms = kDefaultGraphSyncWaitTimeoutMs;
   uint32_t graph_max_hops = kDefaultGraphMaxHops;
   uint64_t graph_max_visited_nodes = kDefaultGraphMaxVisitedNodes;
+  uint64_t spatial_catchup_timeout_ms = kDefaultSpatialCatchupTimeoutMs;
+  uint32_t spatial_knn_batch_size = kDefaultSpatialKnnBatchSize;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

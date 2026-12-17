@@ -580,5 +580,61 @@ TEST(MemoryPoolTest, GraphIndexTierUnboundedGlobalAndExplicitCap) {
   EXPECT_EQ(root.TotalTrackedBytes(), 0u);
 }
 
+TEST(MemoryPoolTest, SpatialIndexTierBudgetClampingAndReserveRelease) {
+  // Global 100 MiB, OLTP shield 20 MiB => OlapCap = 80 MiB.
+  // Default auto cap for SPATIAL_INDEX = 25% of OlapCap = 20 MiB.
+  RootMemoryPool root(/*max_query_memory_bytes=*/100 * kMiB,
+                      /*oltp_shield_bytes=*/20 * kMiB);
+  EXPECT_EQ(root.SpatialIndexLimitBytes(), 20 * kMiB);
+  EXPECT_EQ(root.SidecarIndexLimitBytes(MemoryPoolKind::SPATIAL_INDEX),
+            20 * kMiB);
+
+  ASSERT_TRUE(root.ReserveSpatialIndex(12 * kMiB));
+  EXPECT_EQ(root.SpatialIndexBytes(), 12 * kMiB);
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  EXPECT_FALSE(root.ReserveSpatialIndex(10 * kMiB));
+
+  // Explicit budget larger than OlapCap clamps to OlapCap (80 MiB).
+  root.SetSpatialIndexMemoryBudget(200 * kMiB);
+  EXPECT_EQ(root.SpatialIndexLimitBytes(), 80 * kMiB);
+
+  // Generic SidecarIndex API matches SpatialIndex wrappers identically.
+  ASSERT_TRUE(
+      root.ReserveSidecarIndex(MemoryPoolKind::SPATIAL_INDEX, 8 * kMiB));
+  EXPECT_EQ(root.SidecarIndexBytes(MemoryPoolKind::SPATIAL_INDEX), 20 * kMiB);
+  root.ReleaseSpatialIndex(20 * kMiB);
+  EXPECT_EQ(root.SpatialIndexBytes(), 0u);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+
+  // SnapshotTiers exposes 10 rows including `spatial_index`.
+  const auto tiers = root.SnapshotTiers();
+  EXPECT_EQ(tiers.size(), 10u);
+  bool saw_spatial = false;
+  for (const auto& t : tiers) {
+    if (t.kind == MemoryPoolKind::SPATIAL_INDEX) {
+      saw_spatial = true;
+      EXPECT_STREQ(t.name, "spatial_index");
+      EXPECT_EQ(t.peak_bytes, 20 * kMiB);
+      EXPECT_EQ(t.limit_bytes, 80 * kMiB);
+    }
+  }
+  EXPECT_TRUE(saw_spatial);
+}
+
+TEST(MemoryPoolTest, SpatialIndexTierUnboundedGlobalAndExplicitCap) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/0);
+  EXPECT_EQ(root.SpatialIndexLimitBytes(), 0u);
+  ASSERT_TRUE(root.ReserveSpatialIndex(64 * kMiB));
+  EXPECT_EQ(root.SpatialIndexBytes(), 64 * kMiB);
+  root.ReleaseSpatialIndex(64 * kMiB);
+
+  root.SetSpatialIndexMemoryBudget(16 * kMiB);
+  EXPECT_EQ(root.SpatialIndexLimitBytes(), 16 * kMiB);
+  ASSERT_TRUE(root.ReserveSpatialIndex(16 * kMiB));
+  EXPECT_FALSE(root.ReserveSpatialIndex(1u));
+  root.ReleaseSpatialIndex(16 * kMiB);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

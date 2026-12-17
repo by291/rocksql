@@ -323,6 +323,25 @@ TEST(OptimizerGucTest, PreparedStatementPlanCacheInvalidatesOnOptimizerGucs) {
   EXPECT_EQ(r5.rows.size(), r1.rows.size());
   st = sess->GetPreparedStatementStats("q_pc");
   EXPECT_EQ(st->cache_invalidations, 3u);
+
+  // Flip `spatial.enable_indexscan = off` -> inside OptimizerToggles, so it
+  // participates in OptimizerConfig::operator== and invalidates Generic Plan!
+  EXPECT_EQ(ShowGuc(*sess, "spatial.enable_indexscan"), "on");
+  ExecOk(*sess, "SET spatial.enable_indexscan = off");
+  EXPECT_EQ(ShowGuc(*sess, "spatial.enable_indexscan"), "off");
+  const auto r6 = exec_q("5");
+  EXPECT_EQ(r6.rows.size(), r1.rows.size());
+  st = sess->GetPreparedStatementStats("q_pc");
+  EXPECT_EQ(st->cache_invalidations, 4u);
+
+  // Runtime `spatial.catchup_timeout_ms` & `spatial.knn_batch_size` stay
+  // outside OptimizerConfig and MUST NOT invalidate compiled Generic Plans.
+  ExecOk(*sess, "SET spatial.catchup_timeout_ms = 500");
+  ExecOk(*sess, "SET spatial.knn_batch_size = 128");
+  const auto r7 = exec_q("5");
+  EXPECT_EQ(r7.rows.size(), r1.rows.size());
+  st = sess->GetPreparedStatementStats("q_pc");
+  EXPECT_EQ(st->cache_invalidations, 4u);
 }
 
 TEST(ReviewFindingsRegressionSuite,

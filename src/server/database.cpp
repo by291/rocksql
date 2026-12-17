@@ -497,6 +497,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     memory_pool->SetGraphIndexMemoryBudget(
         normalized.graph_index_memory_budget_bytes);
   }
+  if (normalized.spatial_index_memory_budget_bytes > 0) {
+    memory_pool->SetSpatialIndexMemoryBudget(
+        normalized.spatial_index_memory_budget_bytes);
+  }
 
   auto sidecars = std::make_unique<SidecarCoordinator>(
       engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
@@ -792,6 +796,10 @@ std::vector<GraphIndexTelemetryRow> Database::GetGraphIndexStats() const {
   GraphIndexManager* mgr = graph_index_manager();
   return (mgr != nullptr) ? mgr->GetTelemetryRows()
                           : std::vector<GraphIndexTelemetryRow>{};
+}
+
+std::vector<SpatialIndexTelemetryRow> Database::GetSpatialIndexStats() const {
+  return {};
 }
 
 NotifyStatsSnapshot Database::GetNotifyStats() const {

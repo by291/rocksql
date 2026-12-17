@@ -670,7 +670,7 @@ struct GucRegistry::Impl {
 
 GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   std::vector<GucDescriptor>& d = impl_->descriptors;
-  d.reserve(54);
+  d.reserve(66);
 
   // --- 1. Session Timeouts & Logging (4 writable + 2 process-global) -------
   d.push_back(
@@ -997,6 +997,9 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                                    &OptimizerToggles::enable_cost_based_cte));
   d.push_back(MakeOptToggleBoolGuc("enable_multi_index_scan",
                                    &OptimizerToggles::enable_multi_index_scan));
+  d.push_back(
+      MakeOptToggleBoolGuc("spatial.enable_indexscan",
+                           &OptimizerToggles::enable_spatial_indexscan));
 
   d.push_back(MakeOptConfigBoolGuc("enable_extended_stats",
                                    &OptimizerConfig::enable_extended_stats));
@@ -1513,6 +1516,65 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
       [](const GucShowContext& ctx) -> std::string {
         return std::to_string(ctx.config->effective().graph_max_visited_nodes);
+      },
+  });
+
+  // --- 6c. Native STR-Tree Spatial Index Runtime GUCs (2, outside OptimizerConfig) ---
+  d.push_back(GucDescriptor{
+      "spatial.catchup_timeout_ms",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val =
+            ctx.config->reset_baseline().spatial_catchup_timeout_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc("spatial.catchup_timeout_ms",
+                                              stmt.value_text, 0u,
+                                              kMaxSpatialCatchupTimeoutMs);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().spatial_catchup_timeout_ms = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().spatial_catchup_timeout_ms = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().spatial_catchup_timeout_ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "spatial.knn_batch_size",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t val = ctx.config->reset_baseline().spatial_knn_batch_size;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "spatial.knn_batch_size", stmt.value_text,
+              kMinSpatialKnnBatchSize, kMaxSpatialKnnBatchSize);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<uint32_t>(parsed.value());
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().spatial_knn_batch_size = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().spatial_knn_batch_size = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().spatial_knn_batch_size);
       },
   });
 
