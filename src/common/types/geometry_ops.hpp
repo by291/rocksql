@@ -33,7 +33,7 @@
 namespace rocksql::geometry_ops {
 
 // IUGG/PostGIS WGS84 mean spherical Earth radius in meters.
-inline constexpr double kWgs84MeanRadiusMeters = 6371008.8;
+using rocksql::kWgs84MeanRadiusMeters;
 
 // Enforces PostGIS SRID compatibility: `0` (unspecified) is compatible with any
 // SRID, whereas two distinct non-zero SRIDs fail with `SQLSTATE 22023`.

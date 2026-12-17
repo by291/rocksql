@@ -21,8 +21,12 @@
 //   Depends ONLY on C++ standard library headers (never includes GEOS headers).
 // =============================================================================
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -48,6 +52,9 @@ enum class GeometrySubtype : uint8_t {
 
 // Fixed byte length of the `RSG1` envelope header preceding canonical WKB.
 inline constexpr size_t kGeomHeaderBytes = 40;
+
+// IUGG/PostGIS WGS84 mean spherical Earth radius in meters.
+inline constexpr double kWgs84MeanRadiusMeters = 6371008.8;
 
 // Maximum supported spatial reference identifier (`0` means unconstrained /
 // unspecified SRID; positive values fit cleanly in 24-bit typmod SRID bits).
@@ -119,6 +126,150 @@ struct BBox2D {
   }
 
   return dx * dx + dy * dy;
+}
+
+// Returns the intersection of two axis-aligned bounding boxes (inclusive of
+// shared boundary edges/corners), or `std::nullopt` when disjoint, inverted,
+// or containing `NaN`.
+[[nodiscard]] constexpr std::optional<BBox2D> BBoxIntersection(
+    const BBox2D& a, const BBox2D& b) noexcept {
+  if (!BBoxOverlaps(a, b)) {
+    return std::nullopt;
+  }
+
+  const double min_x = a.min_x > b.min_x ? a.min_x : b.min_x;
+  const double min_y = a.min_y > b.min_y ? a.min_y : b.min_y;
+  const double max_x = a.max_x < b.max_x ? a.max_x : b.max_x;
+  const double max_y = a.max_y < b.max_y ? a.max_y : b.max_y;
+  if (!(min_x <= max_x && min_y <= max_y)) {
+    return std::nullopt;
+  }
+
+  return BBox2D{min_x, min_y, max_x, max_y};
+}
+
+// Expands `b` by `radius` in every Euclidean axis direction (with a tiny
+// `1e-12` relative guard when `radius > 0` so IEEE-754 rounding never falsely
+// prunes exact boundary matches). Returns `std::nullopt` on invalid/inverted
+// input, negative/non-finite `radius`, or floating-point overflow.
+[[nodiscard]] inline std::optional<BBox2D> ExpandBBoxEuclidean(
+    const BBox2D& b, double radius) noexcept {
+  if (!std::isfinite(b.min_x) || !std::isfinite(b.min_y) ||
+      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) ||
+      b.min_x > b.max_x || b.min_y > b.max_y ||
+      !std::isfinite(radius) || radius < 0.0) {
+    return std::nullopt;
+  }
+  if (radius == 0.0) {
+    return b;
+  }
+
+  const double pad = radius * (1.0 + 1e-12);
+  const double min_x = b.min_x - pad;
+  const double min_y = b.min_y - pad;
+  const double max_x = b.max_x + pad;
+  const double max_y = b.max_y + pad;
+  if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
+      !std::isfinite(max_x) || !std::isfinite(max_y)) {
+    return std::nullopt;
+  }
+
+  return BBox2D{min_x, min_y, max_x, max_y};
+}
+
+// Conservative, mathematically sound spherical lower bound (in meters) between
+// two non-overlapping geographic `BBox2D`s. Immune to antimeridian wrap
+// (`±180°`) and polar convergence (`±90°`).
+[[nodiscard]] inline double BBoxMinSphericalDistMeters(
+    const BBox2D& a, const BBox2D& b) noexcept {
+  constexpr double kDegToRad = std::numbers::pi / 180.0;
+  const double dy_deg =
+      std::max(0.0, std::max(a.min_y - b.max_y, b.min_y - a.max_y));
+  const double dx_raw =
+      std::max(0.0, std::max(a.min_x - b.max_x, b.min_x - a.max_x));
+  const double max_span_x = std::max(a.max_x - b.min_x, b.max_x - a.min_x);
+  const double dx_deg = std::min(dx_raw, std::max(0.0, 360.0 - max_span_x));
+
+  const double max_abs_lat =
+      std::max(std::max(std::abs(a.min_y), std::abs(a.max_y)),
+               std::max(std::abs(b.min_y), std::abs(b.max_y)));
+  const double cos_lat = (max_abs_lat >= 90.0)
+                             ? 0.0
+                             : std::max(0.0, std::cos(max_abs_lat * kDegToRad));
+
+  const double sin_dphi = std::sin(dy_deg * kDegToRad * 0.5);
+  const double sin_dlam = std::sin(dx_deg * kDegToRad * 0.5);
+  double h = sin_dphi * sin_dphi + cos_lat * cos_lat * sin_dlam * sin_dlam;
+  if (h < 0.0) {
+    h = 0.0;
+  } else if (h > 1.0) {
+    h = 1.0;
+  }
+
+  const double min_dist =
+      2.0 * kWgs84MeanRadiusMeters * std::asin(std::sqrt(h));
+  // 1e-12 relative guard prevents 1-ulp FPU rounding from falsely pruning
+  // boundary-exact pairs.
+  return min_dist * (1.0 - 1e-12);
+}
+
+// Expands a geographic `BBox2D` (`lon in [-180, 180], lat in [-90, 90]`) by
+// `meters` on the WGS84 mean sphere, splitting cleanly into 2 boxes when
+// crossing `±180°` or returning 1 full-longitude band near the poles
+// (`|lat| >= 89.9°`). Returns `0` when `meters` is non-finite/negative,
+// `out_boxes` is null, or `b` is invalid/out of geographic bounds (signaling
+// exact fallback).
+[[nodiscard]] inline size_t ExpandBBoxSpherical(
+    const BBox2D& b, double meters,
+    std::array<BBox2D, 2>* out_boxes) noexcept {
+  if (out_boxes == nullptr || !std::isfinite(meters) || meters < 0.0) {
+    return 0;
+  }
+  if (!std::isfinite(b.min_x) || !std::isfinite(b.min_y) ||
+      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) ||
+      b.min_x > b.max_x || b.min_y > b.max_y ||
+      b.min_x < -180.0 || b.max_x > 180.0 ||
+      b.min_y < -90.0 || b.max_y > 90.0) {
+    return 0;
+  }
+
+  constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+  constexpr double kDegToRad = std::numbers::pi / 180.0;
+  const double delta_lat =
+      (meters / kWgs84MeanRadiusMeters) * kRadToDeg * (1.0 + 1e-6);
+  const double lat_min = std::max(-90.0, b.min_y - delta_lat);
+  const double lat_max = std::min(90.0, b.max_y + delta_lat);
+  if (lat_min <= -89.9 || lat_max >= 89.9) {
+    (*out_boxes)[0] = BBox2D{-180.0, lat_min, 180.0, lat_max};
+    return 1;
+  }
+
+  const double max_abs_lat = std::max(std::abs(lat_min), std::abs(lat_max));
+  const double delta_lon = delta_lat / std::cos(max_abs_lat * kDegToRad);
+  if (delta_lon >= 180.0 || (b.max_x - b.min_x) + 2.0 * delta_lon >= 360.0) {
+    (*out_boxes)[0] = BBox2D{-180.0, lat_min, 180.0, lat_max};
+    return 1;
+  }
+
+  if (b.min_x - delta_lon < -180.0) {
+    (*out_boxes)[0] = BBox2D{
+        -180.0, lat_min, std::min(180.0, b.max_x + delta_lon), lat_max};
+    (*out_boxes)[1] =
+        BBox2D{b.min_x - delta_lon + 360.0, lat_min, 180.0, lat_max};
+    return 2;
+  }
+
+  if (b.max_x + delta_lon > 180.0) {
+    (*out_boxes)[0] = BBox2D{
+        std::max(-180.0, b.min_x - delta_lon), lat_min, 180.0, lat_max};
+    (*out_boxes)[1] =
+        BBox2D{-180.0, lat_min, b.max_x + delta_lon - 360.0, lat_max};
+    return 2;
+  }
+
+  (*out_boxes)[0] =
+      BBox2D{b.min_x - delta_lon, lat_min, b.max_x + delta_lon, lat_max};
+  return 1;
 }
 
 // Unpacked representation of the 40-byte `RSG1` envelope header.

@@ -56,42 +56,6 @@ ReadCompatiblePairHeaders(std::string_view rsg1_a, std::string_view rsg1_b,
   return std::pair<GeometryHeader, GeometryHeader>{ha, hb};
 }
 
-// Conservative, mathematically sound spherical lower bound (in meters) between
-// two non-overlapping geographic `BBox2D`s. Immune to antimeridian wrap
-// (`±180°`) and polar convergence (`±90°`).
-[[nodiscard]] double SphericalBBoxMinDistMetersLowerBound(
-    const BBox2D& a, const BBox2D& b) noexcept {
-  constexpr double kDegToRad = std::numbers::pi / 180.0;
-  const double dy_deg =
-      std::max(0.0, std::max(a.min_y - b.max_y, b.min_y - a.max_y));
-  const double dx_raw =
-      std::max(0.0, std::max(a.min_x - b.max_x, b.min_x - a.max_x));
-  const double max_span_x = std::max(a.max_x - b.min_x, b.max_x - a.min_x);
-  const double dx_deg = std::min(dx_raw, std::max(0.0, 360.0 - max_span_x));
-
-  const double max_abs_lat =
-      std::max(std::max(std::abs(a.min_y), std::abs(a.max_y)),
-               std::max(std::abs(b.min_y), std::abs(b.max_y)));
-  const double cos_lat = (max_abs_lat >= 90.0)
-                             ? 0.0
-                             : std::max(0.0, std::cos(max_abs_lat * kDegToRad));
-
-  const double sin_dphi = std::sin(dy_deg * kDegToRad * 0.5);
-  const double sin_dlam = std::sin(dx_deg * kDegToRad * 0.5);
-  double h = sin_dphi * sin_dphi + cos_lat * cos_lat * sin_dlam * sin_dlam;
-  if (h < 0.0) {
-    h = 0.0;
-  } else if (h > 1.0) {
-    h = 1.0;
-  }
-
-  const double min_dist =
-      2.0 * kWgs84MeanRadiusMeters * std::asin(std::sqrt(h));
-  // 1e-12 relative guard prevents 1-ulp FPU rounding from falsely pruning
-  // boundary-exact pairs.
-  return min_dist * (1.0 - 1e-12);
-}
-
 // Encodes canonical 2D LE `POINT EMPTY` wrapped in `RSG1` with `srid` in O(1)
 // without calling GEOS.
 [[nodiscard]] Result<std::string> MakeEmptyPointRsg1(int32_t srid) {
@@ -577,7 +541,7 @@ Result<bool> EvalDWithinSphere(std::string_view rsg1_a, std::string_view rsg1_b,
   }
 
   if (!BBoxOverlaps(ha.bbox, hb.bbox) &&
-      SphericalBBoxMinDistMetersLowerBound(ha.bbox, hb.bbox) > meters) {
+      BBoxMinSphericalDistMeters(ha.bbox, hb.bbox) > meters) {
     return false;
   }
 

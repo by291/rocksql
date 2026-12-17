@@ -13,9 +13,10 @@
 //     below `i`, ensuring an acyclic DAG verifiable in O(N)).
 //   - `StrTree`: bottom-up Leutenegger STR packing, validated zero-copy buffer
 //     rehydration (`FromRawBuffers`), and iterative DFS `QueryBBox`.
-//   - `StrTreeKnnCursor`: Best-First incremental Euclidean KNN cursor yielding
-//     items in strictly non-decreasing `BBoxMinDistSq(query_bbox, item.bbox)`
-//     order.
+//   - `StrTreeKnnCursor`: Best-First incremental KNN cursor yielding items in
+//     strictly non-decreasing `BBoxMinDistSq` (`EUCLIDEAN_SQ`) or
+//     `BBoxMinSphericalDistMeters` (`SPHERICAL_METERS`) order, with optional
+//     `clip_bbox` window pruning.
 //
 // Dependency Invariant:
 //   Depends ONLY on C++20 standard library headers, `common/base/status.hpp`,
@@ -27,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <type_traits>
 #include <vector>
@@ -247,30 +249,47 @@ class StrTree {
 };
 
 // -----------------------------------------------------------------------------
-// Best-First Incremental Euclidean KNN Cursor
+// Best-First Incremental KNN Cursor (Euclidean & Spherical)
 // -----------------------------------------------------------------------------
+
+// Distance metric used by `StrTreeKnnCursor` to order Best-First traversal.
+enum class StrTreeDistanceMetric : uint8_t {
+  EUCLIDEAN_SQ = 0,      // BBoxMinDistSq(query_bbox, target_bbox)
+  SPHERICAL_METERS = 1,  // BBoxMinSphericalDistMeters(query_bbox, target_bbox)
+};
 
 class StrTreeKnnCursor {
  public:
-  StrTreeKnnCursor(const StrTree* tree, BBox2D query_bbox);
+  StrTreeKnnCursor(
+      const StrTree* tree,
+      BBox2D query_bbox,
+      StrTreeDistanceMetric metric = StrTreeDistanceMetric::EUCLIDEAN_SQ,
+      std::optional<BBox2D> clip_bbox = std::nullopt);
 
-  // Advances to the next closest item in strictly non-decreasing
-  // `BBoxMinDistSq(query_bbox, item.bbox)` order. Returns `false` when
-  // exhausted. When `nodes_visited != nullptr`, increments `*nodes_visited` by
-  // the number of tree nodes popped while advancing to the next item.
+  // Advances to the next closest item in strictly non-decreasing lower-bound
+  // distance order according to `metric_` (`BBoxMinDistSq` or
+  // `BBoxMinSphericalDistMeters`), optionally restricted to items overlapping
+  // `clip_bbox_`. Returns `false` when exhausted. When
+  // `nodes_visited != nullptr`, increments `*nodes_visited` by the number of
+  // tree nodes popped while advancing to the next item.
   [[nodiscard]] bool Next(uint64_t* out_payload_id,
-                          double* out_min_dist_sq,
+                          double* out_min_dist,
                           uint64_t* nodes_visited = nullptr);
 
-  // Peeks the lower-bound squared distance of the next unvisited node or item
+  // Peeks the lower-bound distance key of the next unvisited node or item
   // without popping (returns `false` iff the heap is empty).
-  [[nodiscard]] bool PeekMinDistSq(double* out_min_dist_sq) const noexcept;
+  [[nodiscard]] bool PeekMinDist(double* out_min_dist) const noexcept;
+
+  // Backward-compatible Stage 2A alias for `PeekMinDist`.
+  [[nodiscard]] bool PeekMinDistSq(double* out_min_dist_sq) const noexcept {
+    return PeekMinDist(out_min_dist_sq);
+  }
 
   [[nodiscard]] bool Empty() const noexcept;
 
  private:
   struct HeapEntry {
-    double min_dist_sq = 0.0;
+    double min_dist = 0.0;
     uint32_t idx = 0;
     bool is_item = false;
   };
@@ -278,8 +297,8 @@ class StrTreeKnnCursor {
   struct HeapEntryGreater {
     [[nodiscard]] constexpr bool operator()(const HeapEntry& a,
                                             const HeapEntry& b) const noexcept {
-      if (a.min_dist_sq != b.min_dist_sq) {
-        return a.min_dist_sq > b.min_dist_sq;
+      if (a.min_dist != b.min_dist) {
+        return a.min_dist > b.min_dist;
       }
       // Yield ready items before expanding nodes at equal lower-bound distance.
       if (a.is_item != b.is_item) {
@@ -291,6 +310,8 @@ class StrTreeKnnCursor {
 
   const StrTree* tree_ = nullptr;
   BBox2D query_bbox_{};
+  StrTreeDistanceMetric metric_ = StrTreeDistanceMetric::EUCLIDEAN_SQ;
+  std::optional<BBox2D> clip_bbox_;
   std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater> heap_;
 };
 

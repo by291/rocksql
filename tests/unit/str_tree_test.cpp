@@ -21,15 +21,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <random>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/types/geometry_ops.hpp"
 #include "common/types/geometry_types.hpp"
 #include "common/types/str_tree.hpp"
 
@@ -790,6 +793,451 @@ TEST(StrTreeTest, FromRawBuffersRoundTripAndCorruptionRejection) {
     };
     expect_bad_raw(4, std::move(nodes), std::move(items),
                    "unreachable orphan node enclosed by root_bbox");
+  }
+}
+
+TEST(StrTreeTest, BBoxIntersectionAndExpandEuclidean) {
+  const BBox2D base{0.0, 0.0, 10.0, 10.0};
+
+  // Overlapping boxes.
+  {
+    auto ix = BBoxIntersection(base, BBox2D{4.0, -2.0, 12.0, 7.0});
+    ASSERT_TRUE(ix.has_value());
+    EXPECT_EQ(*ix, (BBox2D{4.0, 0.0, 10.0, 7.0}));
+  }
+
+  // Touching boundary (edge and single corner point).
+  {
+    auto edge_touch = BBoxIntersection(base, BBox2D{10.0, 2.0, 15.0, 8.0});
+    ASSERT_TRUE(edge_touch.has_value());
+    EXPECT_EQ(*edge_touch, (BBox2D{10.0, 2.0, 10.0, 8.0}));
+
+    auto corner_touch = BBoxIntersection(base, BBox2D{10.0, 10.0, 12.0, 12.0});
+    ASSERT_TRUE(corner_touch.has_value());
+    EXPECT_EQ(*corner_touch, (BBox2D{10.0, 10.0, 10.0, 10.0}));
+  }
+
+  // Disjoint, inverted, and NaN boxes return std::nullopt.
+  EXPECT_FALSE(BBoxIntersection(base, BBox2D{10.1, 0.0, 12.0, 10.0}).has_value());
+  EXPECT_FALSE(BBoxIntersection(base, BBox2D{0.0, -5.0, 10.0, -0.1}).has_value());
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(BBoxIntersection(base, BBox2D{qnan, 0.0, 1.0, 1.0}).has_value());
+  EXPECT_FALSE(BBoxIntersection(base, BBox2D{5.0, 0.0, 1.0, 1.0}).has_value());
+
+  // ExpandBBoxEuclidean: normal, 0, FPU boundary rounding, and overflow/invalid.
+  {
+    auto exp0 = ExpandBBoxEuclidean(BBox2D{1.0, 2.0, 3.0, 4.0}, 0.0);
+    ASSERT_TRUE(exp0.has_value());
+    EXPECT_EQ(*exp0, (BBox2D{1.0, 2.0, 3.0, 4.0}));
+
+    auto exp5 = ExpandBBoxEuclidean(BBox2D{1.0, 2.0, 3.0, 4.0}, 5.0);
+    ASSERT_TRUE(exp5.has_value());
+    EXPECT_TRUE(BBoxContains(*exp5, BBox2D{-4.0, -3.0, 8.0, 9.0}));
+    EXPECT_NEAR(exp5->min_x, -4.0, 1e-9);
+    EXPECT_NEAR(exp5->min_y, -3.0, 1e-9);
+    EXPECT_NEAR(exp5->max_x, 8.0, 1e-9);
+    EXPECT_NEAR(exp5->max_y, 9.0, 1e-9);
+
+    // IEEE-754 binary64: fl(0.2 + 0.7) < 0.9, yet 0.9 - 0.2 <= 0.7 is true.
+    auto exp_fpu = ExpandBBoxEuclidean(BBox2D{0.2, 0.0, 0.2, 0.0}, 0.7);
+    ASSERT_TRUE(exp_fpu.has_value());
+    EXPECT_TRUE(BBoxOverlaps(*exp_fpu, BBox2D{0.9, 0.0, 0.9, 0.0}));
+  }
+
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  const double dmax = std::numeric_limits<double>::max();
+  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{0.0, 0.0, dmax, 1.0}, dmax).has_value());
+  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{-dmax, 0.0, 0.0, 1.0}, dmax).has_value());
+  EXPECT_FALSE(ExpandBBoxEuclidean(base, pos_inf).has_value());
+  EXPECT_FALSE(ExpandBBoxEuclidean(base, qnan).has_value());
+  EXPECT_FALSE(ExpandBBoxEuclidean(base, -1.0).has_value());
+  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{5.0, 0.0, 1.0, 1.0}, 1.0).has_value());
+}
+
+TEST(StrTreeTest, BBoxMinSphericalDistMetersAndExpandSpherical) {
+  EXPECT_DOUBLE_EQ(kWgs84MeanRadiusMeters, 6371008.8);
+  EXPECT_DOUBLE_EQ(geometry_ops::kWgs84MeanRadiusMeters, kWgs84MeanRadiusMeters);
+
+  // Overlapping boxes yield 0.0.
+  EXPECT_DOUBLE_EQ(BBoxMinSphericalDistMeters(BBox2D{10.0, 20.0, 12.0, 22.0},
+                                              BBox2D{11.0, 21.0, 15.0, 25.0}),
+                   0.0);
+
+  // Antimeridian wrap: lon = 179.9 vs -179.9 at equator (~22.24 km < 25 km).
+  const BBox2D east_pt{179.9, 0.0, 179.9, 0.0};
+  const BBox2D west_pt{-179.9, 0.0, -179.9, 0.0};
+  const double anti_lb = BBoxMinSphericalDistMeters(east_pt, west_pt);
+  const double anti_exact =
+      geometry_ops::HaversineMeters(179.9, 0.0, -179.9, 0.0);
+  EXPECT_GT(anti_lb, 20000.0);
+  EXPECT_LT(anti_lb, 25000.0);
+  EXPECT_LE(anti_lb, anti_exact);
+
+  // Polar boxes at lat = 89.5 (0 vs 180 lon).
+  const BBox2D pole_east{0.0, 89.5, 0.0, 89.5};
+  const BBox2D pole_west{180.0, 89.5, 180.0, 89.5};
+  const double pole_lb = BBoxMinSphericalDistMeters(pole_east, pole_west);
+  const double pole_exact =
+      geometry_ops::HaversineMeters(0.0, 89.5, 180.0, 89.5);
+  EXPECT_GT(pole_lb, 100000.0);
+  EXPECT_LE(pole_lb, pole_exact);
+
+  // Monotonicity across nested parent/child boxes and full STR-Tree edges.
+  {
+    const BBox2D query{179.8, -5.0, 179.9, -4.5};
+    const BBox2D parent{-180.0, -10.0, -170.0, 10.0};
+    const BBox2D child{-179.9, -2.0, -178.0, 2.0};
+    ASSERT_TRUE(BBoxContains(parent, child));
+    EXPECT_LE(BBoxMinSphericalDistMeters(query, parent),
+              BBoxMinSphericalDistMeters(query, child));
+
+    std::vector<StrTreeItem> geo_items;
+    std::mt19937_64 geo_rng(20261217);
+    std::uniform_real_distribution<double> lon_d(-180.0, 180.0);
+    std::uniform_real_distribution<double> lat_d(-89.9, 89.9);
+    for (uint64_t i = 0; i < 400; ++i) {
+      const double x0 = lon_d(geo_rng);
+      const double y0 = lat_d(geo_rng);
+      const double x1 = std::min(180.0, x0 + (i % 5) * 0.5);
+      const double y1 = std::min(90.0, y0 + (i % 4) * 0.5);
+      geo_items.push_back(StrTreeItem{BBox2D{x0, y0, x1, y1}, i});
+    }
+    const auto tree = StrTree::Build(geo_items, 8).value();
+    const BBox2D q_box{-179.95, 89.5, -179.9, 89.55};
+    for (const auto& node : tree.nodes()) {
+      const double parent_dist = BBoxMinSphericalDistMeters(q_box, node.bbox);
+      const uint32_t begin = node.child_offset;
+      const uint32_t end = begin + node.child_count();
+      if (node.is_leaf()) {
+        for (uint32_t i = begin; i < end; ++i) {
+          EXPECT_LE(parent_dist,
+                    BBoxMinSphericalDistMeters(q_box, tree.items()[i].bbox));
+        }
+      } else {
+        for (uint32_t i = begin; i < end; ++i) {
+          EXPECT_LE(parent_dist,
+                    BBoxMinSphericalDistMeters(q_box, tree.nodes()[i].bbox));
+        }
+      }
+    }
+  }
+
+  // Admissibility <= HaversineMeters(p, q) across 200 random point/box pairs.
+  {
+    std::mt19937_64 rng(9001);
+    std::uniform_real_distribution<double> lon_dist(-180.0, 180.0);
+    std::uniform_real_distribution<double> lat_dist(-90.0, 90.0);
+    std::uniform_real_distribution<double> span_dist(0.0, 12.0);
+    for (int i = 0; i < 200; ++i) {
+      const double qx = lon_dist(rng);
+      const double qy = lat_dist(rng);
+      const BBox2D q_box{qx, qy, qx, qy};
+
+      const double bx0 = lon_dist(rng);
+      const double by0 = lat_dist(rng);
+      const double bx1 = std::min(180.0, bx0 + span_dist(rng));
+      const double by1 = std::min(90.0, by0 + span_dist(rng));
+      const BBox2D target{bx0, by0, bx1, by1};
+
+      // Sample interior/corner point p inside target.
+      std::uniform_real_distribution<double> px_dist(target.min_x, target.max_x);
+      std::uniform_real_distribution<double> py_dist(target.min_y, target.max_y);
+      const double px = px_dist(rng);
+      const double py = py_dist(rng);
+
+      const double lb = BBoxMinSphericalDistMeters(q_box, target);
+      const double exact = geometry_ops::HaversineMeters(qx, qy, px, py);
+      EXPECT_LE(lb, exact) << "pair " << i;
+    }
+  }
+
+  // ExpandBBoxSpherical: normal, antimeridian (east and west), pole band, error.
+  {
+    std::array<BBox2D, 2> out{};
+    // Normal mid-latitude expansion -> 1 box enclosing points within 50 km.
+    const size_t n_norm =
+        ExpandBBoxSpherical(BBox2D{116.4, 39.9, 116.4, 39.9}, 50000.0, &out);
+    ASSERT_EQ(n_norm, 1u);
+    EXPECT_LT(out[0].min_x, 116.4);
+    EXPECT_GT(out[0].max_x, 116.4);
+    EXPECT_LT(out[0].min_y, 39.9);
+    EXPECT_GT(out[0].max_y, 39.9);
+
+    // Antimeridian crossing from east (+179.9 deg, 25 km radius -> 2 boxes).
+    const size_t n_east =
+        ExpandBBoxSpherical(BBox2D{179.9, 0.0, 179.9, 0.0}, 25000.0, &out);
+    ASSERT_EQ(n_east, 2u);
+    EXPECT_TRUE(BBoxOverlaps(out[0], BBox2D{179.9, 0.0, 179.9, 0.0}) ||
+                BBoxOverlaps(out[1], BBox2D{179.9, 0.0, 179.9, 0.0}));
+    EXPECT_TRUE(BBoxOverlaps(out[0], BBox2D{-179.9, 0.0, -179.9, 0.0}) ||
+                BBoxOverlaps(out[1], BBox2D{-179.9, 0.0, -179.9, 0.0}));
+
+    // Antimeridian crossing from west (-179.9 deg, 25 km radius -> 2 boxes).
+    const size_t n_west =
+        ExpandBBoxSpherical(BBox2D{-179.9, 0.0, -179.9, 0.0}, 25000.0, &out);
+    ASSERT_EQ(n_west, 2u);
+    EXPECT_TRUE(BBoxOverlaps(out[0], BBox2D{-179.9, 0.0, -179.9, 0.0}) ||
+                BBoxOverlaps(out[1], BBox2D{-179.9, 0.0, -179.9, 0.0}));
+    EXPECT_TRUE(BBoxOverlaps(out[0], BBox2D{179.9, 0.0, 179.9, 0.0}) ||
+                BBoxOverlaps(out[1], BBox2D{179.9, 0.0, 179.9, 0.0}));
+
+    // Pole-adjacent lat = 89.5 deg -> 1 full-longitude band [-180, 180].
+    const size_t n_pole =
+        ExpandBBoxSpherical(BBox2D{15.0, 89.5, 15.0, 89.5}, 100000.0, &out);
+    ASSERT_EQ(n_pole, 1u);
+    EXPECT_DOUBLE_EQ(out[0].min_x, -180.0);
+    EXPECT_DOUBLE_EQ(out[0].max_x, 180.0);
+    EXPECT_DOUBLE_EQ(out[0].max_y, 90.0);
+    EXPECT_TRUE(BBoxOverlaps(out[0], BBox2D{-165.0, 89.5, -165.0, 89.5}));
+
+    // +Inf / NaN / negative / invalid inputs -> 0.
+    const double pos_inf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(ExpandBBoxSpherical(BBox2D{0.0, 0.0, 0.0, 0.0}, pos_inf, &out),
+              0u);
+    EXPECT_EQ(ExpandBBoxSpherical(BBox2D{0.0, 0.0, 0.0, 0.0}, qnan, &out), 0u);
+    EXPECT_EQ(ExpandBBoxSpherical(BBox2D{0.0, 0.0, 0.0, 0.0}, -1.0, &out), 0u);
+    EXPECT_EQ(ExpandBBoxSpherical(BBox2D{0.0, 0.0, 0.0, 0.0}, 100.0, nullptr),
+              0u);
+    EXPECT_EQ(ExpandBBoxSpherical(BBox2D{181.0, 0.0, 182.0, 0.0}, 100.0, &out),
+              0u);
+
+    // Randomized admissibility: every point within `meters` overlaps >= 1 box.
+    std::mt19937_64 exp_rng(424242);
+    std::uniform_real_distribution<double> lon_d(-180.0, 180.0);
+    std::uniform_real_distribution<double> lat_d(-90.0, 90.0);
+    std::uniform_real_distribution<double> radius_d(1000.0, 500000.0);
+    for (int i = 0; i < 100; ++i) {
+      const double qx = lon_d(exp_rng);
+      const double qy = lat_d(exp_rng);
+      const double r_m = radius_d(exp_rng);
+      const size_t n_boxes =
+          ExpandBBoxSpherical(BBox2D{qx, qy, qx, qy}, r_m, &out);
+      ASSERT_TRUE(n_boxes == 1u || n_boxes == 2u) << "i=" << i;
+      for (int j = 0; j < 20; ++j) {
+        const double px = lon_d(exp_rng);
+        const double py = lat_d(exp_rng);
+        if (geometry_ops::HaversineMeters(qx, qy, px, py) <= r_m) {
+          const BBox2D pt_box{px, py, px, py};
+          bool covered = BBoxOverlaps(out[0], pt_box);
+          if (n_boxes == 2u) {
+            covered = covered || BBoxOverlaps(out[1], pt_box);
+          }
+          EXPECT_TRUE(covered)
+              << "q=(" << qx << "," << qy << ") p=(" << px << "," << py
+              << ") r=" << r_m;
+        }
+      }
+    }
+  }
+}
+
+TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
+  // Build 1,000 global + antimeridian + polar points and rectangles.
+  struct ItemWithSample {
+    StrTreeItem item;
+    double sample_x = 0.0;
+    double sample_y = 0.0;
+  };
+  std::vector<ItemWithSample> dataset;
+  dataset.reserve(1000);
+
+  std::mt19937_64 rng(202602);
+  std::uniform_real_distribution<double> lon_d(-180.0, 180.0);
+  std::uniform_real_distribution<double> lat_d(-89.9, 89.9);
+  std::uniform_real_distribution<double> span_d(0.01, 2.0);
+
+  // Pin explicit antimeridian & polar items for deterministic ranking checks.
+  dataset.push_back(ItemWithSample{
+      StrTreeItem{BBox2D{-179.95, 0.0, -179.95, 0.0}, 1u}, -179.95, 0.0});
+  dataset.push_back(ItemWithSample{
+      StrTreeItem{BBox2D{179.0, 0.0, 179.0, 0.0}, 2u}, 179.0, 0.0});
+  dataset.push_back(ItemWithSample{
+      StrTreeItem{BBox2D{180.0, 89.9, 180.0, 89.9}, 3u}, 180.0, 89.9});
+  dataset.push_back(ItemWithSample{
+      StrTreeItem{BBox2D{0.0, 88.0, 0.0, 88.0}, 4u}, 0.0, 88.0});
+
+  for (uint64_t id = 5; id <= 1000; ++id) {
+    const double x = lon_d(rng);
+    const double y = lat_d(rng);
+    if (id % 3 == 0) {
+      const double x1 = std::min(180.0, x + span_d(rng));
+      const double y1 = std::min(90.0, y + span_d(rng));
+      dataset.push_back(ItemWithSample{
+          StrTreeItem{BBox2D{x, y, x1, y1}, id}, (x + x1) * 0.5, (y + y1) * 0.5});
+    } else {
+      dataset.push_back(
+          ItemWithSample{StrTreeItem{BBox2D{x, y, x, y}, id}, x, y});
+    }
+  }
+
+  std::vector<StrTreeItem> items;
+  items.reserve(dataset.size());
+  for (const auto& entry : dataset) {
+    items.push_back(entry.item);
+  }
+  const StrTree tree = StrTree::Build(items, 8).value();
+
+  auto check_cursor_parity = [&](const BBox2D& query_bbox,
+                                 StrTreeDistanceMetric metric,
+                                 std::optional<BBox2D> clip_bbox) {
+    const bool valid_clip =
+        !clip_bbox.has_value() ||
+        (std::isfinite(clip_bbox->min_x) && std::isfinite(clip_bbox->min_y) &&
+         std::isfinite(clip_bbox->max_x) && std::isfinite(clip_bbox->max_y) &&
+         clip_bbox->min_x <= clip_bbox->max_x &&
+         clip_bbox->min_y <= clip_bbox->max_y);
+
+    struct BruteRow {
+      double dist;
+      uint64_t payload_id;
+    };
+    std::vector<BruteRow> expected;
+    if (valid_clip) {
+      for (const auto& item : items) {
+        if (clip_bbox.has_value() && !BBoxOverlaps(item.bbox, *clip_bbox)) {
+          continue;
+        }
+        const double d =
+            (metric == StrTreeDistanceMetric::SPHERICAL_METERS)
+                ? BBoxMinSphericalDistMeters(query_bbox, item.bbox)
+                : BBoxMinDistSq(query_bbox, item.bbox);
+        expected.push_back(BruteRow{d, item.payload_id});
+      }
+      std::sort(expected.begin(), expected.end(),
+                [](const BruteRow& a, const BruteRow& b) {
+                  if (a.dist != b.dist) {
+                    return a.dist < b.dist;
+                  }
+                  return a.payload_id < b.payload_id;
+                });
+    }
+
+    StrTreeKnnCursor cursor(&tree, query_bbox, metric, clip_bbox);
+    std::vector<BruteRow> actual;
+    double prev_dist = -1.0;
+    uint64_t visited = 0;
+
+    while (!cursor.Empty()) {
+      double peek_dist = -1.0;
+      ASSERT_TRUE(cursor.PeekMinDist(&peek_dist));
+      uint64_t id = 0;
+      double dist = -1.0;
+      ASSERT_TRUE(cursor.Next(&id, &dist, &visited));
+      EXPECT_LE(peek_dist, dist);
+      EXPECT_GE(dist, prev_dist);
+      prev_dist = dist;
+
+      if (metric == StrTreeDistanceMetric::SPHERICAL_METERS) {
+        const auto& sample = dataset[id - 1u];
+        const double haversine = geometry_ops::HaversineMeters(
+            query_bbox.min_x, query_bbox.min_y, sample.sample_x,
+            sample.sample_y);
+        EXPECT_LE(dist, haversine) << "payload_id=" << id;
+      }
+      actual.push_back(BruteRow{dist, id});
+    }
+
+    EXPECT_TRUE(cursor.Empty());
+    double dummy = 0.0;
+    EXPECT_FALSE(cursor.PeekMinDist(&dummy));
+
+    ASSERT_EQ(actual.size(), expected.size());
+    std::sort(actual.begin(), actual.end(),
+              [](const BruteRow& a, const BruteRow& b) {
+                if (a.dist != b.dist) {
+                  return a.dist < b.dist;
+                }
+                return a.payload_id < b.payload_id;
+              });
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_DOUBLE_EQ(actual[i].dist, expected[i].dist) << "idx=" << i;
+      EXPECT_EQ(actual[i].payload_id, expected[i].payload_id) << "idx=" << i;
+    }
+  };
+
+  // Unclipped SPHERICAL_METERS across antimeridian, polar, mid-lat, and
+  // non-point rectangle queries.
+  const BBox2D q_anti{179.95, 0.0, 179.95, 0.0};
+  const BBox2D q_pole{0.0, 89.9, 0.0, 89.9};
+  const BBox2D q_mid{116.4, 39.9, 116.4, 39.9};
+  const BBox2D q_rect{115.0, 38.0, 118.0, 41.0};
+  check_cursor_parity(q_anti, StrTreeDistanceMetric::SPHERICAL_METERS,
+                      std::nullopt);
+  check_cursor_parity(q_pole, StrTreeDistanceMetric::SPHERICAL_METERS,
+                      std::nullopt);
+  check_cursor_parity(q_mid, StrTreeDistanceMetric::SPHERICAL_METERS,
+                      std::nullopt);
+  check_cursor_parity(q_rect, StrTreeDistanceMetric::SPHERICAL_METERS,
+                      std::nullopt);
+
+  // Antimeridian rank order check: -179.95 (~11.1 km) precedes 179.0 (~105 km).
+  {
+    StrTreeKnnCursor anti_cur(&tree, q_anti,
+                              StrTreeDistanceMetric::SPHERICAL_METERS);
+    uint64_t pos_1 = UINT64_MAX;
+    uint64_t pos_2 = UINT64_MAX;
+    uint64_t step = 0;
+    uint64_t id = 0;
+    double d = 0.0;
+    while (anti_cur.Next(&id, &d)) {
+      if (id == 1u) {
+        pos_1 = step;
+      } else if (id == 2u) {
+        pos_2 = step;
+      }
+      ++step;
+    }
+    EXPECT_LT(pos_1, pos_2);
+  }
+
+  // Polar rank order check: (180, 89.9) (~22.2 km) precedes (0, 88.0) (~211 km).
+  {
+    StrTreeKnnCursor pole_cur(&tree, q_pole,
+                              StrTreeDistanceMetric::SPHERICAL_METERS);
+    uint64_t pos_3 = UINT64_MAX;
+    uint64_t pos_4 = UINT64_MAX;
+    uint64_t step = 0;
+    uint64_t id = 0;
+    double d = 0.0;
+    while (pole_cur.Next(&id, &d)) {
+      if (id == 3u) {
+        pos_3 = step;
+      } else if (id == 4u) {
+        pos_4 = step;
+      }
+      ++step;
+    }
+    EXPECT_LT(pos_3, pos_4);
+  }
+
+  // Clip mode (normal, disjoint, inverted, NaN) for EUCLIDEAN_SQ & SPHERICAL.
+  const BBox2D normal_clip{-30.0, -30.0, 60.0, 60.0};
+  const BBox2D disjoint_clip{200.0, 200.0, 210.0, 210.0};
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const BBox2D inverted_clip{10.0, 0.0, 5.0, 10.0};
+  const BBox2D nan_clip{0.0, qnan, 10.0, 10.0};
+
+  for (StrTreeDistanceMetric metric :
+       {StrTreeDistanceMetric::EUCLIDEAN_SQ,
+        StrTreeDistanceMetric::SPHERICAL_METERS}) {
+    check_cursor_parity(q_mid, metric, normal_clip);
+    check_cursor_parity(q_mid, metric, disjoint_clip);
+    check_cursor_parity(q_mid, metric, inverted_clip);
+    check_cursor_parity(q_mid, metric, nan_clip);
+  }
+
+  // Disjoint clip_bbox visits 0 nodes when disjoint from root extent.
+  {
+    StrTreeKnnCursor disjoint_cur(&tree, q_mid,
+                                  StrTreeDistanceMetric::EUCLIDEAN_SQ,
+                                  disjoint_clip);
+    EXPECT_TRUE(disjoint_cur.Empty());
+    uint64_t id = 0;
+    double dist = 0.0;
+    uint64_t visited = 0;
+    EXPECT_FALSE(disjoint_cur.Next(&id, &dist, &visited));
+    EXPECT_EQ(visited, 0u);
   }
 }
 

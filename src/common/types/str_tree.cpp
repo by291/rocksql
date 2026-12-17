@@ -131,6 +131,18 @@ template <typename ElemT>
   };
 }
 
+[[nodiscard]] double ComputeKnnBoxDist(StrTreeDistanceMetric metric,
+                                       const BBox2D& query_bbox,
+                                       const BBox2D& target_bbox) noexcept {
+  switch (metric) {
+    case StrTreeDistanceMetric::EUCLIDEAN_SQ:
+      return BBoxMinDistSq(query_bbox, target_bbox);
+    case StrTreeDistanceMetric::SPHERICAL_METERS:
+      return BBoxMinSphericalDistMeters(query_bbox, target_bbox);
+  }
+  return BBoxMinDistSq(query_bbox, target_bbox);
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -388,21 +400,34 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
 // StrTreeKnnCursor
 // -----------------------------------------------------------------------------
 
-StrTreeKnnCursor::StrTreeKnnCursor(const StrTree* tree, BBox2D query_bbox)
-    : tree_(tree), query_bbox_(query_bbox) {
+StrTreeKnnCursor::StrTreeKnnCursor(const StrTree* tree,
+                                   BBox2D query_bbox,
+                                   StrTreeDistanceMetric metric,
+                                   std::optional<BBox2D> clip_bbox)
+    : tree_(tree),
+      query_bbox_(query_bbox),
+      metric_(metric),
+      clip_bbox_(clip_bbox) {
   if (tree_ == nullptr || tree_->empty() ||
       !detail::IsValidFiniteBBox(query_bbox_)) {
     return;
   }
+  if (clip_bbox_.has_value() && !detail::IsValidFiniteBBox(*clip_bbox_)) {
+    return;
+  }
 
   const uint32_t root_idx = tree_->root_index();
-  const double root_dist_sq =
-      BBoxMinDistSq(query_bbox_, tree_->nodes()[root_idx].bbox);
-  heap_.push(HeapEntry{root_dist_sq, root_idx, /*is_item=*/false});
+  const BBox2D& root_bbox = tree_->nodes()[root_idx].bbox;
+  if (clip_bbox_.has_value() && !BBoxOverlaps(root_bbox, *clip_bbox_)) {
+    return;
+  }
+
+  const double root_dist = ComputeKnnBoxDist(metric_, query_bbox_, root_bbox);
+  heap_.push(HeapEntry{root_dist, root_idx, /*is_item=*/false});
 }
 
 bool StrTreeKnnCursor::Next(uint64_t* out_payload_id,
-                            double* out_min_dist_sq,
+                            double* out_min_dist,
                             uint64_t* nodes_visited) {
   if (heap_.empty() || tree_ == nullptr) {
     return false;
@@ -417,8 +442,8 @@ bool StrTreeKnnCursor::Next(uint64_t* out_payload_id,
       if (out_payload_id != nullptr) {
         *out_payload_id = items[top.idx].payload_id;
       }
-      if (out_min_dist_sq != nullptr) {
-        *out_min_dist_sq = top.min_dist_sq;
+      if (out_min_dist != nullptr) {
+        *out_min_dist = top.min_dist;
       }
       return true;
     }
@@ -431,27 +456,32 @@ bool StrTreeKnnCursor::Next(uint64_t* out_payload_id,
     const uint32_t begin = node.child_offset;
     const uint32_t end = begin + node.child_count();
 
+    auto push_children = [&](const auto& children, bool is_item) {
+      for (uint32_t i = begin; i < end; ++i) {
+        const BBox2D& child_bbox = children[i].bbox;
+        if (clip_bbox_.has_value() && !BBoxOverlaps(child_bbox, *clip_bbox_)) {
+          continue;
+        }
+        const double dist = ComputeKnnBoxDist(metric_, query_bbox_, child_bbox);
+        heap_.push(HeapEntry{dist, i, is_item});
+      }
+    };
+
     if (node.is_leaf()) {
-      for (uint32_t i = begin; i < end; ++i) {
-        const double dist_sq = BBoxMinDistSq(query_bbox_, items[i].bbox);
-        heap_.push(HeapEntry{dist_sq, i, /*is_item=*/true});
-      }
+      push_children(items, /*is_item=*/true);
     } else {
-      for (uint32_t i = begin; i < end; ++i) {
-        const double dist_sq = BBoxMinDistSq(query_bbox_, nodes[i].bbox);
-        heap_.push(HeapEntry{dist_sq, i, /*is_item=*/false});
-      }
+      push_children(nodes, /*is_item=*/false);
     }
   }
   return false;
 }
 
-bool StrTreeKnnCursor::PeekMinDistSq(double* out_min_dist_sq) const noexcept {
+bool StrTreeKnnCursor::PeekMinDist(double* out_min_dist) const noexcept {
   if (heap_.empty()) {
     return false;
   }
-  if (out_min_dist_sq != nullptr) {
-    *out_min_dist_sq = heap_.top().min_dist_sq;
+  if (out_min_dist != nullptr) {
+    *out_min_dist = heap_.top().min_dist;
   }
   return true;
 }
