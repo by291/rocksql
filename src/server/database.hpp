@@ -46,6 +46,7 @@ class ResourceScheduler;
 class RocksEngine;
 class RootMemoryPool;
 class SidecarCoordinator;
+class SpatialIndexManager;
 class StorageAccess;
 class Session;
 class TextIndexManager;
@@ -167,10 +168,12 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
   [[nodiscard]] GraphIndexManager* graph_index_manager() const noexcept;
+  [[nodiscard]] SpatialIndexManager* spatial_index_manager() const noexcept;
   [[nodiscard]] Status FlushColumnarReplicas();
   [[nodiscard]] Status FlushVectorIndexes();
   [[nodiscard]] Status FlushTextIndexes();
   [[nodiscard]] Status FlushGraphIndexes();
+  [[nodiscard]] Status FlushSpatialIndexes();
   [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
     return memory_pool_.get();
   }

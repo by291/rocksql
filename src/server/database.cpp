@@ -25,6 +25,7 @@
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 #include "server/sidecar_coordinator.hpp"
+#include "spatial_index/spatial_index_manager.hpp"
 #include "storage/rocks_engine.hpp"
 #include "text_index/text_index_manager.hpp"
 #include "txn/change_stream.hpp"
@@ -81,6 +82,10 @@ TextIndexManager* Database::text_index_manager() const noexcept {
 
 GraphIndexManager* Database::graph_index_manager() const noexcept {
   return (sidecars_ != nullptr) ? sidecars_->graph_index_manager() : nullptr;
+}
+
+SpatialIndexManager* Database::spatial_index_manager() const noexcept {
+  return (sidecars_ != nullptr) ? sidecars_->spatial_index_manager() : nullptr;
 }
 
 CooperativeScheduler* Database::scheduler() const noexcept {
@@ -799,7 +804,9 @@ std::vector<GraphIndexTelemetryRow> Database::GetGraphIndexStats() const {
 }
 
 std::vector<SpatialIndexTelemetryRow> Database::GetSpatialIndexStats() const {
-  return {};
+  SpatialIndexManager* mgr = spatial_index_manager();
+  return (mgr != nullptr) ? mgr->GetTelemetryRows()
+                          : std::vector<SpatialIndexTelemetryRow>{};
 }
 
 NotifyStatsSnapshot Database::GetNotifyStats() const {
@@ -932,6 +939,12 @@ Status Database::FlushTextIndexes() {
 Status Database::FlushGraphIndexes() {
   return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::GRAPH_INDEX)
                                 : Status::Ok();
+}
+
+Status Database::FlushSpatialIndexes() {
+  return (sidecars_ != nullptr)
+             ? sidecars_->FlushKind(SidecarKind::SPATIAL_INDEX)
+             : Status::Ok();
 }
 
 Result<GcStats> Database::RunVacuum() {

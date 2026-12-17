@@ -382,6 +382,7 @@ add_library(rocksql_execution STATIC
   # spatial_index
   src/spatial_index/spatial_delta_store.cpp
   src/spatial_index/spatial_index.cpp
+  src/spatial_index/spatial_index_manager.cpp
   src/spatial_index/spatial_segment.cpp
   # execution
   src/execution/graph_query_adapter.cpp

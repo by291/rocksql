@@ -238,6 +238,11 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.graph_index_manager == nullptr && db_ != nullptr) {
     effective_ctx.services.graph_index_manager = db_->graph_index_manager();
   }
+  if (effective_ctx.services.spatial_index_manager == nullptr &&
+      db_ != nullptr) {
+    effective_ctx.services.spatial_index_manager =
+        db_->spatial_index_manager();
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
   }
