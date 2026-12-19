@@ -22,7 +22,9 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/index_enums.hpp"
 #include "common/obs/logging.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
 #include "optimizer/cbo/cost_model.hpp"
@@ -99,6 +101,157 @@ ankerl::unordered_dense::set<ColumnBinding> CollectVisibleBindings(
     m &= (m - 1);
   }
   return out;
+}
+
+// Unwraps identity or unconstrained widening `GEOMETRY -> GEOMETRY` casts.
+[[nodiscard]] const BoundExpr* StripIdentityGeometryCastForPricing(
+    const BoundExpr* expr) noexcept {
+  while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.arg != nullptr && cast.arg->return_type.id == TypeId::GEOMETRY &&
+        cast.return_type.id == TypeId::GEOMETRY &&
+        (cast.return_type == cast.arg->return_type ||
+         (cast.return_type.GeomSubtype() == GeometrySubtype::ANY &&
+          cast.return_type.GeomSrid() == 0))) {
+      expr = cast.arg.get();
+    } else {
+      break;
+    }
+  }
+  return expr;
+}
+
+[[nodiscard]] bool BindingsAreSubsetOfLeaves(const BoundExpr* expr,
+                                             const JoinHypergraph& hg,
+                                             NodeSet allowed_leaves,
+                                             bool* out_non_empty) {
+  ankerl::unordered_dense::set<ColumnBinding> refs;
+  CollectReferencedBindings(expr, &refs);
+  *out_non_empty = !refs.empty();
+  for (const ColumnBinding& b : refs) {
+    const auto it = hg.binding_to_leaf.find(b);
+    if (it == hg.binding_to_leaf.end() ||
+        (allowed_leaves & SingleBit(it->second)) == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct PricingSpatialJoinSpec {
+  bool allow_left_build = true;
+  bool allow_right_build = true;
+  bool arg0_is_left = true;
+  SpatialPredKind fwd_kind = SpatialPredKind::INTERSECTS;
+  SpatialPredKind rev_kind = SpatialPredKind::INTERSECTS;
+  double est_sel = 1.0;
+};
+
+[[nodiscard]] std::optional<PricingSpatialJoinSpec>
+TryExtractPricingSpatialJoinSpec(
+    JoinType join_type, const std::vector<std::unique_ptr<BoundExpr>>& conds,
+    const JoinHypergraph& hg, NodeSet left_vis, NodeSet right_vis,
+    const LogicalColumnStatMap& combined_stats, SelectivityConfig sel_cfg) {
+  if (join_type != JoinType::INNER && join_type != JoinType::LEFT &&
+      join_type != JoinType::RIGHT && join_type != JoinType::FULL &&
+      join_type != JoinType::SEMI && join_type != JoinType::ANTI) {
+    return std::nullopt;
+  }
+
+  const bool right_build_pinned =
+      (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+  std::optional<PricingSpatialJoinSpec> best;
+
+  for (const auto& pred_uptr : conds) {
+    const BoundExpr* pred = pred_uptr.get();
+    if (pred == nullptr || pred->kind != BoundExprKind::SCALAR_FUNC) {
+      continue;
+    }
+    const auto& sf = static_cast<const BoundScalarFuncExpr&>(*pred);
+    if (sf.func == nullptr ||
+        sf.func->volatility == FunctionVolatility::VOLATILE) {
+      continue;
+    }
+    const SpatialPredSpec* spec =
+        LookupSpatialPredSpec(sf.func->name, sf.args.size());
+    if (spec == nullptr || sf.args.size() != spec->arity) {
+      continue;
+    }
+
+    const BoundExpr* arg0 = StripIdentityGeometryCastForPricing(sf.args[0].get());
+    const BoundExpr* arg1 = StripIdentityGeometryCastForPricing(sf.args[1].get());
+    if (arg0 == nullptr || arg1 == nullptr ||
+        arg0->return_type.id != TypeId::GEOMETRY ||
+        arg1->return_type.id != TypeId::GEOMETRY ||
+        ExprHasVolatileOrSubquery(arg0) || ExprHasVolatileOrSubquery(arg1)) {
+      continue;
+    }
+
+    bool a0_non_empty = false;
+    bool a1_non_empty = false;
+    const bool a0_left =
+        BindingsAreSubsetOfLeaves(arg0, hg, left_vis, &a0_non_empty) &&
+        a0_non_empty;
+    const bool a0_right =
+        !a0_left &&
+        BindingsAreSubsetOfLeaves(arg0, hg, right_vis, &a0_non_empty) &&
+        a0_non_empty;
+    const bool a1_left =
+        BindingsAreSubsetOfLeaves(arg1, hg, left_vis, &a1_non_empty) &&
+        a1_non_empty;
+    const bool a1_right =
+        !a1_left &&
+        BindingsAreSubsetOfLeaves(arg1, hg, right_vis, &a1_non_empty) &&
+        a1_non_empty;
+    if (!((a0_left && a1_right) || (a0_right && a1_left))) {
+      continue;
+    }
+
+    bool allow_left_build = !right_build_pinned;
+    bool allow_right_build = true;
+    if (spec->arity == 3u) {
+      const BoundExpr* arg2 = sf.args[2].get();
+      if (arg2 == nullptr || ExprHasVolatileOrSubquery(arg2)) {
+        continue;
+      }
+      bool r_non_empty = false;
+      const bool r_left =
+          BindingsAreSubsetOfLeaves(arg2, hg, left_vis, &r_non_empty);
+      if (!r_non_empty) {
+        // Constant/parameter radius: either legal orientation works.
+      } else if (r_left) {
+        allow_left_build = false;
+        allow_right_build = true;
+      } else if (BindingsAreSubsetOfLeaves(arg2, hg, right_vis, &r_non_empty)) {
+        if (right_build_pinned) {
+          continue;
+        }
+        allow_left_build = true;
+        allow_right_build = false;
+      } else {
+        continue;
+      }
+    }
+
+    if (!allow_left_build && !allow_right_build) {
+      continue;
+    }
+
+    const double est_sel =
+        CostModel::EstimateLogicalSelectivity(pred, combined_stats, sel_cfg);
+    PricingSpatialJoinSpec cand{allow_left_build, allow_right_build, a0_left,
+                                spec->fwd_kind,   spec->rev_kind,    est_sel};
+    const bool better =
+        !best.has_value() || cand.est_sel + 1e-12 < best->est_sel ||
+        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
+         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
+         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
+    if (better) {
+      best = cand;
+    }
+  }
+
+  return best;
 }
 
 // Extracts same-type non-volatile `MergeJoin` equi-join key pairs
@@ -805,16 +958,25 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
     rf_cond_exprs = CloneExprList(cond_exprs);
   }
 
-  auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
   const LogicalColumnStatMap combined_stats =
       CollectVisibleStats(hg, left_vis | right_vis);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
+  std::optional<PricingSpatialJoinSpec> spatial_spec;
+  if (!any_equi && ctx.config.toggles.enable_spatial_join &&
+      split.join_type != JoinType::CROSS) {
+    spatial_spec = TryExtractPricingSpatialJoinSpec(
+        split.join_type, cond_exprs, hg, left_vis, right_vis, combined_stats,
+        sel_cfg);
+  }
+
+  auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
   const bool unsafe_cond =
       CostModel::ExprHasUnsafeParallel(combined_cond.get());
 
   const CostEstimate card_probe = CostModel::EstimateLogicalJoinStep(
       split.join_type, pool[l_best_idx].est, pool[r_best_idx].est,
       combined_cond.get(), combined_stats, /*is_hash_join=*/true,
-      ctx.config.cost, SelectivityConfigFrom(ctx));
+      ctx.config.cost, sel_cfg);
   const double out_rows = card_probe.rows;
 
   auto make_base_entry = [&](size_t li, size_t ri,
@@ -969,6 +1131,71 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
     nlj.est = nlj_est;
     nlj.parallel_eligible = false;
     InsertParetoPlan(std::move(nlj));
+
+    // When `enable_spatial_join` is on and a pure non-equi split carries an
+    // extractable spatial predicate, price `EstimateSpatialJoinCost` across
+    // legal Build/Probe orientations alongside `NLJ` and keep the minimum cost.
+    if (spatial_spec.has_value()) {
+      const bool default_first_left = (l_best.est.rows <= r_best.est.rows);
+      CostEstimate best_sj_est{};
+      best_sj_est.cost = std::numeric_limits<double>::infinity();
+      bool best_sj_build_left = false;
+      bool best_sj_spilled = false;
+      bool best_sj_build_outer = false;
+      bool best_sj_probe_par = false;
+
+      for (bool cand_build_left : {default_first_left, !default_first_left}) {
+        if (cand_build_left && !spatial_spec->allow_left_build) {
+          continue;
+        }
+        if (!cand_build_left && !spatial_spec->allow_right_build) {
+          continue;
+        }
+        const CostEstimate& b_est = cand_build_left ? l_best.est : r_best.est;
+        const CostEstimate& p_est = cand_build_left ? r_best.est : l_best.est;
+        const double b_w = cand_build_left ? l_best.row_width_bytes
+                                           : r_best.row_width_bytes;
+        const double p_w = cand_build_left ? r_best.row_width_bytes
+                                           : l_best.row_width_bytes;
+        const bool build_outer =
+            (split.join_type == JoinType::FULL) ||
+            (split.join_type == JoinType::LEFT && cand_build_left) ||
+            (split.join_type == JoinType::RIGHT && !cand_build_left);
+        const bool probe_par_cand =
+            !unsafe_cond && (cand_build_left ? r_best.parallel_eligible
+                                             : l_best.parallel_eligible);
+        const SpatialPredKind pred_kind =
+            spatial_spec->arg0_is_left
+                ? (cand_build_left ? spatial_spec->fwd_kind
+                                   : spatial_spec->rev_kind)
+                : (cand_build_left ? spatial_spec->rev_kind
+                                   : spatial_spec->fwd_kind);
+        bool cand_spilled = false;
+        const CostEstimate cand_est = CostModel::EstimateSpatialJoinCost(
+            build_outer, pred_kind, b_est, p_est, out_rows, ctx.config.cost,
+            b_w, p_w, ctx.config.work_mem_bytes,
+            ctx.config.max_parallel_workers, probe_par_cand, &cand_spilled);
+        if (cand_est.cost < best_sj_est.cost) {
+          best_sj_est = cand_est;
+          best_sj_build_left = cand_build_left;
+          best_sj_spilled = cand_spilled;
+          best_sj_build_outer = build_outer;
+          best_sj_probe_par = probe_par_cand;
+        }
+      }
+
+      if (best_sj_est.cost < nlj_est.cost) {
+        DpPlanEntry sj =
+            make_base_entry(l_best_idx, r_best_idx, DpJoinAlgo::NESTED_LOOP);
+        sj.est = best_sj_est;
+        if (IsInnerOrCrossJoin(split.join_type)) {
+          sj.flip_children = !best_sj_build_left;
+        }
+        sj.parallel_eligible = !unsafe_cond && !best_sj_spilled &&
+                               !best_sj_build_outer && best_sj_probe_par;
+        InsertParetoPlan(std::move(sj));
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

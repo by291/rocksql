@@ -595,6 +595,32 @@ TEST(SpatialPlanExplainTest, SpatialJoinExplainAndTelemetryFormatting) {
                              "refine_rejected=90 prepared_hits=42)"),
             std::string::npos)
       << analyze_out;
+
+  // 4. Flipped orientation (`output_build_first == false`): `residual` MUST
+  //    resolve slots against logical `left || right` (`probe || build`).
+  auto flipped_residual = std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                              "pid"),
+      std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                              "id"));
+  PhysicalSpatialJoinNode flipped_node(
+      JoinType::RIGHT, SpatialPredKind::CONTAINS,
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "b_geom"),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "a_geom"),
+      /*probe_radius=*/nullptr, std::move(flipped_residual),
+      /*output_build_first=*/false, joined_schema, make_child(probe_schema),
+      make_child(build_schema));
+  const std::string flipped_explain = FormatExplainTree(flipped_node);
+  EXPECT_NE(flipped_explain.find("SpatialJoin [RIGHT]"), std::string::npos)
+      << flipped_explain;
+  EXPECT_NE(flipped_explain.find("ST_Contains(b_geom, a_geom)"),
+            std::string::npos)
+      << flipped_explain;
+  EXPECT_NE(flipped_explain.find("residual=pid > id"), std::string::npos)
+      << flipped_explain;
 }
 
 }  // namespace

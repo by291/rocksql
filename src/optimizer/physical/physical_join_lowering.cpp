@@ -24,6 +24,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/base/index_enums.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -403,6 +404,335 @@ Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
       std::move(probe_child));
   AnnotateNodeCost(rj_node.get(), lctx, LookupLogicalProps(join, lctx));
   return rj_node;
+}
+
+// -----------------------------------------------------------------------------
+// SpatialJoin Extraction, Orientation Pricing & Materialization Helpers
+// -----------------------------------------------------------------------------
+
+// Unwraps identity or unconstrained widening `GEOMETRY -> GEOMETRY` casts
+// while preserving narrowing typmod casts that enforce runtime checks.
+[[nodiscard]] const BoundExpr* StripIdentityGeometryCast(
+    const BoundExpr* expr) noexcept {
+  while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.arg != nullptr && cast.arg->return_type.id == TypeId::GEOMETRY &&
+        cast.return_type.id == TypeId::GEOMETRY &&
+        (cast.return_type == cast.arg->return_type ||
+         (cast.return_type.GeomSubtype() == GeometrySubtype::ANY &&
+          cast.return_type.GeomSrid() == 0))) {
+      expr = cast.arg.get();
+    } else {
+      break;
+    }
+  }
+  return expr;
+}
+
+[[nodiscard]] double SpatialJoinRefineMult(SpatialPredKind kind) noexcept {
+  if (kind == SpatialPredKind::BBOX_OVERLAPS) {
+    return 1.5;
+  }
+  if (kind == SpatialPredKind::DWITHIN_SPHERE) {
+    return 10.0;
+  }
+  return 6.0;
+}
+
+// Extracted logical SpatialJoin specification prior to physical lowering.
+struct ExtractedSpatialSpec {
+  bool allow_left_build = true;
+  bool allow_right_build = true;
+  bool arg0_is_left = true;
+  SpatialPredKind fwd_kind = SpatialPredKind::INTERSECTS;
+  SpatialPredKind rev_kind = SpatialPredKind::INTERSECTS;
+  std::unique_ptr<BoundExpr> left_geom_expr;
+  std::unique_ptr<BoundExpr> right_geom_expr;
+  std::unique_ptr<BoundExpr> radius_expr;  // CONST, LEFT_ONLY, or RIGHT_ONLY
+  std::vector<std::unique_ptr<BoundExpr>> remaining_residual;
+};
+
+// Scans `conjuncts` for the highest-priority extractable spatial join
+// predicate across all 12 spatial predicates, enforcing:
+//   - strict opposite-side column references on `arg0`/`arg1`
+//   - volatility and subquery freedom on `arg0`/`arg1`/`arg2`
+//   - single-side or constant `arg2` radius for `DWITHIN`/`DWITHIN_SPHERE`,
+//     rejecting `RIGHT_ONLY` radius on right-build-pinned `SEMI`/`ANTI`.
+// Keeps every non-extracted conjunct (equi-keys, additional spatial checks,
+// non-spatial filters) intact in `remaining_residual`.
+std::optional<ExtractedSpatialSpec> TryExtractSpatialJoinSpec(
+    JoinType join_type, const SlotMap& left_slots, const SlotMap& right_slots,
+    const std::vector<const BoundExpr*>& conjuncts,
+    const LogicalColumnStatMap& combined_stat_map, SelectivityConfig sel_cfg) {
+  if (join_type != JoinType::INNER && join_type != JoinType::LEFT &&
+      join_type != JoinType::RIGHT && join_type != JoinType::FULL &&
+      join_type != JoinType::SEMI && join_type != JoinType::ANTI) {
+    return std::nullopt;
+  }
+
+  const bool right_build_pinned =
+      (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+
+  struct SpatialCandidate {
+    size_t conjunct_idx = 0;
+    bool allow_left_build = true;
+    bool allow_right_build = true;
+    bool arg0_is_left = true;
+    SpatialPredKind fwd_kind = SpatialPredKind::INTERSECTS;
+    SpatialPredKind rev_kind = SpatialPredKind::INTERSECTS;
+    const BoundExpr* left_geom = nullptr;
+    const BoundExpr* right_geom = nullptr;
+    const BoundExpr* radius_expr = nullptr;
+    double est_sel = 1.0;
+  };
+  std::optional<SpatialCandidate> best;
+
+  for (size_t i = 0; i < conjuncts.size(); ++i) {
+    const BoundExpr* c = conjuncts[i];
+    if (c == nullptr || c->kind != BoundExprKind::SCALAR_FUNC) {
+      continue;
+    }
+    const auto& sf = static_cast<const BoundScalarFuncExpr&>(*c);
+    if (sf.func == nullptr ||
+        sf.func->volatility == FunctionVolatility::VOLATILE) {
+      continue;
+    }
+    const SpatialPredSpec* spec =
+        LookupSpatialPredSpec(sf.func->name, sf.args.size());
+    if (spec == nullptr || sf.args.size() != spec->arity) {
+      continue;
+    }
+
+    const BoundExpr* arg0 = StripIdentityGeometryCast(sf.args[0].get());
+    const BoundExpr* arg1 = StripIdentityGeometryCast(sf.args[1].get());
+    if (arg0 == nullptr || arg1 == nullptr ||
+        arg0->return_type.id != TypeId::GEOMETRY ||
+        arg1->return_type.id != TypeId::GEOMETRY ||
+        ExprHasVolatileOrSubquery(arg0) || ExprHasVolatileOrSubquery(arg1)) {
+      continue;
+    }
+
+    const bool a0_left = ExprUsesOnlyBindings(arg0, left_slots);
+    const bool a0_right = !a0_left && ExprUsesOnlyBindings(arg0, right_slots);
+    const bool a1_left = ExprUsesOnlyBindings(arg1, left_slots);
+    const bool a1_right = !a1_left && ExprUsesOnlyBindings(arg1, right_slots);
+    if (!((a0_left && a1_right) || (a0_right && a1_left))) {
+      continue;
+    }
+
+    bool allow_left_build = !right_build_pinned;
+    bool allow_right_build = true;
+    const BoundExpr* radius_expr = nullptr;
+    if (spec->arity == 3u) {
+      radius_expr = sf.args[2].get();
+      if (radius_expr == nullptr || ExprHasVolatileOrSubquery(radius_expr)) {
+        continue;
+      }
+      ankerl::unordered_dense::set<ColumnBinding> radius_refs;
+      CollectReferencedBindings(radius_expr, &radius_refs);
+      if (radius_refs.empty()) {
+        // Constant or parameter radius: either legal orientation works.
+      } else if (ExprUsesOnlyBindings(radius_expr, left_slots)) {
+        // Left-only radius pins left as Probe (right as Build).
+        allow_left_build = false;
+        allow_right_build = true;
+      } else if (ExprUsesOnlyBindings(radius_expr, right_slots)) {
+        // Right-only radius pins right as Probe (left as Build); incompatible
+        // with right-build-pinned `SEMI` / `ANTI`.
+        if (right_build_pinned) {
+          continue;
+        }
+        allow_left_build = true;
+        allow_right_build = false;
+      } else {
+        continue;
+      }
+    }
+
+    if (!allow_left_build && !allow_right_build) {
+      continue;
+    }
+
+    const double est_sel =
+        CostModel::EstimateLogicalSelectivity(c, combined_stat_map, sel_cfg);
+    SpatialCandidate cand{
+        i,
+        allow_left_build,
+        allow_right_build,
+        a0_left,
+        spec->fwd_kind,
+        spec->rev_kind,
+        a0_left ? arg0 : arg1,
+        a0_left ? arg1 : arg0,
+        radius_expr,
+        est_sel,
+    };
+    const bool better =
+        !best.has_value() || cand.est_sel + 1e-12 < best->est_sel ||
+        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
+         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
+         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
+    if (better) {
+      best = cand;
+    }
+  }
+
+  if (!best.has_value()) {
+    return std::nullopt;
+  }
+
+  ExtractedSpatialSpec out;
+  out.allow_left_build = best->allow_left_build;
+  out.allow_right_build = best->allow_right_build;
+  out.arg0_is_left = best->arg0_is_left;
+  out.fwd_kind = best->fwd_kind;
+  out.rev_kind = best->rev_kind;
+  out.left_geom_expr = best->left_geom->Clone();
+  out.right_geom_expr = best->right_geom->Clone();
+  if (best->radius_expr != nullptr) {
+    out.radius_expr = best->radius_expr->Clone();
+  }
+  out.remaining_residual.reserve(conjuncts.size());
+  for (size_t i = 0; i < conjuncts.size(); ++i) {
+    if (i == best->conjunct_idx || conjuncts[i] == nullptr) {
+      continue;
+    }
+    out.remaining_residual.push_back(conjuncts[i]->Clone());
+  }
+  return out;
+}
+
+struct SpatialCandidateEval {
+  ExtractedSpatialSpec spec;
+  bool build_is_left = false;
+  SpatialPredKind pred_kind = SpatialPredKind::INTERSECTS;
+  double eff_cost = std::numeric_limits<double>::infinity();
+};
+
+template <typename EffectiveCostFn>
+SpatialCandidateEval EvaluateSpatialJoinOrientations(
+    JoinType join_type, ExtractedSpatialSpec spec,
+    const CostEstimate& l_base_est, const CostEstimate& r_base_est,
+    double out_rows, double left_row_width, double right_row_width,
+    bool left_par_eligible, bool right_par_eligible,
+    const CostParameters& cost_params, const OptimizerConfig& opt_cfg,
+    double base_seqscan_penalty, const EffectiveCostFn& effective_join_cost) {
+  const bool default_first_left = (l_base_est.rows <= r_base_est.rows);
+  SpatialCandidateEval eval;
+  eval.spec = std::move(spec);
+
+  for (bool cand_build_left : {default_first_left, !default_first_left}) {
+    if (cand_build_left && !eval.spec.allow_left_build) {
+      continue;
+    }
+    if (!cand_build_left && !eval.spec.allow_right_build) {
+      continue;
+    }
+    const CostEstimate& b_est = cand_build_left ? l_base_est : r_base_est;
+    const CostEstimate& p_est = cand_build_left ? r_base_est : l_base_est;
+    const double b_w = cand_build_left ? left_row_width : right_row_width;
+    const double p_w = cand_build_left ? right_row_width : left_row_width;
+    const bool build_outer =
+        (join_type == JoinType::FULL) ||
+        (join_type == JoinType::LEFT && cand_build_left) ||
+        (join_type == JoinType::RIGHT && !cand_build_left);
+    const bool probe_par_cand =
+        cand_build_left ? right_par_eligible : left_par_eligible;
+    const SpatialPredKind cand_kind =
+        eval.spec.arg0_is_left
+            ? (cand_build_left ? eval.spec.fwd_kind : eval.spec.rev_kind)
+            : (cand_build_left ? eval.spec.rev_kind : eval.spec.fwd_kind);
+
+    bool cand_spilled = false;
+    const CostEstimate cand_est = CostModel::EstimateSpatialJoinCost(
+        build_outer, cand_kind, b_est, p_est, out_rows, cost_params, b_w, p_w,
+        opt_cfg.work_mem_bytes, opt_cfg.max_parallel_workers, probe_par_cand,
+        &cand_spilled);
+    const bool cand_probe_par =
+        !build_outer && !cand_spilled && probe_par_cand;
+    const double cand_eff =
+        effective_join_cost(cand_est, /*satisfies=*/false, cand_probe_par) +
+        base_seqscan_penalty;
+    if (cand_eff < eval.eff_cost) {
+      eval.eff_cost = cand_eff;
+      eval.build_is_left = cand_build_left;
+      eval.pred_kind = cand_kind;
+    }
+  }
+  return eval;
+}
+
+// Materializes a `PhysicalSpatialJoinNode`, applying `FlipOuterJoinType` when
+// logical right is placed on `children[0]` (`output_build_first == false`)
+// and keeping `residual_condition` oriented to logical `left || right`.
+Result<std::unique_ptr<PhysicalSpatialJoinNode>> BuildPhysicalSpatialJoinNode(
+    const LogicalJoin& join, SpatialCandidateEval eval,
+    const SlotMap& left_slots, const SlotMap& right_slots,
+    const SlotMap& combined_slots, std::unique_ptr<PhysicalPlanNode> left_phys,
+    std::unique_ptr<PhysicalPlanNode> right_phys, const LowerContext& lctx) {
+  const bool is_right_build_pinned =
+      (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
+  const bool build_is_left = is_right_build_pinned ? false : eval.build_is_left;
+
+  const SlotMap& build_slots = build_is_left ? left_slots : right_slots;
+  const SlotMap& probe_slots = build_is_left ? right_slots : left_slots;
+
+  auto build_geom_res = LowerBoundExprToPhysical(
+      build_is_left ? eval.spec.left_geom_expr.get()
+                    : eval.spec.right_geom_expr.get(),
+      build_slots, lctx);
+  if (!build_geom_res.ok()) {
+    return build_geom_res.status();
+  }
+  auto probe_geom_res = LowerBoundExprToPhysical(
+      build_is_left ? eval.spec.right_geom_expr.get()
+                    : eval.spec.left_geom_expr.get(),
+      probe_slots, lctx);
+  if (!probe_geom_res.ok()) {
+    return probe_geom_res.status();
+  }
+
+  std::unique_ptr<PhysicalExpr> probe_radius_phys;
+  if (eval.spec.radius_expr != nullptr) {
+    auto radius_res = LowerBoundExprToPhysical(eval.spec.radius_expr.get(),
+                                               probe_slots, lctx);
+    if (!radius_res.ok()) {
+      return radius_res.status();
+    }
+    probe_radius_phys = std::move(radius_res).value();
+  }
+
+  auto residual_res = LowerBoundExprListToPhysical(
+      eval.spec.remaining_residual, combined_slots, lctx);
+  if (!residual_res.ok()) {
+    return residual_res.status();
+  }
+
+  JoinType phys_jt = join.join_type;
+  bool output_build_first = true;
+  std::unique_ptr<PhysicalPlanNode> build_child;
+  std::unique_ptr<PhysicalPlanNode> probe_child;
+
+  if (build_is_left) {
+    build_child = std::move(left_phys);
+    probe_child = std::move(right_phys);
+    output_build_first = true;
+  } else {
+    build_child = std::move(right_phys);
+    probe_child = std::move(left_phys);
+    phys_jt = is_right_build_pinned ? join.join_type
+                                    : FlipOuterJoinType(join.join_type);
+    output_build_first = false;
+  }
+
+  auto sj_node = std::make_unique<PhysicalSpatialJoinNode>(
+      phys_jt, eval.pred_kind, std::move(build_geom_res).value(),
+      std::move(probe_geom_res).value(), std::move(probe_radius_phys),
+      CombinePhysicalAndConjuncts(std::move(residual_res).value()),
+      output_build_first, join.schema, std::move(build_child),
+      std::move(probe_child));
+  AnnotateNodeCost(sj_node.get(), lctx, LookupLogicalProps(join, lctx));
+  return sj_node;
 }
 
 // -----------------------------------------------------------------------------
@@ -962,10 +1292,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
                            : std::nullopt;
 
   if (logical_left_keys.empty()) {
-    // Pure non-equi / cross joins: compete `PhysicalRangeJoinNode` (`INTERVAL`
-    // or `SINGLE_INEQ`), `PhysicalIndexNestedLoopJoinNode` (range-predicate
-    // index probe), and `PhysicalNestedLoopJoinNode` strictly on effective
-    // cost without moving children until the winner is chosen.
+    // Pure non-equi / cross joins: compete 4-way `{NLJ, RANGE, SPATIAL, INLJ}`
+    // strictly on effective cost without moving children until the winner is
+    // chosen.
     CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
         join.join_type, l_base_est, r_base_est, join.condition.get(),
         combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg);
@@ -980,6 +1309,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
     std::optional<ExtractedRangeSpec> non_equi_range_spec;
     double non_equi_range_eff_cost = std::numeric_limits<double>::infinity();
+    std::optional<SpatialCandidateEval> non_equi_spatial_eval;
     if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
       std::vector<const BoundExpr*> all_conjuncts;
       CollectAndConjunctViews(join.condition.get(), &all_conjuncts);
@@ -1016,6 +1346,20 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
             effective_join_cost(rj_est, /*satisfies=*/false, rj_probe_par) +
             base_seqscan_penalty;
       }
+
+      if (toggles.enable_spatial_join) {
+        if (auto sp_spec = TryExtractSpatialJoinSpec(
+                join.join_type, left_slots, right_slots, all_conjuncts,
+                combined_stat_map, sel_cfg);
+            sp_spec.has_value()) {
+          const double sj_out_rows = join_override_rows.value_or(nlj_est.rows);
+          non_equi_spatial_eval = EvaluateSpatialJoinOrientations(
+              join.join_type, std::move(*sp_spec), l_base_est, r_base_est,
+              sj_out_rows, left_row_width, right_row_width, left_par_eligible,
+              right_par_eligible, cost_params, lctx.opt_ctx.config,
+              base_seqscan_penalty, effective_join_cost);
+        }
+      }
     }
 
     auto non_equi_inlj_res = EvaluateBestInljForJoin(
@@ -1029,13 +1373,18 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     std::optional<InljCandidateState> non_equi_inlj =
         std::move(non_equi_inlj_res).value();
 
-    enum class NonEquiWinner { NLJ, RANGE, INLJ };
+    enum class NonEquiWinner { NLJ, RANGE, SPATIAL, INLJ };
     NonEquiWinner ne_winner = NonEquiWinner::NLJ;
     double ne_best_cost = nlj_eff_cost;
     if (non_equi_range_spec.has_value() &&
         non_equi_range_eff_cost <= ne_best_cost) {
       ne_best_cost = non_equi_range_eff_cost;
       ne_winner = NonEquiWinner::RANGE;
+    }
+    if (non_equi_spatial_eval.has_value() &&
+        non_equi_spatial_eval->eff_cost < ne_best_cost) {
+      ne_best_cost = non_equi_spatial_eval->eff_cost;
+      ne_winner = NonEquiWinner::SPATIAL;
     }
     if (non_equi_inlj.has_value() && non_equi_inlj->eff_cost < ne_best_cost) {
       ne_winner = NonEquiWinner::INLJ;
@@ -1045,6 +1394,17 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       return MaterializeInljWinner(join, std::move(*non_equi_inlj),
                                    required_order, left_slots, right_slots,
                                    left_base, right_base, lctx);
+    }
+
+    if (ne_winner == NonEquiWinner::SPATIAL) {
+      auto sj_res = BuildPhysicalSpatialJoinNode(
+          join, std::move(*non_equi_spatial_eval), left_slots, right_slots,
+          combined_slots, std::move(left_base.node), std::move(right_base.node),
+          lctx);
+      if (!sj_res.ok()) {
+        return sj_res.status();
+      }
+      return LoweredPlan{std::move(sj_res).value(), PhysicalProperties{}};
     }
 
     if (ne_winner == NonEquiWinner::RANGE) {
@@ -1517,30 +1877,24 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   }
 
   // ---------------------------------------------------------------------------
-  // Candidate 4: Evaluate Equi + Band `PhysicalRangeJoinNode`
+  // Candidate 4: Evaluate Equi + Band `PhysicalRangeJoinNode` & Equi + Spatial
+  // `PhysicalSpatialJoinNode`
   // ---------------------------------------------------------------------------
-  // Eligible when there is at least one non-null-safe equi-key AND at least one
-  // band/inequality predicate in `logical_residual`. Wins over `HashJoin` when
-  // low-NDV equi buckets force `HashJoin` to evaluate the band residual across
-  // large colliding chains (`O(N * M / ndv)` vs RangeJoin's `O((N+M) log M)`).
+  // Eligible when equi-keys coexist with a band/inequality or spatial residual.
+  // Wins over `HashJoin`/`MergeJoin` when low-NDV equi buckets force scanning
+  // wide colliding chains (`O(N * M / ndv)` vs `O((N + M) log M)`).
   std::optional<ExtractedRangeSpec> equi_band_spec;
   double range_eff_cost = std::numeric_limits<double>::infinity();
   double hash_band_collision_extra = 0.0;
+  std::optional<SpatialCandidateEval> equi_spatial_eval;
+  double hash_spatial_collision_extra = 0.0;
 
-  if (!has_null_safe_key && !logical_residual.empty()) {
-    std::vector<const BoundExpr*> residual_views;
-    residual_views.reserve(logical_residual.size());
-    for (const auto& e : logical_residual) {
-      residual_views.push_back(e.get());
-    }
-
-    equi_band_spec = TryExtractRangeJoinSpec(
-        join.join_type, left_slots, right_slots, residual_views,
-        left_base.node->estimated_rows, right_base.node->estimated_rows);
-
-    if (equi_band_spec.has_value()) {
-      // Estimate equi-only join selectivity so we know the expected build-side
-      // bucket chain length (`build_rows * equi_sel`) scanned by `HashJoin`.
+  if (!logical_residual.empty()) {
+    std::optional<double> cached_equi_sel;
+    auto compute_equi_sel = [&]() -> double {
+      if (cached_equi_sel.has_value()) {
+        return *cached_equi_sel;
+      }
       std::vector<std::unique_ptr<BoundExpr>> equi_only_conjs;
       equi_only_conjs.reserve(logical_left_keys.size());
       for (size_t i = 0; i < logical_left_keys.size(); ++i) {
@@ -1554,49 +1908,93 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
           combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
           &join_ctx);
       const double denom = std::max(1.0, l_base_est.rows * r_base_est.rows);
-      const double equi_sel = std::clamp(equi_only_est.rows / denom, 0.0, 1.0);
+      cached_equi_sel = std::clamp(equi_only_est.rows / denom, 0.0, 1.0);
+      return *cached_equi_sel;
+    };
 
-      const double hj_build_rows =
-          hash_build_is_left ? l_base_est.rows : r_base_est.rows;
-      const double hj_probe_rows =
-          hash_build_is_left ? r_base_est.rows : l_base_est.rows;
-      const double avg_bucket_chain = std::max(1.0, hj_build_rows * equi_sel);
-      if (avg_bucket_chain > 4.0) {
-        // Charge HashJoin for per-probe residual band scans across colliding
-        // bucket entries (`O(N * M / ndv)`).
-        hash_band_collision_extra =
-            hj_probe_rows * avg_bucket_chain * cost_params.nlj_pair_cost;
+    const double hj_build_rows =
+        hash_build_is_left ? l_base_est.rows : r_base_est.rows;
+    const double hj_probe_rows =
+        hash_build_is_left ? r_base_est.rows : l_base_est.rows;
+
+    if (!has_null_safe_key) {
+      std::vector<const BoundExpr*> residual_views;
+      residual_views.reserve(logical_residual.size());
+      for (const auto& e : logical_residual) {
+        residual_views.push_back(e.get());
       }
 
-      // Compute RangeJoin candidate effective cost via the unified
-      // `CostModel::EstimateRangeJoinCost` formula shared with
-      // `EstimatePhysicalNode(RANGE_JOIN)`.
-      const bool rj_build_left =
-          (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI)
-              ? false
-              : equi_band_spec->build_is_left;
-      const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
-      const CostEstimate& rj_p_est = rj_build_left ? r_base_est : l_base_est;
-      const double rj_b_w = rj_build_left ? left_row_width : right_row_width;
-      const double rj_p_w = rj_build_left ? right_row_width : left_row_width;
-      const bool rj_build_outer =
-          (join.join_type == JoinType::FULL) ||
-          (join.join_type == JoinType::LEFT && rj_build_left) ||
-          (join.join_type == JoinType::RIGHT && !rj_build_left);
-      const bool rj_probe_par_cand =
-          rj_build_left ? right_par_eligible : left_par_eligible;
-      bool rj_spilled = false;
-      const CostEstimate rj_est = CostModel::EstimateRangeJoinCost(
-          rj_build_outer, equi_band_spec->mode, rj_b_est, rj_p_est,
-          hash_est.rows, equi_sel, cost_params, rj_b_w, rj_p_w,
-          lctx.opt_ctx.config.work_mem_bytes,
-          lctx.opt_ctx.config.max_parallel_workers, rj_probe_par_cand,
-          &rj_spilled);
-      const bool rj_probe_par =
-          !rj_build_outer && !rj_spilled && rj_probe_par_cand;
-      range_eff_cost =
-          effective_join_cost(rj_est, /*satisfies=*/false, rj_probe_par) +
-          base_seqscan_penalty;
+      equi_band_spec = TryExtractRangeJoinSpec(
+          join.join_type, left_slots, right_slots, residual_views,
+          left_base.node->estimated_rows, right_base.node->estimated_rows);
+
+      if (equi_band_spec.has_value()) {
+        const double equi_sel = compute_equi_sel();
+        const double avg_bucket_chain = std::max(1.0, hj_build_rows * equi_sel);
+        if (avg_bucket_chain > 4.0) {
+          // Charge HashJoin for per-probe residual band scans across colliding
+          // bucket entries (`O(N * M / ndv)`).
+          hash_band_collision_extra =
+              hj_probe_rows * avg_bucket_chain * cost_params.nlj_pair_cost;
+        }
+
+        const bool rj_build_left = (join.join_type == JoinType::SEMI ||
+                                    join.join_type == JoinType::ANTI)
+                                       ? false
+                                       : equi_band_spec->build_is_left;
+        const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
+        const CostEstimate& rj_p_est = rj_build_left ? r_base_est : l_base_est;
+        const double rj_b_w = rj_build_left ? left_row_width : right_row_width;
+        const double rj_p_w = rj_build_left ? right_row_width : left_row_width;
+        const bool rj_build_outer =
+            (join.join_type == JoinType::FULL) ||
+            (join.join_type == JoinType::LEFT && rj_build_left) ||
+            (join.join_type == JoinType::RIGHT && !rj_build_left);
+        const bool rj_probe_par_cand =
+            rj_build_left ? right_par_eligible : left_par_eligible;
+        bool rj_spilled = false;
+        const CostEstimate rj_est = CostModel::EstimateRangeJoinCost(
+            rj_build_outer, equi_band_spec->mode, rj_b_est, rj_p_est,
+            hash_est.rows, equi_sel, cost_params, rj_b_w, rj_p_w,
+            lctx.opt_ctx.config.work_mem_bytes,
+            lctx.opt_ctx.config.max_parallel_workers, rj_probe_par_cand,
+            &rj_spilled);
+        const bool rj_probe_par =
+            !rj_build_outer && !rj_spilled && rj_probe_par_cand;
+        range_eff_cost =
+            effective_join_cost(rj_est, /*satisfies=*/false, rj_probe_par) +
+            base_seqscan_penalty;
+      }
+    }
+
+    if (toggles.enable_spatial_join && join.condition != nullptr) {
+      // Pass ALL original conjuncts so equi-keys remain preserved in
+      // `PhysicalSpatialJoinNode::residual_condition`.
+      std::vector<const BoundExpr*> all_conjuncts;
+      CollectAndConjunctViews(join.condition.get(), &all_conjuncts);
+      if (auto sp_spec = TryExtractSpatialJoinSpec(
+              join.join_type, left_slots, right_slots, all_conjuncts,
+              combined_stat_map, sel_cfg);
+          sp_spec.has_value()) {
+        const double equi_sel = compute_equi_sel();
+        const double avg_bucket_chain = std::max(1.0, hj_build_rows * equi_sel);
+        const double sj_out_rows = join_override_rows.value_or(hash_est.rows);
+        equi_spatial_eval = EvaluateSpatialJoinOrientations(
+            join.join_type, std::move(*sp_spec), l_base_est, r_base_est,
+            sj_out_rows, left_row_width, right_row_width, left_par_eligible,
+            right_par_eligible, cost_params, lctx.opt_ctx.config,
+            base_seqscan_penalty, effective_join_cost);
+        if (avg_bucket_chain > 4.0) {
+          // Charge HashJoin/MergeJoin for evaluating the expensive spatial
+          // predicate across colliding equi-bucket chains.
+          const double spatial_refine_cost = std::max(
+              cost_params.nlj_pair_cost,
+              SpatialJoinRefineMult(equi_spatial_eval->pred_kind) * 0.10 *
+                  cost_params.seq_page_cost);
+          hash_spatial_collision_extra =
+              hj_probe_rows * avg_bucket_chain * spatial_refine_cost;
+        }
+      }
     }
   }
 
@@ -1613,9 +2011,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   }
   std::optional<InljCandidateState> inlj_state = std::move(inlj_res).value();
 
-  // Global minimum 5-way winner selection across all eligible candidates:
-  // `{HASH, MERGE, RANGE, INLJ, NLJ}`.
-  enum class JoinWinner { HASH, MERGE, NLJ, RANGE, INLJ };
+  // Global minimum 6-way winner selection across all eligible candidates:
+  // `{HASH, MERGE, RANGE, SPATIAL, INLJ, NLJ}`.
+  enum class JoinWinner { HASH, MERGE, NLJ, RANGE, SPATIAL, INLJ };
   JoinWinner winner = JoinWinner::HASH;
   if (toggles.enable_hashjoin) {
     double best_eff = hash_eff_cost;
@@ -1627,15 +2025,34 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       best_eff = inlj_state->eff_cost;
       winner = JoinWinner::INLJ;
     }
-    if (equi_band_spec.has_value() &&
+    const bool range_beats_equi =
+        equi_band_spec.has_value() &&
         range_eff_cost < hash_eff_cost + hash_band_collision_extra &&
         (!merge_state.has_value() ||
          range_eff_cost < merge_state->eff_cost + hash_band_collision_extra) &&
-        (!inlj_state.has_value() || range_eff_cost < inlj_state->eff_cost)) {
+        (!inlj_state.has_value() || range_eff_cost < inlj_state->eff_cost);
+    const bool spatial_beats_equi =
+        equi_spatial_eval.has_value() &&
+        equi_spatial_eval->eff_cost <
+            hash_eff_cost + hash_spatial_collision_extra &&
+        (!merge_state.has_value() ||
+         equi_spatial_eval->eff_cost <
+             merge_state->eff_cost + hash_spatial_collision_extra) &&
+        (!inlj_state.has_value() ||
+         equi_spatial_eval->eff_cost < inlj_state->eff_cost);
+    if (range_beats_equi && spatial_beats_equi) {
+      winner = (equi_spatial_eval->eff_cost < range_eff_cost)
+                   ? JoinWinner::SPATIAL
+                   : JoinWinner::RANGE;
+    } else if (spatial_beats_equi) {
+      winner = JoinWinner::SPATIAL;
+    } else if (range_beats_equi) {
       winner = JoinWinner::RANGE;
     }
   } else {
-    double best_eff = hash_eff_cost + hash_band_collision_extra;
+    const double hash_extra =
+        std::max(hash_band_collision_extra, hash_spatial_collision_extra);
+    double best_eff = hash_eff_cost + hash_extra;
     if (nlj_eff_cost <= best_eff) {
       best_eff = nlj_eff_cost;
       winner = JoinWinner::NLJ;
@@ -1644,13 +2061,21 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       best_eff = range_eff_cost;
       winner = JoinWinner::RANGE;
     }
-    if (merge_state.has_value() &&
-        merge_state->eff_cost + (winner == JoinWinner::RANGE
-                                     ? hash_band_collision_extra
-                                     : 0.0) <=
-            best_eff) {
-      best_eff = merge_state->eff_cost;
-      winner = JoinWinner::MERGE;
+    if (equi_spatial_eval.has_value() &&
+        equi_spatial_eval->eff_cost < best_eff) {
+      best_eff = equi_spatial_eval->eff_cost;
+      winner = JoinWinner::SPATIAL;
+    }
+    if (merge_state.has_value()) {
+      const double merge_penalty =
+          (winner == JoinWinner::RANGE)
+              ? hash_band_collision_extra
+              : ((winner == JoinWinner::SPATIAL) ? hash_spatial_collision_extra
+                                                 : 0.0);
+      if (merge_state->eff_cost + merge_penalty <= best_eff) {
+        best_eff = merge_state->eff_cost;
+        winner = JoinWinner::MERGE;
+      }
     }
     if (inlj_state.has_value() && inlj_state->eff_cost < best_eff) {
       winner = JoinWinner::INLJ;
@@ -1661,6 +2086,17 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     return MaterializeInljWinner(join, std::move(*inlj_state), required_order,
                                  left_slots, right_slots, left_base, right_base,
                                  lctx);
+  }
+
+  if (winner == JoinWinner::SPATIAL) {
+    auto sj_res = BuildPhysicalSpatialJoinNode(
+        join, std::move(*equi_spatial_eval), left_slots, right_slots,
+        combined_slots, std::move(left_base.node), std::move(right_base.node),
+        lctx);
+    if (!sj_res.ok()) {
+      return sj_res.status();
+    }
+    return LoweredPlan{std::move(sj_res).value(), PhysicalProperties{}};
   }
 
   if (winner == JoinWinner::RANGE) {

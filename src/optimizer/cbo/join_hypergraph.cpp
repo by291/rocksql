@@ -5,6 +5,7 @@
 #include "optimizer/cbo/join_hypergraph.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -15,7 +16,9 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/index_enums.hpp"
 #include "common/obs/logging.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"
@@ -29,6 +32,89 @@ bool IsInnerOrCross(JoinType jt) noexcept {
 
 bool IsSemiOrAnti(JoinType jt) noexcept {
   return jt == JoinType::SEMI || jt == JoinType::ANTI;
+}
+
+// Returns true iff `pred` is a spatial join predicate guaranteed never to raise
+// SQLSTATE `22023` (or any other runtime error) on `INNER`/`CROSS` edges:
+//   1. Non-volatile `LookupSpatialPredSpec` match with `kind != DWITHIN_SPHERE`
+//      (spherical functions can still fault on out-of-range coordinates even
+//      under typmod `4326`).
+//   2. Both geometry operands are fault-free / non-volatile and enforce
+//      identical non-zero typmod SRIDs (`GeomSrid() > 0`).
+//   3. For `DWITHIN`, the radius argument is a `BoundConstantExpr` holding
+//      `NULL` or a numeric/float value converting to a non-`NaN` `double`.
+//
+// Scoped strictly to `join_hypergraph.cpp` (preserving `expr_properties.cpp`
+// fault-isolation guarantees across filter/projection pushdown, AQE, and
+// PAX ZoneMaps).
+[[nodiscard]] bool IsProvablyFaultFreeSpatialJoinPred(
+    const BoundExpr* pred) noexcept {
+  if (pred == nullptr || pred->kind != BoundExprKind::SCALAR_FUNC) {
+    return false;
+  }
+  const auto& sf = static_cast<const BoundScalarFuncExpr&>(*pred);
+  if (sf.func == nullptr ||
+      sf.func->volatility == FunctionVolatility::VOLATILE) {
+    return false;
+  }
+  const SpatialPredSpec* spec =
+      LookupSpatialPredSpec(sf.func->name, sf.args.size());
+  if (spec == nullptr || spec->fwd_kind == SpatialPredKind::DWITHIN_SPHERE ||
+      sf.args.size() != spec->arity) {
+    return false;
+  }
+
+  const BoundExpr* arg0 = sf.args[0].get();
+  const BoundExpr* arg1 = sf.args[1].get();
+  if (arg0 == nullptr || arg1 == nullptr ||
+      ExprHasVolatileOrSubquery(arg0) || MayRaiseRuntimeError(arg0) ||
+      ExprHasVolatileOrSubquery(arg1) || MayRaiseRuntimeError(arg1)) {
+    return false;
+  }
+  if (arg0->return_type.id != TypeId::GEOMETRY ||
+      arg1->return_type.id != TypeId::GEOMETRY) {
+    return false;
+  }
+  const int32_t srid0 = arg0->return_type.GeomSrid();
+  if (srid0 <= 0 || srid0 != arg1->return_type.GeomSrid()) {
+    return false;
+  }
+
+  if (spec->fwd_kind == SpatialPredKind::DWITHIN) {
+    if (sf.args.size() != 3u || sf.args[2] == nullptr ||
+        sf.args[2]->kind != BoundExprKind::CONSTANT) {
+      return false;
+    }
+    const Value& rv = static_cast<const BoundConstantExpr&>(*sf.args[2]).value;
+    if (rv.IsNull()) {
+      return true;
+    }
+    double radius = 0.0;
+    switch (rv.Type().id) {
+      case TypeId::FLOAT8:
+        radius = rv.GetFloat8();
+        break;
+      case TypeId::INT4:
+        radius = static_cast<double>(rv.GetInt4());
+        break;
+      case TypeId::INT8:
+        radius = static_cast<double>(rv.GetInt8());
+        break;
+      case TypeId::NUMERIC: {
+        const double denom = std::pow(10.0, static_cast<int>(rv.Type().scale));
+        if (denom <= 0.0 || !std::isfinite(denom)) {
+          return false;
+        }
+        radius = static_cast<double>(rv.GetNumeric()) / denom;
+        break;
+      }
+      default:
+        return false;
+    }
+    return !std::isnan(radius);
+  }
+
+  return true;
 }
 
 // Returns true iff `node` is an RF-eligible base scan leaf (`GET` or
@@ -302,7 +388,9 @@ struct HypergraphBuilder {
             continue;
           }
           if (ExprHasVolatileOrSubquery(pred.get()) ||
-              MayRaiseRuntimeError(pred.get())) {
+              (MayRaiseRuntimeError(pred.get()) &&
+               !(IsInnerOrCross(norm_jt) &&
+                 IsProvablyFaultFreeSpatialJoinPred(pred.get())))) {
             edge.has_unsafe_expr = true;
           }
           ankerl::unordered_dense::set<ColumnBinding> refs;

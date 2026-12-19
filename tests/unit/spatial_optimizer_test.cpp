@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -44,6 +45,7 @@
 #include "common/types/geometry_codec.hpp"
 #include "common/types/type.hpp"
 #include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/join_hypergraph.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
@@ -1734,6 +1736,554 @@ TEST(SpatialOptimizerTest, EstimateSpatialJoinCostScalingAndSpill) {
       tight_ctx.config.work_mem_bytes = 64ULL * 1024ULL;
       EXPECT_FALSE(
           CostModel::PhysicalSubtreeHasParallelSource(*sj, &tight_ctx));
+    }
+  }
+}
+
+namespace {
+
+struct SpatialJoinTableInfo {
+  std::shared_ptr<const TableCatalogEntry> table;
+};
+
+SpatialJoinTableInfo CreateSpatialJoinTable(
+    SpatialOptTestEnv& env, const std::string& table_name,
+    GeometrySubtype subtype, int32_t srid, uint64_t row_count,
+    uint64_t region_ndv, bool seed_spatial_grid = false) {
+  CreateTableRequest req;
+  req.schema_name = "public";
+  req.table_name = table_name;
+  req.columns = {
+      MakeCol("id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol("region", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol("hi_key", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol("r", LogicalType{TypeId::FLOAT8}, /*nullable=*/true),
+      MakeCol("g", LogicalType::Geometry(subtype, srid), /*nullable=*/true),
+  };
+  req.pk_column_names = {"id"};
+
+  auto tbl_res =
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), req);
+  EXPECT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = env.catalog->GetTableById(tbl_res.value()->table_id).value();
+
+  TableStats stats;
+  stats.table_id = tbl->table_id;
+  stats.row_count = row_count;
+
+  ColumnStats id_cs;
+  id_cs.col_id = tbl->columns[0].col_id;
+  id_cs.ndv = row_count;
+  id_cs.null_frac = 0.0;
+  stats.column_stats.push_back(std::move(id_cs));
+
+  ColumnStats region_cs;
+  region_cs.col_id = tbl->columns[1].col_id;
+  region_cs.ndv = region_ndv;
+  region_cs.null_frac = 0.0;
+  stats.column_stats.push_back(std::move(region_cs));
+
+  ColumnStats hi_key_cs;
+  hi_key_cs.col_id = tbl->columns[2].col_id;
+  hi_key_cs.ndv = row_count;
+  hi_key_cs.null_frac = 0.0;
+  stats.column_stats.push_back(std::move(hi_key_cs));
+
+  ColumnStats r_cs;
+  r_cs.col_id = tbl->columns[3].col_id;
+  r_cs.ndv = std::max<uint64_t>(1, row_count / 10);
+  r_cs.null_frac = 0.0;
+  stats.column_stats.push_back(std::move(r_cs));
+
+  ColumnStats g_cs;
+  g_cs.col_id = tbl->columns[4].col_id;
+  g_cs.ndv = row_count;
+  g_cs.null_frac = 0.0;
+  g_cs.avg_width = 64;
+  if (seed_spatial_grid) {
+    SpatialColumnStats ss;
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.observed_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.grid_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.avg_bbox_width = 0.5;
+    ss.avg_bbox_height = 0.5;
+    ss.sampled_non_empty = 16 * 16;
+    ss.sampled_empty = 0;
+    ss.uniform_srid = srid;
+    ss.cell_counts.assign(16 * 16, 1u);
+    g_cs.spatial_stats = std::move(ss);
+  }
+  stats.column_stats.push_back(std::move(g_cs));
+
+  EXPECT_TRUE(env.catalog->UpdateTableStats(stats).ok());
+  return SpatialJoinTableInfo{std::move(tbl)};
+}
+
+std::string ScanTableName(const PhysicalPlanNode* node) {
+  if (node == nullptr) {
+    return "";
+  }
+  if (node->kind == PhysicalPlanKind::SEQ_SCAN) {
+    const auto& scan = static_cast<const PhysicalSeqScanNode&>(*node);
+    return scan.table != nullptr ? scan.table->table_name : "";
+  }
+  for (const auto& ch : node->children) {
+    const std::string name = ScanTableName(ch.get());
+    if (!name.empty()) {
+      return name;
+    }
+  }
+  return "";
+}
+
+bool ExprContainsBinaryOp(const PhysicalExpr* expr, BinaryOp target) {
+  if (expr == nullptr) {
+    return false;
+  }
+  bool found = false;
+  VisitPhysicalExpr(*expr, [&](const PhysicalExpr& e) {
+    if (e.kind == PhysicalExprKind::BINARY &&
+        static_cast<const PhysicalBinaryExpr&>(e).op == target) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+std::unique_ptr<LogicalPlanNode> BindLogicalSql(const SpatialOptTestEnv& env,
+                                                const std::string& sql) {
+  auto stmts = Parser::Parse(sql);
+  EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
+  auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
+  EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+  auto logical = Planner::CreateLogicalPlan(*bound.value());
+  EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
+  return std::move(logical).value();
+}
+
+void CollectLeafNames(const PhysicalPlanNode* node,
+                      std::vector<std::string>* out) {
+  if (node == nullptr) {
+    return;
+  }
+  if (node->kind == PhysicalPlanKind::SEQ_SCAN) {
+    const auto& scan = static_cast<const PhysicalSeqScanNode&>(*node);
+    if (scan.table != nullptr) {
+      out->push_back(scan.table->table_name);
+    }
+    return;
+  }
+  for (const auto& ch : node->children) {
+    CollectLeafNames(ch.get(), out);
+  }
+}
+
+}  // namespace
+
+TEST(SpatialOptimizerTest, SpatialJoinLoweringAllJoinTypesAndOrientations) {
+  SpatialOptTestEnv env("rocksql_spatial_join_lowering_all_types");
+  CreateSpatialJoinTable(env, "big_t", GeometrySubtype::POINT, 4326,
+                         /*row_count=*/1000, /*region_ndv=*/10);
+  CreateSpatialJoinTable(env, "small_t", GeometrySubtype::POLYGON, 4326,
+                         /*row_count=*/200, /*region_ndv=*/10);
+
+  struct JoinCase {
+    std::string label;
+    std::string sql;
+    JoinType expected_phys_jt;
+    bool expected_build_first;
+    std::string expected_build_table;
+    std::string expected_probe_table;
+    SpatialPredKind expected_pred;
+  };
+
+  // All SQL calls use `ST_Within(big_t.g, small_t.g)`: whenever `small_t` is
+  // Build and `big_t` is Probe, `pred_kind` MUST flip to `CONTAINS`.
+  const std::vector<JoinCase> kCases = {
+      {"big INNER small",
+       "SELECT big_t.id, small_t.id FROM big_t INNER JOIN small_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::INNER, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small INNER big",
+       "SELECT small_t.id, big_t.id FROM small_t INNER JOIN big_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::INNER, true, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"big LEFT small",
+       "SELECT big_t.id, small_t.id FROM big_t LEFT JOIN small_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::RIGHT, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small LEFT big",
+       "SELECT small_t.id, big_t.id FROM small_t LEFT JOIN big_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::LEFT, true, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"big RIGHT small",
+       "SELECT big_t.id, small_t.id FROM big_t RIGHT JOIN small_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::LEFT, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small RIGHT big",
+       "SELECT small_t.id, big_t.id FROM small_t RIGHT JOIN big_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::RIGHT, true, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"big FULL small",
+       "SELECT big_t.id, small_t.id FROM big_t FULL JOIN small_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::FULL, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small FULL big",
+       "SELECT small_t.id, big_t.id FROM small_t FULL JOIN big_t "
+       "ON ST_Within(big_t.g, small_t.g)",
+       JoinType::FULL, true, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"big SEMI small",
+       "SELECT big_t.id FROM big_t WHERE EXISTS "
+       "(SELECT 1 FROM small_t WHERE ST_Within(big_t.g, small_t.g))",
+       JoinType::SEMI, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small SEMI big (pinned right build)",
+       "SELECT small_t.id FROM small_t WHERE EXISTS "
+       "(SELECT 1 FROM big_t WHERE ST_Within(big_t.g, small_t.g))",
+       JoinType::SEMI, false, "big_t", "small_t", SpatialPredKind::WITHIN},
+      {"big ANTI small",
+       "SELECT big_t.id FROM big_t WHERE NOT EXISTS "
+       "(SELECT 1 FROM small_t WHERE ST_Within(big_t.g, small_t.g))",
+       JoinType::ANTI, false, "small_t", "big_t", SpatialPredKind::CONTAINS},
+      {"small ANTI big (pinned right build)",
+       "SELECT small_t.id FROM small_t WHERE NOT EXISTS "
+       "(SELECT 1 FROM big_t WHERE ST_Within(big_t.g, small_t.g))",
+       JoinType::ANTI, false, "big_t", "small_t", SpatialPredKind::WITHIN},
+  };
+
+  for (const JoinCase& tc : kCases) {
+    auto plan = env.PlanSql(tc.sql);
+    const auto* sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(sj, nullptr) << tc.label << "\n" << FormatExplainTree(*plan);
+    EXPECT_EQ(sj->join_type, tc.expected_phys_jt) << tc.label;
+    if (tc.label != "big INNER small") {
+      EXPECT_EQ(sj->output_build_first, tc.expected_build_first) << tc.label;
+    }
+    EXPECT_EQ(ScanTableName(sj->children[0].get()), tc.expected_build_table)
+        << tc.label;
+    EXPECT_EQ(ScanTableName(sj->children[1].get()), tc.expected_probe_table)
+        << tc.label;
+    EXPECT_EQ(sj->pred_kind, tc.expected_pred) << tc.label;
+    EXPECT_EQ(sj->probe_radius_expr, nullptr) << tc.label;
+  }
+
+  // Direct physical lowering (bypassing DPhyp commutation) confirms
+  // `physical_join_lowering.cpp` flips `big INNER small` to
+  // `output_build_first == false` with `small_t` as Build.
+  {
+    auto logical = BindLogicalSql(
+        env,
+        "SELECT big_t.id, small_t.id FROM big_t INNER JOIN small_t "
+        "ON ST_Within(big_t.g, small_t.g)");
+    OptimizerContext octx;
+    octx.catalog = env.catalog->View();
+    auto plan = Planner::CreatePhysicalPlan(*logical, octx);
+    ASSERT_TRUE(plan.ok()) << plan.status().message();
+    const auto* sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.value().get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(sj, nullptr) << FormatExplainTree(*plan.value());
+    EXPECT_EQ(sj->join_type, JoinType::INNER);
+    EXPECT_FALSE(sj->output_build_first);
+    EXPECT_EQ(ScanTableName(sj->children[0].get()), "small_t");
+    EXPECT_EQ(ScanTableName(sj->children[1].get()), "big_t");
+    EXPECT_EQ(sj->pred_kind, SpatialPredKind::CONTAINS);
+  }
+
+  // Probe-column radius `ST_DWithin(small_t.g, big_t.g, small_t.r)` pins
+  // `small_t` as Probe (right `big_t` as Build) despite `small_t` being smaller
+  // (DPhyp may commute the INNER join itself, so verify physical lowering
+  // directly for `output_build_first == false` and full pipeline for roles).
+  {
+    auto plan = env.PlanSql(
+        "SELECT small_t.id, big_t.id FROM small_t INNER JOIN big_t "
+        "ON ST_DWithin(small_t.g, big_t.g, small_t.r)");
+    const auto* sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(sj, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(ScanTableName(sj->children[0].get()), "big_t");
+    EXPECT_EQ(ScanTableName(sj->children[1].get()), "small_t");
+    EXPECT_EQ(sj->pred_kind, SpatialPredKind::DWITHIN);
+    EXPECT_NE(sj->probe_radius_expr, nullptr);
+
+    auto logical = BindLogicalSql(
+        env,
+        "SELECT small_t.id, big_t.id FROM small_t INNER JOIN big_t "
+        "ON ST_DWithin(small_t.g, big_t.g, small_t.r)");
+    OptimizerContext octx;
+    octx.catalog = env.catalog->View();
+    auto raw_plan = Planner::CreatePhysicalPlan(*logical, octx);
+    ASSERT_TRUE(raw_plan.ok()) << raw_plan.status().message();
+    const auto* raw_sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(raw_plan.value().get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(raw_sj, nullptr) << FormatExplainTree(*raw_plan.value());
+    EXPECT_FALSE(raw_sj->output_build_first);
+    EXPECT_EQ(ScanTableName(raw_sj->children[0].get()), "big_t");
+    EXPECT_EQ(ScanTableName(raw_sj->children[1].get()), "small_t");
+    EXPECT_NE(raw_sj->probe_radius_expr, nullptr);
+  }
+
+  // `SEMI` with right-side radius MUST reject SpatialJoin and fall back to NLJ.
+  {
+    auto plan = env.PlanSql(
+        "SELECT big_t.id FROM big_t WHERE EXISTS "
+        "(SELECT 1 FROM small_t WHERE ST_DWithin(big_t.g, small_t.g, "
+        "small_t.r))");
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
+              nullptr)
+        << FormatExplainTree(*plan);
+    EXPECT_NE(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
+        nullptr)
+        << FormatExplainTree(*plan);
+  }
+
+  // `SEMI` with left-side radius stays eligible because left is already Probe.
+  {
+    auto plan = env.PlanSql(
+        "SELECT big_t.id FROM big_t WHERE EXISTS "
+        "(SELECT 1 FROM small_t WHERE ST_DWithin(big_t.g, small_t.g, "
+        "big_t.r))");
+    const auto* sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(sj, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(sj->join_type, JoinType::SEMI);
+    EXPECT_FALSE(sj->output_build_first);
+    EXPECT_NE(sj->probe_radius_expr, nullptr);
+  }
+
+  // `spatial.enable_join = off` falls back to `NESTED_LOOP_JOIN`.
+  {
+    OptimizerConfig disabled_cfg;
+    disabled_cfg.toggles.enable_spatial_join = false;
+    auto plan = env.PlanSql(
+        "SELECT big_t.id, small_t.id FROM big_t INNER JOIN small_t "
+        "ON ST_Intersects(big_t.g, small_t.g)",
+        disabled_cfg);
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
+              nullptr)
+        << FormatExplainTree(*plan);
+    EXPECT_NE(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
+        nullptr)
+        << FormatExplainTree(*plan);
+  }
+}
+
+TEST(SpatialOptimizerTest, SpatialJoinSixWayMixedEquiCompetition) {
+  SpatialOptTestEnv env("rocksql_spatial_join_six_way_mixed_equi");
+  CreateSpatialJoinTable(env, "tbl_a", GeometrySubtype::POLYGON, 4326,
+                         /*row_count=*/10000, /*region_ndv=*/5,
+                         /*seed_spatial_grid=*/true);
+  CreateSpatialJoinTable(env, "tbl_b", GeometrySubtype::POLYGON, 4326,
+                         /*row_count=*/10000, /*region_ndv=*/5,
+                         /*seed_spatial_grid=*/true);
+
+  // High-NDV non-PK equi-key (`hi_key = hi_key`, ~1 entry per hash bucket):
+  // HASH_JOIN wins over SPATIAL_JOIN (using non-PK column so pre-sorted PK
+  // MergeJoin does not mask the HashJoin vs SpatialJoin competition).
+  {
+    auto plan = env.PlanSql(
+        "SELECT tbl_a.id, tbl_b.id FROM tbl_a INNER JOIN tbl_b "
+        "ON tbl_a.hi_key = tbl_b.hi_key AND ST_Intersects(tbl_a.g, tbl_b.g)");
+    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::HASH_JOIN), nullptr)
+        << FormatExplainTree(*plan);
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
+              nullptr)
+        << FormatExplainTree(*plan);
+  }
+
+  // Low-NDV equi-key (`region = region`, NDV=5 -> 2000-row bucket chains) +
+  // selective 2D spatial grid: SPATIAL_JOIN wins with `region = region` in
+  // `residual_condition`.
+  {
+    auto plan = env.PlanSql(
+        "SELECT tbl_a.id, tbl_b.id FROM tbl_a INNER JOIN tbl_b "
+        "ON tbl_a.region = tbl_b.region AND ST_Intersects(tbl_a.g, tbl_b.g)");
+    const auto* sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(sj, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(sj->pred_kind, SpatialPredKind::INTERSECTS);
+    ASSERT_NE(sj->residual_condition, nullptr) << FormatExplainTree(*plan);
+    EXPECT_TRUE(ExprContainsBinaryOp(sj->residual_condition.get(),
+                                     BinaryOp::EQ))
+        << FormatExplainTree(*plan);
+  }
+
+  // Disabling `spatial.enable_join` falls back to `HASH_JOIN`.
+  {
+    OptimizerConfig disabled_cfg;
+    disabled_cfg.toggles.enable_spatial_join = false;
+    auto plan = env.PlanSql(
+        "SELECT tbl_a.id, tbl_b.id FROM tbl_a INNER JOIN tbl_b "
+        "ON tbl_a.region = tbl_b.region AND ST_Intersects(tbl_a.g, tbl_b.g)",
+        disabled_cfg);
+    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::HASH_JOIN), nullptr)
+        << FormatExplainTree(*plan);
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
+              nullptr)
+        << FormatExplainTree(*plan);
+  }
+}
+
+TEST(SpatialOptimizerTest, SpatialJoinHypergraphTypmodSafeReorderingVsPinning) {
+  using optimizer_detail::JoinHypergraph;
+
+  SpatialOptTestEnv env("rocksql_spatial_join_hypergraph_typmod");
+  // Matching non-zero typmod SRID 4326 tables.
+  CreateSpatialJoinTable(env, "big_4326", GeometrySubtype::POINT, 4326,
+                         /*row_count=*/10000, /*region_ndv=*/100);
+  CreateSpatialJoinTable(env, "med_4326", GeometrySubtype::POLYGON, 4326,
+                         /*row_count=*/500, /*region_ndv=*/100);
+  CreateSpatialJoinTable(env, "tiny_4326", GeometrySubtype::POLYGON, 4326,
+                         /*row_count=*/20, /*region_ndv=*/100);
+  // Bare untyped GEOMETRY (srid = 0) tables.
+  CreateSpatialJoinTable(env, "big_bare", GeometrySubtype::ANY, 0,
+                         /*row_count=*/10000, /*region_ndv=*/100);
+  CreateSpatialJoinTable(env, "med_bare", GeometrySubtype::ANY, 0,
+                         /*row_count=*/500, /*region_ndv=*/100);
+  CreateSpatialJoinTable(env, "tiny_bare", GeometrySubtype::ANY, 0,
+                         /*row_count=*/20, /*region_ndv=*/100);
+  // Mismatched SRID 3857 table.
+  CreateSpatialJoinTable(env, "med_3857", GeometrySubtype::POLYGON, 3857,
+                         /*row_count=*/500, /*region_ndv=*/100);
+
+  OptimizerContext octx;
+  octx.catalog = env.catalog->View();
+
+  auto build_hg = [&](const std::string& sql) -> JoinHypergraph {
+    auto logical = BindLogicalSql(env, sql);
+    // Run constant folding just as `OptimizeLogicalPlan` does prior to
+    // `ReorderJoinsInPlan` so literals like `NULL::float8` and `'NaN'::float8`
+    // arrive as `BoundConstantExpr`.
+    logical = FoldConstantsAndSimplifyPlan(std::move(logical));
+    // Extract the `LogicalJoin` subtree directly under the top projection.
+    std::unique_ptr<LogicalPlanNode> join_root;
+    if (logical->kind == LogicalPlanKind::JOIN) {
+      join_root = std::move(logical);
+    } else if (!logical->children.empty() &&
+               logical->children[0]->kind == LogicalPlanKind::JOIN) {
+      join_root = std::move(logical->children[0]);
+    }
+    EXPECT_NE(join_root, nullptr) << sql;
+    return JoinHypergraph::Build(std::move(join_root), nullptr, octx);
+  };
+
+  // 1. Matching non-zero typmod SRID 4326: hypergraph leaves edges unpinned
+  //    AND DPhyp reorders `(big_4326 JOIN med_4326) JOIN tiny_4326` so
+  //    `med_4326` and `tiny_4326` join first (child of the top SPATIAL_JOIN).
+  {
+    const std::string sql =
+        "SELECT big_4326.id, med_4326.id, tiny_4326.id "
+        "FROM big_4326 INNER JOIN med_4326 "
+        "ON ST_Intersects(big_4326.g, med_4326.g) "
+        "INNER JOIN tiny_4326 ON ST_Intersects(med_4326.g, tiny_4326.g)";
+    JoinHypergraph hg = build_hg(sql);
+    ASSERT_FALSE(hg.edges.empty());
+    for (const auto& edge : hg.edges) {
+      EXPECT_FALSE(edge.has_unsafe_expr) << sql;
+    }
+
+    auto plan = env.PlanSql(sql);
+    const auto* top_sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(top_sj, nullptr) << FormatExplainTree(*plan);
+
+    const PhysicalSpatialJoinNode* inner_sj = nullptr;
+    for (const auto& ch : top_sj->children) {
+      if (const auto* hit = static_cast<const PhysicalSpatialJoinNode*>(
+              FindNodeOfKind(ch.get(), PhysicalPlanKind::SPATIAL_JOIN));
+          hit != nullptr) {
+        inner_sj = hit;
+      }
+    }
+    ASSERT_NE(inner_sj, nullptr) << FormatExplainTree(*plan);
+    std::vector<std::string> inner_leaves;
+    CollectLeafNames(inner_sj, &inner_leaves);
+    std::sort(inner_leaves.begin(), inner_leaves.end());
+    EXPECT_EQ(inner_leaves, (std::vector<std::string>{"med_4326", "tiny_4326"}))
+        << FormatExplainTree(*plan);
+  }
+
+  // 2. Const `ST_DWithin` (finite & NULL) on matching SRID 4326 is unpinned.
+  for (const char* radius_sql : {"10.0", "NULL::float8"}) {
+    const std::string sql =
+        "SELECT big_4326.id, med_4326.id FROM big_4326 INNER JOIN med_4326 "
+        "ON ST_DWithin(big_4326.g, med_4326.g, " +
+        std::string(radius_sql) + ")";
+    JoinHypergraph hg = build_hg(sql);
+    ASSERT_FALSE(hg.edges.empty()) << sql;
+    for (const auto& edge : hg.edges) {
+      EXPECT_FALSE(edge.has_unsafe_expr) << radius_sql;
+    }
+  }
+
+  // 3. Bare `GEOMETRY` (srid = 0): pinned atomic (`has_unsafe_expr == true`),
+  //    preserving syntactic `(big_bare JOIN med_bare) JOIN tiny_bare` order.
+  {
+    const std::string sql =
+        "SELECT big_bare.id, med_bare.id, tiny_bare.id "
+        "FROM big_bare INNER JOIN med_bare "
+        "ON ST_Intersects(big_bare.g, med_bare.g) "
+        "INNER JOIN tiny_bare ON ST_Intersects(med_bare.g, tiny_bare.g)";
+    JoinHypergraph hg = build_hg(sql);
+    ASSERT_EQ(hg.edges.size(), 2u);
+    for (const auto& edge : hg.edges) {
+      EXPECT_TRUE(edge.has_unsafe_expr);
+      EXPECT_EQ(edge.tes, edge.left_subtree | edge.right_subtree);
+    }
+
+    auto plan = env.PlanSql(sql);
+    const auto* top_sj = static_cast<const PhysicalSpatialJoinNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN));
+    ASSERT_NE(top_sj, nullptr) << FormatExplainTree(*plan);
+    const PhysicalSpatialJoinNode* inner_sj = nullptr;
+    for (const auto& ch : top_sj->children) {
+      if (const auto* hit = static_cast<const PhysicalSpatialJoinNode*>(
+              FindNodeOfKind(ch.get(), PhysicalPlanKind::SPATIAL_JOIN));
+          hit != nullptr) {
+        inner_sj = hit;
+      }
+    }
+    ASSERT_NE(inner_sj, nullptr) << FormatExplainTree(*plan);
+    std::vector<std::string> inner_leaves;
+    CollectLeafNames(inner_sj, &inner_leaves);
+    std::sort(inner_leaves.begin(), inner_leaves.end());
+    EXPECT_EQ(inner_leaves, (std::vector<std::string>{"big_bare", "med_bare"}))
+        << FormatExplainTree(*plan);
+  }
+
+  // 4. `ST_DWithinSphere`, non-const `ST_DWithin`, mismatched SRIDs, NaN
+  //    radius, and `LEFT JOIN` MUST all remain pinned (`has_unsafe_expr`).
+  const std::vector<std::pair<std::string, std::string>> kPinnedCases = {
+      {"ST_DWithinSphere on 4326",
+       "SELECT big_4326.id, med_4326.id, tiny_4326.id "
+       "FROM big_4326 INNER JOIN med_4326 "
+       "ON ST_DWithinSphere(big_4326.g, med_4326.g, 100.0) "
+       "INNER JOIN tiny_4326 "
+       "ON ST_DWithinSphere(med_4326.g, tiny_4326.g, 100.0)"},
+      {"non-const ST_DWithin on 4326",
+       "SELECT big_4326.id, med_4326.id, tiny_4326.id "
+       "FROM big_4326 INNER JOIN med_4326 "
+       "ON ST_DWithin(big_4326.g, med_4326.g, big_4326.r) "
+       "INNER JOIN tiny_4326 "
+       "ON ST_DWithin(med_4326.g, tiny_4326.g, med_4326.r)"},
+      {"mismatched SRIDs 4326 vs 3857",
+       "SELECT big_4326.id, med_3857.id FROM big_4326 INNER JOIN med_3857 "
+       "ON ST_Intersects(big_4326.g, med_3857.g)"},
+      {"NaN const ST_DWithin on 4326",
+       "SELECT big_4326.id, med_4326.id FROM big_4326 INNER JOIN med_4326 "
+       "ON ST_DWithin(big_4326.g, med_4326.g, 'NaN'::float8)"},
+      {"LEFT JOIN on 4326",
+       "SELECT big_4326.id, med_4326.id FROM big_4326 LEFT JOIN med_4326 "
+       "ON ST_Intersects(big_4326.g, med_4326.g)"},
+  };
+  for (const auto& [label, sql] : kPinnedCases) {
+    JoinHypergraph hg = build_hg(sql);
+    ASSERT_FALSE(hg.edges.empty()) << label;
+    for (const auto& edge : hg.edges) {
+      EXPECT_TRUE(edge.has_unsafe_expr) << label;
+      EXPECT_EQ(edge.tes, edge.left_subtree | edge.right_subtree) << label;
     }
   }
 }
