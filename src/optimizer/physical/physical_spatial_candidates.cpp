@@ -178,6 +178,7 @@ struct MatchedSpatialAtom {
   uint32_t col_idx = 0;
   ColumnBinding col_binding;
   SpatialPredKind kind = SpatialPredKind::BBOX_OVERLAPS;
+  const BoundExpr* orig_expr = nullptr;
   const BoundExpr* query_geom_expr = nullptr;
   const BoundExpr* radius_expr = nullptr;
 };
@@ -222,6 +223,7 @@ struct MatchedSpatialAtom {
         .col_idx = m0->first,
         .col_binding = m0->second,
         .kind = spec->fwd_kind,
+        .orig_expr = expr,
         .query_geom_expr = arg1,
         .radius_expr = radius_expr,
     };
@@ -233,6 +235,7 @@ struct MatchedSpatialAtom {
         .col_idx = m1->first,
         .col_binding = m1->second,
         .kind = spec->rev_kind,
+        .orig_expr = expr,
         .query_geom_expr = arg0,
         .radius_expr = radius_expr,
     };
@@ -290,15 +293,17 @@ struct MatchedSpatialAtom {
 // Attempts to match one top-level `AND`-conjunct as a bounded `OR`-of-`AND`s
 // targeting `target_col_idx`. Sets `*out_exact_bbox_only` to `true` iff every
 // arm had zero unpushed sub-conjuncts and every pushed atom was
-// `SpatialPredKind::BBOX_OVERLAPS`.
+// `SpatialPredKind::BBOX_OVERLAPS`, and sets `*out_has_stripped_subconj` when
+// any non-spatial or other-column sub-conjunct was skipped inside an arm.
 [[nodiscard]] bool MatchSpatialConjunctDnfForCol(
     const BoundExpr* conjunct, uint32_t target_col_idx,
     const ankerl::unordered_dense::map<ColumnBinding, uint32_t>&
         get_binding_to_col,
     std::vector<std::vector<MatchedSpatialAtom>>* out_dnf,
-    bool* out_exact_bbox_only) {
+    bool* out_exact_bbox_only, bool* out_has_stripped_subconj) {
   out_dnf->clear();
   *out_exact_bbox_only = true;
+  *out_has_stripped_subconj = false;
 
   std::vector<const BoundExpr*> or_arms;
   CollectOrDisjuncts(conjunct, &or_arms);
@@ -316,6 +321,7 @@ struct MatchedSpatialAtom {
       auto m = MatchSingleSpatialPred(sub, get_binding_to_col);
       if (!m.has_value() || m->col_idx != target_col_idx) {
         *out_exact_bbox_only = false;
+        *out_has_stripped_subconj = true;
         continue;
       }
       if (m->kind != SpatialPredKind::BBOX_OVERLAPS) {
@@ -328,6 +334,7 @@ struct MatchedSpatialAtom {
     if (branch_atoms.empty()) {
       out_dnf->clear();
       *out_exact_bbox_only = false;
+      *out_has_stripped_subconj = false;
       return false;
     }
     out_dnf->push_back(std::move(branch_atoms));
@@ -482,6 +489,7 @@ struct MatchedSpatialAtom {
       const BoundExpr* orig_conj = nullptr;
       std::vector<std::vector<MatchedSpatialAtom>> raw_dnf;
       bool exact_bbox_only = false;
+      bool has_stripped_subconj = false;
     };
 
     std::vector<MatchedTopConj> matched_conjs;
@@ -490,12 +498,14 @@ struct MatchedSpatialAtom {
     for (const BoundExpr* conj : top_conjuncts) {
       std::vector<std::vector<MatchedSpatialAtom>> raw_dnf;
       bool exact_bbox = false;
+      bool has_stripped = false;
       if (MatchSpatialConjunctDnfForCol(conj, col_idx, get_binding_to_col,
-                                        &raw_dnf, &exact_bbox)) {
+                                        &raw_dnf, &exact_bbox, &has_stripped)) {
         matched_conjs.push_back(MatchedTopConj{
             .orig_conj = conj,
             .raw_dnf = std::move(raw_dnf),
             .exact_bbox_only = exact_bbox,
+            .has_stripped_subconj = has_stripped,
         });
       } else {
         unpushed_conjuncts.push_back(conj);
@@ -516,6 +526,7 @@ struct MatchedSpatialAtom {
     std::vector<std::vector<MatchedSpatialAtom>> combined_dnf =
         std::move(matched_conjs[0].raw_dnf);
     bool all_pushed_exact_bbox = matched_conjs[0].exact_bbox_only;
+    bool any_stripped_subconj = matched_conjs[0].has_stripped_subconj;
     std::vector<const BoundExpr*> pushed_conjuncts;
     pushed_conjuncts.reserve(matched_conjs.size());
     pushed_conjuncts.push_back(matched_conjs[0].orig_conj);
@@ -537,6 +548,7 @@ struct MatchedSpatialAtom {
         }
         combined_dnf = std::move(next);
         all_pushed_exact_bbox = all_pushed_exact_bbox && mc.exact_bbox_only;
+        any_stripped_subconj = any_stripped_subconj || mc.has_stripped_subconj;
         pushed_conjuncts.push_back(mc.orig_conj);
       } else {
         unpushed_conjuncts.push_back(mc.orig_conj);
@@ -564,22 +576,67 @@ struct MatchedSpatialAtom {
     }
 
     double spatial_sel = EstimateSpatialDnfSelectivity(combined_dnf);
+    double extra_stripped_filter_sel = 1.0;
     if (get_props != nullptr && !pushed_conjuncts.empty()) {
-      const double est_sel = CostModel::EstimateLogicalAndConjunctsSelectivity(
-          pushed_conjuncts, get_props->column_stats, sel_cfg);
-      if (std::isfinite(est_sel)) {
-        spatial_sel = std::clamp(est_sel, 1e-4, 1.0);
+      if (!any_stripped_subconj) {
+        const double est_sel = CostModel::EstimateLogicalAndConjunctsSelectivity(
+            pushed_conjuncts, get_props->column_stats, sel_cfg);
+        if (std::isfinite(est_sel)) {
+          spatial_sel = std::clamp(est_sel, 1e-4, 1.0);
+        }
+      } else {
+        // When an `OR` arm contained non-spatial or other-column sub-conjuncts
+        // skipped by DNF extraction, price `spatial_sel` strictly from the
+        // pushed spatial atoms so STR-Tree candidate visits are never
+        // underestimated, and push the stripped selectivity remainder into
+        // `filter_sel` so output cardinality remains accurate.
+        double miss_prod = 1.0;
+        bool all_branches_valid = !combined_dnf.empty();
+        std::vector<const BoundExpr*> branch_exprs;
+        for (const auto& branch : combined_dnf) {
+          branch_exprs.clear();
+          branch_exprs.reserve(branch.size());
+          for (const MatchedSpatialAtom& atom : branch) {
+            if (atom.orig_expr == nullptr) {
+              all_branches_valid = false;
+              break;
+            }
+            branch_exprs.push_back(atom.orig_expr);
+          }
+          if (!all_branches_valid) {
+            break;
+          }
+          const double branch_sel =
+              CostModel::EstimateLogicalAndConjunctsSelectivity(
+                  branch_exprs, get_props->column_stats, sel_cfg);
+          if (!std::isfinite(branch_sel)) {
+            all_branches_valid = false;
+            break;
+          }
+          miss_prod *= (1.0 - std::clamp(branch_sel, 0.0, 1.0));
+        }
+        if (all_branches_valid) {
+          spatial_sel = std::clamp(1.0 - miss_prod, 1e-4, 1.0);
+          const double full_pushed_sel =
+              CostModel::EstimateLogicalAndConjunctsSelectivity(
+                  pushed_conjuncts, get_props->column_stats, sel_cfg);
+          if (std::isfinite(full_pushed_sel)) {
+            extra_stripped_filter_sel = std::clamp(
+                full_pushed_sel / std::max(spatial_sel, 1e-6), 1e-4, 1.0);
+          }
+        }
       }
     }
-    double filter_sel = 1.0;
+    double filter_sel = extra_stripped_filter_sel;
     if (!unpushed_conjuncts.empty()) {
       if (get_props != nullptr) {
         filter_sel = std::clamp(
-            CostModel::EstimateLogicalAndConjunctsSelectivity(
-                unpushed_conjuncts, get_props->column_stats, sel_cfg),
+            extra_stripped_filter_sel *
+                CostModel::EstimateLogicalAndConjunctsSelectivity(
+                    unpushed_conjuncts, get_props->column_stats, sel_cfg),
             1e-4, 1.0);
       } else {
-        filter_sel = 0.25;
+        filter_sel = std::clamp(extra_stripped_filter_sel * 0.25, 1e-4, 1.0);
       }
     }
 

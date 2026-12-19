@@ -238,6 +238,9 @@ StripIdentityGeometryCastAndMatchColT(const ExprT* expr) noexcept {
 // Avoids `(hi - lo)` overflow when `lo == -DBL_MAX` and `hi == DBL_MAX`.
 [[nodiscard]] double GridEdge(double lo, double hi, uint32_t idx,
                               uint32_t dim) noexcept {
+  if (lo == hi) {
+    return lo;
+  }
   if (idx == 0u) {
     return lo;
   }
@@ -455,14 +458,14 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
 
   // SQL NULL query or radius always evaluates to SQL NULL (zero matches).
   if (query_val.has_value() && query_val->IsNull()) {
-    return floor_sel;
+    return clamped_floor;
   }
 
   double radius = 0.0;
   bool radius_is_pos_inf = false;
   if (radius_val.has_value()) {
     if (radius_val->IsNull()) {
-      return floor_sel;
+      return clamped_floor;
     }
     const std::optional<double> r_opt = ExtractNumericRadius(*radius_val);
     if (!r_opt.has_value()) {
@@ -473,7 +476,7 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
       return non_null * 0.05;
     }
     if (radius < 0.0) {
-      return floor_sel;
+      return clamped_floor;
     }
     if (std::isinf(radius)) {
       radius_is_pos_inf = true;
@@ -497,8 +500,8 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
     if (kind == SpatialPredKind::EQUALS) {
       if (cs != nullptr && cs->spatial_stats.has_value()) {
         const SpatialColumnStats& ss = *cs->spatial_stats;
-        const double total_sampled =
-            static_cast<double>(ss.sampled_non_empty + ss.sampled_empty);
+        const double total_sampled = static_cast<double>(ss.sampled_non_empty) +
+                                     static_cast<double>(ss.sampled_empty);
         if (total_sampled > 0.0) {
           const double empty_sel =
               (static_cast<double>(ss.sampled_empty) / total_sampled) *
@@ -508,7 +511,7 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
       }
       return non_null * 0.005;
     }
-    return floor_sel;
+    return clamped_floor;
   }
 
   if (spec->arity == 3u) {
@@ -516,6 +519,11 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
       return heuristic;
     }
     if (radius_is_pos_inf) {
+      if (cs != nullptr && cs->spatial_stats.has_value() &&
+          cs->spatial_stats->sampled_non_empty == 0u &&
+          cs->spatial_stats->sampled_empty > 0u) {
+        return clamped_floor;
+      }
       return non_null;
     }
   }
@@ -525,7 +533,7 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
   }
   const SpatialColumnStats& ss = *cs->spatial_stats;
   if (ss.sampled_non_empty == 0u) {
-    return (ss.sampled_empty > 0u) ? floor_sel : heuristic;
+    return (ss.sampled_empty > 0u) ? clamped_floor : heuristic;
   }
   if (!HasValidSpatialGrid(ss) || !IsFiniteNonInvertedBBox(qhdr.bbox)) {
     return heuristic;
@@ -560,7 +568,7 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
     }
   }
   if (!overlaps_observed) {
-    return floor_sel;
+    return clamped_floor;
   }
 
   // Minkowski-sum adjustment so point/tiny queries over wide polygons capture
@@ -578,8 +586,8 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
 
   const double accum_mass =
       AccumulateGridOverlapMass(ss, query_boxes, box_count);
-  const double total_sampled =
-      static_cast<double>(ss.sampled_non_empty + ss.sampled_empty);
+  const double total_sampled = static_cast<double>(ss.sampled_non_empty) +
+                               static_cast<double>(ss.sampled_empty);
   const double raw_sel =
       (accum_mass / total_sampled) * non_null * SpatialTopologicalFactor(kind);
   return std::clamp(raw_sel, clamped_floor, non_null);

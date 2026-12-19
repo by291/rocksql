@@ -1107,6 +1107,29 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
         estimate_where("ST_DWithinSphere(geom, "
                        "'SRID=4326;POINT(0 0)'::geometry, 'Infinity'::float8)"),
         0.8, 1e-6);
+
+    // All-EMPTY column with +Inf radius returns clamped floor 1/N.
+    SpatialColumnStats empty_ss;
+    empty_ss.sampled_non_empty = 0;
+    empty_ss.sampled_empty = 500;
+    seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/0.0, empty_ss);
+    EXPECT_NEAR(estimate_where(
+                    "ST_DWithin(geom, 'POINT(0 0)'::geometry, "
+                    "'Infinity'::float8)"),
+                1.0 / 10000.0, 1e-6);
+
+    // 100% NULL column clamps all floor paths cleanly to 0.0.
+    seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/1.0, ss);
+    EXPECT_DOUBLE_EQ(estimate_where("ST_Intersects(geom, NULL::geometry)"),
+                     0.0);
+    EXPECT_DOUBLE_EQ(
+        estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, -1.0)"), 0.0);
+    EXPECT_DOUBLE_EQ(
+        estimate_where("ST_Intersects(geom, 'POINT EMPTY'::geometry)"), 0.0);
+    EXPECT_DOUBLE_EQ(
+        estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, "
+                       "'Infinity'::float8)"),
+        0.0);
   }
 }
 
@@ -1141,6 +1164,12 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
     id_cs.ndv = 50000;
     id_cs.null_frac = 0.0;
     stats.column_stats.push_back(std::move(id_cs));
+
+    ColumnStats cat_cs;
+    cat_cs.col_id = tbl.columns[2].col_id;
+    cat_cs.ndv = 100;
+    cat_cs.null_frac = 0.0;
+    stats.column_stats.push_back(std::move(cat_cs));
 
     ColumnStats geom_cs;
     geom_cs.col_id = tbl.columns[3].col_id;
@@ -1189,6 +1218,42 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
     ASSERT_NE(seq, nullptr) << FormatExplainTree(*plan);
     EXPECT_EQ(seq->scan_format, StorageFormat::COLUMNAR_PAX)
         << FormatExplainTree(*plan);
+  }
+
+  // 2b. Mixed spatial + selective non-spatial OR arms must NOT fold `cat`
+  //     selectivity into `spatial_selectivity`: on broad boxes it stays on
+  //     `SeqScan (columnar)`, and when forced to `SpatialIndexScan` retains
+  //     high `spatial_selectivity` while pushing `cat`'s remainder into
+  //     `filter_selectivity`.
+  {
+    const std::string mixed_or_sql =
+        "SELECT id FROM places_htap WHERE "
+        "(ST_Intersects(geom, 'POLYGON((0 0,60 0,60 60,0 60,0 0))'::geometry) "
+        "AND cat = 'a') OR "
+        "(ST_Intersects(geom, "
+        "'POLYGON((40 40,100 40,100 100,40 100,40 40))'::geometry) "
+        "AND cat = 'b')";
+    auto auto_plan = env.PlanSql(mixed_or_sql);
+    EXPECT_EQ(
+        FindNodeOfKind(auto_plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
+        nullptr)
+        << FormatExplainTree(*auto_plan);
+    const auto* seq = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeOfKind(auto_plan.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(seq, nullptr) << FormatExplainTree(*auto_plan);
+    EXPECT_EQ(seq->scan_format, StorageFormat::COLUMNAR_PAX)
+        << FormatExplainTree(*auto_plan);
+
+    OptimizerConfig force_spatial_cfg;
+    force_spatial_cfg.toggles.enable_columnar_scan = false;
+    force_spatial_cfg.toggles.enable_seqscan = false;
+    auto forced_plan = env.PlanSql(mixed_or_sql, force_spatial_cfg);
+    const auto* sscan = static_cast<const PhysicalSpatialIndexScanNode*>(
+        FindNodeOfKind(forced_plan.get(),
+                       PhysicalPlanKind::SPATIAL_INDEX_SCAN));
+    ASSERT_NE(sscan, nullptr) << FormatExplainTree(*forced_plan);
+    EXPECT_GT(sscan->spatial_selectivity, 0.50);
+    EXPECT_LT(sscan->filter_selectivity, 0.10);
   }
 
   // Table B: PAX-only table (NO GiST index) for ZoneMap skip ratio estimate.
