@@ -109,14 +109,22 @@ void WidenPkBounds(const std::string& src_min, const std::string& src_max,
         std::max(std::abs(a.min_x - b.min_x), std::abs(a.max_x - b.max_x));
     const double dy =
         std::max(std::abs(a.min_y - b.min_y), std::abs(a.max_y - b.max_y));
-    if (span_x > 0.0) {
+    if (!std::isfinite(span_x) || !std::isfinite(dx)) {
+      if (a.min_x != b.min_x || a.max_x != b.max_x) {
+        return true;
+      }
+    } else if (span_x > 0.0) {
       if (dx >= 0.20 * span_x) {
         return true;
       }
     } else if (dx > 0.0) {
       return true;
     }
-    if (span_y > 0.0) {
+    if (!std::isfinite(span_y) || !std::isfinite(dy)) {
+      if (a.min_y != b.min_y || a.max_y != b.max_y) {
+        return true;
+      }
+    } else if (span_y > 0.0) {
       if (dy >= 0.20 * span_y) {
         return true;
       }

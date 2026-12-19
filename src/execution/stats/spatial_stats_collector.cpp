@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <vector>
 
 #include "common/types/geometry_codec.hpp"
@@ -48,9 +47,9 @@ constexpr size_t kMinSamplesForQuantileClamp = 100;
          b.min_x <= b.max_x && b.min_y <= b.max_y;
 }
 
-// Computes an overflow-safe axis midpoint (`lo + 0.5 * (hi - lo)`).
+// Computes an overflow-safe axis midpoint (`0.5 * lo + 0.5 * hi`).
 [[nodiscard]] double BBoxCenterCoord(double lo, double hi) noexcept {
-  return lo + 0.5 * (hi - lo);
+  return 0.5 * lo + 0.5 * hi;
 }
 
 // Computes the 1%..99% quantile interval of `values` via `std::nth_element`,
@@ -130,60 +129,71 @@ void RasterizeBBox(const BBox2D& b, const BBox2D& grid_extent, double extent_w,
   const uint32_t iy0 = CoordToCell(clip.min_y, grid_extent.min_y, extent_h, ny);
   const uint32_t iy1 = CoordToCell(clip.max_y, grid_extent.min_y, extent_h, ny);
 
-  if (cw <= 0.0 && ch <= 0.0) {
+  const bool weight_x = (nx > 1u && cw > 0.0 && std::isfinite(cw));
+  const bool weight_y = (ny > 1u && ch > 0.0 && std::isfinite(ch));
+  if (!weight_x && !weight_y) {
     (*accum)[static_cast<size_t>(iy0) * nx + ix0] += 1.0;
     return;
   }
 
   // Factorized `(ox / cw) * (oy / ch)` avoids area overflow/underflow on
-  // extreme coordinate magnitudes and handles 1D horizontal/vertical segments
-  // uniformly by assigning axis weight `1.0` when that axis has zero span.
-  for (uint32_t iy = iy0; iy <= iy1; ++iy) {
+  // extreme coordinate magnitudes and handles 1D segments and 1-cell axes
+  // (including overflowing extents) uniformly with axis weight `1.0`.
+  const uint32_t eff_ix1 = weight_x ? ix1 : ix0;
+  const uint32_t eff_iy1 = weight_y ? iy1 : iy0;
+  const double step_x =
+      weight_x ? (extent_w / static_cast<double>(nx)) : 0.0;
+  const double step_y =
+      weight_y ? (extent_h / static_cast<double>(ny)) : 0.0;
+  double added_weight = 0.0;
+
+  for (uint32_t iy = iy0; iy <= eff_iy1; ++iy) {
     double wy = 1.0;
-    if (ch > 0.0) {
+    if (weight_y) {
       const double cell_y0 =
           (iy == 0u) ? grid_extent.min_y
-                     : (grid_extent.min_y +
-                        (extent_h * static_cast<double>(iy)) /
-                            static_cast<double>(ny));
+                     : (grid_extent.min_y + step_y * static_cast<double>(iy));
       const double cell_y1 =
-          (iy + 1u == ny) ? grid_extent.max_y
-                          : (grid_extent.min_y +
-                             (extent_h * static_cast<double>(iy + 1u)) /
-                                 static_cast<double>(ny));
+          (iy + 1u == ny)
+              ? grid_extent.max_y
+              : (grid_extent.min_y + step_y * static_cast<double>(iy + 1u));
       const double oy =
           std::max(0.0, std::min(clip.max_y, cell_y1) -
                             std::max(clip.min_y, cell_y0));
       wy = oy / ch;
-      if (wy <= 0.0) {
+      if (!(wy > 0.0) || !std::isfinite(wy)) {
         continue;
       }
     }
 
     const size_t row_off = static_cast<size_t>(iy) * nx;
-    for (uint32_t ix = ix0; ix <= ix1; ++ix) {
+    for (uint32_t ix = ix0; ix <= eff_ix1; ++ix) {
       double wx = 1.0;
-      if (cw > 0.0) {
+      if (weight_x) {
         const double cell_x0 =
             (ix == 0u) ? grid_extent.min_x
-                       : (grid_extent.min_x +
-                          (extent_w * static_cast<double>(ix)) /
-                              static_cast<double>(nx));
+                       : (grid_extent.min_x + step_x * static_cast<double>(ix));
         const double cell_x1 =
-            (ix + 1u == nx) ? grid_extent.max_x
-                            : (grid_extent.min_x +
-                               (extent_w * static_cast<double>(ix + 1u)) /
-                                   static_cast<double>(nx));
+            (ix + 1u == nx)
+                ? grid_extent.max_x
+                : (grid_extent.min_x + step_x * static_cast<double>(ix + 1u));
         const double ox =
             std::max(0.0, std::min(clip.max_x, cell_x1) -
                               std::max(clip.min_x, cell_x0));
         wx = ox / cw;
-        if (wx <= 0.0) {
+        if (!(wx > 0.0) || !std::isfinite(wx)) {
           continue;
         }
       }
-      (*accum)[row_off + ix] += wx * wy;
+      const double w = wx * wy;
+      (*accum)[row_off + ix] += w;
+      added_weight += w;
     }
+  }
+
+  // Guarantee exact mass conservation against 1-ULP boundary rounding.
+  if (!(added_weight > 0.0)) {
+    (*accum)[static_cast<size_t>(iy0) * nx + ix0] += 1.0;
   }
 }
 

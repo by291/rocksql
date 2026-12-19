@@ -3840,6 +3840,23 @@ TEST(CatalogTest, SpatialColumnStatsProtoRoundTripAndValidation) {
     ss.cell_counts.clear();
     expect_rejected(bad, "zero sampled_non_empty with non-zero avg_bbox_width");
   }
+  {
+    TableStats bad = make_valid_stats();
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 0;
+    ss.grid_extent = BBox2D{1.0, 2.0, 3.0, 4.0};
+    bad.column_stats[0].spatial_stats = ss;
+    expect_rejected(bad, "zero sampled_non_empty with stray grid_extent");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 0;
+    ss.observed_extent = BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0,
+                                1.0, 1.0};
+    bad.column_stats[0].spatial_stats = ss;
+    expect_rejected(bad, "zero sampled_non_empty with NaN observed_extent");
+  }
 
   // NaN and inverted extents.
   {

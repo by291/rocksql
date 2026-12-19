@@ -2049,3 +2049,77 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(StatsAnalyzeTest, SpatialStatsExtremeExtentsAnd1DSegments) {
+  // 1. Overflowing extent `[-1e308, 1e308]` collapses to 1x1 without NaN.
+  {
+    SpatialStatsAccumulator acc(1, 1);
+    auto big = geometry_codec::EncodeEnvelope(-1e308, -1e308, 1e308, 1e308, 0);
+    ASSERT_TRUE(big.ok()) << big.status().message();
+    auto pt = geometry_codec::EncodePoint(0.0, 0.0, 0);
+    ASSERT_TRUE(pt.ok());
+    acc.Observe(big.value(), nullptr);
+    acc.Observe(pt.value(), nullptr);
+
+    const SpatialColumnStats ss = acc.Finalize(nullptr);
+    EXPECT_EQ(ss.sampled_non_empty, 2u);
+    EXPECT_EQ(ss.grid_nx, 1u);
+    EXPECT_EQ(ss.grid_ny, 1u);
+    ASSERT_EQ(ss.cell_counts.size(), 1u);
+    EXPECT_TRUE(std::isfinite(ss.cell_counts[0]));
+    EXPECT_NEAR(ss.cell_counts[0], 2.0f, 1e-4f);
+    EXPECT_TRUE(std::isfinite(ss.avg_bbox_width));
+    EXPECT_TRUE(std::isfinite(ss.avg_bbox_height));
+  }
+
+  // 2. Huge finite extent `[-1e307, 1e307]` (where `extent_w * 15` overflows
+  //    `DBL_MAX`) rasterizes onto 16x16 with finite mass conservation.
+  {
+    SpatialStatsAccumulator acc(2, 1);
+    auto env = geometry_codec::EncodeEnvelope(-1e307, -1e307, 1e307, 1e307, 0);
+    ASSERT_TRUE(env.ok()) << env.status().message();
+    acc.Observe(env.value(), nullptr);
+
+    const SpatialColumnStats ss = acc.Finalize(nullptr);
+    EXPECT_EQ(ss.sampled_non_empty, 1u);
+    EXPECT_EQ(ss.grid_nx, 16u);
+    EXPECT_EQ(ss.grid_ny, 16u);
+    ASSERT_EQ(ss.cell_counts.size(), 256u);
+    double sum = 0.0;
+    for (float c : ss.cell_counts) {
+      ASSERT_TRUE(std::isfinite(c));
+      EXPECT_GE(c, 0.0f);
+      sum += static_cast<double>(c);
+    }
+    EXPECT_NEAR(sum, 1.0, 1e-4);
+  }
+
+  // 3. Horizontal and vertical 1D segments distribute mass across cells.
+  {
+    SpatialStatsAccumulator acc(3, 1);
+    auto hseg = geometry_codec::ParseText("LINESTRING(0 5, 10 5)");
+    auto vseg = geometry_codec::ParseText("LINESTRING(5 0, 5 10)");
+    ASSERT_TRUE(hseg.ok()) << hseg.status().message();
+    ASSERT_TRUE(vseg.ok()) << vseg.status().message();
+    acc.Observe(hseg.value(), nullptr);
+    acc.Observe(vseg.value(), nullptr);
+
+    const SpatialColumnStats ss = acc.Finalize(nullptr);
+    EXPECT_EQ(ss.sampled_non_empty, 2u);
+    EXPECT_EQ(ss.grid_nx, 16u);
+    EXPECT_EQ(ss.grid_ny, 16u);
+    ASSERT_EQ(ss.cell_counts.size(), 256u);
+    double sum = 0.0;
+    size_t nonzero_cells = 0;
+    for (float c : ss.cell_counts) {
+      ASSERT_TRUE(std::isfinite(c));
+      EXPECT_GE(c, 0.0f);
+      if (c > 0.0f) {
+        ++nonzero_cells;
+      }
+      sum += static_cast<double>(c);
+    }
+    EXPECT_NEAR(sum, 2.0, 1e-4);
+    EXPECT_GE(nonzero_cells, 30u);
+  }
+}

@@ -1703,7 +1703,8 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
               (ss.uniform_srid == -1 || IsValidGeometrySrid(ss.uniform_srid));
     if (ok && ss.sampled_non_empty == 0u) {
       ok = (ss.grid_nx == 0u && ss.grid_ny == 0u && ss.cell_counts.empty() &&
-            ss.avg_bbox_width == 0.0 && ss.avg_bbox_height == 0.0);
+            ss.avg_bbox_width == 0.0 && ss.avg_bbox_height == 0.0 &&
+            ss.grid_extent == BBox2D{} && ss.observed_extent == BBox2D{});
     } else if (ok) {
       ok = valid_bbox(ss.grid_extent) && valid_bbox(ss.observed_extent) &&
            ss.grid_nx >= 1u && ss.grid_nx <= kMaxSpatialGridDim &&
