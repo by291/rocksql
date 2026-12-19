@@ -674,9 +674,13 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
   }
 
   // 6. `WHERE ST_Equals(geom, $1)` WITHOUT `NULLS FIRST`:
-  //    - Standalone `ST_Equals` has heuristic selectivity `0.005`, so CBO picks
-  //      `PREDICATE_FILTER + TopN` over a `3000`-row KNN expansion.
-  //    - Combined with `OR ST_Intersects(geom, q)` (higher selectivity, still
+  //    - `ST_Equals` is absorbed into `knn_window_atoms`, so its `0.005`
+  //      heuristic selectivity bounds STR-Tree traversal (`window = 500` rows,
+  //      unindexed residual `filter_selectivity = 1.0`) rather than inflating
+  //      KNN expansion to `10 / 0.005 * 1.5 = 3000` rows. `KNN_TOPK` therefore
+  //      legitimately beats `PREDICATE_FILTER + TopN` over 500 rows while
+  //      setting `filter_excludes_empty == false`.
+  //    - Combined with `OR ST_Intersects(geom, q)` (unabsorbed `OR` arm, still
   //      allowing `EMPTY` through the `ST_Equals(geom, $1)` arm), `KNN_TOPK` is
   //      chosen with `col_is_not_null == true && filter_excludes_empty == false`.
   {
@@ -688,8 +692,12 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
     ASSERT_NE(scan, nullptr) << FormatExplainTree(*plan);
-    EXPECT_EQ(scan->mode, SpatialScanMode::PREDICATE_FILTER);
-    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::TOP_N), nullptr);
+    EXPECT_EQ(scan->mode, SpatialScanMode::KNN_TOPK);
+    EXPECT_TRUE(scan->col_is_not_null);
+    EXPECT_FALSE(scan->filter_excludes_empty);
+    EXPECT_NEAR(scan->spatial_selectivity, 0.005, 1e-4);
+    EXPECT_DOUBLE_EQ(scan->filter_selectivity, 1.0);
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::TOP_N), nullptr);
 
     auto knn_plan = env.PlanSql(
         "SELECT id FROM places_nn WHERE ST_Equals(geom, $1) OR "

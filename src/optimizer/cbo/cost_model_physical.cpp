@@ -303,9 +303,14 @@ CostEstimate CostModel::EstimateSpatialIndexScanCost(
       return CostEstimate{0.0, params.index_seek_cost, params.index_seek_cost};
     }
 
-    const double est_rows = std::min(rows * filt_sel, need);
+    const double window_candidates =
+        std::clamp(rows * sp_sel, std::min(rows, 1.0), rows);
+    const double est_rows = std::min(rows * sp_sel * filt_sel, need);
+    // `knn_window_atoms` pre-prunes the STR-Tree traversal to
+    // `window_candidates` (`sp_sel == 1.0` when unclipped), while `filt_sel`
+    // represents only unindexed residual predicates inside that window.
     const double est_visited =
-        std::min(rows, std::ceil((need / filt_sel) * 1.5));
+        std::min(window_candidates, std::ceil((need / filt_sel) * 1.5));
     const double tree_nodes =
         tree_height * 2.0 + std::ceil(est_visited / std::max(cap * 0.5, 1.0));
     const double dist_cpu = params.seq_page_cost * 0.15 +

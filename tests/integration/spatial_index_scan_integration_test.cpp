@@ -802,7 +802,9 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "  AND ST_Intersects(geom, 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))')",
       /*expect_spatial_index=*/true);
 
-  // Filtered KNN over disjoint AND boxes + emit_dist=true.
+  // Filtered KNN over disjoint AND boxes (2D histogram estimates 0 rows, so
+  // CBO legitimately chooses `mode=filter` + `TopN` over KNN heap setup;
+  // `emit_dist=true` is exercised extensively by the randomized fuzz queries).
   AssertKnnParity(
       *sess,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fuzz_geo "
@@ -813,7 +815,9 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 -2))') "
       "  AND geom && 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))' "
       "ORDER BY d, id",
-      /*dist_col_idx=*/1, /*expect_spatial_index=*/true, "emit_dist=true");
+      /*dist_col_idx=*/1, /*expect_spatial_index=*/true,
+      /*expected_explain_substr=*/{}, /*offset=*/0, /*nulls_first=*/false,
+      /*require_knn_mode=*/false);
 
   // Direct hit on >16 KB TOASTed polygon centered at (50, 15) and KNN touching
   // TOASTed polygons (verifying actual TOAST externalized decode on ST_Area).

@@ -798,6 +798,8 @@ struct MatchedSpatialAtom {
   bool col_is_not_null = !geom_col.nullable;
   bool filter_excludes_empty = false;
   std::vector<MatchedSpatialAtom> matched_window_atoms;
+  std::vector<const BoundExpr*> window_conjuncts;
+  std::vector<const BoundExpr*> residual_conjuncts;
   const ankerl::unordered_dense::set<ColumnBinding> col_set{
       indexed_col_binding};
 
@@ -817,12 +819,14 @@ struct MatchedSpatialAtom {
     for (const BoundExpr* c : conjs) {
       auto m = MatchSingleSpatialPred(c, get_binding_to_col);
       if (!m.has_value() || m->col_idx != indexed_col_idx) {
+        residual_conjuncts.push_back(c);
         continue;
       }
       if (AtomExcludesEmpty(*m)) {
         filter_excludes_empty = true;
       }
       matched_window_atoms.push_back(*m);
+      window_conjuncts.push_back(c);
     }
   }
 
@@ -963,7 +967,11 @@ struct MatchedSpatialAtom {
   }
 
   // Lower complete `WHERE` filters against full base-table column slots.
+  // Price STR-Tree-absorbed `window_conjuncts` separately from unindexed
+  // `residual_conjuncts` so `EstimateSpatialIndexScanCost` bounds KNN visits
+  // by the pruned spatial window instead of dividing `k` by window selectivity.
   std::unique_ptr<PhysicalExpr> phys_residual_filter;
+  double spatial_selectivity = 1.0;
   double filter_selectivity = 1.0;
   if (!filters.empty()) {
     std::vector<std::unique_ptr<PhysicalExpr>> lowered_preds;
@@ -989,14 +997,26 @@ struct MatchedSpatialAtom {
     }
 
     const LogicalProperties* get_props = LookupLogicalProps(*get, lctx);
-    const LogicalProperties* filt_props =
-        LookupLogicalProps(*filters.front(), lctx);
-    if (get_props != nullptr && filt_props != nullptr &&
-        get_props->estimated_rows > 0.0) {
-      filter_selectivity = std::clamp(
-          filt_props->estimated_rows / get_props->estimated_rows, 1e-4, 1.0);
-    } else {
-      filter_selectivity = 0.1;
+    const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx);
+    if (!window_conjuncts.empty()) {
+      if (get_props != nullptr) {
+        const double est_win = CostModel::EstimateLogicalAndConjunctsSelectivity(
+            window_conjuncts, get_props->column_stats, sel_cfg);
+        spatial_selectivity =
+            std::isfinite(est_win) ? std::clamp(est_win, 1e-4, 1.0) : 0.05;
+      } else {
+        spatial_selectivity = 0.05;
+      }
+    }
+    if (!residual_conjuncts.empty()) {
+      if (get_props != nullptr) {
+        const double est_res = CostModel::EstimateLogicalAndConjunctsSelectivity(
+            residual_conjuncts, get_props->column_stats, sel_cfg);
+        filter_selectivity =
+            std::isfinite(est_res) ? std::clamp(est_res, 1e-4, 1.0) : 0.25;
+      } else {
+        filter_selectivity = 0.25;
+      }
     }
   }
 
@@ -1019,7 +1039,7 @@ struct MatchedSpatialAtom {
   auto sscan = std::make_unique<PhysicalSpatialIndexScanNode>(
       get->table, *chosen_idx, indexed_col_idx, SpatialScanMode::KNN_TOPK,
       scan_projected_cols, std::move(scan_schema),
-      std::move(phys_residual_filter), /*spatial_sel=*/0.05,
+      std::move(phys_residual_filter), spatial_selectivity,
       filter_selectivity);
   sscan->knn_metric = metric;
   sscan->knn_query_expr = std::move(phys_query_res).value();
