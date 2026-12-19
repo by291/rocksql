@@ -1306,4 +1306,436 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
   }
 }
 
+TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
+  SpatialOptTestEnv env("rocksql_spatial_opt_join_grid_sel");
+
+  auto create_join_tbl = [&](const std::string& name)
+      -> std::shared_ptr<const TableCatalogEntry> {
+    CreateTableRequest req;
+    req.schema_name = "public";
+    req.table_name = name;
+    req.columns = {
+        MakeCol("id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+        MakeCol("rad", LogicalType{TypeId::FLOAT8}, /*nullable=*/false),
+        MakeCol("geom", LogicalType::Geometry(), /*nullable=*/true),
+    };
+    req.pk_column_names = {"id"};
+    auto res =
+        test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), req);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    return res.value();
+  };
+
+  auto tbl_a = create_join_tbl("sj_a");
+  auto tbl_b = create_join_tbl("sj_b");
+
+  auto seed_grid = [&](const TableCatalogEntry& tbl, uint64_t row_count,
+                       double null_frac,
+                       const std::optional<SpatialColumnStats>& ss) {
+    TableStats stats;
+    stats.table_id = tbl.table_id;
+    stats.row_count = row_count;
+    ColumnStats geom_cs;
+    geom_cs.col_id = tbl.columns[2].col_id;
+    geom_cs.null_frac = null_frac;
+    geom_cs.ndv = row_count;
+    geom_cs.spatial_stats = ss;
+    stats.column_stats.push_back(std::move(geom_cs));
+    ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
+  };
+
+  auto make_uniform_grid = [](const BBox2D& ext, uint64_t non_empty,
+                              uint64_t empty, double avg_w = 0.0,
+                              double avg_h = 0.0,
+                              int32_t srid = 0) -> SpatialColumnStats {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = non_empty;
+    ss.sampled_empty = empty;
+    ss.grid_extent = ext;
+    ss.observed_extent = ext;
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.avg_bbox_width = avg_w;
+    ss.avg_bbox_height = avg_h;
+    ss.uniform_srid = srid;
+    ss.cell_counts.assign(256u, static_cast<float>(non_empty) / 256.0f);
+    return ss;
+  };
+
+  auto make_quadrant_grid = [](const BBox2D& ext, bool lower_left,
+                               uint64_t non_empty) -> SpatialColumnStats {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = non_empty;
+    ss.sampled_empty = 0;
+    ss.grid_extent = ext;
+    ss.observed_extent = ext;
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.cell_counts.assign(256u, 0.0f);
+    const uint32_t y_lo = lower_left ? 0u : 8u;
+    const uint32_t y_hi = lower_left ? 8u : 16u;
+    const uint32_t x_lo = lower_left ? 0u : 8u;
+    const uint32_t x_hi = lower_left ? 8u : 16u;
+    const float per_cell = static_cast<float>(non_empty) / 64.0f;
+    for (uint32_t iy = y_lo; iy < y_hi; ++iy) {
+      for (uint32_t ix = x_lo; ix < x_hi; ++ix) {
+        ss.cell_counts[iy * 16u + ix] = per_cell;
+      }
+    }
+    return ss;
+  };
+
+  auto estimate_join_on = [&](const std::string& on_sql) -> double {
+    const std::string sql =
+        "SELECT a.id FROM sj_a a JOIN sj_b b ON " + on_sql;
+    auto stmts = Parser::Parse(sql);
+    EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
+    auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
+    EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
+
+    const LogicalPlanNode* cur = logical.value().get();
+    while (cur != nullptr && cur->kind != LogicalPlanKind::JOIN) {
+      cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    EXPECT_NE(cur, nullptr) << sql;
+    if (cur == nullptr || cur->children.size() < 2) {
+      return -1.0;
+    }
+    const auto* join = static_cast<const LogicalJoin*>(cur);
+    EXPECT_NE(join->condition, nullptr) << sql;
+
+    OptimizerContext octx;
+    octx.catalog = env.catalog->View();
+    octx.snapshot_read_ts = 100000;
+
+    auto combined =
+        CostModel::ResolveLogicalColumnStatMap(*join->children[0], octx);
+    auto r_map =
+        CostModel::ResolveLogicalColumnStatMap(*join->children[1], octx);
+    combined.insert(r_map.begin(), r_map.end());
+    return CostModel::EstimateLogicalSelectivity(
+        join->condition.get(), combined, SelectivityConfigFrom(octx));
+  };
+
+  // 1. Disjoint observed extents -> near-zero floor (<= 1e-5).
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 10.0, 10.0}, 10000, 0));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{100.0, 100.0, 110.0, 110.0}, 10000, 0));
+  {
+    const double disjoint_sel =
+        estimate_join_on("ST_Intersects(a.geom, b.geom)");
+    EXPECT_LE(disjoint_sel, 1e-5);
+    EXPECT_GT(disjoint_sel, 0.0);
+
+    // Verify `EstimateJoinStepLogical` (`selectivity_join_index.cpp`) picks up
+    // the 2D Grid x 2D Grid selectivity automatically.
+    const std::string sql =
+        "SELECT a.id FROM sj_a a JOIN sj_b b ON ST_Intersects(a.geom, b.geom)";
+    auto stmts = Parser::Parse(sql);
+    ASSERT_TRUE(stmts.ok());
+    auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
+    ASSERT_TRUE(bound.ok());
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(logical.ok());
+    const LogicalPlanNode* cur = logical.value().get();
+    while (cur != nullptr && cur->kind != LogicalPlanKind::JOIN) {
+      cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    ASSERT_NE(cur, nullptr);
+    const auto* join = static_cast<const LogicalJoin*>(cur);
+    OptimizerContext octx;
+    octx.catalog = env.catalog->View();
+    octx.snapshot_read_ts = 100000;
+    auto combined =
+        CostModel::ResolveLogicalColumnStatMap(*join->children[0], octx);
+    auto r_map =
+        CostModel::ResolveLogicalColumnStatMap(*join->children[1], octx);
+    combined.insert(r_map.begin(), r_map.end());
+    const CostEstimate step_est = optimizer_detail::EstimateJoinStepLogical(
+        JoinType::INNER, CostEstimate{10000.0, 10000.0, 0.0},
+        CostEstimate{10000.0, 10000.0, 0.0}, join->condition.get(), combined,
+        /*is_hash_join=*/false, kDefaultCostParameters,
+        SelectivityConfigFrom(octx));
+    EXPECT_NEAR(step_est.rows, 10000.0 * 10000.0 * disjoint_sel, 1.0);
+  }
+
+  // 2. Identical uniform point grids with ST_DWithin(a.geom, b.geom, r) scales
+  //    monotonically with r (neg r -> floor, small r << large r < +Inf).
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
+  {
+    const double neg_r =
+        estimate_join_on("ST_DWithin(a.geom, b.geom, -5.0)");
+    const double zero_r =
+        estimate_join_on("ST_DWithin(a.geom, b.geom, 0.0)");
+    const double small_r =
+        estimate_join_on("ST_DWithin(a.geom, b.geom, 1.0)");
+    const double large_r =
+        estimate_join_on("ST_DWithin(a.geom, b.geom, 20.0)");
+    const double inf_r =
+        estimate_join_on("ST_DWithin(a.geom, b.geom, 'Infinity'::float8)");
+    EXPECT_LE(neg_r, 1e-5);
+    EXPECT_LE(neg_r, zero_r);
+    EXPECT_LT(zero_r, small_r);
+    EXPECT_LT(small_r * 10.0, large_r);
+    EXPECT_LT(large_r, inf_r);
+    EXPECT_NEAR(inf_r, 1.0, 1e-6);
+  }
+
+  // 3. Point-vs-polygon ST_Intersects reflects polygon avg_bbox_width/height
+  //    Minkowski area (~(20/100)^2 = 0.04 on [0,100]^2).
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0,
+                              /*avg_w=*/0.0, /*avg_h=*/0.0));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0,
+                              /*avg_w=*/20.0, /*avg_h=*/20.0));
+  {
+    const double pip_sel = estimate_join_on("ST_Intersects(a.geom, b.geom)");
+    EXPECT_GT(pip_sel, 0.01);
+    EXPECT_LT(pip_sel, 0.15);
+    EXPECT_NEAR(pip_sel, 0.04, 0.02);
+  }
+
+  // 4. Skewed/clustered grids in the same quadrant yield much higher
+  //    selectivity than opposite quadrants.
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_quadrant_grid(BBox2D{0.0, 0.0, 100.0, 100.0},
+                               /*lower_left=*/true, 10000));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_quadrant_grid(BBox2D{0.0, 0.0, 100.0, 100.0},
+                               /*lower_left=*/true, 10000));
+  const double same_quad_sel =
+      estimate_join_on("ST_DWithin(a.geom, b.geom, 2.0)");
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_quadrant_grid(BBox2D{0.0, 0.0, 100.0, 100.0},
+                               /*lower_left=*/false, 10000));
+  const double opp_quad_sel =
+      estimate_join_on("ST_DWithin(a.geom, b.geom, 2.0)");
+  EXPECT_GT(same_quad_sel, opp_quad_sel * 20.0);
+
+  // 5. Antimeridian ST_DWithinSphere across +/-179.9 detects wrap-around.
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_uniform_grid(BBox2D{179.85, -0.05, 179.95, 0.05}, 10000, 0,
+                              0.0, 0.0, 4326));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{-179.95, -0.05, -179.85, 0.05}, 10000, 0,
+                              0.0, 0.0, 4326));
+  {
+    const double wrap_hit =
+        estimate_join_on("ST_DWithinSphere(a.geom, b.geom, 50000.0)");
+    const double wrap_miss =
+        estimate_join_on("ST_DWithinSphere(a.geom, b.geom, 1000.0)");
+    EXPECT_GT(wrap_hit, 0.5);
+    EXPECT_LE(wrap_miss, 1e-5);
+  }
+
+  // 6. ST_Equals on empty-only grids reflects empty_frac_a * empty_frac_b;
+  //    100% NULL side yields 0.0.
+  {
+    SpatialColumnStats empty_a;
+    empty_a.sampled_non_empty = 0;
+    empty_a.sampled_empty = 500;
+    SpatialColumnStats empty_b;
+    empty_b.sampled_non_empty = 0;
+    empty_b.sampled_empty = 500;
+    seed_grid(*tbl_a, 10000, 0.2, empty_a);
+    seed_grid(*tbl_b, 10000, 0.5, empty_b);
+    EXPECT_NEAR(estimate_join_on("ST_Equals(a.geom, b.geom)"), 0.8 * 0.5, 1e-6);
+    EXPECT_LE(estimate_join_on("ST_Intersects(a.geom, b.geom)"), 1e-5);
+
+    seed_grid(*tbl_a, 10000, 1.0, empty_a);
+    EXPECT_DOUBLE_EQ(estimate_join_on("ST_Equals(a.geom, b.geom)"), 0.0);
+    EXPECT_DOUBLE_EQ(estimate_join_on("ST_Intersects(a.geom, b.geom)"), 0.0);
+  }
+
+  // 7. Missing SpatialColumnStats or non-constant column radius falls back
+  //    cleanly to SpatialPredicateHeuristic(kind) * non_null.
+  seed_grid(*tbl_a, 10000, 0.2, std::nullopt);
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
+  EXPECT_NEAR(estimate_join_on("ST_Intersects(a.geom, b.geom)"), 0.05 * 0.8,
+              1e-6);
+  EXPECT_NEAR(estimate_join_on("ST_Contains(a.geom, b.geom)"), 0.02 * 0.8,
+              1e-6);
+  EXPECT_NEAR(estimate_join_on("ST_Equals(a.geom, b.geom)"), 0.005 * 0.8,
+              1e-6);
+
+  seed_grid(*tbl_a, 10000, 0.2,
+            make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
+  EXPECT_NEAR(estimate_join_on("ST_DWithin(a.geom, b.geom, b.rad)"), 0.05 * 0.8,
+              1e-6);
+
+  // 8. Overflow safety on extreme finite extents `[-1e308, 1e308]`.
+  seed_grid(*tbl_a, 10000, 0.0,
+            make_uniform_grid(BBox2D{-1e308, -1e308, 1e308, 1e308}, 10000, 0,
+                              1e308, 1e308));
+  seed_grid(*tbl_b, 10000, 0.0,
+            make_uniform_grid(BBox2D{-1e308, -1e308, 1e308, 1e308}, 10000, 0,
+                              1e308, 1e308));
+  {
+    const double extreme_sel =
+        estimate_join_on("ST_Intersects(a.geom, b.geom)");
+    EXPECT_TRUE(std::isfinite(extreme_sel));
+    EXPECT_GE(extreme_sel, 0.0);
+    EXPECT_LE(extreme_sel, 1.0);
+  }
+}
+
+TEST(SpatialOptimizerTest, EstimateSpatialJoinCostScalingAndSpill) {
+  const CostParameters params = kDefaultCostParameters;
+
+  // 1. Selective medium/large spatial join beats NLJ decisively; tiny 2x2 stays
+  //    cheaper on NLJ.
+  {
+    const CostEstimate b_tiny{2.0, 2.0, 0.0};
+    const CostEstimate p_tiny{2.0, 2.0, 0.0};
+    const double nlj_tiny =
+        b_tiny.cost + p_tiny.cost + 2.0 * 2.0 * params.nlj_pair_cost;
+    const CostEstimate sj_tiny = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/false, SpatialPredKind::INTERSECTS, b_tiny, p_tiny,
+        /*out_rows=*/0.2, params, 64.0, 64.0, kDefaultWorkMemBytes, 1, false);
+    EXPECT_GT(sj_tiny.cost, nlj_tiny);
+
+    const CostEstimate b_med{2000.0, 2000.0, 0.0};
+    const CostEstimate p_med{20000.0, 20000.0, 0.0};
+    const double nlj_med =
+        b_med.cost + p_med.cost + 2000.0 * 20000.0 * params.nlj_pair_cost;
+    const CostEstimate sj_med = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/false, SpatialPredKind::INTERSECTS, b_med, p_med,
+        /*out_rows=*/20000.0, params, 64.0, 64.0, 64ULL * 1024ULL * 1024ULL, 1,
+        false);
+    EXPECT_LT(sj_med.cost * 50.0, nlj_med);
+  }
+
+  // 2. Spill threshold (`est_build_bytes > 1.5 * block_budget`) reports
+  //    `*out_spilled = true` and adds spill I/O cost.
+  {
+    constexpr uint64_t kWorkMem = 64ULL * 1024ULL;
+    const double block_budget = static_cast<double>(kWorkMem / 4);
+    const double row_bytes = 64.0 + 96.0;
+    const double fit_rows = std::floor((1.5 * block_budget) / row_bytes);
+    const double spill_rows = fit_rows + 1.0;
+
+    bool fit_spilled = true;
+    const CostEstimate fit_est = CostModel::EstimateSpatialJoinCost(
+        false, SpatialPredKind::INTERSECTS,
+        CostEstimate{fit_rows, fit_rows, 0.0},
+        CostEstimate{1000.0, 1000.0, 0.0}, 1000.0, params, 64.0, 64.0, kWorkMem,
+        1, false, &fit_spilled);
+    EXPECT_FALSE(fit_spilled);
+
+    bool did_spill = false;
+    const CostEstimate spill_est = CostModel::EstimateSpatialJoinCost(
+        false, SpatialPredKind::INTERSECTS,
+        CostEstimate{spill_rows, spill_rows, 0.0},
+        CostEstimate{1000.0, 1000.0, 0.0}, 1000.0, params, 64.0, 64.0, kWorkMem,
+        1, false, &did_spill);
+    EXPECT_TRUE(did_spill);
+    EXPECT_GT(spill_est.cost, fit_est.cost);
+  }
+
+  // 3. Parallel probe speedup engages strictly when
+  //    `!build_outer && !spilled && probe_parallel_eligible && workers > 1`.
+  {
+    const CostEstimate b_est{2000.0, 2000.0, 0.0};
+    const CostEstimate p_est{20000.0, 20000.0, 0.0};
+    const CostEstimate serial_est = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/false, SpatialPredKind::INTERSECTS, b_est, p_est,
+        20000.0, params, 128.0, 64.0, 64ULL * 1024ULL * 1024ULL, 1, true);
+    const CostEstimate par_est = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/false, SpatialPredKind::INTERSECTS, b_est, p_est,
+        20000.0, params, 128.0, 64.0, 64ULL * 1024ULL * 1024ULL, 4, true);
+    EXPECT_LT(par_est.cost, serial_est.cost);
+
+    const CostEstimate build_outer_serial = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/true, SpatialPredKind::INTERSECTS, b_est, p_est,
+        20000.0, params, 128.0, 64.0, 64ULL * 1024ULL * 1024ULL, 1, true);
+    const CostEstimate build_outer_par = CostModel::EstimateSpatialJoinCost(
+        /*build_outer=*/true, SpatialPredKind::INTERSECTS, b_est, p_est,
+        20000.0, params, 128.0, 64.0, 64ULL * 1024ULL * 1024ULL, 4, true);
+    EXPECT_DOUBLE_EQ(build_outer_serial.cost,
+                     serial_est.cost + 2000.0 * params.join_output_row_cost);
+    EXPECT_DOUBLE_EQ(build_outer_par.cost, build_outer_serial.cost);
+
+    bool spilled = false;
+    const CostEstimate spill_serial = CostModel::EstimateSpatialJoinCost(
+        false, SpatialPredKind::INTERSECTS, b_est, p_est, 20000.0, params,
+        128.0, 64.0, 64ULL * 1024ULL, 1, true, &spilled);
+    ASSERT_TRUE(spilled);
+    const CostEstimate spill_par = CostModel::EstimateSpatialJoinCost(
+        false, SpatialPredKind::INTERSECTS, b_est, p_est, 20000.0, params,
+        128.0, 64.0, 64ULL * 1024ULL, 4, true);
+    EXPECT_DOUBLE_EQ(spill_par.cost, spill_serial.cost);
+  }
+
+  // 4. `EstimatePhysicalNode(SPATIAL_JOIN)` matches `EstimateSpatialJoinCost`
+  //    identically across flipped `LEFT` (`build_outer = true`) and `RIGHT`
+  //    (`build_outer = false`) orientations, and `PhysicalSubtreeHasParallelSource`
+  //    honors `build_outer` and spill limits.
+  {
+    OptimizerContext octx;
+    octx.config.max_parallel_workers = 4;
+    octx.config.work_mem_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    for (JoinType jt : {JoinType::LEFT, JoinType::RIGHT}) {
+      auto build = std::make_unique<PhysicalSeqScanNode>(
+          nullptr, std::vector<uint32_t>{},
+          std::vector<ColumnSchema>{{"g_b", LogicalType::Geometry()}});
+      build->estimated_rows = 2000.0;
+      build->estimated_cost = 2000.0;
+      build->estimated_startup_cost = 0.0;
+      build->estimated_row_width_bytes = 128.0;
+
+      auto probe = std::make_unique<PhysicalSeqScanNode>(
+          nullptr, std::vector<uint32_t>{},
+          std::vector<ColumnSchema>{{"g_p", LogicalType::Geometry()}});
+      probe->estimated_rows = 20000.0;
+      probe->estimated_cost = 20000.0;
+      probe->estimated_startup_cost = 0.0;
+      probe->estimated_row_width_bytes = 64.0;
+
+      const CostEstimate b_est{build->estimated_rows, build->estimated_cost,
+                               build->estimated_startup_cost};
+      const CostEstimate p_est{probe->estimated_rows, probe->estimated_cost,
+                               probe->estimated_startup_cost};
+
+      auto sj = std::make_unique<PhysicalSpatialJoinNode>(
+          jt, SpatialPredKind::INTERSECTS,
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType::Geometry(),
+                                                  "g_b"),
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType::Geometry(),
+                                                  "g_p"),
+          nullptr, nullptr, /*output_build_first=*/true,
+          std::vector<ColumnSchema>{{"g_b", LogicalType::Geometry()},
+                                    {"g_p", LogicalType::Geometry()}},
+          std::move(build), std::move(probe));
+
+      const CostEstimate phys_est = CostModel::EstimatePhysicalNode(*sj, octx);
+      bool spilled = true;
+      const bool build_outer = (jt == JoinType::LEFT);
+      const CostEstimate direct_est = CostModel::EstimateSpatialJoinCost(
+          build_outer, SpatialPredKind::INTERSECTS, b_est, p_est, phys_est.rows,
+          params, 128.0, 64.0, octx.config.work_mem_bytes,
+          octx.config.max_parallel_workers, /*probe_parallel_eligible=*/true,
+          &spilled);
+      EXPECT_FALSE(spilled);
+      EXPECT_DOUBLE_EQ(phys_est.cost, direct_est.cost);
+      EXPECT_DOUBLE_EQ(phys_est.startup_cost, direct_est.startup_cost);
+      EXPECT_EQ(CostModel::PhysicalSubtreeHasParallelSource(*sj, &octx),
+                !build_outer);
+
+      OptimizerContext tight_ctx = octx;
+      tight_ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+      EXPECT_FALSE(
+          CostModel::PhysicalSubtreeHasParallelSource(*sj, &tight_ctx));
+    }
+  }
+}
+
 }  // namespace

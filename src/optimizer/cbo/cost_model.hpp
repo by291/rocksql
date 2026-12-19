@@ -429,6 +429,21 @@ class CostModel {
       bool probe_parallel_eligible = false,
       bool* out_spilled = nullptr) noexcept;
 
+  // Estimates `SpatialJoin` (in-memory / block-spillable STR-Tree spatial
+  // join) cost with flipped-physical `build_outer`, conservative `1.5 *
+  // block_budget` spill cliff, predicate-specific refinement multipliers, and
+  // Amdahl parallel probe speedup. Single source of truth shared by
+  // `join_order_pricing.cpp`, `physical_join_lowering.cpp`, and
+  // `EstimatePhysicalNode`.
+  [[nodiscard]] static CostEstimate EstimateSpatialJoinCost(
+      bool build_outer, SpatialPredKind pred_kind,
+      const CostEstimate& build_est, const CostEstimate& probe_est,
+      double out_rows, const CostParameters& params = kDefaultCostParameters,
+      double build_row_width = 64.0, double probe_row_width = 64.0,
+      uint64_t work_mem_bytes = 0, uint32_t max_parallel_workers = 1,
+      bool probe_parallel_eligible = false,
+      bool* out_spilled = nullptr) noexcept;
+
   // Estimates effective cost of pulling at most `fetch_rows` from a child
   // subtree, preserving full `startup_cost` and prorating streaming run cost
   // (`cost - startup_cost`) by `min(fetch_rows, child.rows) / child.rows`.

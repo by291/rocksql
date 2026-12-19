@@ -1711,7 +1711,6 @@ CostEstimate CostModel::EstimatePhysicalNode(
     }
 
     case PhysicalPlanKind::SPATIAL_JOIN: {
-      // Placeholder upgraded to `CostModel::EstimateSpatialJoinCost` in Task 3.
       const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
       if (sj.children.size() < 2 || sj.children[0] == nullptr ||
           sj.children[1] == nullptr) {
@@ -1719,18 +1718,69 @@ CostEstimate CostModel::EstimatePhysicalNode(
       }
       const PhysicalPlanNode& build = *sj.children[0];
       const PhysicalPlanNode& probe = *sj.children[1];
-      const double out_rows =
-          (logical_props != nullptr)
-              ? logical_props->estimated_rows
-              : EstimatePhysicalJoinRowsFromSelectivity(
-                    sj.join_type, build.estimated_rows, probe.estimated_rows,
-                    /*selectivity=*/0.05, /*semi_uses_right=*/true);
-      const double startup =
-          build.estimated_cost + probe.estimated_startup_cost;
-      const double total =
-          build.estimated_cost + probe.estimated_cost +
-          out_rows * params.join_output_row_cost;
-      return CostEstimate{out_rows, total, startup};
+      const CostEstimate b_est{build.estimated_rows, build.estimated_cost,
+                               build.estimated_startup_cost};
+      const CostEstimate p_est{probe.estimated_rows, probe.estimated_cost,
+                               probe.estimated_startup_cost};
+
+      uint64_t next_scan_id = 0;
+      auto build_srcs = ResolvePhysicalColumnSourcesImpl(
+          build, catalog, ctx.physical_cte_stats, &next_scan_id);
+      auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
+          probe, catalog, ctx.physical_cte_stats, &next_scan_id);
+
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        double total_sel =
+            (sj.pred_kind == SpatialPredKind::EQUALS)
+                ? 0.005
+                : ((sj.pred_kind == SpatialPredKind::BBOX_OVERLAPS ||
+                    sj.pred_kind == SpatialPredKind::INTERSECTS ||
+                    sj.pred_kind == SpatialPredKind::DWITHIN ||
+                    sj.pred_kind == SpatialPredKind::DWITHIN_SPHERE)
+                       ? 0.05
+                       : 0.02);
+        if (sj.residual_condition != nullptr) {
+          std::vector<ColumnStatSource> cond_srcs;
+          cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
+          if (sj.output_build_first) {
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+          } else {
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+          }
+          total_sel *= EstimateSelectivity(sj.residual_condition.get(),
+                                           cond_srcs, sel_cfg);
+        }
+        out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+            sj.join_type, b_est.rows, p_est.rows, total_sel,
+            /*semi_uses_right=*/true);
+      }
+
+      const double build_w =
+          (build.estimated_row_width_bytes > 0.0)
+              ? build.estimated_row_width_bytes
+              : EstimateSchemaRowWidthBytes(build.schema, build_srcs);
+      const double probe_w =
+          (probe.estimated_row_width_bytes > 0.0)
+              ? probe.estimated_row_width_bytes
+              : EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
+      const bool build_outer =
+          (sj.join_type == JoinType::LEFT || sj.join_type == JoinType::FULL);
+      const bool probe_par_cand = !HasUnsafePhysicalSpatialJoinExpr(sj) &&
+                                  PhysicalSubtreeHasParallelSource(probe, &ctx);
+
+      return EstimateSpatialJoinCost(
+          build_outer, sj.pred_kind, b_est, p_est, out_rows, params, build_w,
+          probe_w, ctx.config.work_mem_bytes, ctx.config.max_parallel_workers,
+          probe_par_cand);
     }
 
     case PhysicalPlanKind::ASOF_JOIN: {
@@ -2310,7 +2360,6 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::SPATIAL_JOIN: {
-      // Placeholder refined with work_mem spill estimate in Task 3.
       const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
       if (sj.children.size() < 2 || sj.children[0] == nullptr ||
           sj.children[1] == nullptr) {
@@ -2320,6 +2369,20 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
           (sj.join_type == JoinType::LEFT || sj.join_type == JoinType::FULL);
       if (build_outer || HasUnsafePhysicalSpatialJoinExpr(sj)) {
         return false;
+      }
+      if (ctx != nullptr && ctx->config.work_mem_bytes > 0) {
+        constexpr double kSpatialJoinBuildOverheadBytes = 96.0;
+        const double eff_wm = static_cast<double>(
+            std::max<uint64_t>(kMinWorkMemBytes, ctx->config.work_mem_bytes));
+        const double block_budget = std::max<double>(
+            static_cast<double>(kMinWorkMemBytes / 4), eff_wm / 4.0);
+        const double build_w =
+            EstimatePhysicalOutputWidth(*sj.children[0], *ctx);
+        const double build_mem = std::max(0.0, sj.children[0]->estimated_rows) *
+                                 (build_w + kSpatialJoinBuildOverheadBytes);
+        if (build_mem > block_budget * 1.5) {
+          return false;
+        }
       }
       return PhysicalSubtreeHasParallelSource(*sj.children[1], ctx);
     }

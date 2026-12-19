@@ -1778,6 +1778,128 @@ CostEstimate CostModel::EstimateRangeJoinCost(
   return CostEstimate{clamped_out, total_cost, startup_cost};
 }
 
+namespace {
+
+// Matches `SpatialTopologicalFactor` in `selectivity_spatial.cpp` for
+// converting expected match count into BBox candidate fan-out.
+[[nodiscard]] double SpatialJoinTopoFactor(SpatialPredKind kind) noexcept {
+  switch (kind) {
+    case SpatialPredKind::EQUALS:
+      return 0.25;
+
+    case SpatialPredKind::TOUCHES:
+    case SpatialPredKind::CROSSES:
+      return 0.50;
+
+    case SpatialPredKind::CONTAINS:
+    case SpatialPredKind::WITHIN:
+    case SpatialPredKind::COVERS:
+    case SpatialPredKind::COVERED_BY:
+      return 0.75;
+
+    case SpatialPredKind::BBOX_OVERLAPS:
+    case SpatialPredKind::INTERSECTS:
+    case SpatialPredKind::OVERLAPS:
+    case SpatialPredKind::DWITHIN:
+    case SpatialPredKind::DWITHIN_SPHERE:
+      return 1.0;
+  }
+  return 1.0;
+}
+
+}  // namespace
+
+CostEstimate CostModel::EstimateSpatialJoinCost(
+    bool build_outer, SpatialPredKind pred_kind, const CostEstimate& build_est,
+    const CostEstimate& probe_est, double out_rows,
+    const CostParameters& params, double build_row_width,
+    double probe_row_width, uint64_t work_mem_bytes,
+    uint32_t max_parallel_workers, bool probe_parallel_eligible,
+    bool* out_spilled) noexcept {
+  constexpr double kSpatialJoinBuildOverheadBytes = 96.0;
+  const double build_rows = std::max(0.0, build_est.rows);
+  const double probe_rows = std::max(0.0, probe_est.rows);
+  const double clamped_out = std::max(0.0, out_rows);
+
+  const double est_build_bytes =
+      build_rows * (std::max(0.0, build_row_width) +
+                    kSpatialJoinBuildOverheadBytes);
+  const double eff_wm =
+      (work_mem_bytes > 0)
+          ? static_cast<double>(
+                std::max<uint64_t>(kMinWorkMemBytes, work_mem_bytes))
+          : 0.0;
+  const double block_budget =
+      (eff_wm > 0.0)
+          ? std::max<double>(static_cast<double>(kMinWorkMemBytes / 4),
+                             eff_wm / 4.0)
+          : 0.0;
+  const bool spilled =
+      (block_budget > 0.0 && est_build_bytes > block_budget * 1.5);
+  if (out_spilled != nullptr) {
+    *out_spilled = spilled;
+  }
+
+  const double est_blocks =
+      spilled ? std::max(2.0, std::ceil(est_build_bytes / block_budget)) : 1.0;
+  const double log_block = std::log2(std::max(2.0, build_rows / est_blocks));
+
+  // Calibrated in RockSQL's per-row `CostParameters` units (matching
+  // `EstimateRangeJoinCost` and `EstimateSpatialIndexScanCost`, where
+  // `seq_page_cost * 0.10` represents one node-visit / lightweight operator
+  // step rather than PostgreSQL's 8KB page-based `cpu_operator_cost`).
+  const double op_cost = params.seq_page_cost * 0.10;
+  const double build_cpu =
+      build_rows * (params.hash_build_row_cost + 1.5 * log_block * op_cost);
+
+  const double avg_cands =
+      (build_rows <= 0.0)
+          ? 0.0
+          : std::clamp((clamped_out / std::max(1.0, probe_rows)) /
+                           std::max(0.15, SpatialJoinTopoFactor(pred_kind)),
+                       1.0, std::max(1.0, build_rows));
+  const double refine_mult =
+      (pred_kind == SpatialPredKind::BBOX_OVERLAPS)
+          ? 1.5
+          : ((pred_kind == SpatialPredKind::DWITHIN_SPHERE) ? 10.0 : 6.0);
+  const double refine_op_cost = refine_mult * op_cost;
+
+  double probe_cpu =
+      probe_rows * (params.hash_probe_row_cost +
+                    est_blocks * (log_block * 2.0 * op_cost +
+                                  (avg_cands / est_blocks) * refine_op_cost)) +
+      clamped_out * params.join_output_row_cost;
+  if (build_outer) {
+    probe_cpu += build_rows * params.join_output_row_cost;
+  }
+
+  double build_spill_io = 0.0;
+  double probe_spill_io = 0.0;
+  if (spilled) {
+    build_spill_io = build_rows * WidthFactor(build_row_width, params) * 2.0 *
+                     params.spill_io_penalty;
+    probe_spill_io = probe_rows * WidthFactor(probe_row_width, params) *
+                     est_blocks * 0.1 * params.spill_io_penalty;
+  }
+
+  if (!build_outer && !spilled && probe_parallel_eligible &&
+      max_parallel_workers > 1u) {
+    const uint32_t dop =
+        EffectiveParallelDop(probe_rows, max_parallel_workers, params);
+    if (dop > 1u) {
+      const double par_probe = probe_cpu / AmdahlSpeedup(dop, params) +
+                               clamped_out * params.parallel_tuple_cost;
+      probe_cpu = std::min(probe_cpu, par_probe);
+    }
+  }
+
+  const double startup_cost =
+      build_est.cost + probe_est.startup_cost + build_cpu + build_spill_io;
+  const double total_cost = build_est.cost + probe_est.cost + build_cpu +
+                            probe_cpu + build_spill_io + probe_spill_io;
+  return CostEstimate{clamped_out, total_cost, startup_cost};
+}
+
 CostEstimate CostModel::EstimateHashJoinStepCost(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, double out_rows,
